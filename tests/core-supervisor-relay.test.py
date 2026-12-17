@@ -323,6 +323,11 @@ class TestComposeMessage(unittest.TestCase):
         self.assertIn("resumes on its own at Oct 13 at 11pm", m)
         self.assertNotIn("/login", m)
 
+    def test_a_turn_refused_at_the_hour_window_gets_the_limit_remedy(self):
+        sig = dict(_REFUSED, prompt="You've hit your 5-hour limit · resets 8:50pm (Australia/Sydney)")
+        self.assertTrue(_mod._is_refused_limit(sig))
+        self.assertFalse(_mod._is_login_class(sig))
+
     def test_turn_rejected_escalates(self):
         self.assertTrue(should_escalate(_REFUSED, None)[0])
 

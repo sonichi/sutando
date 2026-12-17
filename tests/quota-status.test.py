@@ -244,6 +244,225 @@ def block(pct5=40.0, state="allowed", checked=1):
     return {"v": 1, "five_hour": {"used_pct": pct5, "resets_at": 1}, "limit_state": state, "last_checked": checked}
 
 
+WORKER_DIGEST = "5e5e5e" + "0" * 10
+SEAT = "sutando-worker-w1"
+STARTED = "2026-11-20T11:00:00Z"  # the current run's start, NOW - 3600
+CORE_DIR, OWN_DIR = "/fixture/claude-core", "/fixture/claude-core-workers/w1"
+
+
+class WorkerSeat(unittest.TestCase):
+    """read(worker=...): a worker on the core's Claude folder speaks for the core's account; one on its
+    own folder for the account its current run was launched on, never a previous run's or a guess."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.ws = Path(tmp.name)
+        (self.ws / "state").mkdir()
+        self.run_record()
+        import core_limit_hold
+        patcher = mock.patch.object(core_limit_hold, "launch_config_dir", return_value=CORE_DIR)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        patcher = mock.patch.object(core_limit_hold, "launch_identity", return_value=("opus", DIGEST))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        patcher = mock.patch("claude_account.core_account", return_value=DIGEST)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def run_record(self, runtime=None, ended=None, session=SEAT, run_id="i2", started=STARTED):
+        base = self.ws / "state" / "workers" / "w1"
+        base.mkdir(parents=True, exist_ok=True)
+        run = {"incarnation_id": run_id, "started_at": started,
+               "tmux": {"socket": "", "session_name": session}, "ended_at": ended}
+        if runtime:
+            run["runtime"] = runtime
+        old = {"incarnation_id": "i1", "started_at": "2026-11-19T00:00:00Z",
+               "tmux": {"session_name": "old"}, "ended_at": "x"}
+        (base / "incarnations.json").write_text(json.dumps({"incarnations": [old, run]}))
+        (base / "current.json").write_text(json.dumps({"session_id": "s", "incarnation_id": run_id}))
+
+    def launched(self, digest, folder=OWN_DIR, at=NOW, run="i2"):
+        import core_limit_hold
+        core_limit_hold.record_launch_account(self.ws, digest, now=at, seat=SEAT, config_dir=folder, run=run)
+
+    def write(self, rec):
+        (self.ws / "state" / "quota-state.json").write_text(json.dumps(rec))
+
+    def core_record(self, **kw):
+        return record(**{"account": DIGEST, "limit_state": "allowed", "utilization_5h": 0.3, "accounts": {
+            DIGEST: {"source": "statusline", "utilization_5h": 0.3},
+            WORKER_DIGEST: {"source": "statusline", "utilization_5h": 0.61, "utilization_7d": 0.2,
+                            "limit_state": "allowed", "last_checked": "2026-11-20T11:00:00.000Z"}}, **kw})
+
+    def read(self, own=True, **kw):
+        return qs.read(self.ws, now=NOW, worker=kw.pop("worker", "w1"), own_folder=lambda _w: own, **kw)
+
+    # A worker on the core's Claude folder follows the folder's sign-in: the core's block.
+    def test_a_shared_folder_worker_reports_the_cores_block(self):
+        self.write(self.core_record())
+        core = qs.read(self.ws, now=NOW)
+        self.launched(DIGEST, folder=CORE_DIR)
+        self.assertEqual(self.read(), core)
+        self.assertEqual(core["five_hour"]["used_pct"], 30.0)
+
+    def test_a_shared_folder_worker_with_an_old_or_unknown_launch_record_still_reports_the_cores(self):
+        self.write(self.core_record())
+        core = qs.read(self.ws, now=NOW)
+        self.assertEqual(self.read(own=False), core)  # no launch record; the pool gave it no folder
+        self.launched(WORKER_DIGEST, folder=OWN_DIR, run="i1")  # the previous run's, on another folder
+        self.assertEqual(self.read(own=False), core)
+        self.launched(None, folder=CORE_DIR)  # this run's, its account unread
+        self.assertEqual(self.read(own=True), core)
+
+    def test_a_shared_folder_worker_of_a_codex_core_sends_no_stale_claude_block(self):
+        self.write(self.core_record())
+        self.launched(DIGEST, folder=CORE_DIR)
+        (self.ws / "state" / "core-runtime.json").write_text(json.dumps({"runtime": "codex"}))
+        self.assertIsNone(self.read())
+        (self.ws / "state" / "core-runtime.json").write_text(json.dumps({"runtime": "claude"}))
+        self.assertEqual(self.read()["five_hour"]["used_pct"], 30.0)
+
+    def test_a_shared_folder_codex_worker_has_no_claude_quota(self):
+        self.write(self.core_record())
+        self.run_record(runtime="codex")
+        self.assertIsNone(self.read(own=False))
+
+    # A worker on its own folder: the account its current run was launched on.
+    def test_an_own_folder_worker_on_the_cores_account_gets_that_accounts_numbers(self):
+        self.write(self.core_record())
+        self.launched(DIGEST)
+        self.assertEqual(self.read(), qs.project(self.core_record(), NOW))
+
+    def test_an_own_folder_worker_on_its_own_account_gets_its_own_numbers(self):
+        self.write(self.core_record())
+        self.launched(WORKER_DIGEST)
+        block = self.read()
+        self.assertEqual(block["five_hour"]["used_pct"], 61.0)
+        self.assertEqual(block["seven_day"]["used_pct"], 20.0)
+        self.assertNotIn("30.0", json.dumps(block))
+
+    def test_a_previous_runs_launch_record_never_speaks_for_the_new_run(self):
+        self.write(self.core_record())
+        # Written in the same second the new run started: only the run id tells them apart.
+        self.launched(WORKER_DIGEST, at=NOW - 3600 + 0.4, run="i1")
+        self.assertIsNone(self.read())
+        self.assertIsNone(self.read(own=None))  # folder unknown too: still no guess
+        self.launched(WORKER_DIGEST, at=NOW - 3600 + 0.4, run=None)  # a record naming no run
+        self.assertIsNone(self.read())
+        self.launched(WORKER_DIGEST, at=NOW - 7200, run="i2")  # this run's, whatever its time
+        self.assertEqual(self.read()["five_hour"]["used_pct"], 61.0)
+
+    def test_an_unknown_account_sends_no_block(self):
+        self.write(self.core_record())
+        self.assertIsNone(self.read())  # no launch record
+        self.launched(None)  # a launch whose account could not be read
+        self.assertIsNone(self.read())
+        self.launched("9d9d9d" + "0" * 10)  # an account the record holds nothing for
+        self.assertIsNone(self.read())
+
+    def test_an_unread_run_sends_no_block(self):
+        self.write(self.core_record())
+        self.launched(WORKER_DIGEST)
+        for bad in ("../w1", "W1", ""):
+            self.assertIsNone(self.read(worker=bad))
+        self.assertIsNone(self.read(worker="w2", own=False))  # no records at all
+        self.run_record(run_id="")  # a run with no id cannot be matched to its launch record
+        self.launched(WORKER_DIGEST, run="")
+        self.assertIsNone(self.read(own=False))
+        self.run_record(ended="2026-11-20T11:30:00Z")
+        self.assertIsNone(self.read(own=False))
+        (self.ws / "state" / "workers" / "w1" / "incarnations.json").write_text("{ nope")
+        self.assertIsNone(self.read(own=False))
+
+    def test_a_codex_worker_has_no_claude_quota(self):
+        self.write(self.core_record())
+        self.launched(WORKER_DIGEST)
+        self.run_record(runtime="codex")
+        self.assertIsNone(self.read())
+
+    def test_a_stale_entry_projects_as_the_cores_would(self):
+        stale = {"source": "statusline", "utilization_5h": 0.61, "limit_state": "allowed",
+                 "last_checked": "2026-11-01T00:00:00.000Z"}
+        self.write(self.core_record(accounts={WORKER_DIGEST: stale}))
+        self.launched(WORKER_DIGEST)
+        self.assertEqual(self.read(), qs.project(dict(stale, account=WORKER_DIGEST), NOW))
+
+    def test_a_proxy_record_speaks_for_an_own_folder_worker_only_with_its_label(self):
+        self.launched(WORKER_DIGEST)
+        self.write(proxy(qs.qa.account_label(WORKER_DIGEST)))
+        self.assertIsNotNone(self.read())
+        for other in (proxy(qs.qa.account_label(DIGEST)), proxy()):
+            self.write(other)
+            self.assertIsNone(self.read())
+
+    def test_the_identity_names_run_account_and_folder(self):
+        self.write(self.core_record())
+        self.launched(WORKER_DIGEST)
+        self.assertEqual(qs.read_worker(self.ws, "w1", lambda _w: True, NOW)[0], ("i2", WORKER_DIGEST, False))
+        self.launched(None, folder=CORE_DIR)
+        self.assertEqual(qs.read_worker(self.ws, "w1", lambda _w: False, NOW)[0], ("i2", DIGEST, True))
+        self.assertEqual(qs.read_worker(self.ws, "w9", None, NOW), (None, None))
+
+    def test_a_change_between_the_identity_and_quota_reads_gives_nothing(self):
+        self.write(self.core_record())
+        self.launched(WORKER_DIGEST)
+        real = qs._quota_record
+
+        def relaunch_midway(ws):
+            raw = real(ws)
+            self.run_record(run_id="i3")  # a new run starts while the quota is being read
+            self.launched(DIGEST, run="i3")
+            return raw
+        with mock.patch.object(qs, "_quota_record", side_effect=relaunch_midway):
+            self.assertEqual(qs.read_worker(self.ws, "w1", lambda _w: True, NOW), (None, None))
+        self.assertEqual(qs.read_worker(self.ws, "w1", lambda _w: True, NOW)[0], ("i3", DIGEST, False))
+
+    def test_the_core_path_is_unchanged(self):
+        self.write(self.core_record())
+        self.launched(WORKER_DIGEST)
+        self.assertEqual(qs.read(self.ws, now=NOW), qs.project(self.core_record(), NOW))
+
+
+class DebounceKey(unittest.TestCase):
+    """A keyed block is held only for the identity it was read with, however close the numbers."""
+
+    def test_a_changed_identity_replaces_the_held_block_at_once(self):
+        clock, key = [0.0], ["i1"]
+        blocks = [{"v": 1, "five_hour": {"used_pct": 40.0, "resets_at": 1}, "limit_state": "allowed",
+                   "last_checked": 1}]
+        d = qs.Debounced(lambda: (key[0], blocks[0]), clock=lambda: clock[0], keyed=True)
+        self.assertEqual(d()["last_checked"], 1)
+        blocks[0] = dict(blocks[0], five_hour={"used_pct": 40.2, "resets_at": 2}, last_checked=2)
+        clock[0] = 10.0
+        self.assertEqual(d()["last_checked"], 1)  # same identity, under a point: held
+        key[0] = "i2"
+        self.assertEqual(d()["last_checked"], 2)  # new identity: replaced, not held
+        blocks[0] = dict(blocks[0], last_checked=3)
+        self.assertEqual(d()["last_checked"], 2)
+
+    def test_an_unknown_identity_or_a_failed_read_holds_nothing(self):
+        state = {"got": ("i1", {"v": 1})}
+
+        def reader():
+            if isinstance(state["got"], Exception):
+                raise state["got"]
+            return state["got"]
+        d = qs.Debounced(reader, keyed=True)
+        self.assertEqual(d(), {"v": 1})
+        state["got"] = (None, {"v": 1})
+        self.assertIsNone(d())
+        state["got"] = ("i1", {"v": 1})
+        self.assertEqual(d(), {"v": 1})
+        state["got"] = OSError("unread")
+        self.assertIsNone(d())
+
+    def test_unkeyed_nothing_changes(self):
+        d = qs.Debounced(lambda: {"v": 1})
+        self.assertEqual(d(), {"v": 1})
+
+
 class Debounce(unittest.TestCase):
     def setUp(self):
         self.now = 1000.0
@@ -305,6 +524,7 @@ class Heartbeat(unittest.TestCase):
         for name, value in (("_STATE", Path(tmp.name)), ("_heartbeat_retry_at", 0.0),
                             ("_last_heartbeat_at", 0.0), ("_last_core_health", None),
                             ("_core_recovery_refused_until", 0.0), ("_quota_status_refused_until", 0.0),
+                            ("_quota_scoped_refused_until", 0.0),
                             ("_HEALTH_COMMAND", None), ("_core_recovery_logged", None),
                             ("_CORE_RECOVERY_READER", None),
                             ("_QUOTA_STATUS_READER", lambda: self.block)):
@@ -352,6 +572,85 @@ class Heartbeat(unittest.TestCase):
         self.assertEqual(rgb._core_recovery_refused_until, 0.0)
         nxt = self.beat(core_row(), force=True, req=refuse)
         self.assertEqual((len(self.sent), "quota" in nxt["health"]), (1, False), "held back, one POST")
+
+    def _scoped(self):
+        self.block = {**self.block, "weekly_scoped": [{"model": "Opus", "used_pct": 61.0, "resets_at": 1796547600}]}
+        return {k: v for k, v in self.block.items() if k != "weekly_scoped"}
+
+    @staticmethod
+    def _refuse(key):
+        def req(body):
+            quota = (body.get("health") or {}).get("quota")
+            if quota is not None and (key is None or key in quota):
+                raise urllib.error.HTTPError("u", 422, "bad", {}, io.BytesIO(b""))
+            return {}
+        return req
+
+    def test_refused_scoped_lanes_fall_back_to_the_base_block(self):
+        base = self._scoped()
+        body = self.beat(core_row(), force=True, req=self._refuse("weekly_scoped"))
+        self.assertEqual(len(self.sent), 2)
+        self.assertEqual(body["health"]["quota"], base)
+        self.assertIn(rgb.QUOTA_STATUS_CAPABILITY, body["capabilities"])
+        self.assertEqual(rgb._quota_status_refused_until, 0.0)
+        nxt = self.beat(core_row(), force=True, req=self._refuse("weekly_scoped"))
+        self.assertEqual((len(self.sent), nxt["health"]["quota"]), (1, base), "lanes held back, one POST")
+
+    def test_a_refused_base_block_is_still_omitted_for_the_hour(self):
+        self._scoped()
+        body = self.beat(core_row(), force=True, req=self._refuse(None))
+        self.assertEqual(["quota" in (b.get("health") or {}) for b in self.sent], [True, True, False])
+        self.assertNotIn("weekly_scoped", self.sent[1]["health"]["quota"])
+        self.assertNotIn(rgb.QUOTA_STATUS_CAPABILITY, body["capabilities"])
+        self.assertGreater(rgb._quota_status_refused_until, time.time())
+        nxt = self.beat(core_row(), force=True, req=self._refuse(None))
+        self.assertEqual((len(self.sent), "quota" in nxt["health"]), (1, False), "held back, one POST")
+
+    def test_scoped_lanes_are_tried_again_after_the_bound(self):
+        self._scoped()
+        self.beat(core_row(), force=True, req=self._refuse("weekly_scoped"))
+        later = time.time() + rgb.CORE_RECOVERY_REFUSED_BACKOFF_S + 1
+        with mock.patch.object(rgb.time, "time", return_value=later):
+            body = self.beat(core_row(), force=True)
+        self.assertEqual((len(self.sent), body["health"]["quota"]), (1, self.block))
+
+    def test_an_accepting_broker_gets_the_scoped_block_in_one_post(self):
+        self._scoped()
+        body = self.beat(core_row(), force=True)
+        self.assertEqual((len(self.sent), body["health"]["quota"]), (1, self.block))
+        self.assertEqual(rgb._quota_scoped_refused_until, 0.0)
+
+    def test_an_answer_other_than_400_or_422_sets_no_lane_hold(self):
+        self._scoped()
+        for code in (500, 503, 429, 401):
+            def fail(body, code=code):
+                raise urllib.error.HTTPError("u", code, "no", {}, io.BytesIO(b""))
+            rgb._last_core_health = None
+            try:
+                self.assertIsNone(self.beat(core_row(), force=True, req=fail))
+            except urllib.error.HTTPError as e:
+                self.assertEqual(e.code, 401, "only an auth refusal leaves the beat as an error")
+            self.assertEqual(len(self.sent), 1, f"HTTP {code}: no resend")
+            self.assertIn("weekly_scoped", self.sent[0]["health"]["quota"])
+            self.assertEqual((rgb._quota_scoped_refused_until, rgb._quota_status_refused_until), (0.0, 0.0))
+            rgb._heartbeat_retry_at = 0.0
+            nxt = self.beat(core_row(), force=True)
+            self.assertEqual(nxt["health"]["quota"], self.block, f"HTTP {code}: lanes on the next beat")
+
+    def test_the_largest_block_the_recorder_can_write_fits_the_bound(self):
+        import quota_record as qr
+        now = 1_800_000_000.0
+        rows = [{"kind": "weekly_scoped", "percent": 99.9 - i, "resets_at": qr.iso(now + 86400),
+                 "scope": {"model": {"display_name": "M" * 60}}} for i in range(qr.MAX_SCOPED_LANES + 5)]
+        lanes = qr.lanes_from_usage_report({"rate_limits": {"limits": rows}})
+        self.assertEqual([len(r["model"]) for r in lanes["weekly_scoped"]], [40] * qr.MAX_SCOPED_LANES)
+        rec = {"utilization_5h": 9.9999, "resets_at_5h": qr.iso(now + 3600), "utilization_7d": 9.9999,
+               "resets_at_7d": qr.iso(now + 86400), "limit_state": "rejected",
+               "rejected_until": qr.iso(now + 86400), "last_checked": qr.iso(now),
+               "usage_report": {**lanes, "read_at": qr.iso(now), "stale_after_s": 1800}}
+        block = qs.project(rec, now=now + 60, scoped=True)
+        self.assertEqual(len(block["weekly_scoped"]), qr.MAX_SCOPED_LANES)
+        self.assertLessEqual(len(json.dumps(block)), rgb.QUOTA_STATUS_MAX_BYTES)
 
     def test_a_held_block_does_not_beat_early_and_a_moved_one_does(self):
         clock = [1000.0]
@@ -422,6 +721,12 @@ class Switch(unittest.TestCase):
         self.assertTrue(skill_config.enabled("QUOTA_STATUS_PUBLISH", self.MANIFEST, environ={}))
         self.assertFalse(skill_config.enabled("QUOTA_STATUS_PUBLISH", self.MANIFEST,
                                               environ={"QUOTA_STATUS_PUBLISH": "false"}))
+
+    def test_scoped_weekly_lanes_on_by_default_and_off_by_env(self):
+        import skill_config
+        self.assertTrue(skill_config.enabled("QUOTA_SCOPED_WEEKLY_PUBLISH", self.MANIFEST, environ={}))
+        self.assertFalse(skill_config.enabled("QUOTA_SCOPED_WEEKLY_PUBLISH", self.MANIFEST,
+                                              environ={"QUOTA_SCOPED_WEEKLY_PUBLISH": "false"}))
 
 
 if __name__ == "__main__":

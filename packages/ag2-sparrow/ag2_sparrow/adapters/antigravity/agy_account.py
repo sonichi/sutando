@@ -16,6 +16,10 @@ message, so neither a sign-in code nor a key may travel that way.
   keeps one Google sign-in per Mac, so this moves every Antigravity agent here; the card says so. The next
   owner turn reads which account agy authenticated (`applyAuthResult` in agy's own log, `signed_in_as`) and
   says when it changed.
+- Where the desktop app on this computer takes switch requests (account_request's consumer marker in the
+  agent's state folder), the card lists the Google accounts the app remembers (desktop_accounts.agy_saved). A
+  pick is answered by a card that says the switch moves every Antigravity agent on this Mac; only its
+  "Switch all" button writes the request, and the app's receipt is shown in its place (`tick`).
 - "Use API key" says the same for the key field (the Keychain item gemini_key reads).
 - "Stop using API key" deletes this agent's own Keychain item (gemini_key.clear_key).
 - A sign-in code, a landing address with one, a Gemini key, or the bridge's redaction marker for one, sent
@@ -28,8 +32,12 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
+import uuid
+from pathlib import Path
 
-from ... import account_switch, card_desk, connector_cards
+from ... import account_request, account_switch, card_desk, connector_cards, desktop_accounts
+from ...bounded_file_read import read_regular
 from . import gemini_key
 
 SWITCH, KEY, UNKEY = "switch", "key", "unkey"
@@ -38,6 +46,25 @@ SHARED = ("Note: every Antigravity agent on this Mac shares one Google sign-in, 
           "the new account.")
 # The card's own words; its marker and the line for another computer are the shared account card's.
 BELOW = "Switch this agent's account or API key below."
+RUNTIME = "antigravity"             # as the desktop's consumer marker names this runtime
+ALL, KEEP = "all-", "keep"          # the confirm card's verbs: "all-<key>" switches, "keep" changes nothing
+CONFIRM = ("Switch to %s? This changes the account of every Antigravity agent on this Mac, not only this one: "
+           "they all share one Google sign-in.")
+ALL_LABEL, KEEP_LABEL = "Switch all agents", "Cancel"
+KEPT = "Nothing changed."
+SWITCH_FILE = "agy-switch.json"     # under state/: the pick waiting for the app's answer (one at a time)
+SWITCH_UNCLAIMED_S, SWITCH_GIVE_UP_S = 90.0, 600.0
+NOT_SAVED = "That account is no longer saved on this computer. Send /account for a new card."
+SWITCH_BUSY = "A switch is already waiting for the app on this computer. Send /account again in a minute."
+SWITCH_ASKED = ("Switching every Antigravity agent on this Mac to %s… The app on this computer makes the switch. "
+                "Send /account to see which account I'm on.")
+SWITCHED = "Every Antigravity agent on this Mac now uses %s, from its next message."
+SWITCH_REFUSED = "Could not switch to %s: %s. Nothing was changed."
+SWITCH_RESTARTED = "The app restarted during the switch. Send /account to see which account I'm on."
+SWITCH_UNCLAIMED = ("The app on this computer did not pick this up: it is not running, or it is a version that cannot "
+                    "switch Antigravity accounts from the phone yet. Nothing was changed.")
+SWITCH_UNTOLD = ("The app on this computer has not said how the switch to %s ended. Send /account to see which "
+                 "account I'm on.")
 CONTROLS, elsewhere = account_switch.CONTROLS, account_switch.elsewhere
 _MXID_RE = re.compile(r"^@[^\s:]+:\S+$")
 
@@ -132,11 +159,15 @@ class AgyAccount:
     asks = staticmethod(lambda text: asks_for_card(text))
     CARD_ID = account_switch.CARD
 
-    def __init__(self, state_dir, bridge_state, name, agent_id, publish, quoted, log, saved=None, clear=None):
+    def __init__(self, state_dir, bridge_state, name, agent_id, publish, quoted, log, saved=None, clear=None,
+                 marker=None, root=None, app_dirs=None):
+        # `root`: the agent's folder (its issued cards); the app reads a switch request in `state_dir`.
+        self.root, self.app_dirs = root, app_dirs
         self.state_dir, self.bridge_state, self.name, self.agent_id = state_dir, bridge_state, name, agent_id or ""
         self.publish, self.quoted, self.log = publish, quoted, log
         self.saved = saved or (lambda: gemini_key.key_saved(self.agent_id))
         self.clear = clear or (lambda: gemini_key.clear_key(self.agent_id))
+        self.marker = marker or (lambda: gemini_key.key_marker(self.agent_id))
 
     # ── state (no secret: the account's shortened name and when the quota card was last shown) ──
     def record(self) -> dict:
@@ -164,6 +195,10 @@ class AgyAccount:
             self.log("Gemini API key not checked:", type(e).__name__)
             return False
 
+    def key_marker(self) -> str:
+        """This agent's own key item's change marker (gemini_key.key_marker): no secret, '' when none is saved."""
+        return self.marker()
+
     def using(self, keyed=None) -> str:
         keyed = self.keyed() if keyed is None else keyed
         if keyed:
@@ -171,18 +206,62 @@ class AgyAccount:
         who = str(self.record().get("account") or "")
         return "I'm using this computer's Google sign-in%s." % (" (%s)" % who if who else "")
 
-    def card(self, state, text, menu=False, keyed=False, url=""):
+    # ── the accounts the desktop app remembers (one list for this computer) ──
+    def listed(self):
+        """{key: address} of the Google accounts a pick can switch to; None where nothing takes a pick (no app
+        watching this agent's folder), so the card keeps its "Switch account" button."""
+        if not self.root or not account_request.consumer_takes(self.state_dir, RUNTIME):
+            return None
+        try:
+            return desktop_accounts.agy_saved(self.app_dirs)
+        except Exception as e:  # noqa: BLE001 - fail closed: the card as it is without the list
+            self.log("saved accounts not read:", type(e).__name__)
+            return None
+
+    def current(self, saved, keyed) -> str:
+        """The listed address agy last answered with (the one whose shortened form is the account kept); ''
+        on the API key, when none is kept, or when two listed ones shorten alike."""
+        who = "" if keyed else str(self.record().get("account") or "")
+        same = [e for e in saved.values() if who and account_switch.masked(e) == who]
+        return same[0] if len(same) == 1 else ""
+
+    def auth_marker(self):
+        """What the long-lived agy authenticated under: this agent's key marker and the app's last switch of the
+        computer's sign-in (either moving starts agy afresh); None when the key could not be told."""
+        key = self.marker()
+        if key is None:
+            return None
+        try:
+            switched = desktop_accounts.agy_switch_marker(self.app_dirs)
+        except Exception:  # noqa: BLE001 - an unreadable list is no switch
+            switched = ""
+        return "%s|%s" % (key, switched) if switched else key
+
+    def card(self, state, text, menu=False, keyed=False, url="", saved=None, confirm=""):
         agent_card, _ = connector_cards._core()
-        buttons = []
-        if menu:
+        buttons, groups = [], None
+        if confirm:
+            buttons = [agent_card.button(ALL_LABEL, "reply", reply=ALL_LABEL,
+                                         command=agent_card.reply("account", "agent", ALL + confirm)),
+                       agent_card.button(KEEP_LABEL, "reply", reply=KEEP_LABEL,
+                                         command=agent_card.reply("account", "agent", KEEP))]
+        if menu and saved:
+            # The desktop's dropdown; "Add account…" is the sign-in on the computer (SWITCH).
+            groups = account_switch.account_menu(saved, self.current(saved, keyed), add_verb=SWITCH)
+            buttons = [agent_card.button(LABELS[v], "reply", reply=LABELS[v],
+                                         command=agent_card.reply("account", "agent", v))
+                       for v in ((KEY, UNKEY) if keyed else (KEY,))]
+        elif menu:
             verbs = (SWITCH, KEY, UNKEY) if keyed else (SWITCH, KEY)
             buttons = [agent_card.button(LABELS[v], "reply", reply=LABELS[v],
                                          command=agent_card.reply("account", "agent", v)) for v in verbs]
         if url:
             buttons.append(agent_card.button("Open sign-in page", "url", url=url))
-        body, built = agent_card.build(account_switch.CARD if menu else account_switch.NOTE, state,
+        # The confirm card acts (its buttons are taps on the account card), so it is one, not a notice.
+        body, built = agent_card.build(account_switch.CARD if menu or confirm else account_switch.NOTE, state,
                                        title="Antigravity account", body="Account of %s" % self.name, text=text,
-                                       **({"buttons": buttons} if buttons else {}))
+                                       **({"buttons": buttons} if buttons else {}),
+                                       **({"groups": groups} if groups else {}))
         if menu:
             # The marker the desktop app draws this agent's account controls from; older clients ignore it.
             marker = {"runtime": "antigravity"}
@@ -204,14 +283,16 @@ class AgyAccount:
 
     def menu(self, lead=""):
         keyed = self.keyed()
-        return self.card("pending", "%s%s %s" % (lead + " " if lead else "", self.using(keyed), BELOW),
-                         menu=True, keyed=keyed)
+        saved = self.listed()
+        note = " " + SHARED if saved else ""
+        return self.card("pending", "%s%s %s%s" % (lead + " " if lead else "", self.using(keyed), BELOW, note),
+                         menu=True, keyed=keyed, saved=saved)
 
-    def post(self, room, built) -> bool:
-        return card_desk.post(self.bridge_state, room, built, self.log)
+    def post(self, room, built, key: str = "", edit: str = "", below: bool = False) -> bool:
+        return card_desk.post(self.bridge_state, room, built, self.log, key=key, edit=edit, below=below)
 
-    def say(self, room, built, result_file) -> None:
-        posted = self.post(room, built)
+    def say(self, room, built, result_file, edit: str = "") -> None:
+        posted = self.post(room, built, edit=edit, below=bool(edit))
         self.publish(result_file, account_switch.ANSWERED if posted else self.quoted(built[1]["text"]) + "\n")
 
     # ── card_desk's card ──
@@ -227,8 +308,124 @@ class AgyAccount:
         self.publish(result_file, self.quoted(account_switch.EXPIRED if fresh else account_switch.EXPIRED_NO_CARD) + "\n")
         return "account-card-expired"
 
+    # ── a pick of a saved account: confirmed first, then asked of the app ──
+    def offered(self, sent, verb) -> bool:
+        """Whether the owner tapped, in their DM, a card of this agent's that offers `verb`."""
+        agent_card, issued_cards = connector_cards._core()
+        if agent_card.owner_may_act(sent) is not None or card_desk.in_room(sent) or not self.root:
+            return False
+        entry = issued_cards.live(Path(self.root), card_desk.tapped_event(sent))
+        return bool(entry) and agent_card.reply("account", "agent", verb) in entry["offers"].values()
+
+    def pick(self, key, sent, result_file) -> str:
+        """The owner picked saved account `key`: nothing is asked of the app yet. The card in its place says what
+        the switch changes (every Antigravity agent here) and offers it."""
+        room, tapped = str(sent.get("channel_id") or ""), card_desk.tapped_event(sent)
+        if not self.offered(sent, key):
+            self.publish(result_file, self.quoted(account_switch.UNMATCHED) + "\n")
+            return "account-unknown"
+        email = (self.listed() or {}).get(key)
+        if not email:
+            self.say(room, self.card("error", NOT_SAVED), result_file, tapped)
+            return "account-not-saved"
+        self.say(room, self.card("pending", CONFIRM % email, confirm=key), result_file, tapped)
+        return "account-confirm"
+
+    def switch_all(self, key, sent, result_file) -> str:
+        """The owner confirmed the switch to saved account `key`: the request for the app (account_request's, in
+        this agent's state folder), one at a time, and the card that says it is waiting."""
+        room, tapped = str(sent.get("channel_id") or ""), card_desk.tapped_event(sent)
+        if not account_switch.KEY_RE.fullmatch(key) or not self.offered(sent, ALL + key):
+            self.publish(result_file, self.quoted(account_switch.UNMATCHED) + "\n")
+            return "account-unknown"
+        email = (self.listed() or {}).get(key)
+        if not email:
+            self.say(room, self.card("error", NOT_SAVED), result_file, tapped)
+            return "account-not-saved"
+        account_request.retire_claims(self.state_dir, SWITCH_GIVE_UP_S)
+        if account_request.request_nonce(self.state_dir) is not None or account_request.claimed_any(self.state_dir):
+            self.say(room, self.card("info", SWITCH_BUSY), result_file, tapped)
+            return "account-busy"
+        nonce = str(uuid.uuid4())
+        try:
+            account_request.write_request(self.state_dir, key, nonce, time.time())
+        except OSError as e:
+            self.log("switch request not written:", type(e).__name__)
+            self.say(room, self.card("error", "Could not switch: the request for the app could not be written."),
+                     result_file, tapped)
+            return "account-not-asked"
+        self.keep_switch({"nonce": nonce, "email": email, "room": room, "edit": tapped, "at": time.time()})
+        self.say(room, self.card("pending", SWITCH_ASKED % email), result_file, tapped)
+        return "account-switching"
+
+    def keep_switch(self, rec) -> None:
+        path = os.path.join(self.state_dir, SWITCH_FILE)
+        if not rec:
+            Path(path).unlink(missing_ok=True)
+            return
+        with open(path + ".tmp", "w", encoding="utf-8") as f:
+            json.dump(rec, f, sort_keys=True)
+        os.replace(path + ".tmp", path)
+
+    def switch_waiting(self) -> dict:
+        try:
+            with open(os.path.join(self.state_dir, SWITCH_FILE), encoding="utf-8") as f:
+                rec = json.load(f)
+        except (OSError, ValueError):
+            return {}
+        return rec if isinstance(rec, dict) and account_request.NONCE_RE.fullmatch(str(rec.get("nonce") or "")) else {}
+
+    def tick(self, now=None) -> str:
+        """The pick waiting for the app: its answer (the receipt in this agent's state folder), shown in place of the
+        "Switching…" card; what was told, '' while it still waits. Only the receipt says the switch was made."""
+        rec = self.switch_waiting()
+        if not rec or not self.root:
+            return ""
+        now = time.time() if now is None else now
+        nonce, email, at = rec["nonce"], str(rec.get("email") or ""), float(rec.get("at") or 0)
+        receipt = os.path.join(self.state_dir, account_request.RESULT % nonce)
+        text, _ = read_regular(receipt, account_request.FILE_MAX, follow=False)
+        said, switched = None, ""
+        if text is not None:
+            data = account_request._parsed(text, nonce)
+            if data.get("unknown") is True or data.get("unreadable"):
+                said = ("info", SWITCH_RESTARTED)
+            elif data.get("ok"):
+                switched = account_switch.shown(desktop_accounts.email_only(data["label"])) or email
+                said = ("done", SWITCHED % switched)
+            else:
+                why = account_request.one_line(data.get("error") or "the app refused")
+                said = ("error", SWITCH_REFUSED % (email, why.rstrip(".")))
+        elif account_request.request_nonce(self.state_dir) == nonce and now - at >= SWITCH_UNCLAIMED_S:
+            if account_request.withdraw(self.state_dir, nonce):
+                said = ("error", SWITCH_UNCLAIMED)
+        elif now - at >= SWITCH_GIVE_UP_S:
+            # This pick's claim, never answered: it no longer holds later picks back.
+            Path(self.state_dir, account_request.CLAIMED % nonce).unlink(missing_ok=True)
+            said = ("info", SWITCH_UNTOLD % email)
+        if said is None:
+            return ""
+        if not self.post(rec.get("room"), self.card(*said), key="agy-switch:" + nonce, edit=str(rec.get("edit") or "")):
+            return ""       # told on a later look
+        if text is not None:
+            Path(receipt).unlink(missing_ok=True)
+        if switched:
+            self.keep(account=account_switch.masked(switched))      # the card said it; the next turn need not
+        self.keep_switch({})
+        self.log("account switch ->", said[0])
+        return said[1]
+
     def tapped(self, verb, sent, result_file) -> str:
         room = str(sent.get("channel_id") or "")
+        verb = str(verb or "")
+        if account_switch.KEY_RE.fullmatch(verb):
+            return self.pick(verb, sent, result_file)
+        if verb.startswith(ALL):
+            return self.switch_all(verb[len(ALL):], sent, result_file)
+        if verb == KEEP:
+            self.say(room, self.card("info", "%s %s" % (KEPT, self.using())), result_file,
+                     card_desk.tapped_event(sent))
+            return "account-kept"
         if verb == SWITCH:
             self.say(room, self.card("info", "%s Never send a sign-in code in this chat. %s I'll name the new account "
                                              "in my next reply." % (elsewhere(self.name), SHARED)), result_file)
@@ -277,5 +474,6 @@ class AgyAccount:
     # ── out of quota (quota_notice posts it) ──
     def quota_card(self, text):
         """The account card for the quota notice, led by `text` (which already names the account in use)."""
-        keyed = self.keyed()
-        return self.card("pending", "%s %s" % (text, BELOW), menu=True, keyed=keyed)
+        keyed, saved = self.keyed(), self.listed()
+        return self.card("pending", "%s %s%s" % (text, BELOW, " " + SHARED if saved else ""), menu=True, keyed=keyed,
+                         saved=saved)

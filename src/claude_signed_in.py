@@ -23,7 +23,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import re
 import subprocess
 import sys
 import time
@@ -38,7 +37,7 @@ TIMEOUT_S = 8.0
 POOL = 4
 NOTICE_KEEP_DAYS = 7
 PROBE = ["claude", "auth", "status", "--json"]
-_LOCAL_PROXY = re.compile(r"^http://(localhost|127\.0\.0\.1|\[::1\]):7846/?$")
+from claude_setup_token import is_local_proxy  # noqa: E402
 ENV_LOGINS = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN")
 
 
@@ -47,7 +46,7 @@ def direct_auth_env(launcher_env: Mapping[str, str], config_dir: str,
     """The environment a direct session gets: the pane's when known, else the launcher's, without
     the local proxy URL, with this config dir."""
     env = dict(pane_env if pane_env is not None else launcher_env)
-    if _LOCAL_PROXY.match(env.get("ANTHROPIC_BASE_URL", "")):
+    if is_local_proxy(env.get("ANTHROPIC_BASE_URL", "")):
         del env["ANTHROPIC_BASE_URL"]
     for key in ENV_LOGINS:  # `loggedIn` must reflect the config dir's own login only
         env.pop(key, None)
@@ -192,7 +191,7 @@ def proxy_in_use(ps_runner: Callable = subprocess.run, lsof_runner: Callable = s
     sessions = _live_sessions(ps_runner)
     if sessions is None:
         return None
-    if any(_LOCAL_PROXY.match(env.get("ANTHROPIC_BASE_URL", "")) for env in sessions.values()):
+    if any(is_local_proxy(env.get("ANTHROPIC_BASE_URL", "")) for env in sessions.values()):
         return True
     try:
         out = lsof_runner(["/usr/sbin/lsof", "-nP", "-iTCP:7846", "-sTCP:ESTABLISHED", "-t"],

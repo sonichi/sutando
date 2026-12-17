@@ -68,5 +68,50 @@ class ClaudeTrustSeed(unittest.TestCase):
         self.assertNotIn(str(self.home_env), self.seed())
 
 
+class HostLauncherSeed(unittest.TestCase):
+    """A host with its own launcher (a cloud pod starts `claude --add-dir "$HOME"` itself)
+    runs the engine's seed file. Its copy trusted only the start dir, so every pod restart
+    stopped on "Adding a new directory: /home/node" until someone answered by hand."""
+
+    SEED = SCRIPT.parent / "seed_claude_config.py"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name).resolve()
+        self.ccd = self.root / "volume" / ".claude-sutando"
+
+    def run_seed(self, *args):
+        r = subprocess.run(["python3", str(self.SEED), "--config-dir", str(self.ccd), *args],
+                           env={"PATH": os.environ["PATH"], "HOME": str(self.root)},
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return json.loads((self.ccd / ".claude.json").read_text())
+
+    def test_the_pod_launch_trusts_its_start_dir_and_its_add_dir_home(self):
+        cfg = self.run_seed("--trust-dir", "/sutando/engine/sutando", "--trust-dir", "/home/node",
+                            "--accept-bypass")
+        self.assertEqual({k for k, v in cfg["projects"].items() if v["hasTrustDialogAccepted"] is True},
+                         {"/sutando/engine/sutando", "/home/node"})
+        self.assertIs(cfg["hasCompletedOnboarding"], True)
+        settings = json.loads((self.ccd / "settings.json").read_text())
+        self.assertIs(settings["skipDangerousModePermissionPrompt"], True)
+
+    def test_it_merges_into_a_config_the_volume_already_holds(self):
+        self.ccd.mkdir(parents=True)
+        (self.ccd / ".claude.json").write_text(json.dumps(
+            {"oauthAccount": {"x": 1}, "projects": {"/sutando/engine/sutando": {"history": [1]}}}))
+        cfg = self.run_seed("--trust-dir", "/sutando/engine/sutando", "--trust-dir", "/home/node")
+        self.assertEqual(cfg["oauthAccount"], {"x": 1})
+        self.assertEqual(cfg["projects"]["/sutando/engine/sutando"],
+                         {"history": [1], "hasTrustDialogAccepted": True})
+        self.assertIs(cfg["projects"]["/home/node"]["hasTrustDialogAccepted"], True)
+        self.assertFalse((self.ccd / "settings.json").exists(), "bypass ack is opt-in")
+
+    def test_the_launcher_keeps_no_second_copy_of_the_seed(self):
+        self.assertNotIn("hasTrustDialogAccepted", SCRIPT.read_text())
+        self.assertIn("seed_claude_config.py", SCRIPT.read_text())
+
+
 if __name__ == "__main__":
     unittest.main()

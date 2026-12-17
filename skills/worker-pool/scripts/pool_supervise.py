@@ -16,6 +16,7 @@ import argparse
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -206,6 +207,26 @@ def retire_spent_sentinels(workspace, worker_id, now: float,
     return sorted(n for t in got["archived"] for n in old[t])
 
 
+# The claude-observer band just over the composer, drawn at column 0 ("Sutando: compacting      [-]").
+SESSION_STATUS_ROW = re.compile(r"^Sutando: (?P<state>[a-z][a-z ]{0,40}?)\s+\[[-+]\]$")
+# The band's labels for a running turn; "starting" precedes a seat's first turn.
+_RUNNING_STATE = re.compile(r"(?:thinking|using a tool|compacting)$")
+
+
+def session_running(plain: str, adapter) -> bool:
+    """The band over the composer names a running turn, which can show with no spinner row (a
+    compaction). Only the band's own row counts, never transcript text above it."""
+    lines = plain.splitlines()
+    glyphs = (adapter.glyph, *adapter.alternate_glyphs)
+    at = max((i for i, ln in enumerate(lines) if ln.lstrip().startswith(glyphs)), default=None)
+    for ln in reversed(lines[max(0, at - 4):at] if at is not None else []):
+        row = ln.rstrip()
+        if row and not row.startswith("─"):
+            m = SESSION_STATUS_ROW.match(row)
+            return bool(m and _RUNNING_STATE.match(m["state"]))
+    return False
+
+
 def classify_pane_text(text: str | None, runtime: str = "claude", *, workspace=None,
                        socket=None, session=None) -> str:
     """One capture as a pool_supervision PANE_* kind. The gate and the abnormal
@@ -229,6 +250,10 @@ def classify_pane_text(text: str | None, runtime: str = "claude", *, workspace=N
             return ps.PANE_WORKING
         return ps.PANE_GATE
     if verdict.state in ("idle-ready", "pending"):
+        # pane_gate judges typing safety from the composer; a turn can still run behind it.
+        # Only Claude Code draws the band (a plugin's), so only its panes are read for one.
+        if adapter is pane_gate.CLAUDE and session_running(plain, adapter):
+            return ps.PANE_WORKING
         return ps.PANE_IDLE
     return ps.PANE_UNKNOWN
 
