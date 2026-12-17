@@ -333,6 +333,19 @@ class Titles(unittest.TestCase):
         loop = "defineSurface('s', {\n  a: () => { for (const x of /[}]/.exec(s)) go(x); },\n  b: run,\n});\n"
         self.assertEqual(fk.scenario_titles(loop), ["a", "b"])
 
+    def test_of_named_in_a_for_header_divides(self):
+        for header in ("; of / 2, cases.byCard = replacement, /foo/.exec('bar');",
+                       "of / 2, cases.byCard = replacement, /foo/.exec('bar');;",
+                       "let i = of / 2, j = (cases.byCard = replacement, /foo/.exec('bar')); ;"):
+            src = (f"const cases = {{ byCard: old }};\nlet of = 10;\nfor ({header}) {{}}\n"
+                   "defineSurface('s', cases);\n")
+            self.assertEqual(fk.scenarios(src), [], header)  # the mutation is seen, as with `cases.byCard = x;`
+            self.assertEqual(fk.scenarios(src.replace("cases.byCard", "other")), [("byCard", 0, "key")], header)
+        for loop in ("for (const of of /[}]/.exec(s)) go(of);", "for ([a, b] of /[}]/.exec(s)) go(a);",
+                     "for (x of /[}]/.exec(s)) go(x);"):
+            src = f"defineSurface('s', {{\n  a: () => {{ {loop} }},\n  b: run,\n}});\n"
+            self.assertEqual(fk.scenario_titles(src), ["a", "b"], loop)
+
     def test_a_regex_after_break_or_continue_hides_no_key(self):
         for word in ("continue", "break", "debugger", "continue outer", "break /* c */ outer"):
             src = ("defineSurface('s', {\n  byCard: () => {\n    outer: for (const text of texts) {\n"

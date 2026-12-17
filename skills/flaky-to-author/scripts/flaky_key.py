@@ -153,15 +153,15 @@ def _lex(text: str, j: int, spans: Optional[dict], reading: _Reading, close: boo
          holes: Optional[list] = None) -> int:
     """Lex code forward from text[j], recording literal spans in `spans` when given. A "/" starts a
     regex after an operator, a "}", a keyword like `return` or `continue` (and its label; `of` only in
-    a for header), the start of the code or an if/while/for/with condition's ")"; otherwise it divides.
+    a for-of header), the start of the code or an if/while/for/with condition's ")"; otherwise it divides.
     JSX is read only while `reading.jsx` is a budget. With `close`, return just past the "}" closing a
     `${`."""
     prev, word, depth, parens, after_condition, n = "\n", "", 0, [], False, len(text)
-    word_end = 0
+    word_end, of_keyword = 0, False
     while j < n:
         c = text[j]
         op = c in "/<+-!" and (prev in _REGEX_AFTER or (word in _REGEX_KEYWORDS
-                                                        and (word != "of" or parens[-1:] == ["for"])))
+                                                        and (word != "of" or of_keyword)))
         if text.startswith("//", j):
             end = n if text.find("\n", j) < 0 else text.find("\n", j)
         elif text.startswith("/*", j):
@@ -188,6 +188,9 @@ def _lex(text: str, j: int, spans: Optional[dict], reading: _Reading, close: boo
         m = _WORD.match(text, j)
         if m:
             label = word in ("break", "continue") and "\n" not in text[word_end:j]
+            if m.group() == "of":  # `for (x of`, `for ([a] of`; never after `let`, an operator or the header's ";"
+                of_keyword = parens[-1:] == ["for"] and (prev in ")]}" if not word else (
+                    word not in _REGEX_KEYWORDS | {"const", "let", "var"} or (word == "of" and not of_keyword)))
             if not (m.group() == "await" and word == "for") and not label:  # `for await (...)` is still a for condition
                 prev, word = m.group()[-1], "" if prev in ".#" else m.group()  # `x.return`, `#return` are names
             j = word_end = m.end()
@@ -205,6 +208,8 @@ def _lex(text: str, j: int, spans: Optional[dict], reading: _Reading, close: boo
             parens.append(word if word in _CONDITIONS else "")
         elif c == ")":
             after_condition = bool(parens.pop()) if parens else False
+        elif c == ";" and parens[-1:] == ["for"]:
+            parens[-1] = "for;"
         elif c == "{":
             depth += 1
         elif c == "}":
