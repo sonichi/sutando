@@ -107,6 +107,10 @@ for quoted in ("  Sutando: thinking      [-]", "⏺ Sutando: thinking      [-]")
     check(f"control: {quoted.strip()[:12]!r}... quoted just over the composer does not count",
           classify(NO_BAND.replace("\n\n\x1b[38;5;244m───", f"\n{quoted}\n\n\x1b[38;5;244m───", 1)),
           ps.PANE_IDLE)
+# An unsent draft sits between the prompt row and the composer's closing rule: it is not the footer.
+DRAFT = IDLE_TEXT.replace("\x1b[39m❯\xa0", "\x1b[39m❯\xa0Use 2 agents for this task\n  and keep 1 shell open", 1)
+check("control: a multi-line draft naming agents and a shell is not background work",
+      classify(DRAFT), ps.PANE_IDLE)
 check("control: a shell named in the transcript above the composer does not count",
       classify("  started 1 shell for the build\n" + IDLE_TEXT), ps.PANE_IDLE)
 
@@ -187,6 +191,8 @@ check("a compacting pane with nothing beside it is not carded at raise time",
 check("an idle status with a shell still running is not carded at raise time",
       card(with_state(no_agents(FIX), "idle")).get("outcome"), "cleared")
 check("control: a truly idle pane is carded at raise time", card(IDLE_TEXT).get("outcome"), "carded")
+check("control: a draft naming agents and a shell is still carded at raise time",
+      card(DRAFT).get("outcome"), "carded")
 
 print(f"\n{'ALL PASS' if not fails else str(len(fails)) + ' FAILURE(S)'} — a busy seat is not an undelivered one")
 for f in fails:

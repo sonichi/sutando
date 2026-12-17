@@ -236,6 +236,15 @@ def session_running(plain: str, adapter) -> bool:
     return False
 
 
+def footer_below(lines: list[str], at: int) -> list[str]:
+    """The rows under the composer whose prompt row is `at`, past its closing rule, so an unsent draft
+    is never read as footer. A capture cut before that rule gives every row after `at`."""
+    for i in range(at + 1, len(lines)):
+        if lines[i].lstrip().startswith("─"):
+            return lines[i + 1:]
+    return lines[at + 1:]
+
+
 def running_beside_prompt(plain: str, adapter) -> str:
     """The background agents or shells the footer under the composer lists as still running ("1 shell",
     "an agent"), "" for none. Monitors are left out: one can be the seat's own task watcher."""
@@ -243,7 +252,7 @@ def running_beside_prompt(plain: str, adapter) -> str:
     at = _prompt_row(lines, adapter)
     if at is None:
         return ""
-    below = "\n".join(lines[at + 1:])
+    below = "\n".join(footer_below(lines, at))
     found = [f"{n} {what}" for n, what in BACKGROUND_COUNT.findall(below)
              if int(n) > 0 and not what.startswith("monitor")]
     if not found and BACKGROUND_AGENT_ROW.search(below):
