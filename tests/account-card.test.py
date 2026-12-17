@@ -1789,8 +1789,9 @@ class SelfRunClaude(SelfRunBase):
         before = self.item(self.service)
         calls = len(self.security_log.read_text().splitlines())
         rc, out = self.tap("Use alice@example.com · Acme", event="$card2")
-        self.assertEqual((rc, out["say"]), (1, "Couldn't switch to alice@example.com · Acme: the sign-in is too large "
-                                               "to write safely. Nothing changed."))
+        self.assertRegex(out["say"], r"^Couldn't switch to alice@example\.com · Acme: the sign-in is too large to "
+                                     r"write safely \(it is 4\.\d KB; the most that fits is 3\.\d KB\)\. Nothing changed\.$")
+        self.assertEqual(rc, 1)
         self.assertNotIn('["-i"]', self.security_log.read_text().splitlines()[calls:])
         self.assertEqual((self.item(self.service), self.identity()), (before, ACCT_B))
 
@@ -1998,6 +1999,11 @@ class SelfRunClaudeEdges(SelfRunBase):
         self.assertNotIn('"-i"', log)
         self.sg._write(self.service, "me", "x" * 3900)   # printable ASCII just under the line: written whole
         self.assertEqual(self.item(self.service, "me"), "x" * 3900)
+        with self.assertRaises(self.sg.Unwritable) as raised:
+            self.sg._write(self.service, "me", "x" * 4600)
+        # Sizes only: the refusal says how big and how much fits, never any of the secret.
+        self.assertEqual(str(raised.exception), "too large to write safely (it is 4.6 KB; the most that fits is 3.9 KB)")
+        self.assertNotIn("xxx", str(raised.exception))
         quoted = 'q"\\ \\" $HOME `x` ;|&\''
         self.sg._write(self.service, "me", quoted)        # quotes and backslashes survive the quoting
         self.assertEqual(self.item(self.service, "me"), quoted)

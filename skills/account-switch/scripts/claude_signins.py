@@ -132,11 +132,20 @@ def _write(service: str, account: str, secret: str) -> None:
     if not (_SAFE_ATTR.fullmatch(service) and _SAFE_ATTR.fullmatch(account)):
         raise Unwritable("an item name it cannot quote")
     line = f'add-generic-password -U -a "{account}" -s "{service}" {_secret_arg(secret)}\n'
-    if len(line.encode("utf-8")) > LINE_MAX:
-        raise Unwritable("too large to write safely")
+    over = len(line.encode("utf-8")) - LINE_MAX
+    if over > 0:
+        # Sizes only, never content, so whoever meets this can say by how much it missed.
+        size = len(secret.encode("utf-8"))
+        fits = size - (over if _QUOTABLE.fullmatch(secret) else -(-over // 2))
+        raise Unwritable(f"too large to write safely (it is {_kb(size)}; the most that fits is {_kb(fits)})")
     _security(["-i"], stdin=line)
     if _read(service, account) != secret:
         raise KeychainError("it did not read back")
+
+
+def _kb(n: int) -> str:
+    """A byte count as people read it: "4.6 KB"."""
+    return f"{n / 1000:.1f} KB"
 
 
 def _secret_arg(secret: str) -> str:
