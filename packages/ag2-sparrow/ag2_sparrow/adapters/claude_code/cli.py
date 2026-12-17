@@ -497,16 +497,21 @@ def connect(args) -> int:
     """Preflight, redeem the code into the agent's seat beside its root (connect_bridge's), then install
     exactly as `install` does with the seat's .env as the token env file, all inside the agent's fence."""
     _UNAPPLIED.clear()
+    if getattr(args, "device", False):
+        args.agent, problem = cb.device_agent(LOCAL, args.agent)
+        if problem:
+            print(f"error: {problem}; no approval was started", file=sys.stderr)
+            return EXIT_UNUSABLE
     return resume_outcome(cb.fenced(args.agent, lambda: _connect(args)))
 
 
 def _connect(args) -> int:
     seat, problem = cb.redeem_into_seat(args.base, args.code, args.trust_relay_host, lambda: connect_preflight(args),
-                                         LOCAL, args.agent)
+                                         LOCAL, args.agent, device=getattr(args, "device", False))
     if problem:
         print(f"error: {problem}", file=sys.stderr)
         return EXIT_UNUSABLE
-    session = {k: v for k, v in vars(args).items() if k not in ("code", "trust_relay_host")}
+    session = {k: v for k, v in vars(args).items() if k not in ("code", "trust_relay_host", "device")}
 
     def installed() -> int:
         print(cm.served_setup_line(SETUP_VENDOR))
@@ -1028,8 +1033,12 @@ def main(argv=None) -> int:
     c = sub.add_parser("connect", help="check this machine, redeem the one-time code from s.space for the agent's "
                        "relay credential, write it to the agent's seat (mode 600), then install as install does")
     c.add_argument("--base", required=True, help="the s.space backend URL the code was issued by")
-    c.add_argument("--code", help="the one-time code from s.space (starts with acp.): - reads it from stdin; "
-                   "omitted, connect asks for it. A code given here is kept by ps and shell history")
+    how = c.add_mutually_exclusive_group()
+    how.add_argument("--code", help="the one-time code from s.space (starts with acp.): - reads it from stdin; "
+                     "omitted, connect asks for it. A code given here is kept by ps and shell history")
+    how.add_argument("--device", action="store_true", help="no code: print an approval link, and once the owner "
+                     "approves it in a browser write the agent's new token straight to its seat (the old one stops "
+                     "working); --agent defaults to the one agent installed here")
     c.add_argument("--agent", help="required: the Matrix ID (@name:server) of the agent the code was made for, as "
                    "the app's connect command names it; without it connect refuses and the code is not used")
     c.add_argument("--trust-relay-host", help="accept a relay URL on this host although it is not --base's host "
