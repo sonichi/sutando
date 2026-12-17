@@ -87,7 +87,7 @@ check("status idle with a shell only is background work",
       classify(with_state(no_agents(FIX), "idle")), background)
 # Any permission mode's row starts the footer, not only bypass mode's.
 for row in ("⏵⏵ auto mode on · 2 shells, 1 monitor · ← 2 agents", "⏸ plan mode on · 2 shells · ← 2 agents"):
-    check(f"the footer under '{row[:12]}' is read", sup.running_beside_prompt(f"❯ \n  {row}\n", sup.pane_gate.CLAUDE),
+    check(f"the footer under '{row[:12]}' is read", sup.running_beside_prompt(f"❯ \n{'─' * 40}\n  {row}\n", sup.pane_gate.CLAUDE),
           "2 shells, 2 agents")
 # Only the mode row's counts and the agent rows count: an artifact strip or a path naming "2 agents" does not.
 check("control: an artifact strip reading '2 agents' under the footer is not background work",
@@ -130,6 +130,9 @@ _at = max(i for i, ln in enumerate(_rows) if "❯" in ln)
 CLIPPED = "\n".join(ln for ln in _rows[:_at] if not ln.startswith(STATUS)) + "\n\x1b[39m❯\xa0notes\nrun 2 agents and 1 shell\n"
 check("control: a draft cut off by the screen bottom, naming agents and a shell, is not background work",
       classify(CLIPPED), ps.PANE_IDLE)
+# A draft can hold any text, even a mode row's: with the box's closing rule off screen, none of it is footer.
+FAKE_MODE = CLIPPED.replace("run 2 agents and 1 shell", "⏵⏵ auto mode on · 1 shell · ← 2 agents")
+check("control: a clipped draft holding a copied mode row is not background work", classify(FAKE_MODE), ps.PANE_IDLE)
 check("control: a shell named in the transcript above the composer does not count",
       classify("  started 1 shell for the build\n" + IDLE_TEXT), ps.PANE_IDLE)
 
@@ -216,6 +219,12 @@ check("control: a draft holding its own rule is still carded at raise time",
       card(DRAFT_RULE).get("outcome"), "carded")
 check("control: an artifact strip reading '2 agents' does not stop the card",
       card(IDLE_TEXT.rstrip("\n") + "\n  ⧉ 2 agents\n").get("outcome"), "carded")
+check("control: a clipped draft holding a copied mode row is still carded at raise time",
+      card(FAKE_MODE).get("outcome"), "carded")
+# The card's own agent-row check reads only from the mode row down, never a draft's progress row.
+PROGRESS_DRAFT = IDLE_TEXT.replace("\x1b[39m❯\xa0", "\x1b[39m❯\xa0notes\n  ◯ promotion-plan  ▰▰▱▱  3/5", 1)
+check("control: a draft holding a progress row is still carded at raise time",
+      card(PROGRESS_DRAFT).get("outcome"), "carded")
 check("control: a draft cut off by the screen bottom is still carded at raise time",
       card(CLIPPED).get("outcome"), "carded")
 

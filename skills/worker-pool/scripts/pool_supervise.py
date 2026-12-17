@@ -241,9 +241,14 @@ MODE_ROW = re.compile(r"^\s*(?:⏵⏵|⏸)\s")
 
 
 def footer_row(lines: list[str], at: int) -> int | None:
-    """Claude Code's mode row under the composer whose prompt row is `at`, the one row that counts the
-    shells and agents beside the turn; None when it is off screen. Draft and path rows never qualify."""
-    return max((i for i in range(at + 1, len(lines))
+    """Claude Code's mode row under the composer whose prompt row is `at`: the last mode or idle-footer
+    row past the composer's closing rule, the one row that counts the shells and agents beside the turn.
+    None when no rule or no such row is on screen, so draft text alone never reads as a footer."""
+    closing = next((i for i in range(at + 1, len(lines))
+                    if lines[i].strip() and pane_gate.BORDER_LINE.match(lines[i])), None)
+    if closing is None:
+        return None
+    return max((i for i in range(closing + 1, len(lines))
                 if MODE_ROW.match(lines[i]) or pane_gate.CLAUDE_IDLE.search(lines[i])), default=None)
 
 

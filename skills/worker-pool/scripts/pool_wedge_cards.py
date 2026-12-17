@@ -125,11 +125,13 @@ BACKGROUND_AGENT_ROW = sup.BACKGROUND_AGENT_ROW
 
 
 def footer(plain: str) -> str:
-    """The rows below the last prompt row, where Claude Code lists work running beside the turn.
-    Rows above it are transcript, which can quote a finished one; with no prompt row, all of it."""
-    lines = plain.splitlines()
+    """The rows below the last prompt row, where Claude Code lists work running beside the turn: from its
+    mode row on when that row is on screen, so a draft never counts. Rows above the prompt are transcript,
+    which can quote a finished one; with no prompt row, all of it. Raw pane text is read as plain."""
+    lines = sup.plain_text(plain).splitlines()
     last = max((i for i, ln in enumerate(lines) if ln.lstrip().startswith("❯")), default=-1)
-    return "\n".join(lines[last + 1:])
+    foot = sup.footer_row(lines, last) if last >= 0 else None
+    return "\n".join(lines[last + 1:] if foot is None else lines[foot:])
 
 
 def live_owed_tasks(workspace, worker_id) -> list[str]:
