@@ -146,18 +146,28 @@ class Titles(unittest.TestCase):
                "// defineSurface('older', { alsoGone: run });\n")
         self.assertEqual(fk.scenario_titles(src), ["active", "after"])
 
-    def test_a_named_object_resolves_to_the_declaration_in_scope(self):
-        helper_first = ("function helper() {\n  const cases = { helperOnly: run };\n  return cases;\n}\n"
-                        "const cases = { registered: run };\ndefineSurface('s', cases);\n")
-        local_call = ("const cases = { outer: run };\nfunction build() {\n"
-                      "  const cases = { inner: run };\n  defineSurface('s', cases);\n}\n")
-        self.assertEqual(fk.scenario_titles(helper_first), ["registered"])
-        self.assertEqual(fk.scenario_titles(local_call), ["inner"])
-        snapshot = ("var cases = { byCard: old };\nconst registered = { ...cases };\n"
-                    "var cases = { byCard: replacement };\ndefineSurface('s', registered);\n")
+    def test_a_named_object_resolves_only_through_one_top_level_binding(self):
         hoisted = "function build() {\n  defineSurface('s', cases);\n}\nconst cases = { later: run };\n"
-        self.assertEqual(fk.scenarios(snapshot), [("byCard", 0, "key")])
+        condition = "const cases = { k: run };\nif (cases) {\n  defineSurface('s', cases);\n}\n"
         self.assertEqual(fk.scenario_titles(hoisted), ["later"])
+        self.assertEqual(fk.scenario_titles(condition), ["k"])
+        ambiguous = {
+            "helper-local": ("function helper() {\n  const cases = { helperOnly: run };\n  return cases;\n}\n"
+                             "const cases = { registered: run };\ndefineSurface('s', cases);\n"),
+            "local call": ("const cases = { outer: run };\nfunction build() {\n"
+                           "  const cases = { inner: run };\n  defineSurface('s', cases);\n}\n"),
+            "redeclared var": ("var cases = { byCard: old };\nconst registered = { ...cases };\n"
+                               "var cases = { byCard: replacement };\ndefineSurface('s', registered);\n"),
+            "parameter": ("const cases = { phantom: run };\nfunction register(cases) {\n"
+                          "  defineSurface('s', cases);\n}\n"),
+            "arrow parameter": "const cases = { phantom: run };\nconst f = (cases) => defineSurface('s', cases);\n",
+            "import": "import { cases } from './x';\nconst other = { k: run };\ndefineSurface('s', cases);\n",
+            "bare arrow parameter": "const cases = { phantom: run };\nconst f = cases => defineSurface('s', cases);\n",
+            "destructured": ("const cases = { phantom: run };\nfunction f(mod) {\n  const { cases } = mod;\n"
+                             "  defineSurface('s', cases);\n}\n"),
+        }
+        for label, src in ambiguous.items():
+            self.assertEqual(fk.scenario_titles(src), [], label)
 
     def test_a_regex_after_a_comment_or_a_condition_with_a_quoted_paren(self):
         for body in ("return /* hi */ /[}]/.test(x);", 'if (s === ")") /[}]/.test(y);',
@@ -172,6 +182,11 @@ class Titles(unittest.TestCase):
             self.assertEqual(fk.scenario_titles(src), ["a", "b"], body)
         self.assertEqual(fk.scenario_titles("defineSurface('s', {\n  a: () => i < n && n > 0,\n  b: run,\n});\n"),
                          ["a", "b"])
+
+    def test_a_typescript_generic_is_not_jsx(self):
+        for generic in ("const identity = <T>(x: T) => x;", "const id = <T,>(x: T) => <div>Don't</div>;"):
+            src = f"{generic}\ndefineSurface('s', {{ byCard: run, byInvoice: run }});\n"
+            self.assertEqual(fk.scenario_titles(src), ["byCard", "byInvoice"], generic)
 
     def test_a_nearest_binding_that_is_not_an_object_resolves_to_nothing(self):
         src = ("const cases = { byCard: old };\nfunction f() {\n  const cases = importedCases;\n"

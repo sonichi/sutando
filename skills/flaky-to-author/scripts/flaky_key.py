@@ -163,8 +163,9 @@ def _past_string(text: str, i: int) -> int:
 
 
 def _past_jsx(text: str, i: int) -> int:
-    """The index just past the JSX element starting with the "<" at text[i]. Its text children are
-    plain text (an apostrophe opens no string); attribute strings and `{...}` are lexed."""
+    """The index just past the JSX element starting with the "<" at text[i], or i when it never
+    closes (a TypeScript generic such as `<T>(x: T) => x`). Its text children are plain text (an
+    apostrophe opens no string); attribute strings and `{...}` are lexed."""
     depth, j, n = 0, i, len(text)
     while j < n:
         if text[j] == "{":
@@ -188,7 +189,7 @@ def _past_jsx(text: str, i: int) -> int:
                 return min(j, n)
         else:
             j += 1
-    return n
+    return i
 
 
 def _past_regex(text: str, i: int) -> int:
@@ -232,21 +233,29 @@ def _bracket_pairs(text: str) -> list:
     return pairs
 
 
-def _declared_object(text: str, name: str, at: int, is_code: "Callable[[int], bool]",
-                     pairs: list) -> int:
-    """The offset of the "{" that the `const name = {` (or let/var) declaration visible at offset
-    `at` opens: the innermost one whose enclosing blocks all enclose `at` too, and of those the last
-    before `at` (else the first after it, for a hoisted reference). -1 when none is visible or the
-    visible one is not an object literal, so its keys are never guessed from another binding."""
-    def enclosing(pos: int) -> set:
-        return {pair for pair in pairs if pair[0] < pos < pair[1]}
-    around, best, found = enclosing(at), None, -1
-    for decl in re.finditer(rf"\b(?:const|let|var)\s+{re.escape(name)}\s*=\s*(\{{)?", text):
-        d, scope = decl.start(), enclosing(decl.start())
-        rank = (len(scope), d < at, d if d < at else -d)
-        if is_code(d) and scope <= around and (best is None or rank > best):
-            best, found = rank, (decl.start(1) if decl.group(1) else -1)
-    return found
+def _declared_object(text: str, name: str, is_code: "Callable[[int], bool]", pairs: list) -> int:
+    """The offset of the "{" of `name`'s object, when the file binds `name` exactly once and that
+    binding is a top-level `const|let|var name = {...}`; else -1. Any other binding of the name (a
+    second declaration, a parameter, a destructured name, a function or class) leaves a
+    static read unable to tell which object a reference means, so its keys are never guessed."""
+    word = rf"(?<![\w$.]){re.escape(name)}(?![\w$])"
+    decls = [m for m in re.finditer(rf"\b(?:const|let|var|function|class)\s+{re.escape(name)}(?![\w$])", text)
+             if is_code(m.start())]
+    if len(decls) != 1 or decls[0].group().startswith(("function", "class")):
+        return -1
+    literal = re.compile(r"\s*=\s*\{").match(text, decls[0].end())
+    if not literal or any(o < decls[0].start() < c for o, c in pairs):
+        return -1
+    for o, c in pairs:
+        if text[o] == "(" and re.search(word, text[o + 1:c]):
+            after = text[c + 1:c + 40].lstrip()
+            before = re.search(r"[\w$]*$", text[max(0, o - 30):o].rstrip()).group()
+            if after.startswith("=>") or (after.startswith("{") and before not in _CONDITIONS | {"switch"}):
+                return -1
+    others = (word + r"\s*=>", rf"\b(?:const|let|var)\s*[{{\[][^=;]*{word}")
+    if any(is_code(m.start()) for pattern in others for m in re.finditer(pattern, text)):
+        return -1
+    return literal.end() - 1
 
 
 def _object_keys(text: str, start: int, is_code: "Callable[[int], bool]", pairs: list,
@@ -263,7 +272,7 @@ def _object_keys(text: str, start: int, is_code: "Callable[[int], bool]", pairs:
             if m:
                 found.append((m.group(2) or m.group(3), j))
             elif spread and spread.group(1) not in seen:
-                inner = _declared_object(text, spread.group(1), j, is_code, pairs)
+                inner = _declared_object(text, spread.group(1), is_code, pairs)
                 if inner >= 0:
                     found += _object_keys(text, inner, is_code, pairs, seen | {spread.group(1)})
         k = _past_literal(text, j)
@@ -294,7 +303,7 @@ def _surface_keys(text: str) -> list:
             continue
         pairs = _bracket_pairs(text) if pairs is None else pairs
         start = (call.start(3) if call.group(3)
-                 else _declared_object(text, call.group(4), call.start(), is_code, pairs))
+                 else _declared_object(text, call.group(4), is_code, pairs))
         if start >= 0:
             found += [k for k in _object_keys(text, start, is_code, pairs) if k not in found]
     return found
