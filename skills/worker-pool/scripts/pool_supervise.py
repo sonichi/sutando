@@ -240,18 +240,24 @@ def session_running(plain: str, adapter) -> bool:
 MODE_ROW = re.compile(r"^\s*(?:⏵⏵|⏸)\s")
 
 
-def footer_row(lines: list[str], at: int) -> int | None:
-    """Claude Code's mode row under the composer whose prompt row is `at`: the last mode or idle-footer
-    row past the box's closing rule, the one row that counts the shells and agents beside the turn. The
-    closing rule spans the box from column 0 like its top border; a draft wraps inside the narrower box,
-    so no draft row does. None when either border or the row is off screen."""
+def composer_box(lines: list[str], at: int) -> tuple[bool, int | None]:
+    """Whether the composer's top rule sits over prompt row `at`, and its closing rule's row (None when off
+    screen). The closing rule spans the box from column 0 like the top one; a draft wraps inside the
+    narrower box, so no draft row does."""
     above = next((i for i in range(at - 1, -1, -1) if lines[i].strip()), None)
     top = "" if above is None else lines[above].rstrip()
     if not top or not pane_gate.BORDER_LINE.match(top[0]):
-        return None
-    closing = next((i for i in range(at + 1, len(lines))
-                    if lines[i][:1].strip() and pane_gate.BORDER_LINE.match(lines[i])
-                    and len(lines[i].rstrip()) == len(top)), None)
+        return False, None
+    return True, next((i for i in range(at + 1, len(lines))
+                       if lines[i][:1].strip() and pane_gate.BORDER_LINE.match(lines[i])
+                       and len(lines[i].rstrip()) == len(top)), None)
+
+
+def footer_row(lines: list[str], at: int) -> int | None:
+    """Claude Code's mode row under the composer whose prompt row is `at`: the last mode or idle-footer
+    row past the box's closing rule, the one row that counts the shells and agents beside the turn.
+    None when either border or the row is off screen."""
+    _, closing = composer_box(lines, at)
     if closing is None:
         return None
     return max((i for i in range(closing + 1, len(lines))

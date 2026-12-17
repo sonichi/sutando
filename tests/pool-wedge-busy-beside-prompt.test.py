@@ -232,6 +232,11 @@ check("control: a draft holding a progress row is still carded at raise time",
       card(PROGRESS_DRAFT).get("outcome"), "carded")
 check("control: a draft cut off by the screen bottom is still carded at raise time",
       card(CLIPPED).get("outcome"), "carded")
+# With the box cut off, no footer is confirmed, so a draft's progress row is never a running agent.
+CLIPPED_PROGRESS = CLIPPED.replace("run 2 agents and 1 shell", "  ◯ promotion-plan  ▰▰▱▱  3/5")
+check("control: a clipped draft holding a progress row is still carded at raise time",
+      card(CLIPPED_PROGRESS).get("outcome"), "carded")
+check("an agent row under the mode row is not carded at raise time", card(bare_row).get("outcome"), "cleared")
 
 print(f"\n{'ALL PASS' if not fails else str(len(fails)) + ' FAILURE(S)'} — a busy seat is not an undelivered one")
 for f in fails:

@@ -124,14 +124,20 @@ def limit_holds(workspace, req, worker_id, runner=None, owes_work=None) -> bool:
 BACKGROUND_AGENT_ROW = sup.BACKGROUND_AGENT_ROW
 
 
-def footer(plain: str) -> str:
+def footer(plain: str, *, draft: bool = True) -> str:
     """The rows below the last prompt row, where Claude Code lists work running beside the turn: from its
-    mode row on when that row is on screen, so a draft never counts. Rows above the prompt are transcript,
-    which can quote a finished one; with no prompt row, all of it. Raw pane text is read as plain."""
+    mode row on when that row is on screen; else every row below the prompt, a draft's too, so an account
+    move waits rather than restart a busy seat. `draft=False` (a card): none of them while the composer's
+    top rule is on screen, as they may be its draft's. Rows above the prompt are transcript, which can
+    quote a finished one; with no prompt row, all of it. Raw pane text is read as plain."""
     lines = sup.plain_text(plain).splitlines()
     last = max((i for i, ln in enumerate(lines) if ln.lstrip().startswith("❯")), default=-1)
     foot = sup.footer_row(lines, last) if last >= 0 else None
-    return "\n".join(lines[last + 1:] if foot is None else lines[foot:])
+    if foot is not None:
+        return "\n".join(lines[foot:])
+    if not draft and last >= 0 and sup.composer_box(lines, last)[0]:
+        return ""
+    return "\n".join(lines[last + 1:])
 
 
 def live_owed_tasks(workspace, worker_id) -> list[str]:
@@ -195,7 +201,7 @@ def raise_card(workspace, worker_id, which, *, runner=subprocess.run, routed=pro
     elif which == ps.CARD_UNDELIVERED:
         if pane != ps.PANE_IDLE:
             return {"worker_id": worker_id, "outcome": "cleared", "pane": pane}
-        if BACKGROUND_AGENT_ROW.search(footer(text)):
+        if BACKGROUND_AGENT_ROW.search(footer(text, draft=False)):
             # The turn ended but a background agent or workflow it started is still running.
             return {"worker_id": worker_id, "outcome": "cleared", "pane": "background-agent"}
         if not live_owed_tasks(workspace, worker_id):
