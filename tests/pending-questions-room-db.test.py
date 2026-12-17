@@ -110,6 +110,12 @@ fake_client = importlib.util.module_from_spec(_spec)
 exec(FAKE_CLIENT, fake_client.__dict__)
 
 
+def _store_only(script):
+    """declared_script patched for the store field alone; other fields (the question gate) scan as shipped."""
+    real = skill_roots.declared_script
+    return lambda field, roots: script if field == "pending_questions_store" else real(field, roots)
+
+
 class InProcClient:
     """A DbClient running the adapter's `apply` on an in-memory FakeDoc."""
 
@@ -391,7 +397,7 @@ class TestEdges(_Ws):
     def test_ask_owner_cli_resolves_the_workspace_and_refuses_a_bad_option(self):
         cli = str(REPO / "scripts" / "ask-owner.py")
         with mock.patch("workspace_default.resolve_workspace", return_value=self.ws), \
-                mock.patch.object(skill_roots, "declared_script", return_value=None), \
+                mock.patch.object(skill_roots, "declared_script", side_effect=_store_only(None)), \
                 mock.patch.object(sys, "argv", [cli, "q?", "--urgency", "durable"]), \
                 contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()):
             with contextlib.suppress(SystemExit):
@@ -420,7 +426,7 @@ class TestEdges(_Ws):
         cli = str(REPO / "scripts" / "ask-owner.py")
         argv = [cli, "What caused the timeout?", "--context", "1. CI is red on main\n2. the branch is behind",
                 "--urgency", "durable", "--workspace", str(self.ws)]
-        with mock.patch.object(skill_roots, "declared_script", return_value=None), \
+        with mock.patch.object(skill_roots, "declared_script", side_effect=_store_only(None)), \
                 mock.patch.object(sys, "argv", argv), \
                 contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()):
             with contextlib.suppress(SystemExit):
@@ -501,7 +507,7 @@ class TestAskOwner(_Ws):
         self.assertEqual([(i["ask_id"], i["in_room"]) for i in g["waiting"]], [(out["ask_id"], False)])
         self.assertEqual((g["done"], g["pending_close"]), (0, []))
         self.assertIn("listing the local outbox only", g["notes"][0])
-        with mock.patch.object(skill_roots, "declared_script", return_value=None):
+        with mock.patch.object(skill_roots, "declared_script", side_effect=_store_only(None)):
             g = reader.gather(self.ws)
         self.assertEqual((g["unavailable"], g["done"], g["waiting"]), (True, None, []), "core alone has no store to read")
 

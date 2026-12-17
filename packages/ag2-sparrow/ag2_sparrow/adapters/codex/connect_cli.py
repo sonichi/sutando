@@ -280,16 +280,21 @@ def connect(args) -> int:
         return EXIT_UNUSABLE
     if not args.base:
         args.parser.error("the following arguments are required: --base")
+    if args.device:
+        args.agent, problem = cb.device_agent(LOCAL, args.agent)
+        if problem:
+            print(f"error: {problem}; no approval was started", file=sys.stderr)
+            return EXIT_UNUSABLE
     return cb.fenced(args.agent, lambda: _connect(args))
 
 
 def _connect(args) -> int:
     seat, problem = cb.redeem_into_seat(args.base, args.code, args.trust_relay_host, lambda: connect_preflight(args),
-                                         LOCAL, args.agent)
+                                         LOCAL, args.agent, device=args.device)
     if problem:
         print(f"error: {problem}", file=sys.stderr)
         return EXIT_UNUSABLE
-    session = {k: v for k, v in vars(args).items() if k not in ("code", "trust_relay_host", "base")}
+    session = {k: v for k, v in vars(args).items() if k not in ("code", "trust_relay_host", "base", "device")}
 
     def installed() -> int:
         print(cm.served_setup_line(SETUP_VENDOR))
@@ -508,8 +513,12 @@ def main(argv=None) -> int:
     c = sub.add_parser("connect", help="experimental, off in this release: refused unless enabled")
     c.add_argument("--experimental-connect", action="store_true", default=False, help=argparse.SUPPRESS)
     c.add_argument("--base", help="the s.space backend URL the code was issued by")
-    c.add_argument("--code", help="the one-time code from s.space (starts with acp.): - reads it from stdin; "
-                   "omitted, connect asks for it. A code given here is kept by ps and shell history")
+    how = c.add_mutually_exclusive_group()
+    how.add_argument("--code", help="the one-time code from s.space (starts with acp.): - reads it from stdin; "
+                     "omitted, connect asks for it. A code given here is kept by ps and shell history")
+    how.add_argument("--device", action="store_true", help="no code: print an approval link, and once the owner "
+                     "approves it in a browser write the agent's new token straight to its seat (the old one stops "
+                     "working); --agent defaults to the one agent installed here")
     c.add_argument("--agent", help="required: the Matrix ID (@name:server) of the agent the code was made for, as "
                    "the app's connect command names it; without it connect refuses and the code is not used")
     c.add_argument("--trust-relay-host", help="accept a relay URL on this host although it is not --base's host "

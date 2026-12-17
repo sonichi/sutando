@@ -43,6 +43,26 @@
       "type": "boolean",
       "description": "Opts the skill into AgentTrigger playbook dispatch: a task's `playbook` header may name it (src/agent_triggers.py). Absent or false = a playbook header naming it is refused."
     },
+    "platform_card_taps": {
+      "type": "array",
+      "minItems": 1,
+      "description": "Cards the platform posts as this agent and draws itself, whose buttons send a short action in the click and fixed words as the message. `src/agent_card.py click` reads the owner's tap on one, in their DM and answering a message the broker says this agent sent, as those words (never a command); skills/MANIFEST.md.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["card_id_prefix", "taps"],
+        "properties": {
+          "card_id_prefix": {"type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{0,62}:$"},
+          "taps": {
+            "type": "object",
+            "minProperties": 1,
+            "maxProperties": 6,
+            "propertyNames": {"pattern": "^[a-z0-9_-]{1,40}$"},
+            "additionalProperties": {"type": "string", "minLength": 1, "maxLength": 1000}
+          }
+        }
+      }
+    },
     "audience": {
       "type": "string",
       "enum": ["user", "developer"],
@@ -149,6 +169,11 @@
       "type": "string",
       "pattern": "^(?!/)(?!(.*/)?\\.\\.(/|$))[^\\s]+\\.py$",
       "description": "The script that IS the store of owner pending questions (room_store, gather, waiting, count, reconcile_pass, resolve, ask_owner, remind), relative to the skill directory and resolving inside it. Core reaches it only through src/pending_questions_reader.py, by this field alone; at most one installed skill may declare it (skills/MANIFEST.md)."
+    },
+    "owner_question_gate": {
+      "type": "string",
+      "pattern": "^(?!/)(?!(.*/)?\\.\\.(/|$))[^\\s]+\\.py$",
+      "description": "A script whose refusal(question, context) returns why an owner question must not be sent, or an empty string, relative to the skill directory and resolving inside it. scripts/ask-owner.py finds it by this field alone; at most one installed skill may declare it (skills/MANIFEST.md)."
     },
     "orphan_reaper": {
       "type": "string",
