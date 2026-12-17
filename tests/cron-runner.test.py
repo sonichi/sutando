@@ -349,6 +349,46 @@ def test_emit_task_quarantines_an_answered_task_it_cannot_archive():
             cr.TASKS_DIR = orig_tasks
 
 
+def test_emit_task_coalesces_when_the_answered_task_cannot_be_retired():
+    # archive_file declining the move leaves the task outstanding, so the fire still coalesces.
+    import local_task_protocol
+    import task_archive
+    from datetime import datetime
+    from unittest import mock
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        orig_tasks = cr.TASKS_DIR
+        cr.TASKS_DIR = root / "tasks"
+        try:
+            stale = cr.emit_task("digest", {"prompt": "fire 1"})
+            month = local_task_protocol.archive_month_dir(root / "results", datetime.now().isoformat())
+            month.mkdir(parents=True)
+            (month / stale.name).write_text("[no-send] done\n", encoding="utf-8")
+            with mock.patch.object(task_archive, "archive_file", return_value=False):
+                check(cr._retired_if_answered(stale) is False, "a declined move is not reported as retired")
+                again = cr.emit_task("digest", {"prompt": "fire 2"})
+            check(again == stale and stale.exists(), "the fire coalesces into the task that stayed live")
+            check(not list(cr.TASKS_DIR.glob("archive/*/*.txt")), "nothing was archived")
+        finally:
+            cr.TASKS_DIR = orig_tasks
+
+
+def test_emit_task_fails_open_when_the_answer_check_raises():
+    import task_disposition
+    from unittest import mock
+    with tempfile.TemporaryDirectory() as d:
+        orig_tasks = cr.TASKS_DIR
+        cr.TASKS_DIR = Path(d) / "tasks"
+        try:
+            stale = cr.emit_task("digest", {"prompt": "fire 1"})
+            with mock.patch.object(task_disposition, "task_disposition", side_effect=RuntimeError("boom")):
+                check(cr._retired_if_answered(stale) is False, "a failing check reports not retired")
+                again = cr.emit_task("digest", {"prompt": "fire 2"})
+            check(again == stale and stale.exists(), "a failing check never costs the fire: it coalesces")
+        finally:
+            cr.TASKS_DIR = orig_tasks
+
+
 def test_emit_task_coalesce_respects_entry_boundary():
     # The coalesce sweep must not delete a DIFFERENT entry whose slug shares a
     # prefix — cleaning "sync" must leave "sync-workspace"'s pending task alone.

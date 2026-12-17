@@ -434,6 +434,32 @@ class RefuseUndeliverable(unittest.TestCase):
                     self.assertIn(str(archived[0].parent), out.getvalue())
                     archived[0].unlink()
 
+    def test_undeliverable_published_result_retires_the_task_at_the_next_fire(self):
+        # A result published with --allow-undeliverable is still a ready result: the cron runner
+        # retires the task into tasks/archive/ rather than coalescing later fires into it.
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("cron_runner", REPO / "src" / "cron-runner.py")
+        cr = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cr)
+        tid = "task-cron-hourly-9"
+        self._task(tid, CRON_TASK)
+        proc, target = self._publish(tid, "Hourly report\n", "--allow-undeliverable")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(target.read_text(encoding="utf-8"), "Hourly report\n")
+        task_file = self.ws / "tasks" / f"{tid}.txt"
+        self.assertTrue(task_file.exists())
+        orig = cr.TASKS_DIR
+        cr.TASKS_DIR = self.ws / "tasks"
+        try:
+            fresh = cr.emit_task("hourly", {"prompt": "next fire"})
+        finally:
+            cr.TASKS_DIR = orig
+        self.assertNotEqual(fresh, task_file)
+        self.assertIn("task: next fire", fresh.read_text(encoding="utf-8"))
+        self.assertFalse(task_file.exists())
+        self.assertEqual([p.name for p in (self.ws / "tasks" / "archive").glob("*/*.txt")], [f"{tid}.txt"])
+        self.assertEqual(target.read_text(encoding="utf-8"), "Hourly report\n")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
