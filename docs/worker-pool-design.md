@@ -359,7 +359,9 @@ core's readers (`pane_gate`, `cli_wedge`) and what the worker owes: the tasks
 live or archived (the contract `check-pending-tasks.sh` uses; sentinels are never
 renamed or flagged done on a live pool, so their mere presence is not work). Only a
 worker that owes work is wedged; one at its prompt with work queued is the watcher
-rung's. "Frozen" compares the raw frame across ticks, so a static custom pane that
+rung's. A seat at an empty prompt whose footer still lists shells or background agents
+running reads as background work, not idle, so it is never taken for an undelivered task.
+"Frozen" compares the raw frame across ticks, so a static custom pane that
 owes work would read as stuck; a running Claude turn's timer keeps it changing.
 
 **A wedged live session is never restarted** (owner decision, 2026-09-24): a fresh

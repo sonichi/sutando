@@ -207,24 +207,48 @@ def retire_spent_sentinels(workspace, worker_id, now: float,
     return sorted(n for t in got["archived"] for n in old[t])
 
 
+# Claude Code's footer counts of work it runs beside the turn ("· 3 shells, 2 monitors", "← 2 agents").
+BACKGROUND_COUNT = re.compile(r"\b(\d+)\s+(background tasks?|local agents?|agents?|shells?|monitors?)\b")
+# Claude Code's footer row for a background agent still running: a clock before its tokens, or a
+# workflow's progress bar, with or without a count yet ("◯ general-purpose  … 37m 31s · ↓ 159.5k tokens").
+BACKGROUND_AGENT_ROW = re.compile(r"^\s*◯ \S.*(?:[▰▱]|\d+[ms](?: \d+s)? · [↓↑])", re.MULTILINE)
 # The claude-observer band just over the composer, drawn at column 0 ("Sutando: compacting      [-]").
 SESSION_STATUS_ROW = re.compile(r"^Sutando: (?P<state>[a-z][a-z ]{0,40}?)\s+\[[-+]\]$")
 # The band's labels for a running turn; "starting" precedes a seat's first turn.
 _RUNNING_STATE = re.compile(r"(?:thinking|using a tool|compacting)$")
 
 
+def _prompt_row(lines: list[str], adapter) -> int | None:
+    glyphs = (adapter.glyph, *adapter.alternate_glyphs)
+    return max((i for i, ln in enumerate(lines) if ln.lstrip().startswith(glyphs)), default=None)
+
+
 def session_running(plain: str, adapter) -> bool:
     """The band over the composer names a running turn, which can show with no spinner row (a
     compaction). Only the band's own row counts, never transcript text above it."""
     lines = plain.splitlines()
-    glyphs = (adapter.glyph, *adapter.alternate_glyphs)
-    at = max((i for i, ln in enumerate(lines) if ln.lstrip().startswith(glyphs)), default=None)
+    at = _prompt_row(lines, adapter)
     for ln in reversed(lines[max(0, at - 4):at] if at is not None else []):
         row = ln.rstrip()
         if row and not row.startswith("─"):
             m = SESSION_STATUS_ROW.match(row)
             return bool(m and _RUNNING_STATE.match(m["state"]))
     return False
+
+
+def running_beside_prompt(plain: str, adapter) -> str:
+    """The background agents or shells the footer under the composer lists as still running ("1 shell",
+    "an agent"), "" for none. Monitors are left out: one can be the seat's own task watcher."""
+    lines = plain.splitlines()
+    at = _prompt_row(lines, adapter)
+    if at is None:
+        return ""
+    below = "\n".join(lines[at + 1:])
+    found = [f"{n} {what}" for n, what in BACKGROUND_COUNT.findall(below)
+             if int(n) > 0 and not what.startswith("monitor")]
+    if not found and BACKGROUND_AGENT_ROW.search(below):
+        found = ["an agent"]
+    return ", ".join(found)
 
 
 def classify_pane_text(text: str | None, runtime: str = "claude", *, workspace=None,
@@ -254,6 +278,8 @@ def classify_pane_text(text: str | None, runtime: str = "claude", *, workspace=N
         # Only Claude Code draws the band (a plugin's), so only its panes are read for one.
         if adapter is pane_gate.CLAUDE and session_running(plain, adapter):
             return ps.PANE_WORKING
+        if running_beside_prompt(plain, adapter):
+            return ps.PANE_BACKGROUND
         return ps.PANE_IDLE
     return ps.PANE_UNKNOWN
 

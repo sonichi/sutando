@@ -54,6 +54,8 @@ PANE_IDLE, PANE_WORKING, PANE_GATE, PANE_LIMIT, PANE_ABNORMAL, PANE_UNKNOWN = (
     "idle", "working", "gate", "limit", "abnormal", "unknown")
 # The CLI's own "Login expired · Please run /login": alive, and able to do no work.
 PANE_LOGGED_OUT = "logged-out"
+# An ended turn at an empty composer whose background agents or shells still run: not idle, not frozen.
+PANE_BACKGROUND = "background"
 _HUMAN_PANES = (PANE_GATE, PANE_LIMIT)
 
 
@@ -368,7 +370,7 @@ def evaluate(state: SupervisionState, observations: dict[str, Observation], now:
             decisions[worker_id] = decision
             continue
         # A refused probe can show a spinner first; only a finished turn ends the episode.
-        if obs.session_alive is True and obs.pane == PANE_IDLE:
+        if obs.session_alive is True and obs.pane in (PANE_IDLE, PANE_BACKGROUND):
             ev = replace(ev, limit_next_at=None, limit_attempts=0, limit_exhausted=False,
                          limit_banner=None, limit_reset_at=None)
 

@@ -202,13 +202,13 @@ AGENT = (f"❯ \n{FOOTER}\n  ⏺ main\n"
          "  ◯ general-purpose  Checking a mutant in the retire path                37m 31s · ↓ 159.5k tokens\n")
 out, _, _ = card(pool(fenced), AGENT)
 check("a seat whose background agent still runs is not carded", (out.get("outcome"), out.get("pane")),
-      ("cleared", "background-agent"))
+      ("cleared", ps.PANE_BACKGROUND))
 # A running workflow's footer row: a progress bar and token count, no elapsed time.
 WORKFLOW = ("❯ \n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n\n"
             "  ◯ d130-promote-dependency-map  ▰▰▰▰▰▰▰▰▰▰▱▱  ↓ 1.7m\n")
 out, _, _ = card(pool(fenced), WORKFLOW)
 check("a seat whose background workflow still runs is not carded", (out.get("outcome"), out.get("pane")),
-      ("cleared", "background-agent"))
+      ("cleared", ps.PANE_BACKGROUND))
 # The same rows quoted in the transcript above the composer are history: the footer is empty.
 QUOTED = ("⏺ The footer read:\n  ◯ nightly-report  ▰▰▰▰▰▰▰▰▰▰▱▱  ↓ 1.7m\n"
           "  ◯ general-purpose  Checking a mutant in the retire path                37m 31s · ↓ 159.5k tokens\n"

@@ -577,7 +577,7 @@ def _sweep(a, runner=None) -> int:
             if (o.get("session_alive") is True and not o.get("paused")
                     and w not in tick.get("wedged", [])
                     and o.get("work_outstanding") is not None and current
-                    and (o.get("pane") == ps.PANE_IDLE
+                    and (o.get("pane") in (ps.PANE_IDLE, ps.PANE_BACKGROUND)
                          or (o.get("pane") == ps.PANE_WORKING
                              and previous and current != previous))):
                 recovered.add(w)

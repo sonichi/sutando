@@ -1,0 +1,194 @@
+#!/usr/bin/env python3
+"""A seat at an empty composer whose session is still working is busy, never "tasks not delivered".
+
+A worker was carded "tasks not delivered" while its pane showed Claude Code's session status
+"compacting" over an empty composer, with two background agents and a shell still running in its
+footer. Only the empty composer was read. So:
+- a session status row over the composer naming a running turn ("thinking", "using a tool",
+  "compacting") reads as working;
+- background agents or shells listed under the composer read as background work, which is neither
+  idle-and-owed nor a frozen turn;
+- a truly idle pane (status idle, nothing running beside it) still reads idle and is carded.
+"""
+import importlib.util
+import json
+import sys
+import tempfile
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[1]
+SCRIPTS = REPO / "skills" / "worker-pool" / "scripts"
+sys.path.insert(0, str(SCRIPTS))
+sys.path.insert(0, str(REPO / "src"))
+
+
+def _load(name):
+    if name in sys.modules:
+        return sys.modules[name]
+    spec = importlib.util.spec_from_file_location(name, SCRIPTS / f"{name}.py")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+rem = _load("pool_remedy")
+sup, ps, wi, wc = rem.sup, rem.ps, rem.wi, rem.wc
+from hitl.manager import HitlManager, HitlStore  # noqa: E402
+
+fails = []
+
+
+def check(name, got, want):
+    ok = got == want
+    print(f"  {'ok ' if ok else 'BAD'} {name}: {got!r}")
+    if not ok:
+        fails.append(f"{name}: got {got!r}, want {want!r}")
+
+
+# The fixture spells ESC as the text \x1b: `gh pr diff` refuses raw escape bytes.
+FIX = (REPO / "tests" / "fixtures" / "pane-claude-worker-compacting-background.txt"
+       ).read_text(encoding="utf-8").replace("\\x1b", "\x1b")
+STATUS = "Sutando: compacting"
+SHELL = "\x1b[38;5;246m · \x1b[38;5;44m1 shell"
+
+
+def with_state(text, state):
+    return text.replace(STATUS, f"Sutando: {state}".ljust(len(STATUS)), 1)
+
+
+def no_shell(text):
+    return text.replace(SHELL, "")
+
+
+def no_agents(text):
+    return "\n".join(ln for ln in text.splitlines() if "◯" not in ln) + "\n"
+
+
+IDLE_TEXT = with_state(no_agents(no_shell(FIX)), "idle")
+ws = Path(tempfile.mkdtemp(prefix="pool-busy-ws-"))
+
+
+def classify(text):
+    return sup.classify_pane_text(text, "claude", workspace=ws)
+
+
+# --- one capture ---------------------------------------------------------------------------
+check("the captured pane (compacting, two agents, a shell) is working", classify(FIX), ps.PANE_WORKING)
+for state in ("thinking", "using a tool", "compacting"):
+    check(f"status '{state}' over an empty composer, nothing in the background, is working",
+          classify(with_state(no_agents(no_shell(FIX)), state)), ps.PANE_WORKING)
+background = getattr(ps, "PANE_BACKGROUND", "missing")
+check("status idle with background agents and a shell is background work",
+      classify(with_state(FIX, "idle")), background)
+check("status idle with background agents only is background work",
+      classify(with_state(no_shell(FIX), "idle")), background)
+check("status idle with a shell only is background work",
+      classify(with_state(no_agents(FIX), "idle")), background)
+bare_row = no_agents(IDLE_TEXT) + "  ◯ promotion-plan  ▰▰▰▰▰▰▱▱▱▱  3/5 · 38m29s\n"
+check("an agent row with a progress bar and no token count is background work",
+      classify(bare_row), background)
+
+# Controls: real idle detection is unchanged.
+check("control: status idle, nothing in the background, is idle", classify(IDLE_TEXT), ps.PANE_IDLE)
+check("control: 'waiting on you' is not a running turn",
+      classify(with_state(no_agents(no_shell(FIX)), "waiting on you")), ps.PANE_IDLE)
+# The band reads "starting" until a restarted seat's first turn, and "billing problem" on a failed one.
+for state in ("starting", "billing problem", "waiting for input"):
+    check(f"control: band '{state}' is not a running turn",
+          classify(with_state(no_agents(no_shell(FIX)), state)), ps.PANE_IDLE)
+check("control: a monitor alone (it can be the seat's own watcher) is not background work",
+      classify(IDLE_TEXT.replace("bypass permissions on", "bypass permissions on · 1 monitor")), ps.PANE_IDLE)
+check("control: a status row quoted in the transcript, not over the composer, does not count",
+      classify("  Sutando: thinking      [-]\n" + IDLE_TEXT), ps.PANE_IDLE)
+# With no band drawn, a reply quoting one can end right over the composer: indented, or after ⏺.
+NO_BAND = "\n".join(ln for ln in no_agents(no_shell(FIX)).splitlines() if not ln.startswith(STATUS)) + "\n"
+for quoted in ("  Sutando: thinking      [-]", "⏺ Sutando: thinking      [-]"):
+    check(f"control: {quoted.strip()[:12]!r}... quoted just over the composer does not count",
+          classify(NO_BAND.replace("\n\n\x1b[38;5;244m───", f"\n{quoted}\n\n\x1b[38;5;244m───", 1)),
+          ps.PANE_IDLE)
+check("control: a shell named in the transcript above the composer does not count",
+      classify("  started 1 shell for the build\n" + IDLE_TEXT), ps.PANE_IDLE)
+
+# The band is a Claude Code plugin's; a Codex pane never draws one, so text like it is a reply's.
+CODEX_IDLE = "• Done.\nSutando: thinking      [-]\n\n› \n\n  gpt-5.5 high · 100% left · ~/project\n"
+check("control: a Codex pane with band-like text over its composer is idle",
+      sup.classify_pane_text(CODEX_IDLE, "codex", workspace=ws), ps.PANE_IDLE)
+
+# --- the ladder ----------------------------------------------------------------------------
+def obs(text):
+    return ps.Observation(beat=ps.LIVE, session_alive=True, watcher_beat=ps.LIVE, watcher_held=True,
+                          work_outstanding=True, pane=classify(text), pane_id=sup.frame_id(text))
+
+
+def run(frames, start=1000.0, step=ps.SAMPLE_PERIOD_S):
+    st, out, t = ps.SupervisionState(), [], start
+    for f in frames:
+        st, d = ps.evaluate(st, {"w": obs(f)}, t)
+        out.append(d["w"])
+        if d["w"] in ps.WEDGE_CARDS.values():
+            st = ps.acknowledge(st, ["w"])
+        t += step
+    return out
+
+
+ticks = int(ps.UNDELIVERED_AFTER_S // ps.SAMPLE_PERIOD_S)
+n = ticks + 3
+
+
+def ticking(text):
+    # The background agents' clocks move between ticks, as on the real pane.
+    return [text.replace("52m38s", f"{52 + i}m38s") for i in range(n)]
+
+
+check("the captured pane, owing work for an hour, asks for no card",
+      run(ticking(FIX)), [ps.NOTHING] * n)
+check("status idle while background agents run, owing work, asks for no card",
+      run(ticking(with_state(FIX, "idle"))), [ps.NOTHING] * n)
+check("control: a truly idle pane owing work is still carded after UNDELIVERED_AFTER_S",
+      run([IDLE_TEXT] * n), [ps.NOTHING] * ticks + [ps.CARD_UNDELIVERED] + [ps.NOTHING] * 2)
+
+# --- the card: re-read at raise time --------------------------------------------------------
+WID = "5d6e7f8091a2b3c4d5e6f708192a3b4c"
+NAME = f"sutando-worker-{WID}"
+
+
+class Tmux:
+    def __init__(self, pane):
+        self.pane = pane
+
+    def __call__(self, argv, **kw):
+        out = self.pane if "capture-pane" in argv else ""
+        return type("Done", (), {"returncode": 0, "stdout": out, "stderr": ""})()
+
+
+def pool():
+    w = Path(tempfile.mkdtemp(prefix="pool-busy-card-"))
+    (w / "state").mkdir()
+    (w / "state" / "roster.json").write_text(json.dumps({"workers": {WID: {"state": "live", "label": "rev"}}}))
+    wi.record_session(w, WID, "s1", runtime="claude", relation=wi.RELATION_NEW)
+    wi.start_incarnation(w, WID, "s1", tmux_socket=str(w / "tmux.sock"), tmux_session=NAME)
+    inbox = rem.pd.deliveries_dir(w, WID)
+    inbox.mkdir(parents=True)
+    (inbox / "task-owed1.txt").write_bytes(b"")
+    (w / "tasks").mkdir()
+    (w / "tasks" / "task-owed1.txt").write_text("id: task-owed1\ntask: x\n")
+    return w
+
+
+def card(pane):
+    w = pool()
+    m = HitlManager(HitlStore(w / "state" / "hitl" / "requirements"))
+    return wc.raise_card(w, WID, ps.CARD_UNDELIVERED, runner=Tmux(pane), routed=lambda *a: False, manager=m)
+
+
+check("a compacting pane with nothing beside it is not carded at raise time",
+      card(with_state(no_agents(no_shell(FIX)), "compacting")).get("outcome"), "cleared")
+check("an idle status with a shell still running is not carded at raise time",
+      card(with_state(no_agents(FIX), "idle")).get("outcome"), "cleared")
+check("control: a truly idle pane is carded at raise time", card(IDLE_TEXT).get("outcome"), "carded")
+
+print(f"\n{'ALL PASS' if not fails else str(len(fails)) + ' FAILURE(S)'} — a busy seat is not an undelivered one")
+for f in fails:
+    print("   ", f)
+sys.exit(1 if fails else 0)

@@ -81,6 +81,7 @@ Format: `- Brief description of what changed. ([#NNN])`
 
 ## Fixed
 
+- worker-pool: a worker whose turn ended while its shells or background agents still run (Claude Code's footer under the prompt) reads as background work, not idle, so it no longer gets a false "tasks not delivered" card, and a limit episode, a recovery and an account move treat it as a finished turn. A workflow row with only its progress bar counts too.
 - account-switch: an account removed from the core's saved sign-ins stays removed. The desktop app's start-up import no longer adds it again from the app's old copy (`import-desktop` reports it in a new `forgotten` count); signing in to that account again, or adding it again, brings it back. ([#7313])
 - account-switch: a saved sign-in has one name wherever the account card names it. Two sign-ins under one email whose organisations have no name are "#1" and "#2" in the sentence naming the account in use, the "Account" row, `status`, a switch's outcome and a worker's card too, not only in the core's menu; a worker's card no longer shows them as two identical lines that no tap could pick. One sign-in per email reads as before. ([#7312])
 - ag2-sparrow: an attachment download that ends before its announced `Content-Length` is a failed fetch (`media fetch failed`, the marker left in place), not a cut file saved and handed to the agent as the whole attachment. ([#7084])
