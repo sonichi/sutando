@@ -202,6 +202,204 @@ class Edges(HeldInbox):
         sleep.assert_called_once()
         self.assertTrue(any("tick failed:" in c.args for c in log.call_args_list))
 
+    def test_watching_says_whether_a_loop_holds_the_inbox(self):
+        self.assertFalse(chi.watching(self.ws))
+        held = chi._lock(self.ws)
+        try:
+            self.assertTrue(chi.watching(self.ws))
+        finally:
+            held.close()
+        self.assertFalse(chi.watching(self.ws))
+        self.assertIsNotNone(chi._lock(self.ws), "a probe leaves the lock free for the next loop")
+
+
+class HandOver(HeldInbox):
+    """An owner's runtime switch holds the inbox's launch while it lifts the hold and restarts the core,
+    then hands it back: the loops end when its core came up, and serve the hold again when not."""
+
+    def request(self):
+        return self.ws.joinpath(*chi.STAND_DOWN)
+
+    def test_while_the_launch_is_held_elsewhere_a_lifted_hold_is_not_launched_from_here(self):
+        box, reserved = self.inbox(), chi.reserve_launch(self.ws)
+        self.assertEqual((box.step(), self.launches), ("reserved", []))
+        reserved.close()
+        self.assertEqual((box.step(), self.launches), ("launched", [REPO]))
+        free = chi.reserve_launch(self.ws)
+        self.assertIsNotNone(free, "a loop holds the launch only while it launches")
+        free.close()
+
+    def test_a_held_loop_goes_on_serving_while_the_launch_is_held_elsewhere(self):
+        self.hold()
+        self.task("task-a")
+        reserved = chi.reserve_launch(self.ws)
+        self.addCleanup(reserved.close)
+        self.assertEqual(self.inbox().step(), "held")
+        self.assertEqual(self.intercepted, ["task-a.txt"])
+
+    def test_reserving_waits_for_a_loop_mid_launch_and_gives_up_in_time(self):
+        launching = chi._lock(self.ws, chi.LAUNCH)
+        clock, slept = [self.t], []
+
+        def sleep(s):
+            slept.append(s)
+            clock[0] += s
+        self.assertIsNone(chi.reserve_launch(self.ws, 5, sleep=sleep, clock=lambda: clock[0]))
+        self.assertEqual(sum(slept), 5)
+        launching.close()
+        got = chi.reserve_launch(self.ws, 5, sleep=lambda s: self.fail("free: no wait"), clock=lambda: clock[0])
+        self.assertIsNotNone(got)
+        got.close()
+
+    def test_a_request_is_for_loops_made_before_it_only(self):
+        self.hold(status="cleared")
+        made_before = self.inbox()
+        chi.stand_down(self.ws, clock=lambda: self.t + 5)
+        self.t += 10
+        self.assertEqual((self.inbox().step(), self.launches), ("launched", [REPO]))
+        self.assertTrue(self.request().exists(), "a later loop leaves it for the one it was meant for")
+        self.assertEqual(made_before.step(), "stood-down")
+
+    def test_a_loop_running_when_asked_ends_at_its_next_tick_without_acting(self):
+        self.hold(status="cleared")
+        self.task("task-a")
+        box, held = self.inbox(), chi._lock(self.ws)
+        self.addCleanup(held.close)
+        chi.stand_down(self.ws, clock=lambda: self.t)
+        self.assertEqual(box.step(), "stood-down")
+        self.assertEqual((self.intercepted, self.quota.hits, self.launches), ([], [], []))
+        self.assertFalse(self.request().exists())
+
+    def test_a_hold_binding_again_before_the_loop_reads_the_request_keeps_it_serving(self):
+        # A newer hold's own watcher exits on this loop's lock, so this loop must not leave it.
+        box, held = self.inbox(), chi._lock(self.ws)
+        self.addCleanup(held.close)
+        chi.stand_down(self.ws, clock=lambda: self.t)
+        self.hold(started_at=self.t + 1)
+        self.assertEqual(box.step(), "held")
+        self.assertFalse(self.request().exists(), "taken: the core it was asked for is not the one held now")
+        self.hold(status="cleared")
+        self.assertEqual((box.step(), self.launches), ("launched", [REPO]))
+
+    def test_a_loop_asked_while_it_waited_for_the_launch_stands_down_without_launching(self):
+        box, real = self.inbox(), chi.reserve_launch
+
+        def reserve_launch(ws, wait_s=0.0, **kw):
+            self.request().write_text(json.dumps({"at": self.t}))   # asked as the launch is handed back
+            return real(ws, wait_s, **kw)
+        from unittest import mock
+        with mock.patch.object(chi, "reserve_launch", reserve_launch):
+            self.assertEqual(box.step(), "stood-down")
+        self.assertEqual(self.launches, [])
+
+    def test_a_hold_set_while_the_loop_waited_for_the_launch_keeps_it_serving(self):
+        # The request and a fresh refusal's hold can both land between the loop's first read
+        # and its launch; that hold's own watcher exits on this loop's lock.
+        box, real = self.inbox(), chi.reserve_launch
+
+        def reserve_launch(ws, wait_s=0.0, **kw):
+            self.request().write_text(json.dumps({"at": self.t}))
+            self.hold(started_at=self.t + 1)
+            return real(ws, wait_s, **kw)
+        from unittest import mock
+        with mock.patch.object(chi, "reserve_launch", reserve_launch):
+            self.assertEqual(box.step(), "held")
+        self.assertEqual(self.launches, [])
+        self.assertFalse(self.request().exists())
+        self.assertEqual(box.step(), "held")
+
+    def test_a_request_landing_after_a_stale_read_of_the_hold_still_ends_the_loop(self):
+        # The switch can clear the hold and ask the loop to end between the loop's read of the hold and
+        # its taking the request; the request is judged by a fresh read, never that stale one.
+        self.hold()
+        box, real, reads = self.inbox(), chi.HeldInbox.binding, []
+
+        def binding(inbox, at=None):
+            found = real(inbox, at)
+            if not reads:
+                self.hold(status="cleared")
+                self.request().write_text(json.dumps({"at": self.t}))
+            reads.append(found)
+            return found
+        from unittest import mock
+        states = []
+        with mock.patch.object(chi.HeldInbox, "binding", binding):
+            while len(states) < 3 and states[-1:] not in (["stood-down"], ["launched"]):
+                states.append(box.step())
+        self.assertEqual((states[-1], self.launches), ("stood-down", []), states)
+
+    def test_a_loop_claiming_the_inbox_while_a_switch_probes_it_is_still_current(self):
+        # The probe holds CURRENT for an instant; a loop claiming then must not come up without it.
+        probe, slept = chi._lock(self.ws, chi.CURRENT), []
+
+        def sleep(s):
+            slept.append(s)
+            probe.close()
+        got = chi.claim_inbox(self.ws, sleep=sleep)
+        self.addCleanup(got.close)
+        self.assertIsNotNone(got.current)
+        self.assertEqual(len(slept), 1)
+        self.assertFalse(chi.older_loop_watching(self.ws))
+
+    def test_a_loop_holding_only_the_inbox_lock_is_an_older_one(self):
+        older = chi._lock(self.ws)
+        self.addCleanup(older.close)
+        self.assertTrue(chi.older_loop_watching(self.ws))
+        older.close()
+        current = chi.claim_inbox(self.ws)
+        self.addCleanup(current.close)
+        self.assertFalse(chi.older_loop_watching(self.ws))
+
+    def test_a_request_from_before_the_loop_started_is_not_for_it(self):
+        self.hold()
+        self.request().write_text(json.dumps({"at": self.t - 10}))
+        self.assertEqual(self.inbox().step(), "held")
+        self.assertTrue(self.request().exists())
+
+    def test_a_hold_set_as_the_loop_stands_down_is_served_by_it(self):
+        # A fresh refusal's own watcher exits while this loop still holds the lock, so the loop
+        # reads the hold again once it has let the lock go.
+        from unittest import mock
+        steps, probes = [], []
+
+        def step(box):
+            steps.append(box)
+            if len(steps) == 1:
+                self.hold()
+                probes.append(chi._lock(self.ws))
+            else:
+                self.hold(status="cleared")
+            return "stood-down"
+        with mock.patch.object(chi.HeldInbox, "step", step), mock.patch.object(chi, "_log"), \
+                mock.patch.object(chi.time, "sleep"):
+            self.assertEqual(chi.main(["--workspace", str(self.ws), "--repo", str(REPO)]), 0)
+        self.assertEqual((len(steps), probes), (2, [None]), "served the hold its own watcher could not")
+        self.assertFalse(chi.watching(self.ws))
+
+    def test_a_request_posted_as_the_loop_claims_the_inbox_is_for_it(self):
+        # The loop's start is dated before its claim, so a request made in between reads as newer.
+        from unittest import mock
+        self.hold(status="cleared")
+        real, launched = chi.claim_inbox, []
+
+        def claim_inbox(ws, **kw):
+            got = real(ws, **kw)
+            self.request().write_text(json.dumps({"at": time.time()}))
+            return got
+        with mock.patch.object(chi, "claim_inbox", claim_inbox), mock.patch.object(chi, "_log"), \
+                mock.patch.object(chi, "launch_core", lambda repo: launched.append(repo) or 0), \
+                mock.patch.object(chi.time, "sleep"):
+            self.assertEqual(chi.main(["--workspace", str(self.ws), "--repo", str(REPO)]), 0)
+        self.assertEqual(launched, [])
+        self.assertFalse(self.request().exists())
+
+    def test_main_ends_when_the_loop_stands_down(self):
+        from unittest import mock
+        with mock.patch.object(chi.HeldInbox, "step", return_value="stood-down"), mock.patch.object(chi, "_log"), \
+                mock.patch.object(chi.time, "sleep") as sleep:
+            self.assertEqual(chi.main(["--workspace", str(self.ws)]), 0)
+        sleep.assert_not_called()
+
 
 class Launcher(unittest.TestCase):
     def test_start_cli_starts_it_on_a_held_refusal(self):

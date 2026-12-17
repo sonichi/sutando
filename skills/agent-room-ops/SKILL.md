@@ -93,13 +93,32 @@ agent only for a task this worker holds that is still open; a task file that doe
 refused. Without it the post is the worker's own, and a room none of its identities serves is
 refused rather than sent with the shared token.
 
-### Room Commons Actions (`action`)
+### Room Commons Actions and named room Actions (`action`)
 
-`action` runs one `room.commons.*` Action (a page, database or folder read or write) from a
-session that has no s.space MCP tool for it. It uses the credential this session's posts use,
-exchanges it for a short-lived delegation and calls the Action on the server's MCP endpoint;
-neither token is printed, logged or written to disk. Any other Action name is refused before
-anything is sent.
+`action` runs one `room.commons.*` Action (a page, database or folder read or write), or one
+of the named room Actions below, from a session that has no s.space MCP tool for it. It uses
+the credential this session's posts use, exchanges it for a short-lived delegation and calls
+the Action on the server's MCP endpoint; neither token is printed, logged or written to disk.
+Any other Action name is refused before anything is sent.
+
+| Action | Verb |
+| --- | --- |
+| `room.question.ask` | `execute` |
+| `room.question.answer` | `execute` |
+| `room.question.inspect` | `read` |
+| `room.message.redact` (the agent's own events) | `execute` |
+| `room.media.upload` (what `send` uses) | `execute` |
+
+Each named Action runs as the session's own agent in the room named, as a post there would, and
+takes only its own verb (`describe` works for all of them); a read sent as `execute`, or a write
+sent as `read`, is refused before any request, as is every Action not listed. A question's
+`target_members` with `answerable_by: "targets"` names who may answer it. The server takes
+`asked_by` on Commons writes only, so a named `execute` still needs `--task-file` or `--no-task`
+but sends no `asked_by`. A held approval is reported as `held` and never retried; `--operation-id`
+retries work as for Commons.
+
+Room creation and member invites are out of scope for this command; do them through a connection
+that carries the platform's own approval flow, or by hand.
 
 ```bash
 python3 skills/agent-room-ops/room_ops.py action describe '!room:hs' room.commons.pages.create
@@ -126,6 +145,10 @@ python3 skills/agent-room-ops/room_ops.py action execute  '!room:hs' room.common
   `execute`, or one too large to read: check `operation.inspect`, and send it again only with
   the same `--operation-id`);
   `not_sent` (refused here, `reason` says why).
+- **What became of an execute (`action operation <room> <operation-id>`).** Read-only: it asks
+  the server (`operation.inspect`) about an operation this agent sent in that room and prints
+  its record under `result.operation` (status, dispatch state, the Action's own result when it
+  completed). The server's `NOT_FOUND` means it holds no such operation of this agent.
 - **Limits.** Each call mints one delegation, against the agent's per-minute budget on the
   server. A reply over 8 MB is not read. `read` and `describe` take no `asked_by`: the server
   has no such field on them.
@@ -134,6 +157,20 @@ python3 skills/agent-room-ops/room_ops.py action execute  '!room:hs' room.common
 python3 skills/agent-room-ops/room_ops.py read   '!room:hs' --limit 20 --agent '@a:hs'
 python3 skills/agent-room-ops/room_ops.py fetch  'mxc://hs/abc' --room '!room:hs' --agent '@a:hs'
 python3 skills/agent-room-ops/room_ops.py send   '!room:hs' /tmp/pic.png --caption 'fig 1' --agent '@a:hs'
+#   -> {"ok":true,"via":"action","placement":"top_level","thread_root":null,"event_id":...}.
+#   `send` uploads through the room.media.upload Action; a file whose base64 does not fit the
+#   hosted MCP's 16 MiB request body (about 12 MB of file) goes through the gateway's media
+#   route (`"via":"media_route"`), which takes no thread and no operation id: such a file sent
+#   with `--thread-root` or `--operation-id` is refused before anything is uploaded.
+#   `placement` is `thread` or `top_level` only when the server's answer says so, else
+#   `unknown`. The upload carries no `asked_by` (the server takes it on mutations only). An unanswered upload prints its `operation_id`: re-send it with
+#   `--operation-id <that id>` so it is not posted twice.
+python3 skills/agent-room-ops/room_ops.py send   '!room:hs' /tmp/pic.png --thread-root '$evt' --agent '@a:hs'
+#   -> the file posted in that message's thread; same id check as `say --thread-root`, and an
+#   empty value is refused. If the server places it outside the thread the result is
+#   {"ok":false,"state":"placement_mismatch"}, and if it does not say,
+#   {"ok":false,"state":"uncertain","placement":"unknown"}; either way it was posted, so do NOT
+#   resend.
 python3 skills/agent-room-ops/room_ops.py react  '!room:hs' '$evt' --ack received --agent '@a:hs'
 python3 skills/agent-room-ops/room_ops.py unreact '!room:hs' '$evt' --ack received --agent '@a:hs'
 python3 skills/agent-room-ops/room_ops.py say    '!room:hs' 'deploy finished, 3 green' --agent '@a:hs'
@@ -164,7 +201,7 @@ python3 skills/agent-room-ops/room_ops.py say '!room:hs' 'on it' --reply-to '$ev
 #   in the MAIN TIMELINE — it is not thread membership. A malformed event id is REFUSED
 #   before the network rather than posted uncited.
 python3 skills/agent-room-ops/room_ops.py say '!room:hs' 'yes, final' --thread-root '$evt' --agent '@a:hs'
-#   --thread-root (on `say` and `mention`) posts IN that message's thread: the gateway builds the
+#   --thread-root (on `say`, `mention` and `send`) posts IN that message's thread: the gateway builds the
 #   rel_type m.thread relation from the id, so the post leaves the main timeline and
 #   shows under the root — how a reply under a document comment is made. Same id check.
 python3 skills/agent-room-ops/room_ops.py join   '!room:hs' --agent '@a:hs'

@@ -173,7 +173,7 @@ class TwoSteps(Base):
 
     def test_a_wrong_code_is_refused_in_claude_codes_words_and_ends_the_sign_in(self):
         account.start(self.cfg, self.env, self.wait)
-        self.assertEqual(account.give_code(self.wait, "wrong-code#s1"), (False, "Couldn't log in: That code wasn't accepted."))
+        self.assertEqual(account.give_code(self.wait, "wrong-code#s1"), (False, account.REFUSED_CODE))
         self.assertFalse(account.waiting(self.wait))
         self.assertEqual(account.words(account.status(self.cfg, self.env)), "I'm not signed in.")
         # What is not a code at all never reaches the waiting sign-in.

@@ -13,6 +13,18 @@ from pathlib import Path
 from typing import Optional
 
 
+KEYCHAIN_SERVICE = "Claude Code-credentials"
+
+
+def keychain_service(config_dir: Optional[str]) -> Optional[str]:
+    """The Keychain service Claude Code keeps `config_dir`'s sign-in under (8 hex of the dir's SHA-256);
+    None for no dir, whose sign-in is the unscoped KEYCHAIN_SERVICE."""
+    dir_ = (config_dir or "").strip()
+    if not dir_:
+        return None
+    return f"{KEYCHAIN_SERVICE}-{hashlib.sha256(dir_.encode()).hexdigest()[:8]}"
+
+
 def oauth_account(config_dir: Optional[str]) -> Optional[dict]:
     """The `oauthAccount` object of the CLI's `.claude.json`, else None; tokens are not in it."""
     if not config_dir:
@@ -114,6 +126,24 @@ def is_identified(key: Optional[str]) -> bool:
 def core_account() -> Optional[str]:
     """The fingerprint of the account the core's config dir is signed in to now, else None."""
     return account_fingerprint(core_config_dir())
+
+
+def api_key_helper(config_dir: Optional[str]) -> Optional[str]:
+    """The `apiKeyHelper` command `<config_dir>/settings.json` sets, else None. While one is set, Claude Code
+    signs requests with the key it prints and leaves the folder's claude.ai sign-in unused."""
+    if not config_dir:
+        return None
+    try:
+        data = json.loads((Path(config_dir) / "settings.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    cmd = data.get("apiKeyHelper") if isinstance(data, dict) else None
+    return cmd if isinstance(cmd, str) and cmd.strip() else None
+
+
+def core_uses_api_key() -> bool:
+    """Whether the core's config dir runs on an API key (no 5-hour or 7-day limit applies to it)."""
+    return api_key_helper(core_config_dir()) is not None
 
 
 def same_login(config_dir: Optional[str], other: Optional[str]) -> bool:

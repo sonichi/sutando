@@ -7,6 +7,7 @@ labels are read here (an address); nothing else in those files is looked at, kep
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -71,6 +72,77 @@ def app_data_dirs(agent: str, login_dir: str, leaf: str, home=None, environ=None
     else:
         found.append(Path(env.get("XDG_DATA_HOME") or home / ".local" / "share") / "space.ag2.app")
     return list(dict.fromkeys(found))
+
+
+READY_MARKER = ".space.ag2.desktop.ready"
+COPIED_FROM = ".copied-from-space.ag2.app"
+MOVE_LOCK = ".space.ag2.desktop.lock"
+_HELD: dict = {}
+
+
+class DataDirUnsettled(Exception):
+    """The desktop holds its data-folder move lock, so which folder it uses cannot be told yet."""
+
+
+def active_app_data_dir(home=None, environ=None, platform=None):
+    """The one data folder the desktop app uses for this user, by its own rule (engine/app-support.sh
+    `ag2_app_support_dir`): on macOS `space.ag2.desktop` once the app moved there (its ready marker, or
+    the copy's own record) or on a new install, else `space.ag2.app`; elsewhere `space.ag2.app`.
+    None when there is none to name. The rule alone: `settled_app_data_dir` also checks no move is under way."""
+    env = os.environ if environ is None else environ
+    home = Path(home) if home is not None else Path.home()
+    plat = sys.platform if platform is None else platform
+    if plat == "darwin":
+        base = home / "Library" / "Application Support"
+        new, old = base / "space.ag2.desktop", base / "space.ag2.app"
+        return new if (base / READY_MARKER).exists() or (new / COPIED_FROM).is_file() or not old.is_dir() else old
+    if plat.startswith("win"):
+        return Path(env["APPDATA"]) / "space.ag2.app" if env.get("APPDATA") else None
+    return Path(env.get("XDG_DATA_HOME") or home / ".local" / "share") / "space.ag2.app"
+
+
+@contextlib.contextmanager
+def move_lock(home=None, platform=None):
+    """Holds the desktop's data-folder move lock without waiting: `<Application Support>/.space.ag2.desktop.lock`,
+    flock(LOCK_EX), as data_dir_migrate.rs `lock` takes it for the whole move. Raises DataDirUnsettled when
+    another process holds it or the file cannot be opened. Nothing is held off macOS or with no such folder.
+    Re-entrant in one process; the fd is close-on-exec."""
+    plat = sys.platform if platform is None else platform
+    base = (Path(home) if home is not None else Path.home()) / "Library" / "Application Support"
+    path = str(base / MOVE_LOCK)
+    if plat != "darwin" or not base.is_dir() or path in _HELD:
+        _HELD[path] = _HELD.get(path, 0) + 1
+        try:
+            yield
+        finally:
+            _HELD[path] -= 1
+            if not _HELD[path]:
+                del _HELD[path]
+        return
+    import fcntl
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_WRONLY | os.O_APPEND | getattr(os, "O_CLOEXEC", 0), 0o600)
+    except OSError as e:
+        raise DataDirUnsettled(f"the desktop's move lock {path} could not be opened") from e
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as e:
+            raise DataDirUnsettled(f"the desktop holds {path}") from e
+        _HELD[path] = 1
+        try:
+            yield
+        finally:
+            del _HELD[path]
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def settled_app_data_dir(home=None, environ=None, platform=None):
+    """`active_app_data_dir`, once the move lock shows no move under way; raises DataDirUnsettled otherwise."""
+    with move_lock(home, platform):
+        return active_app_data_dir(home, environ, platform)
 
 
 def codex_saved(agent: str, codex_home: str, dirs=None) -> dict:

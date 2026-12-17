@@ -485,7 +485,7 @@ jobs:
 
 
       - name: Install Python test deps
-        run: python3 -m pip install coverage 'detect-secrets>=1.5.0' 'discord.py>=2.3' 'cryptography>=42'
+        run: python3 -m pip install coverage 'detect-secrets>=1.5.0' 'discord.py>=2.3' 'cryptography>=42' 'jsonschema==4.26.0'
 
       # watch-tasks-stream-config-hot-reload.test.py exercises the real
       # live-streaming fswatch path (no stub) -- ubuntu-24.04 does not ship

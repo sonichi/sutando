@@ -516,6 +516,37 @@ as that seat alone. A new code (s.space's Reconnect) rewrites `token` in place.
 On a host whose bridges a supervisor runs (Sutando's), `connect` refuses: the
 worker pool owns the seats there.
 
+**Connect with a browser approval (`--device`).** When the agent already
+exists and a terminal coding agent is setting it up, no code or token has to
+pass through that agent's conversation:
+
+```bash
+ag2-sparrow-claude-local connect --device --base <s.space backend URL> [--agent <the agent's Matrix ID>]
+```
+
+`connect --device` runs the same checks as a code connect, and also checks
+that the agent's seat can be written, before it asks s.space for a new token of
+the agent (`POST <base>/connect/rotate-start`). It prints only the approval
+link and one line of instruction, flushed at once so a runner reading a pipe
+sees it while `connect` waits. The owner signs in and approves in a browser;
+`connect` polls (`POST <base>/connect/poll`, honouring `slow_down` and the
+link's expiry) and writes the new token straight to the agent's seat, mode
+600, then installs as a code connect does. The device code and the bearer are
+never printed, logged or returned. Approving retires the agent's old token. A
+declined approval or an expired link exits non-zero and writes nothing.
+
+Before the first poll, the approval is kept in the seat as `.device-pending`
+(mode 600). If the run stops after the approval (killed, or the seat write
+failed), running the same `connect --device` again collects that same token
+instead of starting a new approval: the server holds an approved token for 15
+minutes, and hands a collected one out again for 5 minutes. The file is removed
+once the seat is written, or when the server answers that the approval was
+declined or is gone. If the server cannot be reached (no answer, 5xx, 429), the
+file is kept and `connect` exits non-zero saying how many minutes are left to
+run it again; only once that window has closed is the file removed. Past that
+window, `connect` says the old token was retired and starts a new approval. Without `--agent`, it renews the one agent installed here, and
+refuses when there are none or several. `--device` and `--code` cannot be used together.
+
 **The agent's root and its bridge.** One bridge serves one agent (its relay
 token), so each agent gets its own root and its own bridge. With no `--work`,
 install names the agent by the bridge's own identity chain (`AGENT_MXID` /

@@ -336,7 +336,10 @@ def cmd_show(ws: Path, args, *, core=None, execute=None, spawn=None) -> int:
         return _emit({"body": body, "card": card})
     if execute is None:
         import pool_provision
-        execute = pool_provision.core_actions(ws, None)[0].execute
+        try:
+            execute = pool_provision.core_actions(ws, None)[0].execute
+        except Exception as e:  # noqa: BLE001 — no core credential, or a worker's seat: named, nothing posted
+            return _emit({"status": "failed", "why": f"{type(e).__name__}: {e}"}, 1)
     waits = arm_waits(ws, spawn) if args.kind == "apps" else []
     task_id = str(headers.get("task_id") or headers.get("id") or "task")
     out = _post(ws, execute, headers, body, card, f"{task_id}:{args.kind}-card", dm, str(core.get("instance") or ""))

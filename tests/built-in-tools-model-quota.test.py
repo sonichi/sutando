@@ -37,7 +37,7 @@ class Catalog(unittest.TestCase):
         self.assertIn("**Generate an image**", DOC)
         self.assertIn("skills/image-generation/scripts/generate.py --prompt", DOC)
         self.assertIn("`[file: <path>]`", DOC)
-        self.assertIn("no_key|refused|no_image|api_error", FLAT)
+        self.assertIn("not_configured|no_reply|room_error|no_image|unsupported|no_key|refused|api_error", FLAT)
         self.assertIn("**Activate a cloud tool**", DOC)
         self.assertIn("usable at once through `station_find` / `station_call`", FLAT)
         self.assertIn("`RESTART REQUIRED`", FLAT)

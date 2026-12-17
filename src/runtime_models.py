@@ -208,6 +208,11 @@ def _same(row: Dict, model: Optional[str]) -> bool:
     return bool(m) and m.group(1) == fam and m.group(2).replace("-", ".") == ver
 
 
+def lists(workspace: Path, runtime: Optional[str], model: Optional[str]) -> bool:
+    """Whether a row the runtime showed runs `model`."""
+    return any(_same(e, model) for e in entries(workspace, runtime))
+
+
 def offer(workspace: Path, runtime: Optional[str], current: Optional[str], limited: Optional[str]) -> List[Dict]:
     """The rows a card may offer as switches: every row the runtime showed that names a model it
     can be switched to, but the one in use and the one that hit its limit."""
