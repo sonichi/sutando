@@ -198,10 +198,11 @@ def raise_card(workspace, worker_id, which, *, runner=subprocess.run, routed=pro
             [_jump(session)], f"{SOURCE}:{session}:human", subject, runtime=runtime,
             title=f"{seat} · needs your decision", device=device, kind="core-blocked",
             turn_on_action=False)
-    elif which == ps.CARD_UNDELIVERED:
-        if pane != ps.PANE_IDLE:
+    elif which in (ps.CARD_UNDELIVERED, ps.CARD_BACKGROUND):
+        background = which == ps.CARD_BACKGROUND
+        if pane != ps.PANE_IDLE and not (background and pane == ps.PANE_BACKGROUND):
             return {"worker_id": worker_id, "outcome": "cleared", "pane": pane}
-        if BACKGROUND_AGENT_ROW.search(footer(text, draft=False)):
+        if not background and BACKGROUND_AGENT_ROW.search(footer(text, draft=False)):
             # The turn ended but a background agent or workflow it started is still running.
             return {"worker_id": worker_id, "outcome": "cleared", "pane": "background-agent"}
         if not live_owed_tasks(workspace, worker_id):
@@ -211,6 +212,11 @@ def raise_card(workspace, worker_id, which, *, runner=subprocess.run, routed=pro
         body = [f"{seat} (tmux session {session}) owes work, its watcher is running, and its pane "
                 f"has read idle at the prompt for over {int(ps.UNDELIVERED_AFTER_S // 60)} minutes: "
                 "its task appears not to have been delivered."]
+        if background:
+            body = [f"{seat} (tmux session {session}) owes work, its watcher is running, and its pane "
+                    "has listed background work (a shell or an agent) beside an empty prompt for over "
+                    f"{int(ps.BACKGROUND_UNDELIVERED_AFTER_S // 60)} minutes: its task may not have been "
+                    "delivered, or that work may never end."]
         if cause == "pane-key-fence":
             body += ["", f"Cause: automated sends on {socket} are blocked by the pane-keys fence "
                      "(docs/codex-core.md). Once no send can still be in flight, clear it with:",
@@ -221,7 +227,8 @@ def raise_card(workspace, worker_id, which, *, runner=subprocess.run, routed=pro
                      "attempt and why it was refused."]
         subject.update(cause=[cause] if cause else [])
         req = choice_request(
-            "\n".join(body), [_jump(session)], f"{SOURCE}:{session}:undelivered:{cause or 'unknown'}",
+            "\n".join(body), [_jump(session)],
+            f"{SOURCE}:{session}:{'background' if background else 'undelivered'}:{cause or 'unknown'}",
             subject, runtime=runtime, title=f"{seat} · tasks not delivered", device=device,
             kind="core-blocked", turn_on_action=False)
     elif which == ps.CARD_FROZEN:

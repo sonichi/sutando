@@ -210,8 +210,8 @@ def retire_spent_sentinels(workspace, worker_id, now: float,
 # Claude Code's footer counts of work it runs beside the turn ("· 3 shells, 2 monitors", "← 2 agents").
 BACKGROUND_COUNT = re.compile(r"\b(\d+)\s+(background tasks?|local agents?|agents?|shells?|monitors?)\b")
 # Claude Code's footer row for a background agent still running: a clock before its tokens, or a
-# workflow's progress bar, with or without a count yet ("◯ general-purpose  … 37m 31s · ↓ 159.5k tokens").
-BACKGROUND_AGENT_ROW = re.compile(r"^\s*◯ \S.*(?:[▰▱]|\d+[ms](?: \d+s)? · [↓↑])", re.MULTILINE)
+# workflow's unfinished bar, or a bar before its tokens ("◯ general-purpose  … 37m 31s · ↓ 159.5k tokens").
+BACKGROUND_AGENT_ROW = re.compile(r"^\s*◯ \S.*(?:▱|[▰▱]\s+[↓↑]|\d+[ms](?: \d+s)? · [↓↑])", re.MULTILINE)
 # The claude-observer band just over the composer, drawn at column 0 ("Sutando: compacting      [-]").
 SESSION_STATUS_ROW = re.compile(r"^Sutando: (?P<state>[a-z][a-z ]{0,40}?)\s+\[[-+]\]$")
 # The band's labels for a running turn; "starting" precedes a seat's first turn.
@@ -246,7 +246,7 @@ def composer_box(lines: list[str], at: int) -> tuple[bool, int | None]:
     narrower box, so no draft row does."""
     above = next((i for i in range(at - 1, -1, -1) if lines[i].strip()), None)
     top = "" if above is None else lines[above].rstrip()
-    if not top or not pane_gate.BORDER_LINE.match(top[0]):
+    if not top[:1].strip() or not pane_gate.BORDER_LINE.match(top[0]):
         return False, None
     return True, next((i for i in range(at + 1, len(lines))
                        if lines[i][:1].strip() and pane_gate.BORDER_LINE.match(lines[i])
@@ -254,14 +254,16 @@ def composer_box(lines: list[str], at: int) -> tuple[bool, int | None]:
 
 
 def footer_row(lines: list[str], at: int) -> int | None:
-    """Claude Code's mode row under the composer whose prompt row is `at`: the last mode or idle-footer
-    row past the box's closing rule, the one row that counts the shells and agents beside the turn.
-    None when either border or the row is off screen."""
+    """Claude Code's mode row under the composer whose prompt row is `at`: the last mode row past the
+    box's closing rule, else its last idle-footer row; the one row that counts the shells and agents
+    beside the turn. None when either border or the row is off screen."""
     _, closing = composer_box(lines, at)
     if closing is None:
         return None
-    return max((i for i in range(closing + 1, len(lines))
-                if MODE_ROW.match(lines[i]) or pane_gate.CLAUDE_IDLE.search(lines[i])), default=None)
+    rows = range(closing + 1, len(lines))
+    mode = max((i for i in rows if MODE_ROW.match(lines[i])), default=None)
+    return mode if mode is not None else max(
+        (i for i in rows if pane_gate.CLAUDE_IDLE.search(lines[i])), default=None)
 
 
 def running_beside_prompt(plain: str, adapter) -> str:

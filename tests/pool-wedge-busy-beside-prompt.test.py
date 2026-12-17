@@ -97,6 +97,18 @@ check("control: Codex's model row with a path naming '2 agents' is not backgroun
 bare_row = no_agents(IDLE_TEXT) + "  ◯ promotion-plan  ▰▰▰▰▰▰▱▱▱▱  3/5 · 38m29s\n"
 check("an agent row with a progress bar and no token count is background work",
       classify(bare_row), background)
+# A finished workflow's row (a full bar, no tokens moving) is not work still running.
+check("control: a full bar with no tokens moving is not background work",
+      classify(no_agents(IDLE_TEXT) + "  ◯ promotion-plan  ▰▰▰▰▰▰▰▰▰▰  5/5 · 40m1s\n"), ps.PANE_IDLE)
+# Only a row starting with a rule character is the composer's top rule, never an indented transcript row.
+check("control: an indented transcript row over the prompt is not the composer's top rule",
+      sup.running_beside_prompt("  abcdefgh\n❯ \n" + "─" * 10 + "\n  ⏵⏵ bypass permissions on · 1 shell\n",
+                                sup.pane_gate.CLAUDE), "")
+# An idle hint drawn below the mode row does not hide the mode row's counts.
+SPLIT = f"{'─' * 40}\n❯ \n{'─' * 40}\n  ⏸ plan mode on · 2 shells\n  ← for agents\n"
+check("the mode row's counts are read with an idle hint below it",
+      sup.running_beside_prompt(SPLIT, sup.pane_gate.CLAUDE), "2 shells")
+check("and the account move's safety read keeps them", _load("pool_account_move").background_work(SPLIT), "2 shells")
 
 # Controls: real idle detection is unchanged.
 check("control: status idle, nothing in the background, is idle", classify(IDLE_TEXT), ps.PANE_IDLE)
@@ -176,6 +188,15 @@ check("status idle while background agents run, owing work, asks for no card",
       run(ticking(with_state(FIX, "idle"))), [ps.NOTHING] * n)
 check("control: a truly idle pane owing work is still carded after UNDELIVERED_AFTER_S",
       run([IDLE_TEXT] * n), [ps.NOTHING] * ticks + [ps.CARD_UNDELIVERED] + [ps.NOTHING] * 2)
+# A shell that never ends (a dev server) lists as background on every tick: owing work, the seat is
+# carded after the longer threshold, never before, so an undelivered task is not hidden for good.
+BG_CARD = getattr(ps, "CARD_BACKGROUND", "card_background")
+bg_ticks = int(getattr(ps, "BACKGROUND_UNDELIVERED_AFTER_S", 3600.0) // ps.SAMPLE_PERIOD_S)
+SHELL_ONLY = with_state(no_agents(FIX), "idle")
+check("a seat owing work beside a shell that never ends is carded after BACKGROUND_UNDELIVERED_AFTER_S",
+      run([SHELL_ONLY] * (bg_ticks + 3)), [ps.NOTHING] * bg_ticks + [BG_CARD] + [ps.NOTHING] * 2)
+check("control: background work that then ends restarts the idle clock",
+      run([SHELL_ONLY] * 2 + [IDLE_TEXT] * n), [ps.NOTHING] * (2 + ticks) + [ps.CARD_UNDELIVERED] + [ps.NOTHING] * 2)
 
 # --- the card: re-read at raise time --------------------------------------------------------
 WID = "5d6e7f8091a2b3c4d5e6f708192a3b4c"
@@ -205,10 +226,10 @@ def pool():
     return w
 
 
-def card(pane):
+def card(pane, which=ps.CARD_UNDELIVERED):
     w = pool()
     m = HitlManager(HitlStore(w / "state" / "hitl" / "requirements"))
-    return wc.raise_card(w, WID, ps.CARD_UNDELIVERED, runner=Tmux(pane), routed=lambda *a: False, manager=m)
+    return wc.raise_card(w, WID, which, runner=Tmux(pane), routed=lambda *a: False, manager=m)
 
 
 check("a compacting pane with nothing beside it is not carded at raise time",
@@ -237,6 +258,10 @@ CLIPPED_PROGRESS = CLIPPED.replace("run 2 agents and 1 shell", "  ◯ promotion-
 check("control: a clipped draft holding a progress row is still carded at raise time",
       card(CLIPPED_PROGRESS).get("outcome"), "carded")
 check("an agent row under the mode row is not carded at raise time", card(bare_row).get("outcome"), "cleared")
+check("a seat listing a shell for the longer threshold is carded at raise time",
+      card(with_state(no_agents(FIX), "idle"), BG_CARD).get("outcome"), "carded")
+check("control: a seat working again is not carded for its background work",
+      card(with_state(no_agents(no_shell(FIX)), "compacting"), BG_CARD).get("outcome"), "cleared")
 
 print(f"\n{'ALL PASS' if not fails else str(len(fails)) + ' FAILURE(S)'} — a busy seat is not an undelivered one")
 for f in fails:
