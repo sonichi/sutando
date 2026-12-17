@@ -26,7 +26,8 @@ sign-in) and `drop_staging` deletes that folder's item and the folder. Neither r
 
 Secrets: the live item is read only by `_live_blob` (from `save_current` and `switch`), with
 `security find-generic-password -w`, whose stdout is a pipe to this process. Writes go through
-`security -i`, the command and the secret (hex, `-X`) on its stdin, never on any argv. A secret is never
+`security -i`, the command and the secret on its stdin, never on any argv: a printable-ASCII secret (every
+Claude Code sign-in, compact JSON) quoted as `-w "…"`, anything else as hex (`-X`), which takes twice the room. A secret is never
 written to a file, a log or an output; nothing here prints. `.credentials.json` is never read or touched.
 The access token travels only as the bearer of the profile request, to Anthropic's own API over HTTPS.
 
@@ -67,6 +68,9 @@ NOT_FOUND = 44  # security's exit code for errSecItemNotFound
 TIMEOUT_S = 20
 # `security -i` reads its stdin in 4096-byte lines; a longer line would run as two commands.
 LINE_MAX = 4000
+# What `security -i` takes inside double quotes as itself, with `\` and `"` escaped: printable ASCII.
+# Anything else (a tab, a non-ASCII letter) goes as hex.
+_QUOTABLE = re.compile(r"[\x20-\x7e]*")
 _SAFE_ATTR = re.compile(r"[^\"\\\n\r]{1,255}")
 ADOPT = "Sessions follow on their next request."
 FP_KEPT = 8
@@ -127,12 +131,20 @@ def _write(service: str, account: str, secret: str) -> None:
     """Create or replace the item, then read it back; KeychainError unless it reads back as `secret`."""
     if not (_SAFE_ATTR.fullmatch(service) and _SAFE_ATTR.fullmatch(account)):
         raise Unwritable("an item name it cannot quote")
-    line = f'add-generic-password -U -a "{account}" -s "{service}" -X {secret.encode("utf-8").hex()}\n'
+    line = f'add-generic-password -U -a "{account}" -s "{service}" {_secret_arg(secret)}\n'
     if len(line.encode("utf-8")) > LINE_MAX:
         raise Unwritable("too large to write safely")
     _security(["-i"], stdin=line)
     if _read(service, account) != secret:
         raise KeychainError("it did not read back")
+
+
+def _secret_arg(secret: str) -> str:
+    """The secret as `security -i` reads it on one line: quoted as itself when it is printable ASCII
+    (a Claude Code sign-in), which takes half the room hex does; else as hex. Neither is ever an argv."""
+    if _QUOTABLE.fullmatch(secret):
+        return '-w "' + secret.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    return f"-X {secret.encode('utf-8').hex()}"
 
 
 def _delete(service: str, account: str) -> None:

@@ -1764,9 +1764,27 @@ class SelfRunClaude(SelfRunBase):
         self.assertEqual((ok, words), (False, "bob@work.io is the account in use, so I kept it."))
         self.assertIsNotNone(self.item(acc.signins.SAVED_SERVICE, kb))
 
+    def test_a_full_size_sign_in_switches(self):
+        # V49: a Claude Code sign-in with its MCP sign-ins is about 3 KB. As hex it took twice that,
+        # past one `security -i` line, so every switch to a saved account was refused as too large.
+        self.both_saved()
+        mcp = {f"server-{n}|{n:04x}": {"serverName": f"server {n}", "accessToken": "t" * 380,
+                                        "refreshToken": "r" * 120} for n in range(5)}
+        self.sign_in(ACCT_B, OAUTH_B, other={"mcpOAuth": mcp})
+        record = json.loads(self.item(self.service))
+        self.assertGreater(len(json.dumps(record, separators=(",", ":"))) * 2, acc.signins.LINE_MAX)
+        rc, out = self.tap("Use alice@example.com · Acme", event="$card2")
+        self.assertEqual(rc, 0, out)
+        live = json.loads(self.item(self.service))
+        self.assertEqual((live["claudeAiOauth"], live["mcpOAuth"]), (OAUTH_A, mcp), "the MCP sign-ins are kept")
+        self.assertEqual(self.identity(), ACCT_A)
+        # The secret went on `security -i`'s stdin, never on an argv.
+        self.assertFalse(any(json.loads(line)[0] == "add-generic-password"
+                             for line in self.security_log.read_text().splitlines()))
+
     def test_a_sign_in_too_large_to_write_safely_changes_nothing(self):
         self.both_saved()
-        big = {"mcpOAuth": {"s": "x" * 3000}}   # the merged record would not fit one `security -i` line
+        big = {"mcpOAuth": {"s": "x" * 4500}}   # the merged record would not fit one `security -i` line
         self.sign_in(ACCT_B, OAUTH_B, other=big)
         before = self.item(self.service)
         calls = len(self.security_log.read_text().splitlines())
@@ -1973,11 +1991,18 @@ class SelfRunClaudeEdges(SelfRunBase):
 
     def test_the_size_limit_is_checked_before_security_is_asked(self):
         with self.assertRaisesRegex(self.sg.Unwritable, "too large to write safely"):
-            self.sg._write(self.service, "me", "x" * 3000)
+            self.sg._write(self.service, "me", "x" * 3950)
+        with self.assertRaisesRegex(self.sg.Unwritable, "too large to write safely"):
+            self.sg._write(self.service, "me", "é" * 1000)   # not printable ASCII: hex, twice the room
         log = self.security_log.read_text() if self.security_log.exists() else ""
         self.assertNotIn('"-i"', log)
-        self.sg._write(self.service, "me", "x" * 1900)   # just under the line: written whole
-        self.assertEqual(self.item(self.service, "me"), "x" * 1900)
+        self.sg._write(self.service, "me", "x" * 3900)   # printable ASCII just under the line: written whole
+        self.assertEqual(self.item(self.service, "me"), "x" * 3900)
+        quoted = 'q"\\ \\" $HOME `x` ;|&\''
+        self.sg._write(self.service, "me", quoted)        # quotes and backslashes survive the quoting
+        self.assertEqual(self.item(self.service, "me"), quoted)
+        self.sg._write(self.service, "me", "é" * 900)    # under the line as hex: written whole
+        self.assertEqual(self.item(self.service, "me"), "é" * 900)
 
     def test_forget_refusals(self):
         self.both_saved()
