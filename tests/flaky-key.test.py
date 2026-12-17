@@ -188,7 +188,8 @@ class Titles(unittest.TestCase):
 
     def test_a_regex_after_a_comment_or_a_condition_with_a_quoted_paren(self):
         for body in ("return /* hi */ /[}]/.test(x);", 'if (s === ")") /[}]/.test(y);',
-                     "if (/[(]/.test(s)) /[}]/.test(y);", "return `${ {x: '}'}.x }/`;"):
+                     "if (/[(]/.test(s)) /[}]/.test(y);", "return `${ {x: '}'}.x }/`;",
+                     "for await (const x of xs) /[}]/.test(x);"):
             src = f"defineSurface('s', {{\n  a: () => {{ {body} }},\n  b: run,\n}});\n"
             self.assertEqual(fk.scenario_titles(src), ["a", "b"], body)
 
@@ -225,6 +226,11 @@ class Titles(unittest.TestCase):
         self.assertEqual(fk.scenarios(nested), [("byCard", 2, "unsure-key")])
         readable = "const extra = { more: run };\ndefineSurface('s', {\n  byCard: oldFlow,\n  ...extra,\n});\n"
         self.assertEqual(fk.scenarios(readable), [("more", 0, "key"), ("byCard", 2, "key")])
+
+    def test_a_comparison_is_not_a_type_argument(self):
+        for value in ("count<3 ? makeFlow('dm') : makeFlow('room')", "count<<2", "n<=limit", "a<-1"):
+            src = f"defineSurface('s', {{\n  byCard: {value},\n  byInvoice: run,\n}});\n"
+            self.assertEqual(fk.scenarios(src), [("byCard", 1, "key"), ("byInvoice", 2, "key")], value)
 
     def test_a_typescript_generic_is_not_jsx(self):
         for generic in ("const identity = <T>(x: T) => x;", "const id = <T,>(x: T) => <div>Don't</div>;"):

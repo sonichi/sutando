@@ -140,7 +140,9 @@ def _lex(text: str, j: int, spans: Optional[dict], close: bool = False, holes: O
             continue
         m = _WORD.match(text, j)
         if m:
-            prev, word, j = m.group()[-1], m.group(), m.end()
+            if not (m.group() == "await" and word == "for"):  # `for await (...)` is still a for condition
+                prev, word = m.group()[-1], m.group()
+            j = m.end()
             continue
         if text.startswith(("++", "--"), j):
             if prev not in _REGEX_AFTER and word not in _REGEX_KEYWORDS:
@@ -348,8 +350,9 @@ def _object_keys(text: str, start: int, is_code: "Callable[[int], bool]", pairs:
                 break
         elif text[j] == "," and depth == 1:
             at_key = True
-        elif text[j] == "<" and depth == 1 and re.match(r"[\w$]", text[j - 1]):
-            typed = True
+        elif (text[j] == "<" and depth == 1 and re.match(r"[\w$]", text[j - 1])
+              and not re.match(r"[\d<=+\-!\s]", text[j + 1:j + 2])):
+            typed = True  # `make<T>(...)`; a digit, operator or space after "<" makes it a comparison
         j += 1
     if typed:
         found, unread = [(name, pos, False) for name, pos, _ in found], True
