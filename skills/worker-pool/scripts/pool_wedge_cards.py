@@ -128,8 +128,8 @@ def footer(plain: str) -> str:
     """The rows below the last prompt row, where Claude Code lists work running beside the turn.
     Rows above it are transcript, which can quote a finished one; with no prompt row, all of it."""
     lines = plain.splitlines()
-    last = max((i for i, ln in enumerate(lines) if ln.lstrip().startswith("❯")), default=None)
-    return "\n".join(lines if last is None else sup.footer_below(lines, last))
+    last = max((i for i, ln in enumerate(lines) if ln.lstrip().startswith("❯")), default=-1)
+    return "\n".join(lines[last + 1:])
 
 
 def live_owed_tasks(workspace, worker_id) -> list[str]:

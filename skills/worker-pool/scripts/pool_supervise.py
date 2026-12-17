@@ -236,11 +236,15 @@ def session_running(plain: str, adapter) -> bool:
     return False
 
 
-def footer_below(lines: list[str], at: int, adapter=None) -> list[str]:
-    """The footer under the composer whose prompt row is `at`: from its last idle-footer row on, so a
-    draft (clipped, or holding a rule) is never read as footer. No such row on screen: none."""
-    idle = (adapter or pane_gate.CLAUDE).idle_ready
-    foot = max((i for i in range(at + 1, len(lines)) if idle.search(lines[i])), default=None)
+# The row Claude Code draws under the composer: the permission mode, or a notice in its place.
+MODE_ROW = re.compile(r"^\s*(?:⏵⏵|⏸)\s")
+
+
+def footer_below(lines: list[str], at: int, adapter) -> list[str]:
+    """The footer under the composer whose prompt row is `at`: from its last mode or idle-footer row on,
+    so draft text, clipped or holding a rule, never reads as footer. No such row on screen: none."""
+    foot = max((i for i in range(at + 1, len(lines))
+                if MODE_ROW.match(lines[i]) or adapter.idle_ready.search(lines[i])), default=None)
     return [] if foot is None else lines[foot:]
 
 

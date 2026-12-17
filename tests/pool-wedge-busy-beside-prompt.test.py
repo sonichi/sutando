@@ -85,6 +85,10 @@ check("status idle with background agents only is background work",
       classify(with_state(no_shell(FIX), "idle")), background)
 check("status idle with a shell only is background work",
       classify(with_state(no_agents(FIX), "idle")), background)
+# Any permission mode's row starts the footer, not only bypass mode's.
+for row in ("⏵⏵ auto mode on · 2 shells, 1 monitor · ← 2 agents", "⏸ plan mode on · 2 shells · ← 2 agents"):
+    check(f"the footer under '{row[:12]}' is read", sup.running_beside_prompt(f"❯ \n  {row}\n", sup.pane_gate.CLAUDE),
+          "2 shells, 2 agents")
 bare_row = no_agents(IDLE_TEXT) + "  ◯ promotion-plan  ▰▰▰▰▰▰▱▱▱▱  3/5 · 38m29s\n"
 check("an agent row with a progress bar and no token count is background work",
       classify(bare_row), background)
