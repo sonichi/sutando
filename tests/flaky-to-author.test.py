@@ -395,6 +395,16 @@ class EndToEnd(unittest.TestCase):
             self.assertIn("no author can be named", err)
             self.assertFalse(any(c[:2] == ["api", "graphql"] for c in gh.calls), "no blame on a guess")
 
+    def test_a_key_behind_nested_spaced_type_arguments_names_no_author(self):
+        src = ("defineSurface('s', {\n  byCard: make <A <B <C>>, Extra>({\n    run: async (t) => {\n"
+               "      await t.check('ok', true);\n    },\n  }),\n  byInvoice: run,\n});\n")
+        for scenario in ("byCard", "byInvoice"):
+            gh = FakeGh(text=src, ranges=[(1, 1, "bob"), (2, 6, "alice-gh"), (7, 8, "bob")])
+            rc, out, err = run(["--repo", "o/r", "--test-file", "acceptance/s/page.tsx", "--scenario", scenario,
+                                "--run", RUN], gh)
+            self.assertEqual((rc, out, gh.writes), (3, "", []), scenario)
+            self.assertIn("no author can be named", err)
+
     def test_a_key_after_two_comparisons_names_its_author(self):
         src = ("defineSurface('s', {\n  first: count < limit,\n  second: total > floor,\n"
                "  checkout: run,\n});\n")

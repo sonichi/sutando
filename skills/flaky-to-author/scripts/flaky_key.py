@@ -39,8 +39,8 @@ _DECLARED = re.compile(r"\b(?:const|let|var)" + _G + r"+[A-Za-z_$][\w$]*" + _G +
 _GOES_ON = re.compile(r"[.(\[`+\-*/%<>=&|^?:,!~]|(?:in|instanceof|as|satisfies)\b")
 _COMPUTED_KEY = re.compile(r"\[" + _G + r"*(['\"])((?:\\.|(?!\1)[^\\\n])+)\1" + _G + r"*\]" + _G + r"*[:(]")
 _SPREAD = re.compile(r"\.\.\." + _G + r"*([A-Za-z_$][\w$]*)" + _G + r"*[,}]")
-_TYPE = r"(?:[\w$\s.,\[\]'\"]|[|&](?![|&]))"  # no `&&`, `||` or `?`: those are a comparison's
-_TYPE_ARGS = re.compile(r"<(?:" + _TYPE + r"|<" + _TYPE + r"*>)*>" + _G + r"*\(")  # `<A, B<C>> (`
+_TYPE_CHAR = re.compile(r"[\w$\s.,\[\]'\"]")
+_CALL_AFTER = re.compile(_G + r"*\(")
 _REGEX_AFTER = set("(,=:[!&|?{};+-*%<>~^\n")
 _CONDITIONS = {"if", "while", "for", "with"}
 _WORD = re.compile(r"[\w$]+")
@@ -419,6 +419,26 @@ def _named_object_keys(text: str, name: str, is_code: "Callable[[int], bool]", p
     return memo[name]
 
 
+def _type_args_at(text: str, j: int, memo: dict) -> bool:
+    """Whether the "<" at text[j] opens a type-argument list, nested to any depth and followed by
+    "(": `<A, B <C <D>>> (`. `&&`, `||`, `?` or any other operator make it a comparison."""
+    if j not in memo:
+        opened, k = [], j  # one pass answers every "<" it passes, so a long chain is read once
+        while k < len(text):
+            c = text[k]
+            if c == "<":
+                opened.append(k)
+            elif c == ">":
+                memo[opened.pop()] = bool(_CALL_AFTER.match(text, k + 1))
+                if not opened:
+                    break
+            elif (c in "|&" and text[k + 1:k + 2] == c) or (c not in "|&" and not _TYPE_CHAR.match(c)):
+                break
+            k += 1
+        memo.update(dict.fromkeys(opened, False))
+    return memo[j]
+
+
 def _object_keys(text: str, start: int, is_code: "Callable[[int], bool]", pairs: list,
                  memo: dict) -> "tuple[list, bool, int]":
     """(key, offset, sure) per top-level key of the object literal whose "{" is text[start],
@@ -431,6 +451,7 @@ def _object_keys(text: str, start: int, is_code: "Callable[[int], bool]", pairs:
     value (`make<A, B>`, `make <A, B>(`, `<T,>(x: T) => x`, `<T>v`) leave unreadable which commas end
     a key: then no key of the object is sure."""
     found, unread, typed, depth, j, at_key, close = [], False, False, 0, start, False, -1
+    angles = {}
     prev = "{"
     while j < len(text):
         if at_key and not text[j].isspace() and text[j:j + 2] not in ("//", "/*"):
@@ -466,7 +487,7 @@ def _object_keys(text: str, start: int, is_code: "Callable[[int], bool]", pairs:
             if prev in _REGEX_AFTER or (re.match(r"[\w$]", text[j - 1])
                                         and not re.match(r"[\d+\-!\s]", text[j + 1:j + 2])):
                 typed = True  # `<T>v` or `make<T>(...)`; a digit or operator after "<" makes it a comparison
-            elif _TYPE_ARGS.match(text, j):
+            elif _type_args_at(text, j, angles):
                 typed = True  # `make <A, B>(...)`; `count < limit, b: total > floor` has no `(` after a list
         if not c.isspace():
             prev = c

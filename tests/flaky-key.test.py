@@ -316,7 +316,8 @@ class Titles(unittest.TestCase):
     def test_spaced_type_arguments_leave_no_key_sure(self):
         for value in ("makeFlow <Context, Extra>({\n    run: () => go(),\n  })",
                       "makeFlow<\n    Context,\n    Extra,\n  >({ run })", "makeFlow < Context, Extra > ({ run })",
-                      "make <A, Phantom, B>({ run })", "make <A, Array <B> > /* c */ ({ run })"):
+                      "make <A, Phantom, B>({ run })", "make <A, Array <B> > /* c */ ({ run })",
+                      "make <A <B <C>>, Extra>({ run })", "make <A <B <C <D>>>, Extra> ({ run })"):
             src = f"defineSurface('s', {{\n  byCard: {value},\n  byInvoice: run,\n}});\n"
             self.assertEqual({kind for _, _, kind in fk.scenarios(src)}, {"unsure-key"}, value)
 
