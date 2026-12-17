@@ -115,6 +115,9 @@ def _lex(text: str, j: int, spans: Optional[dict], close: bool = False) -> int:
             end = _past_string(text, j)
         elif c == "/" and (prev in _REGEX_AFTER or word in _REGEX_KEYWORDS or (prev == ")" and after_condition)):
             end = _past_regex(text, j)
+        elif (c == "<" and prev != "<" and (prev in _REGEX_AFTER or word in _REGEX_KEYWORDS)
+              and re.match(r"[A-Za-z>]", text[j + 1:j + 2])):
+            end = _past_jsx(text, j)
         else:
             end = j
         if end != j:
@@ -125,7 +128,6 @@ def _lex(text: str, j: int, spans: Optional[dict], close: bool = False) -> int:
             j = end
             continue
         if c.isspace():
-            prev, word = ("\n", "") if c == "\n" else (prev, word)
             j += 1
             continue
         m = _WORD.match(text, j)
@@ -158,6 +160,35 @@ def _past_string(text: str, i: int) -> int:
         else:
             j += 1
     return min(j + 1, len(text))
+
+
+def _past_jsx(text: str, i: int) -> int:
+    """The index just past the JSX element starting with the "<" at text[i]. Its text children are
+    plain text (an apostrophe opens no string); attribute strings and `{...}` are lexed."""
+    depth, j, n = 0, i, len(text)
+    while j < n:
+        if text[j] == "{":
+            j = _lex(text, j + 1, None, close=True)
+        elif text[j] == "<":
+            closing, closed = text.startswith("</", j), False
+            j += 2 if closing else 1
+            while j < n and text[j] != ">":
+                if text[j] in "'\"":
+                    end = text.find(text[j], j + 1)
+                    j = n if end < 0 else end + 1
+                    continue
+                if text[j] == "{":
+                    j = _lex(text, j + 1, None, close=True)
+                    continue
+                closed = text.startswith("/>", j)
+                j += 1
+            j += 1
+            depth += -1 if closing else (0 if closed else 1)
+            if depth <= 0:
+                return min(j, n)
+        else:
+            j += 1
+    return n
 
 
 def _past_regex(text: str, i: int) -> int:
@@ -205,15 +236,16 @@ def _declared_object(text: str, name: str, at: int, is_code: "Callable[[int], bo
                      pairs: list) -> int:
     """The offset of the "{" that the `const name = {` (or let/var) declaration visible at offset
     `at` opens: the innermost one whose enclosing blocks all enclose `at` too, and of those the last
-    before `at` (else the first after it, for a hoisted reference); -1 when none is visible."""
+    before `at` (else the first after it, for a hoisted reference). -1 when none is visible or the
+    visible one is not an object literal, so its keys are never guessed from another binding."""
     def enclosing(pos: int) -> set:
         return {pair for pair in pairs if pair[0] < pos < pair[1]}
     around, best, found = enclosing(at), None, -1
-    for decl in re.finditer(rf"\b(?:const|let|var)\s+{re.escape(name)}\s*=\s*\{{", text):
+    for decl in re.finditer(rf"\b(?:const|let|var)\s+{re.escape(name)}\s*=\s*(\{{)?", text):
         d, scope = decl.start(), enclosing(decl.start())
         rank = (len(scope), d < at, d if d < at else -d)
         if is_code(d) and scope <= around and (best is None or rank > best):
-            best, found = rank, decl.end() - 1
+            best, found = rank, (decl.start(1) if decl.group(1) else -1)
     return found
 
 

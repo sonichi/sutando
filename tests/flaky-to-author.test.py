@@ -198,6 +198,9 @@ class Locate(unittest.TestCase):
         self.assertEqual((fta.locate(src, "a"), fta.locate(src, "b")), ((2, 4), (5, 5)))
         src = "const shared = { byCard: old };\ndefineSurface('s', {\n  ...shared,\n  byCard: replacement,\n});\n"
         self.assertEqual(fta.locate(src, "byCard"), (4, 4))
+        shadowed = ("const cases = { byCard: old };\nfunction f() {\n  const cases = importedCases;\n"
+                    "  defineSurface('s', cases);\n}\n")
+        self.assertIsNone(fta.locate(shadowed, "byCard"))
 
 
 class NameAuthor(unittest.TestCase):

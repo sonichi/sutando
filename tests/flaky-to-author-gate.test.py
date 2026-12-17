@@ -227,7 +227,7 @@ class Gate(unittest.TestCase):
 
     def test_a_define_surface_sibling_after_a_regex_needs_its_own_tracker(self):
         for regex in ("if (x) /[}]/.test(y);", "return /* hi */ /[}]/.test(x);",
-                      "if (/[(]/.test(s)) /[}]/.test(y);"):
+                      "if (/[(]/.test(s)) /[}]/.test(y);", "return <div>Don't wait</div>;"):
             page = (f"const cases = {{\n  byCard: {{ run: () => {{ {regex} }} }},\n"
                     "  byInvoice: run,\n};\ndefineSurface('pay', cases,);\n")
             files = {"repos/o/r/contents/acceptance/pay/page.jsx": page}

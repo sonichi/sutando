@@ -165,6 +165,19 @@ class Titles(unittest.TestCase):
             src = f"defineSurface('s', {{\n  a: () => {{ {body} }},\n  b: run,\n}});\n"
             self.assertEqual(fk.scenario_titles(src), ["a", "b"], body)
 
+    def test_jsx_text_and_a_multiline_division_hide_no_key(self):
+        for body in ("return <div>Don't wait</div>;", "return (<A x=\"'\" y={{z: '}'}}>it's {n} <>ok</></A>);",
+                     "const ratio = value\n    / (total / 100);"):
+            src = f"defineSurface('s', {{\n  a: () => {{ {body} }},\n  b: run,\n}});\n"
+            self.assertEqual(fk.scenario_titles(src), ["a", "b"], body)
+        self.assertEqual(fk.scenario_titles("defineSurface('s', {\n  a: () => i < n && n > 0,\n  b: run,\n});\n"),
+                         ["a", "b"])
+
+    def test_a_nearest_binding_that_is_not_an_object_resolves_to_nothing(self):
+        src = ("const cases = { byCard: old };\nfunction f() {\n  const cases = importedCases;\n"
+               "  defineSurface('s', cases);\n}\n")
+        self.assertEqual(fk.scenario_titles(src), [])
+
     def test_a_later_key_overrides_one_from_a_spread(self):
         src = ("const shared = { byCard: old, keep: run };\n"
                "defineSurface('s', {\n  ...shared,\n  byCard: replacement,\n});\n")
