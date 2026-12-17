@@ -6,6 +6,7 @@ revision or a repainted interaction's guard must raise, never execute.
 
 import sys
 import tempfile
+import json
 import unittest
 from unittest import mock
 from pathlib import Path
@@ -46,15 +47,120 @@ def reply_for(req, action_id="reauth", **kw):
 
 class SchemaTests(unittest.TestCase):
     def test_wire_shape(self):
-        req = make_req(title="t", device={"id": "d1", "name": "Qingyun's Air"})
+        req = make_req(title="t", device={"id": "d1", "name": "the owner's laptop"})
         w = req.to_wire()
         self.assertEqual(w["kind"], "auth")
         self.assertEqual(w["status"], "pending")
         self.assertEqual(w["revision"], 1)
         self.assertEqual(w["guard"], "screen-hash-abc")
         self.assertEqual(w["actions"][0], {"id": "reauth", "kind": "authenticate", "label": "Re-authenticate"})
-        self.assertEqual(w["device"]["name"], "Qingyun's Air")
+        self.assertEqual(w["device"]["name"], "the owner's laptop")
         self.assertEqual(WIRE_FIELD, "space.ag2.hitl")
+
+    def test_the_wire_subject_carries_only_the_card_fields(self):
+        req = make_req(subject={"tool": "Bash", "input": "ls", "options": ["a", "b"],
+                                "choices": {"a": "do a"}, "ask_id": "ask-1",
+                                "claim": {"token": "t0k", "state": "handed", "handed_at": 1.5,
+                                          "lease": {"observed_at": 1.5, "elapsed": 0.25}},
+                                "claude-local": {"stall_token": "s"}, "session": "sess",
+                                "driven_at": 2.5, "option_for_action": {"a": 1}})
+        self.assertEqual(req.to_wire()["subject"], {"tool": "Bash", "input": "ls", "options": ["a", "b"],
+                                                    "choices": {"a": "do a"}})
+        self.assertIn("claim", req.subject, "the local record keeps every field")
+
+    def test_the_wire_says_what_came_of_the_answer(self):
+        """The card's result line (owner's PM 2026-11-24: neither client showed one)."""
+        from hitl.schema import STATUS_EXPIRED, STATUS_IN_PROGRESS, STATUS_RESOLVED
+        r = make_req()
+        self.assertNotIn("outcome", r.to_wire(), "nobody answered: no result line")
+        r.chosen_action = "allow"
+        r.status = STATUS_IN_PROGRESS
+        self.assertEqual(r.to_wire()["outcome"], {"state": "running"})
+        r.subject = {**(r.subject or {}), "driven_at": 1, "driven_settled": 2}
+        r.status = STATUS_RESOLVED
+        self.assertEqual(r.to_wire()["outcome"], {"state": "done"}, "sent, and the runtime carried on")
+        r.subject.pop("driven_settled")
+        self.assertEqual(r.to_wire()["outcome"], {"state": "closed"},
+                         "sent, but nobody saw the runtime carry on: neutral, never success")
+        r.status, r.subject = STATUS_EXPIRED, {**r.subject, "driver_note": "The answer did not take.  Open the terminal to finish it."}
+        self.assertEqual(r.to_wire()["outcome"],
+                         {"state": "failed", "text": "The answer did not take. Open the terminal to finish it."})
+        r.decided_by = "policy"
+        self.assertNotIn("outcome", r.to_wire(), "a policy answer is never a card")
+
+    def test_what_the_human_submitted_is_never_the_result_line(self):
+        """`answer` holds the human's submitted payload (manager.apply_action); an expiry must not
+        publish it as if a driver had said it."""
+        from hitl.schema import STATUS_EXPIRED
+        r = make_req()
+        r.chosen_action, r.status = "allow", STATUS_EXPIRED
+        r.answer = {"note": "my token is hunter2", "text": "also private"}
+        self.assertNotIn("hunter2", json.dumps(r.to_wire()))
+        r.subject = {**(r.subject or {}), "driven_at": 1}
+        wire = r.to_wire()
+        self.assertEqual(wire["outcome"], {"state": "closed"})
+        self.assertNotIn("hunter2", json.dumps(wire))
+
+    def test_an_ordinary_answered_card_carries_no_closing_outcome(self):
+        """A card no terminal driver handles (a question, an approval, a sign-in) closes as it always
+        has: its status says how, and no `outcome` is sent. The clients show `closed` as "Closed
+        without verification", which is a driver's word, never an ordinary card's."""
+        from hitl.schema import (STATUS_CANCELLED, STATUS_EXPIRED, STATUS_IN_PROGRESS, STATUS_PENDING,
+                                 STATUS_RESOLVED)
+        r = make_req()
+        base = r.to_wire()
+        self.assertEqual(sorted(base), ["actions", "guard", "id", "kind", "message", "revision", "runtime", "status"])
+        self.assertEqual(base["status"], STATUS_PENDING)
+        r.chosen_action, r.status = "reauth", STATUS_IN_PROGRESS
+        self.assertEqual(r.to_wire(), {**base, "status": "in_progress", "outcome": {"state": "running"}})
+        for status in (STATUS_RESOLVED, STATUS_EXPIRED, STATUS_CANCELLED):
+            r.status = status
+            self.assertEqual(r.to_wire(), {**base, "status": status}, "the wire of before `outcome` existed")
+        # What the human submitted, and a driver note nobody could have written here, change nothing.
+        r.status, r.answer = STATUS_RESOLVED, {"note": "typed by the human"}
+        self.assertEqual(r.to_wire(), {**base, "status": "resolved"})
+
+    def test_every_outcome_the_wire_can_carry(self):
+        """The whole table, as the web and iOS clients read it: `state` is one of four words, `text`
+        comes only with `failed`, and nothing else is ever in `outcome`."""
+        from hitl.schema import (STATUS_CANCELLED, STATUS_EXPIRED, STATUS_IN_PROGRESS, STATUS_PENDING,
+                                 STATUS_RESOLVED)
+        driven, settled, note = {"driven_at": 1}, {"driven_at": 1, "driven_settled": 2}, {"driver_note": "It did not take."}
+        table = [
+            # status, answered, subject, decided_by -> outcome
+            (STATUS_PENDING, False, {}, None, None),
+            (STATUS_PENDING, True, driven, None, None),
+            (STATUS_IN_PROGRESS, True, {}, None, {"state": "running"}),
+            (STATUS_IN_PROGRESS, True, driven, None, {"state": "running"}),
+            (STATUS_RESOLVED, True, settled, None, {"state": "done"}),
+            (STATUS_RESOLVED, True, driven, None, {"state": "closed"}),
+            (STATUS_RESOLVED, True, {}, None, None),
+            (STATUS_RESOLVED, False, settled, None, None),
+            (STATUS_EXPIRED, True, {**driven, **note}, None, {"state": "failed", "text": "It did not take."}),
+            (STATUS_EXPIRED, True, note, None, {"state": "failed", "text": "It did not take."}),
+            (STATUS_EXPIRED, True, {**driven, "driver_note": "  "}, None, {"state": "closed"}),
+            (STATUS_EXPIRED, True, driven, None, {"state": "closed"}),
+            (STATUS_EXPIRED, True, {}, None, None),
+            (STATUS_CANCELLED, True, driven, None, {"state": "closed"}),
+            (STATUS_CANCELLED, True, {}, None, None),
+            (STATUS_RESOLVED, True, settled, "policy", None),
+        ]
+        seen = set()
+        for status, answered, subject, decided_by, want in table:
+            r = make_req(subject=dict(subject))
+            r.status, r.chosen_action, r.decided_by = status, ("reauth" if answered else None), decided_by
+            wire = r.to_wire()
+            self.assertEqual(wire.get("outcome"), want, (status, answered, subject, decided_by))
+            self.assertNotIn("driven_at", json.dumps(wire), "the driver's bookkeeping stays on the host")
+            self.assertNotIn("driver_note", json.dumps(wire))
+            seen.add((want or {}).get("state"))
+        self.assertEqual(seen, {None, "running", "done", "failed", "closed"})
+        long = make_req(subject={"driver_note": "x" * 500})
+        long.status, long.chosen_action = STATUS_EXPIRED, "reauth"
+        self.assertEqual(long.to_wire()["outcome"], {"state": "failed", "text": "x" * 200})
+
+    def test_a_subject_with_no_card_field_leaves_no_subject_on_the_wire(self):
+        self.assertNotIn("subject", make_req(subject={"claim": {"token": "t"}}).to_wire())
 
     def test_every_card_names_the_host_at_the_wire(self):
         # The auth card (detector.auth_requirement) takes its device from a caller that
@@ -125,9 +231,36 @@ class SchemaTests(unittest.TestCase):
         req.transition("resolved")  # probe cleared it, no click ever came
         self.assertTrue(req.terminal)
 
+    def test_the_third_layer_pins_a_reply_to_the_requirements_room(self):
+        """When the requirement names a room, a reply from any other room is stale."""
+        req = make_req(room="!owner-dm:ag2.space")
+        reply = reply_for(req)
+        with self.assertRaises(StaleRequirementError) as e:
+            validate_action(req, reply)
+        self.assertIn("another room", str(e.exception))
+        reply.room = "!other:ag2.space"
+        with self.assertRaises(StaleRequirementError):
+            validate_action(req, reply)
+        reply.room = "!owner-dm:ag2.space"
+        self.assertEqual(validate_action(req, reply).id, "reauth")
+        anywhere = make_req()
+        self.assertEqual(anywhere.room, "", "a requirement with no room takes a reply from anywhere")
+        self.assertEqual(validate_action(anywhere, reply_for(anywhere, room="!x:y")).id, "reauth")
+        wire = ActionReply.from_wire({"hitl_id": req.id, "expected_revision": 1, "action_id": "reauth",
+                                      "guard": req.guard, "room": "!owner-dm:ag2.space", "sender": "@chi:ag2.space"})
+        self.assertEqual((wire.room, wire.sender), ("!owner-dm:ag2.space", "@chi:ag2.space"))
+        bare = ActionReply.from_wire({"hitl_id": req.id, "expected_revision": 1, "action_id": "reauth", "guard": "g"})
+        self.assertEqual((bare.room, bare.sender), ("", ""))
+
     def test_action_reply_from_wire_rejects_garbage(self):
         with self.assertRaises(MalformedActionError):
             ActionReply.from_wire({"hitl_id": "x"})
+
+
+def _is_dir_fd(fd):
+    import os as _os
+    import stat as _stat
+    return _stat.S_ISDIR(_os.fstat(fd).st_mode)
 
 
 class ManagerTests(unittest.TestCase):
@@ -163,6 +296,54 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(action.kind, "authenticate")
         self.assertEqual(self.mgr.get(req.id).status, "in_progress")
         self.assertEqual(self.mgr.get(req.id).chosen_action, "reauth")
+
+    def test_apply_action_runs_the_patch_after_the_reload_inside_the_one_save(self):
+        """`patch(req)` runs after the reload and before the sole save, so what it sets lands
+        in the same write as the acceptance; the production save count is exactly one."""
+        req = self.mgr.create(make_req(kind="choice"))
+        saves = []
+        real = HitlStore.save
+
+        def counting(store, r, projection=None):
+            saves.append((r.id, r.status, dict(r.subject)))
+            return real(store, r, projection)
+        seen = []
+
+        def patch(r):
+            seen.append((r.status, r.chosen_action, r.revision))
+            r.subject["claude-local"] = {"effect_phase": "STOPPING", "stall_token": "t1"}
+        with mock.patch.object(HitlStore, "save", counting):
+            action = self.mgr.apply_action(reply_for(req), patch=patch)
+        self.assertEqual(action.id, "reauth")
+        self.assertEqual(seen, [("in_progress", "reauth", 2)], "the patch sees the accepted, reloaded requirement")
+        self.assertEqual(saves, [(req.id, "in_progress", {"claude-local": {"effect_phase": "STOPPING",
+                                                                            "stall_token": "t1"}})],
+                         "exactly one save, carrying the patch")
+        stored = self.mgr.get(req.id)
+        self.assertEqual((stored.status, stored.chosen_action, stored.subject["claude-local"]["effect_phase"]),
+                         ("in_progress", "reauth", "STOPPING"))
+        stale = self.mgr.create(make_req(kind="choice", guard="g2"))
+        with self.assertRaises(StaleRequirementError):
+            self.mgr.apply_action(reply_for(stale, expected_revision=9), patch=lambda r: r.subject.update(never="written"))
+        self.assertNotIn("never", self.mgr.get(stale.id).subject, "a refused action runs no patch")
+
+    def test_save_fsyncs_the_store_directory_after_the_replace_and_raises_when_it_fails(self):
+        """The record is durable, or the caller hears that it may not be."""
+        req = make_req()
+        import os as _os
+        real_fsync, real_replace = _os.fsync, _os.replace
+        order = []
+        with mock.patch.object(_os, "replace", lambda a, b: (order.append("replace"), real_replace(a, b))[1]), \
+                mock.patch.object(_os, "fsync", lambda fd: (order.append("dir" if _is_dir_fd(fd) else "file"),
+                                                            real_fsync(fd))[1]):
+            self.mgr.store.save(req)
+        self.assertEqual(order, ["file", "replace", "dir"], "file fsync, replace, then the directory fsync")
+        real = _os.fsync
+        with mock.patch.object(_os, "fsync", lambda fd: (_ for _ in ()).throw(OSError(5, "fsync failed"))
+                               if _is_dir_fd(fd) else real(fd)):
+            with self.assertRaises(OSError):
+                self.mgr.store.save(req)
+        self.assertIsNotNone(self.mgr.store.load(req.id), "the replace stood; only its durability is in doubt")
 
     def test_apply_action_stale_leaves_state_untouched(self):
         req = self.mgr.create(make_req())
@@ -275,6 +456,20 @@ class DefaultRunnerTest(unittest.TestCase):
             [sys.executable, "-c", "print('hitl-runner-probe')"])
         self.assertEqual(rc, 0)
         self.assertIn("hitl-runner-probe", out)
+
+
+class DefaultPathsTest(unittest.TestCase):
+    def test_no_workspace_resolves_through_the_repo_resolver_imported_at_the_call(self):
+        """The resolver is imported only when no workspace is given, so a vendored copy never needs it."""
+        import types
+        from hitl import manager, replies
+        ws = Path(tempfile.mkdtemp(prefix="hitl-ws-"))
+        fake = types.ModuleType("workspace_default")
+        fake.resolve_workspace = lambda *a, **kw: ws
+        with mock.patch.dict(sys.modules, {"workspace_default": fake}):
+            self.assertEqual(manager.default_store(), ws / "state" / "hitl" / "requirements")
+            self.assertEqual(replies.actions_dir(), ws / "state" / "hitl" / "actions")
+        self.assertEqual(manager.default_store(ws / "x"), ws / "x" / "state" / "hitl" / "requirements")
 
 
 if __name__ == "__main__":

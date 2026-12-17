@@ -10,6 +10,11 @@ Run: python3 tests/core-supervisor-relay.test.py
 """
 from __future__ import annotations
 
+from _helpers.hermetic_env import isolate_os_environ
+
+# Before anything reads the environment: no outer credential selector survives.
+isolate_os_environ()
+
 import importlib.util
 import io
 import json
@@ -27,6 +32,9 @@ sys.path.insert(0, os.path.join(_HERE, "..", "src"))
 _spec = importlib.util.spec_from_file_location("core_supervisor_relay", _SRC)
 _mod = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_mod)
+# These cases exercise the macOS path, which the owner turns on (notifications.macos); the
+# gate itself is pinned in macos-notifications-opt-in.test.py.
+_mod._macos_notifications_on = lambda: True
 should_escalate = _mod.should_escalate
 compose_message = _mod.compose_message
 run_cycle = _mod.run_cycle
@@ -43,7 +51,7 @@ _LIMIT = {"state": "blocked-human", "detail": "awaiting user: session-limit",
                     "/usage-credits to finish what you're working on.\n"
                     "Continuing automatically at 12:10pm · esc to cancel",
           "kind": "session-limit"}
-_LOGGED_OUT = {"state": "logged-out", "detail": "core not authenticated (needs /login)",
+_LOGGED_OUT = {"state": "logged-out", "detail": "core not authenticated (needs a sign-in)",
                "prompt": None, "kind": None}
 # The monitor's refused-turn signal (#4015): the core sits at its idle prompt and every turn
 # it is sent ends in this line. The prompt IS the line, so the remedy is chosen from it.
@@ -51,6 +59,8 @@ _REFUSED_LINE = ("You're out of usage credits. Run /usage-credits to keep using 
                  "or /model to switch models.")
 _REFUSED = {"state": "blocked-human", "detail": "awaiting user: turn-rejected",
             "prompt": _REFUSED_LINE, "kind": "turn-rejected"}
+# The no-backend remedy: no transport is named when the core recorded none.
+_GENERIC = "Open the core's terminal or the Runtime panel to answer it"
 _IDLE = {"state": "idle-ready", "detail": "ready for a task", "prompt": None, "kind": None}
 _RUNNING = {"state": "running", "detail": "actively processing", "prompt": None, "kind": None}
 _CRASHED = {"state": "crashed", "detail": "core process/session not found", "prompt": None}
@@ -62,6 +72,10 @@ _FABLE_AUTO = {"state": "blocked-known", "detail": "at known gate: fable-limit",
                "kind": "fable-limit",
                "auto_answered": {"kind": "fable-limit", "key": "Enter", "at": 1788380000.0}}
 _FABLE_AUTO_LATER = dict(_IDLE, auto_answered=_FABLE_AUTO["auto_answered"])
+# A seat's monitor switched a turn refused at the Fable limit (typed `/model opus`).
+_FABLE_REFUSED_AUTO = dict(_IDLE, seat="Pro-fast",
+                           auto_answered={"kind": "fable-limit-refused", "key": ["/model opus", "Enter"],
+                                          "at": 1788400000.0})
 _PRESS_ENTER_AUTO = dict(_RUNNING, auto_answered={"kind": "press-enter", "key": "Enter", "at": 1.0})
 
 
@@ -163,6 +177,19 @@ class TestShouldEscalate(unittest.TestCase):
 
 
 class TestComposeMessage(unittest.TestCase):
+    def test_a_refused_turn_switch_names_the_worker_and_the_switch(self):
+        self.assertTrue(should_escalate(_FABLE_REFUSED_AUTO, None)[0])
+        msg = compose_message(dict(_FABLE_REFUSED_AUTO, seat="sutando-worker-d2571c90"))
+        self.assertIn("worker sutando-worker-d2571c90", msg)
+        self.assertIn("/model opus", msg)
+        self.assertNotIn("Agent needs you", msg)
+        self.assertIn("the core", compose_message({k: v for k, v in _FABLE_REFUSED_AUTO.items() if k != "seat"}))
+
+    def test_a_refused_turn_switch_says_what_was_typed_not_that_it_took(self):
+        msg = compose_message(_FABLE_REFUSED_AUTO)
+        self.assertIn("not checked", msg)
+        self.assertNotIn("runs on Opus", msg)
+
     def test_fable_auto_answer_says_what_was_pressed_not_needs_you(self):
         msg = compose_message(_FABLE_AUTO)
         self.assertIn("Fable weekly limit", msg)
@@ -225,17 +252,47 @@ class TestComposeMessage(unittest.TestCase):
         self.assertIn("not authenticated", m)
         self.assertTrue(m.endswith("resolve this."))
 
-    # Login-class states (sonichi#2397): the remedy is a GUI /login on the host —
-    # "reply here or open the app" prescribes actions that cannot clear them.
-    def test_logged_out_names_gui_login_remedy(self):
-        m = compose_message(_LOGGED_OUT)
-        self.assertIn("GUI /login", m)
-        self.assertNotIn("reply here or open the app", m)
+    # Login-class states (sonichi#2397): the relay sends only where no card shows the block, so
+    # every surface, s.space included, names the sign-in on the host and no card.
+    _NO_CARD = ("", "telegram", "discord", "macos")
+    _ALL = ("ag2space",) + _NO_CARD
+    _UNFOCUSED = {"state": "blocked-human", "detail": "awaiting user: fable-limit-unfocused",
+                  "prompt": "You've reached your Fable limit\n❯ Continue with Fable 5.1",
+                  "kind": "fable-limit-unfocused"}
+    _UNKNOWN_GATE = {"state": "blocked-human", "detail": "awaiting user: unknown",
+                     "prompt": "Something the CLI asks that no classifier knows", "kind": "unknown"}
 
-    def test_login_prompt_names_gui_login_remedy(self):
-        m = compose_message(_LOGIN)
-        self.assertIn("GUI /login", m)
-        self.assertNotIn("reply here or open the app", m)
+    def test_every_surface_names_the_sign_in_on_the_host(self):
+        for sig in (_LOGGED_OUT, _LOGIN):
+            for surface in self._ALL:
+                with self.subTest(sig=sig["state"], surface=surface), _no_backend():
+                    m = compose_message(sig, surface=surface)
+                    self.assertNotIn("its card", m)
+                    self.assertIn("run /login in the core terminal (the Runtime panel)", m)
+                    self.assertNotIn("reply here or open the app", m)
+
+    def test_the_limit_notice_names_no_card(self):
+        for surface in self._ALL:
+            with self.subTest(surface=surface):
+                m = compose_message(_LIMIT, surface=surface)
+                self.assertNotIn("its card", m)
+                self.assertIn("from the Runtime panel", m)
+                self.assertIn("switch it to another model or runtime", m)
+
+    def test_the_fable_notice_names_no_card(self):
+        for surface in self._ALL:
+            with self.subTest(surface=surface):
+                m = compose_message(self._UNFOCUSED, surface=surface)
+                self.assertNotIn("its card", m)
+                self.assertIn("Pick the switch, or restart the core, in the Runtime panel", m)
+
+    def test_the_terminal_notice_names_no_card_on_any_surface(self):
+        with _no_backend():
+            for surface in self._ALL:
+                with self.subTest(surface=surface):
+                    m = compose_message(self._UNKNOWN_GATE, surface=surface)
+                    self.assertNotIn("its card", m)
+                    self.assertIn("answer it", m)
 
     def test_session_limit_escalates(self):
         self.assertTrue(should_escalate(_LIMIT, None)[0])
@@ -243,7 +300,8 @@ class TestComposeMessage(unittest.TestCase):
     def test_session_limit_names_the_reset_time_not_login(self):
         m = compose_message(_LIMIT)
         self.assertIn("resumes on its own at 12:10pm", m)
-        self.assertIn("/usage-credits", m)
+        self.assertIn("switch it to another model or runtime", m)
+        self.assertNotIn("/usage-credits", m)
         # The owner named this third route (2026-09-02): the limit is per
         # subscription, so signing in under another one is often the fastest.
         self.assertIn("different subscription", m)
@@ -256,25 +314,41 @@ class TestComposeMessage(unittest.TestCase):
         self.assertIn("when the limit window resets", m)
         self.assertNotIn("/login", m)
 
+    def test_usage_limit_banner_names_the_reset_date_not_login(self):
+        sig = {"state": "blocked-human", "detail": "awaiting user: usage-limit", "kind": "usage-limit",
+               "prompt": "⚠ Usage limit reached · limit resets Oct 13 at 11pm\n"
+                         "Continuing automatically at Oct 13 at 11pm · esc to cancel"}
+        self.assertTrue(should_escalate(sig, None)[0])
+        m = compose_message(sig)
+        self.assertIn("resumes on its own at Oct 13 at 11pm", m)
+        self.assertNotIn("/login", m)
+
+    def test_a_turn_refused_at_the_hour_window_gets_the_limit_remedy(self):
+        sig = dict(_REFUSED, prompt="You've hit your 5-hour limit · resets 8:50pm (Australia/Sydney)")
+        self.assertTrue(_mod._is_refused_limit(sig))
+        self.assertFalse(_mod._is_login_class(sig))
+
     def test_turn_rejected_escalates(self):
         self.assertTrue(should_escalate(_REFUSED, None)[0])
 
     def test_turn_rejected_says_every_turn_is_refused_and_names_the_line(self):
         m = compose_message(_REFUSED)
         self.assertIn("refuses every turn", m)
-        self.assertIn("out of usage credits", m)
-        # A credit line gets the limit remedy, never the login one.
-        self.assertIn("/usage-credits", m)
+        # A credit line gets the limit remedy, never the login one, and its own words, which
+        # name a purchase, are not echoed (a client that must hide purchases shows the rest).
+        self.assertNotIn("credit", m)
         self.assertIn("not a login problem", m)
-        self.assertNotIn("GUI /login", m)
+        self.assertNotIn("tap Sign in", m)
         self.assertNotIn("restart.sh", m)
 
     def test_turn_rejected_login_line_names_gui_login_remedy(self):
         sig = dict(_REFUSED, prompt="OAuth access token has expired · Please run /login")
-        m = compose_message(sig)
+        with _no_backend():
+            m = compose_message(sig, surface="ag2space")
         self.assertIn("refuses every turn", m)
         self.assertIn("OAuth access token has expired", m)
-        self.assertIn("GUI /login", m)
+        self.assertIn("run /login in the core terminal", m)
+        self.assertNotIn("its card", m)
         self.assertNotIn("usage limit", m)
 
     def test_turn_rejected_unknown_line_falls_back_to_the_terminal(self):
@@ -282,71 +356,20 @@ class TestComposeMessage(unittest.TestCase):
         with _no_backend():
             m = compose_message(sig)
         self.assertIn("refuses every turn", m)
-        self.assertIn("where the core is running", m)
+        self.assertIn(_GENERIC, m)
 
     _PICKER = "Select model\n  1. Opus\n❯ 2. Sonnet\n  3. Haiku\n  Enter to confirm · Esc to cancel"
-    _YESNO = "Allow Bash(rm -rf build)?\n❯ 1. Yes\n  2. No\n  Esc to cancel"
 
-    def test_a_selection_or_permission_gate_names_the_choice_card_first_on_ag2space(self):
-        """A numbered picker or a permission dialog is projected to the owner's AG2 Space DM
-        as a HITL card whose buttons type the answer; the notice says so before the
-        terminal. A typed reply still cannot answer it."""
-        for kind, prompt in (("selection", self._PICKER), ("permission", self._YESNO)):
-            sig = {"state": "blocked-human", "detail": f"awaiting user: {kind}", "prompt": prompt, "kind": kind}
-            with _no_backend():
-                m = compose_message(sig, surface="ag2space")
-            self.assertIn("choice card in our DM", m, kind)
-            self.assertLess(m.index("choice card"), m.index("where the core is running"), kind)
-            self.assertIn("A typed chat reply can't answer it", m)
-        sig = {"state": "blocked-human", "detail": "awaiting user: unknown", "prompt": "??", "kind": "unknown"}
-        with _no_backend():
-            self.assertNotIn("choice card", compose_message(sig, surface="ag2space"))
-
-    def test_the_choice_card_is_named_only_where_a_card_with_buttons_exists(self):
-        """No card on discord/slack/telegram or macOS-only; a trust/bypass/limit dialog and an
-        unparseable prompt get the button-less card, so the notice names the terminal instead."""
-        base = {"state": "blocked-human", "detail": "awaiting user: selection", "kind": "selection"}
-        for surface in ("discord", "slack", "telegram", ""):
-            with _no_backend():
-                m = compose_message({**base, "prompt": self._PICKER}, surface=surface)
-            self.assertNotIn("choice card", m, surface or "macos-only")
-            self.assertIn("answer it where the core is running", m, surface or "macos-only")
-        never = ("Do you trust the files in this folder?\n❯ 1. Yes, proceed\n  2. No, exit",
-                 "Bypass Permissions mode\n❯ 1. Yes, I accept\n  2. No",
-                 "You've hit your weekly limit\n❯ 1. Switch to Opus and continue\n  2. Stop")
-        for prompt in never:
-            with _no_backend():
-                m = compose_message({**base, "prompt": prompt}, surface="ag2space")
-            self.assertNotIn("choice card", m, prompt.splitlines()[0])
-            self.assertIn("answer it where the core is running", m)
-        with _no_backend():
-            m = compose_message({**base, "prompt": "pick one"}, surface="ag2space")
-        self.assertNotIn("choice card", m, "no numbered options: no buttons")
-        # A permission gate keyed on a Yes/No pair is a card on a configured homeserver bridge too.
-        with _no_backend():
-            m = compose_message({**base, "kind": "permission", "prompt": self._YESNO}, surface="dev-ag2space")
-        self.assertIn("choice card", m)
-
-    def test_a_card_lookup_failure_falls_back_to_the_terminal_wording(self):
+    def test_the_text_no_longer_names_a_choice_card(self):
+        """Where a card shows the block the relay sends nothing; anywhere it still sends, no
+        card is there to name."""
         sig = {"state": "blocked-human", "detail": "awaiting user: selection", "prompt": self._PICKER,
                "kind": "selection"}
-        with _no_backend(), patch.dict(sys.modules, {"hitl": None, "hitl.tui_gate": None}):
-            m = compose_message(sig, surface="ag2space")
-        self.assertNotIn("choice card", m)
-        self.assertIn("answer it where the core is running", m)
-        # Run as a script, src/ is not on sys.path yet: the lookup puts it there itself.
-        src = os.path.dirname(os.path.abspath(_SRC))
-        with patch.object(sys, "path", [p for p in sys.path if os.path.abspath(p) != src]):
-            self.assertTrue(_mod._card_projected(sig, "ag2space"))
-
-    def test_run_cycle_hands_the_delivery_surface_to_the_composer(self):
-        sig = {"state": "blocked-human", "detail": "awaiting user: selection", "prompt": self._PICKER,
-               "kind": "selection"}
-        with _no_backend():
-            on_space = run_cycle(sig, "", macos=False, source="ag2space", channel="!r:x", dry_run=True)
-            on_discord = run_cycle(sig, "", macos=False, source="discord", channel="1", dry_run=True)
-        self.assertIn("choice card", on_space)
-        self.assertNotIn("choice card", on_discord)
+        for surface in ("ag2space", "discord", ""):
+            with _no_backend():
+                m = compose_message(sig, surface=surface)
+            self.assertNotIn("choice card", m, surface)
+            self.assertIn(_GENERIC, m, surface)
 
     def test_non_login_blocker_names_the_cli_terminal(self):
         """A `blocked-human` prompt waits on the core's stdin. Neither a chat reply
@@ -357,7 +380,7 @@ class TestComposeMessage(unittest.TestCase):
             m = compose_message(sig)
         # FALLBACK shape: with no derivable backend (embedded core, unreadable .alive)
         # the remedy must still not invent a transport name.
-        self.assertIn("where the core is running", m)
+        self.assertIn(_GENERIC, m)
         self.assertNotIn("tmux", m)
         self.assertNotIn("sutando-core", m)
         self.assertNotIn("reply here", m)
@@ -373,7 +396,7 @@ class TestComposeMessage(unittest.TestCase):
             m = compose_message(sig)
         self.assertIn("/tmp/probe-tmux.sock", m)
         self.assertIn("terminal", m)
-        self.assertNotIn("where the core is running", m,
+        self.assertNotIn(_GENERIC, m,
                          "the derived form must REPLACE the vague one, not append to it")
 
     def test_derivation_failure_is_fail_open_not_fatal(self):
@@ -383,7 +406,7 @@ class TestComposeMessage(unittest.TestCase):
                "prompt": "pick one", "kind": "selection"}
         with _backend_raises():
             m = compose_message(sig)
-        self.assertIn("where the core is running", m)
+        self.assertIn(_GENERIC, m)
 
     def test_truncates_long_prompt(self):
         """The prompt echo is bounded, the remedy is not, and the bound must hold
@@ -403,7 +426,7 @@ class TestComposeMessage(unittest.TestCase):
     def test_kind_appended_when_not_in_detail(self):
         sig = {"state": "blocked-human", "detail": "the core is waiting",
                "prompt": "pick one", "kind": "selection"}
-        self.assertIn("(selection)", compose_message(sig))
+        self.assertIn("(the core is waiting, selection)", compose_message(sig))
 
 
 class TestRunCycleAndCli(unittest.TestCase):
@@ -509,22 +532,31 @@ class TestRunCycleAndCli(unittest.TestCase):
         msg = run_cycle(_LOGIN, "", macos=False)
         self.assertIsNotNone(msg)
 
-    def test_run_cycle_dispatches_to_both_surfaces(self):
-        # Verify the dispatch call-sites (macOS + channel) fire without invoking the
-        # real external I/O — the adapters themselves are best-effort side effects.
+    def _dispatch(self, channel_ok):
         calls = []
         orig_m, orig_c = _mod._macos_notify, _mod._channel_notify
-        _mod._macos_notify = lambda m: calls.append(("macos", m))
-        _mod._channel_notify = lambda m, s, c: calls.append(("chan", s, c))
+        _mod._macos_notify = lambda m: calls.append(("macos", m)) or True
+        _mod._channel_notify = lambda m, s, c, **kw: calls.append(("chan", s, c, kw)) or channel_ok
         try:
             with tempfile.TemporaryDirectory() as td:
                 run_cycle(_LOGIN, os.path.join(td, "s.state"),
                           macos=True, source="discord", channel="123")
         finally:
             _mod._macos_notify, _mod._channel_notify = orig_m, orig_c
-        kinds = [c[0] for c in calls]
-        self.assertIn("macos", kinds)
-        self.assertIn("chan", kinds)
+        return calls
+
+    def test_a_landed_channel_send_pops_no_macos_notification(self):
+        # The app notifies for the DM message itself; a second pop-up cannot open it.
+        calls = self._dispatch(channel_ok=True)
+        self.assertEqual([c[0] for c in calls], ["chan"])
+        tag = calls[0][3]["extra"][_mod.ALERT_FIELD]
+        self.assertEqual(tag["agent"], f"core@{_mod._core_host_label()}")
+        self.assertEqual(tag["state"], _LOGIN.get("state"))
+        # A client that hides purchases (iOS) still shows a card that has another way out.
+        self.assertIs(tag["has_non_purchase_actions"], True)
+
+    def test_a_failed_channel_send_falls_back_to_macos(self):
+        self.assertEqual([c[0] for c in self._dispatch(channel_ok=False)], ["chan", "macos"])
 
     def test_failed_channel_send_does_not_debounce(self):
         # #2101 review (High): when a channel is selected but its send FAILS, the
@@ -532,7 +564,7 @@ class TestRunCycleAndCli(unittest.TestCase):
         # instead of being silently marked as already-notified.
         orig_m, orig_c = _mod._macos_notify, _mod._channel_notify
         _mod._macos_notify = lambda m: None
-        _mod._channel_notify = lambda m, s, c: False   # selected channel send fails
+        _mod._channel_notify = lambda m, s, c, **kw: False   # selected channel send fails
         try:
             with tempfile.TemporaryDirectory() as td:
                 sf = os.path.join(td, "s.state")
@@ -551,7 +583,7 @@ class TestRunCycleAndCli(unittest.TestCase):
         # Complement: a channel send that LANDS persists the hash → suppressed next cycle.
         orig_m, orig_c = _mod._macos_notify, _mod._channel_notify
         _mod._macos_notify = lambda m: None
-        _mod._channel_notify = lambda m, s, c: True    # selected channel send lands
+        _mod._channel_notify = lambda m, s, c, **kw: True    # selected channel send lands
         try:
             with tempfile.TemporaryDirectory() as td:
                 sf = os.path.join(td, "s.state")
@@ -571,7 +603,7 @@ class TestRunCycleAndCli(unittest.TestCase):
         # escalation routes there.
         calls = []
         orig_c = _mod._channel_notify
-        _mod._channel_notify = lambda m, s, c: calls.append((s, c))
+        _mod._channel_notify = lambda m, s, c, **kw: calls.append((s, c))
         try:
             with tempfile.TemporaryDirectory() as td:
                 sig = os.path.join(td, "core-supervisor.json")
@@ -1037,8 +1069,103 @@ class TestTargetIsRunnable(unittest.TestCase):
     def test_no_backend_still_degrades_to_generic_phrasing(self):
         with _no_backend():
             msg = compose_message(_HUNG)
-        self.assertIn("where the core is running", msg)
+        self.assertIn(_GENERIC, msg)
         self.assertNotIn("tmux -S", msg)
+
+
+class TestSeatNotices(unittest.TestCase):
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d)
+        self.core = os.path.join(self.d, "core-supervisor.json")
+        self.state = os.path.join(self.d, "relay.state")
+        with open(self.core, "w") as f:
+            json.dump(_IDLE, f)
+
+    def _seat(self, name, signal):
+        with open(os.path.join(self.d, f"core-supervisor.{name}.json"), "w") as f:
+            json.dump(signal, f)
+
+    def _run(self, *extra):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            main(["--signal", self.core, "--state-file", self.state, "--no-macos", *extra])
+        return out.getvalue()
+
+    def test_a_seat_soft_notice_is_relayed_once_under_its_own_state(self):
+        # Debounce saves only on a confirmed delivery, so --no-macos is dropped here.
+        self._seat("sutando-worker-ab", _FABLE_REFUSED_AUTO)
+        sent = []
+        orig = _mod._macos_notify
+        _mod._macos_notify = lambda m: sent.append(m) or True
+        try:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                main(["--signal", self.core, "--state-file", self.state])
+            first = out.getvalue()
+            second = self._run()
+        finally:
+            _mod._macos_notify = orig
+        self.assertIn("worker Pro-fast", first)
+        self.assertNotIn("worker Pro-fast", second)
+        self.assertTrue(os.path.exists(self.state + ".sutando-worker-ab"))
+
+    def test_a_failed_switch_retyped_each_cooldown_is_one_notice_per_episode(self):
+        aa = _FABLE_REFUSED_AUTO["auto_answered"]
+        t0 = aa["at"]
+        sent = []
+        orig = _mod._macos_notify
+        _mod._macos_notify = lambda m: sent.append(m) or True
+        try:
+            for at, episode in ((t0, t0), (t0 + 605, t0), (t0 + 1210, t0), (t0 + 90000, t0 + 90000)):
+                self._seat("sutando-worker-ab", dict(_FABLE_REFUSED_AUTO,
+                                                     auto_answered=dict(aa, at=at, episode=episode)))
+                with contextlib.redirect_stdout(io.StringIO()):
+                    main(["--signal", self.core, "--state-file", self.state])
+        finally:
+            _mod._macos_notify = orig
+        # Three re-types of one failed switch are one notice; a later episode is a new one.
+        self.assertEqual(len(sent), 2)
+
+    def test_a_seat_hard_gate_is_left_to_its_own_card(self):
+        self._seat("sutando-worker-ab", _LOGIN)
+        self.assertNotIn("sutando-worker-ab", self._run())
+
+    def test_no_seats_skips_them(self):
+        self._seat("sutando-worker-ab", _FABLE_REFUSED_AUTO)
+        self.assertNotIn("Pro-fast", self._run("--no-seats"))
+
+    def test_a_sibling_that_names_no_seat_is_not_a_seat(self):
+        self._seat("sutando-worker-ab", {k: v for k, v in _FABLE_REFUSED_AUTO.items() if k != "seat"})
+        self.assertEqual(_mod.relay_seat_notices(self.core, self.state, dry_run=True), [])
+
+    def test_a_seat_signal_given_as_signal_does_not_scan_siblings(self):
+        self._seat("sutando-worker-ab", _FABLE_REFUSED_AUTO)
+        self._seat("sutando-worker-cd", _FABLE_REFUSED_AUTO)
+        self.assertEqual(_mod.relay_seat_notices(
+            os.path.join(self.d, "core-supervisor.sutando-worker-ab.json"), self.state, dry_run=True), [])
+
+    def test_an_unreadable_seat_signal_is_skipped_not_fatal(self):
+        # A seat's own file can be mid-write (truncated/invalid JSON) when a sibling
+        # scan lands on it; that seat is silently skipped, not a crash for every seat.
+        with open(os.path.join(self.d, "core-supervisor.sutando-worker-bad.json"), "w") as f:
+            f.write("{not json")
+        self._seat("sutando-worker-ab", _FABLE_REFUSED_AUTO)
+        out = _mod.relay_seat_notices(self.core, self.state, dry_run=True)
+        self.assertEqual(len(out), 1)
+        self.assertIn("Pro-fast", out[0])
+
+    def test_an_unopenable_seat_signal_is_skipped_not_fatal(self):
+        # Permission denied on open() raises OSError, not ValueError -- the other
+        # half of the except tuple.
+        self._seat("sutando-worker-ab", _FABLE_REFUSED_AUTO)
+        locked = os.path.join(self.d, "core-supervisor.sutando-worker-locked.json")
+        self._seat("sutando-worker-locked", _FABLE_REFUSED_AUTO)
+        os.chmod(locked, 0)
+        self.addCleanup(os.chmod, locked, 0o644)
+        out = _mod.relay_seat_notices(self.core, self.state, dry_run=True)
+        self.assertEqual(len(out), 1)
+        self.assertIn("Pro-fast", out[0])
 
 
 class TestProgressRouteDelegation(unittest.TestCase):
@@ -1075,7 +1202,7 @@ class TestProgressRouteDelegation(unittest.TestCase):
     def test_explicit_no_route_target_degrades_to_macos_only(self):
         calls = []
         orig_c = _mod._channel_notify
-        _mod._channel_notify = lambda m, s, c: calls.append((s, c)) or True
+        _mod._channel_notify = lambda m, s, c, **kw: calls.append((s, c)) or True
         try:
             with tempfile.TemporaryDirectory() as td:
                 sig = os.path.join(td, "core-supervisor.json")
@@ -1155,7 +1282,7 @@ class TestDebounceNeedsAConfirmedDelivery(unittest.TestCase):
             argv.append("--no-macos")
         calls = []
         with patch.object(_mod, "_macos_notify", lambda m: calls.append("macos") or macos_ok), \
-                patch.object(_mod, "_channel_notify", lambda m, s, c: calls.append("chan") or channel_ok), \
+                patch.object(_mod, "_channel_notify", lambda m, s, c, **kw: calls.append("chan") or channel_ok), \
                 contextlib.redirect_stdout(io.StringIO()) as out, \
                 contextlib.redirect_stderr(io.StringIO()):
             rc = main(argv)
@@ -1189,7 +1316,7 @@ class TestDebounceNeedsAConfirmedDelivery(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             sf = os.path.join(td, "s.state")
             with patch.object(_mod, "_macos_notify", lambda m: True), \
-                    patch.object(_mod, "_channel_notify", lambda m, s, c: False):
+                    patch.object(_mod, "_channel_notify", lambda m, s, c, **kw: False):
                 run_cycle(_LOGIN, sf, macos=True, source="discord", channel="42")
             self.assertFalse(os.path.exists(sf))
 
@@ -1268,6 +1395,61 @@ class TestMacosNotifyAdapter(unittest.TestCase):
                           side_effect=_sp.TimeoutExpired("osascript", 8)):
             self.assertIs(self._notify(), False)
             self._assert_undelivered_and_retries()
+
+
+class TestMacosNotifyScript(unittest.TestCase):
+    MESSAGES = (
+        "⚠️ Agent needs you — 確認",
+        '"quoted" \\path\nsecond line',
+        'end run\nerror "must remain data"\non run argv',
+        '-e -- controls\r\t\b\f',
+    )
+
+    def _command(self, message):
+        with patch.object(_mod.subprocess, "run") as run:
+            run.return_value.returncode = 0
+            self.assertTrue(_mod._macos_notify(message))
+        return run.call_args.args[0]
+
+    def test_text_is_passed_as_arguments_to_one_static_script(self):
+        scripts = set()
+        for message in self.MESSAGES:
+            with self.subTest(message=message):
+                command = self._command(message)
+                scripts.add(command[2])
+                self.assertEqual(command[:2], ["osascript", "-e"])
+                self.assertEqual(command[3:], ["--", message, "Sutando · Agent Shepherd"])
+        self.assertEqual(len(scripts), 1)
+
+    @unittest.skipUnless(sys.platform == "darwin", "requires macOS AppleScript")
+    def test_production_script_compiles_without_sending_a_notification(self):
+        import subprocess
+        command = self._command(self.MESSAGES[0])
+        with tempfile.TemporaryDirectory() as td:
+            result = subprocess.run(
+                ["/usr/bin/osacompile", "-o", os.path.join(td, "notify.scpt")],
+                input=command[2], text=True, capture_output=True, timeout=8,
+            )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    @unittest.skipUnless(sys.platform == "darwin", "requires macOS AppleScript")
+    def test_actual_handler_round_trips_arguments_without_notifying(self):
+        import re
+        import subprocess
+        for message in self.MESSAGES:
+            with self.subTest(message=message):
+                command = self._command(message)
+                script, count = re.subn(
+                    r"(?m)^\s*display notification [^\n]+$",
+                    "return item 1 of argv", command[2],
+                )
+                self.assertEqual(count, 1)
+                result = subprocess.run(
+                    ["/usr/bin/osascript", *command[1:2], script, *command[3:]],
+                    capture_output=True, timeout=8,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, message.encode("utf-8") + b"\n")
 
 
 class TestUndeliveredLogThrottle(unittest.TestCase):

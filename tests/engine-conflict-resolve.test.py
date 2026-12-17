@@ -9,6 +9,11 @@ workspace symlink, ENGINE_UPDATE_PENDING.json in the updater's own shape.
 """
 from __future__ import annotations
 
+from _helpers.hermetic_env import isolate_os_environ, isolated_child_env
+
+# Before anything reads the environment: no outer credential selector survives.
+isolate_os_environ()
+
 import json
 import os
 import shutil
@@ -31,7 +36,7 @@ FIXTURE_IDENT = {
 
 
 def git(repo, *args, check=True):
-    env = dict(os.environ)
+    env = isolated_child_env()
     env.update(FIXTURE_IDENT)
     proc = subprocess.run(["git", "-C", str(repo)] + list(args),
                           capture_output=True, text=True, env=env)
@@ -41,6 +46,7 @@ def git(repo, *args, check=True):
 
 
 def run_script(name, *args, env=None):
+    env = env if env is not None else isolated_child_env()
     return subprocess.run([sys.executable, str(SCRIPTS / name)] + list(args),
                           capture_output=True, text=True, env=env)
 
@@ -345,7 +351,7 @@ class TestGitResolution(unittest.TestCase):
         self.assertTrue(self.real_git)
 
     def sanitized_env(self, **extra):
-        env = dict(os.environ)
+        env = isolated_child_env()
         env["PATH"] = ""
         env.pop("ENGINE_CONFLICT_GIT", None)
         env.update(extra)
@@ -455,14 +461,14 @@ class TestProposalDelivery(unittest.TestCase):
             "    return (%d, {})" % (str(self.record), status))
         (d / "_gateway.py").write_text(
             "import json\n"
-            "def gateway():\n"
+            "def gateway(room_id=None):\n"
             "    return ('http://stub.local', {'Authorization': 'Bearer x'})\n"
             "def http_json(method, url, headers, payload):\n"
             "    %s\n" % body)
         return d
 
     def deliver(self, *args, env_room=None):
-        env = dict(os.environ)
+        env = isolated_child_env()
         env["PATH"] = ""  # no osascript: notification tier degrades cleanly
         env["SUTANDO_HOST_LABEL"] = "testhost"
         env.pop("ENGINE_CONFLICT_NOTIFY_ROOM", None)
@@ -489,6 +495,17 @@ class TestProposalDelivery(unittest.TestCase):
         dms = list((self.ws / "results").glob("proactive-*.txt"))
         self.assertEqual(len(dms), 1, "ask-owner queues the owner's DM once")
         self.assertTrue(any("recorded:" in line for line in out["ask"]), out)
+
+    def test_a_proposal_naming_flaky_files_still_reaches_the_owner(self):
+        # ask-owner refuses a flaky-test question; a conflict in flaky-named files is not one.
+        self.msg.write_text("merged_sha abc123\nskills/flaky-to-author/scripts/flaky-to-author.py: hand-merged\n"
+                            "tests/flaky-to-author.test.py: kept both\n"
+                            "skills/flaky-to-author/scripts/flaky_key.py: theirs\n")
+        d = self.deliver("--room-ops-dir", str(self.stub_room_ops()))
+        self.assertEqual(d.returncode, 0, d.stdout + d.stderr)
+        self.assertEqual(out_json(d)["status"], "fallback")
+        [held] = self.held()
+        self.assertIn("skills/flaky-to-author/scripts/flaky-to-author.py", held["question"]["context"])
 
     def test_post_failure_always_reaches_the_fallback(self):
         for n, (kwargs, want_reason) in enumerate((({"status": 500}, "http-500"),

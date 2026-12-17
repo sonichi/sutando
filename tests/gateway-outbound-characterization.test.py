@@ -16,6 +16,11 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from _helpers.hermetic_env import isolate_os_environ  # noqa: E402
+
+# Before anything below reads the environment: no outer credential selector survives.
+isolate_os_environ()
+
 _REPO = Path(__file__).resolve().parent.parent
 _PKG = _REPO / "packages" / "ag2-sparrow"
 if str(_PKG) not in sys.path:
@@ -53,10 +58,12 @@ class _Base(unittest.TestCase):
         def request(method, path, payload=None, **_kwargs):
             if (method, path) == ("GET", "/v1/agents"):
                 return {"agents": [{
-                    "id": "agent-test",
+                    "id": "@agent-test:example.test",
                     "owner": "@owner:example.test",
                     "owner_dm_room": "!owner:example.test",
                 }]}
+            if (method, path) == ("POST", "/v1/room") and (payload or {}).get("op") == "members":
+                return {"members": [{"user_id": "@agent-test:example.test"}, {"user_id": "@owner:example.test"}]}
             if (method, path) == ("POST", "/v1/room"):
                 self.room_posts.append(payload)
                 return {"ok": True, "event_id": "$owner-review"}
@@ -64,7 +71,7 @@ class _Base(unittest.TestCase):
             return {"ok": True}
 
         gw._req = request
-        gw._reenroll_identity = lambda: "agent-test"
+        gw._reenroll_identity = lambda: "@agent-test:example.test"
         gw._delivery_tid = lambda tid: tid
         gw._broker_tid = lambda tid: tid
         gw._log = lambda m: None
@@ -146,6 +153,7 @@ class MarkerHandling(_Base):
         without honouring the marker in the shared room."""
         f = gw.RESULTS_DIR / f"{TID}.txt"
         f.write_text("[channel: C123ABC]\nthe reply")
+        gw._mark_accepted(TID, gw._gateway_owner())  # accepted by this bridge; its task file is gone since
         gw._post_ready_results({TID})
         self.assertEqual(len(self.posted), 1)
         self.assertNotIn("[channel: C123ABC]", self.posted[0][2]["body"])

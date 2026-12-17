@@ -180,6 +180,51 @@ def test_voice_channel_defaults_to_discord():
     _with_state({"channel": "voice", "ts": 1779339000}, run)
 
 
+def test_sspace_voice_call_routes_to_ag2space():
+    """#6798: after an s.space voice call the record's channel is the gateway's
+    `matrixrtc-voice` source. It is the ag2space bridge's surface, so the
+    proactive message goes to the owner's s.space DM, never to Discord."""
+    from proactive_routing import claims_unless_routed_elsewhere
+
+    def run(state):
+        assert should_claim_proactive(state, "ag2space") is True
+        assert should_claim_proactive(state, "discord") is False
+        assert should_claim_proactive(state, "telegram") is False
+        assert claims_unless_routed_elsewhere(
+            "proactive-1.txt", state, "slack", other_bridges_configured=False) is False
+
+    _with_state({"channel": "matrixrtc-voice", "ts": 1795300000}, run)
+    _with_state({"channel": "matrixrtc-voice", "ts": 1795300000,
+                 "channel_id": "!room:s.space"}, run)
+
+
+def test_voice_docked_in_a_room_routes_to_that_rooms_bridge():
+    """A local voice session docked in a room records the session's own bridge
+    as `bridge`; routing reads it and never parses the room address, so a
+    homeserver with a port routes the same. Undocked voice keeps the default."""
+    from proactive_routing import claims_unless_routed_elsewhere
+
+    def run(state):
+        assert should_claim_proactive(state, "ag2space") is True
+        assert should_claim_proactive(state, "discord") is False
+        assert claims_unless_routed_elsewhere(
+            "proactive-1.txt", state, "ag2space", other_bridges_configured=True) is True
+        assert claims_unless_routed_elsewhere(
+            "proactive-1.txt", state, "slack", other_bridges_configured=False) is False
+
+    for room in ("!room:s.space", "!fixture:host.example.org:8448"):
+        _with_state({"channel": "voice", "ts": 1, "bridge": "ag2space", "channel_id": room}, run)
+
+    def default(state):
+        assert should_claim_proactive(state, "discord") is True
+        assert should_claim_proactive(state, "ag2space") is False
+
+    _with_state({"channel": "voice", "ts": 1, "channel_id": "local-voice"}, default)
+    _with_state({"channel": "voice", "ts": 1, "bridge": "not-a-bridge",
+                 "channel_id": "!room:s.space"}, default)
+    _with_state({"channel": "voice", "ts": 1, "bridge": ["ag2space"]}, default)
+
+
 def test_github_commits_channel_defaults_to_discord():
     """Same shape: the github-commit auto-poll writes `{"channel":
     "github-commits"}` on every observed commit. Must NOT strand the
@@ -284,6 +329,46 @@ def test_a_slack_address_in_the_body_outranks_activity_routing():
     _with_state({"nope": 1}, run)
 
 
+def test_peeked_claim_never_takes_another_bridges_address():
+    """#5368: a body addressed to another bridge is declined BEFORE the claim,
+    whatever activity routing or a matching tag says, so the bridge it names
+    keeps seeing it in its glob."""
+    from proactive_routing import should_claim_proactive_peeked as peeked
+    matrix = "[channel: !XLdYRwrweOuCCtaSnE:ag2.space]\nroom body\n"
+    d7 = "**[core: 2]**\n" + matrix
+    discord = "[channel: 123456789012345678]\nheads up\n"
+    disarmed = "[dm-only]\n[channel: !XLdYRwrweOuCCtaSnE:ag2.space]\nprivate\n"
+
+    def run(state):
+        for body in (matrix, d7):
+            assert peeked("proactive-1.txt", body, state, "discord") is False
+            assert peeked("proactive-1.txt", body, state, "telegram") is False
+            assert peeked("proactive-1.to-discord.txt", body, state, "discord") is False
+        assert peeked("proactive-1.txt", discord, state, "discord") is True
+        assert peeked("proactive-1.txt", discord, state, "telegram") is False
+        assert peeked("proactive-1.to-telegram.txt", "plain\n", state, "discord") is False
+        assert peeked("proactive-1.to-discord.txt", "plain\n", state, "discord") is True
+    _with_state({"channel": "discord", "ts": 1}, run)
+    _with_state(None, run)
+
+    def activity(state):
+        # No executable address: activity routing decides, as before.
+        assert peeked("proactive-1.txt", "plain\n", state, "telegram") is True
+        assert peeked("proactive-1.txt", "plain\n", state, "discord") is False
+        assert peeked("proactive-1.txt", disarmed, state, "telegram") is True
+        assert peeked("proactive-1.txt", "[channel: nonsense]\nx\n", state, "telegram") is True
+    _with_state({"channel": "telegram", "ts": 1}, activity)
+
+
+def test_bridges_delegate_the_pre_claim_peek():
+    """Discord and Telegram take the pre-claim decision from the shared helper,
+    not a private composition of tag/body/activity legs that can drift."""
+    for name in ("discord-bridge.py", "telegram-bridge.py"):
+        src = (REPO / "src" / name).read_text()
+        assert "should_claim_proactive_peeked(" in src, name
+        assert "should_claim_proactive_file(" not in src, name
+
+
 def test_bridge_channels_set_is_documented():
     """Pin the BRIDGE_CHANNELS constant: a future contributor adding
     a new bridge (e.g. matrix) must update both this constant AND
@@ -308,12 +393,16 @@ def main():
     test_state_file_empty_channel_string_defaults_to_discord()
     test_state_file_non_dict_root_defaults_to_discord()
     test_voice_channel_defaults_to_discord()
+    test_sspace_voice_call_routes_to_ag2space()
+    test_voice_docked_in_a_room_routes_to_that_rooms_bridge()
     test_github_commits_channel_defaults_to_discord()
     test_unrecognized_channel_defaults_to_discord()
     test_slack_active_routes_to_slack()
     test_claims_unless_routed_elsewhere_yields_only_to_another_bridge()
     test_no_record_on_a_multi_bridge_install_keeps_the_discord_default()
     test_a_slack_address_in_the_body_outranks_activity_routing()
+    test_peeked_claim_never_takes_another_bridges_address()
+    test_bridges_delegate_the_pre_claim_peek()
     test_bridge_channels_set_is_documented()
     print("All proactive-routing tests passed.")
 

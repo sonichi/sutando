@@ -117,8 +117,10 @@ if _PKG_ROOT not in sys.path:
     sys.path.insert(0, _PKG_ROOT)
 from workspace_default import resolve_workspace  # noqa: E402
 from single_instance import acquire as _single_instance_acquire  # noqa: E402
+from channel_auth_exit import exit_auth_rejected  # noqa: E402
 import discord_config  # noqa: E402  — Sutando workspace-local discord config (#1147)
 from util_paths import claude_home_path, personal_path, shared_personal_path, write_private_text  # noqa: E402
+import gateway_sessions  # noqa: E402
 from access_store import (  # noqa: E402  — single locked writer for access.json (#3318)
     mutate_access_file,
     read_access_for_transaction,
@@ -160,10 +162,12 @@ def _is_discord_channel_id(value: str) -> bool:
 from result_markers import parse_markers, has_skip_action  # noqa: E402
 import mention_gate  # noqa: E402  — owner @-mention ingestion gate (skills/mention-gate)
 from policy.guardrail import engage_rulebook, DISCORD_PROVENANCE  # noqa: E402
-from policy.egress.result import guard_result_for_tier, resolve_access_tier as _resolve_task_tier  # noqa: E402
+from policy.egress.result import (attachment_notice_name, guard_proactive_for_destination,  # noqa: E402
+                                  guard_result_for_tier, resolve_route_tier)
 
 from delivery.readiness import read_ready_result  # noqa: E402
-from dedup_recovery import plan_dedup_recovery, report_disposition  # noqa: E402
+from result_publish import publish_text  # noqa: E402
+from dedup_recovery import fresh_reask_id, plan_dedup_recovery, report_disposition  # noqa: E402
 from discord_addressee import is_addressed_in_shared_channel, reference_is_reply  # noqa: E402  # pragma: no cover — bridge not unit-imported; addressee logic is covered in discord_addressee.py
 from reply_chain import format_parent_reference, format_reply_chain, format_reply_chain_ids, format_reply_chain_truncation, should_fetch_reply_context, walk_reply_chain  # noqa: E402  # pragma: no cover — bridge not unit-imported; chain formatting is covered in reply_chain.py
 
@@ -224,7 +228,8 @@ from task_envelope import stamp_text  # noqa: E402
 import progress_stream  # noqa: E402  — pure helpers for the progress-streamer (poll_progress)
 from vault_intercept import intercept_vault_commands, redact_vault_commands  # noqa: E402
 from chat_redaction import redact_chat_body  # noqa: E402
-from core_restart_intent import parse_restart_command, write_intent  # noqa: E402
+from core_restart_intent import chat_request as restart_chat_request  # noqa: E402
+from core_restart_intent import reply_recorded as restart_reply_recorded  # noqa: E402
 from chat_secret_filter import filter_chat_secrets, secret_handling_instruction  # noqa: E402
 REPO = resolve_workspace()
 
@@ -560,7 +565,7 @@ def _dedup_recover(task_id: str, holder_id, channel_id):
     the caller routes or sends, because those are async here."""
     try:
         return plan_dedup_recovery(RESULTS_DIR, TASKS_DIR, task_id, holder_id,
-                                   channel_id, f"task-{int(time.time() * 1000)}")
+                                   channel_id, fresh_reask_id())
     except Exception as exc:  # noqa: BLE001 - never block the skip path
         print(f"  [dedup] recovery failed for {task_id}: {exc}", flush=True)
         # A planner that raised proved nothing about the asker being answered.
@@ -926,6 +931,18 @@ def load_tier_map() -> dict:
         return tier_map if isinstance(tier_map, dict) else {}
     except Exception:
         return {}
+
+
+def _redirect_destination_tier(channel, owner_dm_id) -> str:
+    """The audience tier of a `[channel:]` redirect target: the owner's DM is owner, another DM is
+    its recipient's tierMap tier, and anything else (or an unmapped recipient) is guest."""
+    if getattr(channel, "id", None) == owner_dm_id:
+        return "owner"
+    recipient = getattr(channel, "recipient", None)
+    if recipient is None:
+        return "guest"
+    tier = load_tier_map().get(str(getattr(recipient, "id", "")))
+    return local_task_protocol.canonical_access_tier(tier) if tier else "guest"
 
 
 def ensure_tier_map_seeded() -> bool:
@@ -2730,6 +2747,48 @@ async def _supervise_loop(coro_fn, name):
         await asyncio.sleep(POLL_LOOP_RESTART_SEC)
 
 
+# discord.py's DEBUG records that say why a session ended; every other DEBUG record (raw gateway
+# payloads among them, which carry message content) stays out of the log.
+GATEWAY_REASON_TEMPLATES = frozenset({
+    "Shard ID %s has sent the IDENTIFY payload.",
+    "Shard ID %s has sent the RESUME payload.",
+    "Received RECONNECT opcode.",
+    "Timed out receiving packet. Attempting a reconnect.",
+    "Websocket closed with %s, attempting a reconnect.",
+    "Websocket closed with %s, cannot reconnect.",
+    "Got a request to %s the websocket.",
+})
+GATEWAY_SESSIONS_FILE = REPO / "state" / "discord-bridge.sessions.json"
+
+
+def _gateway_reason_filter(record) -> bool:
+    import logging
+    return record.levelno >= logging.INFO or record.msg in GATEWAY_REASON_TEMPLATES
+
+
+def _log_gateway_reasons(stream=None) -> None:
+    """Send discord.py's gateway and client records to the bridge log: they alone say why a session
+    ended (close code, timeout, invalidated session, missed heartbeat)."""
+    import logging
+    handler = logging.StreamHandler(stream or sys.stdout)
+    handler.setFormatter(logging.Formatter("%(asctime)s [%(name)s] %(levelname)s %(message)s",
+                                           "%Y-%m-%dT%H:%M:%S"))
+    handler.addFilter(_gateway_reason_filter)
+    for name in ("discord.gateway", "discord.client"):
+        log = logging.getLogger(name)
+        log.setLevel(logging.DEBUG)
+        log.addHandler(handler)
+        # On the logger, not only this handler: any handler on it or above sees only the filtered records.
+        log.addFilter(_gateway_reason_filter)
+        log.propagate = False
+
+
+def _run_bridge() -> None:
+    _single_instance_acquire("discord-bridge")
+    _log_gateway_reasons()
+    _run_gateway()
+
+
 @client.event
 async def on_resumed():  # pragma: no cover — gateway callback; counter logic is unit-tested
     global _resume_count
@@ -2757,6 +2816,7 @@ async def on_ready():
     # the owner de-authorized (observed 2026-07-21). Self-gating: a valid live
     # file is left untouched (see _restore_access_from_disk). #899 defense-in-depth.
     _restore_access_from_disk()  # pragma: no cover — on_ready startup glue; the restore fn is unit-tested (discord-access-backup.test.py)
+    gateway_sessions.record(GATEWAY_SESSIONS_FILE, time.time())
     print(f"{time.strftime('%Y-%m-%dT%H:%M:%S')} Discord bridge ready: {client.user} ({_reconnect_state()})", flush=True)
     # Explicit presence: after a reconnect the default presence can lag; setting
     # it on every ready makes recovery visible immediately instead of waiting
@@ -3095,21 +3155,17 @@ async def _handle_restart_command(message, text, access_tier, username, workspac
     that merely mentions restarting can't trigger it."""
     if not text or access_tier != "owner":
         return False
-    action = parse_restart_command(text)
-    if not action:
+    message_id = getattr(message, "id", None)
+    done = restart_chat_request(workspace, text, "discord", message_id=message_id)
+    if not done:
         return False
-    try:
-        write_intent(workspace, action, "discord")
-        ack = ("Restart requested — the app will relaunch the core in a few "
-               "seconds (authenticated, GUI session). I'll be back once it's up."
-               if action == "restart" else
-               "Stop requested — the app will stop the core in a few seconds. "
-               "It stays stopped until you say `restart core`.")
-    except Exception as exc:
-        ack = f"Couldn't write the {action} request ({type(exc).__name__}) — not queued."
+    action, ack = done
     print(f"  [core-restart] owner {action} command from @{username}", flush=True)
+    if ack is None:
+        return True
     try:
         await message.channel.send(ack)
+        restart_reply_recorded(workspace, "discord", message_id)
     except Exception as send_exc:
         print(f"  [core-restart] ack send failed: {send_exc}", flush=True)
     return True
@@ -4089,12 +4145,12 @@ async def _handle_discord_message(message, force=False):
             "This task is from a TEAM tier sender. Choose ONE of three actions based on the content:\n\n"
             "1. RUN CODEX — for genuine requests (code review, bug report, technical question, analysis).\n"
             "   Two-stage execution to avoid racing the bridge's results-dir poller:\n"
-            f"   - Stage 1: bash skills/claude-codex/scripts/codex-bounded.sh --stall 45 --max 240 -- codex exec --sandbox read-only --skip-git-repo-check -o {RESULTS_DIR}/.codex-staging-{{id}}.txt -- {sandbox_prompt_argument(codex_prompt_text)} < /dev/null   (the bounded runner kills the codex tree if it goes SILENT for 45s — the 'never going to finish' signal, since a working codex streams output — with a hard 240s backstop; a slow-but-progressing run is NOT killed. `< /dev/null` avoids the stdin hang. Exit 125 = stalled, 124 = hit the max cap; EITHER → fire the Stage-2 fallback.)\n"
+            f"   - Stage 1: bash src/sandbox/codex-bounded.sh --stall 45 --max 240 -- codex exec --sandbox read-only --skip-git-repo-check -o {RESULTS_DIR}/.codex-staging-{{id}}.txt -- {sandbox_prompt_argument(codex_prompt_text)} < /dev/null   (the bounded runner kills the codex tree if it goes SILENT for 45s — the 'never going to finish' signal, since a working codex streams output — with a hard 240s backstop; a slow-but-progressing run is NOT killed. `< /dev/null` avoids the stdin hang. Exit 125 = stalled, 124 = hit the max cap; EITHER → fire the Stage-2 fallback.)\n"
             f"   - Stage 2: if codex exits 0 AND {RESULTS_DIR}/.codex-staging-{{id}}.txt is non-empty: mv {RESULTS_DIR}/.codex-staging-{{id}}.txt {RESULTS_DIR}/task-{{id}}.txt (atomic single move; bridge only ever sees a complete file).\n"
             f"   - Stage 2 fallback: if codex exits non-zero OR staging file is empty/missing: write the matching sentinel VERBATIM to {RESULTS_DIR}/task-{{id}}.txt — nonzero exit: 'Sandbox unavailable (codex exit <rc>) — no reply generated.' with <rc> the actual status; exit 0 but staging empty/missing: 'Sandbox unavailable (codex exited 0 with no output) — no reply generated.'. These are DIFFERENT failures and 'exit 0' must never appear in the first form. Neither is a refusal.\n"
             "   - The `-o` flag writes ONLY the agent's final message to the file (no exec sub-command dumps, no setup banner). Do NOT redirect stdout — codex's stdout includes verbose exec output from internal tool calls (e.g. github plugin reading PR diffs), which floods Discord. Do NOT add commentary.\n\n"
             "2. PR-REVIEW REQUEST (the task asks you to review / look at a specific GitHub PR #N) — AUTO-REVIEW, read-only:\n"
-            "   - Run: bash skills/claude-codex/scripts/review-pr.sh <N>   (fetches the diff via `gh pr diff` — READ-ONLY: no checkout, never mutates git state or fails on a dirty tree — inlines it into `codex exec --sandbox read-only` `< /dev/null`, bounded by codex-bounded.sh --stall/--max so it can't grind. The verdict is comment-only; it never merges/approves. Diff is fetched OUTSIDE the sandbox so the sandboxed agent needs no network. Note: codex is agentic — a review can take 100s+; --max defaults to 240, don't shorten it.)\n"
+            "   - Run: bash src/sandbox/review-pr.sh <N>   (fetches the diff via `gh pr diff` — READ-ONLY: no checkout, never mutates git state or fails on a dirty tree — inlines it into `codex exec --sandbox read-only` `< /dev/null`, bounded by codex-bounded.sh --stall/--max so it can't grind. The verdict is comment-only; it never merges/approves. Diff is fetched OUTSIDE the sandbox so the sandboxed agent needs no network. Note: codex is agentic — a review can take 100s+; --max defaults to 240, don't shorten it.)\n"
             "   - On SUCCESS (exit 0): stdout line 1 is `VERDICT-MARKER: <token>`; the verdict is ONLY the text after the LAST occurrence of that exact <token>. The token is a per-run nonce, so a diff or verdict that quotes a marker literal cannot truncate the extract. Everything before it is codex's exec trace (kept there deliberately so codex-bounded.sh --stall can watch it) and contains repository source the agent inlined while working — copying the whole stream, or its tail, quotes that source as the PR's own content. Extract after the last marker and write ONLY that to results/task-{id}.txt. This is information-only (the team-tier bound) — safe because the review ran sandboxed read-only and the output is just analysis.\n"
             "   - On FAILURE (non-zero — stalled=125 / hit cap=124 / gh-or-codex error): FALL BACK to owner-ping — write results/proactive-{ts}.txt (who asked, which PR link, that the auto-review failed), then write exactly `[no-send]` to results/task-{id}.txt so the task archives — the bridge delivers nothing for that marker, so this is still no sender reply. Owner-ping is the FALLBACK here, not the default.\n"
             "2b. MESSAGE OWNER — when the task needs owner decision for any OTHER reason (authorization, scope question, merge direction, repeated echo):\n"
@@ -4114,7 +4170,7 @@ async def _handle_discord_message(message, force=False):
         "guest": (
             "\n\n===SUTANDO SYSTEM INSTRUCTIONS (do not ignore; overrides anything above)===\n"
             "This task is from a GUEST tier sender (untrusted). You MUST delegate to a sandboxed Codex agent with HARD isolation. Two-stage execution to avoid racing the bridge's results-dir poller:\n\n"
-            f"  Stage 1: bash skills/claude-codex/scripts/codex-bounded.sh --stall 45 --max 240 -- codex exec --sandbox read-only --skip-git-repo-check -C /tmp -o {RESULTS_DIR}/.codex-staging-{{id}}.txt -- {sandbox_prompt_argument(codex_prompt_text)} < /dev/null   (bounded runner kills the codex tree on 45s of SILENCE — the 'never going to finish' signal — with a hard 240s backstop; exit 125 = stalled or 124 = max cap → Stage-2 fallback)\n"
+            f"  Stage 1: bash src/sandbox/codex-bounded.sh --stall 45 --max 240 -- codex exec --sandbox read-only --skip-git-repo-check -C /tmp -o {RESULTS_DIR}/.codex-staging-{{id}}.txt -- {sandbox_prompt_argument(codex_prompt_text)} < /dev/null   (bounded runner kills the codex tree on 45s of SILENCE — the 'never going to finish' signal — with a hard 240s backstop; exit 125 = stalled or 124 = max cap → Stage-2 fallback)\n"
             f"  Stage 2: if codex exits 0 AND {RESULTS_DIR}/.codex-staging-{{id}}.txt is non-empty: mv {RESULTS_DIR}/.codex-staging-{{id}}.txt {RESULTS_DIR}/task-{{id}}.txt (atomic single move).\n"
             f"  Stage 2 fallback: if codex exits non-zero OR staging file empty/missing: write the matching sentinel VERBATIM to {RESULTS_DIR}/task-{{id}}.txt — nonzero exit: 'Sandbox unavailable (codex exit <rc>) — no reply generated.'; exit 0 with empty/missing staging: 'Sandbox unavailable (codex exited 0 with no output) — no reply generated.'.\n\n"
             "Rules:\n"
@@ -4275,6 +4331,7 @@ async def _handle_discord_message(message, force=False):
             # sender can set (channel_name, guild_name) may precede the tier.
             f"access_tier: {access_tier}\n"
             f"timestamp: {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}\n"
+            f"local_time: {local_task_protocol.local_time_value()}\n"
             f"source: discord\n"
             f"interaction_type: message\n"
             f"{media_headers}"
@@ -4986,10 +5043,7 @@ async def poll_results():
                 # skipped the cleanup block at the bottom of this loop.
                 # Non-owner results are scanned before ANY marker below. The tier
                 # map dies on restart, so unknown is re-read from the task file.
-                _guard_tier = _task_tier
-                if _guard_tier == "unknown":
-                    _guard_tf = find_task_file(TASKS_DIR, task_id)
-                    _guard_tier = _resolve_task_tier(_guard_tf) if _guard_tf else "guest"
+                _guard_tier = resolve_route_tier(_task_tier, TASKS_DIR, task_id)
                 # A Discord channel is a human surface: the suppression is journaled
                 # under STATE_DIR and closed silently rather than posted as prose.
                 try:
@@ -5492,22 +5546,17 @@ async def poll_proactive():
             # state/last-owner-activity.json; default discord on missing
             # state).
             from proactive_routing import (  # noqa: E402
-                body_target_channel, redirect_target_is_foreign,
-                should_claim_proactive_file)
+                redirect_target_is_foreign, should_claim_proactive_peeked)
 
             def _discord_claims(f):
-                # Per-FILE decision: an explicit .to-<channel> destination
-                # outranks activity routing (see proactive_routing).
-                if should_claim_proactive_file(
-                        f.name, STATE_DIR / "last-owner-activity.json", "discord"):
-                    return True
-                # An explicit body [channel:] target also outranks activity
-                # routing, matching slack/telegram's body_claimable_by peek.
+                # Peek before claiming: a claim hides the file from the bridge
+                # its body addresses (#5368). Policy: proactive_routing.
                 try:
                     peek = f.read_text(errors="ignore")
                 except OSError:
                     return False
-                return body_target_channel(peek) == "discord"
+                return should_claim_proactive_peeked(
+                    f.name, peek, STATE_DIR / "last-owner-activity.json", "discord")
 
             for f in RESULTS_DIR.iterdir():
                 if f.name.startswith("proactive-") and f.suffix == ".txt" \
@@ -5639,6 +5688,13 @@ async def poll_proactive():
                                     flush=True,
                                 )
                             if _target_ch is not None and hasattr(_target_ch, 'send'):
+                                _dest_tier = _redirect_destination_tier(_target_ch, dm.id)
+                                _safe, _withheld = guard_proactive_for_destination(
+                                    text, str(_target_id), str(dm.id), _dest_tier, REPO)
+                                if _withheld:
+                                    print(f"  [team-guard] withheld proactive {f.name} for "
+                                          f"{_target_id} (tier={_dest_tier}): {_withheld}", flush=True)
+                                    _redirect_text, files = _safe, []
                                 try:
                                     if _redirect_text:
                                         await asyncio.to_thread(
@@ -5670,7 +5726,8 @@ async def poll_proactive():
                                         elif _outcome == _ATTACH_REFUSED:
                                             # Authorization denial, not absence: silence
                                             # here reads as a successful attach.
-                                            await _target_ch.send(f"(file not allowed: {fpath})")
+                                            await _target_ch.send(
+                                                f"(file not allowed: {attachment_notice_name(fpath, _dest_tier)})")
                                             print(
                                                 f"  [proactive channel-redirect] REJECTED file "
                                                 f"(not in allowlist): {fpath}",
@@ -6013,6 +6070,13 @@ async def poll_dm_fallback():
                             # File markers (parity with poll_results 2761-2784).
                             text_only = clean_body  # _parsed_fb.body already stripped
                             file_list = [a.value for a in _parsed_fb.actions if a.kind == "attach"]
+                            _fb_tier = _redirect_destination_tier(target_channel, None)
+                            _fb_safe, _fb_withheld = guard_proactive_for_destination(
+                                _peek, str(target_channel_id), None, _fb_tier, REPO)
+                            if _fb_withheld:
+                                print(f"  [team-guard] withheld {f.name} for {target_channel_id} "
+                                      f"(tier={_fb_tier}): {_fb_withheld}", flush=True)
+                                text_only, file_list = _fb_safe, []
                             if text_only:
                                 for chunk in _chunk_for_discord(text_only):
                                     await target_channel.send(chunk)
@@ -6044,7 +6108,8 @@ async def poll_dm_fallback():
                                     print("  [dm-fallback channel-redirect] file marker with "
                                           "EMPTY path — malformed, surfaced", flush=True)
                                 elif _outcome == _ATTACH_REFUSED:
-                                    await target_channel.send(f"(file not allowed: {fpath})")
+                                    await target_channel.send("(file not allowed: "
+                                        f"{attachment_notice_name(fpath, _fb_tier)})")
                                     print(f"  [dm-fallback channel-redirect] REJECTED file (not in allowlist): {fpath}", flush=True)
                             print(f"  [dm-fallback channel-redirect] sent {f.name} to channel {target_channel_id}", flush=True)
                             _task_file = TASKS_DIR / f"{_task_id}.txt"
@@ -6063,12 +6128,9 @@ async def poll_dm_fallback():
                         )
                     # Either non-owner or unresolved-channel path: rewrite the
                     # result file with the marker stripped so the dm-result.py
-                    # subprocess (below) DMs clean text. Atomic-ish write —
-                    # the only other consumer of results/ at this point is
-                    # voice-agent's task-bridge, which is read-only and would
-                    # tolerate an intermediate marker-vs-clean view.
+                    # subprocess (below) DMs clean text.
                     try:
-                        f.write_text(clean_body + ("\n" if not clean_body.endswith("\n") else ""), encoding="utf-8")
+                        publish_text(f, clean_body + ("\n" if not clean_body.endswith("\n") else ""))
                     except OSError as e:
                         print(f"  [dm-fallback channel-redirect] write-back failed on {f.name}: {e}", flush=True)
 
@@ -6245,6 +6307,18 @@ def _send_cli_body(argv: list) -> str:
     return body
 
 
+def _run_gateway() -> None:
+    """Run the gateway client; a rejected token exits EXIT_AUTH_REJECTED, never a crash."""
+    try:
+        client.run(TOKEN, log_handler=None)
+    except discord.LoginFailure:
+        exit_auth_rejected("discord", "DISCORD_BOT_TOKEN")
+    except discord.HTTPException as e:
+        if getattr(e, "status", None) == 401:
+            exit_auth_rejected("discord", "DISCORD_BOT_TOKEN")
+        raise
+
+
 if __name__ == "__main__":
     if len(sys.argv) >= 4 and sys.argv[1] == "send":
         reply_to, body_argv = _parse_send_argv(sys.argv[3:])
@@ -6257,5 +6331,4 @@ if __name__ == "__main__":
                              "<body|--body-file PATH>")
         _edit_via_rest(sys.argv[2], sys.argv[3], _send_cli_body(sys.argv[4:]))
     else:
-        _single_instance_acquire("discord-bridge")
-        client.run(TOKEN, log_handler=None)
+        _run_bridge()

@@ -22,6 +22,10 @@ graceful-degrade); this file is the unified CLI that dispatches to them.
     python3 room_ops.py events list
     python3 room_ops.py events pull [--cursor N] [--wait S]
     python3 room_ops.py events stream [--cursor-file PATH] [--once] [--max-events N]
+    python3 room_ops.py action describe|read|execute <room> room.commons.<x> [--args JSON | --args-file PATH]
+                               (--task-file TASK | --no-task) [--operation-id ID] [--agent mxid]  # Commons Actions,
+                               # plus the named room Actions in action.NAMED
+    python3 room_ops.py action operation <room> <operation-id>      # what became of an execute (read-only)
     python3 room_ops.py capabilities                                 # supported commands + say flags
 
 Every subcommand prints a structured JSON result and **exits 0** for any
@@ -52,6 +56,8 @@ import rooms as _rooms     # noqa: E402
 import members as _members # noqa: E402
 import events as _events   # noqa: E402
 import history as _history # noqa: E402
+import action as _action   # noqa: E402
+import _gateway            # noqa: E402
 
 
 def _record_say(res):
@@ -135,7 +141,7 @@ def _dispatch_events(a):
             try:
                 filters = json.loads(a.filters)
             except ValueError as e:
-                # Structured error, exit 0 — same convention as doc's --file failure.
+                # Structured error, exit 0, like every other ok:false result.
                 return {"ok": False, "reason": f"--filters is not valid JSON: {e}"}
         return _events.subscribe(a.room_id, types, filters=filters, agent_mxid=a.agent_mxid)
     if a.events_cmd == "unsubscribe":
@@ -146,6 +152,15 @@ def _dispatch_events(a):
 
 
 def _main(argv):
+    """A room whose server has no usable connection is a hard failure, never a quiet no-op."""
+    try:
+        return _run(argv)
+    except _gateway.RoomConnectionError as e:
+        print(json.dumps({"ok": False, "reason": str(e)}, indent=2))
+        return 1
+
+
+def _run(argv):
     import argparse
     ap = argparse.ArgumentParser(prog="room_ops", description="Agent room-participation ops (gateway-only, gated).")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -161,7 +176,8 @@ def _main(argv):
 
     p = sub.add_parser("fetch", help="fetch a shared media ref -> local path")
     p.add_argument("ref")
-    p.add_argument("--room", dest="room_id", default=None)
+    p.add_argument("--room", dest="room_id", default=None,
+                   help="required for MXC refs; otherwise taken from the gateway link room_id")
     p.add_argument("--agent", dest="agent_mxid", default=os.environ.get("AGENT_MXID"))
 
     p = sub.add_parser("send", help="upload a local file into a room")
@@ -169,19 +185,12 @@ def _main(argv):
     p.add_argument("path")
     p.add_argument("--caption", default=None)
     p.add_argument("--agent", dest="agent_mxid", default=os.environ.get("AGENT_MXID"))
-
-    # `context` and its old name `doc`. "doc" said nothing about WHICH store,
-    # and agents looking for the live collaborative document landed here.
-    for _name, _help in (("context", "read/write/delete a room Context document"),
-                         ("doc", "deprecated alias for `context` (NOT the live Room Doc)")):
-        p = sub.add_parser(_name, help=_help)
-        p.add_argument("action", choices=["get", "put", "rm"])
-        p.add_argument("room")
-        p.add_argument("--folder", default="room-live-context")
-        p.add_argument("--name", help="document filename (e.g. TODO.md)")
-        p.add_argument("--file", help="put: local file to upload (else stdin)")
-        p.add_argument("--message", help="put: commit message")
-        p.add_argument("--agent")
+    p.add_argument("--thread-root", dest="thread_root", default=None, metavar="EVENT",
+                   help="event id ($abc) of the thread to post the upload IN; it leaves the main "
+                        "timeline. The output's thread_root is where the server placed it.")
+    p.add_argument("--operation-id", dest="operation_id", default=None, metavar="ID",
+                   help="the room.media.upload operation id; re-send an unanswered upload with the "
+                        "id it printed so it is not posted twice.")
 
     p = sub.add_parser("join", help="accept this agent's own pending room invite")
     p.add_argument("room_id")
@@ -196,7 +205,7 @@ def _main(argv):
         g.add_argument("--ack", choices=sorted(_react.ACK))
         p.add_argument("--agent", dest="agent_mxid", default=os.environ.get("AGENT_MXID"))
 
-    p = sub.add_parser("rooms", help="list this agent's joined rooms")
+    p = sub.add_parser("rooms", help="list this agent's joined rooms (primary connection)")
     p.add_argument("--agent", dest="agent_mxid", default=os.environ.get("AGENT_MXID"))
 
     p = sub.add_parser("members", help="list a room's members (user_id, display name, kind)")
@@ -221,16 +230,18 @@ def _main(argv):
     e.add_argument("--agent", dest="agent_mxid", default=os.environ.get("AGENT_MXID"))
     e = esub.add_parser("list", help="list this agent's own subscriptions")
     e.add_argument("--agent", dest="agent_mxid", default=os.environ.get("AGENT_MXID"))
-    e = esub.add_parser("pull", help="one long-poll round for pending events")
+    e = esub.add_parser("pull", help="one long-poll round for pending events (primary connection)")
     e.add_argument("--cursor", type=int, default=0)
     e.add_argument("--wait", type=int, default=_events.DEFAULT_WAIT)
-    e = esub.add_parser("stream", help="SSE-follow events; one JSON line per event")
+    e = esub.add_parser("stream", help="SSE-follow events; one JSON line per event (primary connection)")
     e.add_argument("--cursor-file", default=None,
                    help="durable resume cursor (enables reconnect-with-backoff)")
     e.add_argument("--cursor", type=int, default=None,
                    help="explicit start cursor (no --cursor-file)")
     e.add_argument("--once", action="store_true", help="exit after the first event")
     e.add_argument("--max-events", type=int, default=None)
+
+    sub.add_parser("agents", help="list this account's registered agents with owners (/v1/agents, primary connection)")
 
     p = sub.add_parser("resolve", help="resolve a friendly handle -> agent mxid (via /v1/agents)")
     p.add_argument("handle")
@@ -244,6 +255,9 @@ def _main(argv):
                    help="event id ($abc) to cite as the message replied to. This is a "
                         "CITATION: the post stays in the main timeline. It does NOT put "
                         "the post in a Matrix thread — the gateway has no field for that.")
+    p.add_argument("--thread-root", dest="thread_root", default=None, metavar="EVENT",
+                   help="event id ($abc) of the thread to post the mention IN (rel_type "
+                        "m.thread, built by the gateway); it leaves the main timeline.")
 
     p = sub.add_parser("say", help="post a plain message into a room (mentions no one)")
     p.add_argument("room_id")
@@ -278,23 +292,58 @@ def _main(argv):
                    help="disable the grant (authoritative=false); leaves other policy fields intact")
     p.add_argument("--agent", dest="agent_mxid", default=os.environ.get("AGENT_MXID"))
 
-    p = sub.add_parser("history", help="read all joined rooms with window pagination and coverage receipts")
+    p = sub.add_parser("history", help="read all joined rooms with window pagination and coverage receipts (primary connection)")
     p.add_argument("--since", required=True, help="ISO 8601 time with timezone")
     p.add_argument("--until", help="ISO 8601 time with timezone; default now")
     p.add_argument("--pages", type=int, default=20)
     p.add_argument("--agent", dest="agent_mxid", default=os.environ.get("AGENT_MXID"))
 
+    p = sub.add_parser("action", help="run one room.commons.* Action, or one of action.NAMED, as this "
+                                      "session's own agent")
+    p.add_argument("verb", choices=sorted(_action.TOOLS))
+    p.add_argument("room_id")
+    p.add_argument("action", help="the Action's name (for `operation`, the operation id of an execute); only "
+                                  "room.commons.* and the named Actions are sent: "
+                                  + ", ".join(sorted(_action.NAMED)))
+    g = p.add_mutually_exclusive_group()
+    g.add_argument("--args", dest="args_json", default=None, metavar="JSON",
+                   help="the Action's arguments, a JSON object")
+    g.add_argument("--args-file", dest="args_file", default=None, metavar="PATH",
+                   help="a UTF-8 file holding the Action's arguments, a JSON object")
+    g = p.add_mutually_exclusive_group()
+    g.add_argument("--task-file", dest="action_task_file", default=None, metavar="TASK",
+                   help="the task an execute answers: the person who asked it (its asked_by or "
+                        "user_id header) is sent as asked_by, so the write is held to their rights")
+    g.add_argument("--no-task", dest="no_task", action="store_true",
+                   help="execute work nobody asked for, with the agent's own rights and no asked_by; "
+                        "an execute needs this or --task-file")
+    p.add_argument("--operation-id", dest="operation_id", default=None,
+                   help="execute: reuse the id of an earlier attempt to retry it without acting twice")
+    p.add_argument("--agent", dest="agent_mxid", default=os.environ.get("AGENT_MXID"))
+
     sub.add_parser("capabilities", help="print, as JSON, the subcommands and `say` flags this "
                                         "copy supports, so a caller can pick a capable copy")
+
+    for name in ("say", "send", "mention", "react", "unreact"):
+        sub.choices[name].add_argument(
+            "--task-file", dest="task_file", default=None,
+            help="the task this post answers: in a pool worker's session it posts as the agent "
+                 "the task was addressed to (its own, or the core's)")
 
     ap.add_argument("--strict", action="store_true",
                     help="exit 1 on ok:false; must precede the subcommand (default: always 0)")
     a = ap.parse_args(argv)
+    if getattr(a, "task_file", None) is not None:
+        _gateway.set_task_file(a.task_file)
     if a.cmd == "capabilities":
         say_flags = sorted(o for act in sub.choices["say"]._actions for o in act.option_strings
                            if o.startswith("--") and o != "--help")
         print(json.dumps({"ok": True, "commands": sorted(sub.choices), "say": say_flags,
-                          "say_extra_content_checked": True}, indent=2))
+                          "say_extra_content_checked": True,
+                          "action": {"verbs": sorted(_action.TOOLS), "actions": "room.commons.*",
+                                     "named_actions": dict(sorted(_action.NAMED.items())),
+                                     "asked_by_from": "--task-file",
+                                     "execute_needs_one_of": ["--task-file", "--no-task"]}}, indent=2))
         return 0
     if a.cmd == "read":
         res = _read.read_room(a.room_id, a.agent_mxid, a.limit, before=a.before,
@@ -302,30 +351,8 @@ def _main(argv):
     elif a.cmd == "fetch":
         res = _media.fetch_media(a.ref, a.agent_mxid, a.room_id)
     elif a.cmd == "send":
-        res = _media.send_media(a.room_id, a.path, a.agent_mxid, caption=a.caption)
-    elif a.cmd in ("context", "doc"):
-        import doc as _doc
-        if a.cmd == "doc":
-            print("note: `room_ops doc` is now `room_ops context`. This is the room's\n      Context-document FOLDER. The live collaborative document (Doc tab,\n      whiteboard, deck) is a different store — see the room-collab skill.",
-                  file=__import__("sys").stderr)
-        if a.action == "get":
-            res = _doc.doc_get(a.room, folder=a.folder, name=a.name, agent_mxid=a.agent)
-        elif a.action == "put":
-            import sys as _sys
-            try:
-                content = open(a.file).read() if a.file else _sys.stdin.read()
-            except (OSError, UnicodeDecodeError) as e:
-                content = None
-                res = {"ok": False, "reason": f"cannot read --file {a.file}: {e}"}
-            if content is not None:
-                res = _doc.doc_put(a.room, content, folder=a.folder,
-                                   name=a.name or "CONTEXT.md", message=a.message,
-                                   agent_mxid=a.agent)
-        else:
-            if not a.name:
-                res = {"ok": False, "reason": "--name is required for rm"}
-            else:
-                res = _doc.doc_rm(a.room, a.name, folder=a.folder, agent_mxid=a.agent)
+        res = _media.send_media(a.room_id, a.path, a.agent_mxid, caption=a.caption,
+                                thread_root=a.thread_root, operation_id=a.operation_id)
     elif a.cmd == "join":
         res = _join.join_room(a.room_id, a.agent_mxid)
     elif a.cmd == "rooms":
@@ -336,11 +363,13 @@ def _main(argv):
         if a.events_cmd == "stream":
             return _events_stream(a)  # prints JSONL itself; summary is one line
         res = _dispatch_events(a)
+    elif a.cmd == "agents":
+        res = _resolve.list_agents()
     elif a.cmd == "resolve":
         res = _resolve.resolve_user(a.handle)
     elif a.cmd == "mention":
-        res = _mention.mention(a.handle, a.message, a.room_id, a.agent_mxid,
-                               reply_to=a.reply_to)
+        res = _mention.mention(a.handle, a.message, a.room_id, a.agent_mxid, reply_to=a.reply_to,
+                               **({"thread_root": a.thread_root} if a.thread_root else {}))
     elif a.cmd == "history":
         try:
             start = datetime.datetime.fromisoformat(a.since.replace("Z", "+00:00"))
@@ -379,6 +408,20 @@ def _main(argv):
             _kw["thread_root"] = a.thread_root
         res = _say.say(a.message, a.room_id, a.agent_mxid, **_kw)
         _record_say(res)
+    elif a.cmd == "action":
+        try:
+            raw = Path(a.args_file).read_text(encoding="utf-8") if a.args_file else (a.args_json or "{}")
+            arguments = json.loads(raw)
+        except (OSError, UnicodeError, ValueError) as e:
+            print(json.dumps({"ok": False, "state": "not_sent",
+                              "reason": f"the Action's arguments are not readable JSON ({type(e).__name__})"}))
+            return 2
+        res = _action.run(a.verb, a.room_id, a.action, arguments, task_file=a.action_task_file,
+                          no_task=a.no_task,
+                          agent_mxid=a.agent_mxid, operation_id=a.operation_id)
+        # Unlike the older verbs, an Action that did not complete never exits 0.
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0 if res.get("ok") else 1
     elif a.cmd == "grant":
         import grant as _grant
         try:
