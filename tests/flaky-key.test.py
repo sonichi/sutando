@@ -151,6 +151,8 @@ class Titles(unittest.TestCase):
         self.assertEqual(fk.scenario_titles(hoisted), ["later"])
         other_object = "const cases = { k: run };\nt.cases = 1;\ndefineSurface('s', cases);\n"
         self.assertEqual(fk.scenario_titles(other_object), ["k"])
+        copied = "const cases = { k: run };\nconst all = { ...cases, more: run };\ndefineSurface('s', cases);\n"
+        self.assertEqual(fk.scenario_titles(copied), ["k"])
         ambiguous = {
             "helper-local": ("function helper() {\n  const cases = { helperOnly: run };\n  return cases;\n}\n"
                              "const cases = { registered: run };\ndefineSurface('s', cases);\n"),
@@ -175,6 +177,11 @@ class Titles(unittest.TestCase):
             "mutated in a template": ("const cases = { k: old };\nconst msg = `${cases.k = replacement}`;\n"
                                       "defineSurface('s', cases);\n"),
             "mutated in JSX": "const cases = { k: old };\nconst el = <a>{cases.k = replacement}</a>;\ndefineSurface('s', cases);\n",
+            "rest parameter": ("const cases = { byCard: oldFlow };\nfunction register({...cases}) {\n"
+                               "  defineSurface('s', cases);\n}\n"),
+            "rest array parameter": "const cases = { k: run };\nfunction f(...cases) {\n  defineSurface('s', cases);\n}\n",
+            "rest in destructuring": ("const cases = { k: run };\nfunction f(m) {\n  const { a, ...cases } = m;\n"
+                                      "  defineSurface('s', cases);\n}\n"),
         }
         for label, src in ambiguous.items():
             self.assertEqual(fk.scenario_titles(src), [], label)

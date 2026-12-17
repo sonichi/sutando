@@ -280,7 +280,13 @@ def _declared_object(text: str, name: str, is_code: "Callable[[int], bool]", pai
         at, before = use.start(), text[max(0, use.start() - 20):use.start()].rstrip()
         literal = re.compile(r"\s*=\s*\{").match(text, use.end())
         in_hole = any(a <= at < b for a, b in holes)  # code inside a template's ${} or JSX's {}
-        if (not is_code(at) and not in_hole) or at in refs or before.endswith("."):  # a spread, or a property
+        if (not is_code(at) and not in_hole) or at in refs:
+            continue
+        if before.endswith("..."):
+            if _spread_in_literal(text, at, pairs):
+                continue
+            return -1  # a rest binding, `f(...cases)` or a nested spread: not a plain copy of the object
+        if before.endswith("."):  # another object's property
             continue
         if (found < 0 and not in_hole and literal and re.search(r"\b(?:const|let|var)$", before)
                 and not any(o < at < c for o, c in pairs)):
@@ -288,6 +294,20 @@ def _declared_object(text: str, name: str, is_code: "Callable[[int], bool]", pai
             continue
         return -1
     return found
+
+
+def _spread_in_literal(text: str, at: int, pairs: list) -> bool:
+    """Whether the `...name` at text[at] sits directly in a defineSurface('s', {...}) object or a top-level
+    `const|let|var x = {...}` one, where it can only copy the object, never bind a new name."""
+    around = [(o, c) for o, c in pairs if o < at < c]
+    if not around:
+        return False
+    o = max(around)[0]
+    if text[o] != "{":
+        return False
+    if any(call.start(3) == o for call in _SURFACE_CALL.finditer(text) if call.group(3)):
+        return True
+    return len(around) == 1 and bool(re.search(r"\b(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*=\s*$", text[:o]))
 
 
 def _object_keys(text: str, start: int, is_code: "Callable[[int], bool]", pairs: list,
