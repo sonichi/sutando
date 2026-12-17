@@ -28,10 +28,10 @@ _TITLE_CALL = re.compile(r"\b(?:test|it|describe|suite|context|specify)(?:\.\w+)
 _PARAM_ID = re.compile(r"\bid\s*=\s*" + _Q)
 _PARAM_IDS = re.compile(r"\bids\s*=\s*\[([^\]]*)\]")
 _STRING = re.compile(_Q)
-_G = r"(?:\s|//[^\n]*|/\*[\s\S]*?\*/)"  # a space or a comment: what may stand between two tokens
+_G = r"(?:\s|//[^\n]*(?![^\n])|/\*(?:[^*]|\*(?!/))*\*/)"  # a space or a whole comment, one way only
 # defineSurface('name', {...}) or defineSurface('name', ident), the object then being `const ident = {`.
 _SURFACE_CALL = re.compile(r"(?<![\w$])defineSurface" + _G + r"*\(" + _G + "*" + _Q + _G + r"*," + _G
-                           + r"*(?:(\{)|([A-Za-z_$][\w$]*)" + _G + r"*,?" + _G + r"*\))")
+                           + r"*(?:(\{)|([A-Za-z_$][\w$]*)" + _G + r"*(?:," + _G + r"*)?\))")
 _AS_CONST = re.compile(_G + r"*\bas\b" + _G + r"*\bconst\b")
 _GAP = re.compile(_G + "*")
 _INIT = re.compile(_G + r"*=" + _G + r"*\{")
@@ -109,28 +109,39 @@ class _GaveUp(Exception):
     """Failed JSX reads cost more than the budget `_lexed` gives them."""
 
 
+class _Reading:
+    """One read of a file, shared by the code in its holes: what failed JSX reads may still scan (None:
+    read no JSX), and whether a "/" after a "}" was read as a regex, as after a block, though it divides
+    after an object (`{} / 2`)."""
+
+    def __init__(self, jsx: Optional[int]):
+        self.jsx, self.doubt = jsx, False
+
+
 @functools.lru_cache(maxsize=8)
 def _lexed(text: str) -> "tuple[dict, list, bool]":
     """The literal spans of text, the (start, end) of the code inside them (each template's `${...}`
-    and each JSX element's `{...}`), and whether JSX was given up on: when `<`s that are not JSX cost
-    more than a few passes over the text, it is read again with no JSX, and no key in it is sure."""
+    and each JSX element's `{...}`), and whether no key in it can be sure: it was read again with no
+    JSX because `<`s that are not JSX cost more than a few passes over it, or a "/" after a "}" may be
+    a regex or a division."""
+    reading = _Reading(4 * len(text) + 10_000)
     try:
         spans, holes = {}, []
-        _lex(text, 0, spans, holes=holes, jsx=[4 * len(text) + 10_000])
-        return spans, holes, False
+        _lex(text, 0, spans, reading, holes=holes)
+        return spans, holes, reading.doubt
     except _GaveUp:
         spans, holes = {}, []
-        _lex(text, 0, spans, holes=holes)
+        _lex(text, 0, spans, _Reading(None), holes=holes)
         return spans, holes, True
 
 
-def _lex(text: str, j: int, spans: Optional[dict], close: bool = False, holes: Optional[list] = None,
-         jsx: Optional[list] = None) -> int:
+def _lex(text: str, j: int, spans: Optional[dict], reading: _Reading, close: bool = False,
+         holes: Optional[list] = None) -> int:
     """Lex code forward from text[j], recording literal spans in `spans` when given. A "/" starts a
-    regex after an operator, a keyword like `return` or `continue` (and its label; `of` only in a for
-    header), the start of the code or an if/while/for/with condition's ")"; otherwise it divides. JSX
-    is read only given `jsx`, the budget its failed reads draw on. With `close`, return just past the
-    "}" closing a `${`."""
+    regex after an operator, a "}", a keyword like `return` or `continue` (and its label; `of` only in
+    a for header), the start of the code or an if/while/for/with condition's ")"; otherwise it divides.
+    JSX is read only while `reading.jsx` is a budget. With `close`, return just past the "}" closing a
+    `${`."""
     prev, word, depth, parens, after_condition, n = "\n", "", 0, [], False, len(text)
     word_end = 0
     while j < n:
@@ -142,11 +153,12 @@ def _lex(text: str, j: int, spans: Optional[dict], close: bool = False, holes: O
         elif text.startswith("/*", j):
             end = n if text.find("*/", j + 2) < 0 else text.find("*/", j + 2) + 2
         elif c in "'\"`":
-            end = _past_string(text, j, holes, jsx)
+            end = _past_string(text, j, reading, holes)
         elif c == "/" and (op or (prev == ")" and after_condition)):
             end = _past_regex(text, j)
-        elif c == "<" and jsx is not None and prev != "<" and op and re.match(r"[A-Za-z>]", text[j + 1:j + 2]):
-            end = _past_jsx(text, j, holes, jsx)
+            reading.doubt = reading.doubt or (end != j and prev == "}")
+        elif c == "<" and reading.jsx is not None and prev != "<" and op and re.match(r"[A-Za-z>]", text[j + 1:j + 2]):
+            end = _past_jsx(text, j, reading, holes)
         else:
             end = j
         if end != j:
@@ -161,7 +173,7 @@ def _lex(text: str, j: int, spans: Optional[dict], close: bool = False, holes: O
             continue
         m = _WORD.match(text, j)
         if m:
-            label = word in ("break", "continue") and "\n" not in text[word_end:j]  # `break outer`
+            label = word in ("break", "continue") and "\n" not in text[word_end:j]
             if not (m.group() == "await" and word == "for") and not label:  # `for await (...)` is still a for condition
                 prev, word = m.group()[-1], "" if prev == "." else m.group()  # `x.return` is a property
             j = word_end = m.end()
@@ -198,36 +210,36 @@ def _line_start(text: str, j: int) -> bool:
     return k < 0 or text[k] == "\n"
 
 
-def _past_string(text: str, i: int, holes: Optional[list] = None, jsx: Optional[list] = None) -> int:
+def _past_string(text: str, i: int, reading: _Reading, holes: Optional[list] = None) -> int:
     """The index just past the quoted string or template starting at text[i]."""
     quote, j = text[i], i + 1
     while j < len(text) and text[j] != quote and (quote == "`" or text[j] != "\n"):
         if text[j] == "\\":
             j += 2
         elif quote == "`" and text.startswith("${", j):
-            j = _hole(text, j + 2, holes, jsx)
+            j = _hole(text, j + 2, reading, holes)
         else:
             j += 1
     return min(j + 1, len(text))
 
 
-def _hole(text: str, j: int, holes: Optional[list], jsx: Optional[list] = None) -> int:
+def _hole(text: str, j: int, reading: _Reading, holes: Optional[list]) -> int:
     """Lex the code from text[j] to its closing "}", noting its span in holes; the index past it."""
-    end = _lex(text, j, None, close=True, holes=holes, jsx=jsx)
+    end = _lex(text, j, None, reading, close=True, holes=holes)
     if holes is not None:
         holes.append((j, end - 1))
     return end
 
 
-def _past_jsx(text: str, i: int, holes: Optional[list], jsx: list) -> int:
+def _past_jsx(text: str, i: int, reading: _Reading, holes: Optional[list]) -> int:
     """The index just past the JSX element starting with the "<" at text[i], or i when it is none: it
     never closes, or its text holds a "}" or ">", which JSX text cannot (`<T>(x: T) => x`, `<T,>`).
     Its text children are plain text (an apostrophe opens no string); attribute strings and `{...}`
-    are lexed. What a failed read scanned is charged to `jsx`; past it, raise _GaveUp."""
+    are lexed. What a failed read scanned is charged to `reading.jsx`; past it, raise _GaveUp."""
     depth, j, n, found = 0, i, len(text), []
     while j < n and text[j] not in "}>":
         if text[j] == "{":
-            j = _hole(text, j + 1, found, jsx)
+            j = _hole(text, j + 1, reading, found)
             continue
         if text[j] != "<":
             j += 1
@@ -239,7 +251,7 @@ def _past_jsx(text: str, i: int, holes: Optional[list], jsx: list) -> int:
                 end = text.find(text[j], j + 1)
                 j = n if end < 0 else end + 1
             elif text[j] == "{":
-                j = _hole(text, j + 1, found, jsx)
+                j = _hole(text, j + 1, reading, found)
             else:
                 closed, j = text.startswith("/>", j), j + 1
         if j >= n:
@@ -250,8 +262,8 @@ def _past_jsx(text: str, i: int, holes: Optional[list], jsx: list) -> int:
             if holes is not None:
                 holes.extend(found)
             return j
-    jsx[0] -= j - i
-    if jsx[0] < 0:
+    reading.jsx -= j - i
+    if reading.jsx < 0:
         raise _GaveUp
     return i
 
@@ -455,7 +467,7 @@ def _object_keys(text: str, start: int, is_code: "Callable[[int], bool]", pairs:
 
 def _surface_keys(text: str) -> list:
     """(key, offset, sure) per top-level key of each object a defineSurface() call registers. No key
-    is sure when JSX was given up on, the file's brackets don't pair or an object spreads itself."""
+    is sure when `_lexed` says so, the file's brackets don't pair or an object spreads itself."""
     if not _SURFACE_CALL.search(text):
         return []  # nothing to read, so the file is never lexed
     found, is_code, memo, calls = [], _code_at(text), {}, _surface_calls(text)

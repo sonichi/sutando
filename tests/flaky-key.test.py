@@ -14,8 +14,9 @@
   regex literals, after `continue` too, do not unbalance it; a comment may sit between any two
   tokens); a call-shaped string counts too, which errs toward refusing. A key whose object the
   lexer can't be sure of (type arguments or a type assertion in a value, brackets in the file that
-  do not pair, an object that spreads itself, a literal that is only part of the initializer) is
-  unsure; a file with no defineSurface call is never lexed, and lexing and spreads stay near-linear.
+  do not pair, a regex right after a "}", an object that spreads itself, a literal that is only part
+  of the initializer) is unsure; a file with no defineSurface call is never lexed, and lexing, runs
+  of comments and spreads stay near-linear.
 - cite_line / parse_cites: the `flaky: OWNER/NAME#N FILE::SCENARIO` line a question carries per
   flake; the scenario runs to the end of the line, and only whole lines count.
 """
@@ -331,6 +332,14 @@ class Titles(unittest.TestCase):
                    "      / (a / 2)\n    }\n  },\n  b: run,\n});\n")  # a name on the next line is no label
         self.assertEqual(fk.scenarios(divides), [("byCard", 1, "key"), ("b", 8, "key")])
 
+    def test_a_regex_after_a_closing_brace_leaves_no_key_sure(self):
+        divides = "const cases = { k: old };\nconst x = {} / 2; cases.k = replacement; /foo/.test(x);\n"
+        block = "const cases = { k: old };\nif (ready) {}\n/[}]/.test(x);\n"
+        for src in (divides, block):
+            self.assertEqual(fk.scenarios(src + "defineSurface('s', cases);\n"), [("k", 0, "unsure-key")], src)
+        alone = "defineSurface('s', { k: run });\nconst n = {} / 2;\n"  # no second "/": it can only divide
+        self.assertEqual(fk.scenarios(alone), [("k", 0, "key")])
+
     def test_brackets_that_do_not_pair_leave_no_key_sure(self):
         for tail in ("  byCard: () => {\n    const n = {} / (a / b)\n  },\n  byInvoice: run,\n});\n",
                      "  byCard: run,\n});\nfunction later() {\n", "  byCard: run,\n});\n}\n",
@@ -397,6 +406,14 @@ class Cost(unittest.TestCase):
             self.assertEqual(sorted(found), ["a"] if src is doubled else ["a", "b"])
         cycle = "const a = { ...b, x: run };\nconst b = { ...a, y: run };\ndefineSurface('s', a);\n"
         self.assertEqual(fk.scenarios(cycle), [("x", 0, "unsure-key"), ("y", 1, "unsure-key")])
+
+    def test_runs_of_comments_match_in_linear_time(self):
+        for src in ("const defineSurface" + "/*c*/" * 26 + " = other;\n",
+                    "const defineSurface //" + " //" * 15 + "\n = other;\n",
+                    "defineSurface('s', {\n  a" + "/*c*/" * 26 + " b,\n});\n",
+                    "defineSurface('s', cases" + "/*c*/" * 10_000 + " + 1);\n"):
+            _, took = _timed(lambda: fk.scenarios(src), 60)
+            self.assertLess(took, 2, src[:40])
 
     def test_a_lexer_out_of_budget_leaves_no_key_sure(self):
         src = "".join(f"x{i} = <Foo>{{ a: {i} }};\n" for i in range(2000)) + "defineSurface('s', { a: run });\n"
