@@ -20,6 +20,7 @@ import threading
 import time
 import types
 import unittest
+import urllib.error
 from pathlib import Path
 from unittest import mock
 
@@ -234,6 +235,7 @@ class _Server(http.server.ThreadingHTTPServer):
     def __init__(self, actor_id=MXID):
         super().__init__(("127.0.0.1", 0), _Handler)
         self.actor_id, self.seen, self.mcp_delay = actor_id, [], 0.0
+        self.mcp_status, self.mcp_result = 200, None  # None: ag2.whoami's answer as a text content item
         self.base = f"http://127.0.0.1:{self.server_address[1]}"
 
     def handle_error(self, request, client_address):
@@ -267,9 +269,13 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             return self._answer(200, {"access_token": ACCESS, "expires_in": 900})
         if path == "/mcp" and method == "POST" and auth == f"Bearer {ACCESS}":
             time.sleep(srv.mcp_delay)
+            if srv.mcp_status != 200:
+                return self._answer(srv.mcp_status, {"error": "refused"})
             answer = {"actor": {"id": srv.actor_id, "kind": "agent", "display_name": DISPLAY}}
-            return self._answer(200, {"jsonrpc": "2.0", "id": 1, "result": {
-                "content": [{"type": "text", "text": json.dumps(answer)}]}})
+            result = srv.mcp_result
+            if result is None:
+                result = {"content": [{"type": "text", "text": json.dumps(answer)}]}
+            return self._answer(200, {"jsonrpc": "2.0", "id": 1, "result": result})
         return self._answer(401 if path != "/.well-known/matrix/client" else 404, {"errcode": "M_UNKNOWN_TOKEN"})
 
     def do_GET(self):
@@ -523,6 +529,39 @@ class AuthenticatedNameTest(Fixture):
         with self.assertRaises(TimeoutError):
             adn.ask_whoami(f"{srv.base}|{RELAY_SECRET}", time.monotonic())
         self.assertEqual(srv.seen, [])
+
+    def test_every_shape_of_the_whoami_answer_is_read(self):
+        srv = self.serve()
+        actor = {"actor": {"id": MXID, "display_name": DISPLAY}}
+
+        def ask():
+            return adn.ask_whoami(f"{srv.base}|{RELAY_SECRET}", time.monotonic() + adn.WHOAMI_BUDGET)
+        srv.mcp_result = {"structuredContent": actor, "content": [{"type": "text", "text": "a summary"}]}
+        self.assertEqual(ask(), actor)
+        for unusable in ({"isError": True, "content": [{"type": "text", "text": json.dumps(actor)}]},
+                         ["not", "an", "object"], {"content": [{"type": "text", "text": "not json"}]}):
+            srv.mcp_result = unusable
+            self.assertEqual(ask(), {})
+        srv.mcp_result, srv.mcp_status = None, 401
+        with self.assertRaises(urllib.error.HTTPError):
+            ask()
+        with self.rows():
+            self.assertEqual(adn.whoami_name(MXID), "")  # a refused call leaves the next tier
+
+    def test_at_most_max_tokens_are_read_and_an_unreadable_source_leaves_the_next(self):
+        srv = self.serve()
+        env_file = self.tmp / "claude" / "channels" / "ag2space" / ".env"
+        lanes = [f"{srv.base}|lane-secret-{i}" for i in range(adn.MAX_TOKENS + 2)]
+        env_file.write_text(env_file.read_text() + "".join(
+            f"AG2_REMOTE_TOKEN_LANE{i}='{t}'\n" for i, t in enumerate(lanes)))
+        with self.rows():
+            got = list(adn.relay_tokens(MXID))
+            self.assertEqual(len(got), adn.MAX_TOKENS)
+            self.assertEqual(got[0], f"{srv.base}|{RELAY_SECRET}")  # the bridge's own, ahead of the lanes
+            with mock.patch.object(adn, "bridge_token", side_effect=RuntimeError("unreadable")):
+                got = list(adn.relay_tokens(MXID))
+            self.assertEqual(len(got), adn.MAX_TOKENS)
+            self.assertTrue(set(got) <= set(lanes) | {f"{srv.base}|{RELAY_SECRET}"})
 
     def test_a_credential_answering_for_another_agent_names_no_one(self):
         srv = self.serve(actor_id="@someone-else.agent:example.invalid")
