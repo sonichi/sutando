@@ -80,8 +80,8 @@ def write_result(prompt):
 rec({"argv": sys.argv[1:], "pid": os.getpid(), "cwd": os.getcwd()})
 # Like Codex, the login is read once, at start; a later sign-in revokes it (D/revoked) and writes a new one.
 try:
-    TOKEN = open(os.path.join(os.environ["CODEX_HOME"], "auth.json")).read().strip()
-except (KeyError, OSError):
+    TOKEN = json.load(open(os.path.join(os.environ["CODEX_HOME"], "auth.json")))["tokens"]["access_token"]
+except (KeyError, OSError, ValueError, TypeError):
     TOKEN = ""
 
 
@@ -1132,7 +1132,7 @@ class AccountSwitch(SeatCase):
         if revoke:
             with open(self.fake_dir / "revoked", "a") as f:
                 f.write(revoke + "\n")
-        (self.codex_home / "auth.json").write_text(token)
+        (self.codex_home / "auth.json").write_text(json.dumps({"tokens": {"access_token": token}}))
 
     def starts(self):
         return len([r for r in self.sent() if "argv" in r])
@@ -1218,6 +1218,29 @@ class AccountSwitch(SeatCase):
                 s.fresh_auth()
                 self.assertEqual(core_limit_hold.read_hold(self.ws)["status"], "cleared" if lifted else "held")
                 s.close_server()
+
+    def test_a_hold_written_after_the_seat_read_one_is_not_lifted_for_the_login_change(self):
+        # The seat clears only the held record it read, never one written since.
+        import core_limit_hold
+        held = {"status": "held", "kind": "usage-limit", "model": None, "evidence_at": 1, "set_at": 1,
+                "until": 4102444800, "strikes": 1, "reason": "paused"}
+        newer = dict(held, evidence_at=2, set_at=2, started_at=2)
+        core_limit_hold._write_hold(self.ws, held)
+        s = self.make()
+        s.worker = ""
+        real, reads = core_limit_hold.read_hold, []
+
+        def read_hold(ws, seat=None):
+            got = real(ws, seat)
+            if not reads:
+                core_limit_hold._write_hold(self.ws, newer)
+            reads.append(got)
+            return got
+        with mock.patch.object(core_limit_hold, "read_hold", read_hold):
+            s.release_limit_hold()
+        hold = core_limit_hold.read_hold(self.ws)
+        self.assertEqual((hold["status"], hold["set_at"]), ("held", 2))
+        self.assertNotIn("limit hold lifted", self.out.getvalue())
 
     def test_a_sign_in_while_idle_puts_the_health_back_to_ok_without_a_task(self):
         self.sign_in("tok-a", revoke="tok-a")
@@ -2828,7 +2851,7 @@ class AdvisoryFailures(SeatCase):
             self.assertIn(line, out)
 
     def test_a_card_command_that_cannot_run_is_not_sent(self):
-        (self.codex_home / "auth.json").write_text("tok-a")
+        (self.codex_home / "auth.json").write_text(json.dumps({"tokens": {"access_token": "tok-a"}}))
         s = self.make()
         s.card_argv = [str(self.fake_dir / "no-such-card")]
         s.signed_out("task-1.txt")
