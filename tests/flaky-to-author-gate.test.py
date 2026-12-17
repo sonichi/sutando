@@ -226,14 +226,15 @@ class Gate(unittest.TestCase):
             self.assertIn(f"in {file}, which no flaky line covers", err)
 
     def test_a_define_surface_sibling_after_a_regex_needs_its_own_tracker(self):
-        page = ("const cases = {\n  byCard: { run: () => { if (x) /[}]/.test(y); } },\n"
-                "  byInvoice: run,\n};\ndefineSurface('pay', cases,);\n")
-        files = {"repos/o/r/contents/acceptance/pay/page.jsx": page}
-        cite = "flaky: o/r#12 acceptance/pay/page.jsx::byCard"
-        rc, err, _ = run([f"The flaky byInvoice scenario fails too. Skip both?\n{cite}"],
-                         issues={I12: tracker(key=("o/r", "acceptance/pay/page.jsx", "byCard"))}, files=files)
-        self.assertEqual(rc, 3)
-        self.assertIn("it names byInvoice in acceptance/pay/page.jsx, which no flaky line covers", err)
+        for regex in ("if (x) /[}]/.test(y);", "return /* hi */ /[}]/.test(x);"):
+            page = (f"const cases = {{\n  byCard: {{ run: () => {{ {regex} }} }},\n"
+                    "  byInvoice: run,\n};\ndefineSurface('pay', cases,);\n")
+            files = {"repos/o/r/contents/acceptance/pay/page.jsx": page}
+            cite = "flaky: o/r#12 acceptance/pay/page.jsx::byCard"
+            rc, err, _ = run([f"The flaky byInvoice scenario fails too. Skip both?\n{cite}"],
+                             issues={I12: tracker(key=("o/r", "acceptance/pay/page.jsx", "byCard"))}, files=files)
+            self.assertEqual(rc, 3, regex)
+            self.assertIn("it names byInvoice in acceptance/pay/page.jsx, which no flaky line covers", err)
 
     def test_an_unreadable_cited_file_is_refused(self):
         rc, err, _ = run([NAMED], issues={I12: tracker()}, files={"other": ""})

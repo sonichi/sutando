@@ -146,6 +146,24 @@ class Titles(unittest.TestCase):
                "// defineSurface('older', { alsoGone: run });\n")
         self.assertEqual(fk.scenario_titles(src), ["active", "after"])
 
+    def test_a_named_object_resolves_to_the_declaration_in_scope(self):
+        helper_first = ("function helper() {\n  const cases = { helperOnly: run };\n  return cases;\n}\n"
+                        "const cases = { registered: run };\ndefineSurface('s', cases);\n")
+        local_call = ("const cases = { outer: run };\nfunction build() {\n"
+                      "  const cases = { inner: run };\n  defineSurface('s', cases);\n}\n")
+        self.assertEqual(fk.scenario_titles(helper_first), ["registered"])
+        self.assertEqual(fk.scenario_titles(local_call), ["inner"])
+
+    def test_a_regex_after_a_comment_or_a_condition_with_a_quoted_paren(self):
+        for body in ("return /* hi */ /[}]/.test(x);", 'if (s === ")") /[}]/.test(y);'):
+            src = f"defineSurface('s', {{\n  a: () => {{ {body} }},\n  b: run,\n}});\n"
+            self.assertEqual(fk.scenario_titles(src), ["a", "b"], body)
+
+    def test_a_later_key_overrides_one_from_a_spread(self):
+        src = ("const shared = { byCard: old, keep: run };\n"
+               "defineSurface('s', {\n  ...shared,\n  byCard: replacement,\n});\n")
+        self.assertEqual(fk.scenarios(src), [("keep", 0, "key"), ("byCard", 3, "key")])
+
 
 if __name__ == "__main__":
     unittest.main()

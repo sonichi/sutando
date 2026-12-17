@@ -196,6 +196,8 @@ class Locate(unittest.TestCase):
         self.assertEqual(fta.locate(src, "b"), (5, 5))
         src = "defineSurface('s', {\n  a: () => {\n    if (x) /[}]/.test(y);\n  },\n  b: run,\n});\n"
         self.assertEqual((fta.locate(src, "a"), fta.locate(src, "b")), ((2, 4), (5, 5)))
+        src = "const shared = { byCard: old };\ndefineSurface('s', {\n  ...shared,\n  byCard: replacement,\n});\n"
+        self.assertEqual(fta.locate(src, "byCard"), (4, 4))
 
 
 class NameAuthor(unittest.TestCase):

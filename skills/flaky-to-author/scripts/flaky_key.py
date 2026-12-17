@@ -129,11 +129,22 @@ def _word_before_paren(text: str, k: int) -> str:
     """The word before the "(" that the ")" at text[k] closes, e.g. "if"; "" when not found."""
     depth, j = 0, k
     while j >= max(0, k - 2000):
+        if text[j] in "'\"`":
+            j = _open_quote(text, j) - 1
+            continue
         depth += {")": 1, "(": -1}.get(text[j], 0)
         if depth == 0:
             return re.search(r"[\w$]*$", text[max(0, j - 12):j].rstrip()).group()
         j -= 1
     return ""
+
+
+def _open_quote(text: str, j: int) -> int:
+    """The offset of the unescaped quote that opens the string whose closing quote is text[j]."""
+    p = j - 1
+    while p >= 0 and not (text[p] == text[j] and (p == 0 or text[p - 1] != "\\")):
+        p -= 1
+    return max(p, 0)
 
 
 def _code_at(text: str) -> "Callable[[int], bool]":
@@ -157,8 +168,13 @@ def _code_at(text: str) -> "Callable[[int], bool]":
 def _past_regex(text: str, i: int) -> int:
     """The index just past a regex literal starting at text[i], or i when that "/" is division."""
     k = i - 1
-    while k >= 0 and text[k] in " \t":
-        k -= 1
+    while k >= 0:
+        if text[k] in " \t":
+            k -= 1
+        elif text[k] == "/" and k > 0 and text[k - 1] == "*" and text.rfind("/*", 0, k - 1) >= 0:
+            k = text.rfind("/*", 0, k - 1) - 1
+        else:
+            break
     word = re.search(r"[\w$]*$", text[max(0, k - 11):k + 1]).group()
     after_condition = k >= 0 and text[k] == ")" and _word_before_paren(text, k) in _CONDITIONS
     if k >= 0 and text[k] not in _REGEX_AFTER and word not in _REGEX_KEYWORDS and not after_condition:
@@ -175,18 +191,41 @@ def _past_regex(text: str, i: int) -> int:
     return i
 
 
-def _declared_object(text: str, name: str, is_code: "Callable[[int], bool]") -> int:
-    """The offset of the "{" a `const name = {` (or let/var) declaration in code opens, or -1."""
+def _bracket_pairs(text: str) -> list:
+    """(open, close) offsets of every bracket pair in code, strings, regexes and comments skipped."""
+    pairs, stack, j = [], [], 0
+    while j < len(text):
+        k = _past_literal(text, j)
+        if k != j:
+            j = k
+            continue
+        if text[j] in "([{":
+            stack.append(j)
+        elif text[j] in ")]}" and stack:
+            pairs.append((stack.pop(), j))
+        j += 1
+    return pairs
+
+
+def _declared_object(text: str, name: str, at: int, is_code: "Callable[[int], bool]",
+                     pairs: list) -> int:
+    """The offset of the "{" that the `const name = {` (or let/var) declaration visible at offset
+    `at` opens: the innermost one whose enclosing blocks all enclose `at` too; -1 when none is."""
+    def enclosing(pos: int) -> set:
+        return {pair for pair in pairs if pair[0] < pos < pair[1]}
+    around, best = enclosing(at), (-1, -1)
     for decl in re.finditer(rf"\b(?:const|let|var)\s+{re.escape(name)}\s*=\s*\{{", text):
-        if is_code(decl.start()):
-            return decl.end() - 1
-    return -1
+        scope = enclosing(decl.start())
+        if is_code(decl.start()) and scope <= around and len(scope) >= best[0]:
+            best = (len(scope), decl.end() - 1)
+    return best[1]
 
 
-def _object_keys(text: str, start: int, is_code: "Callable[[int], bool]",
+def _object_keys(text: str, start: int, is_code: "Callable[[int], bool]", pairs: list,
                  seen: frozenset = frozenset()) -> list:
     """(key, offset) per top-level key of the object literal whose "{" is text[start], including
-    the keys of a `...name` spread of an object declared in the same file."""
+    the keys of a `...name` spread of an object declared in the same file. A later key of the
+    same name overrides an earlier one, as in JavaScript: its offset wins."""
     found, depth, j, at_key = [], 0, start, False
     while j < len(text):
         if at_key and not text[j].isspace() and text[j:j + 2] not in ("//", "/*"):
@@ -196,9 +235,9 @@ def _object_keys(text: str, start: int, is_code: "Callable[[int], bool]",
             if m:
                 found.append((m.group(2) or m.group(3), j))
             elif spread and spread.group(1) not in seen:
-                inner = _declared_object(text, spread.group(1), is_code)
+                inner = _declared_object(text, spread.group(1), j, is_code, pairs)
                 if inner >= 0:
-                    found += _object_keys(text, inner, is_code, seen | {spread.group(1)})
+                    found += _object_keys(text, inner, is_code, pairs, seen | {spread.group(1)})
         k = _past_literal(text, j)
         if k != j:
             j = k
@@ -213,18 +252,23 @@ def _object_keys(text: str, start: int, is_code: "Callable[[int], bool]",
         elif text[j] == "," and depth == 1:
             at_key = True
         j += 1
-    return found
+    last = {}
+    for name, pos in found:
+        last[name] = pos
+    return [(name, last[name]) for name in dict.fromkeys(name for name, _ in found)]
 
 
 def _surface_keys(text: str) -> list:
     """(key, offset) per top-level key of each object a defineSurface() call registers."""
-    found, is_code = [], _code_at(text)
+    found, is_code, pairs = [], _code_at(text), None
     for call in _SURFACE_CALL.finditer(text):
         if not is_code(call.start()):
             continue
-        start = call.start(3) if call.group(3) else _declared_object(text, call.group(4), is_code)
+        pairs = _bracket_pairs(text) if pairs is None else pairs
+        start = (call.start(3) if call.group(3)
+                 else _declared_object(text, call.group(4), call.start(), is_code, pairs))
         if start >= 0:
-            found += [k for k in _object_keys(text, start, is_code) if k not in found]
+            found += [k for k in _object_keys(text, start, is_code, pairs) if k not in found]
     return found
 
 
