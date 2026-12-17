@@ -211,6 +211,10 @@ class Locate(unittest.TestCase):
                 fta.locate(src, "byCard")
             self.assertIn(why, str(caught.exception))
         self.assertEqual(fta.locate(overridable, "byInvoice"), (4, 4))
+        phantom = "defineSurface('s', {\n  byCard: make<A, Phantom, B>({ run }),\n  byInvoice: run,\n});\n"
+        for name in ("Phantom", "byInvoice"):
+            with self.assertRaises(fta.UncertainScenario):
+                fta.locate(phantom, name)
 
 
 class NameAuthor(unittest.TestCase):
@@ -378,7 +382,7 @@ class EndToEnd(unittest.TestCase):
         rc, out, err = run(["--repo", "o/r", "--test-file", "acceptance/s/page.jsx", "--scenario", "byCard",
                             "--run", RUN], gh)
         self.assertEqual((rc, out, gh.writes), (3, "", []))
-        self.assertIn("a later spread or computed key in its object may replace it; no author can be named", err)
+        self.assertIn("which may replace it or hide where it ends; no author can be named", err)
 
     def test_a_title_two_scenarios_share_names_no_author(self):
         dup = 'test("same", () => {\n  a();\n});\ntest.skip("same", () => {});\n'

@@ -201,6 +201,14 @@ class Titles(unittest.TestCase):
         for entry in ("[x]: y", "...imported", "...make()"):
             src = f"defineSurface('s', {{\n  a: run,\n  {entry},\n  b: run,\n}});\n"
             self.assertEqual(fk.scenarios(src), [("a", 1, "unsure-key"), ("b", 3, "key")], entry)
+        for entry in ("get byCard() { return currentFlow; }", "['by\\u0043ard']: currentFlow",
+                      "'by\\u0043ard': currentFlow", "1: run"):
+            src = f"defineSurface('s', {{\n  byCard: oldFlow,\n  {entry},\n}});\n"
+            self.assertEqual(fk.scenarios(src), [("byCard", 1, "unsure-key")], entry)
+        typed = "defineSurface('s', {\n  byCard: make<A, Phantom, B>({ run }),\n  byInvoice: run,\n});\n"
+        self.assertEqual({kind for _, _, kind in fk.scenarios(typed)}, {"unsure-key"})
+        plain = "defineSurface('s', {\n  a: run,\n  // last\n  b: run,\n});\n"
+        self.assertEqual(fk.scenarios(plain), [("a", 1, "key"), ("b", 3, "key")])
         nested = "const extra = { ...imported };\ndefineSurface('s', {\n  byCard: oldFlow,\n  ...extra,\n});\n"
         self.assertEqual(fk.scenarios(nested), [("byCard", 2, "unsure-key")])
         readable = "const extra = { more: run };\ndefineSurface('s', {\n  byCard: oldFlow,\n  ...extra,\n});\n"

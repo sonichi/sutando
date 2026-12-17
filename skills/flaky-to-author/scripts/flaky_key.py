@@ -264,25 +264,26 @@ def _object_keys(text: str, start: int, is_code: "Callable[[int], bool]", pairs:
     """(key, offset, sure) per top-level key of the object literal whose "{" is text[start],
     including the keys of a `...name` spread of an object declared in the same file, and whether
     the object has an entry that can't be read. A later key of the same name overrides an earlier
-    one, as in JavaScript: its offset wins. An entry that can't be read (a spread or computed key,
-    or a spread of an object holding one) may override any key before it: those keys are not sure."""
-    found, unread, depth, j, at_key = [], False, 0, start, False
+    one, as in JavaScript: its offset wins. Any entry but a plain, quoted or ['quoted'] key or a
+    readable spread (an accessor, an escaped or numeric name, a spread or computed key it can't
+    resolve) may override any key before it: those keys are not sure. Type arguments in a value
+    (`make<A, B>`) leave unreadable which commas end a key, so then no key of the object is sure."""
+    found, unread, typed, depth, j, at_key = [], False, False, 0, start, False
     while j < len(text):
         if at_key and not text[j].isspace() and text[j:j + 2] not in ("//", "/*"):
             at_key = False
             m = _OBJECT_KEY.match(text, j) or _COMPUTED_KEY.match(text, j)
             spread = _SPREAD.match(text, j)
-            inner = -1
-            if spread and spread.group(1) not in seen:
+            keys, entry_unread = [], text[j] != "}"
+            if m and "\\" not in m.group(0):
+                keys, entry_unread = [(m.group(2) or m.group(3), j, True)], False
+            elif spread and spread.group(1) not in seen:
                 inner = _declared_object(text, spread.group(1), is_code, pairs)
-            if m:
-                found.append((m.group(2) or m.group(3), j, True))
-            else:
-                keys, inner_unread = ([], True) if inner < 0 else _object_keys(
-                    text, inner, is_code, pairs, seen | {spread.group(1)})
-                if inner_unread and (inner >= 0 or text.startswith(("...", "["), j)):
-                    found, unread = [(name, pos, False) for name, pos, _ in found], True
-                found += keys
+                if inner >= 0:
+                    keys, entry_unread = _object_keys(text, inner, is_code, pairs, seen | {spread.group(1)})
+            if entry_unread:
+                found, unread = [(name, pos, False) for name, pos, _ in found], True
+            found += keys
         k = _past_literal(text, j)
         if k != j:
             j = k
@@ -296,7 +297,11 @@ def _object_keys(text: str, start: int, is_code: "Callable[[int], bool]", pairs:
                 break
         elif text[j] == "," and depth == 1:
             at_key = True
+        elif text[j] == "<" and depth == 1 and re.match(r"[\w$]", text[j - 1]):
+            typed = True
         j += 1
+    if typed:
+        found, unread = [(name, pos, False) for name, pos, _ in found], True
     last = {}
     for name, pos, sure in found:
         last[name] = (pos, sure)
@@ -317,15 +322,11 @@ def _surface_keys(text: str) -> list:
     return found
 
 
-class UncertainScenario(ValueError):
-    """The scenario is in the file, but which lines are its own can't be read statically."""
-
-
 def key_extent(text: str, title: str, line: int) -> "tuple[int, int]":
     """1-based (first, last) lines of the defineSurface() key `title` declared on 0-based `line`:
     from the key to the end of its value, the "," or bracket that closes the property."""
     pos = next(p for name, p, _ in _surface_keys(text) if name == title and text.count("\n", 0, p) == line)
-    depth, j, generic = 0, pos, False
+    depth, j = 0, pos
     while j < len(text):
         k = _past_literal(text, j)
         if k != j:
@@ -337,11 +338,7 @@ def key_extent(text: str, title: str, line: int) -> "tuple[int, int]":
             if depth == 0:
                 break
             depth -= 1
-        elif text[j] == "<" and depth == 0 and re.match(r"[\w$]", text[j - 1]):
-            generic = True
         elif text[j] == "," and depth == 0:
-            if generic:
-                raise UncertainScenario("its value has type arguments, so where it ends can't be read")
             break
         j += 1
     end = len(text[:j].rstrip())

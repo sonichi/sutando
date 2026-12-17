@@ -52,8 +52,8 @@ from typing import Callable, Optional
 REPO = Path(__file__).resolve().parents[3]  # lint-workspace-resolution: allow-repo-root
 DUP_CHECK = REPO / "skills" / "proactive-loop" / "scripts" / "gh-duplicate-check.py"
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from flaky_key import (CITE_HINT, UncertainScenario, canonical_run, cite_line, key_extent,  # noqa: E402
-                       key_matches, make_key, read_key, runs_in, scenarios)
+from flaky_key import (CITE_HINT, canonical_run, cite_line, key_extent, key_matches, make_key,  # noqa: E402
+                       read_key, runs_in, scenarios)
 
 NOTIFY = Path("skills") / "collaboration-intelligence" / "scripts" / "notify_reviewers.py"
 
@@ -79,6 +79,10 @@ query($owner: String!, $name: String!, $ref: String!, $path: String!) {
 
 class GhError(RuntimeError):
     """A gh call failed; the message says which."""
+
+
+class UncertainScenario(ValueError):
+    """The scenario is in the file, but which lines are its own can't be read statically."""
 
 
 class AmbiguousScenario(ValueError):
@@ -208,7 +212,9 @@ def locate_with_declaration(text: str, scenario: str) -> "Optional[tuple[int, in
         return None
     i, kind = hits[0]
     if kind == "unsure-key":
-        raise UncertainScenario("a later spread or computed key in its object may replace it")
+        raise UncertainScenario("its object has an entry that can't be read (a spread, an accessor, a "
+                                "computed or escaped key, or type arguments), which may replace it or "
+                                "hide where it ends")
     if kind == "key":
         first, last = key_extent(text, scenario, i)
     else:
