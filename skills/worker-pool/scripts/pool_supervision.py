@@ -31,8 +31,8 @@ FAST_SUSTAINED_TICKS = 2
 # An idle seat whose watcher is live but whose owed task was never typed in: longer than any
 # normal hand-off, short enough that a blocked delivery is not left for an hour.
 UNDELIVERED_AFTER_S = 900.0
-# The same seat while its pane still lists a shell or agent: a long build is not a lost task, but a
-# shell that never ends (a dev server) must not hide one for good.
+# The same seat beside a shell or agent whose rows have not moved: a running agent is not a lost task,
+# but a shell that never ends (a dev server) must not hide one for good.
 BACKGROUND_UNDELIVERED_AFTER_S = 3600.0
 
 # Beat readings, as pool_beat classifies them.
@@ -220,6 +220,7 @@ def _wedge_rung(ev: WorkerEvidence, obs: Observation, now: float, *,
             or (obs.pane in _HUMAN_PANES and obs.work_outstanding is None)):
         return ev, NOTHING
     kind = _wedge_kind(obs, ev)
+    moved = bool(obs.pane_id and ev.last_pane_id and obs.pane_id != ev.last_pane_id)
     ev = replace(ev, last_pane_id=obs.pane_id)
     if kind is None:
         return _cleared_wedge(ev), NOTHING
@@ -228,8 +229,8 @@ def _wedge_rung(ev: WorkerEvidence, obs: Observation, now: float, *,
     if ev.wedge_escalated and (ev.wedge_kind not in (None, kind)
                               or (ev.wedge_kind is None and kind == "login")):
         ev = replace(ev, wedge_escalated=False)
-    if kind in ("undelivered", "background") and ev.wedge_kind != kind:
-        # Its threshold is time spent idle (or listing background work) and owing, not time since an earlier wedge began.
+    if kind in ("undelivered", "background") and (ev.wedge_kind != kind or (kind == "background" and moved)):
+        # Time spent idle (or beside background work that has not moved) and owing, not since an earlier wedge.
         ev = replace(ev, wedge_first_detected_at=None, wedge_consecutive=0)
     ev = replace(
         ev,

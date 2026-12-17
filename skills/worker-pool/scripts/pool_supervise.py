@@ -212,6 +212,8 @@ BACKGROUND_COUNT = re.compile(r"\b(\d+)\s+(background tasks?|local agents?|agent
 # Claude Code's footer row for a background agent still running: a clock before its tokens, or a
 # workflow's unfinished bar, or a bar before its tokens ("◯ general-purpose  … 37m 31s · ↓ 159.5k tokens").
 BACKGROUND_AGENT_ROW = re.compile(r"^\s*◯ \S.*(?:▱|[▰▱]\s+[↓↑]|\d+[ms](?: \d+s)? · [↓↑])", re.MULTILINE)
+# An elapsed clock ("37m 31s", "52m38s"), never a count's unit ("1.3m tokens").
+DURATION = re.compile(r"(?<![\d.])\d+[hms]")
 # The claude-observer band just over the composer, drawn at column 0 ("Sutando: compacting      [-]").
 SESSION_STATUS_ROW = re.compile(r"^Sutando: (?P<state>[a-z][a-z ]{0,40}?)\s+\[[-+]\]$")
 # The band's labels for a running turn; "starting" precedes a seat's first turn.
@@ -274,7 +276,12 @@ def running_beside_prompt(plain: str, adapter) -> str:
     at = _prompt_row(lines, adapter)
     foot = None if at is None else footer_row(lines, at)
     if foot is None:
-        return ""
+        # Unconfirmed rows under a visible top rule may be a draft's; else an agent row (anywhere, with no
+        # prompt row) still counts, and the background card's hour bounds what a mistaken one can hide.
+        below = lines if at is None else lines[at + 1:]
+        if (at is not None and composer_box(lines, at)[0]) or not BACKGROUND_AGENT_ROW.search("\n".join(below)):
+            return ""
+        return "an agent"
     found = [f"{n} {what}" for n, what in BACKGROUND_COUNT.findall(lines[foot])
              if int(n) > 0 and not what.startswith("monitor")]
     if not found and BACKGROUND_AGENT_ROW.search("\n".join(lines[foot + 1:])):
@@ -333,7 +340,7 @@ def observe_pane(workspace, worker_id, runtime: str = "claude", *,
     kind = classify_pane_text(text, runtime, workspace=workspace, socket=socket, session=name)
     if kind in (ps.PANE_ABNORMAL, ps.PANE_UNKNOWN):
         pane_gate.save_frame(workspace, name, kind, text)
-    return kind, frame_id(text), (pl.reset(plain_text(text), time.time() if now is None else now)
+    return kind, frame_id(text, kind), (pl.reset(plain_text(text), time.time() if now is None else now)
                                   if kind == ps.PANE_LIMIT else None)
 
 
@@ -341,11 +348,13 @@ def plain_text(text: str) -> str:
     return pane_gate.SGR_STRIP.sub("", text)
 
 
-def frame_id(text: str) -> str:
+def frame_id(text: str, kind: str | None = None) -> str:
     """"raw:progress": the raw frame proves a frozen turn, the progress half a waiting one.
-    Read without SGR: an -e capture's colour changes are not progress, so they must not reset it."""
+    Read without SGR: an -e capture's colour changes are not progress, so they must not reset it.
+    A background pane's clocks are left out: they tick whether or not its work moves."""
     plain = pane_gate.SGR_STRIP.sub("", text)
-    return f"{cw.raw_state_id(plain)}:{pane_gate.progress_id(plain)}"
+    raw = DURATION.sub("#", plain) if kind == ps.PANE_BACKGROUND else plain
+    return f"{cw.raw_state_id(raw)}:{pane_gate.progress_id(plain)}"
 
 
 def supervised_workers(workspace) -> dict:

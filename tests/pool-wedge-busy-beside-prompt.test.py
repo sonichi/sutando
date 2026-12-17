@@ -159,7 +159,7 @@ check("control: a Codex pane with band-like text over its composer is idle",
 # --- the ladder ----------------------------------------------------------------------------
 def obs(text):
     return ps.Observation(beat=ps.LIVE, session_alive=True, watcher_beat=ps.LIVE, watcher_held=True,
-                          work_outstanding=True, pane=classify(text), pane_id=sup.frame_id(text))
+                          work_outstanding=True, pane=classify(text), pane_id=sup.frame_id(text, classify(text)))
 
 
 def run(frames, start=1000.0, step=ps.SAMPLE_PERIOD_S):
@@ -197,6 +197,28 @@ check("a seat owing work beside a shell that never ends is carded after BACKGROU
       run([SHELL_ONLY] * (bg_ticks + 3)), [ps.NOTHING] * bg_ticks + [BG_CARD] + [ps.NOTHING] * 2)
 check("control: background work that then ends restarts the idle clock",
       run([SHELL_ONLY] * 2 + [IDLE_TEXT] * n), [ps.NOTHING] * (2 + ticks) + [ps.CARD_UNDELIVERED] + [ps.NOTHING] * 2)
+# Past the hour a background agent is carded only if its rows have not moved: its clock ticks either way.
+
+
+def agents_over(count, tokens):
+    return [with_state(FIX, "idle").replace("52m38s", f"{52 + i}m38s").replace(
+        "360.3k", f"{360 + i}.3k" if tokens else "360.3k") for i in range(count)]
+
+
+check("a background agent whose tokens advance is not carded past the hour",
+      run(agents_over(bg_ticks + 3, True)), [ps.NOTHING] * (bg_ticks + 3))
+check("control: one whose clock alone moves is carded at the hour",
+      run(agents_over(bg_ticks + 3, False)), [ps.NOTHING] * bg_ticks + [BG_CARD] + [ps.NOTHING] * 2)
+check("a token count in millions is progress, not a clock",
+      sup.frame_id(FIX.replace("1.3m", "1.4m"), ps.PANE_BACKGROUND) == sup.frame_id(FIX, ps.PANE_BACKGROUND), False)
+# With the composer's top rule off screen, a draft row that looks like an agent's cannot hide the card
+# for good: the pane reads as background work, so owing work it is carded at the hour.
+TOP_CLIPPED = ("❯ fix the retire path, then rerun\n  ◯ promotion-plan  ▰▰▰▰▱▱  3/5\n" + "─" * 60
+               + "\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n")
+check("a top-clipped draft's agent-like row reads as background work, not idle",
+      classify(TOP_CLIPPED), ps.PANE_BACKGROUND)
+check("and owing work it is carded after BACKGROUND_UNDELIVERED_AFTER_S",
+      run([TOP_CLIPPED] * (bg_ticks + 3)), [ps.NOTHING] * bg_ticks + [BG_CARD] + [ps.NOTHING] * 2)
 
 # --- the card: re-read at raise time --------------------------------------------------------
 WID = "5d6e7f8091a2b3c4d5e6f708192a3b4c"
@@ -260,6 +282,8 @@ check("control: a clipped draft holding a progress row is still carded at raise 
 check("an agent row under the mode row is not carded at raise time", card(bare_row).get("outcome"), "cleared")
 check("a seat listing a shell for the longer threshold is carded at raise time",
       card(with_state(no_agents(FIX), "idle"), BG_CARD).get("outcome"), "carded")
+check("a top-clipped draft's agent-like row gets the background card at raise time",
+      card(TOP_CLIPPED, BG_CARD).get("outcome"), "carded")
 check("control: a seat working again is not carded for its background work",
       card(with_state(no_agents(no_shell(FIX)), "compacting"), BG_CARD).get("outcome"), "cleared")
 

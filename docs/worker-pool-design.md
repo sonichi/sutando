@@ -360,9 +360,11 @@ live or archived (the contract `check-pending-tasks.sh` uses; sentinels are neve
 renamed or flagged done on a live pool, so their mere presence is not work). Only a
 worker that owes work is wedged; one at its prompt with work queued is the watcher
 rung's. A seat at an empty prompt whose footer still lists shells or background agents
-running reads as background work, not idle. Owing work, it is carded as possibly undelivered
-only after `BACKGROUND_UNDELIVERED_AFTER_S` (an hour) of that, not the idle seat's 15 minutes,
-so a long build is left alone but a shell that never ends cannot hide an undelivered task.
+running reads as background work, not idle; so does an agent row under a prompt whose footer is
+not on screen, unless the composer's top rule shows the rows may be a draft's. Owing work, it is
+carded as possibly undelivered once those rows have not moved (clocks aside) for
+`BACKGROUND_UNDELIVERED_AFTER_S` (an hour), not the idle seat's 15 minutes: an agent whose tokens
+advance is left alone, but a shell that never ends cannot hide an undelivered task.
 "Frozen" compares the raw frame across ticks, so a static custom pane that
 owes work would read as stuck; a running Claude turn's timer keeps it changing.
 
