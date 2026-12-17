@@ -1,12 +1,12 @@
 ---
 name: model-switch
-description: "Change the core's model without the CLI: send /model to the live core's pane through the shared sender, wait for the CLI to accept it (answering its confirm dialog only under --confirm), record only once accepted; persistence is the CLI's own."
+description: "Change the core's model without the CLI: send /model to the live core's pane through the shared sender, wait for the CLI to accept it (answering its confirm dialog only under --confirm), record only once accepted; persistence is the CLI's own. A pool worker's session is switched only while it runs in a Claude folder of its own, and recorded per worker."
 user-invocable: true
 ---
 
 # model-switch
 
-`scripts/switch-model.sh <model> [--dry-run] [--confirm] [--accept-timeout S]` — `<model>` is one of the
+`scripts/switch-model.sh <model> [--dry-run] [--confirm] [--accept-timeout S] [--target core|worker]` — `<model>` is one of the
 CLI's aliases (`default|opus|sonnet|haiku|fable`) or a `claude-*` id, either with an optional `[1m]`
 tag (`default` takes none);
 anything else is refused before any write (exit 2).
@@ -65,6 +65,69 @@ Python comes from `sutando-config.sh python-bin`, never bare `python3`. The core
 `scripts/switch-model.sh` only execs this script. An owner message like "switch model to opus" is
 handled by running it; the dashboard's Quota tile shows the model the proxy then sees.
 
+## A pool worker's session
+
+Claude Code's `/model` saves the pick as the default of the Claude folder the session **runs in**
+(this CLI offers only "Yes, switch / No": there is no "this session only"). A pool worker normally
+runs in the core's folder, so a switch typed into its pane would change the core's default and every
+other worker's. So the script first tells whose session it targets (`scripts/worker_target.py`):
+
+- **The core's** (any session that is not a worker's): everything above, unchanged.
+- **A worker's** (`sutando-worker-<worker id>`, from `--session` or the session's own
+  `SUTANDO_TMUX_SESSION`): switched only while its running session uses a Claude folder of its own
+  (`skills/worker-pool/scripts/worker_claude_folder.py`, `<core folder>-workers/<worker id>`). What
+  is checked is the pane the send reaches, not a name: the one pane that session has on the selected
+  tmux socket (several panes, or no such session there: refused), its process and any `claude` child
+  of it. A same-named session on another tmux server never counts. Each of those processes must
+  carry that session's name and one `CLAUDE_CONFIG_DIR`, read from the running process, not from
+  disk. That folder must be the worker's own slot: a real directory, in a real `<core folder>-workers`
+  directory, with a `settings.json` of its own. A slot (or the directory holding the slots) that is a
+  link is refused wherever it points, another worker's folder and the core's included. The core's
+  folder, any other folder, no Claude process in the pane or an environment that cannot be read is
+  **exit 15**: nothing sent, nothing recorded; the message says to give the worker its own folder
+  (`worker_claude_folder.py ensure <core folder> <worker id>`) and restart it. A folder made while
+  the worker runs is not in use until that restart.
+- **The pane must stay the one that was checked.** The check is repeated right before the send,
+  before the confirming Enter and before the record; a different pane process or folder is exit 15
+  with nothing recorded. The send, the confirming Enter and the cancelling Escape are also bound to
+  the checked pane pid in tmux itself (`--expected-pid`, through `scripts/tmux-send-line.sh` and
+  `src/tmux-pane-keys.sh`), so keys never reach a pane replaced after the last check (exit 7 on the
+  send, 8 on the Enter or Escape).
+- **What is read comes from that pane too.** The baseline count, the acceptance line and the confirm
+  dialog are captured by the checked pane's id (`pane-observe.sh --pane <id> --expected-pid <pid>`),
+  never by session name, and only while that pane's process is still the checked one (its pid is
+  read before and after each capture in one tmux command list). Text on any other pane, or on the
+  pane after its process was replaced, never counts: a lost or replaced pane is exit 15, nothing
+  recorded.
+- **Not told apart** is **exit 14**, never a switch of the core: a worker session naming no worker
+  id; a session and a `SUTANDO_WORKER_ID` that name different workers (pass `--session` to name the
+  one meant); a worker's session (`SUTANDO_WORKER_ID` set) whose target resolved to the core's;
+  `--target` contradicting the session. `--target core` from a worker's session switches the core on
+  purpose.
+
+A worker's switch runs the same preflight, send, acceptance and confirm steps, with its own lock,
+and records `<workspace>/state/workers/<worker id>/model-switch.json` (the core's fields plus
+`worker`; `previous` and `settings_read` are the worker's own `settings.json`). It then keeps the
+worker's launch pick in step (`skills/worker-pool/scripts/worker_model.py set`; `default` drops the
+pick), so the next start does not undo the switch. It never writes `<workspace>/state/model-switch.json`,
+the model card's state or the core's `settings.json`. `--offline` is the core's (a worker: exit 2),
+and a down worker is never started from here. A picker a worker's switch leaves on screen is not
+dismissed by the core supervisor, which watches the core's pane only.
+
+**`--shared-folder`: a worker in the core's folder, switched in place.** With this flag a worker whose
+running session is in the core's Claude folder (`worker_target.py shared`, the same pane, process and
+environment checks) is switched too, without a restart, under the core's switch lock as well as its own.
+The CLI saves the pick as that folder's default; nothing of ours writes that file. Every session starts
+on an explicit model instead: the core on its own pick (`src/core_model_pick.py`, `<workspace>/state/core-model`,
+written by every core switch, `[1m]` and `default` kept exactly; passed as `--model` by
+`src/agent/claude/cli/start-cli.sh`), a worker on its launch pick, and a worker with none on the core's
+(recorded as its pick at that launch). Before the first such worker switch the folder's default as it was is
+kept as the core's pick when the core has none. What remains: a plain `claude` started by hand in that
+folder starts on the last pick of any session.
+
+`--dry-run` prints the session kind (`core`, `worker (<id>)` or `unidentified`), the record path and
+whether the switch would be refused (with the exit code), and exits 0 without sending.
+
 ## A Codex core
 
 The runtime is resolved first (fail closed, exit 4), and on `codex` the name must be a Codex model
@@ -112,8 +175,10 @@ the card was built with are kept by its event id (`<workspace>/state/model-card-
 is resolved through its own card's ids (`sonnet[1m]`), so it never changes the context size the list
 names, and it acts only while the list still has that id. An entry whose id is not a model name (one
 starting with `-`, say) or whose title is too long for a button is left out. The card names the model in
-use, read only from `<workspace>/state/model-switch.json` and matched by exact id (an id the list
-lacks is named as recorded and no button is marked); with no record it says "the default model". A
+use: the one the core's session reports, else its configured one (`src/core_session_model.py`); the
+record in `<workspace>/state/model-switch.json` names it only while it agrees. It is matched to the
+list by exact id (an id the list lacks is named as it runs and no button is marked); when nothing
+says it reads "the default model". A
 card shows up to six models as buttons; a longer list (up to 60) is a row per family ("GPT-6 Sol"),
 its levels ("High", "Low") the row's taps, the family in use tagged "In use", so every model is one tap. With no readable list the menu is not posted (`{"status": "failed", "why": …}`: say
 the `why`). It goes only to the owner's checked DM. `status` prints the same reading as JSON.
@@ -160,3 +225,25 @@ One card, updated in place: the "switching" answer is an edit of the tapped menu
 card), and the outcome edits that same event again. A tap adds no message. Only where the edit cannot
 be made (a tap with no card event, or the edit refused) are the "switching" answer and the outcome
 posted as cards of their own, as above.
+
+### A pool worker's own card
+
+In the owner's checked DM with a pool worker, `/model` gets that worker's card: the worker's watcher
+answers it in code (`src/switch_card_intercept.py --worker`, which also runs a tap on it, so a worker
+that is busy or at its limit still answers), posted as the worker's own agent, card id
+`worker-model-switch`, buttons `card:model:worker:<slug>`. Its model in use is the worker's: its last
+accepted switch when newer than its run's launch, else its launch model. A tap runs
+`switch-model.sh <model> --confirm --session <the worker's session> --target worker --shared-folder`
+detached, then `settle --worker <id>`. Its records are under `<workspace>/state/workers/<id>/`.
+
+## Automatic switch on a usage limit (`MODEL_SWITCH_AUTO_ON_LIMIT`, off by default)
+
+When on (`on`/`off`; an env or host `.env` value overrides the manifest), a core or worker that stands at a usage
+limit is switched once to the next model its runtime offers that is neither in use nor limited
+(`src/limit_auto_switch.py`, run by the session's monitor; the capped model and the choice are fixed on the
+limit screen and kept across its Escape, and the switch waits for that session to be idle at its composer), and the owner gets one line saying so and how to
+switch back. At most one automatic switch per session per five hours (`state/limit-auto-switch.json`): a
+fallback that is limited too, or a switch that fails, gets the usual limit card. A limit menu on screen
+gets one Escape first. `switch-model.sh --auto-on-limit-setting` prints the setting. A limit that is one
+model's own, while another model is offered, never moves the shared sign-in to another account
+(`model_only`), whether this setting is on or off.

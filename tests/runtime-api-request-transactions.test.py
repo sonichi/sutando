@@ -43,6 +43,14 @@ def _create_consuming(store, spec):
         fingerprint=spec["fingerprint"])
 
 
+def _create_plain(store, spec):
+    return store.create(
+        "capability", spec.get("method", "capability.execute"), "synthetic-actor",
+        {"action": "synthetic.action", "label": spec["key"]},
+        task_id="transaction-test", idempotency_key=spec["key"],
+        fingerprint=spec["fingerprint"])
+
+
 def _command(connection, expected):
     if not connection.poll(WAIT_SECONDS):
         raise TimeoutError("parent did not send " + expected)
@@ -137,12 +145,67 @@ def _worker(connection, db_path, spec):
         connection.close()
 
 
+def _plain_create_worker(connection, db_path, spec):
+    store = None
+    try:
+        store = rs.RequestStore(db_path)
+        connection.send({
+            "event": "ready", "pid": os.getpid(),
+            "journalMode": store._db.execute("PRAGMA journal_mode").fetchone()[0],
+        })
+        _command(connection, "run")
+        transactions = []
+
+        def authorize(action, argument, _second, _database, _trigger):
+            if action == sqlite3.SQLITE_TRANSACTION:
+                transactions.append(argument)
+                if argument == "COMMIT":
+                    return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        if spec["failure"] == "commit":
+            store._db.set_authorizer(authorize)
+        try:
+            _create_plain(store, spec)
+        except Exception as exc:
+            failure = {
+                "event": "failed", "errorType": type(exc).__name__,
+                "errorModule": type(exc).__module__, "errorArgs": exc.args,
+                "inTransaction": store._db.in_transaction,
+                "transactions": transactions,
+            }
+        else:
+            raise AssertionError("plain create unexpectedly succeeded")
+        finally:
+            # Python 3.9 needs a callable to restore authorization for later requests.
+            store._db.set_authorizer(lambda *_: sqlite3.SQLITE_OK)
+        failure["replay"] = store.by_idempotency_key(spec["key"])
+        connection.send(failure)
+        _command(connection, "reuse")
+        settled = store.get(spec["settlement"])
+        recovered = _create_plain(store, {
+            "key": "recovered-key", "fingerprint": "fp-recovered",
+        })
+        connection.send({
+            "event": "result", "settled": settled, "recovered": recovered,
+            "replay": store.by_idempotency_key(spec["key"]),
+            "inTransaction": store._db.in_transaction,
+        })
+    except BaseException:
+        connection.send({"event": "error", "error": traceback.format_exc()})
+        raise
+    finally:
+        if store is not None:
+            store.close()
+        connection.close()
+
+
 class _Child:
-    def __init__(self, db_path, spec):
+    def __init__(self, db_path, spec, worker=_worker):
         context = multiprocessing.get_context("spawn")
         self.connection, child_connection = context.Pipe()
         self.process = context.Process(
-            target=_worker, args=(child_connection, db_path, spec))
+            target=worker, args=(child_connection, db_path, spec))
         self.started = False
         try:
             self.process.start()
@@ -259,6 +322,81 @@ class RequestTransactionTests(unittest.TestCase):
         rows = store._db.execute(
             "SELECT request_id FROM runtime_requests WHERE request_type = 'capability'")
         self.assertEqual({row[0] for row in rows}, set(expected))
+
+    def plain_create_failure(self, mode, error_type, error_message):
+        winner_spec = {"key": "winning-key", "fingerprint": "fp-winner"}
+        failed_spec = {
+            "key": "winning-key" if mode == "duplicate" else "failed-key",
+            "fingerprint": "fp-loser", "failure": mode,
+        }
+        if mode == "constraint":
+            failed_spec["method"] = None
+        with self.store() as writer:
+            winner = _create_plain(writer, winner_spec)
+            settlement = writer.create(
+                "approval", "approval.request", "synthetic-actor", {})
+            failed_spec["settlement"] = settlement["requestId"]
+            writer._db.execute("PRAGMA busy_timeout = 0")
+            child = _Child(self.db_path, failed_spec, worker=_plain_create_worker)
+            try:
+                ready = child.expect(self, "ready")
+                self.assertEqual(ready["journalMode"], "wal")
+                self.assertNotEqual(ready["pid"], os.getpid())
+                child.send("run")
+                failed = child.expect(self, "failed")
+                self.assertEqual(failed["errorModule"], "sqlite3")
+                self.assertEqual(failed["errorType"], error_type)
+                self.assertEqual(failed["errorArgs"], (error_message,))
+                self.assertTrue(child.process.is_alive())
+                try:
+                    changed = writer.transition(
+                        settlement["requestId"], "approved", {"settled": True},
+                        resolved_by="independent-writer")
+                except sqlite3.OperationalError as exc:
+                    self.fail("independent settlement failed with creator still open: "
+                              "%s; creator=%r" % (exc, failed))
+                self.assertTrue(changed)
+                self.assertTrue(child.process.is_alive())
+                self.assertFalse(failed["inTransaction"], failed)
+                if mode == "commit":
+                    self.assertEqual(failed["transactions"], ["BEGIN", "COMMIT", "ROLLBACK"])
+                else:
+                    self.assertEqual(failed["transactions"], [])
+                expected_replay = dict(winner, fingerprint="fp-winner")
+                self.assertEqual(failed["replay"], expected_replay if mode == "duplicate" else None)
+                self.assertEqual(writer.by_idempotency_key("winning-key"), expected_replay)
+                self.assert_capability_ids(writer, (winner["requestId"],))
+                child.send("reuse")
+                reused = self.finish(child)
+                self.assertEqual(reused["settled"], writer.get(settlement["requestId"]))
+                self.assertEqual(reused["settled"]["status"], "approved")
+                self.assertEqual(reused["settled"]["result"], {"settled": True})
+                self.assertEqual(reused["replay"], expected_replay if mode == "duplicate" else None)
+                self.assertFalse(reused["inTransaction"])
+                self.assert_capability_ids(
+                    writer, (winner["requestId"], reused["recovered"]["requestId"]))
+            finally:
+                child.close()
+        with self.store() as reopened:
+            self.assertEqual(reopened.by_idempotency_key("winning-key"), expected_replay)
+            if mode != "duplicate":
+                self.assertIsNone(reopened.by_idempotency_key("failed-key"))
+            recovered = reopened.by_idempotency_key("recovered-key")
+            self.assertEqual(recovered["requestId"], reused["recovered"]["requestId"])
+            self.assertEqual(recovered["fingerprint"], "fp-recovered")
+            self.assert_capability_ids(reopened, (winner["requestId"], recovered["requestId"]))
+
+    def test_plain_create_duplicate_releases_writer_with_connection_open(self):
+        self.plain_create_failure(
+            "duplicate", "IntegrityError",
+            "UNIQUE constraint failed: runtime_requests.idempotency_key")
+
+    def test_plain_create_constraint_releases_writer_with_connection_open(self):
+        self.plain_create_failure(
+            "constraint", "IntegrityError", "NOT NULL constraint failed: runtime_requests.method")
+
+    def test_plain_create_denied_commit_releases_writer_with_connection_open(self):
+        self.plain_create_failure("commit", "DatabaseError", "not authorized")
 
     def crash_before_commit(self, phase):
         approval = self.approval()

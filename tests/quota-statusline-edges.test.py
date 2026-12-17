@@ -57,6 +57,9 @@ def _load(name, path):
 
 class Tmp(unittest.TestCase):
     def setUp(self):
+        off = mock.patch.dict(os.environ, {"QUOTA_USAGE_REPORT_ENABLED": "false"})  # no real `claude` spawned
+        off.start()
+        self.addCleanup(off.stop)
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.d = Path(self._tmp.name)
@@ -260,6 +263,23 @@ class Scripts(Tmp):
                 mock.patch.object(cfg, "workspace", return_value=self.ws), \
                 mock.patch.object(sys, "stdin", io.TextIOWrapper(io.BytesIO(raw))):
             mod.main()  # nothing raised
+
+    def test_the_cores_session_keeps_its_model_and_a_failing_model_record_costs_nothing(self):
+        import core_session_model as csm
+        raw = json.dumps(dict(_status(), model={"id": "claude-opus-5-5", "display_name": "Opus 5.5"})).encode()
+        script = SCRIPTS / "statusline-record.py"
+        with mock.patch.object(cfg, "workspace", return_value=self.ws), \
+                mock.patch.object(cfg, "passthrough_command", return_value=None):
+            with mock.patch.dict(os.environ, {"SUTANDO_CORE_SESSION": "", "SUTANDO_WORKER_ID": "w1"}):
+                self._run(script, raw)
+            self.assertIsNone(csm.observed(self.ws), "a worker's status line names no core model")
+            with mock.patch.dict(os.environ, {"SUTANDO_CORE_SESSION": "1"}), \
+                    mock.patch.object(csm, "record_statusline", side_effect=RuntimeError):
+                _mod, line = self._run(script, raw)
+            self.assertIn("5h 42%", line)
+            with mock.patch.dict(os.environ, {"SUTANDO_CORE_SESSION": "1"}):
+                self._run(script, raw)
+        self.assertEqual(csm.observed(self.ws), "claude-opus-5-5")
 
     def test_stopfailure_survives_a_failing_record(self):
         with mock.patch.object(qr, "record_rate_limit", side_effect=RuntimeError), \

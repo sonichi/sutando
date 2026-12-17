@@ -346,18 +346,20 @@ app: which apps it needs, which are connected (from the cache), and the room kin
 Settings → Integrations; `card --switch` (or `await --switch`) arms a wait that resumes only once the
 app is signed in with a new account.
 
-**Generate an image** — `skills/image-generation`: a picture, logo, hero image, mockup or edited
-photo from a prompt, over the Gemini REST API with the standard library (no pip; any Gemini key the
-credential resolver finds, the managed key included):
+**Generate an image** — `skills/image-generation`: a picture, logo, hero image or mockup from a
+prompt. By default the owner's image-capable chat agent draws it: the ask is posted in the configured
+room (`IMAGE_WRITER_ROOM` / `IMAGE_WRITER_AGENT`, then an ordered fallback list, one at a time) and
+its image post is downloaded. Gemini is an explicit opt-in (`IMAGE_BACKEND=gemini`), which also edits
+photos (`--input`) and makes Veo videos (`--video`, needs the `google-genai` SDK). It can take
+minutes, so run it in the background:
 ```bash
 python3 skills/image-generation/scripts/generate.py --prompt "A flat-design mascot, teal and cream"
-python3 skills/image-generation/scripts/generate.py --input photo.jpg --prompt "Replace the background"
+python3 skills/image-generation/scripts/generate.py --backend gemini --input photo.jpg --prompt "Replace the background"
 ```
 stdout is one JSON line: `{"ok": true, "path": "<workspace>/results/media/generated-<ts>.png", "model"}`
-or `{"ok": false, "error": no_key|refused|no_image|api_error, "message", "remedy"}` (exit 0 / 1 / 2).
-Deliver with `[file: <path>]` on its own line in the reply; on a failure say the skill's verbatim
-message for that error (`skills/image-generation/SKILL.md`) and stop. `--video` (Veo) needs the
-`google-genai` SDK and reports `sdk_missing` without it.
+or `{"ok": false, "error": not_configured|no_reply|room_error|no_image|unsupported|no_key|refused|api_error, "message", "remedy"}`
+(exit 0 / 1 / 2). Deliver with `[file: <path>]` on its own line in the reply; on a failure say the
+skill's verbatim message for that error (`skills/image-generation/SKILL.md`) and stop.
 
 **Activate a cloud tool** — the `marketplace` skill (below) is the activation: `install <slug> --yes`
 after the plan; a newly activated tool is usable at once through `station_find` / `station_call`.
@@ -428,6 +430,12 @@ so pool workers keep their own model): an app-server seat uses it from its next 
 its next start (exit 11). Exit 2 = name refused (a Claude name on a Codex core too); 3 = no live
 pane; 4 = runtime unresolved; 5 = input box busy; 6 = confirm dialog not confirmed; 8 = no acceptance
 seen; 11 = Codex TUI, saved for its next start.
+Run from a pool worker's session it targets that worker, never the core: the worker is switched only
+while its running session uses a Claude folder of its own, and the switch is recorded in
+`<workspace>/state/workers/<worker id>/model-switch.json`, never in the core's record. 15 = the
+worker's session runs in the core's Claude folder (or its folder could not be read): nothing was
+sent, the worker needs a folder of its own and a restart; 14 = whose session to switch could not be
+told, and the core was not switched in its place.
 The capability lives in `skills/model-switch/`.
 
 ## Which account the core is on
@@ -464,18 +472,25 @@ the core's answer is theirs too.
 Triggers, from the **owner in their DM only**: "switch account", "use my other account", "sign in
 with another account", "add an account", or a tap on the core account card. Post the card; never
 start a sign-in yourself and never take a sign-in code or token in chat (if the owner pastes one,
-do not use it: tell them to paste it in Settings, in the app's own box).
+do not use it: tell them to paste it into the card's encrypted box, or in Settings, in the app's own box;
+an API key pasted in chat is exposed: tell them to delete it in the Anthropic Console or OpenAI dashboard and add a new one through the card).
 
 ```bash
 python3 skills/account-switch/scripts/account_card.py post --room <owner DM>   # the card
 python3 skills/account-switch/scripts/account_card.py status                   # the same facts as JSON
 ```
 
-The card names the account in use (masked) and, on a Codex core, a "Use" button for each account
-saved on this Mac (the desktop's store), plus "Add another account", which points to Settings →
-Connections → the Sutando core's row → "Switch account". A tap on it reaches
-`account_card.py reply` through `src/agent_card.py click`; a "Use" tap restarts the core on the
-saved account and the card confirms the outcome in the DM. Details: `skills/account-switch/SKILL.md`.
+The card names the account in use and carries two row menus any client draws (a phone too):
+"Account" (on a Codex core each account saved on this Mac, from the desktop's store, then "Add
+account…", which points to Settings → Connections → the Sutando core's row → "Switch account"; on a
+self-run Claude core "Add account…" signs a new claude.ai account in from the card itself, its code only
+in an encrypted box, and saves it without switching; there "Add API key…" saves an Anthropic API key pasted
+into an encrypted box, shown only as "API key · <last 4>", and "Use" on it moves the core and its shared-folder
+workers onto it with no restart; on a Codex core "Add API key…" saves an OpenAI API key through the same box,
+and "Use" on it logs Codex in with it and restarts the core) and
+"Runs on" (Claude Code / Codex, as the runtime card). A tap reaches `account_card.py reply` through
+`src/agent_card.py click`; picking a saved account restarts the core on it and the card confirms the
+outcome in the DM; a "Runs on" pick is the runtime card's own switch. Details: `skills/account-switch/SKILL.md`.
 
 ## Switch the core's runtime (Codex / Claude Code)
 
@@ -502,12 +517,25 @@ or refused core turn. Read `<workspace>/state/quota-state.json` (written by the 
 `resets_at_5h` / `resets_at_7d` (ISO times), `last_checked` (ISO). A `last_checked` older than
 6 hours, or no file, means the quota is **unknown**: say so, do not quote stale numbers.
 `python3 skills/quota-tracker/scripts/read-quota.py` prints the same with remaining percentages and
-`--gate` exits non-zero when the core is not routed through the proxy or the state is stale. A
+`--gate` exits non-zero when the core is not routed through the proxy or the state is stale.
+`--accounts` lists every recorded login by email and organisation, `*` on the one the core is on
+now, so two organisations under one sign-in address are told apart; that output is for the owner. A
 core paused on "usage limit reached" resumes on its own at `resets_at_5h`; switching to a smaller
 model (above) is the way to keep going before then. A core that died on a limit is not relaunched
-until the reset (or a backoff of 5 to 60 minutes when none is given), and the owner gets one DM
-saying so; on the desktop the same moment presents the `core-model` card. Picking a model there
-(Agent Settings, Runtime, Model) while the core is held writes it and starts the core on it at once;
+until the reset (or, when none can be read, a retry every 5 minutes for a usage limit and a
+backoff of 5 to 60 minutes for a rate limit), and the owner gets one DM saying so; on the desktop
+the same moment presents the `core-model` card. The 5-minute tries are one pause: one DM, and the
+card is kept up throughout, renewed every 30 minutes; a model or account switch, or a limit that
+needs other help (another account, not another model, or the reverse), starts a new pause and DM.
+While a window that covers every model is used up, it names the limit, with its own reset; a model's
+own window that lifts later names the next hold.
+A usage limit is held until its own reset, however far, and its hold (`state/core-limit-hold.json`)
+says which limit it is: `window` (`five_hour` or `seven_day`), `all_models` (whether every model is
+covered) and `reset_at`, with the same in words in `reason` ("core paused: weekly usage limit on all
+models, resets ..."). A limit that covers every model offers another account in that DM, not
+another model, and presents no `core-model` card, whose controls only change the model. Picking a
+model on that card (Agent Settings, Runtime, Model) while the core is held writes it and starts
+the core on it at once;
 a hold binds only the model family it was seen on, so the watchdog revives a core switched away from
 it too. While it is held, the owner's bare reply "switch to <model>" sets the model for the next
 launch (`switch-model.sh --offline`) and lifts the hold; "retry now" lifts it as is; the next revive

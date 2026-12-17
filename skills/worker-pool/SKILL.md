@@ -21,6 +21,7 @@ contracts are in [`docs/worker-pool-design.md`](../../docs/worker-pool-design.md
 - `worker_bootstrap.py` — a worker session's first-turn decision (worker vs core mode) from its env.
 - `pool_roster.py` — owner bindings + compiled roster; `register_worker` is the locked read-merge-write. `set_worker_state` / `remove_worker` are its writers for a worker's lifecycle; `set_worker_plugin_dirs` writes a row's `plugin_dirs`.
 - `pool_manage.py` — stop, retire, re-enable, remove, reseat or retry (restart at once after a provider limit, on the owner's "retry now") a worker, record its extra Claude plugin dirs, and bind or unbind a room (below).
+- `pool_account_move.py` — after the core's Claude folder is signed in to another account, keeps one card of where every Claude session launched from it is. With no stored sign-in file (`.credentials.json`, only checked for, never opened) nothing restarts: each session picks up the new sign-in from its next request, and a worker stopped at its usage limit is sent `continue` once per switch of the folder's sign-in (A→B→A counts twice) through the guarded sender (`tmux-send-line.sh`). With that file, sessions keep the old sign-in, so it falls back to restarting each worker (`retry --account-move`) only when it is parked at a limit or idle with no background work (its own task-watcher Monitor discounted when the pool can tell it is one), with "Move now" for one that waits on background work. The sweep runs `pass` each tick; the account card runs `follow` after a switch. Codex workers and workers on their own folder are never touched (`docs/worker-pool-design.md`, "A second exception").
 - `pool_identity.py` — give a worker an s.space agent of its own, show it, rotate its token or remove it (below).
 - `pool_provision.py` — the local half of creating that agent without a pasted token: claim secret, redeem, retire (below).
 - `provision_e2e.py` — check that whole flow against one server, with a scan for leaked secrets (below).
@@ -51,6 +52,7 @@ worker, or a worker that still owes work).
 
 ```bash
 python3 skills/worker-pool/scripts/pool_manage.py list [--json]
+python3 skills/worker-pool/scripts/pool_manage.py owes   <worker>   # true, false or unknown
 python3 skills/worker-pool/scripts/pool_manage.py stop   <worker id or label> [--force]
 python3 skills/worker-pool/scripts/pool_manage.py retire <worker> [--unbind] [--hand-off]
 python3 skills/worker-pool/scripts/pool_manage.py enable <worker> [--no-start]
@@ -61,6 +63,10 @@ python3 skills/worker-pool/scripts/pool_manage.py bind   <room id> <worker id or
 python3 skills/worker-pool/scripts/pool_manage.py unbind <room id>
 ```
 
+- `owes` prints whether the worker owes a reply (`pool_supervise.work_outstanding`).
+  Each seat's input watcher runs it as `--owes-work-cmd`, so a limit banner on a
+  seat that owes work holds it as a usage limit (auto-switch, limit hold) instead
+  of reading as idle; `unknown` holds like owed.
 - `stop` writes the worker's pause (`pool_supervise.set_paused`) under the remedy
   lock, then kills its `-watcher` supervisor, `-input` watcher and seat sessions
   on the socket it last ran on, and closes its open run as `killed`. A paused
@@ -116,6 +122,7 @@ python3 skills/worker-pool/scripts/pool_manage.py unbind <room id>
 | create | `create_worker.py`: records, folder, session, roster; then the identity step starts | yes | no | |
 | identity | approval link in the owner's DM; on approval the token is saved, the worker's lane starts and its seat restarts as its own agent | the request and the save | approve the link (15 minutes; "Get a new link" after) | `agent.create` (`provision-*`) is not offered on s.space |
 | work | tasks addressed to its agent go to it; it posts as its own agent | yes | no | |
+| account switch | the core's folder is signed in to another account: each session launched from it uses the new account from its next request, and a worker stopped at its limit is sent `continue` once; with a stored sign-in file in the folder, each worker restarts into the same conversation once its turn and background work have ended instead; a card shows each session | yes | "Move now" (restart fallback only) for a worker whose background work should be ended | |
 | stop / enable / reseat | `pool_manage.py stop`, `enable`, `reseat`: the identity row, lane and vault secret are kept, so the seat starts again as its own agent | yes | no | |
 | retire | `pool_manage.py retire`: routing closed, sessions down, work handed off, then its identity lane, row and vault secret removed here, and an open approval withdrawn | yes | delete the agent in the app (the owner gets a DM note naming it, also when an approval lands after the retirement) | deleting a live agent from here (`account.agents.retire` refuses it) |
 | remove | `pool_manage.py remove`: the retired worker's roster row goes | yes | no | |
@@ -191,10 +198,28 @@ task's room; a task file that does not bind is refused. A post with no task is t
 identity serves is refused, never sent with the shared token. The seat's
 `s-space` MCP tools mint as the worker's agent too: the launcher exports `AG2_MCP_WORKER_CREDENTIAL`, the
 argv of `scripts/connections.py worker-mcp-credential`, which hands the desktop's MCP proxy the worker's vault
-token in memory, or tells it `acts_as: core` for a worker with no enabled identity; with no resolver the proxy
-refuses rather than guess. A Codex seat's proxy inherits only the variables its entry names, so the Codex launcher
+token in memory. A worker with no serving identity of its own (none, disabled, parked, or a missing or unreadable record) is
+refused, so its seat has no s.space session. `WORKER_POOL_ACT_AS_CORE=1` (manifest, default `0`) covers only a pool
+without per-worker identities: a worker with no identity row at all, in a connections record that exists and parses,
+acts through the core's agent, as before workers had identities; a disabled or parked identity and a missing or
+unreadable record stay refused. The same rule holds for the seat's room clients (room_ops, task-progress,
+ask-owner's question row, and every other caller of `connections.room_credential`) and for its proactive notes: a
+worker with no serving identity of its own is refused with the same reason rather than sent as the core, except
+that a core task the worker holds is still answered as that core agent; the launchers carry the switch into the seat
+as `SUTANDO_WORKER_ACT_AS_CORE`. Such a refusal shows only in that worker's task result, so a worker whose only
+channel was its proactive notes goes quiet. Before updating a host's checkout, and whenever an identity is
+disabled or parked, read the `pool-worker-identity` row of `python3 src/health-check.py --json`: it lists each
+pool worker with no serving identity of its own that the switch does not cover, with its reason (`no_identity`,
+`disabled`, `record_missing`, `record_unreadable`) and the fix (give it its own agent; for `no_identity` only, the
+switch plus a reseat). It reads the host's current switch, so it says what each seat gets from its next launch; a
+running seat keeps the value it was launched with until it is reseated. The
+proxy re-runs the resolver at most every 30 s, so a record or checkout change reaches a running seat within 30 s
+with no reseat, while the switch takes effect only after a reseat. With no resolver the proxy refuses rather than guess. A Codex seat's proxy inherits only the variables its entry names, so the Codex launcher
 starts it with the desktop's `s-space` registration (the Codex home's, else the Claude config dir's) plus `env_vars`
-naming `SUTANDO_WORKER_ID` and `AG2_MCP_WORKER_CREDENTIAL` (`codex_worker_mcp.py`); if that cannot be composed the launcher refuses to start the seat.
+naming `SUTANDO_WORKER_ID` and `AG2_MCP_WORKER_CREDENTIAL` (`codex_worker_mcp.py`); if that cannot be composed the launcher refuses to start the seat. A Claude seat with no desktop proxy gets an `ag2-space` server of its own only when the
+manifest's `WORKER_POOL_OWN_MCP_WORKERS` lists the worker (off by default): a 0600 `--mcp-config` file whose
+headers helper mints as the worker's own agent at each connect, and none for a worker with no identity of its
+own (`docs/connections.md`, "In a pool worker's session").
 
 ```bash
 python3 skills/worker-pool/scripts/pool_identity.py add <worker> --repo . --logs-dir "$(bash scripts/sutando-config.sh workspace)/logs"

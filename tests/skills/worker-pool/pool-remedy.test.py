@@ -300,7 +300,9 @@ class RecoverySessionSelection(unittest.TestCase):
         rem.pd.accept(rem.pd.deliveries_dir(self.ws, self.wid) / "task-accepted.txt")
 
     def snapshot(self, *, include_runs=False):
-        mutable = {wi.incarnations_path(self.ws, self.wid), wi.current_path(self.ws, self.wid)}
+        # Per-run records: the runs, the current pointer, and the account the seat's run launched under.
+        mutable = {wi.incarnations_path(self.ws, self.wid), wi.current_path(self.ws, self.wid),
+                   self.ws / "state" / f"core-launch-account.{wi.tmux_session_name(self.wid)}.json"}
         return {str(p.relative_to(self.ws)): p.read_bytes() for p in self.ws.rglob("*")
                 if p.is_file() and (include_runs or p not in mutable)}
 
