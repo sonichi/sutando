@@ -107,6 +107,7 @@ class Titles(unittest.TestCase):
     def test_top_level_keys_of_a_define_surface_object_are_scenarios(self):
         src = ("const helper = { notAScenario: 1 };\n"
                "defineSurface('sample-surface', {\n"
+               "  ...spread,\n"
                "  byCard: makeFlow('dm'),\n"
                "  'quoted-name': { desktop: true, run: async (t) => {\n"
                "    const s = `${a}-{`; // },\n"
@@ -114,13 +115,12 @@ class Titles(unittest.TestCase):
                "  } },\n"
                "  async methodForm(t) {},\n"
                "  shorthand,\n"
-               "  ...spread,\n"
                "  /* commented: out, */\n"
                "  byInvoice: makeFlow('room'),\n"
                "});\n"
                "defineSurface('elsewhere', scenarios);\n")
-        self.assertEqual(fk.scenarios(src), [("byCard", 2, "key"), ("quoted-name", 3, "key"),
-                                             ("methodForm", 7, "key"), ("shorthand", 8, "key"),
+        self.assertEqual(fk.scenarios(src), [("byCard", 3, "key"), ("quoted-name", 4, "key"),
+                                             ("methodForm", 8, "key"), ("shorthand", 9, "key"),
                                              ("byInvoice", 11, "key")])
 
     def test_surface_keys_survive_regex_literals_spreads_and_a_named_object(self):
@@ -148,9 +148,9 @@ class Titles(unittest.TestCase):
 
     def test_a_named_object_resolves_only_through_one_top_level_binding(self):
         hoisted = "function build() {\n  defineSurface('s', cases);\n}\nconst cases = { later: run };\n"
-        condition = "const cases = { k: run };\nif (cases) {\n  defineSurface('s', cases);\n}\n"
         self.assertEqual(fk.scenario_titles(hoisted), ["later"])
-        self.assertEqual(fk.scenario_titles(condition), ["k"])
+        other_object = "const cases = { k: run };\nt.cases = 1;\ndefineSurface('s', cases);\n"
+        self.assertEqual(fk.scenario_titles(other_object), ["k"])
         ambiguous = {
             "helper-local": ("function helper() {\n  const cases = { helperOnly: run };\n  return cases;\n}\n"
                              "const cases = { registered: run };\ndefineSurface('s', cases);\n"),
@@ -165,6 +165,13 @@ class Titles(unittest.TestCase):
             "bare arrow parameter": "const cases = { phantom: run };\nconst f = cases => defineSurface('s', cases);\n",
             "destructured": ("const cases = { phantom: run };\nfunction f(mod) {\n  const { cases } = mod;\n"
                              "  defineSurface('s', cases);\n}\n"),
+            "reassigned": "let cases = { byCard: old };\ncases = { byCard: cur };\ndefineSurface('s', cases);\n",
+            "mutated": "const cases = { a: run };\ncases.b = run;\ndefineSurface('s', cases);\n",
+            "typed parameter": ("const cases = { phantom: run };\nfunction register(cases: Cases): void {\n"
+                                "  defineSurface('s', cases);\n}\n"),
+            "typed arrow": "const cases = { phantom: run };\nconst f = (cases: Cases): void => defineSurface('s', cases);\n",
+            "out of scope": "function h() {\n  const cases = { phantom: run };\n}\ndefineSurface('s', cases);\n",
+            "read in a condition": "const cases = { k: run };\nif (cases) {\n  defineSurface('s', cases);\n}\n",
         }
         for label, src in ambiguous.items():
             self.assertEqual(fk.scenario_titles(src), [], label)
@@ -182,6 +189,18 @@ class Titles(unittest.TestCase):
             self.assertEqual(fk.scenario_titles(src), ["a", "b"], body)
         self.assertEqual(fk.scenario_titles("defineSurface('s', {\n  a: () => i < n && n > 0,\n  b: run,\n});\n"),
                          ["a", "b"])
+
+    def test_a_division_after_a_postfix_increment_hides_no_key(self):
+        for expr in ("const r = n++ / (t / 100);", "x = i-- / 2;", "x = ++i; y = /[}]/.test(z);"):
+            src = f"defineSurface('s', {{\n  a: () => {{ {expr} }},\n  b: run,\n}});\n"
+            self.assertEqual(fk.scenario_titles(src), ["a", "b"], expr)
+
+    def test_an_unreadable_spread_or_computed_key_drops_the_keys_it_may_override(self):
+        override = "defineSurface('s', {\n  byCard: oldFlow,\n  ['byCard']: currentFlow,\n});\n"
+        self.assertEqual([s for s in fk.scenarios(override) if s[2] == "key"], [("byCard", 2, "key")])
+        for entry in ("[x]: y", "...imported", "...make()"):
+            src = f"defineSurface('s', {{\n  a: run,\n  {entry},\n  b: run,\n}});\n"
+            self.assertEqual(fk.scenario_titles(src), ["b"], entry)
 
     def test_a_typescript_generic_is_not_jsx(self):
         for generic in ("const identity = <T>(x: T) => x;", "const id = <T,>(x: T) => <div>Don't</div>;"):

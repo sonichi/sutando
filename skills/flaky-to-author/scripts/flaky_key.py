@@ -30,6 +30,7 @@ _PARAM_IDS = re.compile(r"\bids\s*=\s*\[([^\]]*)\]")
 _STRING = re.compile(_Q)
 # defineSurface('name', {...}) or defineSurface('name', ident), the object then being `const ident = {`.
 _SURFACE_CALL = re.compile(r"\bdefineSurface\s*\(\s*" + _Q + r"\s*,\s*(?:(\{)|([A-Za-z_$][\w$]*)\s*,?\s*\))")
+_COMPUTED_KEY = re.compile(r"\[\s*(['\"])((?:\\.|(?!\1)[^\\\n])+)\1\s*\]\s*[:(]")
 _SPREAD = re.compile(r"\.\.\.\s*([A-Za-z_$][\w$]*)\s*[,}]")
 _REGEX_AFTER = set("(,=:[!&|?{};+-*%<>~^\n")
 _CONDITIONS = {"if", "while", "for", "with"}
@@ -134,6 +135,11 @@ def _lex(text: str, j: int, spans: Optional[dict], close: bool = False) -> int:
         if m:
             prev, word, j = m.group()[-1], m.group(), m.end()
             continue
+        if text.startswith(("++", "--"), j):
+            if prev not in _REGEX_AFTER and word not in _REGEX_KEYWORDS:
+                prev, word = "a", ""
+            j += 2
+            continue
         if c == "(":
             parens.append(word in _CONDITIONS)
         elif c == ")":
@@ -234,47 +240,46 @@ def _bracket_pairs(text: str) -> list:
 
 
 def _declared_object(text: str, name: str, is_code: "Callable[[int], bool]", pairs: list) -> int:
-    """The offset of the "{" of `name`'s object, when the file binds `name` exactly once and that
-    binding is a top-level `const|let|var name = {...}`; else -1. Any other binding of the name (a
-    second declaration, a parameter, a destructured name, a function or class) leaves a
-    static read unable to tell which object a reference means, so its keys are never guessed."""
-    word = rf"(?<![\w$.]){re.escape(name)}(?![\w$])"
-    decls = [m for m in re.finditer(rf"\b(?:const|let|var|function|class)\s+{re.escape(name)}(?![\w$])", text)
-             if is_code(m.start())]
-    if len(decls) != 1 or decls[0].group().startswith(("function", "class")):
+    """The offset of the "{" of `name`'s object when the file uses `name` only to declare it once, as a
+    top-level `const|let|var name = {...}`, and to register or spread it; else -1. Any other use (a
+    second binding, a parameter, a reassignment, a mutation) leaves a static read unable to tell
+    which object a reference means, so its keys are never guessed."""
+    refs = {call.start(4) for call in _SURFACE_CALL.finditer(text) if call.group(4) == name}
+    found = -1
+    for use in re.finditer(rf"(?<![\w$]){re.escape(name)}(?![\w$])", text):
+        at, before = use.start(), text[max(0, use.start() - 20):use.start()].rstrip()
+        literal = re.compile(r"\s*=\s*\{").match(text, use.end())
+        if not is_code(at) or at in refs or before.endswith("."):  # a spread, or another object's property
+            continue
+        if (found < 0 and literal and re.search(r"\b(?:const|let|var)$", before)
+                and not any(o < at < c for o, c in pairs)):
+            found = literal.end() - 1
+            continue
         return -1
-    literal = re.compile(r"\s*=\s*\{").match(text, decls[0].end())
-    if not literal or any(o < decls[0].start() < c for o, c in pairs):
-        return -1
-    for o, c in pairs:
-        if text[o] == "(" and re.search(word, text[o + 1:c]):
-            after = text[c + 1:c + 40].lstrip()
-            before = re.search(r"[\w$]*$", text[max(0, o - 30):o].rstrip()).group()
-            if after.startswith("=>") or (after.startswith("{") and before not in _CONDITIONS | {"switch"}):
-                return -1
-    others = (word + r"\s*=>", rf"\b(?:const|let|var)\s*[{{\[][^=;]*{word}")
-    if any(is_code(m.start()) for pattern in others for m in re.finditer(pattern, text)):
-        return -1
-    return literal.end() - 1
+    return found
 
 
 def _object_keys(text: str, start: int, is_code: "Callable[[int], bool]", pairs: list,
                  seen: frozenset = frozenset()) -> list:
     """(key, offset) per top-level key of the object literal whose "{" is text[start], including
     the keys of a `...name` spread of an object declared in the same file. A later key of the
-    same name overrides an earlier one, as in JavaScript: its offset wins."""
+    same name overrides an earlier one, as in JavaScript: its offset wins. A spread or computed key
+    that can't be read may override any key before it, so those keys are dropped."""
     found, depth, j, at_key = [], 0, start, False
     while j < len(text):
         if at_key and not text[j].isspace() and text[j:j + 2] not in ("//", "/*"):
             at_key = False
-            m = _OBJECT_KEY.match(text, j)
+            m = _OBJECT_KEY.match(text, j) or _COMPUTED_KEY.match(text, j)
             spread = _SPREAD.match(text, j)
+            inner = -1
+            if spread and spread.group(1) not in seen:
+                inner = _declared_object(text, spread.group(1), is_code, pairs)
             if m:
                 found.append((m.group(2) or m.group(3), j))
-            elif spread and spread.group(1) not in seen:
-                inner = _declared_object(text, spread.group(1), is_code, pairs)
-                if inner >= 0:
-                    found += _object_keys(text, inner, is_code, pairs, seen | {spread.group(1)})
+            elif inner >= 0:
+                found += _object_keys(text, inner, is_code, pairs, seen | {spread.group(1)})
+            elif text.startswith(("...", "["), j):
+                found = []
         k = _past_literal(text, j)
         if k != j:
             j = k
