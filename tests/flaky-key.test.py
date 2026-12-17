@@ -446,6 +446,16 @@ class Cost(unittest.TestCase):
         self.assertLess(took, 2)
         self.assertEqual(found, [("a", 2000, "key")])
 
+    def test_a_spread_that_assigns_hides_the_object(self):
+        for use in ("const copy = { ...cases = { byCard: replacement } };",
+                    "const copy = { ...cases } = replacement;", "const copy = { ...cases }\n  = replacement;",
+                    "const copy = { a: 1, ...cases /* c */ = { byCard: replacement } };"):
+            src = f"let cases = {{ byCard: oldFlow }};\n{use}\ndefineSurface('s', cases);\n"
+            self.assertEqual(fk.scenarios(src), [], use)
+        for use in ("const copy = { ...cases };", "const copy = { ...cases, b: 1 }", "const copy = { ...cases /* c */ };"):
+            src = f"let cases = {{ byCard: oldFlow }};\n{use}\ndefineSurface('s', cases);\n"
+            self.assertEqual(fk.scenario_titles(src), ["byCard"], use)
+
     def test_chained_spreads_read_each_object_once(self):
         doubled = "const o0 = { a: run };\n" + "".join(f"const o{i} = {{ ...o{i - 1}, ...o{i - 1} }};\n"
                                                          for i in range(1, 26))

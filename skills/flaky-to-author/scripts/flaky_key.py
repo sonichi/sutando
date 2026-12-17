@@ -38,6 +38,7 @@ _INIT = re.compile(_G + r"*=" + _G + r"*\{")
 _DECLARED = re.compile(r"\b(?:const|let|var)" + _G + r"+[A-Za-z_$][\w$]*" + _G + r"*=" + _G + r"*$")
 _GOES_ON = re.compile(r"[.(\[`+\-*/%<>=&|^?:,!~]|(?:in|instanceof|as|satisfies)\b")
 _COMPUTED_KEY = re.compile(r"\[" + _G + r"*(['\"])((?:\\.|(?!\1)[^\\\n])+)\1" + _G + r"*\]" + _G + r"*[:(]")
+_SPREAD_END = re.compile(_G + r"*[,}]")
 _SPREAD = re.compile(r"\.\.\." + _G + r"*([A-Za-z_$][\w$]*)" + _G + r"*[,}]")
 _TYPE_CHAR = re.compile(r"[\w$\s.,\[\]'\"]")
 _CALL_AFTER = re.compile(_G + r"*\(")
@@ -371,7 +372,7 @@ def _declared_object(text: str, name: str, is_code: "Callable[[int], bool]", pai
         if (not is_code(at) and not in_hole) or at in refs:
             continue
         if before.endswith("..."):
-            if _spread_in_literal(text, at, pairs):
+            if _SPREAD_END.match(text, use.end()) and _spread_in_literal(text, at, pairs):
                 continue
             return -1  # a rest binding, `f(...cases)` or a nested spread: not a plain copy of the object
         if before.endswith("."):  # another object's property
@@ -402,12 +403,14 @@ def _spread_in_literal(text: str, at: int, pairs: list) -> bool:
     around = [(o, c) for o, c in pairs if o < at < c]
     if not around:
         return False
-    o = max(around)[0]
+    o, c = max(around)
     if text[o] != "{":
         return False
     if any(call.start(3) == o for call in _surface_calls(text) if call.group(3)):
-        return True
-    return len(around) == 1 and bool(_DECLARED.search(text, max(0, o - 400), o))
+        return _whole_literal(text, c, argument=True)
+    # `{ ...cases } = x` is a destructuring that assigns cases: the literal must end the initializer
+    return (len(around) == 1 and bool(_DECLARED.search(text, max(0, o - 400), o))
+            and _whole_literal(text, c, argument=False))
 
 
 def _named_object_keys(text: str, name: str, is_code: "Callable[[int], bool]", pairs: list,
