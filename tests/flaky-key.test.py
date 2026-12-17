@@ -8,8 +8,10 @@
   repo and rebuilds it from the ids, so query, fragment and trailing slash never survive.
 - runs_in / all_runs find those links in prose, canonical and de-duplicated.
 - scenarios / scenario_titles list a test file's scenarios in file order: Python test functions and
-  classes, quoted test()/it()/describe() titles (.only/.skip and .each table forms), and pytest
-  parametrize ids; a call-shaped string counts too, which errs toward refusing.
+  classes, quoted test()/it()/describe() titles (.only/.skip and .each table forms), pytest
+  parametrize ids, and the top-level keys of a defineSurface('name', {...}) object, also one held
+  in a `const` or spread into it (not a computed key, a nested key or a key in a comment, and
+  regex literals do not unbalance it); a call-shaped string counts too, which errs toward refusing.
 - cite_line / parse_cites: the `flaky: OWNER/NAME#N FILE::SCENARIO` line a question carries per
   flake; the scenario runs to the end of the line, and only whole lines count.
 """
@@ -101,6 +103,37 @@ class Titles(unittest.TestCase):
         self.assertEqual([(t, line, kind) for t, line, kind in fk.scenarios(src) if t in ("table %s", "test_a")],
                          [("table %s", 3, "call"), ("test_a", 10, "def")])
         self.assertEqual(fk.scenario_titles(""), [])
+
+    def test_top_level_keys_of_a_define_surface_object_are_scenarios(self):
+        src = ("const helper = { notAScenario: 1 };\n"
+               "defineSurface('sample-surface', {\n"
+               "  byCard: makeFlow('dm'),\n"
+               "  'quoted-name': { desktop: true, run: async (t) => {\n"
+               "    const s = `${a}-{`; // },\n"
+               "    t.check('x, y: 1', { nested: 1 });\n"
+               "  } },\n"
+               "  async methodForm(t) {},\n"
+               "  shorthand,\n"
+               "  ...spread,\n"
+               "  /* commented: out, */\n"
+               "  byInvoice: makeFlow('room'),\n"
+               "});\n"
+               "defineSurface('elsewhere', scenarios);\n")
+        self.assertEqual(fk.scenarios(src), [("byCard", 2, "key"), ("quoted-name", 3, "key"),
+                                             ("methodForm", 7, "key"), ("shorthand", 8, "key"),
+                                             ("byInvoice", 11, "key")])
+
+    def test_surface_keys_survive_regex_literals_spreads_and_a_named_object(self):
+        src = ("const shared = {\n"
+               "  fromSpread: { run: () => /a\\/\\//.test(x) },\n"
+               "};\n"
+               "const scenarios = {\n"
+               "  ...shared,\n"
+               "  regexBody: { run: () => { if (x) return /^(a|b)\\(/.test(y); } },\n"
+               "  afterRegex: run,\n"
+               "};\n"
+               "defineSurface('named', scenarios);\n")
+        self.assertEqual(fk.scenario_titles(src), ["fromSpread", "regexBody", "afterRegex"])
 
 
 if __name__ == "__main__":

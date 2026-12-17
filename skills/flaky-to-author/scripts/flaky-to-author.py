@@ -9,7 +9,8 @@ Steps, all against the repo's default branch on GitHub:
   1. Find the scenario in the test file with flaky_key.scenarios(): a Python test `def` or
      `class` (its body runs to the next line indented no deeper), or a quoted title of a
      test()/it()/describe() call, `.each` table forms included, or a pytest parametrize id (its
-     extent runs until that line's brackets close).
+     extent runs until that line's brackets close), or a top-level key of the object a
+     `defineSurface('name', {...})` call registers (from the key to the end of its value).
   2. Name the author with GraphQL `blame` over those lines. The author is the GitHub login whose
      commits last touched the most of the scenario's lines. A tie goes to the login that wrote the
      scenario's declaration line (not a preceding decorator). Lines from commits with no linked GitHub account, or
@@ -51,8 +52,8 @@ from typing import Callable, Optional
 REPO = Path(__file__).resolve().parents[3]  # lint-workspace-resolution: allow-repo-root
 DUP_CHECK = REPO / "skills" / "proactive-loop" / "scripts" / "gh-duplicate-check.py"
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from flaky_key import (CITE_HINT, canonical_run, cite_line, key_matches, make_key, read_key,  # noqa: E402
-                       runs_in, scenarios)
+from flaky_key import (CITE_HINT, canonical_run, cite_line, key_extent, key_matches, make_key,  # noqa: E402
+                       read_key, runs_in, scenarios)
 
 NOTIFY = Path("skills") / "collaboration-intelligence" / "scripts" / "notify_reviewers.py"
 
@@ -206,7 +207,10 @@ def locate_with_declaration(text: str, scenario: str) -> "Optional[tuple[int, in
     if not hits:
         return None
     i, kind = hits[0]
-    first, last = _python_extent(lines, i) if kind == "def" else _bracket_extent(lines, i)
+    if kind == "key":
+        first, last = key_extent(text, scenario, i)
+    else:
+        first, last = _python_extent(lines, i) if kind == "def" else _bracket_extent(lines, i)
     return first, last, i + 1
 
 

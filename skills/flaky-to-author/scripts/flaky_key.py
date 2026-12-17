@@ -26,6 +26,13 @@ _TITLE_CALL = re.compile(r"\b(?:test|it|describe|suite|context|specify)(?:\.\w+)
 _PARAM_ID = re.compile(r"\bid\s*=\s*" + _Q)
 _PARAM_IDS = re.compile(r"\bids\s*=\s*\[([^\]]*)\]")
 _STRING = re.compile(_Q)
+# defineSurface('name', {...}) or defineSurface('name', ident), the object then being `const ident = {`.
+_SURFACE_CALL = re.compile(r"\bdefineSurface\s*\(\s*" + _Q + r"\s*,\s*(?:(\{)|([A-Za-z_$][\w$]*)\s*\))")
+_SPREAD = re.compile(r"\.\.\.\s*([A-Za-z_$][\w$]*)\s*[,}]")
+_REGEX_AFTER = set("(,=:[!&|?{};+-*%<>~^\n")
+_REGEX_KEYWORDS = {"return", "typeof", "case", "in", "of", "delete", "void", "throw", "new", "else",
+                   "do", "instanceof", "yield", "await"}
+_OBJECT_KEY = re.compile(r"(?:async\s+)?(?:" + _Q + r"|([A-Za-z_$][\w$]*))\s*[:(,}]")
 _RUN_PATH = re.compile(r"^/([A-Za-z0-9-]+)/([A-Za-z0-9._-]+)/actions/runs/([0-9]+)(?:/job/([0-9]+))?/?$")
 _RUN_IN_TEXT = re.compile(r"https://github\.com/[A-Za-z0-9-]+/[A-Za-z0-9._-]+/actions/runs/[0-9]+"
                           r"(?:/job/[0-9]+)?[^\s)>\]\"']*")
@@ -75,13 +82,147 @@ def parse_cites(text: str) -> list:
     return out
 
 
+def _past_literal(text: str, i: int) -> int:
+    """The index just past the string, template, regex literal or comment at text[i]; i if none."""
+    if text.startswith("//", i):
+        end = text.find("\n", i)
+        return len(text) if end < 0 else end
+    if text.startswith("/*", i):
+        end = text.find("*/", i + 2)
+        return len(text) if end < 0 else end + 2
+    quote, j = text[i], i + 1
+    if quote == "/":
+        return _past_regex(text, i)
+    if quote not in "'\"`":
+        return i
+    while j < len(text) and text[j] != quote and (quote == "`" or text[j] != "\n"):
+        if text[j] == "\\":
+            j += 2
+        elif quote == "`" and text.startswith("${", j):
+            j = _past_close(text, j + 1)
+        else:
+            j += 1
+    return min(j + 1, len(text))
+
+
+def _past_close(text: str, i: int) -> int:
+    """The index just past the bracket that closes the one at text[i]."""
+    depth, j = 0, i
+    while j < len(text):
+        k = _past_literal(text, j)
+        if k != j:
+            j = k
+            continue
+        if text[j] in "([{":
+            depth += 1
+        elif text[j] in ")]}":
+            depth -= 1
+            if depth == 0:
+                return j + 1
+        j += 1
+    return len(text)
+
+
+def _past_regex(text: str, i: int) -> int:
+    """The index just past a regex literal starting at text[i], or i when that "/" is division."""
+    k = i - 1
+    while k >= 0 and text[k] in " \t":
+        k -= 1
+    word = re.search(r"[\w$]*$", text[max(0, k - 11):k + 1]).group()
+    if k >= 0 and text[k] not in _REGEX_AFTER and word not in _REGEX_KEYWORDS:
+        return i
+    j, in_class = i + 1, False
+    while j < len(text) and text[j] != "\n":
+        if text[j] == "\\":
+            j += 2
+            continue
+        if text[j] == "/" and not in_class:
+            return j + 1
+        in_class = (in_class or text[j] == "[") and text[j] != "]"
+        j += 1
+    return i
+
+
+def _declared_object(text: str, name: str) -> int:
+    """The offset of the "{" a `const name = {` (or let/var) declaration opens, or -1."""
+    decl = re.search(rf"\b(?:const|let|var)\s+{re.escape(name)}\s*=\s*\{{", text)
+    return decl.end() - 1 if decl else -1
+
+
+def _object_keys(text: str, start: int, seen: frozenset = frozenset()) -> list:
+    """(key, offset) per top-level key of the object literal whose "{" is text[start], including
+    the keys of a `...name` spread of an object declared in the same file."""
+    found, depth, j, at_key = [], 0, start, False
+    while j < len(text):
+        if at_key and not text[j].isspace() and text[j:j + 2] not in ("//", "/*"):
+            at_key = False
+            m = _OBJECT_KEY.match(text, j)
+            spread = _SPREAD.match(text, j)
+            if m:
+                found.append((m.group(2) or m.group(3), j))
+            elif spread and spread.group(1) not in seen:
+                inner = _declared_object(text, spread.group(1))
+                if inner >= 0:
+                    found += _object_keys(text, inner, seen | {spread.group(1)})
+        k = _past_literal(text, j)
+        if k != j:
+            j = k
+            continue
+        if text[j] in "([{":
+            depth += 1
+            at_key = depth == 1
+        elif text[j] in ")]}":
+            depth -= 1
+            if depth == 0:
+                break
+        elif text[j] == "," and depth == 1:
+            at_key = True
+        j += 1
+    return found
+
+
+def _surface_keys(text: str) -> list:
+    """(key, offset) per top-level key of each object a defineSurface() call registers."""
+    found = []
+    for call in _SURFACE_CALL.finditer(text):
+        start = call.start(3) if call.group(3) else _declared_object(text, call.group(4))
+        if start >= 0:
+            found += [k for k in _object_keys(text, start) if k not in found]
+    return found
+
+
+def key_extent(text: str, title: str, line: int) -> "tuple[int, int]":
+    """1-based (first, last) lines of the defineSurface() key `title` declared on 0-based `line`:
+    from the key to the end of its value, the "," or bracket that closes the property."""
+    pos = next(p for name, p in _surface_keys(text) if name == title and text.count("\n", 0, p) == line)
+    depth, j = 0, pos
+    while j < len(text):
+        k = _past_literal(text, j)
+        if k != j:
+            j = k
+            continue
+        if text[j] in "([{":
+            depth += 1
+        elif text[j] in ")]}":
+            if depth == 0:
+                break
+            depth -= 1
+        elif text[j] == "," and depth == 0:
+            break
+        j += 1
+    end = len(text[:j].rstrip())
+    return line + 1, text.count("\n", 0, max(end - 1, pos)) + 1
+
+
 def scenarios(text: str) -> list:
     """(title, 0-based line, kind) per scenario a test file defines, in file order: kind "def" for a
     Python test function or class, "call" for the quoted title of a test()/it()/describe() call
-    (with .only/.skip/.each and its table) or a pytest parametrize id. The one discovery rule both
-    the router (flaky-to-author.py) and the owner gate (flaky_gate.py) use."""
+    (with .only/.skip/.each and its table) or a pytest parametrize id, "key" for a top-level key of
+    the object a defineSurface('name', {...}) call registers (a WebKit acceptance page). The one
+    discovery rule both the router (flaky-to-author.py) and the owner gate (flaky_gate.py) use."""
     text = text or ""
     found = [(m.group(1), m.start(1), "def") for m in _PY_TEST.finditer(text)]
+    found += [(name, pos, "key") for name, pos in _surface_keys(text)]
     found += [(m.group(2), m.start(), "call") for m in _TITLE_CALL.finditer(text)]
     found += [(m.group(2), m.start(), "call") for m in _PARAM_ID.finditer(text)]
     for m in _PARAM_IDS.finditer(text):

@@ -2,7 +2,8 @@
 """flaky-to-author.py: a flaky test goes to the test's author, never to the owner.
 
 - The scenario is located in the file (a Python def/class by indentation, a quoted JS/TS test
-  name by its brackets); a scenario not in the file names no author (exit 3).
+  name by its brackets, a defineSurface() object key to the end of its value); a scenario not in
+  the file names no author (exit 3).
 - The author is the login with the most blamed lines of the scenario; a tie goes to the login
   that wrote its first line; bots and unlinked commits count for nobody (none left: exit 3).
 - The tracker is the open issue whose hidden key names exactly this repo, file and scenario, also
@@ -58,6 +59,23 @@ test("drains the queue", async () => {
 });
 
 test("other", () => {});
+"""
+
+SURFACE_FILE = """import { defineSurface } from '@acceptance/harness';
+
+const makeFlow = (destination) => ({ run: async (t) => t.check('ok', true) });
+
+defineSurface('sample-surface', {
+  byCard: makeFlow('dm'),
+  inline: {
+    desktop: true,
+    run: async (t) => {
+      t.check('x', { nested: 1 });
+    },
+  },
+  shorthand,
+  byInvoice: makeFlow('room'),
+});
 """
 
 RUN = "https://github.com/o/r/actions/runs/123"
@@ -167,6 +185,15 @@ class Locate(unittest.TestCase):
 
     def test_a_prefix_is_not_the_scenario(self):
         self.assertIsNone(fta.locate(PY_FILE, "test_slow"))
+
+    def test_an_object_key_scenario_runs_until_its_value_ends(self):
+        self.assertEqual(fta.locate(SURFACE_FILE, "byInvoice"), (14, 14))
+        self.assertEqual(fta.locate(SURFACE_FILE, "inline"), (7, 12))
+        self.assertEqual(fta.locate(SURFACE_FILE, "shorthand"), (13, 13))
+        self.assertIsNone(fta.locate(SURFACE_FILE, "nested"))
+        src = "defineSurface('s', {\n  a: {\n    run: () => /x\\/\\//.test(y),\n  },\n  b: run,\n});\n"
+        self.assertEqual(fta.locate(src, "a"), (2, 4))
+        self.assertEqual(fta.locate(src, "b"), (5, 5))
 
 
 class NameAuthor(unittest.TestCase):
@@ -312,6 +339,14 @@ class EndToEnd(unittest.TestCase):
         gh = FakeGh(ranges=[(1, 20, "alice-gh")])
         rc, _, _ = run(BASE + ["--not-a-duplicate", "unrelated"], gh, dup=(1, "x"))
         self.assertEqual((rc, len(gh.writes)), (0, 1))
+
+    def test_an_object_key_scenario_names_its_author(self):
+        gh = FakeGh(text=SURFACE_FILE, ranges=[(1, 13, "bob"), (14, 14, "alice-gh"), (15, 16, "bob")])
+        rc, out, err = run(["--repo", "o/r", "--test-file", "acceptance/s/page.jsx", "--scenario",
+                            "byInvoice", "--run", RUN], gh)
+        self.assertEqual(rc, 0, err)
+        self.assertIn("author: alice-gh (1 of 1 lines", out)
+        self.assertIn("cite: flaky: o/r#77 acceptance/s/page.jsx::byInvoice", out)
 
     def test_no_author_exits_3(self):
         rc, _, err = run(BASE, FakeGh(ranges=[(1, 20, "")]))
