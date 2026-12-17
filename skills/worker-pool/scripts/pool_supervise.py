@@ -237,12 +237,11 @@ def session_running(plain: str, adapter) -> bool:
 
 
 def footer_below(lines: list[str], at: int) -> list[str]:
-    """The rows under the composer whose prompt row is `at`, past its closing rule, so an unsent draft
-    is never read as footer. A capture cut before that rule gives every row after `at`."""
-    for i in range(at + 1, len(lines)):
-        if lines[i].lstrip().startswith("─"):
-            return lines[i + 1:]
-    return lines[at + 1:]
+    """The rows under the composer whose prompt row is `at`, past its closing rule: the LAST rule row,
+    as pane_composer reads the box, since a draft can hold a rule. No rule: every row after `at`."""
+    closing = max((i for i in range(at + 1, len(lines))
+                   if lines[i].strip() and pane_gate.BORDER_LINE.match(lines[i])), default=None)
+    return lines[at + 1:] if closing is None else lines[closing + 1:]
 
 
 def running_beside_prompt(plain: str, adapter) -> str:
