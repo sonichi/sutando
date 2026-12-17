@@ -55,6 +55,7 @@ from claude_account import account_digest, account_identity, keychain_service, o
 from claude_account import LABEL_SEPARATOR as SEP, _identity_text as one_line  # noqa: E402
 
 sys.path[:0] = [] if str(Path(__file__).resolve().parent) in sys.path else [str(Path(__file__).resolve().parent)]
+import desktop_source  # noqa: E402
 import forgotten_signins  # noqa: E402
 import signin_labels  # noqa: E402
 
@@ -951,13 +952,15 @@ def _read_seen(ws: Path) -> dict:
     return {k: v for k, v in data.items() if isinstance(v, dict)} if isinstance(data, dict) else {}
 
 
-def _read_desktop_index(path: Path) -> dict:
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    return {k: v for k, v in data.items() if KEY_RE.fullmatch(str(k)) and isinstance(v, str)} \
-        if isinstance(data, dict) else {}
+def _desktop_index(path: Path) -> tuple:
+    """(listed, raw, left): the desktop's {key: label} at `path`, the whole document it was read from, and an
+    entry when it is there and cannot be used, in whole or in part (desktop_source)."""
+    state, raw = desktop_source.read_json(path, lambda d: isinstance(d, dict))
+    if state != desktop_source.OK:
+        return {}, {}, ([] if state == desktop_source.ABSENT else [desktop_source.left("key", path, state)])
+    listed = {k: v for k, v in raw.items() if KEY_RE.fullmatch(k) and isinstance(v, str)}
+    left = [desktop_source.left("key", path, desktop_source.MALFORMED)] if len(listed) != len(raw) else []
+    return listed, raw, left
 
 
 def import_desktop(ws: Path, store: Path, retire: bool = False) -> dict:
@@ -970,13 +973,15 @@ def import_desktop(ws: Path, store: Path, retire: bool = False) -> dict:
     it (an unreadable item, a failed save, no answer about whose it is). Nothing in the Keychain is deleted.
     A copy of an account the owner removed here (forgotten_signins) is not added again, and counted in
     `forgotten`; while that list cannot be read nothing new is added, each such copy left with `retry`.
+    An index that is there and cannot be read, or is not {key: label} throughout, is left under its file name
+    with `retry` and a `reason` (desktop_source); the entries of it that can be read are still taken.
 
     With `retire`, a desktop entry leaves the desktop's index (for `index.migrated.json`) only once the copy here
     that covers it, imported or already held, is listed and reads back as a usable sign-in now; one that does not
     stays in the desktop's index and is reported as left."""
     store = Path(store)
-    listed = _read_desktop_index(store / DESKTOP_INDEX)
-    imported, duplicates, left, moved, forgotten = [], 0, [], [], 0
+    listed, raw, left = _desktop_index(store / DESKTOP_INDEX)
+    imported, duplicates, moved, forgotten = [], 0, [], 0
     with _locked(ws):
         accounts = _index(ws)
         seen = _read_seen(ws)
@@ -1033,7 +1038,7 @@ def import_desktop(ws: Path, store: Path, retire: bool = False) -> dict:
             write_whole(ws.joinpath(*DESKTOP_SEEN), seen)
         except OSError:
             pass  # asked about again next time
-        retired = _retire_desktop(ws, store, listed, moved, left) if retire else 0
+        retired = _retire_desktop(ws, store, raw, moved, left) if retire else 0
         imported = [label_for(ws, k, accounts[k]["account"]) for k in imported]
     return {"imported": imported, "duplicates": duplicates, "left": left, "retired": retired, "forgotten": forgotten}
 
@@ -1051,7 +1056,8 @@ def _covered(ws: Path, key: str, fp: str) -> bool:
 
 
 def _retire_desktop(ws: Path, store: Path, listed: dict, moved: list, left: list) -> int:
-    """The desktop's index without the copies this store now covers, each read back first; the rest are left."""
+    """The desktop's index without the copies this store now covers, each read back first; the rest are left,
+    an entry that could not be used included, so it is reported again."""
     from local_record import write_text_whole
     gone = {}
     for dkey, key, fp in moved:
@@ -1061,7 +1067,10 @@ def _retire_desktop(ws: Path, store: Path, listed: dict, moved: list, left: list
             left.append({"key": dkey, "why": "its copy here could not be read back", "retry": True})
     if not gone:
         return 0
-    before = _read_desktop_index(store / DESKTOP_RETIRED)
+    _, before, unused = _desktop_index(store / DESKTOP_RETIRED)
+    if unused and not before:
+        left.extend(unused)  # never written over: it may hold the entries retired before
+        return 0
     write_text_whole(store / DESKTOP_RETIRED, json.dumps({**before, **gone}))
     write_text_whole(store / DESKTOP_INDEX, json.dumps({k: v for k, v in listed.items() if k not in gone}))
     return len(gone)

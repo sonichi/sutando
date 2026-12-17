@@ -78,6 +78,33 @@ of a new sign-in) takes it off the record. If the record exists but is not, as a
 refused with nothing removed, until the file is put right by hand; both answers name it by its path in the
 workspace (`state/claude-signins-forgotten.json`). Deleting it gives up the earlier removals.
 
+**A source it cannot use is not an empty one.** A desktop folder, file or index that is not there has nothing
+to import. One that is there and cannot be listed or read, or is not what the desktop app writes (invalid JSON, a
+Codex file without a text `auth` and `label`, a Claude index that is not key → label throughout), is reported in
+`left` with `retry: true` and a `reason` of `unreadable` or `malformed`, named by its file name only (`file` for
+a Codex folder or file, `key` for the Claude `index.json`); the copies that can be read are imported in the same
+run, and `--retire` leaves the unusable one where it is. A caller therefore tries again later instead of
+recording the folder as done (`scripts/desktop_source.py`, the one reader both stores use).
+
+Only a regular file is opened. A folder, pipe, socket or device under a source's name is `malformed` without
+being read, so a pipe cannot hold the import up. A link is followed: to a regular file it reads as that file, to
+a missing target it is `unreadable`, to anything else `malformed`. `--retire` does not write over an
+`index.migrated.json` it cannot read: it retires nothing and reports that file in `left`.
+
+The card does not run the import again on every card for a source that stays unusable, and never records
+such a folder as done. When the only copies left to retry are such sources, it records the folder as waiting in
+`state/<store>-signins-imported.json` (`waiting`: a digest of the mode, inode, size and change times of the
+folder and everything in it; no name, no content) and runs the import again:
+
+- once anything in the folder changes; and
+- when a source was `unreadable`, also 60 seconds after the last try whatever has changed, since a read can
+  start working with nothing about the file changing (a lock, a passing I/O or permission error).
+
+The digest is taken before and after the import and kept only when the two agree and the newest change is more
+than 2 seconds old, so a repair made while the import ran, or in the same clock tick as the check, is never
+recorded as the broken state: that folder is simply tried on the next card. A copy left over a passing error (a
+Keychain read, a failed save) is still tried on the next card.
+
 ```bash
 python3 skills/account-switch/scripts/claude_signins.py version            # {"ok":true,"api":1,...}
 python3 skills/account-switch/scripts/claude_signins.py --workspace WS [--config-dir DIR] \

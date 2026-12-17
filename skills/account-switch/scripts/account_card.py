@@ -101,6 +101,7 @@ import claude_setup_token  # noqa: E402
 import claude_signins as signins  # noqa: E402
 import codex_api_keys as codex_keys  # noqa: E402
 import codex_signins  # noqa: E402
+import desktop_source  # noqa: E402
 import issued_cards  # noqa: E402
 import signin_labels  # noqa: E402
 from ag2_sparrow.desktop_accounts import DataDirUnsettled, settled_app_data_dir  # noqa: E402 - the desktop's folder rule
@@ -313,20 +314,55 @@ def _desktop_data() -> Optional[Path]:
     return Path(app) if app else None
 
 
-def _import_once(ws: Path, mark_name: str, stores: list, importer) -> None:
+# A source that could not be read is tried again at least this often; the card is built when the owner asks.
+UNREADABLE_RETRY_S = 60
+# A snapshot this close to its newest change could miss a later write in the same clock tick: not kept.
+SNAPSHOT_SETTLE_S = 2
+
+
+def _import_once(ws: Path, mark_name: str, stores: list, importer, now=time.time) -> None:
     """`importer(todo)` on the desktop stores not taken from yet (`state/<mark_name>`); copies only, quietly. A
-    folder is marked done only when nothing it left could be taken on a later try."""
+    folder is marked done only when nothing it left could be taken on a later try. One left only over sources
+    that cannot be used as they are (a `reason`) waits, never done: it is tried again once anything in the folder
+    changes and, when a source could not be read, after UNREADABLE_RETRY_S whether or not anything changed."""
     mark = ws / "state" / mark_name
-    seen = _read_json(mark).get("stores") or []
-    todo = [d for d in stores if d.is_dir() and str(d) not in seen]
+    record = _read_json(mark)
+    seen = record.get("stores") or []
+    waiting = record.get("waiting") if isinstance(record.get("waiting"), dict) else {}
+    t = now()
+
+    def waits(d: Path) -> bool:
+        held = waiting.get(str(d))
+        if not isinstance(held, dict) or not isinstance(held.get("at"), (int, float)):
+            return False
+        again = held.get("again")
+        if again is None and held.get("sig") is None:
+            return False
+        if again is not None and not (isinstance(again, (int, float)) and held["at"] <= t < again):
+            return False
+        return held.get("sig") == desktop_source.snapshot(d)[0]
+    todo = [d for d in stores if d.is_dir() and str(d) not in seen and not waits(d)]
     if not todo:
         return
     try:
+        before = {d: desktop_source.snapshot(d) for d in todo}
         got = importer(todo)
-        if any(x.get("retry") for x in got["left"]):
+        again = [x for x in got["left"] if x.get("retry")]
+        if any(not x.get("reason") for x in again):
             return  # a copy left over a passing error (an unreadable item, a failed save) is tried again
+        held = {}
+        unread = any(x["reason"] != desktop_source.MALFORMED for x in again)
+        for d in todo if again else ():
+            sig, newest = desktop_source.snapshot(d)
+            same = sig is not None and before[d] == (sig, newest) and newest <= (now() - SNAPSHOT_SETTLE_S) * 1e9
+            if unread:
+                held[str(d)] = {"sig": sig if same else None, "at": t, "again": t + UNREADABLE_RETRY_S}
+            elif same:
+                held[str(d)] = {"sig": sig, "at": t}
+        kept = {k: v for k, v in waiting.items() if k not in map(str, todo)}
+        done = seen if again else sorted({*seen, *map(str, todo)})
         from local_record import write_whole
-        write_whole(mark, {"stores": sorted({*seen, *map(str, todo)}), "left": len(got["left"])})
+        write_whole(mark, {"stores": done, "left": len(got["left"]), **({"waiting": {**kept, **held}} if kept or held else {})})
     except (codex_signins.NotSaved, signins.KeychainError, OSError):
         pass  # tried again on the next card
 
