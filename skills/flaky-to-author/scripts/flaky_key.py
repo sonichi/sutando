@@ -141,7 +141,7 @@ def _lex(text: str, j: int, spans: Optional[dict], close: bool = False, holes: O
         m = _WORD.match(text, j)
         if m:
             if not (m.group() == "await" and word == "for"):  # `for await (...)` is still a for condition
-                prev, word = m.group()[-1], m.group()
+                prev, word = m.group()[-1], "" if prev == "." else m.group()  # `x.return` is a property
             j = m.end()
             continue
         if text.startswith(("++", "--"), j):

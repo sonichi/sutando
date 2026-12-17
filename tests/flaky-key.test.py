@@ -204,7 +204,8 @@ class Titles(unittest.TestCase):
     def test_a_division_after_a_postfix_increment_hides_no_key(self):
         for expr in ("const r = n++ / (t / 100);", "x = i-- / 2;", "x = ++i; y = /[}]/.test(z);",
                      "const pct = count! / (total / 100);", "const p = (a.b)! / (t / 2);",
-                     "if (ok) !/[}]/.test(s);", "x = y !== /[}]/;", "go()\n!/[}]/.test(s);"):
+                     "if (ok) !/[}]/.test(s);", "x = y !== /[}]/;", "go()\n!/[}]/.test(s);",
+                     "const pct = stats.return / (total / 100);", "x = a?.in / (b / 2);"):
             src = f"defineSurface('s', {{\n  a: () => {{ {expr} }},\n  b: run,\n}});\n"
             self.assertEqual(fk.scenario_titles(src), ["a", "b"], expr)
 
