@@ -50,6 +50,14 @@ count (`python3 src/pending_questions_reader.py summary`).
   If the outbox cannot hold the question, NO row is written: the owner is still
   asked, and the report says nothing holds it. Read the output: a `FAILED` line is not an
   ask. Then continue; never block.
+- From a pool worker that acts as its own agent, the text ask is queued under the name
+  `result_publish.worker_published_path` gives it (`.by-<worker>`, unless it is bound for
+  Discord, Slack or Telegram, which deliver it themselves), so that worker's own lane asks as its
+  agent, the row's `Asked by` names that agent, and the text says it is from that worker
+  ("<name> (a worker on <host>)", with its agent's display name, else its roster label; else just
+  "a worker on <host>"). A decision card it asks is its own too: the card
+  names the worker, only that worker's lane posts it (in its own DM, where the click comes back),
+  the row's `Asked by` names its agent, and its fallback text and pointer go through that lane.
 - `list` is READ-ONLY — it writes no file, not even the history marker — and lists each ask
   id in exactly one bucket, by precedence: a terminal or locally closed row is done; a
   complete open row waits; an open row whose body has not landed is stood in for by its held
@@ -81,12 +89,75 @@ count (`python3 src/pending_questions_reader.py summary`).
   completes that single ask: every pass, flagless included, sends the pointer for a decision
   card the gateway never posted (see The reminder, below).
 
+## Room questions (the ask, on an owner DM task)
+
+A question with `--default-action` and/or `--option` whose task is owner-tier, from the owner's own
+s.space DM, and served with turn context (its file carries the relay's rule naming its `task_id`)
+is a room question, for the core and every pool worker alike:
+
+- **Order.** The question is held and its row written as for any ask, with the delivery record
+  `**Sent:** room question requested (pq-<ask id>) for ag2space <room> at <time>`. The report
+  prints the exact `room.action.execute` call (`room.question.ask` on that task and generation, in
+  that DM, Approve first then the options, targeted at the owner, answerable by targets, placed on
+  the asking message). The asking agent makes it through its own MCP tool, so its turn journal
+  records the task waiting and the answer wakes that same task, whichever agent it is.
+- **Link.** `ask-owner.py --asked <ask id> --question-id <id>` links that id only once the
+  platform shows that the ask's own operation posted that question, created by the agent the
+  operation is bound to, with the ask's room, target, prompt and choices; then it re-holds the
+  question naming the id (`**Sent:** room question <id> for …`) and reconciles, so the row carries
+  it. Any other id is refused and nothing changes. `--not-asked <ask id> --why <error>` runs the
+  same look-up first: text goes out in the same DM (`card_to_text`) only when the platform holds no
+  such question; a question that did post is linked instead; an outcome that cannot be told leaves
+  the ask held and exits 1, so the owner is never asked the same thing twice. Both commands and the
+  reconcile pass share one check (`_posted_question`). An operation record is read in a fixed
+  order, and its question id only after the rest: its own reference (operation id or client
+  operation id) is the one asked for, its status is `succeeded`, and it names this action, room and
+  bound agent. A pending, running or failed operation is held; only the server holding no such
+  operation, or its record saying it was never dispatched, counts as not posted. A server record that lacks a field the
+  check needs (the operation's action, room or bound actor; the question's room, prompt, choices,
+  targets, status or creator) is an outcome that cannot be told: no link, no close, no text. The ask's own record (the room, the owner
+  it was asked of, the task, the exact prompt and choices, the operation id, and once linked the
+  question id, the operation that posted it and its creator) is kept under
+  `state/pending-questions-outbox/room-asks/` until the ask is closed.
+- **Answer.** On the woken task, `src/pending_questions_reader.py answered --task-file <task>` takes
+  the task id, room and owner from the task's attested headers, finds the asks that task made, and
+  reads each question with `room.question.inspect`. A row is closed Answered only when that record
+  says the question is answered, by the owner it was asked of, who is its only target member, in
+  the room and with the prompt and choices that were asked, created by the agent recorded at the
+  link, and the link names the operation that posted it. The line the relay appends to the task is room
+  text: it is printed, marked as such, and decides nothing. A pending, expired or cancelled
+  question, or a record that cannot be read, leaves the row open.
+- **Interrupted orderings.** An answer that arrives before `--asked` is linked first, from the
+  stored operation id (`operation.inspect`, and each `room.question.ask` this host's Action journal
+  ties to the task), then closed; the woken task's own pass never turns an ask into text. A
+  confirmed answer is written to
+  `state/pending-questions-outbox/room-answers/` before the row is touched and removed only once the
+  row is closed or a local close record stands in for it; every reconcile pass applies what is held.
+- **Reminder and fallback.** A request never linked is looked up 30 minutes after it was recorded,
+  then at most once every 30 minutes, on each reconcile pass: a posted question is linked; text is
+  the fallback only when the platform holds no such operation and the journal shows no ask of that
+  task that may have posted. When that cannot be told, the request stays the ask with no text
+  beside it for 24 hours (the platform's default expiry), then it is due again, never silent.
+- **Verify (read-only).** `python3 src/pending_questions_reader.py verify --question-id <id>
+  [--room <room>] [--expect-option <option id>] [--json]` prints the question's receipt from
+  `room.question.inspect`: question id, room, status, who created it, when it expires, its target
+  members, the respondent, the selected option id and label, and when it was accepted. It exits 0
+  only when the question is answered, the respondent is one of its target members and, with
+  `--expect-option`, that option was the one selected. It reads no table cell and changes nothing.
+  The record does not carry an immutable subject (the action, repository, change, commit or acting
+  agent the answer approves), a revoked or superseded state, or a receipt scoped to the owner and
+  the acting agent: an agent that needs those must not infer them from a receipt.
+
+Any other question with choices bound for s.space (no task, another conversation, no turn context,
+more than ten choices) is a decision card, as below.
+
 ## Decision cards (the ask)
 
 A question asked with `--default-action` and/or `--option` whose destination is s.space (its
 task's bridge, else the bridge the owner was last active on) is asked as a decision card, built by
 `src/hitl/cards.py` (the one builder every card producer uses): one button per choice — with a
-default, one per `ordered_options()` entry, Approve first and carrying it; with options alone,
+default, one per `ordered_options()` entry, Approve first and carrying it (an option named like
+the default is that same choice: Approve takes its consequence and it is not shown twice); with options alone,
 exactly the options as given, with no Approve — and `subject.choices` holding each consequence.
 
 - **Order.** The card is built and its id allocated; the question is held in the outbox and its

@@ -12,6 +12,14 @@ Run: python3 tests/skills/worker-pool/pool-manage.test.py
 """
 from __future__ import annotations
 
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "tests"))
+from _helpers.hermetic_env import isolate_os_environ
+
+isolate_os_environ(SUTANDO_SUPPRESS_CCD_FALLBACK_BANNER="1")
+
 import importlib.util
 import io
 import json
@@ -215,6 +223,39 @@ class Enable(Base):
         self.assertEqual(self.spawned, [])
 
 
+class Reseat(Base):
+    """A seat's s-space tools decide at start whom they act as; an identity added later needs a restart."""
+
+    def reseat(self):
+        with mock.patch.object(rem, "ensure_supervisor", return_value={"outcome": rem.SUPERVISED}), \
+                mock.patch.object(rem, "ensure_input_watch", return_value={"outcome": rem.WATCHING}):
+            return pm.reseat(self.ws, REPO, "pool worker 1", runner=self.tmux, spawn=self.spawn)
+
+    def test_a_running_idle_seat_is_restarted_on_the_same_session_and_left_unpaused(self):
+        out = self.reseat()
+        self.assertEqual((out["result"], out["start"]["result"]), ("reseated", "restarted"))
+        self.assertEqual(self.tmux.killed(), [f"={SEAT}-watcher", f"={SEAT}-input", f"={SEAT}"])
+        self.assertFalse(sup.is_paused(self.ws, WID))
+        self.assertEqual(self.spawned[-1]["resume"], wi.sessions(self.ws, WID)[-1]["session_id"])
+        self.assertEqual(self.row()["state"], "live")
+
+    def test_a_stopped_worker_or_one_with_no_seat_is_left_alone(self):
+        self.tmux.alive.discard(SEAT)
+        self.assertEqual(self.reseat()["result"], "skipped")
+        self.main("stop", WID)
+        self.tmux.alive.add(SEAT)
+        self.assertEqual(self.reseat()["result"], "skipped")
+        self.assertTrue(sup.is_paused(self.ws, WID))
+        self.assertEqual(self.spawned, [])
+
+    def test_the_script_verb_prints_one_json_line(self):
+        with mock.patch.object(rem, "ensure_supervisor", return_value={"outcome": rem.SUPERVISED}), \
+                mock.patch.object(rem, "ensure_input_watch", return_value={"outcome": rem.WATCHING}), \
+                mock.patch.object(rem, "recover", return_value={"worker_id": WID, "outcome": rem.RECOVERED}):
+            rc, out = self.main("reseat", WID)
+        self.assertEqual((rc, out["action"], out["result"]), (0, "reseat", "reseated"))
+
+
 class Remove(Base):
     def test_remove_refuses_a_live_worker_and_drops_a_retired_one(self):
         rc, out = self.main("remove", WID)
@@ -349,6 +390,18 @@ class OwedBase(Base):
         self.assertIn(f"{t}.txt", self.core_queue())
 
 
+class OwesVerb(OwedBase):
+    """`owes` is the seat watcher's `--owes-work-cmd`: true, false or unknown, always exit 0."""
+
+    def test_a_worker_with_owed_deliveries_owes_and_one_without_does_not(self):
+        self.assertEqual(self.main("owes", WID), (0, ["true"]))
+        self.assertEqual(self.main("owes", OTHER), (0, ["false"]))
+
+    def test_an_unreadable_answer_is_unknown(self):
+        with mock.patch.object(pm.sup, "work_outstanding", lambda ws, w: None):
+            self.assertEqual(self.main("owes", WID), (0, ["unknown"]))
+
+
 class OwedDeliveries(OwedBase):
     def test_before_the_fix_shape_replay_follows_the_committed_worker(self):
         self.assertEqual(self.replay("task-a"), {"code": 0, "targets": [WID]})
@@ -363,6 +416,13 @@ class OwedDeliveries(OwedBase):
         rc, out = self.main("stop", WID, "--force")
         self.assertEqual((rc, out["owed_kept"]), (0, ["task-a", "task-p"]))
         self.assertEqual(self.replay("task-a"), {"code": 0, "targets": [WID]})
+
+    def test_reseat_leaves_an_owing_seat_running_and_names_the_restart(self):
+        out = pm.reseat(self.ws, REPO, WID, runner=self.tmux, spawn=self.spawn)
+        self.assertEqual((out["result"], out["owed"]), ("deferred", ["task-a", "task-p"]))
+        self.assertIn(f"pool_manage.py reseat {WID}", out["why"])
+        self.assertEqual(self.tmux.killed(), [])
+        self.assertFalse(sup.is_paused(self.ws, WID))
 
     def test_retire_refuses_without_hand_off_and_changes_nothing(self):
         rc, out = self.main("retire", WID)

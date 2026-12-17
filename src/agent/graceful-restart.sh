@@ -199,6 +199,12 @@ do_restart() {
   # The `+` guard keeps an empty array valid under `set -u` on bash 3.2.
   # GR_START_CLI is a test seam: dry-run never reaches this line.
   export GR_RID="$RID"   # lets the launcher release THIS run's lock if it aborts
+  # GR_HANDOFF_MARK (a caller's per-restart file): the launcher runs now, on either path, so an
+  # exit code from here on is the launcher's, not this script's own 3/4/5.
+  if [ -n "${GR_HANDOFF_MARK:-}" ]; then
+    printf '%s %s\n' "$RID" "$reason" > "$GR_HANDOFF_MARK" 2>/dev/null || log "could not write the hand-off mark $GR_HANDOFF_MARK"
+    unset GR_HANDOFF_MARK
+  fi
   exec bash "${GR_START_CLI:-$REPO/src/agent/start-cli.sh}" --restart ${RESTART_ARGS[@]+"${RESTART_ARGS[@]}"}
 }
 

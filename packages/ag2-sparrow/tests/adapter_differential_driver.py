@@ -22,6 +22,14 @@ import threading
 import time
 from pathlib import Path
 
+sys.path.append(str(Path(__file__).resolve().parents[3] / "tests"))
+from _helpers.hermetic_env import isolate_os_environ  # noqa: E402
+
+# Before the imports below: codex_connector reaches the agent's token file (the room tools' exchange).
+isolate_os_environ()
+# The isolation drops PYTHONPATH, so the routine-cap child finds this package by its own path, never an installed one.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
 TASKS = [  # (id, tier, channel, body, mtime)
     ("task-1700000000001", "owner", "!room:ag2.space", "first owner task", 1000),
     ("task-1700000000002", "guest", "!room:ag2.space", "a guest task", 1001),
@@ -61,10 +69,16 @@ def norm_text(base, text):
     return UUID.sub("<id>", text)
 
 
+# codex-local denies these on macOS only, where the platform's minimal read set leaves /tmp readable; the
+# recording is one for every host, so the two rules are left out of it and pinned in test_codex_connector.
+MACOS_ONLY_DENIES = ("/private/tmp", "/tmp")
+
+
 def norm(base, value):
     """Real values, with only the per-run parts replaced."""
     if isinstance(value, dict):
-        return {k: ("<n>" if k in TIMING_KEYS else norm(base, v)) for k, v in value.items()}
+        return {k: ("<n>" if k in TIMING_KEYS else norm(base, v)) for k, v in value.items()
+                if not (k in MACOS_ONLY_DENIES and v == "deny")}
     if isinstance(value, list):
         return [norm(base, v) for v in value]
     if isinstance(value, float) and value > 1e9:
@@ -87,6 +101,8 @@ def read_state(base, work):
             value = [norm(base, json.loads(line)) for line in text.splitlines()]
         else:
             value = norm_text(base, text)
+        if rel == "live-view.log":      # the owner's read-only view of the turns (#6732): its clock times are per run
+            value = re.sub(r"\b\d\d:\d\d:\d\d\b", "<hh:mm:ss>", value)
         out[rel] = value
     return out
 
@@ -218,8 +234,11 @@ def codex(work, calls, extra=()):
         # served path byte for byte; the gate itself is pinned in test_codex_connector.
         rc = cc.main(["--server", "stub", "--work", str(work), "--poll", "0.01", "--allow-non-owner", *extra])
     if log.exists():
+        # The usage read at start (#6879) is new since the merge base and changes nothing; it is pinned in
+        # test_codex_connector, so the recording still compares every other call.
         calls += [{"method": m["method"], "params": m.get("params")}
-                  for m in map(json.loads, log.read_text().splitlines()) if m.get("method")]
+                  for m in map(json.loads, log.read_text().splitlines())
+                  if m.get("method") and m["method"] != "account/rateLimits/read"]
         log.unlink()
     return rc
 
