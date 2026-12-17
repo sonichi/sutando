@@ -29,9 +29,9 @@ _PARAM_ID = re.compile(r"\bid\s*=\s*" + _Q)
 _PARAM_IDS = re.compile(r"\bids\s*=\s*\[([^\]]*)\]")
 _STRING = re.compile(_Q)
 _G = r"(?:\s|//[^\n]*(?![^\n])|/\*(?:[^*]|\*(?!/))*\*/)"  # a space or a whole comment, one way only
-# defineSurface('name', {...}) or defineSurface('name', ident), the object then being `const ident = {`.
+# defineSurface('name', {...}) or defineSurface('name', ident[, options]), the object then being `const ident = {`.
 _SURFACE_CALL = re.compile(r"(?<![\w$])defineSurface" + _G + r"*\(" + _G + "*" + _Q + _G + r"*," + _G
-                           + r"*(?:(\{)|([A-Za-z_$][\w$]*)" + _G + r"*(?:," + _G + r"*)?\))")
+                           + r"*(?:(\{)|([A-Za-z_$][\w$]*)" + _G + r"*[,)])")
 _AS_CONST = re.compile(_G + r"*\bas\b" + _G + r"*\bconst\b")
 _GAP = re.compile(_G + "*")
 _INIT = re.compile(_G + r"*=" + _G + r"*\{")
@@ -188,8 +188,8 @@ def _lex(text: str, j: int, spans: Optional[dict], reading: _Reading, close: boo
         m = _WORD.match(text, j)
         if m:
             label = word in ("break", "continue") and "\n" not in text[word_end:j]
-            if m.group() == "of":  # `for (x of`, `for ([a] of`; never after `let`, an operator or the header's ";"
-                of_keyword = parens[-1:] == ["for"] and (prev in ")]}" if not word else (
+            if m.group() == "of":  # `for (x of`, `for (o.p of`, `for ([a] of`; not after `let`, an operator or ";"
+                of_keyword = parens[-1:] == ["for"] and (prev in ")]}" or re.match(r"[\w$]", prev) if not word else (
                     word not in _REGEX_KEYWORDS | {"const", "let", "var"} or (word == "of" and not of_keyword)))
             if not (m.group() == "await" and word == "for") and not label:  # `for await (...)` is still a for condition
                 prev, word = m.group()[-1], "" if prev in ".#" else m.group()  # `x.return`, `#return` are names

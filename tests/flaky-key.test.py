@@ -312,6 +312,11 @@ class Titles(unittest.TestCase):
         for call in ("defineSurface('shop', { a: run }, options);", "defineSurface('shop', { a: run } /* c */);",
                      "defineSurface('shop', { a: run } as const);"):
             self.assertEqual(fk.scenario_titles(call), ["a"], call)
+        for call in ("defineSurface('shop', cases, options);", "defineSurface('shop', cases /* c */, { retries: 2 });",
+                     "defineSurface('shop', cases,\n  options,\n);"):
+            self.assertEqual(fk.scenario_titles(f"const cases = {{ a: run }};\n{call}\n"), ["a"], call)
+        for call in ("defineSurface('shop', cases.mobile, options);", "defineSurface('shop', cases || other, options);"):
+            self.assertEqual(fk.scenario_titles(f"const cases = {{ a: run }};\n{call}\n"), [], call)
 
     def test_spaced_type_arguments_leave_no_key_sure(self):
         for value in ("makeFlow <Context, Extra>({\n    run: () => go(),\n  })",
@@ -342,7 +347,9 @@ class Titles(unittest.TestCase):
             self.assertEqual(fk.scenarios(src), [], header)  # the mutation is seen, as with `cases.byCard = x;`
             self.assertEqual(fk.scenarios(src.replace("cases.byCard", "other")), [("byCard", 0, "key")], header)
         for loop in ("for (const of of /[}]/.exec(s)) go(of);", "for ([a, b] of /[}]/.exec(s)) go(a);",
-                     "for (x of /[}]/.exec(s)) go(x);"):
+                     "for (x of /[}]/.exec(s)) go(x);", "for (obj.item of /[}]/.exec(s)) go(obj);",
+                     "for (obj['k'] of /[}]/.exec(s)) go(obj);", "for (x /* c */ of /[}]/.exec(s)) go(x);",
+                     "for (obj.of of /[}]/.exec(s)) go(obj);", "for (x! of /[}]/.exec(s)) go(x);"):
             src = f"defineSurface('s', {{\n  a: () => {{ {loop} }},\n  b: run,\n}});\n"
             self.assertEqual(fk.scenario_titles(src), ["a", "b"], loop)
 
