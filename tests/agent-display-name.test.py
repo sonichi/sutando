@@ -18,6 +18,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -222,6 +223,7 @@ class GreetingPathsTest(Fixture):
 
 RELAY_SECRET = "relay-secret-fake"
 ACCESS = "mcp-access-fake"
+BRIDGE_DISCOVERY_S = 0.5  # on the fake clock of AuthenticatedNameTest.stale_row
 
 
 class _Server(http.server.ThreadingHTTPServer):
@@ -374,7 +376,7 @@ class AuthenticatedNameTest(Fixture):
         mine = {tokens[1]: MXID}
         with mock.patch.object(adn, "relay_tokens", side_effect=lambda *a, **k: iter(tokens)), \
                 mock.patch.object(adn.time, "monotonic", lambda: clock[0]):
-            self.assertEqual(adn.whoami_name(MXID, whoami(adn.WHOAMI_BUDGET - 1, mine)), "")
+            self.assertEqual(adn.whoami_name(MXID, whoami(adn.WHOAMI_BUDGET - adn.MIN_TRY_S, mine)), "")
             self.assertEqual(asked, tokens[:1])
             asked.clear()
             self.assertEqual(adn.whoami_name(MXID, whoami(0.5, mine)), DISPLAY)
@@ -403,7 +405,7 @@ class AuthenticatedNameTest(Fixture):
                 for i in range(4)]
 
         def read(row, env):
-            reads.append(row["token_ref"])
+            reads.append((row["token_ref"], clock[0]))
             clock[0] += 0.1 if row["agent_mxid"] else 5
             return "", f"https://r{row['token_ref']}.invalid|s"
 
@@ -416,27 +418,42 @@ class AuthenticatedNameTest(Fixture):
                 mock.patch.object(adn, "bridge_token", return_value=""), \
                 mock.patch.object(adn.time, "monotonic", lambda: clock[0]):
             self.assertEqual(adn.whoami_name(MXID, whoami(MXID)), DISPLAY)
-            self.assertEqual(reads, ["REF0"])
+            self.assertEqual([ref for ref, _ in reads], ["REF0"])
             reads.clear()
             start = clock[0]
             self.assertEqual(adn.whoami_name(MXID, whoami("@someone-else.agent:example.invalid")), "")
-            self.assertEqual(reads, ["REF0", "REF1"])
-            self.assertLessEqual(clock[0] - start, adn.WHOAMI_BUDGET)
+            # No read starts with MIN_TRY_S or less left; one still running at the deadline is cut (next test).
+            self.assertEqual([ref for ref, _ in reads], ["REF0", "REF1", "REF2"])
+            self.assertTrue(all(start + adn.WHOAMI_BUDGET - at > adn.MIN_TRY_S for _, at in reads))
 
     def test_a_hanging_whoami_answer_is_cut_at_the_budget(self):
         srv = self.serve()
         srv.mcp_delay = 3.0
-        with self.rows(), mock.patch.object(adn, "WHOAMI_BUDGET", 1.0), mock.patch.object(adn, "ATTEMPT_SETUP_S", 0):
-            start = time.monotonic()
-            self.assertEqual(adn.whoami_name(MXID), "")
-            self.assertLess(time.monotonic() - start, 2.0)
+        with mock.patch.object(adn, "WHOAMI_BUDGET", 1.0), mock.patch.object(adn, "MIN_TRY_S", 0):
+            with self.rows():
+                start = time.monotonic()
+                self.assertEqual(adn.whoami_name(MXID), "")
+                self.assertLess(time.monotonic() - start, 2.0)
+                self.assertIn("/mcp", [p for m, p, a in srv.seen])
 
-            def stalls(token, deadline):
+                def stalls(token, deadline):
+                    time.sleep(3.0)
+                    return {"actor": {"id": MXID, "display_name": DISPLAY}}
+                start = time.monotonic()
+                self.assertEqual(adn.whoami_name(MXID, stalls), "")
+                self.assertLess(time.monotonic() - start, 2.0)
+            stalled = []
+
+            def stalled_read(row, env):
+                stalled.append(row["token_ref"])
                 time.sleep(3.0)
-                return {"actor": {"id": MXID, "display_name": DISPLAY}}
-            start = time.monotonic()
-            self.assertEqual(adn.whoami_name(MXID, stalls), "")
-            self.assertLess(time.monotonic() - start, 2.0)
+                return "", f"{srv.base}|{RELAY_SECRET}"
+            with self.rows({"agent_mxid": MXID, "server": "example.invalid", "token_ref": "REF"}), \
+                    mock.patch("connections.connection_credential", side_effect=stalled_read):
+                start = time.monotonic()
+                self.assertEqual(adn.whoami_name(MXID), "")
+                self.assertLess(time.monotonic() - start, 2.0)
+            self.assertEqual(stalled, ["REF"])
 
     def test_another_workers_launch_key_aliases_are_never_tried(self):
         srv = self.serve(secret="the-primary-token-is-another-agents")
@@ -449,6 +466,63 @@ class AuthenticatedNameTest(Fixture):
         with self.rows(worker):
             self.assertNotIn(f"{srv.base}|worker-secret", list(adn.relay_tokens(MXID)))
             self.assertEqual(adn.resolve(MXID, fetch=self.anonymous(srv)), (DISPLAY, "whoami"))
+
+    def stale_row(self, srv, discovery_s):
+        """The agent's recorded row on a relay whose discovery answers after `discovery_s` on a fake clock (None:
+        never, so it waits out the timeout it was given) and whose mint never answers. The bridge's credential is
+        srv's, its discovery taking BRIDGE_DISCOVERY_S. Returns the calls seen as (step, stale relay?, timeout)."""
+        import connections
+        real, stale, clock, calls = connections._mcp_auth(), "https://stale-relay.invalid", [1000.0], []
+
+        def step(kind, url, timeout, answer):
+            calls.append((kind, url.startswith(stale), timeout))
+            if not url.startswith(stale):
+                got = answer()
+                clock[0] += BRIDGE_DISCOVERY_S if kind == "discover" else 0
+                return got
+            waits = discovery_s if kind == "discover" else None
+            clock[0] += timeout if waits is None else waits
+            if waits is None:
+                raise real.McpAuthError(f"{kind} timed out")
+            return f"{stale}/api/v1/mcp/agent-access-tokens", f"{stale}/mcp"
+        auth = types.SimpleNamespace(
+            discover=lambda relay, secret, timeout=real.HTTP_TIMEOUT_S: step(
+                "discover", relay, timeout, lambda: real.discover(relay, secret, timeout=timeout)),
+            mint=lambda url, secret, timeout=real.HTTP_TIMEOUT_S: step(
+                "mint", url, timeout, lambda: real.mint(url, secret, timeout=timeout)),
+            _NoRedirect=real._NoRedirect, USER_AGENT=real.USER_AGENT)
+        row = {"agent_mxid": MXID, "instance": "s_dspace", "server": "example.invalid", "gateway_url": stale,
+               "token_ref": "ROW_ONLY_TOKEN_FIXTURE"}
+        patches = contextlib.ExitStack()
+        patches.enter_context(self.rows(row))
+        patches.enter_context(mock.patch.dict(os.environ, {"ROW_ONLY_TOKEN_FIXTURE": f"{stale}|row-secret"}))
+        patches.enter_context(mock.patch("connections._mcp_auth", return_value=auth))
+        patches.enter_context(mock.patch.object(adn.time, "monotonic", lambda: clock[0]))
+        return patches, calls
+
+    def test_a_recorded_row_whose_discovery_times_out_leaves_the_bridge_credential_its_turn(self):
+        srv = self.serve()
+        patches, calls = self.stale_row(srv, None)
+        with patches:
+            self.assertEqual(adn.whoami_name(MXID), DISPLAY)
+        cap = adn.ATTEMPT_SETUP_S
+        self.assertEqual(calls, [("discover", True, cap), ("discover", False, cap), ("mint", False, cap)])
+
+    def test_discovery_and_the_mint_get_only_the_time_left(self):
+        srv = self.serve()
+        # The stale relay answers discovery after 2.5 s, then its mint waits out 3 s: 2.5 s of 8 are left.
+        patches, calls = self.stale_row(srv, 2.5)
+        with patches:
+            self.assertEqual(adn.whoami_name(MXID), DISPLAY)
+        left = adn.WHOAMI_BUDGET - 2.5 - adn.ATTEMPT_SETUP_S
+        self.assertEqual(calls, [("discover", True, adn.ATTEMPT_SETUP_S), ("mint", True, adn.ATTEMPT_SETUP_S),
+                                 ("discover", False, left), ("mint", False, left - BRIDGE_DISCOVERY_S)])
+
+    def test_with_no_time_left_nothing_is_sent(self):
+        srv = self.serve()
+        with self.assertRaises(TimeoutError):
+            adn.ask_whoami(f"{srv.base}|{RELAY_SECRET}", time.monotonic())
+        self.assertEqual(srv.seen, [])
 
     def test_a_credential_answering_for_another_agent_names_no_one(self):
         srv = self.serve(actor_id="@someone-else.agent:example.invalid")

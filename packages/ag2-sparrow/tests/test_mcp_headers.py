@@ -20,10 +20,12 @@ import json
 import os
 import shlex
 import pathlib
+import socket
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import types
 import unittest
 from unittest import mock
@@ -371,6 +373,24 @@ class EdgeTest(unittest.TestCase):
         self.assertEqual((rc, out), (1, ""))
         self.assertIn("/v1/mcp/discovery", err)
         self.assertNotIn(SECRET, err)
+
+
+class TimeoutTest(unittest.TestCase):
+    """A caller with less time left than HTTP_TIMEOUT_S holds discovery and the mint to it."""
+
+    def test_discovery_and_the_mint_stop_at_the_timeout_they_are_given(self):
+        silent = socket.socket()
+        self.addCleanup(silent.close)
+        silent.bind(("127.0.0.1", 0))
+        silent.listen(4)  # the connection is accepted into the backlog and never answered
+        base = f"http://127.0.0.1:{silent.getsockname()[1]}"
+        for call in (lambda: mcp_auth.discover(base, SECRET, timeout=0.2),
+                     lambda: mcp_auth.mint(f"{base}{mcp_auth.MINT_PATH}", SECRET, timeout=0.2)):
+            start = time.monotonic()
+            with self.assertRaises(mcp_auth.McpAuthError) as caught:
+                call()
+            self.assertLess(time.monotonic() - start, mcp_auth.HTTP_TIMEOUT_S)
+            self.assertNotIn(SECRET, str(caught.exception))
 
 
 class RedirectTest(unittest.TestCase):

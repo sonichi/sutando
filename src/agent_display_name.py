@@ -61,7 +61,8 @@ MCP_REPLY_MAX = 1 << 20
 MAX_TOKENS = 4  # each is a mint on its agent's rate limit
 # The whole whoami tier; with the profile tier's 2 x 5 s it stays inside the voice wrapper's 20 s.
 WHOAMI_BUDGET = 8.0
-ATTEMPT_SETUP_S = 3  # ag2_sparrow.mcp_auth's HTTP_TIMEOUT_S, for each of discovery and the mint
+ATTEMPT_SETUP_S = 3  # the cap on each of discovery and the mint: ag2_sparrow.mcp_auth's HTTP_TIMEOUT_S
+MIN_TRY_S = 1.0  # each try spends a mint on the agent's rate limit: none starts with less time left
 
 Fetch = Callable[[str], bytes]
 Whoami = Callable[[str, float], Mapping]  # (relay token `url|secret`, monotonic deadline) -> ag2.whoami's answer
@@ -144,22 +145,28 @@ def relay_tokens(mxid: str, environ: Optional[Mapping[str, str]] = None, workspa
 def ask_whoami(token: str, deadline: float) -> Mapping:
     """ag2.whoami as the agent the relay `token` belongs to. Its relay exchanges the secret for a short-lived
     MCP token (ag2_sparrow.mcp_auth's discovery and mint), sent only to the MCP endpoint the relay names;
-    neither is kept. The call gets what is left until `deadline` (time.monotonic). Raises on any failure."""
+    neither is kept. Discovery and the mint each get ATTEMPT_SETUP_S and the call PROFILE_TIMEOUT, or what is
+    left until `deadline` (time.monotonic) when that is less. Raises on any failure."""
     import connections
     auth = connections._mcp_auth()
     secret = connections.secret_of(token)
-    mint_url, mcp_url = auth.discover(connections.gateway_url_of(token), secret)
+
+    def left(cap: float) -> float:
+        got = min(cap, deadline - time.monotonic())
+        if got <= 0:
+            raise TimeoutError("the whoami tier is out of time")
+        return got
+
+    mint_url, mcp_url = auth.discover(connections.gateway_url_of(token), secret, timeout=left(ATTEMPT_SETUP_S))
     body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
                        "params": {"name": WHOAMI_TOOL, "arguments": {}}}).encode()
     req = urllib.request.Request(mcp_url, data=body, method="POST", headers={
-        "Authorization": f"Bearer {auth.mint(mint_url, secret)}", "Content-Type": "application/json",
-        "Accept": "application/json", "MCP-Protocol-Version": MCP_PROTOCOL_VERSION, "User-Agent": auth.USER_AGENT})
+        "Authorization": f"Bearer {auth.mint(mint_url, secret, timeout=left(ATTEMPT_SETUP_S))}",
+        "Content-Type": "application/json", "Accept": "application/json",
+        "MCP-Protocol-Version": MCP_PROTOCOL_VERSION, "User-Agent": auth.USER_AGENT})
     try:
         # No redirect: urllib would carry the bearer to wherever it points.
-        left = min(PROFILE_TIMEOUT, deadline - time.monotonic())
-        if left <= 0:
-            raise TimeoutError("the whoami tier is out of time")
-        with urllib.request.build_opener(auth._NoRedirect).open(req, timeout=left) as resp:
+        with urllib.request.build_opener(auth._NoRedirect).open(req, timeout=left(PROFILE_TIMEOUT)) as resp:
             result = json.loads(resp.read(MCP_REPLY_MAX)).get("result")
     except urllib.error.HTTPError as e:
         e.close()
@@ -195,8 +202,8 @@ def whoami_name(mxid: str, whoami: Optional[Whoami] = None, environ: Optional[Ma
 def _whoami_tries(mxid: str, whoami: Optional[Whoami], environ: Optional[Mapping[str, str]],
                   workspace: Optional[Path], deadline: float) -> str:
     def room() -> bool:
-        # A try may take discovery and the mint at their full timeout before the call's share.
-        return deadline - time.monotonic() > 2 * ATTEMPT_SETUP_S
+        # Every request of a try is held to the deadline, so a try starts whenever MIN_TRY_S is left.
+        return deadline - time.monotonic() > MIN_TRY_S
 
     try:
         tokens = relay_tokens(mxid, environ, workspace)
