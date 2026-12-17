@@ -232,6 +232,42 @@ check("a second stall is carded again after its own hour",
       [d for d, _ in got].count(BG_CARD), 2)
 check("a token count in millions is progress, not a clock",
       sup.frame_id(FIX.replace("1.3m", "1.4m"), ps.PANE_BACKGROUND) == sup.frame_id(FIX, ps.PANE_BACKGROUND), False)
+# Movement is read from the background rows alone: a row changing elsewhere on the pane is not that work.
+CARDED = [ps.NOTHING] * bg_ticks + [BG_CARD] + [ps.NOTHING] * 2
+
+
+def each_tick(text, old, new):
+    return [text.replace(old, new(i), 1) for i in range(bg_ticks + 3)]
+
+
+check("a transcript row that changes every tick does not hide the background card",
+      run(each_tick(SHELL_ONLY, "Waiting on the build", lambda i: f"Waiting on build {i}")), CARDED)
+check("a usage row that ticks up does not hide it", run(each_tick(SHELL_ONLY, "7d 14%", lambda i: f"7d {i}%")), CARDED)
+check("the mode row's hint coming and going does not hide it",
+      run([SHELL_ONLY.replace("permissions on", "permissions on (shift+tab to cycle)" if i % 2 else "permissions on")
+           for i in range(bg_ticks + 3)]), CARDED)
+AGENTS_IDLE = with_state(FIX, "idle")
+
+
+def clocked(i, tokens=False):
+    text = AGENTS_IDLE.replace("52m38s", f"1:{i:02d}").replace("39m29s", f"{i:02d}:29:07")
+    return text.replace("360.3k", f"{360 + i}.3k") if tokens else text
+
+
+check("agents whose h:mm and h:mm:ss clocks alone move are carded at the hour",
+      run([clocked(i) for i in range(bg_ticks + 3)]), CARDED)
+check("control: the same agents with advancing tokens are not carded",
+      run([clocked(i, True) for i in range(bg_ticks + 3)]), [ps.NOTHING] * (bg_ticks + 3))
+check("control: a shell count that changes is movement",
+      sup.frame_id(SHELL_ONLY, ps.PANE_BACKGROUND)
+      == sup.frame_id(SHELL_ONLY.replace("1 shell", "2 shells"), ps.PANE_BACKGROUND), False)
+check("control: an agent row that appears is movement",
+      sup.frame_id(SHELL_ONLY, ps.PANE_BACKGROUND) == sup.frame_id(AGENTS_IDLE, ps.PANE_BACKGROUND), False)
+check("control: a workflow bar that advances is movement",
+      sup.frame_id(AGENTS_IDLE, ps.PANE_BACKGROUND)
+      == sup.frame_id(AGENTS_IDLE.replace("▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰\x1b[38;5;246m▱▱▱▱", "▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰\x1b[38;5;246m▱▱"),
+                      ps.PANE_BACKGROUND), False)
+check("control: that bar is on the pane as written", "▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰▰\x1b[38;5;246m▱▱▱▱" in AGENTS_IDLE, True)
 # With the composer's top rule off screen, a draft row that looks like an agent's cannot hide the card
 # for good: the pane reads as background work, so owing work it is carded at the hour.
 TOP_CLIPPED = ("❯ fix the retire path, then rerun\n  ◯ promotion-plan  ▰▰▰▰▱▱  3/5\n" + "─" * 60

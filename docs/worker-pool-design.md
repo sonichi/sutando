@@ -364,7 +364,9 @@ running reads as background work, not idle; so does an agent row under a prompt 
 not on screen, unless the composer's top rule shows the rows may be a draft's. Owing work, it is
 carded as possibly undelivered once those rows have not moved (clocks aside) for
 `BACKGROUND_UNDELIVERED_AFTER_S` (an hour), not the idle seat's 15 minutes: an agent whose tokens
-advance is left alone, but a shell that never ends cannot hide an undelivered task.
+advance is left alone, but a shell that never ends cannot hide an undelivered task. Movement is read
+from those rows alone (the footer's counts, the agent rows' tokens and bars), so a transcript, usage
+or mode row changing elsewhere on the pane does not restart the hour.
 "Frozen" compares the raw frame across ticks, so a static custom pane that
 owes work would read as stuck; a running Claude turn's timer keeps it changing.
 
