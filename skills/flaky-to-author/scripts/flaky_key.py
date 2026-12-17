@@ -260,12 +260,13 @@ def _declared_object(text: str, name: str, is_code: "Callable[[int], bool]", pai
 
 
 def _object_keys(text: str, start: int, is_code: "Callable[[int], bool]", pairs: list,
-                 seen: frozenset = frozenset()) -> list:
-    """(key, offset) per top-level key of the object literal whose "{" is text[start], including
-    the keys of a `...name` spread of an object declared in the same file. A later key of the
-    same name overrides an earlier one, as in JavaScript: its offset wins. A spread or computed key
-    that can't be read may override any key before it, so those keys are dropped."""
-    found, depth, j, at_key = [], 0, start, False
+                 seen: frozenset = frozenset()) -> "tuple[list, bool]":
+    """(key, offset, sure) per top-level key of the object literal whose "{" is text[start],
+    including the keys of a `...name` spread of an object declared in the same file, and whether
+    the object has an entry that can't be read. A later key of the same name overrides an earlier
+    one, as in JavaScript: its offset wins. An entry that can't be read (a spread or computed key,
+    or a spread of an object holding one) may override any key before it: those keys are not sure."""
+    found, unread, depth, j, at_key = [], False, 0, start, False
     while j < len(text):
         if at_key and not text[j].isspace() and text[j:j + 2] not in ("//", "/*"):
             at_key = False
@@ -275,11 +276,13 @@ def _object_keys(text: str, start: int, is_code: "Callable[[int], bool]", pairs:
             if spread and spread.group(1) not in seen:
                 inner = _declared_object(text, spread.group(1), is_code, pairs)
             if m:
-                found.append((m.group(2) or m.group(3), j))
-            elif inner >= 0:
-                found += _object_keys(text, inner, is_code, pairs, seen | {spread.group(1)})
-            elif text.startswith(("...", "["), j):
-                found = []
+                found.append((m.group(2) or m.group(3), j, True))
+            else:
+                keys, inner_unread = ([], True) if inner < 0 else _object_keys(
+                    text, inner, is_code, pairs, seen | {spread.group(1)})
+                if inner_unread and (inner >= 0 or text.startswith(("...", "["), j)):
+                    found, unread = [(name, pos, False) for name, pos, _ in found], True
+                found += keys
         k = _past_literal(text, j)
         if k != j:
             j = k
@@ -295,13 +298,13 @@ def _object_keys(text: str, start: int, is_code: "Callable[[int], bool]", pairs:
             at_key = True
         j += 1
     last = {}
-    for name, pos in found:
-        last[name] = pos
-    return [(name, last[name]) for name in dict.fromkeys(name for name, _ in found)]
+    for name, pos, sure in found:
+        last[name] = (pos, sure)
+    return [(name, *last[name]) for name in dict.fromkeys(name for name, _, _ in found)], unread
 
 
 def _surface_keys(text: str) -> list:
-    """(key, offset) per top-level key of each object a defineSurface() call registers."""
+    """(key, offset, sure) per top-level key of each object a defineSurface() call registers."""
     found, is_code, pairs = [], _code_at(text), None
     for call in _SURFACE_CALL.finditer(text):
         if not is_code(call.start()):
@@ -310,15 +313,19 @@ def _surface_keys(text: str) -> list:
         start = (call.start(3) if call.group(3)
                  else _declared_object(text, call.group(4), is_code, pairs))
         if start >= 0:
-            found += [k for k in _object_keys(text, start, is_code, pairs) if k not in found]
+            found += [k for k in _object_keys(text, start, is_code, pairs)[0] if k not in found]
     return found
+
+
+class UncertainScenario(ValueError):
+    """The scenario is in the file, but which lines are its own can't be read statically."""
 
 
 def key_extent(text: str, title: str, line: int) -> "tuple[int, int]":
     """1-based (first, last) lines of the defineSurface() key `title` declared on 0-based `line`:
     from the key to the end of its value, the "," or bracket that closes the property."""
-    pos = next(p for name, p in _surface_keys(text) if name == title and text.count("\n", 0, p) == line)
-    depth, j = 0, pos
+    pos = next(p for name, p, _ in _surface_keys(text) if name == title and text.count("\n", 0, p) == line)
+    depth, j, generic = 0, pos, False
     while j < len(text):
         k = _past_literal(text, j)
         if k != j:
@@ -330,7 +337,11 @@ def key_extent(text: str, title: str, line: int) -> "tuple[int, int]":
             if depth == 0:
                 break
             depth -= 1
+        elif text[j] == "<" and depth == 0 and re.match(r"[\w$]", text[j - 1]):
+            generic = True
         elif text[j] == "," and depth == 0:
+            if generic:
+                raise UncertainScenario("its value has type arguments, so where it ends can't be read")
             break
         j += 1
     end = len(text[:j].rstrip())
@@ -345,7 +356,7 @@ def scenarios(text: str) -> list:
     discovery rule both the router (flaky-to-author.py) and the owner gate (flaky_gate.py) use."""
     text = text or ""
     found = [(m.group(1), m.start(1), "def") for m in _PY_TEST.finditer(text)]
-    found += [(name, pos, "key") for name, pos in _surface_keys(text)]
+    found += [(name, pos, "key" if sure else "unsure-key") for name, pos, sure in _surface_keys(text)]
     found += [(m.group(2), m.start(), "call") for m in _TITLE_CALL.finditer(text)]
     found += [(m.group(2), m.start(), "call") for m in _PARAM_ID.finditer(text)]
     for m in _PARAM_IDS.finditer(text):

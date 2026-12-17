@@ -202,6 +202,16 @@ class Locate(unittest.TestCase):
                     "  defineSurface('s', cases);\n}\n")
         self.assertIsNone(fta.locate(shadowed, "byCard"))
 
+    def test_a_key_whose_lines_cant_be_read_is_refused(self):
+        overridable = "defineSurface('s', {\n  byCard: oldFlow,\n  ...imported,\n  byInvoice: run,\n});\n"
+        generic = ("defineSurface('s', {\n  byCard: makeFlow<Context,\n    Extra>({\n      run: () => go(),\n"
+                   "    }),\n  byInvoice: run,\n});\n")
+        for src, why in ((overridable, "may replace it"), (generic, "type arguments")):
+            with self.assertRaises(fta.UncertainScenario) as caught:
+                fta.locate(src, "byCard")
+            self.assertIn(why, str(caught.exception))
+        self.assertEqual(fta.locate(overridable, "byInvoice"), (4, 4))
+
 
 class NameAuthor(unittest.TestCase):
     def test_most_lines_wins(self):
@@ -361,6 +371,14 @@ class EndToEnd(unittest.TestCase):
         self.assertIn("no author can be named", err)
         rc, _, _ = run(BASE[:-3] + ["missing_one", "--run", RUN], FakeGh())
         self.assertEqual(rc, 3)
+
+    def test_a_key_a_later_spread_may_replace_names_no_author(self):
+        src = "defineSurface('s', {\n  byCard: oldFlow,\n  ...imported,\n  byInvoice: run,\n});\n"
+        gh = FakeGh(text=src, ranges=[(1, 5, "alice-gh")])
+        rc, out, err = run(["--repo", "o/r", "--test-file", "acceptance/s/page.jsx", "--scenario", "byCard",
+                            "--run", RUN], gh)
+        self.assertEqual((rc, out, gh.writes), (3, "", []))
+        self.assertIn("a later spread or computed key in its object may replace it; no author can be named", err)
 
     def test_a_title_two_scenarios_share_names_no_author(self):
         dup = 'test("same", () => {\n  a();\n});\ntest.skip("same", () => {});\n'

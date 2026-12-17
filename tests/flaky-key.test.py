@@ -195,12 +195,16 @@ class Titles(unittest.TestCase):
             src = f"defineSurface('s', {{\n  a: () => {{ {expr} }},\n  b: run,\n}});\n"
             self.assertEqual(fk.scenario_titles(src), ["a", "b"], expr)
 
-    def test_an_unreadable_spread_or_computed_key_drops_the_keys_it_may_override(self):
+    def test_a_key_an_unreadable_entry_may_override_is_listed_but_not_sure(self):
         override = "defineSurface('s', {\n  byCard: oldFlow,\n  ['byCard']: currentFlow,\n});\n"
-        self.assertEqual([s for s in fk.scenarios(override) if s[2] == "key"], [("byCard", 2, "key")])
+        self.assertEqual([s for s in fk.scenarios(override) if s[2].endswith("key")], [("byCard", 2, "key")])
         for entry in ("[x]: y", "...imported", "...make()"):
             src = f"defineSurface('s', {{\n  a: run,\n  {entry},\n  b: run,\n}});\n"
-            self.assertEqual(fk.scenario_titles(src), ["b"], entry)
+            self.assertEqual(fk.scenarios(src), [("a", 1, "unsure-key"), ("b", 3, "key")], entry)
+        nested = "const extra = { ...imported };\ndefineSurface('s', {\n  byCard: oldFlow,\n  ...extra,\n});\n"
+        self.assertEqual(fk.scenarios(nested), [("byCard", 2, "unsure-key")])
+        readable = "const extra = { more: run };\ndefineSurface('s', {\n  byCard: oldFlow,\n  ...extra,\n});\n"
+        self.assertEqual(fk.scenarios(readable), [("more", 0, "key"), ("byCard", 2, "key")])
 
     def test_a_typescript_generic_is_not_jsx(self):
         for generic in ("const identity = <T>(x: T) => x;", "const id = <T,>(x: T) => <div>Don't</div>;"):

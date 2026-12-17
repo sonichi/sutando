@@ -52,8 +52,8 @@ from typing import Callable, Optional
 REPO = Path(__file__).resolve().parents[3]  # lint-workspace-resolution: allow-repo-root
 DUP_CHECK = REPO / "skills" / "proactive-loop" / "scripts" / "gh-duplicate-check.py"
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from flaky_key import (CITE_HINT, canonical_run, cite_line, key_extent, key_matches, make_key,  # noqa: E402
-                       read_key, runs_in, scenarios)
+from flaky_key import (CITE_HINT, UncertainScenario, canonical_run, cite_line, key_extent,  # noqa: E402
+                       key_matches, make_key, read_key, runs_in, scenarios)
 
 NOTIFY = Path("skills") / "collaboration-intelligence" / "scripts" / "notify_reviewers.py"
 
@@ -207,6 +207,8 @@ def locate_with_declaration(text: str, scenario: str) -> "Optional[tuple[int, in
     if not hits:
         return None
     i, kind = hits[0]
+    if kind == "unsure-key":
+        raise UncertainScenario("a later spread or computed key in its object may replace it")
     if kind == "key":
         first, last = key_extent(text, scenario, i)
     else:
@@ -468,6 +470,10 @@ def main(argv=None, gh: Callable = run_gh, dup_check: Callable = run_dup_check,
             print(f"flaky-to-author: {len(amb.lines)} scenarios in {path} on {branch} are titled "
                   f"{a.scenario!r} (lines {', '.join(map(str, amb.lines))}); no author can be named. "
                   "Rename one, or ask the team, not the owner.", file=sys.stderr)
+            return EXIT_NO_AUTHOR
+        except UncertainScenario as why:
+            print(f"flaky-to-author: scenario {a.scenario!r} in {path} on {branch}: {why}; no author "
+                  "can be named. Ask the team, not the owner.", file=sys.stderr)
             return EXIT_NO_AUTHOR
         if span is None:
             print(f"flaky-to-author: no scenario {a.scenario!r} in {path} on {branch}; no author can "
