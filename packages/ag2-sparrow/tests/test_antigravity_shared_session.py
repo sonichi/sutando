@@ -180,6 +180,25 @@ class SharedSessionTest(unittest.TestCase):
         self.assertIn("room=!g:s.space", guest_prompt)
         self.assertIn("sender=@eve:s.space", guest_prompt)
 
+    def test_a_guest_turn_refused_a_read_is_asked_once_more_for_its_answer(self):
+        # The ask an owner turn gets on the shared Session, on a turn that runs in its own short agy process.
+        self.w.task("task-g", "STUB:READSTOP what is in that file?", channel="!g:s.space", tier="guest",
+                    user="@eve:s.space")
+        self.w.serve(1)
+        self.assertEqual(self.w.result("task-g"),
+                         "answered with what I had; I could not read the file outside my folder\n")
+        prompts = self.w.prompts()
+        self.assertEqual([p["sessionId"] for p in prompts], [prompts[0]["sessionId"]] * 2, "one more, same Session")
+        self.assertEqual(prompts[1]["text"], acp_host.ANSWER_AFTER_REFUSAL)
+        self.assertEqual([r["allowed"] for r in self.w.records() if "permission" in r], [False])
+
+    def test_a_guest_turn_still_silent_after_that_ask_is_not_asked_again(self):
+        self.w.task("task-s", "STUB:SILENT STUB:READSTOP what is in that file?", channel="!g:s.space", tier="guest",
+                    user="@eve:s.space")
+        self.w.serve(1)
+        self.assertEqual(len(self.w.prompts()), 2, "asked once, never a third prompt")
+        self.assertNotIn("answered with what I had", self.w.result("task-s") or "")
+
     def test_an_opted_out_collaborator_is_served_as_a_guest_and_never_reaches_the_shared_session(self):
         self.w.task("task-1", "STUB:TEXT hi")
         self.w.task("task-2", "STUB:ROOM hi", channel="!c:s.space", tier="team", user="@bob:s.space",
