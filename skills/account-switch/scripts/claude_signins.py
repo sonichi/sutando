@@ -134,10 +134,11 @@ def _write(service: str, account: str, secret: str) -> None:
     line = f'add-generic-password -U -a "{account}" -s "{service}" {_secret_arg(secret)}\n'
     over = len(line.encode("utf-8")) - LINE_MAX
     if over > 0:
-        # Sizes only, never content, so whoever meets this can say by how much it missed.
+        # Sizes only, never content, so whoever meets this can say by how much it missed. What fits
+        # is an estimate: it assumes each byte cut saves one, and a cut quote or backslash saves two.
         size = len(secret.encode("utf-8"))
         fits = size - (over if _QUOTABLE.fullmatch(secret) else -(-over // 2))
-        raise Unwritable(f"too large to write safely (it is {_kb(size)}; the most that fits is {_kb(fits)})")
+        raise Unwritable(f"too large to write safely (it is {_kb(size)}; about {_kb(fits)} fits)")
     _security(["-i"], stdin=line)
     if _read(service, account) != secret:
         raise KeychainError("it did not read back")
