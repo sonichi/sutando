@@ -8,9 +8,10 @@ the owner only about flakes it names exactly. Standard library only.
 """
 from __future__ import annotations
 
+import bisect
 import json
 import re
-from typing import Optional
+from typing import Callable, Optional
 from urllib.parse import urlsplit
 
 CITE_HINT = "Put each flaky: line on its own line, with nothing after the scenario name"
@@ -27,9 +28,10 @@ _PARAM_ID = re.compile(r"\bid\s*=\s*" + _Q)
 _PARAM_IDS = re.compile(r"\bids\s*=\s*\[([^\]]*)\]")
 _STRING = re.compile(_Q)
 # defineSurface('name', {...}) or defineSurface('name', ident), the object then being `const ident = {`.
-_SURFACE_CALL = re.compile(r"\bdefineSurface\s*\(\s*" + _Q + r"\s*,\s*(?:(\{)|([A-Za-z_$][\w$]*)\s*\))")
+_SURFACE_CALL = re.compile(r"\bdefineSurface\s*\(\s*" + _Q + r"\s*,\s*(?:(\{)|([A-Za-z_$][\w$]*)\s*,?\s*\))")
 _SPREAD = re.compile(r"\.\.\.\s*([A-Za-z_$][\w$]*)\s*[,}]")
 _REGEX_AFTER = set("(,=:[!&|?{};+-*%<>~^\n")
+_CONDITIONS = {"if", "while", "for", "with"}
 _REGEX_KEYWORDS = {"return", "typeof", "case", "in", "of", "delete", "void", "throw", "new", "else",
                    "do", "instanceof", "yield", "await"}
 _OBJECT_KEY = re.compile(r"(?:async\s+)?(?:" + _Q + r"|([A-Za-z_$][\w$]*))\s*[:(,}]")
@@ -123,13 +125,43 @@ def _past_close(text: str, i: int) -> int:
     return len(text)
 
 
+def _word_before_paren(text: str, k: int) -> str:
+    """The word before the "(" that the ")" at text[k] closes, e.g. "if"; "" when not found."""
+    depth, j = 0, k
+    while j >= max(0, k - 2000):
+        depth += {")": 1, "(": -1}.get(text[j], 0)
+        if depth == 0:
+            return re.search(r"[\w$]*$", text[max(0, j - 12):j].rstrip()).group()
+        j -= 1
+    return ""
+
+
+def _code_at(text: str) -> "Callable[[int], bool]":
+    """A test of whether an offset is code, not inside a string, template, regex or comment."""
+    spans, j = [], 0
+    while j < len(text):
+        k = _past_literal(text, j)
+        if k != j:
+            spans.append((j, k))
+            j = k
+        else:
+            j += 1
+    starts = [a for a, _ in spans]
+
+    def is_code(pos: int) -> bool:
+        i = bisect.bisect_right(starts, pos) - 1
+        return i < 0 or not spans[i][0] <= pos < spans[i][1]
+    return is_code
+
+
 def _past_regex(text: str, i: int) -> int:
     """The index just past a regex literal starting at text[i], or i when that "/" is division."""
     k = i - 1
     while k >= 0 and text[k] in " \t":
         k -= 1
     word = re.search(r"[\w$]*$", text[max(0, k - 11):k + 1]).group()
-    if k >= 0 and text[k] not in _REGEX_AFTER and word not in _REGEX_KEYWORDS:
+    after_condition = k >= 0 and text[k] == ")" and _word_before_paren(text, k) in _CONDITIONS
+    if k >= 0 and text[k] not in _REGEX_AFTER and word not in _REGEX_KEYWORDS and not after_condition:
         return i
     j, in_class = i + 1, False
     while j < len(text) and text[j] != "\n":
@@ -143,13 +175,16 @@ def _past_regex(text: str, i: int) -> int:
     return i
 
 
-def _declared_object(text: str, name: str) -> int:
-    """The offset of the "{" a `const name = {` (or let/var) declaration opens, or -1."""
-    decl = re.search(rf"\b(?:const|let|var)\s+{re.escape(name)}\s*=\s*\{{", text)
-    return decl.end() - 1 if decl else -1
+def _declared_object(text: str, name: str, is_code: "Callable[[int], bool]") -> int:
+    """The offset of the "{" a `const name = {` (or let/var) declaration in code opens, or -1."""
+    for decl in re.finditer(rf"\b(?:const|let|var)\s+{re.escape(name)}\s*=\s*\{{", text):
+        if is_code(decl.start()):
+            return decl.end() - 1
+    return -1
 
 
-def _object_keys(text: str, start: int, seen: frozenset = frozenset()) -> list:
+def _object_keys(text: str, start: int, is_code: "Callable[[int], bool]",
+                 seen: frozenset = frozenset()) -> list:
     """(key, offset) per top-level key of the object literal whose "{" is text[start], including
     the keys of a `...name` spread of an object declared in the same file."""
     found, depth, j, at_key = [], 0, start, False
@@ -161,9 +196,9 @@ def _object_keys(text: str, start: int, seen: frozenset = frozenset()) -> list:
             if m:
                 found.append((m.group(2) or m.group(3), j))
             elif spread and spread.group(1) not in seen:
-                inner = _declared_object(text, spread.group(1))
+                inner = _declared_object(text, spread.group(1), is_code)
                 if inner >= 0:
-                    found += _object_keys(text, inner, seen | {spread.group(1)})
+                    found += _object_keys(text, inner, is_code, seen | {spread.group(1)})
         k = _past_literal(text, j)
         if k != j:
             j = k
@@ -183,11 +218,13 @@ def _object_keys(text: str, start: int, seen: frozenset = frozenset()) -> list:
 
 def _surface_keys(text: str) -> list:
     """(key, offset) per top-level key of each object a defineSurface() call registers."""
-    found = []
+    found, is_code = [], _code_at(text)
     for call in _SURFACE_CALL.finditer(text):
-        start = call.start(3) if call.group(3) else _declared_object(text, call.group(4))
+        if not is_code(call.start()):
+            continue
+        start = call.start(3) if call.group(3) else _declared_object(text, call.group(4), is_code)
         if start >= 0:
-            found += [k for k in _object_keys(text, start) if k not in found]
+            found += [k for k in _object_keys(text, start, is_code) if k not in found]
     return found
 
 

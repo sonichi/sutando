@@ -135,6 +135,17 @@ class Titles(unittest.TestCase):
                "defineSurface('named', scenarios);\n")
         self.assertEqual(fk.scenario_titles(src), ["fromSpread", "regexBody", "afterRegex"])
 
+    def test_surface_keys_skip_comments_and_read_a_regex_after_a_condition(self):
+        src = ("// const cases = { disabled: run };\n"
+               "/* defineSurface('old', { gone: run }); */\n"
+               "const cases = {\n"
+               "  active: { run: () => { if (x) /[}]/.test(y); } },\n"
+               "  after: run,\n"
+               "};\n"
+               "defineSurface('s', cases,);\n"
+               "// defineSurface('older', { alsoGone: run });\n")
+        self.assertEqual(fk.scenario_titles(src), ["active", "after"])
+
 
 if __name__ == "__main__":
     unittest.main()
