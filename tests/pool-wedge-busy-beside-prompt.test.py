@@ -89,6 +89,11 @@ check("status idle with a shell only is background work",
 for row in ("⏵⏵ auto mode on · 2 shells, 1 monitor · ← 2 agents", "⏸ plan mode on · 2 shells · ← 2 agents"):
     check(f"the footer under '{row[:12]}' is read", sup.running_beside_prompt(f"❯ \n  {row}\n", sup.pane_gate.CLAUDE),
           "2 shells, 2 agents")
+# Only the mode row's counts and the agent rows count: an artifact strip or a path naming "2 agents" does not.
+check("control: an artifact strip reading '2 agents' under the footer is not background work",
+      classify(IDLE_TEXT.rstrip("\n") + "\n  ⧉ 2 agents\n"), ps.PANE_IDLE)
+check("control: Codex's model row with a path naming '2 agents' is not background work",
+      sup.running_beside_prompt("› \n  gpt-5.2 high · ~/2 agents\n", sup.pane_gate.CODEX), "")
 bare_row = no_agents(IDLE_TEXT) + "  ◯ promotion-plan  ▰▰▰▰▰▰▱▱▱▱  3/5 · 38m29s\n"
 check("an agent row with a progress bar and no token count is background work",
       classify(bare_row), background)
@@ -209,6 +214,8 @@ check("control: a draft naming agents and a shell is still carded at raise time"
       card(DRAFT).get("outcome"), "carded")
 check("control: a draft holding its own rule is still carded at raise time",
       card(DRAFT_RULE).get("outcome"), "carded")
+check("control: an artifact strip reading '2 agents' does not stop the card",
+      card(IDLE_TEXT.rstrip("\n") + "\n  ⧉ 2 agents\n").get("outcome"), "carded")
 check("control: a draft cut off by the screen bottom is still carded at raise time",
       card(CLIPPED).get("outcome"), "carded")
 

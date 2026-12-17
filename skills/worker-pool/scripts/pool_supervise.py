@@ -240,25 +240,25 @@ def session_running(plain: str, adapter) -> bool:
 MODE_ROW = re.compile(r"^\s*(?:⏵⏵|⏸)\s")
 
 
-def footer_below(lines: list[str], at: int, adapter) -> list[str]:
-    """The footer under the composer whose prompt row is `at`: from its last mode or idle-footer row on,
-    so draft text, clipped or holding a rule, never reads as footer. No such row on screen: none."""
-    foot = max((i for i in range(at + 1, len(lines))
-                if MODE_ROW.match(lines[i]) or adapter.idle_ready.search(lines[i])), default=None)
-    return [] if foot is None else lines[foot:]
+def footer_row(lines: list[str], at: int) -> int | None:
+    """Claude Code's mode row under the composer whose prompt row is `at`, the one row that counts the
+    shells and agents beside the turn; None when it is off screen. Draft and path rows never qualify."""
+    return max((i for i in range(at + 1, len(lines))
+                if MODE_ROW.match(lines[i]) or pane_gate.CLAUDE_IDLE.search(lines[i])), default=None)
 
 
 def running_beside_prompt(plain: str, adapter) -> str:
-    """The background agents or shells the footer under the composer lists as still running ("1 shell",
-    "an agent"), "" for none. Monitors are left out: one can be the seat's own task watcher."""
+    """The background agents or shells Claude Code's footer lists as still running ("1 shell",
+    "an agent"), "" for none: counts from its mode row, agents from the `◯` rows under it.
+    Monitors are left out: one can be the seat's own task watcher."""
     lines = plain.splitlines()
     at = _prompt_row(lines, adapter)
-    if at is None:
+    foot = None if at is None else footer_row(lines, at)
+    if foot is None:
         return ""
-    below = "\n".join(footer_below(lines, at, adapter))
-    found = [f"{n} {what}" for n, what in BACKGROUND_COUNT.findall(below)
+    found = [f"{n} {what}" for n, what in BACKGROUND_COUNT.findall(lines[foot])
              if int(n) > 0 and not what.startswith("monitor")]
-    if not found and BACKGROUND_AGENT_ROW.search(below):
+    if not found and BACKGROUND_AGENT_ROW.search("\n".join(lines[foot + 1:])):
         found = ["an agent"]
     return ", ".join(found)
 
