@@ -115,6 +115,12 @@ check("control: a multi-line draft naming agents and a shell is not background w
 DRAFT_RULE = IDLE_TEXT.replace("\x1b[39m❯\xa0", "\x1b[39m❯\xa0notes\n────────\nrun 2 agents and 1 shell", 1)
 check("control: a draft holding its own rule, then naming agents and a shell, is not background work",
       classify(DRAFT_RULE), ps.PANE_IDLE)
+# A box cut by the screen bottom shows no footer row: its draft is never read as one.
+_rows = no_agents(no_shell(FIX)).splitlines()
+_at = max(i for i, ln in enumerate(_rows) if "❯" in ln)
+CLIPPED = "\n".join(ln for ln in _rows[:_at] if not ln.startswith(STATUS)) + "\n\x1b[39m❯\xa0notes\nrun 2 agents and 1 shell\n"
+check("control: a draft cut off by the screen bottom, naming agents and a shell, is not background work",
+      classify(CLIPPED), ps.PANE_IDLE)
 check("control: a shell named in the transcript above the composer does not count",
       classify("  started 1 shell for the build\n" + IDLE_TEXT), ps.PANE_IDLE)
 
@@ -199,6 +205,8 @@ check("control: a draft naming agents and a shell is still carded at raise time"
       card(DRAFT).get("outcome"), "carded")
 check("control: a draft holding its own rule is still carded at raise time",
       card(DRAFT_RULE).get("outcome"), "carded")
+check("control: a draft cut off by the screen bottom is still carded at raise time",
+      card(CLIPPED).get("outcome"), "carded")
 
 print(f"\n{'ALL PASS' if not fails else str(len(fails)) + ' FAILURE(S)'} — a busy seat is not an undelivered one")
 for f in fails:

@@ -236,12 +236,12 @@ def session_running(plain: str, adapter) -> bool:
     return False
 
 
-def footer_below(lines: list[str], at: int) -> list[str]:
-    """The rows under the composer whose prompt row is `at`, past its closing rule: the LAST rule row,
-    as pane_composer reads the box, since a draft can hold a rule. No rule: every row after `at`."""
-    closing = max((i for i in range(at + 1, len(lines))
-                   if lines[i].strip() and pane_gate.BORDER_LINE.match(lines[i])), default=None)
-    return lines[at + 1:] if closing is None else lines[closing + 1:]
+def footer_below(lines: list[str], at: int, adapter=None) -> list[str]:
+    """The footer under the composer whose prompt row is `at`: from its last idle-footer row on, so a
+    draft (clipped, or holding a rule) is never read as footer. No such row on screen: none."""
+    idle = (adapter or pane_gate.CLAUDE).idle_ready
+    foot = max((i for i in range(at + 1, len(lines)) if idle.search(lines[i])), default=None)
+    return [] if foot is None else lines[foot:]
 
 
 def running_beside_prompt(plain: str, adapter) -> str:
@@ -251,7 +251,7 @@ def running_beside_prompt(plain: str, adapter) -> str:
     at = _prompt_row(lines, adapter)
     if at is None:
         return ""
-    below = "\n".join(footer_below(lines, at))
+    below = "\n".join(footer_below(lines, at, adapter))
     found = [f"{n} {what}" for n, what in BACKGROUND_COUNT.findall(below)
              if int(n) > 0 and not what.startswith("monitor")]
     if not found and BACKGROUND_AGENT_ROW.search(below):
