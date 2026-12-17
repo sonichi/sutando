@@ -209,6 +209,27 @@ check("a background agent whose tokens advance is not carded past the hour",
       run(agents_over(bg_ticks + 3, True)), [ps.NOTHING] * (bg_ticks + 3))
 check("control: one whose clock alone moves is carded at the hour",
       run(agents_over(bg_ticks + 3, False)), [ps.NOTHING] * bg_ticks + [BG_CARD] + [ps.NOTHING] * 2)
+
+
+def wedged_ticks(frames, start=1000.0):
+    st, out, t = ps.SupervisionState(), [], start
+    for f in frames:
+        st, d = ps.evaluate(st, {"w": obs(f)}, t)
+        out.append((d["w"], st.workers["w"].wedge_consecutive > 0))
+        if d["w"] in ps.WEDGE_CARDS.values():
+            st = ps.acknowledge(st, ["w"])
+        t += ps.SAMPLE_PERIOD_S
+    return out
+
+
+# Stall, card, progress, stall: the progress tick ends the episode (so its card is closed), and the
+# next stall gets a card of its own after another hour.
+MOVED = agents_over(1, True)[0]
+got = wedged_ticks([SHELL_ONLY] * (bg_ticks + 1) + [MOVED] + [SHELL_ONLY] * (bg_ticks + 2))
+check("a background card is raised for the first stall", got[bg_ticks], (BG_CARD, True))
+check("progress ends that episode, so the card is closed", got[bg_ticks + 1], (ps.NOTHING, False))
+check("a second stall is carded again after its own hour",
+      [d for d, _ in got].count(BG_CARD), 2)
 check("a token count in millions is progress, not a clock",
       sup.frame_id(FIX.replace("1.3m", "1.4m"), ps.PANE_BACKGROUND) == sup.frame_id(FIX, ps.PANE_BACKGROUND), False)
 # With the composer's top rule off screen, a draft row that looks like an agent's cannot hide the card

@@ -222,15 +222,16 @@ def _wedge_rung(ev: WorkerEvidence, obs: Observation, now: float, *,
     kind = _wedge_kind(obs, ev)
     moved = bool(obs.pane_id and ev.last_pane_id and obs.pane_id != ev.last_pane_id)
     ev = replace(ev, last_pane_id=obs.pane_id)
-    if kind is None:
+    if kind is None or (kind == "background" and moved):
+        # Background rows that moved (clocks aside) are progress: the episode and any card it raised end.
         return _cleared_wedge(ev), NOTHING
     # A legacy acknowledgment cannot prove a login card exists; other kinds
     # retain their existing compatibility behavior.
     if ev.wedge_escalated and (ev.wedge_kind not in (None, kind)
                               or (ev.wedge_kind is None and kind == "login")):
         ev = replace(ev, wedge_escalated=False)
-    if kind in ("undelivered", "background") and (ev.wedge_kind != kind or (kind == "background" and moved)):
-        # Time spent idle (or beside background work that has not moved) and owing, not since an earlier wedge.
+    if kind in ("undelivered", "background") and ev.wedge_kind != kind:
+        # Its threshold is time spent idle (or listing background work) and owing, not time since an earlier wedge began.
         ev = replace(ev, wedge_first_detected_at=None, wedge_consecutive=0)
     ev = replace(
         ev,
