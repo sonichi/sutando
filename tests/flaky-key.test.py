@@ -172,6 +172,9 @@ class Titles(unittest.TestCase):
             "typed arrow": "const cases = { phantom: run };\nconst f = (cases: Cases): void => defineSurface('s', cases);\n",
             "out of scope": "function h() {\n  const cases = { phantom: run };\n}\ndefineSurface('s', cases);\n",
             "read in a condition": "const cases = { k: run };\nif (cases) {\n  defineSurface('s', cases);\n}\n",
+            "mutated in a template": ("const cases = { k: old };\nconst msg = `${cases.k = replacement}`;\n"
+                                      "defineSurface('s', cases);\n"),
+            "mutated in JSX": "const cases = { k: old };\nconst el = <a>{cases.k = replacement}</a>;\ndefineSurface('s', cases);\n",
         }
         for label, src in ambiguous.items():
             self.assertEqual(fk.scenario_titles(src), [], label)
@@ -191,7 +194,9 @@ class Titles(unittest.TestCase):
                          ["a", "b"])
 
     def test_a_division_after_a_postfix_increment_hides_no_key(self):
-        for expr in ("const r = n++ / (t / 100);", "x = i-- / 2;", "x = ++i; y = /[}]/.test(z);"):
+        for expr in ("const r = n++ / (t / 100);", "x = i-- / 2;", "x = ++i; y = /[}]/.test(z);",
+                     "const pct = count! / (total / 100);", "const p = (a.b)! / (t / 2);",
+                     "if (ok) !/[}]/.test(s);", "x = y !== /[}]/;", "go()\n!/[}]/.test(s);"):
             src = f"defineSurface('s', {{\n  a: () => {{ {expr} }},\n  b: run,\n}});\n"
             self.assertEqual(fk.scenario_titles(src), ["a", "b"], expr)
 

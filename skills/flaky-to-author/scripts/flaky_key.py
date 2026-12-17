@@ -93,15 +93,22 @@ def _past_literal(text: str, i: int) -> int:
     return _literals(text).get(i, i)
 
 
-@functools.lru_cache(maxsize=8)
 def _literals(text: str) -> dict:
     """{start: end} of each top-level string, template, regex literal and comment in text."""
+    return _lexed(text)[0]
+
+
+@functools.lru_cache(maxsize=8)
+def _lexed(text: str) -> "tuple[dict, list]":
+    """The literal spans of text, and the (start, end) of the code inside them: each template's
+    `${...}` and each JSX element's `{...}`."""
     spans: dict = {}
-    _lex(text, 0, spans)
-    return spans
+    holes: list = []
+    _lex(text, 0, spans, holes=holes)
+    return spans, holes
 
 
-def _lex(text: str, j: int, spans: Optional[dict], close: bool = False) -> int:
+def _lex(text: str, j: int, spans: Optional[dict], close: bool = False, holes: Optional[list] = None) -> int:
     """Lex code forward from text[j], recording literal spans in `spans` when given. A "/" starts a
     regex after an operator, a keyword like `return`, a line start or an if/while/for/with
     condition's ")"; otherwise it divides. With `close`, return just past the "}" closing a `${`."""
@@ -113,12 +120,12 @@ def _lex(text: str, j: int, spans: Optional[dict], close: bool = False) -> int:
         elif text.startswith("/*", j):
             end = n if text.find("*/", j + 2) < 0 else text.find("*/", j + 2) + 2
         elif c in "'\"`":
-            end = _past_string(text, j)
+            end = _past_string(text, j, holes)
         elif c == "/" and (prev in _REGEX_AFTER or word in _REGEX_KEYWORDS or (prev == ")" and after_condition)):
             end = _past_regex(text, j)
         elif (c == "<" and prev != "<" and (prev in _REGEX_AFTER or word in _REGEX_KEYWORDS)
               and re.match(r"[A-Za-z>]", text[j + 1:j + 2])):
-            end = _past_jsx(text, j)
+            end = _past_jsx(text, j, holes)
         else:
             end = j
         if end != j:
@@ -140,6 +147,11 @@ def _lex(text: str, j: int, spans: Optional[dict], close: bool = False) -> int:
                 prev, word = "a", ""
             j += 2
             continue
+        if (c == "!" and prev not in _REGEX_AFTER and word not in _REGEX_KEYWORDS
+                and not (prev == ")" and after_condition) and not _line_start(text, j)):
+            prev, word = "a", ""  # TypeScript's non-null `x!`: the operand goes on, so a "/" divides
+            j += 1
+            continue
         if c == "(":
             parens.append(word in _CONDITIONS)
         elif c == ")":
@@ -155,27 +167,43 @@ def _lex(text: str, j: int, spans: Optional[dict], close: bool = False) -> int:
     return n
 
 
-def _past_string(text: str, i: int) -> int:
+def _line_start(text: str, j: int) -> bool:
+    """Whether only spaces or tabs stand between text[j] and the line break or start before it."""
+    k = j - 1
+    while k >= 0 and text[k] in " \t":
+        k -= 1
+    return k < 0 or text[k] == "\n"
+
+
+def _past_string(text: str, i: int, holes: Optional[list] = None) -> int:
     """The index just past the quoted string or template starting at text[i]."""
     quote, j = text[i], i + 1
     while j < len(text) and text[j] != quote and (quote == "`" or text[j] != "\n"):
         if text[j] == "\\":
             j += 2
         elif quote == "`" and text.startswith("${", j):
-            j = _lex(text, j + 2, None, close=True)
+            j = _hole(text, j + 2, holes)
         else:
             j += 1
     return min(j + 1, len(text))
 
 
-def _past_jsx(text: str, i: int) -> int:
+def _hole(text: str, j: int, holes: Optional[list]) -> int:
+    """Lex the code from text[j] to its closing "}", noting its span in holes; the index past it."""
+    end = _lex(text, j, None, close=True, holes=holes)
+    if holes is not None:
+        holes.append((j, end - 1))
+    return end
+
+
+def _past_jsx(text: str, i: int, holes: Optional[list] = None) -> int:
     """The index just past the JSX element starting with the "<" at text[i], or i when it never
     closes (a TypeScript generic such as `<T>(x: T) => x`). Its text children are plain text (an
     apostrophe opens no string); attribute strings and `{...}` are lexed."""
-    depth, j, n = 0, i, len(text)
+    depth, j, n, found = 0, i, len(text), ([] if holes is not None else None)
     while j < n:
         if text[j] == "{":
-            j = _lex(text, j + 1, None, close=True)
+            j = _hole(text, j + 1, found)
         elif text[j] == "<":
             closing, closed = text.startswith("</", j), False
             j += 2 if closing else 1
@@ -185,13 +213,15 @@ def _past_jsx(text: str, i: int) -> int:
                     j = n if end < 0 else end + 1
                     continue
                 if text[j] == "{":
-                    j = _lex(text, j + 1, None, close=True)
+                    j = _hole(text, j + 1, found)
                     continue
                 closed = text.startswith("/>", j)
                 j += 1
             j += 1
             depth += -1 if closing else (0 if closed else 1)
             if depth <= 0:
+                if holes is not None:
+                    holes.extend(found)
                 return min(j, n)
         else:
             j += 1
@@ -245,13 +275,14 @@ def _declared_object(text: str, name: str, is_code: "Callable[[int], bool]", pai
     second binding, a parameter, a reassignment, a mutation) leaves a static read unable to tell
     which object a reference means, so its keys are never guessed."""
     refs = {call.start(4) for call in _SURFACE_CALL.finditer(text) if call.group(4) == name}
-    found = -1
+    holes, found = _lexed(text)[1], -1
     for use in re.finditer(rf"(?<![\w$]){re.escape(name)}(?![\w$])", text):
         at, before = use.start(), text[max(0, use.start() - 20):use.start()].rstrip()
         literal = re.compile(r"\s*=\s*\{").match(text, use.end())
-        if not is_code(at) or at in refs or before.endswith("."):  # a spread, or another object's property
+        in_hole = any(a <= at < b for a, b in holes)  # code inside a template's ${} or JSX's {}
+        if (not is_code(at) and not in_hole) or at in refs or before.endswith("."):  # a spread, or a property
             continue
-        if (found < 0 and literal and re.search(r"\b(?:const|let|var)$", before)
+        if (found < 0 and not in_hole and literal and re.search(r"\b(?:const|let|var)$", before)
                 and not any(o < at < c for o, c in pairs)):
             found = literal.end() - 1
             continue
