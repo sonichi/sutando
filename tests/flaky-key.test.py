@@ -153,9 +153,15 @@ class Titles(unittest.TestCase):
                       "  const cases = { inner: run };\n  defineSurface('s', cases);\n}\n")
         self.assertEqual(fk.scenario_titles(helper_first), ["registered"])
         self.assertEqual(fk.scenario_titles(local_call), ["inner"])
+        snapshot = ("var cases = { byCard: old };\nconst registered = { ...cases };\n"
+                    "var cases = { byCard: replacement };\ndefineSurface('s', registered);\n")
+        hoisted = "function build() {\n  defineSurface('s', cases);\n}\nconst cases = { later: run };\n"
+        self.assertEqual(fk.scenarios(snapshot), [("byCard", 0, "key")])
+        self.assertEqual(fk.scenario_titles(hoisted), ["later"])
 
     def test_a_regex_after_a_comment_or_a_condition_with_a_quoted_paren(self):
-        for body in ("return /* hi */ /[}]/.test(x);", 'if (s === ")") /[}]/.test(y);'):
+        for body in ("return /* hi */ /[}]/.test(x);", 'if (s === ")") /[}]/.test(y);',
+                     "if (/[(]/.test(s)) /[}]/.test(y);", "return `${ {x: '}'}.x }/`;"):
             src = f"defineSurface('s', {{\n  a: () => {{ {body} }},\n  b: run,\n}});\n"
             self.assertEqual(fk.scenario_titles(src), ["a", "b"], body)
 

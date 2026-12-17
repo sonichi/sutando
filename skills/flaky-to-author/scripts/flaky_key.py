@@ -9,6 +9,7 @@ the owner only about flakes it names exactly. Standard library only.
 from __future__ import annotations
 
 import bisect
+import functools
 import json
 import re
 from typing import Callable, Optional
@@ -32,6 +33,7 @@ _SURFACE_CALL = re.compile(r"\bdefineSurface\s*\(\s*" + _Q + r"\s*,\s*(?:(\{)|([
 _SPREAD = re.compile(r"\.\.\.\s*([A-Za-z_$][\w$]*)\s*[,}]")
 _REGEX_AFTER = set("(,=:[!&|?{};+-*%<>~^\n")
 _CONDITIONS = {"if", "while", "for", "with"}
+_WORD = re.compile(r"[\w$]+")
 _REGEX_KEYWORDS = {"return", "typeof", "case", "in", "of", "delete", "void", "throw", "new", "else",
                    "do", "instanceof", "yield", "await"}
 _OBJECT_KEY = re.compile(r"(?:async\s+)?(?:" + _Q + r"|([A-Za-z_$][\w$]*))\s*[:(,}]")
@@ -85,100 +87,81 @@ def parse_cites(text: str) -> list:
 
 
 def _past_literal(text: str, i: int) -> int:
-    """The index just past the string, template, regex literal or comment at text[i]; i if none."""
-    if text.startswith("//", i):
-        end = text.find("\n", i)
-        return len(text) if end < 0 else end
-    if text.startswith("/*", i):
-        end = text.find("*/", i + 2)
-        return len(text) if end < 0 else end + 2
+    """The index just past the string, template, regex literal or comment starting at text[i], or i
+    when none starts there. One forward pass over the whole text decides them all (`_literals`)."""
+    return _literals(text).get(i, i)
+
+
+@functools.lru_cache(maxsize=8)
+def _literals(text: str) -> dict:
+    """{start: end} of each top-level string, template, regex literal and comment in text."""
+    spans: dict = {}
+    _lex(text, 0, spans)
+    return spans
+
+
+def _lex(text: str, j: int, spans: Optional[dict], close: bool = False) -> int:
+    """Lex code forward from text[j], recording literal spans in `spans` when given. A "/" starts a
+    regex after an operator, a keyword like `return`, a line start or an if/while/for/with
+    condition's ")"; otherwise it divides. With `close`, return just past the "}" closing a `${`."""
+    prev, word, depth, parens, after_condition, n = "\n", "", 0, [], False, len(text)
+    while j < n:
+        c = text[j]
+        if text.startswith("//", j):
+            end = n if text.find("\n", j) < 0 else text.find("\n", j)
+        elif text.startswith("/*", j):
+            end = n if text.find("*/", j + 2) < 0 else text.find("*/", j + 2) + 2
+        elif c in "'\"`":
+            end = _past_string(text, j)
+        elif c == "/" and (prev in _REGEX_AFTER or word in _REGEX_KEYWORDS or (prev == ")" and after_condition)):
+            end = _past_regex(text, j)
+        else:
+            end = j
+        if end != j:
+            if spans is not None:
+                spans[j] = end
+            if c != "/" or text[j + 1:j + 2] not in "/*":
+                prev, word = "a", ""
+            j = end
+            continue
+        if c.isspace():
+            prev, word = ("\n", "") if c == "\n" else (prev, word)
+            j += 1
+            continue
+        m = _WORD.match(text, j)
+        if m:
+            prev, word, j = m.group()[-1], m.group(), m.end()
+            continue
+        if c == "(":
+            parens.append(word in _CONDITIONS)
+        elif c == ")":
+            after_condition = parens.pop() if parens else False
+        elif c == "{":
+            depth += 1
+        elif c == "}":
+            if close and depth == 0:
+                return j + 1
+            depth -= 1
+        prev, word = c, ""
+        j += 1
+    return n
+
+
+def _past_string(text: str, i: int) -> int:
+    """The index just past the quoted string or template starting at text[i]."""
     quote, j = text[i], i + 1
-    if quote == "/":
-        return _past_regex(text, i)
-    if quote not in "'\"`":
-        return i
     while j < len(text) and text[j] != quote and (quote == "`" or text[j] != "\n"):
         if text[j] == "\\":
             j += 2
         elif quote == "`" and text.startswith("${", j):
-            j = _past_close(text, j + 1)
+            j = _lex(text, j + 2, None, close=True)
         else:
             j += 1
     return min(j + 1, len(text))
 
 
-def _past_close(text: str, i: int) -> int:
-    """The index just past the bracket that closes the one at text[i]."""
-    depth, j = 0, i
-    while j < len(text):
-        k = _past_literal(text, j)
-        if k != j:
-            j = k
-            continue
-        if text[j] in "([{":
-            depth += 1
-        elif text[j] in ")]}":
-            depth -= 1
-            if depth == 0:
-                return j + 1
-        j += 1
-    return len(text)
-
-
-def _word_before_paren(text: str, k: int) -> str:
-    """The word before the "(" that the ")" at text[k] closes, e.g. "if"; "" when not found."""
-    depth, j = 0, k
-    while j >= max(0, k - 2000):
-        if text[j] in "'\"`":
-            j = _open_quote(text, j) - 1
-            continue
-        depth += {")": 1, "(": -1}.get(text[j], 0)
-        if depth == 0:
-            return re.search(r"[\w$]*$", text[max(0, j - 12):j].rstrip()).group()
-        j -= 1
-    return ""
-
-
-def _open_quote(text: str, j: int) -> int:
-    """The offset of the unescaped quote that opens the string whose closing quote is text[j]."""
-    p = j - 1
-    while p >= 0 and not (text[p] == text[j] and (p == 0 or text[p - 1] != "\\")):
-        p -= 1
-    return max(p, 0)
-
-
-def _code_at(text: str) -> "Callable[[int], bool]":
-    """A test of whether an offset is code, not inside a string, template, regex or comment."""
-    spans, j = [], 0
-    while j < len(text):
-        k = _past_literal(text, j)
-        if k != j:
-            spans.append((j, k))
-            j = k
-        else:
-            j += 1
-    starts = [a for a, _ in spans]
-
-    def is_code(pos: int) -> bool:
-        i = bisect.bisect_right(starts, pos) - 1
-        return i < 0 or not spans[i][0] <= pos < spans[i][1]
-    return is_code
-
-
 def _past_regex(text: str, i: int) -> int:
-    """The index just past a regex literal starting at text[i], or i when that "/" is division."""
-    k = i - 1
-    while k >= 0:
-        if text[k] in " \t":
-            k -= 1
-        elif text[k] == "/" and k > 0 and text[k - 1] == "*" and text.rfind("/*", 0, k - 1) >= 0:
-            k = text.rfind("/*", 0, k - 1) - 1
-        else:
-            break
-    word = re.search(r"[\w$]*$", text[max(0, k - 11):k + 1]).group()
-    after_condition = k >= 0 and text[k] == ")" and _word_before_paren(text, k) in _CONDITIONS
-    if k >= 0 and text[k] not in _REGEX_AFTER and word not in _REGEX_KEYWORDS and not after_condition:
-        return i
+    """The index just past the regex literal whose opening "/" is text[i]; i if it never closes."""
     j, in_class = i + 1, False
     while j < len(text) and text[j] != "\n":
         if text[j] == "\\":
@@ -189,6 +172,17 @@ def _past_regex(text: str, i: int) -> int:
         in_class = (in_class or text[j] == "[") and text[j] != "]"
         j += 1
     return i
+
+
+def _code_at(text: str) -> "Callable[[int], bool]":
+    """A test of whether an offset is code, not inside a string, template, regex or comment."""
+    spans = sorted(_literals(text).items())
+    starts = [a for a, _ in spans]
+
+    def is_code(pos: int) -> bool:
+        i = bisect.bisect_right(starts, pos) - 1
+        return i < 0 or not spans[i][0] <= pos < spans[i][1]
+    return is_code
 
 
 def _bracket_pairs(text: str) -> list:
@@ -210,15 +204,17 @@ def _bracket_pairs(text: str) -> list:
 def _declared_object(text: str, name: str, at: int, is_code: "Callable[[int], bool]",
                      pairs: list) -> int:
     """The offset of the "{" that the `const name = {` (or let/var) declaration visible at offset
-    `at` opens: the innermost one whose enclosing blocks all enclose `at` too; -1 when none is."""
+    `at` opens: the innermost one whose enclosing blocks all enclose `at` too, and of those the last
+    before `at` (else the first after it, for a hoisted reference); -1 when none is visible."""
     def enclosing(pos: int) -> set:
         return {pair for pair in pairs if pair[0] < pos < pair[1]}
-    around, best = enclosing(at), (-1, -1)
+    around, best, found = enclosing(at), None, -1
     for decl in re.finditer(rf"\b(?:const|let|var)\s+{re.escape(name)}\s*=\s*\{{", text):
-        scope = enclosing(decl.start())
-        if is_code(decl.start()) and scope <= around and len(scope) >= best[0]:
-            best = (len(scope), decl.end() - 1)
-    return best[1]
+        d, scope = decl.start(), enclosing(decl.start())
+        rank = (len(scope), d < at, d if d < at else -d)
+        if is_code(d) and scope <= around and (best is None or rank > best):
+            best, found = rank, decl.end() - 1
+    return found
 
 
 def _object_keys(text: str, start: int, is_code: "Callable[[int], bool]", pairs: list,
