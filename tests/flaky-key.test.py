@@ -12,15 +12,41 @@
   parametrize ids, and the top-level keys of a defineSurface('name', {...}) object, also one held
   in a `const` or spread into it (not a computed key, a nested key or a key in a comment, and
   regex literals do not unbalance it); a call-shaped string counts too, which errs toward refusing.
+  A key whose object the lexer can't be sure of (type arguments or a type assertion in a value, a
+  JSX span past the object's close, no close, a literal that is only part of the initializer) is
+  unsure; a file with no defineSurface call is never lexed, and lexing stays near-linear.
 - cite_line / parse_cites: the `flaky: OWNER/NAME#N FILE::SCENARIO` line a question carries per
   flake; the scenario runs to the end of the line, and only whole lines count.
 """
+import signal
 import sys
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "skills" / "flaky-to-author" / "scripts"))
 import flaky_key as fk  # noqa: E402
+
+
+def _generic_tests(n: int) -> str:
+    return "import { test } from 'vitest';\n" + "".join(
+        f"test('t{i}', () => {{ const id = <T,>(v: T) => v; expect(id(1)).toBe(1); }});\n" for i in range(n))
+
+
+def _timed(fn, limit: float):
+    """(fn's result, seconds it took); fails once `limit` seconds pass instead of running on."""
+    def stop(*_):
+        raise TimeoutError(f"still running after {limit} s")
+    old = signal.signal(signal.SIGALRM, stop)
+    signal.setitimer(signal.ITIMER_REAL, limit)
+    try:
+        fk._lexed.cache_clear()
+        start = time.monotonic()
+        return fn(), time.monotonic() - start
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, old)
 
 
 class Key(unittest.TestCase):
@@ -247,6 +273,89 @@ class Titles(unittest.TestCase):
         src = ("const shared = { byCard: old, keep: run };\n"
                "defineSurface('s', {\n  ...shared,\n  byCard: replacement,\n});\n")
         self.assertEqual(fk.scenarios(src), [("keep", 0, "key"), ("byCard", 3, "key")])
+
+    def test_a_generic_or_type_assertion_value_leaves_no_key_sure(self):
+        obj = "defineSurface('s', {{\n  a: {value},\n  b: 2,\n}});\n"
+        for value, after in (("<T,>(x: T) => x", "// </p>\nfoo(1, c, d)\n"),
+                             ("<T,>(x: T) => x", 'const h = "</p>";\nfoo(1, c, d)\n'),
+                             ("<any>v", "// </p>\nfoo(1, c, d)\n")):
+            src = obj.format(value=value) + after
+            self.assertEqual({kind for _, _, kind in fk.scenarios(src)}, {"unsure-key"}, src)
+
+    def test_a_jsx_span_past_the_objects_close_leaves_no_key_sure(self):
+        src = ("describe('d', () => {\n  test('x', () => {\n    defineSurface('s', {\n"
+               "      a: <Foo>bar('{{'),\n      b: 2,\n    });\n  }); // </b>\n});\n")
+        self.assertEqual([s for s in fk.scenarios(src) if s[2].endswith("key")], [("a", 3, "unsure-key")])
+
+    def test_a_named_object_resolves_only_when_the_literal_is_the_whole_initializer(self):
+        for decl in ("const cases = { mobile: { checkout: run } }.mobile;",
+                     "const cases = { mobile: { checkout: run } }\n  .mobile;",
+                     "const cases = { a: run } || other;", "const cases = { a: run }['a'];",
+                     "const cases = { a: run } /* c */.a;", "const cases = { a: run }\n// c\n  .a;"):
+            self.assertEqual(fk.scenario_titles(f"{decl}\ndefineSurface('shop', cases);\n"), [], decl)
+        for decl in ("const cases = { a: run };", "const cases = { a: run }", "const cases = { a: run } as const;",
+                     "const cases = { a: run }, other = 1;", "const cases = { a: run } // the scenarios",
+                     "const cases = { a: run }\n\n// register it\n/* here */"):
+            self.assertEqual(fk.scenario_titles(f"{decl}\ndefineSurface('shop', cases);\n"), ["a"], decl)
+        self.assertEqual(fk.scenario_titles("defineSurface('shop', { mobile: { checkout: run } }.mobile);\n"), [])
+        for call in ("defineSurface('shop', { a: run }, options);", "defineSurface('shop', { a: run } /* c */);",
+                     "defineSurface('shop', { a: run } as const);"):
+            self.assertEqual(fk.scenario_titles(call), ["a"], call)
+
+    def test_spaced_type_arguments_leave_no_key_sure(self):
+        for value in ("makeFlow <Context, Extra>({\n    run: () => go(),\n  })",
+                      "makeFlow<\n    Context,\n    Extra,\n  >({ run })", "makeFlow < Context, Extra > ({ run })"):
+            src = f"defineSurface('s', {{\n  byCard: {value},\n  byInvoice: run,\n}});\n"
+            self.assertEqual({kind for _, _, kind in fk.scenarios(src)}, {"unsure-key"}, value)
+
+    def test_a_property_named_define_surface_is_not_a_call(self):
+        for call in ("x.defineSurface('s', { a: 1 });", "x?.defineSurface('s', { a: 1 });",
+                     "x.\n  defineSurface('s', { a: 1 });", "const cases = { a: 1 };\nx.defineSurface('s', cases);"):
+            self.assertEqual(fk.scenario_titles(call), [], call)
+
+    def test_of_divides_outside_a_for_header(self):
+        src = "defineSurface('s', { a: of / 2, c: of / 3, b: 2 });\n"
+        self.assertEqual(fk.scenarios(src), [("a", 0, "key"), ("c", 0, "key"), ("b", 0, "key")])
+        loop = "defineSurface('s', {\n  a: () => { for (const x of /[}]/.exec(s)) go(x); },\n  b: run,\n});\n"
+        self.assertEqual(fk.scenario_titles(loop), ["a", "b"])
+
+    def test_an_object_that_never_closes_leaves_no_key_sure(self):
+        self.assertEqual(fk.scenarios("defineSurface('s', {\n  a: run,\n  b: run,\n"),
+                         [("a", 1, "unsure-key"), ("b", 2, "unsure-key")])
+
+    def test_a_proto_key_is_never_sure(self):
+        for key in ("__proto__", "'__proto__'"):
+            src = f"defineSurface('s', {{\n  {key}: base,\n  b: run,\n}});\n"
+            self.assertEqual(fk.scenarios(src), [("__proto__", 1, "unsure-key"), ("b", 2, "key")], key)
+
+
+class Cost(unittest.TestCase):
+    """The lexer reads only a file with a defineSurface call, in time near-linear in its length."""
+
+    def test_a_file_with_no_define_surface_call_is_never_lexed(self):
+        src = _generic_tests(18).replace("'vitest';", "'vitest';\nimport { defineSurface } from 'h';")
+        fk._lexed.cache_clear()
+        with mock.patch.object(fk, "_lexed", side_effect=AssertionError("lexed")):
+            self.assertEqual(fk.scenario_titles(src), [f"t{i}" for i in range(18)])
+
+    def test_generic_arrows_in_many_blocks_lex_fast(self):
+        src = _generic_tests(40) + "defineSurface('s', {\n  a: run,\n  b: run,\n});\n"
+        found, took = _timed(lambda: fk.scenarios(src), 20)
+        self.assertLess(took, 2)
+        self.assertEqual([s for s in found if s[2].endswith("key")], [("a", 42, "key"), ("b", 43, "key")])
+
+    def test_flat_top_level_generics_lex_fast(self):
+        src = "".join(f"const id{i} = <T{',' * (i % 2)}>(v: T) => v;\n" for i in range(2000))
+        src += "defineSurface('s', { a: run });\n"
+        found, took = _timed(lambda: fk.scenarios(src), 20)
+        self.assertLess(took, 2)
+        self.assertEqual(found, [("a", 2000, "key")])
+
+    def test_a_lexer_out_of_budget_leaves_no_key_sure(self):
+        src = "".join(f"x{i} = <Foo>{{ a: {i} }};\n" for i in range(2000)) + "defineSurface('s', { a: run });\n"
+        found, took = _timed(lambda: fk.scenarios(src), 20)
+        self.assertLess(took, 2)
+        self.assertEqual(found, [("a", 2000, "unsure-key")])
 
 
 if __name__ == "__main__":
