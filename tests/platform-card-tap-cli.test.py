@@ -42,7 +42,7 @@ _spec.loader.exec_module(rgb)
 
 OWNER, AGENT, DM = "@owner:example.org", "@agent:example.org", "!dm:example.org"
 LANE, CARD_ID = "s_dspace", "onboarding-agents:gs-3f9a1c0e2b7d"
-TAPS = {"continue": "Continue", "later": "I'll do the rest later"}
+TAPS = {"continue": "Continue"}
 _n = 0
 
 
@@ -103,6 +103,8 @@ class AgentsCardTap(unittest.TestCase):
             self.assertEqual(got.get("status"), "owner_words", f"no workspace skill declares it; verdict: {got}")
         manifest = json.loads((REPO / "skills" / "guided-setup" / "manifest.json").read_text())
         self.assertIn({"card_id_prefix": "onboarding-agents:", "taps": TAPS}, manifest.get("platform_card_taps", []))
+        got = self.click(self.tap("I'll do the rest later", "later"))
+        self.assertEqual(got.get("status"), "forged_or_stale_click", "the card has no later button")
 
     def test_a_tap_queued_under_the_lane_s_launch_key_alias_is_the_owner_s_too(self):
         self.declare()

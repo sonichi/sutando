@@ -145,6 +145,10 @@ python3 skills/agent-room-ops/room_ops.py action execute  '!room:hs' room.common
   `execute`, or one too large to read: check `operation.inspect`, and send it again only with
   the same `--operation-id`);
   `not_sent` (refused here, `reason` says why).
+- **What became of an execute (`action operation <room> <operation-id>`).** Read-only: it asks
+  the server (`operation.inspect`) about an operation this agent sent in that room and prints
+  its record under `result.operation` (status, dispatch state, the Action's own result when it
+  completed). The server's `NOT_FOUND` means it holds no such operation of this agent.
 - **Limits.** Each call mints one delegation, against the agent's per-minute budget on the
   server. A reply over 8 MB is not read. `read` and `describe` take no `asked_by`: the server
   has no such field on them.

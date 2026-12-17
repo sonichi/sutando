@@ -97,6 +97,12 @@ class FakeServer:
         args = params["arguments"]
         if params["name"] == "room.actions.describe":
             return {"structuredContent": {"action": args["action"], "action_revision": "r1"}}
+        if params["name"] == "operation.inspect":
+            if args["operation_id"] == "op-gone":
+                return {"isError": True, "content": [{"type": "text", "text": json.dumps(
+                    {"code": "NOT_FOUND", "message": "operation is not available in this context"})}]}
+            return {"structuredContent": {"operation": {"operation_id": args["operation_id"],
+                                                        "status": "succeeded", "result": {"question_id": "rq_1"}}}}
         if params["name"] == "room.action.read":
             return {"structuredContent": {"status": "completed", "result": {"pages": []}}}
         asked = args.get("asked_by")
@@ -451,7 +457,7 @@ class NoSecretInOutput(Base):
             room_ops._main(["capabilities"])
         caps = json.loads(out.getvalue())
         self.assertIn("action", caps["commands"])
-        self.assertEqual(caps["action"]["verbs"], ["describe", "execute", "read"])
+        self.assertEqual(caps["action"]["verbs"], ["describe", "execute", "operation", "read"])
         self.assertEqual(caps["action"]["execute_needs_one_of"], ["--task-file", "--no-task"])
 
 
@@ -490,6 +496,17 @@ class NamedActions(Base):
             res = self.named(verb, name)
             self.assert_nothing_sent(res)
             self.assertIn(f"not `action {verb}`", res["reason"])
+
+    def test_operation_reads_what_became_of_an_execute_and_sends_no_action(self):
+        res = self.named("operation", "pq-ask-1")
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["result"]["operation"]["result"], {"question_id": "rq_1"})
+        self.assertEqual(self.server.sent("operation.inspect"), [{"operation_id": "pq-ask-1"}])
+        self.assertEqual(self.server.sent("room.action.execute") + self.server.sent("room.action.read"), [])
+        gone = self.named("operation", "op-gone")
+        self.assertEqual((gone["ok"], gone["state"], gone["code"]), (False, "refused", "NOT_FOUND"))
+        self.server.calls.clear()
+        self.assert_nothing_sent(self.named("operation", "not an id"))
 
     def test_describe_works_for_each_named_action(self):
         for name in action.NAMED:

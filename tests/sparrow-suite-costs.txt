@@ -24,6 +24,7 @@
 7 packages/ag2-sparrow/tests/test_cloud_session_interlock.py
 14 packages/ag2-sparrow/tests/test_codex_connector.py
 118 packages/ag2-sparrow/tests/test_codex_local_connect.py
+75 packages/ag2-sparrow/tests/test_connect_device.py
 0 packages/ag2-sparrow/tests/test_connector_cards.py
 0 packages/ag2-sparrow/tests/test_dns_fallback.py
 6 packages/ag2-sparrow/tests/test_dns_timeout.py

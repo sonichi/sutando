@@ -3220,12 +3220,12 @@ _TASK_FIELDS = ("id", "timestamp", "session_scope",
                 "mentions", "mentions_you", "replied_to", "replied_to_you",
                 "thread_starter", "you_in_thread",
                 # The broker's reply, thread and roster context (room_members is capped; the count
-                # is the true total). Above "task" for the same reason as the facts above.
+                # is the true total; room_agent_members lists every agent member). Above "task" for the same reason as the facts above.
                 "reply_to_me", "reply_to_sender", "addressed_to", "addressed_via",
                 # Ingress only: the backend inherits the route by task id, so a
                 # reply echoing these back could name a thread it was not asked in.
                 "thread_root", "source_room_id",
-                "room_members", "room_member_count", "channel_kind",
+                "room_agent_members", "room_members", "room_member_count", "channel_kind",
                 # The broker's agent-chain run for an agent-sent message (branch below).
                 "agent_chain_run",
                 "task",
