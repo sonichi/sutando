@@ -111,28 +111,40 @@ class _GaveUp(Exception):
 
 class _Reading:
     """One read of a file, shared by the code in its holes: what failed JSX reads may still scan (None:
-    read no JSX), and whether a "/" after a "}" was read as a regex, as after a block, though it divides
-    after an object (`{} / 2`)."""
+    read no JSX), whether a "/" after a "}" was read as a regex, as after a block, though it divides
+    after an object (`{} / 2`), and where each JSX element's last tag starts."""
 
     def __init__(self, jsx: Optional[int]):
-        self.jsx, self.doubt = jsx, False
+        self.jsx, self.doubt, self.tags = jsx, False, []
 
 
 @functools.lru_cache(maxsize=8)
 def _lexed(text: str) -> "tuple[dict, list, bool]":
     """The literal spans of text, the (start, end) of the code inside them (each template's `${...}`
     and each JSX element's `{...}`), and whether no key in it can be sure: it was read again with no
-    JSX because `<`s that are not JSX cost more than a few passes over it, or a "/" after a "}" may be
-    a regex or a division."""
+    JSX because `<`s that are not JSX cost more than a few passes over it, a "/" after a "}" may be
+    a regex or a division, or a JSX element may be a TypeScript cast (`_tag_in_literal`)."""
     reading = _Reading(4 * len(text) + 10_000)
     try:
         spans, holes = {}, []
         _lex(text, 0, spans, reading, holes=holes)
-        return spans, holes, reading.doubt
+        return spans, holes, reading.doubt or _tag_in_literal(text, reading.tags)
     except _GaveUp:
         spans, holes = {}, []
         _lex(text, 0, spans, _Reading(None), holes=holes)
         return spans, holes, True
+
+
+def _tag_in_literal(text: str, tags: list) -> bool:
+    """Whether one of these JSX tags is in a string, template or comment when text is read with no
+    JSX, as `</any>` is in `<any>value, f('</any>')`: a cast whose "JSX" hides the code after it."""
+    if not tags:
+        return False
+    plain = {}
+    _lex(text, 0, plain, _Reading(None))
+    spans = sorted((a, b) for a, b in plain.items() if text[a] != "/" or text[a + 1:a + 2] in "/*")
+    starts = [a for a, _ in spans]
+    return any(i >= 0 and t < spans[i][1] for t in tags for i in [bisect.bisect_right(starts, t) - 1])
 
 
 def _lex(text: str, j: int, spans: Optional[dict], reading: _Reading, close: bool = False,
@@ -175,7 +187,7 @@ def _lex(text: str, j: int, spans: Optional[dict], reading: _Reading, close: boo
         if m:
             label = word in ("break", "continue") and "\n" not in text[word_end:j]
             if not (m.group() == "await" and word == "for") and not label:  # `for await (...)` is still a for condition
-                prev, word = m.group()[-1], "" if prev == "." else m.group()  # `x.return` is a property
+                prev, word = m.group()[-1], "" if prev in ".#" else m.group()  # `x.return`, `#return` are names
             j = word_end = m.end()
             continue
         if text.startswith(("++", "--"), j):
@@ -244,7 +256,7 @@ def _past_jsx(text: str, i: int, reading: _Reading, holes: Optional[list]) -> in
         if text[j] != "<":
             j += 1
             continue
-        closing, closed = text.startswith("</", j), False
+        tag, closing, closed = j, text.startswith("</", j), False
         j += 2 if closing else 1
         while j < n and text[j] != ">":
             if text[j] in "'\"":
@@ -261,6 +273,7 @@ def _past_jsx(text: str, i: int, reading: _Reading, holes: Optional[list]) -> in
         if depth <= 0:
             if holes is not None:
                 holes.extend(found)
+            reading.tags.append(tag)
             return j
     reading.jsx -= j - i
     if reading.jsx < 0:

@@ -340,6 +340,26 @@ class Titles(unittest.TestCase):
         alone = "defineSurface('s', { k: run });\nconst n = {} / 2;\n"  # no second "/": it can only divide
         self.assertEqual(fk.scenarios(alone), [("k", 0, "key")])
 
+    def test_a_jsx_closing_tag_inside_a_plain_string_or_comment_leaves_no_key_sure(self):
+        for later in ("html('</any>')", 'html("x</any>")', "run, // </any>", "run /* </any> */"):
+            src = f"defineSurface('s', {{\n  byCard: <any>value,\n  byInvoice: {later},\n  thirdScenario: run,\n}});\n"
+            found = fk.scenarios(src)
+            self.assertIn(("byCard", 1, "unsure-key"), found, later)
+            self.assertNotIn("key", [kind for _, _, kind in found], later)
+        jsx = ("const icon = <i>x</i>;\ndefineSurface('s', {\n  a: <p>{\"it's\"}</p>,\n"
+               "  b: <p>\n    it is <b>here</b> // ok\n  </p>,\n  c: <p>x <b>y</b> z</p>,\n});\n")
+        self.assertEqual(fk.scenarios(jsx), [("a", 2, "key"), ("b", 3, "key"), ("c", 6, "key")])
+        apostrophe = "defineSurface('s', {\n  a: <p>don't</p>,\n  b: run,\n});\n"  # read like the cast above
+        self.assertEqual(fk.scenarios(apostrophe), [("a", 1, "unsure-key"), ("b", 2, "unsure-key")])
+
+    def test_a_private_name_is_no_keyword(self):
+        mutated = ("const cases = { byCard: old };\nclass C {\n  #return = 1;\n  f() {\n"
+                   "    const x = this.#return / 2; cases.byCard = replacement; /foo/.test(x);\n  }\n}\n"
+                   "defineSurface('s', cases);\n")
+        self.assertEqual(fk.scenarios(mutated), [])  # `cases` is reassigned, so its keys are never guessed
+        inline = "class Page {\n  #return = 1;\n  cases = defineSurface('s', { a: () => this.#return / 2, b: /x/ });\n}\n"
+        self.assertEqual(fk.scenarios(inline), [("a", 2, "key"), ("b", 2, "key")])
+
     def test_brackets_that_do_not_pair_leave_no_key_sure(self):
         for tail in ("  byCard: () => {\n    const n = {} / (a / b)\n  },\n  byInvoice: run,\n});\n",
                      "  byCard: run,\n});\nfunction later() {\n", "  byCard: run,\n});\n}\n",
