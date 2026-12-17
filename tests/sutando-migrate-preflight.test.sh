@@ -58,8 +58,8 @@ result="$(bash -c "$HELPERS"$'\n'"format_duration 7200")"
 
 # ── Test 3: --no-confirm flag is recognized (doesn't bail out as unknown)
 out="$(bash "$MIGRATE" --no-confirm 2>&1 || true)"
-echo "$out" | grep -q "unknown option" && { echo "  FAIL: --no-confirm reported as unknown option"; fail=1; }
-echo "$out" | grep -qE "^Usage:|^sutando-migrate:" || { echo "  WARN: --no-confirm output unexpected (got '$out')"; }
+grep -q <<<"$out" "unknown option" && { echo "  FAIL: --no-confirm reported as unknown option"; fail=1; }
+grep -qE <<<"$out" "^Usage:|^sutando-migrate:" || { echo "  WARN: --no-confirm output unexpected (got '$out')"; }
 
 # ── Test 4: pre-flight summary function exists + has expected structure
 # We grep the script source for the function definition + key output lines

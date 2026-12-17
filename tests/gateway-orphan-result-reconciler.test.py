@@ -14,14 +14,15 @@ import urllib.error
 from pathlib import Path
 from unittest.mock import patch
 
+from _helpers.hermetic_gateway import assert_hermetic, isolate_then_import  # noqa: E402
+_GW, _IMPORT_READS = isolate_then_import()   # before anything else imports the bridge
+
 _REPO = Path(__file__).resolve().parent.parent
 _PKG = _REPO / "packages" / "ag2-sparrow"
 if str(_PKG) not in sys.path:
     sys.path.insert(0, str(_PKG))
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _helpers.hermetic_gateway import assert_hermetic, isolate_then_import  # noqa: E402
-_GW, _IMPORT_READS = isolate_then_import()   # before anything else imports the bridge
 
 from ag2_sparrow import remote_gateway_bridge as gw  # noqa: E402
 
@@ -518,7 +519,7 @@ class GuardDelegation(_Base):
         would honour markers on unscanned non-owner output."""
         self._archived_task()
         self._result("the reply")
-        gw._guarded_result_body = lambda tid, body: (None, "guard unavailable")
+        gw._guarded_result_body = lambda tid, body, **_kw: (None, "guard unavailable")
         self._sweep()
         self.assertEqual(self.posted, [], "posted an unguarded orphan result")
         self.assertTrue((gw.RESULTS_DIR / f"{TID}.txt").exists(),
@@ -529,7 +530,7 @@ class GuardDelegation(_Base):
     def test_the_guarded_body_ships_not_the_raw_file(self):
         self._archived_task()
         self._result("RAW_SENDER_PROSE")
-        gw._guarded_result_body = lambda tid, body: ("guarded replacement", "tier=team")
+        gw._guarded_result_body = lambda tid, body, **_kw: ("guarded replacement", "tier=team")
         self._sweep()
         self.assertEqual(len(self.posted), 1)
         body = self.posted[0][2]["body"]

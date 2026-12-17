@@ -56,6 +56,12 @@ HOUR = 3600.0
 PASS_S = 300.0
 
 
+def _backdate(h):
+    """Move the last reading one pass into the past, for every window that keeps its own time."""
+    for k in ["last_read_ts"] + [k for k in h if k.startswith("last_ts_")]:
+        h[k] = time.time() - PASS_S
+
+
 def _load_module(workspace: Path):
     """Load read-quota.py with a controlled workspace and a dummy quota-state.json."""
     os.environ["SUTANDO_WORKSPACE"] = str(workspace)
@@ -105,7 +111,7 @@ class BindingWindowBase(unittest.TestCase):
         for i, (u5, u7) in enumerate(samples):
             if i:
                 h = json.loads(self.mod.BURN_HISTORY_FILE.read_text())
-                h["last_read_ts"] = time.time() - PASS_S
+                _backdate(h)
                 self.mod.BURN_HISTORY_FILE.write_text(json.dumps(h))
             result = self.mod._update_burn_rate(
                 u5, u7,
@@ -247,7 +253,7 @@ class TestV1HistoryWarmUp(BindingWindowBase):
         r = self.mod._update_burn_rate(
             0.10, 0.95, time.time() + self.RESET_5H_S, time.time() + self.RESET_7D_S)
         h = json.loads(self.mod.BURN_HISTORY_FILE.read_text())
-        h["last_read_ts"] = time.time() - PASS_S
+        _backdate(h)
         self.mod.BURN_HISTORY_FILE.write_text(json.dumps(h))
         r = self.mod._update_burn_rate(
             0.11, 0.96, time.time() + self.RESET_5H_S, time.time() + self.RESET_7D_S)
@@ -343,7 +349,7 @@ class TestBackCompat(BindingWindowBase):
         for i, u5 in enumerate((0.10, 0.20, 0.30)):
             if i:
                 h = json.loads(self.mod.BURN_HISTORY_FILE.read_text())
-                h["last_read_ts"] = time.time() - PASS_S
+                _backdate(h)
                 self.mod.BURN_HISTORY_FILE.write_text(json.dumps(h))
             r = self.mod._update_burn_rate(u5)
         self.assertEqual(r["unforecast_windows"], [])
@@ -353,7 +359,7 @@ class TestBackCompat(BindingWindowBase):
         for i, u5 in enumerate((0.10, 0.20, 0.30)):
             if i:
                 h = json.loads(self.mod.BURN_HISTORY_FILE.read_text())
-                h["last_read_ts"] = time.time() - PASS_S
+                _backdate(h)
                 self.mod.BURN_HISTORY_FILE.write_text(json.dumps(h))
             r = self.mod._update_burn_rate(u5)
         self.assertEqual(r["binding_window"], "5h")

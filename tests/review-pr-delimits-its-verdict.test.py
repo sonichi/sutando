@@ -3,6 +3,11 @@
 trace, which --stall needs, so a consumer must extract instead of taking the stream."""
 from __future__ import annotations
 
+from _helpers.hermetic_env import isolate_os_environ, isolated_child_env
+
+# Before anything reads the environment: no outer credential selector survives.
+isolate_os_environ()
+
 import os
 import subprocess
 import tempfile
@@ -10,7 +15,7 @@ import unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
-SCRIPT = REPO / "skills" / "claude-codex" / "scripts" / "review-pr.sh"
+SCRIPT = REPO / "src" / "sandbox" / "review-pr.sh"
 LEGACY_MARKER = "===CODEX-VERDICT==="
 _ANNOUNCE = "VERDICT-" + "MARKER: "        # split so this file cannot self-match
 
@@ -47,7 +52,7 @@ class ReviewPrDelimitsItsVerdict(unittest.TestCase):
             "exit 0\n")
         for f in ("gh", "codex"):
             (bin_dir / f).chmod(0o755)
-        env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}"}
+        env = {**isolated_child_env(), "PATH": f"{bin_dir}:{os.environ['PATH']}"}
         r = subprocess.run(["bash", str(SCRIPT), "1"], capture_output=True, text=True,
                            timeout=180, env=env)
         return r
@@ -131,15 +136,15 @@ class ReviewPrDelimitsItsVerdict(unittest.TestCase):
         self.assertEqual(after_announce.count(tok), 1,
                          "the nonce must appear exactly once after line 1")
 
-    def test_the_skill_stdout_contract_names_the_marker(self):
-        """SKILL.md documents the same path the in-band block runs; both or neither."""
-        text = (REPO / "skills" / "claude-codex" / "SKILL.md").read_text()
+    def test_the_doc_stdout_contract_names_the_marker(self):
+        """docs/access-control.md documents the same path the in-band block runs; both or neither."""
+        text = (REPO / "docs" / "access-control.md").read_text()
         # Anchor on the CONTRACT, not on prose: the sentence around it gets reworded.
         idx = text.find(_ANNOUNCE.strip())
         self.assertNotEqual(idx, -1, "the stdout contract paragraph is gone")
         para = text[max(0, idx - 100):idx + 700]
         self.assertIn(_ANNOUNCE.strip(), para,
-                      "SKILL.md must document the line-1 announcement")
+                      "the doc must document the line-1 announcement")
         self.assertIn("LAST", para, "must specify the LAST occurrence, not any")
 
 

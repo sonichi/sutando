@@ -20,8 +20,8 @@
     "contributors"
    ],
    "status": "active",
-   "canonical_for": "per-channel tier rules: TOFU onboarding, allowFrom/tierMap, Discord contextNotFrom gate, AG2 Space collaborator opt-in, AG2 Space owner-mention tasks, ambient taskify provenance",
-   "last_verified": "2026-10-03"
+   "canonical_for": "per-channel tier rules: TOFU onboarding, allowFrom/tierMap, Discord contextNotFrom gate, the bridge-owned sandbox runners (src/sandbox/), AG2 Space collaborator opt-in, AG2 Space owner-mention tasks, ambient taskify provenance",
+   "last_verified": "2026-12-14"
   },
   "docs/adr/0001-pointer-teacher-brain.md": {
    "title": "Pointer Teacher brain: accessibility-first, Gemini-vision fallback",
@@ -41,7 +41,7 @@
    ],
    "status": "draft",
    "canonical_for": "proposed core, enterprise, and extension architecture boundaries",
-   "last_verified": "2026-08-02"
+   "last_verified": "2026-12-03"
   },
   "docs/benchmarking.md": {
    "title": "Sutando black-box benchmarks",
@@ -53,10 +53,10 @@
    ],
    "status": "canonical",
    "canonical_for": "running, attributing, reporting, and comparing black-box Sutando benchmarks",
-   "last_verified": "2026-08-24"
+   "last_verified": "2026-11-25"
   },
   "docs/benchmark-reports/2026-08-24-3a73e03.md": {
-   "title": "Sutando comprehensive benchmark \u2014 2026-08-24",
+   "title": "Sutando comprehensive benchmark — 2026-08-24",
    "audience": [
     "users",
     "operators",
@@ -76,10 +76,10 @@
    ],
    "status": "canonical",
    "canonical_for": "built-in capability catalog",
-   "last_verified": "2026-09-18"
+   "last_verified": "2026-12-09"
   },
   "docs/census/d1-identity-census.md": {
-   "title": "D1 identity/state census \u2014 Discord / AG2 Space / Slack",
+   "title": "D1 identity/state census — Discord / AG2 Space / Slack",
    "audience": [
     "contributors",
     "maintainers"
@@ -95,8 +95,8 @@
     "contributors"
    ],
    "status": "active",
-   "canonical_for": "verbatim parking for relocated CLAUDE.md detail: marker-migration history, vault python bootstrap, liveness payload schema",
-   "last_verified": "2026-10-10"
+   "canonical_for": "verbatim parking for relocated CLAUDE.md detail: marker-migration history, vault python bootstrap, liveness payload schema, PR checklists, chat-path task/result recipes, workspace resolution, vault recipes, per-channel pull namespace, session continuity and transcript resume limits, voice session context",
+   "last_verified": "2026-11-22"
   },
   "docs/codex-core.md": {
    "title": "Codex CLI as the Sutando core",
@@ -106,7 +106,17 @@
    ],
    "status": "active",
    "canonical_for": "Codex core setup, earned-reset policy, and rollback",
-   "last_verified": "2026-09-30"
+   "last_verified": "2026-12-06"
+  },
+  "docs/claude-setup-token.md": {
+   "title": "Claude core on per-account setup tokens",
+   "audience": [
+    "users",
+    "operators"
+   ],
+   "status": "active",
+   "canonical_for": "storing, using, rotating and removing per-account setup tokens the credential proxy signs the Claude core in with",
+   "last_verified": "2026-11-30"
   },
   "docs/community-use-cases/README.md": {
    "title": "Community use cases",
@@ -127,6 +137,16 @@
    "canonical_for": "self-healing install use-case example",
    "last_verified": null
   },
+  "docs/connections.md": {
+   "title": "Connections: one install, several homeservers",
+   "audience": [
+    "operators",
+    "contributors"
+   ],
+   "status": "active",
+   "canonical_for": "the state/connections.json record, preview-then-confirm add, primary and state semantics, and the startup launch plan for multi-gateway bridges",
+   "last_verified": "2026-12-05"
+  },
   "docs/delivery-protocol.md": {
    "title": "The file delivery protocol as a formal state machine",
    "audience": [
@@ -145,7 +165,7 @@
    ],
    "status": "draft",
    "canonical_for": "the single authoritative severity-tagged core-health verdict and the report-vs-restart severity gate",
-   "last_verified": "2026-09-28"
+   "last_verified": "2026-10-17"
   },
   "docs/health-snapshot.md": {
    "title": "Health snapshot: GET /health",
@@ -167,6 +187,16 @@
    "status": "draft",
    "canonical_for": "the capability-not-key credential-resolver contract: tier order, managed-file schema, source observability, and the reader-sweep migration plan",
    "last_verified": "2026-08-05"
+  },
+  "docs/design-holder-lock.md": {
+   "title": "holder_lock: the one flock-and-holder primitive",
+   "audience": [
+    "contributors",
+    "maintainers"
+   ],
+   "status": "draft",
+   "canonical_for": "the shared flock-and-holder lock contract: acquire/wait results, the holder record, the work-root first-act rule and the install boundary that the adapter and notifier locks build on",
+   "last_verified": "2026-11-25"
   },
   "docs/design-mediated-capability-layer.md": {
    "title": "Mediated capability layer",
@@ -237,7 +267,7 @@
    ],
    "status": "canonical",
    "canonical_for": "engine releases and workspace migration policy",
-   "last_verified": null
+   "last_verified": "2026-10-30"
   },
   "docs/remote-gateway-protocol.md": {
    "title": "Remote gateway protocol",
@@ -247,7 +277,7 @@
    ],
    "status": "canonical",
    "canonical_for": "remote gateway wire protocol",
-   "last_verified": "2026-10-12"
+   "last_verified": "2026-12-12"
   },
   "docs/runtime-dependencies.md": {
    "title": "External runtime dependencies",
@@ -262,7 +292,7 @@
    "last_verified": "2026-09-18"
   },
   "docs/runtime/claude-hook-contract-v1.md": {
-   "title": "Claude Code Hook Contract \u2014 v1",
+   "title": "Claude Code Hook Contract — v1",
    "audience": [
     "contributors",
     "maintainers"
@@ -279,10 +309,10 @@
    ],
    "status": "active",
    "canonical_for": "Slack bridge setup and behavior",
-   "last_verified": null
+   "last_verified": "2026-12-03"
   },
   "docs/sparrow-delivery-identity.md": {
-   "title": "Sparrow delivery identity \u2014 frozen definitions (B, slice 1)",
+   "title": "Sparrow delivery identity — frozen definitions (B, slice 1)",
    "audience": [
     "contributors",
     "maintainers"
@@ -292,7 +322,7 @@
    "last_verified": "2026-08-22"
   },
   "docs/sparrow-v1-contract.md": {
-   "title": "ag2-sparrow v1 \u2014 the frozen delivery contract",
+   "title": "ag2-sparrow v1 — the frozen delivery contract",
    "audience": [
     "contributors",
     "maintainers"
@@ -329,8 +359,8 @@
     "agents"
    ],
    "status": "active",
-   "canonical_for": "subagent delegation triggers beyond the explicit at-background rule, the do-not-delegate list, and per-spawn model selection",
-   "last_verified": "2026-08-21"
+   "canonical_for": "subagent delegation triggers, marker ownership and compatibility, the do-not-delegate list, and per-spawn model selection",
+   "last_verified": "2026-12-09"
   },
   "docs/testing-coverage.md": {
    "title": "Unit-test coverage gate",
@@ -340,17 +370,17 @@
    ],
    "status": "canonical",
    "canonical_for": "test coverage policy",
-   "last_verified": null
+   "last_verified": "2026-11-22"
   },
   "docs/tutorial-delivery.md": {
-   "title": "Tutorial delivery (moved from CLAUDE.md)",
+   "title": "Tutorial delivery",
    "audience": [
     "agents",
     "contributors"
    ],
    "status": "active",
-   "canonical_for": "the section-by-section voice-friendly tutorial walkthrough procedure",
-   "last_verified": "2026-08-17"
+   "canonical_for": "the tutorial skill's two modes: the voice walkthrough and the AG2 Space Getting started page",
+   "last_verified": "2026-11-20"
   },
   "docs/voice-agent-test-framework.md": {
    "title": "Voice-agent test framework",
@@ -360,7 +390,7 @@
    ],
    "status": "active",
    "canonical_for": "voice-agent test framework",
-   "last_verified": null
+   "last_verified": "2026-12-02"
   },
   "docs/workspace-config.md": {
    "title": "Workspace configuration",
@@ -371,7 +401,7 @@
    ],
    "status": "canonical",
    "canonical_for": "workspace configuration and resolver APIs",
-   "last_verified": "2026-10-05"
+   "last_verified": "2026-12-04"
   },
   "docs/workspace-contract.md": {
    "title": "Workspace contract",
@@ -423,7 +453,7 @@
    ],
    "status": "canonical",
    "canonical_for": "workspace synchronization mechanics",
-   "last_verified": null
+   "last_verified": "2026-12-01"
   },
   "docs/benchmarks/gaia-100-2026-08-26.md": {
    "title": "GAIA-100 benchmark run (2026-08-26)",
@@ -436,7 +466,7 @@
    "last_verified": "2026-08-27"
   },
   "docs/graceful-shutdown.md": {
-   "title": "Graceful shutdown \u2014 sentinel paths",
+   "title": "Graceful shutdown — sentinel paths",
    "audience": [
     "contributors",
     "maintainers"
@@ -455,15 +485,26 @@
    "canonical_for": "the composition of the lead-follower pool (#3314) with standing sessions (#3263)",
    "last_verified": "2026-08-25"
   },
+  "docs/pr-watch-lifecycle.md": {
+   "title": "PR-watch runner lifecycle",
+   "audience": [
+    "operators",
+    "contributors",
+    "maintainers"
+   ],
+   "status": "canonical",
+   "canonical_for": "PR-watch runner shutdown admission, thread and process draining, cleanup deadlines, and local validation boundaries",
+   "last_verified": "2026-11-11"
+  },
   "docs/proactive-loop-rationale.md": {
-   "title": "Proactive loop \u2014 rationale and measurements",
+   "title": "Proactive loop — rationale and measurements",
    "audience": [
     "contributors",
     "maintainers"
    ],
    "status": "canonical",
    "canonical_for": "why each proactive-loop step exists: the measurement, the incident and the reasoning the skill file no longer carries",
-   "last_verified": "2026-10-02"
+   "last_verified": "2026-12-08"
   },
   "docs/recovery-issue-metrics.md": {
    "title": "Recovery issue metrics",
@@ -476,17 +517,17 @@
    "last_verified": "2026-09-15"
   },
   "docs/worker-pool-design.md": {
-   "title": "Worker pool \u2014 design (v1)",
+   "title": "Worker pool — design (v1)",
    "audience": [
     "contributors",
     "maintainers"
    ],
    "status": "draft",
    "canonical_for": "the v1 worker pool: durable worker identities and run history, zero-byte delivery sentinels under deliveries/<recipient>/ with the payload immutable in tasks/, the router as the core watcher's task-event handler over an owner-declared, core-compiled roster (unknown targets go to the core; liveness never routes), residue-based recovery, and the Phase 1 / Phase 2 split",
-   "last_verified": "2026-10-05"
+   "last_verified": "2026-12-03"
   },
   "docs/worker-pool-design-notes.md": {
-   "title": "Worker pool \u2014 design notes",
+   "title": "Worker pool — design notes",
    "audience": [
     "contributors",
     "maintainers"
@@ -495,15 +536,26 @@
    "canonical_for": "the record behind the v1 worker-pool design: rejected alternatives, the failure model inherited from the #3860 draft, and the owner decisions it encodes",
    "last_verified": "2026-09-08"
   },
+  "docs/task-sequencing.md": {
+   "title": "Task dependency planning",
+   "audience": [
+    "agents",
+    "operators",
+    "contributors"
+   ],
+   "status": "canonical",
+   "canonical_for": "optional task-sequencing skill: validated dependency plans and outcome-driven readiness frontiers",
+   "last_verified": "2026-12-05"
+  },
   "docs/task-watcher-hosting-modes.md": {
-   "title": "Task watcher hosting modes \u2014 session watcher, standby, supervisor",
+   "title": "Task watcher hosting modes — session watcher, standby, supervisor",
    "audience": [
     "contributors",
     "maintainers"
    ],
    "status": "canonical",
-   "canonical_for": "how one inbox keeps exactly one announcer: the session watcher and the supervisor's standby, the tag and verdicts, readiness, the handoff contract",
-   "last_verified": "2026-09-22"
+   "canonical_for": "how one inbox keeps exactly one announcer: the session watcher and the supervisor's standby, the tag and verdicts, readiness, the handoff contract, the task-watch Mod (default for pool workers, opt-in for the core) and the alert-only standby on a Mod seat",
+   "last_verified": "2026-11-21"
   },
   "docs/learning-window.md": {
    "title": "Retained learning windows",
@@ -546,6 +598,58 @@
    "status": "active",
    "canonical_for": "optional PR evidence receipts and governed status publication",
    "last_verified": "2026-10-07"
+  },
+  "docs/dotspace.md": {
+   "title": "DotSpace homeservers",
+   "audience": [
+    "contributors",
+    "maintainers"
+   ],
+   "status": "canonical",
+   "canonical_for": "DotSpace resolution: which homeservers are AG2-operated, the well-known block and the core.dotspace config",
+   "last_verified": "2026-12-09"
+  },
+  "docs/task-wedge-detection.md": {
+   "title": "Task wedge detection and coverage",
+   "audience": [
+    "operators",
+    "contributors"
+   ],
+   "status": "active",
+   "canonical_for": "task wedge classes, detection policy, origin status and measurement limits",
+   "last_verified": "2026-11-02"
+  },
+  "docs/agent-native-design-rules.md": {
+   "title": "Agent-native design rules",
+   "audience": [
+    "agents",
+    "contributors",
+    "maintainers"
+   ],
+   "status": "canonical",
+   "canonical_for": "agent-native design rules: Action parity under the same authority, controls instead of prose for known actions, card and click trust rules, and the contributor and reviewer checklist",
+   "last_verified": "2026-11-11"
+  },
+  "docs/core-recovery-record.md": {
+   "title": "Core recovery record (core_recovery.v1)",
+   "audience": [
+    "contributors",
+    "maintainers"
+   ],
+   "status": "canonical",
+   "canonical_for": "the core recovery record state/core-recovery.json: its states, fields, bounds, runtimes, single writer and the core_recovery.v1 contract fixtures",
+   "last_verified": "2026-12-07"
+  },
+  "docs/mcp-turn-grants.md": {
+   "title": "Sparrow MCP turn grants",
+   "audience": [
+    "contributors",
+    "operators",
+    "maintainers"
+   ],
+   "status": "canonical",
+   "canonical_for": "Sparrow MCP per-turn grant loading, expiry validation, byte bounds and recovery after refused state",
+   "last_verified": "2026-12-09"
   }
  }
 }

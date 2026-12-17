@@ -55,7 +55,7 @@ class Dashboard(unittest.TestCase):
     def test_count_is_the_readers_count(self):
         dash = _load("dash_t", SRC / "dashboard.py")
         c_ok = {"open": 3, "done": 7, "unavailable": False, "reason": None}
-        with mock.patch.object(dash.pending_questions_reader, "count", return_value=c_ok) as c:
+        with mock.patch.object(dash.pending_questions_reader, "count_recent", return_value=c_ok) as c:
             self.assertEqual(dash.get_pending_count(), c_ok)
         c.assert_called_once_with(dash.WORKSPACE_DIR, dash.skill_roots.declared(dash.pending_questions_reader.DECLARATION, dash.WORKSPACE_DIR))
         self.assertEqual(_no_file_read(SRC / "dashboard.py"), [])
@@ -141,7 +141,7 @@ class Obsidian(unittest.TestCase):
 class SessionHandoff(unittest.TestCase):
     def test_the_section_runs_the_reader_cli_and_names_a_failure(self):
         src = (SRC / "session-handoff.sh").read_text()
-        self.assertIn('pending_questions_reader.py" list --workspace "$WORKSPACE_DIR"', src)
+        self.assertIn('pending_questions_reader.py" summary --workspace "$WORKSPACE_DIR"', src)
         self.assertIn("pending-questions reader failed", src)
         self.assertEqual(_no_file_read(SRC / "session-handoff.sh"), [])
 

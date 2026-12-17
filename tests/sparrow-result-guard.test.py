@@ -16,6 +16,11 @@ import sys
 import tempfile
 import urllib.error
 
+from _helpers.hermetic_env import isolate_os_environ  # noqa: E402
+
+# Before anything below reads the environment: no outer credential selector survives.
+isolate_os_environ()
+
 REPO = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "packages" / "ag2-sparrow"))
 m = importlib.import_module("ag2_sparrow.remote_gateway_bridge")
@@ -121,6 +126,8 @@ with tempfile.TemporaryDirectory() as td:
     m._STATE = pathlib.Path(td) / "state"
     m._reenroll_identity = lambda: "@agent-one:ag2.space"
     m._route_withheld_review = lambda _path: True
+    orig_owner = m._gateway_owner
+    m._gateway_owner = lambda timeout=None: "@owner-one:ag2.space"
     m._WITHHELD_TASK_OUTPUT.clear()
 
     # --- owner result is untouched: the guard must not become a general filter
@@ -297,6 +304,7 @@ with tempfile.TemporaryDirectory() as td:
 
     m.TASKS_DIR, m._STATE, m._team_guard_fns = orig_tasks, orig_state, orig_guard
     m._route_withheld_review = orig_route
+    m._gateway_owner = orig_owner
     m._reenroll_identity = orig_identity
     m._WITHHELD_TASK_OUTPUT.clear()
     m._WITHHELD_TASK_OUTPUT.update(orig_task_output)
@@ -306,7 +314,7 @@ src = (REPO / "packages" / "ag2-sparrow" / "ag2_sparrow"
        / "remote_gateway_bridge.py").read_text()
 # Line-bounded: a deeper-indented loop contains the bare literal, and an
 # absent anchor slices src[-1:] — both misreport a guard-ordering violation.
-anchor = "\n    for tid in list(inflight):\n"
+anchor = "\n    for tid in _intake_ordered(list(inflight), rooms):\n"
 i = src.find(anchor)
 check(i != -1, "the drain anchor is still present in remote_gateway_bridge.py")
 if i != -1:

@@ -7,6 +7,11 @@ import pathlib
 import sys
 import tempfile
 
+from _helpers.hermetic_env import isolate_os_environ  # noqa: E402
+
+# Before anything below reads the environment: no outer credential selector survives.
+isolate_os_environ()
+
 REPO = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "packages" / "ag2-sparrow"))
 
@@ -44,6 +49,8 @@ with tempfile.TemporaryDirectory() as td:
         if (method, path) == ("GET", "/v1/agents"):
             return {"agents": [{"id": "@agent:ag2.space", "owner": "@owner:ag2.space",
                                 "owner_dm_room": "!owner-dm:ag2.space"}]}
+        if path == "/v1/room" and payload.get("op") == "members":
+            return {"members": [{"user_id": "@agent:ag2.space"}, {"user_id": "@owner:ag2.space"}]}
         if path == "/v1/room" and payload.get("op") == "create":
             return {"ok": True, "room_id": "!owner-dm:ag2.space"}
         if path == "/v1/room" and payload.get("op") == "message":
@@ -68,7 +75,7 @@ with tempfile.TemporaryDirectory() as td:
     leak = guard.TeamResultVerdict(guard.VERDICT_LEAK, guard.TEAM_LEAK_RESULT, "possible leak")
     verdict = guard.materialize_withheld_verdict(
         leak, "sensitive candidate", bridge._STATE, "task-one", context,
-        "@agent:ag2.space", now=1000)
+        "@agent:ag2.space", now=1000, owner="@owner:ag2.space")
     path = guard.withheld_review_path(bridge._STATE, "task-one")
     check(verdict.body == "[no-send]", "shared-room delivery must be suppressed")
     check(bridge._route_withheld_review(path), "review DM should route")
@@ -76,7 +83,7 @@ with tempfile.TemporaryDirectory() as td:
     check(record["status"] == "awaiting_owner" and record["dm_event_id"] == "$review-2",
           "review must bind to the delivered DM event")
     dm_posts = [p for m, u, p in calls
-                if u == "/v1/room" and p.get("room_id") == "!owner-dm:ag2.space"]
+                if u == "/v1/room" and p.get("op") == "message" and p.get("room_id") == "!owner-dm:ag2.space"]
     candidate_dm, decision_dm = dm_posts
     check("sensitive candidate" in candidate_dm["body"]
           and candidate_dm["mentions"] == [],
@@ -152,7 +159,7 @@ with tempfile.TemporaryDirectory() as td:
     room_post = next(p for m, u, p in calls
                      if u == "/v1/room" and p.get("room_id") == "!shared:ag2.space")
     check(room_post["body"] == "sensitive candidate"
-          and room_post["dedupe_key"].startswith("withheld-publish:wr_"),
+          and room_post["dedupe_key"] == f"{published['review_id']}.{published['decision_claim_id']}#0",
           "publication restores the exact body with idempotency")
     control_path = bridge._control_result_path("decision-no")
     check(control_path.is_file(),
@@ -181,13 +188,15 @@ with tempfile.TemporaryDirectory() as td:
     bridge._retry_review_control_results()
     bridge._req = fake_req
     control_posts = [p for _m, u, p in calls if u == "/v1/results"]
+    # Every result carries the voice-outcome contract (docs/remote-gateway-protocol.md).
     check(not control_path.exists() and control_posts[-1] == {
-        "id": "decision-no", "body": "[no-send]"},
+        "id": "decision-no", "body": "[no-send]",
+        "capabilities": ["voice-outcome-v1"], "dm_only": False},
         "the owner decision is consumed without becoming an ordinary agent task")
 
     guard.materialize_withheld_verdict(
         leak, "missing origin candidate", bridge._STATE, "task-no-origin", {},
-        "@agent:ag2.space", now=1000.5)
+        "@agent:ag2.space", now=1000.5, owner="@owner:ag2.space")
     failed_path = guard.withheld_review_path(bridge._STATE, "task-no-origin")
     bridge._route_withheld_review(failed_path)
     failed_record = json.loads(failed_path.read_text())
@@ -211,7 +220,7 @@ with tempfile.TemporaryDirectory() as td:
 
     guard.materialize_withheld_verdict(
         leak, "actually sensitive", bridge._STATE, "task-two", context,
-        "@agent:ag2.space", now=1001)
+        "@agent:ag2.space", now=1001, owner="@owner:ag2.space")
     yes_path = guard.withheld_review_path(bridge._STATE, "task-two")
     bridge._route_withheld_review(yes_path)
     yes_record = json.loads(yes_path.read_text())
@@ -234,7 +243,7 @@ with tempfile.TemporaryDirectory() as td:
 
     guard.materialize_withheld_verdict(
         leak, "card retry candidate", bridge._STATE, "task-card-retry", context,
-        "@agent:ag2.space", now=1002)
+        "@agent:ag2.space", now=1002, owner="@owner:ag2.space")
     retry_path = guard.withheld_review_path(bridge._STATE, "task-card-retry")
     bridge._route_withheld_review(retry_path)
     retry_record = json.loads(retry_path.read_text())
@@ -271,7 +280,7 @@ with tempfile.TemporaryDirectory() as td:
         "A marker shown in code stays: `[file: /tmp/example.png]`")
     guard.materialize_withheld_verdict(
         leak, marked_body, bridge._STATE, "task-markers", context,
-        "@agent:ag2.space", now=1003)
+        "@agent:ag2.space", now=1003, owner="@owner:ag2.space")
     marked_path = guard.withheld_review_path(bridge._STATE, "task-markers")
     bridge._route_withheld_review(marked_path)
     marked_record = json.loads(marked_path.read_text())
@@ -312,10 +321,10 @@ with tempfile.TemporaryDirectory() as td:
     starvation.mkdir(parents=True)
     for index in range(512):
         (starvation / f"wr_{index:016x}.json").write_text(json.dumps({
-            "review_id": f"wr_{index:016x}", "status": "published"}))
+            "review_id": f"wr_{index:016x}", "status": "published", "withheld_body": "resolved"}))
     target_id = "wr_ffffffffffffffff"
     (starvation / f"{target_id}.json").write_text(json.dumps({
-        "review_id": target_id, "status": "awaiting_owner"}))
+        "review_id": target_id, "status": "awaiting_owner", "withheld_body": "live"}))
     bridge._STATE = root / "starvation"
     check(any(record.get("review_id") == target_id
               for _path, record in bridge._pending_review_records()),

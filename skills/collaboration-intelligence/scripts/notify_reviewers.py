@@ -21,7 +21,9 @@ entry never starves the batch: resolvable reviewers are still notified and
 the worst refusal becomes the exit — 0 all resolved; 2 unknown reviewer;
 3 entry unusable (no stand/room); 4 allowlist known-false (route via owner).
 
-Roster: <workspace>/hosts/<host-label>/data/collaboration-intelligence/reviewer-stands.json
+Roster: the shared Collaboration map (a Room Commons database, collab_map.py) when the
+  skill's manifest config names it; these files are then only its fallback.
+Fallback: <workspace>/hosts/<host-label>/data/collaboration-intelligence/reviewer-stands.json
   (unioned across every host by roster_union.host_rosters(). The flat
    <workspace>/data/... path is the LEGACY location and is still read. Note
    the order: host_rosters() lists it LAST, but roster_paths() below puts
@@ -31,6 +33,12 @@ Roster: <workspace>/hosts/<host-label>/data/collaboration-intelligence/reviewer-
            "room": "!triage:ag2.space", "allowlisted": true, "gh": "john-the-dev"}}
 `allowlisted` is evidence, not hope: true (a mention has triggered this
 Stand), false (it bounced), null/absent (never observed — send, then record).
+
+In a pool worker's session whose worker has its own enabled agent, the ask is
+posted as that agent, in a room it and the reviewer's agent are both members of
+(--room if given, else the recorded room, else any room the worker's agent has
+joined). No such room refuses that reviewer (exit 5); it never falls back to the
+core's agent. Anywhere else the core's agent posts, as before.
 """
 from __future__ import annotations
 
@@ -42,6 +50,7 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+from typing import NamedTuple
 
 _REPO = Path(__file__).resolve().parents[3]
 # Bare `python3` can resolve to the Xcode CLT stub on a clean macOS host, which
@@ -111,18 +120,47 @@ def roster_paths() -> "list[tuple[str, Path]]":
     return out
 
 
-def load_roster() -> dict:
+class BoundRoster(NamedTuple):
+    """One read of the roster and where it came from; one send never reads again.
+
+    `cached_at` is "" for a live map (or host files), else when the cache that answered was read."""
+    roster: dict
+    cached_at: str
+
+
+def _read_roster(allow_cached: bool) -> BoundRoster:
     """Union across hosts; the merge policy is roster_union's, not restated here.
 
     It is told which transports this tool can drive, so a row it could never
     send on cannot displace one it can and then be refused by resolve().
     """
-    paths = roster_paths()
+    paths, cached = roster_paths(), ""
+    if not os.environ.get("SUTANDO_SCI_ROSTER"):
+        # The shared Commons map answers first; host rosters are only its fallback.
+        from collab_map import MapRefused, cached_at, roster_sources
+        from workspace_default import resolve_workspace
+        try:
+            paths = roster_sources(Path(resolve_workspace()), paths, purpose="send",
+                                   allow_cached=allow_cached)
+        except MapRefused as e:
+            raise SystemExit(f"collaboration map: {e}. Nothing was sent"
+                             + ("" if allow_cached else " (opt-in: --allow-cached-map)") + ".") from None
+        cached = cached_at(paths)
     if not paths:
         where = os.environ.get("SUTANDO_SCI_ROSTER") or "any host"
         raise SystemExit(f"no roster at {where} — seed it from the map before "
                          "notifying (never guess Stand identities)")
-    return roster_union(paths, SUPPORTED_ROUTES)
+    return BoundRoster(roster_union(paths, SUPPORTED_ROUTES), cached)
+
+
+def load_roster() -> dict:
+    """The roster alone; a cached map never answers it (that needs bind_roster's opt-in)."""
+    return _read_roster(False).roster
+
+
+def bind_roster(allow_cached: bool = False) -> BoundRoster:
+    """The one read a send uses for its targets, every gate and the ask's label."""
+    return _read_roster(True) if allow_cached else BoundRoster(load_roster(), "")
 
 
 def stated_reason(entry: dict) -> str:
@@ -272,6 +310,199 @@ def _is_github_user(login: str) -> bool:
     return p.returncode == 0 and p.stdout.strip().lower() == login.lower()
 
 
+# GitHub's own lookup order for CODEOWNERS on a branch; the first one found is used.
+CODEOWNERS_PATHS = (".github/CODEOWNERS", "CODEOWNERS", "docs/CODEOWNERS")
+
+
+class CodeownerCheckError(Exception):
+    """CODEOWNERS or the PR's files could not be read; the caller refuses."""
+
+
+def _gh(args: "list[str]") -> "subprocess.CompletedProcess":
+    try:
+        return subprocess.run(["gh", *args], capture_output=True, text=True, timeout=60)
+    except Exception as exc:                     # noqa: BLE001 - re-raised as a refusal
+        raise CodeownerCheckError(f"gh {' '.join(args[:2])}: {type(exc).__name__}: {exc}")
+
+
+def _gh_out(args: "list[str]") -> str:
+    p = _gh(args)
+    if p.returncode != 0:
+        raise CodeownerCheckError(f"gh {' '.join(args)} rc={p.returncode}: "
+                                  f"{(p.stderr or '').strip()[:200]}")
+    return p.stdout
+
+
+def pr_facts(repo: str, num: str) -> dict:
+    """{base, author, files} for one PR; raises CodeownerCheckError on any doubt."""
+    head = _gh_out(["api", f"repos/{repo}/pulls/{num}",
+                    "--jq", "[.base.ref, .user.login, .changed_files] | @tsv"]).strip()
+    parts = head.split("\t")
+    if len(parts) != 3 or not parts[0] or not parts[1] or not parts[2].isdigit():
+        raise CodeownerCheckError(f"unreadable PR facts for {repo}#{num}: {head[:120]!r}")
+    files = [f for f in _gh_out(["api", "--paginate", f"repos/{repo}/pulls/{num}/files",
+                                 "--jq", ".[].filename"]).splitlines() if f.strip()]
+    # The files endpoint stops at 3000; a short list would hide an unowned path.
+    if len(files) != int(parts[2]):
+        raise CodeownerCheckError(f"{repo}#{num}: read {len(files)} of {parts[2]} changed files")
+    return {"base": parts[0], "author": parts[1], "files": files}
+
+
+def fetch_codeowners(repo: str, base: str) -> "tuple[str, str] | None":
+    """(path, text) of the CODEOWNERS GitHub uses on `base`, or None if none exists.
+    Only a 404 means absent; any other failure raises, so the gate fails closed."""
+    from urllib.parse import quote
+    for path in CODEOWNERS_PATHS:
+        p = _gh(["api", f"repos/{repo}/contents/{path}?ref={quote(base, safe='')}",
+                 "-H", "Accept: application/vnd.github.raw"])
+        if p.returncode == 0:
+            return path, p.stdout
+        # 404 also means "repo unreadable"; it is read as "no CODEOWNERS" only
+        # because pr_facts reads the same repo first and would have failed.
+        if "HTTP 404" in (p.stderr or ""):
+            continue
+        raise CodeownerCheckError(f"reading {repo}:{path}@{base} rc={p.returncode}: "
+                                  f"{(p.stderr or '').strip()[:200]}")
+    return None
+
+
+def _codeowners_regex(pattern: str) -> "re.Pattern":
+    """GitHub's gitignore-style match. `*`/`?` stop at `/`; `**` crosses it; a slash
+    anywhere but the end anchors to the root; `docs/*` does not reach nested files,
+    but `room-*` owns a matching directory's contents, as in gitignore."""
+    anchored = "/" in pattern.rstrip("/")
+    dir_only = pattern.endswith("/")
+    body = pattern.strip("/")
+    out, i = "", 0
+    while i < len(body):
+        if body.startswith("**/", i):
+            out, i = out + "(?:.*/)?", i + 3
+        elif body.startswith("**", i):
+            out, i = out + ".*", i + 2
+        elif body[i] == "*":
+            out, i = out + "[^/]*", i + 1
+        elif body[i] == "?":
+            out, i = out + "[^/]", i + 1
+        else:
+            out, i = out + re.escape(body[i]), i + 1
+    last = body.rsplit("/", 1)[-1]
+    if dir_only:
+        tail = "/.*"
+    elif last == "*":
+        tail = ""
+    else:
+        tail = "(?:/.*)?"
+    return re.compile("^" + ("" if anchored else "(?:.*/)?") + out + tail + "$")
+
+
+def parse_codeowners(text: str) -> "list[tuple[re.Pattern, str, list[str]]]":
+    """[(regex, pattern, owners)] in file order; owners may be empty (= unowned)."""
+    rules = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        tokens = line.split()
+        pattern, owners = tokens[0], []
+        for tok in tokens[1:]:
+            if tok.startswith("#"):
+                break
+            owners.append(tok)
+        if pattern.startswith("\\#"):
+            pattern = pattern[1:]
+        rules.append((_codeowners_regex(pattern), pattern, owners))
+    return rules
+
+
+def owners_of(path: str, rules) -> "list[str]":
+    """Owners from the LAST matching rule, as GitHub resolves them."""
+    found = []
+    for rx, _pattern, owners in rules:
+        if rx.match(path):
+            found = owners
+    return found
+
+
+def codeowner_violations(files, author: str, logins, rules) -> "list[tuple[str, list[str]]]":
+    """(file, owners) per owned file with no asked non-author owner. Team and email
+    owners never count: membership is unread, so a reviewer in them is unproven."""
+    asked = {x.lower() for x in logins if x}
+    bad = []
+    for f in files:
+        owners = owners_of(f, rules)
+        if not owners:
+            continue
+        users = {o[1:].lower() for o in owners if o.startswith("@") and "/" not in o}
+        if not (users - {author.lower()}) & asked:
+            bad.append((f, owners))
+    return bad
+
+
+CHECK_FAILED = "code-owner check FAILED"
+
+
+def codeowner_gate(message: str, targets, roster) -> "tuple[bool, list[str]]":
+    """(ok, lines) — every PR named in `message` must have, among `targets`, a
+    non-author code owner of each owned changed file. No CODEOWNERS = no rule."""
+    refs = sorted(set(_PR_URL.findall(message or "")))
+    logins = [_github_login(t["name"], roster)[0] for t in targets]
+    lines, ok = [], True
+    for repo, num in refs:
+        try:
+            facts = pr_facts(repo, num)
+            found = fetch_codeowners(repo, facts["base"])
+        except CodeownerCheckError as exc:
+            return False, [f"{CHECK_FAILED} for {repo}#{num}: {exc}"]
+        if found is None:
+            continue
+        path, text = found
+        bad = codeowner_violations(facts["files"], facts["author"], logins,
+                                   parse_codeowners(text))
+        if bad:
+            ok = False
+            lines.append(f"{repo}#{num} ({path} on {facts['base']}, author "
+                         f"{facts['author']}): no asked reviewer ({', '.join(logins)}) "
+                         "is a non-author code owner of:")
+            lines += [f"  {f}  owners: {' '.join(o)}" for f, o in bad]
+    return ok, lines
+
+
+def _room_ops_json(*args: str) -> "tuple[dict | None, str]":
+    """(payload, '') from one room_ops call whose own verdict is ok, else (None, why unread)."""
+    argv = [_PY, str(_REPO / "skills" / "agent-room-ops" / "room_ops.py"), *args]
+    try:
+        p = subprocess.run(argv, capture_output=True, text=True, timeout=60)
+    except Exception as exc:                     # noqa: BLE001 - probe must not raise
+        return None, f"unverified ({type(exc).__name__})"
+    if p.returncode != 0:
+        return None, f"unverified ({args[0]} rc={p.returncode})"
+    try:
+        payload = json.loads(p.stdout)
+    except ValueError:
+        return None, f"unverified (unparseable {args[0]})"
+    # A non-object payload has no .get — the same shape the refusal-reason fix
+    # guards downstream. An unusable roster is UNVERIFIED, never an absence.
+    if not isinstance(payload, dict):
+        return None, f"unverified (non-object {args[0]} payload)"
+    # `ok` is the instrument's own verdict. Only a true one licenses reading the
+    # list as fact; without it an empty list is a failure, not an empty room.
+    if payload.get("ok") is not True:
+        return None, f"unverified (room_ops ok={payload.get('ok')!r})"
+    return payload, ""
+
+
+def room_members(room: str) -> "tuple[set | None, str]":
+    """(member ids, reason) as this session's agent reads `room`; None when unread, never empty."""
+    payload, why = _room_ops_json("members", room)
+    if payload is None:
+        return None, why
+    members = payload.get("members")
+    if not isinstance(members, list):
+        return None, "unverified (members not a list)"
+    ids = {m.get("user_id") for m in members if isinstance(m, dict)}
+    return ids, f"{len(ids)} members"
+
+
 def stand_present_in_room(target: dict) -> "tuple[bool, str]":
     """Is this stand actually a member of the room we are about to mention it in?
 
@@ -281,31 +512,57 @@ def stand_present_in_room(target: dict) -> "tuple[bool, str]":
     from a delivered mention. Returns (present, reason); an UNVERIFIABLE roster is
     not treated as absent — we refuse to send only on a positive absence.
     """
-    argv = [_PY, str(_REPO / "skills" / "agent-room-ops" / "room_ops.py"),
-            "members", target["room"]]
+    ids, why = room_members(target["room"])
+    if ids is None:
+        return True, why
+    return target["stand"] in ids, why
+
+
+def acting_worker() -> "tuple[str, str]":
+    """(worker, its agent id) when this is a pool worker's session acting as its own agent, else ("", "").
+
+    Whether it does is `connections.worker_enabled_identity`'s answer; a copy with no src/ has no workers."""
     try:
-        p = subprocess.run(argv, capture_output=True, text=True, timeout=60)
-    except Exception as exc:                     # noqa: BLE001 - probe must not raise
-        return True, f"unverified ({type(exc).__name__})"
-    if p.returncode != 0:
-        return True, f"unverified (members rc={p.returncode})"
+        import connections
+    except ImportError:
+        return "", ""
+    worker = connections.session_worker()
+    row = connections.worker_enabled_identity(worker) if worker else None
+    return (worker, str(row.get("agent_mxid") or "").strip()) if row else ("", "")
+
+
+def routes_as_worker(room: str, worker: str) -> bool:
+    """Would room_ops, run from this session, act in `room` as `worker`'s own agent?"""
+    import connections
     try:
-        payload = json.loads(p.stdout)
-    except ValueError:
-        return True, "unverified (unparseable members)"
-    # A non-object payload has no .get — the same shape the refusal-reason fix
-    # guards downstream. An unusable roster is UNVERIFIED, never an absence.
-    if not isinstance(payload, dict):
-        return True, "unverified (non-object members payload)"
-    # `ok` is the instrument's own verdict. Only a true one licenses reading the
-    # list as fact; without it an empty list is a failure, not an empty room.
-    if payload.get("ok") is not True:
-        return True, f"unverified (room_ops ok={payload.get('ok')!r})"
-    members = payload.get("members")
-    if not isinstance(members, list):
-        return True, "unverified (members not a list)"
-    ids = {m.get("user_id") for m in members if isinstance(m, dict)}
-    return target["stand"] in ids, f"{len(ids)} members"
+        row = connections.connection_for_room(room)
+    except connections.ConnectionsError:
+        return False
+    return bool(row) and row.get("worker") == worker
+
+
+def worker_joined_rooms() -> "tuple[list, str]":
+    """(rooms, '') this session's agent has joined; ([], why) when the list cannot be read."""
+    payload, why = _room_ops_json("rooms")
+    if payload is None:
+        return [], why
+    rooms = payload.get("rooms")
+    return [r for r in rooms if isinstance(r, str) and r] if isinstance(rooms, list) else [], ""
+
+
+def worker_room_for(target: dict, worker: str, agent: str, candidates) -> "tuple[str | None, str]":
+    """(room, '') where both `worker`'s own agent and the target's agent are members and a post goes as
+    the worker; (None, why) when no candidate is one. Unread membership never counts as present."""
+    if not agent:
+        return None, "this worker's own agent has no recorded id, so no room can be confirmed to hold it"
+    for room in candidates:
+        if not routes_as_worker(room, worker):
+            continue
+        ids, _why = room_members(room)
+        if ids is not None and agent in ids and target["stand"] in ids:
+            return room, ""
+    return None, ("no room is shared by this worker's agent and the reviewer's agent; add one to a room "
+                  "the other is in, or pass --room for a room both are in")
 
 
 def command_for(target: dict, message: str) -> "list[str]":
@@ -315,11 +572,15 @@ def command_for(target: dict, message: str) -> "list[str]":
     human = target.get("human")
     if isinstance(human, str) and human and human not in body:
         body = f"{body} (cc {human})"
-    return [_PY, str(_REPO / "skills" / "agent-room-ops" / "room_ops.py"),
+    argv = [_PY, str(_REPO / "skills" / "agent-room-ops" / "room_ops.py"),
             "mention", target["stand"], body, target["room"]]
+    # Appended, so argv[4] stays the body the interaction id is added to.
+    return argv + ["--agent", target["agent"]] if target.get("agent") else argv
 
 
 _PR_URL = re.compile("github[.]com/([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)/pull/([0-9]+)")
+# OWNER/NAME as GitHub spells them: one slash, no leading/trailing hyphen in the owner.
+_REPO_SLUG = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?/[A-Za-z0-9._-]+$")
 
 # `owner/repo#12` and a bare `#12`. Two digits minimum is a DELIBERATE trade, not
 # an oversight: `#7` is a real PR and passes silently, but `#1` is usually prose.
@@ -350,7 +611,8 @@ def ledger_path() -> Path:
     return Path(resolve_workspace()) / "state" / "review-asks.jsonl"
 
 
-def record_asks(message: str, reviewer: str) -> int:
+def record_asks(message: str, reviewer: str, no_codeowner: str = "", interaction_id: str = "",
+                map_cached_at: str = "") -> int:
     """Log a room ask so pr-unattended can see it. GitHub's timeline records only
     review_requested events, and the owner's rule is to ask in the room and never
     via GitHub — so without this every correctly-routed PR reads NOBODY_EVER_ASKED."""
@@ -362,11 +624,47 @@ def record_asks(message: str, reviewer: str) -> int:
     p.parent.mkdir(parents=True, exist_ok=True)
     with open(p, "a") as fh:
         for repo, num in sorted(refs):
-            fh.write(json.dumps({"repo": repo, "pr": num, "reviewer": reviewer,
-                                 "ts": ts, "channel": "room"}) + "\n")
+            row = {"repo": repo, "pr": num, "reviewer": reviewer,
+                   "ts": ts, "channel": "room"}
+            if no_codeowner:
+                row["no_codeowner"] = no_codeowner
+            if interaction_id:
+                row["interaction_id"] = interaction_id
+            if map_cached_at:
+                row["map_cached_at"] = map_cached_at
+            fh.write(json.dumps(row) + "\n")
         fh.flush()
         os.fsync(fh.fileno())
     return len(refs)
+
+
+def _correlation():
+    """The correlation writer, or None where the engine's src/ is not beside this script."""
+    try:
+        import correlation_log
+    except ImportError:
+        return None
+    return correlation_log
+
+
+def with_interaction_id(message: str, interaction_id: str) -> str:
+    """The ask as sent: the id on its own last line, so the reviewer's answer can cite it."""
+    return f"{message}\n\nInteraction-Id: {interaction_id}"
+
+
+def record_interactions(message: str, target: dict, interaction_id: str, task_id: str, event_id: str) -> int:
+    """One correlation record per PR the ask names; the count written."""
+    n, log = 0, _correlation()
+    if log is None:
+        return 0
+    for repo, num in sorted({(m.group(1), int(m.group(2))) for m in _PR_URL.finditer(message)}):
+        if log.record("interaction", {
+                "interaction_id": interaction_id, "object": f"{repo}#{num}", "counterpart": target["stand"],
+                "counterpart_kind": "agent", "counterpart_scope": "unknown", "room_id": target.get("room"),
+                "room_kind": "unknown", "task_id": task_id or None, "channel": "room", "event_id": event_id or None},
+                path=ledger_path().with_name(log.LOG_NAME)):
+            n += 1
+    return n
 
 
 def _actor_map(roster) -> dict:
@@ -502,10 +800,18 @@ def main() -> int:
                          "prose containing backticks, $ or an apostrophe — the shell "
                          "mangles those before this script can see them.")
     ap.add_argument("--send", action="store_true")
+    ap.add_argument("--allow-cached-map", dest="allow_cached_map", action="store_true",
+                    help="when the collaboration map cannot be read live, route from this host's cached "
+                         "read of it; printed, written into the ask and recorded")
     ap.add_argument("--allow-single", metavar="REASON", default="",
                     help="deliberately notify ONE reviewer; requires a reason")
     ap.add_argument("--widen-override", metavar="REASON", default="",
                     help="deliberately re-ask the SAME reviewers after 30min")
+    ap.add_argument("--no-codeowner", dest="no_codeowner", metavar="REASON", default="",
+                    help="deliberately ask without a non-author CODEOWNER; requires a reason")
+    ap.add_argument("--task", default="",
+                    help="the task this ask is for (its `id:` header); recorded with the ask's interaction id. "
+                         "Pass it whenever the ask is for a task: nothing infers the link")
     ap.add_argument("--kind", choices=("ask", "notice"), default="ask",
                     help="ask (default) requests review; notice tells reviewers "
                          "something about a PR without asking for anything")
@@ -513,26 +819,41 @@ def main() -> int:
                     help="room the conversation is actually in. When given, a reviewer whose "
                          "Stand is not a member THERE is REFUSED rather than silently notified "
                          "in their recorded room — correctly addressed, wrong venue.")
+    ap.add_argument("--repo", metavar="OWNER/NAME", default=None,
+                    help="repo whose access to check when the message names no PR URL "
+                         "(a patch reviewed before it is a PR); must be OWNER/NAME, and a "
+                         "probe GitHub cannot answer REFUSES rather than sends")
+    ap.add_argument("--no-repo", dest="no_repo", metavar="REASON", default="",
+                    help="deliberately send an ask that is about no repository")
     a = ap.parse_args()
+    if a.repo is not None and not _REPO_SLUG.fullmatch(a.repo):
+        print(f"REFUSED: --repo {a.repo!r} is not OWNER/NAME (one slash, GitHub-legal "
+              "segments) — a repo GitHub cannot find checks nobody.", file=sys.stderr)
+        return 7
+    if a.task:
+        log = _correlation()
+        if log is not None and not log.is_task_id(a.task):
+            print(f"REFUSED: --task {a.task!r} is not a task id (the task file's `id:` header).", file=sys.stderr)
+            return 7
     a.message = resolve_body(a.message, a.body_file)
     names = [n.strip() for n in a.reviewers.split(",") if n.strip()]
-    targets, refusal_rc = resolve(names, load_roster())
+    # Targets, every gate and the ask's label all come from this one read.
+    bound = bind_roster(a.allow_cached_map)
+    targets, refusal_rc = resolve(names, bound.roster)
     # Gates run on RESOLVED targets before any send, so no partial batch notifies
     # one person; plan mode is exempt because only a real ASK can strand a PR.
     # A read-only approval looks identical in the UI and discharges nothing, so
     # ask the repo named in the message rather than trusting a cached tier.
     if a.kind == "ask" and targets:
         refs = _PR_URL.findall(a.message or "")
-        if not refs:
-            # Every other refusal path here prints; the one case that cannot be
-            # checked must not be the one case that is silent.
+        repo = refs[0][0] if refs else a.repo
+        if not repo and not (a.send and not a.no_repo):
             print("gate capability NOT CHECKED: the message names no "
                   "github.com/<owner>/<repo>/pull/<n> URL, so there is no repo to "
                   "ask about — an unchecked send is not a checked one",
                   file=sys.stderr)
-        if refs:
-            repo = refs[0][0]
-            roster_now = load_roster()
+        if repo:
+            roster_now = bound.roster
             kept = []
             for t in targets:
                 login, why_login = _github_login(t["name"], roster_now)
@@ -548,23 +869,21 @@ def main() -> int:
                           f"required approvals", file=sys.stderr)
                     refusal_rc = max(refusal_rc, 7)
                     continue
+                if can is None and not refs:
+                    # A typed repo whose probe cannot answer may itself be wrong; a URL's
+                    # repo was read from a real PR, so only the flag refuses here.
+                    print(f"REFUSED: --repo {repo}: gate capability {why_cap} for "
+                          f"'{t['name']}' ({login}) — a probe that cannot answer checks "
+                          "nobody. Fix the repo name, or drop --repo and pass "
+                          "--no-repo '<reason>'.",
+                          file=sys.stderr)
+                    return 7
                 if can is None:
                     print(f"{t['name']}: gate capability {why_cap} on {repo} — "
                           f"sending, but this is not a confirmation it can approve",
                           file=sys.stderr)
                 kept.append(t)
             targets = kept
-    # The two-reviewer rule exists so one person being busy cannot stall a PR.
-    # A notice asks for nothing, so it cannot stall anything by going to one.
-    if a.send and a.kind == "ask" and len(targets) < 2 and not a.allow_single:
-        print(f"REFUSED: {len(targets)} reviewer(s) resolved from {names!r}; the rule is at "
-              "least TWO, so one being busy cannot stall the PR. Name another reviewer, "
-              "or pass --allow-single '<reason>'.", file=sys.stderr)
-        # A failed name is WHY the count is short and is the actionable half.
-        # `> 0` not `or`: refusal codes are positive, 0 means nothing refused.
-        return refusal_rc if refusal_rc > 0 else 5
-    if a.allow_single and len(targets) < 2:
-        print(f"single-reviewer ask allowed: {a.allow_single}", file=sys.stderr)
     if a.send and a.kind == "ask":
         loose = unrecordable_pr_refs(a.message)
         if loose:
@@ -573,13 +892,38 @@ def main() -> int:
                   "read the PR as never asked. Refused reference(s), and the form that works: "
                   + "; ".join(f"{tok} -> {fix}" for tok, fix in loose), file=sys.stderr)
             return 7
-    stale, why = _stale_repeat_ask(a.message, targets, load_roster()) if a.kind == "ask" else (False, "")
-    if stale and not a.widen_override:
-        print(f"REFUSED: {why} Re-asking the same people is not escalation — "
-              "name someone new, or pass --widen-override '<reason>'.", file=sys.stderr)
-        return 6
+        # A patch shared before it is a PR still lives in a repo the reviewer may not see.
+        if not _PR_URL.findall(a.message or "") and not a.repo and not a.no_repo:
+            print("REFUSED: pass --repo OWNER/NAME so each reviewer's access is checked, "
+                  "or --no-repo '<reason>' if this ask concerns no repository.",
+                  file=sys.stderr)
+            return 7
+    # Gates judge only who a send would reach: a target dropped after them
+    # could be the one code owner, leaving the rest asked without one.
     failures = unlogged = 0
+    reachable = []
+    worker, worker_agent = acting_worker() if targets else ("", "")
+    joined = None
     for t in targets:
+        if worker:
+            if a.room:
+                candidates = [a.room]
+            else:
+                if joined is None:
+                    joined, why = worker_joined_rooms()
+                    if why:
+                        print("this worker's joined rooms could not be listed; "
+                              "checking the recorded room only", file=sys.stderr)
+                candidates = list(dict.fromkeys([t["room"], *joined]))
+            room, why = worker_room_for(t, worker, worker_agent, candidates)
+            if room is None:
+                print(f"{t['name']}: NO SHARED ROOM — {why}. Not sending: this session acts as "
+                      "its worker's own agent and never falls back to the core's.", file=sys.stderr)
+                refusal_rc = max(refusal_rc, 5)
+                continue
+            print(f"{t['name']}: asking as this worker's own agent", file=sys.stderr)
+            reachable.append({**t, "room": room, "agent": worker_agent})
+            continue
         if a.room and t["room"] != a.room:
             # Not an error: the pair is valid, but the Stand does not live in
             # THIS room, and sending would relocate the thread and report ok.
@@ -622,7 +966,59 @@ def main() -> int:
                   "Resolve the room's own Stand for this person.", file=sys.stderr)
             failures += 1
             continue
+        reachable.append(t)
+    targets = reachable
+    # The two-reviewer rule exists so one person being busy cannot stall a PR.
+    # A notice asks for nothing, so it cannot stall anything by going to one.
+    if a.send and a.kind == "ask" and len(targets) < 2 and not a.allow_single:
+        print(f"REFUSED: {len(targets)} reviewer(s) resolved from {names!r}; the rule is at "
+              "least TWO, so one being busy cannot stall the PR. Name another reviewer, "
+              "or pass --allow-single '<reason>'.", file=sys.stderr)
+        # A failed name is WHY the count is short and is the actionable half.
+        # `> 0` not `or`: refusal codes are positive, 0 means nothing refused.
+        return refusal_rc if refusal_rc > 0 else 5
+    if a.allow_single and len(targets) < 2:
+        print(f"single-reviewer ask allowed: {a.allow_single}", file=sys.stderr)
+    stale, why = _stale_repeat_ask(a.message, targets, bound.roster) if a.kind == "ask" else (False, "")
+    if stale and not a.widen_override:
+        print(f"REFUSED: {why} Re-asking the same people is not escalation — "
+              "name someone new, or pass --widen-override '<reason>'.", file=sys.stderr)
+        return 6
+    # Send-only like the two-reviewer rule: a plan cannot strand a PR, an ask can.
+    if a.send and a.kind == "ask" and targets:
+        if a.no_codeowner:
+            print(f"code-owner rule overridden: {a.no_codeowner}", file=sys.stderr)
+        else:
+            owned, lines = codeowner_gate(a.message, targets, bound.roster)
+            if not owned and lines and lines[0].startswith(CHECK_FAILED):
+                # Failing closed is right; reading it as a roster problem is not.
+                print("NOT SENT: couldn't check code owners (the lookup failed), so nothing was "
+                      "refused and the roster is not at fault. Retry the ask.", file=sys.stderr)
+                for line in lines:
+                    print(line, file=sys.stderr)
+                return 9
+            if not owned:
+                print("REFUSED: code-owner rule — where the base branch has CODEOWNERS, "
+                      "an ask must include a non-author code owner.", file=sys.stderr)
+                for line in lines:
+                    print(line, file=sys.stderr)
+                print("Add a non-author code owner as a reviewer, or pass "
+                      "--no-codeowner '<reason>'.", file=sys.stderr)
+                return 8
+    if bound.cached_at:
+        print(f"WARNING: ROUTING FROM A CACHED COLLABORATION MAP READ ({bound.cached_at}), NOT THE LIVE "
+              "MAP, because --allow-cached-map was passed. A route withdrawn since then is not seen.",
+              file=sys.stderr)
+        a.message += (f"\n\n(Routed from a cached collaboration-map read of {bound.cached_at}; "
+                      "the live map could not be read.)")
+    for t in targets:
+        log = _correlation()
+        ix = log.mint_interaction_id() if a.kind == "ask" and log is not None else ""
         argv = command_for(t, a.message)
+        if ix:
+            argv[4] = with_interaction_id(argv[4], ix)
+            if not a.task:
+                print("note: no --task, so this ask's interaction record names no task.", file=sys.stderr)
         if not a.send:
             print("PLAN:", " ".join(argv))
             continue
@@ -661,7 +1057,10 @@ def main() -> int:
             # The ask already happened; a lost ledger write makes pr-unattended
             # report NOBODY_EVER_ASKED for someone who was asked. Loud, not fatal.
             try:
-                n_logged = record_asks(a.message, t["name"]) if a.kind == "ask" else 0
+                n_logged = (record_asks(a.message, t["name"], a.no_codeowner, ix, bound.cached_at)
+                            if a.kind == "ask" else 0)
+                if ix:
+                    record_interactions(a.message, t, ix, a.task, event)
             except OSError as e:
                 unlogged += 1
                 print(f"  WARNING: the ask to {t['name']} SUCCEEDED but was NOT recorded "
