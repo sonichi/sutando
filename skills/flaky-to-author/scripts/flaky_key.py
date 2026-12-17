@@ -35,7 +35,7 @@ _SURFACE_CALL = re.compile(r"(?<![\w$])defineSurface" + _G + r"*\(" + _G + "*" +
 _AS_CONST = re.compile(_G + r"*\bas\b" + _G + r"*\bconst\b")
 _GAP = re.compile(_G + "*")
 _INIT = re.compile(_G + r"*=" + _G + r"*\{")
-_DECLARED = re.compile(r"\b(?:const|let|var)" + _G + r"+[A-Za-z_$][\w$]*" + _G + r"*=" + _G + r"*$")
+_DECLARED = re.compile(r"\b(?:const|let|var)" + _G + r"+([A-Za-z_$][\w$]*)" + _G + r"*=" + _G + r"*$")
 _GOES_ON = re.compile(r"[.(\[`+\-*/%<>=&|^?:,!~]|(?:in|instanceof|as|satisfies)\b")
 _COMPUTED_KEY = re.compile(r"\[" + _G + r"*(['\"])((?:\\.|(?!\1)[^\\\n])+)\1" + _G + r"*\]" + _G + r"*[:(]")
 _SPREAD_END = re.compile(_G + r"*[,}]")
@@ -357,12 +357,22 @@ def _code_before(text: str, at: int, width: int = 20) -> str:
     return text[max(0, k - width):k]
 
 
-def _declared_object(text: str, name: str, is_code: "Callable[[int], bool]", pairs: list) -> int:
+def _declared_object(text: str, name: str, is_code: "Callable[[int], bool]", pairs: list,
+                     decls: Optional[dict] = None) -> int:
     """The offset of the "{" of `name`'s object when the file uses `name` only to declare it once, as a
     top-level `const|let|var name = {...}` whose whole initializer is that literal, and to register
     or spread it; else -1. Any other use (a second binding, a parameter, a reassignment, a mutation,
     `{...}.x`) leaves a static read unable to tell which object a reference means, so its keys are
     never guessed."""
+    decls = {} if decls is None else decls
+    if name not in decls:
+        decls[name] = 0  # in progress: a cycle of spreads is left to the caller's self-spread check
+        decls[name] = _declared_object_once(text, name, is_code, pairs, decls)
+    return decls[name]
+
+
+def _declared_object_once(text: str, name: str, is_code: "Callable[[int], bool]", pairs: list,
+                          decls: dict) -> int:
     refs = {call.start(4) for call in _surface_calls(text) if call.group(4) == name}
     holes, found = _lexed(text)[1], -1
     for use in re.finditer(rf"(?<![\w$]){re.escape(name)}(?![\w$])", text):
@@ -372,7 +382,7 @@ def _declared_object(text: str, name: str, is_code: "Callable[[int], bool]", pai
         if (not is_code(at) and not in_hole) or at in refs:
             continue
         if before.endswith("..."):
-            if _SPREAD_END.match(text, use.end()) and _spread_in_literal(text, at, pairs):
+            if _SPREAD_END.match(text, use.end()) and _spread_in_literal(text, at, pairs, is_code, decls):
                 continue
             return -1  # a rest binding, `f(...cases)` or a nested spread: not a plain copy of the object
         if before.endswith("."):  # another object's property
@@ -397,7 +407,7 @@ def _whole_literal(text: str, close: int, argument: bool) -> bool:
     return k == len(text) or text[k] in ";," or ("\n" in gap.group() and not _GOES_ON.match(text, k))
 
 
-def _spread_in_literal(text: str, at: int, pairs: list) -> bool:
+def _spread_in_literal(text: str, at: int, pairs: list, is_code: "Callable[[int], bool]", decls: dict) -> bool:
     """Whether the `...name` at text[at] sits directly in a defineSurface('s', {...}) object or a top-level
     `const|let|var x = {...}` one, where it can only copy the object, never bind a new name."""
     around = [(o, c) for o, c in pairs if o < at < c]
@@ -409,8 +419,10 @@ def _spread_in_literal(text: str, at: int, pairs: list) -> bool:
     if any(call.start(3) == o for call in _surface_calls(text) if call.group(3)):
         return _whole_literal(text, c, argument=True)
     # `{ ...cases } = x` is a destructuring that assigns cases: the literal must end the initializer
-    return (len(around) == 1 and bool(_DECLARED.search(text, max(0, o - 400), o))
-            and _whole_literal(text, c, argument=False))
+    copy = _DECLARED.search(text, max(0, o - 400), o)
+    # a copy shares each scenario's object, so it too may only be registered or spread
+    return (len(around) == 1 and bool(copy) and _whole_literal(text, c, argument=False)
+            and _declared_object(text, copy.group(1), is_code, pairs, decls) >= 0)
 
 
 def _named_object_keys(text: str, name: str, is_code: "Callable[[int], bool]", pairs: list,

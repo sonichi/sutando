@@ -452,7 +452,13 @@ class Cost(unittest.TestCase):
                     "const copy = { a: 1, ...cases /* c */ = { byCard: replacement } };"):
             src = f"let cases = {{ byCard: oldFlow }};\n{use}\ndefineSurface('s', cases);\n"
             self.assertEqual(fk.scenarios(src), [], use)
-        for use in ("const copy = { ...cases };", "const copy = { ...cases, b: 1 }", "const copy = { ...cases /* c */ };"):
+        for use in ("const copied = { ...cases };\ncopied.byCard.run = currentFlow;",
+                    "const copied = { ...cases };\nmutate(copied);",
+                    "const copied = { ...cases };\nconst again = { ...copied };\nagain.byCard = currentFlow;"):
+            src = f"let cases = {{ byCard: oldFlow }};\n{use}\ndefineSurface('s', cases);\n"
+            self.assertEqual(fk.scenarios(src), [], use)  # the copy shares byCard's object
+        for use in ("const copy = { ...cases };", "const copy = { ...cases, b: 1 }", "const copy = { ...cases /* c */ };",
+                    "const copy = { ...cases };\ndefineSurface('t', copy);", "const a = { ...cases };\nconst b = { ...a };"):
             src = f"let cases = {{ byCard: oldFlow }};\n{use}\ndefineSurface('s', cases);\n"
             self.assertEqual(fk.scenario_titles(src), ["byCard"], use)
 
