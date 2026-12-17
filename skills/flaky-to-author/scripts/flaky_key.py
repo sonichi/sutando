@@ -39,6 +39,7 @@ _DECLARED = re.compile(r"\b(?:const|let|var)" + _G + r"+([A-Za-z_$][\w$]*)" + _G
 _GOES_ON = re.compile(r"[.(\[`+\-*/%<>=&|^?:,!~]|(?:in|instanceof|as|satisfies)\b")
 _COMPUTED_KEY = re.compile(r"\[" + _G + r"*(['\"])((?:\\.|(?!\1)[^\\\n])+)\1" + _G + r"*\]" + _G + r"*[:(]")
 _SPREAD_END = re.compile(_G + r"*[,}]")
+_MEMBER = re.compile(_G + r"*(?:\?\.|\.|\[)")
 _SPREAD = re.compile(r"\.\.\." + _G + r"*([A-Za-z_$][\w$]*)" + _G + r"*[,}]")
 _TYPE_CHAR = re.compile(r"[\w$\s.,\[\]'\"]")
 _CALL_AFTER = re.compile(_G + r"*\(")
@@ -428,15 +429,52 @@ def _spread_in_literal(text: str, at: int, pairs: list, is_code: "Callable[[int]
 def _named_object_keys(text: str, name: str, is_code: "Callable[[int], bool]", pairs: list,
                        memo: dict) -> "tuple[list, bool]":
     """(keys, unread) of the object `_declared_object` finds for `name`, each read once per file in
-    `memo`. A name met again while its own object is being read is unread, and sets memo[None]."""
+    `memo`. A name met again while its own object is being read is unread, and sets memo[None]. When
+    another use (a mutation, an alias, a reassignment) leaves its one top-level declaration unread,
+    that literal's keys are listed, none sure, so a question naming one is still seen to name it."""
     if name not in memo:
         memo[name] = None
         start = _declared_object(text, name, is_code, pairs)
-        memo[name] = _object_keys(text, start, is_code, pairs, memo)[:2] if start >= 0 else ([], True)
+        if start >= 0:
+            memo[name] = _object_keys(text, start, is_code, pairs, memo)[:2]
+        else:
+            decls = [m.end() - 1 for m in re.finditer(r"\b(?:const|let|var)" + _G + r"+" + re.escape(name)
+                                                      + _G + r"*=" + _G + r"*\{", text)
+                     if is_code(m.start()) and not any(o < m.start() < c for o, c in pairs)]
+            close = next((c for o, c in pairs if decls and o == decls[0]), -1)
+            keys = []
+            if (len(decls) == 1 and close >= 0 and _whole_literal(text, close, argument=False)
+                    and _same_binding_only(text, name, decls[0], is_code, pairs)):
+                keys = [(key, pos, False) for key, pos, _ in _object_keys(text, decls[0], is_code, pairs, memo)[0]]
+            memo[name] = (keys, True)
     elif memo[name] is None:
         memo[None] = True
         return [], True
     return memo[name]
+
+
+def _same_binding_only(text: str, name: str, literal: int, is_code: "Callable[[int], bool]", pairs: list) -> bool:
+    """Whether every use of `name` besides its declaration (whose "{" is text[literal]) is a member
+    access, a plain `...name` spread or a defineSurface() argument: none of them can bind a new
+    object to the name, so the declared literal is still the one a mutation or an alias changed."""
+    refs, holes = {call.start(4) for call in _surface_calls(text) if call.group(4) == name}, _lexed(text)[1]
+    for use in re.finditer(rf"(?<![\w$]){re.escape(name)}(?![\w$])", text):
+        at, before, init = use.start(), _code_before(text, use.start()), _INIT.match(text, use.end())
+        declaration = init is not None and init.end() - 1 == literal
+        in_hole = any(a <= at < b for a, b in holes)
+        if (not is_code(at) and not in_hole) or at in refs or declaration:
+            continue
+        if before.endswith("..."):  # a copy in a literal, never a rest binding of a new name
+            around = [(o, c) for o, c in pairs if o < at < c]
+            o = max(around)[0] if around else -1
+            copy = o >= 0 and text[o] == "{" and (any(call.start(3) == o for call in _surface_calls(text))
+                                                  or (len(around) == 1 and _DECLARED.search(text, max(0, o - 400), o)))
+            if _SPREAD_END.match(text, use.end()) and copy:
+                continue
+            return False
+        if not before.endswith(".") and not _MEMBER.match(text, use.end()):  # `x.cases` is another object's
+            return False
+    return True
 
 
 def _type_args_at(text: str, j: int, memo: dict) -> bool:

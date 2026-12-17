@@ -196,15 +196,11 @@ class Titles(unittest.TestCase):
             "destructured": ("const cases = { phantom: run };\nfunction f(mod) {\n  const { cases } = mod;\n"
                              "  defineSurface('s', cases);\n}\n"),
             "reassigned": "let cases = { byCard: old };\ncases = { byCard: cur };\ndefineSurface('s', cases);\n",
-            "mutated": "const cases = { a: run };\ncases.b = run;\ndefineSurface('s', cases);\n",
             "typed parameter": ("const cases = { phantom: run };\nfunction register(cases: Cases): void {\n"
                                 "  defineSurface('s', cases);\n}\n"),
             "typed arrow": "const cases = { phantom: run };\nconst f = (cases: Cases): void => defineSurface('s', cases);\n",
             "out of scope": "function h() {\n  const cases = { phantom: run };\n}\ndefineSurface('s', cases);\n",
             "read in a condition": "const cases = { k: run };\nif (cases) {\n  defineSurface('s', cases);\n}\n",
-            "mutated in a template": ("const cases = { k: old };\nconst msg = `${cases.k = replacement}`;\n"
-                                      "defineSurface('s', cases);\n"),
-            "mutated in JSX": "const cases = { k: old };\nconst el = <a>{cases.k = replacement}</a>;\ndefineSurface('s', cases);\n",
             "rest parameter": ("const cases = { byCard: oldFlow };\nfunction register({...cases}) {\n"
                                "  defineSurface('s', cases);\n}\n"),
             "rest array parameter": "const cases = { k: run };\nfunction f(...cases) {\n  defineSurface('s', cases);\n}\n",
@@ -213,6 +209,15 @@ class Titles(unittest.TestCase):
         }
         for label, src in ambiguous.items():
             self.assertEqual(fk.scenario_titles(src), [], label)
+        mutated = {  # the same binding changed: its declared keys stay listed, none sure
+            "a member": ("const cases = { a: run };\ncases.b = run;\ndefineSurface('s', cases);\n", "a"),
+            "in a template": ("const cases = { k: old };\nconst msg = `${cases.k = replacement}`;\n"
+                              "defineSurface('s', cases);\n", "k"),
+            "in JSX": ("const cases = { k: old };\nconst el = <a>{cases.k = replacement}</a>;\n"
+                       "defineSurface('s', cases);\n", "k"),
+        }
+        for label, (src, key) in mutated.items():
+            self.assertEqual(fk.scenarios(src), [(key, 0, "unsure-key")], label)
 
     def test_a_regex_after_a_comment_or_a_condition_with_a_quoted_paren(self):
         for body in ("return /* hi */ /[}]/.test(x);", 'if (s === ")") /[}]/.test(y);',
@@ -344,7 +349,7 @@ class Titles(unittest.TestCase):
                        "let i = of / 2, j = (cases.byCard = replacement, /foo/.exec('bar')); ;"):
             src = (f"const cases = {{ byCard: old }};\nlet of = 10;\nfor ({header}) {{}}\n"
                    "defineSurface('s', cases);\n")
-            self.assertEqual(fk.scenarios(src), [], header)  # the mutation is seen, as with `cases.byCard = x;`
+            self.assertEqual(fk.scenarios(src), [("byCard", 0, "unsure-key")], header)  # the mutation is seen
             self.assertEqual(fk.scenarios(src.replace("cases.byCard", "other")), [("byCard", 0, "key")], header)
         for loop in ("for (const of of /[}]/.exec(s)) go(of);", "for ([a, b] of /[}]/.exec(s)) go(a);",
                      "for (x of /[}]/.exec(s)) go(x);", "for (obj.item of /[}]/.exec(s)) go(obj);",
@@ -387,7 +392,7 @@ class Titles(unittest.TestCase):
         mutated = ("const cases = { byCard: old };\nclass C {\n  #return = 1;\n  f() {\n"
                    "    const x = this.#return / 2; cases.byCard = replacement; /foo/.test(x);\n  }\n}\n"
                    "defineSurface('s', cases);\n")
-        self.assertEqual(fk.scenarios(mutated), [])  # `cases` is reassigned, so its keys are never guessed
+        self.assertEqual(fk.scenarios(mutated), [("byCard", 0, "unsure-key")])  # `cases` is changed: none sure
         inline = "class Page {\n  #return = 1;\n  cases = defineSurface('s', { a: () => this.#return / 2, b: /x/ });\n}\n"
         self.assertEqual(fk.scenarios(inline), [("a", 2, "key"), ("b", 2, "key")])
 
@@ -451,12 +456,12 @@ class Cost(unittest.TestCase):
                     "const copy = { ...cases } = replacement;", "const copy = { ...cases }\n  = replacement;",
                     "const copy = { a: 1, ...cases /* c */ = { byCard: replacement } };"):
             src = f"let cases = {{ byCard: oldFlow }};\n{use}\ndefineSurface('s', cases);\n"
-            self.assertEqual(fk.scenarios(src), [], use)
+            self.assertEqual([k for k in fk.scenarios(src) if k[2] == "key"], [], use)
         for use in ("const copied = { ...cases };\ncopied.byCard.run = currentFlow;",
                     "const copied = { ...cases };\nmutate(copied);",
                     "const copied = { ...cases };\nconst again = { ...copied };\nagain.byCard = currentFlow;"):
             src = f"let cases = {{ byCard: oldFlow }};\n{use}\ndefineSurface('s', cases);\n"
-            self.assertEqual(fk.scenarios(src), [], use)  # the copy shares byCard's object
+            self.assertEqual(fk.scenarios(src), [("byCard", 0, "unsure-key")], use)  # the copy shares byCard's object
         for use in ("const copy = { ...cases };", "const copy = { ...cases, b: 1 }", "const copy = { ...cases /* c */ };",
                     "const copy = { ...cases };\ndefineSurface('t', copy);", "const a = { ...cases };\nconst b = { ...a };"):
             src = f"let cases = {{ byCard: oldFlow }};\n{use}\ndefineSurface('s', cases);\n"

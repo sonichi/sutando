@@ -247,6 +247,16 @@ class Gate(unittest.TestCase):
         self.assertEqual(rc, 3)
         self.assertIn("it names byCard in acceptance/pay/page.jsx, which no flaky line covers", err)
 
+    def test_a_key_of_a_changed_named_object_still_needs_its_own_tracker(self):
+        page = ("const cases = { byCard: oldFlow, byInvoice: run };\ncases.byCard = replacement;\n"
+                "defineSurface('pay', cases);\n")
+        files = {"repos/o/r/contents/acceptance/pay/page.jsx": page}
+        cite = "flaky: o/r#12 acceptance/pay/page.jsx::byInvoice"
+        rc, err, _ = run([f"The flaky byCard scenario fails too. Skip both?\n{cite}"],
+                         issues={I12: tracker(key=("o/r", "acceptance/pay/page.jsx", "byInvoice"))}, files=files)
+        self.assertEqual(rc, 3)
+        self.assertIn("it names byCard in acceptance/pay/page.jsx, which no flaky line covers", err)
+
     def test_an_unreadable_cited_file_is_refused(self):
         rc, err, _ = run([NAMED], issues={I12: tracker()}, files={"other": ""})
         self.assertEqual(rc, 3)
