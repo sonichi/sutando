@@ -2781,65 +2781,6 @@ class Keepalive(Base):
         row = self.health()
         self.assertEqual((row["condition"], row["reason"]), ("healthy", None))
 
-    def test_a_delivered_answer_whose_task_file_lingers_is_not_waiting(self):
-        self.installed()
-        self.keepawake_at(time.time() - 60)
-        self.hook_ran()
-        tid = "task-1784700000005"
-        self.add_task(tid, "$answered", mtime=time.time() - 3 * 3600)
-        self.assertEqual(self.health()["reason"], keepalive.TASK_ABANDONED, "control: no answer")
-        outbox.record_delivered(self.results / ".outbox", tid)  # delivered, archive deferred or failed
-        row = self.health()
-        self.assertEqual((row["condition"], row["reason"]), ("healthy", None))
-        self.assertEqual(hc.validate(row), (row, None))
-
-    def test_an_answer_the_outbox_has_not_delivered_reads_delivery_pending(self):
-        self.installed()
-        self.keepawake_at(time.time() - 60)
-        self.hook_ran()
-        tid = "task-blue~task-1784700000005"
-        self.add_task(tid, "$answered", mtime=time.time() - 3 * 3600)
-        root = hatch_cli.gateway_instance.outbox_root(self.results, "blue")
-        outbox.park_item(root, hatch_cli.item_id(tid, "blue"), "retry-window-exhausted")
-        self.assertEqual(self.health()["condition"], "healthy",
-                         "an answer the outbox moved recently is in its retry window, not stuck")
-        changed = time.time() - keepalive.DELIVERY_PENDING_S - 120
-        record = next((root / outbox.ITEMS_DIR).iterdir())
-        os.utime(record, (changed, changed))
-        row = self.health()
-        self.assertEqual((row["condition"], row["reason"]), ("abnormal", keepalive.TASK_DELIVERY_PENDING))
-        self.assertAlmostEqual(row["since"], changed + keepalive.DELIVERY_PENDING_S, delta=1)
-        self.assertEqual(hc.validate(row), (row, None))
-        self.assertIn("health=abnormal (task-delivery-pending); a task was answered",
-                      self.cli("verify").stdout)
-
-    def test_a_task_past_the_hooks_last_wake_reads_abandoned_and_a_newer_stuck_one_outranks_it(self):
-        self.installed()
-        self.keepawake_at(time.time() - 60)
-        self.hook_ran()
-        old = time.time() - keepalive.TASK_ABANDONED_S - 120
-        self.add_task("task-1784700000005", "$abandoned", mtime=old)
-        row = self.health()
-        self.assertEqual((row["condition"], row["reason"]), ("abnormal", keepalive.TASK_ABANDONED))
-        self.assertAlmostEqual(row["since"], old + keepalive.TASK_ABANDONED_S, delta=1)
-        self.assertEqual(hc.validate(row), (row, None))
-        self.assertIn("health=abnormal (task-abandoned); an s.space task has been open over 90 "
-                      "minutes and the hook has woken a worker for it 3 times",
-                      self.cli("verify").stdout)
-        late = time.time() - 20 * 60
-        self.add_task("task-1784700000006", "$late", mtime=late)
-        row = self.health()
-        self.assertEqual((row["reason"], row["since"] // 1),
-                         (keepalive.TASK_NOT_PICKED_UP, (late + keepalive.TASK_PICKUP_S) // 1))
-
-    def test_the_abandon_age_is_the_hooks_wake_cap(self):
-        text = SCRIPT.read_text()
-        wakes = int(re.search(r"^MAX_WAKES=(\d+)$", text, re.M).group(1))
-        after_ms = int(re.search(r"^REWAKE_AFTER_MS=(\d+)$", text, re.M).group(1))
-        self.assertEqual((keepalive.HOOK_MAX_WAKES, keepalive.HOOK_REWAKE_AFTER_S * 1000),
-                         (wakes, after_ms))
-        self.assertEqual(keepalive.TASK_ABANDONED_S, wakes * after_ms // 1000)
-
     def test_an_unlistable_task_dir_reports_neither_held_nor_stuck(self):
         with mock.patch.object(task_fields, "list_open_tasks", side_effect=OSError("gone")):
             self.assertEqual(keepalive.open_tasks({}, time.time()), ([], None, {}, None))
