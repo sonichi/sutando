@@ -582,6 +582,10 @@ class Wedged(ha.Base):
         overlaps, got = [], False
         while stopper.is_alive():
             alive = not self.exiting.exists()     # written by the holder only as it exits
+            if not alive:
+                # Probing now could hold the lock as keepalive re-checks it and read as a new holder.
+                time.sleep(0.05)
+                continue
             state = hook_fetch.bridge_state(self.cfg)
             got = m._acquire_singleton()
             if alive and (got or state == hook_fetch.NONE):
