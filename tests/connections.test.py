@@ -733,6 +733,20 @@ class Primary(Base):
         C.record_path(self.ws).write_text("{broken")
         self.assertEqual([C.owns_unaddressed(i, self.ws) for i in ("", "beta")], [True, False], "unreadable: legacy")
 
+    def test_an_unnamed_primary_owns_unaddressed_under_its_launch_key_alias(self):
+        C.import_from_env({"REMOTE_TASK_TOKEN": TOKEN_A}, workspace=self.ws, vault=self.vault)
+        self.assertEqual([C.owns_unaddressed(i, self.ws) for i in ("", "s_dspace")], [True, False], "no alias: as before")
+        rec = json.loads(C.record_path(self.ws).read_text())
+        self.assertEqual((rec["connections"][0]["instance"], rec["connections"][0]["primary"]), ("", True))
+        rec["connections"][0]["launch_keys"] = ["AG2_REMOTE_TOKEN_S_DSPACE"]
+        C.record_path(self.ws).write_text(json.dumps(rec))
+        self.assertEqual([C.owns_unaddressed(i, self.ws) for i in ("s_dspace", "", "other")], [True, True, False],
+                         "the primary's bridge running under its launch-key alias owns them")
+        self.add(TOKEN_B, fetch=agents("@s:beta-fixture.net"))
+        C.set_primary("beta-fixture-net", workspace=self.ws)
+        self.assertEqual([C.owns_unaddressed(i, self.ws) for i in ("beta-fixture-net", "s_dspace", "")],
+                         [True, False, False], "a named primary claims only its own")
+
     def test_unaddressed_go_to_a_lane_with_an_owner_dm(self):
         """A designated lane with no owner DM can only hold unaddressed owner messages: they go to a
         lane that has one, and back once the designated lane has one again."""

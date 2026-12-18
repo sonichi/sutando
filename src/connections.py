@@ -1578,9 +1578,7 @@ def owns_unaddressed(instance: str, workspace: Optional[Path] = None) -> bool:
     owner, _from = unaddressed_owner(workspace)
     if owner is None:
         return not instance
-    if not owner["instance"]:
-        return not instance
-    return bool(instance) and instance in [owner["instance"]] + alias_instances(owner)
+    return instance in [str(owner["instance"])] + alias_instances(owner)
 
 
 def _owner_dm_as(row: Mapping[str, object], inst: str, workspace: Optional[Path]) -> str:
