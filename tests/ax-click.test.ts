@@ -87,23 +87,39 @@ describe('what the tool acts on', () => {
 		assert.equal(gate('AXRow', 'Downloads', SIDEBAR), '');
 	});
 
-	it('leaves every button, link, checkbox, tab and menu item to the user, whatever its label', () => {
+	it('does not act on an ordinary button, link, checkbox, tab or menu item, whatever its label', () => {
 		for (const role of ['AXButton', 'AXLink', 'AXCheckBox', 'AXRadioButton', 'AXTab', 'AXMenuItem', 'AXMenuBarItem', 'AXPopUpButton', 'AXDisclosureTriangle']) {
-			for (const label of ['Back', 'Reload', 'Search', 'OK', 'Cancel', 'Send', 'File']) {
+			for (const label of ['Back', 'Reload', 'Search', 'OK', 'File']) {
 				assert.equal(gate(role, label, TOOLBAR), 'not_navigation', `${role} ${label}`);
 			}
 		}
-		assert.equal(gate('AXButton', 'OK', DIALOG), 'not_navigation');
 	});
 
-	it('leaves a row that is not in an outline, such as a table of messages', () => {
+	it('does not act on a row that is not in an outline, such as a table of messages', () => {
 		assert.equal(gate('AXRow', 'Inbox', MESSAGES), 'not_navigation');
 	});
 
-	it('still runs the second check on a row it could select', () => {
-		assert.equal(gate('AXRow', 'Delete account', SIDEBAR), 'commit_label');
+	it('marks a committing control as protected, whatever kind of control it is', () => {
+		for (const role of ['AXButton', 'AXLink', 'AXMenuItem', 'AXCheckBox', 'AXRow']) {
+			assert.equal(gate(role, 'Send', TOOLBAR), 'commit_label', role);
+			assert.equal(gate(role, 'Delete account', SIDEBAR), 'commit_label', role);
+		}
+	});
+
+	it('marks every control in a dialog as protected, except a way out', () => {
+		for (const label of ['OK', 'Yes', 'Continue', 'Replace', "Don't Save"]) assert.equal(gate('AXButton', label, DIALOG), 'in_dialog', label);
 		assert.equal(gate('AXRow', 'Downloads', DIALOG_SIDEBAR), 'in_dialog');
+		assert.equal(gate('AXButton', 'Cancel', DIALOG), 'not_navigation', 'a way out is ordinary, not protected');
 		assert.equal(gate('AXRow', 'Cancel', DIALOG_SIDEBAR), '');
+		assert.equal(gate('AXButton', 'Cancel Subscription', DIALOG), 'in_dialog');
+	});
+
+	it('keeps protected apart from ordinary: only protected is final for the assistant', () => {
+		const at = AX_CLICK_JXA.indexOf("if (why === 'not_navigation') return done('not_navigation');");
+		assert.ok(at > 0 && AX_CLICK_JXA.indexOf("return done('user_must_press')") > at);
+		const tool = TOOLS.slice(TOOLS.indexOf("name: 'click_control'"), TOOLS.indexOf('// --- Point at'));
+		assert.ok(/user_must_press means the control is protected[\s\S]*That is final: do NOT press it with click, press_key or any/.test(tool.replace(/' \+\n\t\t'/g, '')));
+		assert.ok(!/user_must_press[^.]*fall back/.test(tool.replace(/' \+\n\t\t'/g, '')));
 	});
 
 	it('takes no argument that could override it', () => {
@@ -123,6 +139,7 @@ describe('lookup script', () => {
 		const guard = AX_CLICK_JXA.indexOf('var why = pressGate(role, hit.label, ancestors, commitSource, wayOutSource)');
 		assert.ok(guard > 0, 'the guard must exist');
 		assert.ok(AX_CLICK_JXA.indexOf("return done('user_must_press')") > guard);
+		assert.ok(AX_CLICK_JXA.indexOf("return done('not_navigation')") > guard);
 		for (const act of ["$('AXSelectedRows')", "$('AXFocused')"]) {
 			assert.ok(AX_CLICK_JXA.indexOf(act) > guard, `${act} must come after the guard`);
 		}

@@ -18,7 +18,8 @@ export function isCommitLabel(label: string): boolean {
 /** The only row labels this tool selects inside a sheet, dialog or alert. */
 export const WAY_OUT_LABEL_SOURCE = "^(cancel|close|don['\u2019]t allow|not now|dismiss|back|go back)$";
 
-/** Why this tool leaves a control to the user, or '' when it may act. Nothing overrides it.
+/** Why this tool does not act on a control, or '' when it may. Nothing overrides it.
+ *  'commit_label' and 'in_dialog' mark a protected control; 'not_navigation' an ordinary one it skips.
  *  It acts only on what is navigation by structure: a text field (focus) and a row of an outline,
  *  such as a sidebar (select). A role or a label alone never earns a press.
  *  Self-contained on purpose: its source is placed in the lookup script, so both run the same code. */
@@ -31,15 +32,17 @@ export function pressGate(role: string, label: string, ancestors: Array<{ role?:
 		if (a.role === 'AXOutline') inOutline = true;
 		if (a.role === 'AXSheet' || a.subrole === 'AXDialog' || a.subrole === 'AXSystemDialog') inDialog = true;
 	}
-	if (role !== 'AXRow' || !inOutline) return 'not_navigation';
-	if (new RegExp(wayOutSource, 'i').test(String(label).trim())) return '';
-	if (new RegExp(commitSource, 'i').test(label)) return 'commit_label';
-	return inDialog ? 'in_dialog' : '';
+	// Protected first, whatever the control is: these are never to be reached another way either.
+	if (!new RegExp(wayOutSource, 'i').test(String(label).trim())) {
+		if (new RegExp(commitSource, 'i').test(label)) return 'commit_label';
+		if (inDialog) return 'in_dialog';
+	}
+	return role === 'AXRow' && inOutline ? '' : 'not_navigation';
 }
 
 export type AxClickStatus =
 	| 'focused' | 'selected' | 'found'
-	| 'user_must_press' | 'ambiguous' | 'not_found' | 'disabled'
+	| 'user_must_press' | 'not_navigation' | 'ambiguous' | 'not_found' | 'disabled'
 	| 'not_clickable' | 'no_window' | 'not_trusted' | 'failed';
 
 export interface AxClickResult {
@@ -52,8 +55,8 @@ export interface AxClickResult {
 	matches?: number;
 	/** True when the window was too large to rule out a second control with that name. */
 	incomplete?: boolean;
-	/** Why the tool left the control to the user. */
-	reason?: 'not_navigation' | 'commit_label' | 'in_dialog';
+	/** Why a control is protected: only the user may press it, by any route. */
+	reason?: 'commit_label' | 'in_dialog';
 	scanned?: number;
 	ms?: number;
 	error?: string;
@@ -201,6 +204,7 @@ function run(argv) {
 	var ancestors = [];
 	for (var at = target; at; at = at.parent) ancestors.push({ role: text(at.el, 'AXRole'), subrole: text(at.el, 'AXSubrole') });
 	var why = pressGate(role, hit.label, ancestors, commitSource, wayOutSource);
+	if (why === 'not_navigation') return done('not_navigation');
 	if (why) { base.reason = why; return done('user_must_press'); }
 	var yes = $.NSNumber.numberWithBool(true);
 	var err;
