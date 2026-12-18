@@ -116,7 +116,7 @@ class _Harness(unittest.TestCase):
 
         def fake_facts(repo, num):
             self.probed.append((repo, str(num)))
-            return {"base": "main", "author": "someone", "files": ["a.py"]}
+            return {"base": "main", "author": "someone", "files": ["a.py"], "head": "b" * 40}
 
         argv = ["notify_reviewers.py", "--reviewers", "alpha,beta", "--message", body]
         if not codeowner:
