@@ -939,5 +939,218 @@ class CoreEntries(_Room):
         self.assertTrue(room_db.ack_click(self.ws, self.ask_id, c["token"])[0])
 
 
+class StatusForAnyAgent(_Room):
+    """`status <ask-id>`: any reader on the host reads the row and the card, archive included."""
+
+    def status(self, ident, *extra):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = reader.main(["status", ident, "--workspace", str(self.ws), "--store-adapter", ADAPTER, *extra])
+        return rc, buf.getvalue()
+
+    def test_another_process_confirms_the_tap(self):
+        click(self.m, self.card, "approve")
+        [c] = self.run_clicks()
+        self.assertTrue(room_db.ack_click(self.ws, self.ask_id, c["token"], self.m)[0])
+        self.assertTrue(self.m.store.archive(self.card))
+        r = subprocess.run([sys.executable, str(REPO / "src" / "pending_questions_reader.py"), "status",
+                            self.ask_id, "--workspace", str(self.ws), "--store-adapter", ADAPTER],
+                           env=self.env, capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr[-1500:])
+        self.assertIn("chose approve 'Approve'", r.stdout)
+
+    def test_a_digest_row_key_takes_this_hosts_suffix(self):
+        got = room_db.row_state(self.ws, "qh-" + "0" * 64, manager=self.m)
+        self.assertEqual((got["row"], got["card"], got["row_error"]), (None, None, None))
+        self.assertEqual(reader.status_exit(got), 1)
+
+    def test_an_unreachable_room_still_reads_the_card(self):
+        with mock.patch.object(room_db, "room_store", return_value=(None, "no room")):
+            got = room_db.row_state(self.ws, self.ask_id, manager=self.m)
+        self.assertEqual(got["row_error"], "room database not used (no room)")
+        self.assertIn("row: not read (room database not used (no room))", "\n".join(reader.status_lines(got)))
+        self.assertEqual(reader.status_exit(got), 3, "the card is found")
+        broken = mock.MagicMock(host="h", row_key=mock.Mock(side_effect=OSError("down")))
+        with mock.patch.object(room_db, "room_store", return_value=(broken, "r")):
+            got = room_db.row_state(self.ws, self.ask_id, manager=self.m)
+        self.assertEqual(got["row_error"], "OSError: down")
+
+    def _owner_sets(self, cells):
+        self.store.client.set_cells(room_db.DB_SCHEMA, self.store.row_key(self.ask_id), cells)
+
+    def direct(self, ident):
+        """In this process, so a patch on room_db applies (the CLI loads its own adapter copy)."""
+        got = room_db.row_state(self.ws, ident, manager=self.m)
+        return reader.status_exit(got), "\n".join(reader.status_lines(got))
+
+    def test_a_tap_after_the_owner_resolved_is_never_0(self):
+        self._owner_sets({"status": "resolved"})
+        click(self.m, self.card, "approve")
+        rc, out = self.status(self.ask_id)
+        self.assertEqual(rc, 4, out)
+        self.assertIn("the owner set Resolved", out)
+        [c] = self.run_clicks()
+        self.assertTrue(c["stale"])
+        rc, out = self.status(self.ask_id)
+        self.assertEqual(rc, 4, out)
+        self.assertIn("its card was cancelled", out)
+
+    def test_an_outage_or_a_tap_no_clicks_pass_has_closed_is_not_verified(self):
+        click(self.m, self.card, "approve")
+        rc, out = self.status(self.ask_id)
+        self.assertEqual(rc, 2, out)
+        self.assertIn("no `clicks` pass has closed its row", out)
+        with mock.patch.object(room_db, "room_store", return_value=(None, "room unreachable")):
+            rc, out = self.direct(self.ask_id)
+        self.assertEqual(rc, 2, out)
+        self.assertIn("the row cannot be read (room database not used (room unreachable))", out)
+        [c] = self.run_clicks()
+        with mock.patch.object(room_db, "room_store", return_value=(None, "room unreachable")):
+            rc, out = self.direct(self.ask_id)
+        self.assertEqual(rc, 0, "a handed claim was accepted before the outage")
+        self.assertIn("this read claims nothing", out)
+        self.assertEqual(self.m.get(self.card).subject["claim"]["token"], c["token"], "status takes no claim")
+
+    def test_an_unreadable_row_with_no_card_to_settle_it_is_not_verified(self):
+        digest = room_db.row_id("ask needs hashing")
+        self.assertTrue(digest.startswith("qh-"), digest)
+        broken = mock.MagicMock(host="h", row_key=mock.Mock(side_effect=OSError("down")),
+                                row_by_key=mock.Mock(side_effect=OSError("down")))
+        for store in ((None, "room unreachable"), (broken, "r")):
+            with mock.patch.object(room_db, "room_store", return_value=store):
+                for ident in (digest, digest + "~0123456789ab", "ask-0-0-000000"):
+                    rc, out = self.direct(ident)
+                    self.assertEqual(rc, 2, f"{ident}: {out}")
+                    self.assertIn("the row cannot be read", out)
+
+    def test_a_hashed_row_key_resolves_to_its_ask(self):
+        ask = "ask needs hashing"
+        self.store.insert_raw(ask, "Hash it?", "body")
+        card = make_card(self.m, ask)
+        click(self.m, card, "approve")
+        [c] = [x for x in self.run_clicks() if x["ask_id"] == ask]
+        key = self.store.row_key(ask)
+        self.assertTrue(key.startswith(room_db.row_id(ask) + "~"), key)
+        for ident in (ask, key, key.split("~")[0]):
+            got = room_db.row_state(self.ws, ident, manager=self.m)
+            self.assertEqual((got["ask_id"], got["verdict"], got["card"]["hitl_id"]), (ask, "accepted", card), ident)
+
+    def test_a_usage_error_exits_64_not_2(self):
+        for argv in (["status"], ["status", "a", "--bogus"], ["ack", "a"]):
+            with contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit) as ex:
+                reader.main([*argv, "--workspace", str(self.ws), "--store-adapter", ADAPTER])
+            self.assertEqual(ex.exception.code, reader.EXIT_USAGE, err.getvalue())
+            self.assertIn("error:", err.getvalue())
+
+    def test_a_row_closed_by_this_claim_whose_handoff_was_never_saved_is_accepted(self):
+        click(self.m, self.card, "approve")
+        cards.stamp_claim(self.m, self.card, {"token": "t1", "state": cards.CLAIMING})
+        self.store.close(self.ask_id, "Answered", require_open=True, token="t1")
+        self.assertEqual(self.status(self.ask_id)[0], 0)
+        cards.stamp_claim(self.m, self.card, {"token": "t2", "state": cards.CLAIMING})
+        rc, out = self.status(self.ask_id)
+        self.assertEqual(rc, 4, "another claim's close")
+        with mock.patch.object(room_db, "refused_click", return_value=(cards.DEFERRED, "x")):
+            self.assertEqual(self.direct(self.ask_id)[0], 2)
+
+    def test_a_row_naming_another_ask_is_refused(self):
+        key = self.store.row_key(self.ask_id)
+        self._owner_sets({"ask_id": "ask-1-1-other"})
+        for ident in (self.ask_id, key):
+            rc, out = self.status(ident)
+            self.assertEqual(rc, 4, out)
+            self.assertIn("the row's ask id 'ask-1-1-other' is not the one queried", out)
+        digest = room_db.row_id(self.ask_id)
+        fake = mock.MagicMock(host="h", row_by_key=mock.Mock(return_value={"cells": {"ask_id": self.ask_id}}))
+        with mock.patch.object(room_db, "room_store", return_value=(fake, "r")):
+            got = room_db.row_state(self.ws, digest, manager=self.m)
+        self.assertEqual((got["ask_id"], got["verdict"], got["card"]["hitl_id"]), (self.ask_id, "open", self.card))
+
+    def test_one_unreadable_card_record_hides_no_other_question(self):
+        (self.m.store.root / "hitl_0000000000000000corrupt.json").write_text("{not json")
+        click(self.m, self.card, "approve")
+        [c] = self.run_clicks()
+        rc, out = self.status(self.ask_id)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("skipped 1 unreadable card record(s): hitl_0000000000000000corrupt", out)
+        other = room_db.ask_owner("Ship it?", urgency="durable", workspace=self.ws, host=RDBT.HOST,
+                                  store=self.store)["ask_id"]
+        rc, out = self.status(other)
+        self.assertEqual(rc, 2, out)
+        self.assertIn("an unreadable record may be its card", out)
+
+    def test_the_reader_reports_a_store_it_cannot_ask(self):
+        with mock.patch.object(reader, "_adapter", return_value=(None, "none here")):
+            got = reader.row_state(self.ws, "ask-1")
+        self.assertEqual(got, {"error": "no store: none here"})
+        self.assertEqual((reader.status_exit(got), reader.status_lines(got)), (2, ["status: not read — no store: none here"]))
+        with mock.patch.object(reader, "_adapter", return_value=(object(), "p")):
+            self.assertEqual(reader.row_state(self.ws, "ask-1"), {"error": "adapter p reads no question state"})
+        boom = mock.Mock(row_state=mock.Mock(side_effect=OSError("x")))
+        with mock.patch.object(reader, "_adapter", return_value=(boom, "p")):
+            self.assertEqual(reader.row_state(self.ws, "ask-1"), {"error": "adapter failed (OSError: x)"})
+
+    def forms(self):
+        key = self.store.row_key(self.ask_id)
+        self.assertTrue(key.startswith(f"q-{self.ask_id}~"), key)
+        return (self.ask_id, key.split("~")[0], key)
+
+    def test_an_open_card_exits_3_in_every_id_form(self):
+        for ident in self.forms():
+            rc, out = self.status(ident)
+            self.assertEqual(rc, 3, out)
+            self.assertIn("owner Status Open", out)
+            self.assertIn("click token absent", out)
+            self.assertIn(f"card {self.card} (live): pending, no action chosen", out)
+
+    def test_an_answered_archived_card_exits_0_with_its_chosen_action(self):
+        click(self.m, self.card, "option-1")
+        [c] = self.run_clicks()
+        self.assertTrue(room_db.ack_click(self.ws, self.ask_id, c["token"], self.m)[0])
+        self.assertTrue(self.m.store.archive(self.card))
+        self.assertEqual(reader.gather(self.ws, ADAPTER)["waiting"], [], "hidden from the open view")
+        for ident in self.forms():
+            rc, out = self.status(ident)
+            self.assertEqual(rc, 0, out)
+            self.assertIn("Closed Answered, reads as Answered, click token present", out)
+            self.assertIn(f"card {self.card} (archived): resolved, chose option-1 'Hold' at ", out)
+            self.assertNotIn(c["token"], out, "the token is never printed")
+        rc, out = self.status(self.ask_id, "--json")
+        got = json.loads(out)
+        self.assertEqual((rc, got["exit"], got["card"]["chosen_action"], got["card"]["label"], got["card"]["archived"]),
+                         (0, 0, "option-1", "Hold", True))
+        self.assertTrue(got["card"]["answered_at"])
+        self.assertNotIn(c["token"], out)
+
+    def test_another_hosts_row_is_read_by_its_own_key(self):
+        with mock.patch.dict("os.environ", {"SUTANDO_HOST_LABEL": "other-host"}):
+            other, _ = room_db.room_store(self.ws)
+            ask = room_db.ask_owner("Ship it?", urgency="durable", workspace=self.ws, host="other-host",
+                                    store=other)["ask_id"]
+            key = other.row_key(ask)
+        rc, out = self.status(key)
+        self.assertEqual(rc, 3, out)
+        self.assertIn(f"row {key}: owner Status Open", out)
+        rc, out = self.status(ask)
+        self.assertIn("row: none found", out, "a bare ask id reads this host's row")
+
+    def test_an_unknown_id_exits_1(self):
+        for ident in ("ask-0-0-000000", "q-ask-0-0-000000", "q-ask-0-0-000000~0123456789ab"):
+            rc, out = self.status(ident)
+            self.assertEqual(rc, 1, out)
+            self.assertIn("not found", out)
+
+    def test_verify_given_an_ask_or_row_id_points_at_status(self):
+        for ident in self.forms():
+            got = room_db.room_question_receipt(self.ws, ident)
+            self.assertEqual(got["refusals"], ["that is a row or ask id, not a room question id; use `status <ask-id>`"])
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = reader.main(["verify", "--question-id", ident, "--workspace", str(self.ws),
+                                  "--store-adapter", ADAPTER])
+            self.assertEqual(rc, 1)
+            self.assertIn("use `status <ask-id>`", buf.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()
