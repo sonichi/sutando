@@ -505,10 +505,12 @@ def same_actor_logins(login: str, roster) -> "list[str]":
 CHECK_FAILED = "code-owner check FAILED"
 
 
-def codeowner_gate(message: str, targets, roster) -> "tuple[bool, list[str]]":
-    """(ok, lines) — for every PR named in `message`, each code-owner approval still
-    missing must have, among `targets`, someone who can give it. No CODEOWNERS = no rule."""
-    refs = sorted(set(_PR_URL.findall(message or "")))
+def codeowner_gate(message: str, targets, roster, subjects=None) -> "tuple[bool, list[str]]":
+    """(ok, lines) — for every PR the ask is for (`subjects`, else every PR in `message`),
+    each code-owner approval still missing must have, among `targets`, someone who can give
+    it. No CODEOWNERS = no rule."""
+    refs = (sorted((r, str(n)) for r, n in subjects) if subjects is not None
+            else sorted(set(_PR_URL.findall(message or ""))))
     logins = [_github_login(t["name"], roster)[0] for t in targets]
     asked = {x.lower() for x in logins if x}
     lines, ok = [], True
@@ -653,23 +655,64 @@ _PR_SHORTHAND = re.compile(
     r"(?:(?P<repo>[A-Za-z0-9._-]+/[A-Za-z0-9._-]+)#|(?<![\w/#])#)(?P<num>[0-9]{2,})")
 
 
+def _repo_key(repo: str) -> str:
+    """GitHub resolves owner/repo case-insensitively, so matching here does too."""
+    return repo.lower()
+
+
 def unrecordable_pr_refs(message: str) -> list:
     """Shorthand PR references record_asks() will not log: (token, form that works).
 
     Absence is never reported — an ask need not concern a PR. Only shorthand is,
     because that is the case that reads as a PR reference and records nothing.
     """
-    pairs = set(_PR_URL.findall(message))
+    pairs = {(_repo_key(r), num) for r, num in _PR_URL.findall(message)}
     nums = {num for _, num in pairs}
     out = []
     for m in _PR_SHORTHAND.finditer(message):
         repo, num = m.group("repo"), m.group("num")
         # Pair-keyed when the repo is known: a URL to one repo must not suppress
         # another repo's same-numbered shorthand. Bare `#n` can only match a number.
-        if (repo, num) in pairs if repo is not None else num in nums:
+        if (_repo_key(repo), num) in pairs if repo is not None else num in nums:
             continue
         out.append((m.group(0), f"https://github.com/{repo or '<owner>/<repo>'}/pull/{num}"))
     return out
+
+
+def _full_pr_ref(u: str):
+    """(repo, int pr) for a full github.com/<owner>/<repo>/pull/<n> URL, else None."""
+    m = _PR_URL.search(u or "")
+    if m is None or m.group(0) != u.strip().removeprefix("https://").split("#")[0].rstrip("/"):
+        return None
+    return m.group(1), int(m.group(2))
+
+
+def ask_subjects(message: str, prs) -> "tuple[set, str]":
+    """(the PRs an ask is FOR, refusal). Only these get ledger rows: a PR linked for
+    context was not asked. `--pr` names them; else a body linking one PR is for it."""
+    # Keyed case-insensitively; each value keeps the first spelling seen, for display.
+    linked = {}
+    for r, n in _PR_URL.findall(message or ""):
+        linked.setdefault((_repo_key(r), int(n)), (r, int(n)))
+    if prs:
+        bad = [u for u in prs if _full_pr_ref(u) is None]
+        if bad:
+            return set(), f"not a full github.com/<owner>/<repo>/pull/<n> URL: {', '.join(bad)}"
+        named = {}
+        for r, n in map(_full_pr_ref, prs):
+            named.setdefault((_repo_key(r), n), (r, n))
+        unlinked = sorted(v for k, v in named.items() if k not in linked)
+        if unlinked:
+            return set(), ("--pr names a PR the body does not link: "
+                           + ", ".join(f"{r}#{n}" for r, n in unlinked))
+        return set(named.values()), ""
+    if len(linked) <= 1:
+        return set(linked.values()), ""
+    return set(), (f"the body links {len(linked)} PRs ("
+                   + ", ".join(f"{r}#{n}" for r, n in sorted(linked.values()))
+                   + "). Pass --pr <url> once for each PR this ask is FOR: a PR linked only "
+                   "for context must not be recorded as asked.")
+
 
 def ledger_path() -> Path:
     from workspace_default import resolve_workspace
@@ -677,11 +720,15 @@ def ledger_path() -> Path:
 
 
 def record_asks(message: str, reviewer: str, no_codeowner: str = "", interaction_id: str = "",
-                map_cached_at: str = "") -> int:
+                refs=None, map_cached_at: str = "") -> int:
     """Log a room ask so pr-unattended can see it. GitHub's timeline records only
     review_requested events, and the owner's rule is to ask in the room and never
-    via GitHub — so without this every correctly-routed PR reads NOBODY_EVER_ASKED."""
-    refs = {(m.group(1), int(m.group(2))) for m in _PR_URL.finditer(message)}
+    via GitHub — so without this every correctly-routed PR reads NOBODY_EVER_ASKED.
+    `refs` are the PRs the ask is for (see ask_subjects); else every PR in `message`."""
+    if refs is None:
+        refs = {(m.group(1), int(m.group(2))) for m in _PR_URL.finditer(message)}
+    # One stored identity per PR, whatever spelling the ask used: readers match on it.
+    refs = {(_repo_key(r), n) for r, n in refs}
     if not refs:
         return 0
     ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -717,12 +764,15 @@ def with_interaction_id(message: str, interaction_id: str) -> str:
     return f"{message}\n\nInteraction-Id: {interaction_id}"
 
 
-def record_interactions(message: str, target: dict, interaction_id: str, task_id: str, event_id: str) -> int:
+def record_interactions(message: str, target: dict, interaction_id: str, task_id: str, event_id: str,
+                        refs=None) -> int:
     """One correlation record per PR the ask names; the count written."""
     n, log = 0, _correlation()
     if log is None:
         return 0
-    for repo, num in sorted({(m.group(1), int(m.group(2))) for m in _PR_URL.finditer(message)}):
+    if refs is None:
+        refs = {(m.group(1), int(m.group(2))) for m in _PR_URL.finditer(message)}
+    for repo, num in sorted(refs):
         if log.record("interaction", {
                 "interaction_id": interaction_id, "object": f"{repo}#{num}", "counterpart": target["stand"],
                 "counterpart_kind": "agent", "counterpart_scope": "unknown", "room_id": target.get("room"),
@@ -766,8 +816,11 @@ def _actor_map(roster) -> dict:
             union(k, other)
     return {k: find(k) for k in parent}
 
-def _stale_repeat_ask(message: str, targets, roster, minutes: int = 30):
+def _stale_repeat_ask(message: str, targets, roster, minutes: int = 30, subjects=None):
     """(refuse, detail) — refuse re-asking the SAME non-responders after `minutes`.
+
+    With `subjects` (the PRs the ask is for), each subject is judged and a PR the
+    body links only as context is not; without, the first PR in `message` is.
 
     The owner's rule is "if they didn't get back in 30min, ask OTHERS — do NOT
     block". Re-requesting the same names is not escalation; the routing tool says
@@ -778,6 +831,12 @@ def _stale_repeat_ask(message: str, targets, roster, minutes: int = 30):
     Fails OPEN on any uncertainty — a notifier that blocks on its own bug is
     worse than one that over-notifies.
     """
+    if subjects is not None:
+        for r, n in sorted(subjects):
+            stale, why = _stale_repeat_ask(f"https://github.com/{r}/pull/{n}", targets, roster, minutes)
+            if stale:
+                return stale, why
+        return False, ""
     refs = _PR_URL.findall(message or "")
     if not refs:
         return False, ""
@@ -793,7 +852,9 @@ def _stale_repeat_ask(message: str, targets, roster, minutes: int = 30):
                 d = _j.loads(line)
             except ValueError:
                 continue
-            if str(d.get("pr")) != str(num) or d.get("repo") not in (repo, None):
+            row_repo = d.get("repo")
+            if str(d.get("pr")) != str(num) or (
+                    row_repo is not None and _repo_key(str(row_repo)) != _repo_key(repo)):
                 continue
             prior.add(d.get("reviewer"))
             ts = d.get("ts") or ""
@@ -880,6 +941,11 @@ def main() -> int:
     ap.add_argument("--kind", choices=("ask", "notice"), default="ask",
                     help="ask (default) requests review; notice tells reviewers "
                          "something about a PR without asking for anything")
+    ap.add_argument("--pr", dest="prs", action="append", default=[],
+                    help="a full github.com/<owner>/<repo>/pull/<n> URL this ask is FOR "
+                         "(repeatable). Only these are recorded; the body must link each. "
+                         "Required when the body links more than one PR, so a PR linked for "
+                         "context is never recorded as asked")
     ap.add_argument("--room", default=None,
                     help="room the conversation is actually in. When given, a reviewer whose "
                          "Stand is not a member THERE is REFUSED rather than silently notified "
@@ -901,6 +967,12 @@ def main() -> int:
             print(f"REFUSED: --task {a.task!r} is not a task id (the task file's `id:` header).", file=sys.stderr)
             return 7
     a.message = resolve_body(a.message, a.body_file)
+    subjects = set()
+    if a.kind == "ask":
+        subjects, why_subj = ask_subjects(a.message, a.prs)
+        if why_subj:
+            print(f"REFUSED: {why_subj}", file=sys.stderr)
+            return 7
     names = [n.strip() for n in a.reviewers.split(",") if n.strip()]
     # Targets, every gate and the ask's label all come from this one read.
     bound = bind_roster(a.allow_cached_map)
@@ -908,46 +980,67 @@ def main() -> int:
     # Gates run on RESOLVED targets before any send, so no partial batch notifies
     # one person; plan mode is exempt because only a real ASK can strand a PR.
     # A read-only approval looks identical in the UI and discharges nothing, so
-    # ask the repo named in the message rather than trusting a cached tier.
+    # ask each repo the ask is FOR rather than trusting a cached tier.
     if a.kind == "ask" and targets:
-        refs = _PR_URL.findall(a.message or "")
-        repo = refs[0][0] if refs else a.repo
-        if not repo and not (a.send and not a.no_repo):
+        refs = sorted(subjects)
+        # One probe per repo however it is spelled; the first spelling is kept for display.
+        by_key = {}
+        for r, _ in refs:
+            by_key.setdefault(_repo_key(r), r)
+        repos = sorted(by_key.values(), key=_repo_key) or ([a.repo] if a.repo else [])
+        if not repos and not (a.send and not a.no_repo):
             print("gate capability NOT CHECKED: the message names no "
                   "github.com/<owner>/<repo>/pull/<n> URL, so there is no repo to "
                   "ask about — an unchecked send is not a checked one",
                   file=sys.stderr)
-        if repo:
+        if repos:
             roster_now = bound.roster
-            kept = []
+            kept, can_gate = [], {}
             for t in targets:
                 login, why_login = _github_login(t["name"], roster_now)
-                can, why_cap = gate_capability(repo, login)
                 if login != t["name"]:
                     print(f"{t['name']}: probing GitHub as {login} ({why_login})",
                           file=sys.stderr)
-                if can is False:
-                    detail = (why_cap if why_cap == "not a collaborator"
-                              else f"{why_cap}-only")
-                    print(f"CANNOT GATE '{t['name']}': {detail} on {repo} — an "
-                          f"approval from this account does not count toward the "
-                          f"required approvals", file=sys.stderr)
-                    refusal_rc = max(refusal_rc, 7)
-                    continue
-                if can is None and not refs:
-                    # A typed repo whose probe cannot answer may itself be wrong; a URL's
-                    # repo was read from a real PR, so only the flag refuses here.
-                    print(f"REFUSED: --repo {repo}: gate capability {why_cap} for "
-                          f"'{t['name']}' ({login}) — a probe that cannot answer checks "
-                          "nobody. Fix the repo name, or drop --repo and pass "
-                          "--no-repo '<reason>'.",
-                          file=sys.stderr)
-                    return 7
-                if can is None:
-                    print(f"{t['name']}: gate capability {why_cap} on {repo} — "
-                          f"sending, but this is not a confirmation it can approve",
-                          file=sys.stderr)
-                kept.append(t)
+                gated = True
+                can_gate[t["name"]] = []
+                for repo in repos:
+                    can, why_cap = gate_capability(repo, login)
+                    if can is False:
+                        detail = (why_cap if why_cap == "not a collaborator"
+                                  else f"{why_cap}-only")
+                        print(f"CANNOT GATE '{t['name']}': {detail} on {repo} — an "
+                              f"approval from this account does not count toward the "
+                              f"required approvals", file=sys.stderr)
+                        refusal_rc = max(refusal_rc, 7)
+                        gated = False
+                        continue
+                    if can is None and not refs:
+                        # A typed repo whose probe cannot answer may itself be wrong; a URL's
+                        # repo was read from a real PR, so only the flag refuses here.
+                        print(f"REFUSED: --repo {repo}: gate capability {why_cap} for "
+                              f"'{t['name']}' ({login}) — a probe that cannot answer checks "
+                              "nobody. Fix the repo name, or drop --repo and pass "
+                              "--no-repo '<reason>'.",
+                              file=sys.stderr)
+                        return 7
+                    if can is None:
+                        print(f"{t['name']}: gate capability {why_cap} on {repo} — "
+                              f"sending, but this is not a confirmation it can approve",
+                              file=sys.stderr)
+                    can_gate[t["name"]].append(repo)
+                if gated:
+                    kept.append(t)
+            # A reviewer who can approve in some subject repos but not all would be
+            # dropped from every repo; say who can approve where, so the asker splits.
+            if any(0 < len(v) < len(repos) for v in can_gate.values()):
+                where = "; ".join(
+                    f"{r}: " + (", ".join(n for n, v in can_gate.items() if r in v) or "nobody asked")
+                    for r in repos)
+                print(f"REFUSED: this ask covers {len(repos)} repos, and its reviewers can "
+                      f"approve in different ones ({where}). Split it: send one ask per repo, "
+                      "with --pr for that repo's PRs and --reviewers who can approve there.",
+                      file=sys.stderr)
+                return 7
             targets = kept
     if a.send and a.kind == "ask":
         loose = unrecordable_pr_refs(a.message)
@@ -1044,7 +1137,8 @@ def main() -> int:
         return refusal_rc if refusal_rc > 0 else 5
     if a.allow_single and len(targets) < 2:
         print(f"single-reviewer ask allowed: {a.allow_single}", file=sys.stderr)
-    stale, why = _stale_repeat_ask(a.message, targets, bound.roster) if a.kind == "ask" else (False, "")
+    stale, why = (_stale_repeat_ask(a.message, targets, bound.roster, subjects=subjects)
+                  if a.kind == "ask" else (False, ""))
     if stale and not a.widen_override:
         print(f"REFUSED: {why} Re-asking the same people is not escalation — "
               "name someone new, or pass --widen-override '<reason>'.", file=sys.stderr)
@@ -1054,7 +1148,7 @@ def main() -> int:
         if a.no_codeowner:
             print(f"code-owner rule overridden: {a.no_codeowner}", file=sys.stderr)
         else:
-            owned, lines = codeowner_gate(a.message, targets, bound.roster)
+            owned, lines = codeowner_gate(a.message, targets, bound.roster, subjects)
             if not owned and lines and lines[0].startswith(CHECK_FAILED):
                 # Failing closed is right; reading it as a roster problem is not.
                 print("NOT SENT: couldn't check code owners (the lookup failed), so nothing was "
@@ -1123,10 +1217,11 @@ def main() -> int:
             # The ask already happened; a lost ledger write makes pr-unattended
             # report NOBODY_EVER_ASKED for someone who was asked. Loud, not fatal.
             try:
-                n_logged = (record_asks(a.message, t["name"], a.no_codeowner, ix, bound.cached_at)
+                n_logged = (record_asks(a.message, t["name"], a.no_codeowner, ix, refs=subjects,
+                                        map_cached_at=bound.cached_at)
                             if a.kind == "ask" else 0)
                 if ix:
-                    record_interactions(a.message, t, ix, a.task, event)
+                    record_interactions(a.message, t, ix, a.task, event, refs=subjects)
             except OSError as e:
                 unlogged += 1
                 print(f"  WARNING: the ask to {t['name']} SUCCEEDED but was NOT recorded "
