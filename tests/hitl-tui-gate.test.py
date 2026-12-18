@@ -230,7 +230,9 @@ class TestNeverAOneClickOnATrustOrSpendGate(unittest.TestCase):
     def test_trust_bypass_fable_and_session_limit_keep_the_blocked_card(self):
         for gate, prompt in (("folder-trust", TRUST), ("bypass-permissions", BYPASS),
                              ("fable-limit-unfocused", FABLE), ("fable-limit", FABLE),
-                             ("session-limit", "  You've hit your usage limit\n  ❯ 1. Upgrade\n    2. Wait")):
+                             ("session-limit", "  You've hit your usage limit\n  ❯ 1. Upgrade\n    2. Wait"),
+                             ("selection", "  You've hit your 5-hour limit · resets 8:50pm\n"
+                                           "  ❯ 1. Upgrade\n    2. Wait")):
             r = req(gate, prompt)
             self.assertEqual(r.kind, G.FALLBACK_KIND, gate)
             self.assertEqual([a.id for a in r.actions], ["open_terminal"], gate)

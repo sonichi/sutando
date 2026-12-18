@@ -279,7 +279,9 @@ class TestDeclaration(rdb._Ws):
 
     def test_without_the_skill_ask_owner_keeps_a_generic_record_only(self):
         cli = REPO / "scripts" / "ask-owner.py"
-        with mock.patch.object(skill_roots, "declared_script", return_value=None), \
+        real = skill_roots.declared_script
+        no_store = lambda field, roots: None if field == "pending_questions_store" else real(field, roots)  # noqa: E731
+        with mock.patch.object(skill_roots, "declared_script", side_effect=no_store), \
                 contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()):
             rc = _load("ask_owner_cli", cli).main(["q?", "--urgency", "durable", "--workspace", str(self.ws)])
         self.assertEqual(rc, 0)

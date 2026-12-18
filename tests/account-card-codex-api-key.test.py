@@ -212,7 +212,7 @@ class UseKey(CodexKeyBase):
         self.assertEqual(json.loads(self.restarts[0])["OPENAI_API_KEY"], KEY, "logged in before the restart")
         calls = [json.loads(x) for x in self.codex_log.read_text().splitlines()]
         self.assertEqual(calls, [{"argv": ["login", "--with-api-key"], "home": str(self.home), "env_key": False}])
-        self.assertTrue((self.store / f"{suite.key_of('acct-a')}.json").exists(), "the ChatGPT sign-in stays saved")
+        self.assertEqual(acc.codex_signins.auth_of(self.ws, suite.key_of("acct-a")), suite.A, "the ChatGPT sign-in stays saved")
         self.post()
         card = self.fake.cards()[-1]
         self.assertIn("I'm using API key · WXYZ · Work.", card["text"])
@@ -357,11 +357,11 @@ class Edges(CodexKeyBase):
 
     def test_a_switch_to_a_key_no_longer_saved_or_with_nowhere_to_save_the_sign_in(self):
         self.assertEqual(acc.do_switch(self.ws, keys.PREFIX + "0" * 16, restart=self.restart)[0], "error")
-        with mock.patch.object(acc, "store_dir", return_value=None), \
-                mock.patch.object(acc, "store_unsettled", return_value=False):
+        with mock.patch.object(acc, "save_current", return_value=False), \
+                mock.patch.object(acc, "_saved_auth", return_value=None):
             state, words = acc.do_switch(self.ws, keys.PREFIX + self.kid, restart=self.restart)
         self.assertEqual(state, "error")
-        self.assertIn("nowhere on this computer to save", words)
+        self.assertIn("could not be written", words)
         self.assertEqual((self.live(), self.restarts), (suite.A, []))
 
     def test_a_sign_in_file_not_holding_the_key_after_the_restart_is_an_error(self):

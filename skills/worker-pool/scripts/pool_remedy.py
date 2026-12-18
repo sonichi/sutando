@@ -355,9 +355,12 @@ def input_watch_command(workspace, repo, worker_id, socket, seat) -> list:
                         "--repo", str(repo), "retry", worker_id])
     # A sign-in to another account restarts it too, but only while it still waits on the limit.
     parked = shlex.join([*shlex.split(retry), "--parked-only"])
+    # What it owes is the pool's to read; a seat that owes work is held by a limit banner.
+    owes = shlex.join([*shlex.split(retry)[:-2], "owes", worker_id])
     watch = shlex.join([sys.executable, str(Path(repo) / "src" / "core-input-watch.py"),
                         f"--socket={socket}", f"--session={name}", f"--out={out}",
-                        f"--seat={seat}", f"--retry-cmd={retry}", f"--account-change-cmd={parked}"])
+                        f"--seat={seat}", f"--retry-cmd={retry}", f"--account-change-cmd={parked}",
+                        f"--owes-work-cmd={owes}"])
     alive = f"{shlex.quote(tmux)} -S {shlex.quote(str(socket))} has-session -t {shlex.quote('=' + name)}"
     # The watcher ends with its seat; the next tick starts one for a new session.
     loop = (f"{watch} & w=$!; while {alive} 2>/dev/null && kill -0 $w 2>/dev/null; "

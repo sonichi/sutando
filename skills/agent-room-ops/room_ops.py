@@ -25,6 +25,7 @@ graceful-degrade); this file is the unified CLI that dispatches to them.
     python3 room_ops.py action describe|read|execute <room> room.commons.<x> [--args JSON | --args-file PATH]
                                (--task-file TASK | --no-task) [--operation-id ID] [--agent mxid]  # Commons Actions,
                                # plus the named room Actions in action.NAMED
+    python3 room_ops.py action operation <room> <operation-id>      # what became of an execute (read-only)
     python3 room_ops.py capabilities                                 # supported commands + say flags
 
 Every subcommand prints a structured JSON result and **exits 0** for any
@@ -184,6 +185,12 @@ def _run(argv):
     p.add_argument("path")
     p.add_argument("--caption", default=None)
     p.add_argument("--agent", dest="agent_mxid", default=os.environ.get("AGENT_MXID"))
+    p.add_argument("--thread-root", dest="thread_root", default=None, metavar="EVENT",
+                   help="event id ($abc) of the thread to post the upload IN; it leaves the main "
+                        "timeline. The output's thread_root is where the server placed it.")
+    p.add_argument("--operation-id", dest="operation_id", default=None, metavar="ID",
+                   help="the room.media.upload operation id; re-send an unanswered upload with the "
+                        "id it printed so it is not posted twice.")
 
     p = sub.add_parser("join", help="accept this agent's own pending room invite")
     p.add_argument("room_id")
@@ -295,7 +302,8 @@ def _run(argv):
                                       "session's own agent")
     p.add_argument("verb", choices=sorted(_action.TOOLS))
     p.add_argument("room_id")
-    p.add_argument("action", help="the Action's name; only room.commons.* and the named Actions are sent: "
+    p.add_argument("action", help="the Action's name (for `operation`, the operation id of an execute); only "
+                                  "room.commons.* and the named Actions are sent: "
                                   + ", ".join(sorted(_action.NAMED)))
     g = p.add_mutually_exclusive_group()
     g.add_argument("--args", dest="args_json", default=None, metavar="JSON",
@@ -343,7 +351,8 @@ def _run(argv):
     elif a.cmd == "fetch":
         res = _media.fetch_media(a.ref, a.agent_mxid, a.room_id)
     elif a.cmd == "send":
-        res = _media.send_media(a.room_id, a.path, a.agent_mxid, caption=a.caption)
+        res = _media.send_media(a.room_id, a.path, a.agent_mxid, caption=a.caption,
+                                thread_root=a.thread_root, operation_id=a.operation_id)
     elif a.cmd == "join":
         res = _join.join_room(a.room_id, a.agent_mxid)
     elif a.cmd == "rooms":

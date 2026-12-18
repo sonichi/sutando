@@ -55,6 +55,7 @@ NEEDED = (
     "src/delivery/task_dispatch.py",
     "src/delivery/readiness.py",
     "src/delivery/pane_gate.py",
+    "src/limit_wording.py",
     "src/runtime_observation.py",
     "src/local_task_protocol.py",
     "src/task_priority.py",

@@ -36,8 +36,9 @@ A pool worker's own lane sends `read_worker()` for the worker's own agent: the m
 current run was launched on (its launch record), no switches, and the plan and account of that
 folder while it is still signed in to the account the worker's quota is read for. Only a worker
 on the core's sign-in versions a bare alias from the core's list and session; one on its own
-account sends the alias by its family alone. One on the core's folder carries `shared_with_core: true`: its plan, account and
-usage are the core's, so it reports nothing of its own beyond its model.
+account sends the alias by its family alone. A worker's block always carries `shared_with_core`: true on the core's folder
+(its plan, account and usage are the core's, so it reports nothing of its own beyond its model), false on its own account.
+The core's own block never carries it.
 
     runtime_profile.py show     the block as the next heartbeat would send it
 """
@@ -166,18 +167,23 @@ def _identity_ok(value: Any) -> bool:
         and identity(value.get("email"), value.get("organization")) == value
 
 
-def coerce(block: Any) -> Optional[dict]:
-    """`block` when it is exactly a runtime_profile.v1 block (schema.json), else None."""
+def coerce(block: Any, *, worker: Optional[bool] = None) -> Optional[dict]:
+    """`block` when it is exactly a runtime_profile.v1 block (schema.json), else None. `worker` True
+    requires a boolean `shared_with_core` (a worker lane's block), False forbids it (the core's)."""
     keys = {"v", "reported_at", "model", "switch_options", "plan", "workers"}
     if not isinstance(block, dict) or set(block) - {"identity", "shared_with_core"} != keys \
             or block["v"] != VERSION or isinstance(block["v"], bool):
         return None
-    if "shared_with_core" in block and block["shared_with_core"] is not True:
+    if "shared_with_core" in block and not isinstance(block["shared_with_core"], bool):
         return None
+    if worker is not None and ("shared_with_core" in block) != worker:
+        return None
+    if "shared_with_core" in block and (block["switch_options"] != [] or block["workers"] != []):
+        return None  # a worker's own block lists no switches and no workers
     if "identity" in block and not _identity_ok(block["identity"]):
         return None
     # A null model only on a shared worker's block: it has no launch-time evidence of its model.
-    model_ok = _model(block["model"]) is not None or (block["model"] is None and "shared_with_core" in block)
+    model_ok = _model(block["model"]) is not None or (block["model"] is None and block.get("shared_with_core") is True)
     if _epoch(block["reported_at"]) != block["reported_at"] or not model_ok:
         return None
     if _options(block["switch_options"]) is None or _plan(block["plan"]) is False:
@@ -294,8 +300,9 @@ def switch_options(runtime: str, offered: List[dict]) -> List[dict]:
 
 def derive(*, runtime: Optional[str], model: Optional[dict], offered: List[dict],
            plan_name: Optional[str], account_digest: Optional[str], now: float,
-           signed_in: Optional[dict] = None, shared_with_core: bool = False) -> Optional[dict]:
-    """The block for one heartbeat, or None when the core's runtime or model is unknown."""
+           signed_in: Optional[dict] = None, shared_with_core: Optional[bool] = None) -> Optional[dict]:
+    """The block for one heartbeat, or None when the core's runtime or model is unknown.
+    `shared_with_core` is a worker's flag, sent as given; None (the core's block) sends no key."""
     if runtime not in RUNTIMES or _model(model) is None or model["runtime"] != runtime:
         return None
     import core_recovery_state
@@ -312,8 +319,8 @@ def derive(*, runtime: Optional[str], model: Optional[dict], offered: List[dict]
         if isinstance(signed_in, dict) else None
     if who:
         out["identity"] = who
-    if shared_with_core:
-        out["shared_with_core"] = True
+    if shared_with_core is not None:
+        out["shared_with_core"] = shared_with_core
     return coerce(out)
 
 
@@ -429,14 +436,14 @@ def gather_worker(workspace: Path, worker: str, *, own_folder: Optional[Callable
         model = claude_model(value, [], None) or alias_model(value)
     block = derive(runtime="claude", model=model,
                    offered=[], plan_name=plan_name(acct), account_digest=digest,
-                   now=at, signed_in=claude_account.account_identity(acct), shared_with_core=shared)
+                   now=at, signed_in=claude_account.account_identity(acct), shared_with_core=bool(shared))
     return block if quota_status.worker_account(workspace, worker, own_folder) == before else None
 
 
 def read_worker(workspace: Path, worker: str, now: Optional[float] = None, **sources: Any) -> Optional[dict]:
     """`gather_worker` for a worker lane's heartbeat: a valid block within MAX_BYTES, else None. Never raises."""
     try:
-        block = coerce(gather_worker(workspace, worker, now=now, **sources))
+        block = coerce(gather_worker(workspace, worker, now=now, **sources), worker=True)
         return block if block is not None and len(json.dumps(block)) <= MAX_BYTES else None
     except Exception:  # noqa: BLE001 -- the profile is advisory; the beat goes out without it
         return None
@@ -445,7 +452,7 @@ def read_worker(workspace: Path, worker: str, now: Optional[float] = None, **sou
 def read(workspace: Path, now: Optional[float] = None) -> Optional[dict]:
     """`gather` for the heartbeat: a valid block within MAX_BYTES, else None. Never raises."""
     try:
-        block = coerce(gather(workspace, now))
+        block = coerce(gather(workspace, now), worker=False)
         return block if block is not None and len(json.dumps(block)) <= MAX_BYTES else None
     except Exception:  # noqa: BLE001 -- the profile is advisory; the beat goes out without it
         return None
