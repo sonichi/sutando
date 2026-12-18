@@ -47,6 +47,8 @@ class Tree:
         (self.repo / "scripts").mkdir(parents=True)
         for src in (HELPER, HARNESS):
             shutil.copy2(src, self.repo / "scripts" / src.name)
+        (self.repo / "src").mkdir()
+        shutil.copy2(REPO / "src" / "skill_config.py", self.repo / "src" / "skill_config.py")
         self.home = self.root / "home"
         self.home.mkdir()
         self.claude_home = self.root / "claude-home"

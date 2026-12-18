@@ -20,5 +20,6 @@
   },
   "provenance": {
     "source_repo": "https://github.com/sonichi/sutando"
-  }
+  },
+  "local_only_config": ["X_BROWSER_PROFILE", "X_LOGIN_DONE_SENTINEL"]
 }

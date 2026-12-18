@@ -1126,10 +1126,13 @@ class Edges(Base):
         self.assertEqual(len(self.fake.calls), 1, "no card is posted as a core that cannot be found")
 
     def test_without_a_workspace_flag_the_resolved_workspace_is_read(self):
+        import skill_config
         import workspace_default
         self.using("sonnet")
         out = io.StringIO()
+        # The host skill-config tier resolves the workspace on its own; this pins the CLI's resolution.
         with mock.patch.object(workspace_default, "resolve_workspace", return_value=str(self.ws)) as resolve, \
+                mock.patch.object(skill_config, "host_config_path", return_value=None), \
                 contextlib.redirect_stdout(out):
             rc = mc.main(["status"])
         self.assertEqual((rc, json.loads(out.getvalue())["name"], resolve.call_count), (0, "Sonnet", 1))

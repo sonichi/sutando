@@ -237,12 +237,13 @@ def task_header(ws: Path, task_id: str) -> tuple[dict, str | None] | None:
 
 
 def manifest_config(key: str) -> str:
-    """This skill's declared setting (manifest.json `config`), the source below an env override."""
+    """This skill's shipped default below an env override. AGENT_DISPLAY_NAME is local-only and read by
+    core from env, so no host tier applies here either."""
     try:
-        data = json.loads((Path(__file__).resolve().parents[1] / "manifest.json").read_text())
-        val = (data.get("config") or {}).get(key)
-        return val if isinstance(val, str) else ""
-    except (OSError, ValueError):
+        import skill_config
+        val = skill_config.manifest_config(Path(__file__).resolve().parents[1] / "manifest.json").get(key)
+        return val if isinstance(val, str) else ""  # a non-string is not a setting
+    except Exception:  # noqa: BLE001 - a hook never fails on config
         return ""
 
 

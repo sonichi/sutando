@@ -73,12 +73,14 @@ def skill_dir() -> Path:
 
 
 def manifest_config(key: str) -> str:
-    try:
-        data = json.loads((skill_dir() / "manifest.json").read_text())
-        val = (data.get("config") or {}).get(key)
-        return val if isinstance(val, str) else ""
-    except (OSError, ValueError):
+    """The declared setting below env: host .env > host skill-config.json > manifest (src/skill_config.py)."""
+    src = _repo_src()
+    if src is None:
         return ""
+    if str(src) not in sys.path:
+        sys.path.insert(0, str(src))
+    import skill_config
+    return skill_config.host_default(key, skill_dir() / "manifest.json")
 
 
 def _runnable(path: str) -> bool:

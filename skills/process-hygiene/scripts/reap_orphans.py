@@ -141,7 +141,11 @@ class Context:
     listening: Callable[[int], Optional[bool]] = lambda pid: None
 
 
-def manifest_config(key: str, manifest: Path = MANIFEST) -> Optional[str]:
+def manifest_config(key: str, manifest: Path = MANIFEST, host: bool = False) -> Optional[str]:
+    if host:  # the real environment: host .env > skill-config.json > manifest (src/skill_config.py)
+        sys.path.insert(0, str(REPO / "src"))
+        import skill_config
+        return skill_config.host_default(key, manifest, repo_root=REPO) or None
     try:
         value = json.loads(manifest.read_text()).get("config", {}).get(key)
     except (OSError, ValueError, AttributeError):
@@ -150,12 +154,13 @@ def manifest_config(key: str, manifest: Path = MANIFEST) -> Optional[str]:
 
 
 def setting(cli_value: Optional[float], key: str, env=None, manifest: Path = MANIFEST) -> float:
-    """CLI > env > manifest config, per skills/MANIFEST.md. Raises ValueError when unusable."""
+    """CLI > env > host .env > skill-config.json > manifest config, per skills/MANIFEST.md. Raises ValueError
+    when unusable."""
     if cli_value is not None:
         value: object = cli_value
     else:
-        env = os.environ if env is None else env
-        value = env.get(key) or manifest_config(key, manifest)
+        real, env = env is None, (os.environ if env is None else env)
+        value = env.get(key) or manifest_config(key, manifest, host=real)
     if value is None:
         raise ValueError(f"{key} is not set in the CLI, the environment or {manifest.name}")
     number = float(value)

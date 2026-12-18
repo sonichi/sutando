@@ -91,17 +91,14 @@ def skill_scripts(workspace: Path) -> Optional[Path]:
 
 
 def manifest_config(key: str) -> str:
-    """This skill's manifest `config[key]`, stripped; empty when unset or unreadable."""
-    try:
-        cfg = json.loads((HERE.parent / "manifest.json").read_text(encoding="utf-8"))
-        return str((cfg.get("config") or {}).get(key) or "").strip()
-    except (OSError, ValueError, AttributeError):
-        return ""
+    """This skill's setting below env: host .env > skill-config.json > manifest (src/skill_config.py)."""
+    import skill_config
+    return skill_config.host_default(key, HERE.parent / "manifest.json")
 
 
 def configured(key: str, environ) -> str:
-    """One config value by the documented precedence (skills/MANIFEST.md): env, then this
-    skill's manifest `config`; the CLI tier is the caller's own argument."""
+    """One config value by the documented precedence (skills/MANIFEST.md): env, then the
+    tiers below it; the CLI tier is the caller's own argument."""
     return (environ.get(key) or "").strip() or manifest_config(key)
 
 

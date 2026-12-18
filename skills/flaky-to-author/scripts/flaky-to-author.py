@@ -380,12 +380,11 @@ def stand_from_message(message) -> str:
 
 
 def shared_default() -> str:
-    try:
-        config = json.loads((Path(__file__).resolve().parents[1] / "manifest.json").read_text())
-        key = config.get("config", {}).get("default_shared_login_agent")
-    except (OSError, ValueError, AttributeError):
-        return ""
-    return key.strip() if isinstance(key, str) else ""
+    """The declared default_shared_login_agent: host .env > skill-config.json > manifest (src/skill_config.py)."""
+    if str(REPO / "src") not in sys.path:
+        sys.path.insert(0, str(REPO / "src"))
+    import skill_config
+    return skill_config.host_default("default_shared_login_agent", Path(__file__).resolve().parents[1] / "manifest.json")
 
 
 def shared_agent(roster: dict, author: str, nr, gh: Callable, repo: str, oid: str
