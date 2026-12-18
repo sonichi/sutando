@@ -121,3 +121,9 @@ export function parseMailDraftOutput(stdout: string): MailDraftResult {
 	if (head === 'drafted' && clip !== undefined) return { status: 'drafted', clipboard_restored };
 	return { status: 'failed', error: `unexpected Mail answer: ${stdout.trim().slice(0, 120)}` };
 }
+
+/** The osascript arguments for a reply draft. "--" ends option parsing, so reply text that
+ *  starts with a dash is text and never an option. */
+export function mailDraftArgs(text: string, replyAll: boolean): string[] {
+	return ['-e', MAIL_REPLY_DRAFT_SCRIPT, '--', text, replyAll ? 'all' : 'one'];
+}

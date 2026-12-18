@@ -6,7 +6,7 @@ import { z } from 'zod';
 import type { ToolDefinition } from 'bodhi-realtime-agent';
 import type { VoiceSurfaceContribution } from '../../src/skill-setup-runner.js';
 import { isMacOS, macOSOnlyError } from '../../src/platform.js';
-import { MAIL_REPLY_DRAFT_SCRIPT, makeFolder, parseMailDraftOutput, type Place } from './actions.js';
+import { mailDraftArgs, makeFolder, parseMailDraftOutput, type Place } from './actions.js';
 
 const ts = () => new Date().toLocaleTimeString('en-US', { hour12: false });
 
@@ -51,7 +51,7 @@ export const mailReplyDraftTool: ToolDefinition = {
 		if (!isMacOS()) return macOSOnlyError('mail_reply_draft');
 		if (!text.trim()) return { status: 'failed', error: 'no reply text given' };
 		return new Promise(resolve => {
-			execFile('osascript', ['-e', MAIL_REPLY_DRAFT_SCRIPT, text, reply_all ? 'all' : 'one'], { timeout: 12_000 }, (err, stdout) => {
+			execFile('osascript', mailDraftArgs(text, reply_all === true), { timeout: 12_000 }, (err, stdout) => {
 				const r = err && !stdout
 					? { status: 'failed' as const, error: err.message.split('\n')[0].slice(0, 200) }
 					: parseMailDraftOutput(String(stdout));

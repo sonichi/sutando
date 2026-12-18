@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { MAIL_REPLY_DRAFT_SCRIPT, isPlainName, makeFolder, parseMailDraftOutput } from '../skills/mac-quick-actions/actions.js';
+import { MAIL_REPLY_DRAFT_SCRIPT, isPlainName, mailDraftArgs, makeFolder, parseMailDraftOutput } from '../skills/mac-quick-actions/actions.js';
 import { tools, voiceSurface } from '../skills/mac-quick-actions/tools.js';
 
 function home(): string {
@@ -74,6 +74,16 @@ describe('Mail reply draft', () => {
 	it('has no send in its script', () => {
 		assert.ok(!/\bsend\b/i.test(MAIL_REPLY_DRAFT_SCRIPT), 'the draft script must never send');
 		assert.ok(MAIL_REPLY_DRAFT_SCRIPT.includes('with opening window'));
+	});
+
+	it('ends option parsing before the reply text, so text starting with a dash is never an option', () => {
+		for (const text of ['-e return 1', '-ereturn 1', '- I will be there at 3', '--']) {
+			const args = mailDraftArgs(text, false);
+			assert.deepEqual(args.slice(0, 3), ['-e', MAIL_REPLY_DRAFT_SCRIPT, '--']);
+			assert.equal(args[3], text);
+			assert.equal(args[4], 'one');
+		}
+		assert.equal(mailDraftArgs('hi', true)[4], 'all');
 	});
 
 	it('takes the reply text as an argument, not as script text', () => {
