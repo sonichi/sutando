@@ -247,6 +247,30 @@ class RunTests(unittest.TestCase):
         self.assertEqual(mg._live_group_members(500, proc_dir), 0)
         self.assertIsNone(mg._live_group_members(500, self.tmp / "no-proc"))
 
+    def test_an_unreadable_or_malformed_record_is_unknown_not_a_dead_process(self):
+        proc_dir = self.tmp / "proc2"
+        for pid in (21, 22):
+            (proc_dir / str(pid)).mkdir(parents=True)
+        (proc_dir / "21" / "stat").write_text("21 (x) Z 1 500 0 0\n")
+        # 22 is listed but its stat is missing: it exited, so the scan still answers.
+        self.assertEqual(mg._live_group_members(500, proc_dir), 0)
+        (proc_dir / "22" / "stat").write_text("garbage without fields\n")
+        self.assertIsNone(mg._live_group_members(500, proc_dir))
+        (proc_dir / "22" / "stat").write_text("22 (x) S 1\n")
+        self.assertIsNone(mg._live_group_members(500, proc_dir))
+        (proc_dir / "22" / "stat").write_text("22 (x) S 1 500 0 0\n")
+        with mock.patch.object(Path, "read_text", side_effect=PermissionError):
+            self.assertIsNone(mg._live_group_members(500, proc_dir))
+
+    def test_a_group_the_probe_finds_stays_alive_when_the_process_view_is_incomplete(self):
+        proc = subprocess.Popen(["sleep", "5"], start_new_session=True)
+        try:
+            with mock.patch.object(mg, "_live_group_members", return_value=None):
+                self.assertTrue(mg._group_alive(proc))
+        finally:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait()
+
     def test_a_group_whose_only_members_are_zombies_lets_the_guard_return(self):
         cg = fake_cgroup(self.tmp)
         with mock.patch.object(mg, "_live_group_members", return_value=0):

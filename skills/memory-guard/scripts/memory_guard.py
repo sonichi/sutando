@@ -108,7 +108,8 @@ def fraction(cli: "str | None") -> float:
 
 
 def _live_group_members(pgid: int, proc_dir: Path = Path("/proc")) -> "int | None":
-    """How many processes in the group are not zombies, or None where /proc is not readable."""
+    """How many processes in the group are not zombies, or None where /proc is not readable or
+    any member's record could not be read (the caller then keeps the signal probe's answer)."""
     try:
         pids = [n for n in os.listdir(proc_dir) if n.isdigit()]
     except OSError:
@@ -118,8 +119,10 @@ def _live_group_members(pgid: int, proc_dir: Path = Path("/proc")) -> "int | Non
         try:
             fields = (proc_dir / pid / "stat").read_text().rpartition(")")[2].split()
             state, group = fields[0], int(fields[2])
-        except (OSError, ValueError, IndexError):
+        except FileNotFoundError:
             continue  # exited between the listing and the read
+        except (OSError, ValueError, IndexError):
+            return None  # an unreadable or malformed record is unknown, not a dead process
         if group == pgid and state not in ("Z", "X"):
             live += 1
     return live
