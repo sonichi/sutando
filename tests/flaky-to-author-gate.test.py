@@ -225,6 +225,38 @@ class Gate(unittest.TestCase):
             self.assertEqual(rc, 3, prose)
             self.assertIn(f"in {file}, which no flaky line covers", err)
 
+    def test_a_define_surface_sibling_after_a_regex_needs_its_own_tracker(self):
+        for regex in ("if (x) /[}]/.test(y);", "return /* hi */ /[}]/.test(x);",
+                      "if (/[(]/.test(s)) /[}]/.test(y);", "return <div>Don't wait</div>;", "const r = n++ / (t / 100);",
+                      "const pct = count! / (total / 100);"):
+            page = (f"const identity = <T>(x: T) => x;\nconst cases = {{\n"
+                    f"  byCard: {{ run: () => {{ {regex} }} }},\n  byInvoice: run,\n}};\ndefineSurface('pay', cases,);\n")
+            files = {"repos/o/r/contents/acceptance/pay/page.jsx": page}
+            cite = "flaky: o/r#12 acceptance/pay/page.jsx::byCard"
+            rc, err, _ = run([f"The flaky byInvoice scenario fails too. Skip both?\n{cite}"],
+                             issues={I12: tracker(key=("o/r", "acceptance/pay/page.jsx", "byCard"))}, files=files)
+            self.assertEqual(rc, 3, regex)
+            self.assertIn("it names byInvoice in acceptance/pay/page.jsx, which no flaky line covers", err)
+
+    def test_a_key_a_spread_may_override_still_needs_its_own_tracker(self):
+        page = "defineSurface('pay', {\n  byCard: oldFlow,\n  ...imported,\n  byInvoice: run,\n});\n"
+        files = {"repos/o/r/contents/acceptance/pay/page.jsx": page}
+        cite = "flaky: o/r#12 acceptance/pay/page.jsx::byInvoice"
+        rc, err, _ = run([f"The flaky byCard scenario fails too. Skip both?\n{cite}"],
+                         issues={I12: tracker(key=("o/r", "acceptance/pay/page.jsx", "byInvoice"))}, files=files)
+        self.assertEqual(rc, 3)
+        self.assertIn("it names byCard in acceptance/pay/page.jsx, which no flaky line covers", err)
+
+    def test_a_key_of_a_changed_named_object_still_needs_its_own_tracker(self):
+        page = ("const cases = { byCard: oldFlow, byInvoice: run };\ncases.byCard = replacement;\n"
+                "defineSurface('pay', cases);\n")
+        files = {"repos/o/r/contents/acceptance/pay/page.jsx": page}
+        cite = "flaky: o/r#12 acceptance/pay/page.jsx::byInvoice"
+        rc, err, _ = run([f"The flaky byCard scenario fails too. Skip both?\n{cite}"],
+                         issues={I12: tracker(key=("o/r", "acceptance/pay/page.jsx", "byInvoice"))}, files=files)
+        self.assertEqual(rc, 3)
+        self.assertIn("it names byCard in acceptance/pay/page.jsx, which no flaky line covers", err)
+
     def test_an_unreadable_cited_file_is_refused(self):
         rc, err, _ = run([NAMED], issues={I12: tracker()}, files={"other": ""})
         self.assertEqual(rc, 3)
