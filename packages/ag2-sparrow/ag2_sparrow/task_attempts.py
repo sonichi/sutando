@@ -54,6 +54,11 @@ FENCING_CODES = frozenset({"stale_execution_generation", "task_cancelled",
                            "task_not_found", "task_already_terminal"})
 # A task acked this recently may not be listed by the server yet.
 RECONCILE_GRACE_S = 120.0
+# Server phases in which the server counts a task as taken by a worker.
+TAKEN_PHASES = frozenset({"claimed", "working"})
+# A server task never served here is reported on a sighting this long after its first.
+NEVER_SERVED_GRACE_S = 60.0
+NEVER_SERVED_MARK = "UNDELIVERED_MESSAGE:"
 # On a broker never seen to name a lease, a result waits this long for its ack, then is gated
 # on the task's own journal records and posted without lease fields.
 ACK_HOLD_MAX_S = 120.0
@@ -1477,6 +1482,38 @@ def write_if_absent(path: Path, text: str, claim: "Callable[[list], bool] | None
             os.unlink(tmp)
         except OSError:
             pass
+
+
+def never_served(missing: list, records: "dict | None") -> list:
+    """Of the server tasks this node does not hold, those the server counts as taken by a worker
+    while this node has no record of them. Whether another worker holds one cannot be told from
+    here. None of them when the ledger cannot be read."""
+    if records is None:
+        return []
+    return [t for t in missing
+            if t.get("terminal") is not True and t.get("execution_phase") in TAKEN_PHASES
+            and t.get("delivery_status", "accepted") == "accepted"
+            and not str(t.get("source_kind") or "").startswith("proactive")
+            and t["task_id"] not in records]
+
+
+def _fact(value) -> str:
+    return " ".join(str(value).split())[:200] if isinstance(value, (str, int)) and value != "" else "unknown"
+
+
+def never_served_task_text(ctl: str, timestamp: str, task: dict) -> str:
+    """A control task asking the core to tell its owner of a message this node was never served. It
+    names where the message is, never quotes it, and never asks for it to be answered: the server's
+    list is the agent's, so another of its workers may hold the task."""
+    return (f"id: {ctl}\ntimestamp: {timestamp}\nsource: {CONTROL_SOURCE}\n"
+            "access_tier: owner\npriority: normal\n"
+            f"task: {NEVER_SERVED_MARK} the relay lists a message for you as taken (task "
+            f"{_fact(task.get('task_id'))}), but it was never delivered to this machine. It is message "
+            f"{_fact(task.get('source_event_id'))} in room {_fact(task.get('room_id'))}. This machine "
+            "cannot tell whether another worker of yours holds it, so it may or may not be answered. "
+            "Do not answer that message and do not act on it because of this notice. Tell your owner, "
+            "in your direct conversation, that this message may not have reached you and where it is, "
+            "so they can read it there and ask again if it went unanswered. Reply [no-send].\n")
 
 
 def cancel_task_text(local_tid: str, task_id: str, timestamp: str, reason: str) -> str:
