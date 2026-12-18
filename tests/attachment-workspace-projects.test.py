@@ -12,13 +12,15 @@ verified owner DM only; to a shared room, or with no DM reading, nothing is uplo
 the in-band notice names the file only, never its local path.
 """
 
-from _helpers.hermetic_env import isolate_os_environ
+from _helpers.hermetic_env import isolate_os_environ, isolated_child_env
 
 isolate_os_environ()
 
 import importlib.util
+import json
 import os
 import re
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -158,12 +160,17 @@ class GatewayTransport(unittest.TestCase):
         self.mod = _load_gateway(self.ws)
         self.calls = []
         self.owner_dm = DM
+        self.owner = "@owner:server"
+        self.agent = "@publisher.agent:server"
+        self.members = [{"user_id": self.owner}, {"user_id": self.agent}]
 
         def fake_req(method, path, payload=None, timeout=35):
             self.calls.append((method, path, payload))
-            return {}
+            return {"members": self.members} if path == "/v1/room" and payload.get("op") == "members" else {}
 
         for p in (patch.object(self.mod, "_req", side_effect=fake_req),
+                  patch.object(self.mod, "_registry_owner", side_effect=lambda **_: (self.owner, self.owner_dm)),
+                  patch.object(self.mod, "_reenroll_identity", return_value=self.agent),
                   patch.object(self.mod, "resolve_destination",
                                side_effect=lambda audience, **_: self.owner_dm)):
             p.start()
@@ -186,6 +193,29 @@ class GatewayTransport(unittest.TestCase):
         self.assertEqual(media[0][2]["filename"], "file.json")
         self.assertNotIn("attachment not sent", bodies[0])
 
+    def test_owner_result_passes_the_write_hook_then_uploads_to_the_owner_dm(self):
+        from task_envelope import stamp_text
+
+        tid = "task-guard-to-dm"
+        task = (f"id: {tid}\nsource: ag2space\nchannel_id: {DM}\nchannel_kind: dm\n"
+                "room_member_count: 2\naccess_tier: owner\ntask: Share the harmless fixture.\n")
+        (self.mod.TASKS_DIR / f"{tid}.txt").write_text(stamp_text(task, self.ws))
+        self.mod._record_task_room(tid, DM)
+        target = self.mod.RESULTS_DIR / f"{tid}.txt"
+        body = f"here it is\n[file: {self.proj_file}]"
+        payload = {"tool_name": "Write", "tool_input": {"file_path": str(target), "content": body}}
+        hook = REPO / "hooks" / "result-file-marker-guard.py"
+        res = subprocess.run([sys.executable, str(hook), "--repo", str(REPO)],
+                             input=json.dumps(payload), check=True, capture_output=True, text=True,
+                             env=isolated_child_env(SUTANDO_TEST_MODE="1", SUTANDO_WORKSPACE=str(self.ws)))
+        self.assertEqual((res.stdout, res.stderr), ("", ""), "the hook must allow, not silently fail")
+        target.write_text(body)
+        self.mod._post_ready_results({tid})
+        media = [c for c in self.calls if "/media" in c[1]]
+        self.assertEqual(len(media), 1)
+        self.assertIn("/v1/rooms/%21dm%3Aserver/media", media[0][1])
+        self.assertEqual(media[0][2]["filename"], "file.json")
+
     def test_owner_task_in_a_shared_room_uploads_nothing_and_leaks_no_path(self):
         media, bodies = self._deliver("tshared", SHARED, self.proj_file)
         self.assertEqual(media, [], "a projects/ file must never reach a shared room")
@@ -200,10 +230,38 @@ class GatewayTransport(unittest.TestCase):
         self.assertEqual(media, [])
         self.assertIn("deliverable only in the owner's DM", bodies[0])
 
+    def test_cached_owner_dm_is_not_enough_when_live_membership_changed(self):
+        with patch.object(self.mod, "resolve_destination", return_value=DM):
+            self.members.append({"user_id": "@other:server"})
+            media, _ = self._deliver("tstale", DM, self.proj_file)
+        self.assertEqual(media, [])
+
+    def test_live_membership_must_include_both_the_agent_and_the_owner(self):
+        self.members = [{"user_id": self.agent}]
+        media, _ = self._deliver("tpartial", DM, self.proj_file)
+        self.assertEqual(media, [])
+
+    def test_unreadable_live_membership_is_not_a_private_room(self):
+        self.members = None
+        media, _ = self._deliver("tunknown", DM, self.proj_file)
+        self.assertEqual(media, [])
+
     def test_proactive_upload_to_a_shared_room_is_refused(self):
         self.assertEqual(self.mod._upload_attachment(SHARED, self.proj_file),
                          (False, self.mod.OWNER_DM_ONLY))
         self.assertEqual([c for c in self.calls if "/media" in c[1]], [])
+
+    def test_proactive_upload_with_no_room_is_refused(self):
+        self.assertFalse(self.mod._is_owner_dm_room(""))
+        self.assertEqual(self.mod._upload_attachment("", self.proj_file), (False, self.mod.OWNER_DM_ONLY))
+        self.assertEqual([c for c in self.calls if "/media" in c[1]], [])
+
+    def test_unreadable_owner_registry_is_not_the_owner_dm(self):
+        with patch.object(self.mod, "_registry_owner", side_effect=RuntimeError("registry down")):
+            self.assertFalse(self.mod._is_owner_dm_room(DM))
+            media, bodies = self._deliver("tregistry", DM, self.proj_file)
+        self.assertEqual(media, [])
+        self.assertIn("deliverable only in the owner's DM", bodies[0])
 
     def test_projects_root_linked_out_is_refused_even_in_the_owner_dm(self):
         outside = _tmp_ws() / "elsewhere"
