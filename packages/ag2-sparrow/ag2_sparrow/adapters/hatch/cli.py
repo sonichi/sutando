@@ -1413,13 +1413,27 @@ def _hold_notice(result_dir: Path, tid: str) -> Path:
     return result_dir / about_task_filename(tid, (record or {}).get("gen") or 0)
 
 
-def task_settled(result_dir: Path, tid: str) -> bool:
-    """The task has a result, or its instance's outbox already has a record of one."""
+def task_outbox_answer(result_dir: Path, tid: str) -> "tuple[str, float | None] | None":
+    """(status, when its record last changed) of the outbox item holding the task's answer in its
+    instance's outbox; None when the outbox has no record of one."""
     instance = tid[len("task-"):].split("~", 1)[0] if "~" in tid else ""
     item = item_id(tid, instance)
+    if item is None:
+        return None
     root = gateway_instance.outbox_root(result_dir, instance)
-    return ((result_dir / f"{tid}.txt").exists()
-            or (item is not None and outbox.item_status(root, item) is not None))
+    status = outbox.item_status(root, item)
+    if status is None:
+        return None
+    try:
+        changed = outbox._item_path(root, item).stat().st_mtime
+    except OSError:
+        changed = None
+    return status, changed
+
+
+def task_settled(result_dir: Path, tid: str) -> bool:
+    """The task has a result, or its instance's outbox already has a record of one."""
+    return (result_dir / f"{tid}.txt").exists() or task_outbox_answer(result_dir, tid) is not None
 
 
 # Bounded rescans for a line the drain moves mid-check (claim, hand-back, delivery).

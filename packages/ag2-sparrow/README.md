@@ -938,6 +938,8 @@ fresh keepawake line never hides a stopped hook:
 | the hook's last run (`STATE_DIR/hatch-hook-last-run`) is over 5 minutes old; a hook that never ran is timed from when `install` last wrote a script | `hook-not-running` |
 | Sparrow's status file says it is running but not connected (the check `verify` reports as "Sparrow is running but not connected", for example a rejected relay token), and has for over 5 minutes (`listener_disconnect_age_s`), timed from the later of its last good poll (`last_ok_ts`) and the start of the Sparrow holding the lock, so one failed poll or a start that has not connected yet is not reported; with neither known it is reported at once. `verify`'s own check and the `listener=` value report it at once. A restart does not fix this: fix the token or the connection | `listener-not-connected` |
 | a task file with no result (any `GATEWAY_INSTANCE`, the agent's own messages excepted) is over 15 minutes old | `task-not-picked-up` |
+| such a task is over 90 minutes old, longer than the hook's 3 wakes (`MAX_WAKES`, 30 minutes apart) normally take. Only its age is judged: a late first wake or a gap in the hook's runs can leave it wakes to go, and the hook log's `rewake cap` line says when they ran out | `task-overdue` |
+| a task the outbox has an answer for that it has not delivered (queued, retrying or parked), whose outbox record has not changed in 15 minutes | `task-delivery-pending` |
 
 A held task whose room line has not been delivered is counted too, once the hold is over 10
 minutes old. The drain's own state decides which reason applies:
@@ -949,7 +951,8 @@ minutes old. The drain's own state decides which reason applies:
 
 When more than one applies, `reason` names the first of
 `keepawake-not-running`, `hook-not-running`, `listener-not-connected`, `task-not-picked-up`,
-`task-held-line-undelivered`, `task-held-line-unconfirmed`, and `since`
+`task-overdue`, `task-delivery-pending`, `task-held-line-undelivered`,
+`task-held-line-unconfirmed`, `upgrade-failed`, and `since`
 is when that one went bad.
 
 These two reasons report a held task; nothing acts on it. Keepawake never releases or changes a
@@ -965,9 +968,10 @@ the worker parked it with `hold`: a task with a whole, well-formed hold marker i
 not counted, and with nothing else wrong the row is `healthy` with reason
 `task-held-for-owner` and `since` the earliest hold. An absent, partial,
 unreadable or malformed marker (including a `since` that is not a finite number in range, or
-one more than 5 seconds in the future) is not a hold,
-and neither is one on a task the outbox already has an answer for, so that
-task still counts.
+one more than 5 seconds in the future) is not a hold. A task the outbox already has an answer
+for is neither held nor waiting: a delivered answer whose task file is still there is a cleanup
+that has not run and counts for nothing, and an undelivered one counts only as
+`task-delivery-pending`.
 
 The command prints `motion` as `unknown`, so Sparrow sends its own: `moving`
 from when it pulls a message until that message's reply (or `--no-send`) is
@@ -1062,7 +1066,9 @@ and any directory the target created), the copies are put back, and the files mu
 hash equal to it; a file in an `ag2_sparrow*` directory that is nobody's known
 file is kept and fails the check; the outcome is `rolled-back` only when that held and the previous
 version runs connected again, else `restore-failed`, and the health row reports
-`upgrade-failed` either way. After `restore-failed` the files are unverified, so
+`upgrade-failed` either way. Once the failure is over 24 hours old (`UPGRADE_FAILED_CLEAR_S`),
+no recovery is held and nothing else is wrong, the row stops reporting it: the agent has run on
+the version it has since. `hatch-upgrade.json` and `hatch-upgrade.log` keep the record. After `restore-failed` the files are unverified, so
 Sparrow is left stopped and the hook wakes the agent once with a notice. While an
 attempt is held this way (or left in a mutating phase, or the journal
 `hatch-upgrade.json` exists but is not one the writer can leave: unparseable, without
