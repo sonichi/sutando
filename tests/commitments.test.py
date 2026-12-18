@@ -400,6 +400,22 @@ class OverdueGrace(_Ws):
         self.assertEqual(self.due_at(60)["surfaced"], [a])
         self.assertIn("its trigger has not fired, so @agent:hs was not reminded", self.asked[0])
 
+    def test_an_overlapping_pass_waits_for_a_reminder_still_in_flight(self):
+        a = self.late_row()
+        inner = []
+
+        def notify(rec, room):
+            inner.append(self.due_at(120)["surfaced"])
+            return "sent"
+        self.h.notify_holder = notify
+        self.due_at(0)
+        self.assertEqual((inner, self.asked), ([[]], []))
+        self.h.notify_holder = lambda rec, room: "uncertain"
+        b = self.late_row()
+        self.due_at(0)
+        self.assertTrue(self.rec(b).get("notified_at_claim"))
+        self.assertEqual(self.due_at(240)["surfaced"], [a])
+
     def test_the_grace_is_read_from_the_manifest_config(self):
         self.assertEqual(commitments._grace_sec(), 3600)
         for raw, want in (("15", 900), ("0", 0), ("nope", 3600), ("-5", 3600), ("nan", 3600)):

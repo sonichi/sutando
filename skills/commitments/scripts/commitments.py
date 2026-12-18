@@ -282,9 +282,8 @@ def due(ws: Path, hooks: Hooks) -> dict:
                    hooks, out,
                    "surfaced", "overdue notice to the owner", escalate)
     if pilot and rows is not None and scan_here:
-        def send(rec, marker, attempt, bucket, reason):
-            _send_once(ws, rec, marker, attempt, hooks, out, bucket, reason, lambda r: True,
-                       store.mutate_shared)
+        def send(rec, marker, attempt, bucket, reason, still=lambda r: True):
+            _send_once(ws, rec, marker, attempt, hooks, out, bucket, reason, still, store.mutate_shared)
         shared.scan(ws, pilot_client, pilot, rows, hooks, out, send, NOT_SENT)
     if client is not None and (not local_shared or rows is not None):
         out["filed"], errs = store.sync(ws, client, hooks.host(), shared=local_shared)

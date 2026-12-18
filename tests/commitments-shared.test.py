@@ -169,6 +169,23 @@ class Shared(_Base):
             self.due()
         self.assertEqual(self.overdue, ["late"])
 
+    def test_an_overlapping_scan_waits_for_a_reminder_still_in_flight(self):
+        self.table.add("late", deadline="2026-12-11T00:00:00Z")
+        clock, inner = [NOW], []
+        self.h.env = triggers.Env(now=lambda: clock[0], read_room=mock.Mock(), run=mock.Mock())
+
+        def notify(rec, room):
+            clock[0] = NOW + timedelta(hours=2)
+            inner.append(self.due()["surfaced"])
+            clock[0] = NOW
+            return cli.UNCERTAIN
+        self.h.notify_holder = notify
+        with mock.patch.object(store, "now_iso", lambda: clock[0].isoformat()):
+            self.due()
+            clock[0] = NOW + timedelta(hours=3)
+            self.due()
+        self.assertEqual((inner, self.overdue), ([[]], []))
+
     def test_a_row_closed_within_the_grace_is_never_surfaced(self):
         self.table.add("late", deadline="2026-12-11T00:00:00Z")
         with mock.patch.object(store, "now_iso", lambda: NOW.isoformat()):
