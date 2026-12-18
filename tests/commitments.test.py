@@ -343,6 +343,70 @@ class Due(_Ws):
         self.assertIn("not permission to act: the usual approvals still apply", out)
 
 
+class OverdueGrace(_Ws):
+    """The owner hears of an overdue row only after its holder has had the grace period to act."""
+
+    def setUp(self):
+        super().setUp()
+        self.clock = [T0]
+        p = mock.patch.object(store, "now_iso", lambda: self.clock[0].isoformat(timespec="seconds"))
+        p.start()
+        self.addCleanup(p.stop)
+        self.notified, self.asked = [], []
+        self.h = hooks(env=triggers.Env(now=lambda: self.clock[0], workspace=lambda: self.ws),
+                       notified=self.notified)
+        self.h.surface_owner = commitments._surface_owner
+
+    def due_at(self, minutes):
+        self.clock[0] = T0 + timedelta(minutes=minutes)
+        with mock.patch.object(triggers, "_run", lambda argv, **kw: self.asked.append(argv[2]) or (0, "")):
+            return commitments.due(self.ws, self.h)
+
+    def late_row(self):
+        a = self.add(FIRE, "--deadline", (T0 - timedelta(hours=3)).isoformat())
+        (self.ws / "flags").mkdir(exist_ok=True)
+        (self.ws / "flags" / "fire").write_text("x")
+        return a
+
+    def test_the_pass_that_reminds_the_holder_does_not_ask_the_owner(self):
+        a = self.late_row()
+        out = self.due_at(0)
+        self.assertEqual((self.notified, out["surfaced"], self.asked), ([a], [], []))
+        self.due_at(59)
+        self.assertEqual(self.asked, [])
+
+    def test_the_owner_is_asked_once_after_the_grace_naming_the_holder(self):
+        a = self.late_row()
+        self.due_at(0)
+        self.assertEqual(self.due_at(60)["surfaced"], [a])
+        self.due_at(120)
+        self.assertEqual(len(self.asked), 1)
+        self.assertIn(f"Commitment {a} held by @agent:hs is past its deadline", self.asked[0])
+        self.assertIn("still open an hour after @agent:hs was reminded", self.asked[0])
+        self.assertIn("Drop it, or keep waiting?", self.asked[0])
+
+    def test_a_row_the_holder_closes_within_the_grace_is_never_asked_about(self):
+        a = self.late_row()
+        self.due_at(0)
+        self.clock[0] = T0 + timedelta(minutes=1)
+        self.cli("done", a)
+        self.due_at(120)
+        self.assertEqual(self.asked, [])
+
+    def test_a_row_that_never_reached_its_holder_waits_the_grace_past_its_deadline(self):
+        a = self.add(HOLD, "--deadline", T0.isoformat())
+        self.due_at(59)
+        self.assertEqual(self.asked, [])
+        self.assertEqual(self.due_at(60)["surfaced"], [a])
+        self.assertIn("its trigger has not fired, so @agent:hs was not reminded", self.asked[0])
+
+    def test_the_grace_is_read_from_the_manifest_config(self):
+        self.assertEqual(commitments._grace_sec(), 3600)
+        for raw, want in (("15", 900), ("0", 0), ("nope", 3600), ("-5", 3600), ("nan", 3600)):
+            with mock.patch("skill_config.config_value", return_value=raw):
+                self.assertEqual(commitments._grace_sec(), want)
+
+
 class Privacy(_Ws):
     SECRETS = ("once it's live, share it with the three testers", "https://chat.example/m/1",
                "share it with the three testers", "pr:acme/widget#42")
@@ -783,7 +847,8 @@ class Paths(_Ws):
         for rc, want in ((0, commitments.SENT), (2, commitments.NOT_SENT), (127, commitments.UNCERTAIN)):
             with mock.patch.object(triggers, "_run", return_value=(rc, "")) as run:
                 self.assertEqual(commitments._surface_owner(rec, None), want)
-            self.assertIn("cm-0000abcd: s", run.call_args[0][0][2])
+            self.assertIn("cm-0000abcd held by @a:hs", run.call_args[0][0][2])
+            self.assertIn(": s. Drop it, or keep waiting?", run.call_args[0][0][2])
 
     def test_gate_fallbacks(self):
         path = Gate.task(self, "task-30", "id: {tid}\nmentions_you: false\ntask: hi\n")

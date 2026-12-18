@@ -12,7 +12,8 @@
 `add` prints the new id. `due` is the per-pass call of every loop: it evaluates each open
 trigger (commitments_triggers), marks the fired rows due, messages each due row's holder once
 in the commitments room, surfaces each overdue row (past its deadline, not done) to the owner
-once through scripts/ask-owner.py, files held rows into the room database, and prints every due
+once through scripts/ask-owner.py, only after its holder has had COMMITMENTS_OVERDUE_GRACE_MIN
+since its reminder (since the deadline when no reminder went out), files held rows into the room database, and prints every due
 row as `id<TAB>holder<TAB>action`, then the REMINDER line. It never performs an action: its only
 sends are the holder mention and the owner notice. Exit 2 on bad input or an unreadable cache.
 
@@ -25,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import secrets
 import sys
 import time
@@ -56,6 +58,37 @@ REMINDER = ("This skill only reminds. Before doing a due action, the holder chec
 LEASE_SEC = 900
 SENT, NOT_SENT, UNCERTAIN = "sent", "not_sent", "uncertain"
 SELF = "self"  # the holder is this agent: nothing is posted, the row is only surfaced here
+MANIFEST = HERE.parent / "manifest.json"
+DEFAULT_GRACE_MIN = 60
+
+
+def _grace_sec() -> float:
+    import skill_config  # noqa: PLC0415
+    raw = skill_config.config_value("COMMITMENTS_OVERDUE_GRACE_MIN", MANIFEST)
+    try:
+        minutes = float(raw)
+    except ValueError:
+        minutes = DEFAULT_GRACE_MIN
+    if not math.isfinite(minutes) or minutes < 0:
+        minutes = DEFAULT_GRACE_MIN
+    return minutes * 60
+
+
+def _span(sec: float) -> str:
+    minutes = round(sec / 60)
+    if minutes % 60 == 0 and minutes:
+        hours = minutes // 60
+        return "an hour" if hours == 1 else f"{hours} hours"
+    return "a minute" if minutes == 1 else f"{minutes} minutes"
+
+
+def _waited(rec: dict) -> str:
+    holder = rec.get("holder") or "its holder"
+    if rec.get("notified_at"):
+        return f"still open {_span(_grace_sec())} after {holder} was reminded"
+    if rec.get("status") == "due":
+        return f"still open; {holder} could not be reminded"
+    return f"still open; its trigger has not fired, so {holder} was not reminded"
 
 
 def describe(rec: dict) -> str:
@@ -92,12 +125,13 @@ def _notify_holder(rec: dict, room: Optional[str]) -> str:
 
 
 def _surface_owner(rec: dict, room: Optional[str]) -> str:
+    holder = rec.get("holder") or "its holder"
     if rec.get("room_row"):
-        question = (f"Commitments table row {rec['room_row']} is overdue (deadline {rec['deadline']}). "
-                    "Check it in the room before deciding what to do.")
+        question = (f"Commitments table row {rec['room_row']} held by {holder} is past its deadline "
+                    f"({rec['deadline']}) and {_waited(rec)}. Check it in the room: drop it, or keep waiting?")
     else:
-        question = (f"Overdue commitment {rec['id']}: {describe(rec)}, deadline {rec['deadline']}. "
-                    "Do it now, or drop it?")
+        question = (f"Commitment {rec['id']} held by {holder} is past its deadline ({rec['deadline']}) "
+                    f"and {_waited(rec)}: {describe(rec)}. Drop it, or keep waiting?")
     rc, out = triggers._run([sys.executable, str(REPO / "scripts" / "ask-owner.py"), question,
                              "--unless-open"], timeout=120)
     if rc == 127:
@@ -113,6 +147,7 @@ class Hooks:
     surface_owner: Callable[[dict, Optional[str]], str] = _surface_owner
     host: Callable[[], str] = _host
     wall: Callable[[], float] = time.time
+    grace: Callable[[], float] = _grace_sec
     shared: Callable[[], Optional[shared.Pilot]] = shared.configured
     pilot_room: Callable[[Path, str], tuple] = lambda ws, room: store.room_client(ws, room_override=room)
 
@@ -227,8 +262,10 @@ def due(ws: Path, hooks: Hooks) -> dict:
                         fired_at=store.now_iso()):
             out["fired"].append(rec["id"])
     pending = [r for r in store.read(ws) if r.get("status") == "due" and not r.get("notified_at")]
-    now = hooks.env.now()
-    overdue = [r for r in store.read(ws) if store.overdue(r, now) and not r.get("surfaced_at")]
+    now, grace = hooks.env.now(), hooks.grace()
+
+    def escalate(r):
+        return store.overdue(r, now) and store.escalation_due(r, now, grace)
     if not pilot and (pending or any(int(r.get("rev") or 0) > int(r.get("synced_rev") or 0)
                                      for r in store.read(ws))):
         client, room = hooks.room(ws)
@@ -239,10 +276,11 @@ def due(ws: Path, hooks: Hooks) -> dict:
         _send_once(ws, rec, "notified_at", lambda rec=rec: hooks.notify_holder(rec, room) if can_notice(rec) else NOT_SENT,
                    hooks, out,
                    "notified", f"message to holder {rec['holder']}", lambda r: r.get("status") == "due")
-    for rec in overdue:
+    reminded_now = set(out["notified"]) | set(out["self_due"])
+    for rec in [r for r in store.read(ws) if escalate(r) and not r.get("surfaced_at") and r["id"] not in reminded_now]:
         _send_once(ws, rec, "surfaced_at", lambda rec=rec: hooks.surface_owner(rec, room) if can_notice(rec) else NOT_SENT,
                    hooks, out,
-                   "surfaced", "overdue notice to the owner", lambda r: store.overdue(r, now))
+                   "surfaced", "overdue notice to the owner", escalate)
     if pilot and rows is not None and scan_here:
         def send(rec, marker, attempt, bucket, reason):
             _send_once(ws, rec, marker, attempt, hooks, out, bucket, reason, lambda r: True,

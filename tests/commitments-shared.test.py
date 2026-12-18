@@ -8,7 +8,7 @@ import tempfile
 import threading
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -154,6 +154,30 @@ class Shared(_Base):
         self.assertEqual(self.overdue, ["overdue"])
         self.assertEqual(self.notices, [])
 
+    def test_an_overdue_row_is_surfaced_only_after_its_holders_grace(self):
+        self.table.add("late", deadline="2026-12-11T00:00:00Z")
+        clock = [NOW]
+        self.h.env = triggers.Env(now=lambda: clock[0], read_room=mock.Mock(), run=mock.Mock())
+        with mock.patch.object(store, "now_iso", lambda: clock[0].isoformat()):
+            self.due()
+            self.assertEqual((self.notices, self.overdue), ([("late", ROOM)], []))
+            clock[0] = NOW + timedelta(minutes=59)
+            self.due()
+            self.assertEqual(self.overdue, [])
+            clock[0] = NOW + timedelta(minutes=60)
+            self.due()
+            self.due()
+        self.assertEqual(self.overdue, ["late"])
+
+    def test_a_row_closed_within_the_grace_is_never_surfaced(self):
+        self.table.add("late", deadline="2026-12-11T00:00:00Z")
+        with mock.patch.object(store, "now_iso", lambda: NOW.isoformat()):
+            self.due()
+        self.table.data["late"]["cells"]["status"] = "done"
+        self.h.env = triggers.Env(now=lambda: NOW + timedelta(hours=2), read_room=mock.Mock(), run=mock.Mock())
+        self.due()
+        self.assertEqual(self.overdue, [])
+
     def test_overlapping_passes_send_once(self):
         self.table.add("overlap")
         entered, release = threading.Event(), threading.Event()
@@ -207,7 +231,7 @@ class PilotConfig(unittest.TestCase):
 
     def test_the_shipped_manifest_declares_every_key_and_is_off(self):
         declared = json.loads((SCRIPTS.parent / "manifest.json").read_text())["config"]
-        self.assertEqual(set(declared), set(self.KEYS))
+        self.assertEqual({k for k in declared if k.startswith("COMMITMENTS_SHARED_")}, set(self.KEYS))
         self.assertEqual(declared["COMMITMENTS_SHARED_ROOM"], "")
 
     def test_off_by_default(self):
@@ -306,7 +330,7 @@ class SharedBranches(_Base):
             self.assertEqual(cli._surface_owner({"room_row": "r1", "deadline": "d"}, ROOM), cli.SENT)
         self.assertIn("row r1 is due", calls[0][-2])
         self.assertIn("not authorization", calls[0][-2])
-        self.assertIn("row r1 is overdue", calls[1][2])
+        self.assertIn("row r1 held by its holder is past its deadline", calls[1][2])
 
 
 class SelfHolder(_Base):

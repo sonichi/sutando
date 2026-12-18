@@ -160,7 +160,10 @@ def scan(ws, client, pilot: Pilot, rows, hooks, out: dict, send, not_sent: str) 
             if hit:
                 out["shared_due"].append(rid)
                 send(rec, "notified_at", notify, "notified", "shared holder reminder")
-            if overdue:
-                send(rec, "surfaced_at", surface, "surfaced", "shared overdue reminder")
+            if overdue and rec["id"] not in out["notified"] + out["self_due"]:
+                marker = _record(ws, rec["id"])
+                rec.update(notified_at=marker.get("notified_at"), status="due" if hit else "open")
+                if store.escalation_due(rec, hooks.env.now(), hooks.grace()):
+                    send(rec, "surfaced_at", surface, "surfaced", "shared overdue reminder")
         except Exception as exc:  # noqa: BLE001 — a call may have sent before failing
             out["errors"].append(f"shared row {rid}: notice held ({type(exc).__name__})")
