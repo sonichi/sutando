@@ -3016,6 +3016,8 @@ REENROLL_CLAIM_RETRY_S = int(os.environ.get("REMOTE_REENROLL_CLAIM_RETRY_S") or 
 _reenroll_state: dict = {"last_attempt_at": None, "code": None, "claimed_at": None}
 # The provision API's answer to a claim for an id its owner deleted (a tombstone): final, never a retry.
 AGENT_DELETED_ERROR = "agent_deleted"
+# Its answer for a bearer that was rotated away: the record holds a newer key, so only a new key helps.
+BEARER_RETIRED_ERROR = "bearer_retired"
 
 
 def _provision_base() -> str:
@@ -3075,7 +3077,8 @@ def _lane_whoami() -> str:
 def _reenroll_claim() -> None:
     """Best-effort claim: one live code per episode; failed POSTs retry no
     sooner than REENROLL_CLAIM_RETRY_S; never raises into the caller."""
-    if not REENROLL_ENABLED or _reenroll_state["code"] or _reenroll_state.get("deleted"):
+    if not REENROLL_ENABLED or _reenroll_state["code"] or _reenroll_state.get("deleted") \
+            or _reenroll_state.get("retired"):
         return
     last = _reenroll_state["last_attempt_at"]
     # Monotonic: a wall-clock step backward must not suppress claims (review
@@ -3136,6 +3139,8 @@ def _reenroll_claim() -> None:
         _log(f"reenroll: claim refused HTTP {e.code}" + (f" ({err})" if err else ""))
         if e.code == 410 and err == AGENT_DELETED_ERROR:
             _reenroll_state["deleted"] = {"at": int(time.time()), "agent_id": agent_id}
+        elif e.code == 410 and err == BEARER_RETIRED_ERROR:
+            _reenroll_state["retired"] = {"at": int(time.time())}
     except Exception as e:  # noqa: BLE001 — recovery must never crash the loop
         _log(f"reenroll: claim failed: {diagnostics.describe(e)}")
 
@@ -3148,6 +3153,7 @@ def _reenroll_clear(recovered: bool = False) -> None:
     _reenroll_state.update({"last_attempt_at": None, "code": None, "claimed_at": None})
     _reenroll_state.pop("refused", None)
     _reenroll_state.pop("deleted", None)
+    _reenroll_state.pop("retired", None)
     _reenroll_state.pop("credential", None)
     if not was_pending:
         # No claim was granted this episode — preserve its cadence, or a
@@ -3936,6 +3942,7 @@ def _recover_auth(code: int) -> bool:
     # A new rejection episode invalidates any prior recovered or refused terminal.
     _reenroll_state.pop("recovered_at", None)
     _reenroll_state.pop("refused", None)
+    _reenroll_state.pop("retired", None)
     _reenroll_state.pop("credential", None)
     if _reload_rotated_token():
         _log("auth rejected but token file already rotated — resuming with new token")
@@ -3958,6 +3965,8 @@ def _recover_auth(code: int) -> bool:
     _reenroll_claim()
     if _reenroll_state.get("deleted"):
         return _wait_after_deletion(code)
+    if _reenroll_state.get("retired"):
+        return _wait_for_new_credential(code, "replaced")
     if not TOKEN_FILE and not _reenroll_state["code"] \
             and not (REENROLL_ENABLED and TOKEN):
         # Historical FATAL contract survives ONLY where recovery is truly
@@ -3995,6 +4004,8 @@ def _recover_auth(code: int) -> bool:
             _reenroll_claim()
             if _reenroll_state.get("deleted"):
                 return _wait_after_deletion(code)
+            if _reenroll_state.get("retired"):
+                return _wait_for_new_credential(code, "replaced")
         cycle += 1
         if cycle % REENROLL_PROBE_EVERY == 0 and _auth_probe():
             # Re-read: `pending` above predates this iteration's own claim,
@@ -4051,7 +4062,8 @@ def _forget_deleted_identity(agent_id: str) -> None:
 _RETIRED_CREDENTIAL = {"AGENT_CREDENTIAL_STALE": "replaced", "AGENT_CREDENTIAL_REVOKED": "revoked"}
 _NO_VERDICT_YET = "rate-limited"
 # Where a new relay token comes from, named the way the owner finds it.
-_NEW_KEY_SOURCE = "issue a new relay token from the agent's Access token card (or relay.token.issue)"
+_NEW_KEY_SOURCE = ("reconnect the agent in the app (Fix / Reconnect), or issue a new relay token from "
+                   "the agent's Access token card (or relay.token.issue)")
 
 
 def _credential_verdict() -> "str | None":
@@ -6683,6 +6695,9 @@ def _emit_gateway_status(connected: bool, *, error: str | None = None,
             # The key was retired, not the registration: readers offer a new sign-in, never a relink.
             c = _reenroll_state["credential"]
             payload["reenroll"] = {"pending": False, "credential": c["state"], "credential_at": c["at"]}
+            if _reenroll_state.get("retired"):
+                # The relink claim itself was answered 410 bearer_retired: no code will ever come.
+                payload["reenroll"]["retired"] = True
         elif _reenroll_state.get("code"):
             payload["reenroll"] = {
                 "pending": True,

@@ -1412,9 +1412,8 @@ class _Deleted(unittest.TestCase):
         self.assertEqual(gw._bearer_check(), "accepted")
         self.assertEqual(sent, [f"Bearer {self.SECRET}"])
 
-class _ReplacedKey(unittest.TestCase):
-    """A 401 for a key the server replaced (a newer one issued, or the sign-in that issued it
-    revoked) is not a lost registration: no relink claim, and the owner is told to sign in again."""
+class _KeyWait(unittest.TestCase):
+    """Harness for an auth-rejection episode that ends on the fourth token re-read."""
 
     def setUp(self):
         names = ("URL", "TOKEN", "TOKEN_FILE", "REENROLL_ENABLED", "AUTH_RECHECK_INTERVAL",
@@ -1457,6 +1456,17 @@ class _ReplacedKey(unittest.TestCase):
             gw.os.environ["AGENT_MXID"] = self._env
         _reset()
 
+    def _claims(self):
+        return [u for u in self.calls if u.endswith("/connect/reenroll")]
+
+    def _mints(self):
+        return [u for u in self.calls if u.endswith(gw.AGENT_ACCESS_MINT_PATH)]
+
+
+class _ReplacedKey(_KeyWait):
+    """A 401 for a key the server replaced (a newer one issued, or the sign-in that issued it
+    revoked) is not a lost registration: no relink claim, and the owner is told to sign in again."""
+
     def _serve(self, mint):
         """The mint answers `mint` (an exception or a body, or a callable making one per call); a
         relink claim parks a code."""
@@ -1479,12 +1489,6 @@ class _ReplacedKey(unittest.TestCase):
 
     def _refused(self, code):
         return urllib.error.HTTPError("u", 401, "x", {}, io.BytesIO(json.dumps({"code": code}).encode()))
-
-    def _claims(self):
-        return [u for u in self.calls if u.endswith("/connect/reenroll")]
-
-    def _mints(self):
-        return [u for u in self.calls if u.endswith(gw.AGENT_ACCESS_MINT_PATH)]
 
     def _assert_no_relink(self, credential):
         self.assertTrue(gw._recover_auth(401))
@@ -1664,6 +1668,75 @@ class _ReplacedKey(unittest.TestCase):
         with self.assertRaises(SystemExit):
             gw._recover_auth(401)
         self.assertEqual(self._claims(), [])
+
+
+class _RetiredBearer(_KeyWait):
+    """The relink claim answered 410 bearer_retired (backend #7181): the bearer was rotated away, so
+    no code can ever bind it. No further claims, no code, and the owner is told to reconnect."""
+
+    def setUp(self):
+        super().setUp()
+        self._saved_retry = gw.REENROLL_CLAIM_RETRY_S
+
+    def _serve_claim(self, claim):
+        """The mint cannot place the key; each relink claim answers `claim` (status, body)."""
+        def opener(req, timeout=0):
+            self.calls.append(req.full_url)
+            if req.full_url.endswith(gw.AGENT_ACCESS_MINT_PATH):
+                raise OSError("mint down")
+            status, body = claim() if callable(claim) else claim
+            if status >= 400:
+                raise urllib.error.HTTPError(req.full_url, status, "x", {}, io.BytesIO(body))
+            resp = io.BytesIO(body)
+            resp.__enter__ = lambda *a: resp
+            resp.__exit__ = lambda *a: False
+            return resp
+        real = gw.urllib.request.urlopen
+        gw.urllib.request.urlopen = opener
+        self.addCleanup(setattr, gw.urllib.request, "urlopen", real)
+
+    def test_a_retired_bearer_stops_claiming_and_asks_for_a_reconnect(self):
+        self._serve_claim((410, b'{"error":"bearer_retired"}'))
+        self.assertTrue(gw._recover_auth(401))
+        self.assertEqual(len(self._claims()), 1, "claimed again after the server said the bearer is retired")
+        self.assertFalse([m for m in self.logs if "RELINK" in m], self.logs)
+        self.assertTrue([m for m in self.logs if "Fix / Reconnect" in m], self.logs)
+        waiting = [b for b in self.blocks if b]
+        self.assertTrue(waiting, "no reenroll block published while waiting")
+        self.assertEqual({k: waiting[-1].get(k) for k in ("pending", "credential", "retired")},
+                         {"pending": False, "credential": "replaced", "retired": True})
+        self.assertNotIn("approval_code", waiting[-1])
+        self.assertNotIn("retired", gw._reenroll_state, "a new credential ends the episode")
+
+    def test_a_retired_bearer_learned_inside_the_wait_loop_ends_it(self):
+        answers = iter([(503, b'{"error":"reenroll_disabled"}'), (410, b'{"error":"bearer_retired"}')])
+        gw.REENROLL_CLAIM_RETRY_S = 0
+        self.addCleanup(setattr, gw, "REENROLL_CLAIM_RETRY_S", self._saved_retry)
+        self._serve_claim(answers.__next__)
+        self.assertTrue(gw._recover_auth(401))
+        self.assertEqual(len(self._claims()), 2)
+        waiting = [b for b in self.blocks if b]
+        self.assertTrue(waiting[-1].get("retired"), waiting)
+
+    def test_no_token_file_exits_for_a_restart_with_the_retired_status(self):
+        gw.TOKEN_FILE = ""
+        self._serve_claim((410, b'{"error":"bearer_retired"}'))
+        self.assertFalse(gw._recover_auth(401))
+        status = json.loads(gw.GATEWAY_STATUS_FILE.read_text())
+        self.assertTrue(status["reenroll"]["retired"])
+        self.assertIn("Fix / Reconnect", status.get("error") or "")
+
+    def test_a_retired_claim_is_not_sent_again_and_another_410_is_not_retired(self):
+        self._serve_claim((410, b'{"error":"bearer_retired"}'))
+        gw._reenroll_claim()
+        gw._reenroll_claim()
+        self.assertEqual(len(self._claims()), 1)
+        _reset()
+        self.calls.clear()
+        self._serve_claim((410, b'{"error":"gone"}'))
+        gw._reenroll_claim()
+        self.assertNotIn("retired", gw._reenroll_state)
+        self.assertEqual(gw._reenroll_state["refused"]["status"], 410)
 
 
 if __name__ == "__main__":
