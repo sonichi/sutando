@@ -885,10 +885,11 @@ class Launcher:
             if not ok:
                 self.log("cannot create a session: %s" % problem)
                 if self.refused:
-                    # A layout refusal holds until the owner fixes the root: terminal, so the manager stops.
-                    self.log("stopping: the work root needs attention, then run %s again"
-                             % cm.job_command(self.job, "install"))
-                    return cm.EXIT_HELD, rec
+                    # Not "another session holds it" (75, which a manager reads as done and never restarts):
+                    # a failure, so the manager shows it and looks again once the root is put right.
+                    self.log("not started: the work root needs attention; fix it, or run %s again. Trying "
+                             "again shortly." % cm.job_command(self.job, "install"))
+                    return cm.EXIT_UNUSABLE, rec
                 return EXIT_RETRY, rec
             rec = self._with_record(lambda r: dict(r, deadline=None))
             return None, rec
