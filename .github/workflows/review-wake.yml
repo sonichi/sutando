@@ -1,0 +1,18 @@
+name: Review wake
+
+# Does nothing itself: its end is the event that lets ready-to-queue-label.yml read a pull
+# request again after a review. It holds no permission and checks nothing out.
+
+on:
+  pull_request_review:
+    types: [submitted, edited, dismissed]
+
+permissions: {}
+
+jobs:
+  wake:
+    name: review recorded
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - run: 'true'
