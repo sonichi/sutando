@@ -334,18 +334,18 @@ def _gh_out(args: "list[str]") -> str:
 
 
 def pr_facts(repo: str, num: str) -> dict:
-    """{base, author, files} for one PR; raises CodeownerCheckError on any doubt."""
+    """{base, author, files, head} for one PR; raises CodeownerCheckError on any doubt."""
     head = _gh_out(["api", f"repos/{repo}/pulls/{num}",
-                    "--jq", "[.base.ref, .user.login, .changed_files] | @tsv"]).strip()
+                    "--jq", "[.base.ref, .user.login, .changed_files, .head.sha] | @tsv"]).strip()
     parts = head.split("\t")
-    if len(parts) != 3 or not parts[0] or not parts[1] or not parts[2].isdigit():
+    if len(parts) != 4 or not all(parts) or not parts[2].isdigit():
         raise CodeownerCheckError(f"unreadable PR facts for {repo}#{num}: {head[:120]!r}")
     files = [f for f in _gh_out(["api", "--paginate", f"repos/{repo}/pulls/{num}/files",
                                  "--jq", ".[].filename"]).splitlines() if f.strip()]
     # The files endpoint stops at 3000; a short list would hide an unowned path.
     if len(files) != int(parts[2]):
         raise CodeownerCheckError(f"{repo}#{num}: read {len(files)} of {parts[2]} changed files")
-    return {"base": parts[0], "author": parts[1], "files": files}
+    return {"base": parts[0], "author": parts[1], "files": files, "head": parts[3]}
 
 
 def fetch_codeowners(repo: str, base: str) -> "tuple[str, str] | None":
@@ -424,24 +424,26 @@ def owners_of(path: str, rules) -> "list[str]":
 
 
 def review_states(repo: str, num: str) -> dict:
-    """login (lower case) -> that reviewer's latest deciding review state on the PR."""
+    """login (lower case) -> (state, commit) of that reviewer's latest deciding review."""
     rows = _gh_out(["api", "--paginate", f"repos/{repo}/pulls/{num}/reviews",
-                    "--jq", ".[] | [.user.login, .state] | @tsv"])
+                    "--jq", ".[] | [.user.login, .state, .commit_id] | @tsv"])
     states = {}
     for line in rows.splitlines():
-        login, _, state = line.partition("\t")
+        login, state, commit = (line.split("\t") + ["", ""])[:3]
         # A comment decides nothing: it must not hide the approval before it.
         if login and state in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
-            states[login.lower()] = state
+            states[login.lower()] = (state, commit)
     return states
 
 
-def unapproved_owned_files(files, own_logins, approved, rules) -> "list[dict]":
-    """One row per set of owners whose files no owner other than the author has approved:
-    {files, owners, can_approve}. Team and email owners are named in `owners` but never in
-    `can_approve`: membership is unread, so an approval from them is unproven."""
+def unapproved_owned_files(files, own_logins, approved, rules, earlier=()) -> "list[dict]":
+    """One row per set of owners whose files no owner other than the author has approved at
+    the current head: {files, owners, can_approve, approved_earlier}. `approved_earlier`
+    names the owners whose standing approval is of an older head. Team and email owners
+    are named in `owners` but never in `can_approve`: membership is unread."""
     own = {x.lower() for x in own_logins if x}
     done = {x.lower() for x in approved if x}
+    old = {x.lower() for x in earlier if x}
     groups = {}
     for f in files:
         owners = owners_of(f, rules)
@@ -450,7 +452,8 @@ def unapproved_owned_files(files, own_logins, approved, rules) -> "list[dict]":
         users = sorted({o[1:].lower() for o in owners if o.startswith("@") and "/" not in o} - own)
         if done.intersection(users):
             continue
-        row = groups.setdefault(tuple(owners), {"files": [], "owners": list(owners), "can_approve": users})
+        row = groups.setdefault(tuple(owners), {"files": [], "owners": list(owners), "can_approve": users,
+                                                "approved_earlier": sorted(old.intersection(users))})
         row["files"].append(f)
     return list(groups.values())
 
@@ -458,16 +461,18 @@ def unapproved_owned_files(files, own_logins, approved, rules) -> "list[dict]":
 def missing_codeowner_approvals(repo: str, num: str, roster=None) -> dict:
     """Which code-owner approvals a PR still lacks, and who can give each one.
 
-    {base, author, author_logins, codeowners, missing}: `codeowners` is the file GitHub uses
-    on the base branch (None = no file, so no rule), `missing` is unapproved_owned_files'
-    rows. The author never counts, under the PR's login or any other login `roster` gives
-    the same actor (`author_logins` lists them). Raises CodeownerCheckError when GitHub could not be read: unknown is not
+    {base, head, author, author_logins, codeowners, missing}: `codeowners` is the file GitHub
+    uses on the base branch (None = no file, so no rule), `missing` is
+    unapproved_owned_files' rows. An approval counts only at the current head, so a push
+    after it asks for a fresh look; GitHub may still count the old one, and its own verdict
+    is the PR's review decision, not this answer. The author never counts, under the PR's
+    login or any other login `roster` gives the same actor (`author_logins`). Raises CodeownerCheckError when GitHub could not be read: unknown is not
     "nothing missing".
     """
     facts = pr_facts(repo, num)
     found = fetch_codeowners(repo, facts["base"])
     own = same_actor_logins(facts["author"], roster or {})
-    out = {"base": facts["base"], "author": facts["author"], "author_logins": own,
+    out = {"base": facts["base"], "head": facts["head"], "author": facts["author"], "author_logins": own,
            "codeowners": None, "missing": []}
     if found is None:
         return out
@@ -475,8 +480,11 @@ def missing_codeowner_approvals(repo: str, num: str, roster=None) -> dict:
     rules = parse_codeowners(found[1])
     if not any(owners_of(f, rules) for f in facts["files"]):
         return out
-    approved = [who for who, state in review_states(repo, num).items() if state == "APPROVED"]
-    out["missing"] = unapproved_owned_files(facts["files"], own, approved, rules)
+    approvals = {who: commit for who, (state, commit) in review_states(repo, num).items()
+                 if state == "APPROVED"}
+    current = [who for who, commit in approvals.items() if commit == facts["head"]]
+    out["missing"] = unapproved_owned_files(facts["files"], own, current, rules,
+                                            earlier=set(approvals) - set(current))
     return out
 
 
@@ -484,7 +492,9 @@ def same_actor_logins(login: str, roster) -> "list[str]":
     """Every login the roster gives the actor behind `login` (itself included)."""
     actors, by_actor = _actor_map(roster), {}
     for key, actor in actors.items():
-        entry = roster[key]
+        # A same_actor_as target need not have a row of its own.
+        entry = roster.get(key)
+        entry = entry if isinstance(entry, dict) else {}
         by_actor.setdefault(actor, set()).add((roster_login(entry)[0] or key).lower())
     for logins in by_actor.values():
         if login.lower() in logins:
@@ -510,11 +520,14 @@ def codeowner_gate(message: str, targets, roster) -> "tuple[bool, list[str]]":
         bad = [m for m in route["missing"] if not asked.intersection(m["can_approve"])]
         if bad:
             ok = False
+            also = sorted(set(route["author_logins"]) - {route["author"].lower()})
             lines.append(f"{repo}#{num} ({route['codeowners']} on {route['base']}, author "
-                         f"{route['author']}): no asked reviewer ({', '.join(logins)}) "
+                         f"{route['author']}{' (also ' + ', '.join(also) + ')' if also else ''}): no asked reviewer ({', '.join(logins)}) "
                          "can give the code-owner approval still missing for:")
             for m in bad:
                 can = ", ".join(m["can_approve"]) or "nobody the check can name"
+                if m["approved_earlier"]:
+                    can += f" (approved an older head: {', '.join(m['approved_earlier'])})"
                 lines += [f"  {f}  owners: {' '.join(m['owners'])}  can approve: {can}" for f in m["files"]]
     return ok, lines
 

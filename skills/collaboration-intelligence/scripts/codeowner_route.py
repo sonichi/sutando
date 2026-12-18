@@ -4,9 +4,17 @@
     python3 codeowner_route.py OWNER/REPO NUMBER [--no-roster]
 
 Prints one JSON object: notify_reviewers.missing_codeowner_approvals' answer plus `repo`,
-`pr` and `required` (whether a ruleset on the base branch requires a code-owner review:
-true, false, or null when the rulesets could not be read; classic branch protection is
-not read). The PR's author never appears in `can_approve`, under any login the
+`pr`, GitHub's own verdict (`review_decision`, NONE when the branch asks for no review, and
+`merge_state`; null = could not be read)
+and `required`: whether a ruleset on the base branch requires a code-owner review. Only
+rulesets are read (`required_source`), so false or null does not rule out classic branch
+protection, and null means unknown, never "not required".
+
+`missing` counts an approval only at the current head, so it is what to ask for next.
+GitHub may still count an older approval, or want more than code owners: a caller is done
+with a PR only when `review_decision` is APPROVED, never because `missing` is empty.
+
+The PR's author never appears in `can_approve`, under any login the
 collaboration map gives the same actor (`author_logins` lists them). When the map cannot
 be read, or with --no-roster, only the PR's own login is excluded and `map` says why.
 Read-only. Exit 0: answered (look at `missing`). Exit 2: GitHub could not
@@ -32,6 +40,19 @@ def review_required(repo: str, base: str) -> "bool | None":
     return {"true": True, "false": False}.get(p.stdout.strip())
 
 
+def github_verdict(repo: str, num: str) -> dict:
+    p = nr._gh(["pr", "view", num, "-R", repo, "--json", "reviewDecision,mergeStateStatus"])
+    try:
+        row = json.loads(p.stdout) if p.returncode == 0 else None
+    except ValueError:
+        row = None
+    if not isinstance(row, dict):
+        return {"review_decision": None, "merge_state": None}
+    # GitHub leaves the decision empty when the branch asks for no review at all.
+    return {"review_decision": row.get("reviewDecision") or "NONE",
+            "merge_state": row.get("mergeStateStatus") or None}
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("repo")
@@ -47,10 +68,12 @@ def main(argv=None) -> int:
     try:
         route = nr.missing_codeowner_approvals(a.repo, a.number, roster)
         required = review_required(a.repo, route["base"])
+        verdict = github_verdict(a.repo, a.number)
     except nr.CodeownerCheckError as exc:
         print(json.dumps({"repo": a.repo, "pr": a.number, "error": str(exc)}))
         return 2
-    print(json.dumps({"repo": a.repo, "pr": a.number, "required": required, "map": note, **route}))
+    print(json.dumps({"repo": a.repo, "pr": a.number, "required": required,
+                      "required_source": "rulesets", **verdict, "map": note, **route}))
     return 0
 
 

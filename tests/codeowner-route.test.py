@@ -17,6 +17,7 @@ from unittest.mock import patch
 SCRIPT = (Path(__file__).resolve().parent.parent / "skills"
           / "collaboration-intelligence" / "scripts" / "codeowner_route.py")
 OWNERS = "/ci/ @ann @bea @cy\n/docs/ @org/writers\n"
+HEAD, OLD = "b" * 40, "a" * 40
 
 
 def _load():
@@ -32,20 +33,24 @@ class _R:
 
 
 class FakeGitHub:
-    def __init__(self, files, author="cy", reviews=(), rules="true\n", codeowners=OWNERS, fail=()):
+    def __init__(self, files, author="cy", reviews=(), rules="true\n", codeowners=OWNERS, fail=(),
+                 verdict='{"reviewDecision": "REVIEW_REQUIRED", "mergeStateStatus": "BLOCKED"}'):
         self.files, self.author, self.reviews = files, author, reviews
-        self.rules, self.codeowners, self.fail = rules, codeowners, fail
+        self.rules, self.codeowners, self.fail, self.verdict = rules, codeowners, fail, verdict
 
     def __call__(self, argv, **kw):
+        if argv[1:3] == ["pr", "view"]:
+            assert argv[3:] == ["7", "-R", "o/r", "--json", "reviewDecision,mergeStateStatus"], argv
+            return _R(rc=1, err="gh: Server Error (HTTP 502)") if self.verdict is None else _R(out=self.verdict)
         path = next(a for a in argv[1:] if a.startswith("repos/"))
         if any(key in path for key in self.fail):
             return _R(rc=1, err="gh: Server Error (HTTP 502)")
         if path == "repos/o/r/pulls/7":
-            return _R(out=f"release/1.x\t{self.author}\t{len(self.files)}\n")
+            return _R(out=f"release/1.x\t{self.author}\t{len(self.files)}\t{HEAD}\n")
         if path == "repos/o/r/pulls/7/files":
             return _R(out="".join(f + "\n" for f in self.files))
         if path == "repos/o/r/pulls/7/reviews":
-            return _R(out="".join(f"{who}\t{state}\n" for who, state in self.reviews))
+            return _R(out="".join(f"{r[0]}\t{r[1]}\t{(r[2:] or (HEAD,))[0]}\n" for r in self.reviews))
         if path == "repos/o/r/contents/.github/CODEOWNERS?ref=release%2F1.x" and self.codeowners:
             return _R(out=self.codeowners)
         if "/contents/" in path:
@@ -75,12 +80,32 @@ class Route(unittest.TestCase):
         rc, got = self.run_cli(FakeGitHub(["ci/a.yml", "ci/b.yml", "docs/x.md", "src/free.py"]), roster={})
         self.assertEqual(rc, 0)
         self.assertEqual(got, {
-            "repo": "o/r", "pr": "7", "required": True, "map": "read", "base": "release/1.x",
+            "repo": "o/r", "pr": "7", "required": True, "required_source": "rulesets",
+            "review_decision": "REVIEW_REQUIRED", "merge_state": "BLOCKED", "map": "read",
+            "base": "release/1.x", "head": HEAD,
             "author": "cy", "author_logins": ["cy"], "codeowners": ".github/CODEOWNERS",
             "missing": [
-                {"files": ["ci/a.yml", "ci/b.yml"], "owners": ["@ann", "@bea", "@cy"], "can_approve": ["ann", "bea"]},
-                {"files": ["docs/x.md"], "owners": ["@org/writers"], "can_approve": []},
+                {"files": ["ci/a.yml", "ci/b.yml"], "owners": ["@ann", "@bea", "@cy"], "can_approve": ["ann", "bea"],
+                 "approved_earlier": []},
+                {"files": ["docs/x.md"], "owners": ["@org/writers"], "can_approve": [], "approved_earlier": []},
             ]})
+
+    def test_an_old_approval_on_a_new_head_is_asked_for_again_and_githubs_verdict_is_reported(self):
+        gh = FakeGitHub(["ci/a.yml"], reviews=[("bea", "APPROVED", OLD), ("ann", "COMMENTED", HEAD)])
+        got = self.run_cli(gh, roster={})[1]
+        self.assertEqual(got["missing"], [{"files": ["ci/a.yml"], "owners": ["@ann", "@bea", "@cy"],
+                                           "can_approve": ["ann", "bea"], "approved_earlier": ["bea"]}])
+        self.assertEqual(got["review_decision"], "REVIEW_REQUIRED")
+        # Nothing missing here is not GitHub's approval: the caller reads the decision.
+        got = self.run_cli(FakeGitHub(["ci/a.yml"], reviews=[("bea", "APPROVED")]), roster={})[1]
+        self.assertEqual((got["missing"], got["review_decision"]), ([], "REVIEW_REQUIRED"))
+
+    def test_githubs_verdict_unread_is_null_and_no_review_rule_is_NONE(self):
+        for verdict, want in ((None, (None, None)), ("not json", (None, None)), ("[]", (None, None)),
+                              ('{"reviewDecision": "", "mergeStateStatus": "CLEAN"}', ("NONE", "CLEAN")),
+                              ('{"reviewDecision": "APPROVED", "mergeStateStatus": ""}', ("APPROVED", None))):
+            got = self.run_cli(FakeGitHub([], verdict=verdict), roster={})[1]
+            self.assertEqual((got["review_decision"], got["merge_state"]), want, verdict)
 
     def test_an_owners_approval_clears_its_files_only(self):
         gh = FakeGitHub(["ci/a.yml", "docs/x.md"], reviews=[("Bea", "APPROVED")])
