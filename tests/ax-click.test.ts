@@ -70,41 +70,44 @@ describe('osascript arguments', () => {
 	});
 });
 
-const WINDOW = [{ role: 'AXButton', subrole: '' }, { role: 'AXToolbar', subrole: '' }, { role: 'AXWindow', subrole: 'AXStandardWindow' }];
-const SHEET = [{ role: 'AXButton', subrole: '' }, { role: 'AXSheet', subrole: '' }, { role: 'AXWindow', subrole: 'AXStandardWindow' }];
+const SIDEBAR = [{ role: 'AXRow', subrole: '' }, { role: 'AXOutline', subrole: '' }, { role: 'AXScrollArea', subrole: '' }, { role: 'AXWindow', subrole: 'AXStandardWindow' }];
+const MESSAGES = [{ role: 'AXRow', subrole: '' }, { role: 'AXTable', subrole: '' }, { role: 'AXWindow', subrole: 'AXStandardWindow' }];
+const TOOLBAR = [{ role: 'AXButton', subrole: '' }, { role: 'AXToolbar', subrole: '' }, { role: 'AXWindow', subrole: 'AXStandardWindow' }];
 const DIALOG = [{ role: 'AXButton', subrole: '' }, { role: 'AXWindow', subrole: 'AXDialog' }];
-const gate = (label: string, ancestors: typeof WINDOW) => pressGate(label, ancestors, COMMIT_LABEL_SOURCE, WAY_OUT_LABEL_SOURCE);
+const DIALOG_SIDEBAR = [{ role: 'AXRow', subrole: '' }, { role: 'AXOutline', subrole: '' }, { role: 'AXSheet', subrole: '' }, { role: 'AXWindow', subrole: 'AXStandardWindow' }];
+const gate = (role: string, label: string, ancestors: Array<{ role: string; subrole: string }>) =>
+	pressGate(role, label, ancestors, COMMIT_LABEL_SOURCE, WAY_OUT_LABEL_SOURCE);
 
-describe('what the tool will not press', () => {
-	it('never presses the OK of an "are you sure" dialog, and takes no argument that could make it', () => {
-		assert.equal(gate('OK', DIALOG), 'in_dialog');
-		assert.equal(pressGate.length, 4, 'label, ancestors and the two patterns: no confirmation argument');
+describe('what the tool acts on', () => {
+	it('puts the cursor in a text field of any kind', () => {
+		for (const role of ['AXTextField', 'AXTextArea', 'AXComboBox', 'AXSearchField']) assert.equal(gate(role, 'Search', TOOLBAR), '', role);
 	});
 
-	it('leaves every button in a sheet, dialog or system dialog that is not a way out', () => {
-		for (const label of ['OK', 'Yes', 'Continue', 'Done', 'Replace', 'Don\u2019t Save', "Don't Save", 'Move to Bin', 'Allow']) {
-			assert.equal(gate(label, SHEET) !== '', true, `${label} in a sheet`);
-			assert.equal(gate(label, DIALOG) !== '', true, `${label} in a dialog`);
-			assert.equal(gate(label, [{ role: 'AXButton', subrole: '' }, { role: 'AXWindow', subrole: 'AXSystemDialog' }]) !== '', true, `${label} in a system dialog`);
+	it('selects a row of an outline, such as a sidebar', () => {
+		assert.equal(gate('AXRow', 'Downloads', SIDEBAR), '');
+	});
+
+	it('leaves every button, link, checkbox, tab and menu item to the user, whatever its label', () => {
+		for (const role of ['AXButton', 'AXLink', 'AXCheckBox', 'AXRadioButton', 'AXTab', 'AXMenuItem', 'AXMenuBarItem', 'AXPopUpButton', 'AXDisclosureTriangle']) {
+			for (const label of ['Back', 'Reload', 'Search', 'OK', 'Cancel', 'Send', 'File']) {
+				assert.equal(gate(role, label, TOOLBAR), 'not_navigation', `${role} ${label}`);
+			}
 		}
+		assert.equal(gate('AXButton', 'OK', DIALOG), 'not_navigation');
 	});
 
-	it('lets the ways out of a dialog through', () => {
-		for (const label of ['Cancel', 'cancel', 'Close', 'Don\u2019t Allow', "Don't Allow", 'Not Now', ' Cancel ']) {
-			assert.equal(gate(label, DIALOG), '', label);
-		}
+	it('leaves a row that is not in an outline, such as a table of messages', () => {
+		assert.equal(gate('AXRow', 'Inbox', MESSAGES), 'not_navigation');
 	});
 
-	it('presses an ordinary window control, and never a committing label there', () => {
-		assert.equal(gate('OK', WINDOW), '');
-		assert.equal(gate('Reload', WINDOW), '');
-		assert.equal(gate('Send', WINDOW), 'commit_label');
-		assert.equal(gate('Delete', WINDOW), 'commit_label');
+	it('still runs the second check on a row it could select', () => {
+		assert.equal(gate('AXRow', 'Delete account', SIDEBAR), 'commit_label');
+		assert.equal(gate('AXRow', 'Downloads', DIALOG_SIDEBAR), 'in_dialog');
+		assert.equal(gate('AXRow', 'Cancel', DIALOG_SIDEBAR), '');
 	});
 
-	it('does not let a way-out word excuse a longer label', () => {
-		assert.equal(gate('Cancel Subscription', DIALOG), 'in_dialog');
-		assert.equal(gate('Close and Delete', DIALOG), 'commit_label');
+	it('takes no argument that could override it', () => {
+		assert.equal(pressGate.length, 5, 'role, label, ancestors and the two patterns');
 	});
 });
 
@@ -112,17 +115,29 @@ describe('lookup script', () => {
 	it('runs the same rule the tests call', () => {
 		assert.ok(AX_CLICK_JXA.startsWith('var pressGate = '), 'the rule\u2019s source must lead the script');
 		const embedded = new Function(`${AX_CLICK_JXA.slice(0, AX_CLICK_JXA.indexOf("ObjC.import('ApplicationServices')"))}; return pressGate;`)();
-		assert.equal(embedded('OK', DIALOG, COMMIT_LABEL_SOURCE, WAY_OUT_LABEL_SOURCE), 'in_dialog');
-		assert.equal(embedded('Cancel', DIALOG, COMMIT_LABEL_SOURCE, WAY_OUT_LABEL_SOURCE), '');
+		assert.equal(embedded('AXButton', 'Back', TOOLBAR, COMMIT_LABEL_SOURCE, WAY_OUT_LABEL_SOURCE), 'not_navigation');
+		assert.equal(embedded('AXRow', 'Downloads', SIDEBAR, COMMIT_LABEL_SOURCE, WAY_OUT_LABEL_SOURCE), '');
 	});
 
-	it('asks the rule before any press or row selection', () => {
-		const guard = AX_CLICK_JXA.indexOf('var why = pressGate(hit.label, ancestors, commitSource, wayOutSource)');
+	it('asks the rule before it focuses or selects anything', () => {
+		const guard = AX_CLICK_JXA.indexOf('var why = pressGate(role, hit.label, ancestors, commitSource, wayOutSource)');
 		assert.ok(guard > 0, 'the guard must exist');
 		assert.ok(AX_CLICK_JXA.indexOf("return done('user_must_press')") > guard);
-		for (const act of ['AXUIElementPerformAction(target', "$('AXSelected')"]) {
+		for (const act of ["$('AXSelectedRows')", "$('AXFocused')"]) {
 			assert.ok(AX_CLICK_JXA.indexOf(act) > guard, `${act} must come after the guard`);
 		}
+	});
+
+	it('cannot press anything', () => {
+		assert.ok(!AX_CLICK_JXA.includes('AXUIElementPerformAction'), 'the script must not bind or call the press action');
+		assert.ok(!AX_CLICK_JXA.includes('AXPress'));
+	});
+
+	it('selects through the outline and reports selected only once the row says so', () => {
+		const set = AX_CLICK_JXA.indexOf("$('AXSelectedRows')");
+		const read = AX_CLICK_JXA.indexOf("attr(target.el, 'AXSelected')");
+		assert.ok(set > 0 && read > set);
+		assert.ok(AX_CLICK_JXA.includes("done('failed', 'the row did not become selected')"));
 	});
 
 	it('has no way to be told the user confirmed', () => {

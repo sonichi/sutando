@@ -1,9 +1,9 @@
-/** Click a control in the frontmost macOS app by its accessible name: one osascript call
- *  walks the front window's accessibility tree, then the menu bar, and presses the best match. */
+/** Find a control in the frontmost macOS app by its accessible name in one osascript call, and act
+ *  only on navigation: put the cursor in a text field, or select a sidebar row. Nothing is pressed. */
 
 import { execFile } from 'node:child_process';
 
-/** Labels that commit something. This tool never presses a match; the user does. */
+/** Labels that commit something: a second check behind the navigation-only rule. */
 export const COMMIT_LABEL_SOURCE =
 	'\\b(send|sent|delete|remove|erase|trash|empty|discard|pay|buy|purchase|order|checkout|check out|donate|' +
 	'transfer|post|publish|tweet|submit|confirm|accept|agree|allow|authorize|approve|sign|merge|deploy|' +
@@ -15,23 +15,30 @@ export function isCommitLabel(label: string): boolean {
 	return COMMIT_LABEL.test(label);
 }
 
-/** The only labels this tool presses inside a sheet, dialog or alert. */
+/** The only row labels this tool selects inside a sheet, dialog or alert. */
 export const WAY_OUT_LABEL_SOURCE = "^(cancel|close|don['\u2019]t allow|not now|dismiss|back|go back)$";
 
-/** Why this tool must not press a control, or '' when it may. Nothing overrides it.
+/** Why this tool leaves a control to the user, or '' when it may act. Nothing overrides it.
+ *  It acts only on what is navigation by structure: a text field (focus) and a row of an outline,
+ *  such as a sidebar (select). A role or a label alone never earns a press.
  *  Self-contained on purpose: its source is placed in the lookup script, so both run the same code. */
-export function pressGate(label: string, ancestors: Array<{ role?: string; subrole?: string }>,
-	commitSource: string, wayOutSource: string): '' | 'commit_label' | 'in_dialog' {
+export function pressGate(role: string, label: string, ancestors: Array<{ role?: string; subrole?: string }>,
+	commitSource: string, wayOutSource: string): '' | 'not_navigation' | 'commit_label' | 'in_dialog' {
+	if (['AXTextField', 'AXTextArea', 'AXComboBox', 'AXSearchField'].indexOf(role) >= 0) return '';
+	let inOutline = false;
+	let inDialog = false;
+	for (const a of ancestors) {
+		if (a.role === 'AXOutline') inOutline = true;
+		if (a.role === 'AXSheet' || a.subrole === 'AXDialog' || a.subrole === 'AXSystemDialog') inDialog = true;
+	}
+	if (role !== 'AXRow' || !inOutline) return 'not_navigation';
 	if (new RegExp(wayOutSource, 'i').test(String(label).trim())) return '';
 	if (new RegExp(commitSource, 'i').test(label)) return 'commit_label';
-	for (const a of ancestors) {
-		if (a.role === 'AXSheet' || a.subrole === 'AXDialog' || a.subrole === 'AXSystemDialog') return 'in_dialog';
-	}
-	return '';
+	return inDialog ? 'in_dialog' : '';
 }
 
 export type AxClickStatus =
-	| 'clicked' | 'focused' | 'selected' | 'found'
+	| 'focused' | 'selected' | 'found'
 	| 'user_must_press' | 'ambiguous' | 'not_found' | 'disabled'
 	| 'not_clickable' | 'no_window' | 'not_trusted' | 'failed';
 
@@ -45,8 +52,8 @@ export interface AxClickResult {
 	matches?: number;
 	/** True when the window was too large to rule out a second control with that name. */
 	incomplete?: boolean;
-	/** Why the tool left the press to the user: the label commits something, or the control is in a dialog. */
-	reason?: 'commit_label' | 'in_dialog';
+	/** Why the tool left the control to the user. */
+	reason?: 'not_navigation' | 'commit_label' | 'in_dialog';
 	scanned?: number;
 	ms?: number;
 	error?: string;
@@ -67,7 +74,6 @@ ObjC.import('ApplicationServices');
 ObjC.import('AppKit');
 ObjC.bindFunction('AXUIElementCreateApplication', ['id', ['int']]);
 ObjC.bindFunction('AXUIElementCopyAttributeValue', ['int', ['id', 'id', 'id*']]);
-ObjC.bindFunction('AXUIElementPerformAction', ['int', ['id', 'id']]);
 ObjC.bindFunction('AXUIElementSetAttributeValue', ['int', ['id', 'id', 'id']]);
 ObjC.bindFunction('AXIsProcessTrusted', ['bool', []]);
 
@@ -192,22 +198,23 @@ function run(argv) {
 	}
 	var enabled = attr(target.el, 'AXEnabled');
 	if (enabled && ObjC.unwrap(enabled) === false) return done('disabled');
-	var yes = $.NSNumber.numberWithBool(true);
-	var err;
-	if (FOCUS.indexOf(role) >= 0) {
-		err = $.AXUIElementSetAttributeValue(target.el, $('AXFocused'), yes);
-		return err === 0 ? done('focused') : done('failed', 'AXFocused ' + err);
-	}
 	var ancestors = [];
 	for (var at = target; at; at = at.parent) ancestors.push({ role: text(at.el, 'AXRole'), subrole: text(at.el, 'AXSubrole') });
-	var why = pressGate(hit.label, ancestors, commitSource, wayOutSource);
+	var why = pressGate(role, hit.label, ancestors, commitSource, wayOutSource);
 	if (why) { base.reason = why; return done('user_must_press'); }
+	var yes = $.NSNumber.numberWithBool(true);
+	var err;
 	if (role === 'AXRow') {
-		err = $.AXUIElementSetAttributeValue(target.el, $('AXSelected'), yes);
-		return err === 0 ? done('selected') : done('failed', 'AXSelected ' + err);
+		// Selecting through the outline is what an app acts on; a row's own flag alone can be ignored.
+		var outline = null;
+		for (var o = target.parent; o && !outline; o = o.parent) if (text(o.el, 'AXRole') === 'AXOutline') outline = o;
+		err = $.AXUIElementSetAttributeValue(outline.el, $('AXSelectedRows'), $.NSArray.arrayWithObject(target.el));
+		if (err !== 0) return done('failed', 'AXSelectedRows ' + err);
+		var now = attr(target.el, 'AXSelected');
+		return now && ObjC.unwrap(now) === true ? done('selected') : done('failed', 'the row did not become selected');
 	}
-	err = $.AXUIElementPerformAction(target.el, $('AXPress'));
-	return err === 0 ? done('clicked') : done('failed', 'AXPress ' + err);
+	err = $.AXUIElementSetAttributeValue(target.el, $('AXFocused'), yes);
+	return err === 0 ? done('focused') : done('failed', 'AXFocused ' + err);
 }
 `;
 

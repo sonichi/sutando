@@ -89,18 +89,18 @@
   },
   {
    "name": "click_control",
-   "description": "Click a control in the frontmost app by the name the user said: a button, link, checkbox, tab, menu item, sidebar row, or a text field to put the cursor in. Use for: \"click Reload\", \"press the Search button\", \"open the File menu\", \"click New Folder\", \"select Desktop in the sidebar\". Instant, no screenshot: use this first whenever the user names the control, and fall back to describe_screen + click only when it returns not_found. Pass the name as shown on screen. It is for moving around, never for committing: if it returns user_must_press, the control sends, deletes, pays, posts or similar, or it is a button in a dialog (OK, Yes, Continue, Replace). It was NOT pressed and this tool will not press it: tell the user to press it themselves. If it returns ambiguous, more than one control has that name: ask which one they mean and call again with a name that fits only one, or fall back to describe_screen + click.",
+   "description": "Go to a control in the frontmost app by the name the user said, with no screenshot. It does two things only: puts the cursor in a text field (\"click the search field\", \"go to the address bar\"), and selects a row in a sidebar or other outline (\"select Downloads in the sidebar\"). Instant: use it first for those. It never presses anything. For a button, link, checkbox, tab or menu item it returns user_must_press: it found the control and did NOT press it, so either tell the user to press it themselves or, if they asked for an ordinary click, fall back to describe_screen + click. If it returns ambiguous, more than one control has that name: ask which one they mean. If it returns not_found, fall back to describe_screen + click.",
    "execution": "inline",
    "params": {
-    "name": "The control's visible name, e.g. \"Reload\", \"New Folder\", \"Search\"."
+    "name": "The control's visible name, e.g. \"Search\", \"Downloads\"."
    }
   },
   {
    "name": "click_control",
-   "description": "Click a control in the frontmost app by the name the user said: a button, link, checkbox, tab, menu item, sidebar row, or a text field to put the cursor in. Use for: \"click Reload\", \"press the Search button\", \"open the File menu\", \"click New Folder\", \"select Desktop in the sidebar\". Instant, no screenshot: use this first whenever the user names the control, and fall back to describe_screen + click only when it returns not_found. Pass the name as shown on screen. It is for moving around, never for committing: if it returns user_must_press, the control sends, deletes, pays, posts or similar, or it is a button in a dialog (OK, Yes, Continue, Replace). It was NOT pressed and this tool will not press it: tell the user to press it themselves. If it returns ambiguous, more than one control has that name: ask which one they mean and call again with a name that fits only one, or fall back to describe_screen + click.",
+   "description": "Go to a control in the frontmost app by the name the user said, with no screenshot. It does two things only: puts the cursor in a text field (\"click the search field\", \"go to the address bar\"), and selects a row in a sidebar or other outline (\"select Downloads in the sidebar\"). Instant: use it first for those. It never presses anything. For a button, link, checkbox, tab or menu item it returns user_must_press: it found the control and did NOT press it, so either tell the user to press it themselves or, if they asked for an ordinary click, fall back to describe_screen + click. If it returns ambiguous, more than one control has that name: ask which one they mean. If it returns not_found, fall back to describe_screen + click.",
    "execution": "inline",
    "params": {
-    "name": "The control's visible name, e.g. \"Reload\", \"New Folder\", \"Search\"."
+    "name": "The control's visible name, e.g. \"Search\", \"Downloads\"."
    }
   },
   {
