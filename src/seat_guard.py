@@ -83,8 +83,14 @@ def _worker_agents(workspace: Path) -> dict:
 
 def foreign_seat(workspace, task_id: str, environ: Optional[Mapping[str, str]] = None,
                  tasks_dir=None) -> Optional[str]:
-    """Why `task_id` is another seat's to answer, or None when it is this session's (or unknown)."""
-    ws = Path(workspace)
+    """Why `task_id` is another seat's to answer, or None when it is this session's (or unknown).
+
+    A falsy `workspace` is the resolved one."""
+    try:
+        from workspace_default import resolve_workspace
+        ws = Path(workspace) if workspace else Path(resolve_workspace(migrate=False))
+    except Exception:  # noqa: BLE001 — fail open: no workspace, no refusal
+        return None
     me = session_seat(environ)
     try:
         from pool_holder import pool_holder
