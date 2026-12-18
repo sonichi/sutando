@@ -1,10 +1,5 @@
-/**
- * Click a control in the frontmost macOS app by its accessible name.
- *
- * One `osascript -l JavaScript` call walks the front window's accessibility tree
- * (then the app's menu bar), picks the control whose title or description matches
- * best, and presses it. No screenshot and no vision model are involved.
- */
+/** Click a control in the frontmost macOS app by its accessible name: one osascript call
+ *  walks the front window's accessibility tree, then the menu bar, and presses the best match. */
 
 import { execFile } from 'node:child_process';
 
@@ -20,6 +15,21 @@ export function isCommitLabel(label: string): boolean {
 	return COMMIT_LABEL.test(label);
 }
 
+/** The only labels pressed inside a sheet, dialog or alert without confirmation. */
+export const WAY_OUT_LABEL_SOURCE = "^(cancel|close|don['\u2019]t allow|not now|dismiss|back|go back)$";
+
+/** The ask-first rule: why a press must wait for the user's yes, or '' when it may go ahead.
+ *  Self-contained on purpose: its source is placed in the lookup script, so both run the same code. */
+export function pressGate(label: string, ancestors: Array<{ role?: string; subrole?: string }>, confirmed: boolean,
+	commitSource: string, wayOutSource: string): '' | 'commit_label' | 'in_dialog' {
+	if (confirmed || new RegExp(wayOutSource, 'i').test(String(label).trim())) return '';
+	if (new RegExp(commitSource, 'i').test(label)) return 'commit_label';
+	for (const a of ancestors) {
+		if (a.role === 'AXSheet' || a.subrole === 'AXDialog' || a.subrole === 'AXSystemDialog') return 'in_dialog';
+	}
+	return '';
+}
+
 export type AxClickStatus =
 	| 'clicked' | 'focused' | 'selected' | 'found'
 	| 'needs_confirmation' | 'ambiguous' | 'not_found' | 'disabled'
@@ -31,6 +41,8 @@ export interface AxClickResult {
 	role?: string;
 	label?: string;
 	candidates?: string[];
+	/** Why a press waits for the user: the label commits something, or the control is in a dialog. */
+	reason?: 'commit_label' | 'in_dialog';
 	scanned?: number;
 	ms?: number;
 	error?: string;
@@ -42,12 +54,12 @@ export interface AxClickOptions {
 	confirmed?: boolean;
 	maxElements?: number;
 	maxMs?: number;
-	/** Look in this app instead of the frontmost one. */
+	/** Look in this app instead of the frontmost one; for probing a background app by hand. */
 	bundleId?: string;
 }
 
-/** The lookup, as JavaScript for Automation. argv: name, mode, confirmed, commit regex, max elements, max ms, bundle id. */
-export const AX_CLICK_JXA = String.raw`
+/** The lookup, as JavaScript for Automation. argv: name, mode, confirmed, commit regex, max elements, max ms, bundle id, way-out regex. */
+export const AX_CLICK_JXA = `var pressGate = ${pressGate.toString()};\n` + String.raw`
 ObjC.import('ApplicationServices');
 ObjC.import('AppKit');
 ObjC.bindFunction('AXUIElementCreateApplication', ['id', ['int']]);
@@ -85,7 +97,8 @@ function run(argv) {
 	var wanted = String(argv[0] || '').trim().toLowerCase();
 	var mode = argv[1] || 'click';
 	var confirmed = argv[2] === '1';
-	var commit = new RegExp(argv[3] || '$^', 'i');
+	var commitSource = argv[3] || '$^';
+	var wayOutSource = argv[7] || '$^';
 	var maxElements = Number(argv[4]) || 6000;
 	var maxMs = Number(argv[5]) || 2500;
 	var out = function (o) { o.ms = Date.now() - t0; return JSON.stringify(o); };
@@ -160,7 +173,6 @@ function run(argv) {
 	var base = { app: appName, role: hit.role, label: hit.label, scanned: scanned };
 	var done = function (status, extra) { base.status = status; if (extra) base.error = extra; return out(base); };
 	if (mode === 'find') return done('found');
-	if (commit.test(hit.label) && !confirmed) return done('needs_confirmation');
 
 	var target = hit.node;
 	var role = hit.role;
@@ -181,6 +193,10 @@ function run(argv) {
 		err = $.AXUIElementSetAttributeValue(target.el, $('AXFocused'), yes);
 		return err === 0 ? done('focused') : done('failed', 'AXFocused ' + err);
 	}
+	var ancestors = [];
+	for (var at = target; at; at = at.parent) ancestors.push({ role: text(at.el, 'AXRole'), subrole: text(at.el, 'AXSubrole') });
+	var why = pressGate(hit.label, ancestors, confirmed, commitSource, wayOutSource);
+	if (why) { base.reason = why; return done('needs_confirmation'); }
 	if (role === 'AXRow') {
 		err = $.AXUIElementSetAttributeValue(target.el, $('AXSelected'), yes);
 		return err === 0 ? done('selected') : done('failed', 'AXSelected ' + err);
@@ -203,7 +219,7 @@ export function axClickArgs(name: string, opts: AxClickOptions = {}): string[] {
 	return [
 		'-l', 'JavaScript', '-e', AX_CLICK_JXA,
 		name, opts.mode ?? 'click', opts.confirmed ? '1' : '0', COMMIT_LABEL_SOURCE,
-		String(opts.maxElements ?? 6000), String(opts.maxMs ?? 2500), opts.bundleId ?? '',
+		String(opts.maxElements ?? 6000), String(opts.maxMs ?? 2500), opts.bundleId ?? '', WAY_OUT_LABEL_SOURCE,
 	];
 }
 

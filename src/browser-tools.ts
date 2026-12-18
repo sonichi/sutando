@@ -565,8 +565,10 @@ export const clickControlTool: ToolDefinition = {
 		'"open the File menu", "click New Folder", "select Desktop in the sidebar". Instant, no screenshot: use this ' +
 		'first whenever the user names the control, and fall back to describe_screen + click only when it returns ' +
 		'not_found. Pass the name as shown on screen. If it returns needs_confirmation, the control sends, deletes, ' +
-		'pays, posts or similar: ask the user aloud, and call again with confirmed: true only after they say yes to ' +
-		'that control. If it returns ambiguous, ask which of the candidates they mean, then call again with that name.',
+		'pays, posts or similar, or it is a button in a dialog (OK, Yes, Continue, Replace): tell the user what it ' +
+		'will do, ask aloud, and call again with confirmed: true only after they say yes to that control. If it ' +
+		'returns ambiguous, ask which of the candidates they mean, then call again with that name. When several ' +
+		'controls share the exact name, the first one is pressed.',
 	parameters: z.object({
 		name: z.string().describe('The control\'s visible name, e.g. "Reload", "New Folder", "Search".'),
 		confirmed: z.boolean().optional().describe('True only after the user said yes to pressing this exact control in this conversation.'),
