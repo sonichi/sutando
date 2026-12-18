@@ -6,7 +6,7 @@
   "stability": "experimental",
   "access_tier": "owner",
   "enabled": true,
-  "description": "Direct voice tools for small Mac jobs that otherwise go to the core as a task: make a folder and move a file into it.",
+  "description": "Direct voice tools for small Mac jobs that otherwise go to the core as a task: make a folder on the Desktop, in Documents or in Downloads.",
   "permissions": {
     "network": false,
     "filesystem": "read-write",
