@@ -3,7 +3,7 @@
 
 import { execFile } from 'node:child_process';
 
-/** Labels that commit something. A match is pressed only once the caller confirms. */
+/** Labels that commit something. This tool never presses a match; the user does. */
 export const COMMIT_LABEL_SOURCE =
 	'\\b(send|sent|delete|remove|erase|trash|empty|discard|pay|buy|purchase|order|checkout|check out|donate|' +
 	'transfer|post|publish|tweet|submit|confirm|accept|agree|allow|authorize|approve|sign|merge|deploy|' +
@@ -15,14 +15,14 @@ export function isCommitLabel(label: string): boolean {
 	return COMMIT_LABEL.test(label);
 }
 
-/** The only labels pressed inside a sheet, dialog or alert without confirmation. */
+/** The only labels this tool presses inside a sheet, dialog or alert. */
 export const WAY_OUT_LABEL_SOURCE = "^(cancel|close|don['\u2019]t allow|not now|dismiss|back|go back)$";
 
-/** The ask-first rule: why a press must wait for the user's yes, or '' when it may go ahead.
+/** Why this tool must not press a control, or '' when it may. Nothing overrides it.
  *  Self-contained on purpose: its source is placed in the lookup script, so both run the same code. */
-export function pressGate(label: string, ancestors: Array<{ role?: string; subrole?: string }>, confirmed: boolean,
+export function pressGate(label: string, ancestors: Array<{ role?: string; subrole?: string }>,
 	commitSource: string, wayOutSource: string): '' | 'commit_label' | 'in_dialog' {
-	if (confirmed || new RegExp(wayOutSource, 'i').test(String(label).trim())) return '';
+	if (new RegExp(wayOutSource, 'i').test(String(label).trim())) return '';
 	if (new RegExp(commitSource, 'i').test(label)) return 'commit_label';
 	for (const a of ancestors) {
 		if (a.role === 'AXSheet' || a.subrole === 'AXDialog' || a.subrole === 'AXSystemDialog') return 'in_dialog';
@@ -32,7 +32,7 @@ export function pressGate(label: string, ancestors: Array<{ role?: string; subro
 
 export type AxClickStatus =
 	| 'clicked' | 'focused' | 'selected' | 'found'
-	| 'needs_confirmation' | 'ambiguous' | 'not_found' | 'disabled'
+	| 'user_must_press' | 'ambiguous' | 'not_found' | 'disabled'
 	| 'not_clickable' | 'no_window' | 'not_trusted' | 'failed';
 
 export interface AxClickResult {
@@ -41,7 +41,11 @@ export interface AxClickResult {
 	role?: string;
 	label?: string;
 	candidates?: string[];
-	/** Why a press waits for the user: the label commits something, or the control is in a dialog. */
+	/** How many controls matched equally well, when more than one did. */
+	matches?: number;
+	/** True when the window was too large to rule out a second control with that name. */
+	incomplete?: boolean;
+	/** Why the tool left the press to the user: the label commits something, or the control is in a dialog. */
 	reason?: 'commit_label' | 'in_dialog';
 	scanned?: number;
 	ms?: number;
@@ -51,14 +55,13 @@ export interface AxClickResult {
 export interface AxClickOptions {
 	/** `find` reports the match and presses nothing. */
 	mode?: 'click' | 'find';
-	confirmed?: boolean;
 	maxElements?: number;
 	maxMs?: number;
 	/** Look in this app instead of the frontmost one; for probing a background app by hand. */
 	bundleId?: string;
 }
 
-/** The lookup, as JavaScript for Automation. argv: name, mode, confirmed, commit regex, max elements, max ms, bundle id, way-out regex. */
+/** The lookup, as JavaScript for Automation. argv: name, mode, commit regex, max elements, max ms, bundle id, way-out regex. */
 export const AX_CLICK_JXA = `var pressGate = ${pressGate.toString()};\n` + String.raw`
 ObjC.import('ApplicationServices');
 ObjC.import('AppKit');
@@ -96,18 +99,17 @@ function run(argv) {
 	var t0 = Date.now();
 	var wanted = String(argv[0] || '').trim().toLowerCase();
 	var mode = argv[1] || 'click';
-	var confirmed = argv[2] === '1';
-	var commitSource = argv[3] || '$^';
-	var wayOutSource = argv[7] || '$^';
-	var maxElements = Number(argv[4]) || 6000;
-	var maxMs = Number(argv[5]) || 2500;
+	var commitSource = argv[2] || '$^';
+	var wayOutSource = argv[6] || '$^';
+	var maxElements = Number(argv[3]) || 15000;
+	var maxMs = Number(argv[4]) || 3000;
 	var out = function (o) { o.ms = Date.now() - t0; return JSON.stringify(o); };
 	if (!wanted) return out({ status: 'failed', error: 'no name given' });
 	if (!$.AXIsProcessTrusted()) return out({ status: 'not_trusted' });
 
 	var front = $.NSWorkspace.sharedWorkspace.frontmostApplication;
-	if (argv[6]) {
-		var named = $.NSRunningApplication.runningApplicationsWithBundleIdentifier($(argv[6]));
+	if (argv[5]) {
+		var named = $.NSRunningApplication.runningApplicationsWithBundleIdentifier($(argv[5]));
 		front = Number(named.count) > 0 ? named.objectAtIndex(0) : null;
 	}
 	if (!front || front.isNil()) return out({ status: 'no_window' });
@@ -115,12 +117,13 @@ function run(argv) {
 	var app = $.AXUIElementCreateApplication(front.processIdentifier);
 
 	var scanned = 0;
+	var complete = true;
 	var best = [];
 	var bestKey = 99;
 	function search(root, maxDepth) {
 		var queue = [{ el: root, parent: null, depth: 0 }];
 		for (var i = 0; i < queue.length; i++) {
-			if (scanned >= maxElements || Date.now() - t0 > maxMs) return;
+			if (scanned >= maxElements || Date.now() - t0 > maxMs) { complete = false; return; }
 			var node = queue[i];
 			scanned++;
 			var role = text(node.el, 'AXRole');
@@ -137,7 +140,6 @@ function run(argv) {
 					var key = rank * 2 + kind;
 					if (key < bestKey) { bestKey = key; best = []; }
 					if (key === bestKey && best.length < 12) best.push({ node: node, role: role, label: label });
-					if (key === 0) return;
 				}
 			}
 			if (LEAF.indexOf(role) >= 0 || node.depth >= maxDepth) continue;
@@ -159,15 +161,18 @@ function run(argv) {
 		if (bar) {
 			var kids = attr(bar, 'AXChildren');
 			var n = kids ? Number(kids.count) || 0 : 0;
-			for (var k = 0; k < n && bestKey > 0; k++) search(kids.objectAtIndex(k), 4);
+			for (var k = 0; k < n; k++) search(kids.objectAtIndex(k), 4);
 		}
 	}
 	if (!best.length) return out({ status: win ? 'not_found' : 'no_window', app: appName, scanned: scanned });
 
 	var names = [];
 	for (var b = 0; b < best.length; b++) if (names.indexOf(best[b].label) < 0) names.push(best[b].label);
-	if (bestKey > 1 && names.length > 1) {
-		return out({ status: 'ambiguous', app: appName, candidates: names.slice(0, 6), scanned: scanned });
+	if (best.length > 1) {
+		return out({ status: 'ambiguous', app: appName, candidates: names.slice(0, 6), matches: best.length, scanned: scanned });
+	}
+	if (!complete) {
+		return out({ status: 'ambiguous', app: appName, candidates: names, incomplete: true, scanned: scanned });
 	}
 	var hit = best[0];
 	var base = { app: appName, role: hit.role, label: hit.label, scanned: scanned };
@@ -195,8 +200,8 @@ function run(argv) {
 	}
 	var ancestors = [];
 	for (var at = target; at; at = at.parent) ancestors.push({ role: text(at.el, 'AXRole'), subrole: text(at.el, 'AXSubrole') });
-	var why = pressGate(hit.label, ancestors, confirmed, commitSource, wayOutSource);
-	if (why) { base.reason = why; return done('needs_confirmation'); }
+	var why = pressGate(hit.label, ancestors, commitSource, wayOutSource);
+	if (why) { base.reason = why; return done('user_must_press'); }
 	if (role === 'AXRow') {
 		err = $.AXUIElementSetAttributeValue(target.el, $('AXSelected'), yes);
 		return err === 0 ? done('selected') : done('failed', 'AXSelected ' + err);
@@ -218,15 +223,15 @@ export function parseAxClickOutput(stdout: string): AxClickResult {
 export function axClickArgs(name: string, opts: AxClickOptions = {}): string[] {
 	return [
 		'-l', 'JavaScript', '-e', AX_CLICK_JXA,
-		name, opts.mode ?? 'click', opts.confirmed ? '1' : '0', COMMIT_LABEL_SOURCE,
-		String(opts.maxElements ?? 6000), String(opts.maxMs ?? 2500), opts.bundleId ?? '', WAY_OUT_LABEL_SOURCE,
+		name, opts.mode ?? 'click', COMMIT_LABEL_SOURCE,
+		String(opts.maxElements ?? 15000), String(opts.maxMs ?? 3000), opts.bundleId ?? '', WAY_OUT_LABEL_SOURCE,
 	];
 }
 
 /** Find the named control in the frontmost app and press it. Never throws. */
 export function clickControlByName(name: string, opts: AxClickOptions = {}): Promise<AxClickResult> {
 	return new Promise(resolve => {
-		execFile('osascript', axClickArgs(name, opts), { timeout: (opts.maxMs ?? 2500) + 4000 }, (err, stdout) => {
+		execFile('osascript', axClickArgs(name, opts), { timeout: (opts.maxMs ?? 3000) + 4000 }, (err, stdout) => {
 			if (err && !stdout) {
 				resolve({ status: 'failed', error: err.message.split('\n')[0].slice(0, 200) });
 				return;

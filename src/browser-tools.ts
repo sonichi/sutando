@@ -564,20 +564,19 @@ export const clickControlTool: ToolDefinition = {
 		'sidebar row, or a text field to put the cursor in. Use for: "click Reload", "press the Search button", ' +
 		'"open the File menu", "click New Folder", "select Desktop in the sidebar". Instant, no screenshot: use this ' +
 		'first whenever the user names the control, and fall back to describe_screen + click only when it returns ' +
-		'not_found. Pass the name as shown on screen. If it returns needs_confirmation, the control sends, deletes, ' +
-		'pays, posts or similar, or it is a button in a dialog (OK, Yes, Continue, Replace): tell the user what it ' +
-		'will do, ask aloud, and call again with confirmed: true only after they say yes to that control. If it ' +
-		'returns ambiguous, ask which of the candidates they mean, then call again with that name. When several ' +
-		'controls share the exact name, the first one is pressed.',
+		'not_found. Pass the name as shown on screen. It is for moving around, never for committing: if it returns ' +
+		'user_must_press, the control sends, deletes, pays, posts or similar, or it is a button in a dialog (OK, Yes, ' +
+		'Continue, Replace). It was NOT pressed and this tool will not press it: tell the user to press it themselves. ' +
+		'If it returns ambiguous, more than one control has that name: ask which one they mean and call again with a ' +
+		'name that fits only one, or fall back to describe_screen + click.',
 	parameters: z.object({
 		name: z.string().describe('The control\'s visible name, e.g. "Reload", "New Folder", "Search".'),
-		confirmed: z.boolean().optional().describe('True only after the user said yes to pressing this exact control in this conversation.'),
 	}),
 	execution: 'inline',
 	async execute(args) {
-		const { name, confirmed } = args as { name: string; confirmed?: boolean };
+		const { name } = args as { name: string };
 		if (!isMacOS()) return macOSOnlyError('click_control');
-		const result = await clickControlByName(name, { confirmed: confirmed === true });
+		const result = await clickControlByName(name);
 		console.log(`${ts()} [ClickControl] "${name}" → ${result.status}${result.label ? ` "${result.label}"` : ''} app=${result.app ?? '?'} scanned=${result.scanned ?? '?'} ${result.ms ?? '?'}ms`);
 		if (result.status === 'not_trusted') {
 			return { ...result, error: 'Accessibility permission is off for this app. Ask the user to turn it on in System Settings → Privacy & Security → Accessibility.' };
