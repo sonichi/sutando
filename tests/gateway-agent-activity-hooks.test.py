@@ -3245,7 +3245,7 @@ class Hooks(unittest.TestCase):
         os.utime(gw.RESULTS_DIR / f"{tid}.txt", (old, old))
         uploads, reached, release = [], threading.Event(), threading.Event()
 
-        def upload(room, fp):
+        def upload(room, fp, thread_root=None):
             uploads.append(fp)
             reached.set()
             release.wait(10)
