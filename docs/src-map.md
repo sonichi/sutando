@@ -273,6 +273,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`session_config_hooks.py`** — Session-config hooks: the scripts installed skills declare with the manifest field `on_session_config`, run once per Claude session launch (the core and each pool worker) after its CLAUDE_CONFIG_DIR is resolved and before the session starts.
 - **`session_runtime.py`** — Runtime a tmux core session was launched with, read from the session's own environment.
 - **`shepherd_contract.py`** — Shepherd contract: the responsibility scope a task accepts for an external objective, and the admission rule deciding which observed events belong to it.
+- **`shortcut-key.ts`** — The key of a keyboard shortcut as an AppleScript term: one quoted character, or a named key.
 - **`shutdown.py`** — Graceful-shutdown sentinel — a durable, cross-process "we are shutting down on purpose (not crashing)" signal.
 - **`signal_room_tasks.py`** — Signal Room → Sutando task submission.
 - **`single_instance.py`** — Single-instance guard for long-running bridge daemons.
