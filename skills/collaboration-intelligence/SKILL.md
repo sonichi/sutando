@@ -27,7 +27,7 @@ The map's source of truth is one **"Collaboration map" database** in a Room Comm
 | Owner | An agent's owner's Matrix id |
 | Matrix ID, GitHub, Discord | Work identities only: never email, phone or tokens |
 | Roles/expertise, Reviews for | What they do; which repos or areas they review, and whether as challenge or final review |
-| Code-owner approval | Informational, for people reading the table: no tool reads it, and the CODEOWNERS gate in `notify_reviewers.py` is unchanged |
+| Code-owner approval | Informational, for people reading the table: no tool reads it, and the CODEOWNERS gate in `notify_reviewers.py` is unchanged. `scripts/codeowner_route.py OWNER/REPO NUMBER` prints which code-owner approvals a PR still lacks and who can give each; the gate asks the same function |
 | Notify via | The Matrix id to @mention for them: a person's agent, or (empty on an agent row) the agent itself. It is a route only when it is the Matrix ID of a map row whose Kind is agent; a person, an unknown id or a row with no Kind is refused. So a person is reachable once their agent has its own row. `do not route: <reason>` is a deliberate refusal |
 | Reachable in | The room that mention lands in |
 | Mentions | `works` (seen to reach them) or `bounced` (refused: route through the owner). Empty = never observed |
