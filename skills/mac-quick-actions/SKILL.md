@@ -22,9 +22,10 @@ phone agent's tool table, and not at all on another platform.
 - A folder name is a plain name: no `/`, no `..`, no leading dot, no control or lookalike characters.
 - The place itself must be a real folder, not a link.
 - A folder that is already there is left exactly as it is. A file or a link with that name is refused.
-- `mail_reply_draft` needs a message selected in Mail, Automation permission for Mail and
-  Accessibility permission. It waits for the reply window, pastes only while Mail is in front, then
-  puts the clipboard back and says when it could not. It returns nothing read from the message.
+- `mail_reply_draft` needs a message selected in Mail and Automation permission for Mail. It sets
+  the text through Mail itself, on the reply it opened: no paste, no keystroke, no clipboard. It
+  says `drafted` only after reading the text back; otherwise the reply is left open without it
+  (`opened_empty`). It returns nothing read from the message.
 
 ## Not here
 

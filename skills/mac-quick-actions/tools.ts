@@ -37,8 +37,8 @@ export const mailReplyDraftTool: ToolDefinition = {
 		'Open a reply to the message selected in the Mail app and put the given text at the top of the draft. ' +
 		'Use for: "reply saying I\'ll be there at 3", "draft a reply that I need one more day". Instant: do NOT use ' +
 		'work for this. It NEVER sends: the draft stays open, and you tell the user it is ready to read and send. ' +
-		'If clipboard_restored is false, tell the user their clipboard now holds the reply text. On ' +
-		'clipboard_unsaved, not_ready or not_front nothing was pasted: say so, and try once more only if the user asks. ' +
+		'On opened_empty the reply is open but the text is not in it: say so and read the text back so they can ' +
+		'type or dictate it. Do not paste or type it in with another tool. ' +
 		'Write the reply as the user would, in their words; do not add a greeting or sign-off they did not ask for.',
 	parameters: z.object({
 		text: z.string().describe('The reply text to put in the draft.'),
