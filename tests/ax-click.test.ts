@@ -52,21 +52,31 @@ describe('osascript arguments', () => {
 		const args = axClickArgs(name);
 		assert.deepEqual(args.slice(0, 3), ['-l', 'JavaScript', '-e']);
 		assert.equal(args[3], AX_CLICK_JXA);
-		assert.equal(args[4], name);
+		assert.equal(args[4], '--');
+		assert.equal(args[5], name);
 		assert.ok(!args[3].includes(name));
 	});
 
 	it('has no argument that could override the rule', () => {
-		assert.equal(axClickArgs('Send').length, 11);
-		assert.equal(axClickArgs('Send')[5], 'click');
-		assert.equal(axClickArgs('Send', { mode: 'find' })[5], 'find');
-		assert.equal(axClickArgs('Send')[6], COMMIT_LABEL_SOURCE);
+		assert.equal(axClickArgs('Send').length, 12);
+		assert.equal(axClickArgs('Send')[6], 'click');
+		assert.equal(axClickArgs('Send', { mode: 'find' })[6], 'find');
+		assert.equal(axClickArgs('Send')[7], COMMIT_LABEL_SOURCE);
+	});
+
+	it('ends option parsing before the name, so a name starting with a dash is never an option', () => {
+		for (const name of ['-e return 1', '-ereturn 1', '-l AppleScript', '--', '-s o']) {
+			const args = axClickArgs(name);
+			assert.equal(args.indexOf('--'), 4, 'the separator comes right after the script');
+			assert.equal(args[5], name);
+			assert.equal(args.filter(a => a === '-e').length, 1, 'only the tool\u2019s own -e is an option');
+		}
 	});
 
 	it('passes the way-out pattern, and a background app only when asked', () => {
-		assert.equal(axClickArgs('OK')[9], '');
-		assert.equal(axClickArgs('OK', { bundleId: 'com.example.app' })[9], 'com.example.app');
-		assert.equal(axClickArgs('OK')[10], WAY_OUT_LABEL_SOURCE);
+		assert.equal(axClickArgs('OK')[10], '');
+		assert.equal(axClickArgs('OK', { bundleId: 'com.example.app' })[10], 'com.example.app');
+		assert.equal(axClickArgs('OK')[11], WAY_OUT_LABEL_SOURCE);
 	});
 });
 
@@ -75,8 +85,8 @@ const MESSAGES = [{ role: 'AXRow', subrole: '' }, { role: 'AXTable', subrole: ''
 const TOOLBAR = [{ role: 'AXButton', subrole: '' }, { role: 'AXToolbar', subrole: '' }, { role: 'AXWindow', subrole: 'AXStandardWindow' }];
 const DIALOG = [{ role: 'AXButton', subrole: '' }, { role: 'AXWindow', subrole: 'AXDialog' }];
 const DIALOG_SIDEBAR = [{ role: 'AXRow', subrole: '' }, { role: 'AXOutline', subrole: '' }, { role: 'AXSheet', subrole: '' }, { role: 'AXWindow', subrole: 'AXStandardWindow' }];
-const gate = (role: string, label: string, ancestors: Array<{ role: string; subrole: string }>) =>
-	pressGate(role, label, ancestors, COMMIT_LABEL_SOURCE, WAY_OUT_LABEL_SOURCE);
+const gate = (role: string, label: string, ancestors: Array<{ role: string; subrole: string }>, own: string[] = [label]) =>
+	pressGate(role, label, own, ancestors, COMMIT_LABEL_SOURCE, WAY_OUT_LABEL_SOURCE);
 
 describe('what the tool acts on', () => {
 	it('puts the cursor in a text field of any kind', () => {
@@ -114,6 +124,22 @@ describe('what the tool acts on', () => {
 		assert.equal(gate('AXButton', 'Cancel Subscription', DIALOG), 'in_dialog');
 	});
 
+	it('judges the control by its own name, not only by the text that matched', () => {
+		assert.equal(gate('AXButton', 'Cancel', DIALOG, ['Delete']), 'commit_label', 'a Delete button reached through child text reading Cancel');
+		assert.equal(gate('AXButton', 'Cancel', DIALOG, ['Continue']), 'in_dialog', 'child text cannot make a dialog button a way out');
+		assert.equal(gate('AXButton', 'Message', TOOLBAR, ['Send']), 'commit_label', 'a Send button reached through other wording');
+		assert.equal(gate('AXButton', 'Send', TOOLBAR, ['Compose']), 'commit_label', 'matched text that commits still protects');
+		assert.equal(gate('AXButton', 'Cancel', DIALOG, ['Cancel', '']), 'not_navigation');
+		assert.equal(gate('AXRow', 'Downloads', SIDEBAR, ['', '']), '', 'a row with no name of its own goes by the matched text');
+	});
+
+	it('treats web dialogs, alerts and popovers as dialogs', () => {
+		for (const sub of ['AXApplicationDialog', 'AXApplicationAlertDialog', 'AXApplicationAlert']) {
+			assert.equal(gate('AXButton', 'OK', [{ role: 'AXButton', subrole: '' }, { role: 'AXGroup', subrole: sub }, { role: 'AXWebArea', subrole: '' }]), 'in_dialog', sub);
+		}
+		assert.equal(gate('AXButton', 'Continue', [{ role: 'AXButton', subrole: '' }, { role: 'AXPopover', subrole: '' }]), 'in_dialog');
+	});
+
 	it('keeps protected apart from ordinary: only protected is final for the assistant', () => {
 		const at = AX_CLICK_JXA.indexOf("if (why === 'not_navigation') return done('not_navigation');");
 		assert.ok(at > 0 && AX_CLICK_JXA.indexOf("return done('user_must_press')") > at);
@@ -123,7 +149,7 @@ describe('what the tool acts on', () => {
 	});
 
 	it('takes no argument that could override it', () => {
-		assert.equal(pressGate.length, 5, 'role, label, ancestors and the two patterns');
+		assert.equal(pressGate.length, 6, 'role, matched text, own labels, ancestors and the two patterns');
 	});
 });
 
@@ -131,12 +157,12 @@ describe('lookup script', () => {
 	it('runs the same rule the tests call', () => {
 		assert.ok(AX_CLICK_JXA.startsWith('var pressGate = '), 'the rule\u2019s source must lead the script');
 		const embedded = new Function(`${AX_CLICK_JXA.slice(0, AX_CLICK_JXA.indexOf("ObjC.import('ApplicationServices')"))}; return pressGate;`)();
-		assert.equal(embedded('AXButton', 'Back', TOOLBAR, COMMIT_LABEL_SOURCE, WAY_OUT_LABEL_SOURCE), 'not_navigation');
-		assert.equal(embedded('AXRow', 'Downloads', SIDEBAR, COMMIT_LABEL_SOURCE, WAY_OUT_LABEL_SOURCE), '');
+		assert.equal(embedded('AXButton', 'Back', ['Back'], TOOLBAR, COMMIT_LABEL_SOURCE, WAY_OUT_LABEL_SOURCE), 'not_navigation');
+		assert.equal(embedded('AXRow', 'Downloads', [], SIDEBAR, COMMIT_LABEL_SOURCE, WAY_OUT_LABEL_SOURCE), '');
 	});
 
 	it('asks the rule before it focuses or selects anything', () => {
-		const guard = AX_CLICK_JXA.indexOf('var why = pressGate(role, hit.label, ancestors, commitSource, wayOutSource)');
+		const guard = AX_CLICK_JXA.indexOf('var why = pressGate(role, hit.label, own, ancestors, commitSource, wayOutSource)');
 		assert.ok(guard > 0, 'the guard must exist');
 		assert.ok(AX_CLICK_JXA.indexOf("return done('user_must_press')") > guard);
 		assert.ok(AX_CLICK_JXA.indexOf("return done('not_navigation')") > guard);

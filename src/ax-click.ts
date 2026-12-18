@@ -23,20 +23,25 @@ export const WAY_OUT_LABEL_SOURCE = "^(cancel|close|don['\u2019]t allow|not now|
  *  It acts only on what is navigation by structure: a text field (focus) and a row of an outline,
  *  such as a sidebar (select). A role or a label alone never earns a press.
  *  Self-contained on purpose: its source is placed in the lookup script, so both run the same code. */
-export function pressGate(role: string, label: string, ancestors: Array<{ role?: string; subrole?: string }>,
+export function pressGate(role: string, matched: string, own: string[], ancestors: Array<{ role?: string; subrole?: string }>,
 	commitSource: string, wayOutSource: string): '' | 'not_navigation' | 'commit_label' | 'in_dialog' {
 	if (['AXTextField', 'AXTextArea', 'AXComboBox', 'AXSearchField'].indexOf(role) >= 0) return '';
+	const commit = new RegExp(commitSource, 'i');
+	const wayOut = new RegExp(wayOutSource, 'i');
 	let inOutline = false;
 	let inDialog = false;
 	for (const a of ancestors) {
 		if (a.role === 'AXOutline') inOutline = true;
-		if (a.role === 'AXSheet' || a.subrole === 'AXDialog' || a.subrole === 'AXSystemDialog') inDialog = true;
+		if (a.role === 'AXSheet' || a.role === 'AXPopover' || ['AXDialog', 'AXSystemDialog', 'AXApplicationDialog',
+			'AXApplicationAlertDialog', 'AXApplicationAlert'].indexOf(a.subrole || '') >= 0) inDialog = true;
 	}
-	// Protected first, whatever the control is: these are never to be reached another way either.
-	if (!new RegExp(wayOutSource, 'i').test(String(label).trim())) {
-		if (new RegExp(commitSource, 'i').test(label)) return 'commit_label';
-		if (inDialog) return 'in_dialog';
-	}
+	// Protected next, for anything that would be pressed or selected. Judged on the control's own
+	// labels as well as the text that matched; only the control's own label can make it a way out.
+	const ownLabels = own.map(l => String(l || '').trim()).filter(l => l);
+	const labels = [String(matched || '').trim()].concat(ownLabels).filter(l => l);
+	if (labels.some(l => commit.test(l) && !wayOut.test(l))) return 'commit_label';
+	const isWayOut = ownLabels.length ? ownLabels.every(l => wayOut.test(l)) : wayOut.test(String(matched || '').trim());
+	if (inDialog && !isWayOut) return 'in_dialog';
 	return role === 'AXRow' && inOutline ? '' : 'not_navigation';
 }
 
@@ -203,7 +208,8 @@ function run(argv) {
 	if (enabled && ObjC.unwrap(enabled) === false) return done('disabled');
 	var ancestors = [];
 	for (var at = target; at; at = at.parent) ancestors.push({ role: text(at.el, 'AXRole'), subrole: text(at.el, 'AXSubrole') });
-	var why = pressGate(role, hit.label, ancestors, commitSource, wayOutSource);
+	var own = [text(target.el, 'AXTitle'), text(target.el, 'AXDescription')];
+	var why = pressGate(role, hit.label, own, ancestors, commitSource, wayOutSource);
 	if (why === 'not_navigation') return done('not_navigation');
 	if (why) { base.reason = why; return done('user_must_press'); }
 	var yes = $.NSNumber.numberWithBool(true);
@@ -234,12 +240,13 @@ export function parseAxClickOutput(stdout: string): AxClickResult {
 export function axClickArgs(name: string, opts: AxClickOptions = {}): string[] {
 	return [
 		'-l', 'JavaScript', '-e', AX_CLICK_JXA,
-		name, opts.mode ?? 'click', COMMIT_LABEL_SOURCE,
+		// Ends option parsing: a name that starts with a dash is a name, never an option.
+		'--', name, opts.mode ?? 'click', COMMIT_LABEL_SOURCE,
 		String(opts.maxElements ?? 15000), String(opts.maxMs ?? 3000), opts.bundleId ?? '', WAY_OUT_LABEL_SOURCE,
 	];
 }
 
-/** Find the named control in the frontmost app and press it. Never throws. */
+/** Find the named control in the frontmost app and focus or select it. Never throws. */
 export function clickControlByName(name: string, opts: AxClickOptions = {}): Promise<AxClickResult> {
 	return new Promise(resolve => {
 		execFile('osascript', axClickArgs(name, opts), { timeout: (opts.maxMs ?? 3000) + 4000 }, (err, stdout) => {
