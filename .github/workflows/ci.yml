@@ -435,7 +435,7 @@ jobs:
         with:
           python-version: '3.11'
 
-      # The package's one runtime dep (card_seal), as pip would install it with the wheel.
+      # The package's `seal` extra (card_seal), as `pip install 'ag2-sparrow[seal]'` would install it.
       - name: Install ag2-sparrow runtime deps
         run: python3 -m pip install 'cryptography>=42'
 

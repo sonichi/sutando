@@ -241,7 +241,7 @@ def run(ws: Path, cdir: Optional[Path], *, seat: Optional[str] = None, reset_at:
             _keep(ws, led, now)
             note = all_limited_note(rows, held, now)
             return {"status": ALL_LIMITED, "note": note} if note else {"status": NONE}
-        left = signins.label_of(signins.oauth_account(str(cdir)) or {})
+        left = signins.label_for(ws, current, signins.oauth_account(str(cdir)) or {})
         # Kept before the switch: one cut off part-way is not made again inside the gap.
         led["last"] = {"at": now, "from": current, "to": "", "by": seat or "core"}
         _keep(ws, led, now)
