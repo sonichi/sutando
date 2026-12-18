@@ -7,8 +7,8 @@ user-invocable: false
 # mac-quick-actions
 
 Voice tools that finish in about a second, for requests the voice agent used to hand to the core
-(about 28 s in the voice log). macOS only; on another platform each tool answers with a
-`macOSOnly` error.
+(about 28 s in the voice log). Offered to the desk voice session on a Mac only: never on the
+phone agent's tool table, and not at all on another platform.
 
 ## Tools
 
@@ -25,6 +25,9 @@ Voice tools that finish in about a second, for requests the voice agent used to 
   appears there meanwhile is replaced.
 - Only a regular file is moved, never a folder or a link. A target folder that is a link to
   somewhere else is refused.
+- The boundary is checked again at the moment of the move: the file is linked in, confirmed to
+  be the same file inside the same real folders, and only then is the old name removed. If any
+  check fails, or the disk cannot link files, the move is taken back and nothing changes.
 
 ## Tests
 

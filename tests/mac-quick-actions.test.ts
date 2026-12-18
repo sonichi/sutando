@@ -2,11 +2,11 @@
 
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { isPlainName, makeFolderAndMove, planFolderAndMove } from '../skills/mac-quick-actions/actions.js';
-import { tools } from '../skills/mac-quick-actions/tools.js';
+import { tools, voiceSurface } from '../skills/mac-quick-actions/tools.js';
 
 function home(): string {
 	const h = mkdtempSync(join(tmpdir(), 'mqa-'));
@@ -115,9 +115,83 @@ describe('staying inside the place, and moving only files', () => {
 	});
 });
 
-describe('tool table', () => {
-	it('exports the tool as an inline tool', () => {
-		assert.deepEqual(tools.map(t => t.name), ['make_folder_and_move']);
-		for (const t of tools) assert.equal(t.execution, 'inline');
+describe('the boundary holds at the moment of the move', () => {
+	it('refuses a place that is itself a link', () => {
+		const h = mkdtempSync(join(tmpdir(), 'mqa-'));
+		const elsewhere = mkdtempSync(join(tmpdir(), 'mqa-else-'));
+		symlinkSync(elsewhere, join(h, 'Desktop'));
+		assert.equal(makeFolderAndMove(h, 'desktop', 'Bench').status, 'place_unavailable');
+		assert.deepEqual(readdirSync(elsewhere), []);
+	});
+
+	it('moves nothing when the folder is swapped for a link during the move', () => {
+		const h = home();
+		const outside = mkdtempSync(join(tmpdir(), 'mqa-out-'));
+		writeFileSync(join(h, 'Desktop', 'test.txt'), 'mine');
+		const r = makeFolderAndMove(h, 'desktop', 'Bench', 'test.txt', {
+			link: (from) => {
+				rmSync(join(h, 'Desktop', 'Bench'), { recursive: true });
+				symlinkSync(outside, join(h, 'Desktop', 'Bench'));
+				linkSync(from, join(outside, 'test.txt'));
+			},
+			unlink: unlinkSync,
+		});
+		assert.equal(r.status, 'failed');
+		assert.equal(readFileSync(join(h, 'Desktop', 'test.txt'), 'utf8'), 'mine');
+		assert.deepEqual(readdirSync(outside), [], 'the copy outside is taken back');
+	});
+
+	it('leaves a file that replaced the source alone, and takes the move back', () => {
+		const h = home();
+		writeFileSync(join(h, 'Desktop', 'test.txt'), 'mine');
+		const r = makeFolderAndMove(h, 'desktop', 'Bench', 'test.txt', {
+			link: (from, to) => {
+				linkSync(from, to);
+				renameSync(from, join(h, 'Documents', 'kept.txt'));
+				writeFileSync(from, 'someone else');
+			},
+			unlink: unlinkSync,
+		});
+		assert.equal(r.status, 'failed');
+		assert.equal(readFileSync(join(h, 'Desktop', 'test.txt'), 'utf8'), 'someone else');
+		assert.ok(!existsSync(join(h, 'Desktop', 'Bench', 'test.txt')));
+		assert.equal(readFileSync(join(h, 'Documents', 'kept.txt'), 'utf8'), 'mine');
+	});
+
+	it('takes the move back when the old name cannot be removed, so the file has one name', () => {
+		const h = home();
+		writeFileSync(join(h, 'Desktop', 'test.txt'), 'mine');
+		const from = join(h, 'Desktop', 'test.txt');
+		const r = makeFolderAndMove(h, 'desktop', 'Bench', 'test.txt', {
+			link: linkSync,
+			unlink: (p) => { if (p === from) throw Object.assign(new Error('busy'), { code: 'EBUSY' }); unlinkSync(p); },
+		});
+		assert.equal(r.status, 'failed');
+		assert.equal(r.created, true);
+		assert.equal(readFileSync(from, 'utf8'), 'mine');
+		assert.ok(!existsSync(join(h, 'Desktop', 'Bench', 'test.txt')));
+	});
+
+	it('fails closed where files cannot be linked', () => {
+		const h = home();
+		writeFileSync(join(h, 'Desktop', 'test.txt'), 'mine');
+		const r = makeFolderAndMove(h, 'desktop', 'Bench', 'test.txt', {
+			link: () => { throw Object.assign(new Error('no links'), { code: 'ENOTSUP' }); },
+			unlink: unlinkSync,
+		});
+		assert.equal(r.status, 'failed');
+		assert.equal(readFileSync(join(h, 'Desktop', 'test.txt'), 'utf8'), 'mine');
+	});
+});
+
+describe('where the tool is offered', () => {
+	it('is never on the shared tool table, which the phone agent also gets', () => {
+		assert.deepEqual(tools, []);
+	});
+
+	it('is offered to the desk voice session on a Mac only', () => {
+		const offered = (voiceSurface().tools ?? []).map(t => t.name);
+		assert.deepEqual(offered, process.platform === 'darwin' ? ['make_folder_and_move'] : []);
+		for (const t of voiceSurface().tools ?? []) assert.equal(t.execution, 'inline');
 	});
 });

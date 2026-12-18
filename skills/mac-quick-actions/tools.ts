@@ -3,6 +3,7 @@
 import { homedir } from 'node:os';
 import { z } from 'zod';
 import type { ToolDefinition } from 'bodhi-realtime-agent';
+import type { VoiceSurfaceContribution } from '../../src/skill-setup-runner.js';
 import { isMacOS, macOSOnlyError } from '../../src/platform.js';
 import { makeFolderAndMove, type Place } from './actions.js';
 
@@ -35,4 +36,10 @@ export const makeFolderAndMoveTool: ToolDefinition = {
 	},
 };
 
-export const tools: ToolDefinition[] = [makeFolderAndMoveTool];
+/** Nothing goes on the shared tool table, which the phone agent also gets. */
+export const tools: ToolDefinition[] = [];
+
+/** The desk voice session only, and only on a Mac. */
+export function voiceSurface(): VoiceSurfaceContribution {
+	return { tools: isMacOS() ? [makeFolderAndMoveTool] : [] };
+}

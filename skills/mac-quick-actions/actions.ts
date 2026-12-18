@@ -1,6 +1,6 @@
 /** mac-quick-actions: the work behind the voice tools, free of the voice runtime. */
 
-import { existsSync, linkSync, lstatSync, mkdirSync, readdirSync, unlinkSync } from 'node:fs';
+import { linkSync, lstatSync, mkdirSync, readdirSync, realpathSync, unlinkSync } from 'node:fs';
 import { join, parse } from 'node:path';
 
 export const PLACES = { desktop: 'Desktop', documents: 'Documents', downloads: 'Downloads' } as const;
@@ -22,7 +22,7 @@ function kindAt(path: string): 'dir' | 'file' | 'other' | null {
 }
 
 export interface MovePlan {
-	status: 'ok' | 'invalid_name' | 'not_found' | 'ambiguous' | 'not_a_folder' | 'not_a_file' | 'already_there' | 'failed';
+	status: 'ok' | 'invalid_name' | 'place_unavailable' | 'not_found' | 'ambiguous' | 'not_a_folder' | 'not_a_file' | 'already_there' | 'failed';
 	folderPath?: string;
 	from?: string;
 	to?: string;
@@ -34,6 +34,7 @@ export interface MovePlan {
 export function planFolderAndMove(home: string, place: Place, folder: string, file?: string): MovePlan {
 	if (!isPlainName(folder)) return { status: 'invalid_name', error: `"${folder}" is not a plain folder name` };
 	const base = join(home, PLACES[place]);
+	if (kindAt(base) !== 'dir') return { status: 'place_unavailable', error: `${PLACES[place]} is not a real folder on this Mac` };
 	const folderPath = join(base, folder.trim());
 	const there = kindAt(folderPath);
 	if (there !== null && there !== 'dir') {
@@ -58,23 +59,58 @@ export function planFolderAndMove(home: string, place: Place, folder: string, fi
 	return { status: 'ok', folderPath, from: join(base, match), to };
 }
 
-/** Make the folder, then move the file. The move links the file in and removes the old name,
- *  so something that appears at the destination meanwhile is never replaced. */
-export function makeFolderAndMove(home: string, place: Place, folder: string, file?: string): MovePlan & { created?: boolean; moved?: string } {
+/** Which object is at a path, without following a link; '' when nothing is there. */
+function identityAt(path: string): string {
+	try {
+		const st = lstatSync(path);
+		return `${st.dev}:${st.ino}`;
+	} catch { return ''; }
+}
+
+/** The two filesystem calls the move makes; tests replace them to stand in for a race. */
+export interface MoveOps { link: (from: string, to: string) => void; unlink: (path: string) => void }
+const REAL_OPS: MoveOps = { link: linkSync, unlink: unlinkSync };
+
+/** Make the folder, then move the file. The file is linked in (which never replaces) and checked
+ *  to be the same object, inside the same real folders, before the old name is removed. */
+export function makeFolderAndMove(home: string, place: Place, folder: string, file?: string, ops: MoveOps = REAL_OPS): MovePlan & { created?: boolean; moved?: string } {
 	const plan = planFolderAndMove(home, place, folder, file);
 	if (plan.status !== 'ok' || !plan.folderPath) return plan;
-	const created = !existsSync(plan.folderPath);
+	const base = join(home, PLACES[place]);
+	const baseId = identityAt(base);
+	const created = kindAt(plan.folderPath) === null;
 	if (created) mkdirSync(plan.folderPath);
-	if (plan.from && plan.to) {
-		try {
-			linkSync(plan.from, plan.to);
-		} catch (err) {
-			const code = (err as NodeJS.ErrnoException).code;
-			if (code === 'EEXIST') return { ...plan, status: 'already_there', created };
-			return { ...plan, status: 'failed', created, error: `the file could not be moved (${code ?? 'unknown error'})` };
-		}
-		unlinkSync(plan.from);
-		return { ...plan, created, moved: parse(plan.to).base };
+	const folderId = identityAt(plan.folderPath);
+	if (kindAt(plan.folderPath) !== 'dir') return { ...plan, status: 'not_a_folder', created };
+	if (!plan.from || !plan.to) return { ...plan, created };
+
+	const fail = (error: string) => ({ ...plan, status: 'failed' as const, created, error });
+	const sourceId = identityAt(plan.from);
+	if (kindAt(plan.from) !== 'file' || !sourceId) return fail('the file changed before it could be moved');
+	try {
+		ops.link(plan.from, plan.to);
+	} catch (err) {
+		const code = (err as NodeJS.ErrnoException).code;
+		if (code === 'EEXIST') return { ...plan, status: 'already_there', created };
+		return fail(`the file could not be moved (${code ?? 'unknown error'})`);
 	}
-	return { ...plan, created };
+	// From here the file has two names. Remove the new one again unless every check holds.
+	const undo = (error: string) => {
+		if (identityAt(plan.to!) === sourceId) { try { ops.unlink(plan.to!); } catch { /* reported below */ } }
+		return fail(error);
+	};
+	let inside = false;
+	try { inside = realpathSync(plan.to) === join(realpathSync(base), parse(plan.folderPath).base, parse(plan.to).base); } catch { /* not inside */ }
+	if (!inside || identityAt(base) !== baseId || identityAt(plan.folderPath) !== folderId || kindAt(plan.folderPath) !== 'dir') {
+		return undo('the folder changed while the file was being moved; nothing was moved');
+	}
+	if (identityAt(plan.to) !== sourceId || identityAt(plan.from) !== sourceId) {
+		return undo('the file changed while it was being moved; nothing was moved');
+	}
+	try {
+		ops.unlink(plan.from);
+	} catch (err) {
+		return undo(`the old name could not be removed (${(err as NodeJS.ErrnoException).code ?? 'unknown error'}); nothing was moved`);
+	}
+	return { ...plan, created, moved: parse(plan.to).base };
 }
