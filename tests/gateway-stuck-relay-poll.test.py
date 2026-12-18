@@ -31,8 +31,9 @@ _REPO = Path(__file__).resolve().parent.parent
 
 # The stub holds longer than this read timeout; the real one is the poll budget.
 _SHORT_READ_TIMEOUT_S = 0.3
-# Wall-clock scale for a relay that answers late: a 37 s hold becomes 3.7 s.
-_TIME_SCALE = 0.1
+# Wall-clock scale for a relay that answers late: a 37 s hold becomes 7.4 s, leaving
+# the answer ~3 s of real slack inside the scaled poll budget on a loaded runner.
+_TIME_SCALE = 0.2
 
 
 STUCK_N = getattr(_GW, "STUCK_POLL_TIMEOUTS", 5)
