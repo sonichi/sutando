@@ -21,6 +21,7 @@ import { readCaptureToken } from './util_paths.js';
 import { meetingHoldsModel } from './meeting-input-hold.js';
 import { setupHint, scrollOutcome } from './osascript-setup-hint.js';
 import { withScheme } from './url-scheme.js';
+import { shortcutKeyTerm, shortcutModifierTerms } from './shortcut-key.js';
 
 const ts = () => new Date().toLocaleTimeString('en-US', { hour12: false });
 
@@ -527,14 +528,11 @@ export const clickTool: ToolDefinition = {
 				// Parse shortcut like "cmd+shift+5"
 				const parts = shortcut.toLowerCase().split('+');
 				const key = parts.pop()!;
-				const modifiers = parts.map(m => {
-					if (m === 'cmd' || m === 'command') return 'command down';
-					if (m === 'shift') return 'shift down';
-					if (m === 'ctrl' || m === 'control') return 'control down';
-					if (m === 'alt' || m === 'option') return 'option down';
-					return '';
-				}).filter(Boolean).join(', ');
-				const keyCode = key.length === 1 ? `"${key}"` : `${key}`;
+				const modifierTerms = shortcutModifierTerms(parts);
+				if (modifierTerms === null) return { error: 'Unsupported shortcut modifier: use cmd, shift, ctrl or alt' };
+				const modifiers = modifierTerms.join(', ');
+				const keyCode = shortcutKeyTerm(key);
+				if (keyCode === null) return { error: `Unsupported shortcut key: use one character, or return, tab or space` };
 				const cmd = modifiers
 					? `tell application "System Events" to keystroke ${keyCode} using {${modifiers}}`
 					: `tell application "System Events" to keystroke ${keyCode}`;
