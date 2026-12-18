@@ -90,21 +90,27 @@ describe('Mail reply draft', () => {
 		assert.ok(MAIL_REPLY_DRAFT_SCRIPT.includes('set replyText to item 1 of argv'));
 	});
 
-	it('waits for the reply window and checks Mail is in front right before the paste', () => {
-		const wait = MAIL_REPLY_DRAFT_SCRIPT.indexOf('(count of windows of process "Mail") > windowsBefore');
-		const check = MAIL_REPLY_DRAFT_SCRIPT.lastIndexOf('if frontmost of process "Mail" then');
+	it('pastes only into the reply\u2019s own window: one that was not there before, still in front', () => {
+		const before = MAIL_REPLY_DRAFT_SCRIPT.indexOf('set windowsBefore to id of every window');
+		const found = MAIL_REPLY_DRAFT_SCRIPT.indexOf('if frontId is not in windowsBefore then set replyWindow to frontId');
+		const check = MAIL_REPLY_DRAFT_SCRIPT.indexOf('((id of window 1) is replyWindow)');
 		const paste = MAIL_REPLY_DRAFT_SCRIPT.indexOf('keystroke "v"');
-		assert.ok(wait > 0 && check > wait && paste > check);
+		assert.ok(before > 0 && found > before && check > found && paste > check);
+		assert.ok(MAIL_REPLY_DRAFT_SCRIPT.includes('if stillFront and (frontmost of process "Mail") then'));
 		assert.equal(MAIL_REPLY_DRAFT_SCRIPT.slice(check, paste).includes('delay'), false, 'nothing may wait between the check and the paste');
-		assert.ok(MAIL_REPLY_DRAFT_SCRIPT.includes('if not ready then return "not_ready"'));
+		assert.ok(MAIL_REPLY_DRAFT_SCRIPT.includes('if replyWindow is missing value then return "not_ready"'));
 	});
 
-	it('saves the clipboard whole, and survives one it cannot save or restore', () => {
-		assert.ok(MAIL_REPLY_DRAFT_SCRIPT.includes('set saved to (the clipboard as record)'));
+	it('keeps the clipboard whole, and stops before touching anything when it cannot', () => {
+		const save = MAIL_REPLY_DRAFT_SCRIPT.indexOf('set saved to (the clipboard as record)');
+		const stop = MAIL_REPLY_DRAFT_SCRIPT.indexOf('return "clipboard_unsaved"');
+		const reply = MAIL_REPLY_DRAFT_SCRIPT.indexOf('reply original with opening window');
+		const overwrite = MAIL_REPLY_DRAFT_SCRIPT.indexOf('set the clipboard to replyText');
+		assert.ok(save > 0 && stop > save && reply > stop && overwrite > reply, 'the save and its refusal come before the reply opens and before the clipboard is written');
 		assert.ok(!MAIL_REPLY_DRAFT_SCRIPT.includes('the clipboard as text'));
-		const paste = MAIL_REPLY_DRAFT_SCRIPT.indexOf('keystroke "v"');
-		assert.ok(MAIL_REPLY_DRAFT_SCRIPT.indexOf('set the clipboard to saved') > paste);
+		assert.ok(MAIL_REPLY_DRAFT_SCRIPT.indexOf('set the clipboard to saved') > MAIL_REPLY_DRAFT_SCRIPT.indexOf('keystroke "v"'));
 		assert.ok(MAIL_REPLY_DRAFT_SCRIPT.includes('set clip to "not_restored"'));
+		assert.equal(parseMailDraftOutput('clipboard_unsaved\n').status, 'clipboard_unsaved');
 	});
 
 	it('returns nothing read from the message', () => {

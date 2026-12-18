@@ -52,11 +52,20 @@ export const MAIL_REPLY_DRAFT_SCRIPT = `
 on run argv
 	set replyText to item 1 of argv
 	set toAll to (item 2 of argv) is "all"
-	tell application "System Events" to set windowsBefore to count of windows of process "Mail"
+	-- Keep what is on the clipboard, or stop before touching anything.
+	set hadClipboard to (count of (clipboard info)) > 0
+	if hadClipboard then
+		try
+			set saved to (the clipboard as record)
+		on error
+			return "clipboard_unsaved"
+		end try
+	end if
 	tell application "Mail"
 		set picked to selection
 		if (count of picked) is 0 then return "no_selection"
 		set original to item 1 of picked
+		set windowsBefore to id of every window
 		if toAll then
 			reply original with opening window and reply to all
 		else
@@ -64,48 +73,47 @@ on run argv
 		end if
 		activate
 	end tell
-	set ready to false
+	-- Wait for the reply's own window: a Mail window that was not there before, in front.
+	set replyWindow to missing value
 	repeat 25 times
-		tell application "System Events"
-			if (frontmost of process "Mail") and ((count of windows of process "Mail") > windowsBefore) then set ready to true
+		tell application "Mail"
+			if (count of windows) > 0 then
+				set frontId to id of window 1
+				if frontId is not in windowsBefore then set replyWindow to frontId
+			end if
 		end tell
-		if ready then exit repeat
+		if replyWindow is not missing value then exit repeat
 		delay 0.2
 	end repeat
-	if not ready then return "not_ready"
-	set kept to true
-	try
-		set saved to (the clipboard as record)
-	on error
-		set kept to false
-	end try
+	if replyWindow is missing value then return "not_ready"
 	set the clipboard to replyText
 	delay 0.1
 	set pasted to false
+	tell application "Mail" to set stillFront to ((count of windows) > 0) and ((id of window 1) is replyWindow)
 	tell application "System Events"
-		if frontmost of process "Mail" then
+		if stillFront and (frontmost of process "Mail") then
 			keystroke "v" using {command down}
 			set pasted to true
 		end if
 	end tell
 	delay 0.3
 	set clip to "restored"
-	if kept then
-		try
+	try
+		if hadClipboard then
 			set the clipboard to saved
-		on error
-			set clip to "not_restored"
-		end try
-	else
+		else
+			set the clipboard to ""
+		end if
+	on error
 		set clip to "not_restored"
-	end if
+	end try
 	if not pasted then return "not_front" & tab & clip
 	return "drafted" & tab & clip
 end run
 `;
 
 export interface MailDraftResult {
-	status: 'drafted' | 'no_selection' | 'not_ready' | 'not_front' | 'failed';
+	status: 'drafted' | 'no_selection' | 'clipboard_unsaved' | 'not_ready' | 'not_front' | 'failed';
 	/** False when what was on the clipboard before could not be put back. */
 	clipboard_restored?: boolean;
 	error?: string;
@@ -116,6 +124,7 @@ export function parseMailDraftOutput(stdout: string): MailDraftResult {
 	const [head, clip] = stdout.trim().split('\t');
 	const clipboard_restored = clip === undefined ? undefined : clip === 'restored';
 	if (head === 'no_selection') return { status: 'no_selection', error: 'No message is selected in Mail.' };
+	if (head === 'clipboard_unsaved') return { status: 'clipboard_unsaved', error: 'What is on the clipboard could not be kept, so nothing was opened or pasted.' };
 	if (head === 'not_ready') return { status: 'not_ready', error: 'The reply window did not open in time. Nothing was pasted.' };
 	if (head === 'not_front') return { status: 'not_front', clipboard_restored, error: 'Mail was not in front, so nothing was pasted. A reply window may be open.' };
 	if (head === 'drafted' && clip !== undefined) return { status: 'drafted', clipboard_restored };
