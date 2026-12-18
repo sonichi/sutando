@@ -144,22 +144,22 @@ def _verified_owner_dm_task(target, workspace):
     from task_archive import find_task_file, task_id_from_filename
     from task_envelope import attested_task_headers, verify_text
 
-    tid = task_id_from_filename(os.path.basename(target))
-    if not tid:
-        return False
-    tasks = Path(workspace) / "tasks"
-    path = find_task_file(tasks, tid) or find_archived_task(tasks, tid, include_live=False)
     try:
+        tid = task_id_from_filename(os.path.basename(target))
+        if not tid:
+            return False
+        tasks = Path(workspace) / "tasks"
+        path = find_task_file(tasks, tid) or find_archived_task(tasks, tid, include_live=False)
         text = Path(path).read_text(encoding="utf-8") if path else ""
-    except (OSError, UnicodeError):
+        if not text or verify_text(text, workspace).get("verdict") != "verified":
+            return False
+        h = attested_task_headers(text, workspace).headers
+        room = h.get("channel_id") or ""
+        return (h.get("id") == tid and h.get("source") in ("ag2space", "gateway")
+                and h.get("access_tier") == "owner" and h.get("channel_kind") == "dm"
+                and h.get("room_member_count") == "2" and bool(re.fullmatch(r"![^\s:]+:[^\s]+", room)))
+    except Exception:  # noqa: BLE001 - any doubt about the task refuses the exception
         return False
-    if not text or verify_text(text, workspace).get("verdict") != "verified":
-        return False
-    h = attested_task_headers(text, workspace).headers
-    room = h.get("channel_id") or ""
-    return (h.get("id") == tid and h.get("source") in ("ag2space", "gateway")
-            and h.get("access_tier") == "owner" and h.get("channel_kind") == "dm"
-            and h.get("room_member_count") == "2" and bool(re.fullmatch(r"![^\s:]+:[^\s]+", room)))
 
 
 def _deny(reason):

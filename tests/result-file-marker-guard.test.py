@@ -251,6 +251,21 @@ task_path.write_text(stamp_text(task, WS).replace("share it", "send it"))
 assert run(write_call(RESULT, project_body)) == "deny", "tampered task must not grant admission"
 assert run(write_call(RESULTS / "proactive-123.txt", project_body)) == "deny"
 task_path.write_text(stamp_text(task, WS))
+# A task that cannot be read or checked is doubt, and doubt denies (never the fail-open path).
+task_path.unlink()
+task_path.mkdir()
+assert run(write_call(RESULT, project_body)) == "deny", "an unreadable task must not grant admission"
+task_path.rmdir()
+task_path.write_bytes(b"\xff\xfe not utf-8")
+assert run(write_call(RESULT, project_body)) == "deny", "an undecodable task must not grant admission"
+task_path.write_text(stamp_text(task, WS))
+from task_envelope import key_path
+os.chmod(key_path(WS), 0)
+try:
+    assert run(write_call(RESULT, project_body)) == "deny", "an unreadable signing key must not grant admission"
+finally:
+    os.chmod(key_path(WS), 0o600)
+assert run(write_call(RESULT, project_body)) is None, "the signed owner DM passes again once readable"
 escape = project.parent / "escape.txt"
 escape.symlink_to(UNSENDABLE)
 assert run(write_call(RESULT, f"x\n[file: {escape}]\n")) == "deny", "owner DM still denies escapes"

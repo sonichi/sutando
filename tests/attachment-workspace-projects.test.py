@@ -12,7 +12,7 @@ verified owner DM only; to a shared room, or with no DM reading, nothing is uplo
 the in-band notice names the file only, never its local path.
 """
 
-from _helpers.hermetic_env import isolate_os_environ
+from _helpers.hermetic_env import isolate_os_environ, isolated_child_env
 
 isolate_os_environ()
 
@@ -207,7 +207,7 @@ class GatewayTransport(unittest.TestCase):
         hook = REPO / "hooks" / "result-file-marker-guard.py"
         res = subprocess.run([sys.executable, str(hook), "--repo", str(REPO)],
                              input=json.dumps(payload), check=True, capture_output=True, text=True,
-                             env={**os.environ, "SUTANDO_TEST_MODE": "1", "SUTANDO_WORKSPACE": str(self.ws)})
+                             env=isolated_child_env(SUTANDO_TEST_MODE="1", SUTANDO_WORKSPACE=str(self.ws)))
         self.assertEqual((res.stdout, res.stderr), ("", ""), "the hook must allow, not silently fail")
         target.write_text(body)
         self.mod._post_ready_results({tid})
