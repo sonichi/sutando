@@ -212,8 +212,8 @@ BACKGROUND_COUNT = re.compile(r"\b(\d+)\s+(background tasks?|local agents?|agent
 # Claude Code's footer row for a background agent still running: a clock before its tokens, or a
 # workflow's unfinished bar, or a bar before its tokens ("◯ general-purpose  … 37m 31s · ↓ 159.5k tokens").
 BACKGROUND_AGENT_ROW = re.compile(r"^\s*◯ \S.*(?:▱|[▰▱]\s+[↓↑]|\d+[ms](?: \d+s)? · [↓↑])", re.MULTILINE)
-# An elapsed clock ("37m 31s", "52m38s"), never a count's unit ("1.3m tokens").
-DURATION = re.compile(r"(?<![\d.])\d+[hms]")
+# An elapsed clock ("37m 31s", "52m38s"), never a token count in millions ("1.3m tokens", "2m tokens", "↓ 2m").
+DURATION = re.compile(r"(?<![\d.])(?<![↓↑] )\d+[hms](?!\s*tokens)")
 # A clock in h:mm or mm:ss form ("1:02", "12:04:09"), which DURATION does not read.
 CLOCK = re.compile(r"(?<![\d.:])\d{1,2}(?::\d{2}){1,2}(?![\d:])")
 # The claude-observer band just over the composer, drawn at column 0 ("Sutando: compacting      [-]").

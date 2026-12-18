@@ -61,6 +61,13 @@ PANE_LOGGED_OUT = "logged-out"
 # An ended turn at an empty composer whose background agents or shells still run: not idle, not frozen.
 PANE_BACKGROUND = "background"
 _HUMAN_PANES = (PANE_GATE, PANE_LIMIT)
+# An idle seat owing work and the same seat beside unmoved background work are one episode: one clock, one card.
+_ONE_EPISODE = {"background": "undelivered", CARD_BACKGROUND: CARD_UNDELIVERED}
+
+
+def same_episode(a: str | None, b: str | None) -> bool:
+    """Two wedge kinds, or two of their cards, that one episode spans."""
+    return _ONE_EPISODE.get(a, a) == _ONE_EPISODE.get(b, b)
 
 
 @dataclass(frozen=True)
@@ -214,7 +221,7 @@ def _wedge_rung(ev: WorkerEvidence, obs: Observation, now: float, *,
     timing question a sustain could answer. No wedge kind restarts a session.
     The one decision is per (episode, kind): a pane that moves from one wedge
     straight into another is owed the new kind's decision, since the card already
-    up names a condition the pane no longer shows."""
+    up names a condition the pane no longer shows. Idle and background, both owing, are one kind here."""
     if ev.wedge_kind == "human" and (
             obs.session_alive is not True or obs.pane in (None, PANE_UNKNOWN)
             or (obs.pane in _HUMAN_PANES and obs.work_outstanding is None)):
@@ -222,16 +229,17 @@ def _wedge_rung(ev: WorkerEvidence, obs: Observation, now: float, *,
     kind = _wedge_kind(obs, ev)
     moved = bool(obs.pane_id and ev.last_pane_id and obs.pane_id != ev.last_pane_id)
     ev = replace(ev, last_pane_id=obs.pane_id)
-    if kind is None or (kind == "background" and moved):
-        # Background rows that moved (clocks aside) are progress: the episode and any card it raised end.
+    if kind is None or (kind == "background" and moved and ev.wedge_kind != "undelivered"):
+        # Background rows that moved since the last background read (clocks aside) are progress: the episode
+        # and any card it raised end. Background work appearing beside an idle prompt is not.
         return _cleared_wedge(ev), NOTHING
     # A legacy acknowledgment cannot prove a login card exists; other kinds
     # retain their existing compatibility behavior.
-    if ev.wedge_escalated and (ev.wedge_kind not in (None, kind)
+    if ev.wedge_escalated and ((ev.wedge_kind is not None and not same_episode(ev.wedge_kind, kind))
                               or (ev.wedge_kind is None and kind == "login")):
         ev = replace(ev, wedge_escalated=False)
-    if kind in ("undelivered", "background") and ev.wedge_kind != kind:
-        # Its threshold is time spent idle (or listing background work) and owing, not time since an earlier wedge began.
+    if kind in ("undelivered", "background") and not same_episode(ev.wedge_kind, kind):
+        # Its clock starts when the seat first read idle or background and owing, not when an earlier wedge began.
         ev = replace(ev, wedge_first_detected_at=None, wedge_consecutive=0)
     ev = replace(
         ev,

@@ -336,7 +336,7 @@ def resolve_cleared(workspace, worker_ids, *, manager=None, wedges=None, observa
         # The HITL guard can deduplicate a login request onto its older cause card.
         legacy_login = (wedges.get(w) == ps.CARD_LOGIN and subj.get("wedge") == ps.CARD_CAUSE
                         and isinstance(subj.get("cause"), list) and "needs-login" in subj["cause"])
-        stale = w in worker_ids or (w in wedges and subj.get("wedge") != wedges[w]
+        stale = w in worker_ids or (w in wedges and not ps.same_episode(subj.get("wedge"), wedges[w])
                                    and not legacy_login)
         cleared_proxy = (w in worker_ids and w in recovered
                          and subj.get("wedge") == ps.CARD_CAUSE
