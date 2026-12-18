@@ -422,6 +422,15 @@ class OverdueGrace(_Ws):
         self.assertIn("after a reminder to @agent:hs that may not have reached them", self.asked[-1])
         self.assertNotIn("was reminded", self.asked[-1])
 
+    def test_question_wording_and_unreadable_times(self):
+        self.assertEqual([commitments._span(s) for s in (60, 900, 3600, 7200)],
+                         ["a minute", "15 minutes", "an hour", "2 hours"])
+        self.assertEqual(commitments._waited({"holder": "@h:hs", "status": "due"}),
+                         "still open; @h:hs could not be reminded")
+        for rec in ({}, {"deadline": "garbled"}, {"deadline": 5},
+                    {"deadline": T0.isoformat(), "notified_at": "garbled"}):
+            self.assertFalse(store.escalation_due(rec, T0 + timedelta(days=1), 0))
+
     def test_the_grace_is_read_from_the_manifest_config(self):
         self.assertEqual(commitments._grace_sec(), 3600)
         for raw, want in (("15", 900), ("0", 0), ("nope", 3600), ("-5", 3600), ("nan", 3600)):
