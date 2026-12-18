@@ -48,6 +48,7 @@ those steps as this Session can follow them and keeps every rule. Stdlib only.
 from __future__ import annotations
 
 import argparse
+import atexit
 import contextlib
 import json
 import os
@@ -508,7 +509,9 @@ class Connector:
                                                publish, quoted, log)
         self.accounts = agy_account.AgyAccount(
             args.state, getattr(args, "bridge_state", None), NAME, getattr(args, "agent_id", None) or "", publish,
-            quoted, log, root=self.root)
+            quoted, log, root=self.root, acp_argv=getattr(args, "acp_argv", None),
+            child_env=getattr(args, "child_env", None))
+        atexit.register(self.accounts.end_sign_in)   # a sign-in nobody finished ends with this process
         self.key_outcome = None   # the last authenticate_with_app_key outcome (gemini_key.USED, UNREAD, ...)
         self.agy_pid = None   # the owner turn's agy process, whose own log names the account it used
         # agy's own usage, as the desktop app reads it for this agent (agy_usage.read); None: not now.
