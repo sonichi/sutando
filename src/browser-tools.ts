@@ -21,6 +21,7 @@ import { readCaptureToken } from './util_paths.js';
 import { meetingHoldsModel } from './meeting-input-hold.js';
 import { setupHint, scrollOutcome } from './osascript-setup-hint.js';
 import { withScheme } from './url-scheme.js';
+import { shortcutKeyTerm } from './shortcut-key.js';
 
 const ts = () => new Date().toLocaleTimeString('en-US', { hour12: false });
 
@@ -534,7 +535,8 @@ export const clickTool: ToolDefinition = {
 					if (m === 'alt' || m === 'option') return 'option down';
 					return '';
 				}).filter(Boolean).join(', ');
-				const keyCode = key.length === 1 ? `"${key}"` : `${key}`;
+				const keyCode = shortcutKeyTerm(key);
+				if (keyCode === null) return { error: `Unsupported shortcut key: use one character, or return, tab or space` };
 				const cmd = modifiers
 					? `tell application "System Events" to keystroke ${keyCode} using {${modifiers}}`
 					: `tell application "System Events" to keystroke ${keyCode}`;
