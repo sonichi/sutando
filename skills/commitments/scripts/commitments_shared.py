@@ -169,7 +169,8 @@ def scan(ws, client, pilot: Pilot, rows, hooks, out: dict, send, not_sent: str) 
                                                  "notified_at_claim": marker.get("notified_at_claim")}, now, grace)
                 marker = _record(ws, rec["id"])
                 if ready(marker):
-                    rec["notified_at"] = marker.get("notified_at")
+                    rec.update(notified_at=marker.get("notified_at"),
+                               notified_at_uncertain=marker.get("notified_at_uncertain"))
                     send(rec, "surfaced_at", surface, "surfaced", "shared overdue reminder", ready)
         except Exception as exc:  # noqa: BLE001 — a call may have sent before failing
             out["errors"].append(f"shared row {rid}: notice held ({type(exc).__name__})")

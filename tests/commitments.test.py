@@ -415,6 +415,12 @@ class OverdueGrace(_Ws):
         self.due_at(0)
         self.assertTrue(self.rec(b).get("notified_at_claim"))
         self.assertEqual(self.due_at(240)["surfaced"], [a])
+        self.h.wall = lambda: 1000.0 + commitments.LEASE_SEC + 1
+        self.due_at(241)
+        self.assertTrue(self.rec(b).get("notified_at_uncertain"))
+        self.assertEqual(self.due_at(301)["surfaced"], [b])
+        self.assertIn("after a reminder to @agent:hs that may not have reached them", self.asked[-1])
+        self.assertNotIn("was reminded", self.asked[-1])
 
     def test_the_grace_is_read_from_the_manifest_config(self):
         self.assertEqual(commitments._grace_sec(), 3600)

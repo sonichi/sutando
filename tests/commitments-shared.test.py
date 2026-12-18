@@ -184,7 +184,15 @@ class Shared(_Base):
             self.due()
             clock[0] = NOW + timedelta(hours=3)
             self.due()
-        self.assertEqual((inner, self.overdue), ([[]], []))
+            self.assertEqual((inner, self.overdue), ([[]], []))
+            self.h.wall = lambda: 1000.0 + cli.LEASE_SEC + 1
+            self.due()
+            clock[0] = NOW + timedelta(hours=4)
+            asked = []
+            self.h.surface_owner = lambda rec, room: asked.append(dict(rec)) or cli.SENT
+            self.due()
+        self.assertEqual(len(asked), 1)
+        self.assertTrue(asked[0]["notified_at_uncertain"])
 
     def test_a_row_closed_within_the_grace_is_never_surfaced(self):
         self.table.add("late", deadline="2026-12-11T00:00:00Z")
@@ -348,6 +356,10 @@ class SharedBranches(_Base):
         self.assertIn("row r1 is due", calls[0][-2])
         self.assertIn("not authorization", calls[0][-2])
         self.assertIn("row r1 held by its holder is past its deadline", calls[1][2])
+        with mock.patch.object(triggers, "_run", lambda argv, **kw: calls.append(argv) or (0, "")):
+            cli._surface_owner({"room_row": "r1", "holder": HOLDER, "deadline": "d", "notified_at": "t",
+                                "notified_at_uncertain": True}, ROOM)
+        self.assertIn(f"after a reminder to {HOLDER} that may not have reached them", calls[2][2])
 
 
 class SelfHolder(_Base):

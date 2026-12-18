@@ -84,6 +84,8 @@ def _span(sec: float) -> str:
 
 def _waited(rec: dict) -> str:
     holder = rec.get("holder") or "its holder"
+    if rec.get("notified_at") and rec.get("notified_at_uncertain"):
+        return f"still open {_span(_grace_sec())} after a reminder to {holder} that may not have reached them"
     if rec.get("notified_at"):
         return f"still open {_span(_grace_sec())} after {holder} was reminded"
     if rec.get("status") == "due":
