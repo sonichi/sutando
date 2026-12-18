@@ -1,11 +1,11 @@
-/** mac-quick-actions: name rules, the folder-and-move plan on a temp directory, and a Mail script with no send. */
+/** mac-quick-actions: name rules and the folder-and-move plan on a temp directory. */
 
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { MAIL_REPLY_DRAFT_SCRIPT, isPlainName, makeFolderAndMove, parseMailDraftOutput, planFolderAndMove } from '../skills/mac-quick-actions/actions.js';
+import { isPlainName, makeFolderAndMove, planFolderAndMove } from '../skills/mac-quick-actions/actions.js';
 import { tools } from '../skills/mac-quick-actions/tools.js';
 
 function home(): string {
@@ -79,34 +79,13 @@ describe('make a folder and move a file', () => {
 		assert.equal(makeFolderAndMove(h, 'desktop', 'Bench').status, 'not_a_folder');
 		mkdirSync(join(h, 'Documents', 'Box'));
 		assert.equal(makeFolderAndMove(h, 'documents', 'Box', 'Box').status, 'invalid_name');
-	});
-});
-
-describe('Mail reply draft', () => {
-	it('has no send in its script', () => {
-		assert.ok(!/\bsend\b/i.test(MAIL_REPLY_DRAFT_SCRIPT), 'the draft script must never send');
-		assert.ok(MAIL_REPLY_DRAFT_SCRIPT.includes('with opening window'));
-	});
-
-	it('takes the reply text as an argument, not as script text', () => {
-		assert.ok(MAIL_REPLY_DRAFT_SCRIPT.includes('set replyText to item 1 of argv'));
-	});
-
-	it('puts the clipboard back after pasting', () => {
-		const paste = MAIL_REPLY_DRAFT_SCRIPT.indexOf('keystroke "v"');
-		assert.ok(paste > 0 && MAIL_REPLY_DRAFT_SCRIPT.indexOf('set the clipboard to saved') > paste);
-	});
-
-	it('reads the script answer, and treats anything else as a failure', () => {
-		assert.deepEqual(parseMailDraftOutput('drafted\tLunch Friday\n'), { status: 'drafted', subject: 'Lunch Friday' });
-		assert.equal(parseMailDraftOutput('no_selection\n').status, 'no_selection');
-		assert.equal(parseMailDraftOutput('execution error').status, 'failed');
+		assert.equal(makeFolderAndMove(h, 'documents', 'box', 'Box').status, 'invalid_name');
 	});
 });
 
 describe('tool table', () => {
-	it('exports both tools as inline tools with distinct names', () => {
-		assert.deepEqual(tools.map(t => t.name), ['make_folder_and_move', 'mail_reply_draft']);
+	it('exports the tool as an inline tool', () => {
+		assert.deepEqual(tools.map(t => t.name), ['make_folder_and_move']);
 		for (const t of tools) assert.equal(t.execution, 'inline');
 	});
 });

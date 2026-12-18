@@ -6,7 +6,7 @@
   "stability": "experimental",
   "access_tier": "owner",
   "enabled": true,
-  "description": "Direct voice tools for small Mac jobs that otherwise go to the core as a task: make a folder and move a file into it, and open a Mail reply draft with the text filled in (never sent).",
+  "description": "Direct voice tools for small Mac jobs that otherwise go to the core as a task: make a folder and move a file into it.",
   "permissions": {
     "network": false,
     "filesystem": "read-write",

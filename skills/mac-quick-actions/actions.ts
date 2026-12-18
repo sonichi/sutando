@@ -1,7 +1,4 @@
-/**
- * mac-quick-actions — the work behind the voice tools, free of the voice runtime:
- * the folder-and-move plan and the Mail reply-draft script.
- */
+/** mac-quick-actions: the work behind the voice tools, free of the voice runtime. */
 
 import { existsSync, mkdirSync, readdirSync, renameSync, statSync } from 'node:fs';
 import { join, parse } from 'node:path';
@@ -44,7 +41,7 @@ export function planFolderAndMove(home: string, place: Place, folder: string, fi
 		match = stems[0];
 	}
 	if (!match) return { status: 'not_found', folderPath, error: `no "${want}" in ${PLACES[place]}` };
-	if (match === folder.trim()) return { status: 'invalid_name', error: 'a folder cannot be moved into itself' };
+	if (match.toLowerCase() === folder.trim().toLowerCase()) return { status: 'invalid_name', error: 'a folder cannot be moved into itself' };
 	const to = join(folderPath, match);
 	if (existsSync(to)) return { status: 'already_there', folderPath, from: join(base, match), to, error: `"${match}" is already in "${folder}"` };
 	return { status: 'ok', folderPath, from: join(base, match), to };
@@ -62,38 +59,4 @@ export function makeFolderAndMove(home: string, place: Place, folder: string, fi
 		return { ...plan, created, moved: parse(plan.to).base };
 	}
 	return { ...plan, created };
-}
-
-/** argv: reply text, "all" or "one". Opens the reply window and pastes; there is no send in it. */
-export const MAIL_REPLY_DRAFT_SCRIPT = `
-on run argv
-	set replyText to item 1 of argv
-	set toAll to (item 2 of argv) is "all"
-	tell application "Mail"
-		set picked to selection
-		if (count of picked) is 0 then return "no_selection"
-		set original to item 1 of picked
-		set theSubject to subject of original
-		if toAll then
-			set draft to reply original with opening window and reply to all
-		else
-			set draft to reply original with opening window
-		end if
-		activate
-	end tell
-	delay 0.6
-	set saved to the clipboard as text
-	set the clipboard to replyText
-	tell application "System Events" to keystroke "v" using {command down}
-	delay 0.2
-	set the clipboard to saved
-	return "drafted" & tab & theSubject
-end run
-`;
-
-export function parseMailDraftOutput(stdout: string): { status: 'drafted' | 'no_selection' | 'failed'; subject?: string; error?: string } {
-	const out = stdout.trim();
-	if (out === 'no_selection') return { status: 'no_selection', error: 'No message is selected in Mail.' };
-	if (out.startsWith('drafted\t')) return { status: 'drafted', subject: out.slice('drafted\t'.length) };
-	return { status: 'failed', error: `unexpected Mail answer: ${out.slice(0, 120)}` };
 }
