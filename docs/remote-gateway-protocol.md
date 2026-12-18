@@ -535,11 +535,27 @@ report (`{"model", "used_pct", "resets_at"}`, most used first; absent when none 
   is then posted without lease fields, still gated on the journal records that name the task. A
   task served again before its ack keeps its first publication time as the journal boundary. A result answered `409 task_already_terminal | stale_execution_generation |
   task_cancelled` or `400 waiting_input_without_blocker` is settled, not quarantined.
-- **`GET /v1/tasks/active?status=outstanding`** is read every five minutes, fully paged. An attempt
+- **`GET /v1/tasks/active?status=outstanding`** is read every minute, fully paged. An attempt
   the server does not list (acked, or first published when no ack ever answered, more than 120 s
   ago) is only logged: absence is not a terminal status, so it is fenced only when its beat or ack
   answers with one. Server tasks this node does not hold are written to
   `state/relay-outstanding-tasks.json`.
+- **A task never served here.** The protocol has no call that asks the broker to serve one task
+  again, so a task the server counts as taken by a worker (`execution_phase` `claimed` or
+  `working`, not `terminal`, `delivery_status` `accepted` when it is sent, `source_kind` not
+  `proactive*`) that this node has no trace of (no ledger record, no queued, archived or answered
+  task file) cannot be fetched. Seen on two reads at least 60 s apart, it is told to the core once:
+  one control task (`source: relay-control`, `access_tier: owner`, its task line starting
+  `UNDELIVERED_MESSAGE:`) names the broker task, its `execution_generation`, the room and the
+  message's event id, and never the message's text or the server's `summary`. It asks the core to
+  read the message in its room, to answer it there only when the owner sent it, and otherwise to
+  tell the owner. Like a `CANCEL_INSTRUCTION`'s, its result is retired locally and never posted. The
+  claim (first sighting, control id, when it was queued) is kept under `never_served` in
+  `state/relay-outstanding-tasks.json` for as long as the server lists the task, so a restart or a
+  failed write retries the same control task and never writes a second. The ids told are also
+  listed as `never_served` in `state/gateway-status[.<instance>].json`. A task served or answered
+  before its second sighting is not told. Any engine reading `tasks/` sees the control task as an
+  ordinary owner task; one that cannot read rooms follows its last branch and tells the owner.
 - With `REMOTE_TASK_LIFECYCLE_V2=1`, a served task carrying `wake` is never closed as a redelivery, and never
   run without its answer. Without turn context, for an `ack_first` wake, or for an episode already run
   here, it is left unacked, whether or not this node saw its first attempt. With the flag off it is an

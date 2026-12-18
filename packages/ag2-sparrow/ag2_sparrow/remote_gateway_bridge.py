@@ -6500,15 +6500,20 @@ def _retry_turn_closes(inflight: "set[str]") -> None:
         _log(f"closed {closed} finished turn file(s) a busy journal lock had left open")
 
 
-_LEDGER_RECONCILE_EVERY_S = 300.0
+# One read a minute: a task never served here is found while its sender still waits.
+_LEDGER_RECONCILE_EVERY_S = 60.0
 _last_ledger_reconcile = 0.0
 OUTSTANDING_TASKS_FILE = _STATE / f"relay-outstanding-tasks{_INST_SUFFIX}.json"
+# Server tasks never served here whose notice the core was given, for the status file.
+_NEVER_SERVED: "set[str]" = set()
+_not_held_logged: "tuple | None" = None
 
 
 def _reconcile_ledger(inflight: "set[str]") -> None:
     """Log local attempts the server does not list as outstanding (their beats or acks fence them on an
-    explicit terminal answer); list server tasks this node does not hold."""
-    global _last_ledger_reconcile
+    explicit terminal answer); list server tasks this node does not hold, and tell the core once of
+    each one the server counts as taken that was never served here."""
+    global _last_ledger_reconcile, _not_held_logged
     if _ATTEMPTS is None or time.time() - _last_ledger_reconcile < _LEDGER_RECONCILE_EVERY_S:
         return
     _last_ledger_reconcile = time.time()
@@ -6516,15 +6521,91 @@ def _reconcile_ledger(inflight: "set[str]") -> None:
     if server is None:
         return
     wire = {_broker_tid(t) for t in inflight}
-    found = task_attempts.compare_with_server(_ATTEMPTS.records(), wire, server, _ATTEMPTS.now())
+    records = _ATTEMPTS.records()
+    found = task_attempts.compare_with_server(records, wire, server, _ATTEMPTS.now())
     for wire_tid in found["not_listed"]:
         _log_backoff((wire_tid, "not-listed"), f"ledger: {wire_tid} is not listed as outstanding — "
                      "left to its beats and acks, which fence it only on an explicit terminal answer")
-    _durable_write(OUTSTANDING_TASKS_FILE, json.dumps(
-        {"checked_at": _last_ledger_reconcile, "tasks": found["missing_locally"]}, sort_keys=True))
-    if found["missing_locally"]:
-        _log(f"ledger: {len(found['missing_locally'])} outstanding server task(s) not held here "
+    missing = found["missing_locally"]
+    seen = _never_served_seen(missing, records, _last_ledger_reconcile)
+    committed = _write_outstanding(missing, seen)
+    ids = tuple(t["task_id"] for t in missing)
+    if ids and ids != _not_held_logged:
+        _log(f"ledger: {len(ids)} outstanding server task(s) not held here "
              f"— listed in {OUTSTANDING_TASKS_FILE.name}")
+    _not_held_logged = ids
+    _notify_never_served(missing, seen, committed)
+
+
+def _write_outstanding(missing: list, seen: dict) -> bool:
+    return _durable_write(OUTSTANDING_TASKS_FILE, json.dumps(
+        {"checked_at": _last_ledger_reconcile, "tasks": missing, "never_served": seen}, sort_keys=True))
+
+
+def _never_served_seen(missing: list, records: "dict | None", now: float) -> dict:
+    """Each never-served task's first sighting and, once the grace has passed, the control task
+    claimed for its notice. An entry lasts while the server lists its task, so each is told once."""
+    try:
+        prior = json.loads(OUTSTANDING_TASKS_FILE.read_text(encoding="utf-8")).get("never_served")
+    except (OSError, ValueError, AttributeError):
+        prior = None
+    prior = prior if isinstance(prior, dict) else {}
+    seen = {}
+    lost = {t["task_id"] for t in task_attempts.never_served(missing, records)}
+    for tid in (t["task_id"] for t in missing):
+        entry = prior.get(tid) if isinstance(prior.get(tid), dict) else None
+        if entry is not None and (tid in lost or "ctl" in entry):
+            seen[tid] = entry
+        elif entry is None and tid in lost and _held_before(tid) is False:
+            seen[tid] = {"first_seen": now}
+    for entry in seen.values():
+        first = entry.get("first_seen")
+        if "ctl" not in entry and isinstance(first, (int, float)) \
+                and now - first >= task_attempts.NEVER_SERVED_GRACE_S:
+            entry["ctl"] = _new_ctl_id()
+    return seen
+
+
+def _held_before(wire_tid: str) -> "bool | None":
+    """Whether this node's queue, results or archives name the task; None when that cannot be told."""
+    if not local_task_protocol.valid_broker_id(wire_tid):
+        return None
+    tid = _local_tid(wire_tid)
+    try:
+        if _task_pending(tid) or _archived_task_file(tid) is not None or _delivered_copy_exists(tid):
+            return True
+    except OSError:
+        return None
+    return _on_disk(RESULTS_DIR / f"{tid}.txt")
+
+
+def _notify_never_served(missing: list, seen: dict, committed: bool) -> None:
+    """Queue each claimed notice not yet queued, only once its claim is on disk; then record it."""
+    listed = {t["task_id"]: t for t in missing}
+    queued = False
+    for tid, entry in sorted(seen.items()) if committed else ():
+        ctl = entry.get("ctl")
+        if not isinstance(ctl, str) or entry.get("queued_at") is not None:
+            continue
+        written = _ctl_written(ctl)
+        if written is False:
+            stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            TASKS_DIR.mkdir(parents=True, exist_ok=True)
+            written = _durable_write(TASKS_DIR / f"{ctl}.txt",
+                                     task_attempts.never_served_task_text(ctl, stamp, listed[tid]))
+            if written:
+                _log(f"ledger: {tid} is listed as taken but was never served here — the core is "
+                     f"told to read it in its room ({ctl})")
+            else:
+                _log_backoff((tid, "never-served"), f"ledger: {tid} was never served here and its "
+                             "notice could not be written — retried next reconcile")
+        if written:
+            entry["queued_at"] = time.time()
+            queued = True
+    if queued:
+        _write_outstanding(missing, seen)
+    _NEVER_SERVED.clear()
+    _NEVER_SERVED.update(t for t, e in seen.items() if e.get("queued_at") is not None)
 
 
 def _active_tasks() -> "list | None":
@@ -6663,6 +6744,9 @@ def _emit_gateway_status(connected: bool, *, error: str | None = None,
         if _HELD_UNRESOLVED:
             # Staged relay asks the bridge can neither publish nor clear without a person.
             payload["ack_first_unresolved"] = sorted(_one_line(t)[:128] for t in _HELD_UNRESOLVED)[:20]
+        if _NEVER_SERVED:
+            # Server tasks counted as taken that were never served here; the core was told of each.
+            payload["never_served"] = sorted(_one_line(t)[:128] for t in _NEVER_SERVED)[:20]
         retrying = _relay_results_retrying(time.time())
         if retrying:
             payload["relay_results_retrying"] = retrying

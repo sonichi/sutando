@@ -2091,6 +2091,119 @@ class Hooks(unittest.TestCase):
         self.use(FakeGateway(**{"/v1/tasks/active": _http(503, {"error_code": "task_api_unavailable"})}))
         gw._reconcile_ledger({"task-h6"})
 
+    def never_served_pass(self, clock, *server, inflight=()):
+        """One ledger reconcile at `clock` against these server tasks; the notices queued so far."""
+        self.use(FakeGateway(**{"/v1/tasks/active": {"tasks": list(server), "next_cursor": None}}))
+        mock.patch.object(gw, "_last_ledger_reconcile", 0.0).start()
+        with mock.patch.object(gw.time, "time", return_value=clock):
+            gw._reconcile_ledger(set(inflight))
+        return sorted(p for p in gw.TASKS_DIR.glob("task-ctl-*.txt")
+                      if gw.task_attempts.NEVER_SERVED_MARK in p.read_text())
+
+    def lost_task(self, tid):
+        self.addCleanup(lambda: [p.unlink() for p in gw.TASKS_DIR.glob("task-ctl-*.txt")])
+        self.addCleanup(lambda: gw.OUTSTANDING_TASKS_FILE.unlink(missing_ok=True))
+        self.addCleanup(gw._NEVER_SERVED.clear)
+        gw.OUTSTANDING_TASKS_FILE.unlink(missing_ok=True)
+        return {"task_id": tid, "room_id": "!made-up:example.test", "source_event_id": "$made-up-event",
+                "source_kind": "reactive_message", "execution_generation": 1, "execution_phase": "working",
+                "delivery_status": "accepted", "terminal": False, "summary": "SECRET WORDS"}
+
+    def test_a_taken_task_never_served_here_is_told_to_the_core_once(self):
+        lost = self.lost_task("task-ns1")
+        grace = gw.task_attempts.NEVER_SERVED_GRACE_S
+        self.assertEqual(self.never_served_pass(1000.0, lost), [], "it may still be on its way: first sighting")
+        self.assertEqual(self.never_served_pass(1000.0 + grace - 1, lost), [], "inside the grace")
+        notices = self.never_served_pass(1000.0 + grace, lost)
+        self.assertEqual(len(notices), 1)
+        text = notices[0].read_text()
+        self.assertIn(f"source: {gw.task_attempts.CONTROL_SOURCE}\n", text)
+        for fact in ("task-ns1", "!made-up:example.test", "$made-up-event"):
+            self.assertIn(fact, text)
+        self.assertNotIn("SECRET", text)
+        self.assertTrue(any("task-ns1 is listed as taken but was never served here" in m for m in self.logs))
+        self.assertEqual(gw._NEVER_SERVED, {"task-ns1"})
+        for later in (2000.0, 9000.0):
+            self.assertEqual(self.never_served_pass(later, lost), notices, "told once, however long it is listed")
+        notices[0].unlink()                     # the core took it up and its files were cleared away
+        self.assertEqual(self.never_served_pass(20000.0, lost), [], "never told a second time")
+        self.assertEqual(self.never_served_pass(21000.0), [])
+        self.assertEqual(gw._NEVER_SERVED, set(), "no longer listed: no longer reported")
+        self.assertNotIn("task-ns1", json.loads(gw.OUTSTANDING_TASKS_FILE.read_text())["never_served"])
+
+    def test_a_never_served_claim_survives_a_restart_without_a_second_notice(self):
+        lost = self.lost_task("task-ns2")
+        self.never_served_pass(1000.0, lost)
+        real, held = gw._durable_write, []
+
+        def crash_before_the_notice(path, text):
+            if path.parent == gw.TASKS_DIR:
+                held.append(path.name)
+                return False
+            return real(path, text)
+        with mock.patch.object(gw, "_durable_write", side_effect=crash_before_the_notice):
+            self.assertEqual(self.never_served_pass(2000.0, lost), [], "claimed on disk, its task not written")
+        claimed = json.loads(gw.OUTSTANDING_TASKS_FILE.read_text())["never_served"]["task-ns2"]
+        self.assertEqual(held, [claimed["ctl"] + ".txt"])
+        self.assertNotIn("queued_at", claimed)
+        self.assertTrue(any("notice could not be written" in m for m in self.logs))
+        gw._NEVER_SERVED.clear()                # a new process remembers only what is on disk
+        notices = self.never_served_pass(3000.0, lost)
+        self.assertEqual([p.name for p in notices], held, "the retry writes the claimed notice, not a new one")
+        self.assertEqual(self.never_served_pass(4000.0, lost), notices)
+
+    def test_a_notice_whose_claim_did_not_commit_is_not_queued(self):
+        lost = self.lost_task("task-ns3")
+        self.never_served_pass(1000.0, lost)
+        real = gw._durable_write
+        with mock.patch.object(gw, "_durable_write",
+                               side_effect=lambda p, t: p != gw.OUTSTANDING_TASKS_FILE and real(p, t)):
+            self.assertEqual(self.never_served_pass(2000.0, lost), [], "no claim on disk, no notice")
+        self.assertEqual(len(self.never_served_pass(3000.0, lost)), 1)
+
+    def test_a_task_this_node_holds_held_or_did_not_lose_is_never_reported(self):
+        lost = self.lost_task("task-ns4")
+        seed_ack("task-ns5", _ack("task-ns5", 1))
+        self.addCleanup(self.forget, "task-ns5")
+        archive = gw.TASKS_DIR / "archive"
+        archive.mkdir(parents=True, exist_ok=True)
+        (archive / "task-ns6.txt").write_text("id: task-ns6\ntask: answered before\n")
+        self.addCleanup((archive / "task-ns6.txt").unlink)
+        server = [{**lost, "task_id": "task-ns5"}, {**lost, "task_id": "task-ns6"},
+                  {**lost, "task_id": "task-ns7", "execution_phase": "waiting_input"},
+                  {**lost, "task_id": "task-ns8", "source_kind": "proactive_manual"},
+                  {**lost, "task_id": "task-ns9"}]
+        for clock in (1000.0, 2000.0, 3000.0):
+            self.assertEqual(self.never_served_pass(clock, *server, inflight={"task-ns9"}), [])
+        self.assertEqual(json.loads(gw.OUTSTANDING_TASKS_FILE.read_text())["never_served"], {})
+
+    def test_a_task_served_or_answered_inside_the_grace_is_not_reported(self):
+        lost = self.lost_task("task-ns10")
+        self.never_served_pass(1000.0, lost)
+        self.assertEqual(self.never_served_pass(2000.0, {**lost, "execution_phase": "waiting_input"}), [])
+        self.assertEqual(self.never_served_pass(3000.0, lost), [], "a new first sighting")
+        self.assertEqual(self.never_served_pass(3001.0, lost, inflight={"task-ns10"}), [], "served late")
+        self.assertEqual(self.never_served_pass(9000.0), [])
+
+    def test_the_reconcile_reads_the_server_once_a_minute_busy_or_idle(self):
+        fake = self.use(FakeGateway(**{"/v1/tasks/active": {"tasks": [], "next_cursor": None}}))
+        for inflight in (set(), {"task-busy"}):
+            for after, reads in ((59.0, 0), (60.0, 1)):
+                with self.subTest(inflight=inflight, after=after):
+                    fake.calls.clear()
+                    mock.patch.object(gw, "_last_ledger_reconcile", 5000.0).start()
+                    with mock.patch.object(gw.time, "time", return_value=5000.0 + after):
+                        gw._reconcile_ledger(inflight)
+                    self.assertEqual(len(fake.calls), reads)
+
+    def test_the_status_file_names_what_was_never_served(self):
+        self.addCleanup(gw._NEVER_SERVED.clear)
+        gw._emit_gateway_status(True)
+        self.assertNotIn("never_served", json.loads(gw.GATEWAY_STATUS_FILE.read_text()))
+        gw._NEVER_SERVED.add("task-ns11")
+        gw._emit_gateway_status(True)
+        self.assertEqual(json.loads(gw.GATEWAY_STATUS_FILE.read_text())["never_served"], ["task-ns11"])
+
     def test_the_close_retry_runs_on_the_beat_cadence(self):
         turn = seed_ack("task-h9", _ack("task-h9", 1))["turn_id"]
         mock.patch.object(gw, "_last_turn_close_pass", 0.0).start()
