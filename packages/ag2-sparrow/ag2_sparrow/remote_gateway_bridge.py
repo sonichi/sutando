@@ -3246,6 +3246,13 @@ TASK_PRELUDE = "none" if _TASK_PRELUDE_RAW == "none" else "sutando"
 
 # A card click's bounds: the card id as the backend forwards it, the action as the client caps a reply.
 _CARD_CLICK_MAX = {"card_id": 200, "action": 1000}
+# A v2 click's other fields, each re-checked as S.space bounds it; one that fails is dropped, the click kept.
+_CARD_CLICK_V2 = {
+    "v": lambda x: type(x) is int and x == 2,
+    "revision": lambda x: type(x) is int and 0 <= x < 2 ** 53,
+    "interaction_id": lambda x: isinstance(x, str) and bool(re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", x)),
+    "value": lambda x: isinstance(x, str) and len(x) <= 255 and "\r" not in x and "\n" not in x,
+}
 
 # platform_card passes through with exactly these subkeys — a signed pointer
 # {card_url, card_sha256, sig, key_id, alg} to the platform's canonical agent
@@ -7466,6 +7473,7 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
                         passed["input_ref"] = card_input.put(_STATE, typed, passed)
                     except OSError as e:
                         _log(f"card input not kept ({type(e).__name__}); the tap goes on without it")
+                passed.update((k, click[k]) for k, ok in _CARD_CLICK_V2.items() if k in click and ok(click[k]))
                 lines.append("card_click: " + json.dumps(passed, separators=(",", ":")))
             elif click not in (None, ""):
                 # A click that cannot be used stays a click: the agent refuses it, never reads it as chat.
