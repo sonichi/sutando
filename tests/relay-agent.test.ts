@@ -327,13 +327,16 @@ describe('relay agent: review of #5348, should-fixes', () => {
 		assert.deepEqual(submitted, []);
 	});
 
-	it('relayCheck in voice-agent.json: absent = on with the default model, false or enabled:false = off, model picks it', async () => {
+	it('relayCheck in voice-agent.json: absent = local rules, judge gemini or a model = Gemini, false or enabled:false = off', async () => {
 		const { resolveRelayCheck } = await import('../src/voice-config.js');
-		assert.deepEqual(resolveRelayCheck({}, 'm0'), { model: 'm0' });
+		assert.deepEqual(resolveRelayCheck({}, 'm0'), { judge: 'rules' });
 		assert.equal(resolveRelayCheck({ relayCheck: false }, 'm0'), null);
 		assert.equal(resolveRelayCheck({ relayCheck: { enabled: false } }, 'm0'), null);
-		assert.deepEqual(resolveRelayCheck({ relayCheck: { model: ' gemini-x ' } }, 'm0'), { model: 'gemini-x' });
-		assert.deepEqual(resolveRelayCheck({ relayCheck: 'yes' as never }, 'm0'), { model: 'm0' }, 'malformed means the default');
+		assert.deepEqual(resolveRelayCheck({ relayCheck: { judge: 'gemini' } }, 'm0'), { judge: 'gemini', model: 'm0' });
+		assert.deepEqual(resolveRelayCheck({ relayCheck: { model: ' gemini-x ' } }, 'm0'), { judge: 'gemini', model: 'gemini-x' }, 'a model chosen before the rules keeps Gemini');
+		assert.deepEqual(resolveRelayCheck({ relayCheck: { judge: 'rules', model: 'gemini-x' } }, 'm0'), { judge: 'rules' });
+		assert.deepEqual(resolveRelayCheck({ relayCheck: { judge: 'llama' as never } }, 'm0'), { judge: 'rules' }, 'an unknown judge means the default');
+		assert.deepEqual(resolveRelayCheck({ relayCheck: 'yes' as never }, 'm0'), { judge: 'rules' }, 'malformed means the default');
 		const src = (f: string) => readFileSync(join(import.meta.dirname ?? '.', '..', 'src', f), 'utf-8');
 		assert.ok(!src('work-request-check.ts').includes('process.env'), 'no undocumented env var');
 		assert.ok(src('voice-agent.config.json.example').includes('_comment_relayCheck'));
@@ -612,7 +615,9 @@ describe('relay agent: every finished user turn is checked, whatever tool the vo
 		assert.match(agentSrc, /if \(answeringTools\.has\(e\.toolName\)\) relayAgent\.noteAnsweringTool\(e\.toolName\)/);
 		// "cancel that task" is answered by cancel_task alone; a status call is not an answering tool, so the turn check still sees the request.
 		assert.match(agentSrc, /const answeringTools = new Set\(\[\.\.\.personalVoiceSurface\.answeringTools, 'cancel_task'\]\)/);
-		assert.match(agentSrc, /classify: RELAY_CHECK \? createGeminiTurnClassifier\(/);
+		// The turn check is the opt-in Gemini judge's (relayChecksFor, tested in work-request-rules.test.ts).
+		assert.match(agentSrc, /relayChecksFor\(RELAY_CHECK, /);
+		assert.match(agentSrc, /classify: relayChecks\.classify,/);
 		// After a barge-in the model may stop ending the user's turns; the in-place replay must be on so a stall does
 		// not go straight to a reconnect, which ends the open work calls.
 		assert.match(agentSrc, /watchdogReplayRecovery: VOICE_WATCHDOG_REPLAY,/);
