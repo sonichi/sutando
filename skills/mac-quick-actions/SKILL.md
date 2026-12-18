@@ -21,7 +21,10 @@ Voice tools that finish in about a second, for requests the voice agent used to 
 - A folder or file name is a plain name: no `/`, no `..`, no leading dot.
 - A file is matched by its exact name, or by its name without the extension when exactly one file
   matches. Several matches are returned as candidates.
-- A move is refused when something with that name is already in the folder.
+- A move is refused when something with that name is already in the folder, and nothing that
+  appears there meanwhile is replaced.
+- Only a regular file is moved, never a folder or a link. A target folder that is a link to
+  somewhere else is refused.
 
 ## Tests
 

@@ -2,7 +2,7 @@
 
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { isPlainName, makeFolderAndMove, planFolderAndMove } from '../skills/mac-quick-actions/actions.js';
@@ -19,7 +19,8 @@ describe('plain names', () => {
 		for (const n of ['Bench', 'test.txt', 'Q4 report (final).pdf', 'résumé']) assert.ok(isPlainName(n), n);
 	});
 	it('refuses anything that could leave the folder or hide', () => {
-		for (const n of ['', '  ', '..', '../x', 'a/b', 'a\\b', '.ssh', 'a:b', 'x\0y', 'n'.repeat(256)]) assert.ok(!isPlainName(n), JSON.stringify(n));
+		for (const n of ['', '  ', '..', '../x', 'a/b', 'a\\b', '.ssh', 'a:b', 'x\0y', 'n'.repeat(256),
+			'a\nb', 'a\tb', 'a\u202Eb', 'a\u200Bb', 'a\u2215b', 'a\uFF0Fb']) assert.ok(!isPlainName(n), JSON.stringify(n));
 	});
 });
 
@@ -80,6 +81,37 @@ describe('make a folder and move a file', () => {
 		mkdirSync(join(h, 'Documents', 'Box'));
 		assert.equal(makeFolderAndMove(h, 'documents', 'Box', 'Box').status, 'invalid_name');
 		assert.equal(makeFolderAndMove(h, 'documents', 'box', 'Box').status, 'invalid_name');
+	});
+});
+
+describe('staying inside the place, and moving only files', () => {
+	it('refuses a target folder that is a link to somewhere else', () => {
+		const h = home();
+		const outside = mkdtempSync(join(tmpdir(), 'mqa-out-'));
+		symlinkSync(outside, join(h, 'Desktop', 'Bench'));
+		writeFileSync(join(h, 'Desktop', 'test.txt'), 'x');
+		const r = makeFolderAndMove(h, 'desktop', 'Bench', 'test.txt');
+		assert.equal(r.status, 'not_a_folder');
+		assert.ok(existsSync(join(h, 'Desktop', 'test.txt')));
+		assert.ok(!existsSync(join(outside, 'test.txt')));
+	});
+
+	it('moves a file, and refuses a folder or a link named as the file', () => {
+		const h = home();
+		mkdirSync(join(h, 'Desktop', 'Photos'));
+		assert.equal(makeFolderAndMove(h, 'desktop', 'Bench', 'Photos').status, 'not_a_file');
+		symlinkSync(join(h, 'Documents'), join(h, 'Desktop', 'shortcut'));
+		assert.equal(makeFolderAndMove(h, 'desktop', 'Bench', 'shortcut').status, 'not_a_file');
+		assert.ok(!existsSync(join(h, 'Desktop', 'Bench')), 'nothing is made when the file is refused');
+	});
+
+	it('does not replace a dangling link at the destination', () => {
+		const h = home();
+		mkdirSync(join(h, 'Desktop', 'Bench'));
+		symlinkSync(join(h, 'nowhere'), join(h, 'Desktop', 'Bench', 'test.txt'));
+		writeFileSync(join(h, 'Desktop', 'test.txt'), 'x');
+		assert.equal(makeFolderAndMove(h, 'desktop', 'Bench', 'test.txt').status, 'already_there');
+		assert.ok(existsSync(join(h, 'Desktop', 'test.txt')));
 	});
 });
 

@@ -12,7 +12,7 @@ export const makeFolderAndMoveTool: ToolDefinition = {
 	name: 'make_folder_and_move',
 	description:
 		'Make a folder on the Desktop, in Documents or in Downloads, and optionally move one file from that same ' +
-		'place into it. Use for: "create a folder named Bench on the Desktop", "make a folder called Taxes in ' +
+		'place into it (a file only, not a folder). Use for: "create a folder named Bench on the Desktop", "make a folder called Taxes in ' +
 		'Documents and move report.pdf into it". Instant: do NOT use work for this. It never overwrites or deletes. ' +
 		'If it returns ambiguous, ask which candidate the user means and call again with that exact name.',
 	parameters: z.object({
