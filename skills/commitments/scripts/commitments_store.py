@@ -21,7 +21,7 @@ import re
 import secrets
 import sys
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, List, Optional, Tuple
 
@@ -217,6 +217,19 @@ def overdue(rec: dict, now: datetime) -> bool:
         return _parse_iso(rec["deadline"], "deadline") <= now
     except ValueError:
         return False
+
+
+def escalation_due(rec: dict, now: datetime, grace_sec: float) -> bool:
+    """Past its deadline, and `grace_sec` past the holder's reminder (the deadline when none was sent);
+    never while a reminder send is still claimed and unsettled."""
+    if rec.get("notified_at_claim"):
+        return False
+    try:
+        deadline = _parse_iso(rec["deadline"], "deadline")
+        start = _parse_iso(rec["notified_at"], "notified_at") if rec.get("notified_at") else deadline
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return False
+    return deadline <= now and start + timedelta(seconds=grace_sec) <= now
 
 
 # ---- the room mirror -------------------------------------------------------------------
