@@ -287,8 +287,8 @@ class ConnectInstall(ConnectBase):
         rc, out, _ = self.install_with(runner, True, "--permission-mode", "plan")
         self.assertEqual(rc, 0)
         self.assertEqual(runner.verbs("launchctl"), ["print", "bootout", "print", "print", "bootstrap", "print", "print"])
-        self.assertEqual(next(c for c in runner.calls if c[1] == "bootout"), ["launchctl", "bootout", "--wait", SERVICE_TARGET],
-                         "the single service target, the only form --wait applies to")
+        self.assertEqual(next(c for c in runner.calls if c[1] == "bootout"), ["launchctl", "bootout", SERVICE_TARGET],
+                         "the single service target, never a --wait the older launchctl refuses")
         self.assertEqual(runner.calls[0], ["launchctl", "print", SERVICE_TARGET])
         self.assertNotEqual(runner.pid(), first)
         self.assertIn(f"hold pid {runner.pid()}", out)
@@ -727,7 +727,7 @@ class ConnectUninstall(ConnectBase):
         mac = self.runner(registered=True)
         with mock.patch.object(cm, "is_macos", return_value=True), mock.patch.object(sm, "_run", side_effect=mac):
             rc, out, _ = self.main("uninstall")
-        self.assertEqual((rc, mac.calls), (0, [["launchctl", "print", SERVICE_TARGET], ["launchctl", "bootout", "--wait", SERVICE_TARGET],
+        self.assertEqual((rc, mac.calls), (0, [["launchctl", "print", SERVICE_TARGET], ["launchctl", "bootout", SERVICE_TARGET],
                                                ["launchctl", "print", SERVICE_TARGET]]))
 
     def test_uninstall_waits_a_bounded_time_for_the_root_to_free_after_the_stop(self):
@@ -738,7 +738,7 @@ class ConnectUninstall(ConnectBase):
         self.assertEqual(rc, 0, "the launcher reaps within the bound: " + err)
         self.assertFalse(cli.config_path().exists())
 
-    def test_launchd_boots_out_with_wait_and_requires_the_documented_not_found(self):
+    def test_launchd_boots_out_and_requires_the_documented_not_found(self):
         runner = self.runner()
         self.assertEqual(self.install_with(runner, True)[0], 0)
         runner.calls.clear()
@@ -746,7 +746,7 @@ class ConnectUninstall(ConnectBase):
             rc, out, err = self.main("uninstall")
         self.assertEqual(rc, 0, err)
         self.assertEqual(runner.verbs("launchctl"), ["print", "bootout", "print"])
-        self.assertEqual(runner.calls[1], ["launchctl", "bootout", "--wait", SERVICE_TARGET])
+        self.assertEqual(runner.calls[1], ["launchctl", "bootout", SERVICE_TARGET])
         self.assertFalse(cli.plist_path().exists() or cli.config_path().exists())
         self.assertLess(out.index(f"removed: {cli.plist_path()}"), out.index(f"removed: {cli.config_path()}"), "config last")
         plist = cli.plist_path()
@@ -755,15 +755,30 @@ class ConnectUninstall(ConnectBase):
                       {("launchctl", "bootout"): None, ("launchctl", "print"): None}):
             self.assertEqual(self.install_with(self.runner(), True)[0], 0)
             self.runners[-1].stop_session()
-            with mock.patch.object(sm, "_run", side_effect=Runner(table)), mock.patch.object(cm, "is_macos", return_value=True):
+            with mock.patch.object(sm, "_run", side_effect=Runner(table)), mock.patch.object(cm, "is_macos", return_value=True), \
+                    mock.patch.object(cm, "STOP_SETTLE_S", 0.5):
                 rc, _, err = self.main("uninstall")
             self.assertEqual(rc, 1, table)
             self.assertTrue(plist.exists() and cli.config_path().exists(), "kept after an unconfirmed stop")
-            self.assertIn(f"Manual recovery: 1. stop the job by hand: launchctl bootout --wait {SERVICE_TARGET}", err)
+            self.assertIn(f"Manual recovery: 1. stop the job by hand: launchctl bootout {SERVICE_TARGET}", err)
             self.assertIn(f"3. re-run {cli.COMMAND} uninstall", err)
             with mock.patch.object(sm, "_run", side_effect=Runner({("launchctl", "bootout"): 3, ("launchctl", "print"): NOT_LOADED})), \
                     mock.patch.object(cm, "is_macos", return_value=True):
                 self.assertEqual(self.main("uninstall")[0], 0, "bootout said no such process and print confirms it: absent")
+
+    def test_uninstall_stops_the_job_where_launchctl_has_no_bootout_wait(self):
+        """macOS 15's launchctl reads `--wait` as the target and refuses it; the job stays loaded."""
+        def bootout(cmd):
+            return (64, "", "Unrecognized target specifier.\n") if "--wait" in cmd else 0
+        runner = self.runner({("launchctl", "bootout"): bootout})
+        self.assertEqual(self.install_with(runner, True)[0], 0)
+        with mock.patch.object(sm, "_run", side_effect=runner), mock.patch.object(cm, "is_macos", return_value=True):
+            rc, _, err = self.main("uninstall")
+            hand = cm.stop_command(L)
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn("still active after the stop", err)
+        self.assertFalse(cli.plist_path().exists() or cli.config_path().exists())
+        self.assertEqual(bootout(hand.split()), 0, f"the manual recovery runs as shown there: {hand}")
 
     def test_a_live_holder_refuses_with_the_recovery_steps_verbatim(self):
         runner = self.runner()
@@ -1372,7 +1387,7 @@ class ConnectBranches(ConnectBase):
         self.assertEqual(cli.SHAPE, "claude-local")
         with mock.patch.object(cm, "is_macos", return_value=True):
             self.assertEqual(cm.job_name(L), cli.AGENT_LABEL)
-            self.assertEqual(cm.stop_command(L), f"launchctl bootout --wait {SERVICE_TARGET}")
+            self.assertEqual(cm.stop_command(L), f"launchctl bootout {SERVICE_TARGET}")
         with mock.patch.object(cm, "is_macos", return_value=False):
             self.assertEqual(cm.stop_command(L), f"systemctl --user stop {cli.SERVICE_NAME}")
 
