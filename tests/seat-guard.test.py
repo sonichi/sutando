@@ -41,6 +41,7 @@ sys.path.insert(0, str(REPO / "packages" / "ag2-sparrow"))
 
 import connections  # noqa: E402
 import result_publish  # noqa: E402
+
 import seat_guard  # noqa: E402
 from ag2_sparrow import result_publish as vendored_publish  # noqa: E402
 
