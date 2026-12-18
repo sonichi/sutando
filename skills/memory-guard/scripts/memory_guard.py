@@ -107,17 +107,39 @@ def fraction(cli: "str | None") -> float:
     return value
 
 
+def _live_group_members(pgid: int, proc_dir: Path = Path("/proc")) -> "int | None":
+    """How many processes in the group are not zombies, or None where /proc is not readable."""
+    try:
+        pids = [n for n in os.listdir(proc_dir) if n.isdigit()]
+    except OSError:
+        return None
+    live = 0
+    for pid in pids:
+        try:
+            fields = (proc_dir / pid / "stat").read_text().rpartition(")")[2].split()
+            state, group = fields[0], int(fields[2])
+        except (OSError, ValueError, IndexError):
+            continue  # exited between the listing and the read
+        if group == pgid and state not in ("Z", "X"):
+            live += 1
+    return live
+
+
 def _group_alive(proc: subprocess.Popen) -> bool:
     proc.poll()  # reap the leader, or its zombie keeps the group alive
     try:
         os.killpg(proc.pid, 0)
     except (ProcessLookupError, PermissionError):  # macOS: EPERM when only a zombie is left
         return False
-    return True
+    # Linux: signalling succeeds on a zombie nobody reaped (a PID 1 that never waits), so count live ones.
+    live = _live_group_members(proc.pid)
+    return live is None or live > 0
 
 
-def _stop_group(proc: subprocess.Popen, grace_s: float, first: int = signal.SIGTERM) -> None:
-    """Signal the whole group, then SIGKILL whatever in it outlives the grace."""
+def _stop_group(proc: subprocess.Popen, grace_s: float, first: int = signal.SIGTERM,
+                emergency=None) -> None:
+    """Signal the whole group, then SIGKILL whatever in it outlives the grace, or at once when
+    `emergency()` says memory kept climbing after the first signal."""
     try:
         os.killpg(proc.pid, first)
     except (ProcessLookupError, PermissionError):
@@ -125,7 +147,7 @@ def _stop_group(proc: subprocess.Popen, grace_s: float, first: int = signal.SIGT
         return
     deadline = time.monotonic() + grace_s
     while _group_alive(proc):
-        if time.monotonic() >= deadline:
+        if time.monotonic() >= deadline or (emergency is not None and emergency()):
             with contextlib.suppress(ProcessLookupError, PermissionError):
                 os.killpg(proc.pid, signal.SIGKILL)
             break
@@ -182,6 +204,13 @@ def _describe(cmd: "list[str]") -> str:
 def _watch(proc: subprocess.Popen, cmd: "list[str]", cg: Path, limit: int, max_fraction: float,
            interval_s: float, grace_s: float) -> int:
     threshold = int(limit * max_fraction)
+    # Halfway between the stop point and the limit: past it the TERM grace is no longer safe.
+    emergency_at = int(limit * (1 + max_fraction) / 2)
+
+    def emergency() -> bool:
+        now = working_set(cg)
+        return now is not None and now >= emergency_at
+
     warned = False
     while True:
         if proc.returncode is None:
@@ -198,7 +227,7 @@ def _watch(proc: subprocess.Popen, cmd: "list[str]", cg: Path, limit: int, max_f
             print(f"memory-guard: cannot read memory.current; {_describe(cmd)} is running "
                   f"unguarded until it can be read.", file=sys.stderr, flush=True)
         if used is not None and used >= threshold:
-            _stop_group(proc, grace_s)
+            _stop_group(proc, grace_s, emergency=emergency)
             print(f"memory-guard: stopped {_describe(cmd)}: container memory "
                   f"{used // MIB} MiB reached {int(max_fraction * 100)}% of the "
                   f"{limit // MIB} MiB limit. Run less at once (fewer workers, one suite "
