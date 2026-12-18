@@ -14,6 +14,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { z } from 'zod';
 import type { ToolDefinition } from 'bodhi-realtime-agent';
+import { clickControlByName } from './ax-click.js';
 import { demoStateRef } from './recording-state.js';
 import { resolveWorkspace } from './workspace_default.js';
 import { isMacOS, isWindows, macOSOnlyError, resizeImage } from './platform.js';
@@ -549,6 +550,36 @@ export const clickTool: ToolDefinition = {
 		} catch (err) {
 			return { error: `click failed: ${err instanceof Error ? err.message : err}` };
 		}
+	},
+};
+
+// --- Click a control by name ---
+
+export const clickControlTool: ToolDefinition = {
+	name: 'click_control',
+	description:
+		'Go to a control in the frontmost app by the name the user said, with no screenshot. It does two things only: ' +
+		'puts the cursor in a text field ("click the search field", "go to the address bar"), and selects a row in a ' +
+		'sidebar or other outline ("select Downloads in the sidebar"). Instant: use it first for those. It never ' +
+		'presses anything. Results: user_must_press means the control is protected (it sends, deletes, pays, posts ' +
+		'or similar, or it is any control in a dialog). That is final: do NOT press it with click, press_key or any ' +
+		'other tool; tell the user to press it themselves. not_navigation means an ordinary button, link, checkbox, ' +
+		'tab or menu item that this tool does not act on: handle the request as you would without this tool. ' +
+		'ambiguous means more than one control has that name: ask which one they mean. not_found: fall back to ' +
+		'describe_screen.',
+	parameters: z.object({
+		name: z.string().describe('The control\'s visible name, e.g. "Search", "Downloads".'),
+	}),
+	execution: 'inline',
+	async execute(args) {
+		const { name } = args as { name: string };
+		if (!isMacOS()) return macOSOnlyError('click_control');
+		const result = await clickControlByName(name);
+		console.log(`${ts()} [ClickControl] "${name}" → ${result.status}${result.label ? ` "${result.label}"` : ''} app=${result.app ?? '?'} scanned=${result.scanned ?? '?'} ${result.ms ?? '?'}ms`);
+		if (result.status === 'not_trusted') {
+			return { ...result, error: 'Accessibility permission is off for this app. Ask the user to turn it on in System Settings → Privacy & Security → Accessibility.' };
+		}
+		return result;
 	},
 };
 

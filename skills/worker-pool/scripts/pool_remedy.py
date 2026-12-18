@@ -470,8 +470,9 @@ def apply(workspace, repo, decisions: dict, *, runner=None, spawn=None) -> dict:
             done[worker_id] = recover(workspace, repo, worker_id,
                                       runner=runner, spawn=spawn)
         elif decision in (ps.CARD_CAUSE, ps.CARD_FROZEN, ps.CARD_LOGIN, ps.CARD_HUMAN,
-                          ps.CARD_UNDELIVERED):
-            if decision in (ps.CARD_HUMAN, ps.CARD_UNDELIVERED) and sup.is_paused(workspace, worker_id):
+                          ps.CARD_UNDELIVERED, ps.CARD_BACKGROUND):
+            if (decision in (ps.CARD_HUMAN, ps.CARD_UNDELIVERED, ps.CARD_BACKGROUND)
+                    and sup.is_paused(workspace, worker_id)):
                 continue
             cards[worker_id] = wc.raise_card(workspace, worker_id, decision,
                                              runner=runner or subprocess.run)
@@ -577,7 +578,7 @@ def _sweep(a, runner=None) -> int:
             if (o.get("session_alive") is True and not o.get("paused")
                     and w not in tick.get("wedged", [])
                     and o.get("work_outstanding") is not None and current
-                    and (o.get("pane") == ps.PANE_IDLE
+                    and (o.get("pane") in (ps.PANE_IDLE, ps.PANE_BACKGROUND)
                          or (o.get("pane") == ps.PANE_WORKING
                              and previous and current != previous))):
                 recovered.add(w)

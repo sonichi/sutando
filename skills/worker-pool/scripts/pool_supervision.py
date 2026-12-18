@@ -31,6 +31,9 @@ FAST_SUSTAINED_TICKS = 2
 # An idle seat whose watcher is live but whose owed task was never typed in: longer than any
 # normal hand-off, short enough that a blocked delivery is not left for an hour.
 UNDELIVERED_AFTER_S = 900.0
+# The same seat beside a shell or agent whose rows have not moved: a running agent is not a lost task,
+# but a shell that never ends (a dev server) must not hide one for good.
+BACKGROUND_UNDELIVERED_AFTER_S = 3600.0
 
 # Beat readings, as pool_beat classifies them.
 LIVE, STALE, ABSENT, UNKNOWN = "live", "stale", "absent", "unknown"
@@ -44,9 +47,10 @@ NOTHING, RECOVER, ESCALATE, REARM_WATCHER = "nothing", "recover", "escalate", "r
 # offering an Escape, or an expired login. No card decision ends or types into a session.
 CARD_CAUSE, CARD_FROZEN, CARD_LOGIN, CARD_HUMAN, CARD_UNDELIVERED = (
     "card_cause", "card_frozen", "card_login", "card_human", "card_undelivered")
+CARD_BACKGROUND = "card_background"
 # Each wedge kind asks for a durable card.
 WEDGE_CARDS = {"abnormal": CARD_CAUSE, "stuck": CARD_FROZEN, "login": CARD_LOGIN,
-               "human": CARD_HUMAN, "undelivered": CARD_UNDELIVERED}
+               "human": CARD_HUMAN, "undelivered": CARD_UNDELIVERED, "background": CARD_BACKGROUND}
 
 # The worker's pane, as the caller reads one capture. GATE and LIMIT wait on a
 # human (a dialog, a spend or wait decision), so their cards offer only a terminal link.
@@ -54,6 +58,8 @@ PANE_IDLE, PANE_WORKING, PANE_GATE, PANE_LIMIT, PANE_ABNORMAL, PANE_UNKNOWN = (
     "idle", "working", "gate", "limit", "abnormal", "unknown")
 # The CLI's own "Login expired · Please run /login": alive, and able to do no work.
 PANE_LOGGED_OUT = "logged-out"
+# An ended turn at an empty composer whose background agents or shells still run: not idle, not frozen.
+PANE_BACKGROUND = "background"
 _HUMAN_PANES = (PANE_GATE, PANE_LIMIT)
 
 
@@ -168,7 +174,8 @@ def _wedge_kind(obs: Observation, ev: WorkerEvidence) -> str | None:
     that has not moved since the last tick),
     "abnormal" (cli_wedge text), "stuck" (a turn whose raw frame has not changed
     since the last tick), "undelivered" (an idle pane that owes work while its
-    watcher beats: the task was never typed in), else None. A logged-out session is
+    watcher beats: the task was never typed in), "background" (the same while the pane still
+    lists background work), else None. A logged-out session is
     wedged whether or not it owes work: nothing routed to it can ever run. Otherwise
     only a worker that owes work is wedged; one whose watcher is not live is the
     watcher rung's case."""
@@ -186,6 +193,8 @@ def _wedge_kind(obs: Observation, ev: WorkerEvidence) -> str | None:
         return "stuck"
     if obs.pane == PANE_IDLE and obs.watcher_beat == LIVE:
         return "undelivered"
+    if obs.pane == PANE_BACKGROUND and obs.watcher_beat == LIVE:
+        return "background"
     return None
 
 
@@ -196,7 +205,8 @@ def _cleared_wedge(ev: WorkerEvidence) -> WorkerEvidence:
 
 def _wedge_rung(ev: WorkerEvidence, obs: Observation, now: float, *,
                 sustained_ticks: int, detect_after_s: float,
-                undelivered_after_s: float = UNDELIVERED_AFTER_S) -> tuple[WorkerEvidence, str]:
+                undelivered_after_s: float = UNDELIVERED_AFTER_S,
+                background_after_s: float = BACKGROUND_UNDELIVERED_AFTER_S) -> tuple[WorkerEvidence, str]:
     """Same sustain and stale line as death, and one decision per episode: a gate
     or limit asks for a terminal card; abnormal text asks for a card naming its cause; a frozen
     turn asks for a card offering Escape; an expired login asks for a card on
@@ -210,16 +220,18 @@ def _wedge_rung(ev: WorkerEvidence, obs: Observation, now: float, *,
             or (obs.pane in _HUMAN_PANES and obs.work_outstanding is None)):
         return ev, NOTHING
     kind = _wedge_kind(obs, ev)
+    moved = bool(obs.pane_id and ev.last_pane_id and obs.pane_id != ev.last_pane_id)
     ev = replace(ev, last_pane_id=obs.pane_id)
-    if kind is None:
+    if kind is None or (kind == "background" and moved):
+        # Background rows that moved (clocks aside) are progress: the episode and any card it raised end.
         return _cleared_wedge(ev), NOTHING
     # A legacy acknowledgment cannot prove a login card exists; other kinds
     # retain their existing compatibility behavior.
     if ev.wedge_escalated and (ev.wedge_kind not in (None, kind)
                               or (ev.wedge_kind is None and kind == "login")):
         ev = replace(ev, wedge_escalated=False)
-    if kind == "undelivered" and ev.wedge_kind != "undelivered":
-        # Its threshold is time spent idle and owing, not time since an earlier wedge began.
+    if kind in ("undelivered", "background") and ev.wedge_kind != kind:
+        # Its threshold is time spent idle (or listing background work) and owing, not time since an earlier wedge began.
         ev = replace(ev, wedge_first_detected_at=None, wedge_consecutive=0)
     ev = replace(
         ev,
@@ -232,6 +244,8 @@ def _wedge_rung(ev: WorkerEvidence, obs: Observation, now: float, *,
     if kind != "login" and (ev.wedge_consecutive < sustained_ticks or elapsed < detect_after_s):
         return ev, NOTHING
     if kind == "undelivered" and elapsed < undelivered_after_s:
+        return ev, NOTHING
+    if kind == "background" and elapsed < background_after_s:
         return ev, NOTHING
     if ev.wedge_escalated:
         return ev, NOTHING
@@ -331,7 +345,7 @@ def evaluate(state: SupervisionState, observations: dict[str, Observation], now:
             # never clears the pause. Its evidence is left as it was, except that an
             # undelivered episode ends: a pause is not time a delivery was refused.
             ev = workers.get(worker_id)
-            if ev is not None and ev.wedge_kind == "undelivered":
+            if ev is not None and ev.wedge_kind in ("undelivered", "background"):
                 workers[worker_id] = _cleared_wedge(ev)
             decisions[worker_id] = NOTHING
             continue
@@ -368,7 +382,7 @@ def evaluate(state: SupervisionState, observations: dict[str, Observation], now:
             decisions[worker_id] = decision
             continue
         # A refused probe can show a spinner first; only a finished turn ends the episode.
-        if obs.session_alive is True and obs.pane == PANE_IDLE:
+        if obs.session_alive is True and obs.pane in (PANE_IDLE, PANE_BACKGROUND):
             ev = replace(ev, limit_next_at=None, limit_attempts=0, limit_exhausted=False,
                          limit_banner=None, limit_reset_at=None)
 
