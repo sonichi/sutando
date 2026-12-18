@@ -23,6 +23,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from _helpers.hermetic_env import isolate_os_environ, isolated_child_env  # noqa: E402
 
@@ -118,6 +119,15 @@ class AnotherSeatsTask(Base):
         proc, target = self.publish(tid, "[no-send] not mine\n")
         self.assertEqual(proc.returncode, 2, proc.stderr)
         self.assertFalse(target.exists())
+
+    def test_a_missing_workspace_is_the_resolved_one_and_fails_open(self):
+        self.record()
+        tid = "task-s-space-w1~task-resolved"
+        (self.ws / "tasks" / f"{tid}.txt").write_text(_task(tid, WORKER_AGENT), encoding="utf-8")
+        with mock.patch("workspace_default.resolve_workspace", return_value=self.ws):
+            self.assertIn(f"pool worker {WORKER}", seat_guard.foreign_seat(None, tid, environ={}) or "")
+        with mock.patch("workspace_default.resolve_workspace", side_effect=OSError("no workspace")):
+            self.assertIsNone(seat_guard.foreign_seat(None, tid, environ={}))
 
     def test_the_cores_own_task_publishes(self):
         self.record()
