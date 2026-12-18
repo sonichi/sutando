@@ -251,6 +251,18 @@ class GatewayTransport(unittest.TestCase):
                          (False, self.mod.OWNER_DM_ONLY))
         self.assertEqual([c for c in self.calls if "/media" in c[1]], [])
 
+    def test_proactive_upload_with_no_room_is_refused(self):
+        self.assertFalse(self.mod._is_owner_dm_room(""))
+        self.assertEqual(self.mod._upload_attachment("", self.proj_file), (False, self.mod.OWNER_DM_ONLY))
+        self.assertEqual([c for c in self.calls if "/media" in c[1]], [])
+
+    def test_unreadable_owner_registry_is_not_the_owner_dm(self):
+        with patch.object(self.mod, "_registry_owner", side_effect=RuntimeError("registry down")):
+            self.assertFalse(self.mod._is_owner_dm_room(DM))
+            media, bodies = self._deliver("tregistry", DM, self.proj_file)
+        self.assertEqual(media, [])
+        self.assertIn("deliverable only in the owner's DM", bodies[0])
+
     def test_projects_root_linked_out_is_refused_even_in_the_owner_dm(self):
         outside = _tmp_ws() / "elsewhere"
         outside.mkdir()

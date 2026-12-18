@@ -48,16 +48,25 @@ ENV.pop("SUTANDO_SKIP_FILE_MARKER_GUARD", None)
 
 
 REPO = str(Path(__file__).resolve().parent.parent)
+# Under the suite's coverage runner the hook child is measured too.
+PYBASE = [sys.executable]
+if os.environ.get("SUTANDO_TEST_SUBPROCESS_COVERAGE") == "1":
+    PYBASE += ["-m", "coverage", "run", f"--rcfile={Path(REPO) / '.coveragerc'}"]
 
 
-def run(payload, env=None, repo=REPO, argv=True):
-    cmd = [sys.executable, HOOK] + (["--repo", repo] if argv and repo else [])
+def run_full(payload, env=None, repo=REPO, argv=True):
+    cmd = PYBASE + [HOOK] + (["--repo", repo] if argv and repo else [])
     p = subprocess.run(cmd, input=json.dumps(payload),
                        capture_output=True, text=True, env=env or ENV)
     assert p.returncode == 0, f"hook must always exit 0, got {p.returncode}: {p.stderr}"
     if not p.stdout.strip():
         return None
-    return json.loads(p.stdout)["hookSpecificOutput"]["permissionDecision"]
+    return json.loads(p.stdout)["hookSpecificOutput"]
+
+
+def run(payload, env=None, repo=REPO, argv=True):
+    out = run_full(payload, env, repo, argv)
+    return out and out["permissionDecision"]
 
 
 def write_call(path, content, tool="Write"):
@@ -120,10 +129,7 @@ assert p.returncode == 0 and not p.stdout.strip(), \
 
 # 11. The denial must be ACTIONABLE — naming the file and the fix. A deny the
 #     author can't act on just moves the babysitting one step earlier.
-out = subprocess.run([sys.executable, HOOK, "--repo", REPO],
-                     input=json.dumps(write_call(RESULT, BAD_BODY)),
-                     capture_output=True, text=True, env=ENV).stdout
-reason = json.loads(out)["hookSpecificOutput"]["permissionDecisionReason"]
+reason = run_full(write_call(RESULT, BAD_BODY))["permissionDecisionReason"]
 assert UNSENDABLE.name in reason, "the denial must name the offending file"
 assert "results/" in reason, "the denial must point at the fix (stage into an allowed root)"
 
@@ -245,6 +251,15 @@ for attr, other in (("channel_kind: dm", "channel_kind: room"),
                     ("id: task-123", "id: task-other")):
     task_path.write_text(stamp_text(task.replace(attr, other), WS))
     assert run(write_call(RESULT, project_body)) == "deny", other
+denied = run_full(write_call(RESULT, project_body))["permissionDecisionReason"]
+assert "share.txt  (deliverable only in a verified owner DM)" in denied, denied
+assert str(project) not in denied, "an owner-DM-only denial names the file, never its path"
+assert "reply from the owner DM instead" in denied, denied
+for bad_room in ("!owner", "owner:example.test", "!owner :example.test"):
+    task_path.write_text(stamp_text(task.replace("!owner:example.test", bad_room), WS))
+    assert run(write_call(RESULT, project_body)) == "deny", f"malformed room id {bad_room!r}"
+task_path.unlink()
+assert run(write_call(RESULT, project_body)) == "deny", "no task file is no proof"
 task_path.write_text(task)
 assert run(write_call(RESULT, project_body)) == "deny", "unsigned owner claim is not proof"
 task_path.write_text(stamp_text(task, WS).replace("share it", "send it"))
