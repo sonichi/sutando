@@ -225,6 +225,36 @@ p2 = subprocess.run(["/bin/sh", "-c", unquoted], input=json.dumps(write_call(RES
 assert "INERT" in p2.stderr, \
     f"the UNQUOTED spaced path must go inert (that is the bug) — stderr {p2.stderr!r}"
 
+# Owner project files pass authoring only for signed, two-member owner DM tasks.
+sys.path.insert(0, str(Path(REPO) / "src"))
+from task_envelope import stamp_text
+
+project = WS / "projects" / "demo" / "share.txt"
+project.parent.mkdir(parents=True)
+project.write_text("harmless fixture")
+project_body = f"here it is\n[file: {project}]\n"
+task = ("id: task-123\nsource: ag2space\nchannel_id: !owner:example.test\n"
+        "channel_kind: dm\nroom_member_count: 2\naccess_tier: owner\ntask: share it\n")
+task_path = tasks / RESULT.name
+task_path.write_text(stamp_text(task, WS))
+assert run(write_call(RESULT, project_body)) is None, "the signed owner DM must pass the hook"
+for attr, other in (("channel_kind: dm", "channel_kind: room"),
+                    ("room_member_count: 2", "room_member_count: 3"),
+                    ("access_tier: owner", "access_tier: guest"),
+                    ("source: ag2space", "source: slack"),
+                    ("id: task-123", "id: task-other")):
+    task_path.write_text(stamp_text(task.replace(attr, other), WS))
+    assert run(write_call(RESULT, project_body)) == "deny", other
+task_path.write_text(task)
+assert run(write_call(RESULT, project_body)) == "deny", "unsigned owner claim is not proof"
+task_path.write_text(stamp_text(task, WS).replace("share it", "send it"))
+assert run(write_call(RESULT, project_body)) == "deny", "tampered task must not grant admission"
+assert run(write_call(RESULTS / "proactive-123.txt", project_body)) == "deny"
+task_path.write_text(stamp_text(task, WS))
+escape = project.parent / "escape.txt"
+escape.symlink_to(UNSENDABLE)
+assert run(write_call(RESULT, f"x\n[file: {escape}]\n")) == "deny", "owner DM still denies escapes"
+
 print("PASS: result-file-marker-guard — denies an EXISTING file outside the allowlist "
       "(the 2026-08-04 incident) with a positive control on the same body, gates all three "
       "marker spellings + Edit, scopes to results/ only, honours the escape hatch, "

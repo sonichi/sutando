@@ -796,7 +796,7 @@ def _hitl_owner() -> str:
 _HITL_OWNER_UNKNOWN = "hitl: card click ignored, owner unknown"
 
 
-def _owner_dm_is_private(room: str, owner: str) -> "bool | None":
+def _owner_dm_is_private(room: str, owner: str, *, require_pair: bool = False) -> "bool | None":
     """Whether only the agent and its owner are in `room`; None when the gateway cannot say."""
     agent = _reenroll_identity()
     if not (room and owner and agent):
@@ -807,7 +807,13 @@ def _owner_dm_is_private(room: str, owner: str) -> "bool | None":
         return None
     if not isinstance(answer, dict) or answer.get("error") or not isinstance(answer.get("members"), list):
         return None
-    members = {r.get("user_id") for r in answer["members"] if isinstance(r, dict)}
+    rows = answer["members"]
+    if require_pair and (len(rows) != 2 or any(
+            not isinstance(r, dict) or not isinstance(r.get("user_id"), str) for r in rows)):
+        return False
+    members = {r.get("user_id") for r in rows if isinstance(r, dict)}
+    if require_pair:
+        return agent != owner and members == {agent, owner}
     return bool(members) and members <= {agent, owner}
 
 
@@ -8732,8 +8738,14 @@ OWNER_DM_ONLY = "deliverable only in the owner's DM"
 
 
 def _is_owner_dm_room(room: str) -> bool:
-    """Whether `room` is the owner DM the gateway verified as private to the agent and its owner."""
-    return bool(room) and room == resolve_destination(OWNER_PRIVATE)
+    """Verify the registry route and both participants for this sensitive upload."""
+    if not room:
+        return False
+    try:
+        owner, registered_room = _registry_owner(timeout=10)
+        return room == registered_room and _owner_dm_is_private(room, owner, require_pair=True) is True
+    except Exception:  # noqa: BLE001 - an unverified route never gets a project file
+        return False
 
 
 def _read_attachment(path_str: str, confine_root=None, room: str = "") -> "tuple[str, str, str]":

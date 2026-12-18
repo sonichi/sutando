@@ -585,6 +585,13 @@ printf '{"tool_name":"Write","tool_input":{"file_path":"%s/results/task-probe.tx
 # expect a JSON object with "permissionDecision": "deny"
 ```
 
+A file from `<workspace>/projects/` is a separate owner-DM-only case. The hook
+allows it only when the result answers a verified, two-member S.Space owner DM
+task. A shared room, unsigned task, or unresolved result does not get that
+exception. Do not copy an owner-DM-only file into a general send root to work
+around the guard. The gateway checks the registered route and current members
+again before uploading it.
+
 Tests: `python3 tests/result-file-marker-guard.test.py`
 
 ## `comment-signature-guard.py`
