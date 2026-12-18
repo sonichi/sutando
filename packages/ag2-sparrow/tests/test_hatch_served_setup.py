@@ -5280,7 +5280,7 @@ class Health(Base):
     def test_a_delivered_answer_whose_task_file_lingers_is_not_waiting(self):
         now, tid = time.time(), "task-1784700000005"
         row = self.task_row(now, [(tid, now - 3 * 3600)])
-        self.assertEqual((row["condition"], row["reason"]), ("abnormal", keepalive.TASK_ABANDONED),
+        self.assertEqual((row["condition"], row["reason"]), ("abnormal", keepalive.TASK_OVERDUE),
                          "control: no answer")
         outbox.record_delivered(hatch_cli.gateway_instance.outbox_root(self.home / "r", ""), tid)
         row = self.task_row(now)
@@ -5324,25 +5324,28 @@ class Health(Base):
         self.assertEqual((row["reason"], row["since"]),
                          (keepalive.TASK_DELIVERY_PENDING, now - 3600 + keepalive.DELIVERY_PENDING_S))
 
-    def test_a_task_past_the_hooks_last_wake_reads_abandoned_and_a_newer_stuck_one_outranks_it(self):
+    def test_a_task_past_the_hooks_wake_window_reads_overdue_and_a_newer_stuck_one_outranks_it(self):
         now = time.time()
-        old = now - keepalive.TASK_ABANDONED_S - 120
+        old = now - keepalive.TASK_OVERDUE_S - 120
         row = self.task_row(now, [("task-1784700000005", old)])
         self.assertEqual((row["condition"], row["reason"], row["since"]),
-                         ("abnormal", keepalive.TASK_ABANDONED, old + keepalive.TASK_ABANDONED_S))
-        self.assertIn("woken a worker for it 3 times", keepalive.REASON_HINTS[row["reason"]])
+                         ("abnormal", keepalive.TASK_OVERDUE, old + keepalive.TASK_OVERDUE_S))
+        # Age alone: a delayed first wake can leave this task wakes to go, so the hint claims none.
+        hint = keepalive.REASON_HINTS[row["reason"]]
+        self.assertIn("longer than the hook's 3 wakes 30 minutes apart", hint)
+        self.assertNotIn("nothing wakes", hint)
         late = now - 20 * 60
         row = self.task_row(now, [("task-1784700000006", late)])
         self.assertEqual((row["reason"], row["since"]),
                          (keepalive.TASK_NOT_PICKED_UP, late + keepalive.TASK_PICKUP_S))
 
-    def test_the_abandon_age_is_the_hooks_wake_cap(self):
+    def test_the_overdue_age_is_the_hooks_wake_window(self):
         text = (PKG_ROOT / "ag2_sparrow" / "adapters" / "hatch" / "ag2-sparrow-hatch.sh").read_text()
         wakes = int(re.search(r"^MAX_WAKES=(\d+)$", text, re.M).group(1))
         after_ms = int(re.search(r"^REWAKE_AFTER_MS=(\d+)$", text, re.M).group(1))
         self.assertEqual((keepalive.HOOK_MAX_WAKES, keepalive.HOOK_REWAKE_AFTER_S * 1000),
                          (wakes, after_ms))
-        self.assertEqual(keepalive.TASK_ABANDONED_S, wakes * after_ms // 1000)
+        self.assertEqual(keepalive.TASK_OVERDUE_S, wakes * after_ms // 1000)
 
     def test_an_unlistable_task_dir_reports_nothing_open(self):
         with mock.patch.object(task_fields, "list_open_tasks", side_effect=OSError("gone")):

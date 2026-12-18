@@ -13,7 +13,7 @@ is that young, else abnormal (`keepawake-not-running`). A fresh keepawake line d
 mask the hook: the row is also abnormal when the hook has not run in HOOK_STALE_S
 (`hook-not-running`), Sparrow runs but its gateway connection has been down over the
 listener_disconnect_age_s tunable (`listener-not-connected`, ranked above a waiting task, which it causes), a task has waited over TASK_PICKUP_S (`task-not-picked-up`)
-or past the hook's last wake (`task-abandoned`), an answer waits in the outbox over DELIVERY_PENDING_S
+or past the hook's wake window (`task-overdue`), an answer waits in the outbox over DELIVERY_PENDING_S
 (`task-delivery-pending`), or a held task's room line is still queued or parked after HELD_LINE_DELIVER_S (`task-held-line-undelivered`)
 or left the queue with no receipt (`task-held-line-unconfirmed`).
 `keepalive report` lists the log's gaps, and reads the lines of the earlier
@@ -48,10 +48,10 @@ STALE_S = 2 * INTERVAL_MIN * 60
 NOT_RUNNING = "keepawake-not-running"
 HOOK_NOT_RUNNING, HOOK_STALE_S = "hook-not-running", 5 * 60
 TASK_NOT_PICKED_UP, TASK_PICKUP_S = "task-not-picked-up", 15 * 60
-# The hook's MAX_WAKES and REWAKE_AFTER_MS: a task still open this long after it arrived has had
-# every wake the hook gives it, so it is reported as abandoned, not as waiting for pickup.
+# The hook's MAX_WAKES and REWAKE_AFTER_MS. A task open longer than their product is past the
+# window the hook's wakes span; only its age is known here, not whether its wakes ran out.
 HOOK_MAX_WAKES, HOOK_REWAKE_AFTER_S = 3, 30 * 60
-TASK_ABANDONED, TASK_ABANDONED_S = "task-abandoned", HOOK_MAX_WAKES * HOOK_REWAKE_AFTER_S
+TASK_OVERDUE, TASK_OVERDUE_S = "task-overdue", HOOK_MAX_WAKES * HOOK_REWAKE_AFTER_S
 # Answered, but the outbox has not delivered the answer and its record has not moved this long.
 TASK_DELIVERY_PENDING, DELIVERY_PENDING_S = "task-delivery-pending", 15 * 60
 LISTENER_NOT_CONNECTED = "listener-not-connected"
@@ -84,9 +84,10 @@ REASON_HINTS = {
     TASK_NOT_PICKED_UP: f"an s.space task has been open over {TASK_PICKUP_S // 60} minutes: "
                         "the hook is not waking a worker for it, or a worker handed it off "
                         "without running hold",
-    TASK_ABANDONED: f"an s.space task has been open over {TASK_ABANDONED_S // 60} minutes and the "
-                    f"hook has woken a worker for it {HOOK_MAX_WAKES} times, the most it does: "
-                    "nothing wakes a worker for it again, so answer it or close it in its thread",
+    TASK_OVERDUE: f"an s.space task has been open over {TASK_OVERDUE_S // 60} minutes, longer than "
+                  f"the hook's {HOOK_MAX_WAKES} wakes {HOOK_REWAKE_AFTER_S // 60} minutes apart "
+                  "normally take; its hook log shows whether it hit the rewake cap: check its "
+                  "thread",
     TASK_DELIVERY_PENDING: f"a task was answered, but Sparrow's outbox has not delivered the answer "
                            f"and has made no progress on it for over {DELIVERY_PENDING_S // 60} "
                            "minutes (queued, retrying or parked): check Sparrow's log and "
@@ -1764,14 +1765,14 @@ def health_row(cfg: dict, log: Path, now: float | None = None) -> dict | None:
             problems.append((LISTENER_NOT_CONNECTED, None if since is None else since + down_s))
     waiting, held, stuck, pending = open_tasks(cfg, now)
     pickup_s = tune["stuck_task_age_s"]
-    abandon_s = max(pickup_s, TASK_ABANDONED_S)
-    # A task the hook still wakes for outranks one it gave up on: it is what fails now.
-    late = [t for t in waiting if pickup_s < now - t <= abandon_s]
+    overdue_s = max(pickup_s, TASK_OVERDUE_S)
+    # A task inside the wake window outranks an older one: it is what fails now.
+    late = [t for t in waiting if pickup_s < now - t <= overdue_s]
     if late:
         problems.append((TASK_NOT_PICKED_UP, late[0] + pickup_s))
-    abandoned = [t for t in waiting if now - t > abandon_s]
-    if abandoned:
-        problems.append((TASK_ABANDONED, abandoned[0] + abandon_s))
+    overdue = [t for t in waiting if now - t > overdue_s]
+    if overdue:
+        problems.append((TASK_OVERDUE, overdue[0] + overdue_s))
     if pending is not None and now - pending > DELIVERY_PENDING_S:
         problems.append((TASK_DELIVERY_PENDING, pending + DELIVERY_PENDING_S))
     for outcome, reason in (("undelivered", TASK_HELD_UNDELIVERED), ("unconfirmed", TASK_HELD_UNCONFIRMED)):

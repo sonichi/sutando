@@ -938,7 +938,7 @@ fresh keepawake line never hides a stopped hook:
 | the hook's last run (`STATE_DIR/hatch-hook-last-run`) is over 5 minutes old; a hook that never ran is timed from when `install` last wrote a script | `hook-not-running` |
 | Sparrow's status file says it is running but not connected (the check `verify` reports as "Sparrow is running but not connected", for example a rejected relay token), and has for over 5 minutes (`listener_disconnect_age_s`), timed from the later of its last good poll (`last_ok_ts`) and the start of the Sparrow holding the lock, so one failed poll or a start that has not connected yet is not reported; with neither known it is reported at once. `verify`'s own check and the `listener=` value report it at once. A restart does not fix this: fix the token or the connection | `listener-not-connected` |
 | a task file with no result (any `GATEWAY_INSTANCE`, the agent's own messages excepted) is over 15 minutes old | `task-not-picked-up` |
-| such a task is over 90 minutes old: the hook has woken a worker for it 3 times (`MAX_WAKES`, 30 minutes apart), the most it does, so nothing wakes one for it again | `task-abandoned` |
+| such a task is over 90 minutes old, longer than the hook's 3 wakes (`MAX_WAKES`, 30 minutes apart) normally take. Only its age is judged: a late first wake or a gap in the hook's runs can leave it wakes to go, and the hook log's `rewake cap` line says when they ran out | `task-overdue` |
 | a task the outbox has an answer for that it has not delivered (queued, retrying or parked), whose outbox record has not changed in 15 minutes | `task-delivery-pending` |
 
 A held task whose room line has not been delivered is counted too, once the hold is over 10
@@ -951,7 +951,7 @@ minutes old. The drain's own state decides which reason applies:
 
 When more than one applies, `reason` names the first of
 `keepawake-not-running`, `hook-not-running`, `listener-not-connected`, `task-not-picked-up`,
-`task-abandoned`, `task-delivery-pending`, `task-held-line-undelivered`,
+`task-overdue`, `task-delivery-pending`, `task-held-line-undelivered`,
 `task-held-line-unconfirmed`, `upgrade-failed`, and `since`
 is when that one went bad.
 
