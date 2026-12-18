@@ -60,6 +60,16 @@ def register_extra_roots(*roots) -> None:
     _EXTRA_ROOTS.extend(str(r) for r in roots)
 
 
+# Embedding app's predicate for files only a verified owner DM may receive.
+_OWNER_DM_ADMIT = None
+
+
+def set_owner_dm_admit(fn) -> None:
+    """Embedding apps set the owner-DM-only predicate; a reload replaces it."""
+    global _OWNER_DM_ADMIT
+    _OWNER_DM_ADMIT = fn
+
+
 def _allowed_roots() -> tuple[str, ...]:
     return _BASE_ROOTS + tuple(_EXTRA_ROOTS)
 
@@ -103,3 +113,14 @@ def is_path_sendable(fpath: str) -> bool:
         if real.startswith(prefix):
             return True
     return False
+
+
+def is_owner_dm_sendable(fpath: str) -> bool:
+    """`is_path_sendable`, widened by the owner-DM-only predicate. Call it only for
+    a destination verified as the owner's DM."""
+    if is_path_sendable(fpath):
+        return True
+    try:
+        return bool(_OWNER_DM_ADMIT and _OWNER_DM_ADMIT(fpath))
+    except Exception:  # noqa: BLE001 - a failing predicate admits nothing
+        return False
