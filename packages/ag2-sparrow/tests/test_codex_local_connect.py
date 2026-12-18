@@ -1326,6 +1326,32 @@ class ConnectCode(UndoSeams, Base):
                 found.append(path)
         return found
 
+    def test_connect_device_writes_the_approved_token_to_the_seat_and_installs(self):
+        self.relay.unlink()
+        device, link = "rot.device-VVVV2222", "/api/connect-page?code=v.verify-WWWW3333"
+        calls = []
+
+        def backend(req, timeout=None):
+            path, body = urllib.request.urlparse(req.full_url).path, json.loads(req.data.decode())
+            calls.append(path)
+            if path.endswith("/connect/rotate-start"):
+                return _Resp(200, json.dumps({"device_code": device, "verify_url": link, "interval": 3,
+                                              "expires_in": 900, "intent": "rotate", "agent_id": AGENT}).encode())
+            assert body == {"device_code": device}
+            return _Resp(200, json.dumps({"relay_url": RELAY, "bearer": BEARER, "agent_id": AGENT}).encode())
+        with mock.patch.object(cm, "device_collect", side_effect=functools.partial(
+                cm.device_collect, sleep=lambda s: None)):
+            rc, out, err = self.connect(backend, code_args=("--device",))
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(calls, ["/api/connect/rotate-start", "/api/connect/poll"])
+        self.assertIn("https://backend.example" + link, out)
+        self.assertEqual((self.seat() / "token").read_text(), f"{RELAY}|{BEARER}\n")
+        self.assertFalse((self.seat() / cm.DEVICE_PENDING).exists())
+        self.assertEqual(cm.read_config(cli.config_path(LA))["TOKEN_ENV_FILE"], str(self.seat() / ".env"))
+        for text in (out, err):
+            self.assertNotIn(BEARER, text)
+            self.assertNotIn(device, text)
+
     def test_a_code_is_redeemed_once_and_the_seat_feeds_the_bridge_install_wires(self):
         self.relay.unlink()     # a fresh host: nothing but the code
         backend = Backend()

@@ -3,12 +3,10 @@
 
 - The card names the core's account masked: a Codex core's from codex_account, a Claude core's from
   `claude auth status --json`. A Codex core's card has a "Use" button per other account in the
-  desktop's store and always "Add account"; a Claude core's has only the latter, unless the desktop's
-  marker in the core's Claude folder says it switches the core (ag2space-cinny-desktop#1348): then the
-  desktop's saved Claude accounts are listed, a "Use" pick leaves a `"target":"core"` request there, and a
-  detached `await-core` tells the desktop's answer, or withdraws a request left unclaimed for 90 s.
-- `post` saves the signed-in Codex account in the store in the desktop's format and key rule
-  (16 hex of sha256(account id)), folder 0700 and file 0600.
+  engine's own store (codex_signins.py) and always "Add account"; a Claude core's lists its own saved
+  sign-ins (claude_signins.py), with or without the desktop app.
+- `post` saves the signed-in Codex account in that store (the Keychain; the key rule is 16 hex of
+  sha256(account id|email)), and moves in once the copies the desktop kept in its own data folder.
 - Only the owner's tap in the DM on a card this agent posted acts. "Add account" points to
   Settings and starts nothing. "Use" starts the detached switch for a key that card offered and the
   store still holds; the account already in use, a second switch under way, or a Claude core start
@@ -277,7 +275,7 @@ class Base(unittest.TestCase):
 
     def keep(self, text):
         """A saved account, as the desktop writes it."""
-        acc.save_current(self.store, text)
+        acc.save_current(self.ws, text)
 
     def claude_run(self, argv, **kw):
         self.assertEqual(argv[:3], ["claude", "auth", "status"])
@@ -358,13 +356,14 @@ class CodexCard(Base):
                 self.assertEqual((cur["shown"], cur["email"]), (want, "alice@example.com"))
                 self.assertEqual(acc.in_use_words(cur), f"I'm using {ac.md_escape(want)}.")
 
-    def test_post_saves_the_signed_in_account_in_the_desktop_format_privately(self):
+    def test_post_saves_the_signed_in_account_in_the_engines_store_privately(self):
         self.signed_in(A)
         self.post()
-        path = self.store / f"{key_of('acct-a')}.json"
-        self.assertEqual(json.loads(path.read_text()), {"label": "alice@example.com", "auth": A})
-        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
-        self.assertEqual(stat.S_IMODE(self.store.stat().st_mode), 0o700)
+        self.assertEqual(acc.codex_signins.auth_of(self.ws, key_of("acct-a")), A)
+        index = self.ws / "state" / "codex-signins.json"
+        self.assertEqual(stat.S_IMODE(index.stat().st_mode), 0o600)
+        self.assertNotIn(SECRET_A, index.read_text())
+        self.assertFalse(self.store.exists(), "the desktop's folder is not written")
         self.assertEqual([b["reply"] for b in picks(self.fake.cards()[0])], ["Add account", "Add API key"])
         self.assertIn("No other account is saved", self.fake.cards()[0]["text"])
 
@@ -635,420 +634,6 @@ def live(**kw):
 NONCE = "0f8fad5b-d9cb-469f-a165-70867728950e"
 
 
-class ClaudeCoreSwitch(Base):
-    """A Claude core whose Claude folder the desktop watches (#1348): saved accounts listed, a pick is a request."""
-    RUNTIME = "claude"
-
-    def setUp(self):
-        super().setUp()
-        self.mark(live())
-        index = self.app / "accounts" / "claude" / "index.json"
-        index.parent.mkdir(parents=True)
-        index.write_text(json.dumps({ckey("susan@example.com"): "susan@example.com (max)",
-                                     ckey("bob@work.io"): "bob@work.io (pro)", "not-a-key": "x@y.z"}))
-
-    def mark(self, body):
-        (self.cdir / acc.CONSUMER).write_text(body if isinstance(body, str) else json.dumps(body))
-
-    def request(self):
-        return json.loads((self.cdir / acc.REQUEST).read_text())
-
-    def test_the_menu_lists_the_saved_accounts_with_the_one_in_use_marked_and_inert(self):
-        rc, out = self.post()
-        self.assertEqual((rc, out["status"]), (0, "posted"))
-        card = self.fake.cards()[0]
-        self.assertIsNone(ac.problem(card))
-        menu = account_menu(card)
-        self.assertEqual([(i["label"], i.get("command"), i.get("disabled", False)) for i in menu],
-                         [("susan@example.com (current)", None, True),
-                          ("bob@work.io", f"card:account:core:{ckey('bob@work.io')}", False),
-                          ("Add account…", "card:account:core:add", False)])
-        self.assertEqual(acc.offered_keys(self.ws, "$card1"), [ckey("susan@example.com"), ckey("bob@work.io")])
-        self.assertIn("Pick an account to switch to", card["text"])
-        self.assertNotIn("(pro)", json.dumps(card))
-
-    def test_without_the_cores_marker_the_card_is_as_before(self):
-        t = int(time.time())
-        for body in (None, "not json", live(v=1), live(v=True), live(v="2"),
-                     live(runtimes=["codex"]), live(runtimes="claude"),
-                     {"v": 2, "runtimes": ["claude", "codex"], "at": t}, live(target="worker"),
-                     MARKER, live(at=t - 400), live(at=t + 120), live(at=float(t)), live(at=str(t)), live(at=True)):
-            with self.subTest(body=body):
-                self.mark(live())
-                # A card from while the desktop watched; its marker then gone or wrong.
-                self.run_(["post", "--room", DM, "--reply-to", f"$ask-{len(self.outputs)}"])
-                event = f"$card{len(self.fake.calls)}"
-                if body is None:
-                    (self.cdir / acc.CONSUMER).unlink()
-                else:
-                    self.mark(body)
-                rc, out = self.tap("Use bob@work.io", event=event, source_message_id=f"$tap-{len(self.outputs)}")
-                self.assertEqual((rc, out["say"]), (2, acc.GONE))
-                self.assertFalse((self.cdir / acc.REQUEST).exists())
-                self.assertEqual(self.launch.calls, [])
-                self.run_(["post", "--room", DM, "--reply-to", f"$ask-{len(self.outputs)}"])
-                self.assertEqual([i["label"] for i in account_menu(self.fake.cards()[-1])],
-                                 ["Add account…", "Add API key…"])
-
-    def test_a_pick_leaves_the_request_for_the_desktop_and_starts_the_watcher(self):
-        self.post()
-        rc, out = self.tap("Use bob@work.io")
-        self.assertEqual((rc, out["status"]), (0, "started"), out)
-        path = self.cdir / acc.REQUEST
-        req = self.request()
-        self.assertEqual(sorted(req), ["at", "key", "nonce", "target", "v"])
-        self.assertEqual((req["v"], req["key"], req["target"]), (2, ckey("bob@work.io"), "core"))
-        self.assertIsInstance(req["at"], int)
-        self.assertRegex(req["nonce"], r"^[A-Za-z0-9-]{8,64}$")
-        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
-        self.assertEqual(sorted(os.listdir(self.cdir)), [acc.CONSUMER, acc.REQUEST], "no temp file left")
-        said = "Switching the core to bob@work.io… the core restarts once; I'll confirm here."
-        self.assertEqual(out["say"], said)
-        self.assertEqual(self.fake.cards()[-1]["text"], said)
-        argv, kw = self.launch.calls[0]
-        self.assertEqual(argv[-7:], ["await-core", "--room", DM, "--key", ckey("bob@work.io"), "--nonce", req["nonce"]])
-        self.assertTrue(kw["start_new_session"])
-        # The same tap again, or another while a request waits: no second request.
-        rc, out = self.tap("Use bob@work.io")
-        self.assertEqual(out["say"], acc.ACTED)
-        rc, out = self.tap("Use bob@work.io", source_message_id="$again")
-        self.assertEqual(out["say"], acc.WAITING)
-        self.assertEqual(self.request()["nonce"], req["nonce"])
-        self.assertEqual(len(self.launch.calls), 1)
-
-    def test_a_claim_still_held_refuses_a_new_request(self):
-        self.post()
-        (self.cdir / (acc.CLAIMED % NONCE)).write_text("{}")
-        rc, out = self.tap("Use bob@work.io")
-        self.assertEqual(out["say"], acc.WAITING)
-        self.assertFalse((self.cdir / acc.REQUEST).exists())
-
-    def test_a_key_the_card_did_not_offer_or_no_longer_saved_starts_nothing(self):
-        self.post()
-        # A button not on the card, and the account in use (no command): no tap matches them.
-        for said in ("Use mallory@evil.io", "susan@example.com (current)"):
-            with self.subTest(said=said):
-                rc, out = self.tap(said)
-                self.assertNotEqual(out.get("status"), "started", out)
-        # A key on the card that this card's record does not hold (another card's button): gone.
-        ledger = self.ws.joinpath(*acc.ISSUED)
-        kept = json.loads(ledger.read_text())
-        kept["cards"]["$card1"]["keys"] = [ckey("susan@example.com")]
-        ledger.write_text(json.dumps(kept))
-        rc, out = self.tap("Use bob@work.io")
-        self.assertEqual((rc, out["say"]), (2, acc.GONE))
-        # An offered key the desktop no longer saves: gone too.
-        self.post()
-        (self.app / "accounts" / "claude" / "index.json").write_text("{}")
-        rc, out = self.tap("Use bob@work.io", event="$card2", source_message_id="$tap2")
-        self.assertEqual((rc, out["say"]), (2, acc.GONE))
-        self.assertFalse((self.cdir / acc.REQUEST).exists())
-        self.assertEqual(self.launch.calls, [])
-
-    def test_a_tap_on_the_account_in_use_by_a_client_ignoring_disabled_changes_nothing(self):
-        self.post()
-        headers = {"channel_id": DM, "reply_to_event": "$card1", "source_message_id": "$t"}
-        with contextlib.redirect_stdout(io.StringIO()) as out:
-            rc = acc.claude_pick(self.ws, headers, ckey("susan@example.com"), self.cdir, 100.0, core=CORE,
-                                 execute=self.fake.execute, popen=self.launch, run=self.claude_run)
-        self.assertEqual(json.loads(out.getvalue())["say"], "You're already on susan@example.com.")
-        self.assertEqual(rc, 0)
-        self.assertFalse((self.cdir / acc.REQUEST).exists())
-
-    def test_an_organisation_in_the_config_still_marks_the_account_in_use(self):
-        (self.cdir / ".claude.json").write_text(json.dumps({"oauthAccount": {
-            "accountUuid": "77777777-aaaa-4aaa-8aaa-777777777777", "emailAddress": "susan@example.com",
-            "organizationUuid": "88888888-bbbb-4bbb-8bbb-888888888888", "organizationName": "Acme"}}))
-        self.post()
-        card = self.fake.cards()[0]
-        self.assertIn("I'm using susan@example.com · Acme.", card["text"])
-        self.assertEqual([(i["label"], i.get("disabled", False)) for i in account_menu(card)[:2]],
-                         [("susan@example.com (current)", True), ("bob@work.io", False)])
-        headers = {"channel_id": DM, "reply_to_event": "$card1", "source_message_id": "$t"}
-        with contextlib.redirect_stdout(io.StringIO()) as out:
-            acc.claude_pick(self.ws, headers, ckey("susan@example.com"), self.cdir, 100.0, core=CORE,
-                            execute=self.fake.execute, popen=self.launch, run=self.claude_run)
-        self.assertEqual(json.loads(out.getvalue())["say"], "You're already on susan@example.com.")
-        self.assertFalse((self.cdir / acc.REQUEST).exists())
-
-    def watch(self, answer=None, *, claim=False, write_at=0.0):
-        """`await-core` against a fake clock: the desktop's `answer` appears at `write_at` s."""
-        acc.write_core_request(self.cdir, ckey("bob@work.io"), NONCE, 100.0)
-        clock, written = [0.0], []
-
-        def sleep(s):
-            clock[0] += s
-            if claim and (self.cdir / acc.REQUEST).exists():
-                os.rename(self.cdir / acc.REQUEST, self.cdir / (acc.CLAIMED % NONCE))
-            if answer is not None and clock[0] >= write_at and not written:
-                written.append(1)       # the desktop answers once
-                (self.cdir / (acc.RESULT % NONCE)).write_text(json.dumps({"v": 2, "nonce": NONCE, **answer}))
-                (self.cdir / (acc.CLAIMED % NONCE)).unlink(missing_ok=True)
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            rc = acc.main(["--workspace", str(self.ws), "await-core", "--room", DM, "--key", ckey("bob@work.io"),
-                           "--nonce", NONCE], core=CORE, execute=lambda *a, **k: self.fake.execute(*a, **k),
-                          sleep=sleep, clock=lambda: clock[0])
-        return rc, json.loads(out.getvalue()), clock[0]
-
-    def test_the_watcher_tells_each_answer(self):
-        for answer, state, words in (
-                ({"ok": True, "label": "bob@work.io", "verified": True}, "done", "Now using bob@work.io."),
-                ({"ok": True, "label": "bob@work.io", "verified": False}, "info",
-                 "Switched to bob@work.io; not yet confirmed."),
-                ({"ok": True}, "info", "Switched to bob@work.io; not yet confirmed."),
-                ({"ok": False, "error": "that account is not saved on this Mac for this agent"}, "error",
-                 "Could not switch: that account is not saved on this Mac for this agent")):
-            with self.subTest(answer=answer):
-                self.fake.calls.clear()
-                rc, out, _ = self.watch(answer, claim=True, write_at=200.0)
-                self.assertEqual((out["status"], out["outcome"], out["say"]), ("posted", state, words))
-                self.assertEqual(rc, 0 if state == "done" else 1)
-                self.assertEqual(self.fake.cards()[-1]["text"], words)
-                self.assertEqual(self.fake.calls[-1][3], DM)
-                self.assertEqual(sorted(os.listdir(self.cdir)), [acc.CONSUMER], "the answer is taken in")
-
-    def test_an_unclaimed_request_is_withdrawn_after_90_s(self):
-        rc, out, waited = self.watch()
-        self.assertEqual((out["outcome"], out["say"]), ("error", acc.UNCLAIMED))
-        self.assertEqual(out["say"], "The app on the computer didn't pick this up. Nothing changed.")
-        self.assertGreaterEqual(waited, acc.UNCLAIMED_S)
-        self.assertLess(waited, acc.UNCLAIMED_S + 5)
-        self.assertEqual(sorted(os.listdir(self.cdir)), [acc.CONSUMER], "the request is taken back")
-
-    def test_a_request_claimed_in_time_is_waited_on_past_90_s(self):
-        rc, out, waited = self.watch({"ok": True, "verified": True}, claim=True, write_at=300.0)
-        self.assertEqual(out["say"], "Now using bob@work.io.")
-        self.assertGreaterEqual(waited, 300.0)
-
-    def test_a_claim_never_answered_is_told_as_not_known(self):
-        rc, out, waited = self.watch(claim=True)
-        self.assertEqual((out["outcome"], out["say"]), ("info", acc.UNTOLD))
-        self.assertTrue((self.cdir / (acc.CLAIMED % NONCE)).exists(), "only the desktop removes its claim")
-
-    def test_a_receipt_written_while_not_known_is_posted_is_told_after_all_and_only_then_taken(self):
-        # Review on #6929: the "not known" notice said nothing of a receipt that came during its post, so that
-        # post must not remove it; the late answer is told, and taken only once told.
-        receipt = self.cdir / (acc.RESULT % NONCE)
-        real, seen = acc._post, []
-
-        def post(ws, room, body, card, op, **kw):
-            seen.append((card["text"], receipt.exists()))
-            if op.endswith(":outcome"):
-                receipt.write_text(json.dumps({"v": 2, "nonce": NONCE, "ok": True, "label": "bob@work.io",
-                                               "verified": True}))
-            return real(ws, room, body, card, op, **kw)
-        with mock.patch.object(acc, "_post", post):
-            rc, out, _ = self.watch(claim=True)
-        self.assertEqual(out["say"], acc.UNTOLD)
-        self.assertEqual(seen, [(acc.UNTOLD, False), ("After all: Now using bob@work.io.", True)])
-        self.assertEqual((out["late"]["status"], rc), ("posted", 0))
-        self.assertFalse(receipt.exists(), "taken once its own outcome was told")
-
-    def test_a_late_switch_starts_the_pools_move_too(self):
-        receipt = self.cdir / (acc.RESULT % NONCE)
-        real = acc._post
-
-        def post(ws, room, body, card, op, **kw):
-            if op.endswith(":outcome"):
-                receipt.write_text(json.dumps({"v": 2, "nonce": NONCE, "ok": True, "label": "bob@work.io",
-                                               "verified": True}))
-            return real(ws, room, body, card, op, **kw)
-        with mock.patch.object(acc, "_post", post), mock.patch.object(acc, "start_moves", return_value=7) as moves:
-            _, out, _ = self.watch(claim=True)
-        self.assertEqual(out["late"]["say"], "After all: Now using bob@work.io." + acc.WORKERS_FOLLOW)
-        self.assertEqual(moves.call_count, 1, "only the late answer moved anything")
-
-    def test_a_move_that_cannot_start_is_not_claimed(self):
-        script = self.ws.parent / "pool2" / "pool_account_move.py"
-        script.parent.mkdir()
-        script.write_text("")
-        with mock.patch.object(acc, "MOVE_SCRIPT", script):
-            self.assertIsNone(acc.start_moves(self.ws, popen=mock.Mock(side_effect=OSError)))
-
-    def test_a_receipt_after_not_known_is_told_after_all(self):
-        rc, out, waited = self.watch({"ok": False, "error": "the sign-in was refused"}, claim=True,
-                                     write_at=acc.CLAIMED_GIVE_UP_S + 120)
-        self.assertEqual(out["say"], acc.UNTOLD)
-        self.assertEqual(out["late"]["say"], "After all: Could not switch: the sign-in was refused")
-        self.assertEqual([c["text"] for c in self.fake.cards()][-2:],
-                         [acc.UNTOLD, "After all: Could not switch: the sign-in was refused"])
-        self.assertFalse((self.cdir / (acc.RESULT % NONCE)).exists())
-        self.assertLess(waited, acc.CLAIMED_GIVE_UP_S + acc.LATE_WATCH_S)
-
-    def test_a_withdraw_leaves_a_newer_request_alone(self):
-        acc.write_core_request(self.cdir, ckey("bob@work.io"), "other-nonce-1", 100.0)
-        self.assertFalse(acc.withdraw_core_request(self.cdir, NONCE))
-        self.assertEqual(self.request()["nonce"], "other-nonce-1")
-        with self.assertRaises(FileExistsError):
-            acc.write_core_request(self.cdir, ckey("bob@work.io"), NONCE, 100.0)
-
-    def test_a_watcher_that_cannot_start_takes_the_request_back(self):
-        self.post()
-
-        def broken(argv, **kw):
-            raise OSError("no fork")
-        self.launch = broken
-        rc, out = self.tap("Use bob@work.io")
-        self.assertEqual((rc, out["status"]), (1, "failed"))
-        self.assertEqual(sorted(os.listdir(self.cdir)), [acc.CONSUMER], "no request left for the desktop")
-        self.launch = Launch()
-        rc, out = self.tap("Use bob@work.io")
-        self.assertEqual(out["status"], "started", "the same tap may act once the start failed")
-
-    def test_a_watcher_that_cannot_start_after_the_app_claimed_says_not_known_and_leaves_the_claim(self):
-        # Review on #6929: "Nothing changed" only after a confirmed withdrawal; a claimed request stays the app's.
-        self.post()
-
-        def claimed_then_broken(argv, **kw):
-            os.rename(self.cdir / acc.REQUEST, self.cdir / (acc.CLAIMED % self.request_nonce))
-            raise OSError("no fork")
-        real_write = acc.write_core_request
-
-        def write(cdir, key, nonce, now):
-            self.request_nonce = nonce
-            real_write(cdir, key, nonce, now)
-        self.launch = claimed_then_broken
-        with mock.patch.object(acc, "write_core_request", write):
-            rc, out = self.tap("Use bob@work.io")
-        self.assertEqual((rc, out["status"], out["say"]), (1, "unknown", acc.WATCH_UNKNOWN))
-        self.assertNotIn("Nothing changed", out["say"])
-        self.assertTrue((self.cdir / (acc.CLAIMED % self.request_nonce)).exists(), "the app's claim is left to it")
-        self.launch = Launch()
-        rc, out = self.tap("Use bob@work.io")
-        self.assertEqual(out["say"], acc.ACTED, "the tap stays taken: the switch may be under way")
-
-    def test_a_final_notice_that_could_not_be_posted_keeps_the_receipt(self):
-        # Review on #6929: the receipt is the only record of how the switch ended; it goes only once told.
-        receipt = self.cdir / (acc.RESULT % NONCE)
-        with mock.patch.object(acc, "_post", return_value={"status": "failed", "why": "relay down"}):
-            rc, out, _ = self.watch({"ok": True, "label": "bob@work.io", "verified": True}, claim=True, write_at=5.0)
-        self.assertEqual((out["status"], out["say"]), ("failed", "Now using bob@work.io."))
-        self.assertTrue(receipt.exists(), "kept: the outcome was not told")
-        self.assertEqual(acc.await_core(self.cdir, NONCE, "bob@work.io", sleep=lambda s: None),
-                         ("done", "Now using bob@work.io."), "read again, the same answer")
-        rc, out, _ = self.watch({"ok": True, "label": "bob@work.io", "verified": True}, claim=True, write_at=5.0)
-        self.assertEqual(out["status"], "posted")
-        self.assertFalse(receipt.exists(), "taken once told")
-
-    def test_an_answer_the_app_could_not_finish_knowing_is_told_as_not_switched(self):
-        rc, out, _ = self.watch({"ok": False, "unknown": True, "error": "the app restarted during the switch"},
-                                claim=True, write_at=5.0)
-        self.assertEqual(out["say"], "Could not switch: the app restarted during the switch")
-        rc, out, _ = self.watch({"ok": False}, claim=True, write_at=5.0)
-        self.assertEqual(out["say"], "Could not switch: the app did not say why")
-
-    def test_an_answer_for_another_nonce_is_not_taken(self):
-        acc.write_core_request(self.cdir, ckey("bob@work.io"), NONCE, 100.0)
-        other = self.cdir / (acc.RESULT % NONCE)
-        other.write_text(json.dumps({"v": 2, "nonce": "someone-else", "ok": True, "verified": True}))
-        clock = [0.0]
-
-        def sleep(s):
-            clock[0] += s
-        state, words = acc.await_core(self.cdir, NONCE, "bob@work.io", sleep=sleep, clock=lambda: clock[0])
-        self.assertEqual((state, words), ("error", acc.UNCLAIMED))
-
-    def test_the_outcome_post_is_retried_after_the_core_restarts(self):
-        real, tries = self.fake.execute, []
-
-        def flaky(*a, **k):
-            tries.append(1)
-            if len(tries) < 3:
-                raise RuntimeError("the core lane is restarting")
-            return real(*a, **k)
-        self.fake.execute = flaky
-        rc, out, _ = self.watch({"ok": True, "verified": True}, claim=True, write_at=5.0)
-        self.assertEqual((out["status"], out["say"]), ("posted", "Now using bob@work.io."))
-        self.assertEqual(len(tries), 3)
-
-    def test_the_cores_claude_folder_is_the_configs_and_none_when_unresolved(self):
-        import sutando_config
-        with mock.patch.object(sutando_config, "resolve_claude_sutando_config_dir", lambda: "/x/.claude-sutando"):
-            self.assertEqual(REAL_CLAUDE_CORE_DIR(), Path("/x/.claude-sutando"))
-        with mock.patch.object(sutando_config, "resolve_claude_sutando_config_dir", side_effect=ValueError("no")):
-            self.assertIsNone(REAL_CLAUDE_CORE_DIR())
-
-    def test_withdraw_and_claims_with_nothing_there_or_a_newer_request_racing_in(self):
-        self.assertFalse(acc.withdraw_core_request(self.cdir, NONCE), "no request: nothing taken back")
-        self.assertFalse(acc.core_claims(self.cdir / "absent"))
-        acc.write_core_request(self.cdir, ckey("bob@work.io"), "other-nonce-1", 100.0)
-        with mock.patch.object(acc.os, "link", side_effect=FileExistsError("a newer one")):
-            self.assertFalse(acc.withdraw_core_request(self.cdir, NONCE))
-        self.assertEqual(sorted(os.listdir(self.cdir)), [acc.CONSUMER], "the aside copy never stays")
-
-    def test_a_request_that_cannot_be_written_changes_nothing_and_frees_the_tap(self):
-        self.post()
-        with mock.patch.object(acc, "write_core_request", side_effect=PermissionError("read-only")):
-            rc, out = self.tap("Use bob@work.io")
-        self.assertEqual((rc, out["status"], out["why"]), (1, "failed", "PermissionError"))
-        self.assertEqual(out["say"], "I couldn't start the switch. Nothing changed.")
-        self.assertEqual(self.launch.calls, [])
-        rc, out = self.tap("Use bob@work.io")
-        self.assertEqual(out["status"], "started", "the same tap may act again")
-
-    def test_a_request_taken_without_a_claim_seen_is_waited_on_for_its_answer(self):
-        # The desktop took the request and its claim came and went between two looks: withdraw finds none.
-        clock = [0.0]
-
-        def sleep(s):
-            clock[0] += s
-            if clock[0] >= 100.0:
-                (self.cdir / (acc.RESULT % NONCE)).write_text(json.dumps({"v": 2, "nonce": NONCE, "ok": True,
-                                                                          "verified": True}))
-        state, words = acc.await_core(self.cdir, NONCE, "bob@work.io", sleep=sleep, clock=lambda: clock[0])
-        self.assertEqual((state, words), ("done", "Now using bob@work.io."))
-        self.assertGreaterEqual(clock[0], 100.0)
-
-    def test_a_switch_the_app_made_starts_the_pools_move_of_the_workers_on_that_folder(self):
-        script = self.ws.parent / "pool" / "pool_account_move.py"
-        script.parent.mkdir()
-        script.write_text("")
-        started = []
-
-        def popen(argv, **kw):
-            started.append((argv, kw.get("start_new_session")))
-            return mock.Mock(pid=77)
-        self.launch = popen
-        with mock.patch.object(acc, "MOVE_SCRIPT", script):
-            for answer, moved in (({"ok": True, "label": "bob@work.io", "verified": True}, True),
-                                  ({"ok": False, "error": "not saved"}, False)):
-                with self.subTest(answer=answer):
-                    started.clear()
-                    acc.write_core_request(self.cdir, ckey("bob@work.io"), NONCE, 100.0)
-                    (self.cdir / (acc.RESULT % NONCE)).write_text(json.dumps({"v": 2, "nonce": NONCE, **answer}))
-                    out = io.StringIO()
-                    with contextlib.redirect_stdout(out):
-                        acc.main(["--workspace", str(self.ws), "await-core", "--room", DM, "--key",
-                                  ckey("bob@work.io"), "--nonce", NONCE], core=CORE, popen=popen,
-                                 execute=lambda *a, **k: self.fake.execute(*a, **k), sleep=lambda s: None)
-                    (self.cdir / acc.REQUEST).unlink(missing_ok=True)
-                    said = json.loads(out.getvalue())["say"]
-                    self.assertEqual(bool(started), moved)
-                    self.assertEqual(acc.WORKERS_FOLLOW.strip() in said, moved)
-                    if moved:
-                        argv, own_session = started[0]
-                        self.assertEqual(argv[1:], [str(script), "--workspace", str(self.ws), "--repo",
-                                                    str(acc._REPO), "follow"])
-                        self.assertTrue(own_session, "it outlives the core's restart")
-
-    def test_the_watcher_without_the_cores_folder_refuses(self):
-        with mock.patch.object(acc, "claude_core_dir", lambda: None):
-            out = io.StringIO()
-            with contextlib.redirect_stdout(out):
-                rc = acc.main(["--workspace", str(self.ws), "await-core", "--room", DM, "--key",
-                               ckey("bob@work.io"), "--nonce", NONCE], core=CORE)
-        self.assertEqual((rc, json.loads(out.getvalue())["status"]), (2, "refused"))
-        self.assertEqual(self.fake.calls, [])
-
-    def test_the_watcher_refuses_a_malformed_nonce(self):
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            rc = acc.main(["--workspace", str(self.ws), "await-core", "--room", DM, "--key", ckey("bob@work.io"),
-                           "--nonce", "../x"], core=CORE)
-        self.assertEqual(rc, 2)
-
-
 class Taps(Base):
     def setUp(self):
         super().setUp()
@@ -1115,101 +700,8 @@ class Taps(Base):
             self.assertEqual(out["status"], ac.FORGED, kw)
         self.assertEqual(self.launch.calls, [])
 
-    def test_a_self_run_core_changes_nothing_while_the_desktop_moves_its_data_folder(self):
-        from ag2_sparrow.desktop_accounts import DataDirUnsettled
-
-        def moving():
-            raise DataDirUnsettled("moving")
-        with mock.patch.dict(os.environ, {"SUTANDO_APP_SUPPORT": ""}), \
-                mock.patch.object(acc, "settled_app_data_dir", side_effect=moving):
-            self.assertIsNone(acc.store_dir())
-            rc, out = self.tap(self.use_b)
-            self.assertEqual((rc, out["status"], out["say"]), (2, "refused", acc.UNSETTLED))
-            audit = self.ws / "state" / "recovery" / "audit.jsonl"
-            self.assertEqual(json.loads(audit.read_text().splitlines()[-1])["outcome"], "refused:data_dir_moving")
-            state, words = acc.do_switch(self.ws, key_of("acct-b"), restart=self.restart, ready=self.ready,
-                                         live=self.live_account, held=lambda home, key: False)
-            self.assertEqual((state, words, self.live(), self.restarts), ("error", acc.UNSETTLED, A, []))
-            self.post()
-            card = self.fake.cards()[-1]
-            self.assertIn(acc.UNSETTLED, json.dumps(card))
-            self.assertEqual([b for b in picks(card) if b["reply"].startswith("Use ")], [], "no saved account offered")
-        self.assertEqual(self.launch.calls, [])
-
-    def test_a_self_run_switch_holds_the_move_lock_only_while_writing(self):
-        import functools
-        from ag2_sparrow.desktop_accounts import move_lock
-        home = Path(tempfile.mkdtemp())
-        self.addCleanup(lambda: __import__("shutil").rmtree(home, ignore_errors=True))
-        (home / "Library" / "Application Support").mkdir(parents=True)
-        path = home / "Library" / "Application Support" / ".space.ag2.desktop.lock"
-        seen = {}
-        real_save, real_restart = acc.save_current, self.restart
-
-        def save(store, text):
-            seen["writing"] = _can_lock(path)
-            return real_save(store, text)
-
-        def restart():
-            seen["restart"] = _can_lock(path)
-            return real_restart()
-        with mock.patch.dict(os.environ, {"SUTANDO_APP_SUPPORT": ""}), \
-                mock.patch.object(acc, "store_dir", return_value=self.store), \
-                mock.patch.object(acc, "move_lock", functools.partial(move_lock, home, "darwin")), \
-                mock.patch.object(acc, "save_current", side_effect=save):
-            state, words = acc.do_switch(self.ws, key_of("acct-b"), restart=restart, ready=self.ready,
-                                         live=self.live_account, held=lambda home, key: False)
-            self.assertEqual(self.live(), B, words)
-            self.assertEqual(seen, {"writing": False, "restart": True}, "held for the writes, free before the restart")
-            self.assertTrue(_can_lock(path), "released after")
-            with _held_lock(home):
-                self.signed_in(A)
-                state, words = acc.do_switch(self.ws, key_of("acct-b"), restart=restart, ready=self.ready,
-                                             live=self.live_account, held=lambda home, key: False)
-                self.assertEqual((state, words, self.live()), ("error", acc.UNSETTLED, A), "nothing written")
-
-    def _refused_switch(self, why, **patches):
-        """A self-run switch under `patches` is refused before anything is written."""
-        self.signed_in(A)
-        before = sorted(p.name for p in self.store.iterdir())
-        saves = []
-        with mock.patch.dict(os.environ, {"SUTANDO_APP_SUPPORT": ""}), \
-                mock.patch.object(acc, "save_current", side_effect=lambda *a: saves.append(a)), \
-                contextlib.ExitStack() as stack:
-            for name, value in patches.items():
-                stack.enter_context(mock.patch.object(acc, name, value))
-            state, words = acc.do_switch(self.ws, key_of("acct-b"), restart=self.restart, ready=self.ready,
-                                         live=self.live_account, held=lambda home, key: False)
-        self.assertEqual((state, words), ("error", acc.UNSETTLED), why)
-        self.assertEqual((saves, self.live(), self.restarts), ([], A, []), why)
-        self.assertEqual(sorted(p.name for p in self.store.iterdir()), before, why)
-
-    def test_a_lock_file_that_cannot_be_opened_refuses_the_switch(self):
-        import functools
-        from ag2_sparrow import desktop_accounts
-        home = Path(tempfile.mkdtemp())
-        self.addCleanup(lambda: __import__("shutil").rmtree(home, ignore_errors=True))
-        (home / "Library" / "Application Support").mkdir(parents=True)
-        real_open = os.open
-
-        def no_lock_file(file, *a, **kw):
-            if str(file).endswith(desktop_accounts.MOVE_LOCK):
-                raise PermissionError(13, "denied", str(file))
-            return real_open(file, *a, **kw)
-        with mock.patch("os.open", side_effect=no_lock_file):
-            self._refused_switch("the lock file cannot be opened", store_dir=lambda: self.store,
-                                 move_lock=functools.partial(desktop_accounts.move_lock, home, "darwin"))
-
-    def test_a_store_that_moved_before_the_write_refuses_the_switch(self):
-        resolved = iter([self.store])
-        moved = Path(tempfile.mkdtemp())
-        self.addCleanup(lambda: __import__("shutil").rmtree(moved, ignore_errors=True))
-        self._refused_switch("the folder moved between choosing the store and writing",
-                             store_dir=lambda: next(resolved, moved),
-                             move_lock=contextlib.nullcontext)
-
     def test_a_key_the_store_no_longer_holds_is_gone(self):
-        (self.store / f"{key_of('acct-b')}.json").unlink()
+        acc.codex_signins.forget(self.ws, key_of("acct-b"))
         rc, out = self.tap(self.use_b)
         self.assertEqual((rc, out["say"]), (2, acc.GONE))
         self.assertEqual(self.launch.calls, [])
@@ -1279,7 +771,7 @@ class RemoteTaps(Base):
         self.assertNotIn("bob@", json.dumps(rows))
 
     def test_a_refused_tap_is_audited(self):
-        (self.store / f"{key_of('acct-b')}.json").unlink()
+        acc.codex_signins.forget(self.ws, key_of("acct-b"))
         self.tap(self.use_b, source_message_id="$t1")
         self.assertEqual([r["outcome"] for r in self.audited()], ["refused:gone"])
 
@@ -1327,35 +819,33 @@ class LegacyStore(Base):
         for acct, text, label in (("acct-a", A, "alice@example.com"), ("acct-b", B, "bob@work.io")):
             (self.store / f"{legacy_key(acct)}.json").write_text(json.dumps({"label": label, "auth": text}))
         self.signed_in(A)
+        acc.import_desktop_codex(self.ws)  # the desktop's earlier files, moved in under their current keys
 
     def test_a_legacy_saved_account_is_offered_once_under_its_current_key(self):
         self.post()
         buttons = {b["reply"]: b["command"].rsplit(":", 1)[1] for b in picks(self.fake.cards()[-1])
                    if b["reply"].startswith("Use ")}
         self.assertEqual(buttons, {"Use bob@work.io": key_of("acct-b")}, "the account in use is not offered")
-        self.assertEqual([s["key"] for s in acc.saved(self.store, key_of("acct-a")) if s["current"]], [key_of("acct-a")])
-        self.assertEqual(len(acc.saved(self.store)), 2, "a legacy file and its new copy are one account")
+        self.assertEqual([s["key"] for s in acc.saved(self.ws, key_of("acct-a")) if s["current"]], [key_of("acct-a")])
+        self.assertEqual(len(acc.saved(self.ws)), 2, "a legacy file and its new copy are one account")
 
     def test_a_card_made_before_the_change_asks_for_a_fresh_one(self):
         """Review on #6837: the workspace-only key was shared by everyone in the workspace, so the file behind an
         old button may since hold another person; such a button never switches."""
-        with mock.patch.object(acc, "saved", lambda store, current_key="": [
+        with mock.patch.object(acc, "saved", lambda ws, current_key="": [
                 {"key": legacy_key("acct-b"), "label": "bob@work.io", "current": False}]):
             self.post()
-        # A later save by another person of bob's workspace replaced the old file.
-        dana = auth("dana@work.io", "pro", "acct-b", SECRET_C)
-        (self.store / f"{legacy_key('acct-b')}.json").write_text(json.dumps({"label": "dana@work.io", "auth": dana}))
         rc, out = self.tap("Use bob@work.io")
         self.assertEqual((rc, out["status"], out["say"]), (2, "refused", acc.OLD_CARD))
         self.assertEqual((self.launch.calls, self.live()), ([], A), "nothing started, nothing written")
         state, words = acc.do_switch(self.ws, legacy_key("acct-b"), restart=self.restart, ready=self.ready,
                                      live=self.live_account, held=lambda home, key: False)
         self.assertEqual((state, self.live(), self.restarts), ("error", A, []), words)
-        # A fresh card names each person once, under their own key, and switches.
+        # A fresh card names each person once, under their own key.
         self.post()
         buttons = {b["reply"]: b["command"].rsplit(":", 1)[1] for b in picks(self.fake.cards()[-1])
                    if b["reply"].startswith("Use ")}
-        self.assertEqual(buttons, {"Use dana@work.io": acc.identity(dana)[0]})
+        self.assertEqual(buttons, {"Use bob@work.io": key_of("acct-b")})
 
     def test_the_holder_check_applies_to_an_account_filed_under_the_old_key(self):
         agent = self.home.parent / "agent-home"
@@ -1557,7 +1047,7 @@ class Switch(Base):
         self.assertEqual(self.restarts, [B], "the saved sign-in is in place before the restart")
         self.assertEqual(self.live(), B)
         self.assertEqual(stat.S_IMODE((self.home / "auth.json").stat().st_mode), 0o600)
-        self.assertTrue((self.store / f"{key_of('acct-a')}.json").exists(), "the previous account stays saved")
+        self.assertEqual(acc.codex_signins.auth_of(self.ws, key_of("acct-a")), A, "the previous account stays saved")
         self.assertEqual(out["say"], "I asked the core to restart with bob@work.io's sign-in, and its heartbeat "
                                      "came back after the request. Saved sign-in verified: Codex confirms it is "
                                      "bob@work.io. The running core's own account isn't confirmed.")
@@ -1802,18 +1292,15 @@ class Edges(Base):
             self.assertEqual(_real_runtime(), "claude")
         with mock.patch.object(codex_account, "home", return_value=self.home):
             self.assertEqual(_real_codex_home(), self.home)
-        with mock.patch.dict(os.environ, {"SUTANDO_APP_SUPPORT": str(self.app)}):
-            self.assertEqual(acc.store_dir(), self.store)
-        with mock.patch.dict(os.environ, {"SUTANDO_APP_SUPPORT": ""}), \
-                mock.patch.object(acc, "external_store_dir", return_value=None):
-            self.assertIsNone(acc.store_dir())
 
     def test_saved_skips_what_it_cannot_read(self):
         self.keep(B)
+        self.store.mkdir(parents=True)
         (self.store / "notakey.json").write_text("{}")
         (self.store / ("0" * 16 + ".json")).write_text("{")
         (self.store / ("1" * 16 + ".json")).write_text(json.dumps({"label": 3}))
-        self.assertEqual([x["key"] for x in acc.saved(self.store)], [key_of("acct-b")])
+        acc.import_desktop_codex(self.ws)
+        self.assertEqual([x["key"] for x in acc.saved(self.ws)], [key_of("acct-b")])
         self.assertIsNone(acc._live_auth(self.ws / "nowhere"))
 
     def test_claude_status_unreadable_answers(self):
@@ -2307,16 +1794,6 @@ class SelfRunClaude(SelfRunBase):
         rc, out = self.tap("Use alice@example.com · Acme", event="$card2")
         self.assertEqual((rc, out["say"]), (2, acc.GONE))
         self.assertEqual(self.item(self.service), before)
-
-    def test_a_desktop_watching_the_folder_keeps_its_own_path_and_no_sign_in_is_read(self):
-        (self.cdir / acc.CONSUMER).write_text(json.dumps(live()))
-        self.post()
-        # The one Keychain call is whether this account has a setup token: attributes only, never a value.
-        token = "CLAUDE_CODE_OAUTH_TOKEN_" + claude_account.account_fingerprint(str(self.cdir))
-        calls = [json.loads(line) for line in self.security_log.read_text().splitlines()]
-        self.assertEqual(calls, [["find-generic-password", "-a", "sutando", "-s", token]])
-        self.assertFalse((self.ws / "state" / "claude-signins.json").exists())
-        self.assertNotIn("Forget", json.dumps(self.fake.cards()[0]))
 
     def test_labels_never_show_an_id(self):
         self.assertEqual(acc.signins.label_of(ACCT_B), "bob@work.io")
@@ -4087,13 +3564,6 @@ class SelfRunCoreStore(unittest.TestCase):
         other.mkdir()
         self.assertIsNone(acc.external_store_dir(other, self.data))
 
-    def test_store_dir_falls_back_to_it_only_with_no_desktop_hosting_the_engine(self):
-        with mock.patch.dict(os.environ, {"SUTANDO_APP_SUPPORT": ""}), \
-                mock.patch.object(acc, "external_store_dir", return_value=self.store):
-            self.assertEqual(acc.store_dir(), self.store)
-        with mock.patch.dict(os.environ, {"SUTANDO_APP_SUPPORT": str(self.data)}):
-            self.assertEqual(acc.store_dir(), self.data / "accounts" / "codex", "a hosted engine keeps the core's store")
-
     def _engine_checkout(self):
         checkout = self.tmp / "engine" / "sutando"
         checkout.mkdir(parents=True)
@@ -4102,23 +3572,6 @@ class SelfRunCoreStore(unittest.TestCase):
         own.mkdir(parents=True)
         (self.tmp / "accounts" / "codex").mkdir(parents=True)
         return checkout, own
-
-    def test_an_engine_parent_folder_is_not_a_hosted_engine(self):
-        checkout, own = self._engine_checkout()
-        real = acc.external_store_dir
-        import sutando_config
-        with mock.patch.dict(os.environ, {"SUTANDO_APP_SUPPORT": ""}), \
-                mock.patch.object(sutando_config, "_find_repo_root", return_value=checkout), \
-                mock.patch.object(acc, "external_store_dir", side_effect=lambda: real(None, self.data)):
-            self.assertEqual(acc.store_dir(), own, "no runtime.json: the checkout's own store")
-            # What `sutando-config.sh codex-app-server-select on` runs in a self-run checkout.
-            sutando_config.persist_codex_app_server(True, repo_root=checkout)
-            self.assertTrue((self.tmp / "runtime.json").is_file(), "the CLI wrote the inferred runtime.json")
-            self.assertEqual(acc.store_dir(), own, "a CLI-written runtime.json is not a desktop")
-            self.assertIsNone(acc.claude_index(), "a self-run core has no Claude index beside its store")
-        with mock.patch.dict(os.environ, {"SUTANDO_APP_SUPPORT": str(self.tmp)}):
-            self.assertEqual(acc.store_dir(), self.tmp / "accounts" / "codex", "the launcher's env: the bundled store")
-            self.assertEqual(acc.claude_index(), self.tmp / "accounts" / "claude" / "index.json")
 
     def _folders(self, *, old=False, new=False, marker=False, copied=False):
         """A home with the desktop's data folders as asked; (home, renamed, older, rule for this home on macOS)."""
@@ -4176,7 +3629,6 @@ class SelfRunCoreStore(unittest.TestCase):
         (home / "Library" / "Application Support" / ".space.ag2.desktop.migrating").mkdir()
         with mock.patch.dict(os.environ, {"SUTANDO_APP_SUPPORT": ""}), \
                 mock.patch.object(acc, "settled_app_data_dir", side_effect=rule):
-            self.assertFalse(acc.store_unsettled())
             self.assertEqual(acc.external_store_dir(self.checkout), mine)
 
     def test_the_desktops_move_lock_held_elsewhere_is_not_guessed(self):
@@ -4188,12 +3640,8 @@ class SelfRunCoreStore(unittest.TestCase):
                 rule()
             with mock.patch.dict(os.environ, {"SUTANDO_APP_SUPPORT": ""}), \
                     mock.patch.object(acc, "settled_app_data_dir", side_effect=rule):
-                self.assertTrue(acc.store_unsettled())
                 with self.assertRaises(DataDirUnsettled):
                     acc.external_store_dir(self.checkout)
-            with mock.patch.dict(os.environ, {"SUTANDO_APP_SUPPORT": str(older)}), \
-                    mock.patch.object(acc, "settled_app_data_dir", side_effect=rule):
-                self.assertFalse(acc.store_unsettled(), "a hosted engine is told its folder by the launcher")
         self.assertTrue(_can_lock(path), "the holder let go")
         self.assertEqual(rule(), older)
 
