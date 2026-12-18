@@ -46,3 +46,57 @@ export function makeFolder(home: string, place: Place, folder: string): FolderRe
 	}
 	return { status: 'ok', created: true };
 }
+
+/** argv: reply text, "all" or "one". Opens the reply and sets its text through Mail itself:
+ *  no paste, no keystroke, no clipboard. There is no send in it. */
+export const MAIL_REPLY_DRAFT_SCRIPT = `
+on run argv
+	set replyText to item 1 of argv
+	set toAll to (item 2 of argv) is "all"
+	tell application "Mail"
+		set picked to selection
+		if (count of picked) is 0 then return "no_selection"
+		set original to item 1 of picked
+		if toAll then
+			set draft to reply original with opening window and reply to all
+		else
+			set draft to reply original with opening window
+		end if
+		activate
+		delay 0.8
+		try
+			set content of draft to replyText & return & return & (content of draft)
+		on error
+			return "opened_empty"
+		end try
+		delay 0.3
+		set landed to false
+		try
+			set landed to ((content of draft) contains replyText)
+		end try
+	end tell
+	if landed then return "drafted"
+	return "opened_empty"
+end run
+`;
+
+export interface MailDraftResult {
+	/** drafted: the text is in the reply. opened_empty: the reply is open without it. */
+	status: 'drafted' | 'opened_empty' | 'no_selection' | 'failed';
+	error?: string;
+}
+
+/** Read the script's answer. Only "drafted" means the text is in the reply. */
+export function parseMailDraftOutput(stdout: string): MailDraftResult {
+	const out = stdout.trim();
+	if (out === 'drafted') return { status: 'drafted' };
+	if (out === 'opened_empty') return { status: 'opened_empty', error: 'The reply is open, but the text could not be put in it.' };
+	if (out === 'no_selection') return { status: 'no_selection', error: 'No message is selected in Mail.' };
+	return { status: 'failed', error: `unexpected Mail answer: ${out.slice(0, 120)}` };
+}
+
+/** The osascript arguments for a reply draft. "--" ends option parsing, so reply text that
+ *  starts with a dash is text and never an option. */
+export function mailDraftArgs(text: string, replyAll: boolean): string[] {
+	return ['-e', MAIL_REPLY_DRAFT_SCRIPT, '--', text, replyAll ? 'all' : 'one'];
+}

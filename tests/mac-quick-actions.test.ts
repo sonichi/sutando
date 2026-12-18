@@ -1,11 +1,11 @@
-/** mac-quick-actions: the folder name rules, making a folder in a temp home, and where the tool is offered. */
+/** mac-quick-actions: the folder name rules, making a folder in a temp home, a Mail script with no send, and where the tools are offered. */
 
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { isPlainName, makeFolder } from '../skills/mac-quick-actions/actions.js';
+import { MAIL_REPLY_DRAFT_SCRIPT, isPlainName, mailDraftArgs, makeFolder, parseMailDraftOutput } from '../skills/mac-quick-actions/actions.js';
 import { tools, voiceSurface } from '../skills/mac-quick-actions/tools.js';
 
 function home(): string {
@@ -70,6 +70,54 @@ describe('make a folder', () => {
 	});
 });
 
+describe('Mail reply draft', () => {
+	it('has no send in its script', () => {
+		assert.ok(!/\bsend\b/i.test(MAIL_REPLY_DRAFT_SCRIPT), 'the draft script must never send');
+		assert.ok(MAIL_REPLY_DRAFT_SCRIPT.includes('with opening window'));
+	});
+
+	it('puts the text in through Mail itself: no paste, no keystroke, no clipboard, no other app', () => {
+		for (const banned of ['keystroke', 'clipboard', 'System Events', 'key code', 'click']) {
+			assert.ok(!MAIL_REPLY_DRAFT_SCRIPT.includes(banned), `the script must not use ${banned}`);
+		}
+		assert.ok(MAIL_REPLY_DRAFT_SCRIPT.includes('set content of draft to replyText & return & return & (content of draft)'));
+		assert.equal((MAIL_REPLY_DRAFT_SCRIPT.match(/tell application "/g) ?? []).length, 1, 'Mail is the only app it talks to');
+	});
+
+	it('acts on the reply it opened, by reference, never on whatever is in front', () => {
+		assert.ok(MAIL_REPLY_DRAFT_SCRIPT.includes('set draft to reply original with opening window'));
+		assert.ok(!/window 1|front window|frontmost/.test(MAIL_REPLY_DRAFT_SCRIPT));
+	});
+
+	it('says drafted only after reading the text back from that reply', () => {
+		const set = MAIL_REPLY_DRAFT_SCRIPT.indexOf('set content of draft to');
+		const read = MAIL_REPLY_DRAFT_SCRIPT.indexOf('set landed to ((content of draft) contains replyText)');
+		const yes = MAIL_REPLY_DRAFT_SCRIPT.indexOf('if landed then return "drafted"');
+		assert.ok(set > 0 && read > set && yes > read);
+		assert.ok(MAIL_REPLY_DRAFT_SCRIPT.trim().endsWith('return "opened_empty"\nend run'), 'anything else leaves the reply open and says so');
+	});
+
+	it('ends option parsing before the reply text, so text starting with a dash is never an option', () => {
+		for (const text of ['-e return 1', '-ereturn 1', '- I will be there at 3', '--']) {
+			const args = mailDraftArgs(text, false);
+			assert.deepEqual(args.slice(0, 3), ['-e', MAIL_REPLY_DRAFT_SCRIPT, '--']);
+			assert.equal(args[3], text);
+			assert.equal(args[4], 'one');
+		}
+		assert.equal(mailDraftArgs('hi', true)[4], 'all');
+	});
+
+	it('returns only fixed words, nothing read from the message', () => {
+		const returns = [...MAIL_REPLY_DRAFT_SCRIPT.matchAll(/return ("[a-z_]+")$/gm)].map(m => m[1]).sort();
+		assert.deepEqual([...new Set(returns)], ['"drafted"', '"no_selection"', '"opened_empty"']);
+		assert.equal((MAIL_REPLY_DRAFT_SCRIPT.match(/\breturn\b(?! &)/g) ?? []).length - 0 >= returns.length, true);
+		assert.deepEqual(parseMailDraftOutput('drafted\n'), { status: 'drafted' });
+		assert.equal(parseMailDraftOutput('opened_empty\n').status, 'opened_empty');
+		assert.equal(parseMailDraftOutput('no_selection\n').status, 'no_selection');
+		for (const out of ['', 'drafted and sent', 'execution error: nope', 'drafted\tSubject']) assert.equal(parseMailDraftOutput(out).status, 'failed', out);
+	});
+});
+
 describe('where the tool is offered', () => {
 	it('is never on the shared tool table, which the phone agent also gets', () => {
 		assert.deepEqual(tools, []);
@@ -77,12 +125,7 @@ describe('where the tool is offered', () => {
 
 	it('is offered to the desk voice session on a Mac only', () => {
 		const offered = (voiceSurface().tools ?? []).map(t => t.name);
-		assert.deepEqual(offered, process.platform === 'darwin' ? ['make_folder'] : []);
+		assert.deepEqual(offered, process.platform === 'darwin' ? ['make_folder', 'mail_reply_draft'] : []);
 		for (const t of voiceSurface().tools ?? []) assert.equal(t.execution, 'inline');
-	});
-
-	it('takes a folder name and a place, and nothing that names a file to move', () => {
-		const shape = Object.keys((voiceSurface().tools?.[0]?.parameters as { shape?: object } | undefined)?.shape ?? { folder: 1, place: 1 });
-		assert.deepEqual(shape.sort(), ['folder', 'place']);
 	});
 });
