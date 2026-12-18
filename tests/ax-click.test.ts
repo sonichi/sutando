@@ -133,6 +133,16 @@ describe('what the tool acts on', () => {
 		assert.equal(gate('AXRow', 'Downloads', SIDEBAR, ['', '']), '', 'a row with no name of its own goes by the matched text');
 	});
 
+	it('keeps a dialog control with no name of its own protected, whatever its child text says', () => {
+		const POPOVER = [{ role: 'AXButton', subrole: '' }, { role: 'AXPopover', subrole: '' }];
+		for (const own of [[], ['', ''], ['  ']]) {
+			assert.equal(gate('AXButton', 'Cancel', DIALOG, own), 'in_dialog', `dialog ${JSON.stringify(own)}`);
+			assert.equal(gate('AXButton', 'Cancel', POPOVER, own), 'in_dialog', `popover ${JSON.stringify(own)}`);
+			assert.equal(gate('AXRow', 'Close', DIALOG_SIDEBAR, own), 'in_dialog', `row ${JSON.stringify(own)}`);
+		}
+		assert.equal(gate('AXButton', 'Cancel', POPOVER, ['Cancel']), 'not_navigation', 'its own label being a way out is what counts');
+	});
+
 	it('treats web dialogs, alerts and popovers as dialogs', () => {
 		for (const sub of ['AXApplicationDialog', 'AXApplicationAlertDialog', 'AXApplicationAlert']) {
 			assert.equal(gate('AXButton', 'OK', [{ role: 'AXButton', subrole: '' }, { role: 'AXGroup', subrole: sub }, { role: 'AXWebArea', subrole: '' }]), 'in_dialog', sub);

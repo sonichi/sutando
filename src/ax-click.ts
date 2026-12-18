@@ -36,11 +36,12 @@ export function pressGate(role: string, matched: string, own: string[], ancestor
 			'AXApplicationAlertDialog', 'AXApplicationAlert'].indexOf(a.subrole || '') >= 0) inDialog = true;
 	}
 	// Protected next, for anything that would be pressed or selected. Judged on the control's own
-	// labels as well as the text that matched; only the control's own label can make it a way out.
+	// labels as well as the text that matched; only the control's own label can make it a way out,
+	// so a control with no label of its own is never one.
 	const ownLabels = own.map(l => String(l || '').trim()).filter(l => l);
 	const labels = [String(matched || '').trim()].concat(ownLabels).filter(l => l);
 	if (labels.some(l => commit.test(l) && !wayOut.test(l))) return 'commit_label';
-	const isWayOut = ownLabels.length ? ownLabels.every(l => wayOut.test(l)) : wayOut.test(String(matched || '').trim());
+	const isWayOut = ownLabels.length > 0 && ownLabels.every(l => wayOut.test(l));
 	if (inDialog && !isWayOut) return 'in_dialog';
 	return role === 'AXRow' && inOutline ? '' : 'not_navigation';
 }
