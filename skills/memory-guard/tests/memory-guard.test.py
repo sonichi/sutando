@@ -215,6 +215,44 @@ class RunTests(unittest.TestCase):
         self.assertTrue(wait_gone(int(pidfile.read_text().strip())),
                         "the guard reported stopped while a worker in the group survived")
 
+    def test_memory_that_keeps_climbing_after_term_is_killed_before_the_grace_ends(self):
+        # Over the stop point but under the limit at first, then past the halfway mark while the
+        # worker ignores TERM: the guard must not wait out the whole grace.
+        cg = fake_cgroup(self.tmp)
+        pidfile = self.tmp / "worker.pid"
+
+        def climb():
+            wait_for(pidfile)
+            (cg / "memory.current").write_text(f"{int(2.7 * GIB)}\n")
+            time.sleep(0.6)
+            (cg / "memory.current").write_text(f"{int(2.95 * GIB)}\n")
+
+        t = threading.Thread(target=climb)
+        t.start()
+        started = time.monotonic()
+        code, _ = self.run_guard(cg, "sh", "-c", stubborn_child_script(pidfile), grace=8.0)
+        t.join()
+        self.assertEqual(code, mg.STOPPED_EXIT)
+        self.assertLess(time.monotonic() - started, 5, "the guard waited out the TERM grace")
+        self.assertTrue(wait_gone(int(pidfile.read_text().strip())))
+
+    def test_a_group_of_only_zombies_is_not_alive(self):
+        proc_dir = self.tmp / "proc"
+        for pid, state, group in ((11, "Z", 500), (12, "S", 500), (13, "R", 600), (14, "X", 500)):
+            (proc_dir / str(pid)).mkdir(parents=True)
+            # comm may hold spaces and parentheses; the fields that count follow the last ")".
+            (proc_dir / str(pid) / "stat").write_text(f"{pid} (a (b) c) {state} 1 {group} 0 0\n")
+        self.assertEqual(mg._live_group_members(500, proc_dir), 1)
+        (proc_dir / "12" / "stat").write_text("12 (x) Z 1 500 0 0\n")
+        self.assertEqual(mg._live_group_members(500, proc_dir), 0)
+        self.assertIsNone(mg._live_group_members(500, self.tmp / "no-proc"))
+
+    def test_a_group_whose_only_members_are_zombies_lets_the_guard_return(self):
+        cg = fake_cgroup(self.tmp)
+        with mock.patch.object(mg, "_live_group_members", return_value=0):
+            code, _ = self.run_guard(cg, "sh", "-c", "sleep 1 & exit 0")
+        self.assertEqual(code, 0)
+
     def test_stopping_a_command_that_already_finished_is_a_no_op(self):
         proc = subprocess.Popen(["true"], start_new_session=True)
         proc.wait()
