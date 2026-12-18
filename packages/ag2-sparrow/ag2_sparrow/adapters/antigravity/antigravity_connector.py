@@ -658,7 +658,8 @@ class Connector:
                                                                                       extra_keys=AGY_KEYS,
                                                                                       read_only=read_only,
                                                                                       **self.mcp_grant(headers, kind)),
-                                    media=media, model=self.models.wanted(), view=self.view)
+                                    media=media, model=self.models.wanted(), view=self.view,
+                                    answer_after_refusal=acp_host.ANSWER_AFTER_REFUSAL)
             self.agy_pid = host.pid or self.agy_pid
             return out
         if isolated is None:
@@ -676,7 +677,8 @@ class Connector:
         with acp_host.task_media(own_attachment_headers(headers, message), readable=False) as media:
             return acp_host.run_prompt(self.client_factory, self.args, headers, task_id, prompt, decide,
                                        self.store, STDERR_NAME, NOT_SIGNED_IN, log, isolated=turn, view=self.view,
-                                       media=acp_host.Media(images=media.images), model=self.models.wanted())
+                                       media=acp_host.Media(images=media.images), model=self.models.wanted(),
+                                       answer_after_refusal=acp_host.ANSWER_AFTER_REFUSAL)
 
     def renew_sign_in(self) -> bool:
         """Start agy and open a Session, with no prompt (acp_host.start_only): agy renews its Google sign-in as it
