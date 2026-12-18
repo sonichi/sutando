@@ -17,7 +17,10 @@ Run: python3 tests/seat-guard.test.py
 """
 from __future__ import annotations
 
+import contextlib
+import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -34,8 +37,12 @@ CLI = REPO / "src" / "result_publish.py"
 HOOK = REPO / "src" / "check-pending-tasks.sh"
 sys.path.insert(0, str(REPO / "src"))
 
+sys.path.insert(0, str(REPO / "packages" / "ag2-sparrow"))
+
 import connections  # noqa: E402
+import result_publish  # noqa: E402
 import seat_guard  # noqa: E402
+from ag2_sparrow import result_publish as vendored_publish  # noqa: E402
 
 WORKER = "7c700e11" + "0" * 24
 OTHER = "8d811f22" + "0" * 24
@@ -169,6 +176,94 @@ class ClosedTask(Base):
         (self.ws / "tasks" / "archive" / f"{tid}.txt").write_text(_task(tid, CORE_AGENT), encoding="utf-8")
         proc, _ = self.publish(tid, "late but first\n")
         self.assertEqual(proc.returncode, 0, proc.stderr)
+
+
+class InProcess(Base):
+    """The same refusals through both copies of the publisher, in this process."""
+
+    COPIES = (result_publish, vendored_publish)
+
+    def run_main(self, mod, tid, body="the reply\n", **env):
+        target = self.ws / "results" / f"{tid}.txt"
+        err = io.StringIO()
+        with mock.patch.dict(os.environ, self.env(**env), clear=True), \
+                mock.patch("sys.stdin", io.StringIO(body)), contextlib.redirect_stderr(err):
+            code = mod.main(["result_publish.py", str(target)])
+        return code, target, err.getvalue()
+
+    def closed(self, tid):
+        (self.ws / "tasks" / "archive" / f"{tid}.txt").write_text(_task(tid, CORE_AGENT), encoding="utf-8")
+        (self.ws / "results" / "archive" / "2026-12").mkdir(parents=True, exist_ok=True)
+        (self.ws / "results" / "archive" / "2026-12" / f"{tid}.txt").write_text("[no-send]\n", encoding="utf-8")
+
+    def test_both_copies_refuse_a_held_task_and_a_closed_one(self):
+        held, done = "task-s-space-w1~task-held-in", "task-s_dspace~task-closed-in"
+        (self.ws / "tasks" / f"{held}.txt").write_text(_task(held, WORKER_AGENT), encoding="utf-8")
+        self.hold(held)
+        self.closed(done)
+        for mod in self.COPIES:
+            with self.subTest(copy=mod.__name__):
+                code, target, err = self.run_main(mod, held)
+                self.assertEqual((code, target.exists()), (2, False), err)
+                self.assertIn(f"handed to pool worker {WORKER}", err)
+                code, target, err = self.run_main(mod, done)
+                self.assertEqual((code, target.exists()), (mod.EXIT_TASK_CLOSED, False), err)
+                self.assertIn("already closed", err)
+
+    def test_a_copy_that_cannot_judge_the_seat_publishes(self):
+        tid = "task-s-space-w1~task-unjudged"
+        (self.ws / "tasks" / f"{tid}.txt").write_text(_task(tid, WORKER_AGENT), encoding="utf-8")
+        self.hold(tid)
+        target = self.ws / "results" / f"{tid}.txt"
+        for mod in self.COPIES:
+            with self.subTest(copy=mod.__name__):
+                with mock.patch.dict(sys.modules, {"seat_guard": None}):
+                    self.assertEqual(mod._seat_refusal(target), (None, 0))
+                with mock.patch("workspace_default.resolve_workspace", side_effect=OSError("gone")):
+                    self.assertEqual(mod._seat_refusal(target), (None, 0))
+                with mock.patch("workspace_default.resolve_workspace", return_value=self.ws), \
+                        mock.patch("connections.task_home", side_effect=OSError("unreadable")):
+                    self.assertEqual(mod._seat_refusal(target)[1], 2)
+
+    def test_the_guard_fails_open_on_state_it_cannot_read(self):
+        self.record()
+        tid = "task-s-space-w1~task-unreadable"
+        (self.ws / "tasks" / f"{tid}.txt").write_text(_task(tid, WORKER_AGENT), encoding="utf-8")
+        self.hold(tid)
+        with mock.patch("pool_holder.pool_holder", side_effect=OSError("pool")):
+            self.assertIn("is addressed to", seat_guard.foreign_seat(self.ws, tid, environ={}) or "")
+            with mock.patch("connections._record_or_none", side_effect=OSError("record")):
+                self.assertIsNone(seat_guard.foreign_seat(self.ws, tid, environ={}))
+            with mock.patch("task_archive.find_task_file", side_effect=OSError("tasks")):
+                self.assertIsNone(seat_guard.foreign_seat(self.ws, tid, environ={}))
+        self.assertEqual(seat_guard._receiving_instance(self.ws / "tasks" / "absent.txt"), "")
+
+    def test_closed_reason_needs_an_archived_task_and_a_ready_result(self):
+        tid = "task-s_dspace~task-closed-direct"
+        results, tasks = self.ws / "results", self.ws / "tasks"
+        self.assertIsNone(seat_guard.closed_reason(results, tasks, tid), "no task file anywhere")
+        (tasks / f"{tid}-live.txt").write_text(_task(f"{tid}-live", CORE_AGENT), encoding="utf-8")
+        self.assertIsNone(seat_guard.closed_reason(results, tasks, f"{tid}-live"))
+        (tasks / "archive" / f"{tid}.txt").write_text(_task(tid, CORE_AGENT), encoding="utf-8")
+        self.assertIsNone(seat_guard.closed_reason(results, tasks, tid))
+        self.closed(tid)
+        self.assertIn("already closed", seat_guard.closed_reason(results, tasks, tid) or "")
+        with mock.patch("task_archive.find_task_file", side_effect=OSError("tasks")):
+            self.assertIsNone(seat_guard.closed_reason(results, tasks, tid))
+
+    def test_the_command_line_answers_by_exit_code(self):
+        self.record()
+        theirs, mine = "task-s-space-w1~task-cli-theirs", "task-s_dspace~task-cli-mine"
+        (self.ws / "tasks" / f"{theirs}.txt").write_text(_task(theirs, WORKER_AGENT), encoding="utf-8")
+        (self.ws / "tasks" / f"{mine}.txt").write_text(_task(mine, CORE_AGENT), encoding="utf-8")
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.dict(os.environ, self.env(), clear=True), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            self.assertEqual(seat_guard.main(["foreign", str(self.ws), theirs]), 0)
+            self.assertEqual(seat_guard.main(["foreign", str(self.ws), mine]), 1)
+            self.assertEqual(seat_guard.main(["foreign"]), 2)
+        self.assertIn("is addressed to", out.getvalue())
+        self.assertIn("seat_guard.py foreign", err.getvalue())
 
 
 class StopHook(Base):
