@@ -1907,6 +1907,19 @@ def _intake_owner(sender_tier: str) -> str:
         return ""
 
 
+def _room_allows_collaborator_attachments(room_id) -> bool:
+    """The owner's per-room attachment opt-in in this channel's access.json; unreadable is off."""
+    path = _ag2space_access_path()
+    if not path or not room_id:
+        return False
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return False
+    return team_result_guard.collaborator_attachments_allowed(data, room_id)
+
+
 def _guarded_result_body(tid: str, body: str, queued: bool = False):
     """Scan a non-owner result BEFORE any marker is interpreted.
 
@@ -1941,9 +1954,13 @@ def _guarded_result_body(tid: str, body: str, queued: bool = False):
             pass
     root = _team_task_media_root(tid, tier)
     attach_roots = (root,) if root else ()
+    # Filter-off alone admits no attachment: the room also needs the owner's own opt-in.
+    allow_attach = (not scan_sensitive_data
+                    and _room_allows_collaborator_attachments(context.get("channel_id")))
     verdict = classify(
         body, tier, None, secret_filter=filter_chat_secrets,
-        scan_sensitive_data=scan_sensitive_data, attach_roots=attach_roots)
+        scan_sensitive_data=scan_sensitive_data, attach_roots=attach_roots,
+        allow_attach=allow_attach)
     is_leak = verdict.kind == "leak"
     agent_id = _reenroll_identity()
     owner, unverified = "", ""
