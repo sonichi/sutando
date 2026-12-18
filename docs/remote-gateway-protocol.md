@@ -544,18 +544,21 @@ report (`{"model", "used_pct", "resets_at"}`, most used first; absent when none 
   again, so a task the server counts as taken by a worker (`execution_phase` `claimed` or
   `working`, not `terminal`, `delivery_status` `accepted` when it is sent, `source_kind` not
   `proactive*`) that this node has no trace of (no ledger record, no queued, archived or answered
-  task file) cannot be fetched. Seen on two reads at least 60 s apart, it is told to the core once:
-  one control task (`source: relay-control`, `access_tier: owner`, its task line starting
-  `UNDELIVERED_MESSAGE:`) names the broker task, its `execution_generation`, the room and the
-  message's event id, and never the message's text or the server's `summary`. It asks the core to
-  read the message in its room, to answer it there only when the owner sent it, and otherwise to
-  tell the owner. Like a `CANCEL_INSTRUCTION`'s, its result is retired locally and never posted. The
-  claim (first sighting, control id, when it was queued) is kept under `never_served` in
-  `state/relay-outstanding-tasks.json` for as long as the server lists the task, so a restart or a
-  failed write retries the same control task and never writes a second. The ids told are also
-  listed as `never_served` in `state/gateway-status[.<instance>].json`. A task served or answered
-  before its second sighting is not told. Any engine reading `tasks/` sees the control task as an
-  ordinary owner task; one that cannot read rooms follows its last branch and tells the owner.
+  task file) cannot be fetched. The list is the agent's and the trace is this node's, so the bridge
+  cannot tell such a task from one another worker of the same agent holds: the signal is a
+  diagnostic, never a recovery. Seen on two reads at least 60 s apart, it is told once: one control
+  task (`source: relay-control`, `access_tier: owner`, its task line starting
+  `UNDELIVERED_MESSAGE:`) names the broker task, the room and the message's event id, and never
+  the message's text or the server's `summary`. It tells the core not to answer the message or act
+  on it, and to tell its owner that the message may not have reached the agent and where it is.
+  Like a `CANCEL_INSTRUCTION`'s, its result is retired locally and never posted. The claim (first
+  sighting, control id, when it was queued) is kept under `never_served` in
+  `state/relay-outstanding-tasks.json`. A claim whose control task is not yet written is checked
+  again on every read and dropped as soon as the task stops counting or this node has a trace of
+  it, so a retry never publishes a stale claim; while it still counts, the retry writes the same
+  control task, never a second. A queued one is kept for as long as the server lists the task. The
+  ids told are also listed as `never_served` in `state/gateway-status[.<instance>].json`. Any
+  engine reading `tasks/` sees the control task as an ordinary owner task that needs no room tools.
 - With `REMOTE_TASK_LIFECYCLE_V2=1`, a served task carrying `wake` is never closed as a redelivery, and never
   run without its answer. Without turn context, for an `ack_first` wake, or for an episode already run
   here, it is left unacked, whether or not this node saw its first attempt. With the flag off it is an

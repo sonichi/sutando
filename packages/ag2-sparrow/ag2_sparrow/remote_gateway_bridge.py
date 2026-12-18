@@ -6544,7 +6544,8 @@ def _write_outstanding(missing: list, seen: dict) -> bool:
 
 def _never_served_seen(missing: list, records: "dict | None", now: float) -> dict:
     """Each never-served task's first sighting and, once the grace has passed, the control task
-    claimed for its notice. An entry lasts while the server lists its task, so each is told once."""
+    claimed for its notice. A queued notice's entry lasts while the server lists its task, so each
+    is told once; one not yet queued lasts only while the task still counts and nothing here names it."""
     try:
         prior = json.loads(OUTSTANDING_TASKS_FILE.read_text(encoding="utf-8")).get("never_served")
     except (OSError, ValueError, AttributeError):
@@ -6554,10 +6555,10 @@ def _never_served_seen(missing: list, records: "dict | None", now: float) -> dic
     lost = {t["task_id"] for t in task_attempts.never_served(missing, records)}
     for tid in (t["task_id"] for t in missing):
         entry = prior.get(tid) if isinstance(prior.get(tid), dict) else None
-        if entry is not None and (tid in lost or "ctl" in entry):
+        if entry is not None and entry.get("queued_at") is not None:
             seen[tid] = entry
-        elif entry is None and tid in lost and _held_before(tid) is False:
-            seen[tid] = {"first_seen": now}
+        elif tid in lost and _held_before(tid) is False:
+            seen[tid] = entry if entry is not None else {"first_seen": now}
     for entry in seen.values():
         first = entry.get("first_seen")
         if "ctl" not in entry and isinstance(first, (int, float)) \
@@ -6595,7 +6596,7 @@ def _notify_never_served(missing: list, seen: dict, committed: bool) -> None:
                                      task_attempts.never_served_task_text(ctl, stamp, listed[tid]))
             if written:
                 _log(f"ledger: {tid} is listed as taken but was never served here — the core is "
-                     f"told to read it in its room ({ctl})")
+                     f"asked to tell the owner ({ctl})")
             else:
                 _log_backoff((tid, "never-served"), f"ledger: {tid} was never served here and its "
                              "notice could not be written — retried next reconcile")
@@ -6745,7 +6746,7 @@ def _emit_gateway_status(connected: bool, *, error: str | None = None,
             # Staged relay asks the bridge can neither publish nor clear without a person.
             payload["ack_first_unresolved"] = sorted(_one_line(t)[:128] for t in _HELD_UNRESOLVED)[:20]
         if _NEVER_SERVED:
-            # Server tasks counted as taken that were never served here; the core was told of each.
+            # Server tasks counted as taken that this node never held; the owner was to be told of each.
             payload["never_served"] = sorted(_one_line(t)[:128] for t in _NEVER_SERVED)[:20]
         retrying = _relay_results_retrying(time.time())
         if retrying:

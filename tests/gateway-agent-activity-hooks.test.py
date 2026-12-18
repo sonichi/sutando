@@ -2121,6 +2121,7 @@ class Hooks(unittest.TestCase):
         for fact in ("task-ns1", "!made-up:example.test", "$made-up-event"):
             self.assertIn(fact, text)
         self.assertNotIn("SECRET", text)
+        self.assertIn("Do not answer that message", text)
         self.assertTrue(any("task-ns1 is listed as taken but was never served here" in m for m in self.logs))
         self.assertEqual(gw._NEVER_SERVED, {"task-ns1"})
         for later in (2000.0, 9000.0):
@@ -2151,6 +2152,35 @@ class Hooks(unittest.TestCase):
         notices = self.never_served_pass(3000.0, lost)
         self.assertEqual([p.name for p in notices], held, "the retry writes the claimed notice, not a new one")
         self.assertEqual(self.never_served_pass(4000.0, lost), notices)
+
+    def test_a_claim_whose_notice_was_not_written_is_retired_once_the_task_no_longer_counts(self):
+        real = gw._durable_write
+        no_notice = lambda p, t: p.parent != gw.TASKS_DIR and real(p, t)  # noqa: E731
+        late = {"answered": lambda lost: ({**lost, "execution_phase": "waiting_input"}, ()),
+                "served-here": lambda lost: (lost, ("task-nsr-served-here",)),
+                "recorded-here": lambda lost: (lost, ()),
+                "archived-here": lambda lost: (lost, ())}
+        for how, became in late.items():
+            with self.subTest(how=how):
+                tid = f"task-nsr-{how}"
+                lost = self.lost_task(tid)
+                self.never_served_pass(1000.0, lost)
+                with mock.patch.object(gw, "_durable_write", side_effect=no_notice):
+                    self.assertEqual(self.never_served_pass(2000.0, lost), [])
+                self.assertIn("ctl", json.loads(gw.OUTSTANDING_TASKS_FILE.read_text())["never_served"][tid])
+                if how == "recorded-here":
+                    seed_ack(tid, _ack(tid, 1))
+                    self.addCleanup(self.forget, tid)
+                if how == "archived-here":
+                    (gw.TASKS_DIR / "archive").mkdir(parents=True, exist_ok=True)
+                    (gw.TASKS_DIR / "archive" / f"{tid}.txt").write_text(f"id: {tid}\ntask: answered\n")
+                    self.addCleanup((gw.TASKS_DIR / "archive" / f"{tid}.txt").unlink)
+                row, inflight = became(lost)
+                self.assertEqual(self.never_served_pass(3000.0, row, inflight=inflight), [],
+                                 "the retry does not publish a claim the task no longer earns")
+                self.assertNotIn(tid, json.loads(gw.OUTSTANDING_TASKS_FILE.read_text())["never_served"])
+                self.assertEqual(self.never_served_pass(9000.0, row, inflight=inflight), [])
+                self.assertEqual(gw._NEVER_SERVED, set())
 
     def test_a_notice_whose_claim_did_not_commit_is_not_queued(self):
         lost = self.lost_task("task-ns3")

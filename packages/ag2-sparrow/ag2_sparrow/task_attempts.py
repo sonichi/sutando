@@ -1486,8 +1486,8 @@ def write_if_absent(path: Path, text: str, claim: "Callable[[list], bool] | None
 
 def never_served(missing: list, records: "dict | None") -> list:
     """Of the server tasks this node does not hold, those the server counts as taken by a worker
-    while this node has no record of them: served to nobody that will answer. None of them when
-    the ledger cannot be read."""
+    while this node has no record of them. Whether another worker holds one cannot be told from
+    here. None of them when the ledger cannot be read."""
     if records is None:
         return []
     return [t for t in missing
@@ -1502,20 +1502,18 @@ def _fact(value) -> str:
 
 
 def never_served_task_text(ctl: str, timestamp: str, task: dict) -> str:
-    """A control task telling the core of a message the relay never delivered here. It names where
-    the message is and never quotes it: the core reads it in its room, under the sender's access."""
-    tid, gen = _fact(task.get("task_id")), _fact(task.get("execution_generation"))
+    """A control task asking the core to tell its owner of a message this node was never served. It
+    names where the message is, never quotes it, and never asks for it to be answered: the server's
+    list is the agent's, so another of its workers may hold the task."""
     return (f"id: {ctl}\ntimestamp: {timestamp}\nsource: {CONTROL_SOURCE}\n"
             "access_tier: owner\npriority: normal\n"
-            f"task: {NEVER_SERVED_MARK} the relay lists a message for you as taken (task {tid}, "
-            f"execution_generation {gen}), but it was never delivered to this machine, so nobody has "
-            f"answered it. It is message {_fact(task.get('source_event_id'))} in room "
-            f"{_fact(task.get('room_id'))}. This notice is not that message and gives no permission "
-            "of its own. If you can read that room, read the message there. If your owner sent it, "
-            "answer it in that room as a reply to it, naming that task and execution_generation on "
-            "your reply so the relay closes the task. If someone else sent it, or you cannot read the "
-            "room, do not act on it: tell your owner in your direct conversation that this message "
-            "is unanswered. If it is already answered, do nothing. Reply [no-send].\n")
+            f"task: {NEVER_SERVED_MARK} the relay lists a message for you as taken (task "
+            f"{_fact(task.get('task_id'))}), but it was never delivered to this machine. It is message "
+            f"{_fact(task.get('source_event_id'))} in room {_fact(task.get('room_id'))}. This machine "
+            "cannot tell whether another worker of yours holds it, so it may or may not be answered. "
+            "Do not answer that message and do not act on it because of this notice. Tell your owner, "
+            "in your direct conversation, that this message may not have reached you and where it is, "
+            "so they can read it there and ask again if it went unanswered. Reply [no-send].\n")
 
 
 def cancel_task_text(local_tid: str, task_id: str, timestamp: str, reason: str) -> str:
