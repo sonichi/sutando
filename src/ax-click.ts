@@ -1,0 +1,221 @@
+/**
+ * Click a control in the frontmost macOS app by its accessible name.
+ *
+ * One `osascript -l JavaScript` call walks the front window's accessibility tree
+ * (then the app's menu bar), picks the control whose title or description matches
+ * best, and presses it. No screenshot and no vision model are involved.
+ */
+
+import { execFile } from 'node:child_process';
+
+/** Labels that commit something. A match is pressed only once the caller confirms. */
+export const COMMIT_LABEL_SOURCE =
+	'\\b(send|sent|delete|remove|erase|trash|empty|discard|pay|buy|purchase|order|checkout|check out|donate|' +
+	'transfer|post|publish|tweet|submit|confirm|accept|agree|allow|authorize|approve|sign|merge|deploy|' +
+	'install|uninstall|reset|format|unsubscribe|book|reply all|forward|share|log out|sign out|quit)\\b';
+
+const COMMIT_LABEL = new RegExp(COMMIT_LABEL_SOURCE, 'i');
+
+export function isCommitLabel(label: string): boolean {
+	return COMMIT_LABEL.test(label);
+}
+
+export type AxClickStatus =
+	| 'clicked' | 'focused' | 'selected' | 'found'
+	| 'needs_confirmation' | 'ambiguous' | 'not_found' | 'disabled'
+	| 'not_clickable' | 'no_window' | 'not_trusted' | 'failed';
+
+export interface AxClickResult {
+	status: AxClickStatus;
+	app?: string;
+	role?: string;
+	label?: string;
+	candidates?: string[];
+	scanned?: number;
+	ms?: number;
+	error?: string;
+}
+
+export interface AxClickOptions {
+	/** `find` reports the match and presses nothing. */
+	mode?: 'click' | 'find';
+	confirmed?: boolean;
+	maxElements?: number;
+	maxMs?: number;
+	/** Look in this app instead of the frontmost one. */
+	bundleId?: string;
+}
+
+/** The lookup, as JavaScript for Automation. argv: name, mode, confirmed, commit regex, max elements, max ms, bundle id. */
+export const AX_CLICK_JXA = String.raw`
+ObjC.import('ApplicationServices');
+ObjC.import('AppKit');
+ObjC.bindFunction('AXUIElementCreateApplication', ['id', ['int']]);
+ObjC.bindFunction('AXUIElementCopyAttributeValue', ['int', ['id', 'id', 'id*']]);
+ObjC.bindFunction('AXUIElementPerformAction', ['int', ['id', 'id']]);
+ObjC.bindFunction('AXUIElementSetAttributeValue', ['int', ['id', 'id', 'id']]);
+ObjC.bindFunction('AXIsProcessTrusted', ['bool', []]);
+
+var PRESS = ['AXButton', 'AXLink', 'AXCheckBox', 'AXRadioButton', 'AXMenuItem', 'AXMenuBarItem',
+	'AXPopUpButton', 'AXMenuButton', 'AXDisclosureTriangle', 'AXTab', 'AXSwitch', 'AXToggle'];
+var FOCUS = ['AXTextField', 'AXTextArea', 'AXComboBox', 'AXSearchField'];
+var TEXT = ['AXStaticText', 'AXCell', 'AXRow'];
+var LEAF = ['AXStaticText', 'AXImage', 'AXScrollBar', 'AXValueIndicator', 'AXMenuBar'];
+
+function attr(el, name) {
+	var ref = Ref();
+	return $.AXUIElementCopyAttributeValue(el, $(name), ref) === 0 ? ref[0] : null;
+}
+function text(el, name) {
+	var v = attr(el, name);
+	if (!v) return '';
+	try { var s = ObjC.unwrap(v); return typeof s === 'string' ? s.trim() : ''; } catch (e) { return ''; }
+}
+function rankOf(label, wanted) {
+	var l = label.toLowerCase();
+	if (!l) return 9;
+	if (l === wanted) return 0;
+	if (l.indexOf(wanted) === 0) return 1;
+	if (l.indexOf(wanted) >= 0) return 2;
+	return 9;
+}
+
+function run(argv) {
+	var t0 = Date.now();
+	var wanted = String(argv[0] || '').trim().toLowerCase();
+	var mode = argv[1] || 'click';
+	var confirmed = argv[2] === '1';
+	var commit = new RegExp(argv[3] || '$^', 'i');
+	var maxElements = Number(argv[4]) || 6000;
+	var maxMs = Number(argv[5]) || 2500;
+	var out = function (o) { o.ms = Date.now() - t0; return JSON.stringify(o); };
+	if (!wanted) return out({ status: 'failed', error: 'no name given' });
+	if (!$.AXIsProcessTrusted()) return out({ status: 'not_trusted' });
+
+	var front = $.NSWorkspace.sharedWorkspace.frontmostApplication;
+	if (argv[6]) {
+		var named = $.NSRunningApplication.runningApplicationsWithBundleIdentifier($(argv[6]));
+		front = Number(named.count) > 0 ? named.objectAtIndex(0) : null;
+	}
+	if (!front || front.isNil()) return out({ status: 'no_window' });
+	var appName = ObjC.unwrap(front.localizedName) || '';
+	var app = $.AXUIElementCreateApplication(front.processIdentifier);
+
+	var scanned = 0;
+	var best = [];
+	var bestKey = 99;
+	function search(root, maxDepth) {
+		var queue = [{ el: root, parent: null, depth: 0 }];
+		for (var i = 0; i < queue.length; i++) {
+			if (scanned >= maxElements || Date.now() - t0 > maxMs) return;
+			var node = queue[i];
+			scanned++;
+			var role = text(node.el, 'AXRole');
+			var kind = PRESS.indexOf(role) >= 0 ? 0 : FOCUS.indexOf(role) >= 0 ? 0 : TEXT.indexOf(role) >= 0 ? 1 : -1;
+			if (kind >= 0) {
+				var labels = [text(node.el, 'AXTitle'), text(node.el, 'AXDescription')];
+				if (kind === 1) labels.push(text(node.el, 'AXValue'));
+				var rank = 9, label = '';
+				for (var j = 0; j < labels.length; j++) {
+					var r = rankOf(labels[j], wanted);
+					if (r < rank) { rank = r; label = labels[j]; }
+				}
+				if (rank < 9) {
+					var key = rank * 2 + kind;
+					if (key < bestKey) { bestKey = key; best = []; }
+					if (key === bestKey && best.length < 12) best.push({ node: node, role: role, label: label });
+					if (key === 0) return;
+				}
+			}
+			if (LEAF.indexOf(role) >= 0 || node.depth >= maxDepth) continue;
+			var kids = attr(node.el, 'AXChildren');
+			if (!kids) continue;
+			var n = Number(kids.count) || 0;
+			for (var k = 0; k < n; k++) queue.push({ el: kids.objectAtIndex(k), parent: node, depth: node.depth + 1 });
+		}
+	}
+
+	var win = attr(app, 'AXFocusedWindow') || attr(app, 'AXMainWindow');
+	if (!win) {
+		var wins = attr(app, 'AXWindows');
+		if (wins && Number(wins.count) > 0) win = wins.objectAtIndex(0);
+	}
+	if (win) search(win, 60);
+	if (bestKey > 1) {
+		var bar = attr(app, 'AXMenuBar');
+		if (bar) {
+			var kids = attr(bar, 'AXChildren');
+			var n = kids ? Number(kids.count) || 0 : 0;
+			for (var k = 0; k < n && bestKey > 0; k++) search(kids.objectAtIndex(k), 4);
+		}
+	}
+	if (!best.length) return out({ status: win ? 'not_found' : 'no_window', app: appName, scanned: scanned });
+
+	var names = [];
+	for (var b = 0; b < best.length; b++) if (names.indexOf(best[b].label) < 0) names.push(best[b].label);
+	if (bestKey > 1 && names.length > 1) {
+		return out({ status: 'ambiguous', app: appName, candidates: names.slice(0, 6), scanned: scanned });
+	}
+	var hit = best[0];
+	var base = { app: appName, role: hit.role, label: hit.label, scanned: scanned };
+	var done = function (status, extra) { base.status = status; if (extra) base.error = extra; return out(base); };
+	if (mode === 'find') return done('found');
+	if (commit.test(hit.label) && !confirmed) return done('needs_confirmation');
+
+	var target = hit.node;
+	var role = hit.role;
+	if (TEXT.indexOf(role) >= 0) {
+		var up = target;
+		for (var d = 0; d < 6 && up; d++) {
+			var r = text(up.el, 'AXRole');
+			if (PRESS.indexOf(r) >= 0 || r === 'AXRow') { target = up; role = r; break; }
+			up = up.parent;
+		}
+		if (PRESS.indexOf(role) < 0 && role !== 'AXRow') return done('not_clickable');
+	}
+	var enabled = attr(target.el, 'AXEnabled');
+	if (enabled && ObjC.unwrap(enabled) === false) return done('disabled');
+	var yes = $.NSNumber.numberWithBool(true);
+	var err;
+	if (FOCUS.indexOf(role) >= 0) {
+		err = $.AXUIElementSetAttributeValue(target.el, $('AXFocused'), yes);
+		return err === 0 ? done('focused') : done('failed', 'AXFocused ' + err);
+	}
+	if (role === 'AXRow') {
+		err = $.AXUIElementSetAttributeValue(target.el, $('AXSelected'), yes);
+		return err === 0 ? done('selected') : done('failed', 'AXSelected ' + err);
+	}
+	err = $.AXUIElementPerformAction(target.el, $('AXPress'));
+	return err === 0 ? done('clicked') : done('failed', 'AXPress ' + err);
+}
+`;
+
+/** Read the script's one line of JSON; anything else is a failure, never a click. */
+export function parseAxClickOutput(stdout: string): AxClickResult {
+	try {
+		const parsed = JSON.parse(stdout.trim()) as AxClickResult;
+		if (parsed && typeof parsed.status === 'string') return parsed;
+	} catch { /* fall through */ }
+	return { status: 'failed', error: `unreadable lookup output: ${stdout.trim().slice(0, 120)}` };
+}
+
+export function axClickArgs(name: string, opts: AxClickOptions = {}): string[] {
+	return [
+		'-l', 'JavaScript', '-e', AX_CLICK_JXA,
+		name, opts.mode ?? 'click', opts.confirmed ? '1' : '0', COMMIT_LABEL_SOURCE,
+		String(opts.maxElements ?? 6000), String(opts.maxMs ?? 2500), opts.bundleId ?? '',
+	];
+}
+
+/** Find the named control in the frontmost app and press it. Never throws. */
+export function clickControlByName(name: string, opts: AxClickOptions = {}): Promise<AxClickResult> {
+	return new Promise(resolve => {
+		execFile('osascript', axClickArgs(name, opts), { timeout: (opts.maxMs ?? 2500) + 4000 }, (err, stdout) => {
+			if (err && !stdout) {
+				resolve({ status: 'failed', error: err.message.split('\n')[0].slice(0, 200) });
+				return;
+			}
+			resolve(parseAxClickOutput(String(stdout)));
+		});
+	});
+}

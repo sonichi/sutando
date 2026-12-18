@@ -220,7 +220,7 @@ the same native backend; no window-title guessing or simulated keystrokes are us
 
 **Returns a `macOSOnly` error on Windows (the voice agent stays up; Gemini tells the user):**
 - `press_key`, `type_text`, `volume`, `brightness`, `fullscreen`, `slide_control`, `toggle_tasks`
-- `scroll`, `switch_tab`, `close_tab`, `open_url`, `click`, `point_at` (browser AppleEvents)
+- `scroll`, `switch_tab`, `close_tab`, `open_url`, `click`, `click_control`, `point_at` (browser AppleEvents; `click_control` uses the accessibility API)
 - `join_gmeet`, `call_contact` (Chrome AppleScript)
 - `screen_record`, `play_video`, `pause_video`, `resume_video`, `replay_video`, `close_video`, `scroll_and_describe` (QuickTime + Chrome)
 - Sutando.app menu-bar shortcuts (Swift/Cocoa), Twilio + ngrok auto-launch from startup

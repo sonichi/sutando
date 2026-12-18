@@ -21,6 +21,7 @@ import { readCaptureToken } from './util_paths.js';
 import { meetingHoldsModel } from './meeting-input-hold.js';
 import { setupHint, scrollOutcome } from './osascript-setup-hint.js';
 import { withScheme } from './url-scheme.js';
+import { clickControlByName } from './ax-click.js';
 
 const ts = () => new Date().toLocaleTimeString('en-US', { hour12: false });
 
@@ -551,6 +552,35 @@ export const clickTool: ToolDefinition = {
 		} catch (err) {
 			return { error: `click failed: ${err instanceof Error ? err.message : err}` };
 		}
+	},
+};
+
+// --- Click a control by name ---
+
+export const clickControlTool: ToolDefinition = {
+	name: 'click_control',
+	description:
+		'Click a control in the frontmost app by the name the user said: a button, link, checkbox, tab, menu item, ' +
+		'sidebar row, or a text field to put the cursor in. Use for: "click Reload", "press the Search button", ' +
+		'"open the File menu", "click New Folder", "select Desktop in the sidebar". Instant, no screenshot: use this ' +
+		'first whenever the user names the control, and fall back to describe_screen + click only when it returns ' +
+		'not_found. Pass the name as shown on screen. If it returns needs_confirmation, the control sends, deletes, ' +
+		'pays, posts or similar: ask the user aloud, and call again with confirmed: true only after they say yes to ' +
+		'that control. If it returns ambiguous, ask which of the candidates they mean, then call again with that name.',
+	parameters: z.object({
+		name: z.string().describe('The control\'s visible name, e.g. "Reload", "New Folder", "Search".'),
+		confirmed: z.boolean().optional().describe('True only after the user said yes to pressing this exact control in this conversation.'),
+	}),
+	execution: 'inline',
+	async execute(args) {
+		const { name, confirmed } = args as { name: string; confirmed?: boolean };
+		if (!isMacOS()) return macOSOnlyError('click_control');
+		const result = await clickControlByName(name, { confirmed: confirmed === true });
+		console.log(`${ts()} [ClickControl] "${name}" → ${result.status}${result.label ? ` "${result.label}"` : ''} app=${result.app ?? '?'} scanned=${result.scanned ?? '?'} ${result.ms ?? '?'}ms`);
+		if (result.status === 'not_trusted') {
+			return { ...result, error: 'Accessibility permission is off for this app. Ask the user to turn it on in System Settings → Privacy & Security → Accessibility.' };
+		}
+		return result;
 	},
 };
 
