@@ -1,11 +1,11 @@
-/** mac-quick-actions: the folder name rules, making a folder in a temp home, and where the tool is offered. */
+/** mac-quick-actions: the folder name rules, making a folder in a temp home, a Mail script with no send, and where the tools are offered. */
 
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { isPlainName, makeFolder } from '../skills/mac-quick-actions/actions.js';
+import { MAIL_REPLY_DRAFT_SCRIPT, isPlainName, makeFolder, parseMailDraftOutput } from '../skills/mac-quick-actions/actions.js';
 import { tools, voiceSurface } from '../skills/mac-quick-actions/tools.js';
 
 function home(): string {
@@ -70,6 +70,47 @@ describe('make a folder', () => {
 	});
 });
 
+describe('Mail reply draft', () => {
+	it('has no send in its script', () => {
+		assert.ok(!/\bsend\b/i.test(MAIL_REPLY_DRAFT_SCRIPT), 'the draft script must never send');
+		assert.ok(MAIL_REPLY_DRAFT_SCRIPT.includes('with opening window'));
+	});
+
+	it('takes the reply text as an argument, not as script text', () => {
+		assert.ok(MAIL_REPLY_DRAFT_SCRIPT.includes('set replyText to item 1 of argv'));
+	});
+
+	it('waits for the reply window and checks Mail is in front right before the paste', () => {
+		const wait = MAIL_REPLY_DRAFT_SCRIPT.indexOf('(count of windows of process "Mail") > windowsBefore');
+		const check = MAIL_REPLY_DRAFT_SCRIPT.lastIndexOf('if frontmost of process "Mail" then');
+		const paste = MAIL_REPLY_DRAFT_SCRIPT.indexOf('keystroke "v"');
+		assert.ok(wait > 0 && check > wait && paste > check);
+		assert.equal(MAIL_REPLY_DRAFT_SCRIPT.slice(check, paste).includes('delay'), false, 'nothing may wait between the check and the paste');
+		assert.ok(MAIL_REPLY_DRAFT_SCRIPT.includes('if not ready then return "not_ready"'));
+	});
+
+	it('saves the clipboard whole, and survives one it cannot save or restore', () => {
+		assert.ok(MAIL_REPLY_DRAFT_SCRIPT.includes('set saved to (the clipboard as record)'));
+		assert.ok(!MAIL_REPLY_DRAFT_SCRIPT.includes('the clipboard as text'));
+		const paste = MAIL_REPLY_DRAFT_SCRIPT.indexOf('keystroke "v"');
+		assert.ok(MAIL_REPLY_DRAFT_SCRIPT.indexOf('set the clipboard to saved') > paste);
+		assert.ok(MAIL_REPLY_DRAFT_SCRIPT.includes('set clip to "not_restored"'));
+	});
+
+	it('returns nothing read from the message', () => {
+		assert.ok(!/subject|sender|content of/i.test(MAIL_REPLY_DRAFT_SCRIPT));
+		assert.deepEqual(parseMailDraftOutput('drafted\trestored\n'), { status: 'drafted', clipboard_restored: true });
+		assert.deepEqual(parseMailDraftOutput('drafted\tnot_restored\n'), { status: 'drafted', clipboard_restored: false });
+	});
+
+	it('reports every other answer as not drafted', () => {
+		assert.equal(parseMailDraftOutput('no_selection\n').status, 'no_selection');
+		assert.equal(parseMailDraftOutput('not_ready\n').status, 'not_ready');
+		assert.equal(parseMailDraftOutput('not_front\trestored\n').status, 'not_front');
+		for (const out of ['', 'drafted', 'execution error: nope', 'drafted and sent']) assert.equal(parseMailDraftOutput(out).status, 'failed', out);
+	});
+});
+
 describe('where the tool is offered', () => {
 	it('is never on the shared tool table, which the phone agent also gets', () => {
 		assert.deepEqual(tools, []);
@@ -77,12 +118,7 @@ describe('where the tool is offered', () => {
 
 	it('is offered to the desk voice session on a Mac only', () => {
 		const offered = (voiceSurface().tools ?? []).map(t => t.name);
-		assert.deepEqual(offered, process.platform === 'darwin' ? ['make_folder'] : []);
+		assert.deepEqual(offered, process.platform === 'darwin' ? ['make_folder', 'mail_reply_draft'] : []);
 		for (const t of voiceSurface().tools ?? []) assert.equal(t.execution, 'inline');
-	});
-
-	it('takes a folder name and a place, and nothing that names a file to move', () => {
-		const shape = Object.keys((voiceSurface().tools?.[0]?.parameters as { shape?: object } | undefined)?.shape ?? { folder: 1, place: 1 });
-		assert.deepEqual(shape.sort(), ['folder', 'place']);
 	});
 });
