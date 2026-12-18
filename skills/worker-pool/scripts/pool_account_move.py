@@ -182,6 +182,8 @@ _MENU_ROW = re.compile(r"^\s*(?:❯\s*)?\d+\.\s")
 _MENU_CARET = re.compile(r"^\s*❯\s*\d+\.\s")
 # tmux's search for the CLI's turn-in-flight line (cli_wedge.WORKING) anywhere on the screen.
 _WORKING_ROW = "#{C/ri:esc to interrupt}"
+# A line of rule characters alone: the top edge of the CLI's dialog panel, above which is transcript.
+_PANEL_RULE = re.compile(r"^[\s▔─]+$")
 
 
 def _row_search(row: str) -> str:
@@ -213,14 +215,14 @@ def menu_rows(text: str) -> list:
 
 
 def menu_context(text: str) -> list:
-    """The lines drawn against the live menu, above and below it up to a blank one: its heading and
-    its key hint. [] when there is no live menu."""
+    """The menu panel's own lines around the live menu: up to a blank line or the panel's top rule (left
+    out), its heading; down to a blank line, its key hint. [] when there is no live menu."""
     lines = sup.plain_text(text or "").splitlines()
     span = _menu_span(lines)
     if not span:
         return []
     first, last = span
-    while first > 0 and lines[first - 1].strip():
+    while first > 0 and lines[first - 1].strip() and not _PANEL_RULE.match(lines[first - 1]):
         first -= 1
     while last + 1 < len(lines) and lines[last + 1].strip():
         last += 1
