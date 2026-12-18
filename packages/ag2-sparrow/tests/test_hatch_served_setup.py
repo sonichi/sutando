@@ -3719,7 +3719,7 @@ class Upgrade(Base):
         with mock.patch.object(keepalive, "_found", return_value=[self.home]), \
                 mock.patch.object(keepalive, "last_keepawake", return_value=5000.0), \
                 mock.patch.object(keepalive, "hook_last_run", return_value=None), \
-                mock.patch.object(keepalive, "open_tasks", return_value=(None, None, {})):
+                mock.patch.object(keepalive, "open_tasks", return_value=([], None, {}, None)):
             row = keepalive.health_row(self.cfg, self.home / "log", now=5000.0)
         self.assertEqual((row["condition"], row["reason"]),
                          ("abnormal", self_upgrade.UPGRADE_FAILED), label)
@@ -5257,12 +5257,44 @@ class Health(Base):
         self.assertEqual((row["condition"], row["reason"], row["since"]),
                          ("abnormal", self_upgrade.UPGRADE_FAILED, 1005.0))
 
+    def failed_upgrade_row(self, now: float, attempt: "dict | None" = None) -> dict:
+        """The row at `now`, keepawake fresh then, after an upgrade to 9.9 rolled back at 1005."""
+        cron = self.home / "cron"
+        cron.mkdir(exist_ok=True)
+        (cron / keepalive.task_file()).write_text(keepalive.TASK_MARKER)
+        cfg = {"STATE_DIR": str(self.state), "CRON_DIR": str(cron),
+               "TASK_DIR": str(self.home / "t"), "RESULT_DIR": str(self.home / "r")}
+        log = self.home / "log"
+        log.write_text(f"{keepalive._utc(now - 10)} keepawake listener=up restarted=0\n")
+        self_upgrade.save_state(self.state, {"attempted": {"9.9": attempt or {
+            "at": 1000, "from": PKG_VERSION, "outcome": "rolled-back", "phase": "rolled-back"}},
+            "failed": {"target": "9.9", "from": PKG_VERSION, "installed": PKG_VERSION, "why": "w",
+                       "at": 1005, "outcome": "rolled-back", "problems": []}})
+        return keepalive.health_row(cfg, log, now=now)
+
+    def test_a_failed_upgrade_the_agent_has_run_past_for_a_day_stops_turning_the_row_abnormal(self):
+        clear = 1005 + keepalive.UPGRADE_FAILED_CLEAR_S
+        row = self.failed_upgrade_row(clear - 60)
+        self.assertEqual((row["condition"], row["reason"]), ("abnormal", self_upgrade.UPGRADE_FAILED))
+        journal = self_upgrade.state_path(self.state).read_text()
+        row = self.failed_upgrade_row(clear + 60)
+        self.assertEqual((row["condition"], row["reason"], row["since"]), ("healthy", None, None))
+        self.assertEqual(self_upgrade.state_path(self.state).read_text(), journal,
+                         "the failure stays recorded for diagnosis")
+        self.assertIsNotNone(self_upgrade.failed_since(self.state))
+
+    def test_a_held_recovery_keeps_an_old_failed_upgrade_abnormal(self):
+        row = self.failed_upgrade_row(1005 + keepalive.UPGRADE_FAILED_CLEAR_S + 60, attempt={
+            "at": 1000, "from": PKG_VERSION, "outcome": "restore-failed", "phase": "restore-failed"})
+        self.assertIsNotNone(self_upgrade.recovery_blocked(self.state))
+        self.assertEqual((row["condition"], row["reason"]), ("abnormal", self_upgrade.UPGRADE_FAILED))
+
     def test_the_row_uses_the_served_stuck_task_age(self):
         cfg = {"STATE_DIR": str(self.state)}
         with mock.patch.object(keepalive, "_found", return_value=[self.home]), \
                 mock.patch.object(keepalive, "last_keepawake", return_value=1000.0), \
                 mock.patch.object(keepalive, "hook_last_run", return_value=None), \
-                mock.patch.object(keepalive, "open_tasks", return_value=(1000.0 - 1000, None, {})):
+                mock.patch.object(keepalive, "open_tasks", return_value=([1000.0 - 1000], None, {}, None)):
             row = keepalive.health_row(cfg, self.home, now=1000.0)
             self.assertEqual((row["reason"], row["since"]), (keepalive.TASK_NOT_PICKED_UP, 900.0))
             # A cache applies only with a revision that normalises; a tunables-only cache is no cache.
@@ -5281,7 +5313,7 @@ class Health(Base):
         with mock.patch.object(keepalive, "_found", return_value=[self.home]), \
                 mock.patch.object(keepalive, "last_keepawake", return_value=1000.0), \
                 mock.patch.object(keepalive, "hook_last_run", return_value=None), \
-                mock.patch.object(keepalive, "open_tasks", return_value=(None, None, {})):
+                mock.patch.object(keepalive, "open_tasks", return_value=([], None, {}, None)):
             self.assertEqual(keepalive.health_row(cfg, self.home, now=1000.0 + 11 * 60)
                              ["condition"], "healthy")
             self.assertEqual(keepalive.health_row(cfg, self.home, now=1000.0 + 31 * 60)

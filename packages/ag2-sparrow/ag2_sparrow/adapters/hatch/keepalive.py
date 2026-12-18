@@ -12,8 +12,9 @@ keepawake line is under two intervals old, unknown while a task that has not run
 is that young, else abnormal (`keepawake-not-running`). A fresh keepawake line does not
 mask the hook: the row is also abnormal when the hook has not run in HOOK_STALE_S
 (`hook-not-running`), Sparrow runs but its gateway connection has been down over the
-listener_disconnect_age_s tunable (`listener-not-connected`, ranked above a waiting task, which it causes), a task has waited over TASK_PICKUP_S (`task-not-picked-up`), or a held
-task's room line is still queued or parked after HELD_LINE_DELIVER_S (`task-held-line-undelivered`)
+listener_disconnect_age_s tunable (`listener-not-connected`, ranked above a waiting task, which it causes), a task has waited over TASK_PICKUP_S (`task-not-picked-up`)
+or past the hook's last wake (`task-abandoned`), an answer waits in the outbox over DELIVERY_PENDING_S
+(`task-delivery-pending`), or a held task's room line is still queued or parked after HELD_LINE_DELIVER_S (`task-held-line-undelivered`)
 or left the queue with no receipt (`task-held-line-unconfirmed`).
 `keepalive report` lists the log's gaps, and reads the lines of the earlier
 watchdog-and-probe pair too."""
@@ -47,6 +48,12 @@ STALE_S = 2 * INTERVAL_MIN * 60
 NOT_RUNNING = "keepawake-not-running"
 HOOK_NOT_RUNNING, HOOK_STALE_S = "hook-not-running", 5 * 60
 TASK_NOT_PICKED_UP, TASK_PICKUP_S = "task-not-picked-up", 15 * 60
+# The hook's MAX_WAKES and REWAKE_AFTER_MS: a task still open this long after it arrived has had
+# every wake the hook gives it, so it is reported as abandoned, not as waiting for pickup.
+HOOK_MAX_WAKES, HOOK_REWAKE_AFTER_S = 3, 30 * 60
+TASK_ABANDONED, TASK_ABANDONED_S = "task-abandoned", HOOK_MAX_WAKES * HOOK_REWAKE_AFTER_S
+# Answered, but the outbox has not delivered the answer and its record has not moved this long.
+TASK_DELIVERY_PENDING, DELIVERY_PENDING_S = "task-delivery-pending", 15 * 60
 LISTENER_NOT_CONNECTED = "listener-not-connected"
 # Its gateway refused the relay token: a restart does not fix that, a new token does.
 TOKEN_REJECTED = "token-rejected"
@@ -59,6 +66,9 @@ TASK_HELD = "task-held-for-owner"
 TASK_HELD_UNDELIVERED, HELD_LINE_DELIVER_S = "task-held-line-undelivered", 10 * 60
 TASK_HELD_UNCONFIRMED = "task-held-line-unconfirmed"
 UPGRADE_FAILED = "upgrade-failed"
+# A failed upgrade this old, with no recovery held and nothing else wrong, no longer turns the row
+# abnormal: the agent has run on the version it has since. hatch-upgrade.json keeps the record.
+UPGRADE_FAILED_CLEAR_S = 24 * 3600
 NO_HEALTH_COMMAND, UNKNOWN_ENV = "no-health-command", "unknown-env"
 # A running Sparrow from before the send lock: hold refuses for it and keepawake restarts it.
 OLD_DRAIN = "drain-predates-send-lock"
@@ -74,6 +84,13 @@ REASON_HINTS = {
     TASK_NOT_PICKED_UP: f"an s.space task has been open over {TASK_PICKUP_S // 60} minutes: "
                         "the hook is not waking a worker for it, or a worker handed it off "
                         "without running hold",
+    TASK_ABANDONED: f"an s.space task has been open over {TASK_ABANDONED_S // 60} minutes and the "
+                    f"hook has woken a worker for it {HOOK_MAX_WAKES} times, the most it does: "
+                    "nothing wakes a worker for it again, so answer it or close it in its thread",
+    TASK_DELIVERY_PENDING: f"a task was answered, but Sparrow's outbox has not delivered the answer "
+                           f"and has made no progress on it for over {DELIVERY_PENDING_S // 60} "
+                           "minutes (queued, retrying or parked): check Sparrow's log and "
+                           "RESULT_DIR/undelivered/",
     LISTENER_NOT_CONNECTED: "Sparrow is running but not connected to its gateway, so no task reaches "
                             "this agent; a restart does not fix a rejected token: fix the relay "
                             "token (REMOTE_TASK_TOKEN) or the connection; ag2-sparrow-hatch "
@@ -94,7 +111,8 @@ REASON_HINTS = {
                            "receipt): check the room and Sparrow's log",
     UPGRADE_FAILED: "an automatic ag2-sparrow upgrade failed; its outcome and the version "
                     "installed now are in hatch-upgrade.json and hatch-upgrade.log in the "
-                    "state dir",
+                    f"state dir; reported for {UPGRADE_FAILED_CLEAR_S // 3600} hours, then only "
+                    "while a recovery is held or something else is wrong",
 }
 RUN_TIMEOUT_S = 120
 GAP_MINUTES = 16
@@ -1664,35 +1682,50 @@ def hook_last_run(cfg: dict) -> "float | None":
     return run[0] if run is not None else _mtime(_cli.installed_marker_path())
 
 
-def open_tasks(cfg: dict, now: float) -> "tuple[float | None, float | None, dict]":
-    """(mtime of the oldest open task nobody holds, earliest deliberate hold, {outcome: earliest
-    hold} for holds whose room line is 'undelivered' or 'unconfirmed') across every instance,
-    the agent's own tasks excepted."""
+def open_tasks(cfg: dict, now: float) -> "tuple[list, float | None, dict, float | None]":
+    """(mtimes of the open tasks nobody holds and the outbox has no answer for, oldest first;
+    earliest deliberate hold; {outcome: earliest hold} for holds whose room line is 'undelivered'
+    or 'unconfirmed'; earliest last change of an answer the outbox has not delivered) across
+    every instance, the agent's own tasks excepted. A delivered answer whose task file is still
+    here is a cleanup that has not run, never a waiting task."""
     agent = (cfg.get("AGENT_MXID") or "").lower()
     result_dir = Path(cfg.get("RESULT_DIR") or _dirs.result_dir())
     try:
         items = task_fields.list_open_tasks(Path(cfg.get("TASK_DIR") or _dirs.task_dir()),
                                             result_dir, instance=None)
     except OSError:
-        return None, None, {}
-    oldest = held = None
+        return [], None, {}, None
+    waiting: list = []
+    held = pending = None
     stuck: dict = {}
     for item in items:
         if (item.get("sender") or "").lower() == agent:
             continue
-        mark = task_hold.read(result_dir, item["task_id"])
         ts = _mtime(Path(item["task_file"]))
-        # A task whose answer the outbox already has is a failed cleanup, never a hold.
-        if mark is not None and not _cli.task_settled(result_dir, item["task_id"]):
+        answer = _cli.task_outbox_answer(result_dir, item["task_id"])
+        if answer is not None:
+            status, changed = answer
+            since = changed if changed is not None else ts
+            if status != "DELIVERED" and since is not None:
+                pending = min(t for t in (pending, since) if t is not None)
+            continue
+        mark = task_hold.read(result_dir, item["task_id"])
+        if mark is not None:
             held = min(t for t in (held, mark["since"]) if t is not None)
             outcome = _cli.hold_line_outcome(result_dir, item["task_id"])
             # The task is open, so a line withdrawn at its send left the asker with nothing.
             outcome = "undelivered" if outcome == "withdrawn" else outcome
             if outcome != "delivered":
                 stuck[outcome] = min(t for t in (stuck.get(outcome), mark["since"]) if t is not None)
-        elif oldest is None and ts is not None:
-            oldest = ts
-    return oldest, held, stuck
+        elif ts is not None:
+            waiting.append(ts)
+    return waiting, held, stuck, pending
+
+
+def _upgrade_failure_outlived(cfg: dict, failed: float, now: float) -> bool:
+    """A failed upgrade over UPGRADE_FAILED_CLEAR_S old whose journal reads and holds no recovery."""
+    from . import self_upgrade
+    return now - failed > UPGRADE_FAILED_CLEAR_S and self_upgrade.recovery_blocked(_state_dir(cfg)) is None
 
 
 def health_row(cfg: dict, log: Path, now: float | None = None) -> dict | None:
@@ -1729,15 +1762,24 @@ def health_row(cfg: dict, log: Path, now: float | None = None) -> dict | None:
         since = disconnected_since(cfg)
         if since is None or not _within(now, since, down_s):
             problems.append((LISTENER_NOT_CONNECTED, None if since is None else since + down_s))
-    oldest, held, stuck = open_tasks(cfg, now)
-    if oldest is not None and now - oldest > tune["stuck_task_age_s"]:
-        problems.append((TASK_NOT_PICKED_UP, oldest + tune["stuck_task_age_s"]))
+    waiting, held, stuck, pending = open_tasks(cfg, now)
+    pickup_s = tune["stuck_task_age_s"]
+    abandon_s = max(pickup_s, TASK_ABANDONED_S)
+    # A task the hook still wakes for outranks one it gave up on: it is what fails now.
+    late = [t for t in waiting if pickup_s < now - t <= abandon_s]
+    if late:
+        problems.append((TASK_NOT_PICKED_UP, late[0] + pickup_s))
+    abandoned = [t for t in waiting if now - t > abandon_s]
+    if abandoned:
+        problems.append((TASK_ABANDONED, abandoned[0] + abandon_s))
+    if pending is not None and now - pending > DELIVERY_PENDING_S:
+        problems.append((TASK_DELIVERY_PENDING, pending + DELIVERY_PENDING_S))
     for outcome, reason in (("undelivered", TASK_HELD_UNDELIVERED), ("unconfirmed", TASK_HELD_UNCONFIRMED)):
         since = stuck.get(outcome)
         if since is not None and now - since > HELD_LINE_DELIVER_S:
             problems.append((reason, since + HELD_LINE_DELIVER_S))
     failed = self_upgrade.failed_since(_state_dir(cfg))
-    if failed is not None:
+    if failed is not None and (problems or not _upgrade_failure_outlived(cfg, failed, now)):
         problems.append((UPGRADE_FAILED, failed))
     # Fresh but never run: no evidence either way yet.
     condition = "abnormal" if problems else "healthy" if ran is not None else "unknown"
