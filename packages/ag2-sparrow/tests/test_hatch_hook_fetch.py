@@ -514,6 +514,7 @@ assert m._acquire_singleton()
 def term(*_):
     time.sleep(linger)                    # still alive, still holding, for a while after SIGTERM
     open(os.environ["HOLDER_EXITING"], "w").close()
+    time.sleep(0.5)                       # a probe that read "alive" just before the marker still meets the held lock
     os._exit(0)
 
 
