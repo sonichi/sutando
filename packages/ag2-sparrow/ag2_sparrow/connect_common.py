@@ -61,7 +61,7 @@ EXIT_CHILD_HELD = 1     # a child's own 75 is reported as this, so 75 means only
 TERM_GRACE_S = 15.0
 RUN_TIMEOUT_S = 30
 CONFIRM_TIMEOUT_S = 30.0
-STOP_SETTLE_S = 10.0     # how long launchd gets to drop a booted-out job before the stop is unconfirmed
+STOP_SETTLE_MARGIN_S = 5.0  # past the job's own ExitTimeOut before a booted-out job still loaded is unconfirmed
 OP_WAIT_S = 30.0
 ACQUIRE_RETRY_S = 1.0
 REAP_BOUND_S = 10.0
@@ -893,10 +893,10 @@ def launchd_service(shape: Shape) -> str:
     return f"{_launchd_target()}/{shape.agent_label}"
 
 
-def agent_loaded(shape: Shape) -> str:
+def agent_loaded(shape: Shape, timeout: float = RUN_TIMEOUT_S) -> str:
     """active | absent | unknown, from `launchctl print`'s exit and its documented not-found error only;
     a registered launchd job is a running one (KeepAlive)."""
-    r = _sm._run(["launchctl", "print", launchd_service(shape)])
+    r = _sm._run(["launchctl", "print", launchd_service(shape)], timeout)
     if r is None:
         return "unknown"
     if r.returncode == 0:
@@ -975,6 +975,9 @@ def start_supervisor(shape: Shape, restart: bool = True, seen: "dict | None" = N
     return ""
 
 
+_settle_clock, _settle_sleep = time.monotonic, time.sleep
+
+
 def stop_supervisor(shape: Shape) -> str:
     """Stop the job through the manager (launchd: a bounded `bootout` on the service target, then a
     bounded wait for it to leave; systemd: stop + disable) and require its own word for it: '' once
@@ -984,15 +987,16 @@ def stop_supervisor(shape: Shape) -> str:
         r = _sm._run(["launchctl", "bootout", launchd_service(shape)], shape.manager_timeout_s)
         if r is None:
             return f"the stop command for {job_name(shape)} could not run"
-        deadline = time.monotonic() + STOP_SETTLE_S
-        state = manager_state(shape)
-        while state == "active" and time.monotonic() < deadline:
-            time.sleep(0.2)
-            state = manager_state(shape)
-        if state == "absent":
-            return ""
-        return (f"{job_name(shape)} is still active after the stop ({_why(r)})" if state == "active" else
-                f"{job_name(shape)}'s state after the stop is unknown ({_why(r)})")
+        # launchd gives the job ExitTimeOut to leave; each probe gets only what remains of that window.
+        wait = shape.stop_timeout_s + STOP_SETTLE_MARGIN_S
+        deadline, state = _settle_clock() + wait, "unknown"
+        while (left := deadline - _settle_clock()) > 0:
+            state = agent_loaded(shape, min(left, RUN_TIMEOUT_S))
+            if state == "absent":
+                return ""
+            _settle_sleep(max(0.0, min(POLL_S, deadline - _settle_clock())))
+        return (f"{job_name(shape)} is still loaded {wait:g} s after the stop (bootout: {_why(r)})" if state == "active"
+                else f"{job_name(shape)}'s state {wait:g} s after the stop is unknown (bootout: {_why(r)})")
     r = _sm._systemctl(("--user", "stop"), unit=shape.service_name, timeout=shape.manager_timeout_s)
     if r is None:
         return f"the stop command for {job_name(shape)} could not run"

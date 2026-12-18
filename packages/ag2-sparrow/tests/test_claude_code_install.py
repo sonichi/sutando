@@ -37,6 +37,27 @@ from claude_code_fixtures import (  # noqa: E402
 )
 
 
+
+class SettleClock:
+    """A fake clock for stop_supervisor's settle window: sleeps advance it instead of waiting."""
+
+    def __init__(self):
+        self.start = self.t = 1000.0
+        self._patches = [mock.patch.object(cm, "_settle_clock", lambda: self.t),
+                         mock.patch.object(cm, "_settle_sleep", self.sleep)]
+
+    def sleep(self, s):
+        self.t += s
+
+    def __enter__(self):
+        for p in self._patches:
+            p.start()
+        return self
+
+    def __exit__(self, *exc):
+        for p in self._patches:
+            p.stop()
+
 class ConnectRender(ConnectBase):
     def test_unit_and_plist_carry_the_marker_and_paths_only(self):
         exec_start = str(self.bin / cli.COMMAND)
@@ -269,7 +290,7 @@ class ConnectInstall(ConnectBase):
         self.assertIn("rewritten: ", out)
         self.assertIn(self.ACQUIRED, out)
 
-    def test_install_on_macos_bootstraps_and_a_reinstall_boots_out_with_wait_first(self):
+    def test_install_on_macos_bootstraps_and_a_reinstall_boots_out_first(self):
         runner = self.runner()
         rc, out, err = self.install_with(runner, True, "--permission-mode", "default")
         self.assertEqual(rc, 0, err)
@@ -756,9 +777,11 @@ class ConnectUninstall(ConnectBase):
             self.assertEqual(self.install_with(self.runner(), True)[0], 0)
             self.runners[-1].stop_session()
             with mock.patch.object(sm, "_run", side_effect=Runner(table)), mock.patch.object(cm, "is_macos", return_value=True), \
-                    mock.patch.object(cm, "STOP_SETTLE_S", 0.5):
+                    SettleClock():
                 rc, _, err = self.main("uninstall")
             self.assertEqual(rc, 1, table)
+            if table[("launchctl", "print")] == 0:
+                self.assertIn(f"still loaded {L.stop_timeout_s + cm.STOP_SETTLE_MARGIN_S:g} s after the stop (bootout: exit 0)", err)
             self.assertTrue(plist.exists() and cli.config_path().exists(), "kept after an unconfirmed stop")
             self.assertIn(f"Manual recovery: 1. stop the job by hand: launchctl bootout {SERVICE_TARGET}", err)
             self.assertIn(f"3. re-run {cli.COMMAND} uninstall", err)
@@ -776,9 +799,61 @@ class ConnectUninstall(ConnectBase):
             rc, _, err = self.main("uninstall")
             hand = cm.stop_command(L)
         self.assertEqual(rc, 0, err)
-        self.assertNotIn("still active after the stop", err)
+        self.assertNotIn("after the stop", err)
         self.assertFalse(cli.plist_path().exists() or cli.config_path().exists())
         self.assertEqual(bootout(hand.split()), 0, f"the manual recovery runs as shown there: {hand}")
+
+    def test_a_job_that_leaves_within_its_exit_bound_after_the_bootout_is_stopped(self):
+        """launchd gives a booted-out job ExitTimeOut to leave: loaded for 12 s, then gone, is a clean stop."""
+        runner = self.runner()
+        self.assertEqual(self.install_with(runner, True)[0], 0)
+        clock = SettleClock()
+        gone_at = []
+        def probe(cmd):
+            if any(c[1] == "bootout" for c in runner.calls) and not gone_at:
+                gone_at.append(clock.t + 12.0)
+            return NOT_LOADED if gone_at and clock.t >= gone_at[0] else 0
+        runner.table[("launchctl", "print")] = probe
+        with mock.patch.object(sm, "_run", side_effect=runner), mock.patch.object(cm, "is_macos", return_value=True), clock:
+            rc, _, err = self.main("uninstall")
+        self.assertEqual(rc, 0, err)
+        self.assertGreaterEqual(clock.t - clock.start, 12.0)
+        self.assertLess(clock.t - clock.start, L.stop_timeout_s + cm.STOP_SETTLE_MARGIN_S)
+        self.assertFalse(cli.plist_path().exists() or cli.config_path().exists())
+
+    def test_a_probe_that_hangs_or_times_out_keeps_waiting_and_never_passes_the_window(self):
+        """A hung `print` gets only the window's remainder; an unknown answer waits for absent, and the
+        files stay when the window ends on unknown."""
+        window = L.stop_timeout_s + cm.STOP_SETTLE_MARGIN_S
+        for absent_after in (2, None):
+            self.assertEqual(self.install_with(self.runner(), True)[0], 0)
+            self.runners[-1].stop_session()
+            clock, table, probes = SettleClock(), Runner({("launchctl", "bootout"): 0}), []
+            def run(cmd, timeout=30):
+                if cmd[1] == "print" and any(c[1] == "bootout" for c in table.calls):
+                    probes.append(timeout)
+                    if absent_after is not None and len(probes) > absent_after:
+                        table.calls.append(list(cmd))
+                        return subprocess.CompletedProcess(cmd, *NOT_LOADED)
+                    clock.t += timeout                     # hangs for its whole timeout, then could not answer
+                    table.calls.append(list(cmd))
+                    return None
+                return table(cmd, timeout)
+            with mock.patch.object(sm, "_run", side_effect=run), mock.patch.object(cm, "is_macos", return_value=True), clock:
+                rc, _, err = self.main("uninstall")
+            self.assertTrue(all(0 < t <= cm.RUN_TIMEOUT_S for t in probes), probes)
+            self.assertLessEqual(clock.t - clock.start, window + 1e-6, "no probe outlives the window")
+            if absent_after is None:
+                self.assertEqual(rc, 1)
+                self.assertIn(f"state {window:g} s after the stop is unknown (bootout: exit 0)", err)
+                self.assertTrue(cli.plist_path().exists() and cli.config_path().exists(), "kept on unknown")
+                with mock.patch.object(sm, "_run", side_effect=Runner({("launchctl", "bootout"): 3,
+                                                                     ("launchctl", "print"): NOT_LOADED})), \
+                        mock.patch.object(cm, "is_macos", return_value=True):
+                    self.assertEqual(self.main("uninstall")[0], 0)
+            else:
+                self.assertEqual(rc, 0, err)
+                self.assertEqual(len(probes), absent_after + 1, "an unknown probe is waited past, not final")
 
     def test_a_live_holder_refuses_with_the_recovery_steps_verbatim(self):
         runner = self.runner()
