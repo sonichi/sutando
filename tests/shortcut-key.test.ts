@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
-import { shortcutKeyTerm } from '../src/shortcut-key.js';
+import { shortcutKeyTerm, shortcutModifierTerms } from '../src/shortcut-key.js';
 
 const SRC = readFileSync(join(dirname(fileURLToPath(import.meta.url)), '../src/browser-tools.ts'), 'utf8');
 
@@ -33,6 +33,22 @@ describe('shortcut key', () => {
 		for (const key of ['', 'escape', 'f5', 'return ', 'return\ntab', 'tab & space', 'ab', '\n', '\t', '\u202e', 'constructor', 'toString', '__proto__']) {
 			assert.equal(shortcutKeyTerm(key), null, JSON.stringify(key));
 		}
+	});
+
+	it('maps the modifiers it knows, once each', () => {
+		assert.deepEqual(shortcutModifierTerms([]), []);
+		assert.deepEqual(shortcutModifierTerms(['cmd', 'shift']), ['command down', 'shift down']);
+		assert.deepEqual(shortcutModifierTerms(['command', 'control', 'option']), ['command down', 'control down', 'option down']);
+		assert.deepEqual(shortcutModifierTerms(['ctrl', 'alt', 'cmd', 'command']), ['control down', 'option down', 'command down']);
+	});
+
+	it('refuses the whole shortcut when a modifier is not known, so a different shortcut is never pressed', () => {
+		for (const names of [['meta'], ['cmd', 'super'], ['cmd', ''], ['cmd down'], ['constructor'], ['cmd', 'shift}, {x']]) {
+			assert.equal(shortcutModifierTerms(names), null, JSON.stringify(names));
+		}
+		const at = SRC.indexOf('const modifierTerms = shortcutModifierTerms(parts);');
+		const refuse = SRC.indexOf('if (modifierTerms === null) return { error:', at);
+		assert.ok(at > 0 && refuse > at && SRC.indexOf("execFileSync('osascript', ['-e', cmd]", at) > refuse);
 	});
 
 	it('is what the click tool uses, and an unsupported key presses nothing', () => {

@@ -10,3 +10,18 @@ export function shortcutKeyTerm(key: string): string | null {
 	}
 	return Object.hasOwn(NAMED_KEYS, key) ? NAMED_KEYS[key] : null;
 }
+
+const MODIFIERS: Record<string, string> = {
+	cmd: 'command down', command: 'command down', shift: 'shift down',
+	ctrl: 'control down', control: 'control down', alt: 'option down', option: 'option down',
+};
+
+/** The modifiers of a shortcut as AppleScript terms, or null when one of them is not known. */
+export function shortcutModifierTerms(names: string[]): string[] | null {
+	const terms: string[] = [];
+	for (const name of names) {
+		if (!Object.hasOwn(MODIFIERS, name)) return null;
+		if (!terms.includes(MODIFIERS[name])) terms.push(MODIFIERS[name]);
+	}
+	return terms;
+}
