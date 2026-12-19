@@ -92,7 +92,7 @@ class FileAttachTests(unittest.TestCase):
         self.assertEqual(len(posts), 1)
         self.assertIn("[no-send]", (posts[0][2] or {}).get("body", ""),
                       "raw marker preserved so the server suppresses delivery")
-        self.assertTrue(list((self.mod.ARCHIVE_RESULTS_DIR).glob("t1-*.txt")))
+        self.assertTrue(list((self.mod.ARCHIVE_RESULTS_DIR).glob("*/t1-*.txt")))
 
     # 1b — a skip-marker POST that fails must NOT archive: the open lease is
     # only recoverable while the result file survives for the next drain.
@@ -112,7 +112,7 @@ class FileAttachTests(unittest.TestCase):
                     self.mod._post_ready_results(inflight)
                 self.assertTrue((self.mod.RESULTS_DIR / f"{tid}.txt").exists(),
                                 "failed POST must keep the result for retry")
-                self.assertFalse(list((self.mod.ARCHIVE_RESULTS_DIR).glob(f"{tid}-*.txt")),
+                self.assertFalse(list((self.mod.ARCHIVE_RESULTS_DIR).rglob(f"{tid}-*.txt")),
                                  "failed POST must not archive")
                 self.assertIn(tid, inflight, "failed POST must stay in flight")
 
