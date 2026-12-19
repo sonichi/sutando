@@ -376,17 +376,21 @@ def summarize(rows: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
     }
 
 
-def run_suite(workspace: Path, suite: Dict[str, Any], repeat: int,
-              timeout_s: float, poll_s: float, label: str,
-              runtime: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    validate_suite(suite)
-    fingerprints = {
+def suite_case_fingerprints(suite: Dict[str, Any]) -> Dict[str, str]:
+    return {
         case["id"]: "sha256:" + hashlib.sha256(json.dumps(
             {"prompt": case["prompt"], "expect": case.get("expect", {})},
             sort_keys=True, separators=(",", ":"), ensure_ascii=True,
         ).encode("ascii")).hexdigest()
         for case in suite["cases"]
     }
+
+
+def run_suite(workspace: Path, suite: Dict[str, Any], repeat: int,
+              timeout_s: float, poll_s: float, label: str,
+              runtime: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    validate_suite(suite)
+    fingerprints = suite_case_fingerprints(suite)
     run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     rows: List[Dict[str, Any]] = []
     started_at = utc_now()

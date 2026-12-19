@@ -104,6 +104,48 @@ than every semantic equivalence: `json_equals: 1` and `json_equals: 1.0`, or
 `contains: "OK"` and `contains: ["OK"]`, conservatively differ. They do not
 authenticate artifacts or identify the controller's scoring implementation.
 
+## Failure-driven regression suites
+
+Turn a saved run's failures into a focused replay suite for an improvement cycle:
+
+```bash
+python3 scripts/build-regression-suite.py \
+  --suite benchmarks/smoke.json \
+  --run benchmark-runs/baseline \
+  --out benchmark-runs/regressions.json
+```
+
+The builder selects each case that failed at least one repetition, including
+timeouts, once in original suite order. A later passing retry does not erase an
+earlier failure. It preserves the original prompts, expectations and metadata;
+responses from the failed run never become expected answers. The suite keeps
+its original name so the existing `run` and `compare` commands can consume it.
+`regression_source` records the saved run ID, the selection policy and selected
+case fingerprints.
+
+Supply the original suite and a complete schema-1 run with matching case IDs
+and fingerprints, a positive `configuration.repeat`, unique case/repetition
+pairs and consistent outcome counts. Changed prompts or expectations, missing
+repetitions, unsupported result states and legacy runs without fingerprints
+are refused. The builder uses recorded pass/fail grades; fingerprints identify
+case declarations and do not authenticate artifacts or certify the grader.
+
+An all-pass run exits 0 and leaves the output untouched. Input or publication
+errors exit 2. A successful output is published as a complete new file; an
+existing destination is never overwritten. Publication requires filesystem
+hard-link support; choose a destination that provides it if publication is refused.
+The output contains the source
+suite's prompts, assertions and metadata, so retain it privately unless those
+contents are suitable for sharing.
+
+Preparation is offline. Diagnose a failure, make a reviewed improvement, and
+rerun the same regression suite against the baseline and candidate through the
+ordinary benchmark runner. Compare those runs to evaluate the change; suite
+generation itself is not evidence that an agent improved. Comparing the full
+original run with the selected subset still warns `case_set_changed`, because
+aggregate rates describe different populations. Keep a full-suite run as a
+broader regression check when refining a focused failure set.
+
 ## Suite format
 
 Suites are dependency-free JSON. Every case requires `id` and `prompt` and may
