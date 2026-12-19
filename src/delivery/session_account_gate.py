@@ -153,22 +153,39 @@ def fence(pane_pid: int, row: str) -> str:
     return "#{&&:#{==:#{pane_pid},%d},#{!=:%s,0}}" % (int(pane_pid), row_search(row))
 
 
+DIALOG, GONE, UNREAD = "dialog", "gone", "unread"
+
+
+def look(read: Callable[[], Optional[str]]) -> Tuple[str, Optional[Dialog]]:
+    """(DIALOG, the screen), (GONE, None) only for a readable capture showing neither screen, or
+    (UNREAD, None): no capture, an empty one, a failed read, or a screen of KIND it cannot parse."""
+    try:
+        text = read()
+    except Exception:  # noqa: BLE001 - a failed read is never evidence the screen is gone
+        return UNREAD, None
+    if not text or not text.strip():
+        return UNREAD, None
+    d = parse(text)
+    if d is not None:
+        return DIALOG, d
+    return (UNREAD, None) if shown(text) else (GONE, None)
+
+
 def answer(read: Callable[[], Optional[str]], move: Callable[[str], bool], enter: Callable[[str], str],
            email: str, *, sleep: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.monotonic,
            settle_s: float = SETTLE_S, wait_s: float = WAIT_S) -> str:
     """Continue the session on `email` through both screens. `enter(row)` presses Enter only while
-    `row` is drawn ("sent", "not-sent", "unknown"). Returns ANSWERED, NOT_SHOWN, MISMATCH (the screen
-    names another account), UNVERIFIED (no Enter: the selection was not where it must be) or
-    UNCONFIRMED (an Enter may have landed and the screen did not move on as it should)."""
-    done: list = []
-    for _ in range(2):
-        d = parse(read())
-        if d is None:
-            return ANSWERED if done else NOT_SHOWN
+    `row` is drawn ("sent", "not-sent", "unknown"). ANSWERED only once the COPY screen was answered and a
+    readable capture then shows neither screen. Else NOT_SHOWN (none on a readable screen, no key sent),
+    MISMATCH (another account), UNVERIFIED (a readable screen with the selection elsewhere: no Enter) or
+    UNCONFIRMED (a capture could not be read or parsed, or the screen did not move on as it must); either
+    of the last two stops the attempt with no further key."""
+    seen, d = look(read)
+    if seen != DIALOG:
+        return NOT_SHOWN if seen == GONE else UNCONFIRMED
+    while True:
         if not same_email(d.email, email):
             return MISMATCH
-        if d.stage in done:
-            return UNCONFIRMED
         t = target(d)
         if t is None or d.caret is None:
             return UNVERIFIED
@@ -177,23 +194,29 @@ def answer(read: Callable[[], Optional[str]], move: Callable[[str], bool], enter
                 return UNVERIFIED
         if d.caret != t:
             sleep(settle_s)
-        now = parse(read())
-        if (now is None or now.stage != d.stage or now.rows != d.rows or now.caret != t
-                or not same_email(now.email, email)):
+        seen, now = look(read)
+        if seen != DIALOG:
+            return UNCONFIRMED
+        if now.stage != d.stage or now.rows != d.rows or now.caret != t or not same_email(now.email, email):
             return UNVERIFIED
         sent = enter(now.lines[t])
-        if sent == "not-sent":
-            return UNVERIFIED
         if sent != "sent":
-            return UNCONFIRMED
-        done.append(d.stage)
+            return UNVERIFIED if sent == "not-sent" else UNCONFIRMED
         end = clock() + wait_s
         while True:
             sleep(settle_s)
-            nxt = parse(read())
-            if nxt is None or nxt.stage != d.stage or clock() >= end:
+            seen, nxt = look(read)
+            if seen == UNREAD:
+                return UNCONFIRMED
+            if seen == GONE:
+                return ANSWERED if d.stage == COPY else UNCONFIRMED
+            if nxt.stage != d.stage:
                 break
-    return ANSWERED if parse(read()) is None else UNCONFIRMED
+            if clock() >= end:
+                return UNCONFIRMED
+        if not (d.stage == ACCOUNT and nxt.stage == COPY):
+            return UNCONFIRMED
+        d = nxt
 
 
 # ---- the record -----------------------------------------------------------------------------------

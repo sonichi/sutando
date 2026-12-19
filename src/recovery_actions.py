@@ -249,9 +249,18 @@ class Target:
         self.read_pane = read_pane
         self.answer_account = answer_account
 
-    def account_screen(self) -> bool:
-        """The session-account screen is on the pane now, where an Escape exits the CLI."""
-        return self.read_pane is not None and sag.shown(self.read_pane())
+    def escape_refusal(self) -> Optional[str]:
+        """Why no Escape may be sent now: the session-account screen shows (Escape exits the CLI
+        there), or the pane could not be read. None when the pane was read and shows neither."""
+        if self.read_pane is None:
+            return None
+        try:
+            text = self.read_pane()
+        except Exception:  # noqa: BLE001 - unread is never "not shown"
+            text = None
+        if not text or not text.strip():
+            return SCREEN_UNREAD
+        return ACCOUNT_SCREEN if sag.shown(text) else None
 
     def hold_key(self) -> Optional[str]:
         """The seat key core_limit_hold files a seat's hold under (its tmux session)."""
@@ -285,8 +294,9 @@ def _execute(verb: str, arg: Optional[str], req, target: Target, runner: Runner,
             if not target.retry_cmd:
                 why = "This worker's restart is not available here; it continues when the limit resets."
                 return "refused", why, why, {}
-            if target.account_screen():
-                return "refused", ACCOUNT_SCREEN, ACCOUNT_SCREEN, {}
+            why = target.escape_refusal()
+            if why:
+                return "refused", why, why, {}
             core_limit_hold.clear(ws, now, by=RETRY_BY, mirror=False, seat=target.hold_key())
             key = _detached_key(req)
             if target.send_key("Escape"):
@@ -376,8 +386,9 @@ def _execute(verb: str, arg: Optional[str], req, target: Target, runner: Runner,
     if verb == recovery.CONTINUE_ACCOUNT:
         return _continue_account(req, target, now)
     if verb == recovery.ESCAPE_PROMPT:
-        if target.account_screen():
-            return "refused", ACCOUNT_SCREEN, ACCOUNT_SCREEN, {}
+        why = target.escape_refusal()
+        if why:
+            return "refused", why, why, {}
         if not target.send_key("Escape"):
             why = "The terminal did not take the key."
             return "failed", why, why, {}
@@ -388,6 +399,7 @@ def _execute(verb: str, arg: Optional[str], req, target: Target, runner: Runner,
 
 ACCOUNT_SCREEN = ("Its terminal is asking which account the session belongs to, where Escape would close "
                   "Claude Code; nothing was sent. Use Continue on this account on its card.")
+SCREEN_UNREAD = "Its screen could not be read, so no Escape was sent. Try again in a moment."
 ACCOUNT_LINES = {
     sag.NOT_SHOWN: "The account question is no longer on its screen; nothing was sent.",
     sag.MISMATCH: "Its screen now names another account than this card; nothing was sent.",

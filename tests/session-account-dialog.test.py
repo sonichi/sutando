@@ -185,6 +185,33 @@ class FakePane:
         return sag.answer(self.text, self.move, self.enter, email, sleep=lambda s: None, **kw)
 
 
+def _boom():
+    raise OSError("capture failed")
+
+
+BROKEN_COPY = copy_screen().replace("Go Back", "Go Back\n  (something new)")
+FAILED_READS = {"none": lambda: None, "empty": lambda: "  \n", "raises": _boom, "unparseable": lambda: BROKEN_COPY}
+
+
+class FlakyPane(FakePane):
+    """A FakePane whose capture fails once, right after its `after`-th Enter."""
+
+    def __init__(self, after, how, **kw):
+        super().__init__(**kw)
+        self.after, self.how, self.enters, self.failed = after, how, 0, False
+
+    def enter(self, row):
+        got = super().enter(row)
+        self.enters += got == "sent"
+        return got
+
+    def read(self):
+        if self.enters == self.after and not self.failed:
+            self.failed = True
+            return FAILED_READS[self.how]()
+        return self.text()
+
+
 class Engine(unittest.TestCase):
     def test_both_screens_are_answered_by_row_text_and_never_with_escape(self):
         for caret in (0, 1, 2):
@@ -251,6 +278,31 @@ class Engine(unittest.TestCase):
         keys = []
         self.assertEqual(sag.answer(lambda: two, keys.append, keys.append, EMAIL), sag.UNVERIFIED)
         self.assertEqual(keys, [])
+
+    def test_a_capture_that_cannot_be_read_after_either_enter_is_never_success(self):
+        for after, keys in ((1, ["Down", "Down", "Enter"]), (2, ["Down", "Down", "Enter", "Up", "Enter"])):
+            for how in FAILED_READS:
+                pane = FlakyPane(after, how)
+                got = sag.answer(pane.read, pane.move, pane.enter, EMAIL, sleep=lambda s: None)
+                self.assertEqual((got, pane.keys), (sag.UNCONFIRMED, keys), (after, how))
+
+    def test_a_capture_lost_after_the_moves_gets_no_enter(self):
+        pane = FakePane()
+        reads = iter([pane.text()])
+        got = sag.answer(lambda: next(reads, None), pane.move, pane.enter, EMAIL, sleep=lambda s: None)
+        self.assertEqual((got, pane.keys), (sag.UNCONFIRMED, ["Down", "Down"]))
+
+    def test_a_first_screen_that_vanishes_without_the_second_is_not_success(self):
+        pane = FakePane(caret=2)
+        real = pane.enter
+        pane.enter = lambda row: (real(row), setattr(pane, "stage", None))[0]
+        self.assertEqual((pane.answer(), pane.keys), (sag.UNCONFIRMED, ["Enter"]))
+
+    def test_an_unreadable_first_look_sends_nothing(self):
+        for how, read in FAILED_READS.items():
+            keys = []
+            self.assertEqual(sag.answer(read, keys.append, keys.append, EMAIL), sag.UNCONFIRMED, how)
+            self.assertEqual(keys, [])
 
     def test_nothing_on_screen(self):
         self.assertEqual(sag.answer(lambda: IDLE, None, None, EMAIL), sag.NOT_SHOWN)
@@ -345,6 +397,14 @@ class EscapeNeverReachesIt(unittest.TestCase):
         self.assertEqual(self.sent, [])
         got = ra._execute(recovery.ESCAPE_PROMPT, None, None, self.target(IDLE), mock.Mock(), time.time(), [])
         self.assertEqual((got[0], self.sent), ("done", ["Escape"]))
+
+    def test_a_pane_that_cannot_be_read_gets_no_escape(self):
+        for how, read in FAILED_READS.items():
+            t = ra.Target(self.ws, "/tmp/none.sock", "sutando-core", send_key=lambda k: self.sent.append(k) or True,
+                          read_pane=read)
+            got = ra._execute(recovery.ESCAPE_PROMPT, None, None, t, mock.Mock(), time.time(), [])
+            self.assertEqual(got[0], "refused", how)
+        self.assertEqual(self.sent, [])
 
     def test_a_workers_retry_now_sends_no_escape_to_it_and_keeps_its_hold(self):
         import core_limit_hold as clh
@@ -441,9 +501,45 @@ class MonitorHook(unittest.TestCase):
         self.assertEqual((acted, len(self.answers), card["why"]), (False, 1, sag.UNVERIFIED))
         self.assertEqual(memo2["prompt"], account_screen(caret=2))
 
+    def test_an_unreadable_capture_mid_answer_is_unconfirmed_and_the_next_readable_tick_finishes(self):
+        (self.ws / "results").mkdir(exist_ok=True)
+        for after in (1, 2):
+            for how in FAILED_READS:
+                ws = self.ws / f"{after}-{how}"
+                (ws / "results").mkdir(parents=True)
+                pane = FlakyPane(after, how)
+                drive = lambda s, sess, e, p=pane: sag.answer(p.read, p.move, p.enter, e, sleep=lambda x: None)
+                step = lambda memo, prompt, readable=True, w=ws, d=drive: M.account_dialog_step(
+                    memo, w, "x", "/tmp/none.sock", "sutando-core", "", "claude", "blocked-human",
+                    sag.KIND if prompt else None, prompt, True, lookup=self.lookup, answer=d, readable=readable)
+                acted, memo, card = step({}, pane.text())
+                self.assertEqual((acted, card["why"]), (False, sag.UNCONFIRMED), (after, how))
+                sent = list(pane.keys)
+                log = (ws / "logs" / "account-move.log").read_text()
+                self.assertNotIn('"outcome": "answered"', log)
+                self.assertEqual(list((ws / "results").glob("proactive-*")), [], "not told before success")
+                acted, memo, _ = step(memo, None, readable=False)  # an unreadable tick changes nothing
+                self.assertFalse(acted)
+                if after == 1:  # the second screen is up: the next readable tick answers it
+                    acted, memo, card = step(memo, pane.text())
+                    self.assertEqual((acted, card["why"]), (True, sag.ANSWERED), how)
+                    self.assertEqual(pane.keys, sent + ["Up", "Enter"])
+                    self.assertEqual(len(list((ws / "results").glob("proactive-*"))), 1)
+                else:  # past both screens: a readable tick sees neither, and nothing more is sent
+                    self.assertEqual(step(memo, None)[0], False)
+                    self.assertEqual(pane.keys, sent)
+
+    def test_the_same_screen_again_is_not_retried_after_an_unreadable_tick(self):
+        self.outcome = sag.UNCONFIRMED
+        _, memo, _ = self.step()
+        memo = M.account_dialog_step(memo, self.ws, "x", "/tmp/none.sock", "sutando-core", "", "claude", "running",
+                                     None, None, readable=False)[1]
+        self.step(memo, prompt=account_screen(caret=1))
+        self.assertEqual(len(self.answers), 1, "bounded: one try per screen and switch")
+
     def test_other_screens_and_codex_are_left_alone(self):
-        self.assertEqual(self.step(kind="unknown"), (False, {}, None))
-        self.assertEqual(self.step(runtime="codex"), (False, {}, None))
+        self.assertEqual(self.step(kind="unknown"), (False, {"tried": []}, None))
+        self.assertEqual(self.step(runtime="codex"), (False, {"tried": []}, None))
         self.assertEqual(self.lookups, [])
 
     def test_the_lookup_reads_the_injected_skill_script(self):

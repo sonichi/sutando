@@ -343,11 +343,12 @@ def answer_account(socket, session, email):
 
 
 def account_dialog_step(memo, workspace, script, socket, session, seat, runtime, state, kind, prompt,
-                        enabled=True, lookup=None, answer=None, now=None):
+                        enabled=True, lookup=None, answer=None, now=None, readable=True):
     """(answered this tick, memo, what a card for it needs or None). On a settled session-account
-    screen: answer it when the skill expects the account it names; one try per screen and switch."""
+    screen: answer it when the skill expects the account it names; one try per screen and switch.
+    The tries are kept across ticks; an unreadable capture (`readable` False) changes nothing."""
     if kind != sag.KIND or state != "blocked-human" or runtime == "codex":
-        return False, {}, None
+        return False, (memo if not readable else {"tried": list(memo.get("tried", ()))}), None
     if memo.get("prompt") == prompt and memo.get("card"):
         return False, memo, memo["card"]  # this screen was handled: no lookup or key until it changes
     d = sag.parse(prompt)
@@ -1800,7 +1801,7 @@ def main():
         # A session-account screen after a switch this skill made is answered here, before any card.
         account_acted, account_memo, account_card = account_dialog_step(
             account_memo, workspace, a.quota_card_script, a.socket, a.session, a.seat, runtime, state, kind,
-            prompt, a.auto_answer)
+            prompt, a.auto_answer, readable=bool(pane and pane.strip()))
         if account_acted:
             last_answered = {"kind": kind, "key": "continue-account", "at": time.time()}
         # The owner's automatic switch on a usage limit, before any card or hold for it.
