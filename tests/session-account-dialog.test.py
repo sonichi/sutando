@@ -54,19 +54,28 @@ ACCT = {"accountUuid": "uuid-1111", "organizationUuid": "org-1111", "emailAddres
 RULE = "─" * 60
 
 
-def account_screen(email=EMAIL, caret=0, edge="", width=0, row_email=None):
-    rows = ["Exit Claude Code", "Change login", f"Copy to {row_email or email} and continue"]
-    body = ["This session belongs to another account", "", "Started as    another account",
-            f"Logged in as  {email}", ""]
+STARTED = "first@example.com"
+
+
+def account_screen(email=EMAIL, caret=0, edge="", width=0, row_email=None, org=None, four=False,
+                   started="another account"):
+    """The first screen; `four` draws the newer form with its "don't ask again" row, `org` the
+    organisation the CLI shows after the address."""
+    shown = f"{email} ({org})" if org else email
+    rows = ["Exit Claude Code", "Change login", f"Copy to {row_email or shown} and continue"]
+    if four:
+        rows.append(f"Continue, and don't ask again for {started} → {shown}")
+    body = ["This session belongs to another account", "", f"Started as    {started}",
+            f"Logged in as  {shown}", ""]
     body += [("❯ " if i == caret else "  ") + r for i, r in enumerate(rows)]
     body += ["", "Enter to confirm · Esc to exit"]
     pad = (lambda s: s.ljust(width)) if width else (lambda s: s)
     return "\n".join([RULE] + [f"{edge}  {pad(ln)}{(' ' + edge) if edge else ''}" for ln in body])
 
 
-def copy_screen(email=EMAIL, caret=1):
+def copy_screen(email=EMAIL, caret=1, org=None):
     rows = ["Continue", "Go Back"]
-    body = [f"Copy this session to {email}?", "",
+    body = [f"Copy this session to {email}{f' ({org})' if org else ''}?", "",
             "Continuing this conversation in a new account shares its history, including the files that Claude "
             "read, with that", "account.", ""]
     body += [("❯ " if i == caret else "  ") + r for i, r in enumerate(rows)]
@@ -136,6 +145,47 @@ class Recogniser(unittest.TestCase):
         self.assertIsNone(M.auto_answer(sag.KIND), "never answered by the blind allowlist")
         self.assertEqual(M.compose_state(account_screen(), "idle", True)[0], "blocked-human")
 
+    def test_the_four_row_form_with_an_organisation_is_read_and_the_copy_row_found_by_its_text(self):
+        for caret, keys in ((0, ["Down", "Down"]), (1, ["Down"]), (2, []), (3, ["Up"])):
+            d = sag.parse(account_screen(caret=caret, org="Acme Corp", four=True, started=STARTED))
+            self.assertEqual((d.email, d.shown, d.started), (EMAIL, f"{EMAIL} (Acme Corp)", STARTED))
+            self.assertEqual(len(d.rows), 4)
+            self.assertEqual((d.caret, sag.target(d), sag.moves(d)), (caret, 2, keys))
+            self.assertEqual(d.rows[sag.target(d)], f"Copy to {EMAIL} (Acme Corp) and continue")
+        three = sag.parse(account_screen(caret=0, org="Acme Corp"))
+        self.assertEqual((len(three.rows), sag.target(three), three.shown), (3, 2, f"{EMAIL} (Acme Corp)"))
+        c = sag.parse(copy_screen(org="Acme Corp"))
+        self.assertEqual((c.stage, c.email, c.shown, sag.target(c)), (sag.COPY, EMAIL, f"{EMAIL} (Acme Corp)", 0))
+        self.assertTrue(sag.shown(copy_screen(org="Acme Corp")))
+
+    def test_the_dont_ask_again_row_is_recognised_but_never_chosen_unless_the_owner_turns_it_on(self):
+        self.assertFalse(sag.CHOOSE_DONT_ASK_AGAIN)
+        d = sag.parse(account_screen(caret=3, org="Acme Corp", four=True, started=STARTED))
+        self.assertEqual(sag.target(d), 2)
+        with mock.patch.object(sag, "CHOOSE_DONT_ASK_AGAIN", True):
+            self.assertEqual((sag.target(d), sag.ends_dialog(d, 3)), (3, True))
+            self.assertEqual(sag.target(sag.parse(account_screen(org="Acme Corp"))), 2, "only where it is drawn")
+        self.assertFalse(sag.ends_dialog(d, 2))
+
+    def test_the_account_is_compared_on_its_address_and_the_organisation_cannot_stand_in_for_it(self):
+        d = sag.parse(account_screen(email=OTHER, org=f"{EMAIL}"))
+        self.assertEqual(d.email, OTHER)
+        self.assertFalse(sag.same_email(d.email, EMAIL))
+        self.assertIsNone(sag.parse(account_screen(org="Acme", row_email=f"{EMAIL} (Other)")),
+                          "a copy row naming another account is not this screen")
+
+    def test_a_four_row_screen_with_anything_unrecognised_is_not_read(self):
+        base = account_screen(org="Acme Corp", four=True, started=STARTED)
+        cases = {
+            "a fifth row": base.replace("→ ", "→ ").replace("Enter to confirm", "  Something new\n  Enter to confirm", 1),
+            "a reworded fourth row": base.replace("don't ask again", "never ask again"),
+            "a fourth row for another start": base.replace(f"for {STARTED}", "for someone@example.net"),
+            "no started line": base.replace(f"Started as    {STARTED}", ""),
+        }
+        for name, text in cases.items():
+            self.assertIsNone(sag.parse(text), name)
+            self.assertTrue(sag.shown(text), name)
+
     def test_an_account_screen_with_any_other_row_set_is_not_read(self):
         extra = account_screen().replace("  Change login", "  Change login\n  Switch account")
         renamed = account_screen().replace("Change login", "Change your login")
@@ -176,6 +226,14 @@ class Fences(unittest.TestCase):
         self.assertFalse(self.holds(f, account_screen(caret=2).replace("❯ Copy to", "❯  Copy to")))
         self.assertFalse(self.holds(f, copy_screen(caret=0)), "another stage never satisfies it")
 
+    def test_on_the_four_row_form_the_fence_binds_address_organisation_and_row(self):
+        screen = account_screen(caret=2, org="Acme Corp", four=True, started=STARTED)
+        d = sag.parse(screen)
+        f = sag.enter_fence(PANE, d, 2)
+        self.assertTrue(self.holds(f, screen))
+        self.assertFalse(self.holds(f, screen.replace("Acme Corp", "Other Org")), "the organisation is bound too")
+        self.assertFalse(self.holds(f, account_screen(caret=3, org="Acme Corp", four=True, started=STARTED)))
+
     def test_the_move_fence_requires_the_screen_and_its_account_row(self):
         d = sag.parse(account_screen())
         f = sag.screen_fence(PANE, d)
@@ -198,8 +256,9 @@ class FakePane:
     """A pane drawing the screens. A key lands only when the tmux-format evaluator finds the send's
     predicate true at that moment, composed as tmux-pane-keys.sh composes it (its screen guard first)."""
 
-    def __init__(self, stage=sag.ACCOUNT, caret=0, email=EMAIL, stuck=False, inert_enter=False):
-        self.stage, self.caret, self.email = stage, caret, email
+    def __init__(self, stage=sag.ACCOUNT, caret=0, email=EMAIL, stuck=False, inert_enter=False, org=None,
+                 four=False):
+        self.stage, self.caret, self.email, self.org, self.four = stage, caret, email, org, four
         self.stuck, self.inert_enter, self.keys, self.exited = stuck, inert_enter, [], False
         self.pane, self.before_key, self.preds = PANE, None, []
 
@@ -207,9 +266,9 @@ class FakePane:
         if self.exited:
             return "$ "
         if self.stage == sag.ACCOUNT:
-            return account_screen(self.email, self.caret)
+            return account_screen(self.email, self.caret, org=self.org, four=self.four, started=STARTED)
         if self.stage == sag.COPY:
-            return copy_screen(self.email, self.caret)
+            return copy_screen(self.email, self.caret, org=self.org)
         return IDLE
 
     def read(self):
@@ -237,7 +296,7 @@ class FakePane:
             self.exited = self.stage == sag.ACCOUNT
         elif key in ("Up", "Down"):
             if not self.stuck:
-                top = 2 if self.stage == sag.ACCOUNT else 1
+                top = (3 if self.four else 2) if self.stage == sag.ACCOUNT else 1
                 self.caret = max(0, min(self.caret + (1 if key == "Down" else -1), top))
         elif key == "Enter" and not self.inert_enter:
             if self.stage == sag.ACCOUNT:
@@ -245,6 +304,8 @@ class FakePane:
                     self.exited = True
                 elif self.caret == 2:
                     self.stage, self.caret = sag.COPY, 1
+                elif self.caret == 3:
+                    self.stage = None  # "don't ask again": the session continues, no second screen
             elif self.stage == sag.COPY:
                 self.stage = None if self.caret == 0 else sag.ACCOUNT
                 self.caret = 0
@@ -298,6 +359,23 @@ class Engine(unittest.TestCase):
             self.assertIn("#{==:#{pane_current_command},claude}", pred)
         self.assertIn("Logged in as  user@example\\.com", pane.preds[0])
         self.assertIn("Copy this session to user@example\\.com\\?", pane.preds[-1])
+
+    def test_the_four_row_form_with_an_organisation_is_answered_through_the_copy_row(self):
+        for caret in (0, 1, 2, 3):
+            pane = FakePane(caret=caret, org="Acme Corp", four=True)
+            self.assertEqual(pane.answer(), sag.ANSWERED, caret)
+            moves = ["Down"] * (2 - caret) if caret <= 2 else ["Up"]
+            self.assertEqual(pane.keys, moves + ["Enter", "Up", "Enter"], caret)
+            self.assertNotIn("Escape", pane.keys)
+        self.assertIn("Copy to user@example\\.com \\(Acme Corp\\) and continue", pane.preds[-3])
+        self.assertIn("Copy this session to user@example\\.com \\(Acme Corp\\)\\?", pane.preds[-1])
+
+    def test_with_dont_ask_again_turned_on_its_row_cannot_be_fenced_exactly_so_nothing_is_pressed(self):
+        # Its comma cannot be carried in a tmux format exactly: the answer refuses rather than loosen.
+        pane = FakePane(caret=3, org="Acme Corp", four=True)
+        with mock.patch.object(sag, "CHOOSE_DONT_ASK_AGAIN", True):
+            self.assertEqual(pane.answer(), sag.UNVERIFIED)
+        self.assertEqual((pane.keys, pane.stage), ([], sag.ACCOUNT))
 
     def test_the_second_screen_alone_is_answered(self):
         pane = FakePane(stage=sag.COPY, caret=1)

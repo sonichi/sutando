@@ -15,7 +15,7 @@ import re
 # Claude Code's "This session belongs to another account" screens, as a title alone on its row (POSIX
 # ERE, the tmux server's #{C/r:} matcher). Escape there exits the CLI; Enter answers it.
 ACCOUNT_SCREEN_TITLES = (r"^[^A-Za-z0-9]*This session belongs to another account[^A-Za-z0-9]*$",
-                         r"^[^A-Za-z0-9]*Copy this session to [^ ]+@[^ ]+\?[^A-Za-z0-9]*$")
+                         r"^[^A-Za-z0-9]*Copy this session to [^ ]+@[^ ]+( \([^)]*\))?\?[^A-Za-z0-9]*$")
 ACCOUNT_SCREEN_SHOWN = "#{||:%s}" % ",".join("#{!=:#{C/r:%s},0}" % t for t in ACCOUNT_SCREEN_TITLES)
 
 # Keys that move or edit and never confirm or cancel; any other key name is guarded.

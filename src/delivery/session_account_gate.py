@@ -45,11 +45,16 @@ _EDGES = " \t│┃║|╭╮╰╯─━"
 _MARKS = ("❯", "›")
 _HINT = re.compile(r"Enter to confirm", re.I)
 _ACCOUNT_TITLE = re.compile(ACCOUNT_SCREEN_TITLES[0])
-_COPY_TITLE = re.compile(r"^[^A-Za-z0-9]*Copy this session to (\S+@[^\s?]+)\?[^A-Za-z0-9]*$")
-_LOGGED_IN = re.compile(r"^Logged in as\s+(\S+@\S+)$")
+# The account as the screen shows it: the address, then the organisation in parentheses when it has one.
+_COPY_TITLE = re.compile(r"^[^A-Za-z0-9]*Copy this session to ((\S+@[^\s?]+)(?: \([^)]*\))?)\?[^A-Za-z0-9]*$")
+_LOGGED_IN = re.compile(r"^Logged in as\s+((\S+@\S+)(?: \([^)]*\))?)$")
+_STARTED_AS = re.compile(r"^Started as\s+(\S.*)$")
 _EMAIL = re.compile(r"[^\s@]{1,64}@[^\s@]{1,190}")
 COPY_ROWS = ("Continue", "Go Back")
 CONTINUE = "Continue"
+# The first screen's optional fourth row skips this question for good. Recognised so the screen parses;
+# chosen only once the owner decides it should be (off: the session is copied, the question kept).
+CHOOSE_DONT_ASK_AGAIN = False
 
 ANSWERED, NOT_SHOWN, MISMATCH = "answered", "not-shown", "other-account"
 UNVERIFIED, UNCONFIRMED = "unverified", "unconfirmed"
@@ -77,6 +82,8 @@ class Dialog:
     lines: Tuple[str, ...]
     title: str = ""
     account: str = ""
+    shown: str = ""     # the account as drawn: address, and "(organisation)" when the screen gives one
+    started: str = ""   # ACCOUNT: the "Started as" text, when drawn
 
 
 def _clean(line: str) -> str:
@@ -96,12 +103,18 @@ def same_email(a: Optional[str], b: Optional[str]) -> bool:
     return bool(a) and a.lower() == b.lower()
 
 
-def target_label(stage: str, email: str) -> str:
-    return f"Copy to {email} and continue" if stage == ACCOUNT else CONTINUE
+def copy_label(shown: str) -> str:
+    return f"Copy to {shown} and continue"
 
 
-def account_rows(email: str) -> Tuple[str, ...]:
-    return ("Exit Claude Code", "Change login", f"Copy to {email} and continue")
+def dont_ask_label(started: str, shown: str) -> str:
+    return f"Continue, and don't ask again for {started} → {shown}"
+
+
+def account_rows(shown: str, started: str = "") -> Tuple[Tuple[str, ...], ...]:
+    """The row sets the first screen is known to draw: three rows, or four with "don't ask again"."""
+    base = ("Exit Claude Code", "Change login", copy_label(shown))
+    return (base, base + (dont_ask_label(started, shown),)) if started else (base,)
 
 
 def parse(text: Optional[str]) -> Optional[Dialog]:
@@ -117,29 +130,34 @@ def parse(text: Optional[str]) -> Optional[Dialog]:
     if hint is None:
         return None
     copy = _COPY_TITLE.search(lines[top])
-    account = ""
+    account = started = ""
     if copy:
-        stage, email, body = COPY, copy.group(1), lines[top + 1:hint]
+        stage, shown_as, email, body = COPY, copy.group(1), copy.group(2), lines[top + 1:hint]
     else:
         found = [(k, _LOGGED_IN.match(_clean(lines[k]))) for k in range(top + 1, hint)]
         found = [(k, m) for k, m in found if m]
         if len(found) != 1:
             return None
         k, m = found[0]
-        stage, email, body, account = ACCOUNT, m.group(1), lines[k + 1:hint], lines[k]
+        stage, shown_as, email, body, account = ACCOUNT, m.group(1), m.group(2), lines[k + 1:hint], lines[k]
+        began = [_STARTED_AS.match(_clean(ln)) for ln in lines[top + 1:k]]
+        began = [b.group(1).strip() for b in began if b]
+        started = began[0] if len(began) == 1 else ""
     if not _EMAIL.fullmatch(email):
         return None
     rows = [(i, *_row(ln)) for i, ln in enumerate(body) if _clean(ln)]
-    known = COPY_ROWS if stage == COPY else account_rows(email)
-    # COPY's rows are the block under its body text; ACCOUNT's are every row under "Logged in as".
-    rows = rows[-len(known):] if stage == COPY else rows
-    if sorted(r[2] for r in rows) != sorted(known):
+    if stage == COPY:
+        # COPY's rows are the block under its body text.
+        rows = rows[-len(COPY_ROWS):]
+        if sorted(r[2] for r in rows) != sorted(COPY_ROWS):
+            return None
+    elif sorted(r[2] for r in rows) not in [sorted(known) for known in account_rows(shown_as, started)]:
         return None
     if any(b[0] - a[0] != 1 for a, b in zip(rows, rows[1:])):
         return None
     marked = [n for n, r in enumerate(rows) if r[1]]
     return Dialog(stage, email, tuple(r[2] for r in rows), marked[0] if len(marked) == 1 else None,
-                  tuple(body[r[0]] for r in rows), lines[top], account)
+                  tuple(body[r[0]] for r in rows), lines[top], account, shown_as, started)
 
 
 def shown(text: Optional[str]) -> bool:
@@ -147,8 +165,22 @@ def shown(text: Optional[str]) -> bool:
     return bool(SIGNATURE.search(_SGR.sub("", text or "")))
 
 
+def target_label(d: Dialog) -> str:
+    """The row the answer chooses: COPY's Continue; on ACCOUNT the copy row, or "don't ask again" only
+    when CHOOSE_DONT_ASK_AGAIN is on and the screen draws it."""
+    if d.stage == COPY:
+        return CONTINUE
+    skip = dont_ask_label(d.started, d.shown) if d.started else None
+    return skip if CHOOSE_DONT_ASK_AGAIN and skip in d.rows else copy_label(d.shown)
+
+
+def ends_dialog(d: Dialog, t: int) -> bool:
+    """Whether choosing row `t` closes the dialog (COPY's Continue, or "don't ask again"), not opening COPY."""
+    return d.stage == COPY or (bool(d.started) and d.rows[t] == dont_ask_label(d.started, d.shown))
+
+
 def target(d: Dialog) -> Optional[int]:
-    want = target_label(d.stage, d.email)
+    want = target_label(d)
     hits = [i for i, r in enumerate(d.rows) if r == want]
     return hits[0] if len(hits) == 1 else None
 
@@ -266,7 +298,7 @@ def answer(read: Callable[[], Optional[Capture]], send: Callable[[Pane, str, str
             if seen == UNREAD or pane != origin:
                 return UNCONFIRMED
             if seen == GONE:
-                return ANSWERED if d.stage == COPY else UNCONFIRMED
+                return ANSWERED if ends_dialog(d, t) else UNCONFIRMED
             if nxt.stage != d.stage:
                 break
             if clock() >= end:

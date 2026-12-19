@@ -205,37 +205,84 @@ class AccountScreenOnRealTmux(unittest.TestCase):
              "│ Enter to confirm · Esc to exit                     │",
              "╰────────────────────────────────────────────────────╯"]
 
+    @staticmethod
+    def four_rows(caret):
+        """The newer first screen, as the CLI draws it: four rows, the account with its organisation."""
+        rows = ["Exit Claude Code", "Change login", "Copy to b.c@example.com (Example Org) and continue",
+                "Continue, and don't ask again for a@example.com → b.c@example.com (Example Org)"]
+        return (["  This session belongs to another account", "", "  Started as    a@example.com",
+                 "  Logged in as  b.c@example.com (Example Org)", ""]
+                + [("  ❯ " if i == caret else "    ") + r for i, r in enumerate(rows)]
+                + ["", "", "  Enter to confirm · Esc to exit"])
+
     def setUp(self):
         self.dir = tempfile.mkdtemp(prefix="pk", dir="/tmp")
         self.sock = os.path.join(self.dir, "s")
-        self.log = Path(self.dir) / "bytes"
-        self.log.write_bytes(b"")
+        self.logs = {}
+        self.log = self.new_log("core")
+
+    def new_log(self, name):
+        self.logs[name] = Path(self.dir) / f"bytes-{name}"
+        self.logs[name].write_bytes(b"")
+        return self.logs[name]
 
     def tearDown(self):
         subprocess.run(["tmux", "-S", self.sock, "kill-server"], capture_output=True)
         shutil.rmtree(self.dir, ignore_errors=True)
 
-    def start(self, rows):
+    def start(self, rows, name="core"):
         script = Path(self.dir) / "recorder.py"
         script.write_text(RECORDER)
-        cmd = " ".join(shlex.quote(a) for a in [sys.executable, str(script), str(self.log), *rows])
-        subprocess.run(["tmux", "-u", "-f", os.devnull, "-S", self.sock, "new-session", "-d", "-s", "core",
-                        "-x", "100", "-y", "20", cmd], check=True, timeout=10)
+        log = self.logs.get(name) or self.new_log(name)
+        cmd = " ".join(shlex.quote(a) for a in [sys.executable, str(script), str(log), *rows])
+        subprocess.run(["tmux", "-u", "-f", os.devnull, "-S", self.sock, "new-session", "-d", "-s", name,
+                        "-x", "120", "-y", "24", cmd], check=True, timeout=10)
         deadline = time.monotonic() + 5
         marker = next(r for r in rows if any(c.isalpha() for c in r)).strip("│ ")
-        while marker not in self.capture() and time.monotonic() < deadline:
+        while marker not in self.capture(name) and time.monotonic() < deadline:
             time.sleep(0.05)
         time.sleep(0.3)  # the recorder switches its terminal to raw mode after drawing
 
     def tmux(self, *args):
         return subprocess.run(["tmux", "-S", self.sock, *args], capture_output=True, text=True, timeout=10)
 
-    def capture(self):
-        return self.tmux("capture-pane", "-p", "-t", "=core:0").stdout
+    def capture(self, name="core"):
+        return self.tmux("capture-pane", "-p", "-t", f"={name}:0").stdout
 
-    def received(self):
+    def received(self, name="core"):
         time.sleep(0.3)
-        return self.log.read_bytes()
+        return self.logs[name].read_bytes()
+
+    def identified(self, name):
+        sys.path.insert(0, str(REPO / "src"))
+        from delivery import session_account_gate as sag
+        ident = self.tmux("display-message", "-p", "-t", f"={name}:0",
+                          "#{pane_id} #{pane_pid} #{pane_current_command}").stdout.split()
+        return sag, sag.Pane(ident[0], int(ident[1]), ident[2]), sag.parse(self.capture(name))
+
+    def test_the_four_row_form_is_withheld_from_and_answered_only_on_its_copy_row(self):
+        self.start(self.four_rows(2), "copy")
+        self.start(self.four_rows(0), "exit")
+        for key in ("Escape", "escape", "^[", "Enter", "^M", "C-m"):
+            self.assertEqual(run("-S", self.sock, "-t", "=copy:0", "--", key).returncode, tmux_pane_keys.WITHHELD, key)
+        sag, pane, d = self.identified("copy")
+        self.assertIsNotNone(d, self.capture("copy"))
+        self.assertEqual((len(d.rows), d.caret, sag.target(d), d.shown),
+                         (4, 2, 2, "b.c@example.com (Example Org)"))
+        bound = sag.enter_fence(pane, d, 2)
+        _, other, d_exit = self.identified("exit")
+        self.assertEqual((d_exit.caret, sag.moves(d_exit)), (0, ["Down", "Down"]))
+        # The Enter bound to the copy row, sent to a pane whose selection is still on Exit, is withheld.
+        moved = sag.enter_fence(other, d, 2)
+        r = subprocess.run(tmux_pane_keys.fence_keys_argv(self.sock, other.pane_id, moved, "Enter",
+                                                          account_answer=True), capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, tmux_pane_keys.WITHHELD, r.stderr)
+        down = tmux_pane_keys.fence_keys_argv(self.sock, other.pane_id, sag.screen_fence(other, d_exit), "Down")
+        self.assertEqual(subprocess.run(down, capture_output=True, text=True, timeout=30).returncode, 0)
+        r = subprocess.run(tmux_pane_keys.fence_keys_argv(self.sock, pane.pane_id, bound, "Enter", account_answer=True),
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual((self.received("copy"), self.received("exit")), (b"\r", b"\x1b[B"))
 
     def test_no_spelling_of_a_confirm_or_cancel_key_reaches_the_title(self):
         self.start(self.ROWS)
