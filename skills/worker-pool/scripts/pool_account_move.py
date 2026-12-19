@@ -77,8 +77,7 @@ FALLBACK_WHY = ("A stored sign-in file stops sessions picking up the new account
                 "they restart instead.")
 BUSY, BACKGROUND, DIALOG, UNREAD = "busy", "background", "dialog", "unread"
 WAITING = (BUSY, BACKGROUND, DIALOG, UNREAD)
-# Claude Code's footer counts of work it runs beside the turn ("· 3 shells, 2 monitors", "← 2 agents").
-_BACKGROUND = re.compile(r"\b(\d+)\s+(background tasks?|local agents?|agents?|shells?|monitors?)\b")
+_BACKGROUND = sup.BACKGROUND_COUNT
 
 
 def background_work(plain: str, own_watcher: bool = False) -> str:
@@ -383,7 +382,7 @@ def unsafe(text: str, *, workspace=None, socket=None, session=None, watcher=None
         kind = sup.classify_pane_text(text, "claude", workspace=workspace, socket=socket, session=session)
         if kind == ps.PANE_WORKING or sup.cw.frame_working(plain):
             return BUSY, ""
-        if kind != ps.PANE_IDLE:
+        if kind not in (ps.PANE_IDLE, ps.PANE_BACKGROUND):
             return DIALOG, ""
     own = watcher() if watcher is not None and _monitors(plain) else False
     bg = background_work(plain, own_watcher=own is True)

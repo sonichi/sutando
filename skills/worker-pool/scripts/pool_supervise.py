@@ -207,24 +207,91 @@ def retire_spent_sentinels(workspace, worker_id, now: float,
     return sorted(n for t in got["archived"] for n in old[t])
 
 
+# Claude Code's footer counts of work it runs beside the turn ("· 3 shells, 2 monitors", "← 2 agents").
+BACKGROUND_COUNT = re.compile(r"\b(\d+)\s+(background tasks?|local agents?|agents?|shells?|monitors?)\b")
+# Claude Code's footer row for a background agent still running: a clock before its tokens, or a
+# workflow's unfinished bar, or a bar before its tokens ("◯ general-purpose  … 37m 31s · ↓ 159.5k tokens").
+BACKGROUND_AGENT_ROW = re.compile(r"^\s*◯ \S.*(?:▱|[▰▱]\s+[↓↑]|\d+[ms](?: \d+s)? · [↓↑])", re.MULTILINE)
+# An elapsed clock ("37m 31s", "52m38s"), never a count's unit ("1.3m tokens").
+DURATION = re.compile(r"(?<![\d.])\d+[hms]")
+# A clock in h:mm or mm:ss form ("1:02", "12:04:09"), which DURATION does not read.
+CLOCK = re.compile(r"(?<![\d.:])\d{1,2}(?::\d{2}){1,2}(?![\d:])")
 # The claude-observer band just over the composer, drawn at column 0 ("Sutando: compacting      [-]").
 SESSION_STATUS_ROW = re.compile(r"^Sutando: (?P<state>[a-z][a-z ]{0,40}?)\s+\[[-+]\]$")
 # The band's labels for a running turn; "starting" precedes a seat's first turn.
 _RUNNING_STATE = re.compile(r"(?:thinking|using a tool|compacting)$")
 
 
+def _prompt_row(lines: list[str], adapter) -> int | None:
+    glyphs = (adapter.glyph, *adapter.alternate_glyphs)
+    return max((i for i, ln in enumerate(lines) if ln.lstrip().startswith(glyphs)), default=None)
+
+
 def session_running(plain: str, adapter) -> bool:
     """The band over the composer names a running turn, which can show with no spinner row (a
     compaction). Only the band's own row counts, never transcript text above it."""
     lines = plain.splitlines()
-    glyphs = (adapter.glyph, *adapter.alternate_glyphs)
-    at = max((i for i, ln in enumerate(lines) if ln.lstrip().startswith(glyphs)), default=None)
+    at = _prompt_row(lines, adapter)
     for ln in reversed(lines[max(0, at - 4):at] if at is not None else []):
         row = ln.rstrip()
         if row and not row.startswith("─"):
             m = SESSION_STATUS_ROW.match(row)
             return bool(m and _RUNNING_STATE.match(m["state"]))
     return False
+
+
+# The row Claude Code draws under the composer: the permission mode, or a notice in its place.
+MODE_ROW = re.compile(r"^\s*(?:⏵⏵|⏸)\s")
+
+
+def composer_box(lines: list[str], at: int) -> tuple[bool, int | None]:
+    """Whether the composer's top rule sits over prompt row `at`, and its closing rule's row (None when off
+    screen). The closing rule spans the box from column 0 like the top one; a draft wraps inside the
+    narrower box, so no draft row does."""
+    above = next((i for i in range(at - 1, -1, -1) if lines[i].strip()), None)
+    top = "" if above is None else lines[above].rstrip()
+    if not top[:1].strip() or not pane_gate.BORDER_LINE.match(top[0]):
+        return False, None
+    return True, next((i for i in range(at + 1, len(lines))
+                       if lines[i][:1].strip() and pane_gate.BORDER_LINE.match(lines[i])
+                       and len(lines[i].rstrip()) == len(top)), None)
+
+
+def footer_row(lines: list[str], at: int) -> int | None:
+    """Claude Code's mode row under the composer whose prompt row is `at`: the last mode row past the
+    box's closing rule, else its last idle-footer row; the one row that counts the shells and agents
+    beside the turn. None when either border or the row is off screen."""
+    _, closing = composer_box(lines, at)
+    if closing is None:
+        return None
+    rows = range(closing + 1, len(lines))
+    mode = max((i for i in rows if MODE_ROW.match(lines[i])), default=None)
+    return mode if mode is not None else max(
+        (i for i in rows if pane_gate.CLAUDE_IDLE.search(lines[i])), default=None)
+
+
+def _background(plain: str, adapter) -> tuple[list[str], list[str]]:
+    """What the footer lists beside the turn: its counts of shells and agents (monitors left out: one
+    can be the seat's own task watcher) and the `◯` agent rows under it."""
+    lines = plain.splitlines()
+    at = _prompt_row(lines, adapter)
+    foot = None if at is None else footer_row(lines, at)
+    if foot is None:
+        # Unconfirmed rows under a visible top rule may be a draft's; else an agent row (anywhere, with no
+        # prompt row) still counts, and the background card's hour bounds what a mistaken one can hide.
+        if at is not None and composer_box(lines, at)[0]:
+            return [], []
+        return [], [ln for ln in (lines if at is None else lines[at + 1:]) if BACKGROUND_AGENT_ROW.search(ln)]
+    counts = [f"{n} {what}" for n, what in BACKGROUND_COUNT.findall(lines[foot])
+              if int(n) > 0 and not what.startswith("monitor")]
+    return counts, [ln for ln in lines[foot + 1:] if BACKGROUND_AGENT_ROW.search(ln)]
+
+
+def running_beside_prompt(plain: str, adapter) -> str:
+    """The background agents or shells Claude Code's footer lists as still running ("1 shell",
+    "an agent"), "" for none."""
+    counts, agents = _background(plain, adapter)
+    return ", ".join(counts or (["an agent"] if agents else []))
 
 
 def classify_pane_text(text: str | None, runtime: str = "claude", *, workspace=None,
@@ -254,6 +321,8 @@ def classify_pane_text(text: str | None, runtime: str = "claude", *, workspace=N
         # Only Claude Code draws the band (a plugin's), so only its panes are read for one.
         if adapter is pane_gate.CLAUDE and session_running(plain, adapter):
             return ps.PANE_WORKING
+        if running_beside_prompt(plain, adapter):
+            return ps.PANE_BACKGROUND
         return ps.PANE_IDLE
     return ps.PANE_UNKNOWN
 
@@ -276,7 +345,7 @@ def observe_pane(workspace, worker_id, runtime: str = "claude", *,
     kind = classify_pane_text(text, runtime, workspace=workspace, socket=socket, session=name)
     if kind in (ps.PANE_ABNORMAL, ps.PANE_UNKNOWN):
         pane_gate.save_frame(workspace, name, kind, text)
-    return kind, frame_id(text), (pl.reset(plain_text(text), time.time() if now is None else now)
+    return kind, frame_id(text, kind, runtime), (pl.reset(plain_text(text), time.time() if now is None else now)
                                   if kind == ps.PANE_LIMIT else None)
 
 
@@ -284,10 +353,16 @@ def plain_text(text: str) -> str:
     return pane_gate.SGR_STRIP.sub("", text)
 
 
-def frame_id(text: str) -> str:
+def frame_id(text: str, kind: str | None = None, runtime: str = "claude") -> str:
     """"raw:progress": the raw frame proves a frozen turn, the progress half a waiting one.
-    Read without SGR: an -e capture's colour changes are not progress, so they must not reset it."""
+    Read without SGR: an -e capture's colour changes are not progress, so they must not reset it.
+    A background pane is identified by its background rows alone, clocks left out: a transcript,
+    usage or mode row changing elsewhere on the pane is not that work moving."""
     plain = pane_gate.SGR_STRIP.sub("", text)
+    if kind == ps.PANE_BACKGROUND:
+        counts, agents = _background(plain, pane_gate.ADAPTERS.get(runtime, pane_gate.CLAUDE))
+        rows = "\n".join(counts + [CLOCK.sub("#", DURATION.sub("#", ln.strip())) for ln in agents])
+        return f"background-{cw.raw_state_id(rows)}"
     return f"{cw.raw_state_id(plain)}:{pane_gate.progress_id(plain)}"
 
 
