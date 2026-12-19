@@ -18,12 +18,14 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "skills" / "account-switch" / "scripts" / "account_card.py"
 _spec = importlib.util.spec_from_file_location("account_card_seal_python", SCRIPT)
 card = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(card)
+from ag2_sparrow import card_seal  # noqa: E402  (account_card put the package on the path)
 
 
 def _runnable(folder: Path, name: str, body: str) -> str:
@@ -55,8 +57,79 @@ class SealPython(unittest.TestCase):
         self.assertIsNone(card.seal_python({}, "/opt/homebrew/bin/python3", lambda: False))
 
     def test_the_default_check_asks_card_seal(self):
-        # This test's own Python: the answer is whatever card_seal finds here, and never an error.
-        self.assertIn(card.seal_python({}, sys.executable), (None,))
+        env = {"SUTANDO_PY": self.engine_py}
+        with mock.patch.object(card_seal, "_bundled_crypto", side_effect=ImportError("none")):
+            self.assertEqual(card.seal_python(env, "/opt/homebrew/bin/python3"), self.engine_py)
+        with mock.patch.object(card_seal, "_bundled_crypto", return_value=None):
+            self.assertIsNone(card.seal_python(env, "/opt/homebrew/bin/python3"))
+
+
+class BundledFolder(unittest.TestCase):
+    """card_seal._bundled_crypto: installed first, else the app's folder last on the path, and a folder that does
+    not load in this Python leaves the path and the modules as they were."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.path = list(sys.path)
+        self.addCleanup(lambda: sys.path.__setitem__(slice(None), self.path))
+
+    def folder(self, name: str) -> str:
+        d = self.tmp / name
+        (d / "cryptography").mkdir(parents=True)
+        return str(d)
+
+    def test_installed_is_used_and_nothing_is_added(self):
+        card_seal._bundled_crypto(load=lambda: None, dirs=[self.folder("app")])
+        self.assertEqual(sys.path, self.path)
+
+    def test_the_first_folder_that_loads_is_put_last(self):
+        bad, good = self.folder("other-python"), self.folder("app")
+        missing = str(self.tmp / "absent")
+
+        def load():
+            if good not in sys.path:
+                sys.modules["cryptography.half_loaded_by_test"] = object()
+                raise ImportError("not here")
+
+        card_seal._bundled_crypto(load=load, dirs=[missing, bad, good])
+        self.assertEqual(sys.path[-1], good)
+        self.assertNotIn(bad, sys.path)
+        self.assertNotIn(missing, sys.path)
+        sys.modules.pop("cryptography.half_loaded_by_test", None)
+
+    def test_none_loads_the_error_is_raised_and_only_what_it_loaded_goes(self):
+        sys.modules["cryptography.kept_by_test"] = kept = object()
+        self.addCleanup(lambda: sys.modules.pop("cryptography.kept_by_test", None))
+
+        folder = self.folder("a")
+
+        def load():
+            if folder in sys.path:
+                sys.modules["cryptography.half_loaded_by_test"] = object()
+            raise ImportError("wrong build")
+
+        with self.assertRaisesRegex(ImportError, "wrong build"):
+            card_seal._bundled_crypto(load=load, dirs=[folder])
+        self.assertEqual(sys.path, self.path)
+        self.assertNotIn("cryptography.half_loaded_by_test", sys.modules)
+        self.assertIs(sys.modules["cryptography.kept_by_test"], kept)
+
+    def test_a_folder_already_on_the_path_is_not_added_twice(self):
+        d = self.folder("app")
+        sys.path.append(d)
+        with self.assertRaises(ImportError):
+            card_seal._bundled_crypto(load=self.fail_load, dirs=[d])
+        self.assertEqual(sys.path.count(d), 1)
+
+    @staticmethod
+    def fail_load():
+        raise ImportError("no")
+
+    def test_the_folders_looked_at_skip_an_empty_prefix(self):
+        with mock.patch.object(card_seal.sys, "prefix", ""), \
+                mock.patch.object(card_seal.sys, "base_prefix", "/app/engine/runtime/python"), \
+                mock.patch.object(card_seal.sys, "executable", "/app/engine/runtime/python/bin/python3"):
+            self.assertEqual(card_seal._bundled_crypto_dirs(), ["/app/engine/runtime/sparrow-crypto"])
 
     def test_the_script_without_cryptography_reruns_under_sutando_py_with_its_arguments(self):
         out = self.tmp / "argv"

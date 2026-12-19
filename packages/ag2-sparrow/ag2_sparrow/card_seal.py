@@ -46,9 +46,8 @@ def binding(card_id: str, action: str) -> bytes:
     return ("%s\n%s" % (card_id, action)).encode("utf-8")
 
 
-# The folder of `cryptography` (with cffi and pycparser) the desktop app ships for its engine's Python,
-# beside it in engine/runtime (ag2space-cinny-desktop engine/fetch-python-deps.sh). The app copies it into
-# the agents' venv, but a self-run core runs its card scripts with the engine's Python, which has none.
+# The desktop app's `cryptography` for its engine's Python, beside it in engine/runtime (fetch-python-deps.sh);
+# a self-run core runs its card scripts with that Python, which has none installed.
 BUNDLED_CRYPTO = "sparrow-crypto"
 
 
@@ -66,27 +65,35 @@ def _bundled_crypto_dirs() -> list:
     return out
 
 
-def _bundled_crypto() -> None:
+def _load_crypto() -> None:
+    from cryptography.hazmat.primitives.asymmetric import ec  # noqa: F401
+
+
+def _bundled_crypto(load=None, dirs=None) -> None:
     """Make `cryptography` importable: as installed, else from the desktop app's folder beside this
     interpreter. The folder is put last on the path, so it never shadows an installed copy, and taken off
-    again when it does not load here (another Python's build). Raises ImportError when there is none."""
+    again, with what it half-loaded, when it does not load here (another Python's build). Raises
+    ImportError when there is none."""
+    load = _load_crypto if load is None else load
     try:
-        import cryptography  # noqa: F401
+        load()
         return
     except ImportError as missing:
         error = missing
-    for d in _bundled_crypto_dirs():
+    for d in _bundled_crypto_dirs() if dirs is None else dirs:
         if not os.path.isdir(os.path.join(d, "cryptography")) or d in sys.path:
             continue
+        before = set(sys.modules)
         sys.path.append(d)
         try:
-            from cryptography.hazmat.primitives.asymmetric import ec  # noqa: F401
+            load()
             return
         except ImportError as e:
             error = e
             sys.path.remove(d)
-            for name in [m for m in sys.modules if m == "cryptography" or m.startswith("cryptography.")]:
-                del sys.modules[name]
+            for name in set(sys.modules) - before:
+                if name == "cryptography" or name.startswith("cryptography."):
+                    del sys.modules[name]
     raise error
 
 
