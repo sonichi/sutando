@@ -15,6 +15,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src" / "runtime-api"))
@@ -72,6 +73,40 @@ class PushModeTests(unittest.IsolatedAsyncioTestCase):
         # second pass: nothing new → no re-push of a seen result
         await self.srv._emit_new_results(self.tv, seen)
         self.assertEqual(len(good.frames), 1)
+
+    async def test_replacement_after_enumeration_is_streamed_once_with_its_own_timestamp(self):
+        writer = _FakeWriter()
+        self.srv._subscribers = {writer}
+        seen = set()
+        pending = self.results / "task-rtapi-pending.txt"
+        sibling = self.results / "task-rtapi-sibling.txt"
+        staged = self.results / ".staged"
+        first, second, third = 1_700_000_001, 1_700_000_002, 1_700_000_003
+        for path, body, timestamp in ((pending, "", first), (sibling, "sibling", second),
+                                      (staged, "replacement", third)):
+            path.write_text(body)
+            os.utime(path, (timestamp, timestamp))
+        enumerate_results = self.tv._result_files
+
+        def enumerate_then_publish():
+            files = enumerate_results()
+            staged.replace(pending)
+            return files
+
+        with patch.object(self.tv, "_result_files", side_effect=enumerate_then_publish):
+            await self.srv._emit_new_results(self.tv, seen)
+        self.assertEqual([json.loads(frame)["params"] for frame in writer.frames], [
+            {"taskId": sibling.stem, "result": "sibling", "ts": second},
+        ])
+        self.assertEqual(seen, {sibling.name})
+
+        await self.srv._emit_new_results(self.tv, seen)
+        await self.srv._emit_new_results(self.tv, seen)
+        self.assertEqual([json.loads(frame)["params"] for frame in writer.frames], [
+            {"taskId": sibling.stem, "result": "sibling", "ts": second},
+            {"taskId": pending.stem, "result": "replacement", "ts": third},
+        ])
+        self.assertEqual(seen, {sibling.name, pending.name})
 
     async def test_boot_seed_skips_unready_and_still_suppresses_complete(self):
         # Exercises the REAL seeding inside _results_watcher, not a hand-copy:
