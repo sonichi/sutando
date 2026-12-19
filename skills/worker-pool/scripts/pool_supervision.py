@@ -119,6 +119,8 @@ class WorkerEvidence:
     # The kind this tick's wedge reads as; `wedge_escalated` is about this kind only.
     wedge_kind: str | None = None
     last_pane_id: str | None = None
+    # The last background frame since the seat last left idle-or-background, across any idle ticks between.
+    last_background_id: str | None = None
     limit_next_at: float | None = None
     limit_attempts: int = 0
     limit_exhausted: bool = False
@@ -227,11 +229,16 @@ def _wedge_rung(ev: WorkerEvidence, obs: Observation, now: float, *,
             or (obs.pane in _HUMAN_PANES and obs.work_outstanding is None)):
         return ev, NOTHING
     kind = _wedge_kind(obs, ev)
-    moved = bool(obs.pane_id and ev.last_pane_id and obs.pane_id != ev.last_pane_id)
-    ev = replace(ev, last_pane_id=obs.pane_id)
-    if kind is None or (kind == "background" and moved and ev.wedge_kind != "undelivered"):
-        # Background rows that moved since the last background read (clocks aside) are progress: the episode
-        # and any card it raised end. Background work appearing beside an idle prompt is not.
+    if kind == "background" and ev.last_background_id:
+        progressed = bool(obs.pane_id and obs.pane_id != ev.last_background_id)
+    else:
+        moved = bool(obs.pane_id and ev.last_pane_id and obs.pane_id != ev.last_pane_id)
+        progressed = kind == "background" and moved and ev.wedge_kind != "undelivered"
+    ev = replace(ev, last_pane_id=obs.pane_id, last_background_id=(
+        obs.pane_id if kind == "background" else ev.last_background_id if kind == "undelivered" else None))
+    if kind is None or progressed:
+        # Background rows that moved since the last background read (clocks aside), idle ticks between or not,
+        # are progress: the episode and any card it raised end. Background work appearing beside an idle prompt is not.
         return _cleared_wedge(ev), NOTHING
     # A legacy acknowledgment cannot prove a login card exists; other kinds
     # retain their existing compatibility behavior.
@@ -354,7 +361,7 @@ def evaluate(state: SupervisionState, observations: dict[str, Observation], now:
             # undelivered episode ends: a pause is not time a delivery was refused.
             ev = workers.get(worker_id)
             if ev is not None and ev.wedge_kind in ("undelivered", "background"):
-                workers[worker_id] = _cleared_wedge(ev)
+                workers[worker_id] = replace(_cleared_wedge(ev), last_background_id=None)
             decisions[worker_id] = NOTHING
             continue
 

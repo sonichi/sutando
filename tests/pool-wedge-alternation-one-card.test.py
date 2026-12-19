@@ -177,6 +177,29 @@ check("and the next stall gets one card of its own, no sooner than UNDELIVERED_A
       (2, True, [ps.CARD_UNDELIVERED]))
 check("never two cards up at once", max(len(o) for _, _, o in got) <= 1, True)
 
+# --- background rows that change only across idle ticks are progress -----------------------------
+def agents_at(k):
+    """The fixture's two agents and its shell, the first agent's token count at k thousand."""
+    return with_state(FIX.replace("360.3k tokens", f"{k}.0k tokens", 1), "idle")
+
+
+check("control: agents beside an empty prompt read background",
+      sup.classify_pane_text(agents_at(361), "claude", workspace=_ws), ps.PANE_BACKGROUND)
+check("control: a different token count is a different background frame",
+      sup.frame_id(agents_at(361), ps.PANE_BACKGROUND) == sup.frame_id(agents_at(362), ps.PANE_BACKGROUND), False)
+moving = [agents_at(361 + i // 2) if i % 2 == 0 else IDLE for i in range(int(3600 // STEP))]
+got = drive(moving)
+check("rows that change each time they reappear between idle ticks: no card in an hour",
+      [i for i, (_, r, _) in enumerate(got) if r], [])
+check("and none open at the end", got[-1][2], [])
+got = drive(stall + moving)
+check("a card raised in a stall closes once the rows reappear changed",
+      (got[len(stall) - 1][2], got[len(stall)][2]), ([ps.CARD_UNDELIVERED], []))
+check("and no card follows while they keep changing", [i for i, (_, r, _) in enumerate(got) if r and i >= len(stall)], [])
+same = [agents_at(361) if i % 2 == 0 else IDLE for i in range(int(3600 // STEP))]
+check("control: the same rows reappearing between idle ticks still get one card",
+      sum(r for _, r, _ in drive(same)), 1)
+
 # --- a whole-million token count is not a clock ---------------------------------------------------
 AGENT = f"{'─' * 40}\n❯ \n{'─' * 40}\n  ⏵⏵ bypass permissions on · ← 1 agent\n"
 
