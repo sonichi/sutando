@@ -4,9 +4,10 @@
   "owner": "github:sonichi/sutando",
   "license": "MIT",
   "stability": "experimental",
-  "description": "The owner's deferred asks (when X happens, do Y), kept as rows of a shared Commitments database until each is done or dropped: structured triggers checked every loop pass, the holder messaged once when a row turns due, the owner told once when one is overdue, and a result gate that makes every answer to an owner message record whether it made a commitment.",
+  "description": "The owner's deferred asks (when X happens, do Y), kept as rows of a shared Commitments database until each is done or dropped: structured triggers checked every loop pass, the holder messaged once when a row turns due, the owner told once when one is overdue and its holder has had a grace period (COMMITMENTS_OVERDUE_GRACE_MIN, 60 minutes) since its reminder, and a result gate that makes every answer to an owner message record whether it made a commitment.",
   "result_gate": "scripts/commitments_gate.py",
   "config": {
+    "COMMITMENTS_OVERDUE_GRACE_MIN": "60",
     "COMMITMENTS_SHARED_ROOM": "",
     "COMMITMENTS_SHARED_SCANNER_HOST": "",
     "COMMITMENTS_SHARED_HOLDERS": "",

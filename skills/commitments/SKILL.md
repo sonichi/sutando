@@ -48,7 +48,9 @@ python3 skills/commitments/scripts/commitments.py due
 ```
 
 It checks each open trigger, marks fired rows due, mentions each due row's holder once in the
-commitments room, tells the owner once (`scripts/ask-owner.py`) about a row past its deadline,
+commitments room, tells the owner once (`scripts/ask-owner.py`) about a row past its deadline whose holder has had
+`COMMITMENTS_OVERDUE_GRACE_MIN` (manifest `config`, 60) since its reminder, or since the deadline when
+no reminder went out; never in the pass that first reminded the holder,
 each send claimed first under the cache lock so overlapping passes send once, and a pass that died
 mid-send is never repeated (closed as uncertain after 15 minutes and reported),
 files rows held while the room was unreachable, and prints each due row as
