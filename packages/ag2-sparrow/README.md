@@ -233,6 +233,70 @@ command prints stands. The row does not change the presence status Sparrow
 reports. The Hatch adapter's
 `ag2-sparrow-hatch keepalive health` is one such command.
 
+## Result latency and compatibility
+
+The bridge listens for result files using kqueue on macOS and inotify on Linux.
+A notification wakes the existing outbound worker. Periodic scans still recover
+missed events. Set `REMOTE_OUTBOUND_WATCHER=off` to rely on scans alone.
+
+For any engine using `result_publish.publish_text` for `results/task-*.txt`,
+the publisher can record a completion hint on the staged file before fsync
+and atomic rename. Readers compare device, inode, modification time and body
+digest before skipping the short settling wait. The hint conveys no authority.
+Generation checks, durable delivery and suppression rules still apply.
+Direct writers, older publishers and volumes without extended attributes retain
+the settling check. To disable hints set `SPARROW_ATOMIC_RESULTS=off` in the
+publisher or reader. No additional Python package or side file is required.
+
+### Verifying the owner at intake
+
+By default Sparrow asks HTTPS brokers for a fresh owner check in each task
+poll. A supported broker can save one `GET /v1/agents` for a single new
+guarded task. The check is bound to that poll, credential, agent, task and
+lease. A missing or unusable check falls back to the usual registry lookup.
+Set `REMOTE_INTAKE_OWNER=off` before startup to disable the request header.
+
+All engines, including Sutando, Spacer, Hermes and OpenClaw, receive the same
+task files as before. No verification data enters the task file. A withheld
+result still requires a fresh owner check and is held if the owners differ.
+
+### When a result precedes its ACK
+
+All engines can finish a task before the broker processes its ordinary
+post-publication ACK. If the broker explicitly reports normal completion,
+Sparrow stops retrying that lease's obsolete ACK. HTTP 409 remains visible
+in gateway timings. The bridge still tracks the result until its own
+delivery completes. Staged tasks and attempt fencing keep their separate
+rules.
+
+### Measuring gateway time
+
+Set `REMOTE_GATEWAY_TIMINGS=1` in the bridge process environment before startup
+to include `gateway_timings` in the existing `state/gateway-status.json` snapshots.
+It defaults to off for all engines. Task files and the wire protocol stay unchanged.
+
+| Stage | What one sample measures |
+| --- | --- |
+| `intake_owner` | One direct registry lookup for a guarded task, including response validation. Successful poll verifications skip this request |
+| `task_ack` | One request call to acknowledge a task |
+| `result_post` | One request call to submit a result, including silent results |
+| `delivery_read` | One request call to read delivery status |
+
+Each stage appears after its first completed attempt. It reports cumulative
+`count`, `errors` (raised exceptions), `total_ms`, `max_ms` and `last_ms` for this
+bridge process. Durations use a monotonic clock, rounded down to whole
+milliseconds per attempt. Missing stages have no completed observations.
+A local deadline can expire before a request leaves the bridge. This still
+counts as an attempt and an error. A successful HTTP exchange can also
+return a negative application verdict without raising an exception.
+The next normal status write picks up completed calls. Restarting the bridge
+resets the counters. No task identifiers, paths, messages or exception text
+are recorded in these counters.
+
+Calls can overlap. A peer can begin processing while delivery confirmation is
+in progress. Measure end-to-end time independently from room events. Adding
+these counters would double count some of that time.
+
 ## Task headers for any engine
 
 Each task file carries the broker's facts as plain `key: value` lines above `task:`. Any engine's
