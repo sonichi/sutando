@@ -11,7 +11,8 @@ The real bridge module, imported hermetically with the attempt ledger on, agains
   6. intake order survives a restart: the task-room sidecar keeps insertion order;
   7. a reply still in flight after its turn (a deferred upload, an unreadable alias ledger, a held
      result, an unconfirmed post, a run not ready to offer it) holds its room's next reply until it is out, in this pass and the
-     next; past ROOM_ORDER_MAX_WAIT_S a stuck reply stops holding them.
+     next; past ROOM_ORDER_MAX_WAIT_S a stuck reply stops holding them;
+  8. a reply held behind its room for more than one pass is logged once per wait, with how long.
 
 Run: python3 tests/gateway-ordered-result-delivery.test.py
 """
@@ -146,6 +147,38 @@ class Ordered(Harness):
         self.drain(inflight).join(20)
         self.assertTrue(_until(lambda: len(self.fake.calls) == 3), repr(self.fake.calls))
         self.assertEqual(self.fake.calls, [b1, a1, a2])
+
+    def test_a_reply_held_past_one_pass_is_logged_once_per_wait(self):
+        a1, a2 = "task-wait-a1", "task-wait-a2"
+        for tid in (a1, a2):
+            self.take(tid, ROOM_A)
+        stalled, release = threading.Event(), threading.Event()
+        self.fake.hold[a1] = (stalled, release)
+        mock.patch.object(gw, "DELIVERY_PASS_WAIT_S", 0.2).start()
+        inflight = {a1, a2}
+        self.core_writes(a1, "first in room A")
+        self.drain(inflight).join(10)
+        self.assertTrue(stalled.wait(10))
+        try:
+            self.core_writes(a2, "second in room A")
+
+            def waits():
+                return [m for m in self.logs if m.startswith(f"room order: {a2} is ready but has waited")]
+            self.drain(inflight).join(20)
+            self.assertEqual(waits(), [], "one pass behind its room is the ordinary case")
+            for _ in range(3):
+                self.drain(inflight).join(20)
+            self.assertEqual(len(waits()), 1, self.logs)
+            self.assertIn("(2 passes)", waits()[0])
+        finally:
+            release.set()
+        self.assertTrue(_until(lambda: not gw._room_busy(ROOM_A)))
+        self.drain(inflight).join(20)
+        self.assertTrue(_until(lambda: self.fake.calls == [a1, a2]), repr(self.fake.calls))
+        self.assertTrue(_until(lambda: a2 not in inflight))
+        self.drain(inflight).join(20)
+        self.assertNotIn(a2, gw._ROOM_WAITS, "a finished wait is forgotten")
+        self.assertEqual(len(waits()), 1, "and logged once in all")
 
     def test_a_result_that_posts_nothing_is_not_held_behind_its_rooms_send(self):
         a1, a2 = "task-skip-a1", "task-skip-a2"
