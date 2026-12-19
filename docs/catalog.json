@@ -544,8 +544,8 @@
     "contributors"
    ],
    "status": "canonical",
-   "canonical_for": "optional task-sequencing skill: validated dependency plans and outcome-driven readiness frontiers",
-   "last_verified": "2026-12-05"
+   "canonical_for": "optional task-sequencing skill: dependency readiness from supplied outcomes and failed-task retry previews",
+   "last_verified": "2026-12-10"
   },
   "docs/task-watcher-hosting-modes.md": {
    "title": "Task watcher hosting modes — session watcher, standby, supervisor",
