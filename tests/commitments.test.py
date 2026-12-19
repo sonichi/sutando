@@ -617,11 +617,25 @@ class OwnerQuestion(_Ws):
             self.assertNotIn(raw, argv[2])
         context = argv[argv.index("--context") + 1]
         self.assertIn("cm-0000abcd", context)
-        options = [argv[i + 1] for i, a in enumerate(argv) if a == "--option"]
-        self.assertEqual([o.split("=")[0] for o in options], ["Drop it", "Keep waiting", "Escalate"])
-        self.assertIn("commitments.py drop cm-0000abcd", options[0])
-        self.assertIn("commitments.py escalate cm-0000abcd", options[2])
+        self.assertEqual(self.options(argv), ["Drop it=Close it; Pro Dev stops working on it",
+                                              "Keep waiting=Leave it open",
+                                              "Escalate=Ping Pro Dev again now, marked urgent"])
         self.assertIn("--unless-open", argv)
+
+    @staticmethod
+    def options(argv):
+        return [argv[i + 1] for i, a in enumerate(argv) if a == "--option"]
+
+    def assert_plain_options(self, argv):
+        for option in self.options(argv):
+            for raw in ("python3", "commitments.py", "cm-", "@", ":s.space", ":example.invalid"):
+                self.assertNotIn(raw, option)
+
+    def test_no_option_description_carries_a_command_id_or_mxid(self):
+        for rec in (self.REC, {**self.REC, "escalated_at": "2026-12-19T19:00:00+00:00"},
+                    {**self.REC, "room_row": "r1"}, {**self.REC, "lead_notified_at": "2026-12-19T18:00:00+00:00",
+                                                     "lead": "@lead.agent:s.space"}):
+            self.assert_plain_options(self.ask(rec))
 
     def test_the_room_row_question_is_plain_too(self):
         argv = self.ask({"room_row": "r1", "holder": "@holder:example.invalid", "summary": "public summary",
@@ -630,7 +644,7 @@ class OwnerQuestion(_Ws):
                                   "summary. It was due Sat Dec 19, 6:00 PM CET, and its trigger has not fired "
                                   "and Pro Dev has not been reminded.")
         self.assertIn("row r1", argv[argv.index("--context") + 1])
-        self.assertIn("escalate --room-row r1", argv[-2])
+        self.assert_plain_options(argv)
 
     def test_the_holder_name_falls_back_to_the_localpart(self):
         for got in ("", "sky-lark.agent", "@sky-lark.agent:s.space"):
@@ -717,6 +731,42 @@ class Escalate(_Clocked):
         self.assertEqual(commitments._escalation_wait_sec(), 1800)
         with mock.patch("skill_config.config_value", return_value="5"):
             self.assertEqual(commitments._escalation_wait_sec(), 300)
+
+
+class OnClick(_Clocked):
+    """A button on the overdue card maps, through the card's context line, to the matching command."""
+
+    def click(self, label, context):
+        with mock.patch.object(triggers, "_run", self.fake_run), redirect_stderr(io.StringIO()):
+            return self.cli("on-click", "--label", label, "--context", context, h=self.h)
+
+    def context_of(self, cid):
+        return commitments.owner_question(self.rec(cid))[1]
+
+    def test_each_button_does_what_it_says(self):
+        a, b, c = self.late_row(), self.late_row(), self.late_row()
+        self.assertEqual(self.click("Keep waiting", self.context_of(a)), (0, f"{a}: left open; nothing sent\n"))
+        self.assertEqual(self.rec(a)["status"], "open")
+        self.assertEqual(self.click("Drop it", self.context_of(b)), (0, f"{b}: dropped\n"))
+        self.assertEqual((self.rec(b)["status"], self.rec(b)["reason"]),
+                         ("dropped", "the owner dropped it from the overdue card"))
+        self.assertEqual(self.click("Escalate", self.context_of(c)), (0, f"{c}: escalated\n"))
+        self.assertTrue(self.rec(c)["escalated_at"])
+        self.assertIn("URGENT", self.runs[-1][4])
+        self.assertEqual(self.click("Escalate", self.context_of(c))[0], 2)
+
+    def test_a_room_row_drop_names_the_table_edit(self):
+        rc, out = self.click("Drop it", "Commitments table row r1; holder @h:hs.")
+        self.assertEqual(rc, 0)
+        self.assertIn("r1: set the row's Status to Dropped", out)
+
+    def test_bad_clicks_are_refused(self):
+        a = self.late_row()
+        self.assertEqual(self.click("Drop it", "no id here")[0], 2)
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            self.click("Approve", self.context_of(a))
+        with self.assertRaises(ValueError):
+            commitments.on_click(self.ws, self.h, "Approve", self.context_of(a))
 
 
 class Privacy(_Ws):

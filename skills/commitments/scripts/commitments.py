@@ -7,6 +7,7 @@
     commitments.py list [--holder <agent id>] [--all]
     commitments.py due
     commitments.py escalate <id> | --room-row <row>
+    commitments.py on-click --label "Drop it"|"Keep waiting"|"Escalate" --context "<the card's context>"
     commitments.py done <id>
     commitments.py drop <id> --reason "<why>"
 
@@ -71,6 +72,7 @@ DEFAULT_LEAD_MIN = 60
 DEFAULT_ESCALATION_WAIT_MIN = 30
 DEFAULT_LEAD_WINDOW_MIN = 60
 CLI_PATH = "python3 skills/commitments/scripts/commitments.py"
+DROP, WAIT, ESCALATE = "Drop it", "Keep waiting", "Escalate"
 SUMMARY_MAX = 160
 
 
@@ -258,16 +260,39 @@ def owner_question(rec: dict) -> tuple:
                      f"{local_when(rec['lead_notified_at'])}, and it is still open.")
     if row:
         context = f"Commitments table row {row}; holder {rec.get('holder')}."
-        drop = "Drop it=Mark the row Dropped in the room's Commitments table"
-        escalate = f"Escalate=Mention {name} again now, marked urgent: {CLI_PATH} escalate --room-row {row}"
     else:
         context = f"Commitment {rec.get('id')}; holder {rec.get('holder')}."
-        drop = f"Drop it=Close it as dropped: {CLI_PATH} drop {rec.get('id')} --reason 'the owner dropped it'"
-        escalate = f"Escalate=Mention {name} again now, marked urgent: {CLI_PATH} escalate {rec.get('id')}"
-    options = [drop, "Keep waiting=Leave it open; nothing is sent"]
+    options = [f"{DROP}=Close it; {name} stops working on it", f"{WAIT}=Leave it open"]
     if not rec.get("escalated_at"):
-        options.append(escalate)
+        options.append(f"{ESCALATE}=Ping {name} again now, marked urgent")
     return question, context, options
+
+
+_CONTEXT_ID = re.compile(r"\bCommitment (cm-[0-9a-f]{8})\b")
+_CONTEXT_ROW = re.compile(r"\bCommitments table row ([A-Za-z0-9][A-Za-z0-9_.~-]{0,159});")
+
+
+def on_click(ws: Path, hooks: Hooks, label: str, context: str) -> str:
+    """Do what the owner's button on an overdue card means, for the row its context line names."""
+    cid, row = _CONTEXT_ID.search(context or ""), _CONTEXT_ROW.search(context or "")
+    if not (cid or row):
+        raise ValueError("the context names no commitment")
+    target = cid.group(1) if cid else row.group(1)
+    if label == WAIT:
+        return f"{target}: left open; nothing sent"
+    if label == ESCALATE:
+        out = escalate(ws, hooks, cid.group(1) if cid else None, None if cid else row.group(1))
+        if not (out["escalated"] or out["self_due"]):
+            raise ValueError(f"{target}: not escalated ({'; '.join(out['errors']) or 'already escalated'})")
+        return f"{target}: escalated" + ("; held by this agent itself, act on it now" if out["self_due"] else "")
+    if label == DROP:
+        if row:
+            return (f"{target}: set the row's Status to Dropped in the shared Commitments table "
+                    "(the scanner never writes Status)")
+        store.close(ws, target, "dropped", "the owner dropped it from the overdue card")
+        _try_sync(ws, hooks)
+        return f"{target}: dropped"
+    raise ValueError(f"not a button on the overdue card: {label!r}")
 
 
 def _surface_owner(rec: dict, room: Optional[str]) -> str:
@@ -520,6 +545,9 @@ def main(argv: Optional[List[str]] = None, workspace: Optional[Path] = None,
     p.add_argument("--holder")
     p.add_argument("--all", action="store_true")
     sub.add_parser("due")
+    p = sub.add_parser("on-click", help="act on the owner's button on an overdue card")
+    p.add_argument("--label", required=True, choices=(DROP, WAIT, ESCALATE))
+    p.add_argument("--context", required=True, help="the card's context line (names the commitment)")
     p = sub.add_parser("escalate")
     p.add_argument("id", nargs="?")
     p.add_argument("--room-row", help="a row of the shared Commitments table instead of a local id")
@@ -560,6 +588,8 @@ def main(argv: Optional[List[str]] = None, workspace: Optional[Path] = None,
                 print(REMINDER)
             for e in out["errors"]:
                 print(f"commitments: {e}", file=sys.stderr)
+        elif a.cmd == "on-click":
+            print(on_click(ws, hooks, a.label, a.context))
         elif a.cmd == "escalate":
             if bool(a.id) == bool(a.room_row) or (a.id and not store.ID_RE.match(a.id)):
                 raise ValueError("escalate takes one commitment id, or --room-row <row>")

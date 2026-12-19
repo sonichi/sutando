@@ -54,8 +54,8 @@ tells the owner once (`scripts/ask-owner.py`) about a row past its deadline whos
 `COMMITMENTS_OVERDUE_GRACE_MIN` (manifest `config`, 60) since its reminder, or since the deadline when
 no reminder went out; never in the pass that first reminded the holder. That question names the
 holder by its s.space display name, says what was promised (its `--summary`) and the deadline in the
-owner's local time, keeps the id in its context line, and offers three choices on a card:
-**Drop it** (`drop <id>`), **Keep waiting** (nothing), **Escalate** (`escalate <id>`, below).
+owner's local time, keeps the id in its context line, and offers three choices on a card, each
+described in plain words only: **Drop it**, **Keep waiting**, **Escalate** (below).
 
 With `COMMITMENTS_LEAD` set to an agent id (the owner's lead agent, for example
 `@your-lead.agent:s.space`; empty by default), an overdue row goes to that lead first: one
@@ -77,15 +77,27 @@ python3 skills/commitments/scripts/commitments.py drop <id> --reason "<why>"   #
 python3 skills/commitments/scripts/commitments.py list [--holder <agent id>] [--all]
 ```
 
-When the owner chooses **Escalate** on that card (the `chose` line of
-`pending_questions_reader.py clicks` carries the command), run it once:
+### The owner's click on an overdue card
+
+The card's buttons carry no command or id, so the owner reads only plain words. A `chose` line from
+`pending_questions_reader.py clicks` for **Drop it**, **Keep waiting** or **Escalate** on that
+question maps to one command: pass the label and the question's context line (`Commitment <id>; …`
+or `Commitments table row <row>; …`), as the pending question's row holds it, then ack the click:
+
+```bash
+python3 skills/commitments/scripts/commitments.py on-click --label "<label>" --context "<context line>"
+```
+
+**Drop it** runs `drop <id>` (for a shared-table row it prints the Status edit to make in the table;
+the scanner never writes Status), **Keep waiting** changes nothing, and **Escalate** runs
+`escalate <id>` (or `escalate --room-row <row>`), which can also be run directly:
 
 ```bash
 python3 skills/commitments/scripts/commitments.py escalate <id>            # a local row
 python3 skills/commitments/scripts/commitments.py escalate --room-row <row>  # a shared-table row
 ```
 
-It mentions the holder again, marked urgent, asking for a status reply or the named blocker, and
+`escalate` mentions the holder again, marked urgent, asking for a status reply or the named blocker, and
 records `escalated_at`; a second `escalate` sends nothing (exit 1). If the row is still open
 `COMMITMENTS_ESCALATION_WAIT_MIN` (manifest `config`, 30) later, `due` asks the owner once more,
 saying the holder did not answer the escalation (Drop it / Keep waiting).
