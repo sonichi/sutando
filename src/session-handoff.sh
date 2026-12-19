@@ -50,6 +50,9 @@ fi
 # Sutando's own GitHub repo is queried only from a git-attached (developer-mode) checkout;
 # the packaged engine ships without .git, and its owner never asked about the repo.
 DEV_CHECKOUT=0; [ -e "$REPO/.git" ] && DEV_CHECKOUT=1
+# Overridable so the bound is testable; 0 or a non-number would make perl's alarm unbounded.
+HANDOFF_HEALTH_CHECK_TIMEOUT_S="${HANDOFF_HEALTH_CHECK_TIMEOUT_S:-90}"
+case "$HANDOFF_HEALTH_CHECK_TIMEOUT_S" in ''|*[!0-9]*|0) HANDOFF_HEALTH_CHECK_TIMEOUT_S=90 ;; esac
 export PATH="/opt/homebrew/bin:$HOME/.nvm/versions/node/v24.14.1/bin:$PATH"
 TRANSCRIPT="$1"  # Optional explicit path (manual invocations)
 # Claude Code hooks pass transcript_path via stdin JSON ONLY — there is no
@@ -218,14 +221,29 @@ record_compaction_event "${TRANSCRIPT:-}" "${SUTANDO_HANDOFF_TRIGGER:-precompact
   # by position. Both together meant this section could report an all-✓ system
   # while a check was failing. Non-ok lines are now uncapped; ok lines are
   # summarised as a count, since the successor needs the failures, not the roll.
-  _hc=$(python3 "$REPO/src/health-check.py" 2>/dev/null)
-  if [ -z "$_hc" ]; then
+  # Bounded: this runs inside PreCompact, so a health check stuck on a lock stalls compaction.
+  # perl forks rather than execs so the ALRM handler survives to kill the child (exit 124).
+  _hc=$(perl -e '
+    my $secs = shift;
+    my $pid = fork();
+    die "fork failed\n" unless defined $pid;
+    if (!$pid) { exec @ARGV; exit 127; }
+    $SIG{ALRM} = sub { kill "KILL", $pid; waitpid $pid, 0; exit 124 };
+    alarm $secs;
+    waitpid $pid, 0;
+    alarm 0;
+    exit($? >> 8);
+  ' "$HANDOFF_HEALTH_CHECK_TIMEOUT_S" python3 "$REPO/src/health-check.py" 2>/dev/null)
+  _hc_rc=$?
+  if [ "$_hc_rc" -eq 124 ]; then
+    echo "(health-check timed out after ${HANDOFF_HEALTH_CHECK_TIMEOUT_S}s — status UNKNOWN, not healthy)"
+  elif [ -z "$_hc" ]; then
     echo "(health-check produced no output — status UNKNOWN, not healthy)"
   else
     printf '%s\n' "$_hc" | grep -E '^ *[⚠✗♻~] ' || true
     printf '%s\n' "$_hc" | grep -cE '^ *✓ ' | awk '{print "  (" $1 " checks ok)"}'
   fi
-  unset _hc
+  unset _hc _hc_rc
   echo ""
 
   # Recent git activity (what was built)
