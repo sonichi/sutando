@@ -44,7 +44,7 @@ CLAIM_TTL_S = 30 * 60            # a claim nobody finished stops blocking a retr
 # The gateway flattens a task body onto one line, so the fence may be on one line too.
 _OPENER_RE = re.compile(r"```" + re.escape(FENCE) + r"\s")
 _PAGE_RE = re.compile(r"^html(-[a-z0-9]{8})?$")          # the client's own PAGE_RE (appsModel.ts)
-_ROOM_RE = re.compile(r"^![^:\s]+:\S+$")
+_ROOM_RE = re.compile(r"^![^:\s]+(:\S+)?$")   # room v12 ids have no :server
 # A bare database id: the backend's DATABASE pattern (actions/commons/reads.py) without "db:".
 _DB_RE = re.compile(r"^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,119}$")
 _APP_RE = re.compile(r"^[A-Za-z0-9_.:@-]{1,80}$")
