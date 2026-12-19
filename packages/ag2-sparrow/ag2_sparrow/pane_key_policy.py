@@ -26,7 +26,8 @@ _NAME_SHAPED = re.compile(r"[A-Za-z][A-Za-z0-9]*")
 # tmux send-keys flags: -N and its count may be sent; any other flag changes what a key means, or where.
 _COUNT_FLAG, _LITERAL_FLAG = "N", "l"
 # Fenced actions that send nothing to the pane's program; any other action is guarded.
-UNGUARDED_ACTIONS = frozenset({"kill-session", "kill-pane", "kill-window", "copy-mode"})
+UNGUARDED_ACTIONS = frozenset({"kill-session", "kill-pane", "kill-window", "copy-mode", "display-message",
+                               "wait-for"})
 
 
 def key_needs_guard(key: str) -> bool:

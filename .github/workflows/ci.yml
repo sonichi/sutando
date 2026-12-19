@@ -439,7 +439,7 @@ jobs:
       - name: Install ag2-sparrow runtime deps
         run: python3 -m pip install 'cryptography>=42'
 
-      # ubuntu-24.04 ships no tmux: without it the launcher's real-tmux tests skip on every run.
+      # ubuntu-24.04 ships no tmux: without it the launcher real-tmux tests skip on every run.
       - name: Install tmux
         run: |
           set -euo pipefail
@@ -450,7 +450,7 @@ jobs:
       - name: Test before publish (package suites + src-drift guard)
         run: bash packages/ag2-sparrow/tools/publish_gate.sh 3 ${{ matrix.shard }}
 
-  # ubuntu-24.04 ships no tmux, so the python legs skip the key sender's real-server classes. This job
+  # ubuntu-24.04 ships no tmux, so the python legs skip the real-server classes of the key sender. This job
   # installs it and runs that suite, so the server-side fences (the account-screen guard among them) run.
   real-tmux-tests:
     name: key sender on a real tmux
@@ -469,7 +469,7 @@ jobs:
           sudo apt-get install -y -qq --no-install-recommends tmux
           tmux -V
 
-      - name: Run the key sender's suites
+      - name: Run the key sender suites
         run: |
           set -euo pipefail
           python3 tests/tmux-pane-keys.test.py
