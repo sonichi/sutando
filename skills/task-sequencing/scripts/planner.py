@@ -82,7 +82,27 @@ def _waves(dependencies):
     return waves
 
 
-def plan_sequence(plan, outcomes=_UNSET):
+def _target_tasks(dependencies, targets):
+    if type(targets) not in (list, tuple) or not targets:
+        raise ValueError("targets must be a nonempty list or tuple of task ids")
+    selected = set()
+    for value in targets:
+        task_id = _id(value, "target")
+        if task_id not in dependencies:
+            raise ValueError(f"unknown target task: {task_id}")
+        if task_id in selected:
+            raise ValueError(f"duplicate target task: {task_id}")
+        selected.add(task_id)
+    pending = list(selected)
+    while pending:
+        for dep in dependencies[pending.pop()]:
+            if dep not in selected:
+                selected.add(dep)
+                pending.append(dep)
+    return selected
+
+
+def plan_sequence(plan, outcomes=_UNSET, *, targets=None):
     """Return a read-only dependency frontier; outcomes are observations, not execution proof."""
     dependencies = _graph(plan)
     waves = _waves(dependencies)
@@ -101,6 +121,11 @@ def plan_sequence(plan, outcomes=_UNSET):
         if states[task_id] in {"running", "completed"}:
             if any(states[dep] != "completed" for dep in deps):
                 raise ValueError(f"{task_id} is {states[task_id]} before its dependencies completed")
+    if targets is not None:
+        selected = _target_tasks(dependencies, targets)
+        dependencies = {task_id: deps for task_id, deps in dependencies.items() if task_id in selected}
+        waves = [[task_id for task_id in wave if task_id in selected] for wave in waves]
+        waves = [wave for wave in waves if wave]
     order = [task_id for wave in waves for task_id in wave]
     failed = {}
     for task_id in order:
