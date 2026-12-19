@@ -12,6 +12,9 @@ session's monitor (through `account_card.py session-account`).
      "pairs": [{"start": <"Started as" text>, "dest": <address>, "org": <organisation as drawn, "" for
                 none>, "at": <epoch s>}]}
 
+The file is at most MAX_BYTES, the same budget its reader enforces. A write keeps every move record and the
+newest pairs that fit, dropping pairs oldest first, and is made only once its bytes read back as written.
+
 A pair is the owner's consent to copy a session from one account to another account in one organisation,
 exactly as Claude Code's screen names them: the switch that moved the folder knows neither the session's
 start account nor the organisation text that screen shows, so the first time a pair is seen it is asked.
@@ -71,23 +74,36 @@ def _entry(v) -> Optional[dict]:
     return {"to": v["to"], "at": int(at), "by": v["by"]}
 
 
-def _load(ws: Path) -> Optional[dict]:
-    """The file's object, read bounded; None when absent, oversized, unreadable or of another version."""
+def _parse(raw: Optional[bytes]) -> Optional[dict]:
+    """The file's object from its bytes; None when absent, over MAX_BYTES, unreadable or of another version.
+    The one reading rule: the writer checks what it is about to write through it too."""
+    if raw is None or len(raw) > MAX_BYTES:
+        return None
     try:
-        with open(Path(ws).joinpath(*FILE), "rb") as fh:
-            raw = fh.read(MAX_BYTES + 1)
-        data = json.loads(raw.decode("utf-8")) if len(raw) <= MAX_BYTES else None
-    except (OSError, ValueError):
+        data = json.loads(raw.decode("utf-8"))
+    except ValueError:
         return None
     return data if isinstance(data, dict) and data.get("v") == 1 else None
 
 
-def read(ws: Path) -> dict:
-    """{folder key: entry} of the well-formed entries; {} when absent or unreadable."""
-    got = (_load(ws) or {}).get("folders")
+def _load(ws: Path) -> Optional[dict]:
+    try:
+        with open(Path(ws).joinpath(*FILE), "rb") as fh:
+            return _parse(fh.read(MAX_BYTES + 1))
+    except OSError:
+        return None
+
+
+def _folders(data: Optional[dict]) -> dict:
+    got = (data or {}).get("folders")
     if not isinstance(got, dict):
         return {}
     return {k: e for k, e in ((k, _entry(v)) for k, v in got.items() if _KEY.fullmatch(str(k))) if e}
+
+
+def read(ws: Path) -> dict:
+    """{folder key: entry} of the well-formed entries; {} when absent or unreadable."""
+    return _folders(_load(ws))
 
 
 def _pair(start, dest, org) -> Optional[tuple]:
@@ -100,7 +116,11 @@ def _pair(start, dest, org) -> Optional[tuple]:
 
 def pairs(ws: Path) -> list:
     """The owner's approved pairs, well-formed ones only; [] when the file is absent or unreadable."""
-    got = (_load(ws) or {}).get("pairs")
+    return _pairs(_load(ws))
+
+
+def _pairs(data: Optional[dict]) -> list:
+    got = (data or {}).get("pairs")
     out = []
     for p in got if isinstance(got, list) else []:
         key = _pair(p.get("start"), p.get("dest"), p.get("org")) if isinstance(p, dict) else None
@@ -116,9 +136,24 @@ def approved(ws: Path, start, dest, org) -> bool:
     return key is not None and any((p["start"], p["dest"], p["org"]) == key for p in pairs(ws))
 
 
-def _write(ws: Path, folders: dict, kept_pairs: list) -> None:
-    from local_record import write_whole
-    write_whole(Path(ws).joinpath(*FILE), {"v": 1, "folders": folders, "pairs": kept_pairs[-MAX_PAIRS:]})
+def _write(ws: Path, folders: dict, kept_pairs: list, keep: Optional[dict] = None) -> None:
+    """Replace the file with `folders` and as many of the newest `kept_pairs` as fit MAX_BYTES, the budget
+    the reader enforces: pairs go oldest first, a move record never, and `keep` (the pair being approved)
+    never. Written only once the bytes read back through the reader's own rule as exactly this; raises
+    ValueError, the file untouched, when they would not."""
+    from local_record import write_text_whole
+    kept = list(kept_pairs[-MAX_PAIRS:])
+    while True:
+        text = json.dumps({"v": 1, "folders": folders, "pairs": kept}, ensure_ascii=False, indent=1)
+        data = _parse(text.encode("utf-8"))
+        if data is not None:
+            break
+        if not kept or kept[0] is keep:
+            raise ValueError("over the record's budget")
+        kept.pop(0)
+    if _folders(data) != folders or _pairs(data) != kept:
+        raise ValueError("the record would not read back as written")
+    write_text_whole(Path(ws).joinpath(*FILE), text)
 
 
 def approve_pair(ws: Path, start, dest, org, now: Optional[float] = None) -> bool:
@@ -130,9 +165,9 @@ def approve_pair(ws: Path, start, dest, org, now: Optional[float] = None) -> boo
     try:
         with locked_file(Path(ws).joinpath(*LOCK), create_mode=0o600):
             kept = [p for p in pairs(ws) if (p["start"], p["dest"], p["org"]) != key]
-            kept.append({"start": key[0], "dest": key[1], "org": key[2],
-                         "at": int(time.time() if now is None else now)})
-            _write(ws, read(ws), kept)
+            new = {"start": key[0], "dest": key[1], "org": key[2], "at": int(time.time() if now is None else now)}
+            kept.append(new)
+            _write(ws, read(ws), kept, keep=new)
         return True
     except (OSError, ValueError, TypeError):
         return False

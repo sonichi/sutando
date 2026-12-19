@@ -819,6 +819,46 @@ class Record(unittest.TestCase):
         signin_moves.void(self.ws, self.folder)
         self.assertEqual(len(signin_moves.pairs(self.ws)), signin_moves.MAX_PAIRS, "voiding a move keeps the pairs")
 
+    def max_pair(self, i):
+        n = signin_moves.PAIR_TEXT_MAX
+        return (f"s{i:02d}" + "x" * (n - 3), f"d{i:02d}@" + "y" * (n - 4), "o" * n)
+
+    def test_at_the_byte_budget_every_save_reported_reads_back_and_no_move_is_lost(self):
+        moves = {}
+        for i in range(signin_moves.MAX_FOLDERS):
+            self.assertTrue(signin_moves.record(self.ws, self.folder / str(i), self.key, signin_moves.TAP, now=1000 + i))
+        moves = signin_moves.read(self.ws)
+        path = self.ws / "state" / "claude-signin-moves.json"
+        for i in range(signin_moves.MAX_PAIRS):
+            pair = self.max_pair(i)
+            self.assertTrue(signin_moves.approve_pair(self.ws, *pair, now=2000 + i), i)
+            self.assertTrue(signin_moves.approved(self.ws, *pair), f"save {i} reported and read back")
+            self.assertLessEqual(path.stat().st_size, signin_moves.MAX_BYTES)
+            self.assertEqual(signin_moves.read(self.ws), moves, "no move record is dropped for pairs")
+        kept = signin_moves.pairs(self.ws)
+        self.assertLess(len(kept), signin_moves.MAX_PAIRS, "the budget, not the count, bounds these")
+        self.assertEqual([p["at"] for p in kept], sorted(p["at"] for p in kept))
+        self.assertFalse(signin_moves.approved(self.ws, *self.max_pair(0)), "the oldest gave way first")
+        self.assertTrue(signin_moves.record(self.ws, self.folder / "0", self.key, signin_moves.AUTO, now=3000))
+        self.assertEqual(len(signin_moves.read(self.ws)), signin_moves.MAX_FOLDERS, "a move still saves when full")
+
+    def test_a_save_that_would_not_read_back_reports_false_and_changes_nothing(self):
+        signin_moves.record(self.ws, self.folder, self.key, signin_moves.TAP, now=1000)
+        self.assertTrue(signin_moves.approve_pair(self.ws, STARTED, EMAIL, "", now=1001))
+        path = self.ws / "state" / "claude-signin-moves.json"
+        before = path.read_bytes()
+        with mock.patch.object(signin_moves, "MAX_BYTES", len(before) + 10):
+            self.assertFalse(signin_moves.approve_pair(self.ws, *self.max_pair(0), now=1002),
+                             "the new pair cannot fit even alone beside the moves")
+            self.assertEqual(path.read_bytes(), before, "previous content, moves included, untouched")
+        with mock.patch.object(signin_moves, "MAX_BYTES", 40):
+            self.assertFalse(signin_moves.record(self.ws, self.folder / "x", self.key, signin_moves.TAP, now=1003))
+        self.assertEqual(path.read_bytes(), before)
+        with mock.patch.object(signin_moves, "_pairs", lambda data: []):
+            self.assertFalse(signin_moves.approve_pair(self.ws, "a@example.com", EMAIL, "", now=1004),
+                             "bytes that would not read back as written are never written")
+        self.assertEqual(path.read_bytes(), before)
+
     def test_a_corrupt_record_approves_nothing(self):
         path = self.ws / "state" / "claude-signin-moves.json"
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -926,7 +966,8 @@ class EscapeNeverReachesIt(unittest.TestCase):
             t = self.target(account_screen(), answer=lambda a, g=got: asked.append(a) or g)
             self.assertEqual(ra._execute(recovery.CONTINUE_ACCOUNT, None, req, t, mock.Mock(), 1.0, [])[0], outcome)
         self.assertEqual(asked, [sag.Account(STARTED, EMAIL, "Acme")] * 3)
-        for saved, said in ((True, "copied to user@example.com (Acme) without asking"), (False, "ask you again")):
+        for saved, said in ((True, "copied to user@example.com (Acme) without asking"),
+                            (False, "This pair could not be remembered, so the next session that asks will ask you again.")):
             approved = []
             t = self.target(account_screen(), answer=lambda a: sag.ANSWERED)
             t.approve_pair = lambda a, s=saved: approved.append(a) or s
