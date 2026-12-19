@@ -268,6 +268,48 @@ class Shared(_Base):
         self.due()
         self.assertEqual((len(asked), tries), (1, ["late"]))
 
+    def test_lead_retry_and_owner_fallback_exclude_each_other_across_passes(self):
+        self.h.lead_agent = lambda: "@lead:example.invalid"
+        tries, asked, inner = [], [], []
+
+        def lead_fails(rec, room, who):
+            tries.append(rec["room_row"])
+            inner.append(self.due())  # an overlapping scan while the lead send is in flight
+            return cli.NOT_SENT
+
+        def surface(rec, room):
+            inner.append(self.due())  # an overlapping scan while the owner fallback is in flight
+            asked.append(rec["room_row"])
+            return cli.SENT
+        self.h.notify_lead, self.h.surface_owner = lead_fails, surface
+        self.table.add("late", deadline="2026-12-11T00:00:00Z")
+        clock = self.clocked()
+        self.due()
+        clock[0] = NOW + timedelta(hours=1)
+        self.due()
+        self.assertEqual((tries, asked), (["late"], ["late"]))
+        self.assertEqual([(o["lead_notified"], o["surfaced"]) for o in inner], [([], []), ([], [])])
+        for hours in (2, 4):
+            clock[0] = NOW + timedelta(hours=hours)
+            self.due()
+        self.assertEqual((tries, asked), (["late"], ["late"]))
+
+    def test_an_unsent_owner_fallback_is_retried_without_retrying_the_lead(self):
+        self.h.lead_agent = lambda: "@lead:example.invalid"
+        tries, asked = [], []
+        self.h.notify_lead = lambda rec, room, who: tries.append(1) or cli.NOT_SENT
+        self.h.surface_owner = lambda rec, room: cli.NOT_SENT
+        self.table.add("late", deadline="2026-12-11T00:00:00Z")
+        clock = self.clocked()
+        self.due()
+        clock[0] = NOW + timedelta(hours=1)
+        self.due()
+        self.h.surface_owner = lambda rec, room: asked.append(rec["room_row"]) or cli.SENT
+        clock[0] = NOW + timedelta(hours=1, minutes=1)
+        self.due()
+        self.due()
+        self.assertEqual((tries, asked), ([1], ["late"]))
+
     def drop_click(self):
         out = io.StringIO()
         with redirect_stdout(out):

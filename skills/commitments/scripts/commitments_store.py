@@ -243,6 +243,12 @@ def reminder_due(rec: dict, now: datetime, lead_sec: float) -> bool:
     return deadline - timedelta(seconds=lead_sec) <= now
 
 
+def lead_unreached(rec: dict) -> bool:
+    """The lead notice surely did not go out, and no lead notice is sent or in flight."""
+    return bool(rec.get("lead_unreached_at") and not rec.get("lead_notified_at")
+                and not rec.get("lead_notified_at_claim"))
+
+
 def lead_window_over(rec: dict, now: datetime, window_sec: float) -> bool:
     """The holder's lead was told at least `window_sec` ago."""
     try:

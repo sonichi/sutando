@@ -592,6 +592,43 @@ class LeadFirst(_Clocked):
         self.due_at(200)
         self.assertEqual(len(self.asked), 1)
 
+    def test_lead_retry_and_owner_fallback_exclude_each_other_across_passes(self):
+        tries, inner = [], []
+
+        def lead_fails(rec, room, who):
+            tries.append(rec["id"])
+            inner.append(self.due_at(60))  # an overlapping pass while the lead send is in flight
+            return "not_sent"
+        self.h.notify_lead = lead_fails
+        real_surface = self.h.surface_owner
+
+        def surface(rec, room):
+            inner.append(self.due_at(60))  # an overlapping pass while the owner fallback is in flight
+            return real_surface(rec, room)
+        self.h.surface_owner = surface
+        a = self.late_row()
+        self.due_at(0)
+        self.due_at(60)
+        self.assertEqual(tries, [a])
+        self.assertEqual([(o["lead_notified"], o["surfaced"]) for o in inner], [([], []), ([], [])])
+        self.assertEqual(len(self.asked), 1)
+        self.assertTrue(self.rec(a)["lead_unreached_at"])
+        self.due_at(120)
+        self.due_at(240)
+        self.assertEqual((tries, len(self.asked)), ([a], 1))
+
+    def test_an_unsent_owner_fallback_is_retried_without_retrying_the_lead(self):
+        tries = []
+        self.h.notify_lead = lambda rec, room, who: tries.append(rec["id"]) or "not_sent"
+        self.h.surface_owner = lambda rec, room: "not_sent"
+        a = self.late_row()
+        self.due_at(0)
+        self.due_at(60)
+        self.h.surface_owner = commitments._surface_owner
+        self.assertEqual(self.due_at(61)["surfaced"], [a])
+        self.due_at(200)
+        self.assertEqual((tries, len(self.asked)), ([a], 1))
+
     def test_an_uncertain_lead_notice_reaches_the_owner_after_its_lease_and_the_window(self):
         self.h.notify_lead = lambda rec, room, lead: "uncertain"
         a = self.late_row()

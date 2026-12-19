@@ -376,7 +376,9 @@ def _claim(ws: Path, cid: str, done: str, now: float, still: Callable[[dict], bo
     return mutate(ws, _apply)
 
 
-def _settle(ws: Path, cid: str, done: str, token: str, outcome: str, mutate=store.mutate) -> None:
+def _settle(ws: Path, cid: str, done: str, token: str, outcome: str, mutate=store.mutate,
+            unsent: Optional[dict] = None) -> None:
+    """Record the outcome under the claim's lock; `unsent` is stamped with the release of a NOT_SENT."""
     key = done + "_claim"
 
     def _apply(records):
@@ -387,13 +389,13 @@ def _settle(ws: Path, cid: str, done: str, token: str, outcome: str, mutate=stor
                 elif outcome == SENT:
                     store.touch(r, **{done: store.now_iso(), key: None})
                 elif outcome == NOT_SENT:
-                    store.touch(r, **{key: None})
+                    store.touch(r, **{key: None, **(unsent or {})})
     mutate(ws, _apply)
 
 
 def _send_once(ws: Path, rec: dict, done: str, send: Callable[[], str], hooks: Hooks, out: dict, ok: str,
                what: str, still: Callable[[dict], bool], mutate=store.mutate,
-               self_bucket: str = "self_due") -> Optional[str]:
+               self_bucket: str = "self_due", unsent: Optional[dict] = None) -> Optional[str]:
     """The send's outcome; None when this pass did not send (claimed elsewhere, or an old claim closed)."""
     token = _claim(ws, rec["id"], done, hooks.wall(), still, mutate)
     if token is None:
@@ -402,7 +404,7 @@ def _send_once(ws: Path, rec: dict, done: str, send: Callable[[], str], hooks: H
         out["errors"].append(f"{rec['id']}: an earlier {what} may or may not have gone out; not repeated")
         return None
     outcome = send()
-    _settle(ws, rec["id"], done, token, outcome, mutate)
+    _settle(ws, rec["id"], done, token, outcome, mutate, unsent)
     if outcome == SELF:
         out[self_bucket].append(rec["id"])
     elif outcome == SENT:
@@ -484,24 +486,27 @@ def due(ws: Path, hooks: Hooks) -> dict:
     def via_lead(r):
         return bool(lead and room and lead != r.get("holder"))
 
-    def owner_direct(r):
-        return escalate(r) and not r.get("escalated_at") and not r.get("lead_notified_at")
+    def lead_open(r):
+        return escalate(r) and not r.get("lead_unreached_at") and not r.get("surfaced_at")
+
+    def owner_fallback(r):
+        return escalate(r) and not r.get("escalated_at") and store.lead_unreached(r)
 
     def owner_ready(r):
         return (escalate(r) and not r.get("escalated_at")
                 and (not via_lead(r) or store.lead_window_over(r, now, hooks.lead_window())))
     for rec in [r for r in store.read(ws) if escalate(r) and not r.get("surfaced_at") and r["id"] not in reminded_now]:
         if via_lead(rec) and not rec.get("lead_notified_at"):
-            told = _send_once(ws, rec, "lead_notified_at",
-                              lambda rec=rec: hooks.notify_lead(rec, room, lead) if can_notice(rec) else NOT_SENT,
-                              hooks, out, "lead_notified", f"overdue report to the lead {lead}", escalate,
-                              self_bucket="lead_self")
-            # A lead notice that surely did not go out leaves the row to the owner, now.
-            if told == NOT_SENT:
-                _send_once(ws, rec, "surfaced_at",
-                           lambda rec=rec: (hooks.surface_owner({**rec, "lead": lead, "lead_unreached": True}, room)
-                                            if can_notice(rec) else NOT_SENT),
-                           hooks, out, "surfaced", "overdue notice to the owner", owner_direct)
+            # Releasing a NOT_SENT lead claim stamps lead_unreached_at under the same lock, so a
+            # row is either retried with the lead or handed to the owner, never both.
+            _send_once(ws, rec, "lead_notified_at",
+                       lambda rec=rec: hooks.notify_lead(rec, room, lead) if can_notice(rec) else NOT_SENT,
+                       hooks, out, "lead_notified", f"overdue report to the lead {lead}", lead_open,
+                       self_bucket="lead_self", unsent={"lead_unreached_at": store.now_iso()})
+            _send_once(ws, rec, "surfaced_at",
+                       lambda rec=rec: (hooks.surface_owner({**rec, "lead": lead, "lead_unreached": True}, room)
+                                        if can_notice(rec) else NOT_SENT),
+                       hooks, out, "surfaced", "overdue notice to the owner", owner_fallback)
         elif owner_ready(rec):
             _send_once(ws, rec, "surfaced_at",
                        lambda rec=rec: hooks.surface_owner({**rec, "lead": lead}, room) if can_notice(rec) else NOT_SENT,
@@ -511,9 +516,9 @@ def due(ws: Path, hooks: Hooks) -> dict:
                    lambda rec=rec: hooks.surface_owner(rec, room) if can_notice(rec) else NOT_SENT,
                    hooks, out, "surfaced", "unanswered escalation notice to the owner", unanswered)
     if pilot and rows is not None and scan_here:
-        def send(rec, marker, attempt, bucket, reason, still=lambda r: True, self_bucket="self_due"):
+        def send(rec, marker, attempt, bucket, reason, still=lambda r: True, self_bucket="self_due", unsent=None):
             return _send_once(ws, rec, marker, attempt, hooks, out, bucket, reason, still, store.mutate_shared,
-                              self_bucket)
+                              self_bucket, unsent)
         shared.scan(ws, pilot_client, pilot, rows, hooks, out, send, NOT_SENT)
     if client is not None and (not local_shared or rows is not None):
         out["filed"], errs = store.sync(ws, client, hooks.host(), shared=local_shared)
