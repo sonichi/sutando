@@ -213,11 +213,17 @@ def scan(ws, client, pilot: Pilot, rows, hooks, out: dict, send, not_sent: str) 
                 if ready(marker) and not marker.get("escalated_at"):
                     rec.update(notified_at=marker.get("notified_at"),
                                notified_at_uncertain=marker.get("notified_at_uncertain"))
-                    if via_lead and not marker.get("lead_notified_at"):
-                        send(rec, "lead_notified_at", tell_lead, "lead_notified", "shared overdue report to the lead",
-                             ready, self_bucket="lead_self")
+                    if via_lead and not marker.get("lead_notified_at") and not marker.get("surfaced_at"):
+                        told = send(rec, "lead_notified_at", tell_lead, "lead_notified",
+                                    "shared overdue report to the lead", ready, self_bucket="lead_self")
+                        # A lead notice that surely did not go out leaves the row to the owner, now.
+                        if told == not_sent:
+                            rec.update(lead=lead, lead_unreached=True)
+                            send(rec, "surfaced_at", surface, "surfaced", "shared overdue reminder",
+                                 lambda m: ready(m) and not m.get("lead_notified_at"))
                     elif owner_ready(marker):
-                        rec.update(lead=lead, lead_notified_at=marker.get("lead_notified_at"))
+                        rec.update(lead=lead, lead_notified_at=marker.get("lead_notified_at"),
+                                   lead_notified_at_uncertain=marker.get("lead_notified_at_uncertain"))
                         send(rec, "surfaced_at", surface, "surfaced", "shared overdue reminder", owner_ready)
         except Exception as exc:  # noqa: BLE001 — a call may have sent before failing
             out["errors"].append(f"shared row {rid}: notice held ({type(exc).__name__})")

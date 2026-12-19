@@ -581,6 +581,32 @@ class LeadFirst(_Clocked):
         self.due_at(120)
         self.assertEqual(len(self.asked), 1)
 
+    def test_a_lead_notice_that_was_not_sent_goes_to_the_owner_in_the_same_pass(self):
+        self.h.notify_lead = lambda rec, room, lead: "not_sent"
+        a = self.late_row()
+        self.due_at(0)
+        out = self.due_at(60)
+        self.assertEqual((out["lead_notified"], out["surfaced"]), ([], [a]))
+        self.assertIn("I could not reach Team Lead, its lead, about it.", self.asked[0])
+        self.assertFalse(self.rec(a).get("lead_notified_at"))
+        self.due_at(200)
+        self.assertEqual(len(self.asked), 1)
+
+    def test_an_uncertain_lead_notice_reaches_the_owner_after_its_lease_and_the_window(self):
+        self.h.notify_lead = lambda rec, room, lead: "uncertain"
+        a = self.late_row()
+        self.due_at(0)
+        self.due_at(60)
+        self.assertEqual(self.asked, [])
+        self.h.wall = lambda: 1000.0 + commitments.LEASE_SEC + 1
+        self.due_at(80)
+        self.assertTrue(self.rec(a)["lead_notified_at_uncertain"])
+        self.due_at(139)
+        self.assertEqual(self.asked, [])
+        self.assertEqual(self.due_at(140)["surfaced"], [a])
+        self.assertIn("I tried to tell Team Lead, its lead, at Tue Dec 1, 2:20 AM CET, but it may not have "
+                      "reached them, and it is still open.", self.asked[0])
+
     def test_a_lead_escalation_brings_the_owner_in_once_through_the_escalation(self):
         a = self.late_row()
         self.due_at(0)
@@ -755,10 +781,10 @@ class OnClick(_Clocked):
         self.assertIn("URGENT", self.runs[-1][4])
         self.assertEqual(self.click("Escalate", self.context_of(c))[0], 2)
 
-    def test_a_room_row_drop_names_the_table_edit(self):
+    def test_a_room_row_drop_without_a_shared_room_stays_pending(self):
         rc, out = self.click("Drop it", "Commitments table row r1; holder @h:hs.")
-        self.assertEqual(rc, 0)
-        self.assertIn("r1: set the row's Status to Dropped", out)
+        self.assertEqual(rc, 3)
+        self.assertIn("pending: r1: could not read the row back", out)
 
     def test_bad_clicks_are_refused(self):
         a = self.late_row()

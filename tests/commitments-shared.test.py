@@ -253,6 +253,41 @@ class Shared(_Base):
         self.assertEqual(self.overdue, ["late"])
         self.h.notify_lead.assert_not_called()
 
+    def test_a_lead_notice_that_was_not_sent_goes_to_the_owner_in_the_same_pass(self):
+        self.h.lead_agent = lambda: "@lead:example.invalid"
+        tries, asked = [], []
+        self.h.notify_lead = lambda rec, room, who: tries.append(rec["room_row"]) or cli.NOT_SENT
+        self.h.surface_owner = lambda rec, room: asked.append(dict(rec)) or cli.SENT
+        self.table.add("late", deadline="2026-12-11T00:00:00Z")
+        clock = self.clocked()
+        self.due()
+        clock[0] = NOW + timedelta(hours=1)
+        self.due()
+        self.assertEqual([(r["room_row"], r["lead_unreached"]) for r in asked], [("late", True)])
+        clock[0] = NOW + timedelta(hours=3)
+        self.due()
+        self.assertEqual((len(asked), tries), (1, ["late"]))
+
+    def drop_click(self):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            rc = cli.main(["on-click", "--label", "Drop it", "--context", "Commitments table row late; holder x."],
+                          self.ws, self.h)
+        return rc, out.getvalue()
+
+    def test_a_shared_drop_click_stays_pending_until_the_row_reads_dropped(self):
+        self.table.add("late", deadline="2026-12-11T00:00:00Z")
+        rc, out = self.drop_click()
+        self.assertEqual(rc, 3)
+        self.assertIn("pending: late: set the row's Status to Dropped", out)
+        self.table.row = mock.Mock(side_effect=OSError("down"))
+        rc, out = self.drop_click()
+        self.assertEqual(rc, 3)
+        self.assertIn("could not read the row back (OSError)", out)
+        del self.table.row
+        self.table.data["late"]["cells"]["status"] = "dropped"
+        self.assertEqual(self.drop_click(), (0, "late: dropped (the row reads dropped)\n"))
+
     def test_the_lead_notice_reads_plainly(self):
         calls = []
         rec = {"room_row": "r1", "holder": HOLDER, "summary": "public summary", "status": "due",

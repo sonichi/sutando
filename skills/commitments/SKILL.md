@@ -64,7 +64,10 @@ keep waiting, escalate, or take it over / reassign it), recorded as `lead_notifi
 asked only if the row is still open `COMMITMENTS_LEAD_WINDOW_MIN` (60) after that, and the question
 says when the lead was told. A row the lead escalated reaches the owner through the escalation
 instead. With no lead set, a holder that is the lead, or no room reached, the owner is asked as
-above. When this agent is the lead, `due` prints the row for it to decide instead of mentioning it.
+above. A lead notice that surely was not sent sends the owner's question in the same pass (it says
+the lead could not be reached); one whose outcome is unknown counts as sent once its 15-minute claim
+closes, and the owner is asked a window later. When this agent is the lead, `due` prints the row for
+it to decide instead of mentioning it.
 Each send is claimed first under the cache lock so overlapping passes send once, and a pass that died
 mid-send is never repeated (closed as uncertain after 15 minutes and reported),
 files rows held while the room was unreachable, and prints each due row as
@@ -88,8 +91,10 @@ or `Commitments table row <row>; …`), as the pending question's row holds it, 
 python3 skills/commitments/scripts/commitments.py on-click --label "<label>" --context "<context line>"
 ```
 
-**Drop it** runs `drop <id>` (for a shared-table row it prints the Status edit to make in the table;
-the scanner never writes Status), **Keep waiting** changes nothing, and **Escalate** runs
+**Drop it** runs `drop <id>`. For a shared-table row (the scanner never writes Status) it reads
+the row back: until it reads Dropped it prints `pending: <the Status edit to make>` and exits 3;
+make the edit, run `on-click` again, and ack the click only on exit 0. **Keep waiting** changes
+nothing, and **Escalate** runs
 `escalate <id>` (or `escalate --room-row <row>`), which can also be run directly:
 
 ```bash

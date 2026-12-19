@@ -255,9 +255,13 @@ def owner_question(rec: dict) -> tuple:
     name = holder_name(rec.get("holder"))
     row = rec.get("room_row")
     question = _overdue_text(rec, name)
-    if rec.get("lead_notified_at") and not rec.get("escalated_at"):
-        question += (f" I told {holder_name(rec.get('lead'))}, its lead, at "
-                     f"{local_when(rec['lead_notified_at'])}, and it is still open.")
+    if rec.get("lead_unreached") and not rec.get("escalated_at"):
+        question += f" I could not reach {holder_name(rec.get('lead'))}, its lead, about it."
+    elif rec.get("lead_notified_at") and not rec.get("escalated_at"):
+        told = "tried to tell" if rec.get("lead_notified_at_uncertain") else "told"
+        maybe = ", but it may not have reached them" if rec.get("lead_notified_at_uncertain") else ""
+        question += (f" I {told} {holder_name(rec.get('lead'))}, its lead, at "
+                     f"{local_when(rec['lead_notified_at'])}{maybe}, and it is still open.")
     if row:
         context = f"Commitments table row {row}; holder {rec.get('holder')}."
     else:
@@ -287,12 +291,28 @@ def on_click(ws: Path, hooks: Hooks, label: str, context: str) -> str:
         return f"{target}: escalated" + ("; held by this agent itself, act on it now" if out["self_due"] else "")
     if label == DROP:
         if row:
-            return (f"{target}: set the row's Status to Dropped in the shared Commitments table "
-                    "(the scanner never writes Status)")
+            return _room_row_dropped(ws, hooks, target)
         store.close(ws, target, "dropped", "the owner dropped it from the overdue card")
         _try_sync(ws, hooks)
         return f"{target}: dropped"
     raise ValueError(f"not a button on the overdue card: {label!r}")
+
+
+class Pending(Exception):
+    """The click is not done yet: do not ack it; finish the step named and run on-click again."""
+
+
+def _room_row_dropped(ws: Path, hooks, rid: str) -> str:
+    """Success only once the shared row reads back Dropped (or Done); the scanner never writes Status."""
+    try:
+        pilot, client = _pilot_client(ws, hooks)
+        status = ((client.row(store.SCHEMA, rid) or {}).get("cells") or {}).get("status")
+    except Exception as exc:  # noqa: BLE001 — an unreadable row is not a confirmed drop
+        raise Pending(f"{rid}: could not read the row back ({type(exc).__name__}); not dropped yet") from None
+    if status in ("dropped", "done"):
+        return f"{rid}: dropped (the row reads {status})"
+    raise Pending(f"{rid}: set the row's Status to Dropped in the shared Commitments table, then run "
+                  "on-click again; the click stays pending until the row reads Dropped")
 
 
 def _surface_owner(rec: dict, room: Optional[str]) -> str:
@@ -372,13 +392,15 @@ def _settle(ws: Path, cid: str, done: str, token: str, outcome: str, mutate=stor
 
 
 def _send_once(ws: Path, rec: dict, done: str, send: Callable[[], str], hooks: Hooks, out: dict, ok: str,
-               what: str, still: Callable[[dict], bool], mutate=store.mutate, self_bucket: str = "self_due") -> None:
+               what: str, still: Callable[[dict], bool], mutate=store.mutate,
+               self_bucket: str = "self_due") -> Optional[str]:
+    """The send's outcome; None when this pass did not send (claimed elsewhere, or an old claim closed)."""
     token = _claim(ws, rec["id"], done, hooks.wall(), still, mutate)
     if token is None:
-        return
+        return None
     if token == "stale":
         out["errors"].append(f"{rec['id']}: an earlier {what} may or may not have gone out; not repeated")
-        return
+        return None
     outcome = send()
     _settle(ws, rec["id"], done, token, outcome, mutate)
     if outcome == SELF:
@@ -388,6 +410,7 @@ def _send_once(ws: Path, rec: dict, done: str, send: Callable[[], str], hooks: H
     else:
         out["errors"].append(f"{rec['id']}: {what} {outcome}"
                              + ("; retried next pass" if outcome == NOT_SENT else "; held, not repeated"))
+    return outcome
 
 
 def due(ws: Path, hooks: Hooks) -> dict:
@@ -461,15 +484,24 @@ def due(ws: Path, hooks: Hooks) -> dict:
     def via_lead(r):
         return bool(lead and room and lead != r.get("holder"))
 
+    def owner_direct(r):
+        return escalate(r) and not r.get("escalated_at") and not r.get("lead_notified_at")
+
     def owner_ready(r):
         return (escalate(r) and not r.get("escalated_at")
                 and (not via_lead(r) or store.lead_window_over(r, now, hooks.lead_window())))
     for rec in [r for r in store.read(ws) if escalate(r) and not r.get("surfaced_at") and r["id"] not in reminded_now]:
         if via_lead(rec) and not rec.get("lead_notified_at"):
-            _send_once(ws, rec, "lead_notified_at",
-                       lambda rec=rec: hooks.notify_lead(rec, room, lead) if can_notice(rec) else NOT_SENT,
-                       hooks, out, "lead_notified", f"overdue report to the lead {lead}", escalate,
-                       self_bucket="lead_self")
+            told = _send_once(ws, rec, "lead_notified_at",
+                              lambda rec=rec: hooks.notify_lead(rec, room, lead) if can_notice(rec) else NOT_SENT,
+                              hooks, out, "lead_notified", f"overdue report to the lead {lead}", escalate,
+                              self_bucket="lead_self")
+            # A lead notice that surely did not go out leaves the row to the owner, now.
+            if told == NOT_SENT:
+                _send_once(ws, rec, "surfaced_at",
+                           lambda rec=rec: (hooks.surface_owner({**rec, "lead": lead, "lead_unreached": True}, room)
+                                            if can_notice(rec) else NOT_SENT),
+                           hooks, out, "surfaced", "overdue notice to the owner", owner_direct)
         elif owner_ready(rec):
             _send_once(ws, rec, "surfaced_at",
                        lambda rec=rec: hooks.surface_owner({**rec, "lead": lead}, room) if can_notice(rec) else NOT_SENT,
@@ -480,7 +512,8 @@ def due(ws: Path, hooks: Hooks) -> dict:
                    hooks, out, "surfaced", "unanswered escalation notice to the owner", unanswered)
     if pilot and rows is not None and scan_here:
         def send(rec, marker, attempt, bucket, reason, still=lambda r: True, self_bucket="self_due"):
-            _send_once(ws, rec, marker, attempt, hooks, out, bucket, reason, still, store.mutate_shared, self_bucket)
+            return _send_once(ws, rec, marker, attempt, hooks, out, bucket, reason, still, store.mutate_shared,
+                              self_bucket)
         shared.scan(ws, pilot_client, pilot, rows, hooks, out, send, NOT_SENT)
     if client is not None and (not local_shared or rows is not None):
         out["filed"], errs = store.sync(ws, client, hooks.host(), shared=local_shared)
@@ -489,18 +522,23 @@ def due(ws: Path, hooks: Hooks) -> dict:
     return out
 
 
+def _pilot_client(ws: Path, hooks: Hooks) -> tuple:
+    pilot = hooks.shared()
+    if not pilot:
+        raise ValueError("no shared Commitments room is configured")
+    client, target = hooks.room(ws)
+    if client is None or target != pilot.room:
+        client, target = hooks.pilot_room(ws, pilot.room)
+    if client is None or target != pilot.room:
+        raise ValueError(f"the shared Commitments room was not reached ({target})")
+    return pilot, client
+
+
 def escalate(ws: Path, hooks: Hooks, cid: Optional[str] = None, room_row: Optional[str] = None) -> dict:
     """The owner's Escalate: mention the holder once more, marked urgent, and stamp `escalated_at`."""
     out = {"escalated": [], "self_due": [], "errors": []}
     if room_row:
-        pilot = hooks.shared()
-        if not pilot:
-            raise ValueError("no shared Commitments room is configured")
-        client, target = hooks.room(ws)
-        if client is None or target != pilot.room:
-            client, target = hooks.pilot_room(ws, pilot.room)
-        if client is None or target != pilot.room:
-            raise ValueError(f"the shared Commitments room was not reached ({target})")
+        pilot, client = _pilot_client(ws, hooks)
         rec = shared.open_row(ws, client, pilot, room_row)
         _send_once(ws, rec, "escalated_at", lambda: hooks.escalate_holder(rec, pilot.room), hooks, out,
                    "escalated", "escalation to the holder", lambda r: True, store.mutate_shared)
@@ -610,6 +648,9 @@ def main(argv: Optional[List[str]] = None, workspace: Optional[Path] = None,
                               getattr(a, "reason", None))
             print(_line(rec))
             _try_sync(ws, hooks)
+    except Pending as exc:
+        print(f"pending: {exc}")
+        return 3
     except (ValueError, store.StoreError) as exc:
         print(f"commitments: {exc}", file=sys.stderr)
         return 2
