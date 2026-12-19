@@ -125,11 +125,29 @@ class BundledFolder(unittest.TestCase):
     def fail_load():
         raise ImportError("no")
 
+    def test_without_cryptography_a_key_is_made_and_opened_with_the_folder(self):
+        import cryptography
+        shipped = os.path.dirname(os.path.dirname(cryptography.__file__))
+        code = ("import os, sys, tempfile\nsys.path.insert(0, %r)\nfrom ag2_sparrow import card_seal as cs\n"
+                "try:\n    import cryptography\n    print('had it')\nexcept ImportError:\n    print('none')\n"
+                "cs._bundled_crypto_dirs = lambda: [%r]\nd = tempfile.mkdtemp()\n"
+                "k = cs.new_key(os.path.join(d, 'seal'))\nv = cs.seal(k['key'], 'code', cs.binding('c', 'a'))\n"
+                "print(cs.open_value(os.path.join(d, 'seal'), v, cs.binding('c', 'a')))\nprint(sys.path[-1] == %r)\n"
+                ) % (str(ROOT / "packages" / "ag2-sparrow"), shipped, shipped)
+        done = subprocess.run([sys.executable, "-S", "-I", "-c", code], capture_output=True, text=True, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.stdout.split(), ["none", "code", "True"])
+
     def test_the_folders_looked_at_skip_an_empty_prefix(self):
         with mock.patch.object(card_seal.sys, "prefix", ""), \
                 mock.patch.object(card_seal.sys, "base_prefix", "/app/engine/runtime/python"), \
                 mock.patch.object(card_seal.sys, "executable", "/app/engine/runtime/python/bin/python3"):
             self.assertEqual(card_seal._bundled_crypto_dirs(), ["/app/engine/runtime/sparrow-crypto"])
+        with mock.patch.object(card_seal.sys, "prefix", "/agents/venv"), \
+                mock.patch.object(card_seal.sys, "base_prefix", "/app/engine/runtime/python"), \
+                mock.patch.object(card_seal.sys, "executable", "/agents/venv/bin/python3"):
+            self.assertEqual(card_seal._bundled_crypto_dirs()[:2],
+                             ["/agents/sparrow-crypto", "/app/engine/runtime/sparrow-crypto"])
 
     def test_the_script_without_cryptography_reruns_under_sutando_py_with_its_arguments(self):
         out = self.tmp / "argv"
