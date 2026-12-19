@@ -38,6 +38,19 @@ please do — it saves a lot of round-trips.
 - [ ] Doesn't reinvent workspace / home-path resolution — uses the `resolve_workspace` / `resolveWorkspace` / `claude_home_path` helpers (see `CLAUDE.md` "Workspace contract"; enforced by the `lint-workspace-resolution`, `lint-claude-home-path`, and `workspace-leak-check` CI checks)
 - [ ] **Agent-native design rules.** If this adds or changes something a person or an agent can do or read, follow `docs/agent-native-design-rules.md` and answer its checklist. (or N/A)
 
+## Independent MCP acceptance
+
+<!-- For each new or changed agent-native feature, show one run by a non-Sutando
+agent through public MCP without this runtime's helpers. See checklist item 30.
+Discovery alone does not count. Mark untested work pending. For unrelated changes
+write N/A with a reason. Keep the real post-restart proof for live paths. -->
+
+- User goal and expected result
+- Independent agent, host, environment (isolated or live) and tested revisions
+- MCP Actions, any human decision and resumption of the original operation
+- Observed result, including readback for state changes
+- Sanitized run link or reproducible test (a shared run can cover linked PRs)
+
 ## Before / after evidence
 
 <!--

@@ -627,8 +627,8 @@
     "maintainers"
    ],
    "status": "canonical",
-   "canonical_for": "agent-native design rules: Action parity under the same authority, controls instead of prose for known actions, card and click trust rules, and the contributor and reviewer checklist",
-   "last_verified": "2026-11-11"
+   "canonical_for": "agent-native design rules: Action parity under the same authority, controls instead of prose for known actions, card and click trust rules, independent MCP acceptance and the contributor and reviewer checklist",
+   "last_verified": "2026-12-19"
   },
   "docs/core-recovery-record.md": {
    "title": "Core recovery record (core_recovery.v1)",

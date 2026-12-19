@@ -469,7 +469,9 @@ and loads whichever repo it reviews.
 22. **Apply the agent-native design rules to anything a person or an agent can do or read.**
     If this adds or changes something a person or an agent can do or read, follow
     [`docs/agent-native-design-rules.md`](docs/agent-native-design-rules.md) and answer
-    its checklist.
+    its checklist. For item 30, verify a named non-Sutando agent reached the intended
+    result over public MCP, including any approval and readback. Keep the existing live-path
+    requirement. A test of discovery or a Sutando-only run cannot establish portability.
     *Grounded by:* four cases found while the rules were being written, 2026-11. A question
     to the owner went out as prose: the options sat in a sentence, and answering meant
     editing a database row. A review found a hole where a forged card click would have been
