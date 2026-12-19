@@ -18,6 +18,7 @@ from file_lock import locked_file  # noqa: E402
 from skill_roots import skill_roots  # noqa: E402
 
 MAX_FILE, MAX_TOTAL = 1 << 20, 5 << 20
+CHUNK_BYTES = 48 * 1024
 EXTENSIONS = {".md", ".txt", ".json", ".yaml", ".yml", ".toml", ".csv", ".py", ".sh",
               ".js", ".mjs", ".ts", ".html", ".css"}
 SOURCE = "room.skills.install"
@@ -135,8 +136,8 @@ def snapshot(folder, name, *, installed=False):
 
 def _download(pin, item, fetch):
     data = bytearray()
-    while True:
-        offset = len(data)
+    # Even an empty file has one response at offset zero.
+    for offset in range(0, max(1, item["size"]), CHUNK_BYTES):
         chunk = fetch({"skill": pin["key"], "version": pin["version"], "digest": pin["digest"],
                        "path": item["path"], "offset": offset})
         expected = {**pin, **item, "offset": offset}
@@ -150,7 +151,7 @@ def _download(pin, item, fetch):
                 "file response exceeds its size or made no progress")
         if nxt is None:
             break
-        require(type(nxt) is int and nxt == offset + 49152 == len(data) < item["size"], "invalid file offset")
+        require(type(nxt) is int and nxt == offset + CHUNK_BYTES == len(data) < item["size"], "invalid file offset")
     require(len(data) == item["size"] and _sha(data) == item["sha256"], "file size or hash mismatch")
     return bytes(data)
 

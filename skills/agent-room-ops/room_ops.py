@@ -322,7 +322,7 @@ def _run(argv):
                    help="execute: reuse the id of an earlier attempt to retry it without acting twice")
     p.add_argument("--agent", dest="agent_mxid", default=os.environ.get("AGENT_MXID"))
 
-    p = sub.add_parser("skills", help="publish and install skills through s.space MCP Actions",
+    p = sub.add_parser("skills", help="publish and install skills through MCP room Actions",
                        usage="room_ops skills {list,publish,contribute,install,resume,confirm} <room> ...")
     p.add_argument("skill_args", nargs=argparse.REMAINDER)
 
