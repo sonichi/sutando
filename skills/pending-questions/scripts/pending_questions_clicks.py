@@ -43,6 +43,9 @@ HANDED_LEASE_SEC = 600
 # where it runs real and credited time agree, and no single clock jump spends the whole lease.
 LEASE_MAX_STEP_SEC = 300
 MAX_REOFFERS = 1
+# How long a pass waits for another pass's lock before giving up for this round. Unbounded, every
+# scheduled reader queues behind one hung holder and the queue never drains.
+LOCK_WAIT_SEC = 30.0
 
 
 def manager_for(workspace):
@@ -51,8 +54,9 @@ def manager_for(workspace):
 
 
 def clicks_lock(manager):
+    """The pass lock; raises file_lock.LockTimeout when another pass holds it past LOCK_WAIT_SEC."""
     from file_lock import locked_file  # noqa: PLC0415
-    return locked_file(Path(manager.store.root).parent / LOCK_NAME, create_mode=0o600)
+    return locked_file(Path(manager.store.root).parent / LOCK_NAME, create_mode=0o600, timeout=LOCK_WAIT_SEC)
 
 
 class ClicksBusy(RuntimeError):

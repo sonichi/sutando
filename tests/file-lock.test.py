@@ -83,6 +83,18 @@ class LockContract(unittest.TestCase):
                 with self.assertRaises(OSError):
                     os.fstat(close.call_args.args[0])
 
+    def test_timeout_gives_up_on_a_held_lock_and_takes_a_free_one(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "lock"
+            with locked_file(path):
+                started = time.monotonic()
+                with self.assertRaises(file_lock.LockTimeout):
+                    with locked_file(path, timeout=0.2):
+                        self.fail("acquired a lock another holder has")
+                self.assertLess(time.monotonic() - started, 5)
+            with locked_file(path, timeout=0.2):
+                pass
+
     @unittest.skipUnless(os.name == "nt", "Windows contention errno")
     def test_windows_retry_classification(self):
         with tempfile.TemporaryFile() as fh:

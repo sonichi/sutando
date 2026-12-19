@@ -156,6 +156,19 @@ class HandedOnce(_Room):
         self.run_clicks()
         self.assertTrue((self.ws / "state" / "hitl" / cards.LOCK_NAME).exists())
 
+    def test_a_pass_gives_up_on_a_held_lock_instead_of_queueing_forever(self):
+        from file_lock import LockTimeout, locked_file
+        click(self.m, self.card, "option-1")
+        lock = self.ws / "state" / "hitl" / cards.LOCK_NAME
+        with mock.patch.object(cards, "LOCK_WAIT_SEC", 0.2), locked_file(lock):
+            started = time.monotonic()
+            with self.assertRaises(LockTimeout):
+                self.run_clicks()
+            with self.assertRaises(LockTimeout):
+                room_db.ack_click(self.ws, self.ask_id, "any-token", self.m)
+            self.assertLess(time.monotonic() - started, 10)
+        self.assertEqual(room_db.due_clicks(self.ws, self.m), [self.ask_id], "the lock is usable once freed")
+
     def test_two_concurrent_consumers_get_one_actionable_choice(self):
         click(self.m, self.card, "option-1")
         slow = ("real = rdb._close_for_click\n"
