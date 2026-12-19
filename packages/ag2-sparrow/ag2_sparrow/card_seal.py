@@ -11,13 +11,16 @@ tests/fixtures/seal-vector-v1.json.
 The private key is one file, 0600, made exclusively beside the sign-in it belongs to, and gone after one
 `open_value` (whatever it gave), past TTL_S, and with the sign-in's folder. It is never logged. A value
 that is not sealed, or does not open, gives None: the caller never sees plaintext that came unsealed.
-`cryptography` is imported only here, and only when a key is made or used.
+`cryptography` is imported only here, and only when a key is made or used. An interpreter that lacks it
+(the desktop engine's own Python, which runs a self-run core's card scripts) takes the copy the desktop app
+ships beside that Python, `engine/runtime/sparrow-crypto`, built for it (`_bundled_crypto`).
 """
 from __future__ import annotations
 
 import base64
 import os
 import re
+import sys
 import time
 from pathlib import Path
 from typing import Optional
@@ -43,7 +46,52 @@ def binding(card_id: str, action: str) -> bytes:
     return ("%s\n%s" % (card_id, action)).encode("utf-8")
 
 
+# The folder of `cryptography` (with cffi and pycparser) the desktop app ships for its engine's Python,
+# beside it in engine/runtime (ag2space-cinny-desktop engine/fetch-python-deps.sh). The app copies it into
+# the agents' venv, but a self-run core runs its card scripts with the engine's Python, which has none.
+BUNDLED_CRYPTO = "sparrow-crypto"
+
+
+def _bundled_crypto_dirs() -> list:
+    """Where the desktop app's `cryptography` may be for this interpreter: beside its runtime
+    (`<runtime>/python` is sys.prefix, or a venv's base), in order, each once."""
+    seen, out = set(), []
+    for prefix in (sys.prefix, sys.base_prefix, os.path.dirname(os.path.dirname(os.path.realpath(sys.executable)))):
+        if not prefix:
+            continue
+        d = os.path.join(os.path.dirname(os.path.realpath(prefix)), BUNDLED_CRYPTO)
+        if d not in seen:
+            seen.add(d)
+            out.append(d)
+    return out
+
+
+def _bundled_crypto() -> None:
+    """Make `cryptography` importable: as installed, else from the desktop app's folder beside this
+    interpreter. The folder is put last on the path, so it never shadows an installed copy, and taken off
+    again when it does not load here (another Python's build). Raises ImportError when there is none."""
+    try:
+        import cryptography  # noqa: F401
+        return
+    except ImportError as missing:
+        error = missing
+    for d in _bundled_crypto_dirs():
+        if not os.path.isdir(os.path.join(d, "cryptography")) or d in sys.path:
+            continue
+        sys.path.append(d)
+        try:
+            from cryptography.hazmat.primitives.asymmetric import ec  # noqa: F401
+            return
+        except ImportError as e:
+            error = e
+            sys.path.remove(d)
+            for name in [m for m in sys.modules if m == "cryptography" or m.startswith("cryptography.")]:
+                del sys.modules[name]
+    raise error
+
+
 def _ec():
+    _bundled_crypto()
     from cryptography.hazmat.primitives.asymmetric import ec
     return ec
 
@@ -54,6 +102,7 @@ def _raw(public) -> bytes:
 
 
 def _aead(shared: bytes, sender: bytes, agent: bytes):
+    _bundled_crypto()
     from cryptography.hazmat.primitives import hashes
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
     from cryptography.hazmat.primitives.kdf.hkdf import HKDF

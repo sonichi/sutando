@@ -176,3 +176,52 @@ class OneUse(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BundledCrypto(unittest.TestCase):
+    """A self-run core runs its card scripts with the desktop engine's own Python, which has no `cryptography`;
+    the app ships it for that Python beside it (engine/runtime/sparrow-crypto), and card_seal takes it from there."""
+
+    PACKAGE = str(Path(__file__).resolve().parents[1])
+
+    def run_bare(self, body: str):
+        """`body` in this Python with no site-packages (no `cryptography`), card_seal as `cs`; its stdout."""
+        import subprocess
+        code = "import sys; sys.path.insert(0, %r)\nfrom ag2_sparrow import card_seal as cs\n%s" % (self.PACKAGE, body)
+        done = subprocess.run([sys.executable, "-S", "-I", "-c", code], capture_output=True, text=True, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return done.stdout
+
+    def test_the_folder_is_looked_for_beside_this_pythons_runtime_once(self):
+        with mock.patch.object(cs.sys, "prefix", "/app/engine/runtime/python"), \
+                mock.patch.object(cs.sys, "base_prefix", "/app/engine/runtime/python"), \
+                mock.patch.object(cs.sys, "executable", "/app/engine/runtime/python/bin/python3"):
+            self.assertEqual(cs._bundled_crypto_dirs(), ["/app/engine/runtime/sparrow-crypto"])
+        with mock.patch.object(cs.sys, "prefix", "/agents/venv"), \
+                mock.patch.object(cs.sys, "base_prefix", "/app/engine/runtime/python"), \
+                mock.patch.object(cs.sys, "executable", "/agents/venv/bin/python3"):
+            self.assertEqual(cs._bundled_crypto_dirs()[:2], ["/agents/sparrow-crypto", "/app/engine/runtime/sparrow-crypto"])
+
+    def test_without_cryptography_a_key_is_made_with_the_bundled_folder(self):
+        import cryptography
+        shipped = os.path.dirname(os.path.dirname(cryptography.__file__))
+        out = self.run_bare(
+            "try:\n    import cryptography\n    print('had it')\nexcept ImportError:\n    print('none')\n"
+            "cs._bundled_crypto_dirs = lambda: [%r]\n"
+            "import tempfile, os\nd = tempfile.mkdtemp()\n"
+            "k = cs.new_key(os.path.join(d, 'seal'))\n"
+            "v = cs.seal(k['key'], 'code', cs.binding('c', 'a'))\n"
+            "print(cs.open_value(os.path.join(d, 'seal'), v, cs.binding('c', 'a')))\n"
+            "print(sys.path[-1] == %r)\n" % (shipped, shipped))
+        self.assertEqual(out.split(), ["none", "code", "True"])
+
+    def test_with_no_folder_it_is_still_an_import_error_and_nothing_is_left_on_the_path(self):
+        out = self.run_bare(
+            "import tempfile, os\nempty = tempfile.mkdtemp()\n"
+            "broken = tempfile.mkdtemp(); os.makedirs(os.path.join(broken, 'cryptography'))\n"
+            "open(os.path.join(broken, 'cryptography', '__init__.py'), 'w').write('raise ImportError(\"other python\")')\n"
+            "cs._bundled_crypto_dirs = lambda: [empty, broken]\nbefore = list(sys.path)\n"
+            "try:\n    cs.new_key(os.path.join(empty, 'seal'))\n    print('made')\n"
+            "except ImportError as e:\n    print('refused', str(e).replace(' ', '_'))\n"
+            "print(sys.path == before, any(m.startswith('cryptography') for m in sys.modules))\n")
+        self.assertEqual(out.split(), ["refused", "other_python", "True", "False"])
