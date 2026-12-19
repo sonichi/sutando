@@ -48,10 +48,24 @@ python3 skills/commitments/scripts/commitments.py due
 ```
 
 It checks each open trigger, marks fired rows due, mentions each due row's holder once in the
-commitments room, tells the owner once (`scripts/ask-owner.py`) about a row past its deadline whose holder has had
+commitments room (a row with a deadline is mentioned once `COMMITMENTS_REMINDER_LEAD_MIN`, manifest
+`config`, 60, before it even if its trigger has not fired; a later trigger does not mention it again),
+tells the owner once (`scripts/ask-owner.py`) about a row past its deadline whose holder has had
 `COMMITMENTS_OVERDUE_GRACE_MIN` (manifest `config`, 60) since its reminder, or since the deadline when
-no reminder went out; never in the pass that first reminded the holder,
-each send claimed first under the cache lock so overlapping passes send once, and a pass that died
+no reminder went out; never in the pass that first reminded the holder. That question names the
+holder by its s.space display name, says what was promised (its `--summary`) and the deadline in the
+owner's local time, keeps the id in its context line, and offers three choices on a card:
+**Drop it** (`drop <id>`), **Keep waiting** (nothing), **Escalate** (`escalate <id>`, below).
+
+With `COMMITMENTS_LEAD` set to an agent id (the owner's lead agent, for example
+`@your-lead.agent:s.space`; empty by default), an overdue row goes to that lead first: one
+mention in the room the reminder used, with the same plain text and the lead's choices (drop it,
+keep waiting, escalate, or take it over / reassign it), recorded as `lead_notified_at`. The owner is
+asked only if the row is still open `COMMITMENTS_LEAD_WINDOW_MIN` (60) after that, and the question
+says when the lead was told. A row the lead escalated reaches the owner through the escalation
+instead. With no lead set, a holder that is the lead, or no room reached, the owner is asked as
+above. When this agent is the lead, `due` prints the row for it to decide instead of mentioning it.
+Each send is claimed first under the cache lock so overlapping passes send once, and a pass that died
 mid-send is never repeated (closed as uncertain after 15 minutes and reported),
 files rows held while the room was unreachable, and prints each due row as
 `id<TAB>holder<TAB>action`, followed by that reminder line. A due row you hold: check it has not
@@ -62,6 +76,19 @@ python3 skills/commitments/scripts/commitments.py done <id>
 python3 skills/commitments/scripts/commitments.py drop <id> --reason "<why>"   # the owner called it off
 python3 skills/commitments/scripts/commitments.py list [--holder <agent id>] [--all]
 ```
+
+When the owner chooses **Escalate** on that card (the `chose` line of
+`pending_questions_reader.py clicks` carries the command), run it once:
+
+```bash
+python3 skills/commitments/scripts/commitments.py escalate <id>            # a local row
+python3 skills/commitments/scripts/commitments.py escalate --room-row <row>  # a shared-table row
+```
+
+It mentions the holder again, marked urgent, asking for a status reply or the named blocker, and
+records `escalated_at`; a second `escalate` sends nothing (exit 1). If the row is still open
+`COMMITMENTS_ESCALATION_WAIT_MIN` (manifest `config`, 30) later, `due` asks the owner once more,
+saying the holder did not answer the escalation (Drop it / Keep waiting).
 
 ## Where the rows live
 

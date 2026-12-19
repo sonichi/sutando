@@ -10,7 +10,7 @@ from __future__ import annotations
 import re
 import sys
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Optional
 
@@ -107,6 +107,26 @@ def _record(ws, ident: str) -> dict:
     return store.mutate_shared(ws, add)
 
 
+def _rec(pilot: Pilot, rid: str, holder: str, deadline, cells: dict, status: str) -> dict:
+    """The notice record for a room row; its summary is the row's own room-visible Action."""
+    name = cells.get("name")
+    return {"id": f"{pilot.room}/{rid}", "room_row": rid, "holder": holder, "status": status,
+            "deadline": deadline.isoformat() if isinstance(deadline, datetime) else None,
+            "summary": name if isinstance(name, str) else None}
+
+
+def open_row(ws, client, pilot: Pilot, rid: str) -> dict:
+    """The notice record for an open, in-scope room row (with its claim record); ValueError otherwise."""
+    row = client.row(store.SCHEMA, rid) if isinstance(rid, str) and _ROW.fullmatch(rid) else None
+    cells = (row or {}).get("cells") or {}
+    if cells.get("status") != "open" or cells.get("host") or cells.get("commitment_id"):
+        raise ValueError(f"shared row {rid} is not an open room-only row")
+    holder, _spec, _created, deadline = _parse(pilot, row)
+    rec = _rec(pilot, rid, holder, deadline, cells, "open")
+    _record(ws, rec["id"])
+    return rec
+
+
 def _fresh(client, row: dict) -> bool:
     cells = row.get("cells") or {}
     live = client.row(store.SCHEMA, row["id"]) or {}
@@ -138,17 +158,21 @@ def scan(ws, client, pilot: Pilot, rows, hooks, out: dict, send, not_sent: str) 
             # No raw cell text or backend exception can become part of tool output.
             out["errors"].append(f"shared row {rid}: trigger skipped ({type(exc).__name__})")
             continue
-        overdue = deadline is not None and deadline <= hooks.env.now()
-        if not (hit or overdue):
+        now = hooks.env.now()
+        overdue = deadline is not None and deadline <= now
+        early = deadline is not None and deadline - timedelta(seconds=hooks.reminder_lead()) <= now
+        if not (hit or early):
             continue
-        rec = {"id": f"{pilot.room}/{rid}", "room_row": rid, "holder": holder,
-               "deadline": deadline.isoformat() if isinstance(deadline, datetime) else None}
-        _record(ws, rec["id"])
+        rec = _rec(pilot, rid, holder, deadline, fields, "due" if hit else "open")
+        marker = _record(ws, rec["id"])
 
         def notify():
             if _fresh(client, row) and _mark_due(client, row) and _fresh(client, row):
                 return hooks.notify_holder(rec, pilot.room)
             return not_sent
+
+        def remind():
+            return hooks.notify_holder(rec, pilot.room) if _fresh(client, row) else not_sent
 
         def surface():
             if _fresh(client, row):
@@ -160,17 +184,40 @@ def scan(ws, client, pilot: Pilot, rows, hooks, out: dict, send, not_sent: str) 
             if hit:
                 out["shared_due"].append(rid)
                 send(rec, "notified_at", notify, "notified", "shared holder reminder")
-            if overdue and rec["id"] not in out["notified"] + out["self_due"]:
-                now, grace = hooks.env.now(), hooks.grace()
-                rec["status"] = "due" if hit else "open"
+                if marker.get("notified_at") and _fresh(client, row):
+                    _mark_due(client, row)
+            elif early:
+                send(rec, "notified_at", remind, "notified", "shared early holder reminder")
+            wait = hooks.escalation_wait()
+
+            def unanswered(m):
+                return store.escalation_unanswered(m, now, wait)
+            if unanswered(marker):
+                rec.update(escalated_at=marker["escalated_at"])
+                send(rec, "escalation_surfaced_at", surface, "surfaced", "shared escalation notice", unanswered)
+            elif overdue and rec["id"] not in out["notified"] + out["self_due"]:
+                grace = hooks.grace()
 
                 def ready(marker, rec=rec):
                     return store.escalation_due({**rec, "notified_at": marker.get("notified_at"),
                                                  "notified_at_claim": marker.get("notified_at_claim")}, now, grace)
+                lead, window = hooks.lead_agent(), hooks.lead_window()
+                via_lead = bool(lead and lead != holder)
+
+                def owner_ready(m):
+                    return ready(m) and (not via_lead or store.lead_window_over(m, now, window))
+
+                def tell_lead():
+                    return hooks.notify_lead(rec, pilot.room, lead) if _fresh(client, row) else not_sent
                 marker = _record(ws, rec["id"])
-                if ready(marker):
+                if ready(marker) and not marker.get("escalated_at"):
                     rec.update(notified_at=marker.get("notified_at"),
                                notified_at_uncertain=marker.get("notified_at_uncertain"))
-                    send(rec, "surfaced_at", surface, "surfaced", "shared overdue reminder", ready)
+                    if via_lead and not marker.get("lead_notified_at"):
+                        send(rec, "lead_notified_at", tell_lead, "lead_notified", "shared overdue report to the lead",
+                             ready, self_bucket="lead_self")
+                    elif owner_ready(marker):
+                        rec.update(lead=lead, lead_notified_at=marker.get("lead_notified_at"))
+                        send(rec, "surfaced_at", surface, "surfaced", "shared overdue reminder", owner_ready)
         except Exception as exc:  # noqa: BLE001 — a call may have sent before failing
             out["errors"].append(f"shared row {rid}: notice held ({type(exc).__name__})")

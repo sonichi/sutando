@@ -70,6 +70,12 @@ class _Base(unittest.TestCase):
         p = mock.patch.object(store, "store_path", lambda ws: ws / "state" / "commitments.json")
         p.start()
         self.addCleanup(p.stop)
+        for target, value in (("agent_display_name.profile_name", "Pro Dev"),
+                              ("agent_display_name.connection_name", ""),
+                              ("local_task_protocol.host_zone_name", "Europe/Berlin")):
+            p = mock.patch(target, return_value=value)
+            p.start()
+            self.addCleanup(p.stop)
         self.table = Table()
         self.notices = []
         self.overdue = []
@@ -146,13 +152,132 @@ class Shared(_Base):
         self.assertEqual(self.notices, [("row-a", ROOM)])
         self.assertEqual(local.data, {})
 
-    def test_overdue_is_surfaced_once_even_before_trigger(self):
+    def clocked(self, start=NOW):
+        clock = [start]
+        self.h.env = triggers.Env(now=lambda: clock[0], read_room=mock.Mock(), run=mock.Mock())
+        p = mock.patch.object(store, "now_iso", lambda: clock[0].isoformat())
+        p.start()
+        self.addCleanup(p.stop)
+        return clock
+
+    def test_overdue_before_its_trigger_reminds_the_holder_then_asks_once(self):
         self.table.add("overdue", deadline="2026-12-11T00:00:00Z",
                        trigger_spec="time:2026-12-15T00:00:00Z")
+        clock = self.clocked()
+        self.due()
+        self.assertEqual((self.notices, self.overdue), ([("overdue", ROOM)], []))
+        self.assertNotIn("reminder_state", self.table.data["overdue"]["cells"])
+        clock[0] = NOW + timedelta(hours=1)
         self.due()
         self.due()
         self.assertEqual(self.overdue, ["overdue"])
-        self.assertEqual(self.notices, [])
+        self.assertEqual(len(self.notices), 1)
+
+    def test_an_early_reminder_goes_out_once_at_deadline_minus_lead(self):
+        self.table.add("soon", deadline="2026-12-13T02:00:00Z", trigger_spec="time:2026-12-13T01:30:00Z")
+        clock = self.clocked()
+        sent = []
+        self.h.notify_holder = lambda rec, room: sent.append(dict(rec)) or cli.SENT
+        clock[0] = NOW + timedelta(minutes=59)
+        self.assertEqual(self.due()["shared_due"], [])
+        self.assertEqual(sent, [])
+        clock[0] = NOW + timedelta(minutes=60)
+        self.due()
+        self.assertEqual([(r["room_row"], r["status"], r["summary"]) for r in sent],
+                         [("soon", "open", "public summary")])
+        clock[0] = NOW + timedelta(minutes=91)
+        self.assertEqual(self.due()["shared_due"], ["soon"])
+        self.due()
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(self.table.data["soon"]["cells"]["reminder_state"], "Due")
+
+    def test_escalate_mentions_the_holder_once_and_asks_the_owner_again_after_the_wait(self):
+        self.table.add("late", deadline="2026-12-11T00:00:00Z")
+        clock = self.clocked()
+        self.due()
+        clock[0] = NOW + timedelta(hours=1)
+        self.due()
+        self.assertEqual(self.overdue, ["late"])
+        calls = []
+        self.h.escalate_holder = cli._escalate_holder
+        with mock.patch.object(triggers, "_run", lambda argv, **kw: calls.append(argv) or (0, '{"ok": true}')):
+            out = io.StringIO()
+            with redirect_stdout(out):
+                self.assertEqual(cli.main(["escalate", "--room-row", "late"], self.ws, self.h), 0)
+            with redirect_stderr(io.StringIO()):
+                self.assertEqual(cli.main(["escalate", "--room-row", "late"], self.ws, self.h), 1)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][2:4], ["mention", HOLDER])
+        self.assertIn("URGENT", calls[0][4])
+        self.assertIn("row late", calls[0][4])
+        asked = []
+        self.h.surface_owner = lambda rec, room: asked.append(dict(rec)) or cli.SENT
+        clock[0] = NOW + timedelta(hours=1, minutes=29)
+        self.due()
+        self.assertEqual(asked, [])
+        clock[0] = NOW + timedelta(hours=1, minutes=30)
+        self.due()
+        self.due()
+        self.assertEqual([(r["room_row"], bool(r.get("escalated_at"))) for r in asked], [("late", True)])
+
+    def test_the_lead_is_told_first_and_the_owner_once_after_the_window(self):
+        lead = "@lead:example.invalid"
+        self.h.lead_agent = lambda: lead
+        told, asked = [], []
+        self.h.notify_lead = lambda rec, room, who: told.append((rec["room_row"], room, who)) or cli.SENT
+        self.h.surface_owner = lambda rec, room: asked.append(dict(rec)) or cli.SENT
+        self.table.add("late", deadline="2026-12-11T00:00:00Z")
+        clock = self.clocked()
+        self.due()
+        clock[0] = NOW + timedelta(hours=1)
+        out = self.due()
+        self.assertEqual((told, asked, out["lead_notified"]), ([("late", ROOM, lead)], [], [f"{ROOM}/late"]))
+        clock[0] = NOW + timedelta(hours=1, minutes=59)
+        self.due()
+        self.assertEqual(asked, [])
+        clock[0] = NOW + timedelta(hours=2)
+        self.due()
+        self.due()
+        self.assertEqual([(r["room_row"], r["lead"], bool(r["lead_notified_at"])) for r in asked],
+                         [("late", lead, True)])
+        self.assertEqual(len(told), 1)
+
+    def test_a_holder_who_is_the_lead_goes_straight_to_the_owner(self):
+        self.h.lead_agent = lambda: HOLDER
+        self.h.notify_lead = mock.Mock()
+        self.table.add("late", deadline="2026-12-11T00:00:00Z")
+        clock = self.clocked()
+        self.due()
+        clock[0] = NOW + timedelta(hours=1)
+        self.due()
+        self.assertEqual(self.overdue, ["late"])
+        self.h.notify_lead.assert_not_called()
+
+    def test_the_lead_notice_reads_plainly(self):
+        calls = []
+        rec = {"room_row": "r1", "holder": HOLDER, "summary": "public summary", "status": "due",
+               "deadline": "2026-12-11T00:00:00Z", "notified_at": "t"}
+        with mock.patch.object(triggers, "_run", lambda argv, **kw: calls.append(argv) or (0, '{"ok": true}')):
+            self.assertEqual(cli._notify_lead(rec, ROOM, "@lead:example.invalid"), cli.SENT)
+            self.assertEqual(cli._notify_lead(rec, None, "@lead:example.invalid"), cli.NOT_SENT)
+        self.assertEqual(calls[0][2:4], ["mention", "@lead:example.invalid"])
+        self.assertTrue(calls[0][4].startswith("Pro Dev's commitment in the shared Commitments table is past "
+                                               "due: public summary. It was due Fri Dec 11, 1:00 AM CET"))
+        self.assertIn("escalate --room-row r1", calls[0][4])
+        self.assertIn("change the row's Holder", calls[0][4])
+
+    def test_escalate_refuses_a_closed_or_unknown_room_row(self):
+        self.table.add("closed", status="done")
+        for rid in ("closed", "missing", "../bad"):
+            with self.assertRaises(ValueError):
+                cli.escalate(self.ws, self.h, room_row=rid)
+        self.h.shared = lambda: None
+        with self.assertRaises(ValueError):
+            cli.escalate(self.ws, self.h, room_row="closed")
+        self.h.shared = lambda: self.pilot
+        self.h.room = lambda ws: (None, "offline")
+        with self.assertRaises(ValueError):
+            cli.escalate(self.ws, self.h, room_row="closed")
 
     def test_an_overdue_row_is_surfaced_only_after_its_holders_grace(self):
         self.table.add("late", deadline="2026-12-11T00:00:00Z")
@@ -355,11 +480,14 @@ class SharedBranches(_Base):
             self.assertEqual(cli._surface_owner({"room_row": "r1", "deadline": "d"}, ROOM), cli.SENT)
         self.assertIn("row r1 is due", calls[0][-2])
         self.assertIn("not authorization", calls[0][-2])
-        self.assertIn("row r1 held by its holder is past its deadline", calls[1][2])
+        self.assertIn("The holder's commitment in the shared Commitments table is past due", calls[1][2])
+        self.assertNotIn("r1", calls[1][2])
         with mock.patch.object(triggers, "_run", lambda argv, **kw: calls.append(argv) or (0, "")):
             cli._surface_owner({"room_row": "r1", "holder": HOLDER, "deadline": "d", "notified_at": "t",
                                 "notified_at_uncertain": True}, ROOM)
-        self.assertIn(f"after a reminder to {HOLDER} that may not have reached them", calls[2][2])
+        self.assertIn("I tried to remind Pro Dev an hour or more ago, but it may not have reached them",
+                      calls[2][2])
+        self.assertNotIn(HOLDER, calls[2][2])
 
 
 class SelfHolder(_Base):

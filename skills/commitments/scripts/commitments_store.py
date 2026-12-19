@@ -232,6 +232,37 @@ def escalation_due(rec: dict, now: datetime, grace_sec: float) -> bool:
     return deadline <= now and start + timedelta(seconds=grace_sec) <= now
 
 
+def reminder_due(rec: dict, now: datetime, lead_sec: float) -> bool:
+    """Open, never reminded, and within `lead_sec` of its deadline (or past it), fired or not."""
+    if rec.get("status") not in OPEN or rec.get("notified_at") or not rec.get("deadline"):
+        return False
+    try:
+        deadline = _parse_iso(rec["deadline"], "deadline")
+    except (TypeError, ValueError, AttributeError):
+        return False
+    return deadline - timedelta(seconds=lead_sec) <= now
+
+
+def lead_window_over(rec: dict, now: datetime, window_sec: float) -> bool:
+    """The holder's lead was told at least `window_sec` ago."""
+    try:
+        at = _parse_iso(rec["lead_notified_at"], "lead_notified_at")
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return False
+    return at + timedelta(seconds=window_sec) <= now
+
+
+def escalation_unanswered(rec: dict, now: datetime, wait_sec: float) -> bool:
+    """Escalated to its holder at least `wait_sec` ago and not yet raised to the owner again."""
+    if rec.get("escalation_surfaced_at") or not rec.get("escalated_at"):
+        return False
+    try:
+        at = _parse_iso(rec["escalated_at"], "escalated_at")
+    except (TypeError, ValueError, AttributeError):
+        return False
+    return at + timedelta(seconds=wait_sec) <= now
+
+
 # ---- the room mirror -------------------------------------------------------------------
 
 def row_id(cid: str) -> str:

@@ -90,6 +90,12 @@ class _Ws(unittest.TestCase):
         self.ws = Path(self._td.name)
         for d in ("tasks", "results", "state"):
             (self.ws / d).mkdir()
+        for target, value in (("agent_display_name.profile_name", "Pro Dev"),
+                              ("agent_display_name.connection_name", ""),
+                              ("local_task_protocol.host_zone_name", "Europe/Berlin")):
+            p = mock.patch(target, return_value=value)
+            p.start()
+            self.addCleanup(p.stop)
 
     def tearDown(self):
         self._td.cleanup()
@@ -240,6 +246,13 @@ class Due(_Ws):
         (self.ws / "flags").mkdir(exist_ok=True)
         (self.ws / "flags" / "fire").write_text("x")
 
+    def reminded(self, *ids, at=T0 - timedelta(hours=2)):
+        def apply(records):
+            for r in records:
+                if r["id"] in ids:
+                    store.touch(r, notified_at=at.isoformat())
+        store.mutate(self.ws, apply)
+
     def test_fired_row_turns_due_and_its_holder_is_told_once(self):
         a, b = self.add(FIRE), self.add(HOLD)
         self.fire_flag()
@@ -305,6 +318,7 @@ class Due(_Ws):
         a, b = self.add(FIRE), self.add(FIRE)
         late1 = self.add(HOLD, "--deadline", (T0 - timedelta(hours=1)).isoformat())
         late2 = self.add(HOLD, "--deadline", (T0 - timedelta(hours=1)).isoformat())
+        self.reminded(late1, late2)
         self.fire_flag()
         notified, surfaced = [], []
 
@@ -328,6 +342,7 @@ class Due(_Ws):
         late = self.add(HOLD, "--deadline", (T0 - timedelta(hours=1)).isoformat())
         self.add(HOLD, "--deadline", (T0 + timedelta(hours=1)).isoformat())
         done = self.add(HOLD, "--deadline", (T0 - timedelta(hours=1)).isoformat())
+        self.reminded(late, done)
         self.cli("done", done)
         surfaced = []
         for _ in range(3):
@@ -343,8 +358,8 @@ class Due(_Ws):
         self.assertIn("not permission to act: the usual approvals still apply", out)
 
 
-class OverdueGrace(_Ws):
-    """The owner hears of an overdue row only after its holder has had the grace period to act."""
+class _Clocked(_Ws):
+    """A clock the store and triggers share, and a fake runner recording every send."""
 
     def setUp(self):
         super().setUp()
@@ -352,14 +367,21 @@ class OverdueGrace(_Ws):
         p = mock.patch.object(store, "now_iso", lambda: self.clock[0].isoformat(timespec="seconds"))
         p.start()
         self.addCleanup(p.stop)
-        self.notified, self.asked = [], []
+        self.notified, self.asked, self.runs = [], [], []
         self.h = hooks(env=triggers.Env(now=lambda: self.clock[0], workspace=lambda: self.ws),
                        notified=self.notified)
         self.h.surface_owner = commitments._surface_owner
 
+    def fake_run(self, argv, **kw):
+        self.runs.append(argv)
+        if str(argv[1]).endswith("ask-owner.py"):
+            self.asked.append(argv[2])
+            return 0, ""
+        return 0, '{"ok": true}'
+
     def due_at(self, minutes):
         self.clock[0] = T0 + timedelta(minutes=minutes)
-        with mock.patch.object(triggers, "_run", lambda argv, **kw: self.asked.append(argv[2]) or (0, "")):
+        with mock.patch.object(triggers, "_run", self.fake_run):
             return commitments.due(self.ws, self.h)
 
     def late_row(self):
@@ -367,6 +389,10 @@ class OverdueGrace(_Ws):
         (self.ws / "flags").mkdir(exist_ok=True)
         (self.ws / "flags" / "fire").write_text("x")
         return a
+
+
+class OverdueGrace(_Clocked):
+    """The owner hears of an overdue row only after its holder has had the grace period to act."""
 
     def test_the_pass_that_reminds_the_holder_does_not_ask_the_owner(self):
         a = self.late_row()
@@ -381,9 +407,8 @@ class OverdueGrace(_Ws):
         self.assertEqual(self.due_at(60)["surfaced"], [a])
         self.due_at(120)
         self.assertEqual(len(self.asked), 1)
-        self.assertIn(f"Commitment {a} held by @agent:hs is past its deadline", self.asked[0])
-        self.assertIn("still open an hour after @agent:hs was reminded", self.asked[0])
-        self.assertIn("Drop it, or keep waiting?", self.asked[0])
+        self.assertIn("Pro Dev's commitment is past due: a shareable line.", self.asked[0])
+        self.assertIn("it is still open an hour or more after I reminded Pro Dev", self.asked[0])
 
     def test_a_row_the_holder_closes_within_the_grace_is_never_asked_about(self):
         a = self.late_row()
@@ -394,11 +419,12 @@ class OverdueGrace(_Ws):
         self.assertEqual(self.asked, [])
 
     def test_a_row_that_never_reached_its_holder_waits_the_grace_past_its_deadline(self):
+        self.h.notify_holder = lambda rec, room: "not_sent"
         a = self.add(HOLD, "--deadline", T0.isoformat())
         self.due_at(59)
         self.assertEqual(self.asked, [])
         self.assertEqual(self.due_at(60)["surfaced"], [a])
-        self.assertIn("its trigger has not fired, so @agent:hs was not reminded", self.asked[0])
+        self.assertIn("its trigger has not fired and Pro Dev has not been reminded", self.asked[0])
 
     def test_an_overlapping_pass_waits_for_a_reminder_still_in_flight(self):
         a = self.late_row()
@@ -419,23 +445,278 @@ class OverdueGrace(_Ws):
         self.due_at(241)
         self.assertTrue(self.rec(b).get("notified_at_uncertain"))
         self.assertEqual(self.due_at(301)["surfaced"], [b])
-        self.assertIn("after a reminder to @agent:hs that may not have reached them", self.asked[-1])
-        self.assertNotIn("was reminded", self.asked[-1])
+        self.assertIn("I tried to remind Pro Dev an hour or more ago, but it may not have reached them",
+                      self.asked[-1])
 
     def test_question_wording_and_unreadable_times(self):
         self.assertEqual([commitments._span(s) for s in (60, 900, 3600, 7200)],
                          ["a minute", "15 minutes", "an hour", "2 hours"])
-        self.assertEqual(commitments._waited({"holder": "@h:hs", "status": "due"}),
-                         "still open; @h:hs could not be reminded")
+        self.assertEqual(commitments._waited({"holder": "@h:hs", "status": "due"}, "H"),
+                         "I could not reach H to remind them")
         for rec in ({}, {"deadline": "garbled"}, {"deadline": 5},
                     {"deadline": T0.isoformat(), "notified_at": "garbled"}):
             self.assertFalse(store.escalation_due(rec, T0 + timedelta(days=1), 0))
+            self.assertFalse(store.reminder_due({**rec, "status": "open"}, T0 + timedelta(days=1), 0))
+        self.assertFalse(store.escalation_unanswered({"escalated_at": "garbled"}, T0, 0))
 
     def test_the_grace_is_read_from_the_manifest_config(self):
         self.assertEqual(commitments._grace_sec(), 3600)
         for raw, want in (("15", 900), ("0", 0), ("nope", 3600), ("-5", 3600), ("nan", 3600)):
             with mock.patch("skill_config.config_value", return_value=raw):
                 self.assertEqual(commitments._grace_sec(), want)
+
+
+class EarlyReminder(_Clocked):
+    """A holder is reminded COMMITMENTS_REMINDER_LEAD_MIN before the deadline, fired or not, once."""
+
+    def test_the_holder_is_reminded_at_deadline_minus_lead_once_without_its_trigger(self):
+        a = self.add(HOLD, "--deadline", (T0 + timedelta(hours=2)).isoformat())
+        self.due_at(59)
+        self.assertEqual(self.notified, [])
+        out = self.due_at(60)
+        self.assertEqual((self.notified, out["due"], self.rec(a)["status"]), ([a], [], "open"))
+        self.due_at(90)
+        (self.ws / "flags").mkdir(exist_ok=True)
+        (self.ws / "flags" / "hold").write_text("x")
+        self.assertEqual(self.due_at(100)["fired"], [a])
+        self.due_at(110)
+        self.assertEqual(self.notified, [a])
+        self.assertEqual(self.asked, [])
+        self.due_at(120)
+        self.assertEqual(len(self.asked), 1)
+
+    def test_the_lead_comes_from_the_hook_and_the_manifest(self):
+        self.h.reminder_lead = lambda: 1800
+        a = self.add(HOLD, "--deadline", (T0 + timedelta(hours=1)).isoformat())
+        self.due_at(29)
+        self.assertEqual(self.notified, [])
+        self.due_at(30)
+        self.assertEqual(self.notified, [a])
+        self.assertEqual(commitments._reminder_lead_sec(), 3600)
+        with mock.patch("skill_config.config_value", return_value="15"):
+            self.assertEqual(commitments._reminder_lead_sec(), 900)
+
+    def test_a_row_without_a_deadline_waits_for_its_trigger(self):
+        self.add(HOLD)
+        self.due_at(10 ** 5)
+        self.assertEqual(self.notified, [])
+
+    def test_the_early_mention_names_the_deadline_not_due(self):
+        rec = {"id": "cm-0000abcd", "summary": "s", "holder": "@a:hs", "status": "open",
+               "deadline": "2026-12-19T17:00:00+00:00"}
+        with mock.patch.object(triggers, "_run", self.fake_run):
+            self.assertEqual(commitments._notify_holder(rec, "!agents:hs"), commitments.SENT)
+            commitments._notify_holder({**rec, "room_row": "r1"}, "!agents:hs")
+        self.assertIn("cm-0000abcd reaches its deadline (Sat Dec 19, 6:00 PM CET): s.", self.runs[0][-2])
+        self.assertIn("row r1 reaches its deadline (Sat Dec 19, 6:00 PM CET).", self.runs[1][-2])
+
+
+class LeadFirst(_Clocked):
+    """With COMMITMENTS_LEAD set, an overdue row goes to the holder's lead; the owner only after its window."""
+    LEAD = "@lead.agent:hs"
+
+    def setUp(self):
+        super().setUp()
+        self.h.lead_agent = lambda: self.LEAD
+        p = mock.patch("agent_display_name.profile_name",
+                       side_effect=lambda m: {self.LEAD: "Team Lead"}.get(m, "Pro Dev"))
+        p.start()
+        self.addCleanup(p.stop)
+
+    def mentions(self, who):
+        return [r[4] for r in self.runs if r[2:4] == ["mention", who]]
+
+    def test_the_lead_is_told_first_and_the_owner_once_after_the_window(self):
+        a = self.late_row()
+        self.due_at(0)
+        out = self.due_at(60)
+        self.assertEqual((out["lead_notified"], out["surfaced"], self.asked), ([a], [], []))
+        [told] = self.mentions(self.LEAD)
+        self.assertTrue(told.startswith("Pro Dev's commitment is past due: a shareable line. It was due "))
+        for part in ("You are its lead", f"drop {a}", f"escalate {a}", "take it over / reassign it",
+                     "If it is still open an hour from now, the owner is asked"):
+            self.assertIn(part, told)
+        self.due_at(119)
+        self.assertEqual(self.asked, [])
+        self.assertEqual(self.due_at(120)["surfaced"], [a])
+        self.due_at(300)
+        self.assertEqual(len(self.asked), 1)
+        self.assertEqual(len(self.mentions(self.LEAD)), 1)
+        self.assertIn("I told Team Lead, its lead, at Tue Dec 1, 2:00 AM CET, and it is still open.", self.asked[0])
+
+    def test_a_holder_who_is_the_lead_goes_straight_to_the_owner(self):
+        self.h.lead_agent = lambda: "@agent:hs"
+        a = self.late_row()
+        self.due_at(0)
+        self.assertEqual(self.due_at(60)["surfaced"], [a])
+        self.assertEqual(self.mentions("@agent:hs"), [])
+        self.assertNotIn("its lead", self.asked[0])
+
+    def test_no_lead_configured_keeps_the_old_flow(self):
+        self.h.lead_agent = lambda: ""
+        a = self.late_row()
+        self.due_at(0)
+        self.assertEqual(self.due_at(60)["surfaced"], [a])
+        self.assertEqual(self.mentions(self.LEAD), [])
+        self.assertEqual(commitments._lead_mxid(), "")
+        with mock.patch("skill_config.config_value", return_value=" @x:hs "):
+            self.assertEqual(commitments._lead_mxid(), "@x:hs")
+        self.assertEqual(commitments._lead_window_sec(), 3600)
+
+    def test_an_unreachable_room_goes_straight_to_the_owner(self):
+        self.h.room = FakeRoom(up=False)
+        a = self.late_row()
+        self.due_at(0)
+        self.assertEqual(self.due_at(60)["surfaced"], [a])
+
+    def test_this_agent_as_lead_is_told_in_its_own_output(self):
+        a = self.late_row()
+        self.due_at(0)
+        with mock.patch.object(commitments, "_self_mxid", lambda: self.LEAD):
+            self.clock[0] = T0 + timedelta(minutes=60)
+            with mock.patch.object(triggers, "_run", self.fake_run):
+                rc, out = self.cli("due", h=self.h)
+        self.assertIn(f"Commitment {a} is overdue and this agent is its holder's lead", out)
+        self.assertEqual(self.mentions(self.LEAD), [])
+        self.due_at(120)
+        self.assertEqual(len(self.asked), 1)
+
+    def test_a_lead_escalation_brings_the_owner_in_once_through_the_escalation(self):
+        a = self.late_row()
+        self.due_at(0)
+        self.due_at(60)
+        self.clock[0] = T0 + timedelta(minutes=70)
+        with mock.patch.object(triggers, "_run", self.fake_run):
+            self.cli("escalate", a, h=self.h)
+        self.due_at(99)
+        self.assertEqual(self.asked, [])
+        self.due_at(100)
+        self.due_at(400)
+        self.assertEqual(len(self.asked), 1)
+        self.assertIn("has not answered the escalation", self.asked[0])
+
+
+class OwnerQuestion(_Ws):
+    """The overdue question reads like a person wrote it; ids stay in the card's context."""
+    REC = {"id": "cm-0000abcd", "summary": "share the build with the three testers.",
+           "holder": "@sky-lark.agent:s.space", "deadline": "2026-12-19T17:00:00+00:00",
+           "status": "due", "notified_at": "2026-12-19T16:00:00+00:00"}
+
+    def ask(self, rec):
+        calls = []
+        with mock.patch.object(triggers, "_run", lambda argv, **kw: calls.append(argv) or (0, "")):
+            self.assertEqual(commitments._surface_owner(rec, None), commitments.SENT)
+        return calls[0]
+
+    def test_the_question_is_plain_and_passes_card_options(self):
+        argv = self.ask(self.REC)
+        self.assertEqual(argv[2], "Pro Dev's commitment is past due: share the build with the three testers. "
+                                  "It was due Sat Dec 19, 6:00 PM CET, and it is still open an hour or more "
+                                  "after I reminded Pro Dev.")
+        for raw in ("cm-", "@", "s.space", "+00:00"):
+            self.assertNotIn(raw, argv[2])
+        context = argv[argv.index("--context") + 1]
+        self.assertIn("cm-0000abcd", context)
+        options = [argv[i + 1] for i, a in enumerate(argv) if a == "--option"]
+        self.assertEqual([o.split("=")[0] for o in options], ["Drop it", "Keep waiting", "Escalate"])
+        self.assertIn("commitments.py drop cm-0000abcd", options[0])
+        self.assertIn("commitments.py escalate cm-0000abcd", options[2])
+        self.assertIn("--unless-open", argv)
+
+    def test_the_room_row_question_is_plain_too(self):
+        argv = self.ask({"room_row": "r1", "holder": "@holder:example.invalid", "summary": "public summary",
+                         "deadline": "2026-12-19T17:00:00+00:00", "status": "open"})
+        self.assertEqual(argv[2], "Pro Dev's commitment in the shared Commitments table is past due: public "
+                                  "summary. It was due Sat Dec 19, 6:00 PM CET, and its trigger has not fired "
+                                  "and Pro Dev has not been reminded.")
+        self.assertIn("row r1", argv[argv.index("--context") + 1])
+        self.assertIn("escalate --room-row r1", argv[-2])
+
+    def test_the_holder_name_falls_back_to_the_localpart(self):
+        for got in ("", "sky-lark.agent", "@sky-lark.agent:s.space"):
+            with mock.patch("agent_display_name.profile_name", return_value=got):
+                self.assertEqual(commitments.holder_name(self.REC["holder"]), "sky-lark")
+        with mock.patch("agent_display_name.connection_name", side_effect=OSError("x")):
+            self.assertEqual(commitments.holder_name(self.REC["holder"]), "Pro Dev")
+        self.assertEqual(commitments.holder_name("not-an-id"), "not-an-id")
+        self.assertEqual(commitments.holder_name(None), "the holder")
+
+    def test_summary_and_time_fallbacks(self):
+        argv = self.ask({**self.REC, "summary": None})
+        self.assertIn("a promise recorded without a shareable summary", argv[2])
+        self.assertNotIn("commitments.py", argv[2])
+        long = self.ask({**self.REC, "summary": "word " * 100})[2]
+        self.assertIn("…", long)
+        self.assertEqual(commitments.local_when("garbled"), "garbled")
+        with mock.patch("local_task_protocol.host_zone_name", return_value=None):
+            self.assertRegex(commitments.local_when(self.REC["deadline"]), r"^Sat Dec 19, \d+:00 [AP]M")
+
+
+class Escalate(_Clocked):
+    """Escalate mentions the holder again, urgent; still open after the wait, the owner is asked once more."""
+
+    def escalate(self, *argv):
+        with mock.patch.object(triggers, "_run", self.fake_run):
+            return self.cli("escalate", *argv, h=self.h)
+
+    def test_escalate_then_one_more_question_after_the_wait(self):
+        a = self.late_row()
+        self.due_at(0)
+        self.due_at(60)
+        self.assertEqual(len(self.asked), 1)
+        rc, out = self.escalate(a)
+        self.assertEqual(rc, 0)
+        self.assertIn(f"Escalated {a}", out)
+        mention = self.runs[-1]
+        self.assertEqual(mention[2:4], ["mention", "@agent:hs"])
+        self.assertIn("URGENT", mention[4])
+        self.assertIn("status, or name what is blocking it", mention[4])
+        self.assertTrue(self.rec(a)["escalated_at"])
+        sent = len(self.runs)
+        self.assertEqual(self.escalate(a)[0], 1)
+        self.assertEqual(len(self.runs), sent)
+        self.due_at(89)
+        self.assertEqual(len(self.asked), 1)
+        self.assertEqual(self.due_at(90)["surfaced"], [a])
+        self.due_at(200)
+        self.assertEqual(len(self.asked), 2)
+        self.assertIn("Pro Dev has not answered the escalation about their commitment: a shareable line.",
+                      self.asked[1])
+        self.assertIn("still open 30 minutes after I escalated it", self.asked[1])
+        options = [self.runs[-1][i + 1] for i, x in enumerate(self.runs[-1]) if x == "--option"]
+        self.assertEqual([o.split("=")[0] for o in options], ["Drop it", "Keep waiting"])
+
+    def test_a_row_closed_after_the_escalation_is_not_raised_again(self):
+        a = self.late_row()
+        self.due_at(0)
+        self.escalate(a)
+        self.cli("done", a)
+        self.due_at(500)
+        self.assertEqual(self.asked, [])
+
+    def test_bad_escalations_are_refused(self):
+        a = self.late_row()
+        self.cli("done", a)
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(self.escalate(a)[0], 2)
+            self.assertEqual(self.escalate()[0], 2)
+            self.assertEqual(self.escalate("cm-ffffffff")[0], 2)
+            self.assertEqual(self.escalate("--room-row", "r1")[0], 2)
+
+    def test_a_failed_escalation_can_be_retried(self):
+        a = self.late_row()
+        self.h.escalate_holder = lambda rec, room: "not_sent"
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(self.escalate(a)[0], 1)
+        self.assertFalse(self.rec(a).get("escalated_at"))
+        self.h.escalate_holder = lambda rec, room: "self"
+        rc, out = self.escalate(a)
+        self.assertIn("held by this agent itself", out)
+
+    def test_the_wait_is_read_from_the_manifest_config(self):
+        self.assertEqual(commitments._escalation_wait_sec(), 1800)
+        with mock.patch("skill_config.config_value", return_value="5"):
+            self.assertEqual(commitments._escalation_wait_sec(), 300)
 
 
 class Privacy(_Ws):
@@ -878,8 +1159,8 @@ class Paths(_Ws):
         for rc, want in ((0, commitments.SENT), (2, commitments.NOT_SENT), (127, commitments.UNCERTAIN)):
             with mock.patch.object(triggers, "_run", return_value=(rc, "")) as run:
                 self.assertEqual(commitments._surface_owner(rec, None), want)
-            self.assertIn("cm-0000abcd held by @a:hs", run.call_args[0][0][2])
-            self.assertIn(": s. Drop it, or keep waiting?", run.call_args[0][0][2])
+            self.assertIn("Pro Dev's commitment is past due: s. It was due Fri Jan 1, 1:00 AM CET",
+                          run.call_args[0][0][2])
 
     def test_gate_fallbacks(self):
         path = Gate.task(self, "task-30", "id: {tid}\nmentions_you: false\ntask: hi\n")
