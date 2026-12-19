@@ -2974,14 +2974,12 @@ OUTBOUND_WATCHER = os.environ.get("REMOTE_OUTBOUND_WATCHER", "auto")  # auto|off
 
 
 def _start_results_watcher() -> "threading.Thread | None":
-    """Darwin kqueue doorbell on RESULTS_DIR: advisory wakeups only, never
+    """Advisory wakeups on RESULTS_DIR via inotify or kqueue, never
     delivery state. Correctness stays in the durable drain; the bounded scan
     guarantees progress whenever this thread is degraded or absent."""
-    if OUTBOUND_WATCHER == "off" or not hasattr(select, "kqueue"):
+    linux = sys.platform == "linux"
+    if OUTBOUND_WATCHER == "off" or not (linux or hasattr(select, "kqueue")):
         return None
-
-    VNODE_GONE = (select.KQ_NOTE_DELETE | select.KQ_NOTE_RENAME
-                  | select.KQ_NOTE_REVOKE)
 
     def run():
         backoff = 1.0
@@ -2989,6 +2987,14 @@ def _start_results_watcher() -> "threading.Thread | None":
             fd, kq = -1, None
             try:
                 RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+                if linux:
+                    from ._linux_results_watch import watch
+                    watch(RESULTS_DIR, _OUTBOUND_STOP, wake_outbound)
+                    backoff = 1.0
+                    _OUTBOUND_STOP.wait(backoff)
+                    continue
+                VNODE_GONE = (select.KQ_NOTE_DELETE | select.KQ_NOTE_RENAME
+                              | select.KQ_NOTE_REVOKE)
                 # O_EVTONLY is absent on some supported pythons (Xcode 3.9);
                 # kqueue accepts an O_RDONLY fd — it just pins the mount.
                 fd = os.open(str(RESULTS_DIR),
@@ -3028,7 +3034,8 @@ def _start_results_watcher() -> "threading.Thread | None":
 
     t = threading.Thread(target=run, name="results-watcher", daemon=True)
     t.start()
-    _log("results watcher started (kqueue doorbell — advisory; scan is the floor)")
+    backend = "inotify" if linux else "kqueue"
+    _log(f"results watcher started ({backend} doorbell — advisory; scan is the floor)")
     return t
 
 

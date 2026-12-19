@@ -79,6 +79,15 @@ def stage_text(path: str | Path, text: str, mode: int = 0o666) -> Path:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(text)
             fh.flush()
+            if target.name.startswith("task-") and target.suffix == ".txt" and target.parent.name == "results":
+                try:
+                    if __package__:
+                        from . import result_commit
+                    else:
+                        import result_commit
+                    result_commit.mark(fh.fileno(), text)
+                except (OSError, ImportError, AttributeError, NotImplementedError):
+                    pass  # optional hint, never a prerequisite for publication
             os.fsync(fh.fileno())
     except BaseException:
         tmp.unlink(missing_ok=True)
