@@ -1287,6 +1287,19 @@ def observe_switch(workspace: Path, folder, launched: Optional[str] = None,
     return {**seen, **base, "key": f"{fk}:{seen['gen']}"}
 
 
+def last_signin_change(workspace: Path, folder) -> Optional[dict]:
+    """The last change of `folder`'s sign-in the monitors observed ({"account", "gen", "since"}), read only;
+    None when none is kept."""
+    if not folder:
+        return None
+    try:
+        data = json.loads(status_read_path(SWITCH_FILE, Path(workspace)).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    seen = data.get(_folder_key(folder)) if isinstance(data, dict) else None
+    return seen if isinstance(seen, dict) else None
+
+
 # The first account the core's folder read after the core's launch, set once per core launch.
 CORE_BASELINE_FILE = "core-launch-baseline.json"
 

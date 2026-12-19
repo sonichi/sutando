@@ -40,6 +40,8 @@ from delivery import session_account_gate as sag
 from hitl import recovery
 import claude_signins as signins
 import signin_moves
+import tmux_pane_keys
+from _helpers import tmux_format
 
 _spec = importlib.util.spec_from_file_location("ciw_session_account", str(REPO / "src" / "core-input-watch.py"))
 M = importlib.util.module_from_spec(_spec)
@@ -119,7 +121,8 @@ class Recogniser(unittest.TestCase):
             d = sag.parse(text)
             self.assertTrue(d is None or sag.target(d) is None or d.caret is None, name)
             self.assertTrue(sag.shown(text) or name in ("no logged-in line", "not an address"), name)
-        self.assertEqual(sag.moves(sag.parse(account_screen(row_email=OTHER))), [])
+        self.assertIsNone(sag.parse(account_screen(row_email=OTHER)))
+        self.assertEqual(sag.moves(sag.parse(copy_screen()).__class__(sag.COPY, EMAIL, ("Go Back",), 0, ("x",))), [])
         self.assertIsNone(sag.parse(IDLE))
         self.assertFalse(sag.shown(IDLE))
         self.assertIsNone(sag.parse(None))
@@ -133,19 +136,72 @@ class Recogniser(unittest.TestCase):
         self.assertIsNone(M.auto_answer(sag.KIND), "never answered by the blind allowlist")
         self.assertEqual(M.compose_state(account_screen(), "idle", True)[0], "blocked-human")
 
-    def test_the_fence_names_the_pane_and_the_selected_row_only(self):
-        f = sag.fence(4321, "  ❯ Copy to user@example.com and continue │")
-        self.assertTrue(f.startswith("#{&&:#{==:#{pane_pid},4321},#{!=:#{C/r:^"))
-        self.assertIn("[^ ]+ Copy to user.example.com and continue [^ ]+ *$}", f)
-        self.assertNotIn(",", f.split("C/r:")[1].split("}")[0], "no format syntax from the row")
+    def test_an_account_screen_with_any_other_row_set_is_not_read(self):
+        extra = account_screen().replace("  Change login", "  Change login\n  Switch account")
+        renamed = account_screen().replace("Change login", "Change your login")
+        missing = account_screen().replace("    Change login\n", "")
+        for text in (extra, renamed, missing):
+            self.assertIsNone(sag.parse(text))
+            self.assertTrue(sag.shown(text), "still never sent Escape")
+
+
+PANE = sag.Pane("%3", 4242, "claude")
+
+
+def pane_vars(pane):
+    return {"pane_id": pane.pane_id, "pane_pid": str(pane.pid), "pane_current_command": pane.command,
+            "pane_in_mode": "0"}
+
+
+class Fences(unittest.TestCase):
+    """The production fence text, decided by the tmux-format evaluator against a drawn screen."""
+
+    def holds(self, fmt, text, pane=PANE):
+        return tmux_format.holds(fmt, pane_vars(pane), text.splitlines())
+
+    def test_the_enter_fence_holds_only_on_the_screen_the_capture_verified(self):
+        for screen, other_email in ((account_screen(caret=2), account_screen(OTHER, caret=2)),
+                                    (copy_screen(caret=0), copy_screen(OTHER, caret=0))):
+            d = sag.parse(screen)
+            f = sag.enter_fence(PANE, d, sag.target(d))
+            self.assertTrue(self.holds(f, screen))
+            self.assertFalse(self.holds(f, other_email), "the account is bound on this step")
+            for pane in (sag.Pane("%4", 4242, "claude"), sag.Pane("%3", 4243, "claude"), sag.Pane("%3", 4242, "zsh")):
+                self.assertFalse(self.holds(f, screen, pane), pane)
+            self.assertFalse(self.holds(f, IDLE))
+        d = sag.parse(account_screen(caret=2))
+        f = sag.enter_fence(PANE, d, 2)
+        self.assertFalse(self.holds(f, account_screen(caret=1)), "the selected row is matched exactly")
+        self.assertFalse(self.holds(f, account_screen(caret=2).replace("continue", "continue.")))
+        self.assertFalse(self.holds(f, account_screen(caret=2).replace("❯ Copy to", "❯  Copy to")))
+        self.assertFalse(self.holds(f, copy_screen(caret=0)), "another stage never satisfies it")
+
+    def test_the_move_fence_requires_the_screen_and_its_account_row(self):
+        d = sag.parse(account_screen())
+        f = sag.screen_fence(PANE, d)
+        self.assertTrue(self.holds(f, account_screen(caret=1)), "any selection: the screen is what it binds")
+        self.assertFalse(self.holds(f, account_screen(OTHER)))
+        self.assertFalse(self.holds(f, IDLE))
+
+    def test_rows_that_cannot_be_matched_exactly_are_refused_not_loosened(self):
+        for row in ("a,b", "a}b", "a#b", "a{b", "a\\b", "tab\there", "   "):
+            self.assertIsNone(sag.exact_row(row), repr(row))
+        weird = sag.parse(account_screen(email="a{b@example.com"))
+        self.assertIsNone(sag.screen_fence(PANE, weird) if weird else None)
+        self.assertIsNone(sag.screen_fence(sag.Pane("x", 1, "claude"), sag.parse(account_screen())))
+        self.assertIsNone(sag.screen_fence(sag.Pane("%1", 1, "two words"), sag.parse(account_screen())))
+        self.assertTrue(self.holds("#{!=:%s,0}" % sag.exact_row("x.y*z (1) [a]+?|^$"), "x.y*z (1) [a]+?|^$"))
+        self.assertFalse(self.holds("#{!=:%s,0}" % sag.exact_row("x.y"), "xzy"))
 
 
 class FakePane:
-    """A pane drawing the screens; keys change what it shows. Enter only presses while its fence row is drawn."""
+    """A pane drawing the screens. A key lands only when the tmux-format evaluator finds the send's
+    predicate true at that moment, composed as tmux-pane-keys.sh composes it (its screen guard first)."""
 
     def __init__(self, stage=sag.ACCOUNT, caret=0, email=EMAIL, stuck=False, inert_enter=False):
         self.stage, self.caret, self.email = stage, caret, email
         self.stuck, self.inert_enter, self.keys, self.exited = stuck, inert_enter, [], False
+        self.pane, self.before_key, self.preds = PANE, None, []
 
     def text(self):
         if self.exited:
@@ -156,33 +212,43 @@ class FakePane:
             return copy_screen(self.email, self.caret)
         return IDLE
 
-    def move(self, key):
+    def read(self):
+        return self.text(), self.pane
+
+    def send(self, pane, pred, key, answer):
+        self.preds.append(pred)
+        if self.before_key:
+            self.before_key()
+        args = (["--account-answer"] if answer else []) + ["--fence-keys", pred, "--", key]
+        guard = tmux_pane_keys.screen_guard(args)
+        if guard is None or pane.pane_id != self.pane.pane_id:
+            return "not-sent"
+        full = "#{&&:#{==:%s,0},%s}" % (guard, pred) if guard else pred
+        if not tmux_format.holds(full, pane_vars(self.pane), self.text().splitlines()):
+            return "not-sent"
+        self.press(key)
+        return "sent"
+
+    def press(self, key):
         self.keys.append(key)
         if key == "Escape":
             self.exited = self.stage == sag.ACCOUNT
-            return True
-        if not self.stuck:
-            self.caret = max(0, min(self.caret + (1 if key == "Down" else -1), 2 if self.stage == sag.ACCOUNT else 1))
-        return True
-
-    def enter(self, row):
-        if row not in self.text().splitlines():
-            return "not-sent"
-        self.keys.append("Enter")
-        if self.inert_enter:
-            return "sent"
-        if self.stage == sag.ACCOUNT:
-            if self.caret == 0:
-                self.exited = True
-            elif self.caret == 2:
-                self.stage, self.caret = sag.COPY, 1
-        elif self.stage == sag.COPY:
-            self.stage = None if self.caret == 0 else sag.ACCOUNT
-            self.caret = 0
-        return "sent"
+        elif key in ("Up", "Down"):
+            if not self.stuck:
+                top = 2 if self.stage == sag.ACCOUNT else 1
+                self.caret = max(0, min(self.caret + (1 if key == "Down" else -1), top))
+        elif key == "Enter" and not self.inert_enter:
+            if self.stage == sag.ACCOUNT:
+                if self.caret == 0:
+                    self.exited = True
+                elif self.caret == 2:
+                    self.stage, self.caret = sag.COPY, 1
+            elif self.stage == sag.COPY:
+                self.stage = None if self.caret == 0 else sag.ACCOUNT
+                self.caret = 0
 
     def answer(self, email=EMAIL, **kw):
-        return sag.answer(self.text, self.move, self.enter, email, sleep=lambda s: None, **kw)
+        return sag.answer(self.read, self.send, email, sleep=lambda s: None, **kw)
 
 
 def _boom():
@@ -190,7 +256,8 @@ def _boom():
 
 
 BROKEN_COPY = copy_screen().replace("Go Back", "Go Back\n  (something new)")
-FAILED_READS = {"none": lambda: None, "empty": lambda: "  \n", "raises": _boom, "unparseable": lambda: BROKEN_COPY}
+FAILED_READS = {"none": lambda: None, "empty": lambda: ("  \n", PANE), "raises": _boom,
+                "unparseable": lambda: (BROKEN_COPY, PANE)}
 
 
 class FlakyPane(FakePane):
@@ -200,16 +267,15 @@ class FlakyPane(FakePane):
         super().__init__(**kw)
         self.after, self.how, self.enters, self.failed = after, how, 0, False
 
-    def enter(self, row):
-        got = super().enter(row)
-        self.enters += got == "sent"
-        return got
+    def press(self, key):
+        super().press(key)
+        self.enters += key == "Enter"
 
     def read(self):
         if self.enters == self.after and not self.failed:
             self.failed = True
             return FAILED_READS[self.how]()
-        return self.text()
+        return super().read()
 
 
 class Engine(unittest.TestCase):
@@ -220,6 +286,16 @@ class Engine(unittest.TestCase):
             self.assertEqual(pane.keys, ["Down"] * (2 - caret) + ["Enter", "Up", "Enter"])
             self.assertFalse(pane.exited)
             self.assertNotIn("Escape", pane.keys)
+
+    def test_every_key_carries_the_captured_pane_and_its_screen(self):
+        pane = FakePane()
+        pane.answer()
+        for pred in pane.preds:
+            self.assertIn("#{==:#{pane_pid},4242}", pred)
+            self.assertIn("#{==:#{pane_id},%3}", pred)
+            self.assertIn("#{==:#{pane_current_command},claude}", pred)
+        self.assertIn("Logged in as  user@example\\.com", pane.preds[0])
+        self.assertIn("Copy this session to user@example\\.com\\?", pane.preds[-1])
 
     def test_the_second_screen_alone_is_answered(self):
         pane = FakePane(stage=sag.COPY, caret=1)
@@ -242,20 +318,38 @@ class Engine(unittest.TestCase):
         pane = FakePane()
         with mock.patch.object(sag, "moves", lambda d: ["Escape"]):
             self.assertEqual(pane.answer(), sag.UNVERIFIED)
-        self.assertEqual(pane.keys, [])
+        self.assertEqual((pane.keys, pane.preds), ([], []))
 
     def test_a_move_the_sender_refused_stops_it(self):
         pane = FakePane()
-        self.assertEqual(sag.answer(pane.text, lambda k: False, pane.enter, EMAIL, sleep=lambda s: None),
-                         sag.UNVERIFIED)
+        self.assertEqual(sag.answer(pane.read, lambda *a: "not-sent", EMAIL, sleep=lambda s: None), sag.UNVERIFIED)
+        self.assertEqual(sag.answer(pane.read, lambda *a: "unknown", EMAIL, sleep=lambda s: None), sag.UNCONFIRMED)
         self.assertEqual(pane.keys, [])
 
     def test_an_enter_whose_fence_failed_or_is_unknown(self):
         pane = FakePane(caret=2)
-        self.assertEqual(sag.answer(pane.text, pane.move, lambda row: "not-sent", EMAIL, sleep=lambda s: None),
-                         sag.UNVERIFIED)
-        self.assertEqual(sag.answer(pane.text, pane.move, lambda row: "unknown", EMAIL, sleep=lambda s: None),
-                         sag.UNCONFIRMED)
+        for got, want in (("not-sent", sag.UNVERIFIED), ("unknown", sag.UNCONFIRMED)):
+            self.assertEqual(sag.answer(pane.read, lambda *a, g=got: g, EMAIL, sleep=lambda s: None), want)
+
+    def test_the_screen_changing_between_the_read_and_a_key_withholds_that_key(self):
+        changes = {
+            "another account": lambda p: setattr(p, "email", OTHER),
+            "the screen closed": lambda p: setattr(p, "stage", None),
+            "the selection moved": lambda p: setattr(p, "caret", 0),
+            "the process changed": lambda p: setattr(p, "pane", sag.Pane("%3", 9999, "claude")),
+            "another program": lambda p: setattr(p, "pane", sag.Pane("%3", 4242, "zsh")),
+        }
+        for name, change in changes.items():
+            pane = FakePane(caret=2)
+            pane.before_key = lambda p=pane, c=change: c(p)
+            got = pane.answer()
+            self.assertIn(got, (sag.UNVERIFIED, sag.UNCONFIRMED), name)
+            self.assertEqual(pane.keys, [], name)
+
+    def test_an_arrow_is_withheld_once_the_screen_is_gone(self):
+        pane = FakePane(caret=0)
+        pane.before_key = lambda: setattr(pane, "stage", None)
+        self.assertEqual((pane.answer(), pane.keys), (sag.UNVERIFIED, []))
 
     def test_a_screen_that_does_not_move_on_after_enter_is_unconfirmed(self):
         clock = iter(range(100))
@@ -265,47 +359,185 @@ class Engine(unittest.TestCase):
 
     def test_a_back_step_after_the_last_enter_is_unconfirmed(self):
         pane = FakePane(stage=sag.COPY, caret=1)
-        real = pane.enter
+        real = pane.press
 
-        def back(row):
-            got = real(row)
-            pane.stage, pane.caret = sag.ACCOUNT, 1
-            return got
-        self.assertEqual(sag.answer(pane.text, pane.move, back, EMAIL, sleep=lambda s: None), sag.UNCONFIRMED)
+        def back(key):
+            real(key)
+            if key == "Enter":
+                pane.stage, pane.caret = sag.ACCOUNT, 1
+        pane.press = back
+        self.assertEqual(pane.answer(), sag.UNCONFIRMED)
+
+    def test_a_pane_replaced_after_the_enter_is_never_success(self):
+        pane = FakePane(stage=sag.COPY, caret=0)
+        real = pane.press
+        pane.press = lambda key: (real(key), setattr(pane, "pane", sag.Pane("%3", 1, "zsh")))[0]
+        self.assertEqual(pane.answer(), sag.UNCONFIRMED)
 
     def test_a_screen_with_no_single_selection_gets_no_key(self):
         two = account_screen().replace("  Change login", "❯ Change login")
-        keys = []
-        self.assertEqual(sag.answer(lambda: two, keys.append, keys.append, EMAIL), sag.UNVERIFIED)
-        self.assertEqual(keys, [])
+        sent = []
+        self.assertEqual(sag.answer(lambda: (two, PANE), lambda *a: sent.append(a) or "sent", EMAIL), sag.UNVERIFIED)
+        self.assertEqual(sent, [])
 
     def test_a_capture_that_cannot_be_read_after_either_enter_is_never_success(self):
         for after, keys in ((1, ["Down", "Down", "Enter"]), (2, ["Down", "Down", "Enter", "Up", "Enter"])):
             for how in FAILED_READS:
                 pane = FlakyPane(after, how)
-                got = sag.answer(pane.read, pane.move, pane.enter, EMAIL, sleep=lambda s: None)
+                got = sag.answer(pane.read, pane.send, EMAIL, sleep=lambda s: None)
                 self.assertEqual((got, pane.keys), (sag.UNCONFIRMED, keys), (after, how))
 
     def test_a_capture_lost_after_the_moves_gets_no_enter(self):
         pane = FakePane()
-        reads = iter([pane.text()])
-        got = sag.answer(lambda: next(reads, None), pane.move, pane.enter, EMAIL, sleep=lambda s: None)
+        reads = iter([pane.read()])
+        got = sag.answer(lambda: next(reads, None), pane.send, EMAIL, sleep=lambda s: None)
         self.assertEqual((got, pane.keys), (sag.UNCONFIRMED, ["Down", "Down"]))
 
     def test_a_first_screen_that_vanishes_without_the_second_is_not_success(self):
         pane = FakePane(caret=2)
-        real = pane.enter
-        pane.enter = lambda row: (real(row), setattr(pane, "stage", None))[0]
+        real = pane.press
+        pane.press = lambda key: (real(key), setattr(pane, "stage", None))[0]
         self.assertEqual((pane.answer(), pane.keys), (sag.UNCONFIRMED, ["Enter"]))
 
     def test_an_unreadable_first_look_sends_nothing(self):
         for how, read in FAILED_READS.items():
-            keys = []
-            self.assertEqual(sag.answer(read, keys.append, keys.append, EMAIL), sag.UNCONFIRMED, how)
-            self.assertEqual(keys, [])
+            sent = []
+            self.assertEqual(sag.answer(read, lambda *a: sent.append(a) or "sent", EMAIL), sag.UNCONFIRMED, how)
+            self.assertEqual(sent, [])
+        self.assertEqual(sag.answer(lambda: ("text", "not a pane"), None, EMAIL), sag.UNCONFIRMED)
 
     def test_nothing_on_screen(self):
-        self.assertEqual(sag.answer(lambda: IDLE, None, None, EMAIL), sag.NOT_SHOWN)
+        self.assertEqual(sag.answer(lambda: (IDLE, PANE), None, EMAIL), sag.NOT_SHOWN)
+
+
+FAKE_TMUX = REPO / "tests" / "_helpers" / "fake_tmux.py"
+IDLE_ROWS = IDLE.splitlines()
+DIALOG_ROWS = account_screen().splitlines()
+
+
+class SendBoundary(unittest.TestCase):
+    """Every sender's keys pass src/tmux-pane-keys.sh; its composed server command is run by a stand-in
+    tmux whose if-shell decisions are the tmux-format evaluator's. The screen may change after the
+    caller's read (`on_claim`): the check is the server's, at delivery."""
+
+    def setUp(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        self.dir = Path(td.name)
+        self.sock = str(self.dir / "sock")
+        self.state = self.dir / "state.json"
+        self.bin = self.dir / "bin"
+        self.bin.mkdir()
+        (self.bin / "tmux").write_text(f'#!/bin/sh\nexec "{sys.executable}" "{FAKE_TMUX}" "$@"\n')
+        (self.bin / "tmux").chmod(0o755)
+        self.env = {**os.environ, "FAKE_TMUX_STATE": str(self.state),
+                    "PATH": f"{self.bin}{os.pathsep}{os.environ.get('PATH', '')}"}
+
+    def screen(self, rows, on_claim=None):
+        self.state.write_text(json.dumps({"lines": rows, "vars": {**pane_vars(PANE)}, "sent": [],
+                                          **({"on_claim": {"lines": on_claim}} if on_claim else {})}))
+
+    def sent(self):
+        return json.loads(self.state.read_text())["sent"]
+
+    def run_argv(self, argv):
+        return subprocess.run(argv, env=self.env, capture_output=True, text=True, timeout=60)
+
+    def builders(self):
+        """Each sender's argv shape: the bare send (wedge card, recovery executor, notifiers, picker,
+        probe), the pid-bound send (codex pickup), the fenced send (Stop, account move) and a fenced
+        action that types (the package's launcher)."""
+        k = tmux_pane_keys
+        return {
+            "bare Escape": lambda: k.argv(self.sock, "%3", "Escape"),
+            "bare Enter": lambda: k.argv(self.sock, "%3", "Enter"),
+            "bare C-m": lambda: k.argv(self.sock, "%3", "C-m"),
+            "text then Enter": lambda: k.argv(self.sock, "%3", "/schedule-crons", "Enter"),
+            "literal carriage return": lambda: k.argv(self.sock, "%3", "-l", "x\r"),
+            "pid-bound C-m": lambda: k.argv(self.sock, "%3", "C-m", expected_pid=4242),
+            "fenced Escape": lambda: k.fence_keys_argv(self.sock, "%3", "#{==:#{pane_pid},4242}", "Escape"),
+            "fenced action typing": lambda: k.fence_argv(self.sock, "%3", "#{==:#{pane_pid},4242}",
+                                                         "send-keys -t %3 /exit Enter"),
+        }
+
+    def test_no_confirm_or_cancel_key_reaches_the_account_screen_from_any_sender(self):
+        for name, build in self.builders().items():
+            for when, (rows, later) in {"drawn": (DIALOG_ROWS, None), "drawn after the read": (IDLE_ROWS, DIALOG_ROWS),
+                                         "copy screen": (copy_screen().splitlines(), None)}.items():
+                self.screen(rows, later)
+                r = self.run_argv(build())
+                self.assertNotEqual(r.returncode, 0, (name, when, r.stderr))
+                self.assertEqual(self.sent(), [], (name, when))
+
+    def test_the_same_senders_still_deliver_on_any_other_screen(self):
+        for name, build in self.builders().items():
+            self.screen(IDLE_ROWS)
+            r = self.run_argv(build())
+            self.assertEqual(r.returncode, 0, (name, r.stderr))
+            self.assertEqual(len(self.sent()), 1, name)
+
+    def test_keys_that_answer_nothing_are_not_held_by_the_screen(self):
+        self.screen(DIALOG_ROWS)
+        self.assertEqual(self.run_argv(tmux_pane_keys.argv(self.sock, "%3", "-l", "typed")).returncode, 0)
+        self.assertEqual(self.sent(), [["-l", "typed"]])
+
+    def test_only_a_bound_answer_may_press_enter_on_it(self):
+        d = sag.parse(account_screen(caret=2))
+        fence = sag.enter_fence(PANE, d, 2)
+        self.screen(account_screen(caret=2).splitlines())
+        r = self.run_argv(tmux_pane_keys.fence_keys_argv(self.sock, "%3", fence, "Enter", account_answer=True))
+        self.assertEqual((r.returncode, self.sent()), (0, [["Enter"]]), r.stderr)
+        self.screen(account_screen(caret=2).splitlines())
+        r = self.run_argv(tmux_pane_keys.fence_keys_argv(self.sock, "%3", "#{==:#{pane_pid},4242}", "Enter",
+                                                         account_answer=True))
+        self.assertEqual((r.returncode, self.sent()), (2, []), "an answer that does not require the screen")
+        self.screen(account_screen(caret=1).splitlines())
+        r = self.run_argv(tmux_pane_keys.fence_keys_argv(self.sock, "%3", fence, "Enter", account_answer=True))
+        self.assertEqual((r.returncode, self.sent()), (1, []), "the selected row moved: withheld")
+
+    def test_the_sender_decides_which_sends_carry_the_condition(self):
+        g = tmux_pane_keys.screen_guard
+        shown = tmux_pane_keys.ACCOUNT_SCREEN_SHOWN
+        self.assertEqual(g(["-t", "%3", "--fence", "P", "send-keys -t %3 Enter"]), shown)
+        self.assertEqual(g(["-t", "%3", "--fence", "P", "respawn-pane -k -t %3"]), "")
+        self.assertEqual(g(["-t", "%3", "--", "-l", "text"]), "")
+        self.assertIsNone(g(["--account-answer", "-t", "%3", "--", "Enter"]))
+        with mock.patch.object(tmux_pane_keys, "prepare_guard", side_effect=AssertionError("no guard taken")):
+            self.assertEqual(tmux_pane_keys._run_guarded(self.sock, ["--account-answer", "--fence-keys", "P",
+                                                                      "--", "Enter"]), 2)
+
+    def test_the_monitors_own_sender_withholds_escape_from_the_screen(self):
+        with mock.patch.dict(os.environ, self.env), \
+                mock.patch.object(M.cli_wedge, "core_target", lambda s, sess: "%3"):
+            for rows, later, want in ((DIALOG_ROWS, None, False), (IDLE_ROWS, DIALOG_ROWS, False), (IDLE_ROWS, None, True)):
+                self.screen(rows, later)
+                self.assertEqual(M.send_keys(self.sock, "sutando-core", "Escape"), want)
+                self.assertEqual(bool(self.sent()), want)
+
+    def test_the_model_switch_helpers_cancel_and_confirm_are_withheld(self):
+        observe = REPO / "skills" / "model-switch" / "scripts" / "pane-observe.sh"
+        for mode in (["--cancel"], ["--wait", "--baseline", "0", "--timeout", "1", "--answer-enter", "--model", "opus"]):
+            for rows, later in ((DIALOG_ROWS, None), (IDLE_ROWS, DIALOG_ROWS)):
+                self.screen(rows, later)
+                r = self.run_argv(["bash", str(observe), "sutando-core", "--socket", self.sock, *mode])
+                self.assertNotEqual(r.returncode, 0, (mode, r.stdout, r.stderr))
+                self.assertEqual(self.sent(), [], mode)
+        self.screen(IDLE_ROWS)  # the same call does reach the sender: not a vacuous refusal
+        r = self.run_argv(["bash", str(observe), "sutando-core", "--socket", self.sock, "--cancel"])
+        self.assertEqual((r.returncode, r.stdout.strip(), self.sent()), (0, "CANCELLED", [["Escape"]]), r.stderr)
+
+    def test_the_stop_path_never_picks_the_account_screen(self):
+        spec = importlib.util.spec_from_file_location(
+            "stop_interrupt_t", REPO / "skills" / "agent-activity" / "scripts" / "stop_interrupt.py")
+        si = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(si)
+        turn = {"tasks": ["task-1"]}
+        for screen in (account_screen(), copy_screen()):
+            self.assertFalse(si.live_dialog(screen))
+            send, why = si.decide("task-1", turn=turn, pane_text=screen)
+            self.assertFalse(send)
+            self.assertIn("Escape would close Claude Code", why)
+        self.assertTrue(si.live_dialog("  Do you want to proceed?\n  ❯ 1. Yes\n  Enter to confirm"))
 
 
 class Record(unittest.TestCase):
@@ -349,6 +581,36 @@ class Record(unittest.TestCase):
         self.assertEqual(signin_moves.expected(self.ws, self.folder, now)["why"], "moved")
         (self.ws / "state" / "claude-signin-moves.json").write_text('{"v": 2}')
         self.assertEqual(signin_moves.read(self.ws), {})
+
+    def test_a_record_is_voided_once_the_folder_is_seen_elsewhere_or_changed_since(self):
+        import core_limit_hold as clh
+        now = 10_000_000.0
+        changes = self.ws / "state" / clh.SWITCH_FILE
+        for since, want in ((now - 3600 + 5, "expected"), (now - 3600 + signin_moves.OBSERVED_S + 1, "changed-since")):
+            signin_moves.record(self.ws, self.folder, self.key, signin_moves.AUTO, now=now - 3600)
+            changes.write_text(json.dumps({clh._folder_key(self.folder): {"account": "x", "gen": 3, "since": since}}))
+            got = signin_moves.expected(self.ws, self.folder, now)
+            self.assertEqual(got.get("status") if want == "expected" else got.get("why"), want)
+        self.assertEqual(signin_moves.read(self.ws), {}, "a change after the move voids the record")
+        self.assertIsNone(clh.last_signin_change(self.ws, None))
+        changes.write_text("[]")
+        self.assertIsNone(clh.last_signin_change(self.ws, self.folder))
+        changes.unlink()
+        self.assertIsNone(clh.last_signin_change(self.ws, self.folder))
+        signin_moves.record(self.ws, self.folder, self.key, signin_moves.TAP, now=now)
+        (self.folder / ".claude.json").write_text(json.dumps({"oauthAccount": {**ACCT, "accountUuid": "y"}}))
+        self.assertEqual(signin_moves.expected(self.ws, self.folder, now)["why"], "moved")
+        self.assertEqual(signin_moves.read(self.ws), {}, "seen on another account: voided, so coming back does not revive it")
+        (self.folder / ".claude.json").write_text(json.dumps({"oauthAccount": ACCT}))
+        self.assertEqual(signin_moves.expected(self.ws, self.folder, now)["why"], "no-record")
+        self.assertFalse(signin_moves.void(self.ws, self.folder))
+
+    def test_an_oversized_record_is_not_parsed(self):
+        path = self.ws / "state" / "claude-signin-moves.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"v": 1, "folders": {}, "pad": "x" * signin_moves.MAX_BYTES}))
+        with mock.patch.object(json, "loads", side_effect=AssertionError("parsed")):
+            self.assertEqual(signin_moves.read(self.ws), {})
 
     def test_note_logs_every_event_and_tells_the_owner_once_per_switch(self):
         ref = "f:k:1"
@@ -399,7 +661,7 @@ class EscapeNeverReachesIt(unittest.TestCase):
         self.assertEqual((got[0], self.sent), ("done", ["Escape"]))
 
     def test_a_pane_that_cannot_be_read_gets_no_escape(self):
-        for how, read in FAILED_READS.items():
+        for how, read in {"none": lambda: None, "empty": lambda: "  \n", "raises": _boom}.items():
             t = ra.Target(self.ws, "/tmp/none.sock", "sutando-core", send_key=lambda k: self.sent.append(k) or True,
                           read_pane=read)
             got = ra._execute(recovery.ESCAPE_PROMPT, None, None, t, mock.Mock(), time.time(), [])
@@ -508,7 +770,7 @@ class MonitorHook(unittest.TestCase):
                 ws = self.ws / f"{after}-{how}"
                 (ws / "results").mkdir(parents=True)
                 pane = FlakyPane(after, how)
-                drive = lambda s, sess, e, p=pane: sag.answer(p.read, p.move, p.enter, e, sleep=lambda x: None)
+                drive = lambda s, sess, e, p=pane: sag.answer(p.read, p.send, e, sleep=lambda x: None)
                 step = lambda memo, prompt, readable=True, w=ws, d=drive: M.account_dialog_step(
                     memo, w, "x", "/tmp/none.sock", "sutando-core", "", "claude", "blocked-human",
                     sag.KIND if prompt else None, prompt, True, lookup=self.lookup, answer=d, readable=readable)
@@ -562,36 +824,56 @@ class MonitorHook(unittest.TestCase):
             raise subprocess.TimeoutExpired("x", 1)
         self.assertEqual(M.expected_account(str(script), self.ws, "", runner=boom)["why"], "unread")
 
-    def test_the_enter_goes_through_the_shared_fenced_sender(self):
+    def test_every_answer_key_goes_through_the_shared_fenced_sender(self):
         calls = []
 
         def run(argv, **kw):
             calls.append(argv)
             return mock.Mock(returncode=self.rc)
-        with mock.patch.object(M.cli_wedge, "core_target", lambda s, sess: "=sutando-core:0"), \
-                mock.patch.object(M, "_hold_pane", lambda s, t: ("%7", 4321)), \
-                mock.patch.object(M.subprocess, "run", side_effect=run):
+        with mock.patch.object(M.subprocess, "run", side_effect=run):
             for self.rc, want in ((0, "sent"), (1, "not-sent"), (125, "unknown")):
-                self.assertEqual(M.send_fenced_enter("/tmp/none.sock", "sutando-core", "  ❯ Continue"), want)
-        import tmux_pane_keys
-        self.assertEqual(calls[0], tmux_pane_keys.fence_keys_argv("/tmp/none.sock", "%7",
-                                                                  sag.fence(4321, "  ❯ Continue"), "Enter"))
-        with mock.patch.object(M.cli_wedge, "core_target", lambda s, sess: None):
-            self.assertEqual(M.send_fenced_enter("/tmp/none.sock", "sutando-core", "row"), "not-sent")
+                self.assertEqual(M.send_fenced("/tmp/none.sock", PANE, "P", "Enter", True), want)
+            M.send_fenced("/tmp/none.sock", PANE, "Q", "Down")
+        self.assertEqual(calls[0], tmux_pane_keys.fence_keys_argv("/tmp/none.sock", "%3", "P", "Enter",
+                                                                  account_answer=True))
+        self.assertEqual(calls[-1], tmux_pane_keys.fence_keys_argv("/tmp/none.sock", "%3", "Q", "Down"))
         with mock.patch.object(M, "_held", lambda what: True):
-            self.assertEqual(M.send_fenced_enter("/tmp/none.sock", "sutando-core", "row"), "not-sent")
+            self.assertEqual(M.send_fenced("/tmp/none.sock", PANE, "P", "Enter", True), "not-sent")
         for exc, want in ((subprocess.TimeoutExpired("x", 1), "unknown"), (OSError("no"), "not-sent")):
-            with mock.patch.object(M.cli_wedge, "core_target", lambda s, sess: "t"), \
-                    mock.patch.object(M, "_hold_pane", lambda s, t: ("%7", 4321)), \
-                    mock.patch.object(M.subprocess, "run", side_effect=exc):
-                self.assertEqual(M.send_fenced_enter("/tmp/none.sock", "sutando-core", "row"), want)
+            with mock.patch.object(M.subprocess, "run", side_effect=exc):
+                self.assertEqual(M.send_fenced("/tmp/none.sock", PANE, "P", "Enter", True), want)
         self.assertTrue(M._card_open(None, "sutando-core"), "an unreadable store never hides a card")
+
+    def test_the_capture_carries_the_pane_incarnation_read_around_it(self):
+        ident = "%3 4242 claude"
+        outputs = {"same": (0, f"{ident}\nline one\nline two\n{ident}\n"),
+                   "replaced": (0, f"{ident}\nline one\n%3 4243 claude\n"),
+                   "failed": (1, ""), "odd": (0, "garbage\ngarbage\n")}
+        seen = []
+
+        def runner(argv, **kw):
+            seen.append(argv)
+            rc, out = outputs[self.case]
+            return mock.Mock(returncode=rc, stdout=out)
+        with mock.patch.object(M.cli_wedge, "core_target", lambda s, sess: "=sutando-core:0"):
+            self.case = "same"
+            self.assertEqual(M.read_identified("/tmp/none.sock", "sutando-core", runner=runner),
+                             ("line one\nline two", PANE))
+            for self.case in ("replaced", "failed", "odd"):
+                self.assertIsNone(M.read_identified("/tmp/none.sock", "sutando-core", runner=runner), self.case)
+        self.assertEqual(seen[0].count(";"), 2, "identity, capture and identity in one tmux command list")
+
+        def boom(*a, **k):
+            raise subprocess.TimeoutExpired("tmux", 10)
+        with mock.patch.object(M.cli_wedge, "core_target", lambda s, sess: "t"):
+            self.assertIsNone(M.read_identified("/tmp/none.sock", "sutando-core", runner=boom))
+        with mock.patch.object(M.cli_wedge, "core_target", lambda s, sess: None):
+            self.assertIsNone(M.read_identified("/tmp/none.sock", "sutando-core"))
 
     def test_answer_account_drives_the_pane_through_its_senders(self):
         pane = FakePane()
-        with mock.patch.object(M, "capture_styled", lambda s, sess: pane.text()), \
-                mock.patch.object(M, "send_keys", lambda s, sess, k: pane.move(k)), \
-                mock.patch.object(M, "send_fenced_enter", lambda s, sess, row: pane.enter(row)), \
+        with mock.patch.object(M, "read_identified", lambda s, sess: pane.read()), \
+                mock.patch.object(M, "send_fenced", lambda s, p, pred, key, ans: pane.send(p, pred, key, ans)), \
                 mock.patch.object(sag.time, "sleep", lambda s: None):
             self.assertEqual(M.answer_account("/tmp/none.sock", "sutando-core", EMAIL), sag.ANSWERED)
         self.assertEqual(pane.keys, ["Down", "Down", "Enter", "Up", "Enter"])

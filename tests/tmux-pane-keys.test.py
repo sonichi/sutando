@@ -174,6 +174,54 @@ class RealTmux(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("tmux"), "tmux not installed")
 @unittest.skipUnless(shutil.which("tmux"), "tmux not installed")
+class AccountScreenOnRealTmux(unittest.TestCase):
+    """The tmux server itself decides the account-screen guard and an exact-row fence (ASCII rows)."""
+
+    ROWS = ["  This session belongs to another account", "  Logged in as  a.b+c@example.com",
+            "    Copy to a.b+c@example.com and continue (1)", "  Enter to confirm"]
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="pk", dir="/tmp")
+        self.sock = os.path.join(self.dir, "s")
+
+    def tearDown(self):
+        subprocess.run(["tmux", "-S", self.sock, "kill-server"], capture_output=True)
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def start(self, rows):
+        script = Path(self.dir) / "screen.sh"
+        script.write_text("printf '%s\\n' " + " ".join("'%s'" % r for r in rows) + "\nexec cat\n")
+        subprocess.run(["tmux", "-S", self.sock, "new-session", "-d", "-s", "core", "-x", "100", "-y", "20",
+                        f"sh {script}"], check=True, timeout=10)
+        deadline = time.monotonic() + 5
+        while rows[-1] not in self.capture() and time.monotonic() < deadline:
+            time.sleep(0.05)
+
+    def capture(self):
+        return subprocess.run(["tmux", "-S", self.sock, "capture-pane", "-p", "-t", "=core:0"],
+                              capture_output=True, text=True, timeout=10).stdout
+
+    def test_escape_is_withheld_by_the_server_while_the_title_is_drawn(self):
+        self.start(self.ROWS)
+        r = run("-S", self.sock, "-t", "=core:0", "--", "Escape")
+        self.assertEqual(r.returncode, tmux_pane_keys.WITHHELD, r.stderr)
+        self.assertNotIn("^[", self.capture())
+
+    def test_escape_still_reaches_any_other_screen(self):
+        self.start(["  an ordinary prompt"])
+        self.assertEqual(run("-S", self.sock, "-t", "=core:0", "--", "Escape").returncode, 0)
+
+    def test_an_exact_row_fence_matches_only_that_row(self):
+        sys.path.insert(0, str(REPO / "src"))
+        from delivery.session_account_gate import exact_row
+        self.start(self.ROWS)
+        for row, want in ((self.ROWS[2], 0), (self.ROWS[2].replace("(1)", "(2)"), tmux_pane_keys.WITHHELD),
+                          (self.ROWS[2].replace("a.b", "axb"), tmux_pane_keys.WITHHELD)):
+            argv = tmux_pane_keys.fence_keys_argv(self.sock, "=core:0", "#{!=:%s,0}" % exact_row(row), "-l", "z")
+            self.assertEqual(subprocess.run(argv, capture_output=True, text=True, timeout=30).returncode, want, row)
+
+
+@unittest.skipUnless(shutil.which("tmux"), "tmux not installed")
 class StoppedServer(unittest.TestCase):
     """A request queued with a stopped server is not withdrawn by killing its client; once the
     helper has reported 124, resuming the server must not apply the keys late."""
@@ -616,7 +664,12 @@ echo "$*" >> '{log}'
             [call] = log.read_text().splitlines()
             self.assertRegex(call, rf"^-u -S {re.escape(str(Path(d) / 's'))} if-shell PATH=.*; export PATH; mv '([^']+/ticket)' '\1\.claimed' && "
                                    r'case "\$\(LC_ALL=C TZ=UTC ps -o lstart=,stat= -p \d+ 2>/dev/null\)" in ')
-            self.assertIn(" copy-mode -q -t '=c:0' ; if-shell -F -t '=c:0' '#{pane_in_mode}' ", call)
+            # Enter is withheld while the account screen is drawn: the mode check carries that too.
+            held = "#{||:#{pane_in_mode},%s}" % tmux_pane_keys.ACCOUNT_SCREEN_SHOWN
+            self.assertIn(" copy-mode -q -t '=c:0' ; if-shell -F -t '=c:0' %s " % tmux_pane_keys.tmux_quote(held), call)
+            log.unlink()
+            run("--tmux", str(fake), "-S", str(Path(d) / "s"), "-t", "=c:0", "--", "-l", "text")
+            self.assertIn(" if-shell -F -t '=c:0' '#{pane_in_mode}' ", log.read_text(), "typed text is not held")
             self.assertTrue(call.endswith("""'send-keys -t '"'"'=c:0'"'"' '"'"'Enter'"'"''"""), call)
         self.assertEqual(run("-S", str(Path(d) / "s"), "-t", "=c:0").returncode, 2)
         self.assertEqual(run("-S", str(Path(d) / "s"), "-t", "=c:0", "--timeout", "0.5", "--", "Enter").returncode, 2)

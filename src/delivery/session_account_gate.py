@@ -7,10 +7,12 @@ After the sign-in a session shares changes account, the session's next request s
              rows: Exit Claude Code / Change login / Copy to <email> and continue
     COPY     "Copy this session to <email>?" · rows: Continue / Go Back
 
-Escape on ACCOUNT exits the CLI, so no caller sends it to either screen (`shown`). `answer` moves the
-selection to the row named by its text (moves computed from the captured rows), reads the pane again,
-and presses Enter only through a fence that holds while that selected row is drawn; it sends no key
-but Up, Down and Enter. It takes the account the caller expects and answers nothing for another one.
+Escape on ACCOUNT exits the CLI. The shared key sender (tmux_pane_keys) refuses every confirm or cancel
+key while either title is drawn, checked by the tmux server in the same command as the key; this
+module's titles are that sender's (`ACCOUNT_SCREEN_TITLES`). `answer` is the one exception: it moves the
+selection to the row named by its text and presses Enter, each key fenced by the tmux server on the
+pane incarnation its capture read (pane id, process, foreground command), the screen's exact title
+row, the exact "Logged in as" row on ACCOUNT, and for Enter the exact selected row as drawn.
 
 Record (`note`, the one writer): `state/session-account-answers.json`
     {"v": 1, "switches": {<switch ref>: {"at": <first event, s>, "answered": [seat], "carded": [seat],
@@ -32,16 +34,18 @@ from typing import Callable, Optional, Tuple
 _SRC = Path(__file__).resolve().parents[1]
 sys.path[:0] = [] if str(_SRC) in sys.path else [str(_SRC)]
 
+from tmux_pane_keys import ACCOUNT_SCREEN_SHOWN, ACCOUNT_SCREEN_TITLES  # noqa: E402
+
 KIND = "session-account"
 ACCOUNT, COPY = "account", "copy"
-# The pane_gate signature for KIND: either screen's title.
-SIGNATURE = re.compile(r"This session belongs to another account|Copy this session to \S+@\S+\?")
+# Either screen's title alone on its row: the pane_gate signature, and the sender's Escape refusal.
+SIGNATURE = re.compile("|".join(f"(?:{t})" for t in ACCOUNT_SCREEN_TITLES), re.M)
 _SGR = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 _EDGES = " \t│┃║|╭╮╰╯─━"
 _MARKS = ("❯", "›")
 _HINT = re.compile(r"Enter to confirm", re.I)
-_ACCOUNT_TITLE = re.compile(r"This session belongs to another account")
-_COPY_TITLE = re.compile(r"Copy this session to (\S+@[^\s?]+)\?")
+_ACCOUNT_TITLE = re.compile(ACCOUNT_SCREEN_TITLES[0])
+_COPY_TITLE = re.compile(r"^[^A-Za-z0-9]*Copy this session to (\S+@[^\s?]+)\?[^A-Za-z0-9]*$")
 _LOGGED_IN = re.compile(r"^Logged in as\s+(\S+@\S+)$")
 _EMAIL = re.compile(r"[^\s@]{1,64}@[^\s@]{1,190}")
 COPY_ROWS = ("Continue", "Go Back")
@@ -55,12 +59,24 @@ WAIT_S = 6.0
 
 
 @dataclass(frozen=True)
+class Pane:
+    """The pane incarnation one capture read, in the same tmux command as the capture."""
+    pane_id: str
+    pid: int
+    command: str
+
+
+@dataclass(frozen=True)
 class Dialog:
+    """One screen as parsed. `lines`, `title` and `account` are its rows as drawn (attributes removed):
+    each row, the title row, and on ACCOUNT the "Logged in as" row, which the fences match exactly."""
     stage: str
     email: str
     rows: Tuple[str, ...]
     caret: Optional[int]
-    lines: Tuple[str, ...]  # each row as drawn (attributes removed), for the fence
+    lines: Tuple[str, ...]
+    title: str = ""
+    account: str = ""
 
 
 def _clean(line: str) -> str:
@@ -84,10 +100,14 @@ def target_label(stage: str, email: str) -> str:
     return f"Copy to {email} and continue" if stage == ACCOUNT else CONTINUE
 
 
+def account_rows(email: str) -> Tuple[str, ...]:
+    return ("Exit Claude Code", "Change login", f"Copy to {email} and continue")
+
+
 def parse(text: Optional[str]) -> Optional[Dialog]:
     """The live dialog of KIND on `text`, else None: its last title, an email, its rows up to the key
-    hint under them, at most one selected. Anything else (a wrapped row, an unknown line between the
-    rows) is None, so a reworded or cut screen is never answered."""
+    hint under them (exactly the screen's known rows), at most one selected. Anything else (a wrapped
+    row, an unknown or extra row) is None, so a reworded or cut screen is never answered."""
     lines = [_SGR.sub("", ln).rstrip() for ln in (text or "").splitlines()]
     titles = [i for i, ln in enumerate(lines) if _ACCOUNT_TITLE.search(ln) or _COPY_TITLE.search(ln)]
     if not titles:
@@ -97,6 +117,7 @@ def parse(text: Optional[str]) -> Optional[Dialog]:
     if hint is None:
         return None
     copy = _COPY_TITLE.search(lines[top])
+    account = ""
     if copy:
         stage, email, body = COPY, copy.group(1), lines[top + 1:hint]
     else:
@@ -105,20 +126,20 @@ def parse(text: Optional[str]) -> Optional[Dialog]:
         if len(found) != 1:
             return None
         k, m = found[0]
-        stage, email, body = ACCOUNT, m.group(1), lines[k + 1:hint]
+        stage, email, body, account = ACCOUNT, m.group(1), lines[k + 1:hint], lines[k]
     if not _EMAIL.fullmatch(email):
         return None
     rows = [(i, *_row(ln)) for i, ln in enumerate(body) if _clean(ln)]
-    if stage == COPY:
-        # The rows are the block under the body text: the known labels, and only them.
-        rows = rows[-len(COPY_ROWS):]
-        if sorted(r[2] for r in rows) != sorted(COPY_ROWS):
-            return None
-    if not rows or any(b[0] - a[0] != 1 for a, b in zip(rows, rows[1:])):
+    known = COPY_ROWS if stage == COPY else account_rows(email)
+    # COPY's rows are the block under its body text; ACCOUNT's are every row under "Logged in as".
+    rows = rows[-len(known):] if stage == COPY else rows
+    if sorted(r[2] for r in rows) != sorted(known):
+        return None
+    if any(b[0] - a[0] != 1 for a, b in zip(rows, rows[1:])):
         return None
     marked = [n for n, r in enumerate(rows) if r[1]]
     return Dialog(stage, email, tuple(r[2] for r in rows), marked[0] if len(marked) == 1 else None,
-                  tuple(body[r[0]] for r in rows))
+                  tuple(body[r[0]] for r in rows), lines[top], account)
 
 
 def shown(text: Optional[str]) -> bool:
@@ -140,73 +161,109 @@ def moves(d: Dialog) -> list:
     return ["Down" if t > d.caret else "Up"] * abs(t - d.caret)
 
 
-def row_search(row: str) -> str:
-    """tmux's `#{C/r:…}` for one screen row reading exactly `row`: letters, digits and spaces literal,
-    a run of non-ASCII as `[^ ]+`, anything else as `.`, so no format syntax reaches tmux."""
-    body = re.sub(r"[^\x00-\x7f]+", "\x00", row.rstrip())
-    body = "".join(c if c.isalnum() or c == " " else "[^ ]+" if c == "\x00" else "." for c in body)
-    return "#{C/r:^%s *$}" % body
+# Characters tmux's format parser or this ERE escaping cannot carry exactly: such a row is refused.
+_UNCARRIED = re.compile(r"[#{},\\\x00-\x1f\x7f]")
+_ERE_SPECIAL = re.compile(r"([.\[\]()*+?|^$])")
+_COMMAND = re.compile(r"[A-Za-z0-9._+-]{1,64}")
 
 
-def fence(pane_pid: int, row: str) -> str:
-    """The condition tmux checks in the same command as the Enter: the pane's process, and `row` drawn."""
-    return "#{&&:#{==:#{pane_pid},%d},#{!=:%s,0}}" % (int(pane_pid), row_search(row))
+def exact_row(row: str) -> Optional[str]:
+    """tmux's `#{C/r:…}` matching one screen row reading exactly `row` (trailing blanks aside, which
+    tmux drops too): every character literal. None when a character cannot be carried exactly."""
+    row = row.rstrip()
+    if not row or _UNCARRIED.search(row):
+        return None
+    return "#{C/r:^%s$}" % _ERE_SPECIAL.sub(r"\\\1", row)
+
+
+def _all(terms) -> Optional[str]:
+    if any(t is None for t in terms):
+        return None
+    out = terms[-1]
+    for t in reversed(terms[:-1]):
+        out = "#{&&:%s,%s}" % (t, out)
+    return out
+
+
+def screen_fence(pane: Pane, d: Dialog) -> Optional[str]:
+    """What every key of the answer requires at delivery: the pane incarnation the capture read, and
+    this screen still drawn (its exact title row; on ACCOUNT also its exact "Logged in as" row)."""
+    if not re.fullmatch(r"%\d+", pane.pane_id) or not _COMMAND.fullmatch(pane.command or ""):
+        return None
+    drawn = [exact_row(d.title)] + ([exact_row(d.account)] if d.stage == ACCOUNT else [])
+    return _all(["#{==:#{pane_id},%s}" % pane.pane_id, "#{==:#{pane_pid},%d}" % int(pane.pid),
+                 "#{==:#{pane_current_command},%s}" % pane.command, ACCOUNT_SCREEN_SHOWN]
+                + ["#{!=:%s,0}" % r if r else None for r in drawn])
+
+
+def enter_fence(pane: Pane, d: Dialog, t: int) -> Optional[str]:
+    """screen_fence, and the selected row exactly as drawn."""
+    row = exact_row(d.lines[t])
+    return _all([screen_fence(pane, d), "#{!=:%s,0}" % row if row else None])
 
 
 DIALOG, GONE, UNREAD = "dialog", "gone", "unread"
+Capture = Tuple[str, Pane]
 
 
-def look(read: Callable[[], Optional[str]]) -> Tuple[str, Optional[Dialog]]:
-    """(DIALOG, the screen), (GONE, None) only for a readable capture showing neither screen, or
-    (UNREAD, None): no capture, an empty one, a failed read, or a screen of KIND it cannot parse."""
+def look(read: Callable[[], Optional[Capture]]) -> Tuple[str, Optional[Dialog], Optional[Pane]]:
+    """(DIALOG, the screen, its pane), (GONE, None, its pane) only for a readable capture showing
+    neither screen, or (UNREAD, None, None): no capture, an empty one, a failed read, or a screen of KIND
+    it cannot parse."""
     try:
-        text = read()
+        got = read()
     except Exception:  # noqa: BLE001 - a failed read is never evidence the screen is gone
-        return UNREAD, None
-    if not text or not text.strip():
-        return UNREAD, None
+        return UNREAD, None, None
+    text, pane = got if isinstance(got, tuple) and len(got) == 2 else (None, None)
+    if not isinstance(pane, Pane) or not text or not text.strip():
+        return UNREAD, None, None
     d = parse(text)
     if d is not None:
-        return DIALOG, d
-    return (UNREAD, None) if shown(text) else (GONE, None)
+        return DIALOG, d, pane
+    return (UNREAD, None, None) if shown(text) else (GONE, None, pane)
 
 
-def answer(read: Callable[[], Optional[str]], move: Callable[[str], bool], enter: Callable[[str], str],
+def answer(read: Callable[[], Optional[Capture]], send: Callable[[Pane, str, str, bool], str],
            email: str, *, sleep: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.monotonic,
            settle_s: float = SETTLE_S, wait_s: float = WAIT_S) -> str:
-    """Continue the session on `email` through both screens. `enter(row)` presses Enter only while
-    `row` is drawn ("sent", "not-sent", "unknown"). ANSWERED only once the COPY screen was answered and a
-    readable capture then shows neither screen. Else NOT_SHOWN (none on a readable screen, no key sent),
-    MISMATCH (another account), UNVERIFIED (a readable screen with the selection elsewhere: no Enter) or
-    UNCONFIRMED (a capture could not be read or parsed, or the screen did not move on as it must); either
-    of the last two stops the attempt with no further key."""
-    seen, d = look(read)
+    """Continue the session on `email` through both screens. `read()` is (text, Pane) from one capture;
+    `send(pane, predicate, key, answer)` sends `key` to that pane only while the tmux server finds
+    `predicate` true ("sent", "not-sent", "unknown"). ANSWERED only once the COPY screen was answered and a
+    readable capture of the same pane incarnation then shows neither screen. Else NOT_SHOWN, MISMATCH,
+    UNVERIFIED (no Enter: the selection, or a fence, could not be had) or UNCONFIRMED (a capture could not
+    be read or parsed, the pane changed, or the screen did not move on as it must); no further key."""
+    seen, d, origin = look(read)
     if seen != DIALOG:
         return NOT_SHOWN if seen == GONE else UNCONFIRMED
     while True:
         if not same_email(d.email, email):
             return MISMATCH
         t = target(d)
-        if t is None or d.caret is None:
+        fence = screen_fence(origin, d)
+        if t is None or d.caret is None or fence is None:
             return UNVERIFIED
         for key in moves(d):
-            if key not in MOVE_KEYS or not move(key):
-                return UNVERIFIED
+            sent = send(origin, fence, key, False) if key in MOVE_KEYS else "not-sent"
+            if sent != "sent":
+                return UNVERIFIED if sent == "not-sent" else UNCONFIRMED
         if d.caret != t:
             sleep(settle_s)
-        seen, now = look(read)
-        if seen != DIALOG:
+        seen, now, pane = look(read)
+        if seen != DIALOG or pane != origin:
             return UNCONFIRMED
         if now.stage != d.stage or now.rows != d.rows or now.caret != t or not same_email(now.email, email):
             return UNVERIFIED
-        sent = enter(now.lines[t])
+        fence = enter_fence(origin, now, t)
+        if fence is None:
+            return UNVERIFIED
+        sent = send(origin, fence, "Enter", True)
         if sent != "sent":
             return UNVERIFIED if sent == "not-sent" else UNCONFIRMED
         end = clock() + wait_s
         while True:
             sleep(settle_s)
-            seen, nxt = look(read)
-            if seen == UNREAD:
+            seen, nxt, pane = look(read)
+            if seen == UNREAD or pane != origin:
                 return UNCONFIRMED
             if seen == GONE:
                 return ANSWERED if d.stage == COPY else UNCONFIRMED

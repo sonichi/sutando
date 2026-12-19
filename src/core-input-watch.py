@@ -311,20 +311,38 @@ def expected_account(script, workspace, seat_session, runner=subprocess.run):
 
 #: tmux_pane_keys' fenced-send exits that mean no key was sent.
 _FENCE_NOT_SENT = (1, 2, 75)
+_PANE_IDENT = "#{pane_id} #{pane_pid} #{pane_current_command}"
 
 
-def send_fenced_enter(socket, session, row):
-    """Enter, only while `row` is drawn on the pane and its process is the one read: "sent",
-    "not-sent" or "unknown". Through the shared sender's fenced mode, never a bare key."""
-    import tmux_pane_keys
-    if _held("the account screen's Enter"):
-        return "not-sent"
+def read_identified(socket, session, runner=subprocess.run):
+    """(plain capture, the pane incarnation it was taken from) or None. The identity is read before
+    and after the capture in one tmux command list; a pane replaced in between gives None."""
     target = cli_wedge.core_target(socket, session)
-    pane = _hold_pane(socket, target) if target else None
-    if pane is None:
+    if not target:
+        return None
+    try:
+        r = runner(["tmux", "-S", socket, "display-message", "-p", "-t", target, _PANE_IDENT, ";",
+                    "capture-pane", "-p", "-t", target, ";", "display-message", "-p", "-t", target, _PANE_IDENT],
+                   capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    lines = (r.stdout or "").splitlines() if r.returncode == 0 else []
+    if len(lines) < 2 or lines[0] != lines[-1]:
+        return None
+    m = re.fullmatch(r"(%\d+) (\d+) (\S{1,64})", lines[0])
+    if not m:
+        return None
+    return "\n".join(lines[1:-1]), sag.Pane(m.group(1), int(m.group(2)), m.group(3))
+
+
+def send_fenced(socket, pane, predicate, key, answer=False):
+    """`key` to the pane `pane` names, only while tmux finds `predicate` true in the same command:
+    "sent", "not-sent" or "unknown". Through the shared sender's fenced mode, never a bare key."""
+    import tmux_pane_keys
+    if _held(repr(key)):
         return "not-sent"
     try:
-        r = subprocess.run(tmux_pane_keys.fence_keys_argv(socket, pane[0], sag.fence(pane[1], row), "Enter"),
+        r = subprocess.run(tmux_pane_keys.fence_keys_argv(socket, pane.pane_id, predicate, key, account_answer=answer),
                            capture_output=True, timeout=tmux_pane_keys.TIMEOUT_S)
     except subprocess.TimeoutExpired:
         return "unknown"
@@ -335,11 +353,8 @@ def send_fenced_enter(socket, session, row):
 
 def answer_account(socket, session, email):
     """The verified answer (session_account_gate.answer) on this pane, for `email`."""
-    def read():
-        styled = capture_styled(socket, session)
-        return _ANSI_SGR.sub("", styled) if styled is not None else None
-    return sag.answer(read, lambda k: send_keys(socket, session, k),
-                      lambda row: send_fenced_enter(socket, session, row), email)
+    return sag.answer(lambda: read_identified(socket, session),
+                      lambda pane, pred, key, ans: send_fenced(socket, pane, pred, key, ans), email)
 
 
 def account_dialog_step(memo, workspace, script, socket, session, seat, runtime, state, kind, prompt,
