@@ -90,6 +90,10 @@ class TestGatewayTimings(unittest.TestCase):
                 with patch.object(bridge.urllib.request, "urlopen", side_effect=TimeoutError("private")):
                     with self.assertRaises(TimeoutError):
                         bridge._req("POST", "/v1/results", {"id": "private"})
+                with patch.object(bridge.urllib.request, "urlopen") as send:
+                    with self.assertRaises(TimeoutError):
+                        bridge._req("POST", "/v1/tasks/private/ack", deadline=-1)
+                    send.assert_not_called()
                 bridge._emit_gateway_status(False)
                 data = json.loads(bridge.GATEWAY_STATUS_FILE.read_text())
                 if enabled == "0":
@@ -99,6 +103,7 @@ class TestGatewayTimings(unittest.TestCase):
                     self.assertEqual(metrics["intake_owner"]["count"], 3)
                     self.assertEqual(metrics["intake_owner"]["errors"], 1)
                     self.assertEqual(metrics["result_post"]["errors"], 1)
+                    self.assertEqual(metrics["task_ack"]["errors"], 1)
                     self.assertNotIn("private", json.dumps(metrics))
 
 

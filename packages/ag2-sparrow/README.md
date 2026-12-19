@@ -257,15 +257,17 @@ It defaults to off for all engines. Task files and the wire protocol stay unchan
 | Stage | What one sample measures |
 | --- | --- |
 | `intake_owner` | One guarded task's fresh owner lookup, including response validation |
-| `task_ack` | One HTTP attempt to acknowledge a task |
-| `result_post` | One HTTP attempt to submit a result, including silent results |
-| `delivery_read` | One HTTP attempt to read delivery status |
+| `task_ack` | One request call to acknowledge a task |
+| `result_post` | One request call to submit a result, including silent results |
+| `delivery_read` | One request call to read delivery status |
 
 Each stage appears after its first completed attempt. It reports cumulative
 `count`, `errors` (raised exceptions), `total_ms`, `max_ms` and `last_ms` for this
 bridge process. Durations use a monotonic clock, rounded down to whole
 milliseconds per attempt. Missing stages have no completed observations.
-A successful HTTP exchange can still return a negative application verdict.
+A local deadline can expire before a request leaves the bridge. This still
+counts as an attempt and an error. A successful HTTP exchange can also
+return a negative application verdict without raising an exception.
 The next normal status write picks up completed calls. Restarting the bridge
 resets the counters. No task identifiers, paths, messages or exception text
 are recorded in these counters.
