@@ -233,6 +233,21 @@ command prints stands. The row does not change the presence status Sparrow
 reports. The Hatch adapter's
 `ag2-sparrow-hatch keepalive health` is one such command.
 
+## Result latency and compatibility
+
+The bridge listens for result files using kqueue on macOS and inotify on Linux.
+A notification wakes the existing outbound worker. Periodic scans still recover
+missed events. Set `REMOTE_OUTBOUND_WATCHER=off` to rely on scans alone.
+
+For any engine using `result_publish.publish_text` for `results/task-*.txt`,
+the publisher can record a completion hint on the staged file before fsync
+and atomic rename. Readers compare device, inode, modification time and body
+digest before skipping the short settling wait. The hint conveys no authority.
+Generation checks, durable delivery and suppression rules still apply.
+Direct writers, older publishers and volumes without extended attributes retain
+the settling check. To disable hints set `SPARROW_ATOMIC_RESULTS=off` in the
+publisher or reader. No additional Python package or side file is required.
+
 ## Task headers for any engine
 
 Each task file carries the broker's facts as plain `key: value` lines above `task:`. Any engine's
