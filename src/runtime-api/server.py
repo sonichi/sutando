@@ -56,7 +56,6 @@ from rundir import (agent_id as _resolve_agent_id, instance_id,  # noqa: E402
 from dispatcher import RuntimeDispatcher  # noqa: E402
 from agents_view import AgentsView  # noqa: E402
 
-from delivery.readiness import read_ready_result  # noqa: E402
 from identity_source import (build_identity_view,  # noqa: E402
                              host_label as _host_label)
 
@@ -264,10 +263,9 @@ class RuntimeServer:
             interval = float(os.environ.get("SUTANDO_RESULT_POLL_S") or 0.2)
         except ValueError:
             interval = 0.2
-        # Seed only COMPLETE backlog: an unready name must stay unseen so it
-        # is still pushed when it fills, matching _emit_new_results.
-        seen = {f.name for f, _mtime_ns in tasks._result_files()
-                if read_ready_result(f) is not None}
+        # Leave unready or replaced entries for the next watcher pass.
+        seen = {path.name for path, mtime_ns in tasks._result_files()
+                if read_scanned_result(path, mtime_ns) is not None}
         while True:
             await asyncio.sleep(interval)
             await self._emit_new_results(tasks, seen)

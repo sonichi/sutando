@@ -131,6 +131,38 @@ class PushModeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("task-rtapi-boot", ids)      # filled placeholder pushed
         self.assertNotIn("task-rtapi-done", ids)   # complete-at-boot suppressed
 
+    async def test_boot_seed_leaves_replacement_for_next_poll(self):
+        writer = _FakeWriter()
+        self.srv._subscribers = {writer}
+        self.srv.dispatcher = type("_D", (), {"tasks": self.tv})()
+        pending = self.results / "task-rtapi-boot.txt"
+        done = self.results / "task-rtapi-done.txt"
+        staged = self.results / ".staged"
+        second = 1_700_000_001
+        stamp_ns = second * 1_000_000_000
+        pending.write_text("")
+        done.write_text("ALREADY DONE")
+        staged.write_text("BOOT ANSWER")
+        os.utime(pending, ns=(stamp_ns, stamp_ns))
+        os.utime(staged, ns=(stamp_ns + 1_000_000, stamp_ns + 1_000_000))
+        enumerate_results = self.tv._result_files
+
+        def enumerate_then_publish():
+            files = enumerate_results()
+            if staged.exists():
+                staged.replace(pending)
+            return files
+
+        with patch.object(self.tv, "_result_files", side_effect=enumerate_then_publish), \
+             patch.object(srv.asyncio, "sleep", side_effect=[None, None, asyncio.CancelledError]):
+            with self.assertRaises(asyncio.CancelledError):
+                await self.srv._results_watcher()
+
+        self.assertEqual([json.loads(frame) for frame in writer.frames], [{
+            "jsonrpc": "2.0", "method": "task.result",
+            "params": {"taskId": pending.stem, "result": "BOOT ANSWER", "ts": second},
+        }])
+
     async def test_room_result_does_not_leak_into_stream(self):
         # Source isolation: a result from ANOTHER channel (non task-rtapi- id)
         # must NOT be pushed to runtime-api subscribers — the exact cross-channel
