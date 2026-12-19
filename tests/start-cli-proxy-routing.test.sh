@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Pins start-cli's proxy-routing policy: caller-set ANTHROPIC_BASE_URL wins; a
-# loaded proxy job OR a live app-supervised proxy process polls bounded for the
+# loaded proxy job, a live app-supervised proxy process OR a desktop host polls bounded for the
 # listener; a dead port is never wired.
 set -uo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -150,6 +150,29 @@ grep -q <<<"$out" "ANTHROPIC_BASE_URL"
 check $? "app-supervised + never-listener → core env stays unwired"
 grep -q "expected (proxy process running).*no proxy protection" "$TMP/stderr"
 check $? "app-supervised budget exhaustion warns instead of staying silent"
+
+# 9b. Desktop host, mid-restart: no launchd job and NO proxy process yet (the app
+#     stopped the old one and has not spawned the new one), listener binds on the
+#     4th poll. SUTANDO_APP_SUPPORT marks the app, which always supervises the proxy.
+mkdir -p "$TMP/gap-late-bin"
+printf '#!/bin/sh\nexit 1\n' > "$TMP/gap-late-bin/launchctl"
+printf '#!/bin/sh\nexit 1\n' > "$TMP/gap-late-bin/pgrep"
+sed "s#$TMP/probe-count#$TMP/gap-probe-count#g" "$TMP/exp-late-bin/lsof" > "$TMP/gap-late-bin/lsof"
+chmod +x "$TMP"/gap-late-bin/*
+rm -f "$TMP/gap-probe-count"
+out="$(run_probe "$TMP/gap-late-bin" SUTANDO_APP_SUPPORT="$TMP/app-support")"
+grep -qx <<<"$out" "ANTHROPIC_BASE_URL=http://localhost:7846"
+check $? "desktop host, proxy not yet spawned + late listener → bounded wait wires the proxy"
+[ "$(cat "$TMP/gap-probe-count" 2>/dev/null || echo 0)" -ge 4 ]
+check $? "desktop host path re-polled ($(cat "$TMP/gap-probe-count" 2>/dev/null || echo 0) lsof probes)"
+# Same stubs without the desktop marker: still the no-wait fast path (one probe).
+rm -f "$TMP/gap-probe-count"
+out="$(run_probe "$TMP/gap-late-bin")"
+grep -q <<<"$out" "ANTHROPIC_BASE_URL"
+[ $? -ne 0 ]
+check $? "non-desktop host with no proxy signal stays on the fast path (unwired)"
+[ "$(cat "$TMP/gap-probe-count" 2>/dev/null || echo 0)" -le 2 ]
+check $? "non-desktop host did not poll ($(cat "$TMP/gap-probe-count" 2>/dev/null || echo 0) lsof probes)"
 
 # 10. Recorder on (the manifest default): a live proxy is not wired.
 out="$(run_direct "$TMP/live-bin")"
