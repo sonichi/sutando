@@ -215,6 +215,13 @@ _SUTANDO_RUNTIME_PROFILE_READER = _sutando_runtime_profile_reader()
 # Logged recovery commands name the workspace through its resolver, never its absolute path.
 _SUTANDO_WORKSPACE_RESOLVER = "bash scripts/sutando-config.sh workspace"
 
+# Absolute, so the owner-task prelude's room-read command resolves from any agent's working directory.
+_ROOM_READ_SCRIPT = _REPO / "skills" / "agent-room-ops" / "room_ops.py"
+_CHANNEL_ENV_SCRIPT = _REPO / "scripts" / "channel-env.sh"
+_SUTANDO_ROOM_READ_SCRIPTS = (
+    (str(_ROOM_READ_SCRIPT), str(_CHANNEL_ENV_SCRIPT) if _CHANNEL_ENV_SCRIPT.is_file() else "")
+    if _ROOM_READ_SCRIPT.is_file() else ("", ""))
+
 # Runtime self-report, injected BEFORE the exec (anything after it is
 # unreachable when the exec'd source's own __main__ guard fires; see #3285).
 def _build_sha(repo):
