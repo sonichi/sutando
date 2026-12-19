@@ -1,11 +1,21 @@
 #!/usr/bin/env python3
-"""The record of the Claude sign-in moves this skill made, and the account a session is meant to be on now.
+"""The record of the Claude sign-in moves this skill made, the account a session is meant to be on now, and
+the account pairs the owner let a session be copied between.
 
-One writer, `record`, called by the one switch (`claude_signins._switch`) once the folder holds the new
-account. One reader, `expected`, for a session's monitor (through `account_card.py session-account`).
+Writers, each under the file's one lock and replacing it whole: `record`, called by the one switch
+(`claude_signins._switch`) once the folder holds the new account; `void`; and `approve_pair`, called only
+for the owner's "Always for these two accounts" on a session-account card. One reader, `expected`, for a
+session's monitor (through `account_card.py session-account`).
 
     <workspace>/state/claude-signin-moves.json
-    {"v": 1, "folders": {<folder key>: {"to": <account key, 16 hex>, "at": <epoch s>, "by": "tap"|"auto"}}}
+    {"v": 1, "folders": {<folder key>: {"to": <account key, 16 hex>, "at": <epoch s>, "by": "tap"|"auto"}},
+     "pairs": [{"start": <"Started as" text>, "dest": <address>, "org": <organisation as drawn, "" for
+                none>, "at": <epoch s>}]}
+
+A pair is the owner's consent to copy a session from one account to another account in one organisation,
+exactly as Claude Code's screen names them: the switch that moved the folder knows neither the session's
+start account nor the organisation text that screen shows, so the first time a pair is seen it is asked.
+At most MAX_PAIRS pairs, the newest kept.
 
 The folder key is 16 hex of the folder's resolved path. Identifiers only: no address, label or token.
 At most MAX_FOLDERS entries, the newest kept; the file is replaced whole under its lock. A write that
@@ -41,6 +51,9 @@ SKEW_S = 300.0
 # The monitors see this skill's own move within a tick; a change seen later than this is another one.
 OBSERVED_S = 600.0
 MAX_BYTES = 16384
+MAX_PAIRS = 32
+PAIR_TEXT_MAX = 254
+_TEXT = re.compile(r"[^\x00-\x1f\x7f]{0,%d}" % PAIR_TEXT_MAX)
 TAP, AUTO = "tap", "auto"
 _KEY = re.compile(r"[0-9a-f]{16}")
 
@@ -58,24 +71,76 @@ def _entry(v) -> Optional[dict]:
     return {"to": v["to"], "at": int(at), "by": v["by"]}
 
 
-def read(ws: Path) -> dict:
-    """{folder key: entry} of the well-formed entries; {} when absent or unreadable."""
+def _load(ws: Path) -> Optional[dict]:
+    """The file's object, read bounded; None when absent, oversized, unreadable or of another version."""
     try:
         with open(Path(ws).joinpath(*FILE), "rb") as fh:
             raw = fh.read(MAX_BYTES + 1)
         data = json.loads(raw.decode("utf-8")) if len(raw) <= MAX_BYTES else None
     except (OSError, ValueError):
-        return {}
-    got = data.get("folders") if isinstance(data, dict) and data.get("v") == 1 else None
+        return None
+    return data if isinstance(data, dict) and data.get("v") == 1 else None
+
+
+def read(ws: Path) -> dict:
+    """{folder key: entry} of the well-formed entries; {} when absent or unreadable."""
+    got = (_load(ws) or {}).get("folders")
     if not isinstance(got, dict):
         return {}
     return {k: e for k, e in ((k, _entry(v)) for k, v in got.items() if _KEY.fullmatch(str(k))) if e}
 
 
+def _pair(start, dest, org) -> Optional[tuple]:
+    """(start, address, organisation) as compared: the address without case, the rest exactly."""
+    vals = [v.strip() if isinstance(v, str) else None for v in (start, dest, org)]
+    if any(v is None or not _TEXT.fullmatch(v) for v in vals) or not vals[0] or "@" not in vals[1]:
+        return None
+    return vals[0], vals[1].lower(), vals[2]
+
+
+def pairs(ws: Path) -> list:
+    """The owner's approved pairs, well-formed ones only; [] when the file is absent or unreadable."""
+    got = (_load(ws) or {}).get("pairs")
+    out = []
+    for p in got if isinstance(got, list) else []:
+        key = _pair(p.get("start"), p.get("dest"), p.get("org")) if isinstance(p, dict) else None
+        at = p.get("at") if isinstance(p, dict) else None
+        if key and isinstance(at, (int, float)) and not isinstance(at, bool):
+            out.append({"start": key[0], "dest": key[1], "org": key[2], "at": int(at)})
+    return out[-MAX_PAIRS:]
+
+
+def approved(ws: Path, start, dest, org) -> bool:
+    """Whether the owner approved copying a session started on `start` to `dest` in `org` ("" for none)."""
+    key = _pair(start, dest, org)
+    return key is not None and any((p["start"], p["dest"], p["org"]) == key for p in pairs(ws))
+
+
+def _write(ws: Path, folders: dict, kept_pairs: list) -> None:
+    from local_record import write_whole
+    write_whole(Path(ws).joinpath(*FILE), {"v": 1, "folders": folders, "pairs": kept_pairs[-MAX_PAIRS:]})
+
+
+def approve_pair(ws: Path, start, dest, org, now: Optional[float] = None) -> bool:
+    """Keep the owner's consent for this pair. True when written; never raises."""
+    from file_lock import locked_file
+    key = _pair(start, dest, org)
+    if key is None:
+        return False
+    try:
+        with locked_file(Path(ws).joinpath(*LOCK), create_mode=0o600):
+            kept = [p for p in pairs(ws) if (p["start"], p["dest"], p["org"]) != key]
+            kept.append({"start": key[0], "dest": key[1], "org": key[2],
+                         "at": int(time.time() if now is None else now)})
+            _write(ws, read(ws), kept)
+        return True
+    except (OSError, ValueError, TypeError):
+        return False
+
+
 def record(ws: Path, folder, to: str, by: str, now: Optional[float] = None) -> bool:
     """Keep that this skill moved `folder` to account `to`. True when written; never raises."""
     from file_lock import locked_file
-    from local_record import write_whole
     entry = _entry({"to": to, "by": by, "at": time.time() if now is None else now})
     if entry is None or not folder:
         return False
@@ -83,7 +148,7 @@ def record(ws: Path, folder, to: str, by: str, now: Optional[float] = None) -> b
         with locked_file(Path(ws).joinpath(*LOCK), create_mode=0o600):
             folders = {**read(ws), folder_key(folder): entry}
             kept = sorted(folders.items(), key=lambda kv: kv[1]["at"])[-MAX_FOLDERS:]
-            write_whole(Path(ws).joinpath(*FILE), {"v": 1, "folders": dict(kept)})
+            _write(ws, dict(kept), pairs(ws))
         return True
     except (OSError, ValueError, TypeError):
         return False
@@ -92,13 +157,12 @@ def record(ws: Path, folder, to: str, by: str, now: Optional[float] = None) -> b
 def void(ws: Path, folder) -> bool:
     """Drop `folder`'s record: its account is no longer the one this skill moved it to."""
     from file_lock import locked_file
-    from local_record import write_whole
     try:
         with locked_file(Path(ws).joinpath(*LOCK), create_mode=0o600):
             folders = read(ws)
             if folders.pop(folder_key(folder), None) is None:
                 return False
-            write_whole(Path(ws).joinpath(*FILE), {"v": 1, "folders": folders})
+            _write(ws, folders, pairs(ws))
         return True
     except (OSError, ValueError, TypeError):
         return False

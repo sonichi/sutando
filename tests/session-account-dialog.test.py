@@ -55,6 +55,8 @@ RULE = "─" * 60
 
 
 STARTED = "first@example.com"
+ANOTHER = "another account"
+ACC = None  # set below, once sag is imported: the pair the fake pane's screens name
 
 
 def account_screen(email=EMAIL, caret=0, edge="", width=0, row_email=None, org=None, four=False,
@@ -257,8 +259,9 @@ class FakePane:
     predicate true at that moment, composed as tmux-pane-keys.sh composes it (its screen guard first)."""
 
     def __init__(self, stage=sag.ACCOUNT, caret=0, email=EMAIL, stuck=False, inert_enter=False, org=None,
-                 four=False):
+                 four=False, copy_org=...):
         self.stage, self.caret, self.email, self.org, self.four = stage, caret, email, org, four
+        self.copy_org = org if copy_org is ... else copy_org  # what the second screen's title shows
         self.stuck, self.inert_enter, self.keys, self.exited = stuck, inert_enter, [], False
         self.pane, self.before_key, self.preds = PANE, None, []
 
@@ -268,7 +271,7 @@ class FakePane:
         if self.stage == sag.ACCOUNT:
             return account_screen(self.email, self.caret, org=self.org, four=self.four, started=STARTED)
         if self.stage == sag.COPY:
-            return copy_screen(self.email, self.caret, org=self.org)
+            return copy_screen(self.email, self.caret, org=self.copy_org)
         return IDLE
 
     def read(self):
@@ -310,8 +313,11 @@ class FakePane:
                 self.stage = None if self.caret == 0 else sag.ACCOUNT
                 self.caret = 0
 
+    def account(self, email=EMAIL):
+        return sag.Account(STARTED, email, self.org or "")
+
     def answer(self, email=EMAIL, **kw):
-        return sag.answer(self.read, self.send, email, sleep=lambda s: None, **kw)
+        return sag.answer(self.read, self.send, self.account(email), sleep=lambda s: None, **kw)
 
 
 def _boom():
@@ -377,6 +383,37 @@ class Engine(unittest.TestCase):
             self.assertEqual(pane.answer(), sag.UNVERIFIED)
         self.assertEqual((pane.keys, pane.stage), ([], sag.ACCOUNT))
 
+    def test_the_approved_pair_and_organisation_is_answered_through_both_screens(self):
+        pane = FakePane(org="Acme Corp", four=True)
+        self.assertEqual(pane.answer(), sag.ANSWERED)
+        self.assertEqual(pane.keys, ["Down", "Down", "Enter", "Up", "Enter"])
+
+    def test_the_same_address_in_another_organisation_is_refused_on_the_first_screen(self):
+        pane = FakePane(org="Acme Corp", four=True)
+        for account in (sag.Account(STARTED, EMAIL, "Other Org"), sag.Account(STARTED, EMAIL, ""),
+                        sag.Account("someone@example.net", EMAIL, "Acme Corp")):
+            self.assertEqual(sag.answer(pane.read, pane.send, account, sleep=lambda s: None), sag.MISMATCH, account)
+        self.assertEqual(pane.keys, [])
+        bare = FakePane()
+        self.assertEqual(sag.answer(bare.read, bare.send, sag.Account(STARTED, EMAIL, "Acme Corp"),
+                                    sleep=lambda s: None), sag.MISMATCH, "a recorded organisation the screen lacks")
+        self.assertEqual(bare.keys, [])
+
+    def test_an_organisation_that_changes_between_the_screens_stops_before_the_second_enter(self):
+        for copy_org in ("Other Org", None):
+            pane = FakePane(org="Acme Corp", four=True, copy_org=copy_org)
+            self.assertEqual(pane.answer(), sag.MISMATCH, copy_org)
+            self.assertEqual(pane.keys, ["Down", "Down", "Enter"], copy_org)
+        pane = FakePane(copy_org="Acme Corp")
+        self.assertEqual(pane.answer(), sag.MISMATCH, "an organisation that appears only on the second screen")
+        self.assertEqual(pane.keys, ["Down", "Down", "Enter"])
+
+    def test_the_three_row_form_without_an_organisation_needs_that_exact_pair(self):
+        pane = FakePane()
+        self.assertEqual(pane.answer(), sag.ANSWERED)
+        self.assertEqual(sag.account_of(sag.parse(account_screen(started=STARTED))), sag.Account(STARTED, EMAIL, ""))
+        self.assertIsNone(sag.account_of(sag.parse(copy_screen())), "the second screen names no start account")
+
     def test_the_second_screen_alone_is_answered(self):
         pane = FakePane(stage=sag.COPY, caret=1)
         self.assertEqual((pane.answer(), pane.keys), (sag.ANSWERED, ["Up", "Enter"]))
@@ -402,14 +439,14 @@ class Engine(unittest.TestCase):
 
     def test_a_move_the_sender_refused_stops_it(self):
         pane = FakePane()
-        self.assertEqual(sag.answer(pane.read, lambda *a: "not-sent", EMAIL, sleep=lambda s: None), sag.UNVERIFIED)
-        self.assertEqual(sag.answer(pane.read, lambda *a: "unknown", EMAIL, sleep=lambda s: None), sag.UNCONFIRMED)
+        self.assertEqual(sag.answer(pane.read, lambda *a: "not-sent", pane.account(), sleep=lambda s: None), sag.UNVERIFIED)
+        self.assertEqual(sag.answer(pane.read, lambda *a: "unknown", pane.account(), sleep=lambda s: None), sag.UNCONFIRMED)
         self.assertEqual(pane.keys, [])
 
     def test_an_enter_whose_fence_failed_or_is_unknown(self):
         pane = FakePane(caret=2)
         for got, want in (("not-sent", sag.UNVERIFIED), ("unknown", sag.UNCONFIRMED)):
-            self.assertEqual(sag.answer(pane.read, lambda *a, g=got: g, EMAIL, sleep=lambda s: None), want)
+            self.assertEqual(sag.answer(pane.read, lambda *a, g=got: g, pane.account(), sleep=lambda s: None), want)
 
     def test_the_screen_changing_between_the_read_and_a_key_withholds_that_key(self):
         changes = {
@@ -457,20 +494,20 @@ class Engine(unittest.TestCase):
     def test_a_screen_with_no_single_selection_gets_no_key(self):
         two = account_screen().replace("  Change login", "❯ Change login")
         sent = []
-        self.assertEqual(sag.answer(lambda: (two, PANE), lambda *a: sent.append(a) or "sent", EMAIL), sag.UNVERIFIED)
+        self.assertEqual(sag.answer(lambda: (two, PANE), lambda *a: sent.append(a) or "sent", sag.Account(ANOTHER, EMAIL)), sag.UNVERIFIED)
         self.assertEqual(sent, [])
 
     def test_a_capture_that_cannot_be_read_after_either_enter_is_never_success(self):
         for after, keys in ((1, ["Down", "Down", "Enter"]), (2, ["Down", "Down", "Enter", "Up", "Enter"])):
             for how in FAILED_READS:
                 pane = FlakyPane(after, how)
-                got = sag.answer(pane.read, pane.send, EMAIL, sleep=lambda s: None)
+                got = sag.answer(pane.read, pane.send, pane.account(), sleep=lambda s: None)
                 self.assertEqual((got, pane.keys), (sag.UNCONFIRMED, keys), (after, how))
 
     def test_a_capture_lost_after_the_moves_gets_no_enter(self):
         pane = FakePane()
         reads = iter([pane.read()])
-        got = sag.answer(lambda: next(reads, None), pane.send, EMAIL, sleep=lambda s: None)
+        got = sag.answer(lambda: next(reads, None), pane.send, pane.account(), sleep=lambda s: None)
         self.assertEqual((got, pane.keys), (sag.UNCONFIRMED, ["Down", "Down"]))
 
     def test_a_first_screen_that_vanishes_without_the_second_is_not_success(self):
@@ -482,12 +519,12 @@ class Engine(unittest.TestCase):
     def test_an_unreadable_first_look_sends_nothing(self):
         for how, read in FAILED_READS.items():
             sent = []
-            self.assertEqual(sag.answer(read, lambda *a: sent.append(a) or "sent", EMAIL), sag.UNCONFIRMED, how)
+            self.assertEqual(sag.answer(read, lambda *a: sent.append(a) or "sent", sag.Account(STARTED, EMAIL)), sag.UNCONFIRMED, how)
             self.assertEqual(sent, [])
-        self.assertEqual(sag.answer(lambda: ("text", "not a pane"), None, EMAIL), sag.UNCONFIRMED)
+        self.assertEqual(sag.answer(lambda: ("text", "not a pane"), None, sag.Account(STARTED, EMAIL)), sag.UNCONFIRMED)
 
     def test_nothing_on_screen(self):
-        self.assertEqual(sag.answer(lambda: (IDLE, PANE), None, EMAIL), sag.NOT_SHOWN)
+        self.assertEqual(sag.answer(lambda: (IDLE, PANE), None, sag.Account(STARTED, EMAIL)), sag.NOT_SHOWN)
 
 
 FAKE_TMUX = REPO / "tests" / "_helpers" / "fake_tmux.py"
@@ -674,7 +711,7 @@ class Record(unittest.TestCase):
     def test_the_record_keeps_identifiers_only_bounded(self):
         self.assertTrue(signin_moves.record(self.ws, self.folder, self.key, signin_moves.AUTO, now=1000))
         data = json.loads((self.ws / "state" / "claude-signin-moves.json").read_text())
-        self.assertEqual(data, {"v": 1, "folders": {signin_moves.folder_key(self.folder):
+        self.assertEqual(data, {"v": 1, "pairs": [], "folders": {signin_moves.folder_key(self.folder):
                                                     {"to": self.key, "at": 1000, "by": "auto"}}})
         for i in range(signin_moves.MAX_FOLDERS + 3):
             signin_moves.record(self.ws, self.folder / str(i), self.key, signin_moves.TAP, now=2000 + i)
@@ -724,6 +761,36 @@ class Record(unittest.TestCase):
         (self.folder / ".claude.json").write_text(json.dumps({"oauthAccount": ACCT}))
         self.assertEqual(signin_moves.expected(self.ws, self.folder, now)["why"], "no-record")
         self.assertFalse(signin_moves.void(self.ws, self.folder))
+
+    def test_the_owners_pairs_are_kept_exactly_and_bounded(self):
+        self.assertFalse(signin_moves.approved(self.ws, STARTED, EMAIL, ""))
+        self.assertTrue(signin_moves.approve_pair(self.ws, STARTED, EMAIL, "", now=10))
+        self.assertTrue(signin_moves.approved(self.ws, STARTED, "USER@example.com", ""), "the address without case")
+        self.assertFalse(signin_moves.approved(self.ws, STARTED, EMAIL, "Acme"), "a pair without an organisation is not one with")
+        self.assertTrue(signin_moves.approve_pair(self.ws, STARTED, EMAIL, "Acme", now=11))
+        self.assertTrue(signin_moves.approved(self.ws, STARTED, EMAIL, "Acme"))
+        self.assertFalse(signin_moves.approved(self.ws, STARTED, EMAIL, "acme"), "the organisation exactly")
+        self.assertFalse(signin_moves.approved(self.ws, "other@example.com", EMAIL, "Acme"))
+        signin_moves.record(self.ws, self.folder, self.key, signin_moves.TAP, now=12)
+        self.assertEqual(len(signin_moves.pairs(self.ws)), 2, "a move keeps the pairs")
+        for bad in ((None, EMAIL, ""), ("", EMAIL, ""), (STARTED, "no-address", ""), (STARTED, EMAIL, "x\ny")):
+            self.assertFalse(signin_moves.approve_pair(self.ws, *bad), bad)
+        for i in range(signin_moves.MAX_PAIRS + 3):
+            signin_moves.approve_pair(self.ws, f"s{i}@example.com", EMAIL, "", now=100 + i)
+        self.assertEqual(len(signin_moves.pairs(self.ws)), signin_moves.MAX_PAIRS)
+        self.assertFalse(signin_moves.approved(self.ws, STARTED, EMAIL, ""), "the oldest goes first")
+        signin_moves.void(self.ws, self.folder)
+        self.assertEqual(len(signin_moves.pairs(self.ws)), signin_moves.MAX_PAIRS, "voiding a move keeps the pairs")
+
+    def test_a_corrupt_record_approves_nothing(self):
+        path = self.ws / "state" / "claude-signin-moves.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        for text in ("{not json", '{"v": 1, "pairs": "x"}', '{"v": 1, "pairs": [{"start": 1}]}', '{"v": 2, "pairs": []}',
+                     json.dumps({"v": 1, "pairs": [{"start": STARTED, "dest": EMAIL, "org": "", "at": True}]})):
+            path.write_text(text)
+            self.assertFalse(signin_moves.approved(self.ws, STARTED, EMAIL, ""), text)
+        with mock.patch.object(signin_moves, "_write", side_effect=OSError("disk")):
+            self.assertFalse(signin_moves.approve_pair(self.ws, STARTED, EMAIL, ""))
 
     def test_an_oversized_record_is_not_parsed(self):
         path = self.ws / "state" / "claude-signin-moves.json"
@@ -799,7 +866,8 @@ class EscapeNeverReachesIt(unittest.TestCase):
 
     def test_its_card_offers_only_the_verified_answer_and_the_record_no_escape(self):
         self.assertEqual(ra.card_controls(self.ws, "claude", seat=False, kind=sag.KIND, prompt=account_screen(),
-                                          limit=False), [recovery.CONTINUE_ACCOUNT])
+                                          limit=False),
+                         [recovery.CONTINUE_ACCOUNT, recovery.CONTINUE_ACCOUNT_ALWAYS, recovery.LEAVE_ACCOUNT])
         self.assertEqual(ra.card_controls(self.ws, "codex", seat=True, kind=sag.KIND, prompt="", limit=False), [])
         sup = {"state": "blocked-human", "kind": sag.KIND, "prompt": account_screen()}
         rec = crs.derive(sup, None, None, None, None, now=1000.0, runtime="claude")
@@ -809,15 +877,31 @@ class EscapeNeverReachesIt(unittest.TestCase):
         self.assertIn("escape_prompt", other["actions"])
         self.assertEqual(crs.parse_action_id(recovery.CONTINUE_ACCOUNT, "claude"), (recovery.CONTINUE_ACCOUNT, None))
         self.assertIsNone(crs.parse_action_id(recovery.CONTINUE_ACCOUNT, "codex"))
-        self.assertEqual(recovery.label(recovery.CONTINUE_ACCOUNT), "Continue on this account")
+        self.assertEqual([recovery.label(a) for a in (recovery.CONTINUE_ACCOUNT, recovery.CONTINUE_ACCOUNT_ALWAYS,
+                                                      recovery.LEAVE_ACCOUNT)],
+                         ["Copy and continue", "Always for these two accounts", "Leave it"])
 
     def test_the_cards_button_runs_the_same_verified_answer(self):
         asked = []
-        req = mock.Mock(subject={"account_email": EMAIL, "account_ref": "r"})
+        req = mock.Mock(subject={"account_email": EMAIL, "account_ref": "r", "account_start": STARTED,
+                                 "account_org": "Acme", "account_paired": True})
         for got, outcome in ((sag.ANSWERED, "done"), (sag.MISMATCH, "refused"), (sag.UNVERIFIED, "failed")):
-            t = self.target(account_screen(), answer=lambda e, g=got: asked.append(e) or g)
+            t = self.target(account_screen(), answer=lambda a, g=got: asked.append(a) or g)
             self.assertEqual(ra._execute(recovery.CONTINUE_ACCOUNT, None, req, t, mock.Mock(), 1.0, [])[0], outcome)
-        self.assertEqual(asked, [EMAIL] * 3)
+        self.assertEqual(asked, [sag.Account(STARTED, EMAIL, "Acme")] * 3)
+        for saved, said in ((True, "copied to user@example.com (Acme) without asking"), (False, "ask you again")):
+            approved = []
+            t = self.target(account_screen(), answer=lambda a: sag.ANSWERED)
+            t.approve_pair = lambda a, s=saved: approved.append(a) or s
+            got = ra._execute(recovery.CONTINUE_ACCOUNT_ALWAYS, None, req, t, mock.Mock(), 1.0, [])
+            self.assertEqual((got[0], approved), ("done", [sag.Account(STARTED, EMAIL, "Acme")]))
+            self.assertIn(said, got[2])
+        left = ra._execute(recovery.LEAVE_ACCOUNT, None, req, self.target(account_screen(), answer=asked.append),
+                           mock.Mock(), 1.0, [])
+        self.assertEqual((left[0], left[1], len(asked)), ("refused", ra.LEFT, 3), "Leave it presses nothing")
+        unpaired = mock.Mock(subject={"account_email": EMAIL, "account_paired": False})
+        self.assertEqual(ra._execute(recovery.CONTINUE_ACCOUNT, None, unpaired, self.target(""), mock.Mock(), 1.0, [])[0],
+                         "refused")
         no_email = ra._execute(recovery.CONTINUE_ACCOUNT, None, mock.Mock(subject={}), self.target(""), mock.Mock(), 1.0, [])
         self.assertEqual(no_email[0], "refused")
         log = (self.ws / "logs" / "account-move.log").read_text()
@@ -831,16 +915,18 @@ class MonitorHook(unittest.TestCase):
         self.ws = Path(td.name) / "ws"
         for d in ("state", "tasks", "results"):
             (self.ws / d).mkdir(parents=True)
-        self.lookups, self.answers = [], []
-        self.info = {"status": "expected", "email": EMAIL, "label": f"{EMAIL} · Example", "ref": "f:k:1"}
+        self.lookups, self.answers, self.pairs = [], [], []
+        self.info = {"status": "expected", "email": EMAIL, "label": f"{EMAIL} · Example", "ref": "f:k:1",
+                     "approved": True}
         self.outcome = sag.ANSWERED
 
-    def lookup(self, script, ws, seat):
+    def lookup(self, script, ws, seat, account=None):
+        self.pairs.append(account)
         self.lookups.append(seat)
-        return dict(self.info)
+        return {"approved": True, **self.info} if self.info.get("status") == "expected" else dict(self.info)
 
-    def answer(self, socket, session, email):
-        self.answers.append((session, email))
+    def answer(self, socket, session, account):
+        self.answers.append((session, account.email))
         return self.outcome
 
     def step(self, memo=None, prompt=None, seat="", enabled=True, kind=sag.KIND, runtime="claude"):
@@ -890,7 +976,7 @@ class MonitorHook(unittest.TestCase):
                 ws = self.ws / f"{after}-{how}"
                 (ws / "results").mkdir(parents=True)
                 pane = FlakyPane(after, how)
-                drive = lambda s, sess, e, p=pane: sag.answer(p.read, p.send, e, sleep=lambda x: None)
+                drive = lambda s, sess, a, p=pane: sag.answer(p.read, p.send, a, sleep=lambda x: None)
                 step = lambda memo, prompt, readable=True, w=ws, d=drive: M.account_dialog_step(
                     memo, w, "x", "/tmp/none.sock", "sutando-core", "", "claude", "blocked-human",
                     sag.KIND if prompt else None, prompt, True, lookup=self.lookup, answer=d, readable=readable)
@@ -919,9 +1005,34 @@ class MonitorHook(unittest.TestCase):
         self.step(memo, prompt=account_screen(caret=1))
         self.assertEqual(len(self.answers), 1, "bounded: one try per screen and switch")
 
+    def test_a_pair_the_owner_has_not_approved_goes_to_the_owner_with_no_key(self):
+        self.info = {**self.info, "approved": False}
+        screen = account_screen(org="Acme Corp", four=True, started=STARTED)
+        acted, _, card = self.step(prompt=screen)
+        self.assertEqual((acted, card["why"], self.answers), (False, M.NEW_PAIR, []))
+        self.assertEqual(self.pairs[-1], sag.Account(STARTED, EMAIL, "Acme Corp"), "the lookup is asked about this pair")
+        title, body = M.account_card_copy(card)
+        self.assertIn("this copies the session's history and the files it read to user@example.com (Acme Corp); "
+                      "that organisation's admins may be able to read it", body)
+        self.assertIn(f"you have not said a session may be copied from {STARTED} to user@example.com (Acme Corp)", body)
+        self.info = {**self.info, "approved": True}
+        _, _, card = self.step(prompt=account_screen(started=STARTED), enabled=False)
+        self.assertNotIn("admins", M.account_card_copy(card)[1], "no organisation, no organisation sentence")
+
+    def test_the_second_screen_is_answered_only_for_the_pair_approved_on_the_first(self):
+        acted, memo, _ = self.step(prompt=account_screen(org="Acme Corp", four=True, started=STARTED))
+        self.assertTrue(acted)
+        acted, _, card = self.step(memo, prompt=copy_screen(org="Acme Corp"))
+        self.assertEqual((acted, len(self.answers)), (True, 2))
+        acted, _, card = self.step(memo, prompt=copy_screen(org="Other Org"))
+        self.assertEqual((acted, card["why"], len(self.answers)), (False, "unreadable", 2))
+        other = {**memo, "pair": {**memo["pair"], "ref": "another switch"}}
+        acted, _, card = self.step(other, prompt=copy_screen(org="Acme Corp"))
+        self.assertEqual((acted, card["why"]), (False, "unreadable"), "a pair approved for another switch")
+
     def test_other_screens_and_codex_are_left_alone(self):
-        self.assertEqual(self.step(kind="unknown"), (False, {"tried": []}, None))
-        self.assertEqual(self.step(runtime="codex"), (False, {"tried": []}, None))
+        self.assertEqual(self.step(kind="unknown"), (False, {"tried": [], "pair": None}, None))
+        self.assertEqual(self.step(runtime="codex"), (False, {"tried": [], "pair": None}, None))
         self.assertEqual(self.lookups, [])
 
     def test_the_lookup_reads_the_injected_skill_script(self):
@@ -995,7 +1106,7 @@ class MonitorHook(unittest.TestCase):
         with mock.patch.object(M, "read_identified", lambda s, sess: pane.read()), \
                 mock.patch.object(M, "send_fenced", lambda s, p, pred, key, ans: pane.send(p, pred, key, ans)), \
                 mock.patch.object(sag.time, "sleep", lambda s: None):
-            self.assertEqual(M.answer_account("/tmp/none.sock", "sutando-core", EMAIL), sag.ANSWERED)
+            self.assertEqual(M.answer_account("/tmp/none.sock", "sutando-core", pane.account()), sag.ANSWERED)
         self.assertEqual(pane.keys, ["Down", "Down", "Enter", "Up", "Enter"])
 
 
@@ -1047,9 +1158,9 @@ class MonitorTick(unittest.TestCase):
                 if (r.subject or {}).get("gate") == sag.KIND]
 
     def test_an_expected_account_is_answered_in_the_tick_with_no_card(self):
-        self.info = {"status": "expected", "email": EMAIL, "label": "L", "ref": "f:k:1"}
+        self.info = {"status": "expected", "email": EMAIL, "label": "L", "ref": "f:k:1", "approved": True}
         self.tick(account_screen())
-        self.assertEqual((self.answers, self.cards()), ([EMAIL], []))
+        self.assertEqual((self.answers, self.cards()), ([sag.Account(ANOTHER, EMAIL, "")], []))
         payload = json.loads(Path(self.out).read_text())
         self.assertEqual((payload["kind"], payload["auto_answered"]["key"]), (sag.KIND, "continue-account"))
         self.assertNotIn("Escape", self.keys)
@@ -1060,7 +1171,8 @@ class MonitorTick(unittest.TestCase):
         cards = self.cards()
         self.assertEqual(len(cards), 1, "no repeat card on the next tick")
         card = cards[0]
-        self.assertEqual([a.id for a in card.actions], [recovery.CONTINUE_ACCOUNT, "open_terminal"])
+        self.assertEqual([a.id for a in card.actions], [recovery.CONTINUE_ACCOUNT, recovery.CONTINUE_ACCOUNT_ALWAYS,
+                                                        recovery.LEAVE_ACCOUNT, "open_terminal"])
         ref = card.subject["account_ref"]
         self.assertTrue(ref.startswith("folder:"), "no move on record: keyed on the folder's last change")
         self.assertEqual((card.subject["account_email"], card.guard), (EMAIL, sag.card_guard("sutando-core", ref)))

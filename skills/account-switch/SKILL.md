@@ -30,9 +30,11 @@ that sends the owner's "retry now" (the Claude core's limit hold acts on it; a C
 Each switch this skill makes on a self-run Claude core (a tap or the automatic one) is kept in
 `state/claude-signin-moves.json` (`scripts/signin_moves.py`: folder, account key, time, tap or auto;
 identifiers only). A session's monitor reads it through `account_card.py session-account [--seat <tmux
-session>]` when that session's Claude Code asks "This session belongs to another account": it confirms
-the session on the account only when it is the one this skill last moved the folder to, within 7 days,
-and the folder still holds it; otherwise the owner gets one card with a "Continue on this account" button.
+session>] --start <a> --dest <b> --org <org>` when that session's Claude Code asks "This session belongs to
+another account". It copies the session only when the account is the one this skill last moved the folder
+to, within 7 days, the folder still holds it, and the owner has approved that exact pair (start account,
+destination address, destination organisation as the screen draws it). Otherwise the owner gets one card:
+"Copy and continue", "Always for these two accounts" (which keeps the pair, `--approve`) or "Leave it".
 Never run it yourself.
 
 Never start a sign-in yourself, and never ask for, accept or repeat a sign-in code, link code,

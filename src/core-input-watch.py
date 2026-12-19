@@ -295,12 +295,18 @@ def send_account_continue(socket, session) -> str:
 ACCOUNT_LOOKUP_TIMEOUT_S = 20
 
 
-def expected_account(script, workspace, seat_session, runner=subprocess.run):
+def _pair_args(account):
+    return ["--start", account.start, "--dest", account.email, "--org", account.org] if account else []
+
+
+def expected_account(script, workspace, seat_session, account=None, runner=subprocess.run):
     """The account-switch skill's word on the account this seat is meant to be on (its
-    `session-account`), from the script the launcher injected; {"status": "none", ...} otherwise."""
+    `session-account`), from the script the launcher injected, with whether the owner approved copying a
+    session between `account`'s pair (`approved`); {"status": "none", ...} otherwise."""
     if not script or not os.path.isfile(script):
         return {"status": "none", "why": "no-skill"}
-    argv = [_sys.executable, script, "--workspace", str(workspace), "session-account", "--seat", seat_session or ""]
+    argv = [_sys.executable, script, "--workspace", str(workspace), "session-account", "--seat", seat_session or "",
+            *_pair_args(account)]
     try:
         r = runner(argv, capture_output=True, text=True, timeout=ACCOUNT_LOOKUP_TIMEOUT_S, stdin=subprocess.DEVNULL)
         data = json.loads(((r.stdout or "").strip().splitlines() or ["{}"])[-1])
@@ -351,10 +357,23 @@ def send_fenced(socket, pane, predicate, key, answer=False):
     return "sent" if r.returncode == 0 else "not-sent" if r.returncode in _FENCE_NOT_SENT else "unknown"
 
 
-def answer_account(socket, session, email):
-    """The verified answer (session_account_gate.answer) on this pane, for `email`."""
+def approve_account_pair(script, workspace, account, runner=subprocess.run):
+    """Keep the owner's "Always" for `account`'s pair through the account-switch skill; True when kept."""
+    if not script or not os.path.isfile(script) or account is None:
+        return False
+    argv = [_sys.executable, script, "--workspace", str(workspace), "session-account", "--approve",
+            *_pair_args(account)]
+    try:
+        r = runner(argv, capture_output=True, text=True, timeout=ACCOUNT_LOOKUP_TIMEOUT_S, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return r.returncode == 0
+
+
+def answer_account(socket, session, account):
+    """The verified answer (session_account_gate.answer) on this pane, for `account`."""
     return sag.answer(lambda: read_identified(socket, session),
-                      lambda pane, pred, key, ans: send_fenced(socket, pane, pred, key, ans), email)
+                      lambda pane, pred, key, ans: send_fenced(socket, pane, pred, key, ans), account)
 
 
 def account_dialog_step(memo, workspace, script, socket, session, seat, runtime, state, kind, prompt,
@@ -363,41 +382,57 @@ def account_dialog_step(memo, workspace, script, socket, session, seat, runtime,
     screen: answer it when the skill expects the account it names; one try per screen and switch.
     The tries are kept across ticks; an unreadable capture (`readable` False) changes nothing."""
     if kind != sag.KIND or state != "blocked-human" or runtime == "codex":
-        return False, (memo if not readable else {"tried": list(memo.get("tried", ()))}), None
+        kept = {"tried": list(memo.get("tried", ())), "pair": memo.get("pair")}
+        return False, (memo if not readable else kept), None
     if memo.get("prompt") == prompt and memo.get("card"):
         return False, memo, memo["card"]  # this screen was handled: no lookup or key until it changes
     d = sag.parse(prompt)
-    info = (lookup or expected_account)(script, workspace, session if seat else "")
+    account = sag.account_of(d) if d else None
+    held = memo.get("pair")
+    if d is not None and d.stage == sag.COPY and held and sag.matches(d, sag.Account(**held["account"])):
+        # The second screen names no start account: it is the pair this switch was approved for, or none.
+        account = sag.Account(**held["account"])
+    info = (lookup or expected_account)(script, workspace, session if seat else "", account)
     ref = str(info.get("ref") or "") if info.get("status") == "expected" else ""
     if not ref:
         # No move on record: the folder's own last sign-in change keys this seat's one card.
         switch = core_limit_hold.observe_session_switch(workspace, session if seat else None, now)
         ref = f"folder:{switch['key']}" if switch else ""
+    if held and account is not None and d.stage == sag.COPY and held.get("ref") != ref:
+        account = None
     key = f"{ref}|{d.stage if d else ''}"
-    card = {"info": info, "ref": ref, "email": d.email if d else "", "why": memo.get("why", "")}
+    card = {"info": info, "ref": ref, "email": d.email if d else "", "why": memo.get("why", ""),
+            "account": account.__dict__ if account else None, "shown": d.shown if d else ""}
     if key in memo.get("tried", ()):
         return False, {**memo, "prompt": prompt, "card": card}, card
     if not enabled:
         why = "off"
-    elif d is None:
+    elif d is None or account is None:
         why = "unreadable"
     elif info.get("status") != "expected":
         why = str(info.get("why") or "no-record")
     elif not sag.same_email(d.email, info.get("email")):
         why = sag.MISMATCH
+    elif info.get("approved") is not True:
+        why = NEW_PAIR
     else:
-        why = (answer or answer_account)(socket, session, info["email"])
+        why = (answer or answer_account)(socket, session, account)
     label = str(info.get("label") or "")
     seat_name = seat or sag.CORE
     sag.note(workspace, ref, seat_name, why, label, now=now)
     card["why"] = why
-    memo = {"tried": [*memo.get("tried", ()), key][-4:], "why": why, "prompt": prompt, "card": card}
+    memo = {"tried": [*memo.get("tried", ()), key][-4:], "why": why, "prompt": prompt, "card": card,
+            "pair": ({"ref": ref, "account": account.__dict__} if account and info.get("approved") is True
+                     else memo.get("pair"))}
     return why == sag.ANSWERED, memo, card
 
 
+#: The account pair on screen is not one the owner has said a session may be copied between.
+NEW_PAIR = "new-pair"
 ACCOUNT_WHY = {
     "off": "Automatic answers are off for this session.",
     "unreadable": "I could not read the screen's options exactly, so I did not answer it.",
+    NEW_PAIR: "I did not answer it because you have not said a session may be copied from {start} to {dest}.",
     sag.MISMATCH: "I did not answer it because the account I last switched to is {label}, not {email}.",
     sag.UNVERIFIED: "I tried to answer it but could not confirm the selection on screen, so I stopped.",
     sag.UNCONFIRMED: "I answered it but the screen did not move on as expected, so I stopped.",
@@ -408,15 +443,22 @@ ACCOUNT_WHY_NO_RECORD = ("I did not answer it because I have no current record o
 
 
 def account_card_copy(card):
-    """(title, message) for a session-account card, in plain words: what happened, the two accounts."""
-    email = card.get("email") or "another account"
+    """(title, message) for a session-account card, in plain words: what happened, the two accounts, and
+    what copying does."""
+    account = card.get("account") or {}
+    dest = card.get("shown") or card.get("email") or "another account"
+    start = account.get("start") or "another account"
     label = str((card.get("info") or {}).get("label") or "")
-    why = ACCOUNT_WHY.get(card.get("why"), ACCOUNT_WHY_NO_RECORD).format(email=email, label=label or "another account")
-    body = (f"After an account switch, Claude Code is asking whether this session should continue on the "
-            f"account it is now logged in as, {email}. It will not take any work until this is answered.\n\n"
-            f"{why}\n\nContinue on this account moves the session to {email} and continues it; its "
-            "history, including the files it read, is shared with that account. Escape on that screen "
-            "would close Claude Code, so it is never pressed.")
+    why = ACCOUNT_WHY.get(card.get("why"), ACCOUNT_WHY_NO_RECORD).format(
+        email=card.get("email") or dest, label=label or "another account", start=start, dest=dest)
+    copies = f"this copies the session's history and the files it read to {dest}"
+    if account.get("org"):
+        copies += "; that organisation's admins may be able to read it"
+    body = (f"After an account switch, Claude Code is asking whether this session should continue on {dest}. "
+            f"It will not take any work until this is answered.\n\n{why}\n\nCopy and continue: {copies}. "
+            f"Always for these two accounts: the same, and from then on a session started on {start} is "
+            f"copied to {dest} without asking. Leave it: nothing is pressed. Escape on that screen would "
+            "close Claude Code, so it is never pressed.")
     return "Confirm the account this session continues on", body
 
 
@@ -1196,8 +1238,10 @@ def escalate(manager, state, detail, kind, prompt, session, seat=None, queued=0,
                                        model_names=recovery_actions.model_names(workspace, runtime) if controls else None)
         if kind == sag.KIND:
             req.title, req.message = account_card_copy(account or {})
+            pair = (account or {}).get("account") or {}
             req.subject = {**(req.subject or {}), "account_email": (account or {}).get("email") or "",
-                           "account_ref": (account or {}).get("ref") or ""}
+                           "account_ref": (account or {}).get("ref") or "", "account_start": pair.get("start", ""),
+                           "account_org": pair.get("org", ""), "account_paired": bool(pair)}
         if controls and limit and not seat:
             line = recovery_actions.models_line(workspace, runtime, prompt)
             if line:
@@ -1293,7 +1337,7 @@ def _awaiting_recovery(workspace, req):
     return recovery_actions.awaiting_executor(workspace, req)
 
 
-def recovery_step(manager, workspace, socket, session, runtime, seat, enabled=True, retry_cmd=None):
+def recovery_step(manager, workspace, socket, session, runtime, seat, enabled=True, retry_cmd=None, script=None):
     """Run each accepted recovery tap on this session's cards; the core's monitor also keeps the
     paused card. Returns the keys owed once the pane is idle, or None. Never fatal."""
     if manager is None or not enabled:
@@ -1305,7 +1349,8 @@ def recovery_step(manager, workspace, socket, session, runtime, seat, enabled=Tr
         target = recovery_actions.Target(workspace, socket, session, seat=seat or None,
                                          send_key=lambda k: send_keys(socket, session, k), brain=brain,
                                          retry_cmd=retry_cmd, read_pane=lambda: capture_styled(socket, session),
-                                         answer_account=lambda email: answer_account(socket, session, email))
+                                         answer_account=lambda acct: answer_account(socket, session, acct),
+                                         approve_pair=lambda acct: approve_account_pair(script, workspace, acct))
         owed = []
         # A tap can run a script that types (a model switch): the hold is read as it is claimed.
         recovery_actions.run_pending(manager, target, follow_ups=owed,
@@ -1753,7 +1798,8 @@ def main():
         # Before the capture, so this tick reads the pane a recovery action left.
         if a.chat_escalation:
             owed = recovery_step(hitl, workspace, a.socket, a.session, last_runtime, a.seat,
-                                 retry_cmd=shlex.split(a.retry_cmd) if a.retry_cmd else None)
+                                 retry_cmd=shlex.split(a.retry_cmd) if a.retry_cmd else None,
+                                 script=a.quota_card_script)
             if owed:
                 follow_up = {"key": owed, "at": time.time()}
         # One capture, not two: deriving `pane` from `styled_pane` guarantees

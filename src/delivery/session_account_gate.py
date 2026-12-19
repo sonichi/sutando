@@ -98,6 +98,38 @@ def _row(line: str) -> Tuple[bool, str]:
     return False, text
 
 
+@dataclass(frozen=True)
+class Account:
+    """The copy an answer may make: the session's start account (the "Started as" text), the address it is
+    copied to, and that address's organisation as the screen draws it ("" when it draws none)."""
+    start: str
+    email: str
+    org: str = ""
+
+
+def org_of(d: "Dialog") -> Optional[str]:
+    """The organisation the screen draws after the address, "" for none; None when it cannot be read."""
+    rest = d.shown[len(d.email):] if d.shown.startswith(d.email) else None
+    if rest is None or (rest and not (rest.startswith(" (") and rest.endswith(")"))):
+        return None
+    return rest[2:-1] if rest else ""
+
+
+def matches(d: "Dialog", account: Account) -> bool:
+    """The screen names exactly `account`: its address (without case), its organisation (exactly), and on
+    the first screen its start account (exactly)."""
+    return (same_email(d.email, account.email) and org_of(d) == account.org
+            and (d.stage != ACCOUNT or d.started == account.start))
+
+
+def account_of(d: "Dialog") -> Optional[Account]:
+    """The pair a first screen asks about, for the owner's consent; None when it cannot be read whole."""
+    org = org_of(d)
+    if d.stage != ACCOUNT or not d.started or org is None:
+        return None
+    return Account(d.started, d.email, org)
+
+
 def same_email(a: Optional[str], b: Optional[str]) -> bool:
     a, b = (a or "").strip(), (b or "").strip()
     return bool(a) and a.lower() == b.lower()
@@ -256,9 +288,10 @@ def look(read: Callable[[], Optional[Capture]]) -> Tuple[str, Optional[Dialog], 
 
 
 def answer(read: Callable[[], Optional[Capture]], send: Callable[[Pane, str, str, bool], str],
-           email: str, *, sleep: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.monotonic,
+           account: Account, *, sleep: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.monotonic,
            settle_s: float = SETTLE_S, wait_s: float = WAIT_S) -> str:
-    """Continue the session on `email` through both screens. `read()` is (text, Pane) from one capture;
+    """Copy the session to `account` and continue, through both screens: every screen read must name
+    exactly that account and organisation (`matches`), and the second the same account as drawn as the first. `read()` is (text, Pane) from one capture;
     `send(pane, predicate, key, answer)` sends `key` to that pane only while the tmux server finds
     `predicate` true ("sent", "not-sent", "unknown"). ANSWERED only once the COPY screen was answered and a
     readable capture of the same pane incarnation then shows neither screen. Else NOT_SHOWN, MISMATCH,
@@ -267,9 +300,11 @@ def answer(read: Callable[[], Optional[Capture]], send: Callable[[Pane, str, str
     seen, d, origin = look(read)
     if seen != DIALOG:
         return NOT_SHOWN if seen == GONE else UNCONFIRMED
+    first = None
     while True:
-        if not same_email(d.email, email):
+        if not matches(d, account) or (first is not None and d.shown != first):
             return MISMATCH
+        first = d.shown
         t = target(d)
         fence = screen_fence(origin, d)
         if t is None or d.caret is None or fence is None:
@@ -283,7 +318,7 @@ def answer(read: Callable[[], Optional[Capture]], send: Callable[[Pane, str, str
         seen, now, pane = look(read)
         if seen != DIALOG or pane != origin:
             return UNCONFIRMED
-        if now.stage != d.stage or now.rows != d.rows or now.caret != t or not same_email(now.email, email):
+        if now.stage != d.stage or now.rows != d.rows or now.caret != t or now.shown != d.shown:
             return UNVERIFIED
         fence = enter_fence(origin, now, t)
         if fence is None:

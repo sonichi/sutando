@@ -1844,10 +1844,18 @@ def cmd_auto_switch(ws: Path, args, *, popen=subprocess.Popen, clock=time.time) 
 
 def cmd_session_account(ws: Path, args, *, clock=time.time) -> int:
     """For a session's "belongs to another account" screen: the account this skill last moved its
-    sign-in folder to (signin_moves.expected), while that folder still holds it. One JSON line."""
+    sign-in folder to (signin_moves.expected), while that folder still holds it, and whether the owner
+    approved copying a session between the screen's pair. With --approve, keep that pair. One JSON line."""
     import core_limit_hold as clh
     import signin_moves
-    return _emit(signin_moves.expected(ws, clh.launch_folder(ws, args.seat or None), clock()))
+    pair = (args.start, args.dest, args.org)
+    if args.approve:
+        ok = None not in pair and signin_moves.approve_pair(ws, *pair, now=clock())
+        return _emit({"status": "approved" if ok else "not-approved"}, 0 if ok else 1)
+    got = signin_moves.expected(ws, clh.launch_folder(ws, args.seat or None), clock())
+    if None not in pair:
+        got["approved"] = signin_moves.approved(ws, *pair)
+    return _emit(got)
 
 
 # ── the detached switch ───────────────────────────────────────────────────────────────────────────
@@ -2108,6 +2116,10 @@ def main(argv=None, *, core=None, execute=None, popen=subprocess.Popen, run=subp
     au.add_argument("--reset", default="")
     sa = sub.add_parser("session-account", help="the account a session's monitor may continue it on")
     sa.add_argument("--seat", default="", help="the worker session asking (default: the core)")
+    sa.add_argument("--start", default=None, help="the screen's \"Started as\" text")
+    sa.add_argument("--dest", default=None, help="the account address the screen copies to")
+    sa.add_argument("--org", default=None, help="that account's organisation as the screen draws it; '' for none")
+    sa.add_argument("--approve", action="store_true", help="the owner's \"Always\": keep this pair")
     args = p.parse_args(argv)
     if args.workspace:
         ws = Path(args.workspace)

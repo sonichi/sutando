@@ -1677,11 +1677,22 @@ class SelfRunClaude(SelfRunBase):
         self.assertEqual([(i["label"], i.get("disabled", False)) for i in account_menu(card)[:2]],
                          [("alice@example.com · Acme (current)", True), ("bob@work.io", False)])
 
-    def session_account(self):
+    def session_account(self, *extra, rc=0):
         buf = io.StringIO()
         with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.cdir)}), contextlib.redirect_stdout(buf):
-            self.assertEqual(acc.main(["--workspace", str(self.ws), "session-account"]), 0)
+            self.assertEqual(acc.main(["--workspace", str(self.ws), "session-account", *extra]), rc)
         return json.loads(buf.getvalue())
+
+    def test_a_session_account_pair_is_asked_until_the_owner_keeps_it(self):
+        self.both_saved()
+        self.tap("Use alice@example.com · Acme", event="$card2")
+        pair = ["--start", "bob@work.io", "--dest", "alice@example.com", "--org", "Acme"]
+        self.assertFalse(self.session_account(*pair)["approved"])
+        self.assertEqual(self.session_account(*pair, "--approve"), {"status": "approved"})
+        self.assertTrue(self.session_account(*pair)["approved"])
+        self.assertFalse(self.session_account(*pair[:-1], "Other")["approved"], "another organisation")
+        self.assertNotIn("approved", self.session_account(), "no pair asked about, none answered")
+        self.assertEqual(self.session_account("--approve", rc=1), {"status": "not-approved"})
 
     def test_a_switch_keeps_which_account_it_moved_the_folder_to_and_a_session_reads_it(self):
         self.both_saved()

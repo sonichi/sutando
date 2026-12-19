@@ -260,6 +260,31 @@ class AccountScreenOnRealTmux(unittest.TestCase):
                           "#{pane_id} #{pane_pid} #{pane_current_command}").stdout.split()
         return sag, sag.Pane(ident[0], int(ident[1]), ident[2]), sag.parse(self.capture(name))
 
+    @staticmethod
+    def copy_rows(org):
+        return ["  Copy this session to b.c@example.com (%s)?" % org, "",
+                "  Continuing this conversation in a new account shares its history, including the files that",
+                "  Claude read, with that account.", "", "  ❯ Continue", "    Go Back", "",
+                "  Enter to confirm · Esc to cancel"]
+
+    def test_the_second_screens_enter_is_bound_to_the_organisation_its_title_drew(self):
+        self.start(self.copy_rows("Example Org"), "same")
+        self.start(self.copy_rows("Another Org"), "other")
+        sag, pane, d = self.identified("same")
+        self.assertEqual((d.stage, d.shown, sag.org_of(d), d.caret), (sag.COPY, "b.c@example.com (Example Org)",
+                                                                       "Example Org", 0))
+        _, other, d_other = self.identified("other")
+        self.assertEqual(sag.org_of(d_other), "Another Org")
+        r = subprocess.run(tmux_pane_keys.fence_keys_argv(self.sock, other.pane_id, sag.enter_fence(other, d, 0),
+                                                          "Enter", account_answer=True),
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, tmux_pane_keys.WITHHELD, r.stderr)
+        r = subprocess.run(tmux_pane_keys.fence_keys_argv(self.sock, pane.pane_id, sag.enter_fence(pane, d, 0),
+                                                          "Enter", account_answer=True),
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual((self.received("same"), self.received("other")), (b"\r", b""))
+
     def test_the_four_row_form_is_withheld_from_and_answered_only_on_its_copy_row(self):
         self.start(self.four_rows(2), "copy")
         self.start(self.four_rows(0), "exit")

@@ -60,7 +60,7 @@ ACTIONS = ("retry_now", "switch_model", "switch_runtime", "restart_core", "escap
 #: A stored-account switch: never offered before such a store exists, and confirmed by the owner.
 STEP_UP_ACTIONS = frozenset({"switch_account"})
 #: A card's own buttons, run on its tap and never published in the record.
-CARD_ONLY_ACTIONS = ("continue_account",)
+CARD_ONLY_ACTIONS = ("continue_account", "continue_account_always", "leave_account")
 CLICK_VERBS = ACTIONS + CARD_ONLY_ACTIONS + tuple(sorted(STEP_UP_ACTIONS))
 #: Per runtime, what its host side carries out; Codex has no model switch or relaunch hold yet.
 RUNTIME_ACTIONS = {"claude": frozenset(CLICK_VERBS),

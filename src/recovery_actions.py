@@ -176,7 +176,8 @@ def card_controls(workspace: Path, runtime: Optional[str], *, seat: bool, kind: 
     own wait choices replace the switches (a /model cannot be typed under an open menu)."""
     from hitl import tui_gate
     if kind == sag.KIND:
-        return runtime_carries([recovery.CONTINUE_ACCOUNT], runtime)
+        return runtime_carries([recovery.CONTINUE_ACCOUNT, recovery.CONTINUE_ACCOUNT_ALWAYS,
+                                recovery.LEAVE_ACCOUNT], runtime)
     options, caret = tui_gate.parse_options(prompt)
     menu = limit and caret is not None and bool(tui_gate.safe_limit_options(options))
     ids: List[str] = []
@@ -241,13 +242,15 @@ class Target:
     def __init__(self, workspace: Path, socket: str, session: str, seat: Optional[str] = None,
                  send_key: Optional[Callable[[object], bool]] = None, brain: Optional[str] = None,
                  retry_cmd: Optional[List[str]] = None, read_pane: Optional[Callable[[], Optional[str]]] = None,
-                 answer_account: Optional[Callable[[str], str]] = None):
+                 answer_account: Optional[Callable[[object], str]] = None,
+                 approve_pair: Optional[Callable[[object], bool]] = None):
         self.workspace, self.socket, self.session, self.seat = Path(workspace), socket, session, seat
         self.send_key = send_key or (lambda k: False)
         self.brain = brain
         self.retry_cmd = list(retry_cmd or [])
         self.read_pane = read_pane
         self.answer_account = answer_account
+        self.approve_pair = approve_pair
 
     def escape_refusal(self) -> Optional[str]:
         """Why no Escape may be sent now: the session-account screen shows (Escape exits the CLI
@@ -383,8 +386,10 @@ def _execute(verb: str, arg: Optional[str], req, target: Target, runner: Runner,
         if not target.seat:
             runtime_models.request_probe(ws, target.session, now)
         return "done", None, REFRESHING, {}
-    if verb == recovery.CONTINUE_ACCOUNT:
-        return _continue_account(req, target, now)
+    if verb in (recovery.CONTINUE_ACCOUNT, recovery.CONTINUE_ACCOUNT_ALWAYS):
+        return _continue_account(req, target, now, always=verb == recovery.CONTINUE_ACCOUNT_ALWAYS)
+    if verb == recovery.LEAVE_ACCOUNT:
+        return "refused", LEFT, LEFT, {}
     if verb == recovery.ESCAPE_PROMPT:
         why = target.escape_refusal()
         if why:
@@ -398,28 +403,41 @@ def _execute(verb: str, arg: Optional[str], req, target: Target, runner: Runner,
 
 
 ACCOUNT_SCREEN = ("Its terminal is asking which account the session belongs to, where Escape would close "
-                  "Claude Code; nothing was sent. Use Continue on this account on its card.")
+                  "Claude Code; nothing was sent. Use the buttons on its card.")
 SCREEN_UNREAD = "Its screen could not be read, so no Escape was sent. Try again in a moment."
 ACCOUNT_LINES = {
     sag.NOT_SHOWN: "The account question is no longer on its screen; nothing was sent.",
-    sag.MISMATCH: "Its screen now names another account than this card; nothing was sent.",
+    sag.MISMATCH: "Its screen now names another account or organisation than this card; nothing was sent.",
     sag.UNVERIFIED: "The selection could not be confirmed on its screen, so Enter was not pressed.",
     sag.UNCONFIRMED: "Enter was pressed, but its screen did not move on as expected. Open its terminal to check.",
 }
 
 
-def _continue_account(req, target: Target, now: float):
-    """The card's one button: the same verified answer the monitor gives, for the account the card names."""
-    email = str(((req.subject or {}) if req is not None else {}).get("account_email") or "")
-    if not email or target.answer_account is None:
+LEFT = "Left as it is: nothing was pressed. The session waits on this question until it is answered in its terminal."
+REMEMBERED = " From now on a session started on {start} is copied to {dest} without asking."
+NOT_REMEMBERED = " This pair could not be remembered, so the next session that asks will ask you again."
+
+
+def _continue_account(req, target: Target, now: float, always: bool = False):
+    """The card's copy buttons: the same verified answer the monitor gives, for exactly the pair and
+    organisation the card names; with `always`, the owner's consent for that pair is kept first."""
+    subject = (req.subject or {}) if req is not None else {}
+    email = str(subject.get("account_email") or "")
+    if not email or not subject.get("account_paired") or target.answer_account is None:
         why = "This card does not name an account to continue on; nothing was sent."
         return "refused", why, why, {}
-    got = target.answer_account(email)
-    sag.note(target.workspace, str((req.subject or {}).get("account_ref") or ""), target.seat or sag.CORE,
+    account = sag.Account(str(subject.get("account_start") or ""), email, str(subject.get("account_org") or ""))
+    dest = f"{email} ({account.org})" if account.org else email
+    kept = ""
+    if always:
+        saved = target.approve_pair is not None and target.approve_pair(account)
+        kept = REMEMBERED.format(start=account.start, dest=dest) if saved else NOT_REMEMBERED
+    got = target.answer_account(account)
+    sag.note(target.workspace, str(subject.get("account_ref") or ""), target.seat or sag.CORE,
              got, email, by="owner", now=now)
     if got == sag.ANSWERED:
-        return "done", None, f"Continued the session on {email}.", {}
-    why = ACCOUNT_LINES.get(got, ACCOUNT_LINES[sag.UNCONFIRMED])
+        return "done", None, f"Copied the session to {dest} and continued it.{kept}", {}
+    why = ACCOUNT_LINES.get(got, ACCOUNT_LINES[sag.UNCONFIRMED]) + kept
     return ("refused" if got in (sag.NOT_SHOWN, sag.MISMATCH) else "failed"), why, why, {}
 
 
