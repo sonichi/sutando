@@ -341,6 +341,7 @@ from .proactive_routing import (PROACTIVE_OUTBOX_DIRNAME, about_task, about_task
                                 proactive_item_id, read_attachment, resolve_attachment_path)
 from .team_guardrail import ag2space_tier_lines, owner_mention_lines
 from . import team_result_guard
+from ._gateway_timings import GatewayTimings
 from . import health_command
 from . import __version__ as _PACKAGE_VERSION
 from . import delivery_destination as _delivery_destination
@@ -779,6 +780,7 @@ def _gateway_owner(timeout: "int | None" = None) -> str:
 # Every guarded task is verified by its own lookup: a kept reading cannot see an owner that changed
 # and changed back.
 INTAKE_OWNER_TIMEOUT_S = 10
+_GATEWAY_TIMINGS = GatewayTimings(os.environ.get("REMOTE_GATEWAY_TIMINGS") == "1")
 
 
 # A resolved owner is re-read after the TTL so a re-linked agent's former owner loses
@@ -1926,7 +1928,7 @@ def _intake_owner(sender_tier: str) -> str:
     if not team_result_guard.is_guarded_tier(sender_tier):
         return ""
     try:
-        return _gateway_owner(timeout=INTAKE_OWNER_TIMEOUT_S)
+        return _GATEWAY_TIMINGS.owner(_gateway_owner, INTAKE_OWNER_TIMEOUT_S)
     except Exception:  # noqa: BLE001 - unverified at intake: its withheld result is held
         return ""
 
@@ -3749,6 +3751,7 @@ def _read_by(resp, deadline: float, limit: "int | None" = None) -> bytes:
     return b"".join(chunks)
 
 
+@_GATEWAY_TIMINGS.requests
 def _req(method: str, path: str, payload: dict | None = None, timeout: int = _REQ_TIMEOUT_S,
          deadline: "float | None" = None, operation_id: "str | None" = None, origin: bool = False):
     """One authenticated HTTP request. Returns parsed JSON (or {} for empty). With
@@ -6703,6 +6706,8 @@ def _emit_gateway_status(connected: bool, *, error: str | None = None,
             "runtime": {**RUNTIME_IDENTITY, "engine": _engine_desc(),
                         **_ENGINE_COUNTS},
         }
+        if _GATEWAY_TIMINGS.enabled:
+            payload["gateway_timings"] = _GATEWAY_TIMINGS.snapshot()
         if _POLL_STREAK["timeouts"]:
             payload["consecutive_poll_timeouts"] = _POLL_STREAK["timeouts"]
         if _POLL_STREAK["stuck_since"] is not None:

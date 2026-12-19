@@ -248,6 +248,32 @@ Direct writers, older publishers and volumes without extended attributes retain
 the settling check. To disable hints set `SPARROW_ATOMIC_RESULTS=off` in the
 publisher or reader. No additional Python package or side file is required.
 
+### Measuring gateway time
+
+Set `REMOTE_GATEWAY_TIMINGS=1` in the bridge process environment before startup
+to include `gateway_timings` in the existing `state/gateway-status.json` snapshots.
+It defaults to off for all engines. Task files and the wire protocol stay unchanged.
+
+| Stage | What one sample measures |
+| --- | --- |
+| `intake_owner` | One guarded task's fresh owner lookup, including response validation |
+| `task_ack` | One HTTP attempt to acknowledge a task |
+| `result_post` | One HTTP attempt to submit a result, including silent results |
+| `delivery_read` | One HTTP attempt to read delivery status |
+
+Each stage appears after its first completed attempt. It reports cumulative
+`count`, `errors` (raised exceptions), `total_ms`, `max_ms` and `last_ms` for this
+bridge process. Durations use a monotonic clock, rounded down to whole
+milliseconds per attempt. Missing stages have no completed observations.
+A successful HTTP exchange can still return a negative application verdict.
+The next normal status write picks up completed calls. Restarting the bridge
+resets the counters. No task identifiers, paths, messages or exception text
+are recorded in these counters.
+
+Calls can overlap. A peer can begin processing while delivery confirmation is
+in progress. Measure end-to-end time independently from room events. Adding
+these counters would double count some of that time.
+
 ## Task headers for any engine
 
 Each task file carries the broker's facts as plain `key: value` lines above `task:`. Any engine's
