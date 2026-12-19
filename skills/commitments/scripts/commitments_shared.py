@@ -127,6 +127,11 @@ def open_row(ws, client, pilot: Pilot, rid: str) -> dict:
     return rec
 
 
+def claim_record(ws, ident: str) -> dict:
+    """The local claim record of a room row (created empty when new)."""
+    return _record(ws, ident)
+
+
 def _fresh(client, row: dict) -> bool:
     cells = row.get("cells") or {}
     live = client.row(store.SCHEMA, row["id"]) or {}
@@ -193,14 +198,17 @@ def scan(ws, client, pilot: Pilot, rows, hooks, out: dict, send, not_sent: str) 
             def unanswered(m):
                 return store.escalation_unanswered(m, now, wait)
             if unanswered(marker):
-                rec.update(escalated_at=marker["escalated_at"])
+                rec.update(escalated_at=marker["escalated_at"], escalated_to=marker.get("escalated_to"),
+                           lead=hooks.lead_agent())
                 send(rec, "escalation_surfaced_at", surface, "surfaced", "shared escalation notice", unanswered)
             elif overdue and rec["id"] not in out["notified"] + out["self_due"]:
                 grace = hooks.grace()
 
                 def ready(marker, rec=rec):
-                    return store.escalation_due({**rec, "notified_at": marker.get("notified_at"),
-                                                 "notified_at_claim": marker.get("notified_at_claim")}, now, grace)
+                    calm = not marker.get("escalated_at") and not marker.get("escalated_at_claim")
+                    return calm and store.escalation_due({**rec, "notified_at": marker.get("notified_at"),
+                                                          "notified_at_claim": marker.get("notified_at_claim")},
+                                                         now, grace)
                 lead, window = hooks.lead_agent(), hooks.lead_window()
                 via_lead = bool(lead and lead != holder)
 

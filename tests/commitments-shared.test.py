@@ -310,6 +310,34 @@ class Shared(_Base):
         self.due()
         self.assertEqual((tries, asked), ([1], ["late"]))
 
+    def test_escalate_asks_the_lead_to_find_a_solution_for_a_room_row(self):
+        lead = "@lead:example.invalid"
+        self.h.lead_agent = lambda: lead
+        self.h.notify_lead = lambda rec, room, who: cli.SENT
+        asked, calls = [], []
+        self.h.surface_owner = lambda rec, room: asked.append(dict(rec)) or cli.SENT
+        self.table.add("late", deadline="2026-12-11T00:00:00Z")
+        clock = self.clocked()
+        for hours in (0, 1, 2):
+            clock[0] = NOW + timedelta(hours=hours)
+            self.due()
+        self.assertEqual(len(asked), 1)
+        self.h.escalate_holder = mock.Mock()
+        with mock.patch.object(triggers, "_run", lambda argv, **kw: calls.append(argv) or (0, '{"ok": true}')), \
+                redirect_stdout(io.StringIO()):
+            self.assertEqual(cli.main(["escalate", "--room-row", "late"], self.ws, self.h), 0)
+        self.h.escalate_holder.assert_not_called()
+        self.assertEqual(calls[0][2:4], ["mention", lead])
+        self.assertIn("URGENT, the owner asked you to find a solution", calls[0][4])
+        self.assertIn("change the row's Holder", calls[0][4])
+        clock[0] = NOW + timedelta(hours=2, minutes=30)
+        self.due()
+        self.due()
+        self.assertEqual([(r.get("escalated_to"), r.get("lead")) for r in asked[1:]], [(lead, lead)])
+        question = cli.owner_question(asked[1])[0]
+        self.assertIn("was asked to find a solution for Pro Dev's commitment in the shared Commitments table",
+                      question)
+
     def drop_click(self):
         out = io.StringIO()
         with redirect_stdout(out):

@@ -102,10 +102,16 @@ python3 skills/commitments/scripts/commitments.py escalate <id>            # a l
 python3 skills/commitments/scripts/commitments.py escalate --room-row <row>  # a shared-table row
 ```
 
-`escalate` mentions the holder again, marked urgent, asking for a status reply or the named blocker, and
-records `escalated_at`; a second `escalate` sends nothing (exit 1). If the row is still open
-`COMMITMENTS_ESCALATION_WAIT_MIN` (manifest `config`, 30) later, `due` asks the owner once more,
-saying the holder did not answer the escalation (Drop it / Keep waiting).
+`escalate` asks the holder's lead (`COMMITMENTS_LEAD`), marked urgent and saying the owner asked,
+to find a solution: push the holder, reassign it, take it over, or drop it with a reason. With no
+lead set, a holder that is the lead, or a lead that could not be reached, it pings the holder again
+instead, marked urgent, asking for a status reply or the named blocker. The card's Escalate button
+says which ("Ask <lead> to find a solution" or "Ping <holder> again now, marked urgent"). It records
+`escalated_at` and `escalated_to` with the send, under the row's claim lock; while it is in flight or
+sent, the lead report and the owner's overdue question are not sent. A second `escalate` sends
+nothing (exit 1). If the row is still open `COMMITMENTS_ESCALATION_WAIT_MIN` (manifest `config`, 30)
+later, `due` asks the owner once more, saying the lead was asked to find a solution (or the holder
+did not answer) and it is still open (Drop it / Keep waiting).
 
 ## Where the rows live
 

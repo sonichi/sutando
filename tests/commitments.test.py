@@ -656,7 +656,77 @@ class LeadFirst(_Clocked):
         self.due_at(100)
         self.due_at(400)
         self.assertEqual(len(self.asked), 1)
-        self.assertIn("has not answered the escalation", self.asked[0])
+        self.assertIn("Team Lead was asked to find a solution", self.asked[0])
+
+    def escalate(self, cid):
+        with mock.patch.object(triggers, "_run", self.fake_run):
+            return self.cli("escalate", cid, h=self.h)
+
+    def test_escalate_asks_the_lead_to_find_a_solution_then_the_owner_once_more(self):
+        a = self.late_row()
+        for minute in (0, 60, 120):
+            self.due_at(minute)
+        self.assertEqual(self.options_of(-1)[-1], "Escalate=Ask Team Lead to find a solution")
+        self.clock[0] = T0 + timedelta(minutes=120)
+        self.assertEqual(self.escalate(a)[0], 0)
+        [ask] = self.mentions(self.LEAD)[1:]
+        self.assertTrue(ask.startswith("URGENT, the owner asked you to find a solution. Pro Dev's commitment is "
+                                       "past due: a shareable line."))
+        self.assertIn("Push Pro Dev, reassign it, take it over, or drop it with a reason", ask)
+        self.assertEqual(self.mentions("@agent:hs"), [])
+        self.assertEqual(self.rec(a)["escalated_to"], self.LEAD)
+        self.due_at(149)
+        self.assertEqual(len(self.asked), 1)
+        self.due_at(150)
+        self.due_at(400)
+        self.assertEqual(len(self.asked), 2)
+        self.assertIn("Team Lead was asked to find a solution for Pro Dev's commitment: a shareable line. It "
+                      "was due Mon Nov 30, 10:00 PM CET, and it is still open 30 minutes after I asked.",
+                      self.asked[1])
+        self.assertEqual([o.split("=")[0] for o in self.options_of(-1)], ["Drop it", "Keep waiting"])
+
+    def options_of(self, index):
+        asks = [r for r in self.runs if str(r[1]).endswith("ask-owner.py")]
+        return [asks[index][i + 1] for i, x in enumerate(asks[index]) if x == "--option"]
+
+    def test_with_no_separate_lead_escalate_pings_the_holder(self):
+        self.h.lead_agent = lambda: "@agent:hs"
+        a = self.late_row()
+        self.due_at(0)
+        self.due_at(60)
+        self.assertEqual(self.options_of(-1)[-1], "Escalate=Ping Pro Dev again now, marked urgent")
+        self.escalate(a)
+        self.assertIn("URGENT, escalated", self.mentions("@agent:hs")[0])
+        self.assertIsNone(self.rec(a)["escalated_to"])
+
+    def test_an_unreached_lead_turns_escalate_into_a_holder_ping(self):
+        self.h.notify_lead = lambda rec, room, who: "not_sent"
+        a = self.late_row()
+        self.due_at(0)
+        self.due_at(60)
+        self.assertEqual(self.options_of(-1)[-1], "Escalate=Ping Pro Dev again now, marked urgent")
+        self.escalate(a)
+        self.assertEqual(len(self.mentions("@agent:hs")), 1)
+        self.assertEqual(self.mentions(self.LEAD), [])
+
+    def test_an_escalation_in_flight_blocks_the_lead_and_owner_routes(self):
+        inner = []
+
+        def lead_ask(rec, room, lead):
+            inner.append(self.due_at(60))  # an overlapping pass while the escalation is in flight
+            self.clock[0] = T0 + timedelta(minutes=10)
+            return "sent"
+        self.h.escalate_lead = lead_ask
+        a = self.late_row()
+        self.due_at(0)
+        self.clock[0] = T0 + timedelta(minutes=10)
+        self.assertEqual(self.escalate(a)[0], 0)
+        self.assertEqual([(o["lead_notified"], o["surfaced"]) for o in inner], [([], [])])
+        self.assertEqual(self.due_at(39)["surfaced"], [])
+        self.assertEqual(self.due_at(40)["surfaced"], [a])
+        self.assertEqual(self.due_at(61)["lead_notified"], [])
+        self.due_at(300)
+        self.assertEqual((len(self.asked), self.mentions(self.LEAD)), (1, []))
 
 
 class OwnerQuestion(_Ws):
