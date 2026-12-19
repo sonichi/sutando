@@ -206,11 +206,11 @@ class AccountScreenOnRealTmux(unittest.TestCase):
              "╰────────────────────────────────────────────────────╯"]
 
     @staticmethod
-    def four_rows(caret):
+    def four_rows(caret, started="a@example.com"):
         """The newer first screen, as the CLI draws it: four rows, the account with its organisation."""
         rows = ["Exit Claude Code", "Change login", "Copy to b.c@example.com (Example Org) and continue",
-                "Continue, and don't ask again for a@example.com → b.c@example.com (Example Org)"]
-        return (["  This session belongs to another account", "", "  Started as    a@example.com",
+                f"Continue, and don't ask again for {started} → b.c@example.com (Example Org)"]
+        return (["  This session belongs to another account", "", f"  Started as    {started}",
                  "  Logged in as  b.c@example.com (Example Org)", ""]
                 + [("  ❯ " if i == caret else "    ") + r for i, r in enumerate(rows)]
                 + ["", "", "  Enter to confirm · Esc to exit"])
@@ -284,6 +284,18 @@ class AccountScreenOnRealTmux(unittest.TestCase):
                            capture_output=True, text=True, timeout=30)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual((self.received("same"), self.received("other")), (b"\r", b""))
+
+    def test_the_first_screens_enter_is_bound_to_the_start_account_it_drew(self):
+        self.start(self.four_rows(2), "verified")
+        self.start(self.four_rows(2, started="z@example.net"), "changed")
+        sag, pane, d = self.identified("verified")
+        _, other, d_other = self.identified("changed")
+        self.assertEqual((d.started, d_other.started), ("a@example.com", "z@example.net"))
+        r = subprocess.run(tmux_pane_keys.fence_keys_argv(self.sock, other.pane_id, sag.enter_fence(other, d, 2),
+                                                          "Enter", account_answer=True),
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, tmux_pane_keys.WITHHELD, r.stderr)
+        self.assertEqual(self.received("changed"), b"")
 
     def test_the_four_row_form_is_withheld_from_and_answered_only_on_its_copy_row(self):
         self.start(self.four_rows(2), "copy")

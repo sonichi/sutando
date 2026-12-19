@@ -83,7 +83,8 @@ class Dialog:
     title: str = ""
     account: str = ""
     shown: str = ""     # the account as drawn: address, and "(organisation)" when the screen gives one
-    started: str = ""   # ACCOUNT: the "Started as" text, when drawn
+    started: str = ""   # ACCOUNT: the "Started as" text, and its row as drawn
+    started_line: str = ""
 
 
 def _clean(line: str) -> str:
@@ -162,7 +163,7 @@ def parse(text: Optional[str]) -> Optional[Dialog]:
     if hint is None:
         return None
     copy = _COPY_TITLE.search(lines[top])
-    account = started = ""
+    account = started = started_line = ""
     if copy:
         stage, shown_as, email, body = COPY, copy.group(1), copy.group(2), lines[top + 1:hint]
     else:
@@ -172,9 +173,9 @@ def parse(text: Optional[str]) -> Optional[Dialog]:
             return None
         k, m = found[0]
         stage, shown_as, email, body, account = ACCOUNT, m.group(1), m.group(2), lines[k + 1:hint], lines[k]
-        began = [_STARTED_AS.match(_clean(ln)) for ln in lines[top + 1:k]]
-        began = [b.group(1).strip() for b in began if b]
-        started = began[0] if len(began) == 1 else ""
+        began = [(ln, _STARTED_AS.match(_clean(ln))) for ln in lines[top + 1:k]]
+        began = [(ln, b.group(1).strip()) for ln, b in began if b]
+        started_line, started = began[0] if len(began) == 1 else ("", "")
     if not _EMAIL.fullmatch(email):
         return None
     rows = [(i, *_row(ln)) for i, ln in enumerate(body) if _clean(ln)]
@@ -189,7 +190,7 @@ def parse(text: Optional[str]) -> Optional[Dialog]:
         return None
     marked = [n for n, r in enumerate(rows) if r[1]]
     return Dialog(stage, email, tuple(r[2] for r in rows), marked[0] if len(marked) == 1 else None,
-                  tuple(body[r[0]] for r in rows), lines[top], account, shown_as, started)
+                  tuple(body[r[0]] for r in rows), lines[top], account, shown_as, started, started_line)
 
 
 def shown(text: Optional[str]) -> bool:
@@ -251,10 +252,13 @@ def _all(terms) -> Optional[str]:
 
 def screen_fence(pane: Pane, d: Dialog) -> Optional[str]:
     """What every key of the answer requires at delivery: the pane incarnation the capture read, and
-    this screen still drawn (its exact title row; on ACCOUNT also its exact "Logged in as" row)."""
+    this screen still drawn (its exact title row; on ACCOUNT also its exact "Started as" and "Logged in
+    as" rows, so the account copied from and the one copied to are both the ones verified)."""
     if not re.fullmatch(r"%\d+", pane.pane_id) or not _COMMAND.fullmatch(pane.command or ""):
         return None
-    drawn = [exact_row(d.title)] + ([exact_row(d.account)] if d.stage == ACCOUNT else [])
+    if d.stage == ACCOUNT and not d.started_line:
+        return None
+    drawn = [exact_row(d.title)] + ([exact_row(d.started_line), exact_row(d.account)] if d.stage == ACCOUNT else [])
     return _all(["#{==:#{pane_id},%s}" % pane.pane_id, "#{==:#{pane_pid},%d}" % int(pane.pid),
                  "#{==:#{pane_current_command},%s}" % pane.command, ACCOUNT_SCREEN_SHOWN]
                 + ["#{!=:%s,0}" % r if r else None for r in drawn])
@@ -289,17 +293,27 @@ def look(read: Callable[[], Optional[Capture]]) -> Tuple[str, Optional[Dialog], 
 
 def answer(read: Callable[[], Optional[Capture]], send: Callable[[Pane, str, str, bool], str],
            account: Account, *, sleep: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.monotonic,
-           settle_s: float = SETTLE_S, wait_s: float = WAIT_S) -> str:
+           settle_s: float = SETTLE_S, wait_s: float = WAIT_S, resume: Optional[Pane] = None,
+           flow: Optional[dict] = None) -> str:
     """Copy the session to `account` and continue, through both screens: every screen read must name
     exactly that account and organisation (`matches`), and the second the same account as drawn as the first. `read()` is (text, Pane) from one capture;
     `send(pane, predicate, key, answer)` sends `key` to that pane only while the tmux server finds
     `predicate` true ("sent", "not-sent", "unknown"). ANSWERED only once the COPY screen was answered and a
     readable capture of the same pane incarnation then shows neither screen. Else NOT_SHOWN, MISMATCH,
     UNVERIFIED (no Enter: the selection, or a fence, could not be had) or UNCONFIRMED (a capture could not
-    be read or parsed, the pane changed, or the screen did not move on as it must); no further key."""
+    be read or parsed, the pane changed, or the screen did not move on as it must); no further key.
+
+    The second screen names no start account, so an answer that meets it first presses nothing unless
+    `resume` is the pane incarnation whose first screen this flow answered (the caller proves that) and
+    that pane is the one drawing it. `flow`, when given, gets the pane read ("pane") and whether the first
+    screen's Enter was sent ("first_enter")."""
     seen, d, origin = look(read)
     if seen != DIALOG:
         return NOT_SHOWN if seen == GONE else UNCONFIRMED
+    if flow is not None:
+        flow.update(pane=origin, first_enter=False)
+    if d.stage == COPY and (resume is None or origin != resume):
+        return UNVERIFIED
     first = None
     while True:
         if not matches(d, account) or (first is not None and d.shown != first):
@@ -318,7 +332,8 @@ def answer(read: Callable[[], Optional[Capture]], send: Callable[[Pane, str, str
         seen, now, pane = look(read)
         if seen != DIALOG or pane != origin:
             return UNCONFIRMED
-        if now.stage != d.stage or now.rows != d.rows or now.caret != t or now.shown != d.shown:
+        if (now.stage != d.stage or now.rows != d.rows or now.caret != t or now.shown != d.shown
+                or now.started_line != d.started_line or not matches(now, account)):
             return UNVERIFIED
         fence = enter_fence(origin, now, t)
         if fence is None:
@@ -326,6 +341,8 @@ def answer(read: Callable[[], Optional[Capture]], send: Callable[[Pane, str, str
         sent = send(origin, fence, "Enter", True)
         if sent != "sent":
             return UNVERIFIED if sent == "not-sent" else UNCONFIRMED
+        if flow is not None and d.stage == ACCOUNT:
+            flow["first_enter"] = True
         end = clock() + wait_s
         while True:
             sleep(settle_s)

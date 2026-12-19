@@ -370,69 +370,98 @@ def approve_account_pair(script, workspace, account, runner=subprocess.run):
     return r.returncode == 0
 
 
-def answer_account(socket, session, account):
+def answer_account(socket, session, account, resume=None, flow=None):
     """The verified answer (session_account_gate.answer) on this pane, for `account`."""
     return sag.answer(lambda: read_identified(socket, session),
-                      lambda pane, pred, key, ans: send_fenced(socket, pane, pred, key, ans), account)
+                      lambda pane, pred, key, ans: send_fenced(socket, pane, pred, key, ans), account,
+                      resume=resume, flow=flow)
+
+
+#: A lone second screen is answered only this soon after this monitor sent the first screen's Enter.
+CONTINUITY_S = 60.0
 
 
 def account_dialog_step(memo, workspace, script, socket, session, seat, runtime, state, kind, prompt,
                         enabled=True, lookup=None, answer=None, now=None, readable=True):
     """(answered this tick, memo, what a card for it needs or None). On a settled session-account
-    screen: answer it when the skill expects the account it names; one try per screen and switch.
-    The tries are kept across ticks; an unreadable capture (`readable` False) changes nothing."""
+    screen: answer it when the skill expects the account it names and the owner approved its pair; one try
+    per screen and switch. A second screen met on its own is answered only as the continuation this
+    monitor proved (`continuation`). The tries are kept across ticks; an unreadable capture changes nothing."""
+    now = time.time() if now is None else now
     if kind != sag.KIND or state != "blocked-human" or runtime == "codex":
-        kept = {"tried": list(memo.get("tried", ())), "pair": memo.get("pair")}
-        return False, (memo if not readable else kept), None
+        # A readable screen without the dialog ends any flow: a later second screen is another one.
+        return False, (memo if not readable else {"tried": list(memo.get("tried", ()))}), None
     if memo.get("prompt") == prompt and memo.get("card"):
         return False, memo, memo["card"]  # this screen was handled: no lookup or key until it changes
     d = sag.parse(prompt)
     account = sag.account_of(d) if d else None
-    held = memo.get("pair")
-    if d is not None and d.stage == sag.COPY and held and sag.matches(d, sag.Account(**held["account"])):
-        # The second screen names no start account: it is the pair this switch was approved for, or none.
-        account = sag.Account(**held["account"])
     info = (lookup or expected_account)(script, workspace, session if seat else "", account)
     ref = str(info.get("ref") or "") if info.get("status") == "expected" else ""
     if not ref:
         # No move on record: the folder's own last sign-in change keys this seat's one card.
         switch = core_limit_hold.observe_session_switch(workspace, session if seat else None, now)
         ref = f"folder:{switch['key']}" if switch else ""
-    if held and account is not None and d.stage == sag.COPY and held.get("ref") != ref:
-        account = None
+    resume = None
+    if d is not None and d.stage == sag.COPY:
+        account, resume = continuation(memo.get("flow"), d, ref, now)
     key = f"{ref}|{d.stage if d else ''}"
     card = {"info": info, "ref": ref, "email": d.email if d else "", "why": memo.get("why", ""),
             "account": account.__dict__ if account else None, "shown": d.shown if d else ""}
     if key in memo.get("tried", ()):
         return False, {**memo, "prompt": prompt, "card": card}, card
+    approved = info.get("approved") is True or resume is not None
+    flow = {}
     if not enabled:
         why = "off"
+    elif d is not None and d.stage == sag.COPY and resume is None:
+        why = NO_CONTINUITY
     elif d is None or account is None:
         why = "unreadable"
     elif info.get("status") != "expected":
         why = str(info.get("why") or "no-record")
     elif not sag.same_email(d.email, info.get("email")):
         why = sag.MISMATCH
-    elif info.get("approved") is not True:
+    elif not approved:
         why = NEW_PAIR
     else:
-        why = (answer or answer_account)(socket, session, account)
+        why = (answer or answer_account)(socket, session, account, resume=resume, flow=flow)
     label = str(info.get("label") or "")
     seat_name = seat or sag.CORE
     sag.note(workspace, ref, seat_name, why, label, now=now)
     card["why"] = why
+    went_on = flow.get("first_enter") and why != sag.ANSWERED and isinstance(flow.get("pane"), sag.Pane)
     memo = {"tried": [*memo.get("tried", ()), key][-4:], "why": why, "prompt": prompt, "card": card,
-            "pair": ({"ref": ref, "account": account.__dict__} if account and info.get("approved") is True
-                     else memo.get("pair"))}
+            "flow": ({"ref": ref, "account": account.__dict__, "pane": list(flow["pane"].__dict__.values()),
+                      "at": now} if went_on else None)}
     return why == sag.ANSWERED, memo, card
+
+
+def continuation(held, d, ref, now):
+    """(account, pane) a lone second screen continues, or (None, None). Proven only by this monitor's own
+    record of sending that flow's first Enter: the same switch, within CONTINUITY_S, naming the same
+    account and organisation; the answer then also requires the same pane incarnation drawing it."""
+    if not isinstance(held, dict) or held.get("ref") != ref or not ref:
+        return None, None
+    at = held.get("at")
+    if not isinstance(at, (int, float)) or not (0 <= now - at <= CONTINUITY_S):
+        return None, None
+    try:
+        account, pane = sag.Account(**held["account"]), sag.Pane(*held["pane"])
+    except (KeyError, TypeError):
+        return None, None
+    return (account, pane) if sag.matches(d, account) else (None, None)
 
 
 #: The account pair on screen is not one the owner has said a session may be copied between.
 NEW_PAIR = "new-pair"
+#: A second screen whose first screen this monitor did not just answer: its start account is unknown.
+NO_CONTINUITY = "no-continuity"
 ACCOUNT_WHY = {
     "off": "Automatic answers are off for this session.",
     "unreadable": "I could not read the screen's options exactly, so I did not answer it.",
     NEW_PAIR: "I did not answer it because you have not said a session may be copied from {start} to {dest}.",
+    NO_CONTINUITY: ("I did not answer it because I did not answer the question before it, so I cannot tell "
+                    "which account this session started on. Answer it in its terminal."),
     sag.MISMATCH: "I did not answer it because the account I last switched to is {label}, not {email}.",
     sag.UNVERIFIED: "I tried to answer it but could not confirm the selection on screen, so I stopped.",
     sag.UNCONFIRMED: "I answered it but the screen did not move on as expected, so I stopped.",

@@ -317,6 +317,8 @@ class FakePane:
         return sag.Account(STARTED, email, self.org or "")
 
     def answer(self, email=EMAIL, **kw):
+        if self.stage == sag.COPY:
+            kw.setdefault("resume", self.pane)  # a lone second screen this flow's first answer led to
         return sag.answer(self.read, self.send, self.account(email), sleep=lambda s: None, **kw)
 
 
@@ -413,6 +415,30 @@ class Engine(unittest.TestCase):
         self.assertEqual(pane.answer(), sag.ANSWERED)
         self.assertEqual(sag.account_of(sag.parse(account_screen(started=STARTED))), sag.Account(STARTED, EMAIL, ""))
         self.assertIsNone(sag.account_of(sag.parse(copy_screen())), "the second screen names no start account")
+
+    def test_a_lone_second_screen_needs_the_pane_its_first_answer_went_to(self):
+        for resume in (None, sag.Pane("%4", 4242, "claude"), sag.Pane("%3", 1, "claude"), sag.Pane("%3", 4242, "zsh")):
+            pane = FakePane(stage=sag.COPY, caret=1)
+            self.assertEqual(pane.answer(resume=resume), sag.UNVERIFIED, resume)
+            self.assertEqual(pane.keys, [], resume)
+
+    def test_a_start_account_that_changes_between_the_read_and_the_enter_is_withheld(self):
+        for when in ("before the recapture", "at the send"):
+            pane = FakePane(caret=2, org="Acme Corp", four=True)
+            other = account_screen(caret=2, org="Acme Corp", four=True, started="someone@example.net")
+            if when == "at the send":
+                pane.before_key = lambda p=pane, o=other: setattr(p, "text", lambda: o)
+            else:
+                reads = iter([pane.read(), (other, PANE)])
+                pane.read = lambda r=reads: next(r)
+            self.assertEqual(pane.answer(), sag.UNVERIFIED, when)
+            self.assertEqual(pane.keys, [], when)
+        flow = {}
+        pane = FakePane(caret=2)
+        pane.inert_enter = True
+        sag.answer(pane.read, pane.send, pane.account(), sleep=lambda s: None, clock=iter(range(9)).__next__,
+                   wait_s=2, flow=flow)
+        self.assertEqual((flow["pane"], flow["first_enter"]), (PANE, True))
 
     def test_the_second_screen_alone_is_answered(self):
         pane = FakePane(stage=sag.COPY, caret=1)
@@ -915,7 +941,8 @@ class MonitorHook(unittest.TestCase):
         self.ws = Path(td.name) / "ws"
         for d in ("state", "tasks", "results"):
             (self.ws / d).mkdir(parents=True)
-        self.lookups, self.answers, self.pairs = [], [], []
+        self.lookups, self.answers, self.pairs, self.resumes = [], [], [], []
+        self.first_enter = False
         self.info = {"status": "expected", "email": EMAIL, "label": f"{EMAIL} · Example", "ref": "f:k:1",
                      "approved": True}
         self.outcome = sag.ANSWERED
@@ -925,8 +952,11 @@ class MonitorHook(unittest.TestCase):
         self.lookups.append(seat)
         return {"approved": True, **self.info} if self.info.get("status") == "expected" else dict(self.info)
 
-    def answer(self, socket, session, account):
+    def answer(self, socket, session, account, resume=None, flow=None):
         self.answers.append((session, account.email))
+        self.resumes.append(resume)
+        if flow is not None and self.first_enter:
+            flow.update(pane=PANE, first_enter=True)
         return self.outcome
 
     def step(self, memo=None, prompt=None, seat="", enabled=True, kind=sag.KIND, runtime="claude"):
@@ -976,7 +1006,7 @@ class MonitorHook(unittest.TestCase):
                 ws = self.ws / f"{after}-{how}"
                 (ws / "results").mkdir(parents=True)
                 pane = FlakyPane(after, how)
-                drive = lambda s, sess, a, p=pane: sag.answer(p.read, p.send, a, sleep=lambda x: None)
+                drive = lambda s, sess, a, p=pane, **kw: sag.answer(p.read, p.send, a, sleep=lambda x: None, **kw)
                 step = lambda memo, prompt, readable=True, w=ws, d=drive: M.account_dialog_step(
                     memo, w, "x", "/tmp/none.sock", "sutando-core", "", "claude", "blocked-human",
                     sag.KIND if prompt else None, prompt, True, lookup=self.lookup, answer=d, readable=readable)
@@ -1019,20 +1049,35 @@ class MonitorHook(unittest.TestCase):
         _, _, card = self.step(prompt=account_screen(started=STARTED), enabled=False)
         self.assertNotIn("admins", M.account_card_copy(card)[1], "no organisation, no organisation sentence")
 
-    def test_the_second_screen_is_answered_only_for_the_pair_approved_on_the_first(self):
-        acted, memo, _ = self.step(prompt=account_screen(org="Acme Corp", four=True, started=STARTED))
-        self.assertTrue(acted)
-        acted, _, card = self.step(memo, prompt=copy_screen(org="Acme Corp"))
-        self.assertEqual((acted, len(self.answers)), (True, 2))
+    def test_a_lone_second_screen_is_answered_only_as_this_monitors_proven_continuation(self):
+        first = account_screen(org="Acme Corp", four=True, started=STARTED)
+        self.first_enter = True
+        self.outcome = sag.UNCONFIRMED  # its first Enter went, then a capture was lost
+        _, memo, _ = self.step(prompt=first)
+        self.assertEqual(memo["flow"]["pane"], ["%3", 4242, "claude"], "the pane its first Enter went to")
+        self.outcome = sag.ANSWERED
+        acted, _, _ = self.step(memo, prompt=copy_screen(org="Acme Corp"))
+        self.assertEqual((acted, self.resumes[-1]), (True, PANE), "answered, bound to that pane incarnation")
+        calls = len(self.answers)
+        cases = {
+            "no memo (a monitor restart)": {},
+            "another switch": {**memo, "flow": {**memo["flow"], "ref": "another switch"}},
+            "too old": {**memo, "flow": {**memo["flow"], "at": memo["flow"]["at"] - M.CONTINUITY_S - 1}},
+            "a malformed memo": {**memo, "flow": {**memo["flow"], "pane": ["%3"]}},
+        }
+        for name, held in cases.items():
+            acted, _, card = self.step(held, prompt=copy_screen(org="Acme Corp"))
+            self.assertEqual((acted, card["why"]), (False, M.NO_CONTINUITY), name)
         acted, _, card = self.step(memo, prompt=copy_screen(org="Other Org"))
-        self.assertEqual((acted, card["why"], len(self.answers)), (False, "unreadable", 2))
-        other = {**memo, "pair": {**memo["pair"], "ref": "another switch"}}
-        acted, _, card = self.step(other, prompt=copy_screen(org="Acme Corp"))
-        self.assertEqual((acted, card["why"]), (False, "unreadable"), "a pair approved for another switch")
+        self.assertEqual((acted, card["why"]), (False, M.NO_CONTINUITY), "another organisation")
+        self.assertEqual(len(self.answers), calls, "no key for any of them")
+        self.assertIn("I did not answer the question before it", M.account_card_copy(card)[1])
+        _, gone, _ = self.step(memo, prompt=None, kind=None)
+        self.assertNotIn("flow", gone, "a readable screen without the dialog ends the flow")
 
     def test_other_screens_and_codex_are_left_alone(self):
-        self.assertEqual(self.step(kind="unknown"), (False, {"tried": [], "pair": None}, None))
-        self.assertEqual(self.step(runtime="codex"), (False, {"tried": [], "pair": None}, None))
+        self.assertEqual(self.step(kind="unknown"), (False, {"tried": []}, None))
+        self.assertEqual(self.step(runtime="codex"), (False, {"tried": []}, None))
         self.assertEqual(self.lookups, [])
 
     def test_the_lookup_reads_the_injected_skill_script(self):
@@ -1148,7 +1193,7 @@ class MonitorTick(unittest.TestCase):
                 mock.patch.object(M, "session_runtime", lambda *a: "claude"), \
                 mock.patch.object(M, "send_keys", lambda *a: self.keys.append(a[-1]) or False), \
                 mock.patch.object(M, "expected_account", lambda *a, **k: dict(self.info)), \
-                mock.patch.object(M, "answer_account", lambda s, sess, e: self.answers.append(e) or sag.ANSWERED), \
+                mock.patch.object(M, "answer_account", lambda s, sess, e, **k: self.answers.append(e) or sag.ANSWERED), \
                 mock.patch.object(sys, "argv", argv):
             M.main()
 
