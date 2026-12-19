@@ -1842,6 +1842,14 @@ def cmd_auto_switch(ws: Path, args, *, popen=subprocess.Popen, clock=time.time) 
                                   moves=lambda: start_moves(ws, popen)))
 
 
+def cmd_session_account(ws: Path, args, *, clock=time.time) -> int:
+    """For a session's "belongs to another account" screen: the account this skill last moved its
+    sign-in folder to (signin_moves.expected), while that folder still holds it. One JSON line."""
+    import core_limit_hold as clh
+    import signin_moves
+    return _emit(signin_moves.expected(ws, clh.launch_folder(ws, args.seat or None), clock()))
+
+
 # ── the detached switch ───────────────────────────────────────────────────────────────────────────
 
 def restart_core(run=subprocess.run) -> int:
@@ -2098,6 +2106,8 @@ def main(argv=None, *, core=None, execute=None, popen=subprocess.Popen, run=subp
     au.add_argument("--seat", default="", help="the worker session that shows the limit (default: the core)")
     au.add_argument("--reset-at", type=float, default=None)
     au.add_argument("--reset", default="")
+    sa = sub.add_parser("session-account", help="the account a session's monitor may continue it on")
+    sa.add_argument("--seat", default="", help="the worker session asking (default: the core)")
     args = p.parse_args(argv)
     if args.workspace:
         ws = Path(args.workspace)
@@ -2118,6 +2128,8 @@ def main(argv=None, *, core=None, execute=None, popen=subprocess.Popen, run=subp
         return cmd_add_watch(ws, args, core=core, execute=execute, sleep=sleep, clock=clock)
     if args.cmd == "auto-switch":
         return cmd_auto_switch(ws, args, popen=popen, clock=clock)
+    if args.cmd == "session-account":
+        return cmd_session_account(ws, args, clock=clock)
     rt = runtime()
     cur = current(rt, run=run, codex_read=codex_read)
     store = ws if rt == "codex" else None

@@ -27,6 +27,14 @@ that sends the owner's "retry now" (the Claude core's limit hold acts on it; a C
 `--owner-dm` and leaving out `--room` go to the same DM; with `--signed-out`, `--lead` replaces the
 "isn't signed in anymore" line.
 
+Each switch this skill makes on a self-run Claude core (a tap or the automatic one) is kept in
+`state/claude-signin-moves.json` (`scripts/signin_moves.py`: folder, account key, time, tap or auto;
+identifiers only). A session's monitor reads it through `account_card.py session-account [--seat <tmux
+session>]` when that session's Claude Code asks "This session belongs to another account": it confirms
+the session on the account only when it is the one this skill last moved the folder to, within 7 days,
+and the folder still holds it; otherwise the owner gets one card with a "Continue on this account" button.
+Never run it yourself.
+
 Never start a sign-in yourself, and never ask for, accept or repeat a sign-in code, link code,
 token or API key in chat. If the owner pastes one, do not use it; tell them to paste it into the add card's
 encrypted box (a self-run Claude core, or a Codex core for an API key) or in Settings, in the app's own box. An API

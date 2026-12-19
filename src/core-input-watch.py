@@ -79,6 +79,7 @@ import core_quota_notice  # noqa: E402
 import core_recovery_state  # noqa: E402
 import self_opened_gate  # noqa: E402
 import tmux_probe  # noqa: E402
+from delivery import session_account_gate as sag  # noqa: E402
 
 import argparse
 import contextlib
@@ -174,7 +175,7 @@ _TURN_WINDOW = 40
 # selection/permission. The rest (trust/bypass/press-enter) are known-safe.
 # session-limit is a spend/wait decision: never auto-answered, never a login.
 _HUMAN_GATES = {"login", "selection", "permission", "session-limit", "usage-limit", "fable-limit-unfocused",
-                "turn-rejected", "unknown"}
+                "turn-rejected", "unknown", sag.KIND}
 
 #: A selection is positively identified only by a focused numbered row (Claude's ❯, Codex's ›/»);
 #: a bare "Select" word under a key hint is a guess, like "unknown".
@@ -289,6 +290,118 @@ def send_account_continue(socket, session) -> str:
     except OSError:
         return "refused"
     return send_verdict(out.code)
+
+
+ACCOUNT_LOOKUP_TIMEOUT_S = 20
+
+
+def expected_account(script, workspace, seat_session, runner=subprocess.run):
+    """The account-switch skill's word on the account this seat is meant to be on (its
+    `session-account`), from the script the launcher injected; {"status": "none", ...} otherwise."""
+    if not script or not os.path.isfile(script):
+        return {"status": "none", "why": "no-skill"}
+    argv = [_sys.executable, script, "--workspace", str(workspace), "session-account", "--seat", seat_session or ""]
+    try:
+        r = runner(argv, capture_output=True, text=True, timeout=ACCOUNT_LOOKUP_TIMEOUT_S, stdin=subprocess.DEVNULL)
+        data = json.loads(((r.stdout or "").strip().splitlines() or ["{}"])[-1])
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return {"status": "none", "why": "unread"}
+    return data if isinstance(data, dict) else {"status": "none", "why": "unread"}
+
+
+#: tmux_pane_keys' fenced-send exits that mean no key was sent.
+_FENCE_NOT_SENT = (1, 2, 75)
+
+
+def send_fenced_enter(socket, session, row):
+    """Enter, only while `row` is drawn on the pane and its process is the one read: "sent",
+    "not-sent" or "unknown". Through the shared sender's fenced mode, never a bare key."""
+    import tmux_pane_keys
+    if _held("the account screen's Enter"):
+        return "not-sent"
+    target = cli_wedge.core_target(socket, session)
+    pane = _hold_pane(socket, target) if target else None
+    if pane is None:
+        return "not-sent"
+    try:
+        r = subprocess.run(tmux_pane_keys.fence_keys_argv(socket, pane[0], sag.fence(pane[1], row), "Enter"),
+                           capture_output=True, timeout=tmux_pane_keys.TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        return "unknown"
+    except OSError:
+        return "not-sent"
+    return "sent" if r.returncode == 0 else "not-sent" if r.returncode in _FENCE_NOT_SENT else "unknown"
+
+
+def answer_account(socket, session, email):
+    """The verified answer (session_account_gate.answer) on this pane, for `email`."""
+    def read():
+        styled = capture_styled(socket, session)
+        return _ANSI_SGR.sub("", styled) if styled is not None else None
+    return sag.answer(read, lambda k: send_keys(socket, session, k),
+                      lambda row: send_fenced_enter(socket, session, row), email)
+
+
+def account_dialog_step(memo, workspace, script, socket, session, seat, runtime, state, kind, prompt,
+                        enabled=True, lookup=None, answer=None, now=None):
+    """(answered this tick, memo, what a card for it needs or None). On a settled session-account
+    screen: answer it when the skill expects the account it names; one try per screen and switch."""
+    if kind != sag.KIND or state != "blocked-human" or runtime == "codex":
+        return False, {}, None
+    if memo.get("prompt") == prompt and memo.get("card"):
+        return False, memo, memo["card"]  # this screen was handled: no lookup or key until it changes
+    d = sag.parse(prompt)
+    info = (lookup or expected_account)(script, workspace, session if seat else "")
+    ref = str(info.get("ref") or "") if info.get("status") == "expected" else ""
+    if not ref:
+        # No move on record: the folder's own last sign-in change keys this seat's one card.
+        switch = core_limit_hold.observe_session_switch(workspace, session if seat else None, now)
+        ref = f"folder:{switch['key']}" if switch else ""
+    key = f"{ref}|{d.stage if d else ''}"
+    card = {"info": info, "ref": ref, "email": d.email if d else "", "why": memo.get("why", "")}
+    if key in memo.get("tried", ()):
+        return False, {**memo, "prompt": prompt, "card": card}, card
+    if not enabled:
+        why = "off"
+    elif d is None:
+        why = "unreadable"
+    elif info.get("status") != "expected":
+        why = str(info.get("why") or "no-record")
+    elif not sag.same_email(d.email, info.get("email")):
+        why = sag.MISMATCH
+    else:
+        why = (answer or answer_account)(socket, session, info["email"])
+    label = str(info.get("label") or "")
+    seat_name = seat or sag.CORE
+    sag.note(workspace, ref, seat_name, why, label, now=now)
+    card["why"] = why
+    memo = {"tried": [*memo.get("tried", ()), key][-4:], "why": why, "prompt": prompt, "card": card}
+    return why == sag.ANSWERED, memo, card
+
+
+ACCOUNT_WHY = {
+    "off": "Automatic answers are off for this session.",
+    "unreadable": "I could not read the screen's options exactly, so I did not answer it.",
+    sag.MISMATCH: "I did not answer it because the account I last switched to is {label}, not {email}.",
+    sag.UNVERIFIED: "I tried to answer it but could not confirm the selection on screen, so I stopped.",
+    sag.UNCONFIRMED: "I answered it but the screen did not move on as expected, so I stopped.",
+    sag.NOT_SHOWN: "The question had gone when I went to answer it.",
+}
+ACCOUNT_WHY_NO_RECORD = ("I did not answer it because I have no current record of switching its sign-in "
+                         "to {email}.")
+
+
+def account_card_copy(card):
+    """(title, message) for a session-account card, in plain words: what happened, the two accounts."""
+    email = card.get("email") or "another account"
+    label = str((card.get("info") or {}).get("label") or "")
+    why = ACCOUNT_WHY.get(card.get("why"), ACCOUNT_WHY_NO_RECORD).format(email=email, label=label or "another account")
+    body = (f"After an account switch, Claude Code is asking whether this session should continue on the "
+            f"account it is now logged in as, {email}. It will not take any work until this is answered.\n\n"
+            f"{why}\n\nContinue on this account moves the session to {email} and continues it; its "
+            "history, including the files it read, is shared with that account. Escape on that screen "
+            "would close Claude Code, so it is never pressed.")
+    return "Confirm the account this session continues on", body
 
 
 def typed_episode(prev_at, prev_episode, now):
@@ -1036,7 +1149,7 @@ def host_reports(state, kind, states=(), kinds=()):
 
 
 def escalate(manager, state, detail, kind, prompt, session, seat=None, queued=0, runtime=None,
-             workspace=None):
+             workspace=None, account=None):
     """Raise ONE requirement per episode. The Manager dedups on
     (runtime, kind, device) + guard, so the prompt IS the episode key: the same
     prompt returns the same record, a different one mints a new card. A usage
@@ -1060,9 +1173,15 @@ def escalate(manager, state, detail, kind, prompt, session, seat=None, queued=0,
                                                           controls=controls),
                                        runtime=runtime,
                                        episode=tui_gate.LIMIT_EPISODE if limit else None,
-                                       guard=core_card.episode_guard(session, state, kind, prompt),
+                                       guard=(sag.card_guard(session, (account or {}).get("ref"))
+                                              if kind == sag.KIND else
+                                              core_card.episode_guard(session, state, kind, prompt)),
                                        controls=controls,
                                        model_names=recovery_actions.model_names(workspace, runtime) if controls else None)
+        if kind == sag.KIND:
+            req.title, req.message = account_card_copy(account or {})
+            req.subject = {**(req.subject or {}), "account_email": (account or {}).get("email") or "",
+                           "account_ref": (account or {}).get("ref") or ""}
         if controls and limit and not seat:
             line = recovery_actions.models_line(workspace, runtime, prompt)
             if line:
@@ -1073,6 +1192,9 @@ def escalate(manager, state, detail, kind, prompt, session, seat=None, queued=0,
             req = _name_seat(req, session, seat)
         got = manager.create(req)
         if got.id == req.id:
+            if kind == sag.KIND and workspace is not None:
+                sag.note(workspace, (account or {}).get("ref") or "", seat or sag.CORE, "carded",
+                         str(((account or {}).get("info") or {}).get("label") or ""))
             return got
         # A limit card kept open after a tap is rewritten from this screen, as the same message.
         import recovery_actions as _ra
@@ -1141,6 +1263,15 @@ def resolve_escalations(manager, session, pane=None, runtime=None, workspace=Non
         return []
 
 
+def _card_open(manager, session):
+    """Whether this session has an open session-account card."""
+    try:
+        return any((r.subject or {}).get("session") == session and (r.subject or {}).get("gate") == sag.KIND
+                   for r in manager.active())
+    except Exception:  # noqa: BLE001 - unread: let the manager dedup decide
+        return True
+
+
 def _awaiting_recovery(workspace, req):
     import recovery_actions
     return recovery_actions.awaiting_executor(workspace, req)
@@ -1157,7 +1288,8 @@ def recovery_step(manager, workspace, socket, session, runtime, seat, enabled=Tr
         brain = recovery_actions.session_env(socket, session, "CLAUDE_CONFIG_DIR") if seat and pending else None
         target = recovery_actions.Target(workspace, socket, session, seat=seat or None,
                                          send_key=lambda k: send_keys(socket, session, k), brain=brain,
-                                         retry_cmd=retry_cmd)
+                                         retry_cmd=retry_cmd, read_pane=lambda: capture_styled(socket, session),
+                                         answer_account=lambda email: answer_account(socket, session, email))
         owed = []
         # A tap can run a script that types (a model switch): the hold is read as it is claimed.
         recovery_actions.run_pending(manager, target, follow_ups=owed,
@@ -1573,6 +1705,7 @@ def main():
     typed_episodes = {}
     follow_up = None
     auto_memo = {}
+    account_memo = {}
     resumed_at = None
     idle_ticks = 0
     login_since = None
@@ -1664,6 +1797,12 @@ def main():
             state, detail, prompt, kind = "running", "processing (sign-in check settling)", None, None
         if state != "blocked-known":
             answered_prompt = None
+        # A session-account screen after a switch this skill made is answered here, before any card.
+        account_acted, account_memo, account_card = account_dialog_step(
+            account_memo, workspace, a.quota_card_script, a.socket, a.session, a.seat, runtime, state, kind,
+            prompt, a.auto_answer)
+        if account_acted:
+            last_answered = {"kind": kind, "key": "continue-account", "at": time.time()}
         # The owner's automatic switch on a usage limit, before any card or hold for it.
         auto_did, auto_memo = auto_switch_step(auto_memo, workspace, a.socket, a.session, runtime, a.seat or None,
                                                state, kind, prompt, time.time(), a.auto_answer)
@@ -1759,6 +1898,9 @@ def main():
                     or (is_signed_out(state, kind) and quota is not None
                         and quota.carded(core_quota_notice.SIGNED_OUT))):
                 pass  # the account card is this limit's (or sign-out's) one message
+            elif verdict == "escalate" and (account_acted or (account_card and sag.carded(
+                    workspace, account_card["ref"], a.seat or sag.CORE) and not _card_open(hitl, a.session))):
+                pass  # answered, or this seat's one card for this switch has been and gone
             elif verdict == "escalate" and not auto_acted:  # a switch on the owner's setting raises no card
                 drive_escalations(hitl, a.session, prompt, state,
                                   lambda k: send_keys(a.socket, a.session, k))
@@ -1766,7 +1908,7 @@ def main():
                 queued = 0 if a.seat else (core_gate_notice.queued_count(workspace) or 0)
                 req = None if host_reports(state, kind, a.no_card_state, a.no_card_kind) else escalate(
                     hitl, state, detail, kind, prompt, a.session, seat=a.seat or None,
-                    queued=queued, runtime=runtime, workspace=workspace)
+                    queued=queued, runtime=runtime, workspace=workspace, account=account_card)
                 if not a.seat:
                     notice_queued(hitl, req, workspace, state, kind)
             elif verdict == "resolve":
