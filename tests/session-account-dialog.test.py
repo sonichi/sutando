@@ -223,7 +223,9 @@ class FakePane:
         guard = tmux_pane_keys.screen_guard(args)
         if guard is None or pane.pane_id != self.pane.pane_id:
             return "not-sent"
-        full = "#{&&:#{==:%s,0},%s}" % (guard, pred) if guard else pred
+        absent, required = guard
+        full = "#{&&:#{==:%s,0},%s}" % (absent, pred) if absent else pred
+        full = "#{&&:%s,%s}" % (required, full) if required else full
         if not tmux_format.holds(full, pane_vars(self.pane), self.text().splitlines()):
             return "not-sent"
         self.press(key)
@@ -487,24 +489,64 @@ class SendBoundary(unittest.TestCase):
         self.screen(account_screen(caret=2).splitlines())
         r = self.run_argv(tmux_pane_keys.fence_keys_argv(self.sock, "%3", fence, "Enter", account_answer=True))
         self.assertEqual((r.returncode, self.sent()), (0, [["Enter"]]), r.stderr)
-        self.screen(account_screen(caret=2).splitlines())
+        self.screen(IDLE_ROWS)
         r = self.run_argv(tmux_pane_keys.fence_keys_argv(self.sock, "%3", "#{==:#{pane_pid},4242}", "Enter",
                                                          account_answer=True))
-        self.assertEqual((r.returncode, self.sent()), (2, []), "an answer that does not require the screen")
+        self.assertEqual((r.returncode, self.sent()), (1, []), "the sender itself requires the screen")
+        for keys in (["Escape"], ["Enter", "Enter"], ["C-m"]):
+            self.screen(account_screen(caret=2).splitlines())
+            r = self.run_argv(tmux_pane_keys.fence_keys_argv(self.sock, "%3", fence, *keys, account_answer=True))
+            self.assertEqual((r.returncode, self.sent()), (2, []), keys)
         self.screen(account_screen(caret=1).splitlines())
         r = self.run_argv(tmux_pane_keys.fence_keys_argv(self.sock, "%3", fence, "Enter", account_answer=True))
         self.assertEqual((r.returncode, self.sent()), (1, []), "the selected row moved: withheld")
 
+    SPELLINGS = ("escape", "ESCAPE", "Escape", "^[", "c-[", "C-[", "enter", "ENTER", "^M", "^m", "C-M", "c-m",
+                 "kpenter", "KPEnter", "^C", "C-c", "C-d", "^J", "C-j", "M-Enter", "m-escape", "S-Enter", "0x1b",
+                 "0X0d", "Space", "Tab", "F1", "Esc", "continue")
+
+    def test_every_spelling_of_a_confirm_or_cancel_key_is_withheld(self):
+        k = tmux_pane_keys
+        shapes = [[s] for s in self.SPELLINGS] + [["-H", "1b"], ["-H", "0d"], ["-l", "\x1b"], ["-l", "x\r"],
+                                                  ["-N", "2", "escape"], ["-K", "Escape"], ["-X", "cancel"],
+                                                  ["-Z", "x"], ["-F", "#{e|:x}"]]
+        for keys in shapes:
+            for rows, later in ((DIALOG_ROWS, None), (IDLE_ROWS, DIALOG_ROWS)):
+                self.screen(rows, later)
+                r = self.run_argv(k.argv(self.sock, "%3", *keys))
+                self.assertNotEqual(r.returncode, 0, (keys, r.stderr))
+                self.assertEqual(self.sent(), [], keys)
+            self.screen(IDLE_ROWS)
+            self.assertEqual(self.run_argv(k.argv(self.sock, "%3", *keys)).returncode, 0, keys)
+
+    def test_the_key_reading_follows_tmux_and_fails_closed(self):
+        from pane_key_policy import key_needs_guard, send_needs_guard
+        for key in self.SPELLINGS + ("\x1b", "x\x03", "\x7f"):
+            self.assertTrue(key_needs_guard(key), repr(key))
+        for key in ("Up", "down", "LEFT", "Right", "BSpace", "Home", "End", "PgUp", "NPage", "DC", "x", "1",
+                    "/schedule-crons", "[watcher-ping]", "a b", "^", "C-", "--x"):
+            self.assertFalse(key_needs_guard(key), repr(key))
+        self.assertFalse(send_needs_guard(["-l", "--", "plain text"]))
+        self.assertFalse(send_needs_guard(["-N", "3", "BSpace"]))
+        self.assertFalse(send_needs_guard(["-N3", "BSpace"]))
+        self.assertFalse(send_needs_guard(["-lN", "2", "typed"]))
+        for args in (["-N"], ["-N", "x", "Up"], ["-Nx", "Up"], ["-l", "a\nb"], ["-R"], ["-M"], ["-c", "c", "x"],
+                     ["-t", "%1", "x"], ["-", "Enter"]):
+            self.assertTrue(send_needs_guard(args), args)
+
     def test_the_sender_decides_which_sends_carry_the_condition(self):
         g = tmux_pane_keys.screen_guard
         shown = tmux_pane_keys.ACCOUNT_SCREEN_SHOWN
-        self.assertEqual(g(["-t", "%3", "--fence", "P", "send-keys -t %3 Enter"]), shown)
-        self.assertEqual(g(["-t", "%3", "--fence", "P", "respawn-pane -k -t %3"]), "")
-        self.assertEqual(g(["-t", "%3", "--", "-l", "text"]), "")
+        self.assertEqual(g(["-t", "%3", "--fence", "P", "send-keys -t %3 Enter"]), (shown, ""))
+        self.assertEqual(g(["-t", "%3", "--fence", "P", "send -t %3 Enter"]), (shown, ""))
+        self.assertEqual(g(["-t", "%3", "--fence", "P", "respawn-pane -k -t %3"]), (shown, ""), "unknown: guarded")
+        self.assertEqual(g(["-t", "%3", "--fence", "P", "kill-session -t '$1'"]), ("", ""))
+        self.assertEqual(g(["-t", "%3", "--", "-l", "text"]), ("", ""))
+        self.assertEqual(g(["--account-answer", "-t", "%3", "--fence-keys", "P", "--", "Enter"]), ("", shown))
         self.assertIsNone(g(["--account-answer", "-t", "%3", "--", "Enter"]))
         with mock.patch.object(tmux_pane_keys, "prepare_guard", side_effect=AssertionError("no guard taken")):
             self.assertEqual(tmux_pane_keys._run_guarded(self.sock, ["--account-answer", "--fence-keys", "P",
-                                                                      "--", "Enter"]), 2)
+                                                                      "--", "Escape"]), 2)
 
     def test_the_monitors_own_sender_withholds_escape_from_the_screen(self):
         with mock.patch.dict(os.environ, self.env), \

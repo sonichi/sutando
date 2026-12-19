@@ -26,16 +26,13 @@ NONCE_RE = re.compile(r"^[0-9a-f]{32}$")
 SESSION_ID_RE = re.compile(r"^\$\d+$")
 TITLE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
-# Claude Code's "This session belongs to another account" screens, as a title alone on its row (POSIX
-# ERE, the tmux server's #{C/r:} matcher). Escape there exits the CLI; Enter answers it.
-ACCOUNT_SCREEN_TITLES = (r"^[^A-Za-z0-9]*This session belongs to another account[^A-Za-z0-9]*$",
-                         r"^[^A-Za-z0-9]*Copy this session to [^ ]+@[^ ]+\?[^A-Za-z0-9]*$")
-ACCOUNT_SCREEN_SHOWN = "#{||:%s}" % ",".join("#{!=:#{C/r:%s},0}" % t for t in ACCOUNT_SCREEN_TITLES)
-# Keys that confirm or cancel a dialog; any of them is sent only while that screen is not drawn.
-CONFIRM_KEYS = frozenset({"Escape", "Esc", "Enter", "C-m", "C-j", "C-[", "C-c", "C-d", "KPEnter"})
-_CONFIRM_CHARS = re.compile(r"[\r\n\x1b\x03\x04]")
+try:  # the package's layout, then src/ (or this file run as a script)
+    from .pane_key_policy import ACCOUNT_SCREEN_SHOWN, ACCOUNT_SCREEN_TITLES, action_needs_guard, send_needs_guard
+except ImportError:
+    from pane_key_policy import ACCOUNT_SCREEN_SHOWN, ACCOUNT_SCREEN_TITLES, action_needs_guard, send_needs_guard  # noqa: F401
 ACCOUNT_ANSWER = "--account-answer"
 SCREEN_ENV = "TMUX_PANE_KEYS_SCREEN_GUARD"
+REQUIRE_ENV = "TMUX_PANE_KEYS_SCREEN_REQUIRED"
 
 
 def argv(socket, target, *keys, tmux="tmux", expected_pid=None):
@@ -62,19 +59,18 @@ def fence_keys_argv(socket, target_pane, predicate_format, *keys, tmux="tmux", a
 
 
 def screen_guard(args):
-    """The tmux condition a send must also fail on: ACCOUNT_SCREEN_SHOWN for a send of a confirm or
-    cancel key (or an action that sends keys), "" otherwise. None when an account answer's own
-    predicate does not require that screen: such a send is refused."""
+    """(condition the send must fail on, condition it must meet) for the sender: the account screen drawn,
+    for a send that could confirm or cancel (pane_key_policy) or a fenced action that may type; for the
+    account answer, that screen required. None for an account answer that is not exactly one fenced
+    Enter: refused."""
     args = list(args)
     head = args[:args.index("--")] if "--" in args else args
     keys = args[args.index("--") + 1:] if "--" in args else []
     if ACCOUNT_ANSWER in head:
-        pred = head[head.index("--fence-keys") + 1] if "--fence-keys" in head[:-1] else ""
-        return "" if any(t in pred for t in ACCOUNT_SCREEN_TITLES) else None
+        return ("", ACCOUNT_SCREEN_SHOWN) if "--fence-keys" in head[:-1] and keys == ["Enter"] else None
     if "--fence" in head[:-2]:
-        return ACCOUNT_SCREEN_SHOWN if "send-keys" in head[head.index("--fence") + 2] else ""
-    risky = any(k in CONFIRM_KEYS or _CONFIRM_CHARS.search(str(k)) for k in keys)
-    return ACCOUNT_SCREEN_SHOWN if risky else ""
+        return (ACCOUNT_SCREEN_SHOWN if action_needs_guard(head[head.index("--fence") + 2]) else ""), ""
+    return (ACCOUNT_SCREEN_SHOWN if send_needs_guard(keys) else ""), ""
 
 
 def tmux_quote(value):
@@ -316,7 +312,7 @@ def run_guarded(socket, args):
 def _run_guarded(socket, args):
     guard = screen_guard(args)
     if guard is None:
-        print("tmux-pane-keys: an account answer must require the account screen; nothing sent", file=sys.stderr)
+        print("tmux-pane-keys: an account answer is one fenced Enter; nothing sent", file=sys.stderr)
         return 2
     with prepare_guard(socket).open("ab") as mutex:
         rc = acquire_guard(socket, mutex.fileno())
@@ -334,7 +330,7 @@ def _run_guarded(socket, args):
             with (work / "stdout").open("wb") as out, (work / "stderr").open("wb") as err:
                 result = subprocess.run(["bash", str(SCRIPT), "--guarded", str(work), *args],
                                         stdout=out, stderr=err, close_fds=True,
-                                        env={**os.environ, SCREEN_ENV: guard})
+                                        env={**os.environ, SCREEN_ENV: guard[0], REQUIRE_ENV: guard[1]})
             rc = result.returncode
             claimed = (work / "ticket.claimed").exists()
             if rc == 0 and not claimed:

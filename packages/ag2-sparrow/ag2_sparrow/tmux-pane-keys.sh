@@ -73,6 +73,9 @@ CLAIM="$SERVER_PATH mv $(tmux_quote "$TICKET") $(tmux_quote "$TICKET.claimed") &
 # Set by tmux_pane_keys.py for a confirm or cancel key: never sent while the account screen is drawn.
 SHOWN="${TMUX_PANE_KEYS_SCREEN_GUARD:-}"
 if [ -n "$SHOWN" ] && [ -n "$FENCED" ]; then FENCE_PRED="#{&&:#{==:$SHOWN,0},$FENCE_PRED}"; fi
+# The account screen's own answer: the sender, not its caller, makes the screen a condition of it.
+REQUIRED="${TMUX_PANE_KEYS_SCREEN_REQUIRED:-}"
+if [ -n "$REQUIRED" ]; then FENCE_PRED="#{&&:$REQUIRED,$FENCE_PRED}"; fi
 
 KEYS="send-keys -t $(tmux_quote "$TARGET")"
 for key in "$@"; do

@@ -9,7 +9,7 @@ After the sign-in a session shares changes account, the session's next request s
 
 Escape on ACCOUNT exits the CLI. The shared key sender (tmux_pane_keys) refuses every confirm or cancel
 key while either title is drawn, checked by the tmux server in the same command as the key; this
-module's titles are that sender's (`ACCOUNT_SCREEN_TITLES`). `answer` is the one exception: it moves the
+module and that sender share the titles (`pane_key_policy.ACCOUNT_SCREEN_TITLES`). `answer` is the one exception: it moves the
 selection to the row named by its text and presses Enter, each key fenced by the tmux server on the
 pane incarnation its capture read (pane id, process, foreground command), the screen's exact title
 row, the exact "Logged in as" row on ACCOUNT, and for Enter the exact selected row as drawn.
@@ -34,7 +34,7 @@ from typing import Callable, Optional, Tuple
 _SRC = Path(__file__).resolve().parents[1]
 sys.path[:0] = [] if str(_SRC) in sys.path else [str(_SRC)]
 
-from tmux_pane_keys import ACCOUNT_SCREEN_SHOWN, ACCOUNT_SCREEN_TITLES  # noqa: E402
+from pane_key_policy import ACCOUNT_SCREEN_SHOWN, ACCOUNT_SCREEN_TITLES  # noqa: E402
 
 KIND = "session-account"
 ACCOUNT, COPY = "account", "copy"
