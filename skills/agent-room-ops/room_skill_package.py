@@ -5,6 +5,7 @@ import base64
 import hashlib
 import os
 import re
+import shutil
 import stat
 import sys
 import unicodedata
@@ -177,6 +178,7 @@ def activate(root, identity, receipt, fetch, check_current):
     require(receipt["authorized"] in ("owner_approval", "owner_request")
             and _validate(files) == receipt["size"] and digest(files) == pin["digest"],
             "invalid approval or package digest")
+    metadata = {"schema_version": 1, **identity, **pin, "needs": receipt["needs"]}
     target = root / name
     for other in [*skill_roots(), root / ".system"]:
         require(other.resolve() == root.resolve() or not (other / name / "SKILL.md").is_file(),
@@ -185,8 +187,21 @@ def activate(root, identity, receipt, fetch, check_current):
     require(not lock.is_symlink(), "unsafe lock path")
     with locked_file(lock, create_mode=0o600):
         backup = root / f".{name}.previous"
-        if checked_pin(backup, identity):
-            require(not target.exists() and not target.is_symlink(), "unresolved previous installation")
+        previous = checked_pin(backup, identity)
+        if previous:
+            skill_install.refuse_symlink(target)
+            if target.exists():
+                # The swap may have finished just before a crash. Only retire the
+                # older copy after rechecking both directories across the hub read.
+                require(checked_pin(target, identity) == metadata
+                        and version(previous["version"]) < version(pin["version"]),
+                        "unresolved previous installation")
+                check_current()
+                require(checked_pin(target, identity) == metadata
+                        and checked_pin(backup, identity) == previous,
+                        "installation changed during recovery")
+                shutil.rmtree(backup)
+                return False
             os.replace(backup, target)
         old = checked_pin(target, identity)
         if old:
@@ -207,8 +222,6 @@ def activate(root, identity, receipt, fetch, check_current):
                     stream.write(data)
             require(snapshot(temp, name)[0] == pin["digest"], "staged skill failed verification")
             require(checked_pin(target, identity) == old, "installation changed during download")
-
-        metadata = {"schema_version": 1, **identity, **pin, "needs": receipt["needs"]}
 
         def verify(installed):
             require(checked_pin(installed, identity) == metadata, "installed skill failed verification")

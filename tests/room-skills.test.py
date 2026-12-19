@@ -257,6 +257,64 @@ class RoomSkills(unittest.TestCase):
         self.assertTrue(self.invoke(*RESUME)["ok"])
         self.assertEqual(skill_install.local_version(self.target), "1.1.0")
 
+    def interrupted_cleanup(self):
+        self.assertTrue(self.invoke(*RESUME)["ok"])
+        self.hub.installed = "1.1.0"
+        self.hub.documents["SKILL.md"] += b"updated instructions"
+        self.hub.release(self.hub.installed)
+        self.hub.receipt["previous_version"] = FIRST
+        backup = self.root / f".{NAME}.previous"
+        self.hub.calls.clear()
+        with mock.patch.object(skill_install.shutil, "rmtree", side_effect=OSError("interrupted")) as remove:
+            self.assertFalse(self.invoke(*RESUME)["ok"])
+            remove.assert_called_once_with(backup)
+        self.assertEqual(skill_install.local_version(self.target), self.hub.installed)
+        self.assertEqual(skill_install.local_version(backup), FIRST)
+        self.assertNotIn(rs.CONFIRM, [c[1] for c in self.hub.calls])
+        self.hub.calls.clear()
+        return backup
+
+    def test_resume_completes_interrupted_cleanup_without_reinstalling(self):
+        backup = self.interrupted_cleanup()
+        with mock.patch.object(skill_install, "atomic_install", side_effect=AssertionError):
+            out = self.invoke(*RESUME)
+        self.assertTrue(out["ok"], out)
+        self.assertFalse(out["result"]["changed"])
+        self.assertFalse(backup.exists())
+        self.assertEqual((self.target / "SKILL.md").read_bytes(), self.hub.documents["SKILL.md"])
+        self.assertNotIn(rs.FETCH, [c[1] for c in self.hub.calls])
+        self.assertEqual(self.hub.calls[-1][1], rs.CONFIRM)
+
+    def assert_cleanup_refused(self, backup):
+        def contents():
+            return {p: p.read_bytes() for d in (self.target, backup) for p in d.rglob("*") if p.is_file()}
+
+        before = contents()
+        self.assertFalse(self.invoke(*RESUME)["ok"])
+        self.assertEqual(contents(), before)
+        self.assertNotIn(rs.CONFIRM, [c[1] for c in self.hub.calls])
+
+    def test_interrupted_cleanup_preserves_edited_target_and_backup(self):
+        backup = self.interrupted_cleanup()
+        (self.target / "SKILL.md").write_text("owner edit")
+        self.assert_cleanup_refused(backup)
+
+    def test_interrupted_cleanup_preserves_target_and_edited_backup(self):
+        backup = self.interrupted_cleanup()
+        (backup / "empty.txt").write_text("local notes")
+        self.assert_cleanup_refused(backup)
+
+    def test_interrupted_cleanup_preserves_both_when_receipt_is_stale(self):
+        backup = self.interrupted_cleanup()
+        self.hub.installed = "1.2.0"
+        self.assert_cleanup_refused(backup)
+
+    def test_interrupted_cleanup_requires_the_exact_approved_digest(self):
+        backup = self.interrupted_cleanup()
+        self.hub.documents["SKILL.md"] += b"different package"
+        self.hub.release(self.hub.installed)
+        self.assert_cleanup_refused(backup)
+
     def test_failed_loader_readback_restores_prior_pin_and_skips_confirmation(self):
         self.assertTrue(self.invoke(*RESUME)["ok"])
         self.hub.calls.clear()
