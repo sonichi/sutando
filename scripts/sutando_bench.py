@@ -82,11 +82,11 @@ def validate_suite(data: Any) -> None:
 def _validate_expectation(expected: Any, prefix: str) -> None:
     if not isinstance(expected, dict):
         raise ValueError(f"{prefix}: expect must be a JSON object")
-    unknown = set(expected) - {"equals", "contains", "regex", "max_chars", "json_equals"}
+    unknown = set(expected) - {"equals", "contains", "regex", "max_chars", "json_equals", "max_latency_ms"}
     if unknown:
         names = ", ".join(sorted(str(name) for name in unknown))
         raise ValueError(f"{prefix}: unknown expect assertion(s): {names}; "
-                         "use equals, contains, regex, max_chars or json_equals")
+                         "use equals, contains, regex, max_chars, json_equals or max_latency_ms")
     for field in ("equals", "regex"):
         if field in expected and not isinstance(expected[field], str):
             raise ValueError(f"{prefix}: expect.{field} must be a string")
@@ -101,6 +101,11 @@ def _validate_expectation(expected: Any, prefix: str) -> None:
         maximum = expected["max_chars"]
         if type(maximum) is not int or maximum < 0:
             raise ValueError(f"{prefix}: expect.max_chars must be a non-negative integer")
+    if "max_latency_ms" in expected:
+        maximum = expected["max_latency_ms"]
+        if (type(maximum) not in (int, float) or maximum < 0
+                or (type(maximum) is float and not math.isfinite(maximum))):
+            raise ValueError(f"{prefix}: expect.max_latency_ms must be a finite non-negative number")
     if "regex" in expected:
         if not expected["regex"]:
             raise ValueError(f"{prefix}: expect.regex must be a non-empty string")
@@ -179,7 +184,8 @@ def _json_values_equal(actual: Any, wanted: Any) -> bool:
     return True
 
 
-def score_response(response: str, expected: Dict[str, Any]) -> Tuple[bool, List[Dict[str, Any]]]:
+def score_response(response: str, expected: Dict[str, Any], *,
+                   latency_ms: Optional[float] = None) -> Tuple[bool, List[Dict[str, Any]]]:
     checks: List[Dict[str, Any]] = []
 
     def add(kind: str, wanted: Any, passed: bool) -> None:
@@ -210,6 +216,12 @@ def score_response(response: str, expected: Dict[str, Any]) -> Tuple[bool, List[
         add("json_equals", wanted, passed)
     if not checks:
         add("nonempty", True, bool(response.strip()))
+    if "max_latency_ms" in expected:
+        if (type(latency_ms) not in (int, float) or latency_ms < 0
+                or (type(latency_ms) is float and not math.isfinite(latency_ms))):
+            raise ValueError("max_latency_ms requires a finite non-negative measured latency_ms")
+        add("max_latency_ms", expected["max_latency_ms"], latency_ms <= expected["max_latency_ms"])
+        checks[-1]["actual"] = latency_ms
     return all(check["passed"] for check in checks), checks
 
 
@@ -402,7 +414,7 @@ def run_suite(workspace: Path, suite: Dict[str, Any], repeat: int,
             if response is None:
                 passed, checks, status = False, [], "timeout"
             else:
-                passed, checks = score_response(response, case.get("expect", {}))
+                passed, checks = score_response(response, case.get("expect", {}), latency_ms=latency_ms)
                 status = "completed"
             rows.append({
                 "case_id": case["id"],
@@ -458,7 +470,12 @@ def render_run(run: Dict[str, Any]) -> str:
     if failures:
         lines.extend(["", "## Failures", ""])
         for row in failures:
-            lines.append(f"- `{row['case_id']}` run {row['repetition']}: {row['status']}")
+            checks = row.get("checks")
+            budget_failed = isinstance(checks, list) and any(
+                isinstance(check, dict) and check.get("kind") == "max_latency_ms"
+                and check.get("passed") is False for check in checks)
+            reason = " (latency budget exceeded)" if budget_failed else ""
+            lines.append(f"- `{row['case_id']}` run {row['repetition']}: {row['status']}{reason}")
     return "\n".join(lines) + "\n"
 
 
