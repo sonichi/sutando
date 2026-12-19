@@ -342,6 +342,7 @@ from .proactive_routing import (PROACTIVE_OUTBOX_DIRNAME, about_task, about_task
 from .team_guardrail import ag2space_tier_lines, owner_mention_lines
 from . import team_result_guard
 from ._gateway_timings import GatewayTimings
+from . import _intake_owner as poll_owner
 from . import health_command
 from . import __version__ as _PACKAGE_VERSION
 from . import delivery_destination as _delivery_destination
@@ -777,9 +778,9 @@ def _gateway_owner(timeout: "int | None" = None) -> str:
     return owner
 
 
-# Every guarded task is verified by its own lookup: a kept reading cannot see an owner that changed
-# and changed back.
+# Every guarded task needs its own verification, at poll delivery or by direct lookup.
 INTAKE_OWNER_TIMEOUT_S = 10
+POLL_INTAKE_OWNER = os.environ.get("REMOTE_INTAKE_OWNER", "auto") != "off"
 _GATEWAY_TIMINGS = GatewayTimings(os.environ.get("REMOTE_GATEWAY_TIMINGS") == "1")
 
 
@@ -1922,11 +1923,19 @@ def _mark_accepted(tid: str, owner: str) -> None:
             _ACCEPTED_TASKS.pop(old, None)
 
 
-def _intake_owner(sender_tier: str) -> str:
+def _intake_owner(sender_tier: str, proof: "poll_owner.Challenge | None" = None) -> str:
     """The agent's owner as verified at intake, for a task whose result may be withheld; "" when the
     lookup fails or returns none, which later holds that result."""
     if not team_result_guard.is_guarded_tier(sender_tier):
         return ""
+    if proof is not None:
+        with contextlib.suppress(Exception):  # An unusable verification still gets a direct lookup.
+            if (_local_tid(proof.task_id) not in _ACCEPTED_TASKS
+                    and (_ATTEMPTS is None or _ATTEMPTS.entry(proof.task_id) is None)):
+                owner = proof.consume(_reenroll_identity(), (_TOKEN_GENERATION, _lane_credential()),
+                                      INTAKE_OWNER_TIMEOUT_S)
+                if owner:
+                    return owner
     try:
         return _GATEWAY_TIMINGS.owner(_gateway_owner, INTAKE_OWNER_TIMEOUT_S)
     except Exception:  # noqa: BLE001 - unverified at intake: its withheld result is held
@@ -2585,6 +2594,7 @@ elif _FOUND.token_source == "token_file":
 elif _FOUND.token_source == "vault":
     _announce_vault_token()
 _RAW, TOKEN, URL = _FOUND.raw, _FOUND.token, _FOUND.url
+_TOKEN_GENERATION = 0
 # Every credential this process holds is withheld from logs and status in any rendering.
 diagnostics.register_gateway_url(URL)
 diagnostics.register_secret(TOKEN)
@@ -3767,6 +3777,7 @@ def _req(method: str, path: str, payload: dict | None = None, timeout: int = _RE
         data = json.dumps(payload).encode() if payload is not None else None
         base = urllib.parse.urlunsplit((*urllib.parse.urlsplit(URL)[:2], "", "", "")) if origin else URL
         req = urllib.request.Request(f"{base}{path}", data=data, method=method)
+        generation = _TOKEN_GENERATION
         req.add_header("Authorization", f"Bearer {TOKEN}")
         req.add_header("Accept", "application/json")
         # CloudFlare bot-fight (error 1010) rejects python-urllib's default
@@ -3779,6 +3790,10 @@ def _req(method: str, path: str, payload: dict | None = None, timeout: int = _RE
         if deadline is None:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 return _parse_response(resp, resp.read())
+        challenge = None
+        if (POLL_INTAKE_OWNER and method == "GET" and path.startswith("/v1/tasks?wait=")
+                and not origin and req.type == "https"):
+            challenge = poll_owner.Challenge(req, (generation, _lane_credential()))
         # Every phase shares the deadline: each step gets the budget left, and a timer shuts
         # every socket made (the wrapped TLS one included) to end a blocked read.
         socks: "list[socket.socket]" = []
@@ -3800,7 +3815,8 @@ def _req(method: str, path: str, payload: dict | None = None, timeout: int = _RE
                     e.close()  # its body is buffered: the connection is released now, not at GC
                 raise
             with opened as resp:
-                return _parse_response(resp, _read_by(resp, deadline))
+                reply = _parse_response(resp, _read_by(resp, deadline))
+                return challenge.bind(resp, reply) if challenge else reply
         except (OSError, http.client.HTTPException) as e:
             if time.monotonic() >= deadline and not isinstance(e, urllib.error.HTTPError):
                 raise TimeoutError("request still unfinished at its deadline") from None
@@ -3951,7 +3967,7 @@ def _reload_rotated_token() -> bool:
     rotated bearer to the old endpoint (review P1). Changing gateways is a
     reconfiguration, not a key rotation: refuse it loudly and keep waiting —
     a restart picks the new URL up through the normal import-time parse."""
-    global TOKEN
+    global TOKEN, _TOKEN_GENERATION
     if not TOKEN_FILE:
         return False
     raw = _read_token_file(TOKEN_FILE)
@@ -3972,6 +3988,7 @@ def _reload_rotated_token() -> bool:
     if not secret or secret == TOKEN:
         return False
     TOKEN = secret
+    _TOKEN_GENERATION += 1
     _AUTH_HEADERS["Authorization"] = f"Bearer {TOKEN}"
     return True
 
@@ -4391,9 +4408,19 @@ def _post_task_ack(tid: str, *args, **kwargs) -> bool:
             _ACKS_POSTING.discard(tid)
 
 
+def _result_preceded_ack(raw: str) -> bool:
+    """Only a normal reply or silent completion makes this late ACK redundant."""
+    try:
+        code, body = task_attempts.error_code_of(raw)
+    except RecursionError:
+        return False
+    return (code == "task_already_terminal" and body.get("execution_phase") in ("responded", "suppressed")
+            and "terminal_reason" in body and body["terminal_reason"] is None)
+
+
 def _post_one_ack(tid: str, durable: bool = False, lease_id: "str | None" = None,
                   dropped: "list | None" = None, deadline: "float | None" = None,
-                  retry_inline: bool = True) -> bool:
+                  retry_inline: bool = True, fates: "dict | None" = None) -> bool:
     """Tell the gateway a task made it safely into the local queue. `durable`
     says the task file, its media sidecar and the in-flight set are all fsync'd,
     which is the only thing that lets the relay call the task accepted.
@@ -4460,6 +4487,13 @@ def _post_one_ack(tid: str, durable: bool = False, lease_id: "str | None" = None
     except urllib.error.HTTPError as e:
         raw = _http_error_body(e) if e.code in (404, 409) else ""
         if _ack_fenced(tid, claim, raw, published=True):
+            return False
+        if e.code == 409 and _ATTEMPTS is None and lease_id and _result_preceded_ack(raw):
+            # A terminal response proves neither lease acceptance nor delivery. Retire only this lease's ACK.
+            _forget_pending_ack(tid, lease_id)
+            if fates is not None:
+                fates[wire_tid] = "obsolete"
+            _log(f"task ack for {tid}: result already recorded (HTTP 409), late ack obsolete")
             return False
         if e.code in (404, 405):
             # A 404/405 is ambiguous. The pre-/ack broker returns a bare no-route
@@ -7349,6 +7383,7 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
     committed, which is what an ack may claim — or None when nothing was queued.
     With `hold` (an `ack_first` task) a fresh task is staged, not published:
     `_advance_held` publishes it once its ack is accepted."""
+    proof = poll_owner.take_task(task)
     broker_tid = str(task.get("id") or "").strip()
     if not broker_tid:
         _log("dropping task with no id")
@@ -7368,6 +7403,7 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
             task.pop("requested_worker")
     if run is None:
         task.pop(RESERVE_CLEANED, None)         # only a saved serve's own copy carries it
+    task.pop(poll_owner.FIELD, None)
     task.pop(RESERVE_INTAKE_OWNER, None)        # handed over as `intake_owner`, never read from the task
     task.pop(RESERVE_OWNER_VERIFIED, None)
     task.pop(QUESTION_REDACTED, None)
@@ -7385,7 +7421,8 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
     # One helper decides the tier, once per task, so no tier read can disagree (_sender_tier_and_collaborator).
     sender_tier, collaborator_enabled = _sender_tier_and_collaborator(task)
     # Verified once, at acceptance; a saved generation published later carries it, never a new lookup.
-    intake_owner = _intake_owner(sender_tier) if run is None else (intake_owner or "")
+    intake_owner = (_intake_owner(sender_tier, None if hold else proof)
+                    if run is None else (intake_owner or ""))
     if run is not None:
         tid = run                               # a run its generation's ack owed a publication
         task = {**task, "id": tid}
@@ -8798,13 +8835,13 @@ def _retry_dropped_acks(dropped: list, received_at: float, fates: dict) -> None:
                  f"{ACK_RETRY_BUDGET_S:g}s retry budget is spent")
             return
         time.sleep(ACK_DROP_RETRY_S)
-        if _post_task_ack(tid, durable, lease, retry_inline=False,
+        if _post_task_ack(tid, durable, lease, retry_inline=False, fates=fates,
                           deadline=received_at + ACK_RETRY_BUDGET_S):
             fates[_broker_tid(tid)] = "acked"
 
 
 def _settle_round(fates: dict) -> None:
-    """Every served task ends the round acked, deferred to the ledger retry, staged, consumed or
+    """Every served task ends the round acked, obsolete, deferred to the ledger retry, staged, consumed or
     dropped with a reason."""
     for key, fate in fates.items():
         if fate is None:
@@ -8890,7 +8927,7 @@ def _commit_round_acks(pending_ack: list, inflight: "set[str]", dropped: list, f
         held.extend(pending_ack if committed else ())
         return
     for tid, durable, lease in pending_ack if committed else ():
-        if _post_task_ack(tid, durable, lease, dropped=dropped):
+        if _post_task_ack(tid, durable, lease, dropped=dropped, fates=fates):
             fates[_broker_tid(tid)] = "acked"
 
 
@@ -8906,7 +8943,7 @@ def _post_round_acks(acks: list, round_end: float, dropped: list, fates: dict,
             why = f"the round's {ACK_RETRY_BUDGET_S:g}s ack budget is spent"
         else:
             try:
-                if _post_task_ack(tid, durable, lease, dropped=dropped, deadline=round_end):
+                if _post_task_ack(tid, durable, lease, dropped=dropped, deadline=round_end, fates=fates):
                     fates[_broker_tid(tid)] = "acked"
                 continue
             except Exception as e:  # noqa: BLE001 — an ack never stops the round; the ledger keeps it
@@ -8995,7 +9032,7 @@ def _take_ack_first(task: dict, inflight: "set[str]", fates: "dict | None" = Non
         # Already queued or handled here: acked as any redelivery is.
         lease = _lease_id_of(task)
         if (_track_durably(tid, inflight) and _record_pending_acks([(tid, durable, lease)])
-                and _post_task_ack(tid, durable, lease, dropped=dropped)):
+                and _post_task_ack(tid, durable, lease, dropped=dropped, fates=fates)):
             _set_fate(fates, task, "acked")
         return False
     published = _advance_held(tid, entry, inflight)
@@ -12717,7 +12754,7 @@ def _serve_once(budget_s: float) -> int:
                     raise
                 _log("hook pass: the poll was closed with no answer — read as an empty poll")
                 resp, answered = {"tasks": []}, False
-            tasks, fates = _receive_round(_poll_task_list(resp))
+            tasks, fates = _receive_round(poll_owner.tasks(resp, _poll_task_list(resp)))
             dropped: list = []
             # The round's ack budget ends with the intake; what it cannot cover stays on the ledger.
             received_at = intake_end - ACK_RETRY_BUDGET_S
@@ -12949,7 +12986,7 @@ def main() -> int | None:
                 poll_failures = 0
             added = False
             pending_ack = []
-            tasks, fates = _receive_round(_poll_task_list(resp))
+            tasks, fates = _receive_round(poll_owner.tasks(resp, _poll_task_list(resp)))
             # Every task's first ack goes before any retry, so one bad link delays no sibling.
             dropped: list = []
             # First and on its own, so a slow task ahead cannot hold it past its delivery lease.
