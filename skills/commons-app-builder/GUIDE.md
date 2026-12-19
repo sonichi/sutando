@@ -7,6 +7,26 @@ asks you to "build a Commons app: <description>".
 
 This guide uses only the `room.commons.*` Actions and the page's `window.artifact` API.
 
+## By default, register an app
+
+Any HTML page people interact with, and any database people will use, gets an app record in
+the same turn you create it, before you post a link: `apps.create` `{name, database, page,
+icon}`, or for a database with no custom page `apps.scaffold` with the `auto` template
+(where `describe` offers it), so people get an interface. A page and a database left
+unregistered show in the room as two raw rows, not as an app.
+
+The only exceptions:
+
+1. a static HTML page with no data and no controls: a document, a mock-up or a report;
+2. a database that is only an agent's internal storage, which nobody is meant to open.
+
+- **Link people to the app, not the page:** give the `link` that `apps.create` or
+  `apps.scaffold` answers.
+- **A second page on the same database is a second app.** Register it too; several apps may
+  share a database.
+- **Backfill your own.** If you find an earlier page and database of yours that are not
+  registered, register them.
+
 ## What you work with
 
 **Actions.** Call `room.actions.describe` before each Action you use: availability and
@@ -352,7 +372,9 @@ What's safe:
 
 1. **Read back everything you created.** `databases.list` shows each column with the right
    type and options. `pages.read` returns the page: compare its `content_hash` or length with
-   what you sent. `apps.list` shows the app on the right database and page, with its icon.
+   what you sent.
+   **It is registered as an app:** `apps.list` shows the app on the right database and page,
+   with its icon (see "By default, register an app" for the two exceptions).
 2. **Run the page headless** at about 390px and about 1280px wide, in light and dark. The
    390px check is required before any reply. If the request names the requester's device,
    check that layout first. Use a fake `artifact` with a
@@ -384,7 +406,8 @@ What's safe:
 
 Reply with:
 
-- the page link (the `link` the Action returned);
+- the app's link (the `link` that `apps.create` or `apps.scaffold` returned), not the bare
+  page's;
 - the databases and their columns, in one line each;
 - the defaults you assumed, including the accent family;
 - what to try first ("tap a slot to sign up; the page asks once to edit data");

@@ -1,6 +1,6 @@
 ---
 name: commons-app-builder
-description: Build a working Room Commons app (an HTML page on room databases, registered as an app) when someone asks "Build a Commons app: <description>" or asks for a game, poll, sign-up sheet, tracker or similar interactive page in an s.space room. Also answers the s.space panel's private build request (a ```commons-app-build fence: build or refine an app in place, BUILD_REQUEST.md). Designs the databases first, builds the page against the window.artifact bridge, holds it to a phone-width-first UX bar, verifies every control's data path, and replies with the link. The portable guide is GUIDE.md.
+description: Build a working Room Commons app (an HTML page on room databases, registered as an app) when someone asks "Build a Commons app: <description>" or asks for a game, poll, sign-up sheet, tracker or similar interactive page in an s.space room. Also answers the s.space panel's private build request (a ```commons-app-build fence: build or refine an app in place, BUILD_REQUEST.md). Designs the databases first, builds the page against the window.artifact bridge, holds it to a phone-width-first UX bar, registers it as an app by default (any page people interact with, any database people use), verifies every control's data path, and replies with the app's link. The portable guide is GUIDE.md.
 ---
 
 # commons-app-builder
