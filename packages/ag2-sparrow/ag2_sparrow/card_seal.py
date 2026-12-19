@@ -52,33 +52,39 @@ BUNDLED_CRYPTO = "sparrow-crypto"
 
 
 def _bundled_crypto_dirs() -> list:
-    """Where the desktop app's `cryptography` may be for this interpreter: beside its runtime
-    (`<runtime>/python` is sys.prefix, or a venv's base), in order, each once."""
-    seen, out = set(), []
-    for prefix in (sys.prefix, sys.base_prefix, os.path.dirname(os.path.dirname(os.path.realpath(sys.executable)))):
-        if not prefix:
-            continue
-        d = os.path.join(os.path.dirname(os.path.realpath(prefix)), BUNDLED_CRYPTO)
-        if d not in seen:
-            seen.add(d)
-            out.append(d)
-    return out
+    """Where the desktop app's `cryptography` may be for this interpreter: beside the runtime it was
+    installed from (`sys.base_prefix` is `<runtime>/python`, for a venv made from it too). Never beside a
+    venv's own folder, which whoever made the venv can write."""
+    if not sys.base_prefix:
+        return []
+    return [os.path.join(os.path.dirname(os.path.realpath(sys.base_prefix)), BUNDLED_CRYPTO)]
 
 
-def _load_crypto() -> None:
-    from cryptography.hazmat.primitives.asymmetric import ec  # noqa: F401
+def _load_crypto() -> tuple:
+    """Every import a seal and an open make: one probe, so nothing passes it that sealing then lacks."""
+    from cryptography.exceptions import InvalidTag
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+    return (InvalidTag, hashes, serialization, ec, AESGCM, HKDF)
+
+
+def _under(module, folder: str) -> bool:
+    path = getattr(module, "__file__", None) or ""
+    return bool(path) and os.path.realpath(path).startswith(os.path.realpath(folder) + os.sep)
 
 
 def _bundled_crypto(load=None, dirs=None) -> None:
     """Make `cryptography` importable: as installed, else from the desktop app's folder beside this
     interpreter. The folder is put last on the path, so it never shadows an installed copy, and taken off
-    again, with what it half-loaded, when it does not load here (another Python's build). Raises
-    ImportError when there is none."""
+    again, with every module it loaded, when it does not load here (another Python's build, or a broken
+    copy: any error, not only ImportError). Raises ImportError when there is none, so a caller refuses."""
     load = _load_crypto if load is None else load
     try:
         load()
         return
-    except ImportError as missing:
+    except Exception as missing:  # noqa: BLE001 - a broken install is no install: refuse, never crash
         error = missing
     for d in _bundled_crypto_dirs() if dirs is None else dirs:
         if not os.path.isdir(os.path.join(d, "cryptography")) or d in sys.path:
@@ -88,13 +94,15 @@ def _bundled_crypto(load=None, dirs=None) -> None:
         try:
             load()
             return
-        except ImportError as e:
+        except Exception as e:  # noqa: BLE001 - as above
             error = e
             sys.path.remove(d)
             for name in set(sys.modules) - before:
-                if name == "cryptography" or name.startswith("cryptography."):
+                if name == "cryptography" or name.startswith("cryptography.") or _under(sys.modules[name], d):
                     del sys.modules[name]
-    raise error
+    if isinstance(error, ImportError):
+        raise error
+    raise ImportError("cryptography cannot be loaded here (%s)" % type(error).__name__) from error
 
 
 def _ec():

@@ -2145,10 +2145,11 @@ def seal_python(environ=None, executable: Optional[str] = None, have_seal=None) 
     `cryptography`, not even the desktop app's copy beside it) and the engine's can: SUTANDO_PY if it
     can run, else the Python bundled beside the engine (scripts/python-binary.sh's order). A core runs
     its card scripts with `python3` from its PATH, which can be one with no `cryptography` (Homebrew's
-    comes before the engine's), and Add account then refused with NO_SEAL. None: stay here."""
+    comes before the engine's), and Add account then refused with NO_SEAL. None: stay here (and on
+    Windows, where os.execv does not replace the process)."""
     environ = os.environ if environ is None else environ
     executable = sys.executable if executable is None else executable
-    if environ.get(SEAL_REEXEC_ENV):
+    if environ.get(SEAL_REEXEC_ENV) or os.name == "nt":
         return None
     if have_seal is None:
         from ag2_sparrow import card_seal
@@ -2157,7 +2158,7 @@ def seal_python(environ=None, executable: Optional[str] = None, have_seal=None) 
             try:
                 card_seal._bundled_crypto()
                 return True
-            except ImportError:
+            except Exception:  # noqa: BLE001 - a broken copy means "cannot seal", never a crash of the card
                 return False
     if have_seal():
         return None
@@ -2170,7 +2171,8 @@ def seal_python(environ=None, executable: Optional[str] = None, have_seal=None) 
 
 
 if __name__ == "__main__":
-    _py = seal_python()
+    # Only a tap (`reply`) seals or opens a code; every other command starts without the probe.
+    _py = seal_python() if "reply" in sys.argv[1:] else None
     if _py:
         os.environ[SEAL_REEXEC_ENV] = "1"
         os.execv(_py, [_py, str(Path(__file__).resolve()), *sys.argv[1:]])
