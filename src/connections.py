@@ -1578,9 +1578,7 @@ def owns_unaddressed(instance: str, workspace: Optional[Path] = None) -> bool:
     owner, _from = unaddressed_owner(workspace)
     if owner is None:
         return not instance
-    if not owner["instance"]:
-        return not instance
-    return bool(instance) and instance in [owner["instance"]] + alias_instances(owner)
+    return instance in [str(owner["instance"])] + alias_instances(owner)
 
 
 def _owner_dm_as(row: Mapping[str, object], inst: str, workspace: Optional[Path]) -> str:
@@ -1619,7 +1617,8 @@ def _lane_owner_dms(row: Mapping[str, object], workspace: Optional[Path]) -> set
 
 def unaddressed_owner(workspace: Optional[Path] = None) -> "tuple[Optional[dict], Optional[dict]]":
     """(the row whose bridge owns unaddressed messages, the designated row it was handed from or None).
-    Designated: the primary row. A designated lane with no owner DM can only hold them, so they go
+    Designated: the primary row. A designated lane with no owner DM can only hold them (one checked DM
+    under its instance or launch-key aliases; two that disagree count as none), so they go
     to the first enabled lane whose bridge is running (a fresh lane record) and has one (the
     unsuffixed lane first, then by name). Only a lane serving the same owner (`owner_mxid`, where
     both rows name one) may take them. With none, the designated lane keeps them.
@@ -1631,7 +1630,7 @@ def unaddressed_owner(workspace: Optional[Path] = None) -> "tuple[Optional[dict]
     designated = next((r for r in rows if r["primary"]), None)
     if designated is None:
         return None, None
-    if _has_owner_dm(designated, workspace):
+    if len(_lane_owner_dms(designated, workspace)) == 1:
         return designated, None
     owner = designated.get("owner_mxid")
     # A worker's own identity never takes them: it answers only what is addressed to it.

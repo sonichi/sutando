@@ -262,6 +262,23 @@ class TheGatewayHost(unittest.TestCase):
         rgb.OWNS_UNADDRESSED = lambda: True
         self.assertTrue(rgb.owner_directed_is_mine(self.file(PLAIN)), "the primary delivers every one")
 
+    def test_an_unnamed_primary_running_under_its_launch_key_alias_drains_unaddressed_results(self):
+        import connections as C
+        rgb = self.rgb
+        rgb.OWNS_UNADDRESSED, rgb.PROACTIVE_OWN_FILE = rgb._owns_unaddressed, None
+        row = dict(server="alpha.example", gateway_url="https://x", added_by="env", added_at="2026-11-01T00:00:00Z",
+                   verified=True, server_source="identity", primary=True, instance="", token_ref=C.PRIMARY_TOKEN_REF,
+                   launch_keys=["AG2_REMOTE_TOKEN_S_DSPACE"])
+        C.record_path(self.tmp).write_text(json.dumps({"schema_version": C.SCHEMA_VERSION, "connections": [row]}))
+        saved = rgb.GATEWAY_INSTANCE
+        self.addCleanup(setattr, rgb, "GATEWAY_INSTANCE", saved)
+        result = self.file("proactive-result-task-1-1.txt")
+        want = {"s_dspace": True, "": True, "other": False}
+        for inst, mine in want.items():
+            rgb.GATEWAY_INSTANCE = inst
+            with self.subTest(instance=inst):
+                self.assertIs(rgb.owner_directed_is_mine(result), mine)
+
 
 class ThePublisher(unittest.TestCase):
     """`result_publish.py` stamps exactly the files of a worker that acts as its own agent: one with an

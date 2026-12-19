@@ -733,6 +733,52 @@ class Primary(Base):
         C.record_path(self.ws).write_text("{broken")
         self.assertEqual([C.owns_unaddressed(i, self.ws) for i in ("", "beta")], [True, False], "unreadable: legacy")
 
+    def test_an_unnamed_primary_owns_unaddressed_under_its_launch_key_alias(self):
+        C.import_from_env({"REMOTE_TASK_TOKEN": TOKEN_A}, workspace=self.ws, vault=self.vault)
+        self.assertEqual([C.owns_unaddressed(i, self.ws) for i in ("", "s_dspace")], [True, False], "no alias: as before")
+        rec = json.loads(C.record_path(self.ws).read_text())
+        self.assertEqual((rec["connections"][0]["instance"], rec["connections"][0]["primary"]), ("", True))
+        rec["connections"][0]["launch_keys"] = ["AG2_REMOTE_TOKEN_S_DSPACE"]
+        C.record_path(self.ws).write_text(json.dumps(rec))
+        self.assertEqual([C.owns_unaddressed(i, self.ws) for i in ("s_dspace", "", "other")], [True, True, False],
+                         "the primary's bridge running under its launch-key alias owns them")
+        self.add(TOKEN_B, fetch=agents("@s:beta-fixture.net"))
+        C.set_primary("beta-fixture-net", workspace=self.ws)
+        self.assertEqual([C.owns_unaddressed(i, self.ws) for i in ("beta-fixture-net", "s_dspace", "")],
+                         [True, False, False], "a named primary claims only its own")
+
+    def test_an_unnamed_primary_whose_owner_dm_is_under_its_alias_keeps_them_over_a_live_fallback(self):
+        C.import_from_env({"REMOTE_TASK_TOKEN": TOKEN_A}, workspace=self.ws, vault=self.vault)
+        self.add(TOKEN_B, fetch=agents("@s:beta-fixture.net"))
+        rec = json.loads(C.record_path(self.ws).read_text())
+        primary = next(r for r in rec["connections"] if r["primary"])
+        self.assertEqual(primary["instance"], "")
+        primary["launch_keys"] = ["AG2_REMOTE_TOKEN_S_DSPACE"]
+        C.record_path(self.ws).write_text(json.dumps(rec))
+        rows = {r["instance"]: r for r in rec["connections"]}
+        state = self.ws / "state"
+
+        def routing(inst, row, owner_dm):
+            name = f"owner-routing{'.' + inst if inst else ''}.json"
+            (state / name).write_text(json.dumps({"identity": rows[row].get("agent_mxid", ""), "owner_dm": owner_dm,
+                                                  "private": True}))
+
+        def owners():
+            return [C.owns_unaddressed(i, self.ws) for i in ("s_dspace", "beta-fixture-net")]
+
+        routing("s_dspace", "", "!dm-a:x")
+        self.assertEqual(owners(), [True, False], "no live fallback: the primary keeps them")
+        routing("beta-fixture-net", "beta-fixture-net", "!dm-b:x")
+        C._agent_identity().publish_lane(state, "beta-fixture-net", rows["beta-fixture-net"].get("agent_mxid") or "@s:beta-fixture.net")
+        self.assertEqual(owners(), [True, False], "its owner DM under its alias counts: no handoff to the fallback")
+        self.assertEqual(C.unaddressed_owner(self.ws)[1], None)
+        routing("", "", "!dm-a:x")
+        self.assertEqual(owners(), [True, False], "the same DM under the instance and the alias agrees")
+        routing("", "", "!dm-other:x")
+        self.assertEqual(owners(), [False, True], "two DMs that disagree are no verified DM: handed off as before")
+        (state / "owner-routing.beta-fixture-net.json").unlink()
+        self.assertEqual(owners(), [True, False], "disagreeing and no fallback: the primary keeps them")
+
     def test_unaddressed_go_to_a_lane_with_an_owner_dm(self):
         """A designated lane with no owner DM can only hold unaddressed owner messages: they go to a
         lane that has one, and back once the designated lane has one again."""
