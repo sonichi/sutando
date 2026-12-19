@@ -199,6 +199,7 @@ def scan(ws, client, pilot: Pilot, rows, hooks, out: dict, send, not_sent: str) 
                 return store.escalation_unanswered(m, now, wait)
             if unanswered(marker):
                 rec.update(escalated_at=marker["escalated_at"], escalated_to=marker.get("escalated_to"),
+                           escalated_at_uncertain=marker.get("escalated_at_uncertain"),
                            lead=hooks.lead_agent())
                 send(rec, "escalation_surfaced_at", surface, "surfaced", "shared escalation notice", unanswered)
             elif overdue and rec["id"] not in out["notified"] + out["self_due"]:

@@ -248,12 +248,14 @@ def _overdue_text(rec: dict, name: str) -> str:
     when = local_when(rec.get("deadline"))
     wait = _span(_escalation_wait_sec())
     if rec.get("escalated_at") and rec.get("escalated_to"):
+        maybe = " (the ask may not have reached them)" if rec.get("escalated_at_uncertain") else ""
         text = (f"{holder_name(rec['escalated_to'])} was asked to find a solution for {name}'s "
                 f"commitment{where}: {_plain(rec)}. It was due {when}, and it is still open {wait} after "
-                "I asked.")
+                f"I asked{maybe}.")
     elif rec.get("escalated_at"):
+        maybe = " (it may not have reached them)" if rec.get("escalated_at_uncertain") else ""
         text = (f"{name} has not answered the escalation about their commitment{where}: {_plain(rec)}. "
-                f"It was due {when}, and it is still open {wait} after I escalated it.")
+                f"It was due {when}, and it is still open {wait} after I escalated it{maybe}.")
     else:
         text = f"{name}'s commitment{where} is past due: {_plain(rec)}. It was due {when}, and {_waited(rec, name)}."
     return text[:1].upper() + text[1:]
@@ -389,7 +391,30 @@ def _set(ws: Path, cid: str, when: Callable[[dict], bool], **changes) -> bool:
     return store.mutate(ws, _apply)
 
 
-def _claim(ws: Path, cid: str, done: str, now: float, still: Callable[[dict], bool], mutate=store.mutate) -> Optional[str]:
+def _close_stale(r: dict, done: str) -> None:
+    """Settle an expired claim as an uncertain send, never resent; its `stamp` keeps the recipient."""
+    held = r.get(done + "_claim") or {}
+    store.touch(r, **{done: store.now_iso(), done + "_claim": None, done + "_uncertain": True,
+                      **(held.get("stamp") or {})})
+
+
+def expire_claims(ws: Path, done: str, now: float, mutate=store.mutate) -> List[str]:
+    """Close every `done` claim older than LEASE_SEC as uncertain (no send); the ids closed."""
+    key = done + "_claim"
+
+    def _apply(records):
+        closed = []
+        for r in records:
+            held = r.get(key)
+            if held and not r.get(done) and now - float(held.get("at") or 0) >= LEASE_SEC:
+                _close_stale(r, done)
+                closed.append(r.get("id"))
+        return closed
+    return mutate(ws, _apply)
+
+
+def _claim(ws: Path, cid: str, done: str, now: float, still: Callable[[dict], bool], mutate=store.mutate,
+           stamp: Optional[dict] = None) -> Optional[str]:
     """A claim token when this pass may send `done`'s message and the row, as it stands under the
     lock, still `still` holds for; "stale" when an old claim was closed."""
     key, token = done + "_claim", secrets.token_hex(8)
@@ -402,9 +427,9 @@ def _claim(ws: Path, cid: str, done: str, now: float, still: Callable[[dict], bo
             if held and now - float(held.get("at") or 0) < LEASE_SEC:
                 return None
             if held:
-                store.touch(r, **{done: store.now_iso(), key: None, done + "_uncertain": True})
+                _close_stale(r, done)
                 return "stale"
-            store.touch(r, **{key: {"id": token, "at": now}})
+            store.touch(r, **{key: {"id": token, "at": now, **({"stamp": stamp} if stamp else {})}})
             return token
         return None
     return mutate(ws, _apply)
@@ -432,7 +457,7 @@ def _send_once(ws: Path, rec: dict, done: str, send: Callable[[], str], hooks: H
                self_bucket: str = "self_due", unsent: Optional[dict] = None,
                sent: Optional[dict] = None) -> Optional[str]:
     """The send's outcome; None when this pass did not send (claimed elsewhere, or an old claim closed)."""
-    token = _claim(ws, rec["id"], done, hooks.wall(), still, mutate)
+    token = _claim(ws, rec["id"], done, hooks.wall(), still, mutate, sent)
     if token is None:
         return None
     if token == "stale":
@@ -517,6 +542,8 @@ def due(ws: Path, hooks: Hooks) -> dict:
                    hooks, out,
                    "notified", f"message to holder {rec['holder']}", remind)
     reminded_now = set(out["notified"]) | set(out["self_due"])
+    for cid in expire_claims(ws, "escalated_at", hooks.wall()):
+        out["errors"].append(f"{cid}: an earlier escalation may or may not have gone out; not repeated")
 
     def via_lead(r):
         return bool(lead and room and lead != r.get("holder"))
@@ -557,6 +584,8 @@ def due(ws: Path, hooks: Hooks) -> dict:
         def send(rec, marker, attempt, bucket, reason, still=lambda r: True, self_bucket="self_due", unsent=None):
             return _send_once(ws, rec, marker, attempt, hooks, out, bucket, reason, still, store.mutate_shared,
                               self_bucket, unsent)
+        for rid in expire_claims(ws, "escalated_at", hooks.wall(), store.mutate_shared):
+            out["errors"].append(f"{rid}: an earlier escalation may or may not have gone out; not repeated")
         shared.scan(ws, pilot_client, pilot, rows, hooks, out, send, NOT_SENT)
     if client is not None and (not local_shared or rows is not None):
         out["filed"], errs = store.sync(ws, client, hooks.host(), shared=local_shared)

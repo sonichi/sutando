@@ -338,6 +338,35 @@ class Shared(_Base):
         self.assertIn("was asked to find a solution for Pro Dev's commitment in the shared Commitments table",
                       question)
 
+    def test_an_uncertain_room_row_escalation_expires_and_the_owner_is_asked_without_a_new_click(self):
+        lead = "@lead:example.invalid"
+        self.h.lead_agent = lambda: lead
+        self.h.notify_lead = lambda rec, room, who: cli.SENT
+        sends, asked = [], []
+        self.h.escalate_lead = lambda rec, room, who: sends.append(who) or cli.UNCERTAIN
+        self.h.surface_owner = lambda rec, room: asked.append(dict(rec)) or cli.SENT
+        self.table.add("late", deadline="2026-12-11T00:00:00Z")
+        clock = self.clocked()
+        for hours in (0, 1, 2):
+            clock[0] = NOW + timedelta(hours=hours)
+            self.due()
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            self.assertEqual(cli.main(["escalate", "--room-row", "late"], self.ws, self.h), 1)
+        clock[0] = NOW + timedelta(hours=3)
+        self.due()
+        self.assertEqual(len(asked), 1)
+        self.h.wall = lambda: 1000.0 + cli.LEASE_SEC + 1
+        out = self.due()
+        self.assertTrue(any("an earlier escalation may or may not have gone out" in e for e in out["errors"]))
+        clock[0] = NOW + timedelta(hours=3, minutes=29)
+        self.due()
+        self.assertEqual(len(asked), 1)
+        clock[0] = NOW + timedelta(hours=3, minutes=30)
+        self.due()
+        self.due()
+        self.assertEqual((sends, len(asked)), ([lead], 2))
+        self.assertEqual((asked[1]["escalated_to"], asked[1]["escalated_at_uncertain"]), (lead, True))
+
     def drop_click(self):
         out = io.StringIO()
         with redirect_stdout(out):

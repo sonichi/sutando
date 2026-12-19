@@ -685,6 +685,30 @@ class LeadFirst(_Clocked):
                       self.asked[1])
         self.assertEqual([o.split("=")[0] for o in self.options_of(-1)], ["Drop it", "Keep waiting"])
 
+    def test_an_uncertain_escalation_expires_and_the_owner_is_asked_without_a_new_click(self):
+        sends = []
+        self.h.escalate_lead = lambda rec, room, lead: sends.append(lead) or "uncertain"
+        a = self.late_row()
+        for minute in (0, 60, 120):
+            self.due_at(minute)
+        self.assertEqual(len(self.asked), 1)
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(self.escalate(a)[0], 1)
+        self.assertTrue(self.rec(a)["escalated_at_claim"])
+        self.due_at(200)
+        self.assertEqual(len(self.asked), 1)
+        self.h.wall = lambda: 1000.0 + commitments.LEASE_SEC + 1
+        out = self.due_at(210)
+        self.assertIn(f"{a}: an earlier escalation may or may not have gone out; not repeated", out["errors"])
+        self.assertEqual((self.rec(a)["escalated_to"], self.rec(a)["escalated_at_uncertain"]), (self.LEAD, True))
+        self.due_at(239)
+        self.assertEqual(len(self.asked), 1)
+        self.assertEqual(self.due_at(240)["surfaced"], [a])
+        self.due_at(500)
+        self.assertEqual((sends, len(self.asked)), ([self.LEAD], 2))
+        self.assertIn("Team Lead was asked to find a solution", self.asked[1])
+        self.assertIn("after I asked (the ask may not have reached them).", self.asked[1])
+
     def options_of(self, index):
         asks = [r for r in self.runs if str(r[1]).endswith("ask-owner.py")]
         return [asks[index][i + 1] for i, x in enumerate(asks[index]) if x == "--option"]
