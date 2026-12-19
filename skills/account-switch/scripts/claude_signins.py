@@ -58,6 +58,7 @@ from claude_account import LABEL_SEPARATOR as SEP, _identity_text as one_line  #
 sys.path[:0] = [] if str(Path(__file__).resolve().parent) in sys.path else [str(Path(__file__).resolve().parent)]
 import forgotten_signins  # noqa: E402
 import signin_labels  # noqa: E402
+import signin_moves  # noqa: E402
 
 SAVED_SERVICE = "Sutando saved Claude sign-in"
 INDEX = ("state", "claude-signins.json")
@@ -412,20 +413,21 @@ def _put_identity(cdir: Path, acct: dict) -> None:
     write_text_whole(path, json.dumps(data, indent=2, ensure_ascii=False))
 
 
-def switch(ws: Path, cdir: Path, key: str, expect: str = "") -> tuple:
+def switch(ws: Path, cdir: Path, key: str, expect: str = "", by: str = signin_moves.TAP) -> tuple:
     """(ok, words); ok None when the folder is on `key` already. The current sign-in is saved first when
     it can be (_settle); then the saved one goes into the folder's item, verified by reading back, and its
-    identity into `.claude.json`. With `expect`, a folder no longer on that account is left alone (MOVED)."""
+    identity into `.claude.json`. With `expect`, a folder no longer on that account is left alone (MOVED).
+    A switch made is kept in signin_moves (`by`: tap or auto)."""
     try:
         with _locked(ws):
             if expect and current_key(cdir) != expect:
                 return False, MOVED.format(label=(_index(ws).get(key) or {}).get("label") or "that account")
-            return _switch(ws, cdir, key)
+            return _switch(ws, cdir, key, by)
     except OSError as e:
         return False, f"Couldn't switch: {type(e).__name__}. Nothing changed."
 
 
-def _switch(ws: Path, cdir: Path, key: str) -> tuple:
+def _switch(ws: Path, cdir: Path, key: str, by: str = signin_moves.TAP) -> tuple:
     entry = _index(ws).get(key)
     if entry is None:
         return False, "That account is no longer saved here. Nothing changed."
@@ -493,6 +495,7 @@ def _switch(ws: Path, cdir: Path, key: str) -> tuple:
     except (OSError, ValueError) as e:
         return _reconcile(cdir, service, account, before, want, entry["account"], was_acct, label, left,
                           f"Couldn't switch to {label}: the folder's settings could not be updated ({type(e).__name__}).")
+    signin_moves.record(ws, cdir, key, by)
     try:
         accounts = _index(ws)
         _write_index(ws, {**accounts, key: dict(accounts.get(key, entry), at=int(time.time()))})

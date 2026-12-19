@@ -45,6 +45,7 @@ import core_limit_hold
 import worker_auth_state
 import quota_availability as qa
 from delivery.pane_gate import is_usage_limit
+from delivery.session_account_gate import KIND as SESSION_ACCOUNT
 from workspace_default import resolve_workspace, status_path, status_read_path, write_status
 
 RECORD_FILE = "core-recovery.json"
@@ -58,7 +59,9 @@ RUNTIMES = ("claude", "codex")
 ACTIONS = ("retry_now", "switch_model", "switch_runtime", "restart_core", "escape_prompt", "refresh_options")
 #: A stored-account switch: never offered before such a store exists, and confirmed by the owner.
 STEP_UP_ACTIONS = frozenset({"switch_account"})
-CLICK_VERBS = ACTIONS + tuple(sorted(STEP_UP_ACTIONS))
+#: A card's own buttons, run on its tap and never published in the record.
+CARD_ONLY_ACTIONS = ("continue_account",)
+CLICK_VERBS = ACTIONS + CARD_ONLY_ACTIONS + tuple(sorted(STEP_UP_ACTIONS))
 #: Per runtime, what its host side carries out; Codex has no model switch or relaunch hold yet.
 RUNTIME_ACTIONS = {"claude": frozenset(CLICK_VERBS),
                    "codex": frozenset({"switch_runtime", "restart_core", "escape_prompt", "refresh_options"})}
@@ -325,6 +328,9 @@ def derive(supervisor: Optional[dict], hold: Optional[dict], supervisor_status: 
         record["restarts_10m"] = restarts_10m
     can = RUNTIME_ACTIONS.get(runtime, NEUTRAL_ACTIONS)
     actions = [a for a in _ACTIONS_FOR.get(state, ()) if a in can]
+    if supervisor.get("kind") == SESSION_ACCOUNT:
+        # Escape on that screen exits the CLI.
+        actions = [a for a in actions if a != "escape_prompt"]
     if "switch_model" in actions:
         record["switch_models"] = list(models_offered or [])
         if model_labels and len(model_labels) == len(record["switch_models"]):

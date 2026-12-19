@@ -4,6 +4,7 @@ typing and bounds each send. Pins that behaviour against a real tmux, the timeou
 other caller in src/, skills/ or scripts/ runs send-keys itself."""
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -170,6 +171,119 @@ class RealTmux(unittest.TestCase):
         finally:
             p.kill()
             p.wait()
+
+
+RECORDER = """import os, sys, tty
+sys.stdout.write("\\n".join(sys.argv[2:]) + "\\n")
+sys.stdout.flush()
+tty.setraw(0)
+with open(sys.argv[1], "ab", buffering=0) as log:
+    while True:
+        got = os.read(0, 64)
+        if not got:
+            break
+        log.write(got)
+"""
+SPELLINGS = ("Escape", "escape", "ESCAPE", "^[", "C-[", "Enter", "enter", "^M", "C-M", "c-m", "C-m", "kpenter",
+             "KPEnter", "^C", "C-c", "C-d", "^J", "M-Enter", "0x1b", "Space")
+
+
+@unittest.skipUnless(shutil.which("tmux"), "tmux not installed")
+class AccountScreenOnRealTmux(unittest.TestCase):
+    """The tmux server itself decides the account-screen guard and the answer's exact-row fence; the pane
+    records every byte it receives (raw mode), so "withheld" means no byte arrived."""
+
+    ROWS = ["  This session belongs to another account", "  Logged in as  a.b+c@example.com",
+            "    Copy to a.b+c@example.com and continue (1)", "  Enter to confirm"]
+    BOXED = ["╭────────────────────────────────────────────────────╮",
+             "│ This session belongs to another account            │",
+             "│ Started as    another account                      │",
+             "│ Logged in as  o.brien+x@example.com                │",
+             "│ ❯ Exit Claude Code                                 │",
+             "│   Change login                                     │",
+             "│   Copy to o.brien+x@example.com and continue       │",
+             "│ Enter to confirm · Esc to exit                     │",
+             "╰────────────────────────────────────────────────────╯"]
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="pk", dir="/tmp")
+        self.sock = os.path.join(self.dir, "s")
+        self.log = Path(self.dir) / "bytes"
+        self.log.write_bytes(b"")
+
+    def tearDown(self):
+        subprocess.run(["tmux", "-S", self.sock, "kill-server"], capture_output=True)
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+    def start(self, rows):
+        script = Path(self.dir) / "recorder.py"
+        script.write_text(RECORDER)
+        cmd = " ".join(shlex.quote(a) for a in [sys.executable, str(script), str(self.log), *rows])
+        subprocess.run(["tmux", "-u", "-f", os.devnull, "-S", self.sock, "new-session", "-d", "-s", "core",
+                        "-x", "100", "-y", "20", cmd], check=True, timeout=10)
+        deadline = time.monotonic() + 5
+        marker = next(r for r in rows if any(c.isalpha() for c in r)).strip("│ ")
+        while marker not in self.capture() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        time.sleep(0.3)  # the recorder switches its terminal to raw mode after drawing
+
+    def tmux(self, *args):
+        return subprocess.run(["tmux", "-S", self.sock, *args], capture_output=True, text=True, timeout=10)
+
+    def capture(self):
+        return self.tmux("capture-pane", "-p", "-t", "=core:0").stdout
+
+    def received(self):
+        time.sleep(0.3)
+        return self.log.read_bytes()
+
+    def test_no_spelling_of_a_confirm_or_cancel_key_reaches_the_title(self):
+        self.start(self.ROWS)
+        for key in SPELLINGS:
+            r = run("-S", self.sock, "-t", "=core:0", "--", key)
+            self.assertEqual(r.returncode, tmux_pane_keys.WITHHELD, (key, r.stderr))
+        for args in (["-H", "1b"], ["-l", "\x1b"], ["-N", "2", "escape"]):
+            self.assertEqual(run("-S", self.sock, "-t", "=core:0", "--", *args).returncode, tmux_pane_keys.WITHHELD, args)
+        self.assertEqual(self.received(), b"")
+        self.assertEqual(run("-S", self.sock, "-t", "=core:0", "--", "-l", "z").returncode, 0)
+        self.assertEqual(self.received(), b"z", "typed text is not held, and the recorder is live")
+
+    def test_escape_still_reaches_any_other_screen(self):
+        self.start(["  an ordinary prompt"])
+        self.assertEqual(run("-S", self.sock, "-t", "=core:0", "--", "escape").returncode, 0)
+        self.assertEqual(self.received(), b"\x1b")
+
+    def test_an_exact_row_fence_matches_only_that_row(self):
+        sys.path.insert(0, str(REPO / "src"))
+        from delivery.session_account_gate import exact_row
+        self.start(self.ROWS)
+        for row, want in ((self.ROWS[2], 0), (self.ROWS[2].replace("(1)", "(2)"), tmux_pane_keys.WITHHELD),
+                          (self.ROWS[2].replace("a.b", "axb"), tmux_pane_keys.WITHHELD)):
+            argv = tmux_pane_keys.fence_keys_argv(self.sock, "=core:0", "#{!=:%s,0}" % exact_row(row), "-l", "z")
+            self.assertEqual(subprocess.run(argv, capture_output=True, text=True, timeout=30).returncode, want, row)
+
+    def test_the_answer_on_a_boxed_screen_is_bound_to_the_pane_and_the_exact_rows(self):
+        sys.path.insert(0, str(REPO / "src"))
+        from delivery import session_account_gate as sag
+        self.start(self.BOXED)
+        ident = self.tmux("display-message", "-p", "-t", "=core:0", "#{pane_id} #{pane_pid} #{pane_current_command}").stdout.split()
+        pane = sag.Pane(ident[0], int(ident[1]), ident[2])
+        d = sag.parse(self.capture())
+        self.assertIsNotNone(d, self.capture())
+        self.assertEqual((d.stage, d.email, d.caret), (sag.ACCOUNT, "o.brien+x@example.com", 0))
+        self.assertEqual(run("-S", self.sock, "-t", pane.pane_id, "--", "Escape").returncode, tmux_pane_keys.WITHHELD)
+        down = tmux_pane_keys.fence_keys_argv(self.sock, pane.pane_id, sag.screen_fence(pane, d), "Down")
+        self.assertEqual(subprocess.run(down, capture_output=True, text=True, timeout=30).returncode, 0)
+        self.assertEqual(self.received(), b"\x1b[B")
+        enter = sag.enter_fence(pane, d, 0)  # the recorder never redraws: the drawn selection is row 0
+        other = sag.enter_fence(sag.Pane(pane.pane_id, pane.pid + 1, pane.command), d, 0)
+        r = subprocess.run(tmux_pane_keys.fence_keys_argv(self.sock, pane.pane_id, other, "Enter", account_answer=True),
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, tmux_pane_keys.WITHHELD, r.stderr)
+        r = subprocess.run(tmux_pane_keys.fence_keys_argv(self.sock, pane.pane_id, enter, "Enter", account_answer=True),
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.received(), b"\x1b[B\r")
 
 
 @unittest.skipUnless(shutil.which("tmux"), "tmux not installed")
@@ -616,7 +730,12 @@ echo "$*" >> '{log}'
             [call] = log.read_text().splitlines()
             self.assertRegex(call, rf"^-u -S {re.escape(str(Path(d) / 's'))} if-shell PATH=.*; export PATH; mv '([^']+/ticket)' '\1\.claimed' && "
                                    r'case "\$\(LC_ALL=C TZ=UTC ps -o lstart=,stat= -p \d+ 2>/dev/null\)" in ')
-            self.assertIn(" copy-mode -q -t '=c:0' ; if-shell -F -t '=c:0' '#{pane_in_mode}' ", call)
+            # Enter is withheld while the account screen is drawn: the mode check carries that too.
+            held = "#{||:#{pane_in_mode},%s}" % tmux_pane_keys.ACCOUNT_SCREEN_SHOWN
+            self.assertIn(" copy-mode -q -t '=c:0' ; if-shell -F -t '=c:0' %s " % tmux_pane_keys.tmux_quote(held), call)
+            log.unlink()
+            run("--tmux", str(fake), "-S", str(Path(d) / "s"), "-t", "=c:0", "--", "-l", "text")
+            self.assertIn(" if-shell -F -t '=c:0' '#{pane_in_mode}' ", log.read_text(), "typed text is not held")
             self.assertTrue(call.endswith("""'send-keys -t '"'"'=c:0'"'"' '"'"'Enter'"'"''"""), call)
         self.assertEqual(run("-S", str(Path(d) / "s"), "-t", "=c:0").returncode, 2)
         self.assertEqual(run("-S", str(Path(d) / "s"), "-t", "=c:0", "--timeout", "0.5", "--", "Enter").returncode, 2)
@@ -679,17 +798,20 @@ esac
 
 class OneSender(unittest.TestCase):
     # A send names its pane with -t (or types with -l / -N); `bind ... send-keys -M` and prose do not.
-    CALL = re.compile(r"""send-keys["',]*\s+["']?-[tlN]\b""")
+    # tmux takes `send` and any unique prefix of `send-keys` as the command name.
+    CALL = re.compile(r"""\bsend(?:-k(?:e(?:ys?)?)?)?["',]*\s+["']?-[tlNHK]\b""")
 
     def test_no_other_code_runs_send_keys(self):
         hits = []
-        for root in ("src", "skills", "scripts"):
+        for root in ("src", "skills", "scripts", "packages/ag2-sparrow/ag2_sparrow"):
             for path in (REPO / root).rglob("*"):
-                if path.suffix not in (".sh", ".py", ".ts", ".mjs", ".js") or path == HELPER or "node_modules" in path.parts:
+                if (path.suffix not in (".sh", ".py", ".ts", ".mjs", ".js") or path.name == HELPER.name
+                        or "node_modules" in path.parts):
                     continue
                 for n, line in enumerate(path.read_text(errors="replace").splitlines(), 1):
                     code = line.split("#", 1)[0] if path.suffix in (".sh", ".py") else line.split("//", 1)[0]
-                    if self.CALL.search(code):
+                    # An action handed to the sender's own fenced path (fence_argv) runs there, guarded.
+                    if self.CALL.search(code) and not re.search(r"\b(?:fenced|fence_argv)\(", code):
                         hits.append(f"{path.relative_to(REPO)}:{n}: {line.strip()}")
         self.assertEqual(hits, [], "send keys through src/tmux-pane-keys.sh:\n" + "\n".join(hits))
 
