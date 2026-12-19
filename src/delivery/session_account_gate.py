@@ -293,8 +293,7 @@ def look(read: Callable[[], Optional[Capture]]) -> Tuple[str, Optional[Dialog], 
 
 def answer(read: Callable[[], Optional[Capture]], send: Callable[[Pane, str, str, bool], str],
            account: Account, *, sleep: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.monotonic,
-           settle_s: float = SETTLE_S, wait_s: float = WAIT_S, resume: Optional[Pane] = None,
-           flow: Optional[dict] = None) -> str:
+           settle_s: float = SETTLE_S, wait_s: float = WAIT_S) -> str:
     """Copy the session to `account` and continue, through both screens: every screen read must name
     exactly that account and organisation (`matches`), and the second the same account as drawn as the first. `read()` is (text, Pane) from one capture;
     `send(pane, predicate, key, answer)` sends `key` to that pane only while the tmux server finds
@@ -303,16 +302,15 @@ def answer(read: Callable[[], Optional[Capture]], send: Callable[[Pane, str, str
     UNVERIFIED (no Enter: the selection, or a fence, could not be had) or UNCONFIRMED (a capture could not
     be read or parsed, the pane changed, or the screen did not move on as it must); no further key.
 
-    The second screen names no start account, so an answer that meets it first presses nothing unless
-    `resume` is the pane incarnation whose first screen this flow answered (the caller proves that) and
-    that pane is the one drawing it. `flow`, when given, gets the pane read ("pane") and whether the first
-    screen's Enter was sent ("first_enter")."""
+    Only the uninterrupted flow is automated: this one call reads the first screen and verifies it against
+    `account`, its first Enter is confirmed sent, and within `wait_s` every capture is the same pane
+    incarnation until the second screen it led to is drawn. The second screen names no start account, so
+    one met on its own (read first, or after a first Enter not confirmed sent) gets no key: that
+    confirmation is the owner's."""
     seen, d, origin = look(read)
     if seen != DIALOG:
         return NOT_SHOWN if seen == GONE else UNCONFIRMED
-    if flow is not None:
-        flow.update(pane=origin, first_enter=False)
-    if d.stage == COPY and (resume is None or origin != resume):
+    if d.stage == COPY:
         return UNVERIFIED
     first = None
     while True:
@@ -341,8 +339,6 @@ def answer(read: Callable[[], Optional[Capture]], send: Callable[[Pane, str, str
         sent = send(origin, fence, "Enter", True)
         if sent != "sent":
             return UNVERIFIED if sent == "not-sent" else UNCONFIRMED
-        if flow is not None and d.stage == ACCOUNT:
-            flow["first_enter"] = True
         end = clock() + wait_s
         while True:
             sleep(settle_s)
