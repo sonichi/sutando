@@ -248,6 +248,27 @@ Direct writers, older publishers and volumes without extended attributes retain
 the settling check. To disable hints set `SPARROW_ATOMIC_RESULTS=off` in the
 publisher or reader. No additional Python package or side file is required.
 
+### Verifying the owner at intake
+
+By default Sparrow asks HTTPS brokers for a fresh owner check in each task
+poll. A supported broker can save one `GET /v1/agents` for a single new
+guarded task. The check is bound to that poll, credential, agent, task and
+lease. A missing or unusable check falls back to the usual registry lookup.
+Set `REMOTE_INTAKE_OWNER=off` before startup to disable the request header.
+
+All engines, including Sutando, Spacer, Hermes and OpenClaw, receive the same
+task files as before. No verification data enters the task file. A withheld
+result still requires a fresh owner check and is held if the owners differ.
+
+### When a result precedes its ACK
+
+All engines can finish a task before the broker processes its ordinary
+post-publication ACK. If the broker explicitly reports normal completion,
+Sparrow stops retrying that lease's obsolete ACK. HTTP 409 remains visible
+in gateway timings. The bridge still tracks the result until its own
+delivery completes. Staged tasks and attempt fencing keep their separate
+rules.
+
 ### Measuring gateway time
 
 Set `REMOTE_GATEWAY_TIMINGS=1` in the bridge process environment before startup
@@ -256,7 +277,7 @@ It defaults to off for all engines. Task files and the wire protocol stay unchan
 
 | Stage | What one sample measures |
 | --- | --- |
-| `intake_owner` | One guarded task's fresh owner lookup, including response validation |
+| `intake_owner` | One direct registry lookup for a guarded task, including response validation. Successful poll verifications skip this request |
 | `task_ack` | One request call to acknowledge a task |
 | `result_post` | One request call to submit a result, including silent results |
 | `delivery_read` | One request call to read delivery status |
