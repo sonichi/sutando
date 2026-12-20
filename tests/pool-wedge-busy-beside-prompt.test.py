@@ -195,8 +195,8 @@ bg_ticks = int(getattr(ps, "BACKGROUND_UNDELIVERED_AFTER_S", 3600.0) // ps.SAMPL
 SHELL_ONLY = with_state(no_agents(FIX), "idle")
 check("a seat owing work beside a shell that never ends is carded after BACKGROUND_UNDELIVERED_AFTER_S",
       run([SHELL_ONLY] * (bg_ticks + 3)), [ps.NOTHING] * bg_ticks + [BG_CARD] + [ps.NOTHING] * 2)
-check("control: background work that then ends restarts the idle clock",
-      run([SHELL_ONLY] * 2 + [IDLE_TEXT] * n), [ps.NOTHING] * (2 + ticks) + [ps.CARD_UNDELIVERED] + [ps.NOTHING] * 2)
+check("background work that then ends keeps the episode's clock: carded UNDELIVERED_AFTER_S after it began",
+      run([SHELL_ONLY] * 2 + [IDLE_TEXT] * n), [ps.NOTHING] * ticks + [ps.CARD_UNDELIVERED] + [ps.NOTHING] * (n - ticks + 1))
 # Past the hour a background agent is carded only if its rows have not moved: its clock ticks either way.
 
 

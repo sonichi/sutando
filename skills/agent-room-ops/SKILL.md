@@ -177,6 +177,8 @@ python3 skills/agent-room-ops/room_ops.py say    '!room:hs' 'deploy finished, 3 
 #   -> {"ok":true,"state":"confirmed|unconfirmed","event_id":...}. `confirmed` means an
 #   event id came back. `unconfirmed` is a 200 with no proof: the send probably landed, so do
 #   NOT re-send blindly, but do not drop a fallback/result path on it either.
+#   A refusal is {"ok":false,"state":"not_sent"} only when it came before any network call
+#   (nothing was posted); `failed` is a transport or HTTP error, after which it may have landed.
 #   Use `mention` instead when a specific agent must be triggered; `say` never pings.
 python3 skills/agent-room-ops/room_ops.py say    '!room:hs' $'> the quoted words\n\nis this final?' --extra-content '{"space.ag2.collab.doc.comment": {"anchor": {...}, "v": 1}}'
 #   --extra-content carries a protocol payload on the event beside the body, for a client

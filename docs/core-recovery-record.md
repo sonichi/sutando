@@ -79,6 +79,12 @@ older than 5 minutes, larger than 4 KiB or outside the schema as absent.
 
 An unknown runtime gets `restart_core` and `escape_prompt` only.
 
+A blocked prompt that is Claude Code's "This session belongs to another account" screen (gate
+`session-account`) is never offered `escape_prompt`: Escape on that screen exits the CLI. The
+executor also refuses `escape_prompt`, and a worker's Retry now sends no Escape, while that screen
+shows. Its card's buttons, `continue_account`, `continue_account_always` and `leave_account`, are card-only
+verbs (`CARD_ONLY_ACTIONS`), never published in the record.
+
 ## On the heartbeat
 
 The gateway bridge sends the record as `health.recovery` with the `core_recovery.v1`
@@ -109,6 +115,7 @@ the recovery actions for its state, picked by `recovery_actions.card_controls`:
 | Limit menu (`/rate-limit-options`) | every choice the menu shows, in its own words, but a purchase or a model switch (keystrokes), Refresh options; the core also gets Restart core |
 | Paused by the relaunch hold | Retry now, Switch to <model>, Switch runtime, Refresh options |
 | Other blocked prompt (core) | Refresh options, Restart core |
+| "This session belongs to another account" (core or worker seat) | Copy and continue (the same verified answer the monitor gives, for exactly the account and organisation the card names, `delivery.session_account_gate`), Always for these two accounts (the same, and the owner's consent for that pair kept), Leave it (nothing pressed); never Escape, which exits the CLI on that screen |
 | Crash loop (`core_crash_loop`) | the core: Restart core; a stopped service: none (only an app restart clears it) |
 
 No card offers a purchase or an account change: a step-up id (`buy_credits`, `add_account`,

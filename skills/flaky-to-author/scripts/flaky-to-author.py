@@ -56,6 +56,9 @@ from flaky_key import (CITE_HINT, canonical_run, cite_line, key_extent, key_matc
                        read_key, runs_in, scenarios)
 
 NOTIFY = Path("skills") / "collaboration-intelligence" / "scripts" / "notify_reviewers.py"
+_spec = importlib.util.spec_from_file_location("pr_opener", REPO / NOTIFY.parent / "pr_opener.py")
+OPENER = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(OPENER)
 
 EXIT_GITHUB, EXIT_NO_AUTHOR, EXIT_NO_AGENT, EXIT_DUPLICATE, EXIT_NOT_TRACKER = 1, 3, 4, 5, 6
 _REPO_SLUG = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?/[A-Za-z0-9._-]+$")
@@ -357,38 +360,7 @@ def commit_stand(gh: Callable, repo: str, oid: str) -> str:
         message = _json(gh, ["api", f"repos/{repo}/commits/{oid}"])["commit"]["message"]
     except (GhError, KeyError, TypeError):
         return ""
-    return stand_from_message(message)
-
-
-def stand_from_message(message) -> str:
-    """Read ordinary trailers or agreeing Stand lines in a GitHub squash body."""
-    if not isinstance(message, str):
-        return ""
-    message = message.rstrip().replace("\r\n", "\n")
-    parts = re.split(r"\n[ \t]*\n", message)
-    if len(parts) < 2:
-        return ""
-    footer = [re.fullmatch(r"([A-Za-z0-9-]+):[ \t]*(.*)", line)
-              for line in parts[-1].splitlines()]
-    if not all(footer):
-        return ""
-    # GitHub puts squashed messages before a dashed separator, then its footer;
-    # only that shape admits body Stand lines, not prose in an ordinary commit.
-    squash = len(parts) >= 3 and re.fullmatch(r"-{8,}", parts[-2])
-    if squash and any(m[1].casefold() == "co-authored-by" for m in footer):
-        values = re.findall(r"^Stand:[ \t]*([^\n]*)$", "\n\n".join(parts[:-2]),
-                            re.MULTILINE | re.IGNORECASE)
-        values += [m[2] for m in footer if m[1].casefold() == "stand"]
-    else:
-        values = [m[2] for m in footer if m[1].casefold() == "stand"]
-    stands = set()
-    for value in values:
-        value = value.strip()
-        # The configured trailer is often "Display Label (@agent:server)".
-        # Use only the exact ID, never the untrusted display label.
-        wrapped = re.fullmatch(r".+ \((@[^\s():]+:[^\s()]+)\)", value)
-        stands.add((wrapped[1] if wrapped else value).casefold())
-    return next(iter(stands)) if len(stands) == 1 and "" not in stands else ""
+    return OPENER.stand_from_message(message)
 
 
 def shared_default() -> str:
@@ -409,18 +381,10 @@ def shared_agent(roster: dict, author: str, nr, gh: Callable, repo: str, oid: st
     if (not any(nr.declared(row.get("identity_caveat")) for row in rows)
             or any(row.get("allowlisted") is False or nr.stated_reason(row) for row in rows)):
         return "", "", ""
-    people = {nr.declared(row.get("human")).casefold() for row in rows} - {""}
-    stand = commit_stand(gh, repo, oid).casefold()
+    people = OPENER.people_of(rows, nr)
+    stand = commit_stand(gh, repo, oid)
     if stand:
-        matches = []
-        for key, row in roster.items():
-            human = nr.declared(row.get("human")).casefold()
-            login = nr.roster_login(row)[0].casefold()
-            if not ((human and human in people) or (login == author and not (human and people))):
-                continue
-            fields = (key, row.get("stand"), row.get("stand_label"))
-            if stand in {nr.declared(value).casefold() for value in fields}:
-                matches.append(key)
+        matches = OPENER.match_agent(roster, author, people, stand, nr)
         if len(matches) == 1:
             targets, _ = nr.resolve(matches, roster)
             if targets:
