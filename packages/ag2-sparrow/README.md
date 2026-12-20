@@ -695,13 +695,18 @@ Sparrow rewrites `state/gateway-status.json` every poll. `verify` fails its
 minutes, or dated more than 5 seconds in the future (a timestamp that is not a bounded
 number reads as missing), and `ag2-sparrow-hatch sparrow` runs the same check alone, exiting 10
 when Sparrow is not running and 11 when it is running but not connected. The
-5-minute heartbeat runs it too:
+hook runs it once a minute and on each 5-minute heartbeat:
 
-- Not running: the hook logs `ag2-sparrow-hatch sparrow down`, and the
-  heartbeat wake carries `sparrow_down` and tells the worker to restart it by
-  running `ag2-sparrow-hatch keepalive keepawake` (the path install recorded),
-  which restarts the service `install` set up, or else starts Sparrow with
-  `REMOTE_HEALTH_COMMAND`; a hand-run `ag2-sparrow` would lack it.
+- Not running: the hook restarts it itself. It passes `--restart-if-down` with
+  the absolute `ag2-sparrow-hatch` path install recorded, and the check starts
+  `ag2-sparrow-hatch keepalive keepawake` detached (the same restart the
+  scheduled keepalive runs: the service `install` set up, or else Sparrow with
+  `REMOTE_HEALTH_COMMAND`; a hand-run `ag2-sparrow` would lack it), exits 12
+  and the hook logs `ag2-sparrow-hatch sparrow restarted`. A restart is not
+  started again within 60 seconds. When none could be started (no recorded
+  path, or one started under a minute ago), the hook logs
+  `ag2-sparrow-hatch sparrow down`, and the heartbeat wake carries
+  `sparrow_down` and tells the worker to run that command.
 - Running but not connected: the hook logs `ag2-sparrow-hatch sparrow not
   connected`, and the wake carries `sparrow_not_connected` with Sparrow's error
   and tells the worker to report it to you rather than restart. A rejected
