@@ -59,7 +59,9 @@ class Gh:
         pr = {"author": {"login": self.author}, "body": self.body,
               "commits": {"pageInfo": {"hasNextPage": more, "endCursor": str(start + self.page)},
                           "nodes": [{"commit": {"message": m}} for m in chunk]}}
-        return json.dumps({"data": {"repository": {"isPrivate": self.private, "pullRequest": pr}}})
+        repository = {"pullRequest": pr} if self.private == "absent" else {"isPrivate": self.private,
+                                                                            "pullRequest": pr}
+        return json.dumps({"data": {"repository": repository}})
 
 
 class Run:
@@ -334,8 +336,14 @@ class Edges(unittest.TestCase):
             self.assertEqual(cl.configured_stand(), "Echo Opener")
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
-                self.assertEqual(cl.main(["trailers", "--opener"]), 0)
-        self.assertIn("Opened-By: Echo Opener", out.getvalue())
+                self.assertEqual(cl.main(["trailers", "--opener", "--private-repo"]), 0)
+            self.assertIn("Opened-By: Echo Opener", out.getvalue())
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                self.assertEqual(cl.main(["trailers", "--opener", "--stand"]), 0)
+            self.assertNotIn("Opened-By", out.getvalue())
+            self.assertIn("Stand: Echo Opener", out.getvalue())
+            self.assertIn("private repositories only", err.getvalue())
         with self.assertRaises(ValueError):
             cl.trailers(opener=True)
 
@@ -657,6 +665,18 @@ class LookupReceipt(unittest.TestCase):
         self.assertEqual((rc, entry["state"], entry["event"]), (0, "asked", "$x"))
         self.assertIn("recorded as asked", out)
 
+    def test_the_lookup_reads_the_saved_room_not_the_current_one(self):
+        from unittest import mock
+        d = Path(tempfile.mkdtemp(prefix="pr-opener-room-"))
+        (d / "asked.json").write_text(json.dumps({"o/r#7": self.aged(room="!saved:x", actor="@then:x")}))
+        reads = []
+        def run(argv, **kw):
+            reads.append(argv[3])
+            return mock.Mock(stdout=json.dumps({"ok": True, "messages": [self.post_by("@then:x")]}))
+        with contextlib.redirect_stdout(io.StringIO()), mock.patch.object(po.subprocess, "run", side_effect=run):
+            rc = po.ask_unknown("o/r#7", "!now:x", "m", d / "asked.json", True, lambda a: self.fail("sent"))
+        self.assertEqual((rc, reads), (0, ["!saved:x"]))
+
     def test_a_legacy_record_without_an_actor_is_unknown(self):
         rc, entry, out = self.ledger_after(self.aged(), [self.post_by("@now:x")], acting="@now:x")
         self.assertEqual((rc, entry["state"]), (po.EXIT_NEEDS_PERSON, "unknown"))
@@ -677,8 +697,49 @@ class PublicRepository(unittest.TestCase):
         self.assertIn("opener: UNKNOWN", out)
         self.assertIn("public repository, no private record", out)
         body = r.posts[0][4]
-        self.assertIn("never in the public PR body", body)
+        self.assertIn("reply in this room to claim it", body)
         self.assertNotIn("Opened-By", body)
+
+    def test_a_null_or_missing_visibility_ignores_the_line(self):
+        for private in (None, "absent"):
+            gh = Gh(body="Opened-By: opener", private=private)
+            self.assertIs(po.fetch_pr("o/r", 7, gh)["private"], False)
+            r, rc, out = self.run_main(gh)
+            self.assertEqual(r.notices, [])
+            self.assertIn("opener: UNKNOWN", out)
+
+    def test_a_claim_after_the_ask_tells_the_opener_exactly_once(self):
+        r = Run()
+        gh = Gh(private=False)
+        rc, out = r(gh)
+        self.assertEqual((rc, len(r.posts), r.notices), (0, 1, []))
+        rc, out = r(gh, "--local-owner", "opener")
+        self.assertEqual(rc, 0)
+        self.assertEqual([recipient(c) for c in r.notices], ["opener"])
+        entry = po._read(r.dir / "asked.json")["o/r#7"]
+        self.assertEqual((entry["state"], entry["notified_to"]), ("notified", "opener"))
+        rc, out = r(gh, "--local-owner", "opener")
+        self.assertEqual((rc, len(r.notices), len(r.posts)), (0, 1, 1))
+        self.assertIn("already told", out)
+        rc, out = r(gh)
+        self.assertEqual((rc, len(r.notices), len(r.posts)), (3, 1, 1))
+
+    def test_a_failed_claim_notice_leaves_the_record_for_a_retry(self):
+        r = Run()
+        r(Gh(private=False))
+        d = r.dir
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            rc = po.main(["--repo", "o/r", "--number", "7", "--message", "m", "--local-owner", "opener", "--send"],
+                         gh=Gh(private=False), roster_loader=lambda: ROSTER, run_notice=lambda c: 1, state_dir=d)
+        self.assertEqual(rc, 1)
+        self.assertEqual(po._read(d / "asked.json")["o/r#7"]["state"], "asked")
+
+    def test_without_a_record_a_resolved_notice_is_sent_unrecorded(self):
+        r = Run()
+        r(Gh(private=False), "--local-owner", "opener")
+        r(Gh(private=False), "--local-owner", "opener")
+        self.assertEqual(len(r.notices), 2)
+        self.assertFalse((r.dir / "asked.json").exists() and po._read(r.dir / "asked.json"))
 
     def test_a_missing_visibility_counts_as_public(self):
         pr = {"author": "shared", "body": "Opened-By: opener", "messages": []}

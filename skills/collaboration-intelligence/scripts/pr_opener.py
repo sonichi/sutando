@@ -36,6 +36,12 @@ no idempotency id, so the attempt is recorded (`attempting`) before the send, th
 again. Only a refusal room_ops proves came before any network call (`state: not_sent`), or a
 room_ops that never started, is cleared for a retry.
 
+Claiming: on a public repository the ask says to reply in the room. A room reply is not proof of
+who opened a PR, so nothing here reads replies: the sender's agent or person judges the claim and
+re-runs with --local-owner <roster key> --message ... --send. When the PR has a record here, that
+run tells the opener once and records `notified`; a later run sends nothing. With no record a
+resolved notice is sent as before, unrecorded.
+
 An `attempting` record means the send was cut off before its outcome was written; it is never
 sent again. Younger than PR_OPENER_LOOKUP_AFTER_HOURS (manifest config, default 24) it counts as
 asked. Older, the room's latest messages are read once for the earlier post: it counts only
@@ -79,6 +85,7 @@ ROOM_OPS = _REPO / "skills" / "agent-room-ops" / "room_ops.py"
 REPO_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?/[A-Za-z0-9._-]+$")
 OPENER_RE = re.compile(r"Opened-By:[ \t]*(\S.*?)[ \t]*", re.IGNORECASE)
 NOT_SENT, CONFIRMED, UNCONFIRMED, UNKNOWN = "not_sent", "confirmed", "unconfirmed", "unknown"
+NOTIFIED = "notified"
 CONFLICT = "the PR's Opened-By line and the sender's own ownership record name different agents"
 QUERY = ("query($owner:String!,$name:String!,$number:Int!,$after:String){repository(owner:$owner,"
          "name:$name){isPrivate pullRequest(number:$number){author{login} body commits(first:100,after:$after){"
@@ -389,6 +396,8 @@ def _lookup(room: str, digest: str, since: str, actor: str) -> "tuple[str, str]"
 
 def _settled(prior: dict) -> str:
     state = prior.get("state")
+    if state == NOTIFIED:
+        return f"the opener ({prior.get('notified_to', '?')}) was already told; nothing sent"
     if state == UNCONFIRMED:
         return f"an earlier ask at {prior.get('at', '?')} was sent but never confirmed; not sent again"
     if state == UNKNOWN:
@@ -465,6 +474,30 @@ def ask_unknown(pr_key: str, room: str, body: str, path: Path, send: bool, post:
         return EXIT_NEEDS_PERSON
 
 
+def notify_once(pr_key: str, key: str, cmd: list, path: Path, run: Callable) -> int:
+    """Tell a resolved opener; once only when the PR has a record here (a claim after the ask)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path.with_suffix(".lock"), "a") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        data = _read(path)
+        prior = data.get(pr_key) if data else None
+        if not isinstance(prior, dict):
+            return run(cmd)
+        if prior.get("state") == NOTIFIED:
+            print(_settled(prior))
+            return 0
+        data[pr_key] = dict(prior, state=NOTIFIED, notified_to=key, notified_at=_now())
+        _save(path, data)
+        rc = run(cmd)
+        if rc != 0:
+            data[pr_key] = prior
+            _save(path, data)
+            print(f"notice to {key} failed (exit {rc}); record left as it was", file=sys.stderr)
+            return rc
+        print(f"told {key}; recorded, not told again")
+        return 0
+
+
 def _post(argv: list) -> "tuple[str, str]":
     """(confirmed, event id), (unconfirmed, why), (not_sent, why) when room_ops proves nothing was
     posted, else (unknown, why)."""
@@ -533,15 +566,16 @@ def main(argv=None, gh: Callable = run_gh, roster_loader: Optional[Callable] = N
         if not a.send:
             print("notice: " + shlex.join(cmd + ["--send"]))
             return 0
-        return (run_notice or (lambda c: subprocess.run(c).returncode))(cmd + ["--send"])
+        return notify_once(f"{a.repo.lower()}#{a.number}", key, cmd + ["--send"], ledger_path(state_dir),
+                           run_notice or (lambda c: subprocess.run(c).returncode))
     print(f"opener: UNKNOWN — {rule}. Not sent to any agent in its place.")
     if not (a.message and a.room):
         return EXIT_UNKNOWN
     why = ("its Opened-By line and the sender's ownership record name different agents, so neither was told"
            if rule == CONFLICT else "the GitHub login is shared and the PR names no single opener")
-    claim = ("making the PR body's `Opened-By: <your agent>` line name you" if pr.get("private") is True
-             else "recording it in your own ownership record for this PR (never in the public PR body)")
-    body = f"{a.message}\nThe agent that opened {url} is unknown: {why}. Whoever opened it, claim it by {claim}."
+    claim = ("claim it by making the PR body's `Opened-By: <your agent>` line name you"
+             if pr.get("private") is True else "reply in this room to claim it (never in the public PR body)")
+    body = f"{a.message}\nThe agent that opened {url} is unknown: {why}. Whoever opened it, {claim}."
     hint = "" if rule == CONFLICT else commits_hint(pr, roster, nr)
     if hint:
         body += f" (The commits name {hint}; that is who wrote them, not necessarily who opened the PR.)"

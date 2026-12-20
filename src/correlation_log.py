@@ -24,7 +24,8 @@ so a failed or partial write returns None (said once on stderr) and leaves the f
 
     python3 src/correlation_log.py mint
     python3 src/correlation_log.py trailers --task <task id> [--run <run id>] [--interaction <id>]
-        [--stand] [--opener]   (this clone's configured Stand; --opener adds the PR-body `Opened-By:` line)
+        [--stand] [--opener --private-repo]   (this clone's configured Stand; --opener adds the PR-body
+        `Opened-By:` line, only with --private-repo: never in a public repository's PR)
 """
 from __future__ import annotations
 
@@ -245,15 +246,21 @@ def main(argv=None) -> int:
     t.add_argument("--interaction")
     t.add_argument("--stand", action="store_true", help="add this clone's `Stand:` trailer")
     t.add_argument("--opener", action="store_true",
-                   help="add `Opened-By:`, the PR-body line naming the agent that opened the PR "
-                        "(private repositories only; never in a public PR)")
+                   help="add `Opened-By:`, the PR-body line naming the agent that opened the PR; "
+                        "printed only with --private-repo")
+    t.add_argument("--private-repo", action="store_true",
+                   help="the PR is in a private repository; without it --opener prints no line")
     a = ap.parse_args(argv)
     if a.cmd == "mint":
         print(mint_interaction_id())
         return 0
+    opener = a.opener and a.private_repo
+    if a.opener and not opener:
+        print("correlation_log: no Opened-By line: opener lines are for private repositories only "
+              "(pass --private-repo)", file=sys.stderr)
     try:
-        stand = configured_stand() if a.stand or a.opener else None
-        print(trailers(a.task, a.run, a.interaction, stand, a.opener))
+        stand = configured_stand() if a.stand or opener else None
+        print(trailers(a.task, a.run, a.interaction, stand, opener))
     except ValueError as e:
         print(f"correlation_log: {e}", file=sys.stderr)
         return 2
