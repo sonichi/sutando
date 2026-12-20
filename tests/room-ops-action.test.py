@@ -508,6 +508,18 @@ class NamedActions(Base):
         self.server.calls.clear()
         self.assert_nothing_sent(self.named("operation", "not an id"))
 
+    def test_one_room_skill_transfer_reuses_the_delegation_under_the_same_gate(self):
+        session = action.Session()
+        for _ in range(35):
+            reply = self.run_action("read", "room.skills.shared.fetch", session=session)
+            self.assertTrue(reply["ok"], reply)
+        self.assertEqual(sum(c["url"] == MINT for c in self.server.calls), 1)
+        self.assertEqual(len(self.server.sent("room.action.read")), 35)
+        self.assertNotIn(MINTED, json.dumps(reply))
+        self.assertFalse(self.run_action("read", "room.skills.shared.fetch", session=session,
+                                         worker=OTHER_W)["ok"])
+        self.assertEqual(len(self.server.sent("room.action.read")), 35)
+
     def test_describe_works_for_each_named_action(self):
         for name in action.NAMED:
             self.server.calls.clear()
@@ -544,7 +556,13 @@ class NamedActions(Base):
         self.assertEqual(json.loads(out.getvalue())["action"]["named_actions"],
                          {"room.media.upload": "execute",
                           "room.message.redact": "execute", "room.question.answer": "execute",
-                          "room.question.ask": "execute", "room.question.inspect": "read"})
+                          "room.question.ask": "execute", "room.question.inspect": "read",
+                          "room.skills.shared.list": "read", "room.skills.shared.fetch": "read",
+                          "room.skills.package.stage": "execute", "room.skills.publish": "execute",
+                          "room.skills.install": "execute", "room.skills.install.confirm": "execute",
+                          "room.skills.collaboration.read": "read", "room.skills.roles.set": "execute",
+                          "room.skills.contribute": "execute", "room.skills.fork": "execute",
+                          "room.skills.contributions.review": "execute"})
 
 
 if __name__ == "__main__":
