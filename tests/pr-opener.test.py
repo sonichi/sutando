@@ -179,5 +179,70 @@ class Trailers(unittest.TestCase):
         self.assertEqual(po.stand_from_message("Subject\n\n" + text), "echo opener")
 
 
+class Edges(unittest.TestCase):
+    def quiet(self, argv, **kw):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = po.main(argv, roster_loader=lambda: ROSTER, **kw)
+        return rc, out.getvalue() + err.getvalue()
+
+    def test_bad_input_and_unreadable_github(self):
+        self.assertEqual(self.quiet(["--repo", "nope", "--number", "7"], gh=Gh())[0], 2)
+        def down(args):
+            raise LookupError("down")
+        self.assertEqual(self.quiet(["--repo", "o/r", "--number", "7"], gh=down)[0], 1)
+        self.assertEqual(self.quiet(["--repo", "o/r", "--number", "7"], gh=lambda a: "not json")[0], 1)
+
+    def test_resolution_alone_and_the_planned_notice(self):
+        rc, out = self.quiet(["--repo", "o/r", "--number", "7"], gh=Gh(body="Opened-By: opener"))
+        self.assertEqual(rc, 0)
+        rc, out = self.quiet(["--repo", "o/r", "--number", "7", "--message", "ready"], gh=Gh(body="Opened-By: opener"))
+        self.assertIn("notice: ", out)
+        self.assertIn("--kind notice", out)
+
+    def test_unknown_without_a_room_sends_nothing(self):
+        rc, out = self.quiet(["--repo", "o/r", "--number", "7", "--message", "ready", "--send"], gh=Gh(),
+                             post=lambda a: self.fail("posted"))
+        self.assertEqual(rc, 3)
+
+    def test_an_empty_login_matches_nobody(self):
+        self.assertEqual(po.match_agent(ROSTER, "", set(), "opener", None), [])
+
+    def test_gh_and_post_wrappers(self):
+        from unittest import mock
+        done = mock.Mock(returncode=0, stdout="x", stderr="")
+        with mock.patch.object(po.subprocess, "run", return_value=done):
+            self.assertEqual(po.run_gh(["api"]), "x")
+        with mock.patch.object(po.subprocess, "run", return_value=mock.Mock(returncode=1, stdout="", stderr="no")):
+            with self.assertRaises(LookupError):
+                po.run_gh(["api"])
+        for stdout, ok in (('{"ok": true, "event_id": "$e"}', True), ('{"ok": false, "reason": "r"}', False),
+                           ("[]", False), ("bad", False)):
+            with mock.patch.object(po.subprocess, "run", return_value=mock.Mock(stdout=stdout)):
+                self.assertEqual(po._post(["x"])[0], ok)
+
+    def test_the_ledger_lives_in_the_workspace(self):
+        import sys
+        from unittest import mock
+        fake = type(sys)("workspace_default")
+        fake.resolve_workspace = lambda: "/ws"
+        with mock.patch.dict(sys.modules, {"workspace_default": fake}):
+            self.assertEqual(po.ledger_path(), Path("/ws/state/pr-opener/asked.json"))
+
+    def test_correlation_log_cli_reads_the_configured_stand(self):
+        from unittest import mock
+        spec = importlib.util.spec_from_file_location("correlation_log", REPO / "src" / "correlation_log.py")
+        cl = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cl)
+        with mock.patch.object(cl.subprocess, "run", return_value=mock.Mock(stdout="Echo Opener\n")):
+            self.assertEqual(cl.configured_stand(), "Echo Opener")
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                self.assertEqual(cl.main(["trailers", "--opener"]), 0)
+        self.assertIn("Opened-By: Echo Opener", out.getvalue())
+        with self.assertRaises(ValueError):
+            cl.trailers(opener=True)
+
+
 if __name__ == "__main__":
     unittest.main()
