@@ -29,7 +29,9 @@ unknown and asking the opener to claim the PR, plus the hint above when there is
 posts it once per PR per workspace, recorded in <workspace>/state/pr-opener/asked.json; a record
 that cannot be read sends nothing for any PR and is kept as asked.json.corrupt. The room post has no idempotency id, so the attempt is
 recorded before the send: a pass that finds an attempt whose outcome was never recorded treats it
-as asked and sends nothing. Only a send the room refused outright is cleared for a retry.
+as asked and sends nothing. Only a refusal room_ops proves came before any network call
+(`state: not_sent`), or a room_ops that never started, is cleared for a retry; a timeout, an
+HTTP or transport error, or an unreadable answer keeps the record.
 
 Exit: 0 resolved, or the unknown-opener post was made (or planned); 1 GitHub or the send failed;
 2 bad input; 3 unknown and nothing sent (already asked, or no --message/--room).
@@ -55,6 +57,7 @@ NOTIFY = _HERE / "notify_reviewers.py"
 ROOM_OPS = _REPO / "skills" / "agent-room-ops" / "room_ops.py"
 REPO_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?/[A-Za-z0-9._-]+$")
 OPENER_RE = re.compile(r"Opened-By:[ \t]*(\S.*?)[ \t]*", re.IGNORECASE)
+NOT_SENT = "not_sent"
 CONFLICT = "the PR's Opened-By line and the sender's own ownership record name different agents"
 QUERY = ("query($owner:String!,$name:String!,$number:Int!,$after:String){repository(owner:$owner,"
          "name:$name){pullRequest(number:$number){author{login} body commits(first:100,after:$after){"
@@ -301,22 +304,24 @@ def ask_unknown(pr_key: str, room: str, body: str, path: Path, send: bool, post:
 
 
 def _post(argv: list) -> "tuple[Optional[bool], str]":
-    """(True, event) sent; (False, why) refused or never started; (None, why) outcome unknown."""
+    """(True, event) posted; (False, why) only when room_ops proves nothing was posted; else (None, why)."""
     try:
         p = subprocess.run(argv, capture_output=True, text=True, timeout=60)
     except OSError as e:
-        return False, str(e)[:200]
+        return False, f"room_ops did not start: {str(e)[:150]}"
     except subprocess.TimeoutExpired:
         return None, "room post timed out"
     try:
         payload = json.loads(p.stdout)
     except ValueError:
         return None, "unparseable room_ops output"
-    if isinstance(payload, dict) and payload.get("ok"):
+    if not isinstance(payload, dict):
+        return None, "room_ops gave no outcome"
+    if payload.get("ok"):
         return True, f"event {str(payload.get('event_id') or '')[:24]}"
-    if isinstance(payload, dict) and payload.get("reason"):
-        return False, str(payload["reason"])[:200]
-    return None, "room_ops gave no outcome"
+    why = str(payload.get("reason") or "no reason")[:200]
+    # Only `not_sent` is a refusal before any network call; an HTTP or transport error may have posted.
+    return (False, why) if payload.get("state") == NOT_SENT else (None, why)
 
 
 def notice_command(key: str, repo: str, message: str) -> list:
@@ -369,7 +374,7 @@ def main(argv=None, gh: Callable = run_gh, roster_loader: Optional[Callable] = N
            if rule == CONFLICT else "the GitHub login is shared and the PR names no single opener")
     body = (f"{a.message}\nThe agent that opened {url} is unknown: {why}. Whoever opened it, claim it by "
             "making the PR body's `Opened-By: <your agent>` line name you.")
-    hint = commits_hint(pr, roster, nr)
+    hint = "" if rule == CONFLICT else commits_hint(pr, roster, nr)
     if hint:
         body += f" (The commits name {hint}; that is who wrote them, not necessarily who opened the PR.)"
     return ask_unknown(f"{a.repo.lower()}#{a.number}", a.room, body, ledger_path(state_dir), a.send, post)

@@ -204,6 +204,28 @@ class Unknown(unittest.TestCase):
         self.assertEqual(rc, 3)
         self.assertIn("treated as asked", out.getvalue())
 
+    def test_a_reason_after_the_network_keeps_the_record(self):
+        from unittest import mock
+        r = Run()
+        argv = ["--repo", "o/r", "--number", "7", "--message", "m", "--room", "!r:x", "--send"]
+        failed = mock.Mock(stdout='{"ok": false, "state": "failed", "reason": "HTTP 403"}')
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            with mock.patch.object(po.subprocess, "run", return_value=failed):
+                self.assertEqual(po.main(argv, gh=Gh(), roster_loader=lambda: ROSTER, state_dir=r.dir), 1)
+            self.assertEqual(po._read(r.dir / "asked.json")["o/r#7"]["state"], "attempting")
+            with mock.patch.object(po.subprocess, "run", side_effect=AssertionError("re-sent")):
+                self.assertEqual(po.main(argv, gh=Gh(), roster_loader=lambda: ROSTER, state_dir=r.dir), 3)
+
+    def test_a_not_sent_refusal_clears_the_record(self):
+        from unittest import mock
+        r = Run()
+        argv = ["--repo", "o/r", "--number", "7", "--message", "m", "--room", "!r:x", "--send"]
+        refused = mock.Mock(stdout='{"ok": false, "state": "not_sent", "reason": "client gate denied"}')
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            with mock.patch.object(po.subprocess, "run", return_value=refused):
+                self.assertEqual(po.main(argv, gh=Gh(), roster_loader=lambda: ROSTER, state_dir=r.dir), 1)
+        self.assertEqual(po._read(r.dir / "asked.json"), {})
+
     def test_a_failed_post_is_not_recorded(self):
         r = Run()
         out = io.StringIO()
@@ -275,7 +297,13 @@ class Edges(unittest.TestCase):
         with mock.patch.object(po.subprocess, "run", return_value=mock.Mock(returncode=1, stdout="", stderr="no")):
             with self.assertRaises(LookupError):
                 po.run_gh(["api"])
-        for stdout, ok in (('{"ok": true, "event_id": "$e"}', True), ('{"ok": false, "reason": "r"}', False),
+        for stdout, ok in (('{"ok": true, "event_id": "$e"}', True),
+                           ('{"ok": true, "state": "unconfirmed"}', True),
+                           ('{"ok": false, "state": "not_sent", "reason": "message required"}', False),
+                           ('{"ok": false, "state": "failed", "reason": "HTTP 403"}', None),
+                           ('{"ok": false, "state": "failed", "reason": "HTTP 502"}', None),
+                           ('{"ok": false, "state": "failed", "reason": "network error: timed out"}', None),
+                           ('{"ok": false, "reason": "a reason with no state"}', None),
                            ("[]", None), ("bad", None)):
             with mock.patch.object(po.subprocess, "run", return_value=mock.Mock(stdout=stdout)):
                 self.assertEqual(po._post(["x"])[0], ok)
@@ -335,6 +363,12 @@ class BodyAndRecord(unittest.TestCase):
         self.assertIn("name different agents, so neither was told", body)
         for name in ("@", "Echo Opener", "Echo Worker", "worker"):
             self.assertNotIn(name, body)
+
+    def test_a_conflict_carries_no_commit_hint(self):
+        r = Run()
+        r(Gh(body="Opened-By: opener", messages=[commit("Echo Opener")] * 3), "--local-owner", "worker")
+        self.assertIn("name different agents", r.posts[0][4])
+        self.assertNotIn("commits name", r.posts[0][4])
 
     def test_each_alone_names_the_opener(self):
         r = Run()
