@@ -45,10 +45,14 @@ timestamp the first three suffice and the output says so). Found, it is recorded
 not found or not readable, it is recorded as `unknown` and reported once as needing a person
 (exit 5). A miss in recent history is not proof the post never landed.
 
-Exit: 0 resolved, or the unknown-opener post was made (or planned, or found by the look-up);
-1 GitHub or the send failed or its outcome is unknown; 2 bad input; 3 unknown and nothing sent
-(already asked, or no --message/--room); 4 sent but unconfirmed (no event id); 5 an earlier
-attempt's outcome cannot be established and needs a person.
+Exit codes:
+  0  resolved; or the unknown-opener ask was posted, planned, or found by the look-up
+  1  GitHub could not answer, or the post was refused before sending (nothing sent)
+  2  bad input
+  3  opener unknown and nothing sent (already asked, or no --message/--room)
+  4  posted but unconfirmed (no event id); recorded, never sent again
+  5  outcome unknown (this send, or an aged attempt the look-up could not confirm); it may have
+     been posted, so it is recorded, never sent again, and needs a person
 """
 from __future__ import annotations
 
@@ -57,6 +61,7 @@ import datetime
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import shlex
@@ -79,9 +84,11 @@ QUERY = ("query($owner:String!,$name:String!,$number:Int!,$after:String){reposit
          "pageInfo{hasNextPage endCursor} nodes{commit{message}}}}}}")
 MAX_PAGES = 30
 EXIT_GITHUB, EXIT_INPUT, EXIT_UNKNOWN, EXIT_UNCONFIRMED, EXIT_NEEDS_PERSON = 1, 2, 3, 4, 5
+EXIT_CODES = __doc__[__doc__.index("Exit codes:"):]
 MANIFEST = _HERE.parent / "manifest.json"
 LOOKUP_AFTER_KEY = "PR_OPENER_LOOKUP_AFTER_HOURS"
 DEFAULT_LOOKUP_AFTER_HOURS = 24.0
+MIN_LOOKUP_AFTER_HOURS = 1.0
 LOOKUP_LIMIT = 100
 CLOCK_TOLERANCE_SEC = 120
 
@@ -286,12 +293,16 @@ def _now() -> str:
 def lookup_after_hours(environ=None) -> float:
     sys.path.insert(0, str(_REPO / "src"))
     import skill_config
+    raw = skill_config.config_value(LOOKUP_AFTER_KEY, MANIFEST, environ=environ)
     try:
-        hours = float(skill_config.config_value(LOOKUP_AFTER_KEY, MANIFEST, environ=environ)
-                      or DEFAULT_LOOKUP_AFTER_HOURS)
+        hours = float(raw or DEFAULT_LOOKUP_AFTER_HOURS)
     except ValueError:
-        hours = DEFAULT_LOOKUP_AFTER_HOURS
-    return max(hours, 0.0)
+        hours = math.nan
+    if not (math.isfinite(hours) and hours >= MIN_LOOKUP_AFTER_HOURS):
+        print(f"{LOOKUP_AFTER_KEY}={raw!r} is not a finite number of hours >= {MIN_LOOKUP_AFTER_HOURS:g}; "
+              f"using {DEFAULT_LOOKUP_AFTER_HOURS:g}", file=sys.stderr)
+        return DEFAULT_LOOKUP_AFTER_HOURS
+    return hours
 
 
 def _age_hours(at) -> Optional[float]:
@@ -453,8 +464,8 @@ def ask_unknown(pr_key: str, room: str, body: str, path: Path, send: bool, post:
             return EXIT_UNCONFIRMED
         data[pr_key] = dict(entry, state=UNKNOWN, reason=detail)
         _save(path, data)
-        print(f"post outcome unknown: {detail}; recorded, not sent again", file=sys.stderr)
-        return EXIT_GITHUB
+        print(f"outcome unknown — needs a person: {detail}; recorded, never sent again", file=sys.stderr)
+        return EXIT_NEEDS_PERSON
 
 
 def _post(argv: list) -> "tuple[str, str]":
@@ -496,7 +507,8 @@ def load_notify():
 def main(argv=None, gh: Callable = run_gh, roster_loader: Optional[Callable] = None,
          post: Callable = _post, run_notice: Optional[Callable] = None,
          state_dir: Optional[Path] = None, lookup: Optional[Callable] = None) -> int:
-    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0], epilog=EXIT_CODES,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--repo", required=True)
     ap.add_argument("--number", type=int, required=True)
     ap.add_argument("--local-owner", default="", help="roster key from the sender's own ownership record")

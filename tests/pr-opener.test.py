@@ -200,7 +200,7 @@ class Unknown(unittest.TestCase):
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
             rc = po.main(argv, gh=Gh(), roster_loader=lambda: ROSTER, post=lambda a: ("unknown", "timed out"),
                          state_dir=r.dir)
-            self.assertEqual(rc, 1)
+            self.assertEqual(rc, po.EXIT_NEEDS_PERSON)
             self.assertEqual(po._read(r.dir / "asked.json")["o/r#7"]["state"], "unknown")
             rc = po.main(argv, gh=Gh(), roster_loader=lambda: ROSTER,
                          post=lambda a: self.fail("re-sent after an uncertain attempt"), state_dir=r.dir)
@@ -214,7 +214,8 @@ class Unknown(unittest.TestCase):
         failed = mock.Mock(stdout='{"ok": false, "state": "failed", "reason": "HTTP 403"}')
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             with mock.patch.object(po.subprocess, "run", return_value=failed):
-                self.assertEqual(po.main(argv, gh=Gh(), roster_loader=lambda: ROSTER, state_dir=r.dir), 1)
+                self.assertEqual(po.main(argv, gh=Gh(), roster_loader=lambda: ROSTER, state_dir=r.dir),
+                                 po.EXIT_NEEDS_PERSON)
             self.assertEqual(po._read(r.dir / "asked.json")["o/r#7"]["state"], "unknown")
             with mock.patch.object(po.subprocess, "run", side_effect=AssertionError("re-sent")):
                 self.assertEqual(po.main(argv, gh=Gh(), roster_loader=lambda: ROSTER, state_dir=r.dir), 3)
@@ -540,7 +541,12 @@ class Receipts(unittest.TestCase):
     def test_the_bound_comes_from_the_manifest_config(self):
         self.assertEqual(po.lookup_after_hours({}), 24.0)
         self.assertEqual(po.lookup_after_hours({"PR_OPENER_LOOKUP_AFTER_HOURS": "2"}), 2.0)
-        self.assertEqual(po.lookup_after_hours({"PR_OPENER_LOOKUP_AFTER_HOURS": "soon"}), 24.0)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            for bad in ("soon", "nan", "NaN", "inf", "-inf", "-3", "0", "0.5"):
+                self.assertEqual(po.lookup_after_hours({"PR_OPENER_LOOKUP_AFTER_HOURS": bad}), 24.0, bad)
+        self.assertEqual(err.getvalue().count("using 24"), 8)
+        self.assertEqual(po.lookup_after_hours({"PR_OPENER_LOOKUP_AFTER_HOURS": "1"}), 1.0)
         self.assertEqual(json.loads(po.MANIFEST.read_text())["config"]["PR_OPENER_LOOKUP_AFTER_HOURS"], "24")
 
     def test_lookup_reads_the_room(self):
@@ -660,6 +666,29 @@ class PublicRepository(unittest.TestCase):
     def test_visibility_is_read_from_github(self):
         self.assertIs(po.fetch_pr("o/r", 7, Gh(private=False))["private"], False)
         self.assertIs(po.fetch_pr("o/r", 7, Gh())["private"], True)
+
+
+class ExitCodes(unittest.TestCase):
+    """Refused-before-sending and outcome-unknown never share an exit code; --help lists them all."""
+
+    def test_refused_and_unknown_are_distinct(self):
+        codes = {}
+        for state in ("not_sent", "unknown", "unconfirmed", "confirmed"):
+            d = Path(tempfile.mkdtemp(prefix="pr-opener-exit-"))
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                codes[state] = po.ask_unknown("o/r#7", "!r:x", "m", d / "asked.json", True,
+                                              lambda a, s=state: (s, "$e"))
+        self.assertEqual(codes, {"not_sent": po.EXIT_GITHUB, "unknown": po.EXIT_NEEDS_PERSON,
+                                 "unconfirmed": po.EXIT_UNCONFIRMED, "confirmed": 0})
+        self.assertEqual(len({po.EXIT_GITHUB, po.EXIT_INPUT, po.EXIT_UNKNOWN, po.EXIT_UNCONFIRMED,
+                              po.EXIT_NEEDS_PERSON, 0}), 6)
+
+    def test_help_lists_every_exit_code(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit):
+            po.main(["--help"])
+        for code in range(6):
+            self.assertRegex(out.getvalue(), rf"(?m)^  {code}  ")
 
 
 if __name__ == "__main__":
