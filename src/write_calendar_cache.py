@@ -60,6 +60,21 @@ def cache_path() -> Path:
     return resolve_workspace() / "state" / "calendar-today.json"
 
 
+#: Today's positive "Google Calendar is not connected" (from the connector), kept apart from
+#: the cache so a disconnected host is never mistaken for one that has a calendar.
+DISCONNECTED_FILE = "calendar-disconnected.json"
+
+
+def write_disconnected(state_dir: Path | None = None, today: str | None = None) -> Path:
+    """Record that the connector reported Google Calendar not connected today."""
+    path = (state_dir or cache_path().parent) / DISCONNECTED_FILE
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps({"date": today or datetime.now().strftime("%Y-%m-%d")}) + "\n")
+    os.replace(tmp, path)
+    return path
+
+
 def _display_str(value: object, field: str) -> str:
     """Return `value` as a display string, or raise TypeError if it isn't one.
 
@@ -131,6 +146,7 @@ def write_cache(events: list[dict], path: Path | None = None,
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(json.dumps(payload, indent=2) + "\n")
     os.replace(tmp, path)  # atomic — a concurrent briefing read never sees a partial file
+    (path.parent / DISCONNECTED_FILE).unlink(missing_ok=True)  # a real read supersedes it
     return path
 
 
@@ -289,7 +305,14 @@ def main(argv: list[str] | None = None) -> int:
     src.add_argument("--empty", action="store_true", help="Record a verified-empty day (no events).")
     src.add_argument("--from-gws", action="store_true",
                      help="Pull today's events from the `gws` CLI across every selected calendar.")
+    src.add_argument("--disconnected", action="store_true",
+                     help="Record that the connector reported Google Calendar not connected today.")
     args = ap.parse_args(argv)
+
+    if args.disconnected:
+        path = write_disconnected()
+        print(f"write_calendar_cache: recorded Google Calendar not connected → {path}")
+        return 0
 
     if args.empty:
         events: list = []

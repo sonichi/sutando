@@ -170,8 +170,11 @@ class TestGoogleSourceGate(unittest.TestCase):
         self.assertIsNone(events)
 
     def test_no_env_reports_no_source_not_local(self):
-        """Without the env the local Calendar.app is NOT read (it prompts): None
-        plus the note that names the fix. osascript must not be consulted."""
+        """Without the env the local Calendar.app is NOT read (it prompts): None, and
+        the connect note only when the connector said disconnected. No osascript."""
+        import json, datetime as _dt
+        (self.mod.STATE_DIR / "calendar-disconnected.json").write_text(
+            json.dumps({"date": _dt.datetime.now().strftime("%Y-%m-%d")}))
         def boom(*a, **k):
             raise AssertionError("Local Calendar.app read without the macos opt-in")
 

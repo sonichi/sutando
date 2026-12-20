@@ -320,21 +320,30 @@ def get_calendar_events() -> list[dict] | None:
             "  calendar: google source expected but cache missing/stale — reporting unread",
             file=sys.stderr,
         )
+        if _google_reported_disconnected():
+            CALENDAR_UNREAD_NOTE = NO_CALENDAR_SOURCE_NOTE
         return None
     if _native_pim_opted_in():
         return _read_local_calendar()
-    if _google_cache_configured():
-        # A cache from an earlier day: Google is connected, today's fill was skipped.
-        print("  calendar: Google cache present but not for today — reporting unread",
-              file=sys.stderr)
-        return None
-    CALENDAR_UNREAD_NOTE = NO_CALENDAR_SOURCE_NOTE
+    # No cache is not proof of no connector: only the connector's own answer is.
+    if _google_reported_disconnected():
+        CALENDAR_UNREAD_NOTE = NO_CALENDAR_SOURCE_NOTE
     print(
-        "  calendar: no source — no Google cache for today, and the local Calendar.app "
-        "is opt-in (MORNING_BRIEFING_CALENDAR_SOURCE=macos); reporting unread",
+        "  calendar: no Google cache for today and the local Calendar.app is opt-in "
+        "(MORNING_BRIEFING_CALENDAR_SOURCE=macos); "
+        f"connector reported disconnected: {CALENDAR_UNREAD_NOTE is not None}; reporting unread",
         file=sys.stderr,
     )
     return None
+
+
+def _google_reported_disconnected() -> bool:
+    """True when Step 0 recorded, today, that the connector says Google Calendar is not connected."""
+    try:
+        data = json.loads((STATE_DIR / "calendar-disconnected.json").read_text())
+    except (OSError, ValueError):
+        return False
+    return isinstance(data, dict) and data.get("date") == datetime.now().strftime("%Y-%m-%d")
 
 
 _CALENDAR_SCRIPT = '''
@@ -756,6 +765,15 @@ def _health_name(issue: str) -> str:
     return issue.split(":", 1)[0].strip()
 
 
+# What only an operator can act on: a config assignment, an exception name, a URL, an HTTP status.
+_OPERATOR_ONLY = re.compile(r"[A-Z_]{6,}=|\b\w*(?:Error|Exception)\b|\b(?:https?|wss?)://|\(\s*\d{3}\s*\)")
+
+
+def _health_for_owner(issue: str) -> str:
+    """The item as the owner reads it: "name: detail", or the name alone when the detail is operator-only."""
+    return _health_name(issue) if _OPERATOR_ONLY.search(issue) else issue
+
+
 def synthesize(weather, events, reminders, discord_msgs, pending_qs, health_issues,
                *, weather_location_known=True) -> str:
     now = datetime.now()
@@ -815,8 +833,8 @@ def synthesize(weather, events, reminders, discord_msgs, pending_qs, health_issu
     if discord_msgs:
         parts.append(f"Overnight: {len(discord_msgs)} Discord message{'s' if len(discord_msgs) > 1 else ''}.")
 
-    # Health issues: the phone rows become one plain line; the rest are named, never
-    # quoted — a detail can carry paths, URLs or commands (it stays in the log).
+    # Health issues: the phone rows become one plain line; a detail meant for an operator
+    # is dropped to the check's name (the full item stays in the log).
     if health_issues:
         phone = [i for i in health_issues if _health_name(i) in PHONE_HEALTH_ITEMS]
         other = [i for i in health_issues if _health_name(i) not in PHONE_HEALTH_ITEMS]
@@ -824,7 +842,7 @@ def synthesize(weather, events, reminders, discord_msgs, pending_qs, health_issu
             parts.append(PHONE_DOWN_NOTE)
         n_health = len(other)
         if other:
-            shown = [_health_name(i) for i in other[:2]]
+            shown = [_health_for_owner(i) for i in other[:2]]
             # Lead with the count and name the remainder, as the health-check
             # notifiers already do — two of nine must not read as two of two.
             more = f" (+{n_health - len(shown)} more)" if n_health > len(shown) else ""

@@ -19,6 +19,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
 
@@ -77,6 +78,12 @@ class TheBriefingSpeaksToTheOwnerNotTheOperator(unittest.TestCase):
             m = pattern.search(text)
             self.assertIsNone(m, f"briefing shows the owner {what} ({m and m.group(0)!r}):\n{text}")
 
+    def _connector_says_disconnected(self):
+        # What Step 0 records via `write_calendar_cache.py --disconnected`.
+        sys.path.insert(0, str(REPO / "src"))
+        import write_calendar_cache
+        write_calendar_cache.write_disconnected(self.mod.STATE_DIR)
+
     def _pending_outage(self):
         outage = {"waiting": [], "done": 0, "pending_close": [], "notes": [],
                   "unavailable": True, "reason": STORE_ERROR, "link": None}
@@ -96,6 +103,7 @@ class TheBriefingSpeaksToTheOwnerNotTheOperator(unittest.TestCase):
         return self.mod.synthesize("17°C and clear", events, reminders, [], pending or [], health or [])
 
     def test_no_calendar_source_is_one_plain_line(self):
+        self._connector_says_disconnected()
         with _no_optin_env(), patch.object(self.mod.subprocess, "run", side_effect=AssertionError), \
              redirect_stderr(io.StringIO()):
             events = self.mod.get_calendar_events()
@@ -105,6 +113,35 @@ class TheBriefingSpeaksToTheOwnerNotTheOperator(unittest.TestCase):
                       "You can connect it in s.space.", text)
         self.assertNotIn("eminders", text, "reminders never turned on are not news")
         self.assertOwnerReadable(text)
+
+    def test_a_connected_first_run_with_no_cache_is_not_called_unconnected(self):
+        # No cache and no connector answer: the fetch failed or Step 0 was skipped.
+        with _no_optin_env(), patch.object(self.mod.subprocess, "run", side_effect=AssertionError), \
+             redirect_stderr(io.StringIO()):
+            events = self.mod.get_calendar_events()
+        text = self._render(events)
+        self.assertIn("I couldn't read your calendar this morning.", text)
+        self.assertNotIn("isn't connected", text)
+        self.assertOwnerReadable(text)
+
+    def test_a_disconnected_marker_from_an_earlier_day_is_not_trusted(self):
+        marker = self.mod.STATE_DIR / "calendar-disconnected.json"
+        marker.write_text('{"date": "2000-01-01"}')
+        with _no_optin_env(), patch.object(self.mod.subprocess, "run", side_effect=AssertionError), \
+             redirect_stderr(io.StringIO()):
+            events = self.mod.get_calendar_events()
+        self.assertNotIn("isn't connected", self._render(events))
+
+    def test_a_real_cache_write_clears_the_disconnected_marker(self):
+        sys.path.insert(0, str(REPO / "src"))
+        import write_calendar_cache
+        self._connector_says_disconnected()
+        marker = self.mod.STATE_DIR / write_calendar_cache.DISCONNECTED_FILE
+        self.assertTrue(marker.exists())
+        with redirect_stderr(io.StringIO()):
+            write_calendar_cache.write_cache([], path=self.mod.CALENDAR_CACHE_FILE)
+        self.assertFalse(marker.exists())
+        self.assertEqual(self.mod.get_calendar_events(), [])
 
     def test_a_stale_google_cache_is_not_called_unconnected(self):
         # An earlier day's cache means the connector exists; only today's fill was skipped.
@@ -143,6 +180,11 @@ class TheBriefingSpeaksToTheOwnerNotTheOperator(unittest.TestCase):
         self.assertIn("System note: 1 health failure — memory-sync.", text)
         self.assertOwnerReadable(text)
 
+    def test_a_plain_health_detail_is_kept(self):
+        text = self._render([], health=["disk-space: 91% full on /"])
+        self.assertIn("disk-space: 91% full on /", text)
+        self.assertOwnerReadable(text)
+
     def test_no_phone_line_when_health_check_reports_no_phone_row(self):
         # health-check.py emits the tunnel row only when the phone feature is set up here.
         text = self._render([], health=["memory-sync: failed"])
@@ -150,6 +192,7 @@ class TheBriefingSpeaksToTheOwnerNotTheOperator(unittest.TestCase):
         self.assertOwnerReadable(text)
 
     def test_every_failure_path_at_once(self):
+        self._connector_says_disconnected()
         with _no_optin_env(), redirect_stderr(io.StringIO()):
             with patch.object(self.mod.subprocess, "run", side_effect=AssertionError):
                 events = self.mod.get_calendar_events()

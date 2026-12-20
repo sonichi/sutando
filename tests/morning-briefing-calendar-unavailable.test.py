@@ -78,7 +78,12 @@ class TestNativeCalendarGate(unittest.TestCase):
         self._tmp.cleanup()
 
     def test_not_opted_in_never_spawns_and_names_the_missing_source(self):
-        """Default host: no osascript, no `open`; None with the no-source note."""
+        """Default host the connector reported disconnected: no osascript, no `open`;
+        None with the connect note."""
+        import json
+        from datetime import datetime as _dt
+        (self.mod.STATE_DIR / "calendar-disconnected.json").write_text(
+            json.dumps({"date": _dt.now().strftime("%Y-%m-%d")}))
         calls = []
 
         def fake_run(cmd, **kwargs):
