@@ -618,11 +618,13 @@ LAUNCH_ACCOUNT_FILE = "core-launch-account.json"
 
 def record_launch_account(workspace: Path, account: Optional[str], now: Optional[float] = None,
                           seat: Optional[str] = None, config_dir: Optional[str] = None,
-                          run: Optional[str] = None, model: Optional[str] = None) -> None:
-    """Keep the account the core (or worker `seat`) is being launched with. Never raises.
-    Rewritten at every launch, so an account that cannot be read never leaves the last run's in
-    place; a seat's record also names the folder it signs in from (`config_dir`) and, when given,
-    the worker run (incarnation id) it was written for (`run`) and the model it started on (`model`)."""
+                          run: Optional[str] = None, model: Optional[str] = None) -> bool:
+    """Keep the account the core (or worker `seat`) is being launched with; True when an account is
+    recorded. Never raises. Rewritten at every launch, so an account that cannot be read never leaves
+    the last run's in place; a record that cannot be written is removed and said on stderr, so the
+    session is untracked (it files no quota) rather than tracked as the last run's account. A seat's
+    record also names the folder it signs in from (`config_dir`) and, when given, the worker run
+    (incarnation id) it was written for (`run`) and the model it started on (`model`)."""
     record = {"account": account or None, "at": time.time() if now is None else now}
     if seat:
         record["config_dir"] = str(config_dir) if config_dir else None
@@ -630,10 +632,17 @@ def record_launch_account(workspace: Path, account: Optional[str], now: Optional
             record["run"] = str(run)
         if isinstance(model, str) and model.strip():
             record["model"] = model.strip()
+    name = _seat_file(LAUNCH_ACCOUNT_FILE, seat)
     try:
-        write_status(_seat_file(LAUNCH_ACCOUNT_FILE, seat), record, workspace=Path(workspace))
-    except (OSError, ValueError):
-        pass
+        write_status(name, record, workspace=Path(workspace))
+        return record["account"] is not None
+    except (OSError, ValueError) as exc:
+        for stale in {Path(workspace) / "state" / name, status_read_path(name, Path(workspace))}:
+            with contextlib.suppress(OSError):
+                stale.unlink()
+        print(f"core_limit_hold: the launch account was not recorded ({type(exc).__name__}); "
+              "this session's quota is not tracked", file=sys.stderr)
+        return False
 
 
 def _launch_record(workspace: Path, seat: Optional[str] = None) -> dict:

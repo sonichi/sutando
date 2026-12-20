@@ -39,7 +39,7 @@ ORG_A, ORG_B = CASES["org A"]["oauth_account"], CASES["org B, same email"]["oaut
 EMAIL = "person@example.com"
 T0 = 1795176000
 RECORD_KEYS = {"available", "last_checked", "headers", "recent_rejections", "last_request", "utilization_5h",
-               "utilization_7d", "resets_at_5h", "resets_at_7d", "limit_state", "source", "identity"}
+               "utilization_7d", "resets_at_5h", "resets_at_7d", "limit_state", "source", "identity", "dated_by"}
 
 
 def _status(five=42, seven=7):
@@ -517,11 +517,16 @@ class LaunchAccount(_Launched):
         self.assertEqual((rec["account"], rec["utilization_5h"]), (self.b, 0.55), "a core on A: B is not the core's")
         self.assertEqual(rec["accounts"][self.b]["utilization_5h"], 0.6)
 
-    def test_an_unknown_or_unchanged_launch_account_files_under_the_folders_as_today(self):
+    def test_an_untracked_or_unread_session_files_nothing_and_a_tracked_one_files_under_its_account(self):
+        path = self.ws / "state" / "quota-state.json"
         self.switch(self.core)
-        self.assertEqual(self.record(self.CORE_ENV)["accounts"][self.b]["utilization_5h"], 0.55, "none recorded")
-        self.clh.record_launch_account(self.ws, None)
-        self.assertEqual(self.record(self.CORE_ENV, T0 + 120, 56)["accounts"][self.b]["utilization_5h"], 0.56)
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": self.core, **self.CORE_ENV}):
+            self.assertFalse(self.sl(self.core), "no launch record: untracked, not unchanged")
+            self.clh.record_launch_account(self.ws, None)
+            self.assertFalse(self.sl(self.core, now=T0 + 120), "the launch account was unread")
+            (self.ws / "state" / self.clh.LAUNCH_ACCOUNT_FILE).write_text("{not json")
+            self.assertFalse(self.sl(self.core, now=T0 + 150), "a corrupt launch record")
+        self.assertFalse(path.exists())
         self.clh.record_launch_account(self.ws, self.b)
         self.assertEqual(self.record(self.CORE_ENV, T0 + 180, 57)["accounts"][self.b]["utilization_5h"], 0.57)
         self.clh.record_launch_account(self.ws, self.a)
@@ -529,13 +534,12 @@ class LaunchAccount(_Launched):
         self.assertEqual(self.record(unplaced, T0 + 240, 58, wrote=False)["accounts"][self.b]["utilization_5h"], 0.57,
                          "neither the core nor a worker: its account is unknown, so nothing is filed")
         with mock.patch.object(self.clh, "session_account_change", side_effect=OSError):
-            rec = self.record(self.CORE_ENV, T0 + 300, 59)
-        self.assertEqual(rec["accounts"][self.b]["utilization_5h"], 0.59)
-        self.assertNotIn(self.a, rec["accounts"])
-        with mock.patch.object(self.clh, "session_account_change", side_effect=OSError), \
-                mock.patch.object(self.clh, "running_account", side_effect=OSError):
-            rec = self.record(self.CORE_ENV, T0 + 360, 61)
-        self.assertEqual((rec["account"], rec["accounts"][self.b]["utilization_5h"]), (self.b, 0.61), "core unread")
+            rec = self.record(self.CORE_ENV, T0 + 300, 59, wrote=False)
+        self.assertEqual((rec["accounts"][self.b]["utilization_5h"], list(rec["accounts"])), (0.57, [self.b]),
+                         "on A with its change unread: never filed under the folder's B")
+        with mock.patch.object(self.clh, "running_account", side_effect=OSError):
+            rec = self.record(self.CORE_ENV, T0 + 360, 61, wrote=False)
+        self.assertEqual(rec["accounts"][self.b]["utilization_5h"], 0.57, "launch record unread: untracked")
 
     def test_a_launch_replacing_the_record_mid_check_never_files_under_two_runs_pairing(self):
         self.clh.record_launch_account(self.ws, self.a)
@@ -545,9 +549,12 @@ class LaunchAccount(_Launched):
         def read_while_relaunched(folder):
             self.clh.record_launch_account(self.ws, self.b)
             return real(folder)
-        with mock.patch.object(self.clh, "account_fingerprint", side_effect=read_while_relaunched):
-            rec = self.record(self.CORE_ENV)
-        self.assertEqual(list(rec["accounts"]), [self.a], "the launch read before the relaunch")
+        with mock.patch.object(self.clh, "account_fingerprint", side_effect=read_while_relaunched), \
+                mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": self.core, **self.CORE_ENV}):
+            self.sl(self.core)
+        path = self.ws / "state" / "quota-state.json"
+        filed = list(json.loads(path.read_text())["accounts"]) if path.exists() else []
+        self.assertIn(filed, ([], [self.a]), "never the relaunch's account for the earlier run's reading")
 
     def test_the_record_label_is_read_only_for_the_digest_asked(self):
         self.sl(self.core)

@@ -103,6 +103,7 @@ class Parity(unittest.TestCase):
     def test_statusline_record_matches_the_proxy_shape(self):
         out = qr.record_from_statusline(FX["prev"], FX["statusline"], T0, now=T0)
         self.assertEqual(out.pop("source"), "statusline")
+        self.assertEqual(out.pop("dated_by"), "reply")  # statusline-only, like `source`
         self.assertEqual(out, FX["proxy_record"])
 
 

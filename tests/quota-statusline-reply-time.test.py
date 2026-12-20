@@ -18,8 +18,10 @@ from _helpers.hermetic_env import isolate_os_environ
 
 isolate_os_environ()
 
+import io
 import json
 import os
+from contextlib import redirect_stderr
 import sys
 import tempfile
 import unittest
@@ -27,7 +29,12 @@ from pathlib import Path
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
+_SANDBOX = tempfile.TemporaryDirectory()
+for _key in ("STATE", "TASK", "RESULT"):  # the gateway bridge module reads its folders at import
+    os.environ[f"AGENT_CONNECT_{_key}_DIR"] = str(Path(_SANDBOX.name) / _key.lower())
+os.environ["REMOTE_TASK_PROVIDER"] = "remote-gateway"
 sys.path.insert(0, str(ROOT / "src"))
+sys.path.insert(0, str(ROOT / "packages" / "ag2-sparrow"))
 
 import claude_account as ca
 import core_limit_hold as clh
@@ -59,9 +66,6 @@ def reply(at, model="claude-fable-5-2"):
 
 class Base(unittest.TestCase):
     def setUp(self):
-        off = mock.patch.dict(os.environ, {"QUOTA_USAGE_REPORT_ENABLED": "false"})
-        off.start()
-        self.addCleanup(off.stop)
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.root = Path(self._tmp.name)
@@ -69,11 +73,20 @@ class Base(unittest.TestCase):
         (self.ws / "state").mkdir(parents=True)
         self.folder = self.root / "core"
         self.folder.mkdir()
+        off = mock.patch.dict(os.environ, {"QUOTA_USAGE_REPORT_ENABLED": "false", "CLAUDE_CONFIG_DIR": str(self.folder)})
+        off.start()
+        self.addCleanup(off.stop)
         self.sign_in(ACC_A)
         patch = mock.patch.object(ca, "core_config_dir", return_value=str(self.folder))
         patch.start()
         self.addCleanup(patch.stop)
         self.a, self.b = ca.account_digest(ACC_A), ca.account_digest(ACC_B)
+        if self.TRACKED:  # the launcher recorded both seats' launch account
+            clh.record_launch_account(self.ws, self.a, now=T - 3600)
+            clh.record_launch_account(self.ws, self.a, now=T - 3600, seat=WORKER["SUTANDO_TMUX_SESSION"],
+                                      config_dir=str(self.folder))
+
+    TRACKED = True
 
     def sign_in(self, acct):
         (self.folder / ".claude.json").write_text(json.dumps({"oauthAccount": acct}))
@@ -173,6 +186,91 @@ class Placement(Base):
         self.assertTrue(self.write(status(40, t), now=T + 5, env=WORKER))
         self.assertTrue(self.write(status(41, self.transcript("c", [reply(T + 1)])), now=T + 6, env=CORE))
         self.assertEqual(self.rec()["utilization_7d"], 0.41)
+
+
+class Tracking(Base):
+    """Placement says where a session runs; only its launch record says which account it is on. A missing,
+    null or corrupt record is untracked, never "unchanged": nothing is filed, so no wrong high latches."""
+
+    TRACKED = False
+    LAUNCH = ws_file = None
+
+    def launch_record(self, kind):
+        path = self.ws / "state" / clh.LAUNCH_ACCOUNT_FILE
+        if kind == "null":
+            clh.record_launch_account(self.ws, None, now=T - 3600)
+        elif kind == "corrupt":
+            path.write_text("{not json")
+        return path
+
+    def test_an_untracked_core_files_nothing_across_a_switch(self):
+        for kind in ("missing", "null", "corrupt"):
+            with self.subTest(kind):
+                self.launch_record(kind)
+                self.sign_in(ACC_A)
+                self.assertFalse(self.write(status(98, self.transcript("a", [reply(T)])), now=T + 5))
+                self.sign_in(ACC_B)
+                self.assertFalse(self.write(status(98, self.transcript("a2", [reply(T)])), now=T + 65))
+                fresh = self.transcript("b", [reply(T + 120)])
+                self.assertFalse(self.write(status(61, fresh, r7=R7 + 86400), now=T + 125))
+                self.assertFalse((self.ws / "state" / "quota-state.json").exists())
+                self.assertEqual(self.history()[-1]["reason"], "account not tracked")
+
+    def test_a_tracked_core_moved_in_place_files_the_new_accounts_reading_and_latches_nothing(self):
+        clh.record_launch_account(self.ws, self.a, now=T - 3600)
+        a_reply = status(98, self.transcript("a", [reply(T)]))
+        clh.observe_session_use(self.ws, a_reply, CORE, now=T + 5)
+        self.assertTrue(self.write(a_reply, now=T + 5))
+        self.sign_in(ACC_B)
+        clh.observe_session_switch(self.ws, None, T + 60)
+        cached = status(98, self.transcript("a2", [reply(T + 61)]))
+        clh.observe_session_use(self.ws, cached, CORE, now=T + 62)
+        self.assertFalse(self.write(cached, now=T + 62), "the cached A reply is filed under neither account")
+        fresh = dict(status(61, self.transcript("b", [reply(T + 120)]), r7=R7 + 86400, r5=R5 + 1800),
+                     cost={"total_api_duration_ms": 10})
+        clh.observe_session_use(self.ws, fresh, CORE, now=T + 121)
+        self.assertTrue(self.write(fresh, now=T + 121))
+        rec = self.rec()
+        self.assertEqual((rec["accounts"][self.b]["utilization_7d"], rec["accounts"][self.a]["utilization_7d"]),
+                         (0.61, 0.98))
+        self.assertEqual((rec["account"], rec["utilization_7d"]), (self.b, 0.61))
+
+    def test_a_launch_record_that_cannot_be_written_leaves_the_seat_untracked(self):
+        clh.record_launch_account(self.ws, self.a, now=T - 7200)          # the last run's record
+        err = io.StringIO()
+        with mock.patch.object(clh, "write_status", side_effect=OSError), redirect_stderr(err):
+            self.assertFalse(clh.record_launch_account(self.ws, self.b, now=T - 3600))
+        self.assertIn("not tracked", err.getvalue())
+        self.assertIsNone(clh.running_account(self.ws), "never the last run's account")
+        self.assertFalse(self.write(status(50, self.transcript("x", [reply(T)])), now=T + 5))
+        self.assertTrue(clh.record_launch_account(self.ws, self.a, now=T))
+        self.assertFalse(clh.record_launch_account(self.ws, None, now=T))
+
+
+class Correction(Base):
+    """How a stored high value is corrected. A value this writer stored came from a tracked session's own
+    account, dated by its reply, and usage never falls inside a window: there is no in-window lowering
+    path, only the next window. An entry without that provenance (written before it existed) is not
+    held to the window rules, so a wrong high left by an older writer is corrected by the next reading."""
+
+    def test_a_reply_dated_high_is_corrected_only_by_the_next_window(self):
+        self.assertTrue(self.write(status(98, self.transcript("h", [reply(T)])), now=T + 1))
+        self.assertFalse(self.write(status(3, self.transcript("l", [reply(T + 60)])), now=T + 61))
+        self.assertTrue(self.write(status(3, self.transcript("n", [reply(R7 + 60)]), r7=R7 + 7 * 86400,
+                                          r5=R7 + 3600), now=R7 + 61))
+        self.assertEqual(self.rec()["utilization_7d"], 0.03)
+
+    def test_an_entry_without_provenance_is_corrected_by_a_tracked_reply(self):
+        legacy = {"source": "statusline", "last_checked": qr.iso(T), "utilization_7d": 0.98,
+                  "resets_at_7d": qr.iso(R7), "utilization_5h": 0.5, "resets_at_5h": qr.iso(R5),
+                  "limit_state": "allowed", "account": self.a, "accounts": {}}
+        legacy["accounts"][self.a] = {k: v for k, v in legacy.items() if k not in ("account", "accounts")}
+        (self.ws / "state" / "quota-state.json").write_text(json.dumps(legacy))
+        self.assertTrue(self.write(status(61, self.transcript("c", [reply(T + 60)])), now=T + 61))
+        rec = self.rec()
+        self.assertEqual((rec["utilization_7d"], rec["dated_by"]), (0.61, "reply"))
+        self.assertFalse(self.write(status(40, self.transcript("d", [reply(T + 120)])), now=T + 121),
+                         "from then on it is held to the window rules")
 
 
 class SafetyNet(Base):
@@ -278,13 +376,76 @@ class WeeklyAll(unittest.TestCase):
         self.assertEqual(block["seven_day"]["used_pct"], 61.0)
         self.assertEqual(block["weekly_all"]["source"], "statusline")
 
+    def test_sub_second_times_are_compared_in_full(self):
+        rec = self.rec(seven=0.98, weekly=61.0)
+        rec["last_checked"] = qr.iso(T + 0.1)
+        rec["usage_report"]["read_at"] = qr.iso(T + 0.9)
+        lane = qs.weekly_all(rec, now=T + 5)
+        self.assertEqual((lane["source"], lane["used_pct"], lane["as_of"]), ("usage_report", 61.0, int(T)))
+
     def test_no_record_no_lane(self):
         self.assertIsNone(qs.weekly_all(None, now=T))
 
     def test_a_status_line_window_that_has_reset_is_not_the_lane(self):
         rec = self.rec(r7=T - 60)
         rec.pop("usage_report")
-        self.assertNotIn("weekly_all", qs.project(rec, now=T + 400))
+        self.assertIsNone(qs.weekly_all(rec, now=T + 400))
+
+
+class AfterReset(unittest.TestCase):
+    """A window whose reset has passed is never published as current: not as `seven_day`, `five_hour`,
+    `weekly_all` or a scoped lane, in the full block or the one a broker refusing optional lanes gets."""
+
+    def rec(self, reply_at=T, report_at=None, report_reset=R7 + 7 * 86400):
+        rec = {"source": "statusline", "last_checked": qr.iso(reply_at), "limit_state": "allowed",
+               "utilization_5h": 0.9, "resets_at_5h": qr.iso(R5), "utilization_7d": 0.98, "resets_at_7d": qr.iso(R7)}
+        if report_at is not None:
+            rec["usage_report"] = {"weekly_all": {"used_pct": 3.0, "resets_at": qr.iso(report_reset)},
+                                   "session": {"used_pct": 4.0, "resets_at": qr.iso(report_at + 3600)},
+                                   "weekly_scoped": [{"model": "Fable", "used_pct": 5.0, "resets_at": qr.iso(report_reset)}],
+                                   "read_at": qr.iso(report_at), "stale_after_s": 1800}
+        return rec
+
+    @staticmethod
+    def shapes(block):
+        from ag2_sparrow import remote_gateway_bridge as rgb
+        return {"full": block, "without optional lanes": rgb._without_scoped_lanes(block) if block else None}
+
+    def test_no_fresh_reply_and_no_fresh_report_publishes_no_stale_window(self):
+        after = R7 + 60
+        for name, rec in {"no report": self.rec(),
+                          "a stale report": self.rec(report_at=T, report_reset=R7)}.items():
+            for shape, block in self.shapes(qs.project(rec, now=after, scoped=True)).items():
+                with self.subTest(name, shape=shape):
+                    self.assertIsNone(block, "no current window: no block, as when there is no reading")
+        five_only = dict(self.rec(), resets_at_7d=qr.iso(after + 86400))
+        for shape, block in self.shapes(qs.project(five_only, now=R5 + 60, scoped=True)).items():
+            with self.subTest("the 5-hour window alone has reset", shape=shape):
+                self.assertNotIn("five_hour", block)
+                self.assertEqual(block["seven_day"]["used_pct"], 98.0)
+
+    def test_a_scoped_lane_whose_reset_has_passed_is_left_out(self):
+        rec = self.rec(report_at=R7 - 60, report_reset=R7)
+        rec["usage_report"]["weekly_scoped"].append({"model": "Opus", "used_pct": 7.0, "resets_at": qr.iso(R7 + 86400)})
+        block = qs.project(dict(rec, resets_at_7d=qr.iso(R7 + 86400)), now=R7 + 10, scoped=True)
+        self.assertEqual([lane["model"] for lane in block["weekly_scoped"]], ["Opus"])
+
+    def test_a_fresh_reply_after_the_reset_is_shown(self):
+        after = R7 + 60
+        rec = dict(self.rec(reply_at=after), utilization_7d=0.01, resets_at_7d=qr.iso(R7 + 7 * 86400),
+                   resets_at_5h=qr.iso(after + 3600), utilization_5h=0.02)
+        for shape, block in self.shapes(qs.project(rec, now=after + 5, scoped=True)).items():
+            with self.subTest(shape=shape):
+                self.assertEqual((block["seven_day"]["used_pct"], block["five_hour"]["used_pct"]), (1.0, 2.0))
+
+    def test_with_only_a_fresh_report_the_windows_follow_it(self):
+        after = R7 + 60
+        for shape, block in self.shapes(qs.project(self.rec(report_at=after), now=after + 5, scoped=True)).items():
+            with self.subTest(shape=shape):
+                self.assertEqual(block["seven_day"], {"used_pct": 3.0, "resets_at": int(R7 + 7 * 86400)})
+                self.assertEqual(block["five_hour"], {"used_pct": 4.0, "resets_at": int(after + 3600)})
+        full = qs.project(self.rec(report_at=after), now=after + 5, scoped=True)
+        self.assertEqual((full["weekly_all"]["source"], full["weekly_scoped"][0]["used_pct"]), ("usage_report", 5.0))
 
 
 if __name__ == "__main__":

@@ -1094,8 +1094,10 @@ def main() -> int:
     import core_limit_hold as _clh
     import quota_availability as _qa
     _qlabel = _qa.account_label(_clh.launch_identity(rtc.WS)[1])
+    import datetime as _qdt
+    _qiso = lambda dt: _qdt.datetime.fromtimestamp(time.time() + dt, _qdt.timezone.utc).isoformat()
     (rtc.WS / "state" / "quota-state.json").write_text(json.dumps({
-        "utilization_5h": 0.42, "resets_at_5h": "2026-11-20T16:00:00.000Z", "limit_state": "allowed",
+        "utilization_5h": 0.42, "resets_at_5h": _qiso(3600), "limit_state": "allowed",
         "last_checked": "2026-11-20T12:00:00.000Z", "accounts": {"acct-x": {}},
         **({"account": _qlabel} if _qlabel else {})}))
     STATE["heartbeats"].clear(); rtc._last_heartbeat_at = 0.0
@@ -1106,8 +1108,6 @@ def main() -> int:
           and "account" not in hbq["health"]["quota"],
           "the adapter's reader puts the core's quota on the heartbeat as health.quota, no account")
     # The model-scoped weekly lanes ride by default; QUOTA_SCOPED_WEEKLY_PUBLISH=false keeps them off the beat.
-    import datetime as _qdt
-    _qiso = lambda dt: _qdt.datetime.fromtimestamp(time.time() + dt, _qdt.timezone.utc).isoformat()
     (rtc.WS / "state" / "quota-state.json").write_text(json.dumps({
         "utilization_5h": 0.55, "resets_at_5h": _qiso(3600), "limit_state": "allowed",
         "last_checked": _qiso(0), **({"account": _qlabel} if _qlabel else {}),

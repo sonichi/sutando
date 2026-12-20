@@ -128,15 +128,18 @@ def weekly_all(record: Any, now: Optional[float] = None) -> Optional[dict]:
         return None
     at = time.time() if now is None else now
     found = []
-    win, checked = _window(record, "7d"), _epoch(record.get("last_checked"))
+    win, checked = _window(record, "7d"), qa.parse_when(record.get("last_checked"))
     if win is not None and checked is not None and (win["resets_at"] is None or win["resets_at"] > at):
         source = "statusline" if record.get("source") == qa.STATUSLINE_SOURCE else "proxy"
-        found.append({**win, "source": source, "as_of": checked})
+        found.append((checked, {**win, "source": source}))
     rep = _report(record, at)
     row = _lane(rep.get("weekly_all"), at) if rep else None
     if row is not None:
-        found.append({**row, "source": "usage_report", "as_of": _epoch(rep.get("read_at"))})
-    return max(found, key=lambda w: w["as_of"]) if found else None
+        found.append((qa.parse_when(rep.get("read_at")), {**row, "source": "usage_report"}))
+    if not found:
+        return None
+    as_of, lane = max(found, key=lambda f: f[0])  # full precision: a sub-second newer source wins
+    return {**lane, "as_of": int(as_of)}
 
 
 def _limit_state(record: dict) -> str:
@@ -154,15 +157,16 @@ def _resumes_at(record: dict, windows: dict, now: float) -> Optional[int]:
 
 
 def project(record: Any, now: Optional[float] = None, scoped: bool = False) -> Optional[dict]:
-    """The `quota_status.v1` block for a trusted record, or None when it names no window. A 5-hour
-    window the status line did not report comes from a fresh usage report's session row."""
+    """The `quota_status.v1` block for a trusted record, or None when it names no current window. A window
+    whose reset has passed is left out; a 5-hour window comes from a fresh usage report's session row and
+    `seven_day` from its all-models row when that is the newer or only current reading."""
     if not isinstance(record, dict):
         return None
     at = time.time() if now is None else now
     windows = {}
     for name, short in WINDOWS:
         win = _window(record, short)
-        if win is not None:
+        if win is not None and (win["resets_at"] is None or win["resets_at"] > at):
             windows[name] = win
     if "five_hour" not in windows and (session := report_window(record, "session", at)) is not None:
         windows["five_hour"] = session

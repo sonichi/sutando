@@ -712,7 +712,7 @@ class Cli(unittest.TestCase):
             out = io.StringIO()
             with mock.patch.object(qs, "resolve_workspace", return_value=tmp), \
                     mock.patch("claude_account.core_account", return_value="acct-core"), \
-                    mock.patch("sys.stdout", out):
+                    mock.patch.object(qs.time, "time", return_value=NOW), mock.patch("sys.stdout", out):
                 self.assertEqual(qs.main(["show"]), 0)
         shown = json.loads(out.getvalue())
         self.assertEqual(shown["limit_state"], "allowed")

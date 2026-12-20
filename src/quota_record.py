@@ -10,8 +10,9 @@ no write; the lock is waited on briefly, then the observation is skipped.
 
 A status line reading is dated by the session's last API reply (the newest served assistant turn in its
 transcript, or its subagents'), never by the transcript's last change: the status line re-renders the
-last numbers it holds. No reply found, no write. Only the core and pool workers (`session_seat`) write;
-another session's account cannot be told apart from its folder's current sign-in. Within an entry's
+last numbers it holds. No reply found, no write. Only the core and pool workers (`session_seat`) whose launch
+record names their account write, and only under the account they make their requests on; another
+session's, or an untracked one's, cannot be told apart from its folder's current sign-in. Within an entry's
 still-open window a lower reading, or one whose reset differs, is refused; a reading of a window that
 has ended is refused. Each status line decision is one line of `logs/quota-statusline-history.jsonl`.
 
@@ -49,6 +50,7 @@ TRANSCRIPT_TAIL_BYTES = 256 * 1024
 MAX_SUBAGENT_TRANSCRIPTS = 4
 RESET_SLACK_S = 60.0
 HISTORY_FILE = "quota-statusline-history.jsonl"
+DATED_BY, DATED_BY_REPLY = "dated_by", "reply"
 MAX_HISTORY_BYTES = 512 * 1024
 QUOTA_FILE = "quota-state.json"
 MAX_RECENT_REJECTIONS = 20  # the proxy's MAX_RECENT_REJECTIONS
@@ -219,12 +221,15 @@ def _rejection_holds(prev: dict, windows: dict, observed: float, bound: bool) ->
 
 def statusline_refusal(prev: Any, windows: dict, observed: float) -> Optional[str]:
     """Why a reading taken at `observed` cannot replace the entry `prev`, else None. Usage only grows
-    within a window, and one account's window has one reset: a lower or re-dated open window is a
-    stale or misfiled reading, and is refused, never merged."""
+    within a window, and one account's window has one reset: against an entry this writer dated by a
+    tracked session's reply (`dated_by`), a lower or re-dated open window is a stale or misfiled
+    reading, and is refused, never merged. An entry without that provenance is not held to it."""
     prev = prev if isinstance(prev, dict) else {}
     checked = _parse_iso(prev.get("last_checked"))
     if checked is not None and observed < checked:
         return "older than the record"
+    if prev.get(DATED_BY) != DATED_BY_REPLY:
+        return None
     for short, (used, reset) in windows.items():
         held_reset = _parse_iso(prev.get(f"resets_at_{short}"))
         held_used = _number(prev.get(f"utilization_{short}"))
@@ -266,6 +271,7 @@ def record_from_statusline(prev: Any, status: Any, observed_at: float,
         state[f"utilization_{short}"] = float(_fraction(used))
         state[f"resets_at_{short}"] = iso(reset)
     state["limit_state"] = "rejected" if held else "allowed"
+    state[DATED_BY] = DATED_BY_REPLY
     if held:
         for k in ("exhausted_since", "rejected_by", "rejected_until", "rejected_numbers"):
             if k in prev:
@@ -484,6 +490,21 @@ def _seat(env=None) -> Optional[str]:
     return (seat or "core") if known else None
 
 
+def _tracked(workspace, env=None) -> tuple:
+    """(seat, the account the session makes its requests on) for the core or a pool worker whose launch
+    record names its account. The account is None when that record is missing, null, corrupt or unread:
+    untracked is not "unchanged", and an untracked session writes nothing."""
+    seat = _seat(env)
+    if seat is None:
+        return None, None
+    try:
+        from core_limit_hold import account_in_use, running_account
+        own = None if seat == "core" else seat
+        return seat, (account_in_use(Path(workspace), own) if running_account(Path(workspace), own) else None)
+    except Exception:  # noqa: BLE001
+        return seat, None
+
+
 def _account_change(workspace, env=None) -> Optional[tuple]:
     """(on, now_on, held, pending or likely) when this session's folder is signed in to another account
     than the one the session is known to use; else None, unread included. Digests only."""
@@ -577,7 +598,7 @@ def record_statusline(workspace, status: Any, now: Optional[float] = None,
     if windows is None:
         return False
     at = time.time() if now is None else now
-    seat = _seat(env)
+    seat, in_use = _tracked(workspace, env)
     line = {"at": iso(at), "seat": seat, "model": _model(status) or None,
             "offered": {s: _pair(windows.get(s)) for _k, s in WINDOWS if s in windows}}
 
@@ -587,6 +608,8 @@ def record_statusline(workspace, status: Any, now: Optional[float] = None,
 
     if seat is None:
         return done("not the core or a pool worker")
+    if in_use is None:
+        return done("account not tracked")
     change = _account_change(workspace, env)
     if _between_accounts(change):
         return done("between accounts")
@@ -597,6 +620,8 @@ def record_statusline(workspace, status: Any, now: Optional[float] = None,
         return done("no reply time")
     key, is_core, bound, identity = _who(workspace, config_dir, core_dir, change)
     line.update(account=key[-4:], replied_at=iso(seen))
+    if key != in_use:
+        return done("not the account in use")
     why: dict = {}
 
     def build(entry):
@@ -638,11 +663,14 @@ def record_rate_limit(workspace, now: Optional[float] = None, detail: str = "",
     a session that is not the core or a pool worker, while the session is between accounts, nor just
     after its move: the request may be the old account's."""
     at = time.time() if now is None else now
-    if _seat(env) is None:
+    seat, in_use = _tracked(workspace, env)
+    if seat is None or in_use is None:
         return False
     change = _account_change(workspace, env)
     if _between_accounts(change) or _just_moved(workspace, at, env):
         return False
     key, is_core, bound, identity = _who(workspace, config_dir, core_dir, change)
+    if key != in_use:
+        return False
     return _update(workspace, lambda prev: route(
         prev, key, is_core, lambda e: record_with_rate_limit(e, at, detail), bound, identity), 2.0)
