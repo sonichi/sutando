@@ -63,6 +63,10 @@ RELEASED_SCRIPT_SHA256 = frozenset({
 INSTANCE_RE = gateway_instance.INSTANCE_RE
 # `sparrow` exit codes, read by the hook; 1 stays a crash, 2 a usage error.
 SPARROW_OK, SPARROW_DOWN, SPARROW_NOT_CONNECTED = 0, 10, 11
+# Down, and `--restart-if-down` started keepawake to restart it.
+SPARROW_RESTARTING = 12
+# A restart the hook starts is not started again sooner: keepawake's own run may take this long.
+HOOK_RESTART_RETRY_S = 60
 # The one command the hook prompt and worker_note tell a worker to run.
 REPLY_COMMAND = "ag2-sparrow-hatch"
 # install writes the absolute path here, so the worker's own PATH never decides it.
@@ -1083,10 +1087,54 @@ def check_sparrow(state_dir: Path, now: float | None = None,
 
 
 def sparrow(args) -> int:
-    code, detail = check_sparrow(Path(args.state_dir) if args.state_dir else _dirs.state_dir(),
-                                 instance=args.gateway_instance)
+    state_dir = Path(args.state_dir) if args.state_dir else _dirs.state_dir()
+    code, detail = check_sparrow(state_dir, instance=args.gateway_instance)
+    if code == SPARROW_DOWN and args.restart_if_down:
+        started, how = start_hook_restart(state_dir, args.restart_if_down, args.gateway_instance)
+        detail = f"{detail}; {how}"
+        code = SPARROW_RESTARTING if started else code
     print(detail)
     return code
+
+
+def hook_restart_stamp(state_dir: Path, instance: "str | None" = None) -> Path:
+    return state_dir / f"hatch-hook-restart{'.' + instance.strip() if (instance or '').strip() else ''}"
+
+
+def start_hook_restart(state_dir: Path, command: str, instance: "str | None" = None,
+                       now: "float | None" = None, popen=subprocess.Popen) -> "tuple[bool, str]":
+    """Start `<command> keepalive keepawake` detached, as the scheduled keepalive runs it, so a
+    down Sparrow is restarted within a poll instead of at the next scheduled run; keepawake
+    holds the locks and checks that make a restart safe. Not again within HOOK_RESTART_RETRY_S
+    of the last start: (False, why) then, and when the command cannot be started."""
+    from .keepalive import RUN_TIMEOUT_S
+    now = time.time() if now is None else now
+    stamp = hook_restart_stamp(state_dir, instance)
+    with contextlib.suppress(OSError, ValueError):
+        last = float(stamp.read_text(encoding="utf-8").strip())
+        if 0 <= now - last < HOOK_RESTART_RETRY_S:
+            return False, f"a restart was started {int(now - last)}s ago; not started again yet"
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        words = []
+    if not words:
+        return False, "no restart command was given, so none was started"
+    if not os.path.isabs(words[0]) or not shutil.which(words[0]):
+        return False, f"{words[0]} is not an absolute path to a command, so no restart was started"
+    argv = [*words, "keepalive", "keepawake"]
+    if shutil.which("timeout"):
+        argv = ["timeout", str(RUN_TIMEOUT_S), *argv]
+    out = state_dir / "hatch-hook-restart.log"
+    try:
+        state_dir.mkdir(parents=True, exist_ok=True)
+        stamp.write_text(f"{int(now)}\n", encoding="utf-8")
+        with out.open("ab") as fh:
+            proc = popen(argv, stdin=subprocess.DEVNULL, stdout=fh, stderr=subprocess.STDOUT,
+                         start_new_session=True, close_fds=True)
+    except OSError as e:
+        return False, f"the restart could not be started ({diagnostics.describe(e)})"
+    return True, f"restart started: {shlex.join(argv)} (pid {proc.pid}, output in {out})"
 
 
 def verify(_args) -> int:
@@ -2025,6 +2073,8 @@ def main(argv=None) -> int:
     s.add_argument("--state-dir", help="Sparrow's state dir (default: as ag2-sparrow resolves it)")
     s.add_argument("--gateway-instance", help="Sparrow's GATEWAY_INSTANCE (default: from the "
                    "environment)")
+    s.add_argument("--restart-if-down", metavar="COMMAND", help="when Sparrow is down, start "
+                   f"COMMAND keepalive keepawake detached and exit {SPARROW_RESTARTING}")
     s.set_defaults(func=sparrow)
     r = add("reply", help=f"answer one wake item: write its result_file and wait until "
                        f"Sparrow posted it (exit {REPLY_POSTED} posted, {REPLY_NOT_POSTED} not "
