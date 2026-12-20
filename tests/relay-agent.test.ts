@@ -610,8 +610,8 @@ describe('relay agent: every finished user turn is checked, whatever tool the vo
 		const agentSrc = readFileSync(join(import.meta.dirname ?? '.', '..', 'src', 'voice-agent.ts'), 'utf-8');
 		assert.match(agentSrc, /relayAgent\.onUserTurn\(item\.content\)/);
 		assert.match(agentSrc, /if \(answeringTools\.has\(e\.toolName\)\) relayAgent\.noteAnsweringTool\(e\.toolName\)/);
-		// "cancel that task" is answered by cancel_task alone; a status call is not an answering tool, so the turn check still sees the request.
-		assert.match(agentSrc, /const answeringTools = new Set\(\[\.\.\.personalVoiceSurface\.answeringTools, 'cancel_task'\]\)/);
+		// cancel_task and the screen actions answer the turn alone; a status call does not (tests/voice-answering-tools.test.ts).
+		assert.match(agentSrc, /const answeringTools = answeringToolNames\(personalVoiceSurface\.answeringTools\)/);
 		assert.match(agentSrc, /classify: RELAY_CHECK \? createGeminiTurnClassifier\(/);
 		// After a barge-in the model may stop ending the user's turns; the in-place replay must be on so a stall does
 		// not go straight to a reconnect, which ends the open work calls.

@@ -76,6 +76,7 @@ import { recordToolCall } from './conversation-store.js';
 import { buildGreeting, buildInstructions, type VoiceConfigContext } from './voice-agent-config.js';
 import { wireDurableChannels, createSessionRecorder, bindVoiceUsageMeter, heldByPacer } from './live-agent-runtime.js';
 import { RelayAgent, relayAgentSubagentConfig, createSpeechGate, recentConversationLines, createAskDelivery } from './relay-agent.js';
+import { answeringToolNames } from './voice-answering-tools.js';
 import { createVoiceTaskStatusWriter } from './voice-task-status-writer.js';
 import { createGeminiTurnClassifier, createGeminiWorkCheck, WORK_CHECK_MODEL } from './work-request-check.js';
 import {
@@ -658,10 +659,9 @@ function resolveCurrentMode(): ModeState {
 }
 
 const mainAgentTools: ToolDefinition[] = [workTool, getTaskStatus, switchModeTool, ...inlineTools, ...personalVoiceSurface.tools];
-/** Tools that answer the turn themselves (skill fetches, cancelling a task): the relay agent's turn check
- *  leaves those turns alone, so "cancel that task" is never also sent to the core. A status call is not one:
- *  a request the voice model routed to get_task_status still reaches the turn check. */
-const answeringTools = new Set([...personalVoiceSurface.answeringTools, 'cancel_task']);
+/** Tools that answer the turn themselves (skill fetches, cancelling a task, an action on the screen): the relay
+ *  agent's turn check leaves those turns alone, so "open Slack" is never also sent to the core. */
+const answeringTools = answeringToolNames(personalVoiceSurface.answeringTools);
 
 // Injection seam for the tuned factories in voice-agent-config.ts: this
 // module owns the session-gate + mode state; the config module owns the
@@ -1527,6 +1527,9 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 	session.eventBus.subscribe('speech.user_started', (e: { source?: string }) => { lastUserSpeechAt = Date.now(); speechGate.onUserSpeechStarted(e); });
 	session.eventBus.subscribe('speech.user_ended', (e: { source?: string }) => { lastUserSpeechAt = Date.now(); speechGate.onUserSpeechEnded(e); });
 	session.eventBus.subscribe('response.first_audio', () => speechGate.onModelAudio());
+	// Timing marks: with [Tool] and [TaskBridge] lines they time a request from speech end to the spoken answer.
+	session.eventBus.subscribe('speech.user_ended', () => console.log(`${ts()} [Timing] user speech ended`));
+	session.eventBus.subscribe('response.first_audio', () => console.log(`${ts()} [Timing] first model audio`));
 	// The relay's question for the user waits only while the model is speaking.
 	session.eventBus.subscribe('response.first_audio', () => relayAsk.onModelAudio());
 	session.eventBus.subscribe('turn.end', () => relayAsk.onTurnEnd());

@@ -77,12 +77,17 @@ describe('where the tool is offered', () => {
 
 	it('is offered to the desk voice session on a Mac only', () => {
 		const offered = (voiceSurface().tools ?? []).map(t => t.name);
-		assert.deepEqual(offered, process.platform === 'darwin' ? ['make_folder'] : []);
+		assert.deepEqual(offered, process.platform === 'darwin' ? ['make_folder', 'focus_window'] : []);
 		for (const t of voiceSurface().tools ?? []) assert.equal(t.execution, 'inline');
 	});
 
 	it('takes a folder name and a place, and nothing that names a file to move', () => {
 		const shape = Object.keys((voiceSurface().tools?.[0]?.parameters as { shape?: object } | undefined)?.shape ?? { folder: 1, place: 1 });
 		assert.deepEqual(shape.sort(), ['folder', 'place']);
+	});
+
+	it('names every tool it offers as answering the turn, so the turn check does not also send it to the core', () => {
+		const surface = voiceSurface();
+		assert.deepEqual(surface.answeringTools, (surface.tools ?? []).map(t => t.name));
 	});
 });
