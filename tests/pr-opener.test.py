@@ -556,14 +556,14 @@ class Receipts(unittest.TestCase):
         for stdout, event in ((json.dumps({"ok": True, "messages": [{"body": "other"}, mine]}), "$x"),
                               (json.dumps({"ok": False}), ""), ("[]", ""), ("bad", "")):
             with mock.patch.object(po.subprocess, "run", return_value=mock.Mock(stdout=stdout)) as run:
-                self.assertEqual(po._lookup("!r:x", po._digest(body), at, acting=lambda r: "@me:x")[0], event)
+                self.assertEqual(po._lookup("!r:x", po._digest(body), at, "@me:x")[0], event)
             self.assertEqual(run.call_args[0][0][2:5], ["read", "!r:x", "--limit"])
         with mock.patch.object(po.subprocess, "run", side_effect=OSError("no")):
-            self.assertIn("could not be read", po._lookup("!r:x", "d", at)[1])
+            self.assertIn("could not be read", po._lookup("!r:x", "d", at, "@me:x")[1])
 
 
 class LookupReceipt(unittest.TestCase):
-    """A history match is a receipt only when this agent posted it, with an event id, after the attempt."""
+    """A history match is a receipt only when the recorded actor posted it, with an id, after the attempt."""
     AT = "2026-12-01T10:00:00+00:00"
     AFTER_MS = 1796119200000 + 60_000
     BODY = "the ask"
@@ -580,7 +580,7 @@ class LookupReceipt(unittest.TestCase):
     def test_same_text_from_another_sender_is_unknown(self):
         event, why = self.hit(sender="@other:x")
         self.assertEqual(event, "")
-        self.assertIn("not posted by this agent", why)
+        self.assertIn("not posted by the recorded actor", why)
 
     def test_own_post_without_an_event_id_is_unknown(self):
         for missing in (None, "", "  ", 7):
@@ -593,17 +593,17 @@ class LookupReceipt(unittest.TestCase):
         for bad in ("yesterday", "2026-12-01T10:01:00", True, 10 ** 20):
             self.assertEqual(self.hit(ts=bad)[0], "")
 
-    def test_within_the_clock_tolerance_counts(self):
-        self.assertEqual(self.hit(ts=1796119200000 - 60_000)[0], "$x")
+    def test_a_post_one_second_before_the_attempt_is_unknown(self):
+        self.assertEqual(self.hit(ts=1796119200000 - 1_000)[0], "")
+        self.assertEqual(self.hit(ts=1796119200000)[0], "$x")
 
-    def test_no_timestamp_needs_the_other_three_and_says_so(self):
+    def test_no_timestamp_is_never_a_receipt(self):
         event, why = self.hit(ts=None)
-        self.assertEqual(event, "$x")
-        self.assertIn("no timestamp", why)
-        self.assertEqual(self.hit(ts=None, sender="@other:x")[0], "")
+        self.assertEqual(event, "")
+        self.assertIn("no readable timestamp", why)
 
     def test_no_actor_no_text_or_no_attempt_time_is_never_a_hit(self):
-        self.assertIn("could not be established", self.hit(me="")[1])
+        self.assertIn("recorded no posting agent", self.hit(me="")[1])
         self.assertIn("no copy", po.receipt_in([], "", "@me:x", self.AT)[1])
         self.assertIn("unreadable", po.receipt_in([], "d", "@me:x", "?")[1])
 
@@ -623,16 +623,44 @@ class LookupReceipt(unittest.TestCase):
         with mock.patch.dict(sys.modules, {"connections": fake}):
             self.assertEqual(po.acting_agent("!r:x"), "")
 
-    def test_a_lookup_hit_note_is_printed(self):
-        d = Path(tempfile.mkdtemp(prefix="pr-opener-note-"))
-        (d / "asked.json").write_text(json.dumps({"o/r#7": {"state": "attempting", "at": "2000-01-01T00:00:00+00:00",
-                                                             "room": "!r:x", "body_sha256": "abc"}}))
+    def ledger_after(self, record, room_messages, acting="@now:x"):
+        """Run an aged pass against `record` with the room read faked; (exit, ledger entry, out)."""
+        from unittest import mock
+        d = Path(tempfile.mkdtemp(prefix="pr-opener-actor-"))
+        (d / "asked.json").write_text(json.dumps({"o/r#7": record}))
+        stdout = json.dumps({"ok": True, "messages": room_messages})
         out = io.StringIO()
-        with contextlib.redirect_stdout(out):
+        with contextlib.redirect_stdout(out), \
+                mock.patch.object(po.subprocess, "run", return_value=mock.Mock(stdout=stdout)):
             rc = po.ask_unknown("o/r#7", "!r:x", "m", d / "asked.json", True, lambda a: self.fail("sent"),
-                                lambda *a: ("$x", "the room gave no timestamp"))
-        self.assertEqual(rc, 0)
-        self.assertIn("no timestamp", out.getvalue())
+                                acting=lambda room: acting)
+        return rc, po._read(d / "asked.json")["o/r#7"], out.getvalue()
+
+    def aged(self, **extra):
+        return dict({"state": "attempting", "at": "2000-01-01T00:00:00.000+00:00", "room": "!r:x",
+                     "body_sha256": po._digest(self.BODY)}, **extra)
+
+    def post_by(self, sender):
+        return {"body": self.BODY, "sender": sender, "event_id": "$x", "ts": 946684800000 + 5_000}
+
+    def test_the_actor_is_recorded_at_send_time(self):
+        d = Path(tempfile.mkdtemp(prefix="pr-opener-actor-"))
+        with contextlib.redirect_stdout(io.StringIO()):
+            po.ask_unknown("o/r#7", "!r:x", "m", d / "asked.json", True, lambda a: ("unknown", "cut"),
+                           acting=lambda room: "@then:x")
+        self.assertEqual(po._read(d / "asked.json")["o/r#7"]["actor"], "@then:x")
+
+    def test_only_the_recorded_actor_matches_after_the_actor_changed(self):
+        rc, entry, _ = self.ledger_after(self.aged(actor="@then:x"), [self.post_by("@now:x")])
+        self.assertEqual((rc, entry["state"]), (po.EXIT_NEEDS_PERSON, "unknown"))
+        rc, entry, out = self.ledger_after(self.aged(actor="@then:x"), [self.post_by("@then:x")])
+        self.assertEqual((rc, entry["state"], entry["event"]), (0, "asked", "$x"))
+        self.assertIn("recorded as asked", out)
+
+    def test_a_legacy_record_without_an_actor_is_unknown(self):
+        rc, entry, out = self.ledger_after(self.aged(), [self.post_by("@now:x")], acting="@now:x")
+        self.assertEqual((rc, entry["state"]), (po.EXIT_NEEDS_PERSON, "unknown"))
+        self.assertIn("recorded no posting agent", out)
 
 
 class PublicRepository(unittest.TestCase):

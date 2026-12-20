@@ -39,9 +39,10 @@ room_ops that never started, is cleared for a retry.
 An `attempting` record means the send was cut off before its outcome was written; it is never
 sent again. Younger than PR_OPENER_LOOKUP_AFTER_HOURS (manifest config, default 24) it counts as
 asked. Older, the room's latest messages are read once for the earlier post: it counts only
-when its sender is the agent this install posts as, its text hash matches, it carries an event
-id, and its timestamp is no earlier than the attempt (less CLOCK_TOLERANCE_SEC; with no
-timestamp the first three suffice and the output says so). Found, it is recorded as asked;
+when its sender is the actor recorded with that attempt, its text hash matches, it carries an
+event id, and it has a timestamp at or after the recorded attempt time. A record with no actor,
+a message with no timestamp or one that predates the attempt is never a receipt. Found, it is
+recorded as asked;
 not found or not readable, it is recorded as `unknown` and reported once as needing a person
 (exit 5). A miss in recent history is not proof the post never landed.
 
@@ -90,7 +91,6 @@ LOOKUP_AFTER_KEY = "PR_OPENER_LOOKUP_AFTER_HOURS"
 DEFAULT_LOOKUP_AFTER_HOURS = 24.0
 MIN_LOOKUP_AFTER_HOURS = 1.0
 LOOKUP_LIMIT = 100
-CLOCK_TOLERANCE_SEC = 120
 
 
 def _unwrap(value: str) -> str:
@@ -287,7 +287,7 @@ def _save(path: Path, data: dict) -> None:
 
 
 def _now() -> str:
-    return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+    return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="milliseconds")
 
 
 def lookup_after_hours(environ=None) -> float:
@@ -349,36 +349,33 @@ def _when(ts) -> Optional[datetime.datetime]:
     return when if when.tzinfo is not None else None
 
 
-def receipt_in(messages, digest: str, sender: str, since) -> "tuple[str, str]":
-    """(event id, note) of this agent's own post of the text at or after `since`; ("", why) else."""
+def receipt_in(messages, digest: str, actor: str, since) -> "tuple[str, str]":
+    """(event id, "") of `actor`'s post of the text at or after `since`; ("", why) otherwise."""
     if not digest:
         return "", "the earlier attempt kept no copy of its text to look for"
-    if not sender:
-        return "", "the agent this install posts as could not be established"
+    if not actor:
+        return "", "the earlier attempt recorded no posting agent"
     attempted = _when(since)
     if attempted is None:
         return "", "the attempt's time is unreadable"
-    floor = attempted - datetime.timedelta(seconds=CLOCK_TOLERANCE_SEC)
     seen = []
     for m in messages or []:
         if not (isinstance(m, dict) and isinstance(m.get("body"), str) and _digest(m["body"]) == digest):
             continue
         event = m.get("event_id")
-        if m.get("sender") != sender or not isinstance(event, str) or not event.strip():
-            seen.append("a match not posted by this agent or without an event id")
+        if m.get("sender") != actor or not isinstance(event, str) or not event.strip():
+            seen.append("a match not posted by the recorded actor or without an event id")
             continue
-        if m.get("ts") is None:
-            return event, "the room gave no timestamp; matched on sender, text and event id only"
         when = _when(m.get("ts"))
-        if when is not None and when >= floor:
+        if when is not None and when >= attempted:
             return event, ""
-        seen.append("a match older than the attempt or with an unreadable timestamp")
-    why = f"the text is not among the room's latest {LOOKUP_LIMIT} messages as this agent's post"
+        seen.append("a match with no readable timestamp or older than the attempt")
+    why = f"the text is not among the room's latest {LOOKUP_LIMIT} messages as the recorded actor's post"
     return "", why + (f" ({'; '.join(sorted(set(seen)))})" if seen else "")
 
 
-def _lookup(room: str, digest: str, since: str, acting: Callable = acting_agent) -> "tuple[str, str]":
-    """(event id, note) when the room holds this agent's earlier post; else ("", why not)."""
+def _lookup(room: str, digest: str, since: str, actor: str) -> "tuple[str, str]":
+    """(event id, "") when the room holds `actor`'s earlier post; else ("", why not)."""
     try:
         p = subprocess.run([sys.executable, str(ROOM_OPS), "read", room, "--limit", str(LOOKUP_LIMIT)],
                            capture_output=True, text=True, timeout=60)
@@ -387,7 +384,7 @@ def _lookup(room: str, digest: str, since: str, acting: Callable = acting_agent)
         return "", "the room's messages could not be read"
     if not isinstance(payload, dict) or not payload.get("ok"):
         return "", "the room's messages could not be read"
-    return receipt_in(payload.get("messages"), digest, acting(room), since)
+    return receipt_in(payload.get("messages"), digest, actor, since)
 
 
 def _settled(prior: dict) -> str:
@@ -400,7 +397,7 @@ def _settled(prior: dict) -> str:
 
 
 def ask_unknown(pr_key: str, room: str, body: str, path: Path, send: bool, post: Callable,
-                lookup: Callable = _lookup) -> int:
+                lookup: Callable = _lookup, acting: Callable = acting_agent) -> int:
     """Post the untagged claim ask once per PR, recording the attempt before the send."""
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path.with_suffix(".lock"), "a") as fh:
@@ -427,12 +424,12 @@ def ask_unknown(pr_key: str, room: str, body: str, path: Path, send: bool, post:
                 print(f"PLAN: the ask at {prior.get('at', '?')} has had no outcome for over {bound:g}h; "
                       "would look for it in the room, and never send it again")
                 return 0
-            event, why = lookup(prior.get("room") or room, prior.get("body_sha256") or "", prior.get("at"))
+            event, why = lookup(prior.get("room") or room, prior.get("body_sha256") or "", prior.get("at"),
+                                prior.get("actor") or "")
             if event:
                 data[pr_key] = dict(prior, state="asked", event=event, found_by="lookup")
                 _save(path, data)
-                print(f"the earlier ask is in the room ({event}); recorded as asked, nothing sent"
-                      + (f"; {why}" if why else ""))
+                print(f"the earlier ask is in the room ({event}); recorded as asked, nothing sent")
                 return 0
             data[pr_key] = dict(prior, state=UNKNOWN, reason=f"look-up: {why}")
             _save(path, data)
@@ -443,7 +440,7 @@ def ask_unknown(pr_key: str, room: str, body: str, path: Path, send: bool, post:
         if not send:
             print("PLAN: " + shlex.join(argv))
             return 0
-        entry = {"at": _now(), "room": room, "body_sha256": _digest(body)}
+        entry = {"at": _now(), "room": room, "body_sha256": _digest(body), "actor": acting(room)}
         data[pr_key] = dict(entry, state="attempting")
         _save(path, data)
         state, detail = post(argv)
