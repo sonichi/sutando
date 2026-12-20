@@ -40,19 +40,19 @@ Usage (the agent pipes the events it pulled from the Google connector):
     python3 src/write_calendar_cache.py --empty          # verified no events today
 
 Each element may be a string (used as `raw`) or an object with `raw` (+ optional
-`calendar`). The write is atomic (tmp + os.replace) so a concurrent briefing read
+`calendar`). The write is atomic (a per-call temp, then one rename) so a concurrent briefing read
 never sees a half-written file.
 """
 from __future__ import annotations
 
 import argparse
 import json
-import os
 import sys
 from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from result_publish import publish_text  # noqa: E402
 from workspace_default import resolve_workspace  # noqa: E402
 
 
@@ -61,13 +61,10 @@ def cache_path() -> Path:
 
 
 def _write_record(payload: dict, path: Path) -> Path:
-    """Replace the one calendar record atomically: the latest connector answer wins whole."""
+    """Replace the one calendar record atomically: the latest connector answer wins whole.
+    publish_text stages a per-call temp, so overlapping writers never share or steal one."""
     payload["written_at"] = datetime.now().astimezone().isoformat(timespec="seconds")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(payload, indent=2) + "\n")
-    os.replace(tmp, path)  # atomic — a concurrent briefing read never sees a partial file
-    return path
+    return publish_text(path, json.dumps(payload, indent=2) + "\n")
 
 
 def write_disconnected(path: Path | None = None, today: str | None = None) -> Path:
