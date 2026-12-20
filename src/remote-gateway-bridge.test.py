@@ -1356,7 +1356,7 @@ def main() -> int:
           "an accepted-then-dead-lettered result is never logged delivered, "
           "and the broker's reason is surfaced")
     check((rtc.RESULTS_DIR / "task-DEAD1.txt").exists()
-          and not list(rtc.ARCHIVE_RESULTS_DIR.glob("task-DEAD1*")),
+          and not list(rtc.ARCHIVE_RESULTS_DIR.rglob("task-DEAD1*")),
           "...nor archived as a success: the result file stays for retry")
     # The outbox retries on its schedule until its deadline: step the clock to each retry.
     _bk = rtc._delivery_core().backend
@@ -1371,7 +1371,7 @@ def main() -> int:
     _bk.clock = time.time
     _quar = list(rtc.UNDELIVERABLE_RESULTS_DIR.glob("task-DEAD1*"))
     check(bool(_quar) and not (rtc.RESULTS_DIR / "task-DEAD1.txt").exists()
-          and not list(rtc.ARCHIVE_RESULTS_DIR.glob("task-DEAD1*")),
+          and not list(rtc.ARCHIVE_RESULTS_DIR.rglob("task-DEAD1*")),
           "at the outbox ceiling it is quarantined to undelivered/, not archived")
     del STATE["results"][_before:]
     for _q in _quar:
@@ -1396,7 +1396,7 @@ def main() -> int:
     STATE["delivery"] = {"status": "delivered", "terminal": True}
     STATE["results"].pop()
     (rtc.TASKS_DIR / "task-OLDB1.txt").unlink(missing_ok=True)
-    for _a in rtc.ARCHIVE_RESULTS_DIR.glob("task-OLDB1*"):
+    for _a in rtc.ARCHIVE_RESULTS_DIR.rglob("task-OLDB1*"):
         _a.unlink(missing_ok=True)
     # Destined filenames outrank the gate's activity/grace logic entirely.
     check(rtc._ag2space_proactive_claim_gate(
@@ -1675,7 +1675,7 @@ def main() -> int:
           == {"op": "message", "room_id": "!owner:example.org", "body": "nudge one"}
           and str(_first.get("dedupe_key", "")).startswith("proactive-t1~")
           and not (rtc.RESULTS_DIR / "proactive-t1.txt").exists()
-          and any(x.name.startswith("proactive-t1-") for x in rtc.ARCHIVE_RESULTS_DIR.iterdir()),
+          and any(rtc.ARCHIVE_RESULTS_DIR.glob("*/proactive-t1-*")),
           "proactive file delivered via /v1/room and archived")
     # A definite refusal (429) → claim restored to .txt; the outbox retries it once its
     # backoff is due, and nothing is archived meanwhile.
@@ -1703,7 +1703,7 @@ def main() -> int:
         rtc._post_proactive()
         check(not (rtc.RESULTS_DIR / f"{_stem}.txt").exists()
               and any(x.name.startswith(_stem) for x in rtc.UNDELIVERABLE_RESULTS_DIR.glob("*.txt"))
-              and not any(x.name.startswith(_stem) for x in rtc.ARCHIVE_RESULTS_DIR.glob("*.txt"))
+              and not any(x.name.startswith(_stem) for x in rtc.ARCHIVE_RESULTS_DIR.rglob("*.txt"))
               and len(STATE["room_posts"]) == _n,
               f"{_flag}: an unconfirmed send is parked, not resent and not archived")
 
@@ -1873,7 +1873,7 @@ def main() -> int:
     check(len(STATE["room_posts"]) == posts_b4_skip
           and not (rtc.RESULTS_DIR / "proactive-t10.txt").exists()
           and any(p.name.startswith("proactive-t10")
-                  for p in rtc.ARCHIVE_RESULTS_DIR.glob("*.txt")),
+                  for p in rtc.ARCHIVE_RESULTS_DIR.rglob("*.txt")),
           "[no-send] proactive nudge is archived silently, never posted")
 
     # Durable delivery receipts (the log line naming the room rotates; the
@@ -2292,7 +2292,7 @@ def main() -> int:
     check(len(STATE["room_posts"]) - _posts_before == 1
           and not bare_ok.exists()
           and any(x.name.startswith("proactive-t15") for x in _undeliv.iterdir())
-          and not any(p.name.startswith("proactive-t15") for p in rtc.ARCHIVE_RESULTS_DIR.glob("*.txt")),
+          and not any(p.name.startswith("proactive-t15") for p in rtc.ARCHIVE_RESULTS_DIR.rglob("*.txt")),
           "a bare {ok:true} is posted once, parked to undeliverable/, never archived")
     # A later send is unaffected by the parked one.
     (rtc.RESULTS_DIR / "proactive-t2d.txt").write_text("nudge 2d")

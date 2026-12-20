@@ -97,7 +97,7 @@ class Lane:
             return "pending"
         if any(self.results.glob(f"{stem}.sending*")):
             return "claimed"
-        if any((self.results / "archive").glob(f"{stem}-*.txt")):
+        if any((self.results / "archive").glob(f"*/{stem}-*.txt")):
             return "archived"
         if any((self.results / "undelivered").glob(f"{stem}*")):
             return "undelivered"

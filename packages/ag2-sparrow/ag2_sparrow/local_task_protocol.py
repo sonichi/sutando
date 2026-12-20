@@ -897,7 +897,8 @@ def find_archived_result(results_dir: Path, task_id: str) -> Path | None:
     """Locate an archived result across BOTH layouts in use.
 
     The messaging bridges archive as `archive/<YYYY-MM>/<id>.txt` via
-    `archive_path`; the gateway archives flat as `archive/<id>-<epoch>.txt`;
+    `archive_path`; the gateway archives as `archive/<YYYY-MM>/<id>-<epoch>.txt` (older
+    installs hold the same name flat, at the root);
     startup retention (`src/archive-stale-results.py`, run from `startup.sh`)
     moves stale results to `archive-<YYYY-MM-DD>/<id>.txt`, a SIBLING of
     `archive/` rather than a child of it.
