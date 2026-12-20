@@ -136,6 +136,21 @@ def test_cli_stdin_events() -> None:
            rc == 0 and data.get("events") == [{"raw": "10am 1:1 w/ Sam", "calendar": ""}], f"rc={rc}")
 
 
+def test_cli_disconnected_flag() -> None:
+    """--disconnected records the connector's connected:false for today; a real write clears it."""
+    with tempfile.TemporaryDirectory() as td:
+        cache = Path(td) / "state" / "calendar-today.json"
+        marker = cache.parent / wcc.DISCONNECTED_FILE
+        with unittest.mock.patch.object(wcc, "cache_path", lambda: cache):
+            rc = wcc.main(["--disconnected"])
+            data = json.loads(marker.read_text())
+            ok("CLI --disconnected: exit 0, today's record written, no cache",
+               rc == 0 and data.get("date") == datetime.now().strftime("%Y-%m-%d") and not cache.exists(),
+               f"rc={rc} data={data}")
+            wcc.main(["--empty"])
+        ok("a real cache write clears the disconnected record", not marker.exists())
+
+
 def test_cli_error_paths() -> None:
     """Every bad-input branch returns 2 and writes nothing (never a blank cache)."""
     with unittest.mock.patch.object(sys, "stdin", io.StringIO("   ")):
@@ -208,6 +223,7 @@ test_stale_cache_ignored()
 test_cli_empty_flag()
 test_cli_events_json_flag()
 test_cli_stdin_events()
+test_cli_disconnected_flag()
 test_cli_error_paths()
 test_nonempty_payload_no_usable_events_preserves_prior()
 test_missing_start_warns_and_present_start_is_quiet()

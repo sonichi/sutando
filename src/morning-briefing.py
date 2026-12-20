@@ -753,6 +753,8 @@ def get_health_issues() -> "list[str] | None":
         # "unknown", not "clean".
         if r.returncode != 0 and not issues:
             return None
+        for issue in issues:  # the briefing may shorten a detail; the log keeps it whole
+            print(f"  health: {issue}", file=sys.stderr)
         # No cap here: the count is what makes a partial list honest, and a cap
         # applied before the renderer destroys it. synthesize() bounds the prose.
         return issues
@@ -913,8 +915,6 @@ def main():
     print(f"  pending questions: {pending_summary(pending_qs)}")
 
     health_issues = get_health_issues()
-    for issue in health_issues or []:
-        print(f"  health: {issue}", file=sys.stderr)
     print(f"  health issues: {'unavailable' if health_issues is None else len(health_issues)}")
 
     # Synthesize
