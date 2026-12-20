@@ -39,10 +39,13 @@ room_ops that never started, is cleared for a retry.
 Claiming: on a public repository the ask says to reply in the room. A room reply is not proof of
 who opened a PR, so nothing here reads replies: the sender's agent or person judges the claim and
 re-runs with --local-owner <roster key> --message ... --send. When the PR has a record here, that
-run tells the opener once and records `notified`; a later run sends nothing. With no record a
-resolved notice is sent as before, unrecorded.
+notice goes through the same once-only policy as the ask (deliver_once): `notifying` before the
+send; `notified` only with a confirmed event id; a refusal before sending restores the record;
+anything else, including no event id, is `notice_unknown`, never resent (exit 5); a stale
+`notifying` gets the same aged look-up. notify_reviewers reports the outcome (--outcome-json).
+With no record a resolved notice is sent unrecorded.
 
-An `attempting` record means the send was cut off before its outcome was written; it is never
+An `attempting` (or `notifying`) record means the send was cut off before its outcome was written; it is never
 sent again. Younger than PR_OPENER_LOOKUP_AFTER_HOURS (manifest config, default 24) it counts as
 asked. Older, the room's latest messages are read once for the earlier post: it counts only
 when its sender is the actor recorded with that attempt, its text hash matches, it carries an
@@ -85,7 +88,11 @@ ROOM_OPS = _REPO / "skills" / "agent-room-ops" / "room_ops.py"
 REPO_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?/[A-Za-z0-9._-]+$")
 OPENER_RE = re.compile(r"Opened-By:[ \t]*(\S.*?)[ \t]*", re.IGNORECASE)
 NOT_SENT, CONFIRMED, UNCONFIRMED, UNKNOWN = "not_sent", "confirmed", "unconfirmed", "unknown"
-NOTIFIED = "notified"
+NOTIFIED, NOTICE_UNKNOWN = "notified", "notice_unknown"
+# kind: (in progress, sent, sent without an event id, outcome unknown)
+KINDS = {"ask": ("attempting", "asked", UNCONFIRMED, UNKNOWN),
+         "notice": ("notifying", NOTIFIED, NOTICE_UNKNOWN, NOTICE_UNKNOWN)}
+ASK_STATES = ("attempting", "asked", UNCONFIRMED, UNKNOWN)
 CONFLICT = "the PR's Opened-By line and the sender's own ownership record name different agents"
 QUERY = ("query($owner:String!,$name:String!,$number:Int!,$after:String){repository(owner:$owner,"
          "name:$name){isPrivate pullRequest(number:$number){author{login} body commits(first:100,after:$after){"
@@ -395,19 +402,47 @@ def _lookup(room: str, digest: str, since: str, actor: str) -> "tuple[str, str]"
 
 
 def _settled(prior: dict) -> str:
-    state = prior.get("state")
+    state, at = prior.get("state"), prior.get("at", "?")
     if state == NOTIFIED:
         return f"the opener ({prior.get('notified_to', '?')}) was already told; nothing sent"
+    if state == NOTICE_UNKNOWN:
+        return f"an earlier notice at {at} has an unknown outcome; not sent again"
     if state == UNCONFIRMED:
-        return f"an earlier ask at {prior.get('at', '?')} was sent but never confirmed; not sent again"
+        return f"an earlier ask at {at} was sent but never confirmed; not sent again"
     if state == UNKNOWN:
-        return f"an earlier ask at {prior.get('at', '?')} has an unknown outcome; not sent again"
-    return f"already asked in the room at {prior.get('at', '?')}; nothing sent"
+        return f"an earlier ask at {at} has an unknown outcome; not sent again"
+    return f"already asked in the room at {at}; nothing sent"
 
 
-def ask_unknown(pr_key: str, room: str, body: str, path: Path, send: bool, post: Callable,
-                lookup: Callable = _lookup, acting: Callable = acting_agent) -> int:
-    """Post the untagged claim ask once per PR, recording the attempt before the send."""
+def _recover(kind: str, prior: dict, room: str, send: bool, lookup: Callable) -> "tuple[Optional[dict], int]":
+    """An in-progress record left by a cut-off send: (record to save or None, exit). Never resends."""
+    _, done, _, unknown = KINDS[kind]
+    at = prior.get("at", "?")
+    age, bound = _age_hours(prior.get("at")), lookup_after_hours()
+    if age is None or age < bound:
+        print(f"an earlier {kind} at {at} has no recorded outcome and is under {bound:g}h old; "
+              "treated as sent, nothing sent")
+        return None, EXIT_UNKNOWN
+    if not send:
+        print(f"PLAN: the {kind} at {at} has had no outcome for over {bound:g}h; would look for it in "
+              "the room, and never send it again")
+        return None, 0
+    event, why = lookup(prior.get("room") or room, prior.get("body_sha256") or "", prior.get("at"),
+                        prior.get("actor") or "")
+    if event:
+        print(f"the earlier {kind} is in the room ({event}); recorded, nothing sent")
+        return dict(prior, state=done, event=event, found_by="lookup"), 0
+    print(f"outcome unknown — needs a person: the {kind} at {at} may or may not have been posted "
+          f"({why}); recorded, never sent again")
+    return dict(prior, state=unknown, reason=f"look-up: {why}"), EXIT_NEEDS_PERSON
+
+
+def deliver_once(pr_key: str, kind: str, room: str, digest: str, path: Path, send: bool, plan: str,
+                 attempt: Callable, lookup: Callable = None, acting: Callable = None, extra=None) -> int:
+    """Send at most once per PR record: in-progress state before the send, then only a confirmed
+    event id completes it; a refusal before sending restores the record; anything else is unknown."""
+    lookup, acting = lookup or _lookup, acting or acting_agent
+    pending, done, unconfirmed, unknown = KINDS[kind]
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path.with_suffix(".lock"), "a") as fh:
         fcntl.flock(fh, fcntl.LOCK_EX)
@@ -417,85 +452,100 @@ def ask_unknown(pr_key: str, room: str, body: str, path: Path, send: bool, post:
             if not keep.exists():
                 shutil.copyfile(path, keep)
             print(f"the once-only record {path} is unreadable (copy kept as {keep.name}); treating every PR "
-                  "as asked, nothing sent", file=sys.stderr)
+                  "as handled, nothing sent", file=sys.stderr)
             return EXIT_UNKNOWN
-        prior = data.get(pr_key)
-        if isinstance(prior, dict):
-            if prior.get("state") != "attempting":
-                print(_settled(prior))
-                return EXIT_UNKNOWN
-            age, bound = _age_hours(prior.get("at")), lookup_after_hours()
-            if age is None or age < bound:
-                print(f"an earlier ask at {prior.get('at', '?')} has no recorded outcome and is under "
-                      f"{bound:g}h old; treated as asked, nothing sent")
-                return EXIT_UNKNOWN
-            if not send:
-                print(f"PLAN: the ask at {prior.get('at', '?')} has had no outcome for over {bound:g}h; "
-                      "would look for it in the room, and never send it again")
-                return 0
-            event, why = lookup(prior.get("room") or room, prior.get("body_sha256") or "", prior.get("at"),
-                                prior.get("actor") or "")
-            if event:
-                data[pr_key] = dict(prior, state="asked", event=event, found_by="lookup")
+        prior = data.get(pr_key) if isinstance(data.get(pr_key), dict) else None
+        if prior is None and kind == "notice":
+            state, detail = attempt()
+            print(f"notice {state}: {detail}; no claim on record here, so nothing recorded")
+            return {CONFIRMED: 0, NOT_SENT: EXIT_GITHUB}.get(state, EXIT_NEEDS_PERSON)
+        if prior and prior.get("state") == pending:
+            record, rc = _recover(kind, prior, room, send, lookup)
+            if record is not None:
+                data[pr_key] = record
                 _save(path, data)
-                print(f"the earlier ask is in the room ({event}); recorded as asked, nothing sent")
-                return 0
-            data[pr_key] = dict(prior, state=UNKNOWN, reason=f"look-up: {why}")
-            _save(path, data)
-            print(f"outcome unknown — needs a person: the ask at {prior.get('at', '?')} may or may not "
-                  f"have been posted ({why}); recorded, never sent again")
-            return EXIT_NEEDS_PERSON
-        argv = [sys.executable, str(ROOM_OPS), "say", room, body]
+            return rc
+        if prior and not (kind == "notice" and prior.get("state") in ASK_STATES):
+            print(_settled(prior))
+            return 0 if kind == "notice" and prior.get("state") == NOTIFIED else EXIT_UNKNOWN
         if not send:
-            print("PLAN: " + shlex.join(argv))
+            print("PLAN: " + plan)
             return 0
-        entry = {"at": _now(), "room": room, "body_sha256": _digest(body), "actor": acting(room)}
-        data[pr_key] = dict(entry, state="attempting")
+        entry = dict(extra or {}, at=_now(), room=room, body_sha256=digest, actor=acting(room))
+        data[pr_key] = dict(entry, state=pending)
         _save(path, data)
-        state, detail = post(argv)
+        state, detail = attempt()
         if state == NOT_SENT:
-            data.pop(pr_key, None)
+            if prior:
+                data[pr_key] = prior
+            else:
+                data.pop(pr_key, None)
             _save(path, data)
-            print(f"post refused: {detail}; nothing sent, a later pass may ask again", file=sys.stderr)
+            print(f"{kind} refused before sending: {detail}; record left as it was, a later pass may "
+                  "try again", file=sys.stderr)
             return EXIT_GITHUB
         if state == CONFIRMED:
-            data[pr_key] = dict(entry, state="asked", event=detail)
+            data[pr_key] = dict(entry, state=done, event=detail)
             _save(path, data)
-            print(f"asked in the room (event {detail}); recorded, not asked again")
+            print(f"{kind} sent (event {detail}); recorded, not sent again")
             return 0
-        if state == UNCONFIRMED:
-            data[pr_key] = dict(entry, state=UNCONFIRMED, reason=detail)
+        if state == UNCONFIRMED and unconfirmed != unknown:
+            data[pr_key] = dict(entry, state=unconfirmed, reason=detail)
             _save(path, data)
             print(f"sent, but UNCONFIRMED: {detail}; recorded as unconfirmed, not sent again")
             return EXIT_UNCONFIRMED
-        data[pr_key] = dict(entry, state=UNKNOWN, reason=detail)
+        data[pr_key] = dict(entry, state=unknown, reason=detail)
         _save(path, data)
         print(f"outcome unknown — needs a person: {detail}; recorded, never sent again", file=sys.stderr)
         return EXIT_NEEDS_PERSON
 
 
-def notify_once(pr_key: str, key: str, cmd: list, path: Path, run: Callable) -> int:
-    """Tell a resolved opener; once only when the PR has a record here (a claim after the ask)."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path.with_suffix(".lock"), "a") as fh:
-        fcntl.flock(fh, fcntl.LOCK_EX)
-        data = _read(path)
-        prior = data.get(pr_key) if data else None
-        if not isinstance(prior, dict):
-            return run(cmd)
-        if prior.get("state") == NOTIFIED:
-            print(_settled(prior))
-            return 0
-        data[pr_key] = dict(prior, state=NOTIFIED, notified_to=key, notified_at=_now())
-        _save(path, data)
-        rc = run(cmd)
-        if rc != 0:
-            data[pr_key] = prior
-            _save(path, data)
-            print(f"notice to {key} failed (exit {rc}); record left as it was", file=sys.stderr)
-            return rc
-        print(f"told {key}; recorded, not told again")
-        return 0
+def ask_unknown(pr_key: str, room: str, body: str, path: Path, send: bool, post: Callable,
+                lookup: Callable = _lookup, acting: Callable = acting_agent) -> int:
+    """Post the untagged claim ask once per PR."""
+    argv = [sys.executable, str(ROOM_OPS), "say", room, body]
+    return deliver_once(pr_key, "ask", room, _digest(body), path, send, shlex.join(argv),
+                        lambda: post(argv), lookup, acting)
+
+
+def _notice(argv: list) -> "tuple[str, str]":
+    """Run notify_reviewers for one notice and read its outcome as a receipt state."""
+    try:
+        p = subprocess.run(argv + ["--outcome-json"], capture_output=True, text=True, timeout=180)
+    except OSError as e:
+        return NOT_SENT, f"notify_reviewers did not start: {str(e)[:150]}"
+    except subprocess.TimeoutExpired:
+        return UNKNOWN, "notify_reviewers timed out"
+    try:
+        outcomes = [json.loads(line[len("OUTCOME "):]) for line in p.stdout.splitlines()
+                    if line.startswith("OUTCOME ")]
+    except ValueError:
+        return UNKNOWN, "unreadable notify_reviewers outcome"
+    if not outcomes:
+        # Its refusal exits all come before any send; any other exit may follow a send.
+        if 2 <= p.returncode <= 9:
+            return NOT_SENT, f"notify_reviewers refused (exit {p.returncode})"
+        return UNKNOWN, f"notify_reviewers reported no outcome (exit {p.returncode})"
+    last = outcomes[-1] if isinstance(outcomes[-1], dict) else {}
+    if last.get("posted") is False:
+        return NOT_SENT, "room_ops refused before sending"
+    event = str(last.get("event_id") or "")
+    if last.get("ok") is True and event:
+        return CONFIRMED, event
+    return UNKNOWN, "sent with no event id" if last.get("ok") is True else "the send failed after it started"
+
+
+def notice_target(key: str, roster: dict, nr, message: str) -> "tuple[str, str]":
+    """(room, text hash) the notice to `key` is posted with; hash "" when it cannot be composed."""
+    targets, _ = nr.resolve([key], roster)
+    target = targets[0]
+    try:
+        sys.path.insert(0, str(ROOM_OPS.parent))
+        from mention import build_body
+        text = build_body(target["stand"], nr.command_for(target, message)[4])
+    except Exception:  # noqa: BLE001 - no hash only makes a later look-up inconclusive
+        return target["room"], ""
+    return target["room"], _digest(text)
 
 
 def _post(argv: list) -> "tuple[str, str]":
@@ -566,8 +616,11 @@ def main(argv=None, gh: Callable = run_gh, roster_loader: Optional[Callable] = N
         if not a.send:
             print("notice: " + shlex.join(cmd + ["--send"]))
             return 0
-        return notify_once(f"{a.repo.lower()}#{a.number}", key, cmd + ["--send"], ledger_path(state_dir),
-                           run_notice or (lambda c: subprocess.run(c).returncode))
+        room, digest = notice_target(key, roster, nr, a.message)
+        argv = cmd + ["--send"]
+        return deliver_once(f"{a.repo.lower()}#{a.number}", "notice", room, digest, ledger_path(state_dir), True,
+                            shlex.join(argv), lambda: (run_notice or _notice)(argv), lookup,
+                            extra={"notified_to": key})
     print(f"opener: UNKNOWN — {rule}. Not sent to any agent in its place.")
     if not (a.message and a.room):
         return EXIT_UNKNOWN

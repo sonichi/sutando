@@ -76,7 +76,7 @@ class Run:
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
             rc = po.main(argv, gh=gh, roster_loader=lambda: self.roster,
                          post=lambda a: (self.posts.append(a) or ("confirmed", "$e")),
-                         run_notice=lambda c: (self.notices.append(c) or 0), state_dir=self.dir)
+                         run_notice=lambda c: (self.notices.append(c) or ("confirmed", "$n")), state_dir=self.dir)
         return rc, out.getvalue()
 
 
@@ -481,7 +481,7 @@ class Receipts(unittest.TestCase):
         rc, out = self.run_main(outcome=("unconfirmed", "no event_id"))
         self.assertEqual(rc, po.EXIT_UNCONFIRMED)
         self.assertIn("UNCONFIRMED", out)
-        self.assertNotIn("asked in the room", out)
+        self.assertNotIn("sent (event", out)
         self.assertEqual(self.ledger()[self.KEY]["state"], "unconfirmed")
         rc, out = self.run_main()
         self.assertEqual((rc, len(self.posts)), (3, 1))
@@ -497,7 +497,7 @@ class Receipts(unittest.TestCase):
         self.seed(1)
         rc, out = self.run_main()
         self.assertEqual((rc, self.posts, self.lookups), (3, [], []))
-        self.assertIn("treated as asked", out)
+        self.assertIn("treated as sent", out)
 
     def test_unreadable_or_naive_time_never_ages(self):
         for at in ("not a time", "2000-01-01T00:00:00"):
@@ -663,7 +663,7 @@ class LookupReceipt(unittest.TestCase):
         self.assertEqual((rc, entry["state"]), (po.EXIT_NEEDS_PERSON, "unknown"))
         rc, entry, out = self.ledger_after(self.aged(actor="@then:x"), [self.post_by("@then:x")])
         self.assertEqual((rc, entry["state"], entry["event"]), (0, "asked", "$x"))
-        self.assertIn("recorded as asked", out)
+        self.assertIn("recorded, nothing sent", out)
 
     def test_the_lookup_reads_the_saved_room_not_the_current_one(self):
         from unittest import mock
@@ -724,15 +724,60 @@ class PublicRepository(unittest.TestCase):
         rc, out = r(gh)
         self.assertEqual((rc, len(r.notices), len(r.posts)), (3, 1, 1))
 
-    def test_a_failed_claim_notice_leaves_the_record_for_a_retry(self):
+    def claim(self, r, outcome, gh=None):
+        sent = []
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            rc = po.main(["--repo", "o/r", "--number", "7", "--message", "m", "--local-owner", "opener", "--send"],
+                         gh=gh or Gh(private=False), roster_loader=lambda: ROSTER, state_dir=r.dir,
+                         run_notice=lambda c: (sent.append(c) or outcome))
+        return rc, sent, po._read(r.dir / "asked.json")["o/r#7"], out.getvalue()
+
+    def test_a_refused_claim_notice_restores_the_record_for_a_retry(self):
         r = Run()
         r(Gh(private=False))
-        d = r.dir
+        rc, sent, entry, _ = self.claim(r, ("not_sent", "gate denied"))
+        self.assertEqual((rc, len(sent), entry["state"]), (1, 1, "asked"))
+        rc, sent, entry, _ = self.claim(r, ("confirmed", "$n"))
+        self.assertEqual((rc, len(sent), entry["state"], entry["event"]), (0, 1, "notified", "$n"))
+
+    def test_a_confirmed_claim_notice_records_its_event(self):
+        r = Run()
+        r(Gh(private=False))
+        rc, sent, entry, _ = self.claim(r, ("confirmed", "$n"))
+        self.assertEqual((rc, entry["state"], entry["event"], entry["notified_to"]), (0, "notified", "$n", "opener"))
+        self.assertTrue(entry["room"])
+
+    def test_a_notice_that_may_have_landed_is_never_sent_again(self):
+        for outcome in (("unknown", "the send failed after it started"), ("unconfirmed", "no event id")):
+            r = Run()
+            r(Gh(private=False))
+            rc, sent, entry, out = self.claim(r, outcome)
+            self.assertEqual((rc, len(sent), entry["state"]), (po.EXIT_NEEDS_PERSON, 1, "notice_unknown"))
+            self.assertIn("outcome unknown — needs a person", out)
+            rc, sent, entry, _ = self.claim(r, ("confirmed", "$n"))
+            self.assertEqual((rc, sent, entry["state"]), (3, [], "notice_unknown"))
+
+    def test_a_notice_cut_off_mid_send_is_never_resent(self):
+        r = Run()
+        r(Gh(private=False))
+        def died(c):
+            raise KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt), contextlib.redirect_stdout(io.StringIO()):
+            po.main(["--repo", "o/r", "--number", "7", "--message", "m", "--local-owner", "opener", "--send"],
+                    gh=Gh(private=False), roster_loader=lambda: ROSTER, state_dir=r.dir, run_notice=died)
+        self.assertEqual(po._read(r.dir / "asked.json")["o/r#7"]["state"], "notifying")
+        rc, sent, entry, out = self.claim(r, ("confirmed", "$n"))
+        self.assertEqual((rc, sent, entry["state"]), (3, [], "notifying"))
+        self.assertIn("an earlier notice", out)
+        data = po._read(r.dir / "asked.json")
+        data["o/r#7"]["at"] = "2000-01-01T00:00:00.000+00:00"
+        (r.dir / "asked.json").write_text(json.dumps(data))
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             rc = po.main(["--repo", "o/r", "--number", "7", "--message", "m", "--local-owner", "opener", "--send"],
-                         gh=Gh(private=False), roster_loader=lambda: ROSTER, run_notice=lambda c: 1, state_dir=d)
-        self.assertEqual(rc, 1)
-        self.assertEqual(po._read(d / "asked.json")["o/r#7"]["state"], "asked")
+                         gh=Gh(private=False), roster_loader=lambda: ROSTER, state_dir=r.dir,
+                         run_notice=lambda c: self.fail("resent"), lookup=lambda *a: ("", "not found"))
+        self.assertEqual((rc, po._read(r.dir / "asked.json")["o/r#7"]["state"]), (po.EXIT_NEEDS_PERSON, "notice_unknown"))
 
     def test_without_a_record_a_resolved_notice_is_sent_unrecorded(self):
         r = Run()
@@ -778,6 +823,51 @@ class ExitCodes(unittest.TestCase):
             po.main(["--help"])
         for code in range(6):
             self.assertRegex(out.getvalue(), rf"(?m)^  {code}  ")
+
+
+class NoticeOutcome(unittest.TestCase):
+    """notify_reviewers' --outcome-json lines read as the same receipt states as a room post."""
+
+    def outcome(self, stdout="", returncode=0, raises=None):
+        from unittest import mock
+        kw = {"side_effect": raises} if raises else {
+            "return_value": mock.Mock(stdout=stdout, returncode=returncode)}
+        with mock.patch.object(po.subprocess, "run", **kw) as run:
+            state = po._notice(["notify"])[0]
+        if not raises:
+            self.assertEqual(run.call_args[0][0], ["notify", "--outcome-json"])
+        return state
+
+    def line(self, **o):
+        return "x: ok=True\nOUTCOME " + json.dumps(dict({"reviewer": "opener"}, **o)) + "\n"
+
+    def test_each_outcome(self):
+        self.assertEqual(self.outcome(self.line(ok=True, event_id="$n", posted=True)), "confirmed")
+        self.assertEqual(self.outcome(self.line(ok=True, event_id="$n", posted=True), returncode=1), "confirmed")
+        self.assertEqual(self.outcome(self.line(ok=True, event_id="", posted=True)), "unknown")
+        self.assertEqual(self.outcome(self.line(ok=False, event_id="", posted=None), returncode=1), "unknown")
+        self.assertEqual(self.outcome(self.line(ok=False, event_id="", posted=False), returncode=1), "not_sent")
+        self.assertEqual(self.outcome("OUTCOME [1]\n", returncode=1), "unknown")
+        self.assertEqual(self.outcome("OUTCOME {bad\n", returncode=1), "unknown")
+
+    def test_no_outcome_line(self):
+        for rc in (2, 4, 8, 9):
+            self.assertEqual(self.outcome("", returncode=rc), "not_sent")
+        for rc in (0, 1, 10, -9):
+            self.assertEqual(self.outcome("", returncode=rc), "unknown")
+
+    def test_the_process_itself(self):
+        self.assertEqual(self.outcome(raises=OSError("no")), "not_sent")
+        self.assertEqual(self.outcome(raises=po.subprocess.TimeoutExpired("x", 1)), "unknown")
+
+    def test_the_notice_text_hash(self):
+        nr = po.load_notify()
+        room, digest = po.notice_target("opener", ROSTER, nr, "ready")
+        self.assertEqual(room, "!room:example.com")
+        self.assertEqual(len(digest), 64)
+        from unittest import mock
+        with mock.patch.object(nr, "command_for", side_effect=KeyError("x")):
+            self.assertEqual(po.notice_target("opener", ROSTER, nr, "ready"), ("!room:example.com", ""))
 
 
 if __name__ == "__main__":
