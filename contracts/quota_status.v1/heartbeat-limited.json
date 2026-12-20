@@ -22,7 +22,8 @@
       "seven_day": {"used_pct": 7.0, "resets_at": null},
       "limit_state": "rejected",
       "resumes_at": 1795190400,
-      "last_checked": 1795176000
+      "last_checked": 1795176000,
+      "weekly_all": {"used_pct": 7.0, "resets_at": null, "source": "statusline", "as_of": 1795176000}
     }
   }
 }

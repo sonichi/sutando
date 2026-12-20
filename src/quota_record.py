@@ -8,6 +8,13 @@ Contract: atomic replace by an owner-only (0600) file; an observation older than
 `recent_rejections` and `credential_state*` carry across; no usable `rate_limits`,
 no write; the lock is waited on briefly, then the observation is skipped.
 
+A status line reading is dated by the session's last API reply (the newest served assistant turn in its
+transcript, or its subagents'), never by the transcript's last change: the status line re-renders the
+last numbers it holds. No reply found, no write. Only the core and pool workers (`session_seat`) write;
+another session's account cannot be told apart from its folder's current sign-in. Within an entry's
+still-open window a lower reading, or one whose reset differs, is refused; a reading of a window that
+has ended is refused. Each status line decision is one line of `logs/quota-statusline-history.jsonl`.
+
 Per account: each write is keyed by the writing session's login (`claude_account`). The
 top level is the core's account only, so readers see the core's numbers; every account's
 latest entry is under `accounts`. Another login never changes the core's numbers or status.
@@ -38,6 +45,11 @@ from typing import Any, Optional
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 SOURCE = "statusline"
+TRANSCRIPT_TAIL_BYTES = 256 * 1024
+MAX_SUBAGENT_TRANSCRIPTS = 4
+RESET_SLACK_S = 60.0
+HISTORY_FILE = "quota-statusline-history.jsonl"
+MAX_HISTORY_BYTES = 512 * 1024
 QUOTA_FILE = "quota-state.json"
 MAX_RECENT_REJECTIONS = 20  # the proxy's MAX_RECENT_REJECTIONS
 P = "anthropic-ratelimit-unified-"
@@ -205,16 +217,36 @@ def _rejection_holds(prev: dict, windows: dict, observed: float, bound: bool) ->
     return not (moved and all(u < 100 for u, _r in windows.values()))
 
 
+def statusline_refusal(prev: Any, windows: dict, observed: float) -> Optional[str]:
+    """Why a reading taken at `observed` cannot replace the entry `prev`, else None. Usage only grows
+    within a window, and one account's window has one reset: a lower or re-dated open window is a
+    stale or misfiled reading, and is refused, never merged."""
+    prev = prev if isinstance(prev, dict) else {}
+    checked = _parse_iso(prev.get("last_checked"))
+    if checked is not None and observed < checked:
+        return "older than the record"
+    for short, (used, reset) in windows.items():
+        held_reset = _parse_iso(prev.get(f"resets_at_{short}"))
+        held_used = _number(prev.get(f"utilization_{short}"))
+        if held_reset is None or held_used is None:
+            continue
+        if held_reset > observed:
+            if abs(reset - held_reset) > RESET_SLACK_S:
+                return f"{short} reset differs from the open window"
+            if float(_fraction(used)) < held_used:
+                return f"{short} lower within its window"
+        elif reset <= held_reset + RESET_SLACK_S:
+            return f"{short} window has ended"
+    return None
+
+
 def record_from_statusline(prev: Any, status: Any, observed_at: float,
                            now: Optional[float] = None, bound: bool = True) -> Optional[dict]:
-    """The record one status line observation writes, or None for no write (no
-    usable `rate_limits`, or older than the record on disk)."""
+    """The record one status line observation writes, or None for no write (no usable
+    `rate_limits`, or a reading statusline_refusal refuses)."""
     prev = prev if isinstance(prev, dict) else {}
     windows = windows_from_statusline(status)
-    if windows is None:
-        return None
-    checked = _parse_iso(prev.get("last_checked"))
-    if checked is not None and observed_at < checked:
+    if windows is None or statusline_refusal(prev, windows, observed_at) is not None:
         return None
     held = _rejection_holds(prev, windows, observed_at, bound)
     at = iso(observed_at)
@@ -274,17 +306,47 @@ def record_with_rate_limit(prev: Any, at: float, detail: str = "") -> dict:
     return state
 
 
-def observed_at(status: Any, now: Optional[float] = None) -> float:
-    """When the numbers were last current. The status line re-renders on a timer
-    with the last numbers it has; its transcript moves only with the session."""
+def _last_reply(path: Path) -> Optional[float]:
+    """When transcript `path` last recorded a provider-served turn, from a bounded read of its tail."""
+    from core_limit_hold import served_turn
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(max(0, os.fstat(fh.fileno()).st_size - TRANSCRIPT_TAIL_BYTES))
+            lines = fh.read().decode("utf-8", "replace").splitlines()
+    except OSError:
+        return None
+    for line in reversed(lines):
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(entry, dict) and served_turn(entry) is not None:
+            at = _parse_iso(entry.get("timestamp"))
+            if at is not None:
+                return at
+    return None
+
+
+def observed_at(status: Any, now: Optional[float] = None) -> Optional[float]:
+    """When the numbers were last current: the session's newest API reply, in its transcript or its
+    subagents' (one process, one set of numbers); None when none is found. Not the transcript's last
+    change, which hooks, queued messages and titles move with no reply."""
     now = time.time() if now is None else now
     path = status.get("transcript_path") if isinstance(status, dict) else None
-    if isinstance(path, str) and path:
-        try:
-            return min(now, os.stat(path).st_mtime)
-        except OSError:
-            pass
-    return now
+    if not isinstance(path, str) or not path:
+        return None
+    main = Path(path)
+    best = _last_reply(main)
+    try:
+        subs = sorted((main.with_suffix("") / "subagents").glob("agent-*.jsonl"),
+                      key=lambda p: p.stat().st_mtime, reverse=True)[:MAX_SUBAGENT_TRANSCRIPTS]
+    except OSError:
+        subs = []
+    for sub in subs:
+        at = _last_reply(sub)
+        if at is not None and (best is None or at > best):
+            best = at
+    return None if best is None else min(now, best)
 
 
 def quota_path(workspace=None) -> Path:
@@ -411,12 +473,23 @@ def _who(workspace, config_dir: Optional[str], core_dir: Optional[str], change: 
     return key, is_core, bound, identity
 
 
-def _account_change(workspace) -> Optional[tuple]:
+def _seat(env=None) -> Optional[str]:
+    """"core" or the pool worker's seat for the session `env` describes; None for any other session,
+    whose account cannot be told apart from its folder's current sign-in, or when unread."""
+    try:
+        from core_limit_hold import session_seat
+        known, seat = session_seat(env)
+    except Exception:  # noqa: BLE001
+        return None
+    return (seat or "core") if known else None
+
+
+def _account_change(workspace, env=None) -> Optional[tuple]:
     """(on, now_on, held, pending or likely) when this session's folder is signed in to another account
     than the one the session is known to use; else None, unread included. Digests only."""
     try:
         from core_limit_hold import session_account_change
-        return session_account_change(Path(workspace))
+        return session_account_change(Path(workspace), env)
     except Exception:  # noqa: BLE001 — unread is today's routing, never a guess
         return None
 
@@ -428,18 +501,18 @@ def _between_accounts(change: Optional[tuple]) -> bool:
     return bool(change) and change[2] != HELD
 
 
-def _of_account_left(workspace, status: Any, now: Optional[float]) -> bool:
+def _of_account_left(workspace, status: Any, now: Optional[float], env=None) -> bool:
     try:
         from core_limit_hold import reading_of_account_left
-        return reading_of_account_left(Path(workspace), status, now=now)
+        return reading_of_account_left(Path(workspace), status, env=env, now=now)
     except Exception:  # noqa: BLE001
         return False
 
 
-def _just_moved(workspace, now: float) -> bool:
+def _just_moved(workspace, now: float, env=None) -> bool:
     try:
         from core_limit_hold import just_moved
-        return just_moved(Path(workspace), now=now)
+        return just_moved(Path(workspace), env=env, now=now)
     except Exception:  # noqa: BLE001
         return False
 
@@ -452,20 +525,87 @@ def _core_running(workspace) -> Optional[str]:
         return None
 
 
+def history_path(workspace) -> Path:
+    return Path(workspace) / "logs" / HISTORY_FILE
+
+
+def _pair(win: Any) -> Optional[list]:
+    return [win[0], int(win[1])] if win else None
+
+
+def _held_windows(entry: Any) -> dict:
+    entry = entry if isinstance(entry, dict) else {}
+    out = {}
+    for _key, short in WINDOWS:
+        used, reset = _number(entry.get(f"utilization_{short}")), _parse_iso(entry.get(f"resets_at_{short}"))
+        if used is not None and reset is not None:
+            out[short] = [round(used * 100.0, 4), int(reset)]
+    return out
+
+
+def append_history(workspace, line: dict) -> None:
+    """Append one decision line to the capped history (one rotation, `.1`). Never raises, never waits:
+    a held lock skips the line."""
+    try:
+        from file_lock import try_lock_fd, unlock_fd
+        path = history_path(workspace)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(path.with_name(path.name + ".lock")), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            if not try_lock_fd(fd):
+                return
+            try:
+                if path.exists() and path.stat().st_size >= MAX_HISTORY_BYTES:
+                    os.replace(path, path.with_name(path.name + ".1"))
+                out = os.open(str(path), os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600)
+                with os.fdopen(out, "a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(line, sort_keys=True) + "\n")
+            finally:
+                unlock_fd(fd)
+        finally:
+            os.close(fd)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def record_statusline(workspace, status: Any, now: Optional[float] = None,
-                      config_dir: Optional[str] = None, core_dir: Optional[str] = None) -> bool:
-    """Record one status line observation under the session's account; True when written.
-    `config_dir` defaults to the session's CLAUDE_CONFIG_DIR, `core_dir` to the core's."""
-    change = _account_change(workspace)
-    if windows_from_statusline(status) is None or _between_accounts(change):
+                      config_dir: Optional[str] = None, core_dir: Optional[str] = None, env=None) -> bool:
+    """Record one status line observation under the session's account; True when written. Each
+    observation with `rate_limits` adds one history line with the decision and its reason.
+    `config_dir` defaults to the session's CLAUDE_CONFIG_DIR, `core_dir` to the core's, `env` to os.environ."""
+    windows = windows_from_statusline(status)
+    if windows is None:
         return False
-    if _of_account_left(workspace, status, now):  # a late answer to a request sent before the move
-        return False
-    seen = observed_at(status, now)
+    at = time.time() if now is None else now
+    seat = _seat(env)
+    line = {"at": iso(at), "seat": seat, "model": _model(status) or None,
+            "offered": {s: _pair(windows.get(s)) for _k, s in WINDOWS if s in windows}}
+
+    def done(reason: Optional[str], written: bool = False) -> bool:
+        append_history(workspace, {**line, "decision": "written" if written else "refused", "reason": reason})
+        return written
+
+    if seat is None:
+        return done("not the core or a pool worker")
+    change = _account_change(workspace, env)
+    if _between_accounts(change):
+        return done("between accounts")
+    if _of_account_left(workspace, status, now, env):  # a late answer to a request sent before the move
+        return done("a reading of the account left")
+    seen = observed_at(status, at)
+    if seen is None:
+        return done("no reply time")
     key, is_core, bound, identity = _who(workspace, config_dir, core_dir, change)
-    return _update(workspace, lambda prev: route(
-        prev, key, is_core,
-        lambda e: record_from_statusline(e, status, seen, now, bound=bound), bound, identity), LOCK_WAIT_S)
+    line.update(account=key[-4:], replied_at=iso(seen))
+    why: dict = {}
+
+    def build(entry):
+        line["before"] = _held_windows(entry)
+        why["reason"] = statusline_refusal(entry, windows, seen)
+        return None if why["reason"] else record_from_statusline(entry, status, seen, now, bound=bound)
+
+    written = _update(workspace, lambda prev: route(prev, key, is_core, build, bound, identity), LOCK_WAIT_S)
+    return done(why.get("reason") or (None if written else "record busy"), written)
 
 
 def session_off_its_folder(workspace) -> bool:
@@ -493,12 +633,15 @@ def record_usage_report(workspace, report: Any, stale_after_s: float, now: Optio
 
 
 def record_rate_limit(workspace, now: Optional[float] = None, detail: str = "",
-                      config_dir: Optional[str] = None, core_dir: Optional[str] = None) -> bool:
-    """Record one StopFailure `rate_limit` under the session's account; True when written. Not written
-    while the session is between accounts, nor just after its move: the request may be the old account's."""
+                      config_dir: Optional[str] = None, core_dir: Optional[str] = None, env=None) -> bool:
+    """Record one StopFailure `rate_limit` under the session's account; True when written. Not written by
+    a session that is not the core or a pool worker, while the session is between accounts, nor just
+    after its move: the request may be the old account's."""
     at = time.time() if now is None else now
-    change = _account_change(workspace)
-    if _between_accounts(change) or _just_moved(workspace, at):
+    if _seat(env) is None:
+        return False
+    change = _account_change(workspace, env)
+    if _between_accounts(change) or _just_moved(workspace, at, env):
         return False
     key, is_core, bound, identity = _who(workspace, config_dir, core_dir, change)
     return _update(workspace, lambda prev: route(

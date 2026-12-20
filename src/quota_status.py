@@ -10,7 +10,9 @@ gets the core's block; one on its own folder the record of the account its curre
 on (`core_limit_hold.seat_launch`): the top level when it is that login's, else its entry under
 `accounts`; an unknown account has no block.
 The block carries only the 5-hour and 7-day used percentages and reset times, the limit state, when a limit resumes, and when the
-record was last checked; with `scoped`, also each fresh model-scoped weekly lane of the usage report (`scoped_lanes`). Never the account digest, the `accounts` map, headers, the rejection
+record was last checked; `weekly_all`, the all-models weekly window labelled with its `source` (`statusline`, `proxy` or
+`usage_report`) and `as_of`, the time its numbers were current: the newer of the record's 7-day and a fresh usage report's
+all-models row, which `seven_day` then also carries; with `scoped`, also each fresh model-scoped weekly lane of the usage report (`scoped_lanes`). Never the account digest, the `accounts` map, headers, the rejection
 ledger, the model or anything else in the record.
 
 `Debounced` holds the block steady between meaningful changes, so the heartbeat's own
@@ -119,6 +121,24 @@ def report_window(record: Any, kind: str, now: Optional[float] = None) -> Option
     return _lane(rep.get(kind), at) if rep else None
 
 
+def weekly_all(record: Any, now: Optional[float] = None) -> Optional[dict]:
+    """The all-models weekly window from the newer source: the record's 7-day as of its `last_checked`, or
+    a fresh usage report's `weekly_all` row as of its `read_at`; a window that has reset is neither."""
+    if not isinstance(record, dict):
+        return None
+    at = time.time() if now is None else now
+    found = []
+    win, checked = _window(record, "7d"), _epoch(record.get("last_checked"))
+    if win is not None and checked is not None and (win["resets_at"] is None or win["resets_at"] > at):
+        source = "statusline" if record.get("source") == qa.STATUSLINE_SOURCE else "proxy"
+        found.append({**win, "source": source, "as_of": checked})
+    rep = _report(record, at)
+    row = _lane(rep.get("weekly_all"), at) if rep else None
+    if row is not None:
+        found.append({**row, "source": "usage_report", "as_of": _epoch(rep.get("read_at"))})
+    return max(found, key=lambda w: w["as_of"]) if found else None
+
+
 def _limit_state(record: dict) -> str:
     state = record.get("limit_state")
     return state if state in LIMIT_STATES else qa.classify_limit_state(record)
@@ -146,6 +166,9 @@ def project(record: Any, now: Optional[float] = None, scoped: bool = False) -> O
             windows[name] = win
     if "five_hour" not in windows and (session := report_window(record, "session", at)) is not None:
         windows["five_hour"] = session
+    weekly = weekly_all(record, at)
+    if weekly is not None and weekly["source"] == "usage_report":
+        windows["seven_day"] = {"used_pct": weekly["used_pct"], "resets_at": weekly["resets_at"]}
     if not windows:
         return None
     state = _limit_state(record)
@@ -153,6 +176,8 @@ def project(record: Any, now: Optional[float] = None, scoped: bool = False) -> O
     if state != "allowed":
         block["resumes_at"] = _resumes_at(record, windows, at)
     block["last_checked"] = _epoch(record.get("last_checked"))
+    if weekly is not None:
+        block["weekly_all"] = weekly
     lanes = scoped_lanes(record, at) if scoped else []
     if lanes:
         block["weekly_scoped"] = lanes

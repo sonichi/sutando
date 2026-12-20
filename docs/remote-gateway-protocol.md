@@ -527,7 +527,7 @@ hex digits of the signed-in account's digest, never a name or address. Between b
 re-read every 15 seconds and a change other than `reported_at` sends the beat at once. It never
 exceeds 8192 bytes and is omitted when it cannot be built. A broker that answers `400` or `422` to
 a beat gets the same beat again at once with one optional part fewer, in this order, and beats
-without that part for the next hour: `health.quota`'s `weekly_scoped` lanes (the rest of the quota
+without that part for the next hour: `health.quota`'s optional `weekly_scoped` and `weekly_all` lanes (the rest of the quota
 block stays), then the profile, and only if that beat is refused too `health.recovery` and
 `health.quota`. After the hour the part is sent again.
 
@@ -538,7 +538,10 @@ launched on. A worker lane whose account is unknown or has no reading, or a Code
 block and no capability. With the skill's `QUOTA_SCOPED_WEEKLY_PUBLISH` on (the default), the block may also carry
 `weekly_scoped`, a list of the account's model-scoped weekly limits read from Claude Code's `/usage`
 report (`{"model", "used_pct", "resets_at"}`, most used first; absent when none is current); example in
-`contracts/quota_status.v1/heartbeat-scoped.json`.
+`contracts/quota_status.v1/heartbeat-scoped.json`. The block also carries `weekly_all`, the account's
+all-models weekly window labelled with its `source` (`statusline`, `proxy` or `usage_report`) and `as_of`
+(when its numbers were current), from the newer source; `seven_day` carries the same numbers when the
+usage report is newer. A client that does not know the lane can ignore it: no existing key changed.
 
 ### Task lifecycle *(opt-in: `REMOTE_TASK_LIFECYCLE_V2=1`)*
 

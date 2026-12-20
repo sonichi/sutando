@@ -5209,13 +5209,15 @@ _QUOTA_STATUS_READER = globals().get("_SUTANDO_QUOTA_STATUS_READER")
 QUOTA_STATUS_CAPABILITY = "quota_status.v1"
 QUOTA_STATUS_MAX_BYTES = 1024
 _quota_status_refused_until = 0.0
-# The block's optional model-scoped lanes; a broker that refuses them gets the block without them.
+# The block's optional lanes (model-scoped and labelled all-models weekly); a broker that refuses them
+# gets the block without them.
 QUOTA_SCOPED_LANES_KEY = "weekly_scoped"
+QUOTA_OPTIONAL_LANE_KEYS = (QUOTA_SCOPED_LANES_KEY, "weekly_all")
 _quota_scoped_refused_until = 0.0
 
 
 def _without_scoped_lanes(block: dict) -> dict:
-    return {k: v for k, v in block.items() if k != QUOTA_SCOPED_LANES_KEY}
+    return {k: v for k, v in block.items() if k not in QUOTA_OPTIONAL_LANE_KEYS}
 
 
 def _quota_status() -> "dict | None":
@@ -5239,7 +5241,7 @@ def _profile_key(profile: "dict | None") -> "str | None":
 
 
 def _send_heartbeat(payload: dict, base: "dict | None") -> tuple:
-    """POST the beat; a 400/422 drops the quota block's scoped lanes first, then the profile,
+    """POST the beat; a 400/422 drops the quota block's optional lanes first, then the profile,
     then the recovery and quota blocks."""
     global _core_recovery_refused_until, _runtime_profile_refused_until, _quota_status_refused_until
     global _quota_scoped_refused_until
@@ -5251,9 +5253,9 @@ def _send_heartbeat(payload: dict, base: "dict | None") -> tuple:
             if e.code not in (400, 422):
                 raise
             quota = (payload.get("health") or {}).get("quota")
-            if isinstance(quota, dict) and QUOTA_SCOPED_LANES_KEY in quota:
+            if isinstance(quota, dict) and any(k in quota for k in QUOTA_OPTIONAL_LANE_KEYS):
                 _quota_scoped_refused_until = time.time() + CORE_RECOVERY_REFUSED_BACKOFF_S
-                _log(f"heartbeat refused with the quota block's {QUOTA_SCOPED_LANES_KEY}: HTTP {e.code}"
+                _log(f"heartbeat refused with the quota block's optional lanes: HTTP {e.code}"
                      " — sending the block without them")
                 payload = {**payload, "health": {**payload["health"], "quota": _without_scoped_lanes(quota)}}
             elif "runtime_profile" in payload:

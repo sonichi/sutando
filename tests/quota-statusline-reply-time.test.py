@@ -1,0 +1,266 @@
+#!/usr/bin/env python3
+"""A published 7-day figure fell from 98% to 61% inside one reset window. An idle session re-renders the
+last numbers it holds, and its transcript moves with lines that are no API reply (a queued message, a
+hook, a title), so a reading hours or days old was dated as new and replaced the current one.
+
+Pinned here, through the production writer:
+- a reading is dated by the session's last API reply (its transcript or its subagents'); none found, no write;
+- only the core or a pool worker writes; another session's account cannot be told apart from its folder's;
+- inside an entry's open window a lower reading, or one with another reset, is refused, never merged;
+- every status line decision is one line of a capped history;
+- the heartbeat block carries the all-models weekly figure as a labelled `weekly_all` lane, from the newer source.
+
+Run: python3 tests/quota-statusline-reply-time.test.py
+"""
+from __future__ import annotations
+
+from _helpers.hermetic_env import isolate_os_environ
+
+isolate_os_environ()
+
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+
+import claude_account as ca
+import core_limit_hold as clh
+import quota_record as qr
+import quota_status as qs
+
+FX = json.loads((ROOT / "tests" / "fixtures" / "account-identity.parity.json").read_text())
+CASES = {c["name"]: c for c in FX["cases"]}
+ACC_A, ACC_B = CASES["org A"]["oauth_account"], CASES["org B, same email"]["oauth_account"]
+T = 1797700000.0
+R7 = T + 8.5 * 3600
+R5 = T + 3 * 3600
+CORE = {"SUTANDO_CORE_SESSION": "1"}
+WORKER = {"SUTANDO_WORKER_ID": "w1", "SUTANDO_TMUX_SESSION": "sutando-worker-w1"}
+
+
+def status(seven, transcript=None, five=10, r7=R7, r5=R5):
+    st = {"model": {"id": "claude-fable-5-2"},
+          "rate_limits": {"five_hour": {"used_percentage": five, "resets_at": r5},
+                          "seven_day": {"used_percentage": seven, "resets_at": r7}}}
+    if transcript is not None:
+        st["transcript_path"] = str(transcript)
+    return st
+
+
+def reply(at, model="claude-fable-5-2"):
+    return {"type": "assistant", "timestamp": qr.iso(at), "message": {"role": "assistant", "model": model}}
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        off = mock.patch.dict(os.environ, {"QUOTA_USAGE_REPORT_ENABLED": "false"})
+        off.start()
+        self.addCleanup(off.stop)
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.ws = self.root / "ws"
+        (self.ws / "state").mkdir(parents=True)
+        self.folder = self.root / "core"
+        self.folder.mkdir()
+        self.sign_in(ACC_A)
+        patch = mock.patch.object(ca, "core_config_dir", return_value=str(self.folder))
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.a, self.b = ca.account_digest(ACC_A), ca.account_digest(ACC_B)
+
+    def sign_in(self, acct):
+        (self.folder / ".claude.json").write_text(json.dumps({"oauthAccount": acct}))
+
+    def transcript(self, name, lines, mtime=None):
+        path = self.root / f"{name}.jsonl"
+        path.write_text("".join(json.dumps(line) + "\n" for line in lines))
+        if mtime is not None:
+            os.utime(path, (mtime, mtime))
+        return path
+
+    def write(self, st, now, env=CORE):
+        with mock.patch.dict(os.environ, env):
+            return qr.record_statusline(self.ws, st, now=now, config_dir=str(self.folder),
+                                        core_dir=str(self.folder))
+
+    def rec(self):
+        return json.loads((self.ws / "state" / "quota-state.json").read_text())
+
+    def history(self):
+        path = qr.history_path(self.ws)
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+
+class ReplyTime(Base):
+    def test_an_idle_sessions_old_reading_does_not_replace_a_newer_one(self):
+        busy = self.transcript("busy", [reply(T)], mtime=T)
+        self.assertTrue(self.write(status(98, busy), now=T + 5))
+        idle = self.transcript("idle", [reply(T - 2 * 86400), {"type": "queue-operation", "timestamp": qr.iso(T + 600)}],
+                               mtime=T + 600)
+        self.assertFalse(self.write(status(61, idle), now=T + 620))
+        rec = self.rec()
+        self.assertEqual((rec["utilization_7d"], rec["last_checked"]), (0.98, qr.iso(T)))
+        self.assertEqual(rec["accounts"][self.a]["utilization_7d"], 0.98)
+        self.assertEqual(qs.project(rec, now=T + 620)["seven_day"]["used_pct"], 98.0)
+
+    def test_last_checked_is_the_reply_time_not_the_transcripts_last_change(self):
+        t = self.transcript("t", [reply(T), {"type": "attachment", "timestamp": qr.iso(T + 900)}], mtime=T + 900)
+        self.assertTrue(self.write(status(50, t), now=T + 960))
+        self.assertEqual(self.rec()["last_checked"], qr.iso(T))
+
+    def test_a_reply_in_a_subagent_transcript_dates_the_reading(self):
+        t = self.transcript("sess", [reply(T)], mtime=T)
+        subs = self.root / "sess" / "subagents"
+        subs.mkdir(parents=True)
+        (subs / "agent-x.jsonl").write_text(json.dumps(reply(T + 300)) + "\n")
+        self.assertEqual(qr.observed_at(status(50, t), now=T + 400), T + 300)
+
+    def test_no_reply_no_write(self):
+        cases = {
+            "no transcript named": status(50),
+            "transcript gone": status(50, self.root / "gone.jsonl"),
+            "only non-reply lines": status(50, self.transcript("n", [{"type": "attachment", "timestamp": qr.iso(T)}])),
+            "a synthetic turn is not a reply": status(50, self.transcript(
+                "s", [{"type": "assistant", "timestamp": qr.iso(T), "message": {"model": "<synthetic>"}}])),
+        }
+        for name, st in cases.items():
+            with self.subTest(name):
+                self.assertIsNone(qr.observed_at(st, now=T + 10))
+                self.assertFalse(self.write(st, now=T + 10))
+        self.assertFalse((self.ws / "state" / "quota-state.json").exists())
+
+    def test_the_read_is_bounded_to_the_transcript_tail(self):
+        filler = [{"type": "attachment", "pad": "x" * 1000}] * (qr.TRANSCRIPT_TAIL_BYTES // 1000 + 8)
+        t = self.transcript("long", [reply(T)] + filler)
+        self.assertIsNone(qr.observed_at(status(50, t), now=T + 10))
+
+    def test_a_reply_stamped_in_the_future_is_dated_now(self):
+        t = self.transcript("f", [reply(T + 3600)])
+        self.assertEqual(qr.observed_at(status(50, t), now=T), T)
+
+
+class Placement(Base):
+    def test_a_session_that_is_neither_core_nor_worker_files_nothing_after_an_in_place_switch(self):
+        t = self.transcript("helper", [reply(T)])
+        self.sign_in(ACC_B)
+        self.assertFalse(self.write(status(61, t, r7=R7 + 3 * 86400), now=T + 61, env={}))
+        self.assertFalse((self.ws / "state" / "quota-state.json").exists())
+        with mock.patch.dict(os.environ, {}):
+            self.assertFalse(qr.record_rate_limit(self.ws, now=T + 62, config_dir=str(self.folder),
+                                                  core_dir=str(self.folder)))
+        self.assertFalse((self.ws / "state" / "quota-state.json").exists())
+
+    def test_the_core_and_a_worker_are_placed(self):
+        t = self.transcript("w", [reply(T)])
+        self.assertTrue(self.write(status(40, t), now=T + 5, env=WORKER))
+        self.assertTrue(self.write(status(41, self.transcript("c", [reply(T + 1)])), now=T + 6, env=CORE))
+        self.assertEqual(self.rec()["utilization_7d"], 0.41)
+
+
+class SafetyNet(Base):
+    def seed(self, seven=98):
+        self.assertTrue(self.write(status(seven, self.transcript("seed", [reply(T)])), now=T + 1))
+
+    def test_a_lower_reading_in_the_same_window_is_refused(self):
+        self.seed()
+        self.assertFalse(self.write(status(61, self.transcript("n", [reply(T + 60)])), now=T + 61))
+        self.assertEqual(self.rec()["utilization_7d"], 0.98)
+        self.assertEqual(self.history()[-1]["reason"], "7d lower within its window")
+
+    def test_a_reading_whose_reset_differs_from_the_open_window_is_refused(self):
+        self.seed()
+        for r7 in (R7 + 3 * 86400, R7 - 3600):
+            with self.subTest(r7=r7):
+                self.assertFalse(self.write(status(99, self.transcript("d", [reply(T + 60)]), r7=r7), now=T + 61))
+                self.assertEqual(self.history()[-1]["reason"], "7d reset differs from the open window")
+        self.assertEqual(self.rec()["resets_at_7d"], qr.iso(R7))
+
+    def test_after_the_reset_a_new_window_is_taken_and_the_ended_one_is_not(self):
+        self.seed()
+        after = R7 + 60
+        ended = self.transcript("e", [reply(after)])
+        self.assertFalse(self.write(status(98, ended, r5=after + 3600), now=after + 1))
+        self.assertEqual(self.history()[-1]["reason"], "7d window has ended")
+        fresh = self.transcript("f", [reply(after + 5)])
+        self.assertTrue(self.write(status(2, fresh, r7=R7 + 7 * 86400, r5=after + 3600), now=after + 6))
+        self.assertEqual(self.rec()["utilization_7d"], 0.02)
+
+    def test_an_equal_or_higher_reading_in_the_window_is_taken(self):
+        self.seed()
+        self.assertTrue(self.write(status(98, self.transcript("e", [reply(T + 60)])), now=T + 61))
+        self.assertTrue(self.write(status(99, self.transcript("h", [reply(T + 120)])), now=T + 121))
+        self.assertEqual(self.rec()["utilization_7d"], 0.99)
+
+
+class History(Base):
+    def test_each_decision_is_one_line_with_its_reason_and_no_identity(self):
+        busy = self.transcript("b", [reply(T)])
+        self.write(status(98, busy), now=T + 5)
+        self.write(status(61, self.transcript("i", [reply(T - 86400)])), now=T + 10)
+        self.write(status(50, busy), now=T + 15, env={})
+        first, second, third = self.history()
+        self.assertEqual((first["decision"], first["reason"], first["seat"]), ("written", None, "core"))
+        self.assertEqual(first["account"], self.a[-4:])
+        self.assertEqual(first["offered"], {"5h": [10.0, int(R5)], "7d": [98.0, int(R7)]})
+        self.assertEqual(first["replied_at"], qr.iso(T))
+        self.assertEqual(first["model"], "claude-fable-5-2")
+        self.assertEqual((second["decision"], second["reason"]), ("refused", "older than the record"))
+        self.assertEqual(second["before"]["7d"], [98.0, int(R7)])
+        self.assertEqual((third["seat"], third["reason"]), (None, "not the core or a pool worker"))
+        text = qr.history_path(self.ws).read_text()
+        for leak in ("@", "Org A", self.a):
+            self.assertNotIn(leak, text)
+
+    def test_the_history_is_capped_by_one_rotation(self):
+        with mock.patch.object(qr, "MAX_HISTORY_BYTES", 600):
+            for i in range(20):
+                qr.append_history(self.ws, {"i": i, "pad": "x" * 100})
+        path = qr.history_path(self.ws)
+        rotated = path.with_name(path.name + ".1")
+        self.assertLess(path.stat().st_size, 600 + 200)
+        self.assertLess(rotated.stat().st_size, 600 + 200)
+        self.assertEqual(json.loads(path.read_text().splitlines()[-1])["i"], 19)
+        self.assertEqual(sorted(p.name for p in path.parent.iterdir() if not p.name.endswith(".lock")),
+                         [path.name, rotated.name])
+
+
+class WeeklyAll(unittest.TestCase):
+    def rec(self, seven=0.61, checked=T, read_at=T + 300, weekly=98.0, ttl=1800, r7=R7):
+        return {"source": "statusline", "last_checked": qr.iso(checked), "utilization_7d": seven,
+                "resets_at_7d": qr.iso(r7), "limit_state": "allowed",
+                "usage_report": {"weekly_all": {"used_pct": weekly, "resets_at": qr.iso(R7)},
+                                 "weekly_scoped": [{"model": "Fable", "used_pct": 100.0, "resets_at": qr.iso(R7)}],
+                                 "read_at": qr.iso(read_at), "stale_after_s": ttl}}
+
+    def test_a_newer_usage_report_gives_seven_day_and_the_labelled_lane(self):
+        block = qs.project(self.rec(), now=T + 400)
+        self.assertEqual(block["seven_day"], {"used_pct": 98.0, "resets_at": int(R7)})
+        self.assertEqual(block["weekly_all"], {"used_pct": 98.0, "resets_at": int(R7), "source": "usage_report",
+                                               "as_of": int(T + 300)})
+        self.assertEqual(block["last_checked"], int(T))
+
+    def test_a_newer_status_line_reading_wins(self):
+        block = qs.project(self.rec(seven=0.99, checked=T + 600), now=T + 700)
+        self.assertEqual(block["seven_day"]["used_pct"], 99.0)
+        self.assertEqual((block["weekly_all"]["source"], block["weekly_all"]["as_of"]), ("statusline", int(T + 600)))
+
+    def test_a_stale_report_is_never_the_source(self):
+        block = qs.project(self.rec(ttl=60), now=T + 400)
+        self.assertEqual(block["seven_day"]["used_pct"], 61.0)
+        self.assertEqual(block["weekly_all"]["source"], "statusline")
+
+    def test_a_status_line_window_that_has_reset_is_not_the_lane(self):
+        rec = self.rec(r7=T - 60)
+        rec.pop("usage_report")
+        self.assertNotIn("weekly_all", qs.project(rec, now=T + 400))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

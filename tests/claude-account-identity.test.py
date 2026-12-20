@@ -10,6 +10,7 @@ from __future__ import annotations
 from _helpers.hermetic_env import isolate_os_environ
 
 isolate_os_environ()
+from _helpers.quota_writer import as_core_session
 
 import importlib.util
 import io
@@ -134,6 +135,7 @@ class Workspace(unittest.TestCase):
         patch.start()
         self.addCleanup(patch.stop)
         self.a, self.b = ca.account_digest(ORG_A), ca.account_digest(ORG_B)
+        as_core_session(self, qr)
 
     @staticmethod
     def _login(d, acct):
@@ -523,7 +525,9 @@ class LaunchAccount(_Launched):
         self.clh.record_launch_account(self.ws, self.b)
         self.assertEqual(self.record(self.CORE_ENV, T0 + 180, 57)["accounts"][self.b]["utilization_5h"], 0.57)
         self.clh.record_launch_account(self.ws, self.a)
-        self.assertEqual(self.record({}, T0 + 240, 58)["accounts"][self.b]["utilization_5h"], 0.58, "not a session")
+        unplaced = {"SUTANDO_CORE_SESSION": "0"}
+        self.assertEqual(self.record(unplaced, T0 + 240, 58, wrote=False)["accounts"][self.b]["utilization_5h"], 0.57,
+                         "neither the core nor a worker: its account is unknown, so nothing is filed")
         with mock.patch.object(self.clh, "session_account_change", side_effect=OSError):
             rec = self.record(self.CORE_ENV, T0 + 300, 59)
         self.assertEqual(rec["accounts"][self.b]["utilization_5h"], 0.59)
@@ -741,7 +745,7 @@ class MovedInPlace(_Launched):
         self.assertTrue(self.files(self.CORE_ENV, "b"))
         self.assertEqual(self.rec()["utilization_5h"], 0.55)
         late = T0 + 61 + self.clh.MOVE_SETTLE_S
-        self.assertTrue(self.files(self.CORE_ENV, "a", now=late, five=56), "long after, the windows are its own")
+        self.assertFalse(self.files(self.CORE_ENV, "a", now=late, five=56), "A's windows never replace B's open ones")
         self.assertFalse(self.clh.reading_of_account_left(self.ws, _reading(0), {}, now=T0 + 60), "not a known session")
         with mock.patch.object(self.clh, "reading_of_account_left", side_effect=OSError):
             self.assertTrue(self.files(self.CORE_ENV, "b", now=late + 1), "unread is filed as before")

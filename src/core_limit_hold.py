@@ -385,19 +385,19 @@ def transcript_evidence(projects_dir: Optional[Path], now: float) -> Optional[Li
                 entries.append(entry)
         for i in range(len(entries) - 1, -1, -1):
             entry = entries[i]
-            if _served_turn(entry) is not None:
+            if served_turn(entry) is not None:
                 return None  # the provider served a turn after any error: served-since
             if not entry.get("isApiErrorMessage"):
                 continue
             at = qa._parse_when(entry.get("timestamp"))
             if at is None or not (0 <= now - at <= EVIDENCE_WINDOW_S):
                 break
-            model = next((m for m in map(_served_turn, reversed(entries[:i])) if m), None)
+            model = next((m for m in map(served_turn, reversed(entries[:i])) if m), None)
             return classify_text(_entry_text(entry), at, model)
     return None
 
 
-def _served_turn(entry: dict) -> Optional[str]:
+def served_turn(entry: dict) -> Optional[str]:
     """The model of a real assistant turn the provider served, else None. The CLI writes its
     own errors as assistant entries with the model `<synthetic>`; those are not served turns."""
     msg = entry.get("message")
