@@ -236,9 +236,17 @@ Why:
 
 - One contract works in our clients and in ChatGPT and Claude.
 - Any agent can produce it (agent-native).
-- One security model: the view runs in a sandboxed frame; its actions run as the viewer through
-  routed Actions; a write needs the viewer's confirmation; and only the viewer's own cards, or
-  their own agents' cards, may write.
+- One security model: the view runs in a sandboxed frame, and every write it makes is a routed
+  Action whose own authorization check decides (§11's two kinds of card still hold):
+  - **Owner cards** act on the viewer's own behalf (their account, connections, their agents). A
+    write runs as the viewer, only from a card the viewer or one of their own agents posted, and
+    only after the viewer confirms.
+  - **Room cards** (polls, room-app buttons, Commons app controls) can be acted on by any member
+    the room's permission allows (§11). The write goes through the room's own Action under the
+    acting member's authority, and that Action's authorization check decides, never the card's
+    sender.
+  - The viewer's confirmation is consent, not authorization. Authorization is always the
+    Action's own check.
 
 Carve-outs stay on s.space's own trusted pages, and the card links to them:
 
@@ -323,7 +331,11 @@ item N; "§N" is a section of this note.
 30. Is new interactive UI in a conversation an MCP App view, not a new client-only card type?
 31. Do sign-in, OAuth consent, identity pick and secret entry stay on s.space's trusted pages,
     linked from the view?
-32. Does a view's write run as the viewer through a routed Action, after the viewer confirms?
+32. Does every write from a view go through a routed Action whose own authorization check
+    decides? For an owner card: only from a card the viewer or their own agent posted, run as the
+    viewer, after the viewer confirms. For a room card: through the room's own Action under the
+    acting member's authority, whoever posted the card. Is the viewer's confirmation treated as
+    consent only, never as the authorization check?
 
 ## Open questions
 
