@@ -47,27 +47,29 @@ STATE_DIR = WORKSPACE / "state"
 CALENDAR_CACHE_FILE = STATE_DIR / "calendar-today.json"
 
 # Why the calendar came back None, when the owner can act on it; None = plain "couldn't read".
+# Owner-facing: never a config key or tool name; the operator opt-in is documented in SKILL.md.
 CALENDAR_UNREAD_NOTE: str | None = None
+CALENDAR_UNREAD_PLAIN = "I couldn't read your calendar this morning."
 NO_CALENDAR_SOURCE_NOTE = (
-    "I couldn't read your calendar: no calendar source is configured. "
-    "Connect Google Calendar via Settings → Integrations, or set "
-    "MORNING_BRIEFING_CALENDAR_SOURCE=macos to use the local Calendar app."
+    "I couldn't read your calendar: Google Calendar isn't connected. "
+    "You can connect it in s.space."
 )
 NO_MACOS_TOOLS_NOTE = (
-    "I couldn't read your calendar: the local Calendar app needs the macos-tools skill, "
-    "which is not installed. Connect Google Calendar via Settings → Integrations."
+    "I couldn't read your calendar: the local Calendar app isn't available on this Mac. "
+    "You can connect Google Calendar in s.space."
 )
 CALENDAR_DENIED_NOTE = (
     "I couldn't read your calendar: macOS denied Calendar access "
     "(System Settings → Privacy & Security → Automation); I won't ask again."
 )
 # Why reminders came back None, when the owner can act on it; None = say nothing extra.
+# Reminders the owner never turned on are not news, so that case carries no note.
 REMINDERS_UNREAD_NOTE: str | None = None
-NO_REMINDERS_SOURCE_NOTE = (
-    "Reminders not read: the local Reminders app is opt-in "
-    "(set MORNING_BRIEFING_CALENDAR_SOURCE=macos to include it)."
-)
-NO_REMINDERS_SKILL_NOTE = "Reminders not read: the local Reminders app needs the macos-tools skill."
+NO_REMINDERS_SKILL_NOTE = "I couldn't read your reminders: the local Reminders app isn't available on this Mac."
+PENDING_UNREAD_NOTE = "I couldn't check your pending questions just now."
+PHONE_DOWN_NOTE = "Phone calls can't reach you right now."
+# health-check.py emits these rows only when the phone feature is set up on this host.
+PHONE_HEALTH_ITEMS = ("ngrok", "tailscale-funnel", "conversation-server")
 
 # Weather codes → one-word description
 WEATHER_CODES = {
@@ -321,6 +323,11 @@ def get_calendar_events() -> list[dict] | None:
         return None
     if _native_pim_opted_in():
         return _read_local_calendar()
+    if _google_cache_configured():
+        # A cache from an earlier day: Google is connected, today's fill was skipped.
+        print("  calendar: Google cache present but not for today — reporting unread",
+              file=sys.stderr)
+        return None
     CALENDAR_UNREAD_NOTE = NO_CALENDAR_SOURCE_NOTE
     print(
         "  calendar: no source — no Google cache for today, and the local Calendar.app "
@@ -448,7 +455,6 @@ def get_reminders() -> "list[str] | None":
     global REMINDERS_UNREAD_NOTE
     REMINDERS_UNREAD_NOTE = None
     if not _native_pim_opted_in():
-        REMINDERS_UNREAD_NOTE = NO_REMINDERS_SOURCE_NOTE
         print("  reminders: local Reminders.app is opt-in "
               "(MORNING_BRIEFING_CALENDAR_SOURCE=macos); not read", file=sys.stderr)
         return None
@@ -671,6 +677,8 @@ def get_pending_questions() -> dict:
     g = pending_questions_reader.gather(WORKSPACE, skill_roots.declared(pending_questions_reader.DECLARATION, WORKSPACE))
     for note in g["notes"]:
         print(f"  pending questions: {note}", file=sys.stderr)
+    if g["unavailable"]:
+        print(f"  pending questions: unavailable — {g['reason']}", file=sys.stderr)
     return {"count": None if g["unavailable"] else len(g["waiting"]), "link": g.get("link"),
             "unavailable": g["unavailable"], "reason": g["reason"]}
 
@@ -689,7 +697,7 @@ def pending_line(pending) -> Optional[str]:
     if not isinstance(pending, dict):  # a bare list of titles: only its length is said
         pending = {"count": len(pending)}
     if pending.get("unavailable") or pending.get("count") is None:
-        return f"Pending questions: unknown — the room was unreachable ({pending.get('reason') or 'no count'})."
+        return PENDING_UNREAD_NOTE  # the reason is logged by get_pending_questions()
     n = pending["count"]
     if not n:
         return None
@@ -743,6 +751,11 @@ def get_health_issues() -> "list[str] | None":
         return None
 
 
+def _health_name(issue: str) -> str:
+    """The check name of a get_health_issues() item ("name: detail")."""
+    return issue.split(":", 1)[0].strip()
+
+
 def synthesize(weather, events, reminders, discord_msgs, pending_qs, health_issues,
                *, weather_location_known=True) -> str:
     now = datetime.now()
@@ -764,7 +777,7 @@ def synthesize(weather, events, reminders, discord_msgs, pending_qs, health_issu
 
     # Calendar — None means the query failed (distinct from verified empty).
     if events is None:
-        parts.append(CALENDAR_UNREAD_NOTE or "I couldn't read your calendar this morning.")
+        parts.append(CALENDAR_UNREAD_NOTE or CALENDAR_UNREAD_PLAIN)
     elif events:
         count = len(events)
         if count == 1:
@@ -802,18 +815,24 @@ def synthesize(weather, events, reminders, discord_msgs, pending_qs, health_issu
     if discord_msgs:
         parts.append(f"Overnight: {len(discord_msgs)} Discord message{'s' if len(discord_msgs) > 1 else ''}.")
 
-    # Health issues
-    n_health = 0 if health_issues is None else len(health_issues)
+    # Health issues: the phone rows become one plain line; the rest are named, never
+    # quoted — a detail can carry paths, URLs or commands (it stays in the log).
     if health_issues:
-        shown = health_issues[:2]
-        # Lead with the count and name the remainder, as the health-check
-        # notifiers already do — two of nine must not read as two of two.
-        more = f" (+{n_health - len(shown)} more)" if n_health > len(shown) else ""
-        noun = "failure" if n_health == 1 else "failures"
-        parts.append(
-            f"System note: {n_health} health {noun} — "
-            f"{'; '.join(shown)}{more}."
-        )
+        phone = [i for i in health_issues if _health_name(i) in PHONE_HEALTH_ITEMS]
+        other = [i for i in health_issues if _health_name(i) not in PHONE_HEALTH_ITEMS]
+        if phone:
+            parts.append(PHONE_DOWN_NOTE)
+        n_health = len(other)
+        if other:
+            shown = [_health_name(i) for i in other[:2]]
+            # Lead with the count and name the remainder, as the health-check
+            # notifiers already do — two of nine must not read as two of two.
+            more = f" (+{n_health - len(shown)} more)" if n_health > len(shown) else ""
+            noun = "failure" if n_health == 1 else "failures"
+            parts.append(
+                f"System note: {n_health} health {noun} — "
+                f"{'; '.join(shown)}{more}."
+            )
 
     # Closing — every input must be VERIFIED empty, not merely falsy. `None`
     # from any gather means that query did not run, and an unanswered query is
@@ -876,6 +895,8 @@ def main():
     print(f"  pending questions: {pending_summary(pending_qs)}")
 
     health_issues = get_health_issues()
+    for issue in health_issues or []:
+        print(f"  health: {issue}", file=sys.stderr)
     print(f"  health issues: {'unavailable' if health_issues is None else len(health_issues)}")
 
     # Synthesize

@@ -88,7 +88,8 @@ class Briefing(unittest.TestCase):
             got = mb.get_pending_questions()
         self.assertEqual((got["count"], got["unavailable"], got["reason"]), (None, True, "room down"))
         line = mb.synthesize(None, [], [], [], got, [])
-        self.assertIn("Pending questions: unknown — the room was unreachable (room down).", line)
+        self.assertIn("I couldn't check your pending questions just now.", line)
+        self.assertNotIn("room down", line)
         self.assertNotIn("Everything looks clean", line)
 
 
