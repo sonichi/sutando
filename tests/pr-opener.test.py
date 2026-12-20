@@ -19,6 +19,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from _helpers.hermetic_env import isolate_os_environ
+
+isolate_os_environ()
+
 REPO = Path(__file__).resolve().parent.parent
 _spec = importlib.util.spec_from_file_location(
     "pr_opener", REPO / "skills" / "collaboration-intelligence" / "scripts" / "pr_opener.py")
