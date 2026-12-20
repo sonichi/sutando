@@ -47,13 +47,13 @@ class HookRestart(ha.Base):
         return calls
 
     def restart_calls(self, calls, want=1):
+        """The stub's complete lines (each ends in a newline), once `want` are there or 10 s pass."""
+        def complete():
+            return calls.read_text().split("\n")[:-1] if calls.exists() else []
         deadline = time.monotonic() + 10
-        while time.monotonic() < deadline:
-            lines = calls.read_text().splitlines() if calls.exists() else []
-            if len(lines) >= want:
-                return lines
+        while time.monotonic() < deadline and len(complete()) < want:
             time.sleep(0.05)
-        return calls.read_text().splitlines() if calls.exists() else []
+        return complete()
 
     def test_a_stopped_sparrow_is_restarted_between_heartbeats_not_left_for_the_wake(self):
         # Muse, 2026-12-19: the listener stopped and messages waited ~13 min for the 15-minute
@@ -172,8 +172,9 @@ class SparrowRestartCommand(ha.Base):
         r = self.cli("sparrow", "--restart-if-down", str(stub))
         self.assertEqual(r.returncode, hatch_cli.SPARROW_RESTARTING, r.stdout)
         self.assertIn("restart started:", r.stdout)
+        # The detached stub may have opened the file but not written its line yet: wait for the line.
         deadline = time.monotonic() + 10
-        while not calls.exists() and time.monotonic() < deadline:
+        while time.monotonic() < deadline and not (calls.exists() and calls.read_text().endswith("\n")):
             time.sleep(0.05)
         self.assertEqual(calls.read_text().split("\n")[0], "keepalive keepawake")
         r = self.cli("sparrow", "--restart-if-down", str(stub))
