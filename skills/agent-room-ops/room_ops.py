@@ -381,13 +381,13 @@ def _run(argv):
             res = {"ok": False, "complete_available_history": False, "reason": "Invalid history window or membership data"}
     elif a.cmd == "say":
         if (a.message is None) == (a.body_file is None):
-            print(json.dumps({"ok": False, "reason": "say requires exactly one positional message or --body-file"}))
+            print(json.dumps({"ok": False, "state": "not_sent", "reason": "say requires exactly one positional message or --body-file"}))
             return 2
         if a.body_file is not None:
             try:
                 a.message = Path(a.body_file).read_text(encoding="utf-8")
             except (OSError, UnicodeError):
-                print(json.dumps({"ok": False, "reason": "Cannot read UTF-8 message file"}))
+                print(json.dumps({"ok": False, "state": "not_sent", "reason": "Cannot read UTF-8 message file"}))
                 return 2
         _kw = {"reply_to": a.reply_to}
         if a.worker:
@@ -401,7 +401,7 @@ def _run(argv):
                 refusal = _say.extra_content_problem(_extra)
             if refusal:
                 # A malformed payload is the caller's bug, never a transient no-op: exit 1.
-                print(json.dumps(_say._result(False, room_id=a.room_id, reason=refusal), indent=2))
+                print(json.dumps(_say._result(False, room_id=a.room_id, state="not_sent", reason=refusal), indent=2))
                 return 1
             _kw["extra_content"] = _extra
         if a.thread_root:
