@@ -227,7 +227,36 @@ Other room interactions work today and are checked elsewhere: a room question as
 `room.question.ask` is checked by the backend, an invite is a Matrix join, and a room-app button
 runs the app's own Action.
 
-## 12. Checklist for contributors and reviewers
+## 12. One protocol for in-chat UI
+
+Any interactive UI that appears inside a conversation is an MCP App view: a `ui://` HTML resource
+that the host draws. It is not a client-only card type. Agreed 2026-12-20.
+
+Why:
+
+- One contract works in our clients and in ChatGPT and Claude.
+- Any agent can produce it (agent-native).
+- One security model: the view runs in a sandboxed frame; its actions run as the viewer through
+  routed Actions; a write needs the viewer's confirmation; and only the viewer's own cards, or
+  their own agents' cards, may write.
+
+Carve-outs stay on s.space's own trusted pages, and the card links to them:
+
+- sign-in and OAuth consent;
+- picking an identity;
+- entering a secret, until a secret-safe write route exists.
+
+Plain message formatting (Markdown) is not UI.
+
+- New in-chat UI is an MCP App view first.
+- Existing card types move to MCP App views when they are next changed. There is no big-bang
+  migration.
+- What the host still lacks (routed write Actions, the secret-safe write route, a server-side
+  registry of who may post which app) is added when a view needs it.
+
+§7, §8 and §11 still apply to the view: it is how a card is drawn, not a new kind of card.
+
+## 13. Checklist for contributors and reviewers
 
 Answer each line yes or no. A "no" is fixed in the same pull request, or the pull request says why
 not. A line about something the change does not touch is "not applicable". "Line N" is checklist
@@ -289,6 +318,13 @@ item N; "§N" is a section of this note.
 28. Is the click check the shared one?
 29. Is a click that fails the check refused, never treated as chat?
 
+**In-chat UI**
+
+30. Is new interactive UI in a conversation an MCP App view, not a new client-only card type?
+31. Do sign-in, OAuth consent, identity pick and secret entry stay on s.space's trusted pages,
+    linked from the view?
+32. Does a view's write run as the viewer through a routed Action, after the viewer confirms?
+
 ## Open questions
 
 These are not rules yet.
@@ -299,8 +335,8 @@ These are not rules yet.
 
 ## What this means here (agent engine)
 
-The engine writes the card content and the text the owner reads, so §2, §3, §5, §7, §8, §10
-and §11 land here. Lines that usually apply in this repo: 2 to 4, 8 to 22 and 25 to 29.
+The engine writes the card content and the text the owner reads, so §2, §3, §5, §7, §8, §10,
+§11 and §12 land here. Lines that usually apply in this repo: 2 to 4, 8 to 22 and 25 to 32.
 Lines 23 and 24 are for the web client.
 
 - High-impact is defined by §2 of this note. `CLAUDE.md` "Identity" (confirm irreversible
@@ -356,6 +392,9 @@ Lines 23 and 24 are for the web client.
   still answered through its result file, starting with `[no-send]` or `[REPLIED]` when the
   updated card already shows the outcome.
 - Open-ended questions stay chat. This rule is about actions the agent already knows.
+- New interactive UI the engine puts in a conversation is an MCP App view (§12), not a new card
+  payload. The engine's existing cards (decision cards, connector cards, local cards and the rest)
+  move to MCP App views when they are next changed.
 
 ## Mechanical checks worth adding later
 
