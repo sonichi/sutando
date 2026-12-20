@@ -247,6 +247,127 @@ class Tracking(Base):
         self.assertFalse(clh.record_launch_account(self.ws, None, now=T))
 
 
+class LaunchRun(Base):
+    """A launch record is the session's only when it names the session's own launch: the core's
+    SUTANDO_CORE_LAUNCH_ID or a worker's incarnation id, both set before the record is written. A record
+    from another launch, one a failed write could not replace or remove, is untracked, and nothing is
+    filed. The rule needs no successful write to be safe."""
+
+    TRACKED = False
+
+    def core(self, launch):
+        return {**CORE, "SUTANDO_CORE_LAUNCH_ID": launch} if launch else dict(CORE)
+
+    def reading(self, name="r", at=T):
+        return status(50, self.transcript(name, [reply(at)]))
+
+    def test_a_failed_write_whose_cleanup_also_fails_files_nothing_under_the_old_account(self):
+        clh.record_launch_account(self.ws, self.a, now=T - 7200, run="launch-1")
+        with mock.patch.object(clh, "write_status", side_effect=OSError), \
+                mock.patch.object(Path, "unlink", side_effect=OSError), redirect_stderr(io.StringIO()):
+            self.assertFalse(clh.record_launch_account(self.ws, self.b, now=T - 60, run="launch-2"))
+        self.assertTrue((self.ws / "state" / clh.LAUNCH_ACCOUNT_FILE).exists(), "the old record survived")
+        self.assertFalse(self.write(self.reading(), now=T + 5, env=self.core("launch-2")))
+        self.assertFalse((self.ws / "state" / "quota-state.json").exists())
+        self.assertEqual(self.history()[-1]["reason"], "account not tracked")
+
+    def test_a_normal_launch_is_tracked_and_a_relaunch_never_trusts_the_previous_record(self):
+        clh.record_launch_account(self.ws, self.a, now=T - 60, run="launch-1")
+        self.assertTrue(self.write(self.reading("a"), now=T + 5, env=self.core("launch-1")))
+        self.assertFalse(self.write(self.reading("b", T + 60), now=T + 65, env=self.core("launch-2")))
+        self.assertFalse(self.write(self.reading("c", T + 70), now=T + 75, env=self.core(None)),
+                         "a session without the id never takes a record that names one")
+
+    def test_a_record_and_a_core_that_both_predate_launch_ids_still_match(self):
+        clh.record_launch_account(self.ws, self.a, now=T - 60)
+        self.assertTrue(self.write(self.reading(), now=T + 5, env=self.core(None)))
+        self.assertFalse(self.write(self.reading("n", T + 60), now=T + 65, env=self.core("launch-2")))
+
+    def test_a_worker_is_tracked_by_its_incarnation_id(self):
+        seat = WORKER["SUTANDO_TMUX_SESSION"]
+        clh.record_launch_account(self.ws, self.a, now=T - 60, seat=seat, config_dir=str(self.folder), run="inc-1")
+        own = {**WORKER, "SUTANDO_WORKER_INCARNATION_ID": "inc-1"}
+        self.assertTrue(self.write(self.reading("w1"), now=T + 5, env=own))
+        other = {**WORKER, "SUTANDO_WORKER_INCARNATION_ID": "inc-2"}
+        self.assertFalse(self.write(self.reading("w2", T + 60), now=T + 65, env=other))
+
+    def test_a_worker_started_before_the_id_reached_its_session_matches_the_pools_open_run(self):
+        seat = WORKER["SUTANDO_TMUX_SESSION"]
+        clh.record_launch_account(self.ws, self.a, now=T - 60, seat=seat, config_dir=str(self.folder), run="inc-1")
+        base = self.ws / "state" / "workers" / "w1"
+        base.mkdir(parents=True)
+        (base / "current.json").write_text(json.dumps({"incarnation_id": "inc-1"}))
+        runs = [{"incarnation_id": "inc-1", "tmux": {"session_name": seat}, "runtime": "claude"}]
+        (base / "incarnations.json").write_text(json.dumps({"incarnations": runs}))
+        self.assertTrue(self.write(self.reading("p1"), now=T + 5, env=WORKER))
+        (base / "current.json").write_text(json.dumps({"incarnation_id": "inc-2"}))
+        runs.append({"incarnation_id": "inc-2", "tmux": {"session_name": seat}, "runtime": "claude"})
+        (base / "incarnations.json").write_text(json.dumps({"incarnations": runs}))
+        self.assertFalse(self.write(self.reading("p2", T + 60), now=T + 65, env=WORKER))
+
+    def legacy(self, **record):
+        canonical = self.ws / "state" / clh.LAUNCH_ACCOUNT_FILE
+        canonical.unlink(missing_ok=True)
+        (self.ws / clh.LAUNCH_ACCOUNT_FILE).write_text(json.dumps({"account": self.a, "at": T - 60, **record}))
+
+    def test_only_the_legacy_copy_left_counts_with_a_matching_launch_id_alone(self):
+        cases = {"no launch id, the session has one": ({}, "launch-2"),
+                 "another launch's id": ({"run": "launch-1"}, "launch-2"),
+                 "neither has an id": ({}, None)}
+        for i, (name, (record, launch)) in enumerate(cases.items()):
+            with self.subTest(name):
+                self.legacy(**record)
+                self.assertFalse(self.write(self.reading(f"l{i}", T + i), now=T + i + 1, env=self.core(launch)))
+                self.assertFalse((self.ws / "state" / "quota-state.json").exists())
+        self.legacy(run="launch-3")
+        self.assertTrue(self.write(self.reading("l9", T + 50), now=T + 51, env=self.core("launch-3")))
+
+    def test_a_failed_write_removes_the_canonical_and_the_legacy_copy(self):
+        clh.record_launch_account(self.ws, self.a, now=T - 7200, run="launch-1")
+        (self.ws / clh.LAUNCH_ACCOUNT_FILE).write_text(json.dumps({"account": self.a, "run": "launch-1"}))
+        with mock.patch.object(clh, "write_status", side_effect=OSError), redirect_stderr(io.StringIO()):
+            self.assertFalse(clh.record_launch_account(self.ws, self.b, now=T - 60, run="launch-2"))
+        self.assertFalse((self.ws / "state" / clh.LAUNCH_ACCOUNT_FILE).exists())
+        self.assertFalse((self.ws / clh.LAUNCH_ACCOUNT_FILE).exists())
+        self.assertFalse(self.write(self.reading(), now=T + 5, env=self.core("launch-1")))
+
+    def test_a_rate_limit_stop_on_another_account_than_the_one_in_use_is_not_filed(self):
+        clh.record_launch_account(self.ws, self.a, now=T - 60, run="launch-1")
+        self.sign_in(ACC_B)
+        with mock.patch.dict(os.environ, self.core("launch-1")), \
+                mock.patch.object(qr, "_account_change", return_value=None):
+            self.assertFalse(qr.record_rate_limit(self.ws, now=T + 5, config_dir=str(self.folder),
+                                                  core_dir=str(self.folder)))
+        self.assertFalse((self.ws / "state" / "quota-state.json").exists())
+
+    def test_the_gate_records_the_launch_id_the_launcher_set(self):
+        with mock.patch.dict(os.environ, {"SUTANDO_CORE_LAUNCH_ID": "launch-9"}), \
+                mock.patch.object(clh, "resolve_workspace", return_value=self.ws), \
+                mock.patch.object(clh, "handle_owner_actions"), \
+                mock.patch.object(clh, "launch_identity", return_value=("m", self.a)), \
+                mock.patch.object(clh, "decide", return_value=mock.Mock(launch=True)):
+            self.assertEqual(clh.main(["gate", "--cwd", str(self.root)]), 0)
+        record = json.loads((self.ws / "state" / clh.LAUNCH_ACCOUNT_FILE).read_text())
+        self.assertEqual((record["account"], record["run"]), (self.a, "launch-9"))
+
+    def test_the_launcher_gives_each_core_launch_its_own_id(self):
+        import subprocess
+        stub = self.root / "bin"
+        stub.mkdir()
+        for tool in ("lsof", "launchctl", "pgrep"):
+            (stub / tool).write_text("#!/bin/sh\nexit 1\n")
+            (stub / tool).chmod(0o755)
+        script = ROOT / "src" / "agent" / "claude" / "cli" / "start-cli.sh"
+        env = {"HOME": str(self.root), "PATH": f"{stub}:/usr/bin:/bin:/usr/sbin:/sbin", "QUOTA_STATUSLINE_ENABLED": "false"}
+        ids = []
+        for _ in range(2):
+            out = subprocess.run(["bash", str(script), "--print-core-env"], env=env, capture_output=True, text=True,
+                                 timeout=60).stdout.splitlines()
+            ids += [line.split("=", 1)[1] for line in out if line.startswith("SUTANDO_CORE_LAUNCH_ID=")]
+        self.assertEqual(len(ids), 2)
+        self.assertTrue(all(ids) and ids[0] != ids[1])
+
+
 class Correction(Base):
     """How a stored high value is corrected. A value this writer stored came from a tracked session's own
     account, dated by its reply, and usage never falls inside a window: there is no in-window lowering
@@ -300,6 +421,12 @@ class SafetyNet(Base):
         fresh = self.transcript("f", [reply(after + 5)])
         self.assertTrue(self.write(status(2, fresh, r7=R7 + 7 * 86400, r5=after + 3600), now=after + 6))
         self.assertEqual(self.rec()["utilization_7d"], 0.02)
+
+    def test_a_window_the_entry_does_not_hold_is_not_compared(self):
+        self.assertTrue(self.write(dict(status(98, self.transcript("s", [reply(T)])),
+                                        rate_limits={"seven_day": {"used_percentage": 98, "resets_at": R7}}), now=T + 1))
+        self.assertTrue(self.write(status(98, self.transcript("t", [reply(T + 60)]), five=1), now=T + 61))
+        self.assertEqual(self.rec()["utilization_5h"], 0.01)
 
     def test_an_equal_or_higher_reading_in_the_window_is_taken(self):
         self.seed()

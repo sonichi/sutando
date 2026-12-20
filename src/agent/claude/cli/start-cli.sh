@@ -130,6 +130,9 @@ restore_shutdown_sentinel() {
 }
 export SUTANDO_CORE_RUNTIME=claude
 ENV_ARGS=(-e SUTANDO_CORE_RUNTIME=claude -e SUTANDO_CORE_SESSION=1)
+# One id per launch: the launch gate records it with the account, and the core trusts only that record.
+export SUTANDO_CORE_LAUNCH_ID="$(date +%s)-$$-$RANDOM"
+ENV_ARGS+=(-e "SUTANDO_CORE_LAUNCH_ID=$SUTANDO_CORE_LAUNCH_ID")
 # Always set, empty included, so a stale tmux server value cannot switch the watcher path.
 export SUTANDO_TASK_WATCH_MOD="$TASK_WATCH_MOD"
 ENV_ARGS+=(-e "SUTANDO_TASK_WATCH_MOD=$TASK_WATCH_MOD")

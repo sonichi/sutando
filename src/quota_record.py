@@ -491,16 +491,16 @@ def _seat(env=None) -> Optional[str]:
 
 
 def _tracked(workspace, env=None) -> tuple:
-    """(seat, the account the session makes its requests on) for the core or a pool worker whose launch
-    record names its account. The account is None when that record is missing, null, corrupt or unread:
-    untracked is not "unchanged", and an untracked session writes nothing."""
+    """(seat, the account the session makes its requests on) for the core or a pool worker whose own launch
+    record (core_limit_hold.own_launch_account) names its account. The account is None when that record is
+    missing, null, corrupt, unread or another launch's: untracked is not "unchanged", and writes nothing."""
     seat = _seat(env)
     if seat is None:
         return None, None
     try:
-        from core_limit_hold import account_in_use, running_account
+        from core_limit_hold import account_in_use, own_launch_account
         own = None if seat == "core" else seat
-        return seat, (account_in_use(Path(workspace), own) if running_account(Path(workspace), own) else None)
+        return seat, (account_in_use(Path(workspace), own) if own_launch_account(Path(workspace), env) else None)
     except Exception:  # noqa: BLE001
         return seat, None
 

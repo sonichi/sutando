@@ -626,10 +626,10 @@ def record_launch_account(workspace: Path, account: Optional[str], now: Optional
     record also names the folder it signs in from (`config_dir`) and, when given, the worker run
     (incarnation id) it was written for (`run`) and the model it started on (`model`)."""
     record = {"account": account or None, "at": time.time() if now is None else now}
+    if run:
+        record["run"] = str(run)
     if seat:
         record["config_dir"] = str(config_dir) if config_dir else None
-        if run:
-            record["run"] = str(run)
         if isinstance(model, str) and model.strip():
             record["model"] = model.strip()
     name = _seat_file(LAUNCH_ACCOUNT_FILE, seat)
@@ -637,7 +637,7 @@ def record_launch_account(workspace: Path, account: Optional[str], now: Optional
         write_status(name, record, workspace=Path(workspace))
         return record["account"] is not None
     except (OSError, ValueError) as exc:
-        for stale in {Path(workspace) / "state" / name, status_read_path(name, Path(workspace))}:
+        for stale in (Path(workspace) / "state" / name, Path(workspace) / name):  # canonical, then legacy
             with contextlib.suppress(OSError):
                 stale.unlink()
         print(f"core_limit_hold: the launch account was not recorded ({type(exc).__name__}); "
@@ -647,8 +647,15 @@ def record_launch_account(workspace: Path, account: Optional[str], now: Optional
 
 def _launch_record(workspace: Path, seat: Optional[str] = None) -> dict:
     try:
-        data = json.loads(status_read_path(_seat_file(LAUNCH_ACCOUNT_FILE, seat),
-                                           Path(workspace)).read_text(encoding="utf-8"))
+        path = status_read_path(_seat_file(LAUNCH_ACCOUNT_FILE, seat), Path(workspace))
+    except (OSError, ValueError):
+        return {}
+    return _launch_record_at(path)
+
+
+def _launch_record_at(path: Path) -> dict:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
     return data if isinstance(data, dict) else {}
@@ -657,6 +664,38 @@ def _launch_record(workspace: Path, seat: Optional[str] = None) -> dict:
 def _record_account(record: dict) -> Optional[str]:
     account = record.get("account")
     return account if isinstance(account, str) and account else None
+
+
+LAUNCH_RUN_ENV = {None: "SUTANDO_CORE_LAUNCH_ID", "worker": "SUTANDO_WORKER_INCARNATION_ID"}
+
+
+def own_launch_account(workspace: Path, env=None) -> Optional[str]:
+    """The account the launch record of the session `env` describes names, only when that record was
+    written for this session's own launch: its `run` equals the launch id in the session's environment
+    (the core's SUTANDO_CORE_LAUNCH_ID, a worker's incarnation id). A record left by another launch, one a
+    failed write could not replace, is None, as is an unplaced session. A record read from the legacy
+    workspace-root copy counts only with a matching launch id. A core record and environment that
+    both predate launch ids still match, and a worker without the id in its environment is matched against
+    the pool's open run, so a session running across the upgrade keeps its record."""
+    env = os.environ if env is None else env
+    known, seat = session_seat(env)
+    if not known:
+        return None
+    own = env.get(LAUNCH_RUN_ENV["worker" if seat else None]) or None
+    try:
+        name = _seat_file(LAUNCH_ACCOUNT_FILE, seat)
+        record = json.loads((Path(workspace) / "state" / name).read_text(encoding="utf-8"))
+    except FileNotFoundError:  # only the legacy copy is left: it counts with a matching launch id alone
+        legacy = _launch_record_at(Path(workspace) / name)
+        return _record_account(legacy) if own and legacy.get("run") == own else None
+    except (OSError, ValueError):
+        return None
+    record = record if isinstance(record, dict) else {}
+    if seat and own is None:  # a worker started before its run id reached its session: the pool's open run
+        import quota_status
+        run = quota_status.worker_run(Path(workspace), env.get("SUTANDO_WORKER_ID") or "") or {}
+        own = run.get("id") if run.get("seat") == seat else None
+    return _record_account(record) if (record.get("run") or None) == own else None
 
 
 def running_account(workspace: Path, seat: Optional[str] = None) -> Optional[str]:
@@ -2220,7 +2259,7 @@ def main(argv=None) -> int:
     decision = decide(workspace, projects_dir=_projects_dir(args.cwd), launch_model=model,
                       launch_account=account, card_entry=args.card_entry or None)
     if decision.launch:
-        record_launch_account(workspace, account)
+        record_launch_account(workspace, account, run=os.environ.get(LAUNCH_RUN_ENV[None]) or None)
         return 0
     print(decision.line)
     return HOLD_EXIT
