@@ -46,7 +46,7 @@ Discovery alone does not count. Mark untested work pending. For unrelated change
 write N/A with a reason. Keep the real post-restart proof for live paths. -->
 
 - User goal and expected result
-- Independent agent, host, environment (isolated or live) and tested revisions
+- Independent agent, host, environment (isolated, dev or live) and tested revisions
 - MCP Actions, any human decision and resumption of the original operation
 - Observed result, including readback for state changes
 - Sanitized run link or reproducible test (a shared run can cover linked PRs)
