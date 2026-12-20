@@ -708,7 +708,10 @@ hook runs it once a minute and on each 5-minute heartbeat:
   restart waits 50 seconds, then twice as long each time, up to 15 minutes;
   the wait starts over once Sparrow is up. **To keep Sparrow down** (for
   maintenance), run `ag2-sparrow-hatch uninstall --keepalive`: with the
-  keepalive off the hook restarts nothing. Every heartbeat while Sparrow is
+  keepalive off the hook restarts nothing, the check exits 13, the hook logs
+  `ag2-sparrow-hatch sparrow kept down`, and the heartbeat wake says Sparrow is
+  down on purpose and tells the worker not to restart it. The check and the
+  start run under the keepalive's switch lock, as `uninstall` takes it. Every heartbeat while Sparrow is
   down logs `ag2-sparrow-hatch sparrow down`, and its wake carries
   `sparrow_down` (saying when a restart was started) and tells the worker to
   run that command.

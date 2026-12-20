@@ -607,6 +607,12 @@ class HookScript(Base):
         self.assertGreater(json.loads(self.state.read_text())["last_wake_ms"], 1)
 
     def test_heartbeat_reports_a_stopped_sparrow_and_how_to_restart(self):
+        # The keepalive is on (its task installed); no restart is started here (no REPLY_COMMAND).
+        from ag2_sparrow.adapters.hatch import keepalive
+        cron = self.home / "cron"
+        cron.mkdir()
+        (cron / keepalive.task_file()).write_text(keepalive.TASK_MARKER + "\n")
+        self.config.write_text(self.config.read_text() + f"CRON_DIR={cron}\n")
         self.sparrow_status(age_s=600)
         self.state.write_text(json.dumps({"seen_ids": [], "last_wake_ms": 1}))
         r = self.run_script(ACTIVITY_FILE=str(self.home / "absent"))

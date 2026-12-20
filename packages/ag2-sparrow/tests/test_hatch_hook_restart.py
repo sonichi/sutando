@@ -128,7 +128,12 @@ class HookRestart(ha.Base):
         self.state.write_text(json.dumps({"seen_ids": [], "last_wake_ms": 1}))
         self.run_script(ACTIVITY_FILE=str(self.home / "absent"))
         self.assertNotIn("restarted", self.events_list())
-        self.assertIn("keepalive is off", self.payload()["sparrow_down"])
+        self.assertIn("kept", self.events_list())
+        p = self.payload()
+        self.assertIn("keepalive is off", p["sparrow_down"])
+        # Kept down on purpose: the worker is not told to restart it.
+        self.assertNotIn("keepalive keepawake", p["sparrow_down"])
+        self.assertIn("do not restart it", p["worker_note"])
         self.assertFalse(calls.exists())
 
     def test_no_restart_without_install_s_command(self):
@@ -222,6 +227,18 @@ class SparrowRestartCommand(ha.Base):
         self.assertFalse(ok)
         self.assertIn("could not be started", how)
 
+    def test_no_restart_while_the_keepalive_s_switch_lock_is_held(self):
+        held = keepalive._take_switch(0)
+        self.assertIsNotNone(held)
+        try:
+            ok, how = self.start(1.0)
+        finally:
+            ha.os.close(held)
+        self.assertFalse(ok)
+        self.assertIn("switch lock is held", how)
+        self.assertEqual(self.started, [])
+        self.assertTrue(self.start(1.0)[0])
+
     def test_a_pinned_install_follows_its_enabled_marker(self):
         pinned = {**self.cfg, "KEEPAWAKE_WHEEL": "/w.whl", "KEEPAWAKE_WHEEL_SHA256": "ab"}
         marker = keepalive.enabled_path()
@@ -256,6 +273,20 @@ class SparrowRestartCommand(ha.Base):
         r = self.cli("sparrow", "--restart-if-down")
         self.assertEqual(r.returncode, hatch_cli.SPARROW_OK, r.stdout)
         self.assertFalse(hatch_cli.hook_restart_stamp(self.state).exists())
+
+    def test_sparrow_subcommand_says_kept_down_with_the_keepalive_off(self):
+        with ha.mock.patch.dict(ha.os.environ, ha.py_env(self.home), clear=True):
+            config_file = hatch_cli.config_path()
+        config_file.parent.mkdir(parents=True, exist_ok=True)
+        config_file.write_text(f"REPLY_COMMAND='{self.stub}'\nCRON_DIR={self.home / 'no-cron'}\n")
+        r = self.cli("sparrow", "--restart-if-down")
+        self.assertEqual(r.returncode, hatch_cli.SPARROW_KEPT_DOWN, r.stdout)
+        self.assertIn("kept down", r.stdout)
+        self.assertNotIn("keepalive keepawake", r.stdout)
+        # Without --restart-if-down (a person running the check) it reads as before.
+        r = self.cli("sparrow")
+        self.assertEqual(r.returncode, hatch_cli.SPARROW_DOWN, r.stdout)
+        self.assertFalse(self.calls.exists())
 
 
 if __name__ == "__main__":

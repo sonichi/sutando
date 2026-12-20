@@ -202,6 +202,15 @@ elif [[ "$n" -eq 0 ]]; then
         worker_note: ("Heartbeat. Touch " + $marker + ". No s.space message reaches you: "
                       + $d + ". Restart Sparrow as that says, then exit; post nothing.")}')"
       ;;
+    13)
+      log "ag2-sparrow-hatch sparrow kept down" "$(jq -cn --arg d "$sparrow_detail" '{detail: $d}')"
+      reason="heartbeat: Sparrow is kept down (the keepalive is off); report it to your owner, post nothing"
+      payload="$(jq -cn --arg d "$sparrow_detail" --arg marker "$ACTIVITY_FILE" '{heartbeat: true,
+        matches: [], total: 0, sparrow_down: $d,
+        worker_note: ("Heartbeat. Touch " + $marker + ". No s.space message reaches you: "
+                      + $d + ". It is down on purpose: do not restart it. Tell your owner in your "
+                      + "run report, then exit; post nothing.")}')"
+      ;;
     11)
       log "ag2-sparrow-hatch sparrow not connected" "$(jq -cn --arg d "$sparrow_detail" '{detail: $d}')"
       reason="heartbeat: Sparrow is running but not connected; report it to your owner, post nothing"
