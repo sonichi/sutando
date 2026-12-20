@@ -697,16 +697,21 @@ number reads as missing), and `ag2-sparrow-hatch sparrow` runs the same check al
 when Sparrow is not running and 11 when it is running but not connected. The
 hook runs it once a minute and on each 5-minute heartbeat:
 
-- Not running: the hook restarts it itself. It passes `--restart-if-down` with
-  the absolute `ag2-sparrow-hatch` path install recorded, and the check starts
-  `ag2-sparrow-hatch keepalive keepawake` detached (the same restart the
-  scheduled keepalive runs: the service `install` set up, or else Sparrow with
-  `REMOTE_HEALTH_COMMAND`; a hand-run `ag2-sparrow` would lack it), exits 12
-  and the hook logs `ag2-sparrow-hatch sparrow restarted`. A restart is not
-  started again within 60 seconds. When none could be started (no recorded
-  path, or one started under a minute ago), the hook logs
-  `ag2-sparrow-hatch sparrow down`, and the heartbeat wake carries
-  `sparrow_down` and tells the worker to run that command.
+- Not running: Sparrow counts as down once its status file is over 3 minutes
+  old, and the hook's next check restarts it, while the keepalive is on. The
+  check, with `--restart-if-down`, starts the absolute `ag2-sparrow-hatch`
+  install recorded (`REPLY_COMMAND`, run as one argument) with `keepalive
+  keepawake`, detached: the same restart the scheduled keepalive runs (the
+  service `install` set up, or else Sparrow with `REMOTE_HEALTH_COMMAND`; a
+  hand-run `ag2-sparrow` would lack it). It exits 12 and the hook logs
+  `ag2-sparrow-hatch sparrow restarted`. While Sparrow stays down the next
+  restart waits 50 seconds, then twice as long each time, up to 15 minutes;
+  the wait starts over once Sparrow is up. **To keep Sparrow down** (for
+  maintenance), run `ag2-sparrow-hatch uninstall --keepalive`: with the
+  keepalive off the hook restarts nothing. Every heartbeat while Sparrow is
+  down logs `ag2-sparrow-hatch sparrow down`, and its wake carries
+  `sparrow_down` (saying when a restart was started) and tells the worker to
+  run that command.
 - Running but not connected: the hook logs `ag2-sparrow-hatch sparrow not
   connected`, and the wake carries `sparrow_not_connected` with Sparrow's error
   and tells the worker to report it to you rather than restart. A rejected

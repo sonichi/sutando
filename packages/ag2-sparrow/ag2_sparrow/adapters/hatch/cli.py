@@ -65,8 +65,11 @@ INSTANCE_RE = gateway_instance.INSTANCE_RE
 SPARROW_OK, SPARROW_DOWN, SPARROW_NOT_CONNECTED = 0, 10, 11
 # Down, and `--restart-if-down` started keepawake to restart it.
 SPARROW_RESTARTING = 12
-# A restart the hook starts is not started again sooner: keepawake's own run may take this long.
-HOOK_RESTART_RETRY_S = 60
+# After a restart the hook started, the next waits this long, under the hook's 60 s check so the
+# two do not race; it doubles while Sparrow stays down, up to HOOK_RESTART_MAX_S.
+HOOK_RESTART_RETRY_S = 50
+HOOK_RESTART_MAX_S = 900
+HOOK_RESTART_LOG_KEEP = 64 * 1024
 # The one command the hook prompt and worker_note tell a worker to run.
 REPLY_COMMAND = "ag2-sparrow-hatch"
 # install writes the absolute path here, so the worker's own PATH never decides it.
@@ -137,6 +140,7 @@ def command_line(command: str, *args: str) -> str:
 _SCRIPT_CONFIG = 'CONFIG_FILE="${SPARROW_HATCH_CONFIG:-$HOME/.config/ag2-sparrow-hatch/config}"'
 _SCRIPT_REPLY = 'REPLY="${REPLY_COMMAND:-ag2-sparrow-hatch}"'
 _SCRIPT_HOOK_ID = 'HOOK_ID="${HATCH_HOOK_ID:-ag2-sparrow-hatch}"'
+_SCRIPT_INSTANCE = 'HATCH_INSTANCE=""'
 
 
 def hook_script() -> str:
@@ -148,7 +152,8 @@ def hook_script() -> str:
         return text
     for old, new in ((_SCRIPT_CONFIG, f'CONFIG_FILE="$HOME/.config/{hook_id()}/config"'),
                      (_SCRIPT_REPLY, f'REPLY="${{REPLY_COMMAND:-ag2-sparrow-hatch}} --instance {name}"'),
-                     (_SCRIPT_HOOK_ID, f'HOOK_ID="${{HATCH_HOOK_ID:-{hook_id()}}}"')):
+                     (_SCRIPT_HOOK_ID, f'HOOK_ID="${{HATCH_HOOK_ID:-{hook_id()}}}"'),
+                     (_SCRIPT_INSTANCE, f'HATCH_INSTANCE="{name}"')):
         if text.count(old) != 1:
             raise RuntimeError(f"the shipped hook script no longer has {old!r} once")
         text = text.replace(old, new)
@@ -1089,8 +1094,11 @@ def check_sparrow(state_dir: Path, now: float | None = None,
 def sparrow(args) -> int:
     state_dir = Path(args.state_dir) if args.state_dir else _dirs.state_dir()
     code, detail = check_sparrow(state_dir, instance=args.gateway_instance)
+    if code == SPARROW_OK:
+        # Up again: the next stop starts the restart back-off from its shortest wait.
+        hook_restart_stamp(state_dir, args.gateway_instance).unlink(missing_ok=True)
     if code == SPARROW_DOWN and args.restart_if_down:
-        started, how = start_hook_restart(state_dir, args.restart_if_down, args.gateway_instance)
+        started, how = start_hook_restart(state_dir, _installed_config(), args.gateway_instance)
         detail = f"{detail}; {how}"
         code = SPARROW_RESTARTING if started else code
     print(detail)
@@ -1101,34 +1109,51 @@ def hook_restart_stamp(state_dir: Path, instance: "str | None" = None) -> Path:
     return state_dir / f"hatch-hook-restart{'.' + instance.strip() if (instance or '').strip() else ''}"
 
 
-def start_hook_restart(state_dir: Path, command: str, instance: "str | None" = None,
+def hook_restart_wait_s(starts: int) -> int:
+    """How long after the `starts`-th restart in a row the next one waits: HOOK_RESTART_RETRY_S,
+    doubling while Sparrow stays down, up to HOOK_RESTART_MAX_S."""
+    return min(HOOK_RESTART_RETRY_S * 2 ** max(starts - 1, 0), HOOK_RESTART_MAX_S)
+
+
+def _trim(path: Path, keep: int = HOOK_RESTART_LOG_KEEP) -> None:
+    """Keep only the last `keep` bytes of a log over twice that size; best effort."""
+    with contextlib.suppress(OSError):
+        if path.stat().st_size > 2 * keep:
+            with path.open("rb") as fh:
+                fh.seek(-keep, os.SEEK_END)
+                tail = fh.read()
+            path.write_bytes(tail)
+
+
+def start_hook_restart(state_dir: Path, cfg: dict, gateway: "str | None" = None,
                        now: "float | None" = None, popen=subprocess.Popen) -> "tuple[bool, str]":
-    """Start `<command> keepalive keepawake` detached, as the scheduled keepalive runs it, so a
-    down Sparrow is restarted within a poll instead of at the next scheduled run; keepawake
-    holds the locks and checks that make a restart safe. Not again within HOOK_RESTART_RETRY_S
-    of the last start: (False, why) then, and when the command cannot be started."""
-    from .keepalive import RUN_TIMEOUT_S
+    """Start install's own `ag2-sparrow-hatch keepalive keepawake` detached, as the scheduled
+    keepalive runs it, so a down Sparrow is restarted at the hook's next check instead of at the
+    next scheduled run; keepawake holds the locks and checks that make a restart safe. Only while
+    the keepalive is on (keepalive.keepalive_on): `uninstall --keepalive` keeps Sparrow down. Not
+    again within hook_restart_wait_s of the last start. (False, why) when nothing was started."""
+    from . import keepalive
+    if not keepalive.keepalive_on(cfg):
+        return False, "the keepalive is off (uninstall --keepalive), so nothing was restarted"
+    command = cfg.get("REPLY_COMMAND") or ""
+    if not os.path.isabs(command) or not _runnable(Path(command)):
+        return False, "REPLY_COMMAND is not an absolute path to a command, so no restart was started"
     now = time.time() if now is None else now
-    stamp = hook_restart_stamp(state_dir, instance)
+    stamp = hook_restart_stamp(state_dir, gateway)
+    starts = 0
     with contextlib.suppress(OSError, ValueError):
-        last = float(stamp.read_text(encoding="utf-8").strip())
-        if 0 <= now - last < HOOK_RESTART_RETRY_S:
+        last, starts = (int(float(v)) for v in (stamp.read_text(encoding="utf-8").split() + ["1"])[:2])
+        if 0 <= now - last < hook_restart_wait_s(starts):
             return False, f"a restart was started {int(now - last)}s ago; not started again yet"
-    try:
-        words = shlex.split(command)
-    except ValueError:
-        words = []
-    if not words:
-        return False, "no restart command was given, so none was started"
-    if not os.path.isabs(words[0]) or not shutil.which(words[0]):
-        return False, f"{words[0]} is not an absolute path to a command, so no restart was started"
-    argv = [*words, "keepalive", "keepawake"]
+    named = ["--instance", instance()] if instance() else []
+    argv = [command, *named, "keepalive", "keepawake"]
     if shutil.which("timeout"):
-        argv = ["timeout", str(RUN_TIMEOUT_S), *argv]
+        argv = ["timeout", str(keepalive.RUN_TIMEOUT_S), *argv]
     out = state_dir / "hatch-hook-restart.log"
     try:
         state_dir.mkdir(parents=True, exist_ok=True)
-        stamp.write_text(f"{int(now)}\n", encoding="utf-8")
+        stamp.write_text(f"{int(now)} {starts + 1}\n", encoding="utf-8")
+        _trim(out)
         with out.open("ab") as fh:
             proc = popen(argv, stdin=subprocess.DEVNULL, stdout=fh, stderr=subprocess.STDOUT,
                          start_new_session=True, close_fds=True)
@@ -2073,8 +2098,9 @@ def main(argv=None) -> int:
     s.add_argument("--state-dir", help="Sparrow's state dir (default: as ag2-sparrow resolves it)")
     s.add_argument("--gateway-instance", help="Sparrow's GATEWAY_INSTANCE (default: from the "
                    "environment)")
-    s.add_argument("--restart-if-down", metavar="COMMAND", help="when Sparrow is down, start "
-                   f"COMMAND keepalive keepawake detached and exit {SPARROW_RESTARTING}")
+    s.add_argument("--restart-if-down", action="store_true", help="when Sparrow is down and the "
+                   "keepalive is on, start install's keepalive keepawake detached and exit "
+                   f"{SPARROW_RESTARTING}")
     s.set_defaults(func=sparrow)
     r = add("reply", help=f"answer one wake item: write its result_file and wait until "
                        f"Sparrow posted it (exit {REPLY_POSTED} posted, {REPLY_NOT_POSTED} not "

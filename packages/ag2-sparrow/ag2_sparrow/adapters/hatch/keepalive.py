@@ -610,6 +610,14 @@ def scheduled_command(cfg: dict) -> str:
     return keepawake_command(_command(cfg))
 
 
+def keepalive_on(cfg: dict) -> bool:
+    """Whether this install's keepalive is meant to run: its enabled marker for a pinned-wheel
+    install, else its scheduled task file. `uninstall --keepalive` removes both."""
+    if pinned_wheel(cfg):
+        return enabled_path().exists()
+    return any(_ours(p) for p in _found(cron_dir(cfg), task_name()))
+
+
 def disable_repair() -> None:
     """Mark this install's keepalive as not meant to run: a schedule that still fires does nothing."""
     if not enabled_path().exists():

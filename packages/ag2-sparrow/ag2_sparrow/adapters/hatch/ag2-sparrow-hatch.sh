@@ -19,6 +19,8 @@ SPARROW_STATE_DIR="${STATE_DIR:-$HOME/.ag2-sparrow/state}"
 REPLY="${REPLY_COMMAND:-ag2-sparrow-hatch}"
 
 HOOK_ID="${HATCH_HOOK_ID:-ag2-sparrow-hatch}"
+# A named install's copy names it here, so a restart it starts is that install's.
+HATCH_INSTANCE=""
 STATE_DIR="$HOME/hooks/state"
 LOCK_FILE="$STATE_DIR/${HOOK_ID}.lock"
 PAGE_LIMIT=100
@@ -28,7 +30,8 @@ REWAKE_AFTER_MS=1800000
 MAX_WAKES=3
 ACTIVITY_FILE="${ACTIVITY_FILE:-$HOME/.muse/last_active}"
 ACTIVITY_IDLE_MS=300000
-# Between heartbeats Sparrow is still checked this often, so a down one is restarted within a minute.
+# Between heartbeats Sparrow is still checked this often, so a down one (its status over 3 minutes
+# old) is restarted at the next check, not at the next scheduled keepalive.
 SPARROW_CHECK_EVERY_MS=60000
 SPARROW_CHECK_STAMP="$STATE_DIR/${HOOK_ID}.sparrow-check"
 REMAINING_WORK_NOTE='First touch '"$ACTIVITY_FILE"' (activity marker). Take the items one at a time. For each, read its task_file first: its task: line is the whole message, and its headers give the room name, whether it is a DM or a room, the thread and the message it replies to. Answer from that file, not from the snippet, which is only a preview. Post its reply with `'"$REPLY"' reply <its result_file>`, the result_file of the same item, the reply text on stdin (a quoted heredoc), starting by tagging its sender. Sparrow posts it as a reply to that message, in its thread when it has one. Tag anyone by their full Matrix ID (@name:server, as in sender), never a short @name. Exit 0 printing posted is the only proof a reply was posted. Exit 2 wrote nothing: fix what it says and run it again. On exit 3 (queued, not confirmed) or 1 (not posted) do not retry, since Sparrow already retries what it queued: put the item in a HANDOFF block with the command'"'"'s output line. If an item needs no answer (an acknowledgement, thanks, or FYI, especially from another agent), post nothing for it: run `'"$REPLY"' reply --no-send <its result_file>`. If something needs the main session (GitHub or other connectors, a browser, credentials, anything this worker cannot do), do NOT ask for it in the room and leave its result_file alone. End your run report with a HANDOFF block: remaining: the work left and why only the main session can do it; room_id; sender: who asked; result_file; reply: the text the main session posts with `'"$REPLY"' reply <result_file>` when done. Copy ids and paths exactly, never retype or shorten them. If an item waits for your owner'"'"'s go, run `'"$REPLY"' hold <its result_file>` once: it marks the item held and posts one line in its room saying so; then put it in a HANDOFF block.'
@@ -170,9 +173,9 @@ elif [[ "$n" -eq 0 ]]; then
   checked_ms="$(cat "$SPARROW_CHECK_STAMP" 2>/dev/null)" || checked_ms=0
   [[ "$checked_ms" =~ ^[0-9]+$ ]] || checked_ms=0
   if (( heartbeat_due || now_ms - checked_ms >= SPARROW_CHECK_EVERY_MS )); then
-    # Only through the absolute command install wrote, never a name looked up on PATH.
+    # The check restarts through install's own recorded command, and only while the keepalive is on.
     restart=()
-    [[ "$DRY_RUN" == "1" || "${REPLY_COMMAND:-}" != /* ]] || restart=(--restart-if-down "$REPLY")
+    [[ "$DRY_RUN" == "1" ]] || restart=(--restart-if-down ${HATCH_INSTANCE:+--instance "$HATCH_INSTANCE"})
     sparrow_detail="$(timeout -k 1 4 "$PY" -m ag2_sparrow.adapters.hatch.cli sparrow \
       --state-dir "$SPARROW_STATE_DIR" --gateway-instance "${GATEWAY_INSTANCE:-}" \
       ${restart[@]+"${restart[@]}"} 2>/dev/null 9>&-)" || sparrow_rc=$?
@@ -189,8 +192,9 @@ elif [[ "$n" -eq 0 ]]; then
   reason="heartbeat: do nothing, exit immediately, post nothing"
   payload="$(jq -cn --arg note "$HEARTBEAT_NOTE" '{heartbeat: true, matches: [], total: 0, worker_note: $note}')"
   case "$sparrow_rc" in
-    0|12) ;;
-    10)
+    0) ;;
+    # Down, whether or not a restart was just started: every heartbeat says so while it stays down.
+    10|12)
       log "ag2-sparrow-hatch sparrow down" "$(jq -cn --arg d "$sparrow_detail" '{detail: $d}')"
       reason="heartbeat: Sparrow is not running; restart it, post nothing"
       payload="$(jq -cn --arg d "$sparrow_detail" --arg marker "$ACTIVITY_FILE" '{heartbeat: true,

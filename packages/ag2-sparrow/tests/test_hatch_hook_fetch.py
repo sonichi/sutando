@@ -37,7 +37,7 @@ from ag2_sparrow.adapters.hatch import cli as hatch_cli, hook_fetch, keepalive, 
 TID = "task-1784700000001"
 # The hook script as shipped before hook fetch: the flag changes no byte of it. A deliberate
 # later change to the script updates this.
-SHIPPED_HOOK_SHA256 = "abf04cac6e7afeab2d5dfd54d2f3abba652a92a5e56520644dc2a16a29475553"
+SHIPPED_HOOK_SHA256 = "14e24cf126efb5bfbfcac51902f538ec670933f3ca6363a295f2211649abfdf0"
 HOOK_TIMEOUT_S = json.loads((ha.HATCH / "hook-definition.json").read_text())["script_timeout_secs"]
 # The hook's `timeout -k 1 12` around task_fields, where the fetch runs.
 TASK_FIELDS_STEP_S = 12
