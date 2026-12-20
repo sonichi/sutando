@@ -82,8 +82,9 @@ class TestNativeCalendarGate(unittest.TestCase):
         None with the connect note."""
         import json
         from datetime import datetime as _dt
-        (self.mod.STATE_DIR / "calendar-disconnected.json").write_text(
-            json.dumps({"date": _dt.now().strftime("%Y-%m-%d")}))
+        self.mod.CALENDAR_CACHE_FILE = self.mod.STATE_DIR / "calendar-today.json"
+        self.mod.CALENDAR_CACHE_FILE.write_text(
+            json.dumps({"date": _dt.now().strftime("%Y-%m-%d"), "state": "disconnected"}))
         calls = []
 
         def fake_run(cmd, **kwargs):

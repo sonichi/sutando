@@ -173,8 +173,9 @@ class TestGoogleSourceGate(unittest.TestCase):
     def test_google_source_with_a_disconnected_record_says_not_connected(self):
         import datetime as _dt
         import json
-        (self.mod.STATE_DIR / "calendar-disconnected.json").write_text(
-            json.dumps({"date": _dt.datetime.now().strftime("%Y-%m-%d")}))
+        self.mod.CALENDAR_CACHE_FILE = self.mod.STATE_DIR / "calendar-today.json"
+        self.mod.CALENDAR_CACHE_FILE.write_text(
+            json.dumps({"date": _dt.datetime.now().strftime("%Y-%m-%d"), "state": "disconnected"}))
         with patch.dict(os.environ, {"MORNING_BRIEFING_CALENDAR_SOURCE": "google"}), \
              patch.object(self.mod.subprocess, "run", side_effect=AssertionError):
             self.assertIsNone(self.mod.get_calendar_events())
@@ -185,8 +186,9 @@ class TestGoogleSourceGate(unittest.TestCase):
         the connect note only when the connector said disconnected. No osascript."""
         import datetime as _dt
         import json
-        (self.mod.STATE_DIR / "calendar-disconnected.json").write_text(
-            json.dumps({"date": _dt.datetime.now().strftime("%Y-%m-%d")}))
+        self.mod.CALENDAR_CACHE_FILE = self.mod.STATE_DIR / "calendar-today.json"
+        self.mod.CALENDAR_CACHE_FILE.write_text(
+            json.dumps({"date": _dt.datetime.now().strftime("%Y-%m-%d"), "state": "disconnected"}))
         def boom(*a, **k):
             raise AssertionError("Local Calendar.app read without the macos opt-in")
 

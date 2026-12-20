@@ -164,13 +164,16 @@ def _read_calendar_cache() -> list[dict] | None:
         {"date": "YYYY-MM-DD", "events": [{"raw": "9:30am Standup"}, ...]}
 
     Returns the events list when the cache is present and stamped for TODAY,
-    else None (absent / stale / corrupt — never show yesterday's schedule).
+    else None (absent / stale / corrupt — never show yesterday's schedule, and
+    never a ``"state": "disconnected"`` record, which replaces the day's events).
     """
     try:
         data = json.loads(CALENDAR_CACHE_FILE.read_text())
     except (OSError, ValueError):
         return None
     if not isinstance(data, dict) or data.get("date") != datetime.now().strftime("%Y-%m-%d"):
+        return None
+    if data.get("state") == "disconnected":
         return None
     raw_events = data.get("events")
     if not isinstance(raw_events, list):
@@ -338,12 +341,13 @@ def get_calendar_events() -> list[dict] | None:
 
 
 def _google_reported_disconnected() -> bool:
-    """True when Step 0 recorded, today, that the connector says Google Calendar is not connected."""
+    """True when today's calendar record is the connector's own "not connected" answer."""
     try:
-        data = json.loads((STATE_DIR / "calendar-disconnected.json").read_text())
+        data = json.loads(CALENDAR_CACHE_FILE.read_text())
     except (OSError, ValueError):
         return False
-    return isinstance(data, dict) and data.get("date") == datetime.now().strftime("%Y-%m-%d")
+    return (isinstance(data, dict) and data.get("state") == "disconnected"
+            and data.get("date") == datetime.now().strftime("%Y-%m-%d"))
 
 
 _CALENDAR_SCRIPT = '''

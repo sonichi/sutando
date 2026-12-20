@@ -137,18 +137,21 @@ def test_cli_stdin_events() -> None:
 
 
 def test_cli_disconnected_flag() -> None:
-    """--disconnected records the connector's connected:false for today; a real write clears it."""
+    """--disconnected replaces the day's record with the connector's connected:false; a real write replaces it back."""
     with tempfile.TemporaryDirectory() as td:
         cache = Path(td) / "state" / "calendar-today.json"
-        marker = cache.parent / wcc.DISCONNECTED_FILE
         with unittest.mock.patch.object(wcc, "cache_path", lambda: cache):
+            wcc.main(["--events-json", json.dumps(["9am Standup"])])
             rc = wcc.main(["--disconnected"])
-            data = json.loads(marker.read_text())
-            ok("CLI --disconnected: exit 0, today's record written, no cache",
-               rc == 0 and data.get("date") == datetime.now().strftime("%Y-%m-%d") and not cache.exists(),
+            data = json.loads(cache.read_text())
+            ok("CLI --disconnected: exit 0, today's record replaces the events, no events key",
+               rc == 0 and data.get("date") == datetime.now().strftime("%Y-%m-%d")
+               and data.get("state") == "disconnected" and "events" not in data and data.get("written_at"),
                f"rc={rc} data={data}")
             wcc.main(["--empty"])
-        ok("a real cache write clears the disconnected record", not marker.exists())
+            data = json.loads(cache.read_text())
+        ok("a real cache write replaces the disconnected record",
+           data.get("state") == "events" and data.get("events") == [], f"data={data}")
 
 
 def test_cli_error_paths() -> None:

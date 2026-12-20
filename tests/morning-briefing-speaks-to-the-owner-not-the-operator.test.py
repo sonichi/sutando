@@ -82,7 +82,7 @@ class TheBriefingSpeaksToTheOwnerNotTheOperator(unittest.TestCase):
         # What Step 0 records via `write_calendar_cache.py --disconnected`.
         sys.path.insert(0, str(REPO / "src"))
         import write_calendar_cache
-        write_calendar_cache.write_disconnected(self.mod.STATE_DIR)
+        write_calendar_cache.write_disconnected(self.mod.CALENDAR_CACHE_FILE)
 
     def _pending_outage(self):
         outage = {"waiting": [], "done": 0, "pending_close": [], "notes": [],
@@ -124,24 +124,41 @@ class TheBriefingSpeaksToTheOwnerNotTheOperator(unittest.TestCase):
         self.assertNotIn("isn't connected", text)
         self.assertOwnerReadable(text)
 
-    def test_a_disconnected_marker_from_an_earlier_day_is_not_trusted(self):
-        marker = self.mod.STATE_DIR / "calendar-disconnected.json"
-        marker.write_text('{"date": "2000-01-01"}')
+    def test_a_disconnected_record_from_an_earlier_day_is_not_trusted(self):
+        self.mod.CALENDAR_CACHE_FILE.write_text('{"date": "2000-01-01", "state": "disconnected"}')
         with _no_optin_env(), patch.object(self.mod.subprocess, "run", side_effect=AssertionError), \
              redirect_stderr(io.StringIO()):
             events = self.mod.get_calendar_events()
         self.assertNotIn("isn't connected", self._render(events))
 
-    def test_a_real_cache_write_clears_the_disconnected_marker(self):
+    def test_the_latest_connector_answer_wins_cache_then_disconnect_then_reconnect(self):
+        # Same day: events, then the owner disconnects, then reconnects with an empty day.
         sys.path.insert(0, str(REPO / "src"))
         import write_calendar_cache
-        self._connector_says_disconnected()
-        marker = self.mod.STATE_DIR / write_calendar_cache.DISCONNECTED_FILE
-        self.assertTrue(marker.exists())
+        cache = self.mod.CALENDAR_CACHE_FILE
+
+        def briefing():
+            with _no_optin_env(), patch.object(self.mod.subprocess, "run", side_effect=AssertionError), \
+                 redirect_stderr(io.StringIO()):
+                return self._render(self.mod.get_calendar_events())
+
         with redirect_stderr(io.StringIO()):
-            write_calendar_cache.write_cache([], path=self.mod.CALENDAR_CACHE_FILE)
-        self.assertFalse(marker.exists())
-        self.assertEqual(self.mod.get_calendar_events(), [])
+            write_calendar_cache.write_cache([{"raw": "9:00am Standup", "calendar": "work"}], path=cache)
+        self.assertIn("One meeting today: 9:00am Standup.", briefing())
+
+        write_calendar_cache.write_disconnected(cache)
+        after_disconnect = briefing()
+        self.assertIn("Google Calendar isn't connected", after_disconnect)
+        self.assertNotIn("Standup", after_disconnect, "the disconnect replaces the earlier events")
+        self.assertNotIn("calendar is clear", after_disconnect)
+
+        with redirect_stderr(io.StringIO()):
+            write_calendar_cache.write_cache([], path=cache)
+        after_reconnect = briefing()
+        self.assertIn("Your calendar is clear today.", after_reconnect)
+        self.assertNotIn("isn't connected", after_reconnect)
+        self.assertEqual(sorted(p.name for p in cache.parent.iterdir()), [cache.name],
+                         "one record, no side file or leftover tmp")
 
     def test_a_stale_google_cache_is_not_called_unconnected(self):
         # An earlier day's cache means the connector exists; only today's fill was skipped.

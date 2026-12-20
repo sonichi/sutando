@@ -60,19 +60,24 @@ def cache_path() -> Path:
     return resolve_workspace() / "state" / "calendar-today.json"
 
 
-#: Today's positive "Google Calendar is not connected" (from the connector), kept apart from
-#: the cache so a disconnected host is never mistaken for one that has a calendar.
-DISCONNECTED_FILE = "calendar-disconnected.json"
-
-
-def write_disconnected(state_dir: Path | None = None, today: str | None = None) -> Path:
-    """Record that the connector reported Google Calendar not connected today."""
-    path = (state_dir or cache_path().parent) / DISCONNECTED_FILE
+def _write_record(payload: dict, path: Path) -> Path:
+    """Replace the one calendar record atomically: the latest connector answer wins whole."""
+    payload["written_at"] = datetime.now().astimezone().isoformat(timespec="seconds")
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps({"date": today or datetime.now().strftime("%Y-%m-%d")}) + "\n")
-    os.replace(tmp, path)
+    tmp.write_text(json.dumps(payload, indent=2) + "\n")
+    os.replace(tmp, path)  # atomic — a concurrent briefing read never sees a partial file
     return path
+
+
+def write_disconnected(path: Path | None = None, today: str | None = None) -> Path:
+    """Record that the connector reported Google Calendar not connected today.
+
+    It replaces any events record for the day, and carries no `events`, so no
+    reader can take it for a calendar (an older reader sees it as unread).
+    """
+    today = today or datetime.now().strftime("%Y-%m-%d")
+    return _write_record({"date": today, "state": "disconnected"}, path or cache_path())
 
 
 def _display_str(value: object, field: str) -> str:
@@ -134,7 +139,6 @@ def write_cache(events: list[dict], path: Path | None = None,
     """Atomically write today's calendar cache. Returns the path written."""
     path = path or cache_path()
     today = today or datetime.now().strftime("%Y-%m-%d")
-    path.parent.mkdir(parents=True, exist_ok=True)
     normalized = normalize_events(events)
     if missing := sum(1 for e in normalized if not e.get("start")):
         # The briefing gates BOTH "Next up" and "Last event" on every event
@@ -142,12 +146,7 @@ def write_cache(events: list[dict], path: Path | None = None,
         print(f"write_calendar_cache: {missing} of {len(normalized)} event(s) carry no "
               "`start` — the briefing will omit its 'Next up' and 'Last event' lines. "
               "Include `start` in each piped event to keep them.", file=sys.stderr)
-    payload = {"date": today, "events": normalized}
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(payload, indent=2) + "\n")
-    os.replace(tmp, path)  # atomic — a concurrent briefing read never sees a partial file
-    (path.parent / DISCONNECTED_FILE).unlink(missing_ok=True)  # a real read supersedes it
-    return path
+    return _write_record({"date": today, "state": "events", "events": normalized}, path)
 
 
 class GwsUnavailable(RuntimeError):
