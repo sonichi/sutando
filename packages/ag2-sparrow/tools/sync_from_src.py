@@ -39,6 +39,7 @@ MAP = {
     "src/delivery/readiness.py": "result_ready.py",
     # the one results/ publisher: the bridge stages and renames through it
     "src/result_publish.py": "result_publish.py",
+    "src/result_commit.py": "result_commit.py",
     # a result's Activity labels side file; the hatch and result_publish write it, the bridge reads it
     "src/result_labels.py": "result_labels.py",
     # terminal disposal of a result file (claim / verify / quarantine / recover);
