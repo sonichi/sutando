@@ -500,7 +500,7 @@ class Receipts(unittest.TestCase):
         self.seed(48)
         rc, out = self.run_main(found=("", "not among the latest 100 messages"))
         self.assertEqual((rc, self.posts), (po.EXIT_NEEDS_PERSON, []))
-        self.assertEqual(self.lookups, [("!r:x", "abc")])
+        self.assertEqual([l[:2] for l in self.lookups], [("!r:x", "abc")])
         self.assertIn("outcome unknown — needs a person", out)
         entry = self.ledger()[self.KEY]
         self.assertEqual(entry["state"], "unknown")
@@ -545,20 +545,88 @@ class Receipts(unittest.TestCase):
 
     def test_lookup_reads_the_room(self):
         from unittest import mock
-        body = "the ask"
-        digest = po._digest(body)
-        self.assertEqual(po._lookup("!r:x", "")[0], "")
-        msgs = {"ok": True, "messages": [{"body": "other"}, {"body": body, "event_id": "$x"}]}
-        cases = ((json.dumps(msgs), "$x"),
-                 (json.dumps({"ok": True, "messages": [{"body": body}]}), "found"),
-                 (json.dumps({"ok": True, "messages": [{"body": "other"}, "junk"]}), ""),
-                 (json.dumps({"ok": False}), ""), ("[]", ""), ("bad", ""))
-        for stdout, event in cases:
+        body, at = "the ask", "2026-12-01T10:00:00+00:00"
+        mine = {"body": body, "sender": "@me:x", "event_id": "$x", "ts": 1796119200000}
+        for stdout, event in ((json.dumps({"ok": True, "messages": [{"body": "other"}, mine]}), "$x"),
+                              (json.dumps({"ok": False}), ""), ("[]", ""), ("bad", "")):
             with mock.patch.object(po.subprocess, "run", return_value=mock.Mock(stdout=stdout)) as run:
-                self.assertEqual(po._lookup("!r:x", digest)[0], event)
+                self.assertEqual(po._lookup("!r:x", po._digest(body), at, acting=lambda r: "@me:x")[0], event)
             self.assertEqual(run.call_args[0][0][2:5], ["read", "!r:x", "--limit"])
         with mock.patch.object(po.subprocess, "run", side_effect=OSError("no")):
-            self.assertIn("could not be read", po._lookup("!r:x", digest)[1])
+            self.assertIn("could not be read", po._lookup("!r:x", "d", at)[1])
+
+
+class LookupReceipt(unittest.TestCase):
+    """A history match is a receipt only when this agent posted it, with an event id, after the attempt."""
+    AT = "2026-12-01T10:00:00+00:00"
+    AFTER_MS = 1796119200000 + 60_000
+    BODY = "the ask"
+
+    def hit(self, me="@me:x", **message):
+        m = dict({"body": self.BODY, "sender": "@me:x", "event_id": "$x", "ts": self.AFTER_MS}, **message)
+        return po.receipt_in(["junk", {"body": "other"}, m], po._digest(self.BODY), me, self.AT)
+
+    def test_own_post_with_an_id_after_the_attempt_is_a_receipt(self):
+        self.assertEqual(self.hit(), ("$x", ""))
+        self.assertEqual(self.hit(ts="2026-12-01T10:01:00Z")[0], "$x")
+        self.assertEqual(self.hit(ts=1796119200 + 60)[0], "$x")
+
+    def test_same_text_from_another_sender_is_unknown(self):
+        event, why = self.hit(sender="@other:x")
+        self.assertEqual(event, "")
+        self.assertIn("not posted by this agent", why)
+
+    def test_own_post_without_an_event_id_is_unknown(self):
+        for missing in (None, "", "  ", 7):
+            self.assertEqual(self.hit(event_id=missing)[0], "")
+
+    def test_own_post_older_than_the_attempt_is_unknown(self):
+        event, why = self.hit(ts=1796119200000 - 3_600_000)
+        self.assertEqual(event, "")
+        self.assertIn("older than the attempt", why)
+        for bad in ("yesterday", "2026-12-01T10:01:00", True, 10 ** 20):
+            self.assertEqual(self.hit(ts=bad)[0], "")
+
+    def test_within_the_clock_tolerance_counts(self):
+        self.assertEqual(self.hit(ts=1796119200000 - 60_000)[0], "$x")
+
+    def test_no_timestamp_needs_the_other_three_and_says_so(self):
+        event, why = self.hit(ts=None)
+        self.assertEqual(event, "$x")
+        self.assertIn("no timestamp", why)
+        self.assertEqual(self.hit(ts=None, sender="@other:x")[0], "")
+
+    def test_no_actor_no_text_or_no_attempt_time_is_never_a_hit(self):
+        self.assertIn("could not be established", self.hit(me="")[1])
+        self.assertIn("no copy", po.receipt_in([], "", "@me:x", self.AT)[1])
+        self.assertIn("unreadable", po.receipt_in([], "d", "@me:x", "?")[1])
+
+    def test_the_acting_agent_comes_from_the_room_connection(self):
+        import sys
+        from unittest import mock
+        fake = type(sys)("connections")
+        for answer, env, want in (("@row:x", "", "@row:x"), (None, "@env:x", "@env:x"), ("", "@env:x", ""),
+                                  (None, "", "")):
+            fake.room_agent_mxid = lambda room, a=answer: a
+            with mock.patch.dict(sys.modules, {"connections": fake}), \
+                    mock.patch.dict(po.os.environ, {"AGENT_MXID": env}):
+                self.assertEqual(po.acting_agent("!r:x"), want)
+        def boom(room):
+            raise RuntimeError("no record")
+        fake.room_agent_mxid = boom
+        with mock.patch.dict(sys.modules, {"connections": fake}):
+            self.assertEqual(po.acting_agent("!r:x"), "")
+
+    def test_a_lookup_hit_note_is_printed(self):
+        d = Path(tempfile.mkdtemp(prefix="pr-opener-note-"))
+        (d / "asked.json").write_text(json.dumps({"o/r#7": {"state": "attempting", "at": "2000-01-01T00:00:00+00:00",
+                                                             "room": "!r:x", "body_sha256": "abc"}}))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = po.ask_unknown("o/r#7", "!r:x", "m", d / "asked.json", True, lambda a: self.fail("sent"),
+                                lambda *a: ("$x", "the room gave no timestamp"))
+        self.assertEqual(rc, 0)
+        self.assertIn("no timestamp", out.getvalue())
 
 
 class PublicRepository(unittest.TestCase):
