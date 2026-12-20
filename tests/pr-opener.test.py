@@ -225,7 +225,7 @@ class Edges(unittest.TestCase):
         import sys
         from unittest import mock
         fake = type(sys)("workspace_default")
-        fake.resolve_workspace = lambda: "/ws"
+        fake.resolve_workspace = lambda *a, **k: "/ws"
         with mock.patch.dict(sys.modules, {"workspace_default": fake}):
             self.assertEqual(po.ledger_path(), Path("/ws/state/pr-opener/asked.json"))
 
