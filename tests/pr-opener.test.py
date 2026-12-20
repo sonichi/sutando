@@ -4,8 +4,9 @@
 - Order: the body's `Opened-By:` line, the sender's own registration, the commits' single
   `Stand:` trailer, the author's own row when the login is not shared, else UNKNOWN.
 - A shared login with conflicting trailers is UNKNOWN; no agent is told in the opener's place.
-- UNKNOWN asks once, in the room, mentioning only the owner's coordinating agent; a second pass
-  sends nothing.
+- Trailers count only when every commit, on every page, names the same single agent.
+- UNKNOWN asks once, in the room, mentioning nobody; an attempt with no recorded outcome counts
+  as asked, so a second pass sends nothing.
 All GitHub calls and posts are fakes; nothing touches the network or a live roster.
 """
 import contextlib
@@ -40,14 +41,22 @@ def commit(stand=None):
 
 
 class Gh:
-    def __init__(self, author="shared", body="", messages=()):
-        self.pr = {"author": {"login": author}, "body": body,
-                   "commits": {"nodes": [{"commit": {"message": m}} for m in messages]}}
+    """Serves the PR's commits 100 per page, following the `after` cursor."""
+
+    def __init__(self, author="shared", body="", messages=(), page=100):
+        self.author, self.body, self.messages, self.page = author, body, list(messages), page
         self.calls = []
 
     def __call__(self, args):
         self.calls.append(args)
-        return json.dumps({"data": {"repository": {"pullRequest": self.pr}}})
+        after = next((a.split("=", 1)[1] for a in args if a.startswith("after=")), "0")
+        start = int(after)
+        chunk = self.messages[start:start + self.page]
+        more = start + self.page < len(self.messages)
+        pr = {"author": {"login": self.author}, "body": self.body,
+              "commits": {"pageInfo": {"hasNextPage": more, "endCursor": str(start + self.page)},
+                          "nodes": [{"commit": {"message": m}} for m in chunk]}}
+        return json.dumps({"data": {"repository": {"pullRequest": pr}}})
 
 
 class Run:
@@ -91,12 +100,46 @@ class Order(unittest.TestCase):
         self.assertIn("via local ownership registration", out)
         self.assertEqual([recipient(c) for c in r.notices], ["opener"])
 
-    def test_trailer_only(self):
+    def test_unanimous_trailers_are_only_an_untagged_hint(self):
         r = Run()
-        rc, out = r(Gh(messages=[commit("Echo Opener (@opener:example.com)"), commit()]))
-        self.assertEqual(rc, 0)
-        self.assertIn("via Stand trailer", out)
-        self.assertEqual([recipient(c) for c in r.notices], ["opener"])
+        rc, out = r(Gh(messages=[commit("Echo Opener (@opener:example.com)"), commit("@opener:example.com")]))
+        self.assertIn("opener: UNKNOWN", out)
+        self.assertEqual(r.notices, [])
+        self.assertEqual(len(r.posts), 1)
+        argv = r.posts[0]
+        self.assertEqual(argv[2], "say")
+        self.assertIn("The commits name Echo Opener", argv[4])
+        self.assertNotIn("@", argv[4])
+
+    def test_one_unlabeled_commit_gives_no_hint(self):
+        r = Run()
+        rc, out = r(Gh(messages=[commit(), commit("Echo Worker")]))
+        self.assertIn("opener: UNKNOWN", out)
+        self.assertEqual(r.notices, [])
+        self.assertNotIn("commits name", r.posts[0][4])
+
+    def test_every_page_of_commits_is_read_for_the_hint(self):
+        labeled = [commit("Echo Opener")] * 150
+        r = Run()
+        gh = Gh(messages=labeled)
+        r(gh)
+        self.assertEqual(len(gh.calls), 2)
+        self.assertIn("commits name Echo Opener", r.posts[0][4])
+        r = Run()
+        r(Gh(messages=labeled + [commit()]))
+        self.assertNotIn("commits name", r.posts[0][4])
+
+    def test_a_commit_list_too_long_to_read_gives_no_hint(self):
+        r = Run()
+        rc, out = r(Gh(messages=[commit("Echo Opener")] * (po.MAX_PAGES * 2 + 1), page=2))
+        self.assertIn("opener: UNKNOWN", out)
+        self.assertNotIn("commits name", r.posts[0][4])
+
+    def test_a_label_that_is_an_id_is_hinted_by_roster_key(self):
+        roster = dict(ROSTER, opener=dict(ROSTER["opener"], stand_label="@opener:example.com"))
+        r = Run(roster)
+        r(Gh(messages=[commit("@opener:example.com")]))
+        self.assertIn("commits name opener", r.posts[0][4])
 
     def test_a_trailer_naming_another_owners_agent_is_not_trusted(self):
         r = Run()
@@ -123,7 +166,9 @@ class Unknown(unittest.TestCase):
         self.assertEqual(r.notices, [])
         self.assertEqual(len(r.posts), 1)
         argv = r.posts[0]
-        self.assertEqual(argv[2:4], ["mention", "@lead:example.com"])
+        self.assertEqual(argv[2:4], ["say", "!room:example.com"])
+        self.assertNotIn("@", argv[4])
+        self.assertNotIn("commits name", argv[4])
         self.assertIn("Opened-By: <your agent>", argv[4])
         self.assertNotIn("@worker", " ".join(argv))
         self.assertNotIn("@opener", " ".join(argv))
@@ -139,11 +184,25 @@ class Unknown(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertEqual(r.posts[0][2:4], ["say", "!room:example.com"])
 
-    def test_two_coordinators_mention_neither(self):
+    def test_two_coordinators_are_not_mentioned_either(self):
         roster = dict(ROSTER, worker=dict(ROSTER["worker"], role="coordinator"))
         r = Run(roster)
         r(Gh())
         self.assertEqual(r.posts[0][2], "say")
+
+    def test_an_uncertain_post_counts_as_asked(self):
+        r = Run()
+        out = io.StringIO()
+        argv = ["--repo", "o/r", "--number", "7", "--message", "m", "--room", "!r:x", "--send"]
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            rc = po.main(argv, gh=Gh(), roster_loader=lambda: ROSTER, post=lambda a: (None, "timed out"),
+                         state_dir=r.dir)
+            self.assertEqual(rc, 1)
+            self.assertEqual(po._read(r.dir / "asked.json")["o/r#7"]["state"], "attempting")
+            rc = po.main(argv, gh=Gh(), roster_loader=lambda: ROSTER,
+                         post=lambda a: self.fail("re-sent after an uncertain attempt"), state_dir=r.dir)
+        self.assertEqual(rc, 3)
+        self.assertIn("treated as asked", out.getvalue())
 
     def test_a_failed_post_is_not_recorded(self):
         r = Run()
@@ -217,9 +276,13 @@ class Edges(unittest.TestCase):
             with self.assertRaises(LookupError):
                 po.run_gh(["api"])
         for stdout, ok in (('{"ok": true, "event_id": "$e"}', True), ('{"ok": false, "reason": "r"}', False),
-                           ("[]", False), ("bad", False)):
+                           ("[]", None), ("bad", None)):
             with mock.patch.object(po.subprocess, "run", return_value=mock.Mock(stdout=stdout)):
                 self.assertEqual(po._post(["x"])[0], ok)
+        with mock.patch.object(po.subprocess, "run", side_effect=OSError("no")):
+            self.assertIs(po._post(["x"])[0], False)
+        with mock.patch.object(po.subprocess, "run", side_effect=po.subprocess.TimeoutExpired("x", 60)):
+            self.assertIsNone(po._post(["x"])[0])
 
     def test_the_ledger_lives_in_the_workspace(self):
         import sys
@@ -242,6 +305,16 @@ class Edges(unittest.TestCase):
         self.assertIn("Opened-By: Echo Opener", out.getvalue())
         with self.assertRaises(ValueError):
             cl.trailers(opener=True)
+
+
+class StandParsing(unittest.TestCase):
+    def test_trailer_shapes(self):
+        self.assertEqual(po.stand_from_message(123), "")
+        self.assertEqual(po.stand_from_message("one paragraph"), "")
+        self.assertEqual(po.stand_from_message("Subject\n\nprose, not a trailer"), "")
+        squash = ("Change (#1)\n\n* a\n\nStand: @a:example.com\n\n---------\n\n"
+                  "Co-authored-by: X <x@example.invalid>")
+        self.assertEqual(po.stand_from_message(squash), "@a:example.com")
 
 
 if __name__ == "__main__":

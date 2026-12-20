@@ -5,10 +5,13 @@ A shared login says nothing about which agent opened a PR, so a notice meant for
 ("approved and green, ready to queue") must not go to whichever agent seems likely. Order:
 
   1. an `Opened-By: <agent>` line in the PR body (CONTRIBUTING.md);
-  2. the sender's own ownership registration, passed as --local-owner <roster key>;
-  3. the PR commits' `Stand:` trailers, when every one names the same single agent;
-  4. the author's own roster row, when the login is not marked shared (`identity_caveat`);
-  5. UNKNOWN.
+  2. the sender's own verified ownership record for this exact PR, as --local-owner <roster key>;
+  3. the author's own roster row, when the login is not marked shared (`identity_caveat`);
+  4. UNKNOWN.
+
+Commit `Stand:` trailers name contributors, not the opener, so they never resolve it. When every
+commit (all pages read) names the same roster agent, the UNKNOWN ask carries that as a plain-text
+hint, never a mention.
 
 <agent> is a roster key, Stand ID or `stand_label`, matched only among the agents of the
 person(s) behind the login. flaky-to-author reads commit trailers through this module too.
@@ -17,10 +20,11 @@ person(s) behind the login. flaky-to-author reads commit trailers through this m
 
 Resolved: prints `opener: <stand> (roster key K) via <rule>` and the notify_reviewers.py notice
 command carrying --message to that agent; --send runs it. UNKNOWN: nobody is told in its place.
-With --message and --room it prints one room post, addressed to no worker, saying the opener is
-unknown and asking the opener to claim the PR. The post mentions the owner's coordinating agent
-(the one roster row of that owner whose role names `coordinator`) when there is one. --send posts
-it once per PR, recorded in <workspace>/state/pr-opener/asked.json; a later pass sends nothing.
+With --message and --room it prints one room post that mentions nobody, saying the opener is
+unknown and asking the opener to claim the PR, plus the hint above when there is one. --send posts it once per PR per workspace, recorded
+in <workspace>/state/pr-opener/asked.json. The room post has no idempotency id, so the attempt is
+recorded before the send: a pass that finds an attempt whose outcome was never recorded treats it
+as asked and sends nothing. Only a send the room refused outright is cleared for a retry.
 
 Exit: 0 resolved, or the unknown-opener post was made (or planned); 1 GitHub or the send failed;
 2 bad input; 3 unknown and nothing sent (already asked, or no --message/--room).
@@ -45,8 +49,10 @@ NOTIFY = _HERE / "notify_reviewers.py"
 ROOM_OPS = _REPO / "skills" / "agent-room-ops" / "room_ops.py"
 REPO_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?/[A-Za-z0-9._-]+$")
 OPENER_RE = re.compile(r"^Opened-By:[ \t]*(\S[^\n]*?)[ \t]*$", re.MULTILINE | re.IGNORECASE)
-QUERY = ("query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){"
-         "pullRequest(number:$number){author{login} body commits(last:100){nodes{commit{message}}}}}}")
+QUERY = ("query($owner:String!,$name:String!,$number:Int!,$after:String){repository(owner:$owner,"
+         "name:$name){pullRequest(number:$number){author{login} body commits(first:100,after:$after){"
+         "pageInfo{hasNextPage endCursor} nodes{commit{message}}}}}}")
+MAX_PAGES = 30
 EXIT_GITHUB, EXIT_INPUT, EXIT_UNKNOWN = 1, 2, 3
 
 
@@ -145,29 +151,33 @@ def resolve_opener(pr: dict, roster: dict, nr, local_owner: str = "") -> "tuple[
         stand = _usable(local_owner, roster, nr)
         if stand:
             return local_owner, stand, "local ownership registration"
-    trailer = _single(s for s in (stand_from_message(m) for m in pr.get("messages") or []) if s)
-    if trailer:
-        key, stand = _one(match_agent(roster, login, people, trailer, nr), roster, nr)
-        if key:
-            return key, stand, "Stand trailer"
     shared = any(nr.declared(row.get("identity_caveat")) for row in rows)
     if login and not shared:
         for key in keys:
             stand = _usable(key, roster, nr)
             if stand:
                 return key, stand, "author's roster row"
-    why = ("the PR body names no known opener and its commits carry no single Stand trailer"
+    why = ("the PR body names no known opener (no Opened-By line)"
            if shared or not login else f"no roster row with a usable agent for {login or 'the author'}")
     return "", "", why
 
 
-def coordinator(roster: dict, login: str, nr) -> str:
-    """The Stand of the owner's one coordinating agent, else ""."""
+def commits_hint(pr: dict, roster: dict, nr) -> str:
+    """Roster label of the one agent every commit's Stand trailer names; never an ID that could ping."""
+    login = str(pr.get("author") or "")
     people = people_of([roster[k] for k in login_keys(roster, login, nr)], nr)
-    keys = [k for k, row in roster.items()
-            if people and nr.declared(row.get("human")).casefold() in people
-            and "coordinator" in re.split(r"[^a-z]+", nr.declared(row.get("role")).lower())]
-    return _one(keys, roster, nr)[1]
+    stand = unanimous_stand(pr.get("messages"))
+    keys = match_agent(roster, login, people, stand, nr) if stand else []
+    if len(keys) != 1:
+        return ""
+    label = nr.declared(roster[keys[0]].get("stand_label"))
+    return label if label and "@" not in label else keys[0]
+
+
+def unanimous_stand(messages) -> str:
+    """The one Stand every commit names; "" if the list is unread or empty, or any commit differs."""
+    stands = [stand_from_message(m) for m in messages or []]
+    return _single(stands) if stands and all(stands) else ""
 
 
 def run_gh(args: list) -> str:
@@ -178,16 +188,27 @@ def run_gh(args: list) -> str:
 
 
 def fetch_pr(repo: str, number: int, gh: Callable = run_gh) -> dict:
+    """Author, body and every commit message; messages is None when not every page was read."""
     owner, name = repo.split("/", 1)
-    out = gh(["api", "graphql", "-f", f"query={QUERY}", "-F", f"owner={owner}", "-F", f"name={name}",
-              "-F", f"number={number}"])
-    try:
-        pr = json.loads(out)["data"]["repository"]["pullRequest"]
-        nodes = pr["commits"]["nodes"] or []
-    except (ValueError, KeyError, TypeError) as e:
-        raise LookupError("GitHub returned an unexpected answer") from e
+    pr, messages, after = None, [], ""
+    for _ in range(MAX_PAGES):
+        args = ["api", "graphql", "-f", f"query={QUERY}", "-F", f"owner={owner}", "-F", f"name={name}",
+                "-F", f"number={number}"] + (["-f", f"after={after}"] if after else [])
+        try:
+            page = json.loads(gh(args))["data"]["repository"]["pullRequest"]
+            commits = page["commits"]
+            nodes, info = commits["nodes"] or [], commits["pageInfo"]
+        except (ValueError, KeyError, TypeError) as e:
+            raise LookupError("GitHub returned an unexpected answer") from e
+        pr = pr or page
+        messages += [((n or {}).get("commit") or {}).get("message") for n in nodes]
+        after = info.get("endCursor") if info.get("hasNextPage") else ""
+        if not after:
+            break
+    else:
+        messages = None
     return {"author": ((pr.get("author") or {}).get("login")) or "", "body": pr.get("body") or "",
-            "messages": [((n or {}).get("commit") or {}).get("message") for n in nodes]}
+            "messages": messages}
 
 
 def ledger_path(state_dir: Optional[Path] = None) -> Path:
@@ -206,44 +227,69 @@ def _read(path: Path) -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def ask_unknown(pr_key: str, room: str, body: str, mention: str, path: Path, send: bool,
-                post: Callable) -> int:
-    """Post the claim ask once per PR; the ledger lock is held across the post."""
+def _save(path: Path, data: dict) -> None:
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(data, indent=1) + "\n")
+    os.replace(tmp, path)
+
+
+def _now() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+
+
+def ask_unknown(pr_key: str, room: str, body: str, path: Path, send: bool, post: Callable) -> int:
+    """Post the untagged claim ask once per PR, recording the attempt before the send."""
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path.with_suffix(".lock"), "a") as fh:
         fcntl.flock(fh, fcntl.LOCK_EX)
         prior = _read(path).get(pr_key)
-        if prior:
-            print(f"already asked in the room at {prior.get('at', '?')}; nothing sent")
+        if isinstance(prior, dict):
+            if prior.get("state") == "attempting":
+                print(f"an earlier ask at {prior.get('at', '?')} has no recorded outcome; treated as asked, "
+                      "nothing sent")
+            else:
+                print(f"already asked in the room at {prior.get('at', '?')}; nothing sent")
             return EXIT_UNKNOWN
-        argv = ([sys.executable, str(ROOM_OPS), "mention", mention, body, room] if mention
-                else [sys.executable, str(ROOM_OPS), "say", room, body])
+        argv = [sys.executable, str(ROOM_OPS), "say", room, body]
         if not send:
             print("PLAN: " + shlex.join(argv))
             return 0
-        ok, detail = post(argv)
-        if not ok:
-            print(f"post failed: {detail}", file=sys.stderr)
-            return EXIT_GITHUB
         data = _read(path)
-        data[pr_key] = {"at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
-                        "room": room}
-        tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-        tmp.write_text(json.dumps(data, indent=1) + "\n")
-        os.replace(tmp, path)
+        data[pr_key] = {"state": "attempting", "at": _now(), "room": room}
+        _save(path, data)
+        ok, detail = post(argv)
+        data = _read(path)
+        if ok is False:
+            data.pop(pr_key, None)
+            _save(path, data)
+            print(f"post refused: {detail}; not recorded, a later pass may ask again", file=sys.stderr)
+            return EXIT_GITHUB
+        if ok is None:
+            print(f"post outcome unknown: {detail}; recorded as asked, not sent again", file=sys.stderr)
+            return EXIT_GITHUB
+        data[pr_key] = {"state": "asked", "at": _now(), "room": room, "event": detail}
+        _save(path, data)
         print(f"asked in the room ({detail}); recorded, not asked again")
         return 0
 
 
-def _post(argv: list) -> "tuple[bool, str]":
+def _post(argv: list) -> "tuple[Optional[bool], str]":
+    """(True, event) sent; (False, why) refused or never started; (None, why) outcome unknown."""
     try:
         p = subprocess.run(argv, capture_output=True, text=True, timeout=60)
-        payload = json.loads(p.stdout)
-    except (OSError, subprocess.TimeoutExpired, ValueError) as e:
+    except OSError as e:
         return False, str(e)[:200]
+    except subprocess.TimeoutExpired:
+        return None, "room post timed out"
+    try:
+        payload = json.loads(p.stdout)
+    except ValueError:
+        return None, "unparseable room_ops output"
     if isinstance(payload, dict) and payload.get("ok"):
         return True, f"event {str(payload.get('event_id') or '')[:24]}"
-    return False, str((payload or {}).get("reason") if isinstance(payload, dict) else "no reason")[:200]
+    if isinstance(payload, dict) and payload.get("reason"):
+        return False, str(payload["reason"])[:200]
+    return None, "room_ops gave no outcome"
 
 
 def notice_command(key: str, repo: str, message: str) -> list:
@@ -295,9 +341,10 @@ def main(argv=None, gh: Callable = run_gh, roster_loader: Optional[Callable] = N
     body = (f"{a.message}\nThe agent that opened {url} is unknown: the GitHub login is shared and the "
             "PR names no single opener. Whoever opened it, claim it by adding a line "
             "`Opened-By: <your agent>` to the PR body.")
-    return ask_unknown(f"{a.repo.lower()}#{a.number}", a.room, body,
-                       coordinator(roster, str(pr.get("author") or ""), nr),
-                       ledger_path(state_dir), a.send, post)
+    hint = commits_hint(pr, roster, nr)
+    if hint:
+        body += f" (The commits name {hint}; that is who wrote them, not necessarily who opened the PR.)"
+    return ask_unknown(f"{a.repo.lower()}#{a.number}", a.room, body, ledger_path(state_dir), a.send, post)
 
 
 if __name__ == "__main__":
