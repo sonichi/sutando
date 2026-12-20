@@ -4,10 +4,14 @@
 A shared login says nothing about which agent opened a PR, so a notice meant for the opener
 ("approved and green, ready to queue") must not go to whichever agent seems likely. Order:
 
-  1. an `Opened-By: <agent>` line in the PR body (CONTRIBUTING.md);
-  2. the sender's own verified ownership record for this exact PR, as --local-owner <roster key>;
-  3. the author's own roster row, when the login is not marked shared (`identity_caveat`);
-  4. UNKNOWN.
+  1. an `Opened-By: <agent>` line in the PR body (CONTRIBUTING.md) and the sender's own verified
+     ownership record for this exact PR (--local-owner <roster key>): either one alone names the
+     opener; both must agree, else the opener is UNKNOWN and the ask says so, naming neither;
+  2. the author's own roster row, when the login is not marked shared (`identity_caveat`);
+  3. UNKNOWN.
+
+The `Opened-By:` line counts only at column 0, outside fenced code blocks (``` or ~~~); an
+indented, quoted (`>`) or inline-code mention of it is text, not the line.
 
 Commit `Stand:` trailers name contributors, not the opener, so they never resolve it. When every
 commit (all pages read) names the same roster agent, the UNKNOWN ask carries that as a plain-text
@@ -21,8 +25,9 @@ person(s) behind the login. flaky-to-author reads commit trailers through this m
 Resolved: prints `opener: <stand> (roster key K) via <rule>` and the notify_reviewers.py notice
 command carrying --message to that agent; --send runs it. UNKNOWN: nobody is told in its place.
 With --message and --room it prints one room post that mentions nobody, saying the opener is
-unknown and asking the opener to claim the PR, plus the hint above when there is one. --send posts it once per PR per workspace, recorded
-in <workspace>/state/pr-opener/asked.json. The room post has no idempotency id, so the attempt is
+unknown and asking the opener to claim the PR, plus the hint above when there is one. --send
+posts it once per PR per workspace, recorded in <workspace>/state/pr-opener/asked.json; a record
+that cannot be read sends nothing for any PR and is kept as asked.json.corrupt. The room post has no idempotency id, so the attempt is
 recorded before the send: a pass that finds an attempt whose outcome was never recorded treats it
 as asked and sends nothing. Only a send the room refused outright is cleared for a retry.
 
@@ -38,6 +43,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -48,7 +54,8 @@ _REPO = _HERE.parents[2]
 NOTIFY = _HERE / "notify_reviewers.py"
 ROOM_OPS = _REPO / "skills" / "agent-room-ops" / "room_ops.py"
 REPO_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?/[A-Za-z0-9._-]+$")
-OPENER_RE = re.compile(r"^Opened-By:[ \t]*(\S[^\n]*?)[ \t]*$", re.MULTILINE | re.IGNORECASE)
+OPENER_RE = re.compile(r"Opened-By:[ \t]*(\S.*?)[ \t]*", re.IGNORECASE)
+CONFLICT = "the PR's Opened-By line and the sender's own ownership record name different agents"
 QUERY = ("query($owner:String!,$name:String!,$number:Int!,$after:String){repository(owner:$owner,"
          "name:$name){pullRequest(number:$number){author{login} body commits(first:100,after:$after){"
          "pageInfo{hasNextPage endCursor} nodes{commit{message}}}}}}")
@@ -94,7 +101,18 @@ def stand_from_message(message) -> str:
 
 def opener_from_body(body) -> str:
     """The one agent the body's `Opened-By:` lines name; "" for none or a conflict."""
-    return _single(OPENER_RE.findall(body)) if isinstance(body, str) else ""
+    if not isinstance(body, str):
+        return ""
+    values, fence = [], ""
+    for line in body.replace("\r\n", "\n").split("\n"):
+        marker = re.match(r"[ \t]*(`{3,}|~{3,})", line)
+        if marker and (not fence or marker[1][0] == fence[0] and len(marker[1]) >= len(fence)):
+            fence = "" if fence else marker[1]
+            continue
+        found = None if fence else OPENER_RE.fullmatch(line)
+        if found:
+            values.append(found[1])
+    return _single(values)
 
 
 def login_keys(roster: dict, login: str, nr) -> list:
@@ -143,14 +161,14 @@ def resolve_opener(pr: dict, roster: dict, nr, local_owner: str = "") -> "tuple[
     rows = [roster[k] for k in keys]
     people = people_of(rows, nr)
     named = opener_from_body(pr.get("body"))
-    if named:
-        key, stand = _one(match_agent(roster, login, people, named, nr), roster, nr)
-        if key:
-            return key, stand, "Opened-By line"
-    if local_owner:
-        stand = _usable(local_owner, roster, nr)
-        if stand:
-            return local_owner, stand, "local ownership registration"
+    body_key, body_stand = _one(match_agent(roster, login, people, named, nr), roster, nr) if named else ("", "")
+    local_stand = _usable(local_owner, roster, nr) if local_owner else ""
+    if body_key and local_stand and body_key != local_owner:
+        return "", "", CONFLICT
+    if body_key:
+        return body_key, body_stand, "Opened-By line" + (" and local ownership record" if local_stand else "")
+    if local_stand:
+        return local_owner, local_stand, "local ownership registration"
     shared = any(nr.declared(row.get("identity_caveat")) for row in rows)
     if login and not shared:
         for key in keys:
@@ -219,12 +237,15 @@ def ledger_path(state_dir: Optional[Path] = None) -> Path:
     return Path(state_dir) / "asked.json"
 
 
-def _read(path: Path) -> dict:
+def _read(path: Path) -> Optional[dict]:
+    """The ledger; {} when absent, None when it exists but cannot be read as one."""
     try:
         data = json.loads(path.read_text())
-    except (OSError, ValueError):
+    except FileNotFoundError:
         return {}
-    return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
 
 
 def _save(path: Path, data: dict) -> None:
@@ -242,7 +263,15 @@ def ask_unknown(pr_key: str, room: str, body: str, path: Path, send: bool, post:
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path.with_suffix(".lock"), "a") as fh:
         fcntl.flock(fh, fcntl.LOCK_EX)
-        prior = _read(path).get(pr_key)
+        data = _read(path)
+        if data is None:
+            keep = path.with_name(path.name + ".corrupt")
+            if not keep.exists():
+                shutil.copyfile(path, keep)
+            print(f"the once-only record {path} is unreadable (copy kept as {keep.name}); treating every PR "
+                  "as asked, nothing sent", file=sys.stderr)
+            return EXIT_UNKNOWN
+        prior = data.get(pr_key)
         if isinstance(prior, dict):
             if prior.get("state") == "attempting":
                 print(f"an earlier ask at {prior.get('at', '?')} has no recorded outcome; treated as asked, "
@@ -254,11 +283,9 @@ def ask_unknown(pr_key: str, room: str, body: str, path: Path, send: bool, post:
         if not send:
             print("PLAN: " + shlex.join(argv))
             return 0
-        data = _read(path)
         data[pr_key] = {"state": "attempting", "at": _now(), "room": room}
         _save(path, data)
         ok, detail = post(argv)
-        data = _read(path)
         if ok is False:
             data.pop(pr_key, None)
             _save(path, data)
@@ -338,9 +365,10 @@ def main(argv=None, gh: Callable = run_gh, roster_loader: Optional[Callable] = N
     print(f"opener: UNKNOWN — {rule}. Not sent to any agent in its place.")
     if not (a.message and a.room):
         return EXIT_UNKNOWN
-    body = (f"{a.message}\nThe agent that opened {url} is unknown: the GitHub login is shared and the "
-            "PR names no single opener. Whoever opened it, claim it by adding a line "
-            "`Opened-By: <your agent>` to the PR body.")
+    why = ("its Opened-By line and the sender's ownership record name different agents, so neither was told"
+           if rule == CONFLICT else "the GitHub login is shared and the PR names no single opener")
+    body = (f"{a.message}\nThe agent that opened {url} is unknown: {why}. Whoever opened it, claim it by "
+            "making the PR body's `Opened-By: <your agent>` line name you.")
     hint = commits_hint(pr, roster, nr)
     if hint:
         body += f" (The commits name {hint}; that is who wrote them, not necessarily who opened the PR.)"

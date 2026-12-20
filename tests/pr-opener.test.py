@@ -317,5 +317,86 @@ class StandParsing(unittest.TestCase):
         self.assertEqual(po.stand_from_message(squash), "@a:example.com")
 
 
+class BodyAndRecord(unittest.TestCase):
+    def test_agreeing_line_and_record_name_the_opener(self):
+        r = Run()
+        rc, out = r(Gh(body="Opened-By: opener"), "--local-owner", "opener")
+        self.assertIn("via Opened-By line and local ownership record", out)
+        self.assertEqual([recipient(c) for c in r.notices], ["opener"])
+
+    def test_disagreeing_line_and_record_tell_nobody_and_name_neither(self):
+        r = Run()
+        rc, out = r(Gh(body="Opened-By: opener", messages=[commit()]), "--local-owner", "worker")
+        self.assertIn("opener: UNKNOWN", out)
+        self.assertEqual(r.notices, [])
+        self.assertEqual(len(r.posts), 1)
+        body = r.posts[0][4]
+        self.assertEqual(r.posts[0][2], "say")
+        self.assertIn("name different agents, so neither was told", body)
+        for name in ("@", "Echo Opener", "Echo Worker", "worker"):
+            self.assertNotIn(name, body)
+
+    def test_each_alone_names_the_opener(self):
+        r = Run()
+        r(Gh(body="Opened-By: opener"))
+        r(Gh(), "--local-owner", "worker")
+        self.assertEqual([recipient(c) for c in r.notices], ["opener", "worker"])
+
+
+class LinePlacement(unittest.TestCase):
+    def test_only_a_column_zero_line_outside_fences_counts(self):
+        for body in ("```\nOpened-By: opener\n```", "~~~text\nOpened-By: opener\n~~~",
+                     "> Opened-By: opener", "    Opened-By: opener", "Use `Opened-By: opener` here",
+                     "````\n```\nOpened-By: opener\n````"):
+            self.assertEqual(po.opener_from_body(body), "", body)
+        self.assertEqual(po.opener_from_body("```\nOpened-By: worker\n```\nOpened-By: opener"), "opener")
+        self.assertEqual(po.opener_from_body("~~~\n```\n~~~\nOpened-By: opener"), "opener")
+        self.assertEqual(po.opener_from_body(None), "")
+
+
+class Ledger(unittest.TestCase):
+    def test_an_unreadable_record_sends_nothing_and_keeps_a_copy(self):
+        r = Run()
+        path = r.dir / "asked.json"
+        path.write_text("{not json")
+        rc, out = r(Gh())
+        self.assertEqual(rc, 3)
+        self.assertEqual(r.posts, [])
+        self.assertEqual(path.read_text(), "{not json")
+        self.assertEqual((r.dir / "asked.json.corrupt").read_text(), "{not json")
+        path.write_text("[]")
+        self.assertEqual(r(Gh())[0], 3)
+        self.assertEqual(r.posts, [])
+
+    def test_other_prs_keys_survive_a_new_ask(self):
+        r = Run()
+        (r.dir / "asked.json").write_text(json.dumps({"o/r#1": {"state": "asked", "at": "x"}}))
+        r(Gh())
+        self.assertEqual(sorted(po._read(r.dir / "asked.json")), ["o/r#1", "o/r#7"])
+
+    def test_two_racing_processes_make_one_post_attempt(self):
+        import subprocess
+        import sys
+        d = Path(tempfile.mkdtemp(prefix="pr-opener-race-"))
+        script = (
+            "import importlib.util, sys, time\n"
+            f"spec = importlib.util.spec_from_file_location('po', {str(_spec.origin)!r})\n"
+            "po = importlib.util.module_from_spec(spec); spec.loader.exec_module(po)\n"
+            "d = sys.argv[1]\n"
+            "def post(argv):\n"
+            "    open(d + '/posts', 'a').write('x\\n'); time.sleep(0.5); return True, 'event $e'\n"
+            "while not __import__('os').path.exists(d + '/go'): time.sleep(0.01)\n"
+            "sys.exit(po.ask_unknown('o/r#7', '!r:x', 'm', __import__('pathlib').Path(d) / 'asked.json', True, post))\n")
+        procs = [subprocess.Popen([sys.executable, "-c", script, str(d)], stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE) for _ in range(2)]
+        (d / "go").write_text("")
+        for p in procs:
+            p.communicate(timeout=30)
+        codes = sorted(p.returncode for p in procs)
+        self.assertEqual(codes, [0, 3])
+        self.assertEqual((d / "posts").read_text(), "x\n")
+        self.assertEqual(po._read(d / "asked.json")["o/r#7"]["state"], "asked")
+
+
 if __name__ == "__main__":
     unittest.main()
