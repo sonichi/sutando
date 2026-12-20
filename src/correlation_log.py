@@ -245,7 +245,8 @@ def main(argv=None) -> int:
     t.add_argument("--interaction")
     t.add_argument("--stand", action="store_true", help="add this clone's `Stand:` trailer")
     t.add_argument("--opener", action="store_true",
-                   help="add `Opened-By:`, the PR-body line naming the agent that opened the PR")
+                   help="add `Opened-By:`, the PR-body line naming the agent that opened the PR "
+                        "(private repositories only; never in a public PR)")
     a = ap.parse_args(argv)
     if a.cmd == "mint":
         print(mint_interaction_id())

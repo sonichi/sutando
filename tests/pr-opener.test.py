@@ -6,8 +6,9 @@
 - A shared login with conflicting trailers is UNKNOWN; no agent is told in the opener's place.
 - Trailers count only when every commit, on every page, names the same single agent.
 - UNKNOWN asks once, in the room, mentioning nobody; an attempt with no recorded outcome counts
-  as asked until it ages, then is looked for and sent at most once more; an unconfirmed send is
-  reported as unconfirmed.
+  as asked; once aged it is looked up and, if not found, recorded as unknown and never resent;
+  an unconfirmed send is reported as unconfirmed.
+- On a repository GitHub does not report as private, an `Opened-By:` line routes nothing.
 All GitHub calls and posts are fakes; nothing touches the network or a live roster.
 """
 import contextlib
@@ -44,8 +45,9 @@ def commit(stand=None):
 class Gh:
     """Serves the PR's commits 100 per page, following the `after` cursor."""
 
-    def __init__(self, author="shared", body="", messages=(), page=100):
+    def __init__(self, author="shared", body="", messages=(), page=100, private=True):
         self.author, self.body, self.messages, self.page = author, body, list(messages), page
+        self.private = private
         self.calls = []
 
     def __call__(self, args):
@@ -57,7 +59,7 @@ class Gh:
         pr = {"author": {"login": self.author}, "body": self.body,
               "commits": {"pageInfo": {"hasNextPage": more, "endCursor": str(start + self.page)},
                           "nodes": [{"commit": {"message": m}} for m in chunk]}}
-        return json.dumps({"data": {"repository": {"pullRequest": pr}}})
+        return json.dumps({"data": {"repository": {"isPrivate": self.private, "pullRequest": pr}}})
 
 
 class Run:
@@ -435,7 +437,7 @@ class Ledger(unittest.TestCase):
 
 
 class Receipts(unittest.TestCase):
-    """An unconfirmed send is reported as such; a cut-off attempt is retried once after it ages."""
+    """An unconfirmed send is reported as such; a cut-off attempt is looked up once, never resent."""
     ARGV = ["--repo", "o/r", "--number", "7", "--message", "m", "--room", "!r:x", "--send"]
     KEY = "o/r#7"
 
@@ -450,7 +452,7 @@ class Receipts(unittest.TestCase):
         import datetime
         at = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=hours_ago)
         entry = dict({"state": "attempting", "at": at.isoformat(timespec="seconds"), "room": "!r:x",
-                      "body_sha256": "abc", "attempt": 1}, **entry)
+                      "body_sha256": "abc"}, **entry)
         (self.dir / "asked.json").write_text(json.dumps({self.KEY: entry}))
 
     def run_main(self, outcome=("confirmed", "$new"), found=("", "not among the latest messages"),
@@ -480,7 +482,7 @@ class Receipts(unittest.TestCase):
         rc, out = self.run_main()
         self.assertEqual(rc, 0)
         self.assertEqual(self.ledger()[self.KEY]["event"], "$new")
-        self.assertEqual(self.ledger()[self.KEY]["attempt"], 1)
+        self.assertNotIn("attempt", self.ledger()[self.KEY])
 
     def test_fresh_attempting_sends_nothing(self):
         self.seed(1)
@@ -494,25 +496,27 @@ class Receipts(unittest.TestCase):
             self.assertEqual(self.run_main()[0], 3)
         self.assertEqual(self.posts, [])
 
-    def test_aged_attempting_retries_once_and_records_it(self):
+    def test_aged_attempting_missed_in_history_is_unknown_and_never_resent(self):
         self.seed(48)
-        rc, out = self.run_main()
-        self.assertEqual((rc, len(self.posts)), (0, 1))
+        rc, out = self.run_main(found=("", "not among the latest 100 messages"))
+        self.assertEqual((rc, self.posts), (po.EXIT_NEEDS_PERSON, []))
         self.assertEqual(self.lookups, [("!r:x", "abc")])
-        self.assertIn("could not establish", out)
+        self.assertIn("outcome unknown — needs a person", out)
         entry = self.ledger()[self.KEY]
-        self.assertEqual((entry["state"], entry["attempt"]), ("asked", 2))
-
-    def test_aged_twice_never_sends_a_third_time(self):
-        self.seed(48)
-        with self.assertRaises(RuntimeError):
-            self.run_main(outcome=RuntimeError("killed mid-send"))
-        entry = self.ledger()[self.KEY]
-        self.assertEqual((entry["state"], entry["attempt"]), ("attempting", 2))
-        self.seed(48, attempt=2, body_sha256=entry["body_sha256"])
+        self.assertEqual(entry["state"], "unknown")
+        self.assertNotIn("attempt", entry)
         rc, out = self.run_main()
-        self.assertEqual((rc, len(self.posts)), (3, 1))
-        self.assertIn("not sent again", out)
+        self.assertEqual((rc, self.posts, len(self.lookups)), (3, [], 1))
+        self.assertNotIn("needs a person", out)
+
+    def test_aged_attempting_with_an_unreadable_room_is_unknown_and_never_resent(self):
+        self.seed(48)
+        rc, out = self.run_main(found=("", "the room's messages could not be read"))
+        self.assertEqual((rc, self.posts), (po.EXIT_NEEDS_PERSON, []))
+        self.assertEqual(self.ledger()[self.KEY]["state"], "unknown")
+        self.seed(10_000, state="unknown")
+        self.assertEqual(self.run_main()[0], 3)
+        self.assertEqual(self.posts, [])
 
     def test_aged_attempt_found_in_the_room_is_recorded_not_resent(self):
         self.seed(48)
@@ -525,14 +529,7 @@ class Receipts(unittest.TestCase):
         self.seed(48)
         rc, out = self.run_main(argv=self.ARGV[:-1])
         self.assertEqual((rc, self.posts, self.lookups), (0, [], []))
-        self.assertIn("would look for it", out)
-
-    def test_a_refused_retry_restores_the_aged_record(self):
-        self.seed(48)
-        rc, _ = self.run_main(outcome=("not_sent", "gate denied"))
-        self.assertEqual(rc, 1)
-        self.assertEqual(self.ledger()[self.KEY]["attempt"], 1)
-        self.assertEqual(self.ledger()[self.KEY]["state"], "attempting")
+        self.assertIn("would look for it in the room, and never send it again", out)
 
     def test_settled_outcomes_never_age(self):
         for state in ("asked", "unconfirmed", "unknown"):
@@ -541,10 +538,10 @@ class Receipts(unittest.TestCase):
         self.assertEqual((self.posts, self.lookups), ([], []))
 
     def test_the_bound_comes_from_the_manifest_config(self):
-        self.assertEqual(po.retry_after_hours({}), 24.0)
-        self.assertEqual(po.retry_after_hours({"PR_OPENER_RETRY_AFTER_HOURS": "2"}), 2.0)
-        self.assertEqual(po.retry_after_hours({"PR_OPENER_RETRY_AFTER_HOURS": "soon"}), 24.0)
-        self.assertEqual(json.loads(po.MANIFEST.read_text())["config"]["PR_OPENER_RETRY_AFTER_HOURS"], "24")
+        self.assertEqual(po.lookup_after_hours({}), 24.0)
+        self.assertEqual(po.lookup_after_hours({"PR_OPENER_LOOKUP_AFTER_HOURS": "2"}), 2.0)
+        self.assertEqual(po.lookup_after_hours({"PR_OPENER_LOOKUP_AFTER_HOURS": "soon"}), 24.0)
+        self.assertEqual(json.loads(po.MANIFEST.read_text())["config"]["PR_OPENER_LOOKUP_AFTER_HOURS"], "24")
 
     def test_lookup_reads_the_room(self):
         from unittest import mock
@@ -562,6 +559,39 @@ class Receipts(unittest.TestCase):
             self.assertEqual(run.call_args[0][0][2:5], ["read", "!r:x", "--limit"])
         with mock.patch.object(po.subprocess, "run", side_effect=OSError("no")):
             self.assertIn("could not be read", po._lookup("!r:x", digest)[1])
+
+
+class PublicRepository(unittest.TestCase):
+    """A public PR body's Opened-By line is ignored; the sender's private record still resolves it."""
+
+    def run_main(self, gh, *extra):
+        r = Run()
+        rc, out = r(gh, *extra)
+        return r, rc, out
+
+    def test_a_public_opened_by_line_routes_nothing(self):
+        r, rc, out = self.run_main(Gh(body="Opened-By: opener", private=False))
+        self.assertEqual(r.notices, [])
+        self.assertIn("opener: UNKNOWN", out)
+        self.assertIn("public repository, no private record", out)
+        body = r.posts[0][4]
+        self.assertIn("never in the public PR body", body)
+        self.assertNotIn("Opened-By", body)
+
+    def test_a_missing_visibility_counts_as_public(self):
+        pr = {"author": "shared", "body": "Opened-By: opener", "messages": []}
+        self.assertEqual(po.resolve_opener(pr, ROSTER, po.load_notify())[0], "")
+        self.assertEqual(po.resolve_opener(dict(pr, private=True), ROSTER, po.load_notify())[0], "opener")
+
+    def test_the_private_record_resolves_a_public_pr(self):
+        r, rc, out = self.run_main(Gh(body="Opened-By: worker", private=False), "--local-owner", "opener")
+        self.assertEqual(rc, 0)
+        self.assertEqual([recipient(c) for c in r.notices], ["opener"])
+        self.assertIn("local ownership registration", out)
+
+    def test_visibility_is_read_from_github(self):
+        self.assertIs(po.fetch_pr("o/r", 7, Gh(private=False))["private"], False)
+        self.assertIs(po.fetch_pr("o/r", 7, Gh())["private"], True)
 
 
 if __name__ == "__main__":

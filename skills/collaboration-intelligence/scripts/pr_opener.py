@@ -4,9 +4,11 @@
 A shared login says nothing about which agent opened a PR, so a notice meant for the opener
 ("approved and green, ready to queue") must not go to whichever agent seems likely. Order:
 
-  1. an `Opened-By: <agent>` line in the PR body (CONTRIBUTING.md) and the sender's own verified
-     ownership record for this exact PR (--local-owner <roster key>): either one alone names the
-     opener; both must agree, else the opener is UNKNOWN and the ask says so, naming neither;
+  1. the sender's own verified ownership record for this exact PR (--local-owner <roster key>)
+     and, in a private repository only, an `Opened-By: <agent>` line in the PR body
+     (CONTRIBUTING.md): either one alone names the opener; both must agree, else the opener is
+     UNKNOWN and the ask says so, naming neither. On a repository GitHub does not report as
+     private the line is ignored, so a public line routes nothing;
   2. the author's own roster row, when the login is not marked shared (`identity_caveat`);
   3. UNKNOWN.
 
@@ -34,15 +36,16 @@ no idempotency id, so the attempt is recorded (`attempting`) before the send, th
 again. Only a refusal room_ops proves came before any network call (`state: not_sent`), or a
 room_ops that never started, is cleared for a retry.
 
-An `attempting` record means the send was cut off before its outcome was written. Younger than
-PR_OPENER_RETRY_AFTER_HOURS (manifest config, default 24) it counts as asked. Older, the room's
-latest messages are read for the earlier text: found, it is recorded as asked; not found or not
-readable, the reason is printed and the ask is sent once more, recorded as attempt 2. An attempt
-2 left `attempting` is never sent again.
+An `attempting` record means the send was cut off before its outcome was written; it is never
+sent again. Younger than PR_OPENER_LOOKUP_AFTER_HOURS (manifest config, default 24) it counts as
+asked. Older, the room's latest messages are read once for the earlier text: found, it is
+recorded as asked; not found or not readable, it is recorded as `unknown` and reported once as
+needing a person (exit 5). A miss in recent history is not proof the post never landed.
 
 Exit: 0 resolved, or the unknown-opener post was made (or planned, or found by the look-up);
 1 GitHub or the send failed or its outcome is unknown; 2 bad input; 3 unknown and nothing sent
-(already asked, or no --message/--room); 4 sent but unconfirmed (no event id).
+(already asked, or no --message/--room); 4 sent but unconfirmed (no event id); 5 an earlier
+attempt's outcome cannot be established and needs a person.
 """
 from __future__ import annotations
 
@@ -69,13 +72,13 @@ OPENER_RE = re.compile(r"Opened-By:[ \t]*(\S.*?)[ \t]*", re.IGNORECASE)
 NOT_SENT, CONFIRMED, UNCONFIRMED, UNKNOWN = "not_sent", "confirmed", "unconfirmed", "unknown"
 CONFLICT = "the PR's Opened-By line and the sender's own ownership record name different agents"
 QUERY = ("query($owner:String!,$name:String!,$number:Int!,$after:String){repository(owner:$owner,"
-         "name:$name){pullRequest(number:$number){author{login} body commits(first:100,after:$after){"
+         "name:$name){isPrivate pullRequest(number:$number){author{login} body commits(first:100,after:$after){"
          "pageInfo{hasNextPage endCursor} nodes{commit{message}}}}}}")
 MAX_PAGES = 30
-EXIT_GITHUB, EXIT_INPUT, EXIT_UNKNOWN, EXIT_UNCONFIRMED = 1, 2, 3, 4
+EXIT_GITHUB, EXIT_INPUT, EXIT_UNKNOWN, EXIT_UNCONFIRMED, EXIT_NEEDS_PERSON = 1, 2, 3, 4, 5
 MANIFEST = _HERE.parent / "manifest.json"
-RETRY_AFTER_KEY = "PR_OPENER_RETRY_AFTER_HOURS"
-DEFAULT_RETRY_AFTER_HOURS = 24.0
+LOOKUP_AFTER_KEY = "PR_OPENER_LOOKUP_AFTER_HOURS"
+DEFAULT_LOOKUP_AFTER_HOURS = 24.0
 LOOKUP_LIMIT = 100
 
 
@@ -176,7 +179,7 @@ def resolve_opener(pr: dict, roster: dict, nr, local_owner: str = "") -> "tuple[
     keys = login_keys(roster, login, nr)
     rows = [roster[k] for k in keys]
     people = people_of(rows, nr)
-    named = opener_from_body(pr.get("body"))
+    named = opener_from_body(pr.get("body")) if pr.get("private") is True else ""
     body_key, body_stand = _one(match_agent(roster, login, people, named, nr), roster, nr) if named else ("", "")
     local_stand = _usable(local_owner, roster, nr) if local_owner else ""
     if body_key and local_stand and body_key != local_owner:
@@ -191,7 +194,8 @@ def resolve_opener(pr: dict, roster: dict, nr, local_owner: str = "") -> "tuple[
             stand = _usable(key, roster, nr)
             if stand:
                 return key, stand, "author's roster row"
-    why = ("the PR body names no known opener (no Opened-By line)"
+    no_line = "no Opened-By line" if pr.get("private") is True else "public repository, no private record"
+    why = (f"the PR body names no known opener ({no_line})"
            if shared or not login else f"no roster row with a usable agent for {login or 'the author'}")
     return "", "", why
 
@@ -224,17 +228,18 @@ def run_gh(args: list) -> str:
 def fetch_pr(repo: str, number: int, gh: Callable = run_gh) -> dict:
     """Author, body and every commit message; messages is None when not every page was read."""
     owner, name = repo.split("/", 1)
-    pr, messages, after = None, [], ""
+    pr, messages, after, private = None, [], "", False
     for _ in range(MAX_PAGES):
         args = ["api", "graphql", "-f", f"query={QUERY}", "-F", f"owner={owner}", "-F", f"name={name}",
                 "-F", f"number={number}"] + (["-f", f"after={after}"] if after else [])
         try:
-            page = json.loads(gh(args))["data"]["repository"]["pullRequest"]
+            repository = json.loads(gh(args))["data"]["repository"]
+            page = repository["pullRequest"]
             commits = page["commits"]
             nodes, info = commits["nodes"] or [], commits["pageInfo"]
         except (ValueError, KeyError, TypeError) as e:
             raise LookupError("GitHub returned an unexpected answer") from e
-        pr = pr or page
+        pr, private = pr or page, private or repository.get("isPrivate") is True
         messages += [((n or {}).get("commit") or {}).get("message") for n in nodes]
         after = info.get("endCursor") if info.get("hasNextPage") else ""
         if not after:
@@ -242,7 +247,7 @@ def fetch_pr(repo: str, number: int, gh: Callable = run_gh) -> dict:
     else:
         messages = None
     return {"author": ((pr.get("author") or {}).get("login")) or "", "body": pr.get("body") or "",
-            "messages": messages}
+            "messages": messages, "private": private}
 
 
 def ledger_path(state_dir: Optional[Path] = None) -> Path:
@@ -274,14 +279,14 @@ def _now() -> str:
     return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
 
 
-def retry_after_hours(environ=None) -> float:
+def lookup_after_hours(environ=None) -> float:
     sys.path.insert(0, str(_REPO / "src"))
     import skill_config
     try:
-        hours = float(skill_config.config_value(RETRY_AFTER_KEY, MANIFEST, environ=environ)
-                      or DEFAULT_RETRY_AFTER_HOURS)
+        hours = float(skill_config.config_value(LOOKUP_AFTER_KEY, MANIFEST, environ=environ)
+                      or DEFAULT_LOOKUP_AFTER_HOURS)
     except ValueError:
-        hours = DEFAULT_RETRY_AFTER_HOURS
+        hours = DEFAULT_LOOKUP_AFTER_HOURS
     return max(hours, 0.0)
 
 
@@ -341,22 +346,18 @@ def ask_unknown(pr_key: str, room: str, body: str, path: Path, send: bool, post:
                   "as asked, nothing sent", file=sys.stderr)
             return EXIT_UNKNOWN
         prior = data.get(pr_key)
-        attempt = 1
         if isinstance(prior, dict):
             if prior.get("state") != "attempting":
                 print(_settled(prior))
                 return EXIT_UNKNOWN
-            age, bound = _age_hours(prior.get("at")), retry_after_hours()
+            age, bound = _age_hours(prior.get("at")), lookup_after_hours()
             if age is None or age < bound:
                 print(f"an earlier ask at {prior.get('at', '?')} has no recorded outcome and is under "
                       f"{bound:g}h old; treated as asked, nothing sent")
                 return EXIT_UNKNOWN
-            if prior.get("attempt", 1) != 1:
-                print(f"the second ask at {prior.get('at', '?')} has no recorded outcome either; not sent again")
-                return EXIT_UNKNOWN
             if not send:
                 print(f"PLAN: the ask at {prior.get('at', '?')} has had no outcome for over {bound:g}h; "
-                      "would look for it in the room, then send it once more if not found")
+                      "would look for it in the room, and never send it again")
                 return 0
             event, why = lookup(prior.get("room") or room, prior.get("body_sha256") or "")
             if event:
@@ -364,22 +365,21 @@ def ask_unknown(pr_key: str, room: str, body: str, path: Path, send: bool, post:
                 _save(path, data)
                 print(f"the earlier ask is in the room ({event}); recorded as asked, nothing sent")
                 return 0
-            print(f"could not establish whether the earlier ask landed: {why}; sending it once more, "
-                  "recorded as the second attempt")
-            attempt = 2
+            data[pr_key] = dict(prior, state=UNKNOWN, reason=f"look-up: {why}")
+            _save(path, data)
+            print(f"outcome unknown — needs a person: the ask at {prior.get('at', '?')} may or may not "
+                  f"have been posted ({why}); recorded, never sent again")
+            return EXIT_NEEDS_PERSON
         argv = [sys.executable, str(ROOM_OPS), "say", room, body]
         if not send:
             print("PLAN: " + shlex.join(argv))
             return 0
-        entry = {"at": _now(), "room": room, "body_sha256": _digest(body), "attempt": attempt}
+        entry = {"at": _now(), "room": room, "body_sha256": _digest(body)}
         data[pr_key] = dict(entry, state="attempting")
         _save(path, data)
         state, detail = post(argv)
         if state == NOT_SENT:
-            if isinstance(prior, dict):
-                data[pr_key] = prior
-            else:
-                data.pop(pr_key, None)
+            data.pop(pr_key, None)
             _save(path, data)
             print(f"post refused: {detail}; nothing sent, a later pass may ask again", file=sys.stderr)
             return EXIT_GITHUB
@@ -472,8 +472,9 @@ def main(argv=None, gh: Callable = run_gh, roster_loader: Optional[Callable] = N
         return EXIT_UNKNOWN
     why = ("its Opened-By line and the sender's ownership record name different agents, so neither was told"
            if rule == CONFLICT else "the GitHub login is shared and the PR names no single opener")
-    body = (f"{a.message}\nThe agent that opened {url} is unknown: {why}. Whoever opened it, claim it by "
-            "making the PR body's `Opened-By: <your agent>` line name you.")
+    claim = ("making the PR body's `Opened-By: <your agent>` line name you" if pr.get("private") is True
+             else "recording it in your own ownership record for this PR (never in the public PR body)")
+    body = f"{a.message}\nThe agent that opened {url} is unknown: {why}. Whoever opened it, claim it by {claim}."
     hint = "" if rule == CONFLICT else commits_hint(pr, roster, nr)
     if hint:
         body += f" (The commits name {hint}; that is who wrote them, not necessarily who opened the PR.)"
