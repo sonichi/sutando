@@ -141,6 +141,11 @@ class ReplyTime(Base):
         t = self.transcript("long", [reply(T)] + filler)
         self.assertIsNone(qr.observed_at(status(50, t), now=T + 10))
 
+    def test_an_unreadable_subagent_folder_leaves_the_main_transcripts_reply(self):
+        t = self.transcript("u", [reply(T)])
+        with mock.patch.object(Path, "glob", side_effect=OSError):
+            self.assertEqual(qr.observed_at(status(50, t), now=T + 10), T)
+
     def test_a_reply_stamped_in_the_future_is_dated_now(self):
         t = self.transcript("f", [reply(T + 3600)])
         self.assertEqual(qr.observed_at(status(50, t), now=T), T)
@@ -156,6 +161,12 @@ class Placement(Base):
             self.assertFalse(qr.record_rate_limit(self.ws, now=T + 62, config_dir=str(self.folder),
                                                   core_dir=str(self.folder)))
         self.assertFalse((self.ws / "state" / "quota-state.json").exists())
+
+    def test_an_unreadable_placement_writes_nothing(self):
+        t = self.transcript("x", [reply(T)])
+        with mock.patch.object(clh, "session_seat", side_effect=OSError):
+            self.assertFalse(self.write(status(40, t), now=T + 5))
+        self.assertEqual(self.history()[-1]["reason"], "not the core or a pool worker")
 
     def test_the_core_and_a_worker_are_placed(self):
         t = self.transcript("w", [reply(T)])
@@ -218,6 +229,17 @@ class History(Base):
         for leak in ("@", "Org A", self.a):
             self.assertNotIn(leak, text)
 
+    def test_a_held_history_lock_skips_the_line_and_a_broken_one_never_raises(self):
+        from file_lock import locked_file
+        path = qr.history_path(self.ws)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with locked_file(path.with_name(path.name + ".lock")):
+            qr.append_history(self.ws, {"i": 1})
+        self.assertFalse(path.exists())
+        path.mkdir()
+        qr.append_history(self.ws, {"i": 2})
+        self.assertTrue(path.is_dir())
+
     def test_the_history_is_capped_by_one_rotation(self):
         with mock.patch.object(qr, "MAX_HISTORY_BYTES", 600):
             for i in range(20):
@@ -255,6 +277,9 @@ class WeeklyAll(unittest.TestCase):
         block = qs.project(self.rec(ttl=60), now=T + 400)
         self.assertEqual(block["seven_day"]["used_pct"], 61.0)
         self.assertEqual(block["weekly_all"]["source"], "statusline")
+
+    def test_no_record_no_lane(self):
+        self.assertIsNone(qs.weekly_all(None, now=T))
 
     def test_a_status_line_window_that_has_reset_is_not_the_lane(self):
         rec = self.rec(r7=T - 60)
