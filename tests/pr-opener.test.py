@@ -6,7 +6,8 @@
 - A shared login with conflicting trailers is UNKNOWN; no agent is told in the opener's place.
 - Trailers count only when every commit, on every page, names the same single agent.
 - UNKNOWN asks once, in the room, mentioning nobody; an attempt with no recorded outcome counts
-  as asked, so a second pass sends nothing.
+  as asked until it ages, then is looked for and sent at most once more; an unconfirmed send is
+  reported as unconfirmed.
 All GitHub calls and posts are fakes; nothing touches the network or a live roster.
 """
 import contextlib
@@ -70,7 +71,7 @@ class Run:
                 "--room", "!room:example.com", "--send", *extra]
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
             rc = po.main(argv, gh=gh, roster_loader=lambda: self.roster,
-                         post=lambda a: (self.posts.append(a) or (True, "event $e")),
+                         post=lambda a: (self.posts.append(a) or ("confirmed", "$e")),
                          run_notice=lambda c: (self.notices.append(c) or 0), state_dir=self.dir)
         return rc, out.getvalue()
 
@@ -195,14 +196,14 @@ class Unknown(unittest.TestCase):
         out = io.StringIO()
         argv = ["--repo", "o/r", "--number", "7", "--message", "m", "--room", "!r:x", "--send"]
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
-            rc = po.main(argv, gh=Gh(), roster_loader=lambda: ROSTER, post=lambda a: (None, "timed out"),
+            rc = po.main(argv, gh=Gh(), roster_loader=lambda: ROSTER, post=lambda a: ("unknown", "timed out"),
                          state_dir=r.dir)
             self.assertEqual(rc, 1)
-            self.assertEqual(po._read(r.dir / "asked.json")["o/r#7"]["state"], "attempting")
+            self.assertEqual(po._read(r.dir / "asked.json")["o/r#7"]["state"], "unknown")
             rc = po.main(argv, gh=Gh(), roster_loader=lambda: ROSTER,
                          post=lambda a: self.fail("re-sent after an uncertain attempt"), state_dir=r.dir)
         self.assertEqual(rc, 3)
-        self.assertIn("treated as asked", out.getvalue())
+        self.assertIn("unknown outcome; not sent again", out.getvalue())
 
     def test_a_reason_after_the_network_keeps_the_record(self):
         from unittest import mock
@@ -212,7 +213,7 @@ class Unknown(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             with mock.patch.object(po.subprocess, "run", return_value=failed):
                 self.assertEqual(po.main(argv, gh=Gh(), roster_loader=lambda: ROSTER, state_dir=r.dir), 1)
-            self.assertEqual(po._read(r.dir / "asked.json")["o/r#7"]["state"], "attempting")
+            self.assertEqual(po._read(r.dir / "asked.json")["o/r#7"]["state"], "unknown")
             with mock.patch.object(po.subprocess, "run", side_effect=AssertionError("re-sent")):
                 self.assertEqual(po.main(argv, gh=Gh(), roster_loader=lambda: ROSTER, state_dir=r.dir), 3)
 
@@ -231,7 +232,7 @@ class Unknown(unittest.TestCase):
         out = io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
             rc = po.main(["--repo", "o/r", "--number", "7", "--message", "m", "--room", "!r:x", "--send"],
-                         gh=Gh(), roster_loader=lambda: ROSTER, post=lambda a: (False, "refused"),
+                         gh=Gh(), roster_loader=lambda: ROSTER, post=lambda a: ("not_sent", "refused"),
                          state_dir=r.dir)
         self.assertEqual(rc, 1)
         self.assertEqual(po._read(r.dir / "asked.json"), {})
@@ -297,20 +298,21 @@ class Edges(unittest.TestCase):
         with mock.patch.object(po.subprocess, "run", return_value=mock.Mock(returncode=1, stdout="", stderr="no")):
             with self.assertRaises(LookupError):
                 po.run_gh(["api"])
-        for stdout, ok in (('{"ok": true, "event_id": "$e"}', True),
-                           ('{"ok": true, "state": "unconfirmed"}', True),
-                           ('{"ok": false, "state": "not_sent", "reason": "message required"}', False),
-                           ('{"ok": false, "state": "failed", "reason": "HTTP 403"}', None),
-                           ('{"ok": false, "state": "failed", "reason": "HTTP 502"}', None),
-                           ('{"ok": false, "state": "failed", "reason": "network error: timed out"}', None),
-                           ('{"ok": false, "reason": "a reason with no state"}', None),
-                           ("[]", None), ("bad", None)):
+        for stdout, ok in (('{"ok": true, "event_id": "$e"}', "confirmed"),
+                           ('{"ok": true, "state": "unconfirmed"}', "unconfirmed"),
+                           ('{"ok": true, "event_id": "", "reason": "no event_id"}', "unconfirmed"),
+                           ('{"ok": false, "state": "not_sent", "reason": "message required"}', "not_sent"),
+                           ('{"ok": false, "state": "failed", "reason": "HTTP 403"}', "unknown"),
+                           ('{"ok": false, "state": "failed", "reason": "HTTP 502"}', "unknown"),
+                           ('{"ok": false, "state": "failed", "reason": "network error: timed out"}', "unknown"),
+                           ('{"ok": false, "reason": "a reason with no state"}', "unknown"),
+                           ("[]", "unknown"), ("bad", "unknown")):
             with mock.patch.object(po.subprocess, "run", return_value=mock.Mock(stdout=stdout)):
                 self.assertEqual(po._post(["x"])[0], ok)
         with mock.patch.object(po.subprocess, "run", side_effect=OSError("no")):
-            self.assertIs(po._post(["x"])[0], False)
+            self.assertEqual(po._post(["x"])[0], "not_sent")
         with mock.patch.object(po.subprocess, "run", side_effect=po.subprocess.TimeoutExpired("x", 60)):
-            self.assertIsNone(po._post(["x"])[0])
+            self.assertEqual(po._post(["x"])[0], "unknown")
 
     def test_the_ledger_lives_in_the_workspace(self):
         import sys
@@ -418,7 +420,7 @@ class Ledger(unittest.TestCase):
             "po = importlib.util.module_from_spec(spec); spec.loader.exec_module(po)\n"
             "d = sys.argv[1]\n"
             "def post(argv):\n"
-            "    open(d + '/posts', 'a').write('x\\n'); time.sleep(0.5); return True, 'event $e'\n"
+            "    open(d + '/posts', 'a').write('x\\n'); time.sleep(0.5); return 'confirmed', '$e'\n"
             "while not __import__('os').path.exists(d + '/go'): time.sleep(0.01)\n"
             "sys.exit(po.ask_unknown('o/r#7', '!r:x', 'm', __import__('pathlib').Path(d) / 'asked.json', True, post))\n")
         procs = [subprocess.Popen([sys.executable, "-c", script, str(d)], stdout=subprocess.PIPE,
@@ -430,6 +432,136 @@ class Ledger(unittest.TestCase):
         self.assertEqual(codes, [0, 3])
         self.assertEqual((d / "posts").read_text(), "x\n")
         self.assertEqual(po._read(d / "asked.json")["o/r#7"]["state"], "asked")
+
+
+class Receipts(unittest.TestCase):
+    """An unconfirmed send is reported as such; a cut-off attempt is retried once after it ages."""
+    ARGV = ["--repo", "o/r", "--number", "7", "--message", "m", "--room", "!r:x", "--send"]
+    KEY = "o/r#7"
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp(prefix="pr-opener-receipt-"))
+        self.posts, self.lookups = [], []
+
+    def ledger(self):
+        return po._read(self.dir / "asked.json")
+
+    def seed(self, hours_ago, **entry):
+        import datetime
+        at = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=hours_ago)
+        entry = dict({"state": "attempting", "at": at.isoformat(timespec="seconds"), "room": "!r:x",
+                      "body_sha256": "abc", "attempt": 1}, **entry)
+        (self.dir / "asked.json").write_text(json.dumps({self.KEY: entry}))
+
+    def run_main(self, outcome=("confirmed", "$new"), found=("", "not among the latest messages"),
+                 argv=None):
+        def post(a):
+            self.posts.append(a)
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            rc = po.main(argv or self.ARGV, gh=Gh(), roster_loader=lambda: ROSTER, post=post,
+                         state_dir=self.dir, lookup=lambda *a: (self.lookups.append(a) or found))
+        return rc, out.getvalue()
+
+    def test_unconfirmed_is_reported_as_unconfirmed_and_kept(self):
+        rc, out = self.run_main(outcome=("unconfirmed", "no event_id"))
+        self.assertEqual(rc, po.EXIT_UNCONFIRMED)
+        self.assertIn("UNCONFIRMED", out)
+        self.assertNotIn("asked in the room", out)
+        self.assertEqual(self.ledger()[self.KEY]["state"], "unconfirmed")
+        rc, out = self.run_main()
+        self.assertEqual((rc, len(self.posts)), (3, 1))
+        self.assertIn("never confirmed", out)
+
+    def test_a_confirmed_send_records_its_event(self):
+        rc, out = self.run_main()
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.ledger()[self.KEY]["event"], "$new")
+        self.assertEqual(self.ledger()[self.KEY]["attempt"], 1)
+
+    def test_fresh_attempting_sends_nothing(self):
+        self.seed(1)
+        rc, out = self.run_main()
+        self.assertEqual((rc, self.posts, self.lookups), (3, [], []))
+        self.assertIn("treated as asked", out)
+
+    def test_unreadable_or_naive_time_never_ages(self):
+        for at in ("not a time", "2000-01-01T00:00:00"):
+            self.seed(0, at=at)
+            self.assertEqual(self.run_main()[0], 3)
+        self.assertEqual(self.posts, [])
+
+    def test_aged_attempting_retries_once_and_records_it(self):
+        self.seed(48)
+        rc, out = self.run_main()
+        self.assertEqual((rc, len(self.posts)), (0, 1))
+        self.assertEqual(self.lookups, [("!r:x", "abc")])
+        self.assertIn("could not establish", out)
+        entry = self.ledger()[self.KEY]
+        self.assertEqual((entry["state"], entry["attempt"]), ("asked", 2))
+
+    def test_aged_twice_never_sends_a_third_time(self):
+        self.seed(48)
+        with self.assertRaises(RuntimeError):
+            self.run_main(outcome=RuntimeError("killed mid-send"))
+        entry = self.ledger()[self.KEY]
+        self.assertEqual((entry["state"], entry["attempt"]), ("attempting", 2))
+        self.seed(48, attempt=2, body_sha256=entry["body_sha256"])
+        rc, out = self.run_main()
+        self.assertEqual((rc, len(self.posts)), (3, 1))
+        self.assertIn("not sent again", out)
+
+    def test_aged_attempt_found_in_the_room_is_recorded_not_resent(self):
+        self.seed(48)
+        rc, out = self.run_main(found=("$old", ""))
+        self.assertEqual((rc, self.posts), (0, []))
+        entry = self.ledger()[self.KEY]
+        self.assertEqual((entry["state"], entry["event"], entry["found_by"]), ("asked", "$old", "lookup"))
+
+    def test_aged_attempt_in_plan_mode_looks_nothing_up(self):
+        self.seed(48)
+        rc, out = self.run_main(argv=self.ARGV[:-1])
+        self.assertEqual((rc, self.posts, self.lookups), (0, [], []))
+        self.assertIn("would look for it", out)
+
+    def test_a_refused_retry_restores_the_aged_record(self):
+        self.seed(48)
+        rc, _ = self.run_main(outcome=("not_sent", "gate denied"))
+        self.assertEqual(rc, 1)
+        self.assertEqual(self.ledger()[self.KEY]["attempt"], 1)
+        self.assertEqual(self.ledger()[self.KEY]["state"], "attempting")
+
+    def test_settled_outcomes_never_age(self):
+        for state in ("asked", "unconfirmed", "unknown"):
+            self.seed(10_000, state=state)
+            self.assertEqual(self.run_main()[0], 3)
+        self.assertEqual((self.posts, self.lookups), ([], []))
+
+    def test_the_bound_comes_from_the_manifest_config(self):
+        self.assertEqual(po.retry_after_hours({}), 24.0)
+        self.assertEqual(po.retry_after_hours({"PR_OPENER_RETRY_AFTER_HOURS": "2"}), 2.0)
+        self.assertEqual(po.retry_after_hours({"PR_OPENER_RETRY_AFTER_HOURS": "soon"}), 24.0)
+        self.assertEqual(json.loads(po.MANIFEST.read_text())["config"]["PR_OPENER_RETRY_AFTER_HOURS"], "24")
+
+    def test_lookup_reads_the_room(self):
+        from unittest import mock
+        body = "the ask"
+        digest = po._digest(body)
+        self.assertEqual(po._lookup("!r:x", "")[0], "")
+        msgs = {"ok": True, "messages": [{"body": "other"}, {"body": body, "event_id": "$x"}]}
+        cases = ((json.dumps(msgs), "$x"),
+                 (json.dumps({"ok": True, "messages": [{"body": body}]}), "found"),
+                 (json.dumps({"ok": True, "messages": [{"body": "other"}, "junk"]}), ""),
+                 (json.dumps({"ok": False}), ""), ("[]", ""), ("bad", ""))
+        for stdout, event in cases:
+            with mock.patch.object(po.subprocess, "run", return_value=mock.Mock(stdout=stdout)) as run:
+                self.assertEqual(po._lookup("!r:x", digest)[0], event)
+            self.assertEqual(run.call_args[0][0][2:5], ["read", "!r:x", "--limit"])
+        with mock.patch.object(po.subprocess, "run", side_effect=OSError("no")):
+            self.assertIn("could not be read", po._lookup("!r:x", digest)[1])
 
 
 if __name__ == "__main__":

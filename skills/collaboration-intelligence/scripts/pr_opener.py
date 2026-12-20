@@ -27,20 +27,29 @@ command carrying --message to that agent; --send runs it. UNKNOWN: nobody is tol
 With --message and --room it prints one room post that mentions nobody, saying the opener is
 unknown and asking the opener to claim the PR, plus the hint above when there is one. --send
 posts it once per PR per workspace, recorded in <workspace>/state/pr-opener/asked.json; a record
-that cannot be read sends nothing for any PR and is kept as asked.json.corrupt. The room post has no idempotency id, so the attempt is
-recorded before the send: a pass that finds an attempt whose outcome was never recorded treats it
-as asked and sends nothing. Only a refusal room_ops proves came before any network call
-(`state: not_sent`), or a room_ops that never started, is cleared for a retry; a timeout, an
-HTTP or transport error, or an unreadable answer keeps the record.
+that cannot be read sends nothing for any PR and is kept as asked.json.corrupt. The room post has
+no idempotency id, so the attempt is recorded (`attempting`) before the send, then its outcome:
+`asked` (an event id came back), `unconfirmed` (room_ops answered but gave no event id), or
+`unknown` (a timeout, an HTTP or transport error, or an unreadable answer). None of those is sent
+again. Only a refusal room_ops proves came before any network call (`state: not_sent`), or a
+room_ops that never started, is cleared for a retry.
 
-Exit: 0 resolved, or the unknown-opener post was made (or planned); 1 GitHub or the send failed;
-2 bad input; 3 unknown and nothing sent (already asked, or no --message/--room).
+An `attempting` record means the send was cut off before its outcome was written. Younger than
+PR_OPENER_RETRY_AFTER_HOURS (manifest config, default 24) it counts as asked. Older, the room's
+latest messages are read for the earlier text: found, it is recorded as asked; not found or not
+readable, the reason is printed and the ask is sent once more, recorded as attempt 2. An attempt
+2 left `attempting` is never sent again.
+
+Exit: 0 resolved, or the unknown-opener post was made (or planned, or found by the look-up);
+1 GitHub or the send failed or its outcome is unknown; 2 bad input; 3 unknown and nothing sent
+(already asked, or no --message/--room); 4 sent but unconfirmed (no event id).
 """
 from __future__ import annotations
 
 import argparse
 import datetime
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -57,13 +66,17 @@ NOTIFY = _HERE / "notify_reviewers.py"
 ROOM_OPS = _REPO / "skills" / "agent-room-ops" / "room_ops.py"
 REPO_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?/[A-Za-z0-9._-]+$")
 OPENER_RE = re.compile(r"Opened-By:[ \t]*(\S.*?)[ \t]*", re.IGNORECASE)
-NOT_SENT = "not_sent"
+NOT_SENT, CONFIRMED, UNCONFIRMED, UNKNOWN = "not_sent", "confirmed", "unconfirmed", "unknown"
 CONFLICT = "the PR's Opened-By line and the sender's own ownership record name different agents"
 QUERY = ("query($owner:String!,$name:String!,$number:Int!,$after:String){repository(owner:$owner,"
          "name:$name){pullRequest(number:$number){author{login} body commits(first:100,after:$after){"
          "pageInfo{hasNextPage endCursor} nodes{commit{message}}}}}}")
 MAX_PAGES = 30
-EXIT_GITHUB, EXIT_INPUT, EXIT_UNKNOWN = 1, 2, 3
+EXIT_GITHUB, EXIT_INPUT, EXIT_UNKNOWN, EXIT_UNCONFIRMED = 1, 2, 3, 4
+MANIFEST = _HERE.parent / "manifest.json"
+RETRY_AFTER_KEY = "PR_OPENER_RETRY_AFTER_HOURS"
+DEFAULT_RETRY_AFTER_HOURS = 24.0
+LOOKUP_LIMIT = 100
 
 
 def _unwrap(value: str) -> str:
@@ -261,7 +274,60 @@ def _now() -> str:
     return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
 
 
-def ask_unknown(pr_key: str, room: str, body: str, path: Path, send: bool, post: Callable) -> int:
+def retry_after_hours(environ=None) -> float:
+    sys.path.insert(0, str(_REPO / "src"))
+    import skill_config
+    try:
+        hours = float(skill_config.config_value(RETRY_AFTER_KEY, MANIFEST, environ=environ)
+                      or DEFAULT_RETRY_AFTER_HOURS)
+    except ValueError:
+        hours = DEFAULT_RETRY_AFTER_HOURS
+    return max(hours, 0.0)
+
+
+def _age_hours(at) -> Optional[float]:
+    try:
+        when = datetime.datetime.fromisoformat(str(at))
+    except ValueError:
+        return None
+    if when.tzinfo is None:
+        return None
+    return (datetime.datetime.now(datetime.timezone.utc) - when).total_seconds() / 3600
+
+
+def _digest(body: str) -> str:
+    return hashlib.sha256(body.encode("utf-8")).hexdigest()
+
+
+def _lookup(room: str, digest: str) -> "tuple[str, str]":
+    """(event id, "") when the room's latest messages hold the earlier text; else ("", why not)."""
+    if not digest:
+        return "", "the earlier attempt kept no copy of its text to look for"
+    try:
+        p = subprocess.run([sys.executable, str(ROOM_OPS), "read", room, "--limit", str(LOOKUP_LIMIT)],
+                           capture_output=True, text=True, timeout=60)
+        payload = json.loads(p.stdout)
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return "", "the room's messages could not be read"
+    if not isinstance(payload, dict) or not payload.get("ok"):
+        return "", "the room's messages could not be read"
+    for m in payload.get("messages") or []:
+        if isinstance(m, dict) and isinstance(m.get("body"), str) and _digest(m["body"]) == digest:
+            return str(m.get("event_id") or "found"), ""
+    return "", f"the text is not among the room's latest {LOOKUP_LIMIT} messages"
+
+
+def _settled(prior: dict) -> str:
+    state = prior.get("state")
+    if state == UNCONFIRMED:
+        return f"an earlier ask at {prior.get('at', '?')} was sent but never confirmed; not sent again"
+    if state == UNKNOWN:
+        return f"an earlier ask at {prior.get('at', '?')} has an unknown outcome; not sent again"
+    return f"already asked in the room at {prior.get('at', '?')}; nothing sent"
+
+
+def ask_unknown(pr_key: str, room: str, body: str, path: Path, send: bool, post: Callable,
+                lookup: Callable = _lookup) -> int:
     """Post the untagged claim ask once per PR, recording the attempt before the send."""
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path.with_suffix(".lock"), "a") as fh:
@@ -275,53 +341,87 @@ def ask_unknown(pr_key: str, room: str, body: str, path: Path, send: bool, post:
                   "as asked, nothing sent", file=sys.stderr)
             return EXIT_UNKNOWN
         prior = data.get(pr_key)
+        attempt = 1
         if isinstance(prior, dict):
-            if prior.get("state") == "attempting":
-                print(f"an earlier ask at {prior.get('at', '?')} has no recorded outcome; treated as asked, "
-                      "nothing sent")
-            else:
-                print(f"already asked in the room at {prior.get('at', '?')}; nothing sent")
-            return EXIT_UNKNOWN
+            if prior.get("state") != "attempting":
+                print(_settled(prior))
+                return EXIT_UNKNOWN
+            age, bound = _age_hours(prior.get("at")), retry_after_hours()
+            if age is None or age < bound:
+                print(f"an earlier ask at {prior.get('at', '?')} has no recorded outcome and is under "
+                      f"{bound:g}h old; treated as asked, nothing sent")
+                return EXIT_UNKNOWN
+            if prior.get("attempt", 1) != 1:
+                print(f"the second ask at {prior.get('at', '?')} has no recorded outcome either; not sent again")
+                return EXIT_UNKNOWN
+            if not send:
+                print(f"PLAN: the ask at {prior.get('at', '?')} has had no outcome for over {bound:g}h; "
+                      "would look for it in the room, then send it once more if not found")
+                return 0
+            event, why = lookup(prior.get("room") or room, prior.get("body_sha256") or "")
+            if event:
+                data[pr_key] = dict(prior, state="asked", event=event, found_by="lookup")
+                _save(path, data)
+                print(f"the earlier ask is in the room ({event}); recorded as asked, nothing sent")
+                return 0
+            print(f"could not establish whether the earlier ask landed: {why}; sending it once more, "
+                  "recorded as the second attempt")
+            attempt = 2
         argv = [sys.executable, str(ROOM_OPS), "say", room, body]
         if not send:
             print("PLAN: " + shlex.join(argv))
             return 0
-        data[pr_key] = {"state": "attempting", "at": _now(), "room": room}
+        entry = {"at": _now(), "room": room, "body_sha256": _digest(body), "attempt": attempt}
+        data[pr_key] = dict(entry, state="attempting")
         _save(path, data)
-        ok, detail = post(argv)
-        if ok is False:
-            data.pop(pr_key, None)
+        state, detail = post(argv)
+        if state == NOT_SENT:
+            if isinstance(prior, dict):
+                data[pr_key] = prior
+            else:
+                data.pop(pr_key, None)
             _save(path, data)
-            print(f"post refused: {detail}; not recorded, a later pass may ask again", file=sys.stderr)
+            print(f"post refused: {detail}; nothing sent, a later pass may ask again", file=sys.stderr)
             return EXIT_GITHUB
-        if ok is None:
-            print(f"post outcome unknown: {detail}; recorded as asked, not sent again", file=sys.stderr)
-            return EXIT_GITHUB
-        data[pr_key] = {"state": "asked", "at": _now(), "room": room, "event": detail}
+        if state == CONFIRMED:
+            data[pr_key] = dict(entry, state="asked", event=detail)
+            _save(path, data)
+            print(f"asked in the room (event {detail}); recorded, not asked again")
+            return 0
+        if state == UNCONFIRMED:
+            data[pr_key] = dict(entry, state=UNCONFIRMED, reason=detail)
+            _save(path, data)
+            print(f"sent, but UNCONFIRMED: {detail}; recorded as unconfirmed, not sent again")
+            return EXIT_UNCONFIRMED
+        data[pr_key] = dict(entry, state=UNKNOWN, reason=detail)
         _save(path, data)
-        print(f"asked in the room ({detail}); recorded, not asked again")
-        return 0
+        print(f"post outcome unknown: {detail}; recorded, not sent again", file=sys.stderr)
+        return EXIT_GITHUB
 
 
-def _post(argv: list) -> "tuple[Optional[bool], str]":
-    """(True, event) posted; (False, why) only when room_ops proves nothing was posted; else (None, why)."""
+def _post(argv: list) -> "tuple[str, str]":
+    """(confirmed, event id), (unconfirmed, why), (not_sent, why) when room_ops proves nothing was
+    posted, else (unknown, why)."""
     try:
         p = subprocess.run(argv, capture_output=True, text=True, timeout=60)
     except OSError as e:
-        return False, f"room_ops did not start: {str(e)[:150]}"
+        return NOT_SENT, f"room_ops did not start: {str(e)[:150]}"
     except subprocess.TimeoutExpired:
-        return None, "room post timed out"
+        return UNKNOWN, "room post timed out"
     try:
         payload = json.loads(p.stdout)
     except ValueError:
-        return None, "unparseable room_ops output"
+        return UNKNOWN, "unparseable room_ops output"
     if not isinstance(payload, dict):
-        return None, "room_ops gave no outcome"
+        return UNKNOWN, "room_ops gave no outcome"
     if payload.get("ok"):
-        return True, f"event {str(payload.get('event_id') or '')[:24]}"
+        event = str(payload.get("event_id") or "")[:80]
+        if event:
+            return CONFIRMED, event
+        return UNCONFIRMED, str(payload.get("reason") or "room_ops returned no event id")[:200]
     why = str(payload.get("reason") or "no reason")[:200]
     # Only `not_sent` is a refusal before any network call; an HTTP or transport error may have posted.
-    return (False, why) if payload.get("state") == NOT_SENT else (None, why)
+    return (NOT_SENT, why) if payload.get("state") == NOT_SENT else (UNKNOWN, why)
 
 
 def notice_command(key: str, repo: str, message: str) -> list:
@@ -337,7 +437,7 @@ def load_notify():
 
 def main(argv=None, gh: Callable = run_gh, roster_loader: Optional[Callable] = None,
          post: Callable = _post, run_notice: Optional[Callable] = None,
-         state_dir: Optional[Path] = None) -> int:
+         state_dir: Optional[Path] = None, lookup: Optional[Callable] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--repo", required=True)
     ap.add_argument("--number", type=int, required=True)
@@ -377,7 +477,8 @@ def main(argv=None, gh: Callable = run_gh, roster_loader: Optional[Callable] = N
     hint = "" if rule == CONFLICT else commits_hint(pr, roster, nr)
     if hint:
         body += f" (The commits name {hint}; that is who wrote them, not necessarily who opened the PR.)"
-    return ask_unknown(f"{a.repo.lower()}#{a.number}", a.room, body, ledger_path(state_dir), a.send, post)
+    return ask_unknown(f"{a.repo.lower()}#{a.number}", a.room, body, ledger_path(state_dir), a.send, post,
+                       lookup or _lookup)
 
 
 if __name__ == "__main__":
