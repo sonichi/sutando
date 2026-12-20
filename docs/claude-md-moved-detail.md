@@ -250,6 +250,13 @@ Moved verbatim from CLAUDE.md "Task bridge" (2026-09-21 context-budget diet):
 >
 > Existing consumers (`discord-bridge.py`, `telegram-bridge.py`, `slack-bridge.py`, `task-bridge.ts`, `agent-api.py`) all key off the legacy `task-{id}.txt` shape — specific tracked task_id or `task-*` glob — so a `<key>.task-{id}.txt` filename slides past them. The matching scan inside `skills/phone-conversation/scripts/conversation-server.ts` reads-and-deletes the file, then injects its body into the live Gemini session via the same `transport.sendContent` path the work-tool result drain uses.
 
+## Core status wrapper
+
+**Use the wrapper, not a `>` redirect.** A redirect truncates before it writes, so a reader polling
+in that window sees a zero-length file — graceful-restart's `busy()` gate read that as "idle" and
+authorised a kill (#3156). `scripts/core-status.sh` writes via temp-file + `os.replace`, so the swap
+is atomic, and it stamps `ts` itself so a caller cannot omit or misformat it.
+
 ## Core liveness signal
 
 Each running sutando-core writes `<workspace>/state/cores/<hostname>.alive`

@@ -323,6 +323,7 @@ For more detail (verification phases for fix PRs, sign trailers, sonichi-fix POC
 - **Say who wrote it and who answers for it.** An agent's work carries an attribution line wherever it lands, so a reader never mistakes it for the human's own:
   - **Commits:** the accountable human is the author, under a CLA-mapped email, and the agent is named in a `Co-Authored-By:` trailer.
   - **PR body:** one line naming the agent that wrote it and the human accountable for it.
+  - **Several agents on one GitHub login:** each commit carries the agent's `Stand:` trailer and the PR body a line `Opened-By: <agent>` (its roster key, Stand ID or Stand label); `python3 src/correlation_log.py trailers --stand --opener` prints both. The login alone cannot say which agent opened the PR, so a notice for the opener (approved, ready to queue) goes to the agent this line names (`skills/collaboration-intelligence/scripts/pr_opener.py`).
   - **Reviews and comments posted from a human's account:** end with `(agent-assisted, <agent> for <human>'s seat)`. A code-owner approval counts toward the merge gate, so the record must show when an agent, not the owner, made the call.
   - **Outside contributors:** the same applies. A PR from an account that doesn't say whether an agent wrote it may be asked, and its CI is run only after a maintainer has read the diff.
 

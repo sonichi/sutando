@@ -1,0 +1,304 @@
+#!/usr/bin/env python3
+"""Which agent opened a pull request, when several agents share one GitHub login.
+
+A shared login says nothing about which agent opened a PR, so a notice meant for the opener
+("approved and green, ready to queue") must not go to whichever agent seems likely. Order:
+
+  1. an `Opened-By: <agent>` line in the PR body (CONTRIBUTING.md);
+  2. the sender's own ownership registration, passed as --local-owner <roster key>;
+  3. the PR commits' `Stand:` trailers, when every one names the same single agent;
+  4. the author's own roster row, when the login is not marked shared (`identity_caveat`);
+  5. UNKNOWN.
+
+<agent> is a roster key, Stand ID or `stand_label`, matched only among the agents of the
+person(s) behind the login. flaky-to-author reads commit trailers through this module too.
+
+  pr_opener.py --repo O/R --number N [--local-owner KEY] [--message TEXT --room ROOM] [--send]
+
+Resolved: prints `opener: <stand> (roster key K) via <rule>` and the notify_reviewers.py notice
+command carrying --message to that agent; --send runs it. UNKNOWN: nobody is told in its place.
+With --message and --room it prints one room post, addressed to no worker, saying the opener is
+unknown and asking the opener to claim the PR. The post mentions the owner's coordinating agent
+(the one roster row of that owner whose role names `coordinator`) when there is one. --send posts
+it once per PR, recorded in <workspace>/state/pr-opener/asked.json; a later pass sends nothing.
+
+Exit: 0 resolved, or the unknown-opener post was made (or planned); 1 GitHub or the send failed;
+2 bad input; 3 unknown and nothing sent (already asked, or no --message/--room).
+"""
+from __future__ import annotations
+
+import argparse
+import datetime
+import fcntl
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+from pathlib import Path
+from typing import Callable, Optional
+
+_HERE = Path(__file__).resolve().parent
+_REPO = _HERE.parents[2]
+NOTIFY = _HERE / "notify_reviewers.py"
+ROOM_OPS = _REPO / "skills" / "agent-room-ops" / "room_ops.py"
+REPO_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?/[A-Za-z0-9._-]+$")
+OPENER_RE = re.compile(r"^Opened-By:[ \t]*(\S[^\n]*?)[ \t]*$", re.MULTILINE | re.IGNORECASE)
+QUERY = ("query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){"
+         "pullRequest(number:$number){author{login} body commits(last:100){nodes{commit{message}}}}}}")
+EXIT_GITHUB, EXIT_INPUT, EXIT_UNKNOWN = 1, 2, 3
+
+
+def _unwrap(value: str) -> str:
+    """The exact ID of "Display Label (@agent:server)", never the untrusted label."""
+    value = value.strip()
+    wrapped = re.fullmatch(r".+ \((@[^\s():]+:[^\s()]+)\)", value)
+    return (wrapped[1] if wrapped else value).casefold()
+
+
+def _single(values) -> str:
+    found = {_unwrap(v) for v in values}
+    return next(iter(found)) if len(found) == 1 and "" not in found else ""
+
+
+def stand_from_message(message) -> str:
+    """Read ordinary trailers or agreeing Stand lines in a GitHub squash body."""
+    if not isinstance(message, str):
+        return ""
+    message = message.rstrip().replace("\r\n", "\n")
+    parts = re.split(r"\n[ \t]*\n", message)
+    if len(parts) < 2:
+        return ""
+    footer = [re.fullmatch(r"([A-Za-z0-9-]+):[ \t]*(.*)", line)
+              for line in parts[-1].splitlines()]
+    if not all(footer):
+        return ""
+    # GitHub puts squashed messages before a dashed separator, then its footer;
+    # only that shape admits body Stand lines, not prose in an ordinary commit.
+    squash = len(parts) >= 3 and re.fullmatch(r"-{8,}", parts[-2])
+    if squash and any(m[1].casefold() == "co-authored-by" for m in footer):
+        values = re.findall(r"^Stand:[ \t]*([^\n]*)$", "\n\n".join(parts[:-2]),
+                            re.MULTILINE | re.IGNORECASE)
+        values += [m[2] for m in footer if m[1].casefold() == "stand"]
+    else:
+        values = [m[2] for m in footer if m[1].casefold() == "stand"]
+    return _single(values)
+
+
+def opener_from_body(body) -> str:
+    """The one agent the body's `Opened-By:` lines name; "" for none or a conflict."""
+    return _single(OPENER_RE.findall(body)) if isinstance(body, str) else ""
+
+
+def login_keys(roster: dict, login: str, nr) -> list:
+    login = login.casefold()
+    return [key for key, row in roster.items() if login
+            and (nr.roster_login(row)[0].casefold() == login or key.casefold() == login)]
+
+
+def people_of(rows, nr) -> set:
+    return {nr.declared(row.get("human")).casefold() for row in rows} - {""}
+
+
+def match_agent(roster: dict, login: str, people: set, value: str, nr) -> list:
+    """Roster keys of the login's person(s) whose key, Stand or stand_label is `value`."""
+    login, value = login.casefold(), _unwrap(value)
+    matches = []
+    if not login:
+        return matches
+    for key, row in roster.items():
+        human = nr.declared(row.get("human")).casefold()
+        row_login = nr.roster_login(row)[0].casefold()
+        if not ((human and human in people) or (row_login == login and not (human and people))):
+            continue
+        if value in {nr.declared(v).casefold() for v in (key, row.get("stand"), row.get("stand_label"))}:
+            matches.append(key)
+    return matches
+
+
+def _usable(key: str, roster: dict, nr) -> str:
+    targets, _ = nr.resolve([key], roster) if key in roster else ([], 0)
+    return targets[0]["stand"] if targets else ""
+
+
+def _one(keys, roster, nr) -> "tuple[str, str]":
+    if len(keys) == 1:
+        stand = _usable(keys[0], roster, nr)
+        if stand:
+            return keys[0], stand
+    return "", ""
+
+
+def resolve_opener(pr: dict, roster: dict, nr, local_owner: str = "") -> "tuple[str, str, str]":
+    """(roster key, Stand, rule) of the PR's opener; ("", "", why) when unknown."""
+    login = str(pr.get("author") or "")
+    keys = login_keys(roster, login, nr)
+    rows = [roster[k] for k in keys]
+    people = people_of(rows, nr)
+    named = opener_from_body(pr.get("body"))
+    if named:
+        key, stand = _one(match_agent(roster, login, people, named, nr), roster, nr)
+        if key:
+            return key, stand, "Opened-By line"
+    if local_owner:
+        stand = _usable(local_owner, roster, nr)
+        if stand:
+            return local_owner, stand, "local ownership registration"
+    trailer = _single(s for s in (stand_from_message(m) for m in pr.get("messages") or []) if s)
+    if trailer:
+        key, stand = _one(match_agent(roster, login, people, trailer, nr), roster, nr)
+        if key:
+            return key, stand, "Stand trailer"
+    shared = any(nr.declared(row.get("identity_caveat")) for row in rows)
+    if login and not shared:
+        for key in keys:
+            stand = _usable(key, roster, nr)
+            if stand:
+                return key, stand, "author's roster row"
+    why = ("the PR body names no known opener and its commits carry no single Stand trailer"
+           if shared or not login else f"no roster row with a usable agent for {login or 'the author'}")
+    return "", "", why
+
+
+def coordinator(roster: dict, login: str, nr) -> str:
+    """The Stand of the owner's one coordinating agent, else ""."""
+    people = people_of([roster[k] for k in login_keys(roster, login, nr)], nr)
+    keys = [k for k, row in roster.items()
+            if people and nr.declared(row.get("human")).casefold() in people
+            and "coordinator" in re.split(r"[^a-z]+", nr.declared(row.get("role")).lower())]
+    return _one(keys, roster, nr)[1]
+
+
+def run_gh(args: list) -> str:
+    p = subprocess.run(["gh"] + args, capture_output=True, text=True, timeout=30)
+    if p.returncode != 0:
+        raise LookupError(f"gh exited {p.returncode}: {p.stderr.strip()[:200]}")
+    return p.stdout
+
+
+def fetch_pr(repo: str, number: int, gh: Callable = run_gh) -> dict:
+    owner, name = repo.split("/", 1)
+    out = gh(["api", "graphql", "-f", f"query={QUERY}", "-F", f"owner={owner}", "-F", f"name={name}",
+              "-F", f"number={number}"])
+    try:
+        pr = json.loads(out)["data"]["repository"]["pullRequest"]
+        nodes = pr["commits"]["nodes"] or []
+    except (ValueError, KeyError, TypeError) as e:
+        raise LookupError("GitHub returned an unexpected answer") from e
+    return {"author": ((pr.get("author") or {}).get("login")) or "", "body": pr.get("body") or "",
+            "messages": [((n or {}).get("commit") or {}).get("message") for n in nodes]}
+
+
+def ledger_path(state_dir: Optional[Path] = None) -> Path:
+    if state_dir is None:
+        sys.path.insert(0, str(_REPO / "src"))
+        from workspace_default import resolve_workspace
+        state_dir = Path(resolve_workspace()) / "state" / "pr-opener"
+    return Path(state_dir) / "asked.json"
+
+
+def _read(path: Path) -> dict:
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def ask_unknown(pr_key: str, room: str, body: str, mention: str, path: Path, send: bool,
+                post: Callable) -> int:
+    """Post the claim ask once per PR; the ledger lock is held across the post."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path.with_suffix(".lock"), "a") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        prior = _read(path).get(pr_key)
+        if prior:
+            print(f"already asked in the room at {prior.get('at', '?')}; nothing sent")
+            return EXIT_UNKNOWN
+        argv = ([sys.executable, str(ROOM_OPS), "mention", mention, body, room] if mention
+                else [sys.executable, str(ROOM_OPS), "say", room, body])
+        if not send:
+            print("PLAN: " + shlex.join(argv))
+            return 0
+        ok, detail = post(argv)
+        if not ok:
+            print(f"post failed: {detail}", file=sys.stderr)
+            return EXIT_GITHUB
+        data = _read(path)
+        data[pr_key] = {"at": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
+                        "room": room}
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(data, indent=1) + "\n")
+        os.replace(tmp, path)
+        print(f"asked in the room ({detail}); recorded, not asked again")
+        return 0
+
+
+def _post(argv: list) -> "tuple[bool, str]":
+    try:
+        p = subprocess.run(argv, capture_output=True, text=True, timeout=60)
+        payload = json.loads(p.stdout)
+    except (OSError, subprocess.TimeoutExpired, ValueError) as e:
+        return False, str(e)[:200]
+    if isinstance(payload, dict) and payload.get("ok"):
+        return True, f"event {str(payload.get('event_id') or '')[:24]}"
+    return False, str((payload or {}).get("reason") if isinstance(payload, dict) else "no reason")[:200]
+
+
+def notice_command(key: str, repo: str, message: str) -> list:
+    return [sys.executable, str(NOTIFY), "--reviewers", key, "--kind", "notice", "--repo", repo,
+            "--message", message]
+
+
+def load_notify():
+    sys.path.insert(0, str(_HERE))
+    import notify_reviewers
+    return notify_reviewers
+
+
+def main(argv=None, gh: Callable = run_gh, roster_loader: Optional[Callable] = None,
+         post: Callable = _post, run_notice: Optional[Callable] = None,
+         state_dir: Optional[Path] = None) -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--repo", required=True)
+    ap.add_argument("--number", type=int, required=True)
+    ap.add_argument("--local-owner", default="", help="roster key from the sender's own ownership record")
+    ap.add_argument("--message", default="", help="the notice for the opener")
+    ap.add_argument("--room", default="", help="the room to ask in when the opener is unknown")
+    ap.add_argument("--send", action="store_true")
+    a = ap.parse_args(argv)
+    if not REPO_RE.fullmatch(a.repo) or a.number <= 0:
+        print("pr_opener: --repo must be OWNER/NAME and --number positive", file=sys.stderr)
+        return EXIT_INPUT
+    try:
+        pr = fetch_pr(a.repo, a.number, gh)
+    except (LookupError, OSError, subprocess.TimeoutExpired) as e:
+        print(f"pr_opener: GitHub could not answer: {e}", file=sys.stderr)
+        return EXIT_GITHUB
+    nr = load_notify()
+    roster = roster_loader() if roster_loader else nr.load_roster()
+    key, stand, rule = resolve_opener(pr, roster, nr, a.local_owner.strip())
+    url = f"https://github.com/{a.repo}/pull/{a.number}"
+    if key:
+        print(f"opener: {stand} (roster key {key}) via {rule}")
+        if not a.message:
+            return 0
+        cmd = notice_command(key, a.repo, a.message)
+        if not a.send:
+            print("notice: " + shlex.join(cmd + ["--send"]))
+            return 0
+        return (run_notice or (lambda c: subprocess.run(c).returncode))(cmd + ["--send"])
+    print(f"opener: UNKNOWN — {rule}. Not sent to any agent in its place.")
+    if not (a.message and a.room):
+        return EXIT_UNKNOWN
+    body = (f"{a.message}\nThe agent that opened {url} is unknown: the GitHub login is shared and the "
+            "PR names no single opener. Whoever opened it, claim it by adding a line "
+            "`Opened-By: <your agent>` to the PR body.")
+    return ask_unknown(f"{a.repo.lower()}#{a.number}", a.room, body,
+                       coordinator(roster, str(pr.get("author") or ""), nr),
+                       ledger_path(state_dir), a.send, post)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

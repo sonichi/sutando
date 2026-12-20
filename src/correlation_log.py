@@ -24,6 +24,7 @@ so a failed or partial write returns None (said once on stderr) and leaves the f
 
     python3 src/correlation_log.py mint
     python3 src/correlation_log.py trailers --task <task id> [--run <run id>] [--interaction <id>]
+        [--stand] [--opener]   (this clone's configured Stand; --opener adds the PR-body `Opened-By:` line)
 """
 from __future__ import annotations
 
@@ -33,6 +34,7 @@ import json
 import os
 import re
 import secrets
+import subprocess
 import sys
 from pathlib import Path
 
@@ -205,10 +207,24 @@ def read(kind: "str | None" = None, *, workspace=None, path: "Path | None" = Non
     return out
 
 
+def configured_stand() -> str:
+    p = subprocess.run(["bash", str(Path(__file__).resolve().parents[1] / "scripts" / "sutando-config.sh"),
+                        "stand"], capture_output=True, text=True, timeout=30)
+    return p.stdout.strip()
+
+
 def trailers(task_id: "str | None" = None, run_id: "str | None" = None,
-             interaction_id: "str | None" = None) -> str:
+             interaction_id: "str | None" = None, stand: "str | None" = None,
+             opener: bool = False) -> str:
     """Git trailer lines for a commit or PR body; empty when no id is given."""
     lines = []
+    stand = " ".join(str(stand or "").split())
+    if opener and not stand:
+        raise ValueError("Opened-By: no Stand is configured (sutando-config.sh stand)")
+    if stand:
+        lines.append(f"Stand: {stand}")
+    if opener:
+        lines.append(f"Opened-By: {stand}")
     for label, value, ok in (("Sutando-Task", task_id, is_task_id), ("Sutando-Run", run_id, is_run_id),
                              ("Interaction-Id", interaction_id, INTERACTION_RE.match)):
         if value:
@@ -227,12 +243,16 @@ def main(argv=None) -> int:
     t.add_argument("--task")
     t.add_argument("--run")
     t.add_argument("--interaction")
+    t.add_argument("--stand", action="store_true", help="add this clone's `Stand:` trailer")
+    t.add_argument("--opener", action="store_true",
+                   help="add `Opened-By:`, the PR-body line naming the agent that opened the PR")
     a = ap.parse_args(argv)
     if a.cmd == "mint":
         print(mint_interaction_id())
         return 0
     try:
-        print(trailers(a.task, a.run, a.interaction))
+        stand = configured_stand() if a.stand or a.opener else None
+        print(trailers(a.task, a.run, a.interaction, stand, a.opener))
     except ValueError as e:
         print(f"correlation_log: {e}", file=sys.stderr)
         return 2
