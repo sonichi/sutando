@@ -537,7 +537,7 @@ class LaunchAccount(_Launched):
             rec = self.record(self.CORE_ENV, T0 + 300, 59, wrote=False)
         self.assertEqual((rec["accounts"][self.b]["utilization_5h"], list(rec["accounts"])), (0.57, [self.b]),
                          "on A with its change unread: never filed under the folder's B")
-        with mock.patch.object(self.clh, "running_account", side_effect=OSError):
+        with mock.patch.object(self.clh, "own_launch_record", side_effect=OSError):
             rec = self.record(self.CORE_ENV, T0 + 360, 61, wrote=False)
         self.assertEqual(rec["accounts"][self.b]["utilization_5h"], 0.57, "launch record unread: untracked")
 

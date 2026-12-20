@@ -670,13 +670,19 @@ LAUNCH_RUN_ENV = {None: "SUTANDO_CORE_LAUNCH_ID", "worker": "SUTANDO_WORKER_INCA
 
 
 def own_launch_account(workspace: Path, env=None) -> Optional[str]:
-    """The account the launch record of the session `env` describes names, only when that record was
-    written for this session's own launch: its `run` equals the launch id in the session's environment
+    """The account own_launch_record's record names, else None."""
+    return _record_account(own_launch_record(workspace, env) or {})
+
+
+def own_launch_record(workspace: Path, env=None) -> Optional[dict]:
+    """One read of the launch record of the session `env` describes, returned only when it was
+    written for this session's own launch and names an account: its `run` equals the launch id in the session's environment
     (the core's SUTANDO_CORE_LAUNCH_ID, a worker's incarnation id). A record left by another launch, one a
     failed write could not replace, is None, as is an unplaced session. A record read from the legacy
     workspace-root copy counts only with a matching launch id. A core record and environment that
     both predate launch ids still match, and a worker without the id in its environment is matched against
-    the pool's open run, so a session running across the upgrade keeps its record."""
+    the pool's open run, so a session running across the upgrade keeps its record. Callers pass this
+    snapshot on (`record=`) rather than read the file again, which a relaunch may have replaced."""
     env = os.environ if env is None else env
     known, seat = session_seat(env)
     if not known:
@@ -687,7 +693,7 @@ def own_launch_account(workspace: Path, env=None) -> Optional[str]:
         record = json.loads((Path(workspace) / "state" / name).read_text(encoding="utf-8"))
     except FileNotFoundError:  # only the legacy copy is left: it counts with a matching launch id alone
         legacy = _launch_record_at(Path(workspace) / name)
-        return _record_account(legacy) if own and legacy.get("run") == own else None
+        return legacy if own and legacy.get("run") == own and _record_account(legacy) else None
     except (OSError, ValueError):
         return None
     record = record if isinstance(record, dict) else {}
@@ -695,7 +701,7 @@ def own_launch_account(workspace: Path, env=None) -> Optional[str]:
         import quota_status
         run = quota_status.worker_run(Path(workspace), env.get("SUTANDO_WORKER_ID") or "") or {}
         own = run.get("id") if run.get("seat") == seat else None
-    return _record_account(record) if (record.get("run") or None) == own else None
+    return record if (record.get("run") or None) == own and _record_account(record) else None
 
 
 def running_account(workspace: Path, seat: Optional[str] = None) -> Optional[str]:
@@ -1600,11 +1606,12 @@ def _seen_use(workspace: Path, seat: Optional[str], record: dict) -> dict:
     return seen if same and seen["on"] else {}
 
 
-def _signin_use(workspace: Path, seat: Optional[str]) -> tuple:
+def _signin_use(workspace: Path, seat: Optional[str], record: Optional[dict] = None) -> tuple:
     """(on, now_on, HELD|PENDING|LIKELY|None) for the core (or worker `seat`): the account it makes
     its requests on, the one its folder is signed in to, and how they differ (None: they do not, or
-    unread). `on` is the launch account until a reading proved a move (observe_session_use)."""
-    record = _launch_record(workspace, seat)
+    unread). `on` is the launch account until a reading proved a move (observe_session_use). `record`
+    is a launch record already read (own_launch_record); without one the file is read."""
+    record = _launch_record(workspace, seat) if record is None else record
     launched, folder = _record_account(record), _record_folder(record, seat)
     now_on = account_fingerprint(folder) if launched and folder else None
     if not now_on:
@@ -1676,40 +1683,42 @@ def observe_session_use(workspace: Path, status, env=None, now: Optional[float] 
         pass
 
 
-def _just_moved(workspace: Path, env, now: float) -> dict:
+def _just_moved(workspace: Path, env, now: float, record: Optional[dict] = None) -> dict:
     """What is kept for the session `env` describes when its move was proved within MOVE_SETTLE_S, else {}."""
     known, seat = session_seat(env)
-    seen = _seen_use(workspace, seat, _launch_record(workspace, seat)) if known else {}
+    record = _launch_record(workspace, seat) if known and record is None else record
+    seen = _seen_use(workspace, seat, record) if known else {}
     at = seen.get("moved_at")
     settled = seen.get("on") != seen.get("to") or not isinstance(at, (int, float)) or not 0 <= now - at <= MOVE_SETTLE_S
     return {} if settled else seen
 
 
-def just_moved(workspace: Path, env=None, now: Optional[float] = None) -> bool:
+def just_moved(workspace: Path, env=None, now: Optional[float] = None, record: Optional[dict] = None) -> bool:
     """Whether the session `env` describes was proved on its folder's new account within MOVE_SETTLE_S:
     a failure it reports now may answer a request sent on the account it left. Never raises."""
     try:
-        return bool(_just_moved(workspace, env, time.time() if now is None else now))
+        return bool(_just_moved(workspace, env, time.time() if now is None else now, record))
     except (OSError, ValueError, TypeError):
         return False
 
 
-def reading_of_account_left(workspace: Path, status, env=None, now: Optional[float] = None) -> bool:
+def reading_of_account_left(workspace: Path, status, env=None, now: Optional[float] = None,
+                            record: Optional[dict] = None) -> bool:
     """Whether `status` still shows the usage windows of the account the session `env` describes
     moved off within MOVE_SETTLE_S: the late answer to a request sent before the move. Never raises."""
     try:
         now = time.time() if now is None else now
-        left = _still_open(_just_moved(workspace, env, now).get("left"), now)
+        left = _still_open(_just_moved(workspace, env, now, record).get("left"), now)
         return _other_windows(left, resets_from_statusline(status)) is False
     except (OSError, ValueError, TypeError):
         return False
 
 
-def account_in_use(workspace: Path, seat: Optional[str] = None) -> Optional[str]:
+def account_in_use(workspace: Path, seat: Optional[str] = None, record: Optional[dict] = None) -> Optional[str]:
     """The account the running core (or worker `seat`) makes its requests on: the one it was launched
     with (running_account) until a reading proved it moved to its folder's. Digests only."""
-    launched = running_account(workspace, seat)
-    return _signin_use(workspace, seat)[0] or launched
+    launched = running_account(workspace, seat) if record is None else _record_account(record)
+    return _signin_use(workspace, seat, record)[0] or launched
 
 
 def limit_account(workspace: Path, seat: Optional[str] = None) -> Optional[str]:
@@ -1719,14 +1728,14 @@ def limit_account(workspace: Path, seat: Optional[str] = None) -> Optional[str]:
     return now_on if now_on and how in (None, LIKELY) else on
 
 
-def session_account_change(workspace: Path, env=None) -> Optional[tuple]:
+def session_account_change(workspace: Path, env=None, record: Optional[dict] = None) -> Optional[tuple]:
     """(on, now_on, HELD|PENDING|LIKELY) when the session `env` describes (session_seat) makes its
     requests on one account and its folder is signed in to another; None once a reading proved it
     moved there, and for anything unread. Digests only."""
     known, seat = session_seat(env)
     if not known:
         return None
-    use = _signin_use(workspace, seat)
+    use = _signin_use(workspace, seat, record)
     return use if use[2] else None
 
 

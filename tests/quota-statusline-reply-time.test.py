@@ -340,6 +340,57 @@ class LaunchRun(Base):
                                                   core_dir=str(self.folder)))
         self.assertFalse((self.ws / "state" / "quota-state.json").exists())
 
+    def swapped(self, first, then, legacy=False):
+        """A reader of the launch record that serves `first` once, then `then`: a relaunch between reads.
+        With `legacy`, the canonical file is absent and only the workspace-root copy is served."""
+        real, reads = Path.read_text, []
+
+        def read_text(path, *args, **kw):
+            if legacy and path.name.startswith("core-launch-account") and path.parent.name == "state":
+                raise FileNotFoundError(path)
+            if path.name.startswith("core-launch-account"):
+                reads.append(path.name)
+                return json.dumps(first if len(reads) == 1 else then)
+            return real(path, *args, **kw)
+        return mock.patch.object(Path, "read_text", read_text), reads
+
+    def test_a_record_replaced_between_reads_never_files_under_the_next_launchs_account(self):
+        old = {"account": self.a, "at": T - 600, "run": "launch-1"}
+        new = {"account": self.b, "at": T - 5, "run": "launch-2"}
+        clh.record_launch_account(self.ws, self.a, now=T - 600, run="launch-1")
+        self.sign_in(ACC_B)
+        fresh = status(10, self.transcript("s", [reply(T)]), r7=R7 + 86400, r5=R5 + 1800)
+        patch, reads = self.swapped(old, new)
+        with patch:
+            self.assertFalse(self.write(fresh, now=T + 5, env=self.core("launch-1")))
+        self.assertEqual(len(reads), 1, "one read of the launch record on the write path")
+        self.assertFalse((self.ws / "state" / "quota-state.json").exists())
+        self.assertEqual(self.history()[-1]["decision"], "refused")
+
+    def test_the_legacy_copy_is_read_once_on_the_write_path_too(self):
+        old = {"account": self.a, "at": T - 600, "run": "launch-1"}
+        new = {"account": self.b, "at": T - 5, "run": "launch-2"}
+        self.sign_in(ACC_B)
+        patch, reads = self.swapped(old, new, legacy=True)
+        with patch:
+            self.assertFalse(self.write(status(10, self.transcript("l", [reply(T)])), now=T + 5,
+                                        env=self.core("launch-1")))
+        self.assertEqual(reads, [clh.LAUNCH_ACCOUNT_FILE])
+        self.assertFalse((self.ws / "state" / "quota-state.json").exists())
+
+    def test_a_workers_record_is_read_once_on_the_write_path_too(self):
+        seat = WORKER["SUTANDO_TMUX_SESSION"]
+        clh.record_launch_account(self.ws, self.a, now=T - 600, seat=seat, config_dir=str(self.folder), run="inc-1")
+        self.sign_in(ACC_B)
+        old = {"account": self.a, "at": T - 600, "run": "inc-1", "config_dir": str(self.folder)}
+        new = {"account": self.b, "at": T - 5, "run": "inc-2", "config_dir": str(self.folder)}
+        patch, reads = self.swapped(old, new)
+        with patch:
+            self.assertFalse(self.write(status(10, self.transcript("w", [reply(T)])), now=T + 5,
+                                        env={**WORKER, "SUTANDO_WORKER_INCARNATION_ID": "inc-1"}))
+        self.assertEqual(len(reads), 1)
+        self.assertFalse((self.ws / "state" / "quota-state.json").exists())
+
     def test_the_gate_records_the_launch_id_the_launcher_set(self):
         with mock.patch.dict(os.environ, {"SUTANDO_CORE_LAUNCH_ID": "launch-9"}), \
                 mock.patch.object(clh, "resolve_workspace", return_value=self.ws), \

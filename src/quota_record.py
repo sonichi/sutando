@@ -461,9 +461,11 @@ def route(prev: Any, key: str, is_core: bool, build, bound: bool = True,
     return out
 
 
-def _who(workspace, config_dir: Optional[str], core_dir: Optional[str], change: Optional[tuple]) -> tuple:
+def _who(workspace, config_dir: Optional[str], core_dir: Optional[str], change: Optional[tuple],
+         core_on: Optional[str] = None) -> tuple:
     """(key, is the core's account, is an identified account, its readable identity) for the
-    writing session, whose folder's account `change` (_account_change) was read once."""
+    writing session, whose folder's account `change` (_account_change) was read once. `core_on` is
+    the core's account in use when the writer is the core, from its own launch snapshot."""
     from claude_account import account_key, core_config_dir, identity_for, is_identified, same_login
     config_dir = config_dir or os.environ.get("CLAUDE_CONFIG_DIR") or None
     core_dir = core_dir if core_dir is not None else core_config_dir()
@@ -474,7 +476,7 @@ def _who(workspace, config_dir: Optional[str], core_dir: Optional[str], change: 
     else:
         bound = is_identified(key)
         identity = identity_for(config_dir, key) if bound else None
-    running = _core_running(workspace)  # its launch account, until it restarts or moves in place
+    running = core_on or _core_running(workspace)  # its launch account, until it restarts or moves in place
     is_core = bound and (key == running if running else not launched and same_login(config_dir, core_dir))
     return key, is_core, bound, identity
 
@@ -491,26 +493,29 @@ def _seat(env=None) -> Optional[str]:
 
 
 def _tracked(workspace, env=None) -> tuple:
-    """(seat, the account the session makes its requests on) for the core or a pool worker whose own launch
-    record (core_limit_hold.own_launch_account) names its account. The account is None when that record is
-    missing, null, corrupt, unread or another launch's: untracked is not "unchanged", and writes nothing."""
+    """(seat, the account the session makes its requests on, the launch record both come from) for the core
+    or a pool worker whose own launch record (core_limit_hold.own_launch_record, read once) names its account.
+    The account is None when that record is missing, null, corrupt, unread or another launch's: untracked
+    is not "unchanged", and writes nothing. Every later check on the write path uses the same record."""
     seat = _seat(env)
     if seat is None:
-        return None, None
+        return None, None, None
     try:
-        from core_limit_hold import account_in_use, own_launch_account
-        own = None if seat == "core" else seat
-        return seat, (account_in_use(Path(workspace), own) if own_launch_account(Path(workspace), env) else None)
+        from core_limit_hold import account_in_use, own_launch_record
+        snap = own_launch_record(Path(workspace), env)
+        if snap is None:
+            return seat, None, None
+        return seat, account_in_use(Path(workspace), None if seat == "core" else seat, record=snap), snap
     except Exception:  # noqa: BLE001
-        return seat, None
+        return seat, None, None
 
 
-def _account_change(workspace, env=None) -> Optional[tuple]:
+def _account_change(workspace, env=None, record: Optional[dict] = None) -> Optional[tuple]:
     """(on, now_on, held, pending or likely) when this session's folder is signed in to another account
     than the one the session is known to use; else None, unread included. Digests only."""
     try:
         from core_limit_hold import session_account_change
-        return session_account_change(Path(workspace), env)
+        return session_account_change(Path(workspace), env, record)
     except Exception:  # noqa: BLE001 — unread is today's routing, never a guess
         return None
 
@@ -522,18 +527,18 @@ def _between_accounts(change: Optional[tuple]) -> bool:
     return bool(change) and change[2] != HELD
 
 
-def _of_account_left(workspace, status: Any, now: Optional[float], env=None) -> bool:
+def _of_account_left(workspace, status: Any, now: Optional[float], env=None, record: Optional[dict] = None) -> bool:
     try:
         from core_limit_hold import reading_of_account_left
-        return reading_of_account_left(Path(workspace), status, env=env, now=now)
+        return reading_of_account_left(Path(workspace), status, env=env, now=now, record=record)
     except Exception:  # noqa: BLE001
         return False
 
 
-def _just_moved(workspace, now: float, env=None) -> bool:
+def _just_moved(workspace, now: float, env=None, record: Optional[dict] = None) -> bool:
     try:
         from core_limit_hold import just_moved
-        return just_moved(Path(workspace), env=env, now=now)
+        return just_moved(Path(workspace), env=env, now=now, record=record)
     except Exception:  # noqa: BLE001
         return False
 
@@ -598,7 +603,7 @@ def record_statusline(workspace, status: Any, now: Optional[float] = None,
     if windows is None:
         return False
     at = time.time() if now is None else now
-    seat, in_use = _tracked(workspace, env)
+    seat, in_use, snap = _tracked(workspace, env)
     line = {"at": iso(at), "seat": seat, "model": _model(status) or None,
             "offered": {s: _pair(windows.get(s)) for _k, s in WINDOWS if s in windows}}
 
@@ -610,15 +615,16 @@ def record_statusline(workspace, status: Any, now: Optional[float] = None,
         return done("not the core or a pool worker")
     if in_use is None:
         return done("account not tracked")
-    change = _account_change(workspace, env)
+    change = _account_change(workspace, env, snap)
     if _between_accounts(change):
         return done("between accounts")
-    if _of_account_left(workspace, status, now, env):  # a late answer to a request sent before the move
+    if _of_account_left(workspace, status, now, env, snap):  # a late answer to a request sent before the move
         return done("a reading of the account left")
     seen = observed_at(status, at)
     if seen is None:
         return done("no reply time")
-    key, is_core, bound, identity = _who(workspace, config_dir, core_dir, change)
+    key, is_core, bound, identity = _who(workspace, config_dir, core_dir, change,
+                                         in_use if seat == "core" else None)
     line.update(account=key[-4:], replied_at=iso(seen))
     if key != in_use:
         return done("not the account in use")
@@ -663,13 +669,13 @@ def record_rate_limit(workspace, now: Optional[float] = None, detail: str = "",
     a session that is not the core or a pool worker, while the session is between accounts, nor just
     after its move: the request may be the old account's."""
     at = time.time() if now is None else now
-    seat, in_use = _tracked(workspace, env)
+    seat, in_use, snap = _tracked(workspace, env)
     if seat is None or in_use is None:
         return False
-    change = _account_change(workspace, env)
-    if _between_accounts(change) or _just_moved(workspace, at, env):
+    change = _account_change(workspace, env, snap)
+    if _between_accounts(change) or _just_moved(workspace, at, env, snap):
         return False
-    key, is_core, bound, identity = _who(workspace, config_dir, core_dir, change)
+    key, is_core, bound, identity = _who(workspace, config_dir, core_dir, change, in_use if seat == "core" else None)
     if key != in_use:
         return False
     return _update(workspace, lambda prev: route(

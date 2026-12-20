@@ -1,7 +1,7 @@
 """Run quota_record's writers as the core's own session does, for tests that are not about which session
 writes, which account it is tracked on, or when a reading was current. A call whose environment names
-neither the core nor a worker (SUTANDO_CORE_SESSION, SUTANDO_WORKER_ID) is placed as the core and
-tracked on the account of the folder it names; one that sets either, even to "0", runs the production
+neither the core nor a worker (SUTANDO_CORE_SESSION, SUTANDO_WORKER_ID) is placed as a test seat (not the
+core) tracked on the account of the folder it names; one that sets either, even to "0", runs the production
 placement and tracking. A status that names no transcript is dated at the call's `now`; one that names
 a transcript is dated by the production rule."""
 from __future__ import annotations
@@ -24,7 +24,7 @@ def as_core_session(testcase, qr) -> None:
         return time.time() if now is None else now
 
     def tracked(workspace, env=None):
-        return ("core", placed_on[-1]) if placed_on else real_tracked(workspace, env)
+        return ("test-seat", placed_on[-1], None) if placed_on else real_tracked(workspace, env)
 
     def placed(real):
         def call(*args, env=None, config_dir=None, **kw):
