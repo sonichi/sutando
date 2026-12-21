@@ -153,6 +153,7 @@ class CodexCoreLauncherTests(unittest.TestCase):
             "src/worker_auth_state.py",
             # pane_gate consults the proxy's quota record through this authority.
             "src/quota_availability.py",
+            "src/claude_signin_rules.py",
             "src/delivery/readiness.py",
             "src/delivery/task_dispatch.py",
             "src/delivery/codex_pickup.py",

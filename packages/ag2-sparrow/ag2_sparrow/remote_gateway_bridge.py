@@ -5179,9 +5179,8 @@ def _with_recovery(health: "dict | None") -> "dict | None":
     return {**(health or {"alive": None, "motion": "unknown"}), "recovery": rec}
 
 
-# The agent's runtime profile (runtime_profile.v1): model, switch options, plan. Read by the
-# adapter's injected reader, which always wins (an injected None too). With none injected, a bridge
-# serving a claude-local job's root reads that agent's own (claude_local_profile); any other sends none.
+# The agent's runtime profile (runtime_profile.v1). An injected reader always wins (None too); else a bridge
+# serving a claude-local job's root reads that agent's own (claude_local_profile), any other sends none.
 def _runtime_profile_reader(scope: dict):
     """The injected reader when the start script defined one (None included), else the claude-local one."""
     if "_SUTANDO_RUNTIME_PROFILE_READER" in scope:

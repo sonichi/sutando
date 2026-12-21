@@ -283,31 +283,46 @@ PARITY_ACCOUNTS = [{k: v for k, v in dict(_PARITY_BASE, **c).items() if v is not
     {"accountUuid": "u-only", "planDisplayName": "Claude Pro"}, {}, {"planDisplayName": "Claude Max"}]
 
 
-class IdentityParity(unittest.TestCase):
-    """The copy's identity and plan rules give what the core's give, on the same `oauthAccount` objects."""
+class SharedRules(unittest.TestCase):
+    """The plan and identity rules live once, in src/claude_signin_rules.py; the core and this reader call it."""
 
-    def core(self, acct):
-        """src/runtime_profile.derive's plan and identity, from the helpers it is handed them by."""
+    def test_the_reader_builds_plan_and_identity_with_the_shared_module(self):
+        rules = clp.rules
+        self.assertEqual(rules.__name__, "ag2_sparrow.claude_signin_rules")
+        with mock.patch.object(rules, "plan", return_value="P") as p, \
+                mock.patch.object(rules, "signed_in", return_value="I") as i:
+            self.assertEqual((clp.plan(PARITY_ACCOUNTS[0]), clp.identity(PARITY_ACCOUNTS[0])), ("P", "I"))
+        p.assert_called_once_with("Claude Max", rules.account_digest(PARITY_ACCOUNTS[0]))
+        i.assert_called_once_with(PARITY_ACCOUNTS[0])
+
+    def test_the_core_calls_the_same_module_and_ships_it_verbatim(self):
+        if not (REPO / "src" / "claude_signin_rules.py").is_file():
+            self.skipTest("no core src/ in this tree")
+        self.assertEqual((REPO / "src" / "claude_signin_rules.py").read_bytes(),
+                         (PKG / "ag2_sparrow" / "claude_signin_rules.py").read_bytes())
+        sys.path.insert(0, str(REPO / "src"))
         import claude_account
+        import claude_signin_rules
         import quota_availability
         import runtime_profile
-        digest = claude_account.account_digest(acct)
-        name = runtime_profile._plan_label(runtime_profile.plan_name(acct))
-        account = quota_availability.account_label(digest)
-        plan = None if not name else ({"account": account, "name": name} if account else {"name": name})
-        signed_in = claude_account.account_identity(acct)
-        who = runtime_profile.identity(signed_in.get("email"), signed_in.get("organization")) \
-            if isinstance(signed_in, dict) else None
-        return plan, who
-
-    def test_the_copy_matches_the_core(self):
-        if not (REPO / "src" / "runtime_profile.py").is_file():
-            self.skipTest("no core src/ in this tree")
-        sys.path.insert(0, str(REPO / "src"))
+        self.assertIs(claude_account._identity_text, claude_signin_rules.identity_text)
+        self.assertIs(claude_account.account_digest, claude_signin_rules.account_digest)
+        self.assertIs(runtime_profile.identity, claude_signin_rules.identity)
+        self.assertIs(runtime_profile.plan_name, claude_signin_rules.plan_name)
+        with mock.patch.object(runtime_profile, "plan", return_value={"name": "P"}) as p:
+            runtime_profile.derive(runtime="claude", model={"id": "claude-opus-5-5", "display_name": "Claude Opus 5.5",
+                                                            "runtime": "claude"},
+                                   offered=[], plan_name="Claude Max", account_digest="ab" * 8, now=1)
+        p.assert_called_once_with("Claude Max", "ab" * 8)
+        with mock.patch.object(claude_signin_rules, "account_label", return_value="acct_x") as label:
+            self.assertEqual(quota_availability.account_label("ab" * 8), "acct_x")
+        label.assert_called_once_with("ab" * 8)
+        # The core's whole path (account_identity, then derive's identity) still agrees with the reader's.
         for acct in PARITY_ACCOUNTS:
             with self.subTest(acct=acct):
-                self.assertEqual((clp.plan(acct), clp.identity(acct)), self.core(acct))
-        self.assertIsNone(clp.identity({"emailAddress": "a\u200b@example.com", "organizationName": "Org\u200b"}))
+                core = claude_account.account_identity(acct)
+                who = runtime_profile.identity(core.get("email"), core.get("organization")) if core else None
+                self.assertEqual(clp.identity(acct), who)
 
 
 class Model(Base):
@@ -366,6 +381,17 @@ class Model(Base):
         self.assertAlmostEqual(clp.last_reply(path)[1], now - 100, places=3)
         for bad in (None, 7, "yesterday"):
             self.assertIsNone(clp._stamp(bad), bad)
+
+    def test_a_settings_model_never_outranks_a_reply(self):
+        # No switch record; the session answers on another version than settings names, then settings is touched.
+        now = time.time()
+        self.reply("claude-opus-4-6", at=now - 100)
+        self.pick("claude-opus-4-5", at=now - 10, settings=True)
+        self.assertEqual(clp.session_model(self.cfg)["id"], "claude-opus-4-6")
+        self.pick("sonnet", at=now - 5, settings=True)
+        self.assertEqual(clp.session_model(self.cfg)["id"], "claude-opus-4-6", "another family neither")
+        self.pick("claude-opus-4-5", at=now - 1)
+        self.assertEqual(clp.session_model(self.cfg)["id"], "claude-opus-4-5", "the owner's switch still does")
 
     def test_settings_then_naming(self):
         self.pick("fable[1m]", settings=True)

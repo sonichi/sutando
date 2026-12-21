@@ -14,10 +14,12 @@ module. `Reader` finds the claude-local job whose ROOT is the one this bridge se
     <claude home>/settings.json                    the model a session in that dir starts on
     <CLAUDE_CONFIG_DIR or ~>/.claude.json          `oauthAccount`: plan name, account label, email, org
 
-Only the non-secret identity fields of `oauthAccount` are read (accountUuid, organizationUuid and
-emailAddress for the digest, as src/claude_account.py does; planDisplayName, organizationType,
-organizationName); no token, key or credential file is opened. The transcript is read only for the
-`model` of its assistant entries. Unknown is null, never guessed: a model nothing names sends no block
+`.claude.json` and `settings.json` are each parsed whole as JSON, and `.claude.json` may hold an API key
+beside the account. Only these fields are kept: `oauthAccount`'s accountUuid, organizationUuid and
+emailAddress (for the digest), planDisplayName, organizationType and organizationName, and settings'
+`model`. Which of them a profile may show is decided by claude_signin_rules (synced verbatim from
+src/claude_signin_rules.py, the core's own). No credentials file or Keychain item is opened. The
+transcript is read only for the `model` and `timestamp` of its assistant entries. Unknown is null, never guessed: a model nothing names sends no block
 at all (the schema requires one), a plan with no name is null, and `identity` is left out when neither
 email nor organisation is known. `switch_options` and `workers` are [] (the model card is the agent's
 switch). Usage (`quota_status.v1`) is not here: its sources (the credential proxy's response headers, or
@@ -25,7 +27,6 @@ a status line hook writing a quota record) do not run for a claude-local session
 """
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import re
@@ -34,6 +35,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+from . import claude_signin_rules as rules
 from . import connect_common as cm
 from .claude_model_switch import MODEL_RE
 
@@ -52,13 +54,6 @@ _SEEN_ID = re.compile(r"^claude-[a-z0-9][a-z0-9.-]*$")
 _MODEL_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*(\[[A-Za-z0-9._-]+\])?$")
 _TAG = re.compile(r"\[[^\]]*\]$")
 _ACCOUNT = re.compile(r"^acct_[A-Za-z0-9_-]{1,48}$")
-_EMAIL = re.compile(r"^[^@\s]{1,64}@[^@\s]+\.[^@\s]+$")
-_PLAN_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9+]*(?: [A-Za-z0-9+]+){0,3}$")
-_ID_RUN = re.compile(r"[0-9A-Fa-f]{8,}|\d{5,}")
-_UNPRINTABLE = re.compile(r"[\x00-\x20\x7f]+")
-_ORG_PLANS = {"claude_team": "Team", "claude_enterprise": "Enterprise"}
-IDENTITY_TEXT_MAX = 120                    # src/claude_account.IDENTITY_TEXT_MAX
-EMAIL_MAX, ORGANIZATION_MAX = 254, 120     # src/runtime_profile's caps
 
 
 # ---- where the job's session keeps things ---------------------------------------------------
@@ -163,16 +158,17 @@ def reply_model(path: Optional[Path]) -> Optional[str]:
     return last_reply(path)[0]
 
 
-def picked_model(cfg: dict) -> "tuple[str, float]":
-    """(the model the session was last told to run, when that was written): the owner's pick in the root's
-    switch record (its --model), else its Claude home's settings; ('', 0.0) when neither names one."""
-    for path, key in ((Path(cfg.get("ROOT") or ".").joinpath(*MODEL_RECORD), "model"),
-                      (claude_home(cfg) / "settings.json", "model")):
+def picked_model(cfg: dict) -> "tuple[str, float, bool]":
+    """(the model the session was last told to run, when that was written, whether it is the owner's switch):
+    the pick in the root's switch record (its --model), else its Claude home's settings; ('', 0.0, False) when
+    neither names one."""
+    for path, switched in ((Path(cfg.get("ROOT") or ".").joinpath(*MODEL_RECORD), True),
+                           (claude_home(cfg) / "settings.json", False)):
         data = _json(path)
-        model = str(data.get(key) or "") if isinstance(data, dict) else ""
+        model = str(data.get("model") or "") if isinstance(data, dict) else ""
         if model and MODEL_RE.match(model):
-            return model, _mtime(path)
-    return "", 0.0
+            return model, _mtime(path), switched
+    return "", 0.0, False
 
 
 def family(model: Any) -> Optional[str]:
@@ -206,16 +202,17 @@ def named(model: Optional[str]) -> Optional[dict]:
 
 
 def session_model(cfg: dict) -> Optional[dict]:
-    """The model the session runs: its last reply's, unless a nameable pick was written after that reply (the
+    """The model the session runs: its last reply's, unless a nameable switch was written after that reply (the
     reply entry's own timestamp; the transcript's mtime only when the entry has none, since later user or tool
-    entries move the mtime without a reply).
+    entries move the mtime without a reply). settings.json only names the model a session starts on: it never
+    outranks a reply, since an unrelated edit moves its mtime.
     A later full id wins outright; a later bare alias ("sonnet") wins only for another family, and one of
     the reply's family keeps the reply's version. A same-family pick lends its context tag. Else the pick."""
     path = transcript(cfg)
     seen, replied_at = last_reply(path)
-    pick, picked_at = picked_model(cfg)
+    pick, picked_at, switched = picked_model(cfg)
     explicit = bool(_CLAUDE_ID.fullmatch(_TAG.sub("", pick)))
-    newer = seen and pick and named(pick) and picked_at > (_mtime(path) if replied_at is None else replied_at)
+    newer = seen and switched and named(pick) and picked_at > (_mtime(path) if replied_at is None else replied_at)
     if newer and (explicit or family(pick) != family(seen)):
         return named(pick)
     if seen:
@@ -234,46 +231,18 @@ def oauth_account(cfg: dict) -> Optional[dict]:
 
 
 def account_label(acct: Optional[dict]) -> Optional[str]:
-    """The opaque `acct_` label of a sign-in (src/claude_account.account_digest's first 6 hex), else None."""
-    if not isinstance(acct, dict):
-        return None
-    ident = [str(acct.get(k) or "") for k in ("accountUuid", "organizationUuid", "emailAddress")]
-    if not any(ident):
-        return None
-    return "acct_" + hashlib.sha256("\0".join(ident).encode("utf-8")).hexdigest()[:6]
+    """The opaque `acct_` label of a sign-in, else None."""
+    return rules.account_label(rules.account_digest(acct))
 
 
 def plan(acct: Optional[dict]) -> Optional[dict]:
-    """{"account", "name"} of the sign-in's plan; a Team or Enterprise seat is named by its org type. None
-    when no plan name fits a few plain words (src/runtime_profile.derive's rule)."""
-    if not isinstance(acct, dict):
-        return None
-    name = acct.get("planDisplayName") or _ORG_PLANS.get(acct.get("organizationType"))
-    if not (isinstance(name, str) and len(name) <= 32 and _PLAN_NAME.fullmatch(name) and not _ID_RUN.search(name)):
-        return None
-    label = account_label(acct)
-    return {"account": label, "name": name} if label else {"name": name}
-
-
-def _text(value: Any) -> str:
-    """src/claude_account._identity_text: one line, control characters and spaces collapsed, capped."""
-    if not isinstance(value, str):
-        return ""
-    return _UNPRINTABLE.sub(" ", value).strip(" ")[:IDENTITY_TEXT_MAX].strip(" ")
+    """{"account", "name"} of the sign-in's plan; a Team or Enterprise seat is named by its org type."""
+    return rules.plan(rules.plan_name(acct), rules.account_digest(acct))
 
 
 def identity(acct: Optional[dict]) -> Optional[dict]:
-    """The sign-in's email and organisation, each dropped on its own when unusable (any character that
-    is not printable, as src/runtime_profile.identity checks); None when neither is left."""
-    if account_label(acct) is None:
-        return None
-    email, org = _text(acct.get("emailAddress")), _text(acct.get("organizationName"))
-    out = {}
-    if len(email) <= EMAIL_MAX and email.isprintable() and _EMAIL.fullmatch(email):
-        out["email"] = email
-    if 1 <= len(org) <= ORGANIZATION_MAX and org == org.strip() and org.isprintable():
-        out["organization"] = org
-    return out or None
+    """The sign-in's email and organisation, each dropped on its own when unusable; None when neither is left."""
+    return rules.signed_in(acct)
 
 
 # ---- the block --------------------------------------------------------------------------------

@@ -20,6 +20,7 @@ contracts/runtime_profile.v1/schema.json
 docs/design-holder-lock.md
 skills/agent-room-ops/room_ops.py
 src/claude_account.py
+src/claude_signin_rules.py
 src/quota_availability.py
 src/runtime_profile.py
 src/remote-gateway-bridge.test.py
