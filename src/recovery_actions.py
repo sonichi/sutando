@@ -17,7 +17,9 @@ a click supplies is an id the card itself offered:
     switch_runtime:<r>  core only: src/agent/start-cli.sh --runtime <r> --restart, detached
     restart_core        core only: src/agent/start-cli.sh --restart, detached (detached_action): it
                         closes the tmux session this monitor runs in, so it never runs as its child
-    escape_prompt       one Escape key into the pane
+    escape_prompt       one Escape key into the pane, never while the session-account screen shows
+    continue_account    continue the session on the account its "belongs to another account" screen
+                        names (delivery.session_account_gate.answer: rows read, selection verified)
     buy_credits, add_account, switch_account:<id>
                         never offered or run here: each needs a confirmed, re-authenticated step (P1)
 
@@ -53,6 +55,7 @@ from hitl import recovery  # noqa: E402
 from hitl.schema import STATUS_IN_PROGRESS, STATUS_PENDING  # noqa: E402
 from workspace_default import status_read_path
 import detached_action
+from delivery import session_account_gate as sag
 import recovery_gate
 import runtime_models
 
@@ -172,6 +175,9 @@ def card_controls(workspace: Path, runtime: Optional[str], *, seat: bool, kind: 
     """The recovery ids a blocked card offers. A seat's never act on the core; a limit menu's
     own wait choices replace the switches (a /model cannot be typed under an open menu)."""
     from hitl import tui_gate
+    if kind == sag.KIND:
+        return runtime_carries([recovery.CONTINUE_ACCOUNT, recovery.CONTINUE_ACCOUNT_ALWAYS,
+                                recovery.LEAVE_ACCOUNT], runtime)
     options, caret = tui_gate.parse_options(prompt)
     menu = limit and caret is not None and bool(tui_gate.safe_limit_options(options))
     ids: List[str] = []
@@ -235,11 +241,29 @@ class Target:
 
     def __init__(self, workspace: Path, socket: str, session: str, seat: Optional[str] = None,
                  send_key: Optional[Callable[[object], bool]] = None, brain: Optional[str] = None,
-                 retry_cmd: Optional[List[str]] = None):
+                 retry_cmd: Optional[List[str]] = None, read_pane: Optional[Callable[[], Optional[str]]] = None,
+                 answer_account: Optional[Callable[[object], str]] = None,
+                 approve_pair: Optional[Callable[[object], bool]] = None):
         self.workspace, self.socket, self.session, self.seat = Path(workspace), socket, session, seat
         self.send_key = send_key or (lambda k: False)
         self.brain = brain
         self.retry_cmd = list(retry_cmd or [])
+        self.read_pane = read_pane
+        self.answer_account = answer_account
+        self.approve_pair = approve_pair
+
+    def escape_refusal(self) -> Optional[str]:
+        """Why no Escape may be sent now: the session-account screen shows (Escape exits the CLI
+        there), or the pane could not be read. None when the pane was read and shows neither."""
+        if self.read_pane is None:
+            return None
+        try:
+            text = self.read_pane()
+        except Exception:  # noqa: BLE001 - unread is never "not shown"
+            text = None
+        if not text or not text.strip():
+            return SCREEN_UNREAD
+        return ACCOUNT_SCREEN if sag.shown(text) else None
 
     def hold_key(self) -> Optional[str]:
         """The seat key core_limit_hold files a seat's hold under (its tmux session)."""
@@ -272,6 +296,9 @@ def _execute(verb: str, arg: Optional[str], req, target: Target, runner: Runner,
         if hold is not None and target.seat:
             if not target.retry_cmd:
                 why = "This worker's restart is not available here; it continues when the limit resets."
+                return "refused", why, why, {}
+            why = target.escape_refusal()
+            if why:
                 return "refused", why, why, {}
             core_limit_hold.clear(ws, now, by=RETRY_BY, mirror=False, seat=target.hold_key())
             key = _detached_key(req)
@@ -359,13 +386,59 @@ def _execute(verb: str, arg: Optional[str], req, target: Target, runner: Runner,
         if not target.seat:
             runtime_models.request_probe(ws, target.session, now)
         return "done", None, REFRESHING, {}
+    if verb in (recovery.CONTINUE_ACCOUNT, recovery.CONTINUE_ACCOUNT_ALWAYS):
+        return _continue_account(req, target, now, always=verb == recovery.CONTINUE_ACCOUNT_ALWAYS)
+    if verb == recovery.LEAVE_ACCOUNT:
+        return "refused", LEFT, LEFT, {}
     if verb == recovery.ESCAPE_PROMPT:
+        why = target.escape_refusal()
+        if why:
+            return "refused", why, why, {}
         if not target.send_key("Escape"):
             why = "The terminal did not take the key."
             return "failed", why, why, {}
         return "done", None, "Pressed Escape on the prompt.", {}
     why = "That button is not one this Mac runs."
     return "refused", why, why, {}
+
+
+ACCOUNT_SCREEN = ("Its terminal is asking which account the session belongs to, where Escape would close "
+                  "Claude Code; nothing was sent. Use the buttons on its card.")
+SCREEN_UNREAD = "Its screen could not be read, so no Escape was sent. Try again in a moment."
+ACCOUNT_LINES = {
+    sag.NOT_SHOWN: "The account question is no longer on its screen; nothing was sent.",
+    sag.MISMATCH: "Its screen now names another account or organisation than this card; nothing was sent.",
+    sag.UNVERIFIED: "The selection could not be confirmed on its screen, so Enter was not pressed.",
+    sag.UNCONFIRMED: "Enter was pressed, but its screen did not move on as expected. Open its terminal to check.",
+}
+
+
+LEFT = "Left as it is: nothing was pressed. The session waits on this question until it is answered in its terminal."
+REMEMBERED = " From now on a session started on {start} is copied to {dest} without asking."
+NOT_REMEMBERED = " This pair could not be remembered, so the next session that asks will ask you again."
+
+
+def _continue_account(req, target: Target, now: float, always: bool = False):
+    """The card's copy buttons: the same verified answer the monitor gives, for exactly the pair and
+    organisation the card names; with `always`, the owner's consent for that pair is kept first."""
+    subject = (req.subject or {}) if req is not None else {}
+    email = str(subject.get("account_email") or "")
+    if not email or not subject.get("account_paired") or target.answer_account is None:
+        why = "This card does not name an account to continue on; nothing was sent."
+        return "refused", why, why, {}
+    account = sag.Account(str(subject.get("account_start") or ""), email, str(subject.get("account_org") or ""))
+    dest = f"{email} ({account.org})" if account.org else email
+    kept = ""
+    if always:
+        saved = target.approve_pair is not None and target.approve_pair(account)
+        kept = REMEMBERED.format(start=account.start, dest=dest) if saved else NOT_REMEMBERED
+    got = target.answer_account(account)
+    sag.note(target.workspace, str(subject.get("account_ref") or ""), target.seat or sag.CORE,
+             got, email, by="owner", now=now)
+    if got == sag.ANSWERED:
+        return "done", None, f"Copied the session to {dest} and continued it.{kept}", {}
+    why = ACCOUNT_LINES.get(got, ACCOUNT_LINES[sag.UNCONFIRMED]) + kept
+    return ("refused" if got in (sag.NOT_SHOWN, sag.MISMATCH) else "failed"), why, why, {}
 
 
 #: What a card's done action hands to verify_step (not part of the receipt).

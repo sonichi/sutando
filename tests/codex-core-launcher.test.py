@@ -147,6 +147,8 @@ class CodexCoreLauncherTests(unittest.TestCase):
             "src/delivery/__init__.py",
             "src/delivery/worker-stage.sh",
             "src/delivery/pane_gate.py",
+            "src/delivery/session_account_gate.py",
+            "src/pane_key_policy.py",
             # pane_gate and hitl/tui_gate read the limit wording from here.
             "src/limit_wording.py",
             # pane_gate reads whether a sign-in followed the last limit banner.

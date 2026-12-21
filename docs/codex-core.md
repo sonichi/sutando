@@ -55,6 +55,12 @@ directory. Codex's bundled `.system/` skills and any entry already there with th
 same name are left alone. Codex reads skills at session start, so restart the core
 after installing.
 
+For skills shared through s.space, the [room skills adapter](../skills/agent-room-ops/SKILL.md#share-or-install-a-room-skill)
+writes the approved version directly into the configured Codex skills directory.
+It verifies each file and the package digest and preserves bundled links and local edits.
+A running session can read the returned SKILL.md immediately. The next session
+discovers the skill on startup. The adapter never restarts the core automatically.
+
 The tracked `type=codex` config entry sets `CODEX_HOME=~/.codex`, deliberately
 reusing the user's authenticated Codex installation rather than copying login
 tokens into the Sutando workspace. A local config may replace

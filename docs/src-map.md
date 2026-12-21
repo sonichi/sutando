@@ -207,6 +207,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`owner_channel.py`** — May the core speak in this channel?
 - **`owner_room_access.py`** — How a room-database adapter reaches the owner's room: capability lookup, owner DM, agent identity and credentials.
 - **`pane_composer.py`** — The one reader of a CLI's input box (its composer) from a captured tmux pane: the prompt row, the text typed in it, and whether the box's frame is on screen.
+- **`pane_key_policy.py`** — Which pane keys may confirm or cancel a dialog, and Claude Code's account screen that must never get one.
 - **`peer-watch.py`** — Read a peer host's restart-watch signal WITHOUT confusing a stale view for a dead peer.
 - **`pending_questions_reader.py`** — The one way core reads owner pending questions: through the store adapter an installed skill declares in its manifest (`pending_questions_store`), loaded by the path an edge injects — core names no skill, scans no root and carries no question schema.
 - **`pending_questions_triage.py`** — Triage-queue policy for owner pending questions: ranking, re-check verdict, dismissal.
@@ -476,6 +477,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`pane_gate.py`** — Pane idle-gate and line delivery for a core CLI pane — the consumer-side policy every external task-notifier shares.
 - **`readiness.py`** — Readiness of a `results/<task-id>.txt` file, for every delivery consumer.
 - **`router.py`** — Result Router — fallback & audit policy (Result Router v1, slice S4).
+- **`session_account_gate.py`** — Claude Code's "This session belongs to another account" dialogs: one recogniser, the verified answer, and its record.
 - **`task_dispatch.py`** — Consumer-side dispatch policy shared by every external task-notifier.
 - **`worker-stage.sh`** — One pool delivery stage writer for the Claude watcher and Codex notifier.
 

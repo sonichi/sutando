@@ -106,7 +106,7 @@
    ],
    "status": "active",
    "canonical_for": "Codex core setup, earned-reset policy, and rollback",
-   "last_verified": "2026-12-06"
+   "last_verified": "2026-12-19"
   },
   "docs/claude-setup-token.md": {
    "title": "Claude core on per-account setup tokens",
@@ -638,7 +638,7 @@
    ],
    "status": "canonical",
    "canonical_for": "the core recovery record state/core-recovery.json: its states, fields, bounds, runtimes, single writer and the core_recovery.v1 contract fixtures",
-   "last_verified": "2026-12-07"
+   "last_verified": "2026-12-19"
   },
   "docs/mcp-turn-grants.md": {
    "title": "Sparrow MCP turn grants",

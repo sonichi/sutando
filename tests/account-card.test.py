@@ -1677,6 +1677,44 @@ class SelfRunClaude(SelfRunBase):
         self.assertEqual([(i["label"], i.get("disabled", False)) for i in account_menu(card)[:2]],
                          [("alice@example.com · Acme (current)", True), ("bob@work.io", False)])
 
+    def session_account(self, *extra, rc=0):
+        buf = io.StringIO()
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.cdir)}), contextlib.redirect_stdout(buf):
+            self.assertEqual(acc.main(["--workspace", str(self.ws), "session-account", *extra]), rc)
+        return json.loads(buf.getvalue())
+
+    def test_a_session_account_pair_is_asked_until_the_owner_keeps_it(self):
+        self.both_saved()
+        self.tap("Use alice@example.com · Acme", event="$card2")
+        pair = ["--start", "bob@work.io", "--dest", "alice@example.com", "--org", "Acme"]
+        self.assertFalse(self.session_account(*pair)["approved"])
+        self.assertEqual(self.session_account(*pair, "--approve"), {"status": "approved"})
+        self.assertTrue(self.session_account(*pair)["approved"])
+        self.assertFalse(self.session_account(*pair[:-1], "Other")["approved"], "another organisation")
+        self.assertNotIn("approved", self.session_account(), "no pair asked about, none answered")
+        self.assertEqual(self.session_account("--approve", rc=1), {"status": "not-approved"})
+
+    def test_a_switch_keeps_which_account_it_moved_the_folder_to_and_a_session_reads_it(self):
+        self.both_saved()
+        self.assertEqual(self.session_account(), {"status": "none", "why": "no-record"})
+        self.tap("Use alice@example.com · Acme", event="$card2")
+        moves = json.loads((self.ws / "state" / "claude-signin-moves.json").read_text())
+        entry = moves["folders"][acc.signins.signin_moves.folder_key(self.cdir)]
+        self.assertEqual((entry["to"], entry["by"]), (acc.signins.current_key(self.cdir), "tap"))
+        self.assertNotIn("@", json.dumps(moves), "identifiers only: no address in the record")
+        got = self.session_account()
+        self.assertEqual((got["status"], got["email"], got["label"], got["by"]),
+                         ("expected", "alice@example.com", "alice@example.com · Acme", "tap"))
+        self.sign_in(ACCT_B, OAUTH_B)  # signed in elsewhere since: the record no longer holds
+        self.assertEqual(self.session_account(), {"status": "none", "why": "moved"})
+
+    def test_a_record_that_cannot_be_written_never_fails_the_switch(self):
+        self.both_saved()
+        (self.ws / "state" / "claude-signin-moves.json").mkdir(parents=True)  # unwritable as a file
+        rc, out = self.tap("Use alice@example.com · Acme", event="$card2")
+        self.assertEqual((rc, out["status"], self.identity()), (0, "done", ACCT_A))
+        self.assertEqual(self.session_account(), {"status": "none", "why": "no-record"})
+
     def test_a_switch_can_always_be_undone(self):
         self.both_saved()
         self.tap("Use alice@example.com · Acme", event="$card2", source_message_id="$t1")
