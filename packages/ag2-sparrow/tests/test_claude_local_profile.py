@@ -114,8 +114,8 @@ def schema_errors(value, schema, root=None, where="$"):
 
 class SchemaValidator(unittest.TestCase):
     def test_the_contract_fixtures_pass_and_broken_blocks_fail(self):
-        for case in ("claude", "codex", "limited"):
-            block = json.loads((CONTRACT / f"heartbeat.{case}.json").read_text())["runtime_profile"]
+        for case in ("heartbeat.claude.json", "heartbeat.codex.json", "heartbeat.limited.json"):
+            block = json.loads((CONTRACT / case).read_text())["runtime_profile"]
             self.assertEqual(schema_errors(block, SCHEMA), [], case)
         good = json.loads((CONTRACT / "heartbeat.claude.json").read_text())["runtime_profile"]
         for bad in (dict(good, v=2), dict(good, extra=1), {k: v for k, v in good.items() if k != "plan"},
@@ -259,6 +259,56 @@ class Build(Base):
         self.assertEqual(block["identity"], {"email": "me@example.com"})
 
 
+_PARITY_BASE = {"accountUuid": "u-1111", "organizationUuid": "o-2222", "emailAddress": "agent@example.com",
+        "organizationName": "Example Org", "planDisplayName": "Claude Max"}
+_PARITY_CASES = [
+    {}, {"organizationName": None}, {"emailAddress": None}, {"planDisplayName": None},
+    {"emailAddress": "agent\u200b@example.com"}, {"emailAddress": "agent@example.com\u2060"},
+    {"emailAddress": "\u00adagent@example.com"}, {"emailAddress": "agent@exa\x85mple.com"},
+    {"emailAddress": "  agent@example.com\n"}, {"emailAddress": "a\tb@example.com"},
+    {"organizationName": "Example\u200b Org"}, {"organizationName": "Org\u202e"},
+    {"organizationName": "Example\r\n  Org "}, {"organizationName": "\x00\x1f "},
+    {"emailAddress": "a" * 64 + "@" + "b" * 200 + ".com"}, {"emailAddress": "a" * 65 + "@example.com"},
+    {"organizationName": "O" * 119 + " x"}, {"organizationName": "O" * 300},
+    {"organizationName": "Org\u00e9 \u5b9e\u9a8c"}, {"emailAddress": 7, "organizationName": ["x"]},
+    {"planDisplayName": None, "organizationType": "claude_team"},
+    {"planDisplayName": None, "organizationType": "claude_enterprise"},
+    {"planDisplayName": None, "organizationType": "claude_max"},
+    {"planDisplayName": "Claude Max\u200b"}, {"planDisplayName": "acct 0123456789abcdef"},
+    {"planDisplayName": "P" * 33}, {"planDisplayName": 5},
+]
+PARITY_ACCOUNTS = [{k: v for k, v in dict(_PARITY_BASE, **c).items() if v is not None} for c in _PARITY_CASES] + [
+    {"emailAddress": "solo@example.com"}, {"organizationUuid": "o-3333", "organizationType": "claude_team"},
+    {"accountUuid": "u-only", "planDisplayName": "Claude Pro"}, {}, {"planDisplayName": "Claude Max"}]
+
+
+class IdentityParity(unittest.TestCase):
+    """The copy's identity and plan rules give what the core's give, on the same `oauthAccount` objects."""
+
+    def core(self, acct):
+        """src/runtime_profile.derive's plan and identity, from the helpers it is handed them by."""
+        import claude_account
+        import quota_availability
+        import runtime_profile
+        digest = claude_account.account_digest(acct)
+        name = runtime_profile._plan_label(runtime_profile.plan_name(acct))
+        account = quota_availability.account_label(digest)
+        plan = None if not name else ({"account": account, "name": name} if account else {"name": name})
+        signed_in = claude_account.account_identity(acct)
+        who = runtime_profile.identity(signed_in.get("email"), signed_in.get("organization")) \
+            if isinstance(signed_in, dict) else None
+        return plan, who
+
+    def test_the_copy_matches_the_core(self):
+        if not (REPO / "src" / "runtime_profile.py").is_file():
+            self.skipTest("no core src/ in this tree")
+        sys.path.insert(0, str(REPO / "src"))
+        for acct in PARITY_ACCOUNTS:
+            with self.subTest(acct=acct):
+                self.assertEqual((clp.plan(acct), clp.identity(acct)), self.core(acct))
+        self.assertIsNone(clp.identity({"emailAddress": "a\u200b@example.com", "organizationName": "Org\u200b"}))
+
+
 class Model(Base):
     def test_a_later_pick_of_another_family_wins_an_earlier_one_does_not(self):
         now = time.time()
@@ -276,6 +326,26 @@ class Model(Base):
         self.pick("sonnet[1m]")
         model = clp.session_model(self.cfg)
         self.assertEqual(model, {"id": "claude-sonnet-5[1m]", "display_name": "Claude Sonnet 5", "runtime": "claude"})
+
+    def test_a_later_full_id_of_the_same_family_wins_an_earlier_one_does_not(self):
+        now = time.time()
+        self.reply("claude-sonnet-4-5", at=now - 100)
+        self.pick("claude-sonnet-4-6", at=now - 200)
+        self.assertEqual(clp.session_model(self.cfg)["id"], "claude-sonnet-4-5", "the reply is newer")
+        self.pick("claude-sonnet-4-6", at=now - 10)
+        self.assertEqual(clp.session_model(self.cfg), {"id": "claude-sonnet-4-6", "display_name": "Claude Sonnet 4.6",
+                                                       "runtime": "claude"})
+        self.pick("claude-sonnet-4-6[1m]", at=now - 5)
+        self.assertEqual(clp.session_model(self.cfg)["id"], "claude-sonnet-4-6[1m]")
+
+    def test_a_later_bare_alias_of_the_same_family_keeps_the_replys_version(self):
+        now = time.time()
+        self.reply("claude-sonnet-4-5", at=now - 100)
+        self.pick("sonnet", at=now - 10)
+        self.assertEqual(clp.session_model(self.cfg)["id"], "claude-sonnet-4-5")
+        self.pick("sonnet[1m]", at=now - 5)
+        self.assertEqual(clp.session_model(self.cfg), {"id": "claude-sonnet-4-5[1m]",
+                                                       "display_name": "Claude Sonnet 4.5", "runtime": "claude"})
 
     def test_settings_then_naming(self):
         self.pick("fable[1m]", settings=True)

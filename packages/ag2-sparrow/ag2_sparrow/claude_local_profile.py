@@ -56,6 +56,8 @@ _PLAN_NAME = re.compile(r"^[A-Za-z][A-Za-z0-9+]*(?: [A-Za-z0-9+]+){0,3}$")
 _ID_RUN = re.compile(r"[0-9A-Fa-f]{8,}|\d{5,}")
 _UNPRINTABLE = re.compile(r"[\x00-\x20\x7f]+")
 _ORG_PLANS = {"claude_team": "Team", "claude_enterprise": "Enterprise"}
+IDENTITY_TEXT_MAX = 120                    # src/claude_account.IDENTITY_TEXT_MAX
+EMAIL_MAX, ORGANIZATION_MAX = 254, 120     # src/runtime_profile's caps
 
 
 # ---- where the job's session keeps things ---------------------------------------------------
@@ -189,12 +191,15 @@ def named(model: Optional[str]) -> Optional[dict]:
 
 
 def session_model(cfg: dict) -> Optional[dict]:
-    """The model the session runs: its last reply's, unless a pick of another nameable model was written
-    after that reply; a pick of the same family lends its context tag. Else the pick, else None."""
+    """The model the session runs: its last reply's, unless a nameable pick was written after that reply.
+    A later full id wins outright; a later bare alias ("sonnet") wins only for another family, and one of
+    the reply's family keeps the reply's version. A same-family pick lends its context tag. Else the pick."""
     path = transcript(cfg)
     seen = reply_model(path)
     pick, picked_at = picked_model(cfg)
-    if seen and pick and named(pick) and family(pick) != family(seen) and picked_at > _mtime(path):
+    explicit = bool(_CLAUDE_ID.fullmatch(_TAG.sub("", pick)))
+    newer = seen and pick and named(pick) and picked_at > _mtime(path)
+    if newer and (explicit or family(pick) != family(seen)):
         return named(pick)
     if seen:
         tag = _TAG.search(pick) if pick and family(pick) == family(seen) else None
@@ -223,7 +228,7 @@ def account_label(acct: Optional[dict]) -> Optional[str]:
 
 def plan(acct: Optional[dict]) -> Optional[dict]:
     """{"account", "name"} of the sign-in's plan; a Team or Enterprise seat is named by its org type. None
-    when no plan name fits a few plain words."""
+    when no plan name fits a few plain words (src/runtime_profile.derive's rule)."""
     if not isinstance(acct, dict):
         return None
     name = acct.get("planDisplayName") or _ORG_PLANS.get(acct.get("organizationType"))
@@ -234,18 +239,22 @@ def plan(acct: Optional[dict]) -> Optional[dict]:
 
 
 def _text(value: Any) -> str:
-    return _UNPRINTABLE.sub(" ", value).strip(" ") if isinstance(value, str) else ""
+    """src/claude_account._identity_text: one line, control characters and spaces collapsed, capped."""
+    if not isinstance(value, str):
+        return ""
+    return _UNPRINTABLE.sub(" ", value).strip(" ")[:IDENTITY_TEXT_MAX].strip(" ")
 
 
 def identity(acct: Optional[dict]) -> Optional[dict]:
-    """The sign-in's email and organisation, each dropped on its own when unusable; None when neither is left."""
+    """The sign-in's email and organisation, each dropped on its own when unusable (any character that
+    is not printable, as src/runtime_profile.identity checks); None when neither is left."""
     if account_label(acct) is None:
         return None
     email, org = _text(acct.get("emailAddress")), _text(acct.get("organizationName"))
     out = {}
-    if len(email) <= 254 and _EMAIL.fullmatch(email):
+    if len(email) <= EMAIL_MAX and email.isprintable() and _EMAIL.fullmatch(email):
         out["email"] = email
-    if 1 <= len(org) <= 120:
+    if 1 <= len(org) <= ORGANIZATION_MAX and org == org.strip() and org.isprintable():
         out["organization"] = org
     return out or None
 
