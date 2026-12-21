@@ -16,6 +16,7 @@ import re
 import sys
 import tempfile
 import time
+from datetime import datetime, timezone
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -346,6 +347,25 @@ class Model(Base):
         self.pick("sonnet[1m]", at=now - 5)
         self.assertEqual(clp.session_model(self.cfg), {"id": "claude-sonnet-4-5[1m]",
                                                        "display_name": "Claude Sonnet 4.5", "runtime": "claude"})
+
+    def test_a_pick_after_the_reply_wins_though_later_entries_touched_the_transcript(self):
+        # The owner switches 4.5 -> 4.6 after the 4.5 reply; the next user message is appended before 4.6
+        # answers, so the file is newer than the pick but the reply is not.
+        now = time.time()
+        path = self.reply("claude-sonnet-4-5", at=now - 100)
+        stamped = [json.loads(x) for x in path.read_text().splitlines()]
+        stamped[-1]["timestamp"] = datetime.fromtimestamp(now - 100, timezone.utc).isoformat().replace("+00:00", "Z")
+        stamped.append({"type": "user", "message": {"role": "user", "content": "next"},
+                        "timestamp": datetime.fromtimestamp(now - 10, timezone.utc).isoformat()})
+        path.write_text("".join(json.dumps(x) + "\n" for x in stamped))
+        os.utime(path, (now - 10, now - 10))
+        self.pick("claude-sonnet-4-6", at=now - 50)
+        self.assertEqual(clp.session_model(self.cfg)["id"], "claude-sonnet-4-6", "the reply, not the file, is older")
+        self.pick("claude-sonnet-4-6", at=now - 150)
+        self.assertEqual(clp.session_model(self.cfg)["id"], "claude-sonnet-4-5", "a pick before the reply loses")
+        self.assertAlmostEqual(clp.last_reply(path)[1], now - 100, places=3)
+        for bad in (None, 7, "yesterday"):
+            self.assertIsNone(clp._stamp(bad), bad)
 
     def test_settings_then_naming(self):
         self.pick("fable[1m]", settings=True)

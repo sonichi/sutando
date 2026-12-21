@@ -30,6 +30,7 @@ import json
 import os
 import re
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -124,16 +125,25 @@ def transcript(cfg: dict) -> Optional[Path]:
     return next((p for p in (base / d / f"{sid}.jsonl" for d in folders) if p.is_file()), None)
 
 
-def reply_model(path: Optional[Path]) -> Optional[str]:
-    """The model of the last assistant entry in the transcript's tail, else None."""
-    if path is None:
+def _stamp(value: Any) -> Optional[float]:
+    """An entry's ISO `timestamp` ("2026-12-21T15:41:54.123Z") as epoch seconds, else None."""
+    try:
+        return datetime.fromisoformat(re.sub(r"Z$", "+00:00", value)).timestamp() if isinstance(value, str) else None
+    except ValueError:
         return None
+
+
+def last_reply(path: Optional[Path]) -> "tuple[Optional[str], Optional[float]]":
+    """(the model of the last assistant entry in the transcript's tail, that entry's own time), else (None, None).
+    The time is None when the entry carries no readable `timestamp`."""
+    if path is None:
+        return None, None
     try:
         with open(path, "rb") as f:
             f.seek(max(0, os.fstat(f.fileno()).st_size - TRANSCRIPT_TAIL))
             lines = f.read().splitlines()
     except OSError:
-        return None
+        return None, None
     for line in reversed(lines):
         if b'"assistant"' not in line or b'"model"' not in line:
             continue
@@ -144,8 +154,13 @@ def reply_model(path: Optional[Path]) -> Optional[str]:
         msg = entry.get("message") if isinstance(entry, dict) and entry.get("type") == "assistant" else None
         model = msg.get("model") if isinstance(msg, dict) else None
         if isinstance(model, str) and len(model) <= 64 and _SEEN_ID.fullmatch(model):
-            return model
-    return None
+            return model, _stamp(entry.get("timestamp"))
+    return None, None
+
+
+def reply_model(path: Optional[Path]) -> Optional[str]:
+    """The model of the last assistant entry in the transcript's tail, else None."""
+    return last_reply(path)[0]
 
 
 def picked_model(cfg: dict) -> "tuple[str, float]":
@@ -191,14 +206,16 @@ def named(model: Optional[str]) -> Optional[dict]:
 
 
 def session_model(cfg: dict) -> Optional[dict]:
-    """The model the session runs: its last reply's, unless a nameable pick was written after that reply.
+    """The model the session runs: its last reply's, unless a nameable pick was written after that reply (the
+    reply entry's own timestamp; the transcript's mtime only when the entry has none, since later user or tool
+    entries move the mtime without a reply).
     A later full id wins outright; a later bare alias ("sonnet") wins only for another family, and one of
     the reply's family keeps the reply's version. A same-family pick lends its context tag. Else the pick."""
     path = transcript(cfg)
-    seen = reply_model(path)
+    seen, replied_at = last_reply(path)
     pick, picked_at = picked_model(cfg)
     explicit = bool(_CLAUDE_ID.fullmatch(_TAG.sub("", pick)))
-    newer = seen and pick and named(pick) and picked_at > _mtime(path)
+    newer = seen and pick and named(pick) and picked_at > (_mtime(path) if replied_at is None else replied_at)
     if newer and (explicit or family(pick) != family(seen)):
         return named(pick)
     if seen:
