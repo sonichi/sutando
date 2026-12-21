@@ -1687,9 +1687,11 @@ class SelfRunClaude(SelfRunBase):
         self.both_saved()
         self.tap("Use alice@example.com · Acme", event="$card2")
         pair = ["--start", "bob@work.io", "--dest", "alice@example.com", "--org", "Acme"]
-        self.assertFalse(self.session_account(*pair)["approved"])
-        self.assertEqual(self.session_account(*pair, "--approve"), {"status": "approved"})
-        self.assertTrue(self.session_account(*pair)["approved"])
+        other = ["--start", "carol@example.net", "--dest", "alice@example.com", "--org", "Acme"]
+        self.assertFalse(self.session_account(*other)["approved"], "a session started elsewhere is asked")
+        self.assertEqual(self.session_account(*other, "--approve"), {"status": "approved"})
+        self.assertTrue(self.session_account(*other)["approved"])
+        self.assertTrue(self.session_account(*pair)["approved"], "the switch the owner tapped approved its own pair")
         self.assertFalse(self.session_account(*pair[:-1], "Other")["approved"], "another organisation")
         self.assertNotIn("approved", self.session_account(), "no pair asked about, none answered")
         self.assertEqual(self.session_account("--approve", rc=1), {"status": "not-approved"})
@@ -1701,12 +1703,32 @@ class SelfRunClaude(SelfRunBase):
         moves = json.loads((self.ws / "state" / "claude-signin-moves.json").read_text())
         entry = moves["folders"][acc.signins.signin_moves.folder_key(self.cdir)]
         self.assertEqual((entry["to"], entry["by"]), (acc.signins.current_key(self.cdir), "tap"))
-        self.assertNotIn("@", json.dumps(moves), "identifiers only: no address in the record")
+        self.assertNotIn("@", json.dumps(moves["folders"]), "identifiers only: no address in a move record")
         got = self.session_account()
         self.assertEqual((got["status"], got["email"], got["label"], got["by"]),
                          ("expected", "alice@example.com", "alice@example.com · Acme", "tap"))
         self.sign_in(ACCT_B, OAUTH_B)  # signed in elsewhere since: the record no longer holds
         self.assertEqual(self.session_account(), {"status": "none", "why": "moved"})
+
+    def test_a_tapped_switch_approves_the_pairs_its_sessions_will_draw_and_an_automatic_one_none(self):
+        moves = acc.signins.signin_moves
+        self.both_saved()
+        alice = next(k for k, v in acc.signins._index(self.ws).items() if v["account"]["emailAddress"] == "alice@example.com")
+        ok, _ = acc.signins.switch(self.ws, self.cdir, alice, by=moves.AUTO)
+        self.assertTrue(ok)
+        self.assertEqual(moves.pairs(self.ws), [], "an automatic switch is not the owner's word")
+        self.post()
+        self.tap("Use bob@work.io", event=f"$card{len(self.fake.calls)}", source_message_id="$t2")
+        self.assertEqual(sorted((p["start"], p["dest"], p["org"]) for p in moves.pairs(self.ws)),
+                         [("alice@example.com", "bob@work.io", ""), ("alice@example.com (Acme)", "bob@work.io", "")])
+        self.post()
+        self.tap("Use alice@example.com · Acme", event=f"$card{len(self.fake.calls)}", source_message_id="$t3")
+        for start, dest, org, want in (("bob@work.io", "alice@example.com", "Acme", True),
+                                       ("bob@work.io", "alice@example.com", "", False),
+                                       ("bob@work.io", "alice@example.com", "Other", False),
+                                       ("someone@example.net", "alice@example.com", "Acme", False),
+                                       ("bob@work.io", "carol@example.net", "Acme", False)):
+            self.assertEqual(moves.approved(self.ws, start, dest, org), want, (start, dest, org))
 
     def test_a_record_that_cannot_be_written_never_fails_the_switch(self):
         self.both_saved()

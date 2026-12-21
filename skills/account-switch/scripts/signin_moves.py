@@ -3,8 +3,9 @@
 the account pairs the owner let a session be copied between.
 
 Writers, each under the file's one lock and replacing it whole: `record`, called by the one switch
-(`claude_signins._switch`) once the folder holds the new account; `void`; and `approve_pair`, called only
-for the owner's "Always for these two accounts" on a session-account card. One reader, `expected`, for a
+(`claude_signins._switch`) once the folder holds the new account; `void`; and `approve_pair`, called for the
+owner's "Continue, and don't ask again" on a session-account card and, through `approve_move`, by a switch
+the owner confirmed on the account card (never an automatic one). One reader, `expected`, for a
 session's monitor (through `account_card.py session-account`).
 
     <workspace>/state/claude-signin-moves.json
@@ -171,6 +172,28 @@ def approve_pair(ws: Path, start, dest, org, now: Optional[float] = None) -> boo
         return True
     except (OSError, ValueError, TypeError):
         return False
+
+
+def move_pairs(before: Optional[dict], after: Optional[dict]) -> list:
+    """The (start, dest, org) a screen draws for a session started on `before` and continued on `after`
+    (their `oauthAccount` identities): the start as the address, or the address with its organisation in
+    parentheses; the destination address and its organisation name ("" for none). [] when either has no
+    address or they are the same account."""
+    def parts(acct):
+        email = str((acct or {}).get("emailAddress") or "").strip()
+        org = str((acct or {}).get("organizationName") or "").strip()
+        return email, org
+    (was, was_org), (to, org) = parts(before), parts(after)
+    if "@" not in was or "@" not in to or (was.lower(), was_org) == (to.lower(), org):
+        return []
+    starts = [was] + ([f"{was} ({was_org})"] if was_org else [])
+    return [(start, to, org) for start in starts]
+
+
+def approve_move(ws: Path, before: Optional[dict], after: Optional[dict], now: Optional[float] = None) -> int:
+    """Keep the owner's consent for the pairs a switch the owner confirmed will draw (`move_pairs`); the
+    count kept. Never raises."""
+    return sum(approve_pair(ws, *pair, now=now) for pair in move_pairs(before, after))
 
 
 def record(ws: Path, folder, to: str, by: str, now: Optional[float] = None) -> bool:

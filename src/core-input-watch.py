@@ -370,10 +370,12 @@ def approve_account_pair(script, workspace, account, runner=subprocess.run):
     return r.returncode == 0
 
 
-def answer_account(socket, session, account):
-    """The verified answer (session_account_gate.answer) on this pane, for `account`."""
+def answer_account(socket, session, account, dont_ask=None):
+    """The verified answer (session_account_gate.answer) on this pane, for `account`; `dont_ask` False
+    copies the session this once where the screen also draws "don't ask again"."""
     return sag.answer(lambda: read_identified(socket, session),
-                      lambda pane, pred, key, ans: send_fenced(socket, pane, pred, key, ans), account)
+                      lambda pane, pred, key, ans: send_fenced(socket, pane, pred, key, ans), account,
+                      dont_ask=dont_ask)
 
 
 def account_dialog_step(memo, workspace, script, socket, session, seat, runtime, state, kind, prompt,
@@ -398,12 +400,13 @@ def account_dialog_step(memo, workspace, script, socket, session, seat, runtime,
         ref = f"folder:{switch['key']}" if switch else ""
     key = f"{ref}|{d.stage if d else ''}"
     card = {"info": info, "ref": ref, "email": d.email if d else "", "why": memo.get("why", ""),
-            "account": account.__dict__ if account else None, "shown": d.shown if d else ""}
+            "account": account.__dict__ if account else None, "shown": d.shown if d else "",
+            "dont_ask": bool(d and sag.draws_dont_ask(d))}
     if key in memo.get("tried", ()):
         return False, {**memo, "prompt": prompt, "card": card}, card
     if not enabled:
         why = "off"
-    elif d is not None and d.stage == sag.COPY:
+    elif d is not None and d.stage in sag.SECOND:
         why = LONE_SECOND
     elif d is None or account is None:
         why = "unreadable"
@@ -455,11 +458,14 @@ def account_card_copy(card):
     copies = f"this copies the session's history and the files it read to {dest}"
     if account.get("org"):
         copies += "; that organisation's admins may be able to read it"
+    again = ("picks that row on the screen and confirms it"
+             if card.get("dont_ask") else "copies the session and continues, because this screen does not draw that row")
     body = (f"After an account switch, Claude Code is asking whether this session should continue on {dest}. "
-            f"It will not take any work until this is answered.\n\n{why}\n\nCopy and continue: {copies}. "
-            f"Always for these two accounts: the same, and from then on a session started on {start} is "
-            f"copied to {dest} without asking. Leave it: nothing is pressed. Escape on that screen would "
-            "close Claude Code, so it is never pressed.")
+            f"It will not take any work until this is answered.\n\n{why}\n\n"
+            f"Continue, and don't ask again: {again}, and I remember the pair, so neither Claude Code nor "
+            f"I will ask again about a session started on {start} continuing on {dest}; {copies}. "
+            f"Continue this once: the same, and you are asked again next time. Leave it: nothing is pressed. "
+            "Escape on that screen would close Claude Code, so it is never pressed.")
     return "Confirm the account this session continues on", body
 
 
@@ -1242,7 +1248,8 @@ def escalate(manager, state, detail, kind, prompt, session, seat=None, queued=0,
             pair = (account or {}).get("account") or {}
             req.subject = {**(req.subject or {}), "account_email": (account or {}).get("email") or "",
                            "account_ref": (account or {}).get("ref") or "", "account_start": pair.get("start", ""),
-                           "account_org": pair.get("org", ""), "account_paired": bool(pair)}
+                           "account_org": pair.get("org", ""), "account_paired": bool(pair),
+                           "account_dont_ask": bool((account or {}).get("dont_ask"))}
         if controls and limit and not seat:
             line = recovery_actions.models_line(workspace, runtime, prompt)
             if line:
@@ -1350,7 +1357,7 @@ def recovery_step(manager, workspace, socket, session, runtime, seat, enabled=Tr
         target = recovery_actions.Target(workspace, socket, session, seat=seat or None,
                                          send_key=lambda k: send_keys(socket, session, k), brain=brain,
                                          retry_cmd=retry_cmd, read_pane=lambda: capture_styled(socket, session),
-                                         answer_account=lambda acct: answer_account(socket, session, acct),
+                                         answer_account=lambda acct, dont_ask: answer_account(socket, session, acct, dont_ask),
                                          approve_pair=lambda acct: approve_account_pair(script, workspace, acct))
         owed = []
         # A tap can run a script that types (a model switch): the hold is read as it is claimed.

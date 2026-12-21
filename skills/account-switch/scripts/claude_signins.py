@@ -495,7 +495,8 @@ def _switch(ws: Path, cdir: Path, key: str, by: str = signin_moves.TAP) -> tuple
     except (OSError, ValueError) as e:
         return _reconcile(cdir, service, account, before, want, entry["account"], was_acct, label, left,
                           f"Couldn't switch to {label}: the folder's settings could not be updated ({type(e).__name__}).")
-    signin_moves.record(ws, cdir, key, by)
+    if signin_moves.record(ws, cdir, key, by) and by == signin_moves.TAP:
+        signin_moves.approve_move(ws, was_acct, entry["account"])
     try:
         accounts = _index(ws)
         _write_index(ws, {**accounts, key: dict(accounts.get(key, entry), at=int(time.time()))})
