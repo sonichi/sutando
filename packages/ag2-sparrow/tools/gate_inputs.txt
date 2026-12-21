@@ -15,8 +15,12 @@ tests/_helpers/*
 tests/fixtures/*
 
 # Repo files individual package suites load (the scan finds these; keep it green).
+contracts/runtime_profile.v1/heartbeat.claude.json
+contracts/runtime_profile.v1/schema.json
 docs/design-holder-lock.md
 skills/agent-room-ops/room_ops.py
+src/claude_account.py
+src/quota_availability.py
 src/remote-gateway-bridge.test.py
 src/runtime-api/server.py
 src/task_envelope.py

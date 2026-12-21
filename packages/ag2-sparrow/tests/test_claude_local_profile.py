@@ -39,11 +39,10 @@ os.environ["REMOTE_TASK_TOKEN"] = "dummy-secret"
 os.environ["REMOTE_TASK_PROVIDER"] = "remote-gateway"
 sys.path.insert(0, str(PKG))
 
-from ag2_sparrow import claude_local_profile as clp  # noqa: E402
-from ag2_sparrow import connect_common as cm  # noqa: E402
+from ag2_sparrow import claude_local_profile as clp, connect_common as cm  # noqa: E402
 from ag2_sparrow import remote_gateway_bridge as rgb  # noqa: E402
-from ag2_sparrow.adapters.claude_code import cli, hold  # noqa: E402
-from ag2_sparrow.adapters.claude_code import runtime_profile as adapter_profile  # noqa: E402
+
+from ag2_sparrow.adapters.claude_code import cli, hold, runtime_profile as adapter_profile  # noqa: E402
 from ag2_sparrow.adapters.claude_code.shape import LOCAL  # noqa: E402
 
 CONTRACT = REPO / "contracts" / "runtime_profile.v1"
