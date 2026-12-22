@@ -47,6 +47,8 @@ MAX_VIEWS = 4
 MAX_FRAME = 64 * 1024
 # A busy terminal is sent as one batch per PACE_S; tmux skips what a slower reader missed.
 BATCH, SETTLE_S, PACE_S = 4 * 1024, 0.005, 0.05
+# How long a view waits, sending nothing, for tmux to say which session its client is on.
+CONFIRM_S = 5.0
 CONFIG_S, SIZE_S, CREDENTIAL_S, LIST_S = 30.0, 2.0, 5.0, 2.0
 RETRY_MIN_S, RETRY_MAX_S, REFUSED_S = 1.0, 60.0, 300.0
 SETTLED_S = 60.0
@@ -185,7 +187,8 @@ async def _batch(fd: int) -> bytes:
 
 async def show(ws, session: TerminalSession, view: str, terminal: "str | None" = None) -> None:
     """One view of one running session, from attach to that session's end; cancelled when the viewer leaves.
-    `terminal` is its id, for a viewer that chooses from a list."""
+    `terminal` is its id, for a viewer that chooses from a list. Whatever the client drew is sent only once tmux
+    has said, after it was read, that the client is on that session and was never on another."""
 
     async def tell(kind: str, **more) -> None:
         await ws.send(json.dumps({"type": kind, "view": view, **more}))
@@ -203,6 +206,20 @@ async def show(ws, session: TerminalSession, view: str, terminal: "str | None" =
                                       stderr=slave, start_new_session=True, env=_client_env())
         finally:
             os.close(slave)
+
+        async def confirmed() -> bool:
+            give_up = time.monotonic() + CONFIRM_S
+            while client.poll() is None:
+                shown = await asyncio.to_thread(session.shown_by, client.pid)
+                if shown is not None or time.monotonic() > give_up:
+                    return shown is True
+                await asyncio.sleep(0.05)
+            return False
+
+        if not await confirmed():
+            log(f"{session.name}: its session could not be confirmed; view ended")
+            await tell("exit")
+            return
         # Said only when it is so: a viewer offers the keyboard on this word alone.
         await tell("ready", **({"terminal": terminal} if terminal else {}), **({"typing": True} if await asyncio.to_thread(typing_allowed) else {}))
         await tell("size", cols=size[0], rows=size[1])
@@ -211,8 +228,8 @@ async def show(ws, session: TerminalSession, view: str, terminal: "str | None" =
             while True:
                 await asyncio.sleep(SIZE_S)
                 now = await asyncio.to_thread(session.client_size)
-                if not await asyncio.to_thread(session.shown_by, client.pid):
-                    client.kill()  # someone switched it to another session, which this view is not for
+                if not await confirmed():
+                    client.kill()
                     return
                 if now is not None and now != size:
                     size = now
@@ -225,7 +242,7 @@ async def show(ws, session: TerminalSession, view: str, terminal: "str | None" =
             head = bytes.fromhex(view)
             while True:
                 data = await _batch(master)
-                if not data:
+                if not data or not await confirmed():
                     break
                 # Awaited before the next read, so a slow relay slows tmux and nothing piles up here.
                 await ws.send(head + data)
@@ -395,7 +412,7 @@ async def answer(ws, terminals: Terminals) -> None:
         name = terminals.label
         try:
             found = await asyncio.to_thread(terminals.open, asked)
-            if found is None or (terminals.listed and not await asyncio.to_thread(found[0].keeps_clients)):
+            if found is None:
                 await ws.send(json.dumps({"type": "exit", "view": view}))
                 return
             session, ident = found

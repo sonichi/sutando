@@ -50,8 +50,9 @@ attaches a read-only tmux client and sends what it draws.
   is told a random id, the name you gave, whether each is working, idle or waiting for the owner, and for the
   last a fixed phrase such as "Waiting for a permission". Never a session name, a path or text from the screen.
   A view stays on the session it opened and ends with it; a session started later under the same name is a new
-  terminal with a new id. Control is per terminal: taking one leaves the others and their automated typing alone.
-  A session whose tmux `detach-on-destroy` is not `on` is not shown this way, because tmux could move the view.
+  terminal with a new id. Nothing drawn is sent until tmux has confirmed that the view is still on that session; if
+  tmux moves it, or does not answer for 5 seconds, the view ends. Control is per terminal: taking one leaves the
+  others and their automated typing alone.
 - **It never changes the window's size.** The client takes the window's own size and follows it.
 - **At most 4 views per connection**, over all its terminals.
 - **The screen is sent as it is.** A terminal can show private content. It is encrypted between each

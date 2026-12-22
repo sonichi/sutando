@@ -670,15 +670,109 @@ class Several(unittest.IsolatedAsyncioTestCase):
         return subprocess.run(pane_keys.argv(self.sock, f"={name}:", "-l", "robot", tmux=TMUX),
                               capture_output=True, timeout=30).returncode
 
-    async def test_a_view_is_not_moved_to_another_session(self):
+    def nothing_of_the_other(self):
+        self.assertNotIn(b"OTHER", b"".join(self.relay.output.values()))
+
+    async def ended(self, view=A):
+        await self.relay.until(lambda: "exit" in self.relay.kinds(view))
+        await asyncio.sleep(0.3)
+        self.nothing_of_the_other()
+
+    def just_after_choosing(self, change):
+        """Do `change` once a view has its session and before it shows it."""
+        choose = self.terminals.open
+
+        def chosen(*asked):
+            found = choose(*asked)
+            change()
+            return found
+        patch = unittest.mock.patch.object(self.terminals, "open", chosen)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    async def test_a_session_replaced_between_choosing_and_opening_is_not_shown(self):
+        def replace():
+            self.first.stop()
+            self.run_one(self.first, "OTHER")
+        self.just_after_choosing(replace)
         self.relay.ask("open", A, terminal=self.ids()["Main"])
-        await self.relay.until(lambda: self.relay.output.get(A))
-        self.tmux("switch-client", "-c", self.tmux("list-clients", "-F", "#{client_name}"), "-t", "=secret-two")
-        await self.relay.until(lambda: "exit" in self.relay.kinds())
-        self.tmux("set-option", "-g", "detach-on-destroy", "off")  # tmux would move the client when its session ends
-        self.relay.ask("open", B, terminal=self.ids()["Main"])
-        await self.relay.until(lambda: "exit" in self.relay.kinds(B))
-        self.assertIsNone(self.relay.output.get(B))
+        await self.ended()
+        self.assertEqual((self.relay.kinds(), self.relay.output), (["exit"], {}))
+
+    async def test_a_new_server_on_the_same_socket_is_not_shown_or_typed_into(self):
+        chosen, ids = self.terminals.open(self.ids()["Main"])[0], self.ids()
+
+        def restart():
+            self.tmux("kill-server")
+            while self.tmux("list-sessions"):
+                time.sleep(0.02)
+            self.run_one(self.second, "OTHER-two")  # now holds the first session's own tmux id
+            self.run_one(self.first, "OTHER-one")
+        self.just_after_choosing(restart)
+        self.relay.ask("open", A, terminal=ids["Main"])
+        await self.ended()
+        self.assertEqual((self.relay.kinds(), self.relay.output), (["exit"], {}))
+        typist = chosen.typist()
+        self.assertFalse(typist.take())
+        self.assertFalse(typist.text("x"))
+        for name in ("secret-one", "secret-two"):
+            self.assertEqual(self.tmux("show-options", "-pqv", "-t", f"={name}:", pane_keys.TYPIST_OPTION), "")
+
+    async def test_a_session_replaced_while_it_is_watched_ends_the_view(self):
+        self.tmux("set-option", "-g", "detach-on-destroy", "on")
+        for moves in ("on", "off"):  # with off, tmux moves a client of an ended session to another one
+            with self.subTest(detach_on_destroy=moves):
+                self.relay.output.clear()
+                view = A if moves == "on" else B
+                self.tmux("respawn-pane", "-k", "-t", "=secret-one:", "echo mine; exec cat")
+                self.relay.ask("open", view, terminal=self.ids()["Main"])
+                await self.relay.until(lambda: self.relay.output.get(view))
+                self.tmux("set-option", "-g", "detach-on-destroy", moves)
+                self.tmux("respawn-pane", "-k", "-t", "=secret-two:", "while :; do echo OTHER; sleep 0.01; done")
+                old = self.ids()["Main"]
+                self.first.stop()
+                self.run_one(self.first, "OTHER-one")
+                await self.ended(view)
+                await self.relay.until(lambda: self.ids().get("Main") not in (None, old))
+                self.tmux("clear-history", "-t", "=secret-one:")
+
+    async def test_a_view_someone_moves_to_another_session_shows_none_of_it(self):
+        self.tmux("respawn-pane", "-k", "-t", "=secret-one:", "while :; do echo mine; sleep 0.01; done")
+        self.tmux("respawn-pane", "-k", "-t", "=secret-two:", "while :; do echo OTHER; sleep 0.01; done")
+        for there_and_back, view in ((False, A), (True, B)):
+            self.relay.ask("open", view, terminal=self.ids()["Main"])
+            await self.relay.until(lambda: b"mine" in self.relay.output.get(view, b""))
+            client = self.tmux("list-clients", "-F", "#{client_name}")
+            switch = ["switch-client", "-c", client, "-t", "=secret-two"]
+            self.tmux(*switch, *([";", "run-shell", "sleep 0.03", ";", *switch[:-1], "=secret-one"] if there_and_back else []))
+            await self.ended(view)
+
+    async def test_a_view_ends_when_its_session_cannot_be_confirmed(self):
+        shim, trouble = Path(self.dir, "tmux"), Path(self.dir, "trouble")
+        shim.write_text(f'#!/bin/sh\ncase "$*" in *list-clients*) [ -e {trouble} ] && . {trouble};; esac\nexec "{TMUX}" "$@"\n')
+        shim.chmod(0o755)
+        self.terminals._sessions = [(tv.TerminalSession(self.sock, "secret-one", tmux=str(shim)), "Main")]
+        self.terminals._known.clear()
+        for n, (does, limit) in enumerate((("exit 1", {}), ("exit 0", {}), ("echo nonsense; exit 0", {}),
+                                           ("exec sleep 30", {"CONFIRM_S": 0.5}))):
+            with self.subTest(does=does), unittest.mock.patch.multiple(tv, create=True, **{"CONFIRM_S": 0.5, **limit}):
+                trouble.unlink(missing_ok=True)
+                view = f"{n:032x}"
+                self.tmux("respawn-pane", "-k", "-t", "=secret-one:", "while :; do echo mine; sleep 0.01; done")
+                self.relay.ask("open", view)
+                await self.relay.until(lambda: b"mine" in self.relay.output.get(view, b""))
+                trouble.write_text(does)
+                await asyncio.sleep(0.2)  # what was confirmed before
+                sent = len(self.relay.output[view])
+                await self.relay.until(lambda: "exit" in self.relay.kinds(view))
+                self.assertEqual(len(self.relay.output[view]), sent)
+
+    async def test_nothing_is_said_before_the_session_is_confirmed(self):
+        with unittest.mock.patch.object(tv, "CONFIRM_S", 0.5, create=True), \
+                unittest.mock.patch.object(tv.TerminalSession, "shown_by", return_value=None, create=True):
+            self.relay.ask("open", A)
+            await self.ended()
+        self.assertEqual((self.relay.kinds(), self.relay.output), (["exit"], {}))
 
     async def test_a_server_that_does_not_answer_keeps_the_ids(self):
         ids = self.ids()
@@ -733,7 +827,7 @@ class Saying(unittest.TestCase):
     def test_an_unchanged_screen_is_read_once(self):
         one = tv.TerminalSession("/s", "one")
         shown = tv.Terminals([(one, "One")])
-        with unittest.mock.patch.object(listing, "live", return_value={"one": one.pinned("$1", "9")}), \
+        with unittest.mock.patch.object(listing, "live", return_value={"one": one.pinned("$1", "9", "1", "9")}), \
                 unittest.mock.patch.object(listing, "screens", side_effect=[["a"], ["a"], ["b"], None]), \
                 unittest.mock.patch.object(listing, "doing", return_value=("needs", "x")) as doing:
             said = [shown.list()[0] for _ in range(4)]
