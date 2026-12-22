@@ -359,12 +359,19 @@ resolve_claude_credential_proxy() {
   fi
 }
 
-# 0 when nobody but this user or root can swap anything on real path $1: every folder up to / is theirs,
-# and is closed to group and others or sticky.
+# 0 when nobody but this user or root can swap anything on path $1, by its real path: every folder up to /
+# is theirs, is closed to group and others or sticky, and has no macOS access rule letting anyone else write.
 dir_chain_is_private() {
-  local d="$1"
+  local d me
+  d="$(cd "$1" 2>/dev/null && pwd -P)" && [ -n "$d" ] || return 1
+  me="$(id -un)"
   while :; do
     [ -n "$(find "$d" -prune -type d \( -user "$(id -u)" -o -user 0 \) \( -perm -1000 -o ! -perm -020 ! -perm -002 \) 2>/dev/null)" ] || return 1
+    if [ "$(uname)" = Darwin ]; then
+      /bin/ls -lde "$d" 2>/dev/null | awk -v me="user:$me" '
+        /^ [0-9]+: / && / allow / && /add_file|add_subdirectory|delete|write|append|chown/ && $2 != me { bad = 1 }
+        END { exit (NR == 0 || bad) }' || return 1
+    fi
     [ "$d" = / ] && return 0
     d="$(dirname "$d")"
   done
@@ -384,8 +391,12 @@ add_plugin_dir() {
     [ -n "$base" ] && [ "${dir#"$base"/}" != "$dir" ] || continue
     case "${dir#"$base"/}" in *[[:space:]]*) ;; *) target="$base"; rest="/${dir#"$base"/}"; break ;; esac
   done
-  # The link decides which code Claude runs, so it lives only where nobody else can change it.
-  if [ -d "$dir" ] && (umask 077; mkdir -p "$root") 2>/dev/null && [ ! -L "$root" ] && [ -O "$root" ] \
+  # The link decides which code Claude runs, so it lives only where nobody else can change it: checked
+  # on the nearest folder that exists before anything is made, and on the link folder itself after.
+  base="$root"
+  while [ ! -e "$base" ] && [ ! -L "$base" ]; do base="$(dirname "$base")"; done
+  if [ -d "$dir" ] && [ ! -L "$root" ] && dir_chain_is_private "$base" \
+     && (umask 077; mkdir -p "$root") 2>/dev/null && [ ! -L "$root" ] && [ -O "$root" ] \
      && chmod 700 "$root" 2>/dev/null && root="$(cd "$root" && pwd -P)" \
      && [[ "$root" != *[[:space:]]* ]] && dir_chain_is_private "$root"; then
     link="$root/$(printf '%s' "$target" | cksum | tr ' ' '-')"

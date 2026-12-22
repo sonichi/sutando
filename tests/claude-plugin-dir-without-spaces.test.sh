@@ -71,6 +71,19 @@ chmod 770 "$HOME/.cache"; add "$REPO/$MOD"
 [ "$rc" = 1 ] && [ -z "$got" ]; check $? "so is one the group can write to" "$got"
 chmod 700 "$HOME/.cache"
 
+mv "$HOME/.cache" "$TMP/cache-kept"; mkdir "$HOME/.cache"; chmod 777 "$HOME/.cache"; add "$REPO/$MOD"
+[ "$rc" = 1 ] && [ -z "$(ls -A "$HOME/.cache")" ]; check $? "nothing is made under a folder others can write to" "$got"
+rmdir "$HOME/.cache"; mv "$TMP/cache-kept" "$HOME/.cache"
+
+if [ "$(uname)" = Darwin ]; then
+  chmod +a "everyone allow add_file,delete_child" "$HOME/.cache"; add "$REPO/$MOD"
+  [ "$rc" = 1 ] && [ -z "$got" ]; check $? "a macOS access rule that lets others write is refused" "$got"
+  chmod -N "$HOME/.cache"; chmod +a "everyone deny delete" "$HOME/.cache"; chmod +a "$(id -un) allow add_file,delete_child" "$HOME/.cache"
+  add "$REPO/$MOD"
+  [ "$rc" = 0 ] && [ -n "$got" ]; check $? "a deny rule, or one for this user, is not" "$got"
+  chmod -N "$HOME/.cache"
+fi
+
 mv "$HOME/.cache" "$TMP/cache-elsewhere"; ln -s "$TMP/cache-elsewhere" "$HOME/.cache"; add "$REPO/$MOD"
 [ "$rc" = 0 ] && [ "${got#"$TMP/cache-elsewhere/"}" != "$got" ]; check $? "a redirected parent is used by its real path" "$got"
 chmod 777 "$TMP/cache-elsewhere"; add "$REPO/$MOD"
