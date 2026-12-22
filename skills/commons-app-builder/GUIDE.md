@@ -145,6 +145,8 @@ board grouped by the status column if there is one.
 - **Read, then follow** with `onChange`: register the watch just before the first read, so no
   edit lands in between. Re-render from each snapshot rather than patching local state, so
   every viewer converges.
+- **`show(kind, text)`** in these examples is the page's own helper for its one message of that
+  kind. An empty `text` removes the message: don't draw an empty box for it.
 - **Write with retry.** Loop while the reason says the page is waiting for the viewer or the
   write was rate-limited. Show a one-line hint ("Allow this page to edit data, then it saves").
   Stop after about two minutes. Put all of a new row's values in one `createRow`, not a
@@ -479,10 +481,13 @@ Request: "Build a Commons app: sign-ups for Saturday's cleanup, morning or after
    // db.read answers from this viewer's copy, which a saved row can reach late. So draw what
    // the copy has now, then wait for onChange to bring my row: true if it came within 20 s.
    // The watch stays on after that. Whenever the row comes, it is on screen: settled() runs.
-   const arrived = (slot, settled) => new Promise((done) => {
+   // rowId: the id a successful createRow gave. That row showing is enough, whoever wrote it.
+   const arrived = (slot, settled, rowId) => new Promise((done) => {
      const timer = setTimeout(() => done(false), 20000);
      watch = async (snap) => {
-       try { if (!(await mine(snap, slot))) return; } catch (e) { return; }
+       try {
+         if (!(rowId ? snap.rows.some((r) => r.id === rowId) : await mine(snap, slot))) return;
+       } catch (e) { return; }
        clearTimeout(timer); watch = null;
        done(true); settled();
      };
@@ -495,7 +500,7 @@ Request: "Build a Commons app: sign-ups for Saturday's cleanup, morning or after
      // Saved, or maybe saved: the button does not come back. No wait proves the row is absent.
      // Once the row is drawn, render shows "Cancel" in the button's place and any message goes.
      const settled = () => { pending = false; show('error', ''); };
-     if (!(await arrived(slot, settled)) && !r.ok) show('error', "We couldn't confirm your sign-up. Reload to check.");
+     if (!(await arrived(slot, settled, r.rowId)) && !r.ok) show('error', "We couldn't confirm your sign-up. Reload to check.");
    };
    cancel.onclick = () => save((opt) => db.write(id, row.id, 'State', 'Cancelled', opt));
    ```
@@ -506,7 +511,10 @@ Request: "Build a Commons app: sign-ups for Saturday's cleanup, morning or after
    has not come after 20 seconds the page says so and the button still stays off: the viewer's
    copy may simply be behind, and a reload, which loads the copy from the server, is the check.
    The page keeps watching. If the row comes later it is on screen, so it is confirmed: the
-   message is cleared (`show('error', '')` here) and the sign-up is settled as saved.
+   message is cleared (`show('error', '')` here) and the sign-up is settled as saved. After a
+   plain success the page looks for the row by the id `createRow` returned, so it settles even
+   when the page is not allowed to see who is who. An unknown outcome gives no id, so there the
+   page still looks for a row it can tell is yours.
 
    CSS: `.slots {display: grid; gap: 12px}`, with `@media (min-width: 640px) {.slots
    {grid-template-columns: 1fr 1fr}}`, `button {min-height: 44px}`, and the palette's custom

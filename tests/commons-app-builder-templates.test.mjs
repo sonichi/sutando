@@ -2381,6 +2381,48 @@ for (const c of CREATE_CONTROLS) {
   }
 }
 
+/* ===== a lock held until "my row is drawn" opens when THAT row shows, found by its id ===== */
+// The poll, when the page is not allowed to see who is who: it cannot tell the vote is the
+// viewer's, but it knows the id createRow returned.
+{
+  const b = single(pollOpts({ rows: [], consent: false }));
+  const timers = fakeTimers();
+  const r = await run('poll', { bridge: b, setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout });
+  const choice = (name) => r.byId.get('choices').buttons().find((x) => x.textContent.startsWith(name));
+  const first = choice('Coffee').click();
+  await timers.drain(() => { choice('Coffee').click(); choice('Tea').click(); });
+  check('poll/vote-without-who-is-who-settles-when-its-row-shows', () => {
+    assert.ok(first, 'the vote went through');
+    assert.equal(b.calls.filter((x) => x[0] === 'createRow').length, 1, JSON.stringify(b.calls));
+    assert.ok(!/The choices come back when it shows here/.test(r.text()), r.text());
+    assert.match(r.text(), /Allow the page to see who is who/);
+    assert.ok(r.byId.get('choices').buttons().every((x) => x.disabled), 'another vote would not count');
+  });
+}
+// The research desk, when someone else decides on the same finding before the viewer's own
+// review row is drawn: the latest decision is not the viewer's, but their row is on screen.
+{
+  const dbs = deskDbs(finding(), []);
+  const b = multi(dbs);
+  const timers = fakeTimers();
+  b.fail.quiet = true;
+  timers.at(1000, () => {
+    dbs.d2.rows.push({ id: 'o1', cells: { Review: 'Claim A', Finding: 'r1', Verdict: 'Rejected', 'Created by': ['@other:x'] } });
+    b.arrive();
+  });
+  const r = await run('research-desk', { bridge: b, setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout });
+  const button = (name) => r.byId.get('list').buttons().find((x) => x.textContent === name);
+  const first = button('Accept').click();
+  await timers.drain(() => {});
+  check('research-desk/decision-overtaken-by-another-unlocks-when-its-row-shows', () => {
+    assert.ok(first, 'the decision went through');
+    assert.equal(b.calls.filter((x) => x[0] === 'createRow').length, 1, JSON.stringify(b.calls));
+    assert.ok(!/Your decision is saved/.test(r.text()), r.text());
+    const open = ['Accept', 'Reject'].map(button).filter(Boolean);
+    assert.ok(open.length && open.every((x) => !x.disabled), 'the finding can be decided again');
+  });
+}
+
 if (unhandled.length) {
   failures.push(`a page threw and left its promise unhandled (so a control may be stuck): ${[...new Set(unhandled)].join('; ')}`);
 }

@@ -257,7 +257,8 @@
   // a second one could add the row twice. watch: render hands it each snapshot onChange brings.
   let unsure = false, watch = null;
   const UNSURE = "We couldn't confirm your last change was saved. Reload to check.";
-  // Decisions this page saved, by finding: both buttons stay off until the review row is drawn.
+  // Decisions this page saved, by finding: both buttons stay off until the review row is drawn
+  // (found by its id when createRow gave one, else by the viewer's verdict showing).
   const sentVerdicts = new Map();
 
   // Per finding: the latest decision by a PERSON (it alone sets the state) and the latest review
@@ -291,9 +292,10 @@
     titleProp = (snap.props.find((p) => p.type === 'title') || {}).name;
     $('add').disabled = !titleProp || busy || unsure;
     if (unsure) show('bad', UNSURE);
-    sentVerdicts.forEach((verdict, rowId) => {
+    sentVerdicts.forEach((sent, rowId) => {
       const d = decided.get(rowId);
-      if (d && d.human && d.human.verdict === verdict) sentVerdicts.delete(rowId);
+      const shown = !!sent.review && !!reviews && reviews.rows.some((rv) => rv.id === sent.review);
+      if (shown || (d && d.human && d.human.verdict === sent.verdict)) sentVerdicts.delete(rowId);
     });
     if (sentVerdicts.size) show('warn', 'Your decision is saved. Accept and Reject come back for that finding when it shows here.');
     if (!titleProp) show('bad', 'This database has no title column, so findings cannot be written.');
@@ -474,7 +476,7 @@
           () => { syncState(row, verdict).then(() => { if (snapshot) render(snapshot); }, () => {}); });
         if (came) r = { ok: true, rowId: came.id };
       }
-      if (r.ok) sentVerdicts.set(row.id, verdict);
+      if (r.ok) sentVerdicts.set(row.id, { verdict, review: r.rowId || null });
       if (r.ok) await syncState(row, verdict);
     } catch (e) {
       r = { ok: false, reason: e.message || 'The decision was not saved.' };
