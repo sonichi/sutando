@@ -68,6 +68,11 @@ they answer, writes are refused with "waiting for the viewer's answer", and `mem
 `personId()` reject with "page permission required". A "no" gives "not allowed by the viewer".
 Editing the page asks again.
 
+An event that was not sent is reported to `onEmitRefused` with the code `EVENT_REFUSED`. It has two
+meanings: the view refused it (for example a read-only view such as a shared call view), or the
+connection stayed down for about 5 seconds. Either way the event reached no one and will not be
+sent late. Don't resend it automatically in a loop.
+
 **Saving state.** `options` may hold only `expected_revision` (a `revision` from `read`) and
 `operation_id` (`[A-Za-z0-9_-]{1,128}`); anything else is refused as `INVALID_ARGUMENT`. A failed
 `set` or `delete` rejects with an error carrying `code` and `refused`. Once the request has left
@@ -144,6 +149,10 @@ board grouped by the status column if there is one.
   Stop after about two minutes. Put all of a new row's values in one `createRow`, not a
   `createRow` followed by writes. Disable the control while a write is in flight, and keep the
   user's input when the write fails.
+  When a failed write comes with a `retry` function, retry through it: the platform applies the
+  same operation once. Calling `createRow` again yourself is a new operation and can add a second
+  row; so is a second tap after the page was reloaded before the answer arrived. After a reload,
+  read first and check whether your row is already there before you create again.
 
   ```js
   async function save(call) {
