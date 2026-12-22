@@ -25,6 +25,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src"))
+from correlation_log import interaction_id_in as _interaction_id_in  # noqa: E402
 from file_lock import locked_file  # noqa: E402
 from local_task_protocol import find_result, valid_local_task_id  # noqa: E402
 from result_markers import parse_markers  # noqa: E402
@@ -365,7 +366,6 @@ def emit(kind: str, line: str, task: dict, room: str | None, ws: Path, run=subpr
     return getattr(done, "returncode", 0) == 0
 
 
-_IX = re.compile(r"Interaction-Id: (ix_[0-9a-f]{12})")
 DELEGATING = ("Agent", "Workflow", "SendMessage")
 
 
@@ -383,9 +383,9 @@ def handoff_pre(ws: Path, task_id: str, tool: str, inp, tool_use_id) -> None:
                                       handoffs.label_for("agent", inp.get("subagent_type")),
                                       holds=not inp.get("run_in_background"))
             elif tool == "SendMessage":
-                m = _IX.search(str(inp.get("message") or ""))
-                if m:
-                    handoffs.open_handoff(ws, task_id, "message", m.group(1), handoffs.label_for("message", None),
+                ix = _interaction_id_in(str(inp.get("message") or ""))
+                if ix:
+                    handoffs.open_handoff(ws, task_id, "message", ix, handoffs.label_for("message", None),
                                           holds=False)
     except Exception:  # noqa: BLE001 - bookkeeping must never break a tool call
         pass

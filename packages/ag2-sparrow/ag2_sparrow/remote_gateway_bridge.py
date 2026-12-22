@@ -3275,6 +3275,9 @@ _TASK_FIELDS = ("id", "timestamp", "session_scope",
                 # A card click's `space.ag2.card_click`, one JSON line (branch below). Above "task" so a
                 # body cannot claim it; the agent acts on a card command only with it.
                 "card_click",
+                # The id pairing an answer with its question; a pairing hint only (branch below). Above
+                # "task" so a body cannot claim it.
+                "ask_interaction",
                 # The edited original's event id (the broker's replaces_event_id) and the edit's own
                 # time, both by the branch below. Above "task": a body cannot claim either.
                 "edit_of", "edit_ts",
@@ -3306,6 +3309,9 @@ _TASK_FIELDS = ("id", "timestamp", "session_scope",
 # engine without Sutando's skills. Anything else keeps the default, so a typo never drops it.
 _TASK_PRELUDE_RAW = str(os.environ.get("SPARROW_TASK_PRELUDE") or "").strip().lower()
 TASK_PRELUDE = "none" if _TASK_PRELUDE_RAW == "none" else "sutando"
+
+# `ask_interaction` is `{"id": "ix_<12 hex>"}`; it never carries identity, tier or approval.
+_ASK_INTERACTION_ID = re.compile(r"ix_[0-9a-f]{12}")
 
 # A card click's bounds: the card id as the backend forwards it, the action as the client caps a reply.
 _CARD_CLICK_MAX = {"card_id": 200, "action": 1000}
@@ -7571,6 +7577,11 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
             elif click not in (None, ""):
                 # A click that cannot be used stays a click: the agent refuses it, never reads it as chat.
                 lines.append("card_click: invalid")
+        elif f == "ask_interaction":
+            _ix = task.get(f)
+            _ixid = _ix.get("id") if isinstance(_ix, dict) else None
+            if isinstance(_ixid, str) and len(_ixid) == 15 and _ASK_INTERACTION_ID.fullmatch(_ixid):
+                lines.append(f"ask_interaction: {_ixid}")
         elif f == "edit_of":
             if edit_of:
                 lines.append(f"edit_of: {edit_of}")

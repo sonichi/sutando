@@ -61,6 +61,15 @@ import action as _action   # noqa: E402
 import _gateway            # noqa: E402
 
 
+def _parse_extra_content(raw):
+    """(extra_content object, None), or (None, why `--extra-content` cannot ride)."""
+    try:
+        extra = json.loads(raw)
+    except ValueError as e:
+        return None, f"--extra-content is not valid JSON: {e}"
+    return extra, _say.extra_content_problem(extra)
+
+
 def _record_say(res):
     """Note a successful `say` in the turn ledger, so the Stop hook can see it.
 
@@ -259,6 +268,9 @@ def _run(argv):
     p.add_argument("--thread-root", dest="thread_root", default=None, metavar="EVENT",
                    help="event id ($abc) of the thread to post the mention IN (rel_type "
                         "m.thread, built by the gateway); it leaves the main timeline.")
+    p.add_argument("--extra-content", dest="extra_content", default=None, metavar="JSON",
+                   help="a JSON object of space.ag2.* keys to carry on the event beside the "
+                        "body, as for `say`")
 
     p = sub.add_parser("say", help="post a plain message into a room (mentions no one)")
     p.add_argument("room_id")
@@ -344,7 +356,7 @@ def _run(argv):
         say_flags = sorted(o for act in sub.choices["say"]._actions for o in act.option_strings
                            if o.startswith("--") and o != "--help")
         print(json.dumps({"ok": True, "commands": sorted(sub.choices), "say": say_flags,
-                          "say_extra_content_checked": True,
+                          "say_extra_content_checked": True, "mention_extra_content": True,
                           "action": {"verbs": sorted(_action.TOOLS), "actions": "room.commons.*",
                                      "named_actions": dict(sorted(_action.NAMED.items())),
                                      "asked_by_from": "--task-file",
@@ -373,8 +385,14 @@ def _run(argv):
     elif a.cmd == "resolve":
         res = _resolve.resolve_user(a.handle)
     elif a.cmd == "mention":
-        res = _mention.mention(a.handle, a.message, a.room_id, a.agent_mxid, reply_to=a.reply_to,
-                               **({"thread_root": a.thread_root} if a.thread_root else {}))
+        _kw = {"thread_root": a.thread_root} if a.thread_root else {}
+        if a.extra_content:
+            _extra, refusal = _parse_extra_content(a.extra_content)
+            if refusal:
+                print(json.dumps(_mention._result(False, room_id=a.room_id, reason=refusal, posted=False), indent=2))
+                return 1
+            _kw["extra_content"] = _extra
+        res = _mention.mention(a.handle, a.message, a.room_id, a.agent_mxid, reply_to=a.reply_to, **_kw)
     elif a.cmd == "history":
         try:
             start = datetime.datetime.fromisoformat(a.since.replace("Z", "+00:00"))
@@ -398,12 +416,7 @@ def _run(argv):
         if a.worker:
             _kw["worker"] = a.worker
         if a.extra_content:
-            try:
-                _extra = json.loads(a.extra_content)
-            except ValueError as e:
-                refusal = f"--extra-content is not valid JSON: {e}"
-            else:
-                refusal = _say.extra_content_problem(_extra)
+            _extra, refusal = _parse_extra_content(a.extra_content)
             if refusal:
                 # A malformed payload is the caller's bug, never a transient no-op: exit 1.
                 print(json.dumps(_say._result(False, room_id=a.room_id, state="not_sent", reason=refusal), indent=2))

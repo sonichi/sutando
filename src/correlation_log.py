@@ -23,6 +23,7 @@ so a failed or partial write returns None (said once on stderr) and leaves the f
 `trailers()` renders the git trailers our commits and PRs carry.
 
     python3 src/correlation_log.py mint
+    python3 src/correlation_log.py ask-id --task-file <task file>   (the id the ask carried, if any)
     python3 src/correlation_log.py trailers --task <task id> [--run <run id>] [--interaction <id>]
         [--stand] [--opener]   (this clone's configured Stand; --opener adds the PR-body `Opened-By:` line)
 """
@@ -40,13 +41,15 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from file_lock import locked_file  # noqa: E402
-from local_task_protocol import valid_archive_lookup_id  # noqa: E402
+from local_task_protocol import parse_task_headers, valid_archive_lookup_id  # noqa: E402
 
 LOG_NAME = "correlation.jsonl"
 MAX_BYTES = 8 * 1024 * 1024
 FIELD_MAX = 300
 INTERACTION_RE = re.compile(r"^ix_[0-9a-f]{12}$")
 _HOST = r"[A-Za-z0-9.-]+(?::\d{1,5})?"
+_VISIBLE_IX = re.compile(r"Interaction-Id: (ix_[0-9a-f]{12})")
+_HEADER_IX = re.compile(r"(?m)^ask_interaction: (ix_[0-9a-f]{12})$")
 
 
 # What producers mint, in the filename charset: a family id (cron's `task-cron-<Name>-<stamp>` too), or
@@ -108,6 +111,28 @@ def log_path(workspace: "str | Path | None" = None) -> Path:
 
 def mint_interaction_id() -> str:
     return "ix_" + secrets.token_hex(6)
+
+
+def interaction_id_in(text: str) -> str:
+    """The ask id a message carries: an `ask_interaction:` line, else the visible `Interaction-Id:`
+    line (the last one); "" when neither. It pairs an answer with its ask and is never identity."""
+    text = text if isinstance(text, str) else ""
+    m = _HEADER_IX.search(text)
+    if m:
+        return m.group(1)
+    found = _VISIBLE_IX.findall(text)
+    return found[-1] if found else ""
+
+
+def ask_interaction_id(task_text: str) -> str:
+    """The id the ask in a task file carried: the bridge's `ask_interaction:` header (above `task:`,
+    so a body cannot forge it), else the visible line an older sender appends to the body."""
+    task_text = task_text if isinstance(task_text, str) else ""
+    header = (parse_task_headers(task_text).headers.get("ask_interaction") or "").strip()
+    if INTERACTION_RE.fullmatch(header):
+        return header
+    found = _VISIBLE_IX.findall(task_text)
+    return found[-1] if found else ""
 
 
 def mint_handoff_id() -> str:
@@ -239,6 +264,8 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="Task-correlation ids and trailers.")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("mint", help="print a new interaction id")
+    k = sub.add_parser("ask-id", help="print the interaction id a task's ask carried, if any")
+    k.add_argument("--task-file", required=True)
     t = sub.add_parser("trailers", help="print git trailers for a commit or PR body")
     t.add_argument("--task")
     t.add_argument("--run")
@@ -249,6 +276,16 @@ def main(argv=None) -> int:
     a = ap.parse_args(argv)
     if a.cmd == "mint":
         print(mint_interaction_id())
+        return 0
+    if a.cmd == "ask-id":
+        try:
+            text = Path(a.task_file).read_text(encoding="utf-8", errors="replace")
+        except OSError as e:
+            print(f"correlation_log: {e}", file=sys.stderr)
+            return 2
+        found = ask_interaction_id(text)
+        if found:
+            print(found)
         return 0
     try:
         stand = configured_stand() if a.stand or a.opener else None

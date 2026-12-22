@@ -296,7 +296,7 @@ class Interactions(unittest.TestCase):
         self.led = Path(self.tmp.name) / "review-asks.jsonl"
         self.sent = []
 
-    def _run(self, argv):
+    def _run(self, argv, roster=None):
         members = json.dumps({"ok": True, "members": [{"user_id": "@sutando-rui:x"}, {"user_id": "@mark-stand:x"}]})
 
         def fake_run(cmd, *a, **k):
@@ -304,7 +304,7 @@ class Interactions(unittest.TestCase):
                 self.sent.append(cmd)
             out = members if "members" in cmd else json.dumps({"ok": True, "event_id": "$ev"})
             return type("R", (), {"stdout": out, "stderr": "", "returncode": 0})()
-        with patch.object(self.mod, "load_roster", return_value=self.GOOD), \
+        with patch.object(self.mod, "load_roster", return_value=roster or self.GOOD), \
              patch.object(self.mod, "ledger_path", return_value=self.led), \
              patch.object(self.mod.subprocess, "run", side_effect=fake_run), \
              patch("sys.argv", ["notify_reviewers.py"] + argv):
@@ -376,6 +376,65 @@ class Interactions(unittest.TestCase):
             self.assertEqual(self.mod.record_interactions("https://github.com/o/r/pull/7",
                                                           {"stand": "@s:x"}, "ix_0123456789ab", "", ""), 0)
         self.assertTrue(all("Interaction-Id" not in cmd[4] for cmd in self.sent))
+
+    def _hidden_roster(self, first, second=None):
+        roster = {k: dict(v) for k, v in self.GOOD.items()}
+        one, two = list(roster)
+        roster[one]["reads_hidden_interaction"] = first
+        if second is not None:
+            roster[two]["reads_hidden_interaction"] = second
+        return roster
+
+    def _names(self):
+        return ",".join(self.GOOD)
+
+    def _by_stand(self):
+        return {cmd[3]: cmd for cmd in self.sent}
+
+    def test_an_entry_that_opts_in_gets_the_id_hidden_and_no_visible_line(self):
+        self.assertEqual(self._run(["--reviewers", self._names(), "--send", "--task", "task-abc123", "--message",
+                                    "review https://github.com/o/r/pull/7"],
+                                   roster=self._hidden_roster(True)), 0)
+        sent = self._by_stand()
+        one, two = (v["stand"] for v in self.GOOD.values())
+        opted, other = sent[one], sent[two]
+        self.assertNotIn("Interaction-Id", opted[4])
+        flag = opted.index("--extra-content")
+        hidden = json.loads(opted[flag + 1])
+        self.assertEqual(list(hidden), ["space.ag2.interaction"])
+        self.assertEqual(list(hidden["space.ag2.interaction"]), ["id"])
+        recs = {r["counterpart"]: r["interaction_id"] for r in self._records()}
+        self.assertEqual(hidden["space.ag2.interaction"]["id"], recs[one])
+        self.assertRegex(other[4], r"Interaction-Id: ix_[0-9a-f]{12}$")
+        self.assertNotIn("--extra-content", other, "no opt-in, nothing hidden")
+
+    def test_only_a_real_true_opts_in(self):
+        for value in (False, None, "true", "yes", 1, [True], {}):
+            self.sent = []
+            self.assertEqual(self._run(["--reviewers", self._names(), "--send", "--message",
+                                        "review https://github.com/o/r/pull/7"],
+                                       roster=self._hidden_roster(value)), 0)
+            for cmd in self.sent:
+                self.assertRegex(cmd[4], r"Interaction-Id: ix_[0-9a-f]{12}$", repr(value))
+                self.assertNotIn("--extra-content", cmd, repr(value))
+
+    def test_with_no_opt_in_the_ask_is_what_it_was(self):
+        self.assertEqual(self._run(["--reviewers", self._names(), "--send", "--message",
+                                    "review https://github.com/o/r/pull/7"]), 0)
+        for cmd in self.sent:
+            self.assertRegex(cmd[4], r"Interaction-Id: ix_[0-9a-f]{12}$")
+            self.assertNotIn("--extra-content", cmd)
+
+    def test_a_notice_is_never_hidden_tagged(self):
+        self.assertEqual(self._run(["--reviewers", self._names(), "--send", "--kind", "notice", "--message",
+                                    "fyi https://github.com/o/r/pull/7"],
+                                   roster=self._hidden_roster(True, True)), 0)
+        self.assertTrue(all("--extra-content" not in cmd and "Interaction-Id" not in cmd[4] for cmd in self.sent))
+
+    def test_the_helper_builds_one_key_with_one_field(self):
+        args = self.mod.interaction_extra_args("ix_0123456789ab")
+        self.assertEqual(args[0], "--extra-content")
+        self.assertEqual(json.loads(args[1]), {"space.ag2.interaction": {"id": "ix_0123456789ab"}})
 
     def test_the_import_falls_back_to_none(self):
         with patch.dict(sys.modules, {"correlation_log": None}):

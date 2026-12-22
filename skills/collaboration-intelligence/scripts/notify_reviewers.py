@@ -33,6 +33,9 @@ Fallback: <workspace>/hosts/<host-label>/data/collaboration-intelligence/reviewe
            "room": "!triage:ag2.space", "allowlisted": true, "gh": "john-the-dev"}}
 `allowlisted` is evidence, not hope: true (a mention has triggered this
 Stand), false (it bounced), null/absent (never observed — send, then record).
+`reads_hidden_interaction: true` says that Stand's engine reads the id from the room event's
+`space.ag2.interaction` key: the ask then carries the id there and no visible `Interaction-Id:`
+line. Absent or anything but true keeps the visible line.
 
 In a pool worker's session whose worker has its own enabled agent, the ask is
 posted as that agent, in a room it and the reviewer's agent are both members of
@@ -234,7 +237,8 @@ def resolve(names: "list[str]", roster: dict) -> "tuple[list[dict], int]":
             continue
         covered[("actor", actor)] = covered[("stand", stand)] = name
         out.append({"name": name, "stand": stand, "room": room,
-                    "human": entry.get("human")})
+                    "human": entry.get("human"),
+                    "hidden_ix": entry.get("reads_hidden_interaction") is True})
     return out, worst
 
 
@@ -764,6 +768,11 @@ def with_interaction_id(message: str, interaction_id: str) -> str:
     return f"{message}\n\nInteraction-Id: {interaction_id}"
 
 
+def interaction_extra_args(interaction_id: str) -> "list[str]":
+    """`room_ops mention` flags that put the id on the event as `space.ag2.interaction`; pairing only."""
+    return ["--extra-content", json.dumps({"space.ag2.interaction": {"id": interaction_id}})]
+
+
 def record_interactions(message: str, target: dict, interaction_id: str, task_id: str, event_id: str,
                         refs=None) -> int:
     """One correlation record per PR the ask names; the count written."""
@@ -1175,8 +1184,12 @@ def main() -> int:
         log = _correlation()
         ix = log.mint_interaction_id() if a.kind == "ask" and log is not None else ""
         argv = command_for(t, a.message)
-        if ix:
+        if ix and t.get("hidden_ix"):
+            # Only an entry that says its engine reads the key; every other keeps the visible line.
+            argv += interaction_extra_args(ix)
+        elif ix:
             argv[4] = with_interaction_id(argv[4], ix)
+        if ix:
             if not a.task:
                 print("note: no --task, so this ask's interaction record names no task.", file=sys.stderr)
         if not a.send:

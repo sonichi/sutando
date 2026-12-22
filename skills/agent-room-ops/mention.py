@@ -28,6 +28,7 @@ import os
 from _gateway import gate_allows, load_gate, gateway, http_json, degrade_reason, HTTPError, URLError
 from resolve import resolve_user, match_member, resolve_in_room, slug_handle, is_ambiguous
 import receipt as _receipt
+from say import extra_content_problem
 from relations import RelationError, relation_fields
 
 
@@ -140,9 +141,12 @@ def _resolve_from_room(handle: str, room_id: str, agent_mxid: str | None,
 
 def mention(handle: str, message: str, room_id: str, agent_mxid: str | None = None,
             *, gate=None, agents: list | None = None,
-            reply_to: str | None = None, thread_root: str | None = None) -> dict:
+            reply_to: str | None = None, thread_root: str | None = None,
+            extra_content: dict | None = None) -> dict:
     """Resolve `handle` → mxid and post a triggering @-mention into `room_id`
     (inside the thread rooted at `thread_root` when given).
+
+    `extra_content` rides on the event as `say`'s does (space.ag2.* keys, checked the same way).
 
     Returns {ok, room_id, mxid, event_id, candidates, reason, resolved_by}. On
     an ambiguous handle it does NOT post — it returns ok:false + the candidate
@@ -153,6 +157,11 @@ def mention(handle: str, message: str, room_id: str, agent_mxid: str | None = No
         return _result(False, room_id=room_id, reason="room_id required", posted=False)
     if not handle:
         return _result(False, room_id=room_id, reason="handle required", posted=False)
+
+    if extra_content is not None:
+        problem = extra_content_problem(extra_content)
+        if problem:
+            return _result(False, room_id=room_id, reason=problem, posted=False)
 
     # Validated before resolve/gate/network for the same reason as in `say`: a
     # mention citing the wrong event is worse than one that is refused.
@@ -212,7 +221,8 @@ def mention(handle: str, message: str, room_id: str, agent_mxid: str | None = No
                **({"style": _style} if _style in _styles else {}),
                **({"attention": True} if _attn else {})}
               if worker else None)
-        stamp = {"extra_content": {"space.ag2.worker": _w}} if _w else {}
+        _extra = {**({"space.ag2.worker": _w} if _w else {}), **(extra_content or {})}
+        stamp = {"extra_content": _extra} if _extra else {}
         _status, parsed = http_json(
             "POST", f"{base}/v1/room", headers,
             {"op": "message", "room_id": room_id, "body": body, "mentions": [mxid], **rel, **stamp},

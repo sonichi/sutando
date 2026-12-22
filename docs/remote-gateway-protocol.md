@@ -191,6 +191,12 @@ An `agent_setup.linked` trigger may carry an `"agent_setup"` object (`agent_id`,
 passed the same way, as one compact JSON `agent_setup:` header above the body, only when
 `agent_id` is a non-empty string, else dropped whole.
 
+A message may carry `{"id": "ix_<12 hex>"}` under `space.ag2.interaction`, which the relay forwards
+on the task as `ask_interaction` (not `interaction_id`, which a card click uses). The bridge writes
+it as one `ask_interaction: ix_...` header above the body only when `id` matches that form, else
+drops it. It only pairs an answer with the ask it answers: anyone in a room can write one, so it is
+never sender identity, access tier or approval.
+
 **`replaces_event_id` (an edited message).** When a sender edits a message whose
 task this agent already took, the broker serves the edit as a second task: its
 own id, the edited text, `source_message_id` still the original message, and
