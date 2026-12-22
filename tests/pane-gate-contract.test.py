@@ -274,6 +274,52 @@ class CodexSingleLineComposer(unittest.TestCase):
         self.assertEqual(pg.composer_text(f"› {text}\n{self.FOOTER}\n", pg.CODEX), text)
 
 
+class CodexBoxedComposer(unittest.TestCase):
+    """Codex 0.179 draws its composer between two rules, with the model footer and a hint row
+    under the lower one. Rows are the CLI's own, with the path shortened."""
+    PROMPT = "Reply exactly READY. Do not use tools."
+    RULE = "\x1b[38;5;244m" + "─" * 80
+    FOOTER = "\x1b[39m  \x1b[38;5;223mGPT-6.3-Astra default\x1b[39m · \x1b[38;5;151m/tmp/wd\x1b[39m"
+    WARNING = "\x1b[39m" + " " * 55 + "⚠ \x1b[38;5;179m1 warning\x1b[39m · \x1b[1mf2\x1b[0m to view"
+    HINTS = "  \x1b[1m←\x1b[0m for agents · \x1b[1m?\x1b[0m for shortcuts"
+
+    def pane(self, *body, below=(FOOTER, WARNING), top=RULE):
+        return "\n".join(["• Done.", "", top, "\x1b[1m\x1b[39m›\x1b[0m " + body[0], *body[1:],
+                          self.RULE, *below]) + "\n\n"
+
+    def test_an_empty_box_is_empty(self):
+        for below in ((self.FOOTER, self.HINTS), (self.FOOTER, self.WARNING), (self.FOOTER,)):
+            with self.subTest(below=below):
+                pane = self.pane("\x1b[2mAsk Codex to do anything\x1b[0m", below=below)
+                self.assertEqual(pg.composer_text(pane, pg.CODEX), "")
+                self.assertEqual(state(pane, "codex"), "idle-ready")
+
+    def test_a_typed_line_is_read_exactly(self):
+        for below in ((self.FOOTER, self.WARNING), (self.FOOTER,),
+                      (self.FOOTER.replace("/tmp/wd", "/tmp/"), "  \x1b[38;5;151mwd\x1b[39m")):
+            for text in (self.PROMPT, "/startup", "half typed"):
+                with self.subTest(text=text, below=below):
+                    self.assertEqual(pg.composer_text(self.pane(text, below=below), pg.CODEX), text)
+
+    def test_a_draft_of_more_than_one_row_is_never_its_first_row(self):
+        for rows in (("  my own words",), ("  " + "─" * 20, "  my own words"),
+                     ("  " + "─" * 77, "  ───", "  my own words"), ("",), ("", "")):
+            with self.subTest(rows=rows):
+                pane = self.pane("/startup", *rows)
+                self.assertIsNone(pg.composer_text(pane, pg.CODEX))
+                self.assertIsNone(pg.automation_leftover(pane, pg.CODEX))
+
+    def test_a_box_that_is_cut_or_has_something_else_under_it_is_not_read(self):
+        cases = {"no rule above": self.pane(self.PROMPT, top="  text"),
+                 "no lower rule": f"{self.RULE}\n› {self.PROMPT}\n",
+                 "no footer": self.pane(self.PROMPT, below=()),
+                 "another row first": self.pane(self.PROMPT, below=("  Trust this folder?", self.FOOTER)),
+                 "a third row": self.pane(self.PROMPT, below=(self.FOOTER, self.WARNING, "  more"))}
+        for name, pane in cases.items():
+            with self.subTest(name):
+                self.assertIsNone(pg.composer_text(pane, pg.CODEX))
+
+
 class CodexClassification(unittest.TestCase):
     def test_model_footer_without_a_composer_is_not_permission_to_type(self):
         self.assertEqual(pg.classify_pane(CODEX_157_FOOTER, pg.CODEX).state, "unknown")

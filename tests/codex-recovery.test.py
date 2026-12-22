@@ -62,6 +62,17 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual([call.args[-1] for call in self.send.call_args_list],
                          [recovery.BOOTSTRAP_PROMPT, "C-m"])
 
+    def test_a_probe_in_the_boxed_composer_is_submitted(self):
+        rule = "\x1b[38;5;244m" + "─" * 80
+        below = ("\n" + rule + "\n\x1b[39m  \x1b[38;5;223mgpt-test default\x1b[39m · /tmp/test"
+                 "\n" + " " * 55 + "⚠ \x1b[38;5;179m1 warning\x1b[39m · \x1b[1mf2\x1b[0m to view\n")
+        glyph = rule + "\n\x1b[1m\x1b[39m›\x1b[0m "
+        self.capture.side_effect = [glyph + "\x1b[2mAsk Codex to do anything\x1b[0m" + below,
+                                   glyph + recovery.BOOTSTRAP_PROMPT + below]
+        self.assertTrue(self.attempt())
+        self.assertEqual([call.args[-1] for call in self.send.call_args_list],
+                         [recovery.BOOTSTRAP_PROMPT, "C-m"])
+
     def test_ambiguous_or_extra_composer_input_spends_claim_without_enter(self):
         prompt = recovery.BOOTSTRAP_PROMPT
         footer = "  \x1b[38;5;223mgpt-test default\x1b[39m · /tmp/test…  ⚠ 2 warnings · f2 to view"

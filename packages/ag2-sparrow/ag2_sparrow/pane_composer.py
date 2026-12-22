@@ -154,6 +154,25 @@ COMPOSER_PLACEHOLDER = re.compile(
 TIP_ROW = re.compile(r"Tip:\s")
 
 
+# Codex's box rule runs from column 0; a rule typed in the box is indented under the glyph.
+_BOX_RULE = re.compile(r"^─+$")
+#: Rows Codex draws under its box: the model footer, then its hint row or the footer's wrapped tail.
+_BOX_FOOTER_ROWS = 2
+
+
+def _boxed_rows(rows, start: int, adapter) -> Optional[list]:
+    """The input rows of the box the prompt row `start` opens, between its two equal rules and
+    over the idle footer; None when the prompt row is not in such a box."""
+    plain = [_SGR.sub("", row).rstrip() for row in rows]
+    if start == 0 or not _BOX_RULE.match(plain[start - 1]):
+        return None
+    end = next((i for i in range(start + 1, len(plain)) if plain[i] == plain[start - 1]), None)
+    below = [row for row in plain[end + 1:] if row] if end is not None else []
+    if not below or len(below) > _BOX_FOOTER_ROWS or not adapter.idle_ready.search(below[0]):
+        return None
+    return rows[start:end]
+
+
 def composer_text(capture: str, adapter=CLAUDE_COMPOSER) -> Optional[str]:
     """The composer's full typed content, dewrapped, or None with no <glyph> line
     at all; "" for an empty composer. The ONE parser for task-notifier.sh's
@@ -173,13 +192,16 @@ def composer_text(capture: str, adapter=CLAUDE_COMPOSER) -> Optional[str]:
         rows = capture.split("\n")
         start = next((i for i in range(len(rows) - 1, -1, -1)
                       if _prompt_glyph(rows[i], adapter, allow_indent=False) is not None), None)
-        footer = next((i for i in range(len(rows) - 1, -1, -1) if rows[i].strip()), None)
-        if (start is None or footer is None or footer <= start
-                or not adapter.idle_ready.search(_SGR.sub("", rows[footer]))):
+        if start is None:
             return None
-        block = rows[start:footer]
-        if len(block) > 1 and block[-1] == "":
-            block.pop()
+        block = _boxed_rows(rows, start, adapter)
+        if block is None:
+            footer = next((i for i in range(len(rows) - 1, -1, -1) if rows[i].strip()), start)
+            if footer <= start or not adapter.idle_ready.search(_SGR.sub("", rows[footer])):
+                return None
+            block = rows[start:footer]
+            if len(block) > 1 and block[-1] == "":
+                block.pop()
         if len(block) != 1:
             return None
         glyph = _prompt_glyph(block[0], adapter)
