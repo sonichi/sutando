@@ -7,9 +7,10 @@ in a fixture that has every discovered path, the real selector, sharder, cost ta
 list, and a stub lane runner that records the file list and worker count it is handed.
 Whatever the workflow does to pick a leg's files — selector, sharder, or anything that
 replaces them — is what gets measured. It must hold that every discovered suite runs in
-exactly one leg, the listed load-sensitive suites in the second-to-last leg (heaviest first, two
-workers) except those tagged `serial`, which run alone in the last, and the shared legs none of them; and a list with a stale or duplicate entry must stop every
-leg with the selector's exit 3, so a leg that reads the list without the selector fails.
+exactly one leg, the listed load-sensitive suites in the load legs (heaviest first, two workers)
+except those tagged `serial`, which run alone in the last, and the shared legs none of them; and a
+list with a stale or duplicate entry must stop every leg with the selector's exit 3, so a leg that
+reads the list without the selector fails.
 
 Run: python3 tests/python-ci-legs-partition.test.py
 """
@@ -155,13 +156,13 @@ def main() -> int:
             fails.append(f"leg {s_} is not ordered heaviest first")
     if sorted(leg7) != sorted(serial):
         fails.append(f"leg {SERIAL_LEG} runs {leg7}, not exactly the `serial` suites {serial}")
-    # The step's rule: shared legs take the host's core count, the load leg two, the serial leg one. Checked
+    # The step's rule: shared legs take half again the host's core count, load legs two, the serial leg one. Checked
     # on a 2-core and an 8-core host so a valid 2-core value is never read as hardcoding.
     for nproc in (2, 8):
         got = legs if nproc == 8 else run_legs(fx, real, nproc)
         shared = {s: got[s][2] for s in SHARED_LEGS}
-        if set(shared.values()) != {str(nproc)}:
-            fails.append(f"on a {nproc}-core host legs 1-{SHARED_LEGS[-1]} run with {sorted(set(shared.values()))} workers, not {nproc}")
+        if set(shared.values()) != {str(nproc * 3 // 2)}:
+            fails.append(f"on a {nproc}-core host legs 1-{SHARED_LEGS[-1]} run with {sorted(set(shared.values()))} workers, not {nproc * 3 // 2}")
         for s_ in LOAD_RANGE:
             if got[s_][2] != "2":
                 fails.append(f"on a {nproc}-core host leg {s_} runs with {got[s_][2]} workers, not 2")

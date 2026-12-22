@@ -212,14 +212,27 @@ fi
 python3 -m coverage combine --quiet
 fi
 
-# One data file, three independent readers, run side by side. The XML is what
-# diff-cover gates on (a failure is fatal); the JSON is advisory; the report is informational.
+# diff-cover and the unmeasured check only read the changed files, so the XML and JSON hold just those;
+# the whole tree is parsed once, for the informational report. A glob character in a name needs the full ones.
+changed="$({ git -c core.quotePath=false diff --name-only --diff-filter=d "$BASE...HEAD" -- '*.py'
+             git -c core.quotePath=false diff --name-only --diff-filter=d --merge-base "$BASE" -- '*.py'; } | sort -u)"
+only=()
+case "${changed:=no-python-file-changed}" in *[][*?,\"]*) ;; *) only=(--include="${changed//$'\n'/,}") ;; esac
+# report_changed <empty-report> <coverage args...>: "No data" means no changed file was measured, which is
+# an empty report, not a failure; every other error is one.
+report_changed() {
+    local empty="$1" out rc=0; shift
+    out="$(python3 -m coverage "$@" ${only[@]+"${only[@]}"} 2>&1)" || rc=$?
+    [ -z "$out" ] || printf '%s\n' "$out" >&2
+    [ "$rc" -ne 0 ] || return 0
+    case "$out" in *"No data to report"*) printf '%s\n' "$empty" > "coverage.$1" ;; *) return "$rc" ;; esac
+}
 if [ ! -f coverage.xml ]; then
-    python3 -m coverage xml --quiet & xml_pid=$!
+    report_changed '<?xml version="1.0" ?><coverage><sources/><packages/></coverage>' xml --quiet & xml_pid=$!
 else
     xml_pid=""
 fi
-python3 -m coverage json --quiet -o coverage.json & json_pid=$!
+report_changed '{"files": {}}' json --quiet -o coverage.json & json_pid=$!
 python3 -m coverage report --skip-covered --sort=cover > coverage-report.txt || true
 if [ -n "$xml_pid" ]; then wait "$xml_pid"; fi
 json_rc=0

@@ -238,7 +238,9 @@
 95 tests/codex-app-server-core-launcher.test.py
 20 tests/codex-app-server-seat.test.py
 2 tests/codex-app-server-setting.test.py
-213 tests/codex-core-launcher.test.py
+71 tests/codex-core-launcher-part2.test.py
+71 tests/codex-core-launcher-part3.test.py
+71 tests/codex-core-launcher.test.py
 1 tests/codex-core-mcp-snippet.test.py
 0 tests/codex-core-model.test.py
 3 tests/codex-home.test.py
@@ -776,7 +778,8 @@
 0 tests/heartbeat-freshness-bounds.test.py
 11 tests/heartbeat-pid-read-race.test.py
 119 tests/hermetic-env-sentinels-hatch-adapter.test.py
-169 tests/hermetic-env-sentinels.test.py
+88 tests/hermetic-env-sentinels-stopped-patches.test.py
+87 tests/hermetic-env-sentinels.test.py
 59 tests/hermetic-env-structural.test.py
 1 tests/hermetic-workspace-guard.test.py
 0 tests/hitl-archive-lanes.test.py
