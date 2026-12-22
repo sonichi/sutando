@@ -35,6 +35,7 @@ from hitl.replies import REPLY_FIELD, HitlReplyHandler
 from hitl.schema import STATUS_PENDING
 
 PICKER = (REPO / "tests" / "fixtures" / "pane-claude-model-picker.txt").read_text()
+PICKER_354 = (REPO / "tests" / "fixtures" / "pane-claude-model-picker-2.1.354.txt").read_text()
 MENU = (REPO / "tests" / "fixtures" / "core_recovery" / "seat-rate-limit-options.txt").read_text().rstrip("\n")
 CODEX_PICKER = ("  Select Model and Effort\n  1. gpt-6-sol  Frontier\n› 4. gpt-5.5 (current)  Proven model\n\n"
                 "  GPT-6-Sol ultra · ~/x")
@@ -52,6 +53,16 @@ class Parse(unittest.TestCase):
             ("sonnet-5-1m-context", "Sonnet 5 (1M context)", "claude-sonnet-5[1m]"),
             ("fable-5-1", "Fable 5.1", "claude-fable-5-1"),
             ("haiku", "Haiku 4.5", "claude-haiku-4-5")])
+
+    def test_the_picker_with_a_lowercase_footer_is_read_too(self):
+        self.assertIn("esc to cancel", PICKER_354)
+        rows = RM.parse_picker(PICKER_354, "claude")
+        self.assertEqual([(r["label"], r["arg"]) for r in rows], [
+            ("Default (Sonnet 5.6)", "default"),
+            ("Sonnet 5.6", "claude-sonnet-5-6"),
+            ("Fable 5.2", "claude-fable-5-2"),
+            ("Opus 5.6", "claude-opus-5-6"),
+            ("Haiku 5.5", "claude-haiku-5-5")])
 
     def test_the_codex_picker_rows_carry_the_current_mark(self):
         rows = RM.parse_picker(CODEX_PICKER, "codex")
@@ -99,6 +110,14 @@ class Probe(unittest.TestCase):
         self.assertEqual(len(RM.entries(self.ws, "claude")), 5)
         self.assertEqual(self.step(LIMIT), "")
         self.assertEqual(len(self.sent), 2, "one read per request")
+
+    def test_a_lowercase_footer_picker_it_opened_is_its_own_and_closed(self):
+        RM.request_probe(self.ws, CORE)
+        self.assertEqual(self.step(LIMIT), "probing")
+        self.assertEqual(self.step(PICKER_354), "ours")
+        self.assertEqual(self.sent, [("/model", "Enter"), "Escape"])
+        self.assertEqual(len(RM.entries(self.ws, "claude")), 5)
+        self.assertFalse(RM._probe_path(self.ws, CORE).exists())
 
     def test_a_picker_someone_else_opened_is_read_and_left_alone(self):
         self.assertEqual(self.step(PICKER), "read")

@@ -2417,6 +2417,14 @@ class TestUsageLimitContinuingShortly(unittest.TestCase):
                 self.assertEqual(classify(pane)[0], "usage-limit")
                 self.assertEqual(compose_state(pane, "idle", True)[1], "awaiting user: usage-limit")
 
+    def test_a_lowercase_cancel_hint_reads_the_same(self):
+        for name, pane in dict(self.ROW_ONLY, full=self.FULL).items():
+            with self.subTest(name):
+                pane = pane.replace("Esc to cancel", "esc to cancel")
+                self.assertEqual(classify(pane)[0], "usage-limit")
+                self.assertEqual(compose_state(pane, "idle", True)[:2],
+                                 ("blocked-human", "awaiting user: usage-limit"))
+
     def test_the_footer_under_a_session_limit_stays_that_screen(self):
         pane = "  You've hit your session limit · resets 3pm\n  Continuing shortly · Esc to cancel\n"
         self.assertEqual(classify(pane)[0], "session-limit")
