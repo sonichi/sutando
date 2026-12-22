@@ -29,6 +29,13 @@ marker (`[no-send]`, `[REPLIED]`, `[deduped:]`), and it has not exactly one vali
 - `owner-ask: link` one link, nothing to type; the agent detects completion itself
 - `owner-ask: none-possible <reason>` neither works; the reason is logged, not refused
 
+A proactive result (`proactive-*.txt`) that an agent publishes through `src/result_publish.py` is gated
+the same way when it is addressed to the owner: no `.to-<channel>` tag, not `proactive-about-<task>`,
+and no `[channel:]` or `[thread:]` line. The manifest asks for these with `"result_gate_results":
+["task", "proactive"]`; a gate that does not list `proactive` never sees one. A script that publishes a
+machine-written notice through the CLI passes `--machine-notice`, which skips proactive gates; scripts
+that write the file directly never reach a gate.
+
 A malformed or repeated `owner-ask:` line is refused. Valid lines are removed from every task's
 published body, gated or not. Room replies to other people and agents are never gated.
 
@@ -39,5 +46,6 @@ kinds). Install with `bash skills/install.sh`; the engine finds the declaration 
 
 ## Limits
 
-Only task results load a gate, so a proactive result is not checked. A missing task file or
-unreadable header publishes unchanged.
+Not covered: a message to the owner in a shared room, and a proactive result that names a destination,
+a task or a thread. The gate checks that the author decided, not that the decision is true. A missing
+task file or unreadable header publishes unchanged.

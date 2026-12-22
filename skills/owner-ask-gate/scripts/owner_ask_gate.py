@@ -2,9 +2,9 @@
 """The owner-ask gate: a result for the owner's DM must declare how it asks the owner for anything.
 
 Declared as this skill's `result_gate` (skills/MANIFEST.md); `src/result_publish.py` runs
-`check(path, text)` before publishing. It decides on structured signals only (the task's attested
-`access_tier` and `channel_kind`, no skip marker) and on one protocol line the author writes:
-`owner-ask: none | card <question_id> | link | none-possible <reason>`. It never reads the
+`check(path, text)` before publishing. It decides on structured signals only (a task's attested
+`access_tier` and `channel_kind`, or a proactive file's name and markers; no skip marker) and on
+one protocol line the author writes: `owner-ask: none | card <question_id> | link | none-possible <reason>`. It never reads the
 body's prose. Valid lines are removed from every task's published body, gated or not.
 """
 from __future__ import annotations
@@ -77,6 +77,16 @@ def _skipped(text: str) -> bool:
     return any(a.kind == "skip" for a in result_markers.parse_markers(text).actions)
 
 
+def _proactive_to_owner(name: str, text: str) -> bool:
+    """True for a proactive result with no destination tag, task, redirect or thread: the owner's DM."""
+    import proactive_routing as routing  # noqa: PLC0415
+    import result_markers  # noqa: PLC0415
+    if routing.about_task(name) or routing.proactive_destination(name):
+        return False
+    return not any(a.kind in ("redirect", "thread", "thread-invalid", "thread-foreign")
+                   for a in result_markers.parse_markers(text).actions)
+
+
 def check(path, text: str, workspace: Optional[Path] = None) -> Tuple[str, str]:
     """(refusal or "", the body to publish)."""
     path = Path(path)
@@ -84,9 +94,14 @@ def check(path, text: str, workspace: Optional[Path] = None) -> Tuple[str, str]:
     try:
         if _config("OWNER_ASK_GATE").lower() in ("off", "0", "false", "no") or _skipped(text):
             return "", stripped
-        task_id, headers = _task_headers(path, _workspace(workspace))
-        if headers is None or not _owner_dm(headers):
-            return "", stripped
+        if path.name.startswith("proactive-"):
+            task_id = path.stem
+            if not _proactive_to_owner(path.name, text):
+                return "", stripped
+        else:
+            task_id, headers = _task_headers(path, _workspace(workspace))
+            if headers is None or not _owner_dm(headers):
+                return "", stripped
         accepted = set(_config("OWNER_ASK_ACCEPTED").split())
     except Exception as exc:  # noqa: BLE001 — an unreadable task must not hold a result
         _note(f"task unreadable ({type(exc).__name__}: {exc}); not checked")
