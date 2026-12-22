@@ -1,6 +1,6 @@
 ---
 name: terminal-view
-description: Background worker that lets an agent's owner watch that agent's terminal from the web, a phone or another computer. Read-only, one tmux session per agent, dialled out through the agent's own relay. Off by default (TERMINAL_VIEW_ENABLED). Not slash-invoked.
+description: Background worker that lets an agent's owner watch that agent's terminal from the web, a phone or another computer. Watch-only unless typing is switched on too (TERMINAL_VIEW_TYPING); one tmux session per agent, dialled out through the agent's own relay. Off by default (TERMINAL_VIEW_ENABLED). Not slash-invoked.
 ---
 
 # terminal-view
@@ -11,8 +11,19 @@ attaches a read-only tmux client and sends what it draws.
 
 ## What it does and does not do
 
-- **Watch only.** Nothing received from the relay is ever written to a terminal. The only requests
-  it acts on are "open a view" and "close a view".
+- **Watch only, unless you allow typing.** With `TERMINAL_VIEW_TYPING` off, nothing received from the
+  relay is ever written to a terminal.
+- **Typing is one person's turn at a time.** With it on, the agent's owner can take the keyboard from a
+  view. They can send printable text and named keys (Enter, Escape, Tab, arrows, Ctrl with a letter
+  except D and Z). Line breaks, other control characters and tmux's own shortcuts are refused. The
+  newest view to take the keyboard has it.
+- **Automated typing waits meanwhile.** Every automated send to that pane reports "busy" until the turn
+  ends. The turn ends when the person gives it back, closes the view or loses the connection, after 5
+  minutes without a key, or within 10 seconds of the setting being turned off. If this worker dies, the
+  turn lapses within 30 seconds.
+- **Typing is as strong as sitting at the terminal.** Whoever owns the agent's account can run anything
+  the program in that session can run. What they type passes through the relay's servers like the screen
+  does, so keep passwords out of it.
 - **Only the sessions you name.** `TERMINAL_VIEW_SESSIONS` maps a tmux session to the credential of
   the agent it belongs to. The relay shows that session to that agent's owner and nobody else.
 - **It never changes the window's size.** The client takes the window's own size and follows it.
@@ -30,6 +41,7 @@ Set these where the host keeps its environment (CLI > env > host `.env` > manife
 | `TERMINAL_VIEW_ENABLED` | `1` |
 | `TERMINAL_VIEW_SOCKET` | the tmux server's socket path |
 | `TERMINAL_VIEW_SESSIONS` | JSON, `{"<tmux session>": "<path of that agent's token file>"}` |
+| `TERMINAL_VIEW_TYPING` | `1` to let the owner type as well as watch; off by default |
 
 In a host `.env`, put the JSON in single quotes: `TERMINAL_VIEW_SESSIONS='{"my-session": "/path/token"}'`.
 
@@ -42,4 +54,5 @@ Every setting but the interpreter is re-read every 30 seconds, so turning it off
 ## Files
 
 - `scripts/terminal_view.py`: the worker. `src/terminal_session.py` owns every tmux command it runs.
-- `tests/terminal-view.test.py`: a real throwaway tmux server and an in-memory relay connection.
+- `src/pane_typist.py`: a person's turn at the keyboard. `src/tmux_pane_keys.py` makes automated sends wait for it.
+- `tests/terminal-view.test.py`, `tests/pane-typist.test.py`: a real throwaway tmux server and an in-memory relay connection.

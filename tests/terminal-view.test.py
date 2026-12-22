@@ -286,6 +286,183 @@ class Views(unittest.IsolatedAsyncioTestCase):
         await self.credential_change(lambda path: os.chmod(path, 0o644))
 
 
+@unittest.skipUnless(HAVE_TMUX, "tmux is not installed")
+class TypingViews(unittest.IsolatedAsyncioTestCase):
+    """Whose turn it is among the views, with typing allowed unless a test says otherwise."""
+
+    asyncSetUp, tmux, stop = Views.asyncSetUp, Views.tmux, Views.stop
+
+    async def allowed(self, on=True, **limits):
+        for name, value in (("typing_allowed", lambda: self.on), *limits.items()):
+            patch = unittest.mock.patch.object(tv, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.on = on
+        self.relay.ask("open")
+        self.relay.ask("open", B)
+        await self.relay.until(lambda: self.relay.output.get(A) and self.relay.output.get(B))
+
+    def type(self, do, value=None, view=A):
+        frame = {"type": "typing", "view": view, "do": do}
+        self.relay.asked.put_nowait(json.dumps(frame if value is None else {**frame, "v": value}))
+
+    def states(self, view=A):
+        return [(f["state"], f.get("why")) for f in self.relay.frames if f["type"] == "typing" and f["view"] == view]
+
+    async def told(self, view, *states):
+        await self.relay.until(lambda: len(self.states(view)) >= len(states))
+        self.assertEqual(self.states(view), list(states))
+
+    async def shown(self, text):
+        await self.relay.until(lambda: text in self.relay.output[A])
+
+    def lease(self):
+        return self.tmux("show-options", "-pqv", "-t", "=agent:", "@sutando_typist")
+
+    async def lapsed(self):
+        for _ in range(100):
+            if not self.lease():
+                return
+            await asyncio.sleep(0.05)
+        self.fail("the lease was left behind")
+
+    def ready(self, view):
+        return next(f for f in self.relay.frames if f["type"] == "ready" and f["view"] == view)
+
+    async def test_ready_offers_typing_only_when_allowed(self):
+        await self.allowed()
+        self.assertEqual(self.ready(A), {"type": "ready", "view": A, "typing": True})
+
+    async def test_a_turn(self):
+        await self.allowed()
+        self.type("take")
+        self.type("text", "typed; #{pane_id}")
+        self.type("key", "Enter")
+        await self.shown(b"typed; #{pane_id}")
+        self.assertEqual(self.relay.frames[-1].get("idle_s"), int(tv.IDLE_S))
+        self.type("release")
+        await self.told(A, ("on", None), ("off", "released"))
+        self.assertEqual(self.lease(), "")
+        self.type("text", "too-late")
+        self.type("take", view=B)
+        await self.told(B, ("on", None))
+        self.assertNotIn("too-late", self.session.read())
+
+    async def test_a_view_without_the_turn_types_nothing(self):
+        await self.allowed()
+        self.type("take")
+        self.type("text", "from-b", view=B)
+        self.type("release", view=B)
+        self.type("text", "from-c", view="c" * 32)
+        self.type("take", view="c" * 32)
+        self.type("text", "from-a")
+        await self.shown(b"from-a")
+        self.assertNotIn("from-b", self.session.read())
+        self.assertNotIn("from-c", self.session.read())
+        self.assertEqual((self.states(), self.states(B)), ([("on", None)], []))
+
+    async def test_the_other_view_takes_over(self):
+        await self.allowed()
+        self.type("take")
+        self.type("take", view=B)
+        await self.told(A, ("on", None), ("off", "taken"))
+        self.type("text", "from-a")
+        self.type("text", "from-b", view=B)
+        await self.shown(b"from-b")
+        self.assertNotIn("from-a", self.session.read())
+        self.type("take", view=B)
+        await self.told(B, ("on", None), ("on", None))
+
+    async def test_refused_input_keeps_the_turn(self):
+        await self.allowed()
+        self.type("take")
+        for do, value in (("text", "two\rlines"), ("text", 7), ("text", None), ("key", "C-d"), ("key", ["Enter"])):
+            self.type(do, value)
+        await self.told(A, ("on", None), *[("on", "refused")] * 5)
+        self.type("text", "fine")
+        await self.shown(b"fine")
+        self.assertNotIn("two", self.session.read())
+
+    async def test_malformed_typing_frames_are_ignored(self):
+        await self.allowed()
+        for frame in ({"type": "typing", "view": A}, {"type": "typing", "view": A, "do": "kill"},
+                      {"type": "typing", "view": A, "do": ["take"]}, {"type": "typing", "do": "take"}):
+            self.relay.asked.put_nowait(json.dumps(frame))
+        self.type("take", view=B)
+        await self.told(B, ("on", None))
+        self.assertEqual(self.states(), [])
+
+    async def test_a_turn_left_alone_ends(self):
+        await self.allowed(RENEW_S=0.05, IDLE_S=0.3)
+        self.type("take")
+        await self.told(A, ("on", None), ("off", "idle"))
+        self.assertEqual(self.lease(), "")
+
+    async def test_turning_the_setting_off_ends_the_turn(self):
+        await self.allowed(RENEW_S=0.05)
+        self.type("take")
+        await self.told(A, ("on", None))
+        self.on = False
+        await self.told(A, ("on", None), ("off", "disabled"))
+        self.assertEqual(self.lease(), "")
+
+    async def test_a_restarted_program_ends_the_turn(self):
+        await self.allowed()
+        self.type("take")
+        await self.told(A, ("on", None))
+        self.tmux("respawn-pane", "-k", "-t", "=agent:", "echo second; exec cat")
+        await self.shown(b"second")
+        self.type("text", "for-the-first")
+        await self.told(A, ("on", None), ("off", "lost"))
+        self.assertNotIn("for-the-first", self.session.read())
+
+    async def test_closing_the_view_ends_the_turn(self):
+        await self.allowed()
+        self.type("take")
+        await self.told(A, ("on", None))
+        self.relay.ask("close")
+        await self.told(A, ("on", None), ("off", "ended"))
+        self.assertEqual(self.lease(), "")
+
+    async def test_the_connection_ending_ends_the_turn(self):
+        await self.allowed()
+        self.type("take")
+        await self.told(A, ("on", None))
+        self.relay.hang_up()
+        await asyncio.wait_for(self.serving, 30)
+        await self.lapsed()
+
+    async def test_a_cancelled_connection_ends_the_turn(self):
+        await self.allowed()
+        self.type("take")
+        await self.told(A, ("on", None))
+        await self.stop()
+        await self.lapsed()
+
+    async def test_nothing_is_typed_while_the_setting_is_off(self):
+        await self.allowed(on=False)
+        self.assertEqual(self.ready(A), {"type": "ready", "view": A})
+        self.type("take")
+        self.type("text", "typed")
+        self.type("key", "Enter")
+        await self.told(A, ("off", "disabled"))
+        self.type("take", view=B)
+        await self.told(B, ("off", "disabled"))
+        self.assertNotIn("typed", self.session.read())
+        self.assertEqual(self.lease(), "")
+
+    async def test_what_is_typed_is_not_logged(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            await self.allowed()
+            self.type("take")
+            self.type("text", "a-secret")
+            self.type("text", "a-secret\r")
+            await self.told(A, ("on", None), ("on", "refused"))
+        self.assertIn("typing on", out.getvalue())
+        self.assertNotIn("a-secret", out.getvalue())
+
+
 class Files(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp(prefix="tv-")

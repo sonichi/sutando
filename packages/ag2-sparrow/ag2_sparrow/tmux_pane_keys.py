@@ -11,6 +11,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 
 SCRIPT = Path(__file__).resolve().parent / "tmux-pane-keys.sh"
 # One bounded operation (5 s + 1 s TERM grace), the guard's start-up and polling, with margin.
@@ -197,6 +198,11 @@ def _lock_fd(fd):
     return 0
 
 
+def lock_mutex(fd):
+    """The socket's mutex alone: BUSY while an automated send runs. A fence left behind is not a reason to refuse."""
+    return _lock_fd(fd)
+
+
 def acquire_guard(socket, fd):
     rc = _lock_fd(fd)
     if rc:
@@ -294,6 +300,31 @@ def hold_gate(hold=None):
         yield bool(mine) and not hold_held(hold)
 
 
+# A pane option, `<token>:<expiry epoch>`: a person is typing there (pane_typist), so automated keys wait.
+TYPIST_OPTION = "@sutando_typist"
+TYPIST_RE = re.compile(r"^[0-9a-f]{32}:(\d{1,12})$")
+TYPIST_MAX_S = 120
+
+
+def _value_after(args, flag, default=""):
+    return args[args.index(flag) + 1] if flag in args[:-1] else default
+
+
+def person_typing(socket, args, now=None):
+    """True while a person holds the pane this send is for. Unreadable, malformed, expired or implausibly
+    far ahead is False: a stale lease must never stop automated sends for good."""
+    head = args[:args.index("--")] if "--" in args else args
+    try:
+        r = subprocess.run([_value_after(head, "--tmux", "tmux"), "-S", str(socket), "display-message", "-p",
+                            "-t", _value_after(head, "-t"), "#{%s}" % TYPIST_OPTION],
+                           capture_output=True, text=True, timeout=2)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    lease = TYPIST_RE.match((r.stdout or "").strip()) if r.returncode == 0 else None
+    left = int(lease.group(1)) - (time.time() if now is None else now) if lease else 0
+    return 0 < left <= TYPIST_MAX_S
+
+
 def _sends_keys(args):
     """False for `--fence PREDICATE ACTION`: an action is its caller's, not a key into the pane."""
     head = args[:args.index("--")] if "--" in args else args
@@ -326,6 +357,9 @@ def _run_guarded(socket, args):
         signal.signal(signal.SIGTERM, interrupted)
         signal.signal(signal.SIGINT, interrupted)
         try:
+            if _sends_keys(list(args)) and person_typing(socket, list(args)):
+                print("tmux-pane-keys: a person is typing in this pane; nothing sent", file=sys.stderr)
+                return BUSY
             begin_guard(socket, work / "ticket")
             with (work / "stdout").open("wb") as out, (work / "stderr").open("wb") as err:
                 result = subprocess.run(["bash", str(SCRIPT), "--guarded", str(work), *args],

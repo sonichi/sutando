@@ -208,6 +208,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`owner_room_access.py`** — How a room-database adapter reaches the owner's room: capability lookup, owner DM, agent identity and credentials.
 - **`pane_composer.py`** — The one reader of a CLI's input box (its composer) from a captured tmux pane: the prompt row, the text typed in it, and whether the box's frame is on screen.
 - **`pane_key_policy.py`** — Which pane keys may confirm or cancel a dialog, and Claude Code's account screen that must never get one.
+- **`pane_typist.py`** — A person's turn at an agent's keyboard: a short lease on one pane that holds automated senders back.
 - **`peer-watch.py`** — Read a peer host's restart-watch signal WITHOUT confusing a stale view for a dead peer.
 - **`pending_questions_reader.py`** — The one way core reads owner pending questions: through the store adapter an installed skill declares in its manifest (`pending_questions_store`), loaded by the path an edge injects — core names no skill, scans no root and carries no question schema.
 - **`pending_questions_triage.py`** — Triage-queue policy for owner pending questions: ranking, re-check verdict, dismissal.

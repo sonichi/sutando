@@ -3,7 +3,8 @@
 Callers name what they want done to a session and never spell a tmux command, so the
 program underneath can change in one place. tmux is the only backend today. The rules
 that already have an owner stay there: `tmux_probe` decides present / absent / unknown,
-and `scripts/tmux-send-line.sh` is the one sender for a line typed into a pane.
+`scripts/tmux-send-line.sh` is the one sender for a line typed into a pane, and
+`pane_typist` is the one way a person's own keys reach it.
 
 Every target is exact (`=name`), so a session never resolves to a sibling that shares
 its prefix. An operation that could not be observed says so; it never reads as absent.
@@ -94,6 +95,11 @@ class TerminalSession:
             return self._runner(argv, capture_output=True, text=True, timeout=timeout, env=env).returncode
         except (OSError, subprocess.SubprocessError):
             return 125
+
+    def typist(self):
+        """A person's own turn at the keyboard, not yet taken; automated sends wait while it is held."""
+        from pane_typist import Typist
+        return Typist(self)
 
     def read(self, *, styled: bool = False, join: bool = False, history: int = 0,
              timeout: float = 10) -> Optional[str]:
