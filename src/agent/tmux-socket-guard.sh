@@ -84,7 +84,7 @@ SUTANDO_WORKER_ROUTING_VARS=(
 # Removes them from the global environment of the server on <socket> when it names a worker there
 # (a server a worker's launch started hands them to every later session). Never fails a launch.
 sutando_clear_worker_routing_env() {
-  local socket="$1" name line named=""
+  local socket="$1" name line named="" left=""
   command -v tmux >/dev/null 2>&1 || return 0
   for name in SUTANDO_INSTANCE_ID SUTANDO_WORKER_ID; do
     line="$(tmux -S "$socket" show-environment -g "$name" 2>/dev/null || true)"
@@ -94,6 +94,18 @@ sutando_clear_worker_routing_env() {
   for name in "${SUTANDO_WORKER_ROUTING_VARS[@]}"; do
     tmux -S "$socket" set-environment -g -u "$name" 2>/dev/null || true
   done
+  # Read back: a failed unset is silent above, and a cleanup that did not happen must not be reported.
+  if ! line="$(tmux -S "$socket" show-environment -g 2>/dev/null)"; then
+    echo "start-cli: WARNING: the tmux server on $socket was started for a pool worker, and its environment could not be read back after clearing that worker's routing variables; the core may start with them." >&2
+    return 0
+  fi
+  for name in "${SUTANDO_WORKER_ROUTING_VARS[@]}"; do
+    case $'\n'"$line" in *$'\n'"$name="*) left="$left $name" ;; esac
+  done
+  if [ -n "$left" ]; then
+    echo "start-cli: WARNING: the tmux server on $socket was started for a pool worker, and these routing variables of that worker could not be cleared:$left; the core may start with them." >&2
+    return 0
+  fi
   echo "start-cli: the tmux server on $socket was started for a pool worker; cleared that worker's routing variables from its environment so the core does not start as it." >&2
   return 0
 }

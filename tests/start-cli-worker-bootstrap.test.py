@@ -276,16 +276,18 @@ class TestWorkerOnAServerBornFromAnotherWorkersLaunch(unittest.TestCase):
 
 class TestTheRoutingListAndItsOneCaller(unittest.TestCase):
     """Runs without tmux: a stub records what the helper asks the server to forget."""
-    def _clear(self, global_env: dict) -> "tuple[list, str]":
+    def _clear(self, global_env: dict, **stub) -> "tuple[list, str]":
         td = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, td, ignore_errors=True)
         (td / "tmux").write_text(
             '#!/bin/bash\necho "$*" >> "$TMUX_LOG"\n'
+            'if [ "$3" = show-environment ] && [ $# = 4 ]; then\n'
+            '  for v in ${STUCK:-}; do echo "$v=x"; done; exit "${READ_BACK_RC:-0}"; fi\n'
             'if [ "$3" = show-environment ]; then v="SERVER_$5"; [ -n "${!v:-}" ] || exit 1; echo "$5=${!v}"; fi\n')
         (td / "tmux").chmod(0o755)
         (td / "log").write_text("")
         env = {"PATH": f"{td}:/usr/bin:/bin", "TMUX_LOG": str(td / "log"),
-               **{f"SERVER_{k}": v for k, v in global_env.items()}}
+               **{f"SERVER_{k}": v for k, v in global_env.items()}, **stub}
         run = subprocess.run(["/bin/bash", "-c", '. "$1"; sutando_clear_worker_routing_env "$2"',
                               "_", str(GUARD), str(td / "sock")], env=env, capture_output=True, text=True)
         self.assertEqual(run.returncode, 0, run.stderr)
@@ -297,7 +299,18 @@ class TestTheRoutingListAndItsOneCaller(unittest.TestCase):
             with self.subTest(named=named):
                 cleared, said = self._clear({named: "e" * 32, "SUTANDO_TASKS_DIR": "/tmp/x"})
                 self.assertEqual(cleared, _routing_vars())
-                self.assertIn("pool worker", said)
+                self.assertIn("; cleared that worker's routing variables", said)
+                self.assertNotIn("WARNING", said)
+
+    def test_a_variable_that_stays_is_named_and_not_reported_cleared(self):
+        _, said = self._clear({"SUTANDO_WORKER_ID": "e" * 32}, STUCK="SUTANDO_TASKS_DIR UNRELATED")
+        self.assertIn("could not be cleared: SUTANDO_TASKS_DIR;", said)
+        self.assertNotIn("; cleared that worker's", said)
+
+    def test_an_environment_that_cannot_be_read_back_is_not_reported_cleared(self):
+        _, said = self._clear({"SUTANDO_WORKER_ID": "e" * 32}, READ_BACK_RC="1")
+        self.assertIn("could not be read back", said)
+        self.assertNotIn("; cleared that worker's", said)
 
     def test_a_server_naming_no_worker_is_left_alone(self):
         for global_env in ({}, {"SUTANDO_TASKS_DIR": "/tmp/core-inbox"}, {"SUTANDO_INSTANCE_ID": ""}):
