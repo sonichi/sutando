@@ -995,7 +995,8 @@ class CardWorld:
 
     def saved_list_kept(self):
         """The connector starts without a fresh list, so what a test saved in the ledger is what a turn reads."""
-        return mock.patch.object(cc.Connector, "list_at_start", lambda connector: None)
+        return mock.patch.object(cc.Connector, "list_at_start",
+                                 lambda connector: connector.models.save(listed_for=connector.signin_account))
 
     def ops(self):
         """How the cards of the last `posted` were sent: ("message", None) or ("edit", the event shown in place of)."""
@@ -1307,12 +1308,30 @@ class ModelCardTest(CardWorld, unittest.TestCase):
                 with self.subTest(move=move, account=account, listed=listed):
                     c, _ = self.connector()
                     c.models.save(available=[{"id": "gpt-5.5", "name": "One"}], current="gpt-5.5", wanted="gpt-5.5",
-                                  confirmed="gpt-5.5", told="gpt-5.5")
+                                  confirmed="gpt-5.5", told="gpt-5.5", listed_for="a")
                     c.signin_account, c.rpc, c.rpc_factory = "a", server([]), lambda: server(listed)
                     with mock.patch.object(c, "signin_mark", return_value=("mark", account)):
                         getattr(c, move)()
                     self.assertEqual([m["id"] for m in c.models.state()["available"]], offered, "the settings page")
                     self.assertEqual(c.turn_model(None), model, "the saved pick")
+
+    def test_a_connector_started_on_another_account_with_no_list_uses_nothing_the_last_account_was_offered(self):
+        refused = mock.Mock(side_effect=lambda method, params=None, timeout=0: {} if method != "model/list" else None)
+        ledger = {"available": [{"id": "gpt-5.5", "name": "One"}], "current": "gpt-5.5", "wanted": "gpt-5.5",
+                  "confirmed": "gpt-5.5", "told": "gpt-5.5"}
+        for saved, now, offered, model in (("a", "b", [], None), (None, "b", [], None), ("a", None, [], None),
+                                           ("b", "b", ["gpt-5.5"], "gpt-5.5")):
+            for disk_full in (False, True):
+                with self.subTest(saved=saved, now=now, disk_full=disk_full):
+                    c, _ = self.connector()
+                    c.rpc, c.signin_account = mock.Mock(request=refused), now
+                    (self.work / "state" / "model.json").write_text(json.dumps(dict(ledger, listed_for=saved)))
+                    with mock.patch.object(c.models, "save", side_effect=OSError("disk full")) if disk_full \
+                            else contextlib.nullcontext():
+                        self.assertTrue(c.start(), "the agent serves")
+                    self.assertEqual(c.turn_model(None), model, "the saved pick")
+                    if not disk_full:
+                        self.assertEqual([m["id"] for m in c.models.state()["available"]], offered, "the settings page")
 
     def test_every_model_codex_lists_is_offered_and_one_it_does_not_list_is_refused(self):
         self.assertEqual(self.serve("task-1", "/model"), "[no-send] the model card answers\n")

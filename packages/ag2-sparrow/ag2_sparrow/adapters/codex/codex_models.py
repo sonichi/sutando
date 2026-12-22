@@ -7,6 +7,7 @@ import re
 from ... import card_words, model_switch
 
 WORDS_MAX = 60
+LISTED_FOR = "listed_for"     # the fingerprint of the account the saved list was read for
 _TAIL = re.compile(r"(?:[\s,]*(?:models?|模型|please|pls|now|吧|一下))*[\s.!?。！？]*$", re.I)
 _VERSION = re.compile(r"\d+(?:\.\d+)*")
 
@@ -17,8 +18,28 @@ def _parts(text) -> list:
 
 
 class CodexModels(model_switch.ModelSwitch):
+    """`account` names the sign-in the server runs on: a saved list counts only for the one it was read for."""
+
+    def __init__(self, *args, account, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.account = account
+
+    def current_list(self) -> bool:
+        account = self.account()
+        return account is not None and self.state().get(LISTED_FOR) == account
+
+    def drop_other_list(self) -> None:
+        """Another account's list is not shown on the settings page either."""
+        if self.state().get("available") and not self.current_list():
+            self.save(available=[])
+
+    def seen(self, offered, current):
+        if not self.current_list():
+            self.save(**{"available": [], LISTED_FOR: self.account()})
+        super().seen(offered, current)
+
     def _listed(self) -> list:
-        return [str(m["id"]) for m in self.offered(self.state())]
+        return [str(m["id"]) for m in self.offered(self.state())] if self.current_list() else []
 
     def wanted(self) -> "str | None":
         """The pick, only while Codex lists it: a saved id it does not offer is never put on a turn."""
