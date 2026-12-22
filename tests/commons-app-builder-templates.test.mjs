@@ -2248,7 +2248,9 @@ const X_WON = () => [mv('m1', 1, 'X', 1, 1), mv('m2', 1, 'O', 2, 1), mv('m3', 1,
 const finding = () => [{ id: 'r1', cells: { Finding: 'Claim A', Source: 'https://a.example', State: 'Proposed', 'Created by': ['@other:x'] } }];
 
 // Each create control: how to mount it, what the person fills in once, how they press it (true
-// when the press was possible), and how many rows have been added.
+// when the press was possible), and how many rows have been added. other: a different choice of
+// the same kind (another vote, verdict or square), which would be a second row before the first
+// is drawn.
 const CREATE_CONTROLS = [
   { name: 'tracker/add', template: 'tracker',
     mount: (author) => { const b = single(trackerOpts({ rows: [] }), author); return { b, added: () => b.snapshot().rows.length }; },
@@ -2269,15 +2271,18 @@ const CREATE_CONTROLS = [
   { name: 'research-desk/decide', template: 'research-desk',
     mount: (author) => { const dbs = deskDbs(finding(), []); const b = multi(dbs, author); return { b, added: () => dbs.d2.rows.length }; },
     fill: () => {},
-    press: (r) => { const a = r.byId.get('list').buttons().find((x) => x.textContent === 'Accept'); return !!a && a.click(); } },
+    press: (r) => { const a = r.byId.get('list').buttons().find((x) => x.textContent === 'Accept'); return !!a && a.click(); },
+    other: (r) => { const a = r.byId.get('list').buttons().find((x) => x.textContent === 'Reject'); return !!a && a.click(); } },
   { name: 'poll/vote', template: 'poll',
     mount: (author) => { const b = single(pollOpts({ rows: [] }), author); return { b, added: () => b.snapshot().rows.length }; },
     fill: () => {},
-    press: (r) => r.byId.get('choices').buttons().find((x) => /^Coffee/.test(x.textContent)).click() },
+    press: (r) => r.byId.get('choices').buttons().find((x) => /^Coffee/.test(x.textContent)).click(),
+    other: (r) => r.byId.get('choices').buttons().find((x) => /^Tea/.test(x.textContent)).click() },
   { name: 'turn-game/move', template: 'turn-game', anyAuthor: true,
     mount: (author) => { const b = single(gameOpts({ rows: [], state: SEATED }), author); return { b, added: () => b.snapshot().rows.length }; },
     fill: () => {},
-    press: (r) => r.byId.get('board').children[4].click() },
+    press: (r) => r.byId.get('board').children[4].click(),
+    other: (r) => r.byId.get('board').children[0].click() },
   { name: 'turn-game/new-game', template: 'turn-game', anyAuthor: true,
     mount: (author) => { const b = single(gameOpts({ rows: X_WON(), state: SEATED }), author); return { b, added: () => b.snapshot().rows.length - 5 }; },
     fill: () => {},
@@ -2287,15 +2292,20 @@ const UNSURE = /couldn't confirm/;
 for (const c of CREATE_CONTROLS) {
   // One press, then an impatient person presses again at every moment the page allows it, until
   // every timer has fired. creates: the create calls that were new operations (no retry token).
-  const drive = async (arm, author) => {
+  const drive = async (arm, author, others) => {
     const m = c.mount(author);
     const timers = fakeTimers();
     arm(m.b, timers);
     const r = await run(c.template, { bridge: m.b, setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout });
     c.fill(r);
     const first = c.press(r);
-    const seconds = (await timers.drain(() => { c.press(r); })) / 1000;
-    return { first, seconds, added: m.added(), text: r.text(), offered: c.press(r),
+    let said = false;
+    const seconds = (await timers.drain(() => {
+      if (UNSURE.test(r.text())) said = true;
+      c.press(r);
+      if (others && c.other) c.other(r);
+    })) / 1000;
+    return { first, seconds, said, added: m.added(), text: r.text(), offered: c.press(r),
       creates: m.b.calls.filter((x) => x[0] === 'createRow' && x.length === 3).length };
   };
   const one = (out, rows = 1) => {
@@ -2341,6 +2351,19 @@ for (const c of CREATE_CONTROLS) {
       one(out, 0);
       assert.match(out.text, UNSURE);
       assert.equal(out.offered, false, 'the control is still off');
+    });
+  }
+  if (c.other) {
+    const out = await drive((b) => { b.fail.quiet = true; }, undefined, true);
+    check(`${c.name}/saved-but-not-drawn-yet-offers-no-other-choice`, () => { one(out); assert.ok(!UNSURE.test(out.text)); });
+  }
+  {
+    const out = await drive((b, timers) => { b.fail.late = true; timers.at(30000, () => { b.arrive(); }); });
+    check(`${c.name}/unknown-row-arriving-after-the-wait-clears-the-message`, () => {
+      one(out);
+      assert.ok(out.said, 'the message was shown when the 20 s wait ended');
+      assert.ok(!UNSURE.test(out.text), 'and is gone once the row is on screen');
+      assert.equal(out.seconds, 30);
     });
   }
   if (!c.anyAuthor) {
