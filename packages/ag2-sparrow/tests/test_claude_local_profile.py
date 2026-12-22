@@ -510,8 +510,10 @@ class CredentialProxy(Base):
         reader = clp.Reader(lambda: self.root / "tasks")
         self.write_unit()
         self.assertEqual(reader()["plan"]["name"], "Claude Max", "a unit without the proxy: the session's own login")
-        self.write_unit(ANTHROPIC_BASE_URL=self.PROXY)
+        unit = self.write_unit(ANTHROPIC_BASE_URL=self.PROXY)
         self.assert_model_only(reader())
+        self.assertIs(clp.unit_proxied(unit), True, "only a yes or no leaves the unit, never its variables")
+        self.assertIs(clp.unit_proxied(unit.with_name("missing.plist")), False)
         self.write_unit(ANTHROPIC_BASE_URL="")
         self.assertEqual(reader()["identity"]["email"], "agent@example.com", "set but empty: no proxy")
 
@@ -522,11 +524,11 @@ class CredentialProxy(Base):
         self.assertEqual(clp.build(self.cfg)["plan"]["name"], "Claude Max")
         with mock.patch.dict(os.environ, {"ANTHROPIC_BASE_URL": self.PROXY}):
             self.assert_model_only(clp.build(self.cfg))
-        self.assert_model_only(clp.build(self.cfg, job_env={"ANTHROPIC_BASE_URL": self.PROXY}))
+        self.assert_model_only(clp.build(self.cfg, in_unit=True))
 
     def test_through_the_proxy_the_sessions_claude_json_is_not_read(self):
         with mock.patch.object(clp, "oauth_account", side_effect=AssertionError("read")) as acct:
-            self.assert_model_only(clp.build(self.cfg, job_env={"ANTHROPIC_BASE_URL": self.PROXY}))
+            self.assert_model_only(clp.build(self.cfg, in_unit=True))
         acct.assert_not_called()
 
     def test_the_show_command_reads_the_jobs_unit(self):

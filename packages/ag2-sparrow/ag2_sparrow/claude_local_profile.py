@@ -264,23 +264,23 @@ def job_unit(config: Path) -> Path:
     return cm.supervisor_path(shape)
 
 
-def unit_env(unit: Path) -> dict:
-    """The variables `unit` runs its job with, {} when it cannot be read."""
+def unit_proxied(unit: Path) -> bool:
+    """Whether `unit` runs its job with ANTHROPIC_BASE_URL set (not empty); False when it cannot be read. Only that
+    answer leaves here: the unit's other variables, and the variable's value, are never returned."""
     try:
         with open(unit, encoding="utf-8") as f:
-            return cm.unit_environ(f.read(UNIT_MAX))
+            return bool(cm.unit_environ(f.read(UNIT_MAX)).get(PROXY_VAR))
     except (OSError, ValueError):
-        return {}
+        return False
 
 
-def proxied(cfg: dict, job_env: Optional[dict] = None) -> bool:
+def proxied(cfg: dict, in_unit: bool = False) -> bool:
     """Whether the session's requests go through the credential proxy: ANTHROPIC_BASE_URL is set in this
-    process, in the job's unit (`job_env`), or in `env` of its Claude home's settings.json. Only whether it is
-    set is looked at."""
+    process, in the job's unit (`in_unit`, from unit_proxied), or in `env` of its Claude home's settings.json.
+    Only whether it is set is looked at."""
     settings = _json(claude_home(cfg) / "settings.json")
     env = settings.get("env") if isinstance(settings, dict) else None
-    return bool(os.environ.get(PROXY_VAR)) or any(isinstance(where, dict) and bool(where.get(PROXY_VAR))
-                                                  for where in (job_env, env))
+    return in_unit or bool(os.environ.get(PROXY_VAR)) or (isinstance(env, dict) and bool(env.get(PROXY_VAR)))
 
 
 # ---- the block --------------------------------------------------------------------------------
@@ -302,13 +302,13 @@ def valid(block: Any) -> bool:
             and model_ok and plan_ok and who_ok and block["switch_options"] == [] and block["workers"] == [])
 
 
-def build(cfg: dict, now: Optional[float] = None, job_env: Optional[dict] = None) -> Optional[dict]:
+def build(cfg: dict, now: Optional[float] = None, in_unit: bool = False) -> Optional[dict]:
     """The block for the job `cfg`, or None when its model is unknown. Through the credential proxy, the model
     alone: the session's own login is not the account it runs on."""
     model = session_model(cfg)
     if model is None:
         return None
-    acct = None if proxied(cfg, job_env) else oauth_account(cfg)
+    acct = None if proxied(cfg, in_unit) else oauth_account(cfg)
     block = {"v": VERSION, "reported_at": int(time.time() if now is None else now), "model": model,
              "switch_options": [], "plan": plan(acct), "workers": []}
     who = identity(acct)
@@ -317,10 +317,10 @@ def build(cfg: dict, now: Optional[float] = None, job_env: Optional[dict] = None
     return block if valid(block) and len(json.dumps(block)) <= MAX_BYTES else None
 
 
-def read(cfg: dict, now: Optional[float] = None, job_env: Optional[dict] = None) -> Optional[dict]:
+def read(cfg: dict, now: Optional[float] = None, in_unit: bool = False) -> Optional[dict]:
     """`build` for a heartbeat: a valid block, else None. Never raises."""
     try:
-        return build(cfg, now, job_env)
+        return build(cfg, now, in_unit)
     except Exception:  # noqa: BLE001 -- the profile is advisory; the beat goes out without it
         return None
 
@@ -354,7 +354,7 @@ class Reader:
     def __call__(self) -> Optional[dict]:
         try:
             cfg = self.config()
-            return read(cfg, job_env=unit_env(job_unit(Path(self._path)))) if cfg and self._path else None
+            return read(cfg, in_unit=unit_proxied(job_unit(Path(self._path)))) if cfg and self._path else None
         except Exception:  # noqa: BLE001 -- the profile is advisory; the beat goes out without it
             return None
 
