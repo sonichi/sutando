@@ -66,6 +66,17 @@ class Addressing(unittest.TestCase):
             self.assertEqual((r.returncode, r.stdout), (0, "=no-such-command|it's|a b|"), shell)
 
 
+class ClientSize(unittest.TestCase):
+    def test_the_status_line_is_added_to_the_window(self):
+        for status, rows in (("on", 25), ("off", 24), ("2", 26)):
+            t = ts.TerminalSession("/s", "core", runner=runner(stdout=f"80 24 {status}\n"))
+            self.assertEqual(t.client_size(), (80, rows))
+
+    def test_unread_is_none(self):
+        for run in (refused, runner(1), runner(stdout=""), runner(stdout="80 24 odd\n")):
+            self.assertIsNone(ts.TerminalSession("/s", "core", runner=run).client_size())
+
+
 class Unobserved(unittest.TestCase):
     """A terminal that could not be asked is never reported absent, stopped or empty."""
 

@@ -104,6 +104,17 @@ class TerminalSession:
         r = self._run(*args, "-t", self.pane_target, timeout=timeout)
         return r.stdout if r is not None and r.returncode == 0 else None
 
+    def client_size(self, timeout: float = 10) -> Optional[tuple[int, int]]:
+        """(cols, rows) of a client that shows the window whole and so never resizes it; None unread."""
+        r = self._run("display-message", "-p", "-t", self.pane_target,
+                      "#{window_width} #{window_height} #{status}", timeout=timeout)
+        try:
+            cols, rows, status = r.stdout.split() if r is not None and r.returncode == 0 else ()
+            # The status line takes rows from the client, not the window: on is 1, off 0, else a count.
+            return int(cols), int(rows) + int({"on": 1, "off": 0}.get(status, status))
+        except ValueError:
+            return None
+
     def attach_argv(self, *, read_only: bool = False) -> list[str]:
         """The command that shows this session in a terminal. Bare `tmux` unless one was given."""
         return [self._tmux or "tmux", "-S", self.socket, "attach-session", "-t", self.target,

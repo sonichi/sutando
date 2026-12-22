@@ -1,0 +1,304 @@
+#!/usr/bin/env python3
+"""terminal-view: a real throwaway tmux server, with the relay connection replaced in memory.
+
+Run: python3 tests/terminal-view.test.py
+"""
+from __future__ import annotations
+
+from _helpers.hermetic_env import isolate_os_environ
+
+isolate_os_environ()
+
+import asyncio
+import contextlib
+import importlib.util
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+import unittest.mock
+from pathlib import Path
+from types import SimpleNamespace
+
+REPO = Path(__file__).resolve().parent.parent
+SKILL = REPO / "skills" / "terminal-view"
+WORKER = SKILL / "scripts" / "terminal_view.py"
+
+
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+tv = load("terminal_view_under_test", WORKER)
+TMUX = tv.tmux_probe.tmux_binary()
+HAVE_TMUX = shutil.which(TMUX) is not None
+A, B = "a" * 32, "b" * 32
+
+
+class Relay:
+    """The relay's end of one connection."""
+
+    def __init__(self):
+        self.asked, self.frames = asyncio.Queue(), []
+        self.output, self.changed = {}, asyncio.Condition()
+
+    def ask(self, kind, view=A):
+        self.asked.put_nowait(json.dumps({"type": kind, "view": view}))
+
+    def hang_up(self):
+        self.asked.put_nowait(None)
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        message = await self.asked.get()
+        if message is None:
+            raise StopAsyncIteration
+        return message
+
+    async def send(self, data):
+        async with self.changed:
+            if isinstance(data, bytes):
+                view = data[:16].hex()
+                self.output[view] = self.output.get(view, b"") + data[16:]
+            else:
+                self.frames.append(json.loads(data))
+            self.changed.notify_all()
+
+    async def until(self, fn):
+        async with self.changed:
+            await asyncio.wait_for(self.changed.wait_for(fn), 30)
+
+    def kinds(self, view=A):
+        return [f["type"] for f in self.frames if f["view"] == view]
+
+
+@unittest.skipUnless(HAVE_TMUX, "tmux is not installed")
+class Views(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.dir = tempfile.mkdtemp(prefix="tv-", dir="/tmp")
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
+        self.sock = os.path.join(self.dir, "s")
+        self.addCleanup(self.tmux, "kill-server")
+        self.session = tv.TerminalSession(self.sock, "agent", tmux=TMUX)
+        self.assertEqual(self.session.start(["sh", "-c", "echo hello-view; exec cat"], cols=90, rows=20),
+                         "started")
+        self.relay = Relay()
+        self.serving = asyncio.create_task(tv.answer(self.relay, self.session))
+        self.addAsyncCleanup(self.stop)
+
+    def tmux(self, *args):
+        return subprocess.run([TMUX, "-S", self.sock, *args], capture_output=True, text=True).stdout.strip()
+
+    async def stop(self):
+        self.serving.cancel()
+        await asyncio.gather(self.serving, return_exceptions=True)
+
+    def clients(self):
+        return self.tmux("list-clients", "-F", "#{client_readonly}").split()
+
+    async def test_a_view_shows_the_screen_read_only_and_leaves_the_size_alone(self):
+        before = self.tmux("display-message", "-p", "-t", "=agent:", "#{window_width}x#{window_height}")
+        self.relay.ask("open")
+        await self.relay.until(lambda: b"hello-view" in self.relay.output.get(A, b""))
+        self.assertEqual(self.relay.frames[0], {"type": "ready", "view": A})
+        cols, rows = self.session.client_size()
+        self.assertEqual(self.relay.frames[1], {"type": "size", "view": A, "cols": cols, "rows": rows})
+        self.assertEqual(self.clients(), ["1"])
+        after = self.tmux("display-message", "-p", "-t", "=agent:", "#{window_width}x#{window_height}")
+        self.assertEqual(after, before)
+
+    async def test_nothing_the_relay_sends_reaches_the_terminal(self):
+        self.relay.ask("open")
+        await self.relay.until(lambda: b"hello-view" in self.relay.output.get(A, b""))
+        for message in (b"typed-bytes\r", "typed-text\r", json.dumps({"type": "input", "view": A, "data": "typed\r"}),
+                        "[]", "7", json.dumps({"type": "open", "view": 7}), json.dumps({"type": "open", "view": "zz"})):
+            self.relay.asked.put_nowait(message)
+        # A second view opening proves every message before it was read.
+        self.relay.ask("open", B)
+        await self.relay.until(lambda: b"hello-view" in self.relay.output.get(B, b""))
+        self.assertNotIn("typed", self.session.read())
+
+    async def test_close_ends_only_that_view(self):
+        self.relay.ask("open")
+        self.relay.ask("open", B)
+        await self.relay.until(lambda: self.relay.output.get(A) and self.relay.output.get(B))
+        self.relay.ask("close")
+        while len(self.clients()) != 1:
+            await asyncio.sleep(0.05)
+        self.assertEqual(self.relay.kinds(B), ["ready", "size"])
+
+    async def test_a_repeated_open_is_one_view(self):
+        self.relay.ask("open")
+        self.relay.ask("open")
+        self.relay.ask("open", B)
+        await self.relay.until(lambda: self.relay.output.get(A) and self.relay.output.get(B))
+        self.assertEqual((self.relay.kinds(), len(self.clients())), (["ready", "size"], 2))
+
+    async def test_views_past_the_limit_are_refused(self):
+        views = [f"{n:032x}" for n in range(tv.MAX_VIEWS + 1)]
+        for view in views:
+            self.relay.ask("open", view)
+        await self.relay.until(lambda: "exit" in self.relay.kinds(views[-1]))
+        self.assertEqual(self.relay.kinds(views[-1]), ["exit"])
+
+    async def test_the_session_ending_ends_the_view(self):
+        self.relay.ask("open")
+        await self.relay.until(lambda: self.relay.output.get(A))
+        self.session.stop()
+        await self.relay.until(lambda: "exit" in self.relay.kinds())
+        self.relay.ask("open", B)
+        await self.relay.until(lambda: self.relay.kinds(B))
+        self.assertEqual(self.relay.kinds(B), ["exit"])
+
+    async def test_a_resize_is_followed(self):
+        with unittest.mock.patch.object(tv, "SIZE_S", 0.05):
+            self.relay.ask("open")
+            await self.relay.until(lambda: self.relay.output.get(A))
+            self.tmux("resize-window", "-t", "=agent:", "-x", "70", "-y", "15")
+            await self.relay.until(lambda: self.relay.kinds().count("size") == 2)
+        size = self.relay.frames[-1]
+        self.assertEqual((size["cols"], size["rows"]), self.session.client_size())
+        self.assertEqual(size["cols"], 70)
+
+    async def test_the_connection_ending_leaves_no_client(self):
+        self.relay.ask("open")
+        await self.relay.until(lambda: self.relay.output.get(A))
+        self.relay.hang_up()
+        await self.serving
+        while self.clients():
+            await asyncio.sleep(0.05)
+
+
+class Files(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="tv-")
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
+
+    def token(self, text, mode=0o600):
+        path = os.path.join(self.dir, "token")
+        with open(path, "w") as f:
+            f.write(text)
+        os.chmod(path, mode)
+        return path
+
+    def test_the_address_is_the_relays_own_origin(self):
+        self.assertEqual(tv.credential(self.token("https://relay.example/relay|s3cret\n")),
+                         ("wss://relay.example/app/sutando/agent-terminal/host", "s3cret"))
+        self.assertEqual(tv.credential(self.token("http://127.0.0.1:81/relay|s"))[0],
+                         "ws://127.0.0.1:81/app/sutando/agent-terminal/host")
+
+    def test_an_unusable_file_is_refused_without_quoting_it(self):
+        for text, mode in (("http://relay.example/relay|s3cret", 0o600), ("https://relay.example|", 0o600),
+                           ("s3cret", 0o600), ("", 0o600), ("https://relay.example/relay|s3cret", 0o644)):
+            with self.assertRaises(ValueError) as raised:
+                tv.credential(self.token(text, mode))
+            self.assertNotIn("s3cret", str(raised.exception))
+            os.unlink(os.path.join(self.dir, "token"))
+        with self.assertRaises(ValueError):
+            tv.credential(os.path.join(self.dir, "absent"))
+
+    def settings(self, **values):
+        env = {"TERMINAL_VIEW_ENABLED": "1", "TERMINAL_VIEW_SOCKET": "/s", **values}
+        with unittest.mock.patch.dict(os.environ, env), contextlib.redirect_stderr(io.StringIO()):
+            return tv.desired()
+
+    def test_configured_sessions(self):
+        named = json.dumps({"agent": "/t"})
+        self.assertEqual(self.settings(TERMINAL_VIEW_SESSIONS=named), {("/s", "agent"): "/t"})
+        self.assertEqual(self.settings(TERMINAL_VIEW_SESSIONS=named, TERMINAL_VIEW_ENABLED="0"), {})
+
+    def test_unusable_settings_show_nothing(self):
+        for named in ("", "{", "[]", '{"agent": "relative"}', '{"agent": 1}', '{"agent:0": "/t"}'):
+            self.assertEqual(self.settings(TERMINAL_VIEW_SESSIONS=named), {}, named)
+
+
+class Retrying(unittest.IsolatedAsyncioTestCase):
+    def test_the_pace(self):
+        for code in tv.REFUSED:
+            self.assertEqual(tv.retry_after(code, 1), tv.REFUSED_S)
+        self.assertLessEqual(tv.retry_after(1011, 1), 2)
+        self.assertGreaterEqual(tv.retry_after(None, 50), tv.RETRY_MAX_S / 2)
+        self.assertLessEqual(tv.retry_after(None, 50), tv.RETRY_MAX_S)
+
+    def test_codes_are_read_from_a_close_and_from_a_refused_handshake(self):
+        self.assertEqual(tv.close_code(SimpleNamespace(rcvd=SimpleNamespace(code=4409))), 4409)
+        self.assertEqual(tv.close_code(SimpleNamespace(response=SimpleNamespace(status_code=403))), 403)
+        self.assertIsNone(tv.close_code(OSError()))
+
+    async def test_a_failed_connection_is_retried_and_logged_once(self):
+        waits, out = [], io.StringIO()
+
+        def connect(url, secret):
+            raise OSError("s3cret in the message")
+
+        async def sleep(seconds):
+            waits.append(seconds)
+            if len(waits) == 3:
+                raise asyncio.CancelledError
+
+        session = tv.TerminalSession("/s", "agent")
+        with unittest.mock.patch.object(tv, "credential", lambda path: ("wss://x", "s3cret")), \
+                contextlib.redirect_stderr(out), self.assertRaises(asyncio.CancelledError):
+            await tv.keep(session, "/t", connect=connect, sleep=sleep)
+        self.assertEqual(out.getvalue(), "terminal-view: agent: not connected (OSError)\n")
+
+    async def test_connections_follow_the_settings(self):
+        one, two = ("/s", "one"), ("/s", "two")
+        passes = [{one: "/a", two: "/b"}, {one: "/a", two: "/b"}, {one: "/c"}, {}]
+        live, seen = set(), []
+
+        async def hold(session, token_file):
+            live.add((session.name, token_file))
+            try:
+                await asyncio.Event().wait()
+            finally:
+                live.remove((session.name, token_file))
+
+        async def sleep(seconds):
+            await asyncio.sleep(0)
+            seen.append(set(live))
+            if not passes:
+                raise asyncio.CancelledError
+
+        with self.assertRaises(asyncio.CancelledError):
+            await tv.serve(wanted=lambda: passes.pop(0), hold=hold, sleep=sleep)
+        both = {("one", "/a"), ("two", "/b")}
+        self.assertEqual(seen, [both, both, {("one", "/c")}, set()])
+
+
+@unittest.skipUnless(importlib.util.find_spec("websockets"), "websockets is not installed")
+class Dialling(unittest.TestCase):
+    def test_a_redirect_is_not_followed(self):
+        async def look():
+            refused = RuntimeError("302")
+            return tv.dial("wss://relay.example/", "s").process_redirect(refused) is refused
+        self.assertTrue(asyncio.run(look()))
+
+
+class Hosting(unittest.TestCase):
+    def test_shipped_off_and_started_only_with_an_interpreter(self):
+        manifest = json.loads((SKILL / "manifest.json").read_text())
+        self.assertIs(manifest["enabled"], False)
+        self.assertEqual((manifest["config"]["TERMINAL_VIEW_ENABLED"], manifest["config"]["TERMINAL_VIEW_PYTHON"]),
+                         ("0", ""))
+        sparrowd = load("sparrowd_for_terminal_view", REPO / "src" / "sparrowd.py")
+        specs, skipped = sparrowd._skill_worker_specs()
+        self.assertFalse([s for s in specs if s.name == "terminal-view"])
+        self.assertTrue([w for w in skipped if "TERMINAL_VIEW_PYTHON" in w], skipped)
+        with unittest.mock.patch.dict(os.environ, {"TERMINAL_VIEW_PYTHON": sys.executable}):
+            specs, _ = sparrowd._skill_worker_specs()
+        self.assertEqual([s.argv for s in specs if s.name == "terminal-view"], [[sys.executable, str(WORKER)]])
+
+
+if __name__ == "__main__":
+    sys.exit(unittest.main())
