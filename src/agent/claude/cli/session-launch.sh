@@ -359,12 +359,40 @@ resolve_claude_credential_proxy() {
   fi
 }
 
+# Appends --plugin-dir for plugin folder $1 to SURFACE_ARGS, or returns 1 with one line on stderr.
+# Claude Code can refuse to start on a plugin path with a space, so such a folder goes in through a link.
+add_plugin_dir() {
+  local dir="$1" root="${HOME:-}/.cache/sutando/claude-plugins" target rest="" link base
+  case "$dir" in
+    *[[:space:]]*) ;;
+    *) SURFACE_ARGS+=(--plugin-dir "$dir"); return 0 ;;
+  esac
+  target="$dir"
+  # A plugin of this checkout keeps its place under it: our plugins find the repo from their own path.
+  for base in "$REPO" "$(cd "$REPO" 2>/dev/null && pwd -P)"; do
+    [ -n "$base" ] && [ "${dir#"$base"/}" != "$dir" ] || continue
+    case "${dir#"$base"/}" in *[[:space:]]*) ;; *) target="$base"; rest="/${dir#"$base"/}"; break ;; esac
+  done
+  link="$root/$(printf '%s' "$target" | cksum | tr ' ' '-')"
+  # The link decides which code Claude runs: only in a real folder this user owns, closed to others.
+  if [ -d "$dir" ] && [[ "$root" != *[[:space:]]* ]] && mkdir -p "$root" 2>/dev/null \
+     && [ ! -L "$root" ] && [ -O "$root" ] && chmod 700 "$root" 2>/dev/null; then
+    [ "$(readlink "$link" 2>/dev/null)" = "$target" ] || ln -sfn "$target" "$link" 2>/dev/null || true
+    if [ "$(readlink "$link" 2>/dev/null)" = "$target" ]; then
+      SURFACE_ARGS+=(--plugin-dir "$link$rest")
+      return 0
+    fi
+  fi
+  echo "  ⚠ plugin not loaded: no path without spaces could be made for $dir" >&2
+  return 1
+}
+
 # Appends --plugin-dir for each enabled skill's Claude plugin to SURFACE_ARGS.
 # Reads REPO, PY.
 add_skill_claude_plugins() {
   declare -F skill_manifest_claude_plugins >/dev/null || return 0
   while IFS= read -r -d '' _plugin_dir; do
-    SURFACE_ARGS+=(--plugin-dir "$_plugin_dir")
+    add_plugin_dir "$_plugin_dir" || true
   done < <(skill_manifest_claude_plugins "$REPO" "$PY")
 }
 
@@ -415,7 +443,8 @@ add_task_watch_mod() {
     echo "task-watch Mod: Claude Code ${have:-unknown} is not at least ${min:-unknown}; this session keeps the Monitor watcher" >&2
     return 0
   fi
-  SURFACE_ARGS+=(--plugin-dir "$dir")
+  # Without its plugin the marker stays empty, so the session keeps the Monitor watcher.
+  add_plugin_dir "$dir" || return 0
   TASK_WATCH_MOD=1
 }
 

@@ -350,6 +350,8 @@ owner could have typed, and the skill reading them checks its own state, as for 
 
 `"claude_plugin": "./plugin"` names a Claude Code plugin directory inside the skill. The Claude
 launchers (core and Claude pool workers) pass each enabled skill's directory as `--plugin-dir`.
+A path with a space goes in through a link under `~/.cache/sutando/claude-plugins`, so a plugin
+that finds its checkout from its own path must keep that path's ending, not compare the whole path.
 The path must resolve to a real directory inside the skill folder and the manifest must be
 `"enabled": true`; anything else is skipped with a note on stderr. Codex seats ignore it.
 
