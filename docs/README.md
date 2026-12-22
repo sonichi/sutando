@@ -10,9 +10,12 @@ Machine-readable ownership and lifecycle metadata lives in
 
 ## Start here
 
+- [Interactive s.space overview](../skills/tutorial/assets/getting-started.html) — download/open the HTML in a browser to explore agents, teamwork, calls and Commons.
+
 - [Configure a workspace](workspace-config.md) — defaults, overrides, and
   resolver APIs.
 - [Run Codex as the core](codex-core.md) — core selection, setup, and rollback.
+- [Run the Claude core on setup tokens](claude-setup-token.md) — per-account tokens past the browser login's time limit, with account switching.
 - [Use built-in tools](built-in-tools.md) — authoritative capability catalog.
 - [External runtime dependencies](runtime-dependencies.md) — what must be
   installed, what only a feature needs, and what to vendor when embedding.
@@ -28,6 +31,7 @@ Machine-readable ownership and lifecycle metadata lives in
 - [Tutorial delivery](tutorial-delivery.md) — the `tutorial` skill: voice walkthrough and the s.space Getting started page.
 - [Graceful shutdown](graceful-shutdown.md) — which restart path signals the core to exit cleanly.
 - [Proactive loop rationale](proactive-loop-rationale.md) — the measurements and incidents behind each step of `skills/proactive-loop/SKILL.md`, which itself carries only the commands.
+- [Task dependency planning](task-sequencing.md) — plan runnable work from dependencies and supplied outcomes.
 - [Task watcher hosting modes](task-watcher-hosting-modes.md) — session watcher vs the supervisor's standby: the tag, the two per-inbox verdicts, the readiness proof, the handoff contract and its timings, the known gaps.
 - [CLAUDE.md moved detail](claude-md-moved-detail.md) — verbatim parking for relocated snippets.
 - [Subagent delegation](subagent-delegation.md) — when to spawn a subagent and how to pick its model.
@@ -60,6 +64,7 @@ Machine-readable ownership and lifecycle metadata lives in
 - [Host CLI bindings](host-cli-bindings.md)
 - [DotSpace homeservers](dotspace.md) — which homeservers are AG2-operated, the well-known block, the `core.dotspace` config.
 - [Remote gateway protocol](remote-gateway-protocol.md)
+- [Sparrow MCP turn grants](mcp-turn-grants.md) — bounded grant reads and per-call authorization.
 - [Slack bridge](slack-bridge.md)
 - [Generated `src/` module map](src-map.md)
 - [Workspace operational contract](workspace-contract.md)
@@ -77,6 +82,7 @@ Machine-readable ownership and lifecycle metadata lives in
 - [Workspace two-space model](workspace-design.md)
 - [Core health verdict + severity gate](design-core-health-verdict.md)
 - [Health snapshot: `GET /health`](health-snapshot.md)
+- [Core recovery record (`core_recovery.v1`)](core-recovery-record.md)
 - [Pointer Teacher design](pointer-teacher-design.md)
 - [Credential resolution by capability (G8)](design-credential-capability-resolver.md)
 - [holder_lock: the one flock-and-holder primitive](design-holder-lock.md)

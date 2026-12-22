@@ -386,6 +386,25 @@ def write_seat_credentials(seat, *, agent_id: str, instance: str, tier: str, rel
     return ""
 
 
+
+def relay_env_with_token(old: str, relay_url: str, bearer: str) -> str:
+    """`old` relay.env text with its token lines (both token keys, both URL keys and a bare token line)
+    replaced by one REMOTE_TASK_TOKEN=<relay_url>|<bearer> line; every other line kept, in order."""
+    keys = TOKEN_KEYS + URL_KEYS
+    kept = []
+    for line in old.splitlines():
+        s = line.strip()
+        bare = s[len("export "):].lstrip() if s.startswith("export ") else s
+        if (s and not s.startswith("#") and "=" not in s) or bare.partition("=")[0].strip() in keys:
+            continue
+        kept.append(line)
+    return "".join(f"{line}\n" for line in kept) + f"{TOKEN_KEYS[0]}={relay_url}|{bearer}\n"
+
+
+def write_relay_token(path: str, old: str, *, relay_url: str, bearer: str) -> None:
+    """relay_env_with_token(old, ...) at `path`, 0600 through temp + rename; the caller read `old`."""
+    _replace_file(path, relay_env_with_token(old, relay_url, bearer), 0o600)
+
 def _clamp_tier(tier: str, cap: str) -> str:
     return SEAT_TIERS[max(SEAT_TIERS.index(tier), SEAT_TIERS.index(cap))] if cap in SEAT_TIERS else tier
 
@@ -555,6 +574,54 @@ def token_file_pairs(text: str) -> "list[tuple[str, str]]":
     if raw and (not _assignments(text, TOKEN_KEYS) or len(raw) >= contract.BARE_SECRET_MIN):
         pairs.append((TOKEN_KEYS[0], raw))
     return pairs
+
+
+def plain_token_key(text: str) -> str:
+    """The token key a reader that takes only plain `KEY=value` lines (no `export `, as the desktop's stdio MCP
+    proxy) finds in a token file's text: the first of TOKEN_KEYS assigned a value that way, else ""."""
+    for key in TOKEN_KEYS:
+        if any(line.strip().startswith(key + "=") and line.strip()[len(key) + 1:].strip(" '\"")
+               for line in text.splitlines()):
+            return key
+    return ""
+
+
+def plain_token(text: str) -> "tuple[str, str, str]":
+    """(key, relay URL, secret) of the token that plain_token_key's reader takes from a token file's text (its
+    REMOTE_TASK_URL line, else the token's URL half, as the desktop's stdio MCP proxy reads it); ('', '', '')
+    when it finds none."""
+    key = plain_token_key(text)
+    if not key:
+        return "", "", ""
+    url_from_token, secret = contract.parse_onboarding_token(first(_assignments(text, (key,)), (key,))[0])
+    return key, (token_file_url(text) or url_from_token).rstrip("/"), secret
+
+
+def raw_token_line(text: str) -> "tuple[str, str]":
+    """(relay, secret) of a seat's raw token file as the desktop's stdio MCP proxy reads one (token_format "raw"):
+    its first nonempty line, split at the first `|` (relay trailing `/` stripped; no `|` is a bare secret).
+    ('', '') when that line is a `KEY=` assignment or there is none."""
+    line = next((ln.strip() for ln in text.splitlines() if ln.strip()), "")
+    if not line or "=" in line.split("|", 1)[0]:
+        return "", ""
+    relay, sep, secret = line.partition("|")
+    return (relay.rstrip("/"), secret) if sep else ("", line)
+
+
+def seat_token_pointer(env_path: str, env_text: str) -> str:
+    """The raw token file a seat .env (its text `env_text`, at `env_path`) names, as named (absolute, symlinks
+    not resolved, so a no-follow read checks the link itself); '' when it names none or assigns a token itself."""
+    values = parse_env_text(env_text)
+    named = named_token_file(values)
+    if not named or first(values, TOKEN_KEYS)[0]:
+        return ""
+    return os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(env_path)), os.path.expanduser(named)))
+
+
+def seat_token_path(env_path: str, env_text: str) -> str:
+    """The realpath of `seat_token_pointer`, '' when there is none."""
+    pointer = seat_token_pointer(env_path, env_text)
+    return os.path.realpath(pointer) if pointer else ""
 
 
 def token_file_url(text: str) -> str:

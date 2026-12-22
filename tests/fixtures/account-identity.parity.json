@@ -1,0 +1,119 @@
+{
+  "_comment": "An oauthAccount object and the identity both writers of the quota record stamp for it. tests/claude-account-identity.test.py and tests/credential-proxy-account-identity.test.ts both read this file.",
+  "allowed_keys": [
+    "email",
+    "organization",
+    "organization_type",
+    "organization_role",
+    "label"
+  ],
+  "cases": [
+    {
+      "name": "org A",
+      "oauth_account": {
+        "accountUuid": "user-1",
+        "organizationUuid": "aaaaaaaa-0000-0000-0000-000000000001",
+        "emailAddress": "person@example.com",
+        "organizationName": "Org A",
+        "organizationType": "claude_team",
+        "organizationRole": "admin",
+        "accessToken": "never-copied",
+        "displayName": "A Person"
+      },
+      "digest": "af8dba656ec132a0",
+      "identity": {
+        "email": "person@example.com",
+        "organization": "Org A",
+        "organization_type": "claude_team",
+        "organization_role": "admin",
+        "label": "person@example.com \u00b7 Org A"
+      }
+    },
+    {
+      "name": "org B, same email",
+      "oauth_account": {
+        "accountUuid": "user-1",
+        "organizationUuid": "bbbbbbbb-0000-0000-0000-000000000002",
+        "emailAddress": "person@example.com",
+        "organizationName": "Org B",
+        "organizationType": "claude_max",
+        "organizationRole": "user"
+      },
+      "digest": "6ca6af8f15f97e02",
+      "identity": {
+        "email": "person@example.com",
+        "organization": "Org B",
+        "organization_type": "claude_max",
+        "organization_role": "user",
+        "label": "person@example.com \u00b7 Org B"
+      }
+    },
+    {
+      "name": "no organisation name: a short form of its id",
+      "oauth_account": {
+        "accountUuid": "user-1",
+        "organizationUuid": "cccccccc-0000-0000-0000-000000000003",
+        "emailAddress": "person@example.com"
+      },
+      "digest": "99d759c3a3abc6de",
+      "identity": {
+        "email": "person@example.com",
+        "label": "person@example.com \u00b7 org cccccccc"
+      }
+    },
+    {
+      "name": "no organisation at all",
+      "oauth_account": {
+        "accountUuid": "user-2",
+        "emailAddress": "person@example.com"
+      },
+      "digest": "781b86e9107fd862",
+      "identity": {
+        "email": "person@example.com",
+        "label": "person@example.com"
+      }
+    },
+    {
+      "name": "no email",
+      "oauth_account": {
+        "organizationUuid": "dddddddd-0000-0000-0000-000000000004",
+        "organizationName": "Org D"
+      },
+      "digest": "cb5e17827f7b3d61",
+      "identity": {
+        "organization": "Org D",
+        "label": "Org D"
+      }
+    },
+    {
+      "name": "only an account id: unnamed",
+      "oauth_account": {
+        "accountUuid": "user-3"
+      },
+      "digest": "ed6292ac69c34693",
+      "identity": null
+    },
+    {
+      "name": "control characters and a long name",
+      "oauth_account": {
+        "accountUuid": "user-1",
+        "organizationUuid": "eeeeeeee-0000-0000-0000-000000000005",
+        "emailAddress": " person@example.com\n",
+        "organizationName": "Org\tE\u001b[31m xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "organizationType": 7
+      },
+      "digest": "d13ac3e9ab32a131",
+      "identity": {
+        "email": "person@example.com",
+        "organization": "Org E [31m xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "label": "person@example.com \u00b7 Org E [31m xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+      }
+    },
+    {
+      "name": "not an account",
+      "oauth_account": {},
+      "digest": null,
+      "identity": null
+    }
+  ]
+}

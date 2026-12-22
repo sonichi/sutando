@@ -33,6 +33,7 @@ isolate_os_environ()
 
 import dataclasses  # noqa: E402  (outside the scanner's Python 3.9 stdlib list)
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import claude_code_fixtures as fixtures  # noqa: E402
 from claude_code_fixtures import (  # noqa: E402
     _dirs, _Resp, AGENT, AGENT_LOCK_HOLDER, AgentRootBase, Backend, BASE, BEARER, card, cb, cli, cm, CODE,
     BA, ConnectBase, CONTENDER, hold, hold_mod, inbox, L, LA, launcher, PKG, ran, records, RELAY, REPLACER, SEAT_HOLDER,
@@ -354,6 +355,19 @@ class ConnectCode(UndoSeams, AgentRootBase):
         self.assertEqual(cm._signal_exact(child.pid, start, signal.SIGTERM), "")
         self.assertEqual(child.wait(timeout=10), -signal.SIGTERM)
         self.assertEqual(cm._signal_exact(child.pid, start, signal.SIGTERM), cm._GONE)
+
+    def test_a_fake_launcher_killed_before_it_records_its_server_leaves_nothing_acting_on_the_root(self):
+        spawned = "server, pane = map(int, f.stdout.readline().split())"
+        self.assertIn(spawned, fixtures.TMUX_TREE)
+        died = fixtures.TMUX_TREE.replace(spawned, spawned + "; print(server, pane, flush=True); os._exit(9)", 1)
+        self.root.mkdir(parents=True)
+        acted = self.home / "acted-unrecorded"
+        with mock.patch.object(fixtures, "TMUX_TREE", died):
+            p = fixtures.launched(self.root, "claude-local", real=True, acted=str(acted), tmux=True)
+        server, pane = map(int, p.stdout.readline().split())
+        unhold(p)
+        self.assertTrue(wait_gone(server) and wait_gone(pane), "the unrecorded server and its pane end by themselves")
+        self.assertFalse(acted.exists(), "its pane never took the root")
 
     def test_a_holder_record_that_cannot_be_written_releases_the_agent_lock_and_refuses(self):
         self.root.mkdir(parents=True)

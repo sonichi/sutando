@@ -12,6 +12,14 @@ Run: python3 tests/skills/worker-pool/pool-manage.test.py
 """
 from __future__ import annotations
 
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "tests"))
+from _helpers.hermetic_env import isolate_os_environ
+
+isolate_os_environ(SUTANDO_SUPPRESS_CCD_FALLBACK_BANNER="1")
+
 import importlib.util
 import io
 import json
@@ -380,6 +388,18 @@ class OwedBase(Base):
         self.assertEqual(pdm.find(self.ws, WID, t), None)
         self.assertIsNone(pattr.worker_for_task(self.ws, t))
         self.assertIn(f"{t}.txt", self.core_queue())
+
+
+class OwesVerb(OwedBase):
+    """`owes` is the seat watcher's `--owes-work-cmd`: true, false or unknown, always exit 0."""
+
+    def test_a_worker_with_owed_deliveries_owes_and_one_without_does_not(self):
+        self.assertEqual(self.main("owes", WID), (0, ["true"]))
+        self.assertEqual(self.main("owes", OTHER), (0, ["false"]))
+
+    def test_an_unreadable_answer_is_unknown(self):
+        with mock.patch.object(pm.sup, "work_outstanding", lambda ws, w: None):
+            self.assertEqual(self.main("owes", WID), (0, ["unknown"]))
 
 
 class OwedDeliveries(OwedBase):

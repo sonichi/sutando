@@ -25,7 +25,7 @@ sys.path.insert(0, str(REPO / "src"))
 import tmux_pane_keys as src_keys  # noqa: E402
 sys.path.remove(str(REPO / "src"))
 
-VENDORED = ("tmux_probe.py", "tmux_pane_keys.py", "tmux-pane-keys.sh", "bounded-wait.sh")
+VENDORED = ("tmux_probe.py", "tmux_pane_keys.py", "pane_key_policy.py", "tmux-pane-keys.sh", "bounded-wait.sh")
 NONCE = "0123456789abcdef0123456789abcdef"
 
 
@@ -36,7 +36,8 @@ class Packaging(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertIn('"src/%s": "%s"' % (name, name), sync)
                 self.assertEqual((REPO / "src" / name).read_bytes(), (PKG / "ag2_sparrow" / name).read_bytes())
-        self.assertIn('"ag2_sparrow" = ["*.sh"]', (PKG / "pyproject.toml").read_text(), "the scripts ship in the wheel")
+        self.assertRegex((PKG / "pyproject.toml").read_text(), r'(?m)^"ag2_sparrow" = \[[^\]\n]*"\*\.sh"',
+                         "the scripts ship in the wheel")
 
     def test_the_packaged_scripts_reference_no_repo_helper(self):
         for name in ("tmux-pane-keys.sh", "bounded-wait.sh"):

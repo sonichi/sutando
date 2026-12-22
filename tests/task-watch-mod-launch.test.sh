@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# The task-watch Mod is installed per launcher (workers by default, the core on opt-in) and only on a
-# Claude Code at or above the Mod's own floor; the session marker says which watcher path is on.
+# The task-watch Mod is installed per launcher (workers and the core by default, each unless opted out) and
+# only on a Claude Code at or above the Mod's own floor; the session marker says which watcher path is on.
 set -uo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 pass=0; fail=0
@@ -73,28 +73,33 @@ WORKER_ENV=(SUTANDO_INSTANCE_ID=w-test SUTANDO_TMUX_SESSION=sutando-worker-w-tes
 worker_env() { env -i HOME="$HOME" PATH="$STUB_PATH" STUB_VERSION=9.9.9 "${WORKER_ENV[@]}" "$@" \
   bash "$REPO/skills/worker-pool/scripts/launch-worker-session.sh" --print-env 2>/dev/null; }
 out="$(worker_env)"
-echo "$out" | grep -qx "SUTANDO_TASK_WATCH_MOD=1"; check $? "a worker gets the Mod by default (flag unset)"
+grep -qx <<<"$out" "SUTANDO_TASK_WATCH_MOD=1"; check $? "a worker gets the Mod by default (flag unset)"
 [ "$(echo "$out" | grep -c '^SUTANDO_TASK_WATCH_MOD=')" = 1 ]; check $? "the worker marker appears once"
 out="$(worker_env SUTANDO_TASK_WATCH_MOD_WORKER=1)"
-echo "$out" | grep -qx "SUTANDO_TASK_WATCH_MOD=1"; check $? "SUTANDO_TASK_WATCH_MOD_WORKER=1 marks the worker's session"
+grep -qx <<<"$out" "SUTANDO_TASK_WATCH_MOD=1"; check $? "SUTANDO_TASK_WATCH_MOD_WORKER=1 marks the worker's session"
 out="$(worker_env SUTANDO_TASK_WATCH_MOD_WORKER=0)"
-echo "$out" | grep -qx "SUTANDO_TASK_WATCH_MOD="; check $? "SUTANDO_TASK_WATCH_MOD_WORKER=0 opts a worker out, marker explicitly empty"
+grep -qx <<<"$out" "SUTANDO_TASK_WATCH_MOD="; check $? "SUTANDO_TASK_WATCH_MOD_WORKER=0 opts a worker out, marker explicitly empty"
 out="$(worker_env STUB_VERSION=2.1.0)"
-echo "$out" | grep -qx "SUTANDO_TASK_WATCH_MOD="; check $? "a default worker keeps the Monitor below the floor"
+grep -qx <<<"$out" "SUTANDO_TASK_WATCH_MOD="; check $? "a default worker keeps the Monitor below the floor"
 out="$(worker_env SUTANDO_TASK_WATCH_MOD_CORE=0)"
-echo "$out" | grep -qx "SUTANDO_TASK_WATCH_MOD=1"; check $? "the core's flag does not switch a worker"
+grep -qx <<<"$out" "SUTANDO_TASK_WATCH_MOD=1"; check $? "the core's flag does not switch a worker"
 
 # The core launcher's env probe.
 core_env() { env -i HOME="$HOME" PATH="$STUB_PATH" STUB_VERSION=9.9.9 "$@" \
   bash "$REPO/src/agent/claude/cli/start-cli.sh" --print-core-env 2>/dev/null; }
 out="$(core_env)"
-echo "$out" | grep -qx "SUTANDO_TASK_WATCH_MOD="; check $? "the core is off by default, marker explicitly empty"
-out="$(core_env SUTANDO_TASK_WATCH_MOD_WORKER=1)"
-echo "$out" | grep -qx "SUTANDO_TASK_WATCH_MOD="; check $? "the worker flag does not switch the core"
-out="$(core_env SUTANDO_TASK_WATCH_MOD_CORE=1)"
-echo "$out" | grep -qx "SUTANDO_TASK_WATCH_MOD=1"; check $? "only SUTANDO_TASK_WATCH_MOD_CORE=1 switches the core"
-out="$(core_env SUTANDO_TASK_WATCH_MOD_CORE=1 STUB_VERSION=2.1.0)"
-echo "$out" | grep -qx "SUTANDO_TASK_WATCH_MOD="; check $? "the core keeps the Monitor below the floor"
+grep -qx <<<"$out" "SUTANDO_TASK_WATCH_MOD=1"; check $? "the core is on by default, marker 1"
+[ "$(echo "$out" | grep -c '^SUTANDO_TASK_WATCH_MOD=')" = 1 ]; check $? "the core marker appears once"
+out="$(core_env SUTANDO_TASK_WATCH_MOD_CORE=)"
+grep -qx <<<"$out" "SUTANDO_TASK_WATCH_MOD=1"; check $? "an empty core flag is the default, on"
+out="$(core_env SUTANDO_TASK_WATCH_MOD_CORE=0)"
+grep -qx <<<"$out" "SUTANDO_TASK_WATCH_MOD="; check $? "SUTANDO_TASK_WATCH_MOD_CORE=0 keeps the core on the Monitor, marker empty"
+out="$(core_env SUTANDO_TASK_WATCH_MOD_WORKER=0)"
+grep -qx <<<"$out" "SUTANDO_TASK_WATCH_MOD=1"; check $? "the worker flag does not switch the core"
+out="$(core_env STUB_VERSION=2.1.0)"
+grep -qx <<<"$out" "SUTANDO_TASK_WATCH_MOD="; check $? "the core keeps the Monitor below the floor"
+out="$(core_env STUB_VERSION=)"
+grep -qx <<<"$out" "SUTANDO_TASK_WATCH_MOD="; check $? "the core keeps the Monitor when claude's version cannot be read"
 
 # A `claude --version` that hangs, silent or after printing a version, keeps the Monitor and the
 # launch goes on within the probe's bound; the hung probe is killed, not left behind.
@@ -119,7 +124,7 @@ for kind in hang vhang; do
   p="$(cat "$HOME/probe.pid" 2>/dev/null)"
   [ -n "$p" ] && ! kill -0 "$p" 2>/dev/null; check $? "$kind: the timed-out probe is killed and reaped" "pid ${p:-none}"
   out="$(STUB_PATH="$TMP/$kind:$STUB_PATH" bounded 12 worker_env)"; r=$?
-  [ "$r" = 0 ] && echo "$out" | grep -qx "SUTANDO_TASK_WATCH_MOD="
+  [ "$r" = 0 ] && grep -qx <<<"$out" "SUTANDO_TASK_WATCH_MOD="
   check $? "$kind: a default worker's launcher keeps the Monitor within the bound" "exit $r"
 done
 

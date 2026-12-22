@@ -70,7 +70,7 @@ add_task_watch_mod "${SUTANDO_TASK_WATCH_MOD_WORKER:-1}"
 # The plugin dirs the owner recorded for this worker (pool_manage.py plugins). Used as given:
 # spawn_worker.plan() is what checks them, so a launch outside it gets no check here.
 while IFS= read -r _plugin_dir; do
-  if [ -n "$_plugin_dir" ]; then SURFACE_ARGS+=(--plugin-dir "$_plugin_dir"); fi
+  if [ -n "$_plugin_dir" ]; then add_plugin_dir "$_plugin_dir" || true; fi
 done <<< "${SUTANDO_WORKER_PLUGIN_DIRS:-}"
 unset _plugin_dir
 if [ "${1:-}" = "--print-surface-args" ]; then
@@ -115,6 +115,8 @@ ENV_ARGS+=(-e "SUTANDO_STOP_INTERRUPT=${SUTANDO_STOP_INTERRUPT:-}")
 # itself, so an unforwarded one is the zero-byte read, not a missing option.
 [ -n "${SUTANDO_INBOX_RESOLVER:-}" ] && ENV_ARGS+=(-e "SUTANDO_INBOX_RESOLVER=$SUTANDO_INBOX_RESOLVER")
 [ -n "${SUTANDO_INBOX_RESOLVER_TIMEOUT:-}" ] && ENV_ARGS+=(-e "SUTANDO_INBOX_RESOLVER_TIMEOUT=$SUTANDO_INBOX_RESOLVER_TIMEOUT")
+# A worker on its own folders is spawned with these set empty: forwarded empty, or the tmux server's wins.
+[ "${SUTANDO_INBOX_KIND-unset}" = "" ] && ENV_ARGS+=(-e SUTANDO_INBOX_KIND= -e SUTANDO_INBOX_RESOLVER=)
 # The worker gate `/startup --worker` runs, named by the spawner: this script
 # is the worker's own, but the path itself is still spawn_worker.py's to name
 # (it points at worker_bootstrap.py in this same skill) — forward, don't
@@ -146,6 +148,8 @@ ENV_ARGS+=(-e "SUTANDO_PY=$WORKER_PY")
 . "$REPO/skills/worker-pool/scripts/worker-mcp-credential.sh"
 MCP_WORKER_CREDENTIAL="$(worker_mcp_credential "$REPO" "$WORKER_PY" "${SUTANDO_WORKER_ID:-$SUTANDO_INSTANCE_ID}" "${SUTANDO_WORKSPACE_DIR:-}")"
 ENV_ARGS+=(-e "AG2_MCP_WORKER_CREDENTIAL=$MCP_WORKER_CREDENTIAL")
+# Always set, empty included: an omitted one inherits the tmux server's global env.
+ENV_ARGS+=(-e "SUTANDO_WORKER_ACT_AS_CORE=$(worker_act_as_core "$REPO" "$WORKER_PY")")
 # Forward the embedder-provided default workspace for the same reason as
 # above (tmux takes the server env, not this shell's).
 [ -n "${SUTANDO_DEFAULT_WORKSPACE:-}" ] && ENV_ARGS+=(-e "SUTANDO_DEFAULT_WORKSPACE=$SUTANDO_DEFAULT_WORKSPACE")
@@ -154,6 +158,7 @@ if [ "${SUTANDO_SELF_DEVELOPMENT_ENABLED+x}" = x ]; then
 fi
 forward_skill_manifest_config
 ENV_ARGS+=(${SKILL_MANIFEST_ENV_ARGS[@]+"${SKILL_MANIFEST_ENV_ARGS[@]}"})
+case "${1:-}" in --print-env|--print-surface-args) ;; *) apply_skill_session_route ;; esac
 resolve_claude_credential_proxy
 if [ -n "${ANTHROPIC_BASE_URL:-}" ]; then
   ENV_ARGS+=(-e "ANTHROPIC_BASE_URL=$ANTHROPIC_BASE_URL")
@@ -174,6 +179,42 @@ fi
 install_claude_personal_hook
 resolve_claude_cwd_args
 resolve_claude_config_dir_and_seed
+apply_skill_session_config
+# A worker given a Claude folder of its own starts in it, so its account and model are its own.
+# None made (the default): the core's folder, as before. One made that cannot be made ready: refuse,
+# never fall back to the core's folder and so the core's account.
+_core_ccd="${CLAUDE_CONFIG_DIR:-}"
+if [ -n "${CLAUDE_CONFIG_DIR:-}" ]; then
+  . "$REPO/skills/worker-pool/scripts/worker-claude-folder.sh"
+  if ! _own_ccd="$(worker_claude_folder "$REPO" "$WORKER_PY" "$CLAUDE_CONFIG_DIR" \
+      "${SUTANDO_WORKER_ID:-$SUTANDO_INSTANCE_ID}")"; then
+    echo "  ⚠ worker session $SESSION not started: its own Claude folder is not ready (see above)." >&2
+    exit 1
+  fi
+  if [ "${_own_ccd%/}" != "${CLAUDE_CONFIG_DIR%/}" ]; then
+    export CLAUDE_CONFIG_DIR="$_own_ccd"
+    echo "  ✓ CLAUDE_CONFIG_DIR=$_own_ccd (this worker's own)"
+  fi
+fi
+# After the folder is final: a seat's MCP entry on a server that moved is refused on every connect.
+worker_mcp_moved_servers "$REPO" "$WORKER_PY" "${CLAUDE_CONFIG_DIR:-}"
+# Opt-in per worker: with no desktop proxy, an ag2-space server minting as this worker's own agent.
+_own_mcp="$(worker_mcp_config "$REPO" "$WORKER_PY" "${SUTANDO_WORKER_ID:-$SUTANDO_INSTANCE_ID}" \
+    "${SUTANDO_WORKSPACE_DIR:-}" "${CLAUDE_CONFIG_DIR:-}")"
+[ -z "$_own_mcp" ] || SESSION_ARGS+=(--mcp-config "$_own_mcp")
+# The owner's model pick for this worker rides the launch; `/model` would save it for the core too.
+if [ -n "$WORKER_PY" ] && [ -n "${SUTANDO_WORKSPACE_DIR:-}" ]; then
+  _own_model="$("$WORKER_PY" "$REPO/skills/worker-pool/scripts/worker_model.py" get \
+      "$SUTANDO_WORKSPACE_DIR" "${SUTANDO_WORKER_ID:-$SUTANDO_INSTANCE_ID}" 2>/dev/null)" || _own_model=""
+  # No pick, in the core's folder: the core's own, kept as this worker's, never that folder's default.
+  # A folder of its own (resolved above) keeps its own default, as before.
+  if [ -z "$_own_model" ] && [ "${CLAUDE_CONFIG_DIR:-}" = "$_core_ccd" ]; then
+    _own_model="$("$WORKER_PY" "$REPO/src/core_model_pick.py" get "$SUTANDO_WORKSPACE_DIR" 2>/dev/null)" || _own_model=""
+    [ -z "$_own_model" ] || "$WORKER_PY" "$REPO/skills/worker-pool/scripts/worker_model.py" set \
+        "$SUTANDO_WORKSPACE_DIR" "${SUTANDO_WORKER_ID:-$SUTANDO_INSTANCE_ID}" "$_own_model" > /dev/null 2>&1 || true
+  fi
+  [ -n "$_own_model" ] && SESSION_ARGS+=(--model "$_own_model")
+fi
 resolve_claude_settings_args
 apply_claude_obs_metering
 apply_claude_tmux_defaults

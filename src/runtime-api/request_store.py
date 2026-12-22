@@ -93,15 +93,19 @@ class RequestStore:
         rid = f"{request_type}-{uuid.uuid4().hex[:12]}"
         now = time.time()
         expires_at = (now + float(expires_in_s)) if expires_in_s else None
-        self._db.execute(
-            "INSERT INTO runtime_requests (request_id, request_type, task_id,"
-            " execution_id, actor_id, method, params_json, status, created_at,"
-            " expires_at, idempotency_key, fingerprint)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-            (rid, request_type, task_id, execution_id, actor_id, method,
-             json.dumps(params, ensure_ascii=False), "pending", now, expires_at,
-             idempotency_key, fingerprint))
-        self._db.commit()
+        try:
+            self._db.execute(
+                "INSERT INTO runtime_requests (request_id, request_type, task_id,"
+                " execution_id, actor_id, method, params_json, status, created_at,"
+                " expires_at, idempotency_key, fingerprint)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                (rid, request_type, task_id, execution_id, actor_id, method,
+                 json.dumps(params, ensure_ascii=False), "pending", now, expires_at,
+                 idempotency_key, fingerprint))
+            self._db.commit()
+        except Exception:
+            self._db.rollback()
+            raise
         return self.get(rid)
 
     @_serialized

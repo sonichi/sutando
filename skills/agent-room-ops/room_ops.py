@@ -22,6 +22,11 @@ graceful-degrade); this file is the unified CLI that dispatches to them.
     python3 room_ops.py events list
     python3 room_ops.py events pull [--cursor N] [--wait S]
     python3 room_ops.py events stream [--cursor-file PATH] [--once] [--max-events N]
+    python3 room_ops.py action describe|read|execute <room> room.commons.<x> [--args JSON | --args-file PATH]
+                               (--task-file TASK | --no-task) [--operation-id ID] [--agent mxid]  # Commons Actions,
+                               # plus the named room Actions in action.NAMED
+    python3 room_ops.py action operation <room> <operation-id>      # what became of an execute (read-only)
+    python3 room_ops.py skills list|publish|contribute|install|resume|confirm <room> ...
     python3 room_ops.py capabilities                                 # supported commands + say flags
 
 Every subcommand prints a structured JSON result and **exits 0** for any
@@ -52,6 +57,7 @@ import rooms as _rooms     # noqa: E402
 import members as _members # noqa: E402
 import events as _events   # noqa: E402
 import history as _history # noqa: E402
+import action as _action   # noqa: E402
 import _gateway            # noqa: E402
 
 
@@ -180,6 +186,12 @@ def _run(argv):
     p.add_argument("path")
     p.add_argument("--caption", default=None)
     p.add_argument("--agent", dest="agent_mxid", default=os.environ.get("AGENT_MXID"))
+    p.add_argument("--thread-root", dest="thread_root", default=None, metavar="EVENT",
+                   help="event id ($abc) of the thread to post the upload IN; it leaves the main "
+                        "timeline. The output's thread_root is where the server placed it.")
+    p.add_argument("--operation-id", dest="operation_id", default=None, metavar="ID",
+                   help="the room.media.upload operation id; re-send an unanswered upload with the "
+                        "id it printed so it is not posted twice.")
 
     p = sub.add_parser("join", help="accept this agent's own pending room invite")
     p.add_argument("room_id")
@@ -287,17 +299,56 @@ def _run(argv):
     p.add_argument("--pages", type=int, default=20)
     p.add_argument("--agent", dest="agent_mxid", default=os.environ.get("AGENT_MXID"))
 
+    p = sub.add_parser("action", help="run one room.commons.* Action, or one of action.NAMED, as this "
+                                      "session's own agent")
+    p.add_argument("verb", choices=sorted(_action.TOOLS))
+    p.add_argument("room_id")
+    p.add_argument("action", help="the Action's name (for `operation`, the operation id of an execute); only "
+                                  "room.commons.* and the named Actions are sent: "
+                                  + ", ".join(sorted(_action.NAMED)))
+    g = p.add_mutually_exclusive_group()
+    g.add_argument("--args", dest="args_json", default=None, metavar="JSON",
+                   help="the Action's arguments, a JSON object")
+    g.add_argument("--args-file", dest="args_file", default=None, metavar="PATH",
+                   help="a UTF-8 file holding the Action's arguments, a JSON object")
+    g = p.add_mutually_exclusive_group()
+    g.add_argument("--task-file", dest="action_task_file", default=None, metavar="TASK",
+                   help="the task an execute answers: the person who asked it (its asked_by or "
+                        "user_id header) is sent as asked_by, so the write is held to their rights")
+    g.add_argument("--no-task", dest="no_task", action="store_true",
+                   help="execute work nobody asked for, with the agent's own rights and no asked_by; "
+                        "an execute needs this or --task-file")
+    p.add_argument("--operation-id", dest="operation_id", default=None,
+                   help="execute: reuse the id of an earlier attempt to retry it without acting twice")
+    p.add_argument("--agent", dest="agent_mxid", default=os.environ.get("AGENT_MXID"))
+
+    p = sub.add_parser("skills", help="publish and install skills through MCP room Actions",
+                       usage="room_ops skills {list,publish,contribute,install,resume,confirm} <room> ...")
+    p.add_argument("skill_args", nargs=argparse.REMAINDER)
+
     sub.add_parser("capabilities", help="print, as JSON, the subcommands and `say` flags this "
                                         "copy supports, so a caller can pick a capable copy")
+
+    for name in ("say", "send", "mention", "react", "unreact"):
+        sub.choices[name].add_argument(
+            "--task-file", dest="task_file", default=None,
+            help="the task this post answers: in a pool worker's session it posts as the agent "
+                 "the task was addressed to (its own, or the core's)")
 
     ap.add_argument("--strict", action="store_true",
                     help="exit 1 on ok:false; must precede the subcommand (default: always 0)")
     a = ap.parse_args(argv)
+    if getattr(a, "task_file", None) is not None:
+        _gateway.set_task_file(a.task_file)
     if a.cmd == "capabilities":
         say_flags = sorted(o for act in sub.choices["say"]._actions for o in act.option_strings
                            if o.startswith("--") and o != "--help")
         print(json.dumps({"ok": True, "commands": sorted(sub.choices), "say": say_flags,
-                          "say_extra_content_checked": True}, indent=2))
+                          "say_extra_content_checked": True,
+                          "action": {"verbs": sorted(_action.TOOLS), "actions": "room.commons.*",
+                                     "named_actions": dict(sorted(_action.NAMED.items())),
+                                     "asked_by_from": "--task-file",
+                                     "execute_needs_one_of": ["--task-file", "--no-task"]}}, indent=2))
         return 0
     if a.cmd == "read":
         res = _read.read_room(a.room_id, a.agent_mxid, a.limit, before=a.before,
@@ -305,7 +356,8 @@ def _run(argv):
     elif a.cmd == "fetch":
         res = _media.fetch_media(a.ref, a.agent_mxid, a.room_id)
     elif a.cmd == "send":
-        res = _media.send_media(a.room_id, a.path, a.agent_mxid, caption=a.caption)
+        res = _media.send_media(a.room_id, a.path, a.agent_mxid, caption=a.caption,
+                                thread_root=a.thread_root, operation_id=a.operation_id)
     elif a.cmd == "join":
         res = _join.join_room(a.room_id, a.agent_mxid)
     elif a.cmd == "rooms":
@@ -334,13 +386,13 @@ def _run(argv):
             res = {"ok": False, "complete_available_history": False, "reason": "Invalid history window or membership data"}
     elif a.cmd == "say":
         if (a.message is None) == (a.body_file is None):
-            print(json.dumps({"ok": False, "reason": "say requires exactly one positional message or --body-file"}))
+            print(json.dumps({"ok": False, "state": "not_sent", "reason": "say requires exactly one positional message or --body-file"}))
             return 2
         if a.body_file is not None:
             try:
                 a.message = Path(a.body_file).read_text(encoding="utf-8")
             except (OSError, UnicodeError):
-                print(json.dumps({"ok": False, "reason": "Cannot read UTF-8 message file"}))
+                print(json.dumps({"ok": False, "state": "not_sent", "reason": "Cannot read UTF-8 message file"}))
                 return 2
         _kw = {"reply_to": a.reply_to}
         if a.worker:
@@ -354,13 +406,32 @@ def _run(argv):
                 refusal = _say.extra_content_problem(_extra)
             if refusal:
                 # A malformed payload is the caller's bug, never a transient no-op: exit 1.
-                print(json.dumps(_say._result(False, room_id=a.room_id, reason=refusal), indent=2))
+                print(json.dumps(_say._result(False, room_id=a.room_id, state="not_sent", reason=refusal), indent=2))
                 return 1
             _kw["extra_content"] = _extra
         if a.thread_root:
             _kw["thread_root"] = a.thread_root
         res = _say.say(a.message, a.room_id, a.agent_mxid, **_kw)
         _record_say(res)
+    elif a.cmd == "skills":
+        import room_skills
+        res = room_skills.run(a.skill_args)
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0 if res.get("ok") else 1
+    elif a.cmd == "action":
+        try:
+            raw = Path(a.args_file).read_text(encoding="utf-8") if a.args_file else (a.args_json or "{}")
+            arguments = json.loads(raw)
+        except (OSError, UnicodeError, ValueError) as e:
+            print(json.dumps({"ok": False, "state": "not_sent",
+                              "reason": f"the Action's arguments are not readable JSON ({type(e).__name__})"}))
+            return 2
+        res = _action.run(a.verb, a.room_id, a.action, arguments, task_file=a.action_task_file,
+                          no_task=a.no_task,
+                          agent_mxid=a.agent_mxid, operation_id=a.operation_id)
+        # Unlike the older verbs, an Action that did not complete never exits 0.
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0 if res.get("ok") else 1
     elif a.cmd == "grant":
         import grant as _grant
         try:

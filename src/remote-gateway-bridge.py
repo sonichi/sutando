@@ -45,7 +45,7 @@ for _p in (str(_SRC), str(_REPO / "packages" / "ag2-sparrow")):
         sys.path.insert(0, _p)
 
 from proactive_routing import (BRIDGE_CHANNELS, body_target_channel,  # noqa: E402
-                               lane_claims_proactive, proactive_destination,
+                               lane_claims_card, lane_claims_proactive, proactive_destination,
                                should_claim_proactive)
 from workspace_default import resolve_workspace  # noqa: E402
 import worker_lane  # noqa: E402
@@ -115,6 +115,102 @@ def _sutando_apply_worker_label_overrides(labels: dict, config_version: int,
 # An install without worker-pool has no callback and makes no profile read.
 _SUTANDO_WORKER_LABEL_APPLIER = (_sutando_apply_worker_label_overrides
                                  if _WORKER_LABEL_SCRIPT.is_file() else None)
+
+def _sutando_core_recovery():
+    """state/core-recovery.json through its one owner (src/core_recovery_state.py)."""
+    import core_recovery_state
+    return core_recovery_state.read(WS)
+
+
+# The core's record rides the core's lanes' heartbeats; a pool worker's lane is not the core.
+_SUTANDO_CORE_RECOVERY_READER = None if _OWN_DIRS else _sutando_core_recovery
+
+
+_QUOTA_TRACKER_MANIFEST = _REPO / "skills" / "quota-tracker" / "manifest.json"
+
+
+def _sutando_quota_status(scoped=False):
+    """The core's quota block (src/quota_status.py); a Codex core has none."""
+    import core_recovery_state
+    import quota_status
+    return quota_status.read(WS, runtime=core_recovery_state.recorded_runtime(WS), scoped=scoped)
+
+
+_WORKER_FOLDER_SCRIPT = _REPO / "skills" / "worker-pool" / "scripts" / "worker_claude_folder.py"
+_WORKER_FOLDER_MODULE: dict = {}
+
+
+def _sutando_worker_has_own_folder(worker):
+    """Whether the pool gave `worker` a Claude folder of its own; None when that cannot be told."""
+    import importlib.util
+    import core_limit_hold
+    core = core_limit_hold.launch_config_dir()
+    if not core or not _WORKER_FOLDER_SCRIPT.is_file():
+        return None
+    mod = _WORKER_FOLDER_MODULE.get("mod")
+    if mod is None:
+        spec = importlib.util.spec_from_file_location("_sutando_worker_claude_folder", _WORKER_FOLDER_SCRIPT)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _WORKER_FOLDER_MODULE["mod"] = mod
+    return mod.folder(core, worker).is_dir()
+
+
+def _sutando_worker_quota_status(worker, scoped=False):
+    """A reader of pool worker `worker`'s (identity, quota block), read together (quota_status.read_worker)."""
+    import quota_status
+    return lambda: quota_status.read_worker(WS, worker, _sutando_worker_has_own_folder, scoped=scoped)
+
+
+def _sutando_quota_status_reader():
+    """The debounced reader, or None; a broken quota module costs the block, never the start."""
+    try:
+        import skill_config
+        if not skill_config.enabled("QUOTA_STATUS_PUBLISH", _QUOTA_TRACKER_MANIFEST):
+            return None
+        import quota_status
+        scoped = skill_config.enabled("QUOTA_SCOPED_WEEKLY_PUBLISH", _QUOTA_TRACKER_MANIFEST)
+        if not _OWN_DIRS:
+            return quota_status.Debounced(lambda: _sutando_quota_status(scoped))
+        import connections
+        worker = connections.lane_worker((os.environ.get("GATEWAY_INSTANCE") or "").strip(), WS)
+        if not worker:
+            return None
+        return quota_status.Debounced(_sutando_worker_quota_status(worker, scoped), keyed=True)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[remote-gateway-bridge] quota status off: {type(exc).__name__}: {exc}",
+              file=sys.stderr, flush=True)
+        return None
+
+
+# A pool worker's lane carries its own seat's quota, the core's lanes the core's; off without quota-tracker.
+_SUTANDO_QUOTA_STATUS_READER = _sutando_quota_status_reader()
+
+
+def _sutando_runtime_profile():
+    """The core's runtime_profile.v1 block through its one owner (src/runtime_profile.py)."""
+    import runtime_profile
+    return runtime_profile.read(WS)
+
+
+def _sutando_runtime_profile_reader():
+    """The core's reader on the core's lanes; a pool worker's lane reads its own worker's block."""
+    if not _OWN_DIRS:
+        return _sutando_runtime_profile
+    try:
+        import connections
+        worker = connections.lane_worker((os.environ.get("GATEWAY_INSTANCE") or "").strip(), WS)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[remote-gateway-bridge] runtime profile off: {type(exc).__name__}: {exc}",
+              file=sys.stderr, flush=True)
+        return None
+    if not worker:
+        return None
+    import runtime_profile
+    return lambda: runtime_profile.read_worker(WS, worker, own_folder=_sutando_worker_has_own_folder)
+
+
+_SUTANDO_RUNTIME_PROFILE_READER = _sutando_runtime_profile_reader()
 
 # Logged recovery commands name the workspace through its resolver, never its absolute path.
 _SUTANDO_WORKSPACE_RESOLVER = "bash scripts/sutando-config.sh workspace"
@@ -385,9 +481,14 @@ def _lane_dedupe_gate(task: dict):
     """A message another of this install's lanes queued, or one the lane its owner names will answer;
     seats are other agents, never asked."""
     import lane_dedupe
+    # The startup worker scopes the claim even without a record; else this lane alone (never a drop).
+    group = _LANE_WORKER or lane_dedupe.lane_scope(GATEWAY_INSTANCE)  # noqa: F821
     try:
-        from connections import event_owner_lanes
-        owners = event_owner_lanes(task, WS)
+        from connections import event_owner_lanes, lane_agent_group
+        agent = _LANE_WORKER or lane_agent_group(GATEWAY_INSTANCE, WS)  # noqa: F821
+        if agent is not None:
+            group = agent
+        owners = event_owner_lanes(task, WS, group=agent)
     except Exception as e:  # noqa: BLE001 - no owner read keeps the first-come guard
         _log(f"lane dedupe: owner lanes unreadable ({type(e).__name__}); first lane answers")  # noqa: F821
         owners = []
@@ -396,7 +497,8 @@ def _lane_dedupe_gate(task: dict):
     wait_s = None if deadline is None else max(0.0, deadline - time.monotonic())
     try:
         return lane_dedupe.duplicate_reason(WS / "state", task, GATEWAY_INSTANCE, log=_log,  # noqa: F821
-                                            owner_lanes=owners, wait_s=wait_s, defer=mode["defer"])
+                                            owner_lanes=owners, wait_s=wait_s, defer=mode["defer"],
+                                            group=group, held=_task_held)  # noqa: F821
     except lane_dedupe.OwnerPending:
         return INTAKE_DEFER  # noqa: F821
 
@@ -483,6 +585,32 @@ def _ag2space_task_status(local_tid: str):
 
 TASK_STATUS = _ag2space_task_status
 TASK_INTAKE_GATE = _intake_gate if not gateway_credential_sources.is_seat(os.environ) else None  # noqa: F821
+
+
+def _sutando_owner_dm_command(words: str):
+    """The owner's "restart core" / "stop core": what claims the message, writes the app's intent and
+    gives the line to answer with (src/core_restart_intent.py), or None for any other words."""
+    import core_restart_intent as intent
+    if not intent.parse_restart_command(words):
+        return None
+
+    def act(message_id: str, eligible):
+        # A message already claimed is only finished: infinity can never pass the age limit.
+        age = float("inf") if intent.is_claimed(str(WS), "ag2space", message_id) else eligible()
+        done = None if age is None else intent.chat_request(str(WS), words, "ag2space", age, message_id)
+        return (done[1] or "") if done else None
+    return act
+
+
+def _sutando_owner_dm_command_answered(message_id: str) -> bool:
+    import core_restart_intent as intent
+    return intent.reply_recorded(str(WS), "ag2space", message_id)
+
+
+# The core's lanes and a pool worker's lane share the core's workspace; a seat is another agent's own.
+OWNER_DM_COMMAND = (_sutando_owner_dm_command
+                    if not gateway_credential_sources.is_seat(os.environ) else None)  # noqa: F821
+OWNER_DM_COMMAND_ANSWERED = _sutando_owner_dm_command_answered if OWNER_DM_COMMAND else None
 PROACTIVE_ROOM_KEEP = _legacy_keeps_proactive_room if not GATEWAY_INSTANCE else None  # noqa: F821
 OWNS_UNADDRESSED = _owns_unaddressed
 
@@ -529,6 +657,40 @@ def _install_worker_lane(worker: str) -> None:
 _LANE_WORKER = _lane_worker() if GATEWAY_INSTANCE else ""  # noqa: F821
 if _LANE_WORKER:
     _install_worker_lane(_LANE_WORKER)
+
+
+def _ag2space_card_claim(req) -> bool:
+    """A card a worker's session asked is its own lane's to post (one lane of a worker with agents on
+    several servers: `worker_lane.is_worker_card_lane`); any other card the primary's."""
+    subject = getattr(req, "subject", None)
+    by_worker = subject.get("by_worker") if isinstance(subject, dict) else None
+    if not lane_claims_card(by_worker, _LANE_WORKER, primary=owns_unaddressed()):  # noqa: F821
+        return False
+    if not _LANE_WORKER:
+        return True
+    room = getattr(req, "room", "")
+    room = room if isinstance(room, str) else ""
+    if worker_lane.is_worker_card_lane(GATEWAY_INSTANCE, _LANE_WORKER, WS, room):  # noqa: F821
+        return True
+    if worker_lane.card_lane(_LANE_WORKER, room, WS) is None:  # noqa: F821
+        _card_undeliverable(req, room)
+    return False
+
+
+_CARDS_TOLD_UNDELIVERABLE: set = set()
+
+
+def _card_undeliverable(req, room: str) -> None:
+    """A worker's card no lane of it can post (none serves its room's server): said once per card."""
+    rid = str(getattr(req, "id", "") or "")
+    if rid in _CARDS_TOLD_UNDELIVERABLE:
+        return
+    _CARDS_TOLD_UNDELIVERABLE.add(rid)
+    _log(f"ERROR: lane {GATEWAY_INSTANCE}: decision card {rid} of worker {_LANE_WORKER} is undeliverable: "  # noqa: F821
+         f"no serving lane of it reaches {room or 'the owner DM'}")
+
+
+CARD_CLAIM = _ag2space_card_claim
 STAND_DOWN_GATE = (_legacy_stand_down if not GATEWAY_INSTANCE  # noqa: F821
                    and not gateway_credential_sources.is_seat(os.environ) else None)  # noqa: F821
 
