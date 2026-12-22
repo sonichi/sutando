@@ -170,22 +170,25 @@ class QuickExit(unittest.TestCase):
                 for text in ("PRIVATE", "Not starting"):
                     self.assertNotIn(text, run.stdout + run.stderr + self.log())
 
-    def test_an_exit_status_tmux_reports_late_is_waited_for(self):
+    def test_an_exit_status_tmux_missed_is_asked_for_again(self):
+        """This tmux learns the status only once NEEDS children of its own have ended."""
         source = Path(__file__).resolve().parent.parent / "src/agent/claude/cli/session-launch.sh"
-        script = r'''
+        script = r"""
 eval "$(sed -n '/^claude_quit_reason() {/,/^}/p;/^claude_pane_quit() {/,/^}/p' "$1")"
-calls="$(mktemp)"; TMUX_SOCKET=unused
+ended="$(mktemp)"; TMUX_SOCKET=unused
 tmux() {
-  case "$*" in *capture-pane*) echo hello; return ;; esac
-  echo x >> "$calls"
-  if [ "$(wc -l < "$calls")" -gt "$LATE" ]; then echo "1 7"; else echo "1 "; fi
+  case "$*" in
+    *capture-pane*) echo hello ;;
+    *run-shell*) echo x >> "$ended" ;;
+    *) if [ "$(wc -l < "$ended")" -ge "$NEEDS" ]; then echo "1 7"; else echo "1 "; fi ;;
+  esac
 }
-claude_pane_quit pane && printf '%s' "$CLAUDE_QUIT"; rm -f "$calls"
-'''
-        for late, want in ((0, "(exit 7)"), (3, "(exit 7)"), (99, "(exit unknown)")):
-            with self.subTest(late=late):
+claude_pane_quit pane && printf '%s' "$CLAUDE_QUIT"; rm -f "$ended"
+"""
+        for needs, want in ((0, "(exit 7)"), (1, "(exit 7)"), (3, "(exit 7)"), (99, "(exit unknown)")):
+            with self.subTest(needs=needs):
                 run = subprocess.run(["bash", "-c", script, "_", str(source)], text=True, capture_output=True,
-                                     env={"PATH": "/usr/bin:/bin", "LATE": str(late)})
+                                     env={"PATH": "/usr/bin:/bin", "NEEDS": str(needs)})
                 self.assertTrue(run.stdout.endswith(want), run.stdout + run.stderr)
 
     def test_a_quick_exit_with_no_plugins_to_drop_is_not_retried(self):

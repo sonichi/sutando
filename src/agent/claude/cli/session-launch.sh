@@ -641,8 +641,9 @@ claude_pane_quit() {
   while :; do
     state="$(tmux -S "$TMUX_SOCKET" display-message -p -t "$1" '#{pane_dead} #{pane_dead_status}' 2>/dev/null)" || return 1
     case "$state" in "1 "*) ;; *) return 1 ;; esac
-    # tmux marks a pane dead when its output closes, which can be before it has the exit status.
-    [ "$state" = "1 " ] && [ "$i" -lt 10 ] || break
+    # tmux can miss the SIGCHLD that carries the exit status; a child of its own ending makes it look again.
+    [ "$state" = "1 " ] && [ "$i" -lt 20 ] || break
+    tmux -S "$TMUX_SOCKET" run-shell -b true 2>/dev/null || true
     sleep 0.1; i=$((i + 1))
   done
   [ "$state" != "1 " ] || state="1 unknown"
