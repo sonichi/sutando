@@ -294,8 +294,11 @@
     if (unsure) show('bad', UNSURE);
     sentVerdicts.forEach((sent, rowId) => {
       const d = decided.get(rowId);
-      const shown = !!sent.review && !!reviews && reviews.rows.some((rv) => rv.id === sent.review);
-      if (shown || (d && d.human && d.human.verdict === sent.verdict)) sentVerdicts.delete(rowId);
+      // With an id only that row opens it: someone else's same verdict is not this decision.
+      const shown = sent.review
+        ? !!reviews && reviews.rows.some((rv) => rv.id === sent.review)
+        : !!(d && d.human && d.human.verdict === sent.verdict);
+      if (shown) sentVerdicts.delete(rowId);
     });
     if (sentVerdicts.size) show('warn', 'Your decision is saved. Accept and Reject come back for that finding when it shows here.');
     if (!titleProp) show('bad', 'This database has no title column, so findings cannot be written.');

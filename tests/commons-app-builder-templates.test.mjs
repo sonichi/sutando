@@ -2423,6 +2423,36 @@ for (const c of CREATE_CONTROLS) {
   });
 }
 
+// The same, when the other person's decision is the SAME verdict: it is not the viewer's row, so
+// it must not open the lock. Only the row with the id createRow returned does.
+{
+  const dbs = deskDbs(finding(), []);
+  const b = multi(dbs);
+  const timers = fakeTimers();
+  b.fail.quiet = true;
+  const r = await run('research-desk', { bridge: b, setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout });
+  const button = (name) => r.byId.get('list').buttons().find((x) => x.textContent === name);
+  const mid = {};
+  timers.at(1000, () => {
+    dbs.d2.rows.push({ id: 'o2', cells: { Review: 'Claim A', Finding: 'r1', Verdict: 'Accepted', 'Created by': ['@other:x'] } });
+    b.art.db.read('d2').then((s) => b.fire('d2', s));
+  });
+  timers.at(2000, () => { mid.text = r.text(); mid.reject = button('Reject'); mid.off = !!mid.reject && mid.reject.disabled; });
+  timers.at(3000, () => { b.arrive(); });
+  const first = button('Accept').click();
+  await timers.drain(() => {});
+  check('research-desk/another-persons-same-verdict-does-not-open-the-lock', () => {
+    assert.ok(first, 'the decision went through');
+    assert.match(mid.text, /Your decision is saved/, 'still locked while only the other row shows');
+    assert.ok(mid.off, 'Reject is off while only the other row shows');
+  });
+  check('research-desk/the-viewers-own-row-then-opens-it', () => {
+    assert.equal(b.calls.filter((x) => x[0] === 'createRow').length, 1, JSON.stringify(b.calls));
+    assert.ok(!/Your decision is saved/.test(r.text()), r.text());
+    assert.ok(button('Reject') && !button('Reject').disabled, 'the finding can be decided again');
+  });
+}
+
 if (unhandled.length) {
   failures.push(`a page threw and left its promise unhandled (so a control may be stuck): ${[...new Set(unhandled)].join('; ')}`);
 }
