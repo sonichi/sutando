@@ -28,7 +28,7 @@ from pathlib import Path
 
 from instance_key import instance_key
 
-sys.path.append(str(Path(__file__).resolve().parent.parent))
+sys.path.append(str(Path(__file__).resolve().parent.parent))  # lint-workspace-resolution: allow-repo-root
 from terminal_session import TerminalSession  # noqa: E402
 
 SCHEMA_VERSION = 1

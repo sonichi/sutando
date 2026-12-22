@@ -18,7 +18,7 @@ from typing import Callable, Mapping, Optional, Sequence
 
 import tmux_probe
 
-SEND_LINE = Path(__file__).resolve().parent.parent / "scripts" / "tmux-send-line.sh"
+SEND_LINE = Path(__file__).resolve().parent.parent / "scripts" / "tmux-send-line.sh"  # lint-workspace-resolution: allow-repo-root
 
 STARTED, EXISTS, STOPPED, ABSENT, UNKNOWN = "started", "exists", "stopped", "absent", "unknown"
 
