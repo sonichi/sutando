@@ -133,8 +133,7 @@ class Views(unittest.IsolatedAsyncioTestCase):
         self.relay.ask("open", B)
         await self.relay.until(lambda: self.relay.output.get(A) and self.relay.output.get(B))
         self.relay.ask("close")
-        while len(self.clients()) != 1:
-            await asyncio.sleep(0.05)
+        await self.attached(1)
         self.assertEqual(self.relay.kinds(B), ["ready", "size"])
 
     async def test_a_repeated_open_is_one_view(self):
@@ -175,8 +174,14 @@ class Views(unittest.IsolatedAsyncioTestCase):
         await self.relay.until(lambda: self.relay.output.get(A))
         self.relay.hang_up()
         await self.serving
-        while self.clients():
-            await asyncio.sleep(0.05)
+        await self.attached(0)
+
+    async def attached(self, count):
+        async def settle():
+            while len(self.clients()) != count:
+                await asyncio.sleep(0.05)
+
+        await asyncio.wait_for(settle(), 30)
 
     async def credential_change(self, change):
         """Open a view through keep(), change the token file, and return what was dialled with."""
@@ -208,8 +213,7 @@ class Views(unittest.IsolatedAsyncioTestCase):
                 change(path)
                 await asyncio.wait_for(waiting.wait(), 30)
                 self.assertTrue(closed.is_set())
-                while self.clients():
-                    await asyncio.sleep(0.05)
+                await self.attached(0)
             finally:
                 held.cancel()
                 await asyncio.gather(held, return_exceptions=True)
