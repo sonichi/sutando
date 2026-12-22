@@ -147,7 +147,7 @@ session="${SUTANDO_TMUX_SESSION:-sutando-core}"
 . "$REPO/src/agent/tmux-socket-guard.sh"
 sutando_tmux_socket_guard "$tmux_socket" "$REPO" || exit "$SUTANDO_EXIT_SOCKET_REFUSED"
 # Before any session is created: the core, its notifier and its observer all inherit the server's.
-sutando_clear_worker_routing_env "$tmux_socket"
+sutando_clear_worker_routing_env "$tmux_socket" || exit "$SUTANDO_EXIT_SOCKET_REFUSED"
 active_runtime=""
 if command -v tmux >/dev/null 2>&1 && tmux -S "$tmux_socket" has-session -t "=$session" 2>/dev/null; then
   active_runtime="$(tmux -S "$tmux_socket" show-environment -t "=$session" SUTANDO_CORE_RUNTIME 2>/dev/null | sed 's/^SUTANDO_CORE_RUNTIME=//' || true)"

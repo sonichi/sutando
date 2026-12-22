@@ -40,6 +40,8 @@ case "$*" in
       none) echo "no server running on ${3:-}" >&2; exit 1 ;;
     esac ;;
   *has-session*) [ "${SERVER:-same}" = none ] && exit 1; exit 0 ;;
+  *"show-environment -g SUTANDO_WORKER_ID") [ -n "${SERVER_WORKER:-}" ] || exit 1; echo "SUTANDO_WORKER_ID=$SERVER_WORKER" ;;
+  *"show-environment -g") [ -n "${STUCK:-}" ] && echo "$STUCK=x"; exit "${READ_BACK_RC:-0}" ;;
   *show-environment*SUTANDO_CORE_RUNTIME*) echo "SUTANDO_CORE_RUNTIME=claude" ;;
 esac
 exit 0
@@ -85,6 +87,12 @@ launched() {  # <label>
 
 run "$FIX" "$FIX/bin:/usr/bin:/bin" "$TD/sock" SERVER=unreachable
 refused "client cannot talk to the server" "cannot query the tmux server"
+run "$FIX" "$FIX/bin:/usr/bin:/bin" "$TD/sock" SERVER_WORKER=w1
+launched "a worker's server whose routing is verified gone"
+run "$FIX" "$FIX/bin:/usr/bin:/bin" "$TD/sock" SERVER_WORKER=w1 STUCK=SUTANDO_TASKS_DIR
+refused "a worker's variable that stays" "could not be cleared: SUTANDO_TASKS_DIR"
+run "$FIX" "$FIX/bin:/usr/bin:/bin" "$TD/sock" SERVER_WORKER=w1 READ_BACK_RC=1
+refused "a worker's server that cannot be read back" "could not be read back"
 run "$FIX" "$FIX/bin:/usr/bin:/bin" "$TD/sock" SERVER=other
 if [ "$rc" = 0 ] && grep -q "LAUNCHER claude .*tmux=$FIX/bin/tmux" "$TD/log" \
    && grep -q "warning: .*is tmux 3.5a, but tmux 3.8 owns" "$TD/err"; then
