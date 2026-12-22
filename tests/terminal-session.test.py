@@ -5,7 +5,7 @@ Run: python3 tests/terminal-session.test.py
 """
 from __future__ import annotations
 
-from _helpers.hermetic_env import isolate_os_environ
+from _helpers.hermetic_env import isolate_os_environ, isolated_child_env
 
 isolate_os_environ()
 
@@ -120,7 +120,7 @@ class RealTmux(unittest.TestCase):
         t = self.session("core")
         self.assertIs(t.status(), False)
         self.assertEqual(t.start(["sh", "-c", 'pwd; echo "v=$TS_VAR"; exec cat'], cwd="/",
-                                 env={**os.environ, "TS_VAR": "set"}, cols=90, rows=20), ts.STARTED)
+                                 env=isolated_child_env(TS_VAR="set"), cols=90, rows=20), ts.STARTED)
         self.assertIs(t.status(), True)
         self.assertEqual(t.start(["cat"]), ts.EXISTS)
         self.assertTrue(self.until(lambda: "v=set" in (t.read() or "")), t.read())
@@ -150,8 +150,8 @@ class RawWatch(unittest.TestCase):
         cli = REPO / "src" / "runtime-cli" / "sutando-runtime.py"
         done = subprocess.run(
             [sys.executable, str(cli), "task", "watch", "--raw"], capture_output=True, text=True,
-            timeout=60, env={**os.environ, "SUTANDO_TMUX_SESSION": "core:0",
-                             "SUTANDO_TMUX_SOCKET": "/nonexistent/tmux.sock"})
+            timeout=60, env=isolated_child_env(
+                SUTANDO_TMUX_SESSION="core:0", SUTANDO_TMUX_SOCKET="/nonexistent/tmux.sock"))
         self.assertEqual(done.returncode, 2, done.stderr)
         self.assertIn("SUTANDO_TMUX_SESSION", done.stderr)
         self.assertNotIn("Traceback", done.stderr)
