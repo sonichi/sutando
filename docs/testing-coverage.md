@@ -55,7 +55,7 @@ run `python3 scripts/coverage_unmeasured.py origin/main coverage.json`.
 
 Mechanically this is one suite run and two jobs in `ci.yml`, then a second
 workflow. `python-standalone-tests` runs the suite once under `coverage run`,
-as seventeen matrix legs: legs 1-14 balanced by measured cost (`scripts/shard-by-cost.sh` over `tests/python-suite-costs.txt`, regenerated with `scripts/gen-suite-costs.sh` from job logs), heaviest suite first, five at a time on the runner's four cores because about half of a suite's time is waiting; legs 15-16 the load-sensitive suites, cost-balanced across the two and heaviest first, two at a time; leg 17 the ones tagged `serial`, alone. They
+as nineteen matrix legs: legs 1-16 balanced by measured cost (`scripts/shard-by-cost.sh` over `tests/python-suite-costs.txt`, regenerated with `scripts/gen-suite-costs.sh` from job logs), heaviest suite first, four at a time; legs 17-18 the load-sensitive suites, cost-balanced across the two and heaviest first, two at a time; leg 19 the ones tagged `serial`, alone. They
 upload their combined data as `coverage-data-<shard>`; the `coverage-gate`
 job (`needs:` that job, `pull_request` only — where fork PRs get a read-only
 token) downloads every leg, combines the fragments into one `.coverage` +
@@ -133,7 +133,8 @@ conversation, not an unappealable veto.
 
 The account runs at most 40 Linux jobs at once, across every run of every workflow. A PR run that asks for
 most of them makes the next run queue, so a leg is worth adding only when it saves more than that wait. Fill
-the runner a leg already has before adding one, and keep the longest suite below a leg's fair share: a
+the runner a leg already has before adding one, and keep the longest suite below a leg's fair share. More
+than one suite per core makes suites with short waits fail, so the shared legs stay at one. A long
 unittest suite can be split across files with `tests/_helpers/suite_parts.py`, which puts every test in
 exactly one part.
 
@@ -141,10 +142,10 @@ Shell suites that read the host's process table (`run-shell-suites.sh tail`) eac
 their own, so they share one runner without seeing one another. Where a namespace can't be made, the script
 runs them one at a time.
 
-### Load-sensitive suites (legs 15-17)
+### Load-sensitive suites (legs 17-19)
 
 `tests/python-load-sensitive-suites.txt` lists the suites CI keeps off the shared
-five-worker legs; `scripts/select-load-sensitive-suites.sh` is the only reader, and
+four-worker legs; `scripts/select-load-sensitive-suites.sh` is the only reader, and
 an entry that is not discovered or is listed twice fails the leg (exit 3). Selecting writes a
 receipt (mode, list hash, output hash), and every leg runs `select-load-sensitive-suites.sh verify`
 before its suites: no receipt, or a list changed after selection, fails the leg (exit 4).
