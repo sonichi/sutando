@@ -61,8 +61,8 @@ import time
 import uuid
 from pathlib import Path
 
-from ... import (account_switch, acp_host, card_desk, connector_cards, held_start, live_view, local_task_protocol,
-                 mcp_auth, model_switch, quota_notice, result_labels, result_publish)
+from ... import (account_switch, acp_host, busy_notice, card_desk, connector_cards, held_start, live_view,
+                 local_task_protocol, mcp_auth, model_switch, quota_notice, result_labels, result_publish)
 from ...bounded_file_read import read_regular_bytes
 from ...acp_host import MESSAGE_EVENT, SESSIONS_NAME, TASK_NAME_RE, SessionStore, quoted, trigger_of  # noqa: F401
 from ...acp_client import AcpClient as _SharedClient
@@ -509,6 +509,8 @@ class Connector:
         self.accounts = agy_account.AgyAccount(
             args.state, getattr(args, "bridge_state", None), NAME, getattr(args, "agent_id", None) or "", publish,
             quoted, log, root=self.root)
+        self.busy = busy_notice.BusyNotice(args.state, getattr(args, "bridge_state", None), NAME, busy_notice.reader,
+                                           log, is_message=acp_host.is_message)
         self.key_outcome = None   # the last authenticate_with_app_key outcome (gemini_key.USED, UNREAD, ...)
         self.agy_pid = None   # the owner turn's agy process, whose own log names the account it used
         # agy's own usage, as the desktop app reads it for this agent (agy_usage.read); None: not now.
@@ -882,6 +884,15 @@ class Connector:
                 "model": turn.model, **({"model_switch": told} if told else {}), **({"card": asked} if asked else {}),
                 **({"quota": quota} if quota else {}), **({"sign_in": signin} if signin else {})}
 
+    def busy_watch(self, name, seen):
+        """While `name`'s turn runs, each message that arrives behind it is told so, once (busy_notice)."""
+        try:
+            _, in_hand = busy_notice.reader(os.path.join(self.args.inbox, name))
+        except Exception:  # noqa: BLE001 - a notice then names no message
+            in_hand = ""
+        return busy_notice.Watch(self.busy, self.args.inbox,
+                                 lambda: [n for n in self.pending_tasks(seen) if n != name], in_hand)
+
     def pending_tasks(self, seen):
         now = time.time()
         names = [n for n in os.listdir(self.args.inbox)
@@ -922,7 +933,8 @@ class Connector:
                 continue
             name = names[0]
             try:
-                rec = self.handle(name)
+                with self.busy_watch(name, seen):
+                    rec = self.handle(name)
             except Exception as e:  # noqa: BLE001 - one task's failure must not end the others
                 self.retry_at[name[:-4]] = time.time() + RETRY_S
                 log("failed, retrying in %ss ->" % RETRY_S, name[:-4], "%s: %s" % (type(e).__name__, e))
