@@ -37,7 +37,9 @@ class PathIdentity(unittest.TestCase):
             data = coverage.CoverageData(str(root / f".coverage.{tag}"))
             data.add_lines({rel: {1} if rel == SHIM else {2, 3}})
             data.write()
-        for args in (["combine", "--quiet", ".coverage.a", ".coverage.b"], ["json", "--quiet", "-o", "out.json"]):
+        # By full path: a suite run under coverage inherits COVERAGE_RCFILE, which beats a plain ".coveragerc".
+        rc = f"--rcfile={root / '.coveragerc'}"
+        for args in (["combine", rc, "--quiet", ".coverage.a", ".coverage.b"], ["json", rc, "--quiet", "-o", "out.json"]):
             subprocess.run([sys.executable, "-m", "coverage", *args], cwd=root, check=True, capture_output=True)
         files = json.loads((root / "out.json").read_text())["files"]
         return {name: f["executed_lines"] for name, f in files.items() if f["executed_lines"]}
