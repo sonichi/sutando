@@ -468,6 +468,75 @@ class Reader(Base):
             self.assertIsNone(clp.build(self.cfg), "an oversized block is not sent")
 
 
+
+class CredentialProxy(Base):
+    """Through the credential proxy (ANTHROPIC_BASE_URL), the proxy's login picks the account, not the session's
+    own `.claude.json`: the block carries the model alone (Qingyun's agent, on #7387)."""
+
+    PROXY = "http://127.0.0.1:7070"   # where a proxy listens; only whether it is set is ever looked at
+
+    def write_unit(self, key=SEGMENT, **env):
+        """The claude-local job's launchd plist, with `env` among its variables."""
+        import plistlib
+        conf = (cm.config_root() / cm.AGENTS_DIR / key / clp.CONF) if key else cm.config_root() / clp.CONF
+        unit = clp.job_unit(conf)
+        unit.parent.mkdir(parents=True, exist_ok=True)
+        unit.write_bytes(plistlib.dumps({"Label": unit.stem, "EnvironmentVariables": {"PATH": "/usr/bin", **env}}))
+        return unit
+
+    def setUp(self):
+        super().setUp()
+        macos = mock.patch.object(cm, "is_macos", return_value=True)
+        macos.start()
+        self.addCleanup(macos.stop)
+        self.account()
+        self.reply("claude-opus-5-5")
+
+    def assert_model_only(self, block):
+        self.assert_schema_valid(block)
+        self.assertEqual(block["model"]["display_name"], "Claude Opus 5.5")
+        self.assertIsNone(block["plan"], "the session's own plan is not the account it runs on")
+        self.assertNotIn("identity", block)
+        self.assertNotIn(self.PROXY, json.dumps(block))
+
+    def test_the_job_unit_is_the_one_its_install_writes(self):
+        self.assertEqual(clp.job_unit(cm.config_root() / cm.AGENTS_DIR / SEGMENT / clp.CONF),
+                         cli.supervisor_path(cm.for_key(LOCAL, SEGMENT)))
+        self.assertEqual(clp.job_unit(cm.config_root() / clp.CONF), cli.supervisor_path(LOCAL))
+        self.assertIn("ANTHROPIC_BASE_URL", LOCAL.env_keep, "the job carries the variable into the session")
+        self.assertEqual(clp.PROXY_VAR, "ANTHROPIC_BASE_URL")
+
+    def test_a_job_unit_that_sets_the_proxy_reports_the_model_alone(self):
+        reader = clp.Reader(lambda: self.root / "tasks")
+        self.write_unit()
+        self.assertEqual(reader()["plan"]["name"], "Claude Max", "a unit without the proxy: the session's own login")
+        self.write_unit(ANTHROPIC_BASE_URL=self.PROXY)
+        self.assert_model_only(reader())
+        self.write_unit(ANTHROPIC_BASE_URL="")
+        self.assertEqual(reader()["identity"]["email"], "agent@example.com", "set but empty: no proxy")
+
+    def test_settings_env_or_the_bridges_own_environment_also_mean_the_proxy(self):
+        (self.claude_dir / "settings.json").write_text(json.dumps({"env": {"ANTHROPIC_BASE_URL": self.PROXY}}))
+        self.assert_model_only(clp.build(self.cfg))
+        (self.claude_dir / "settings.json").write_text(json.dumps({"env": {"OTHER": "1"}}))
+        self.assertEqual(clp.build(self.cfg)["plan"]["name"], "Claude Max")
+        with mock.patch.dict(os.environ, {"ANTHROPIC_BASE_URL": self.PROXY}):
+            self.assert_model_only(clp.build(self.cfg))
+        self.assert_model_only(clp.build(self.cfg, job_env={"ANTHROPIC_BASE_URL": self.PROXY}))
+
+    def test_through_the_proxy_the_sessions_claude_json_is_not_read(self):
+        with mock.patch.object(clp, "oauth_account", side_effect=AssertionError("read")) as acct:
+            self.assert_model_only(clp.build(self.cfg, job_env={"ANTHROPIC_BASE_URL": self.PROXY}))
+        acct.assert_not_called()
+
+    def test_the_show_command_reads_the_jobs_unit(self):
+        self.write_unit(ANTHROPIC_BASE_URL=self.PROXY)
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = adapter_profile.main(["--agent", AGENT])
+        self.assertEqual(rc, 0, err.getvalue())
+        self.assert_model_only(json.loads(out.getvalue()))
+
 class AdapterShow(Base):
     def main(self, *argv):
         out, err = io.StringIO(), io.StringIO()

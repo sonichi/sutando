@@ -17,9 +17,9 @@ from ... import claude_local_profile
 from . import cli
 
 
-def read(cfg: dict, now=None) -> "dict | None":
+def read(cfg: dict, now=None, job_env=None) -> "dict | None":
     """The job `cfg`'s block as its bridge would send it, else None. Never raises."""
-    return claude_local_profile.read(cfg, now)
+    return claude_local_profile.read(cfg, now, job_env)
 
 
 def main(argv=None) -> int:
@@ -34,7 +34,7 @@ def main(argv=None) -> int:
     if problem:
         print(f"error: {problem}", file=sys.stderr)
         return 1
-    print(json.dumps(read(cfg), indent=2))
+    print(json.dumps(read(cfg, job_env=claude_local_profile.unit_env(cli.supervisor_path(local))), indent=2))
     return 0
 
 
