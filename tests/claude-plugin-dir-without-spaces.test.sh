@@ -49,6 +49,18 @@ link="$got"; ln -sfn "$TMP/plain" "$link"; add "$TMP/own plugin"
 rm "$link"; mkdir "$link"; add "$TMP/own plugin"
 [ "$rc" = 1 ] && [ -z "$got" ] && grep -q "plugin not loaded" "$TMP/err"; check $? "a folder in the link's place is refused, never loaded" "$got"
 
+rmdir "$link"; echo keep > "$link"; add "$TMP/own plugin"
+[ "$rc" = 1 ] && [ "$(cat "$link")" = keep ]; check $? "a file in the link's place is refused and left alone" "$got"
+rm "$link"
+
+lost=0
+for i in $(seq 1 25); do
+  rm -f "$link"
+  for j in 1 2 3 4; do ( add_plugin_dir "$TMP/own plugin" 2>/dev/null || echo lost >> "$TMP/lost" ) & done; wait
+done
+[ -f "$TMP/lost" ] && lost="$(wc -l < "$TMP/lost" | tr -d ' ')"
+[ "$lost" = 0 ]; check $? "sessions starting together all get the plugin" "$lost of 100 lost it"
+
 rm -rf "$LINKS"; ln -s "$TMP/plain" "$LINKS"; add "$REPO/$MOD"
 [ "$rc" = 1 ] && [ -z "$got" ]; check $? "a link folder that is itself a link is refused" "$got"
 rm "$LINKS"

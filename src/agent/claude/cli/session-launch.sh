@@ -389,11 +389,15 @@ add_plugin_dir() {
      && chmod 700 "$root" 2>/dev/null && root="$(cd "$root" && pwd -P)" \
      && [[ "$root" != *[[:space:]]* ]] && dir_chain_is_private "$root"; then
     link="$root/$(printf '%s' "$target" | cksum | tr ' ' '-')"
-    [ "$(readlink "$link" 2>/dev/null)" = "$target" ] || ln -sfn "$target" "$link" 2>/dev/null || true
-    if [ "$(readlink "$link" 2>/dev/null)" = "$target" ]; then
-      SURFACE_ARGS+=(--plugin-dir "$link$rest")
-      return 0
-    fi
+    # `ln -f` removes before it creates, so a session starting beside this one can find the link gone.
+    for _ in 1 2 3 4 5; do
+      if [ "$(readlink "$link" 2>/dev/null)" = "$target" ]; then
+        SURFACE_ARGS+=(--plugin-dir "$link$rest")
+        return 0
+      fi
+      [ -e "$link" ] && [ ! -L "$link" ] && break
+      ln -sfn "$target" "$link" 2>/dev/null || sleep 0.1
+    done
   fi
   echo "  ⚠ plugin not loaded: no private path without spaces could be made for $dir" >&2
   return 1
