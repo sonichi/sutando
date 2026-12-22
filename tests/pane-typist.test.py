@@ -392,14 +392,19 @@ class Typing(unittest.TestCase):
 
     def test_the_shell_senders_take_the_same_line_lock(self):
         def main(*argv):
-            with unittest.mock.patch.object(sys, "argv", ["x", *argv]), contextlib.redirect_stdout(io.StringIO()) as out, \
-                    contextlib.redirect_stderr(io.StringIO()):
-                return pane_keys._main(), out.getvalue().strip()
-        rc, path = main("line-lock-path", self.sock, "=agent")
-        self.assertEqual((rc, path), (0, str(pane_keys.line_lock_path(self.sock, "agent"))))
+            with unittest.mock.patch.object(sys, "argv", ["x", *argv]), contextlib.redirect_stderr(io.StringIO()):
+                return pane_keys._main()
+        path = str(pane_keys.line_lock_path(self.sock, "=a/gent x"))
+        sourced = f'. "{REPO}/src/line-lock.sh"; hold_line "{sys.executable}" "{self.sock}" "a/gent x" 0; echo $?; '
+        for then, free in (("cat", False), ("drop_line; cat", True)):
+            shell = subprocess.Popen(["bash", "-c", sourced + then], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+            self.assertEqual(shell.stdout.readline(), "0\n")
+            with open(path, "ab") as line:
+                self.assertIs(pane_keys.wait_line(line.fileno(), 5 if free else 0), free)
+            shell.communicate("")
         with open(path, "ab") as mine, open(path, "ab") as other:
-            self.assertEqual(main("line-lock", self.sock, str(mine.fileno()), "0")[0], 0)
-            self.assertEqual(main("line-lock", self.sock, str(other.fileno()), "0")[0], pane_keys.BUSY)
+            self.assertEqual(main("line-lock", self.sock, str(mine.fileno()), "0"), 0)
+            self.assertEqual(main("line-lock", self.sock, str(other.fileno()), "0"), pane_keys.BUSY)
 
     def test_a_tmux_that_does_not_say_who_is_typing_gets_no_keys(self):
         log, fake = Path(self.dir, "log"), Path(self.dir, "tmux")

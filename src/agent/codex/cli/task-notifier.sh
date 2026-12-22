@@ -332,7 +332,7 @@ wait_for_composer() {
 deliver_prompt() {
   local rc=0
   deliver_prompt_owned "$@" || rc=$?
-  drop_line "$NOTIFIER_PY"
+  drop_line
   return "$rc"
 }
 

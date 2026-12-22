@@ -530,7 +530,7 @@ deliver_prompt() {
   local rc=0
   grow_window "$(rows_for "$2")" || log_notifier "could not grow the window for $1; a prompt taller than the box will not verify"
   deliver_prompt_grown "$@" || rc=$?
-  drop_line "$NOTIFIER_PY"
+  drop_line
   restore_window
   return $rc
 }
@@ -714,7 +714,7 @@ nudge_deliver() {
   local rc=0
   grow_window "$(rows_for "$(nudge_prompt)")" || log_notifier "nudge: could not grow the window"
   nudge_deliver_grown || rc=$?
-  drop_line "$NOTIFIER_PY"
+  drop_line
   restore_window
   return $rc
 }
@@ -826,10 +826,10 @@ submit_task_grown() {
     log_notifier "prompt for $filename is staged but unsent; resuming its submission"
     own_line "$filename" || return 0
     if ! press_enter_and_confirm "$filename" "$prompt" "$incarnation"; then
-      drop_line "$NOTIFIER_PY"
+      drop_line
       return 0
     fi
-    drop_line "$NOTIFIER_PY"
+    drop_line
   elif [ "$live_rc" -eq 0 ]; then
     log_notifier "prompt for $filename was already submitted to this core; awaiting its result, not re-typing"
   elif composer_is_cut_prompt "$raw" "$prompt"; then

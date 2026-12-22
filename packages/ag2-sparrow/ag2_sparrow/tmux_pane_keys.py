@@ -3,7 +3,6 @@ pending ticket record, revocation, uncertainty fence and explicit recovery.
 Stdlib only; vendored byte-identical into ag2-sparrow beside its shell script."""
 from pathlib import Path
 import contextlib
-import hashlib
 import json
 import os
 import re
@@ -207,8 +206,7 @@ def lock_mutex(fd):
 def line_lock_path(socket, session):
     """One lock per session, beside the socket: held from the first byte of an automated line until its
     Enter, and while a person takes the keyboard (pane_typist), so neither starts inside the other."""
-    name = str(session).lstrip("=")
-    return Path("%s.line-%s.lock" % (socket, hashlib.sha1(name.encode()).hexdigest()[:12]))
+    return Path("%s.line-%s.lock" % (socket, str(session).removeprefix("=").replace("/", "_")))
 
 
 def wait_line(fd, wait_s=None):
@@ -458,9 +456,6 @@ def _main():
     try:
         if action == "run":
             rc = run_guarded(socket, args)
-        elif action == "line-lock-path":
-            print(line_lock_path(socket, *args))
-            return 0
         elif action == "line-lock":     # <fd> <seconds>, on the caller's own open file
             return 0 if wait_line(int(args[0]), float(args[1])) else BUSY
         elif action == "recover":
