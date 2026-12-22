@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """A core whose claude quits seconds after starting is started exactly once more, without plugins,
-and a start that never holds is reported as failed with claude's own words.
+and a start that never holds is reported as failed, with a fixed reason and nothing from claude's screen.
 
 Real launcher and real tmux on a private socket; only `claude` is a stub.
 Run: python3 tests/start-cli-core-quick-exit-retry.test.py
@@ -24,6 +24,7 @@ TMUX = _h.TMUX
 # A route of its own: without one the launcher waits ~10s for a credential proxy to bind.
 ROUTE = {"ANTHROPIC_BASE_URL": "http://127.0.0.1:9"}
 REFUSAL = "Not starting: a file name may have added --plugin-dir."
+LOGGED = "plugin_dir_refused: Claude Code refused a plugin folder (exit 1)"
 # Records each start, answers mod-ready from the session's own env, then quits when QUIT matches.
 STUB = r'''[ "$1" = --version ] && { echo "9.9.9 (Claude Code)"; exit 0; }
 n=$(( $(cat "$HOME/starts" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$HOME/starts"
@@ -82,7 +83,7 @@ class QuickExit(unittest.TestCase):
             else:
                 want.append(arg)
         self.assertEqual(self.argv(2), want)
-        note = f"core quit at start: {REFUSAL} key [redacted] (exit 1); restarted without plugins"
+        note = f"core quit at start: {LOGGED}; restarted without plugins"
         self.assertIn(note, run.stderr)
         self.assertIn(note, self.log())
         self.assertEqual(self.h.tm("list-panes", "-s", "-t", "=sutando-core", "-F", "#{pane_dead}").stdout.count("1"), 0)
@@ -130,7 +131,7 @@ class QuickExit(unittest.TestCase):
                 run = self.start("always", heal=heal)
                 self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
                 self.assertEqual(self.starts(), 2)
-                self.assertIn(f"without plugins: {REFUSAL}", run.stderr)
+                self.assertIn(f"without plugins: {LOGGED}", run.stderr)
                 self.assertIn("FAILED: core quit at start", self.log())
                 self.assertFalse(self.h.watcher()[0], "no notifier without a core")
                 self.assertEqual(self.h.tm("has-session", "-t", "=sutando-core").returncode, 0 if heal else 1)
@@ -152,19 +153,40 @@ class QuickExit(unittest.TestCase):
         self.assertEqual(h.tm("list-windows", "-t", "=sutando-core", "-F", "#{window_name}").stdout, "gateway\n")
         self.assertFalse(h.watcher()[0], "no notifier without a core")
 
-    def test_only_a_short_message_without_secrets_is_logged(self):
-        token = "ghp_" + "a1B2" * 9
-        for says, want, never in (
-            (f'echo "refused with {token}"', "refused with [", token),
-            ('for n in 1 2 3 4 5 6 7 8; do echo "private chat line $n"; done', "left 8 lines on screen, not logged", "private chat"),
+    def test_nothing_from_claudes_screen_reaches_stderr_or_the_log(self):
+        for says, want in (
+            ('echo "PRIVATE chat line"', "quit_at_start: "),
+            ("true", "quit_at_start: "),
+            ('echo "PRIVATE chat"; echo "Not starting: PRIVATE text in $HOME/x"', "start_refused: "),
+            ('echo "Not starting: PRIVATE --plugin-dir $HOME/x"', "plugin_dir_refused: "),
         ):
-            with self.subTest(want=want):
+            with self.subTest(says=says):
                 h = self.h = _h.Harness(claude_body=f'[ "$1" = --version ] && exit 0\n{says}\nexit 1\n')
                 self.addCleanup(h.close)
                 run = h.launch(extra_env=ROUTE)
                 self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
                 self.assertIn(f"core quit at start: {want}", run.stderr)
-                self.assertNotIn(never, run.stdout + run.stderr + self.log())
+                self.assertIn("(exit 1)", run.stderr)
+                for text in ("PRIVATE", "Not starting"):
+                    self.assertNotIn(text, run.stdout + run.stderr + self.log())
+
+    def test_an_exit_status_tmux_reports_late_is_waited_for(self):
+        source = Path(__file__).resolve().parent.parent / "src/agent/claude/cli/session-launch.sh"
+        script = r'''
+eval "$(sed -n '/^claude_quit_reason() {/,/^}/p;/^claude_pane_quit() {/,/^}/p' "$1")"
+calls="$(mktemp)"; TMUX_SOCKET=unused
+tmux() {
+  case "$*" in *capture-pane*) echo hello; return ;; esac
+  echo x >> "$calls"
+  if [ "$(wc -l < "$calls")" -gt "$LATE" ]; then echo "1 7"; else echo "1 "; fi
+}
+claude_pane_quit pane && printf '%s' "$CLAUDE_QUIT"; rm -f "$calls"
+'''
+        for late, want in ((0, "(exit 7)"), (3, "(exit 7)"), (99, "(exit unknown)")):
+            with self.subTest(late=late):
+                run = subprocess.run(["bash", "-c", script, "_", str(source)], text=True, capture_output=True,
+                                     env={"PATH": "/usr/bin:/bin", "LATE": str(late)})
+                self.assertTrue(run.stdout.endswith(want), run.stdout + run.stderr)
 
     def test_a_quick_exit_with_no_plugins_to_drop_is_not_retried(self):
         h = self.h = _h.Harness(claude_body=stub("always"))
@@ -172,7 +194,7 @@ class QuickExit(unittest.TestCase):
         run = h.launch(extra_env=ROUTE)
         self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
         self.assertEqual(self.starts(), 1)
-        self.assertIn(f"core quit at start: {REFUSAL}", run.stderr)
+        self.assertIn(f"core quit at start: {LOGGED}", run.stderr)
 
     def test_a_normal_start_runs_once_and_keeps_its_plugins(self):
         for heal in (False, True):

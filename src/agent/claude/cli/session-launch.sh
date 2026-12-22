@@ -623,27 +623,30 @@ respawn_claude_pane() {
     -e "CLAUDE_CONFIG_DIR=$CLAUDE_CONFIG_DIR" "${CLAUDE_CMD[@]}"
 }
 
-# Reads a quit claude's screen on stdin, prints one line that is safe to log. A refusal is a few
-# lines; more may be a resumed conversation, so it is withheld, as is text the secret filter cannot check.
-claude_quit_text() {
-  local text count
-  text="$(sed -e 's/sk-ant-[A-Za-z0-9_-]*/[redacted]/g' -e 's/[[:space:]]*$//' | grep -v -e '^$' -e '^Pane is dead')"
-  [ -n "$text" ] || { printf 'no message '; return 0; }
-  count="$(printf '%s\n' "$text" | wc -l | tr -d ' ')"
-  [ "$count" -le 5 ] || { printf 'left %s lines on screen, not logged ' "$count"; return 0; }
-  printf '%s\n' "$text" | "${PY:-python3}" -c 'import sys
-sys.path.insert(0, sys.argv[1])
-from chat_secret_filter import filter_chat_secrets
-print(" ".join(filter_chat_secrets(sys.stdin.read()).text.split())[:500], end=" ")' "$REPO/src" 2>/dev/null \
-    || printf 'message not logged '
+# Reads a quit claude's screen on stdin and prints a fixed reason with the exit status $1. Nothing
+# from the screen is printed: it may hold a conversation or a local path.
+claude_quit_reason() {
+  local refusal
+  refusal="$(grep '^Not starting:')"
+  case "$refusal" in
+    *--plugin-dir*) printf 'plugin_dir_refused: Claude Code refused a plugin folder (exit %s)' "$1" ;;
+    ?*) printf 'start_refused: Claude Code refused to start (exit %s)' "$1" ;;
+    *) printf 'quit_at_start: Claude Code quit without a known reason (exit %s)' "$1" ;;
+  esac
 }
 
-# 0 when pane $1's command has exited, with its status and what it said in CLAUDE_QUIT.
+# 0 when pane $1's command has exited, with the reason and its status in CLAUDE_QUIT.
 claude_pane_quit() {
-  local state
-  state="$(tmux -S "$TMUX_SOCKET" display-message -p -t "$1" '#{pane_dead} #{pane_dead_status}' 2>/dev/null)" || return 1
-  case "$state" in "1 "*) ;; *) return 1 ;; esac
-  CLAUDE_QUIT="$(tmux -S "$TMUX_SOCKET" capture-pane -pJ -S -50 -t "$1" 2>/dev/null | claude_quit_text)(exit ${state#1 })"
+  local state i=0
+  while :; do
+    state="$(tmux -S "$TMUX_SOCKET" display-message -p -t "$1" '#{pane_dead} #{pane_dead_status}' 2>/dev/null)" || return 1
+    case "$state" in "1 "*) ;; *) return 1 ;; esac
+    # tmux marks a pane dead when its output closes, which can be before it has the exit status.
+    [ "$state" = "1 " ] && [ "$i" -lt 10 ] || break
+    sleep 0.1; i=$((i + 1))
+  done
+  [ "$state" != "1 " ] || state="1 unknown"
+  CLAUDE_QUIT="$(tmux -S "$TMUX_SOCKET" capture-pane -pJ -S -50 -t "$1" 2>/dev/null | claude_quit_reason "${state#1 }")"
 }
 
 # Returns 0 once claude has been up in pane $1 for ~5s, so one that starts, prints why it will not
