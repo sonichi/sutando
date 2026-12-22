@@ -161,18 +161,25 @@ class TuiFeatures(unittest.TestCase):
         with_defaults, log = self.server(defaults=True)
         before = self.typed(plain, plain_log, ["Enter", "S-Enter"])
         after = self.typed(with_defaults, log, ["Enter", "S-Enter"])
-        self.assertEqual(before["S-Enter"], before["Enter"], "baseline: Shift+Enter is a plain Enter")
         self.assertEqual(after["Enter"], before["Enter"])
         self.assertNotEqual(after["S-Enter"], after["Enter"])
-        self.assertEqual(after["S-Enter"], MOK_SHIFT_ENTER.hex())
+        if before["S-Enter"] == before["Enter"]:  # tmux 3.5 and 3.6: the bug the defaults fix
+            self.assertEqual(after["S-Enter"], MOK_SHIFT_ENTER.hex())
+        else:  # tmux 3.4 already sends it as CSI u; the defaults must not change that
+            self.assertEqual(after["S-Enter"], before["S-Enter"])
 
     def test_shift_enter_typed_in_a_client_reaches_the_pane_distinct(self):
         plain, plain_log = self.server()
         with_defaults, log = self.server(defaults=True)
         self.client(plain, [b"\r", MOK_SHIFT_ENTER])
         self.client(with_defaults, [b"\r", MOK_SHIFT_ENTER])
-        self.assertEqual(self.lines(plain_log)[-2:], ["0d", "0d"], "baseline: both arrive as Enter")
-        self.assertEqual(self.lines(log)[-2:], ["0d", MOK_SHIFT_ENTER.hex()])
+        enter, shift_enter = self.lines(log)[-2:]
+        self.assertEqual(enter, "0d")
+        self.assertNotEqual(shift_enter, "0d")
+        if self.lines(plain_log)[-1] == "0d":  # tmux 3.5 and 3.6 turn it into Enter without the defaults
+            self.assertEqual(shift_enter, MOK_SHIFT_ENTER.hex())
+        else:
+            self.assertEqual(shift_enter, self.lines(plain_log)[-1])
 
     def test_plain_keys_text_and_paste_arrive_byte_for_byte_as_before(self):
         plain, plain_log = self.server()
