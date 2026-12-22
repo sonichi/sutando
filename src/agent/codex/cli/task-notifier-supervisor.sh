@@ -272,7 +272,7 @@ unwatched_alert() {  # unwatched_alert <seconds unwatched> [reminder]
   ws="$(seat_workspace)"
   if [ -d "$ws/results" ]; then
     printf '%s\n' "$msg" | env -u SUTANDO_WORKER_ID "$PY" "$REPO/src/result_publish.py" \
-      "$ws/results/proactive-standby-unwatched-$(now_s)-$$-${alert_seq}.txt" >/dev/null 2>&1
+      "$ws/results/proactive-standby-unwatched-$(now_s)-$$-${alert_seq}.txt" --machine-notice >/dev/null 2>&1
     rc=$?
     case "$rc" in
       0) ;;
