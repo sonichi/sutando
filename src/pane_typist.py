@@ -148,7 +148,7 @@ class Typist:
 
     def release(self) -> None:
         """Give the pane back, unless someone else has taken it since. The lease stays, ended: text left unsent
-        holds automated sends back until `tmux_pane_keys.settle_left` finds it gone or cuts it."""
+        holds automated sends back until `look` or the next of them finds it gone, or that one cuts it."""
         self._until = 0.0
         if self._pane:
             # The token alone: a pane respawned or left since is still this holder's to free.
@@ -158,20 +158,12 @@ class Typist:
                                    " display-message -p mine", timeout=COMMAND_S)
             self._session._run("delete-buffer", "-b", self._buffer, timeout=COMMAND_S)
             if r is not None and "mine" in r.stdout:
-                self._note_left(ended)
+                time.sleep(DRAWN_S)
+                self.look()
 
-    def _note_left(self, ended: str) -> None:
-        """Start the clock on what is left unsent. Whether anything is, a later look decides."""
-        def run(*command):
-            r = self._session._run(*command, timeout=COMMAND_S)
-            return r.stdout if r is not None and r.returncode == 0 else None
-        time.sleep(DRAWN_S)
-        try:
-            with pane_keys.prepare_guard(self._session.socket).open("ab") as mutex:
-                if pane_keys.wait_line(mutex.fileno(), 1):
-                    pane_keys.settle_left(self._session.socket, run, self._pane, ended, look=True)
-        except (OSError, ValueError):
-            pass  # the next automated send looks for itself
+    def look(self) -> bool:
+        """One look at the pane given back, sending it nothing: True once this turn holds nothing back there."""
+        return pane_keys.look_left(self._session.socket, self._pane, tmux=self._session.tmux)
 
     @property
     def _buffer(self) -> str:

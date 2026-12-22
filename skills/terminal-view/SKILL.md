@@ -28,11 +28,12 @@ attaches a read-only tmux client and sends what it draws.
   still waits, so nothing is added to that line and no automated Enter submits it. Once the text has not
   changed for 2 minutes, the next automated message cuts it from the line first and logs that it did, never
   what it was. Ctrl+Y brings it back in Claude Code and Codex (the last line, if there were several).
-  After every turn an automated message waits until the line has read empty for 3 seconds, because the last
+  After every turn an automated message waits until the line has read empty for 3 seconds (this worker looks
+  by itself, sending nothing), because the last
   keys may not be drawn yet. A program that has read them but takes longer than that to draw is not caught.
   Where no input box can be read (text taller than the window, a dialog, a plain shell), nothing automated is
-  typed until a box shows again or the program is started again in a new pane. So close a dialog before you
-  give the keyboard back. Text that withstands three tries to cut it keeps automated typing waiting the same
+  typed until a box shows again or the program is started again in a new pane. So a dialog open when your turn
+  ends is not answered automatically: take the keyboard again and answer it, or restart the agent. Text that withstands three tries to cut it keeps automated typing waiting the same
   way. Health-check reports such a pane, never the text.
 - **Stopping the agent does not wait.** A stop from the launcher ends the session at once and leaves out
   the usual `/exit`, so an unsent draft is dropped, never submitted.

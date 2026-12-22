@@ -439,6 +439,86 @@ class TypingViews(unittest.IsolatedAsyncioTestCase):
             self.type("text", "x")
             await self.told(A, ("on", None), ("off", "lost"), ("on", None), ("off", "lost"))
 
+    async def drawn(self, *rows):
+        # What the pane shows from now on; its program goes on reading what is typed.
+        Path(self.dir, "shown").write_text("\x1b[2J\x1b[H" + "\r\n".join(rows))
+        self.tmux("send-keys", "-t", "=agent:", "-l", "draw")
+        await asyncio.sleep(0.3)
+
+    async def drawing(self):
+        log, script = Path(self.dir, "log"), Path(self.dir, "draw.py")
+        script.write_text("import os, sys, tty\ntty.setraw(0)\nwhile True:\n"
+                          "    open(sys.argv[1], 'ab').write(os.read(0, 99))\n"
+                          "    print(open(sys.argv[2], newline='').read(), end='', flush=True)\n")
+        self.tmux("respawn-pane", "-k", "-t", "=agent:",
+                  f"exec '{sys.executable}' {script} {log} {os.path.join(self.dir, 'shown')}")
+        await asyncio.sleep(0.5)
+        return log
+
+    def mark(self):
+        return self.tmux("show-options", "-pqv", "-t", "=agent:", "@sutando_typist")
+
+    async def unmarked(self, seconds=30):
+        for _ in range(seconds * 20):
+            if not self.mark():
+                return True
+            await asyncio.sleep(0.05)
+        return False
+
+    EMPTY, HELD = ("─" * 40, "❯ ", "─" * 40, "  footer"), ("─" * 40, " Trust this?", " ❯ 1. Yes")
+
+    async def test_a_clean_turn_is_settled_without_any_automated_send(self):
+        await self.allowed(LOOK_S=0.5)
+        log = await self.drawing()
+        await self.drawn(*self.EMPTY)
+        before = log.read_bytes()
+        self.type("take")
+        self.type("release")
+        await self.told(A, ("on", None), ("off", "released"))
+        self.assertTrue(await self.unmarked(8), self.tmux("capture-pane", "-p", "-t", "=agent:"))
+        self.assertEqual(log.read_bytes(), before, "looking sends no key")
+
+    async def test_a_dialog_that_closes_later_frees_the_pane(self):
+        await self.allowed(LOOK_S=0.5)
+        await self.drawing()
+        await self.drawn(*self.HELD)
+        self.type("take")
+        self.type("release")
+        await self.told(A, ("on", None), ("off", "released"))
+        await asyncio.sleep(4)
+        self.assertTrue(self.mark(), "held while the dialog shows")
+        self.type("take", view=B)
+        await self.told(B, ("on", None))  # looking holds no lock a person needs
+        self.type("release", view=B)
+        await self.told(B, ("on", None), ("off", "released"))
+        await self.drawn(*self.EMPTY)
+        self.assertTrue(await self.unmarked())
+
+    async def test_looking_stops_with_the_worker_and_outlives_the_connection(self):
+        await self.allowed(LOOK_S=0.5)
+        await self.drawing()
+        await self.drawn(*self.HELD)
+        self.type("take")
+        await self.told(A, ("on", None))
+        self.relay.hang_up()
+        await asyncio.wait_for(self.serving, 30)
+        task = tv.LOOKS[self.session]
+        self.assertFalse(task.done())
+        await tv.stop_looking(self.session)
+        self.assertTrue(task.cancelled())
+        self.assertNotIn(self.session, tv.LOOKS)
+
+    async def test_looking_is_slower_after_a_minute_and_ends_with_the_mark(self):
+        waits, now = [], [0.0]
+
+        async def sleep(seconds):
+            waits.append(seconds)
+            now[0] += seconds
+        typist = unittest.mock.Mock()
+        typist.look.side_effect = lambda: len(waits) == 22
+        await tv.look(typist, sleep=sleep, clock=lambda: now[0])
+        self.assertEqual((set(waits[:18]), set(waits[18:])), ({tv.LOOK_S}, {tv.LOOK_SLOW_S}))
+
     async def test_closing_the_view_ends_the_turn(self):
         await self.allowed()
         self.type("take")

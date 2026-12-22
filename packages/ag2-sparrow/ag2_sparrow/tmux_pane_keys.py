@@ -397,12 +397,12 @@ def _unread_input(run, pane):
     return tty_unread((run("display-message", "-p", "-t", pane, "#{pane_tty}") or "").strip())
 
 
-def settle_left(socket, run, pane, ended, look=False):
+def settle_left(socket, run, pane, ended, cut=True):
     """(0 when no text of a finished turn is in the way, else BUSY; what was done about it, or ""; seconds until
     another look can tell more). One look never proves an empty line, since the last keys may not be drawn yet:
     the same reading must hold for SETTLE_S. Text is left alone for LEFT_S, then cut. Where no box can be
-    read nothing is sent, for as long as that lasts. `look` only starts the clock. Call it with the socket's mutex
-    held. The text itself is never logged or stored."""
+    read nothing is sent, for as long as that lasts. Without `cut` this only looks: no key is sent. Call
+    it with the socket's mutex held. The text itself is never logged or stored."""
     text, since = _left(run, pane), _left_since(socket, pane)
     if text is UNREAD:
         return BUSY, "", 0
@@ -423,12 +423,14 @@ def settle_left(socket, run, pane, ended, look=False):
     except (OSError, ValueError):
         note(0)
     left = (SETTLE_S if empty else LEFT_S) - (time.time() - began)
-    if look or left > 0:
+    if left > 0:
         return BUSY, "", max(left, 0)
     if empty:
         _unmark(run, pane, ended)
         since.unlink(missing_ok=True)
         return 0, "", 0
+    if not cut:
+        return BUSY, "", 0
     if unread or text is None:
         note(tries + 1)
         why = "the program does not read its keyboard" if unread else "no input box can be read"
@@ -448,6 +450,19 @@ def settle_left(socket, run, pane, ended, look=False):
                            " Ctrl+Y there brings the last line back"), 0
     note(tries + 1)
     return BUSY, "text a person left unsent could not be cut from the input line; trying again later", LEFT_S
+
+
+def look_left(socket, target, tmux="tmux"):
+    """One look at a pane, sending it nothing: True once no finished turn holds it."""
+    args = ["--tmux", tmux, "-t", target]
+    try:
+        pane, _, ended = _typist(socket, args) or ("", False, "unknown")
+        if not ended:
+            return True
+        with prepare_guard(socket).open("ab") as mutex:
+            return not _lock_fd(mutex.fileno()) and not settle_left(socket, _pane_run(socket, args), pane, ended, cut=False)[0]
+    except (OSError, ValueError):
+        return False
 
 
 def _unmark(run, pane, ended):

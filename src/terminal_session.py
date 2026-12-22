@@ -53,8 +53,12 @@ class TerminalSession:
         # The colon is required: tmux reads a bare `=name` as a pane name, not a session.
         return self.target + ":"
 
+    @property
+    def tmux(self) -> str:
+        return self._tmux or tmux_probe.tmux_binary()
+
     def _argv(self, *args: str) -> list[str]:
-        return [self._tmux or tmux_probe.tmux_binary(), "-S", self.socket, *args]
+        return [self.tmux, "-S", self.socket, *args]
 
     def _run(self, *args: str, timeout: float, **kw):
         """The completed process, or None when tmux could not be run or did not answer."""

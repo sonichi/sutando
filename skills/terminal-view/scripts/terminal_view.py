@@ -49,6 +49,8 @@ CONFIG_S, SIZE_S, CREDENTIAL_S = 30.0, 2.0, 5.0
 RETRY_MIN_S, RETRY_MAX_S, REFUSED_S = 1.0, 60.0, 300.0
 SETTLED_S = 60.0
 IDLE_S = 300.0
+# After a turn: how often to look whether its input line is clear, for the first LOOK_FAST_S and then.
+LOOK_S, LOOK_SLOW_S, LOOK_FAST_S = 3.5, 30.0, 60.0
 # Replaced by another connection, credential refused, or no such feature there: asking again soon won't help.
 REFUSED = (4409, 4401, 4404, 401, 403, 404)
 LOCAL = ("localhost", "127.0.0.1", "::1")
@@ -223,6 +225,25 @@ async def show(ws, session: TerminalSession, view: str) -> None:
             await asyncio.to_thread(client.wait)
 
 
+LOOKS: "dict[TerminalSession, asyncio.Task]" = {}
+
+
+async def look(typist, *, sleep=asyncio.sleep, clock=time.monotonic) -> None:
+    """Watch a pane that was given back until no finished turn holds automated typing there. Sends no key."""
+    began = clock()
+    while True:
+        await sleep(LOOK_S if clock() - began < LOOK_FAST_S else LOOK_SLOW_S)
+        if await asyncio.to_thread(typist.look):
+            return
+
+
+async def stop_looking(session: TerminalSession) -> None:
+    task = LOOKS.pop(session, None)
+    if task is not None:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
 class Typing:
     """Whose turn it is at the keyboard among one connection's views. What is typed is never logged."""
 
@@ -305,6 +326,9 @@ class Typing:
             await asyncio.to_thread(typist.release)
         except Exception as e:  # noqa: BLE001 - the lease lapses by itself; the viewer must still hear "off"
             log(f"{self._session.name}: giving the pane back failed ({type(e).__name__})")
+        # Kept apart from this connection: a lost link ends the turn, not the watch on what it left.
+        await stop_looking(self._session)
+        LOOKS[self._session] = asyncio.create_task(look(typist))
         log(f"{self._session.name}: typing off ({why})")
         if tell:
             await self._tell(view, "off", why=why)
@@ -382,6 +406,13 @@ async def until_changed(token_file: str, used: "tuple[str, str]") -> None:
 
 async def keep(session: TerminalSession, token_file: str, *, connect=dial, sleep=asyncio.sleep) -> None:
     """Stay connected for one session, until cancelled."""
+    try:
+        await _connections(session, token_file, connect, sleep)
+    finally:
+        await stop_looking(session)
+
+
+async def _connections(session: TerminalSession, token_file: str, connect, sleep) -> None:
     failures, last = 0, None
     while True:
         code, why, began = None, "closed", time.monotonic()
