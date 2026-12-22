@@ -41,7 +41,8 @@ MANIFEST = SKILL_DIR / "manifest.json"
 HOST_PATH = "/app/sutando/agent-terminal/host"
 MAX_VIEWS = 4
 MAX_FRAME = 64 * 1024
-CHUNK = 32 * 1024
+# A busy terminal is sent as one batch per PACE_S; tmux skips what a slower reader missed.
+BATCH, SETTLE_S, PACE_S = 4 * 1024, 0.005, 0.05
 CONFIG_S, SIZE_S, CREDENTIAL_S = 30.0, 2.0, 5.0
 RETRY_MIN_S, RETRY_MAX_S, REFUSED_S = 1.0, 60.0, 300.0
 SETTLED_S = 60.0
@@ -136,6 +137,29 @@ async def _readable(fd: int) -> None:
         loop.remove_reader(fd)
 
 
+def _read(fd: int) -> bytes:
+    try:
+        return os.read(fd, BATCH)
+    except OSError:  # Linux reports a finished client this way, macOS as empty
+        return b""
+
+
+async def _batch(fd: int) -> bytes:
+    """What the client has printed, up to about BATCH; empty once it has ended."""
+    await _readable(fd)
+    data = _read(fd)
+    while data and len(data) < BATCH:
+        try:
+            await asyncio.wait_for(_readable(fd), SETTLE_S)
+        except asyncio.TimeoutError:
+            break
+        more = _read(fd)
+        if not more:
+            break
+        data += more
+    return data
+
+
 async def show(ws, session: TerminalSession, view: str) -> None:
     """One view, from attach to the session's end; cancelled when the viewer leaves."""
 
@@ -172,15 +196,12 @@ async def show(ws, session: TerminalSession, view: str) -> None:
         try:
             head = bytes.fromhex(view)
             while True:
-                await _readable(master)
-                try:
-                    data = os.read(master, CHUNK)
-                except OSError:  # Linux reports a finished client this way, macOS as empty
-                    data = b""
+                data = await _batch(master)
                 if not data:
                     break
                 # Awaited before the next read, so a slow relay slows tmux and nothing piles up here.
                 await ws.send(head + data)
+                await asyncio.sleep(PACE_S)
         finally:
             sizes.cancel()
             await asyncio.gather(sizes, return_exceptions=True)

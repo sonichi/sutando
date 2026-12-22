@@ -49,6 +49,7 @@ class Relay:
     def __init__(self):
         self.asked, self.frames = asyncio.Queue(), []
         self.output, self.changed = {}, asyncio.Condition()
+        self.sends = 0
 
     def ask(self, kind, view=A):
         self.asked.put_nowait(json.dumps({"type": kind, "view": view}))
@@ -68,6 +69,7 @@ class Relay:
     async def send(self, data):
         async with self.changed:
             if isinstance(data, bytes):
+                self.sends += 1
                 view = data[:16].hex()
                 self.output[view] = self.output.get(view, b"") + data[16:]
             else:
@@ -127,6 +129,23 @@ class Views(unittest.IsolatedAsyncioTestCase):
         self.relay.ask("open", B)
         await self.relay.until(lambda: b"hello-view" in self.relay.output.get(B, b""))
         self.assertNotIn("typed", self.session.read())
+
+    async def test_a_nonstop_printer_is_paced_and_its_last_screen_arrives(self):
+        self.relay.ask("open")
+        await self.relay.until(lambda: b"hello-view" in self.relay.output.get(A, b""))
+        stop = os.path.join(self.dir, "stop")
+        flood = f"while [ ! -e {stop} ]; do seq 1 2000; done; echo the-last-line; exec cat"
+        self.tmux("respawn-pane", "-k", "-t", "=agent:", flood)
+        await self.relay.until(lambda: b"1999" in self.relay.output[A])
+        sends, began, loop = self.relay.sends, len(self.relay.output[A]), asyncio.get_running_loop()
+        start = loop.time()
+        await asyncio.sleep(1)
+        windows = (loop.time() - start) / tv.PACE_S + 2
+        self.assertGreater(self.relay.sends, sends)
+        self.assertLessEqual(self.relay.sends - sends, windows)
+        self.assertLess(len(self.relay.output[A]) - began, windows * 2 * tv.BATCH)
+        Path(stop).touch()
+        await self.relay.until(lambda: b"the-last-line" in self.relay.output[A])
 
     async def test_close_ends_only_that_view(self):
         self.relay.ask("open")
