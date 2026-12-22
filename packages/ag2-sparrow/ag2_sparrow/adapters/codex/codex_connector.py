@@ -841,9 +841,8 @@ class Connector:
         try:
             chatgpt = self.who.get("type") == "chatgpt"
             plan = (self.limits.get(MAIN_LIMIT) or {}).get("planType") or self.who.get("planType")
-            self.report.tell(email=self.who.get("email") if chatgpt else None,
-                             plan=PLANS.get(str(plan)) if chatgpt else None)
-            self.report.tell_quota(runtime_report.OK, limit_windows(self.limits))
+            self.report.tell_signin(runtime_report.OK, email=self.who.get("email") if chatgpt else None,
+                                    plan=PLANS.get(str(plan)) if chatgpt else None, windows=limit_windows(self.limits))
         except Exception as e:  # noqa: BLE001 - advisory: it never stops task service
             log("runtime report not told:", type(e).__name__)
 
@@ -862,8 +861,7 @@ class Connector:
             self.report_due = False
         self.who = acct
         if not self.who and isinstance(said, dict) and said.get("requiresOpenaiAuth"):
-            self.report.tell(email=None, plan=None)
-            self.report.tell_quota(runtime_report.NOT_LOGGED_IN)
+            self.report.tell_signin(runtime_report.NOT_LOGGED_IN)
 
     def report_server(self) -> None:
         """Between turns, after the server changed: its account, then that account's usage."""
@@ -880,8 +878,7 @@ class Connector:
         if signed_out:
             self.new_signin()
             self.report_due = False
-            self.report.tell(email=None, plan=None)
-            self.report.tell_quota(runtime_report.TOKEN_EXPIRED)
+            self.report.tell_signin(runtime_report.TOKEN_EXPIRED)
         elif status == "completed":
             self.report_model(self.rerouted or self.turn_ran_on or self.thread_models.get(self.last_thread))
             self.signin_works = True
@@ -897,7 +894,7 @@ class Connector:
     def report_at_start(self) -> None:
         """The sign-in may have changed while nothing ran, so the last run's is dropped and read again; the model
         stays, or is the one this agent is set to before any turn has run."""
-        self.report.tell(email=None, plan=None, quota=None)
+        self.report.forget_signin()
         if not self.report.held.get("model"):
             self.report_model(self.models.state().get("confirmed") or self.args.model)
         self.report_account()
@@ -975,7 +972,8 @@ class Connector:
         note = SHARED_LOGIN if shared_login() else ""
         outcome = self.accounts.finished(params.get("loginId"), bool(params.get("success")), params.get("error") or "",
                                          note=note)
-        self.report_due = True
+        if params.get("success"):
+            self.new_signin()       # what this server says next is about the new account
         if outcome:
             log("account ->", outcome + (" (login shared with the core)" if note else ""))
 
@@ -1357,6 +1355,8 @@ class Connector:
         self.launches = {}
         self.thread_id = None
         self.report_due = True
+        if started[1] != self.signin_account:
+            self.new_signin()
         self.signin_started, self.signin_account = started
         self.handshake()
 

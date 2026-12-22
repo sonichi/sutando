@@ -5207,17 +5207,14 @@ _runtime_profile_sent = None
 
 def _runtime_profile() -> "dict | None":
     """The adapter's profile when it has one and it fits the bound, else None. Never raises."""
-    if not callable(_RUNTIME_PROFILE_READER) or time.time() < _runtime_profile_refused_until:
-        return None
     try:
-        block = _RUNTIME_PROFILE_READER()
-        if block is None and _RUNTIME_REPORT_READER is not None:
-            block = _RUNTIME_REPORT_READER.profile()
-        if isinstance(block, dict) and len(json.dumps(block)) <= RUNTIME_PROFILE_MAX_BYTES:
-            return block
+        return _bounded(_RUNTIME_PROFILE_READER(), RUNTIME_PROFILE_MAX_BYTES) if callable(_RUNTIME_PROFILE_READER) else None
     except Exception:  # noqa: BLE001 -- the profile is advisory; the beat goes out without it
-        pass
-    return None
+        return None
+
+
+def _bounded(block, limit: int) -> "dict | None":
+    return block if isinstance(block, dict) and len(json.dumps(block)) <= limit else None
 
 
 # The core's Claude quota (quota_status.v1) for the agent sidebar, through the adapter's injected
@@ -5257,15 +5254,21 @@ QUOTA_V2_MAX_BYTES = 8192
 _quota_v2_refused_until = 0.0
 
 
-def _quota_v2() -> "dict | None":
-    """The connector's quota_status.v2 block when it has one and it fits the bound, else None. Never raises."""
-    if _RUNTIME_REPORT_READER is None or time.time() < _quota_v2_refused_until:
-        return None
-    try:
-        block = _RUNTIME_REPORT_READER.quota()
-        return block if isinstance(block, dict) and len(json.dumps(block)) <= QUOTA_V2_MAX_BYTES else None
-    except Exception:  # noqa: BLE001 -- the block is advisory; the beat goes out without it
-        return None
+def _runtime_blocks() -> "tuple[dict | None, dict | None]":
+    """(runtime_profile, quota_status) for one beat, each None when there is none, it is over its bound or the broker
+    refused it lately. Both come from one read of the connector's report, so they are always of one account; an agent
+    whose profile another reader gave carries no usage from a report. Never raises."""
+    now, profile, quota = time.time(), None, None
+    if now >= _runtime_profile_refused_until:
+        profile = _runtime_profile()
+    if profile is None and callable(_RUNTIME_PROFILE_READER) and _RUNTIME_REPORT_READER is not None:
+        try:
+            profile, quota = _RUNTIME_REPORT_READER.blocks()
+            profile, quota = _bounded(profile, RUNTIME_PROFILE_MAX_BYTES), _bounded(quota, QUOTA_V2_MAX_BYTES)
+        except Exception:  # noqa: BLE001 -- the blocks are advisory; the beat goes out without them
+            profile = quota = None
+    return (profile if now >= _runtime_profile_refused_until else None,
+            quota if now >= _quota_v2_refused_until else None)
 
 
 def _profile_key(profile: "dict | None", quota: "dict | None" = None) -> "str | None":
@@ -5348,7 +5351,7 @@ def _post_heartbeat(inflight: set[str], force: bool = False) -> bool:
     if not due and now - _runtime_profile_checked_at < RUNTIME_PROFILE_CHECK_S:
         return False
     _runtime_profile_checked_at = now
-    profile, quota_v2 = _runtime_profile(), _quota_v2()
+    profile, quota_v2 = _runtime_blocks()
     if not due and _profile_key(profile, quota_v2) == _runtime_profile_sent:
         return False
     _last_heartbeat_at = now

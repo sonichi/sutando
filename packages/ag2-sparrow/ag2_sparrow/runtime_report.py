@@ -11,8 +11,9 @@ which keeps no full address); the bridge only reads it, so a beat never waits on
      "quota": {"status": "ok" | "not_logged_in" | "token_expired", "checked_at": <epoch s>,
                "windows": [{"label", "used_pct", "resets_at": <epoch s> | null}]} | null}
 
-`Reader.profile` makes it the heartbeat's `runtime_profile` (runtime_profile.v1) and `Reader.quota` its
-`quota_status` (quota_status.v2). What a connector does not know is null and is left out: never a guess, never a 0.
+`Reader.blocks` makes it the heartbeat's `runtime_profile` (runtime_profile.v1) and `quota_status` (quota_status.v2)
+from one read, and `Report.tell_signin` writes an account and its usage in one write, so no beat pairs one account
+with another's usage. What a connector does not know is null and is left out: never a guess, never a 0.
 The report holds no token, code or key, and a connector never puts one in. The email is the owner's: the broker
 serves it to the agent's owner alone, as it does every profile's `identity`.
 """
@@ -24,7 +25,7 @@ import os
 import re
 import time
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, Tuple
 
 from . import bounded_file_read, claude_signin_rules as rules
 
@@ -83,7 +84,7 @@ class Report:
             self.held.update({k: kept[k] for k in self.held if k in kept})
         self._at = 0.0
 
-    def tell(self, **changes) -> None:
+    def _tell(self, **changes) -> None:
         """Keep `changes` (model, plan, email, quota) and write the report when they differ from it, or it is REFRESH_S old."""
         now = self._clock()
         if all(self.held.get(k) == v for k, v in changes.items()) and 0 <= now - self._at < REFRESH_S:
@@ -96,14 +97,31 @@ class Report:
             write_private(self.path, {"v": VERSION, "runtime": self.runtime, "at": int(now), **self.held})
             self._at = now
         except Exception as e:  # noqa: BLE001 - advisory: the turn goes on without it
+            self._at = 0.0          # the file is behind `held`: the next tell writes it, changed or not
             self._log("runtime report not written:", type(e).__name__)
 
     def tell_model(self, model_id: Any, name: Any = None) -> None:
         if model_id:
-            self.tell(model={"id": str(model_id), "name": str(name or model_id)})
+            self._tell(model={"id": str(model_id), "name": str(name or model_id)})
 
-    def tell_quota(self, status: str, windows=()) -> None:
-        self.tell(quota={"status": status, "checked_at": int(self._clock()), "windows": list(windows)})
+    def tell_signin(self, status: str, email: Any = None, plan: Any = None, windows=None) -> None:
+        """The account, its plan and its usage, in one write. With `windows` None the usage is not read anew: the held
+        one stays while the sign-in is the one it was read on, and is dropped when it is not."""
+        email, quota = email or None, self.held.get("quota")
+        same = email == self.held.get("email") and isinstance(quota, dict) and quota.get("status") == status
+        if windows is not None or not same:
+            quota = self._quota(status, windows or ())
+        self._tell(email=email, plan=plan, quota=quota)
+
+    def tell_usage(self, windows) -> None:
+        """Usage read anew on the sign-in already told."""
+        self._tell(quota=self._quota(OK, windows))
+
+    def forget_signin(self) -> None:
+        self._tell(email=None, plan=None, quota=None)
+
+    def _quota(self, status: str, windows) -> dict:
+        return {"status": status, "checked_at": int(self._clock()), "windows": list(windows)}
 
 
 def _load(path) -> dict:
@@ -147,22 +165,16 @@ def quota(report: dict, now: float) -> Optional[dict]:
 
 
 class Reader:
-    """The bridge's side: the report in its own state dir. Never raises; None when there is none."""
+    """The bridge's side: the report in its own state dir. Never raises; (None, None) when there is none."""
 
     def __init__(self, bridge_state: Callable[[], Any], clock: Callable[[], float] = time.time):
         self._state, self._clock = bridge_state, clock
 
-    def _report(self) -> dict:
-        return _load(os.path.join(str(self._state()), FILE))
-
-    def profile(self) -> Optional[dict]:
+    def blocks(self) -> Tuple[Optional[dict], Optional[dict]]:
+        """(the runtime_profile block, the quota_status block) of one and the same report: read once, so a write that
+        lands meanwhile is in both or in neither."""
         try:
-            return profile(self._report())
-        except Exception:  # noqa: BLE001 -- advisory; the beat goes out without it
-            return None
-
-    def quota(self) -> Optional[dict]:
-        try:
-            return quota(self._report(), self._clock())
-        except Exception:  # noqa: BLE001 -- advisory; the beat goes out without it
-            return None
+            report = _load(os.path.join(str(self._state()), FILE))
+            return profile(report), quota(report, self._clock())
+        except Exception:  # noqa: BLE001 -- advisory; the beat goes out without them
+            return None, None

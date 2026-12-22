@@ -562,7 +562,10 @@ file. Nothing here starts a sign-in or a turn, and no token or key is in it.
 | `not_logged_in` | the server names no account | a turn ended on agy's own "not signed in" |
 | `token_expired` | the login was refused even by a restarted server | never: agy renews its sign-in when it next runs |
 
-On an API key neither names an account or a window. After a change of account the old one's usage is dropped.
+On an API key neither names an account or a window. After a change of account the old one's usage is dropped: the
+connector writes the account and its usage in one write, and the bridge builds both blocks of a beat from one read,
+so no beat pairs one account with another's usage. An Antigravity reading that arrives after the desktop app switched
+the computer's sign-in is not used; a sign-in changed by hand, outside the app, is seen at the next turn.
 Usage learned more than 24 hours ago is not sent. The Antigravity usage needs the desktop app running on that
 computer; without it the windows stay empty.
 

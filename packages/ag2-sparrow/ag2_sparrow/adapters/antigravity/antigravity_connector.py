@@ -735,27 +735,25 @@ class Connector:
             self.report_model(turn.model)
         if agy_account.signed_out_error(status, detail):
             self.usage_later.drop()
-            self.report.tell(email=None)
-            self.report.tell_quota(runtime_report.NOT_LOGGED_IN)
+            self.report.tell_signin(runtime_report.NOT_LOGGED_IN)
         if status != "completed":
             return
         keyed = self.key_outcome == USED
         who = "" if keyed else agy_account.signed_in_email(
             agy_account.agy_log_dir(getattr(self.args, "child_env", None)), self.agy_pid) if self.agy_pid else ""
-        kept = self.report.held.get("quota") or {}
-        same = who == (self.report.held.get("email") or "")
-        self.report.tell(email=who or None)
-        if not same or kept.get("status") != runtime_report.OK or (keyed and kept.get("windows")):
-            self.usage_later.drop()
-            self.report.tell_quota(runtime_report.OK)      # signed in; the usage shown was another sign-in's
+        if keyed or who != (self.report.held.get("email") or ""):
+            self.usage_later.drop()     # an answer still to come would be about another sign-in
+        self.report.tell_signin(runtime_report.OK, email=who, windows=() if keyed else None)
         if not keyed:
             self.usage_later.want()
 
     def report_usage(self) -> None:
-        """Between turns: a usage answer the app has left, kept for the report. An unread one changes nothing."""
+        """Between turns: a usage answer the app has left, kept for the report. An unread one changes nothing, nor
+        does one read after the app switched the computer's sign-in: the report still names the one before."""
         windows = agy_usage.report_windows(self.usage_later.tick())
-        if windows:
-            self.report.tell_quota(runtime_report.OK, windows)
+        if windows and self.host is not None and self.host.probed is not None \
+                and self.accounts.auth_marker() == self.host.probed:
+            self.report.tell_usage(windows)
 
     def quota_hit(self, text, detail, task="", task_text="") -> str:
         """agy is out of quota: tell the owner on each of their messages (quota_notice), with the reset time
