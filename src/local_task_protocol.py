@@ -215,6 +215,9 @@ KNOWN_HEADER_KEYS = (
     # A card click's `space.ag2.card_click` ({card_id, action}, one-line JSON) as the trusted bridge
     # passed it on; header status defangs a body line claiming one.
     "card_click",
+    # The id pairing an answer with the ask it answers. The relay forwards it; anyone in the room
+    # can write one, so it is never sender identity or approval. Bridge-written above task:.
+    "ask_interaction",
     # Which instance a task belongs to; header status defangs forged
     # body-line claims, consumers may verify before executing.
     "instance_id",

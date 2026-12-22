@@ -54,6 +54,7 @@ export const HEADER_KEYS: readonly string[] = [
 	'attachments',
 	'platform_card',
 	'card_click',
+	'ask_interaction',
 	'instance_id',
 	'collaborator',
 	'requested_worker',

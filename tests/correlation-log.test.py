@@ -246,5 +246,52 @@ class Trailers(unittest.TestCase):
             self.assertEqual(cl.log_path(), Path("/ws/state/correlation.jsonl"))
 
 
+class AskInteraction(unittest.TestCase):
+    A, B = "ix_0123456789ab", "ix_ba9876543210"
+
+    def test_the_header_the_bridge_writes_is_read(self):
+        text = f"id: task-1\nask_interaction: {self.A}\ntask: please review"
+        self.assertEqual(cl.ask_interaction_id(text), self.A)
+
+    def test_the_visible_line_still_answers_when_there_is_no_header(self):
+        self.assertEqual(cl.ask_interaction_id(f"id: task-1\ntask: review\n\nInteraction-Id: {self.A}"), self.A)
+
+    def test_the_header_wins_over_a_visible_line(self):
+        text = f"ask_interaction: {self.A}\ntask: review\n\nInteraction-Id: {self.B}"
+        self.assertEqual(cl.ask_interaction_id(text), self.A)
+
+    def test_a_header_line_in_the_body_is_not_a_header(self):
+        self.assertEqual(cl.ask_interaction_id(f"id: task-1\ntask: hi\nask_interaction: {self.A}"), "")
+
+    def test_a_malformed_header_is_ignored_and_the_visible_line_is_used(self):
+        for bad in ("ix_0123456789a", "IX_0123456789ab", "ix_0123456789abc", "ix_0123456789ag", "", "x ix_0123456789ab"):
+            text = f"ask_interaction: {bad}\ntask: hi\n\nInteraction-Id: {self.B}"
+            self.assertEqual(cl.ask_interaction_id(text), self.B, bad)
+            self.assertEqual(cl.ask_interaction_id(f"ask_interaction: {bad}\ntask: hi"), "", bad)
+
+    def test_nothing_is_nothing(self):
+        for text in ("", "task: hi", None, 7):
+            self.assertEqual(cl.ask_interaction_id(text), "")
+            self.assertEqual(cl.interaction_id_in(text), "")
+
+    def test_a_message_may_carry_either_form(self):
+        self.assertEqual(cl.interaction_id_in(f"review\n\nInteraction-Id: {self.A}"), self.A)
+        self.assertEqual(cl.interaction_id_in(f"forwarded\nask_interaction: {self.B}\nreview"), self.B)
+        self.assertEqual(cl.interaction_id_in(f"ask_interaction: {self.A}x"), "")
+
+    def test_the_cli_prints_the_id_or_nothing(self):
+        d = Path(tempfile.mkdtemp())
+        (d / "with.txt").write_text(f"id: task-1\nask_interaction: {self.A}\ntask: hi")
+        (d / "without.txt").write_text("id: task-1\ntask: hi")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(cl.main(["ask-id", "--task-file", str(d / "with.txt")]), 0)
+            self.assertEqual(cl.main(["ask-id", "--task-file", str(d / "without.txt")]), 0)
+        self.assertEqual(out.getvalue(), self.A + "\n")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(cl.main(["ask-id", "--task-file", str(d / "missing.txt")]), 2)
+
+
 if __name__ == "__main__":
     unittest.main()

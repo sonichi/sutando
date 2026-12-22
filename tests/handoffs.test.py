@@ -317,6 +317,16 @@ class Hook(unittest.TestCase):
         self.assertEqual([(x["path"], x["child_ref"], x["delegate_label"], x["holds"]) for x in h],
                          [("message", "ix_0123456789ab", "an agent", "no")], "the recipient's name is never the label")
 
+    def test_a_sendmessage_ask_carrying_the_header_form_of_the_id_is_a_handoff_too(self):
+        self._pre("SendMessage", {"to": "worker-a", "message": "ask_interaction: ix_0123456789ab\nplease review"})
+        h = ho.open_handoffs(self.ws, PARENT)
+        self.assertEqual([(x["path"], x["child_ref"]) for x in h], [("message", "ix_0123456789ab")])
+
+    def test_a_malformed_id_in_either_form_is_not_a_handoff(self):
+        for msg in ("Interaction-Id: ix_0123456789a", "ask_interaction: ix_0123456789abc\n", "ask_interaction: nope"):
+            self._pre("SendMessage", {"to": "worker-a", "message": msg})
+        self.assertEqual(ho.open_handoffs(self.ws, PARENT), [])
+
     def test_a_failed_subagent_closes_as_failed(self):
         self._pre("Agent", {"description": "Review", "subagent_type": "Explore", "prompt": "x"})
         self.hook.handle({"session_id": "s1", "hook_event_name": "PostToolUseFailure", "tool_name": "Agent",

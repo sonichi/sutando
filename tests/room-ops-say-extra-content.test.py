@@ -20,6 +20,7 @@ isolate_os_environ()
 _ROOM_OPS = pathlib.Path(__file__).resolve().parents[1] / "skills" / "agent-room-ops"
 sys.path.insert(0, str(_ROOM_OPS))
 
+import mention as mn  # noqa: E402
 import room_ops  # noqa: E402
 import say as sy  # noqa: E402
 
@@ -94,6 +95,64 @@ class ExtraContentTests(unittest.TestCase):
 
     def test_a_flag_that_is_not_json_is_refused_before_the_function(self):
         self.assertIn("not valid JSON", self._cli_refusal("{room: x}"))
+
+
+IX_KEY = "space.ag2.interaction"
+PEER = "@peer.agent:hs"
+
+
+class MentionExtraContentTests(unittest.TestCase):
+    """`mention` carries extra_content as `say` does, with the same checks."""
+
+    def setUp(self):
+        env = mock.patch.dict(os.environ, hermetic_env(RELAY_URL="https://r"), clear=True)
+        env.start()
+        self.addCleanup(env.stop)
+        self.sent = []
+        for target, value in (("http_json", lambda m, u, h, p: (self.sent.append(p), (200, {"event_id": "$e"}))[1]),
+                              ("gateway", lambda *_a: ("https://r", {})),
+                              ("gate_allows", lambda *a, **k: True), ("load_gate", lambda *a, **k: {})):
+            patcher = mock.patch.object(mn, target, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_extra_content_rides_the_mention_beside_its_mentions(self):
+        res = mn.mention(PEER, "review", ROOM, HS, extra_content={IX_KEY: {"id": "ix_0123456789ab"}})
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(self.sent[0]["extra_content"], {IX_KEY: {"id": "ix_0123456789ab"}})
+        self.assertEqual(self.sent[0]["mentions"], [PEER])
+        self.assertTrue(self.sent[0]["body"].startswith(PEER))
+
+    def test_without_extra_content_the_payload_has_none(self):
+        self.assertTrue(mn.mention(PEER, "review", ROOM, HS)["ok"])
+        self.assertNotIn("extra_content", self.sent[0])
+
+    def test_extra_content_keeps_the_worker_stamp(self):
+        os.environ["SUTANDO_WORKER_SEAT"] = "7"
+        mn.mention(PEER, "review", ROOM, HS, extra_content={IX_KEY: {"id": "ix_0123456789ab"}})
+        extra = self.sent[0]["extra_content"]
+        self.assertEqual(extra["space.ag2.worker"]["id"], "worker-7")
+        self.assertEqual(extra[IX_KEY], {"id": "ix_0123456789ab"})
+
+    def test_a_wrapper_shaped_payload_is_refused_before_anything_is_sent(self):
+        res = mn.mention(PEER, "review", ROOM, HS, extra_content={"body": "x", IX_KEY: {"id": "i"}})
+        self.assertEqual((res["ok"], res["posted"], self.sent), (False, False, []))
+        self.assertIn("body", res["reason"])
+
+    def test_the_flag_reaches_the_function_and_a_bad_one_is_refused(self):
+        cap = {}
+        with mock.patch.object(room_ops._mention, "mention",
+                               side_effect=lambda *a, **k: (cap.update(kw=k), {"ok": True})[1]):
+            with contextlib.redirect_stdout(io.StringIO()):
+                room_ops._main(["mention", PEER, "hi", ROOM, "--extra-content", json.dumps({IX_KEY: {"id": "i"}})])
+        self.assertEqual(cap["kw"], {"reply_to": None, "extra_content": {IX_KEY: {"id": "i"}}})
+        for raw, why in (("[1]", "JSON object"), ("{nope", "not valid JSON")):
+            out = io.StringIO()
+            with mock.patch.object(room_ops._mention, "mention", side_effect=AssertionError("called")):
+                with contextlib.redirect_stdout(out):
+                    rc = room_ops._main(["mention", PEER, "hi", ROOM, "--extra-content", raw])
+            self.assertEqual(rc, 1)
+            self.assertIn(why, json.loads(out.getvalue())["reason"])
 
 
 SUMMON = "space.ag2.collab.doc.summon"

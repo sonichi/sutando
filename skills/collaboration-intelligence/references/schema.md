@@ -278,6 +278,10 @@ trigger it. `false` REFUSES the send. **It records an observation, not a cause**
 nothing in the tree sets it after a detected bounce, so no message may claim one.
 `null`/absent means never observed — send, then record.
 
+`reads_hidden_interaction` (bool, default false) — the Stand's engine reads an ask's id from the
+room event's `space.ag2.interaction` key, so `notify_reviewers` sends it there and omits the visible
+`Interaction-Id:` line. Only `true` opts in; it never affects routing or refusal.
+
 `refusal_basis` / `note` (string) — the entry's own words for why it refuses, printed
 verbatim by `notify_reviewers.resolve()`. Required whenever a blank `stand`/`room` is
 DELIBERATE: without it the refusal reads as missing data and the obvious repair —
