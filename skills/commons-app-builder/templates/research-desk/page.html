@@ -139,13 +139,21 @@
 
   const save = async (call) => {
     const until = Date.now() + 120000;
+    let opt, left = 3, maybe = false;                // opt: the retry token, once the host sends one
     for (;;) {
-      const r = await call();
+      const r = await (opt ? call(opt) : call());
       // agent.list() answers [] when the page is not allowed. The question usually comes as the page
       // opens; if it did not, a landed write means the page is allowed now: read the agents again.
       if (r.ok && !agents.length) refreshAgents();
-      if (r.ok || !/waiting for the viewer|rate limit|too many/i.test(r.reason || '') || Date.now() > until) return r;
-      hint('Allow this page to edit data in this room, and it will save.');
+      if (r.ok) return r;
+      if (r.unknown) {
+        // It may have been saved: the same call again with the token is applied once.
+        maybe = true;
+        if (!r.retry || !left--) return r;             // no token, or 3 retries used: the caller watches for the row
+        opt = { retry: r.retry };
+      } else if (!/waiting for the viewer|rate limit|too many/i.test(r.reason || '') || Date.now() > until) {
+        return maybe ? Object.assign({}, r, { unknown: true }) : r;
+      } else hint('Allow this page to edit data in this room, and it will save.');
       await new Promise((ok) => setTimeout(ok, 1500));
     }
   };
@@ -245,6 +253,12 @@
   };
 
   let titleProp = null, reviewTitle = null, busy = false, snapshot = null, reviews = null, generation = 0;
+  // A create that answered "unknown" and whose row never showed up: creating stays off, since
+  // a second one could add the row twice. watch: render hands it each snapshot onChange brings.
+  let unsure = false, watch = null;
+  const UNSURE = "We couldn't confirm your last change was saved. Reload to check.";
+  // Decisions this page saved, by finding: both buttons stay off until the review row is drawn.
+  const sentVerdicts = new Map();
 
   // Per finding: the latest decision by a PERSON (it alone sets the state) and the latest review
   // of any kind (shown). A later agent review is displayed but never replaces a person's decision.
@@ -275,7 +289,13 @@
     clearNotes();
     hintShown = false;
     titleProp = (snap.props.find((p) => p.type === 'title') || {}).name;
-    $('add').disabled = !titleProp || busy;
+    $('add').disabled = !titleProp || busy || unsure;
+    if (unsure) show('bad', UNSURE);
+    sentVerdicts.forEach((verdict, rowId) => {
+      const d = decided.get(rowId);
+      if (d && d.human && d.human.verdict === verdict) sentVerdicts.delete(rowId);
+    });
+    if (sentVerdicts.size) show('warn', 'Your decision is saved. Accept and Reject come back for that finding when it shows here.');
     if (!titleProp) show('bad', 'This database has no title column, so findings cannot be written.');
     if (!reviewsId) show('warn', 'The "Research Desk — Reviews" database is missing: findings can be proposed, but nobody can accept them.');
     if (!members) show('warn', 'Allow the page to see who is who, and authors and reviewers will fill in.');
@@ -351,7 +371,7 @@
           const b = document.createElement('button');
           b.type = 'button';
           b.textContent = v === 'Accepted' ? 'Accept' : 'Reject';
-          b.disabled = busy;
+          b.disabled = busy || unsure || sentVerdicts.has(row.id);
           b.onclick = () => decide(row, v);
           actions.appendChild(b);
         });
@@ -418,6 +438,7 @@
   const render = async (snap) => {
     const gen = ++generation;                      // a newer render supersedes this one
     snapshot = snap;
+    if (watch && watch.db === id) watch.fn(snap);
     if (!snap) { clearNotes(); $('list').textContent = ''; $('sub').textContent = ''; show('bad', 'The Research Desk database was removed from this room.'); $('add').disabled = true; return; }
     const members = await people();
     const decided = await verdicts(members);
@@ -430,33 +451,42 @@
   // A refused State write, per finding: shown on every render until that finding's State write
   // succeeds or the viewer dismisses it (a re-render must not erase it).
   const stateWarnings = new Map();
+  // Keep the table's State column in step for the board view. The page itself trusts Reviews.
+  const syncState = async (row, verdict) => {
+    const st = await save((...opt) => db.write(id, row.id, 'State', verdict, ...opt));
+    if (st.ok) stateWarnings.delete(row.id);
+    else stateWarnings.set(row.id, 'Your decision on "' + String((titleProp && row.cells[titleProp]) || 'a finding').slice(0, 80)
+      + '" is saved, but the State column the table and board views show was not updated: '
+      + (st.reason || 'the write was refused') + '. The table may still say Proposed.');
+  };
   const decide = async (row, verdict) => {
-    if (busy || !reviewsId || !reviewTitle) return;
+    if (busy || unsure || !reviewsId || !reviewTitle) return;
+    const before = new Set(reviews ? reviews.rows.map((rv) => rv.id) : []);
     busy = true;
     let r = { ok: false, reason: '' };
     try {
       const values = { Finding: row.id, Verdict: verdict };
       values[reviewTitle] = String((titleProp && row.cells[titleProp]) || row.id).slice(0, 200);
-      r = await save(() => db.createRow(reviewsId, values));
-      // Keep the table's State column in step for the board view. The page itself trusts Reviews.
-      if (r.ok) {
-        const st = await save(() => db.write(id, row.id, 'State', verdict));
-        if (st.ok) stateWarnings.delete(row.id);
-        else stateWarnings.set(row.id, 'Your decision on "' + String((titleProp && row.cells[titleProp]) || 'a finding').slice(0, 80)
-          + '" is saved, but the State column the table and board views show was not updated: '
-          + (st.reason || 'the write was refused') + '. The table may still say Proposed.');
+      r = await save((...opt) => db.createRow(reviewsId, values, ...opt));
+      // Maybe saved: nothing is offered while the page waits for the row to show up.
+      if (!r.ok && r.unknown) {
+        const came = await arrived(reviewsId, before, (rv) => rv.cells.Finding === row.id && rv.cells.Verdict === verdict,
+          () => { syncState(row, verdict).then(() => { if (snapshot) render(snapshot); }, () => {}); });
+        if (came) r = { ok: true, rowId: came.id };
       }
+      if (r.ok) sentVerdicts.set(row.id, verdict);
+      if (r.ok) await syncState(row, verdict);
     } catch (e) {
       r = { ok: false, reason: e.message || 'The decision was not saved.' };
     } finally {
       busy = false;
       if (snapshot) await render(snapshot);
     }
-    if (!r.ok) show('bad', r.reason || 'The decision was not saved.');
+    if (!r.ok && !unsure) show('bad', r.reason || 'The decision was not saved.');
   };
 
   if (reviewsId) {
-    db.onChange(reviewsId, (s) => { reviews = s; if (s) reviewTitle = (s.props.find((p) => p.type === 'title') || {}).name; if (snapshot) render(snapshot); });
+    db.onChange(reviewsId, (s) => { reviews = s; if (watch && watch.db === reviewsId) watch.fn(s); if (s) reviewTitle = (s.props.find((p) => p.type === 'title') || {}).name; if (snapshot) render(snapshot); });
     try {
       reviews = await db.read(reviewsId);
       reviewTitle = (reviews.props.find((p) => p.type === 'title') || {}).name;
@@ -466,6 +496,37 @@
   try { await render(await db.read(id)); } catch (e) { $('sub').textContent = ''; show('bad', e.message); }
   await fillAgents();
   if (snapshot) await render(snapshot);    // the per-row "Ask my agent" buttons follow the list
+
+  // After an "unknown" answer the row may have been saved. db.read answers from this viewer's
+  // copy, which a saved row can reach late: wait for onChange to bring it. null after 20 s.
+  // The watch stays on after that: a row that comes later is on screen, so it is confirmed.
+  function arrived(dbId, before, same, late) {
+    return new Promise((done) => {
+      let waiting = true;
+      const end = (row) => {
+        clearTimeout(timer);
+        watch = null;
+        if (waiting) return done(row);
+        if (!row) return;
+        unsure = false;
+        if (late) late(row);
+        if (snapshot) render(snapshot);
+      };
+      const timer = setTimeout(() => { waiting = false; unsure = true; done(null); }, 20000);
+      const look = async (snap) => {
+        if (!snap) return end(null);
+        for (const row of snap.rows) {
+          if (before.has(row.id) || !same(row)) continue;
+          try {
+            const who = await art.personId(row.cells['Created by']);
+            if (who && art.me && who === art.me.id) return end(row);
+          } catch (e) { return; }
+        }
+      };
+      watch = { db: dbId, fn: look };
+      db.read(dbId).then(look, () => {});
+    });
+  }
   $('agent').addEventListener('focus', refreshAgents);
   $('agent').addEventListener('pointerdown', refreshAgents);
 
@@ -477,7 +538,7 @@
   };
 
   $('add').onclick = async () => {
-    if (busy) return;
+    if (busy || unsure) return;
     const claim = $('claim').value.trim();
     const source = $('source').value.trim();
     if (!claim || !titleProp) return;
@@ -488,19 +549,27 @@
     if (topic) values.Topic = topic;
     if (basis) values.Basis = basis;
     if (change) values.Change = change;
+    const before = new Set(snapshot ? snapshot.rows.map((row) => row.id) : []);
     busy = true;
     $('add').disabled = true;
     let r = { ok: false, reason: '' };
     try {
-      r = await save(() => db.createRow(id, values));
+      r = await save((...opt) => db.createRow(id, values, ...opt));
+      // Maybe saved: nothing is offered while the page waits for the row to show up.
+      if (!r.ok && r.unknown) {
+        const came = await arrived(id, before, (x) => x.cells[titleProp] === claim && x.cells.Source === source,
+          () => { if ($('claim').value.trim() === claim) ['claim', 'source', 'basis', 'change'].forEach((k) => { $(k).value = ''; }); });
+        if (came) r = { ok: true, rowId: came.id };
+      }
+      // Cleared before Add comes back.
+      if (r.ok) ['claim', 'source', 'basis', 'change'].forEach((k) => { $(k).value = ''; });
     } catch (e) {
       r = { ok: false, reason: e.message || 'The finding was not saved.' };
     } finally {
       busy = false;
       if (snapshot) await render(snapshot);
     }
-    if (!r.ok) { show('bad', r.reason || 'The finding was not saved.'); return; }
-    ['claim', 'source', 'basis', 'change'].forEach((k) => { $(k).value = ''; });
+    if (!r.ok && !unsure) show('bad', r.reason || 'The finding was not saved.');
   };
   $('claim').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('add').click(); });
 })();
