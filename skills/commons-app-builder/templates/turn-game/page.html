@@ -104,10 +104,18 @@
 
   const save = async (call) => {
     const until = Date.now() + 120000;
+    let opt, left = 3, maybe = false;                // opt: the retry token, once the host sends one
     for (;;) {
-      const r = await call();
-      if (r.ok || !/waiting for the viewer|rate limit|too many/i.test(r.reason || '') || Date.now() > until) return r;
-      hint('Allow this page to edit data in this room, and your move will save.');
+      const r = await (opt ? call(opt) : call());
+      if (r.ok) return r;
+      if (r.unknown) {
+        // It may have been saved: the same call again with the token is applied once.
+        maybe = true;
+        if (!r.retry || !left--) return r;             // no token, or 3 retries used: the caller reads and checks
+        opt = { retry: r.retry };
+      } else if (!/waiting for the viewer|rate limit|too many/i.test(r.reason || '') || Date.now() > until) {
+        return maybe ? Object.assign({}, r, { unknown: true }) : r;
+      } else hint('Allow this page to edit data in this room, and your move will save.');
       await new Promise((ok) => setTimeout(ok, 1500));
     }
   };
@@ -131,6 +139,10 @@
   };
 
   let snapshot = null, titleProp = null, busy = false;
+  // A move or new game whose outcome could not be settled: the board stays off, since a
+  // second one could double it.
+  let unsure = false;
+  const MAYBE = 'Your last move may have been saved. Reload this page to see the board before playing again.';
 
   const replay = (rows) => {
     // Highest Game number only; the board is the replay of its moves in the snapshot's own
@@ -230,16 +242,23 @@
     again.type = 'button';
     again.className = over ? 'primary' : '';
     again.textContent = 'New game';
-    again.disabled = !over || busy;
+    again.disabled = !over || busy || unsure;
     again.onclick = async () => {
-      if (busy) return;
+      if (busy || unsure) return;
+      const before = new Set(snapshot ? snapshot.rows.map((row) => row.id) : []);
       busy = true;
       [...box.children].forEach((el) => { el.disabled = true; });
       const values = { Game: g.game + 1, Seat: 'X', Row: 0, Col: 0 };
       if (titleProp) values[titleProp] = 'Game ' + (g.game + 1) + ' start';
       let r = { ok: false, reason: '' };
       try {
-        r = await save(() => db.createRow(id, values));
+        r = await save((...opt) => db.createRow(id, values, ...opt));
+        // Saved, or maybe saved: read again, so the new game is drawn before the button returns.
+        if (r.ok || r.unknown) {
+          const there = await landed(before, (row) => Number(row.cells.Game) === values.Game);
+          if (!r.ok && there) r = { ok: true, rowId: there.id };
+          else if (!r.ok && there === null) unsure = true;
+        }
       } catch (e) {
         r = { ok: false, reason: e.message || 'The new game was not started.' };
       } finally {
@@ -248,12 +267,13 @@
         // live set must be redrawn now rather than the captured one re-enabled.
         if (snapshot) render(snapshot);
       }
-      if (!r.ok) show('bad', r.reason || 'The new game was not started.');
+      if (!r.ok && !unsure) show('bad', r.reason || 'The new game was not started.');
     };
     box.appendChild(again);
 
     drawBoard(g.cells, g.win, async (i, b) => {
-      if (busy) return;                                      // one move in flight at a time
+      if (busy || unsure) return;                            // one move in flight at a time
+      const before = new Set(snapshot ? snapshot.rows.map((row) => row.id) : []);
       busy = true;
       const cells = $('board').children;
       [...cells].forEach((c) => { c.disabled = true; });
@@ -266,21 +286,39 @@
       if (titleProp) values[titleProp] = seat + ' r' + values.Row + 'c' + values.Col;
       let r = { ok: false, reason: '' };
       try {
-        r = await save(() => db.createRow(id, values));
+        r = await save((...opt) => db.createRow(id, values, ...opt));
+        // Saved, or maybe saved: read again, so the mark is drawn before the board returns.
+        if (r.ok || r.unknown) {
+          const there = await landed(before, (row) => Number(row.cells.Game || 1) === values.Game
+            && Number(row.cells.Row) === values.Row && Number(row.cells.Col) === values.Col);
+          if (!r.ok && there) r = { ok: true, rowId: there.id };
+          else if (!r.ok && there === null) unsure = true;
+        }
       } catch (e) {
         r = { ok: false, reason: e.message || 'Your move was not saved.' };
       } finally {
         busy = false;
         if (snapshot) render(snapshot);
       }
-      if (!r.ok) show('bad', r.reason || 'Your move was not saved.');
-    }, !over && !!seat && seat === g.turn && !busy);
+      if (!r.ok && !unsure) show('bad', r.reason || 'Your move was not saved.');
+    }, !over && !!seat && seat === g.turn && !busy && !unsure);
 
     $('moves').textContent = over ? '' : (seat ? '' : 'Seats are a convenience: anyone with the table can still add a row.');
+    if (unsure) show('bad', MAYBE);
   };
 
   db.onChange(id, render);
   try { render(await db.read(id)); } catch (e) { $('sub').textContent = ''; show('bad', e.message); }
+
+  // After a create that was saved, or may have been: read again and look for the new row.
+  // Answers the row; false when it is surely not there; null when the read failed.
+  async function landed(before, same) {
+    let snap = null;
+    try { snap = await db.read(id); } catch (e) { return null; }
+    if (!snap) return null;
+    snapshot = snap;
+    return snap.rows.find((row) => !before.has(row.id) && same(row)) || false;
+  }
 })();
 </script>
 </body>

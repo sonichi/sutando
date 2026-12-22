@@ -162,7 +162,7 @@ const run = async (template, opts = {}) => {
     window: { artifact: bridge.art, addEventListener: () => {} },
     document: dom.document,
     location,
-    setTimeout,
+    setTimeout: opts.setTimeout || setTimeout,
     clearTimeout,
     Promise,
     Date,
@@ -2177,6 +2177,140 @@ for (const tpl of ['task-board', 'research-desk']) {
     assert.match(help, /You have no agent of your own in this room yet/);
     assert.ok(!/Reload the page|not allowed/i.test(help), help);
   });
+}
+
+/* ===== a save whose outcome is unknown must not double the row, in every template ===== */
+// Makes a fake's createRow really add the row. One switch makes the next create answer "unknown"
+// although it WAS saved (with a retry token, or alone); `lost` answers "unknown" and saves nothing.
+// A call carrying {retry} is applied once: it answers the first result. Nothing fires the watch,
+// so a page that never reads back keeps drawing the old rows.
+const withSwitches = (base, rowsOf, author = '@me:x') => {
+  const done = new Map();
+  const fail = { token: false, bare: false, lost: false };
+  base.fail = fail;
+  // A snapshot is a copy, as in a real room: a page sees a new row only once it reads again.
+  const read = base.art.db.read;
+  base.art.db.read = async (...a) => { const s = await read(...a); return s && { ...s, rows: s.rows.slice() }; };
+  base.art.db.createRow = async (d, cells, opt) => {
+    base.calls.push(['createRow', d, cells].concat(opt ? [opt] : []));
+    if (opt && opt.retry) return done.get(opt.retry) || { ok: false, reason: 'retry token not known' };
+    if (fail.lost) { fail.lost = false; return { ok: false, unknown: true, reason: 'outcome unknown' }; }
+    const rows = rowsOf(d);
+    rows.push({ id: 'n' + (rows.length + 1), cells: { ...cells, 'Created by': [author] } });
+    const r = { ok: true, rowId: 'n' + rows.length };
+    if (fail.token) { fail.token = false; done.set('t1', r); return { ok: false, unknown: true, reason: 'outcome unknown', retry: 't1' }; }
+    if (fail.bare) { fail.bare = false; return { ok: false, unknown: true, reason: 'outcome unknown' }; }
+    return r;
+  };
+  return base;
+};
+const single = (opts, author) => {
+  const base = fakeArtifact(opts);
+  return withSwitches(base, () => base.snapshot().rows, author);
+};
+const multi = (dbs, author) => withSwitches(fakeMulti({ dbs, primary: 'd1', agents: [] }), (d) => dbs[d].rows, author);
+const X_WON = () => [mv('m1', 1, 'X', 1, 1), mv('m2', 1, 'O', 2, 1), mv('m3', 1, 'X', 1, 2),
+  mv('m4', 1, 'O', 2, 2), mv('m5', 1, 'X', 1, 3)];
+const finding = () => [{ id: 'r1', cells: { Finding: 'Claim A', Source: 'https://a.example', State: 'Proposed', 'Created by': ['@other:x'] } }];
+
+// Each control: how to mount it, how the person presses it (true when the press was possible),
+// and how many rows the press has added so far.
+const CREATE_CONTROLS = [
+  { name: 'tracker/add', template: 'tracker',
+    mount: (author) => { const b = single(trackerOpts({ rows: [] }), author); return { b, added: () => b.snapshot().rows.length }; },
+    fill: (r) => { r.byId.get('title').value = 'Fix the sink'; },
+    press: (r) => r.byId.get('add').click() && r.byId.get('title').value !== '' },
+  { name: 'planner/add', template: 'planner',
+    mount: (author) => { const b = single(plannerOpts({ rows: [] }), author); return { b, added: () => b.snapshot().rows.length }; },
+    fill: (r) => { r.byId.get('title').value = 'Dentist'; r.byId.get('day').value = '2026-11-12'; },
+    press: (r) => r.byId.get('add').click() && r.byId.get('title').value !== '' },
+  { name: 'task-board/add', template: 'task-board',
+    mount: (author) => { const dbs = boardDbs([]); const b = multi(dbs, author); return { b, added: () => dbs.d1.rows.length }; },
+    fill: (r) => { r.byId.get('title').value = 'Book the venue'; },
+    press: (r) => r.byId.get('add').click() && r.byId.get('title').value !== '' },
+  { name: 'research-desk/add', template: 'research-desk',
+    mount: (author) => { const dbs = deskDbs([], []); const b = multi(dbs, author); return { b, added: () => dbs.d1.rows.length }; },
+    fill: (r) => { r.byId.get('claim').value = 'Claim B'; r.byId.get('source').value = 'https://b.example'; },
+    press: (r) => r.byId.get('add').click() && r.byId.get('claim').value !== '' },
+  { name: 'research-desk/decide', template: 'research-desk',
+    mount: (author) => { const dbs = deskDbs(finding(), []); const b = multi(dbs, author); return { b, added: () => dbs.d2.rows.length }; },
+    fill: () => {},
+    press: (r) => { const a = r.byId.get('list').buttons().find((x) => x.textContent === 'Accept'); return !!a && a.click(); } },
+  { name: 'poll/vote', template: 'poll',
+    mount: (author) => { const b = single(pollOpts({ rows: [] }), author); return { b, added: () => b.snapshot().rows.length }; },
+    fill: () => {},
+    press: (r) => r.byId.get('choices').buttons().find((x) => /^Coffee/.test(x.textContent)).click() },
+  { name: 'turn-game/move', template: 'turn-game',
+    mount: (author) => { const b = single(gameOpts({ rows: [], state: SEATED }), author); return { b, added: () => b.snapshot().rows.length }; },
+    fill: () => {},
+    press: (r) => r.byId.get('board').children[4].click() },
+  { name: 'turn-game/new-game', template: 'turn-game',
+    mount: (author) => { const b = single(gameOpts({ rows: X_WON(), state: SEATED }), author); return { b, added: () => b.snapshot().rows.length - 5 }; },
+    fill: () => {},
+    press: (r) => r.byId.get('seats').buttons().find((x) => x.textContent === 'New game').click() },
+];
+const quick = (fn) => setTimeout(fn, 0);               // save()'s 1500 ms pause, shortened
+for (const c of CREATE_CONTROLS) {
+  // One press, then a second as soon as the page allows one. `lost` is the only case where the
+  // second press must go through: nothing was saved, and the page read back to know it.
+  const twice = async (arm, author) => {
+    const m = c.mount(author);
+    arm(m.b);
+    const r = await run(c.template, { bridge: m.b, setTimeout: quick });
+    c.fill(r);
+    const first = c.press(r);
+    await settle(40);
+    const second = c.press(r);
+    await settle(40);
+    return { first, second, added: m.added(), text: r.text() };
+  };
+  {
+    const out = await twice(() => {});
+    check(`${c.name}/saved-then-a-second-press-adds-no-second-row`, () => {
+      assert.ok(out.first, 'the first press went through');
+      assert.equal(out.added, 1, 'rows added: ' + out.added);
+    });
+  }
+  {
+    const out = await twice((b) => { b.fail.token = true; });
+    check(`${c.name}/unknown-with-a-token-is-retried-and-adds-one-row`, () => {
+      assert.ok(out.first, 'the first press went through');
+      assert.equal(out.added, 1, 'rows added: ' + out.added);
+      assert.ok(!/may have been saved/.test(out.text), 'the retry settled it');
+    });
+  }
+  {
+    const out = await twice((b) => { b.fail.bare = true; });
+    check(`${c.name}/unknown-without-a-token-is-read-back-and-adds-one-row`, () => {
+      assert.ok(out.first, 'the first press went through');
+      assert.equal(out.added, 1, 'rows added: ' + out.added);
+      assert.ok(!/may have been saved/.test(out.text), 'the read settled it');
+    });
+  }
+  {
+    // The page cannot settle it: the author of the new row does not resolve, or (the game, which
+    // needs no author) the read back fails. The control stays off and the page says why.
+    const out = await twice((b) => {
+      b.fail.bare = true;
+      if (c.template !== 'turn-game') return;
+      const read = b.art.db.read;
+      let reads = 0;
+      b.art.db.read = async (...a) => { reads += 1; if (reads > 1) throw new Error('refused'); return read(...a); };
+    }, '@gone:x');
+    check(`${c.name}/unknown-that-cannot-be-settled-keeps-the-control-off`, () => {
+      assert.ok(out.first, 'the first press went through');
+      assert.equal(out.second, false, 'no second press was possible');
+      assert.equal(out.added, 1, 'rows added: ' + out.added);
+      assert.match(out.text, /may have been saved/);
+    });
+  }
+  {
+    const out = await twice((b) => { b.fail.lost = true; });
+    check(`${c.name}/unknown-that-saved-nothing-lets-the-person-press-again`, () => {
+      assert.ok(out.first && out.second, 'both presses went through');
+      assert.equal(out.added, 1, 'rows added: ' + out.added);
+    });
+  }
 }
 
 if (unhandled.length) {
