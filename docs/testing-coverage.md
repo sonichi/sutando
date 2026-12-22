@@ -55,7 +55,7 @@ run `python3 scripts/coverage_unmeasured.py origin/main coverage.json`.
 
 Mechanically this is one suite run and two jobs in `ci.yml`, then a second
 workflow. `python-standalone-tests` runs the suite once under `coverage run`,
-as fifteen matrix legs: legs 1-13 balanced by measured cost (`scripts/shard-by-cost.sh` over `tests/python-suite-costs.txt`, regenerated with `scripts/gen-suite-costs.sh` from job logs), heaviest suite first; leg 14 the load-sensitive suites, heaviest first, two at a time; leg 15 the ones tagged `serial`, alone. They
+as nineteen matrix legs: legs 1-16 balanced by measured cost (`scripts/shard-by-cost.sh` over `tests/python-suite-costs.txt`, regenerated with `scripts/gen-suite-costs.sh` from job logs), heaviest suite first, four at a time; legs 17-18 the load-sensitive suites, cost-balanced across the two and heaviest first, two at a time; leg 19 the ones tagged `serial`, alone. They
 upload their combined data as `coverage-data-<shard>`; the `coverage-gate`
 job (`needs:` that job, `pull_request` only — where fork PRs get a read-only
 token) downloads every leg, combines the fragments into one `.coverage` +
@@ -129,7 +129,20 @@ legitimately cannot meet the bar (rare — e.g. a pure launchd-installer
 change), the owner can merge over a red gate; the gate is a required
 conversation, not an unappealable veto.
 
-### Load-sensitive suites (legs 14-15)
+### Fewer legs, not more
+
+The account runs at most 40 Linux jobs at once, across every run of every workflow. A PR run that asks for
+most of them makes the next run queue, so a leg is worth adding only when it saves more than that wait. Fill
+the runner a leg already has before adding one, and keep the longest suite below a leg's fair share. More
+than one suite per core makes suites with short waits fail, so the shared legs stay at one. A long
+unittest suite can be split across files with `tests/_helpers/suite_parts.py`, which puts every test in
+exactly one part.
+
+Shell suites that read the host's process table (`run-shell-suites.sh tail`) each run in a PID namespace of
+their own, so they share one runner without seeing one another. Where a namespace can't be made, the script
+runs them one at a time.
+
+### Load-sensitive suites (legs 17-19)
 
 `tests/python-load-sensitive-suites.txt` lists the suites CI keeps off the shared
 four-worker legs; `scripts/select-load-sensitive-suites.sh` is the only reader, and
@@ -141,8 +154,8 @@ before its suites: no receipt, or a list changed after selection, fails the leg 
 windows or timing margins under load: either a CI run where it failed that way while
 sharing a leg with heavier suites (cite the run id), or a tracked flake issue naming it
 (cite the number). A suite split out of an admitted one, sharing its harness, is admitted
-with it. A suite that fails in leg 14 itself, beside another listed suite, is tagged `serial`
-(cite that run) and runs alone in leg 15. Current entries and their evidence:
+with it. A suite that fails in a load leg itself, beside another listed suite, is tagged `serial`
+(cite that run) and runs alone in the last leg. Current entries and their evidence:
 
 | suite | evidence |
 |---|---|
@@ -150,7 +163,7 @@ with it. A suite that fails in leg 14 itself, beside another listed suite, is ta
 | readiness-window-decision-instant | CI run 36888802147 attempt 2, PR #5000 at 7dee69d8c |
 | readiness-window-held-task-recovery, -unreadable-config | split with decision-instant from one suite (#4630), same harness |
 | config-hot-reload, inbox-and-workspace-env, malformed-roster-row, priority-sweep, sentinel-ownership | flake issue #4862 (failed together under host load) |
-| handler-terminal-rc (`serial`: leg 15, alone) | flake issue #4855; timed out on the two-worker leg (then leg 6 of a six-leg layout) in CI run 36914315349 |
-| tests/codex-core-launcher.test.py | PR #5266 at 99fc2cb01: a leg-7 table reassignment (off the prior leg 5) failed `test_unassigned_notifier_task_bypasses_slow_history_scan`'s `elapsed < 2.5s` assertion twice at the same head sharing the leg with heavier suites (CI run 37875583615, attempts 1-2: 3.417s, 2.636s), against an unloaded control of 1.978-2.116s across three local runs; reviewed by kewei-red-ag2space |
+| handler-terminal-rc (`serial`: the last leg, alone) | flake issue #4855; timed out on the two-worker leg (then leg 6 of a six-leg layout) in CI run 36914315349 |
+| tests/codex-core-launcher.test.py (and its -part2, -part3) | PR #5266 at 99fc2cb01: a leg-7 table reassignment (off the prior leg 5) failed `test_unassigned_notifier_task_bypasses_slow_history_scan`'s `elapsed < 2.5s` assertion twice at the same head sharing the leg with heavier suites (CI run 37875583615, attempts 1-2: 3.417s, 2.636s), against an unloaded control of 1.978-2.116s across three local runs; reviewed by kewei-red-ag2space |
 | tests/skills/worker-pool/worker-config-directory.test.py | `interrupt()` timed out waiting for the SIGINT'd runtime to exit (10s window) in CI run 40187362038 job 121152480033 (leg 3, beside a 152s and a 100s suite) and CI run 40212369441 jobs 121226210870 and 121228062989 (attempts 1-2, leg 1, beside a 121s and a 67s suite), each at a head that does not touch the suite; it ran 38-45s there against ~21s in three unloaded local runs |
 

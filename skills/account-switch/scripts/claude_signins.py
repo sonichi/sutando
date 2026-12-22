@@ -26,7 +26,8 @@ sign-in) and `drop_staging` deletes that folder's item and the folder. Neither r
 
 Secrets: the live item is read only by `_live_blob` (from `save_current` and `switch`), with
 `security find-generic-password -w`, whose stdout is a pipe to this process. Writes go through
-`security -i`, the command and the secret (hex, `-X`) on its stdin, never on any argv. A secret is never
+`security -i`, the command and the secret on its stdin, never on any argv: a printable-ASCII secret (every
+Claude Code sign-in, compact JSON) quoted as `-w "…"`, anything else as hex (`-X`), which takes twice the room. A secret is never
 written to a file, a log or an output; nothing here prints. `.credentials.json` is never read or touched.
 The access token travels only as the bearer of the profile request, to Anthropic's own API over HTTPS.
 
@@ -57,6 +58,7 @@ from claude_account import LABEL_SEPARATOR as SEP, _identity_text as one_line  #
 sys.path[:0] = [] if str(Path(__file__).resolve().parent) in sys.path else [str(Path(__file__).resolve().parent)]
 import forgotten_signins  # noqa: E402
 import signin_labels  # noqa: E402
+import signin_moves  # noqa: E402
 
 SAVED_SERVICE = "Sutando saved Claude sign-in"
 INDEX = ("state", "claude-signins.json")
@@ -67,6 +69,9 @@ NOT_FOUND = 44  # security's exit code for errSecItemNotFound
 TIMEOUT_S = 20
 # `security -i` reads its stdin in 4096-byte lines; a longer line would run as two commands.
 LINE_MAX = 4000
+# What `security -i` takes inside double quotes as itself, with `\` and `"` escaped: printable ASCII.
+# Anything else (a tab, a non-ASCII letter) goes as hex.
+_QUOTABLE = re.compile(r"[\x20-\x7e]*")
 _SAFE_ATTR = re.compile(r"[^\"\\\n\r]{1,255}")
 ADOPT = "Sessions follow on their next request."
 FP_KEPT = 8
@@ -127,12 +132,30 @@ def _write(service: str, account: str, secret: str) -> None:
     """Create or replace the item, then read it back; KeychainError unless it reads back as `secret`."""
     if not (_SAFE_ATTR.fullmatch(service) and _SAFE_ATTR.fullmatch(account)):
         raise Unwritable("an item name it cannot quote")
-    line = f'add-generic-password -U -a "{account}" -s "{service}" -X {secret.encode("utf-8").hex()}\n'
-    if len(line.encode("utf-8")) > LINE_MAX:
-        raise Unwritable("too large to write safely")
+    line = f'add-generic-password -U -a "{account}" -s "{service}" {_secret_arg(secret)}\n'
+    over = len(line.encode("utf-8")) - LINE_MAX
+    if over > 0:
+        # Sizes only, never content, so whoever meets this can say by how much it missed. What fits
+        # is an estimate: it assumes each byte cut saves one, and a cut quote or backslash saves two.
+        size = len(secret.encode("utf-8"))
+        fits = size - (over if _QUOTABLE.fullmatch(secret) else -(-over // 2))
+        raise Unwritable(f"too large to write safely (it is {_kb(size)}; about {_kb(fits)} fits)")
     _security(["-i"], stdin=line)
     if _read(service, account) != secret:
         raise KeychainError("it did not read back")
+
+
+def _kb(n: int) -> str:
+    """A byte count as people read it: "4.6 KB"."""
+    return f"{n / 1000:.1f} KB"
+
+
+def _secret_arg(secret: str) -> str:
+    """The secret as `security -i` reads it on one line: quoted as itself when it is printable ASCII
+    (a Claude Code sign-in), which takes half the room hex does; else as hex. Neither is ever an argv."""
+    if _QUOTABLE.fullmatch(secret):
+        return '-w "' + secret.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    return f"-X {secret.encode('utf-8').hex()}"
 
 
 def _delete(service: str, account: str) -> None:
@@ -390,20 +413,21 @@ def _put_identity(cdir: Path, acct: dict) -> None:
     write_text_whole(path, json.dumps(data, indent=2, ensure_ascii=False))
 
 
-def switch(ws: Path, cdir: Path, key: str, expect: str = "") -> tuple:
+def switch(ws: Path, cdir: Path, key: str, expect: str = "", by: str = signin_moves.TAP) -> tuple:
     """(ok, words); ok None when the folder is on `key` already. The current sign-in is saved first when
     it can be (_settle); then the saved one goes into the folder's item, verified by reading back, and its
-    identity into `.claude.json`. With `expect`, a folder no longer on that account is left alone (MOVED)."""
+    identity into `.claude.json`. With `expect`, a folder no longer on that account is left alone (MOVED).
+    A switch made is kept in signin_moves (`by`: tap or auto)."""
     try:
         with _locked(ws):
             if expect and current_key(cdir) != expect:
                 return False, MOVED.format(label=(_index(ws).get(key) or {}).get("label") or "that account")
-            return _switch(ws, cdir, key)
+            return _switch(ws, cdir, key, by)
     except OSError as e:
         return False, f"Couldn't switch: {type(e).__name__}. Nothing changed."
 
 
-def _switch(ws: Path, cdir: Path, key: str) -> tuple:
+def _switch(ws: Path, cdir: Path, key: str, by: str = signin_moves.TAP) -> tuple:
     entry = _index(ws).get(key)
     if entry is None:
         return False, "That account is no longer saved here. Nothing changed."
@@ -471,6 +495,7 @@ def _switch(ws: Path, cdir: Path, key: str) -> tuple:
     except (OSError, ValueError) as e:
         return _reconcile(cdir, service, account, before, want, entry["account"], was_acct, label, left,
                           f"Couldn't switch to {label}: the folder's settings could not be updated ({type(e).__name__}).")
+    signin_moves.record(ws, cdir, key, by)
     try:
         accounts = _index(ws)
         _write_index(ws, {**accounts, key: dict(accounts.get(key, entry), at=int(time.time()))})

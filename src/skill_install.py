@@ -57,11 +57,12 @@ def atomic_install(
     dest_root: Path,
     populate: Callable[[Path], None],
     metadata: dict | None = None,
+    *,
+    verify: Callable[[Path], None] | None = None,
 ) -> Path:
     """Stage a skill with `populate(temp_dir)`, then swap it onto dest_root/slug.
 
-    On a failed swap the previous directory is restored; the temp dir is always
-    removed.
+    A failed swap or a failing read-only verify(target) restores the previous directory.
     """
     check_slug(slug)
     dest_root.mkdir(parents=True, exist_ok=True)
@@ -79,6 +80,12 @@ def atomic_install(
             os.replace(target, backup)
         try:
             os.replace(temp, target)
+            if verify is not None:
+                try:
+                    verify(target)
+                except BaseException:
+                    os.replace(target, temp)
+                    raise
         except BaseException:
             if backup.exists() and not target.exists():
                 os.replace(backup, target)

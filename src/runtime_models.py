@@ -120,7 +120,7 @@ def parse_picker(pane: Optional[str], runtime: Optional[str]) -> List[Dict]:
     return out
 
 
-_FOOTER = {"claude": re.compile(r"Esc to cancel"), "codex": None}
+_FOOTER = {"claude": re.compile(r"Esc to cancel", re.I), "codex": None}
 _PURCHASE = re.compile(r"fund|credit|pay|purchase|upgrade|buy|billing|usage|tap|click|http", re.I)
 # A description may say "uses your limits faster"; only billing apart from the plan drops the row.
 _BILLED = re.compile(r"extra usage|\bbilled\b|\bcredits?\b|\bpay|purchase|\bbuy\b|\$\s?\d", re.I)

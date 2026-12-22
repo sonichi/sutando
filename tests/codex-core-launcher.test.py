@@ -147,12 +147,15 @@ class CodexCoreLauncherTests(unittest.TestCase):
             "src/delivery/__init__.py",
             "src/delivery/worker-stage.sh",
             "src/delivery/pane_gate.py",
+            "src/delivery/session_account_gate.py",
+            "src/pane_key_policy.py",
             # pane_gate and hitl/tui_gate read the limit wording from here.
             "src/limit_wording.py",
             # pane_gate reads whether a sign-in followed the last limit banner.
             "src/worker_auth_state.py",
             # pane_gate consults the proxy's quota record through this authority.
             "src/quota_availability.py",
+            "src/claude_signin_rules.py",
             "src/delivery/readiness.py",
             "src/delivery/task_dispatch.py",
             "src/delivery/codex_pickup.py",
@@ -3261,4 +3264,5 @@ class CoreWindowRestartTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    from _helpers import suite_parts
+    suite_parts.main(__file__)

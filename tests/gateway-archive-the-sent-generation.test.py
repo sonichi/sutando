@@ -118,7 +118,7 @@ class ArchiveTheSentGeneration(unittest.TestCase):
 
     def archived(self):
         d = self.results / 'archive'
-        return sorted(p.read_text() for p in d.glob('*.txt')) if d.is_dir() else []
+        return sorted(p.read_text() for p in d.glob('*/*.txt')) if d.is_dir() else []
 
     def kept(self):
         d = self.results / 'undelivered'
@@ -520,8 +520,8 @@ class ArchiveTheSentGeneration(unittest.TestCase):
 
     def test_every_archive_name_taken_is_not_an_archive(self):
         self.publish()
-        d = self.results / 'archive'
-        d.mkdir()
+        d = gw._archive_dir()
+        d.mkdir(parents=True)
         for n in ('one.txt', 'two.txt'):
             (d / n).write_text('earlier evidence')
         with patch.object(gw, '_names', lambda base: iter(['one.txt', 'two.txt'])):
