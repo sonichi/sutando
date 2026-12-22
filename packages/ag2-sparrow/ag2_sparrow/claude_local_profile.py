@@ -27,13 +27,16 @@ a status line hook writing a quota record) do not run for a claude-local session
 
 A session whose requests go through the credential proxy (ANTHROPIC_BASE_URL set for it) runs on the account the
 proxy is signed in to, not the one in its own `.claude.json`: its block carries the model alone (`plan` null, no
-`identity`), and `.claude.json` is not read (Qingyun's agent, on #7387). Whether it does is read only from where
-the variable is set, never its value: the bridge's own environment, the job's unit (its `env_keep` carries the
-variable into the session), and `env` in the session's settings.json.
+`identity`), and `.claude.json` is not read, since a plan or email shown there could name an account the session
+does not use. Whether it does is read only from where the variable is set, never its value: the bridge's own
+environment, the job's unit (its `env_keep` carries the variable into the session), and `env` in the session's
+settings.json. A unit that is there but cannot be read (broken, over UNIT_MAX, a binary plist) may be setting it,
+so it counts as the proxy; only a unit that does not exist counts as no proxy.
 """
 from __future__ import annotations
 
 import json
+import plistlib
 import os
 import re
 import time
@@ -265,13 +268,30 @@ def job_unit(config: Path) -> Path:
 
 
 def unit_proxied(unit: Path) -> bool:
-    """Whether `unit` runs its job with ANTHROPIC_BASE_URL set (not empty); False when it cannot be read. Only that
-    answer leaves here: the unit's other variables, and the variable's value, are never returned."""
+    """Whether `unit` may run its job with ANTHROPIC_BASE_URL set (not empty). False only when the unit does not
+    exist or plainly does not set it; a unit that is there but cannot be read (unreadable, broken, longer than
+    UNIT_MAX, a binary plist) answers True, since it may set it. Only that answer leaves here: the unit's other
+    variables, and the variable's value, are never returned."""
     try:
-        with open(unit, encoding="utf-8") as f:
-            return bool(cm.unit_environ(f.read(UNIT_MAX)).get(PROXY_VAR))
-    except (OSError, ValueError):
+        with open(unit, "rb") as f:
+            data = f.read(UNIT_MAX + 1)
+    except FileNotFoundError:
         return False
+    except OSError:
+        return True
+    if len(data) > UNIT_MAX or data.startswith(b"bplist"):
+        return True
+    try:
+        text = data.decode("utf-8")
+        if text.startswith("<?xml"):
+            env = plistlib.loads(data).get("EnvironmentVariables", {})
+            if not isinstance(env, dict):
+                return True
+        else:
+            env = cm.unit_environ(text)
+    except Exception:  # noqa: BLE001 -- a unit that cannot be read may be setting it
+        return True
+    return bool(env.get(PROXY_VAR))
 
 
 def proxied(cfg: dict, in_unit: bool = False) -> bool:

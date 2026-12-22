@@ -471,7 +471,8 @@ class Reader(Base):
 
 class CredentialProxy(Base):
     """Through the credential proxy (ANTHROPIC_BASE_URL), the proxy's login picks the account, not the session's
-    own `.claude.json`: the block carries the model alone (Qingyun's agent, on #7387)."""
+    own `.claude.json`: the block carries the model alone, since a plan or email from there could name an
+    account the session does not use."""
 
     PROXY = "http://127.0.0.1:7070"   # where a proxy listens; only whether it is set is ever looked at
 
@@ -516,6 +517,42 @@ class CredentialProxy(Base):
         self.assertIs(clp.unit_proxied(unit.with_name("missing.plist")), False)
         self.write_unit(ANTHROPIC_BASE_URL="")
         self.assertEqual(reader()["identity"]["email"], "agent@example.com", "set but empty: no proxy")
+
+    def test_a_unit_that_is_there_but_cannot_be_read_counts_as_the_proxy(self):
+        import plistlib
+        reader = clp.Reader(lambda: self.root / "tasks")
+        unit = self.write_unit()
+        self.assertIs(clp.unit_proxied(unit), False, "a unit that plainly does not set it")
+        unit.write_bytes(b"<?xml version='1.0'?><plist><dict><key>Label</key>")
+        self.assertIs(clp.unit_proxied(unit), True, "broken")
+        self.assert_model_only(reader())
+        unit.write_bytes(plistlib.dumps({"EnvironmentVariables": {"PATH": "/usr/bin", "PAD": "x" * clp.UNIT_MAX}}))
+        self.assertIs(clp.unit_proxied(unit), True, "longer than UNIT_MAX")
+        self.assert_model_only(reader())
+        unit.write_bytes(plistlib.dumps({"EnvironmentVariables": {"PATH": "/usr/bin"}}, fmt=plistlib.FMT_BINARY))
+        self.assertIs(clp.unit_proxied(unit), True, "a binary plist")
+        self.assert_model_only(reader())
+        unit.write_bytes(plistlib.dumps({"EnvironmentVariables": ["not", "a", "dict"]}))
+        self.assertIs(clp.unit_proxied(unit), True, "variables that are not a dict")
+        unit.write_bytes(b"\xff\xfe not utf-8")
+        self.assertIs(clp.unit_proxied(unit), True, "not text")
+        unit.unlink()
+        self.assertIs(clp.unit_proxied(unit), False, "only a unit that does not exist is no proxy")
+        self.assertEqual(reader()["plan"]["name"], "Claude Max")
+        # A systemd unit is read the same way.
+        unit.write_text('[Service]\nEnvironment="PATH=/usr/bin"\nEnvironment="ANTHROPIC_BASE_URL=http://127.0.0.1:7070"\n')
+        self.assertIs(clp.unit_proxied(unit), True)
+        unit.write_text('[Service]\nEnvironment="PATH=/usr/bin"\n')
+        self.assertIs(clp.unit_proxied(unit), False)
+        # Longer than UNIT_MAX: what lies past it is not read, so it may set the variable there.
+        unit.write_text('[Service]\n' + '# padding\n' * (clp.UNIT_MAX // 10 + 1) + 'Environment="PATH=/usr/bin"\n')
+        self.assertIs(clp.unit_proxied(unit), True)
+        # There, but this process may not open it.
+        if os.geteuid() != 0:
+            unit.write_text('[Service]\n')
+            unit.chmod(0)
+            self.addCleanup(unit.chmod, 0o600)
+            self.assertIs(clp.unit_proxied(unit), True, "unreadable")
 
     def test_settings_env_or_the_bridges_own_environment_also_mean_the_proxy(self):
         (self.claude_dir / "settings.json").write_text(json.dumps({"env": {"ANTHROPIC_BASE_URL": self.PROXY}}))
