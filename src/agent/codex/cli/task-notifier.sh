@@ -247,6 +247,7 @@ note_idle_timeout() {
 
 # Text a person's turn left unsent keeps the pane from reading as idle, so it is settled while waiting.
 settle_left_text() {
+  turn_unsettled "$TMUX_SOCKET" "$SESSION" || return 0
   hold_line "$NOTIFIER_PY" "$TMUX_SOCKET" "$SESSION" 0 && drop_line
   [ -z "$LINE_NOTE" ] || log_notifier "$LINE_NOTE"
 }
