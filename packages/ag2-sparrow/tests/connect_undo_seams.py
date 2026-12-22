@@ -80,7 +80,8 @@ class UndoSeams:
         # Read only now, when no launcher is left to write it.
         gen = records.load_supervisor(str(self.root)).get("generation") or {}
         if gen.get("server_pid") and task_io.verify_lineage(gen["server_pid"], gen.get("server_start")) is True:
-            os.killpg(gen["server_pid"], signal.SIGKILL)       # a tree's server is no descendant of its launcher
+            with contextlib.suppress(ProcessLookupError):       # it may end by itself after the check
+                os.killpg(gen["server_pid"], signal.SIGKILL)   # a tree's server is no descendant of its launcher
         r.session = None
         self.assertTrue(_until(lambda: task_io.lock_held(str(self.root)) != "held" and not cm.agent_lock_busy(str(self.root))),
                         "nothing this fake started still holds the root or the agent lock")
