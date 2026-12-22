@@ -82,6 +82,24 @@ Sutando posts no macOS desktop notifications unless you opt in:
 
 Off by default. Only a JSON `true` turns them on; any other value, or a config that cannot be read, leaves them off. Every macOS sender asks the one reader: `resolve_macos_notifications()` in `src/sutando_config.py` (TypeScript: `resolveMacosNotifications()` in `src/sutando_config.ts`; shell: `bash scripts/sutando-config.sh macos-notifications`, used by `src/macos-notify.sh`). With it off, pending questions, bridge restarts, the agent shepherd and health alerts still reach you through your DM or the core's task queue; a banner that only acknowledged your own action (a context drop, a screen recording) is simply not shown.
 
+## Windows launch route (`launch.windows_route`)
+
+Sutando has two sets of launchers: the PowerShell scripts (`src/startup.ps1` and its siblings) and the
+POSIX scripts (`src/startup.sh` and its siblings). macOS and Linux always use the POSIX set. Windows uses
+the PowerShell set unless the host opts in:
+
+```json
+{ "launch": { "windows_route": "posix" } }
+```
+
+The opt-in is for a host application that embeds the engine and runs it under Git for Windows. Do not set
+it on a standalone Windows installation: the POSIX launchers are not yet complete on Windows.
+Any other value, or a config that cannot be read, keeps `powershell`.
+
+One reader decides: `resolve_launch_route()` in `src/sutando_config.py`, `bash scripts/sutando-config.sh
+launch-route` from a shell, and `Resolve-SutandoLaunchRoute` in `src/workspace_default.ps1`. Each startup
+script asks it and stops with one line naming the other script when it is not the selected route.
+
 ## Verified digests in Team results (`SUTANDO_VERIFIED_DIGEST_SOURCES`)
 
 A Team result that carries a 64-hex digest (for example a review package's SHA-256) is held, because the secret filters cannot tell a digest from a hex credential. The result is released only when the digest's provenance is verified by the guard itself, against an allowlist of GitHub check runs.

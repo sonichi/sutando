@@ -82,3 +82,45 @@ print(resolve_workspace(), end="")
         try { [Console]::OutputEncoding = $previousOutputEncoding } catch {}
     }
 }
+
+function Resolve-SutandoLaunchRoute {
+    # 'powershell' or 'posix': the same answer as `sutando-config.sh launch-route`.
+    # With no usable Python or bash the route is 'powershell', the Windows default.
+    $repo = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+    $code = @'
+import os
+import sys
+sys.path.insert(0, os.environ["SUTANDO_RESOLVE_REPO"])
+from src.sutando_config import resolve_launch_route
+print(resolve_launch_route(), end="")
+'@
+    $previousRepo = $env:SUTANDO_RESOLVE_REPO
+    $env:SUTANDO_RESOLVE_REPO = $repo
+    try {
+        $candidates = @()
+        $python = Get-Command python -ErrorAction SilentlyContinue
+        if ($python) { $candidates += ,@($python.Source) }
+        $py = Get-Command py -ErrorAction SilentlyContinue
+        if ($py) { $candidates += ,@($py.Source, '-3') }
+        foreach ($candidate in $candidates) {
+            try {
+                $prefixArgs = @($candidate | Select-Object -Skip 1)
+                $route = (& $candidate[0] @prefixArgs -c $code 2>$null)
+                if ($LASTEXITCODE -eq 0 -and $route) { return "$route".Trim() }
+            } catch {
+                # Try the next interpreter.
+            }
+        }
+        if (Get-Command bash -ErrorAction SilentlyContinue) {
+            try {
+                $route = (& bash (Join-Path $repo 'scripts/sutando-config.sh') launch-route 2>$null)
+                if ($LASTEXITCODE -eq 0 -and $route) { return "$route".Trim() }
+            } catch {
+                # fall through to the default
+            }
+        }
+        return 'powershell'
+    } finally {
+        $env:SUTANDO_RESOLVE_REPO = $previousRepo
+    }
+}
