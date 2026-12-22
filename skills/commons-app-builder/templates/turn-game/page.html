@@ -145,7 +145,7 @@
   const UNSURE = "We couldn't confirm your move was saved. Reload to check.";
   // What this page saved and is not drawn yet, kept off until it is: squares of one game,
   // and the game number a New game started.
-  let sent = { game: 0, cells: new Set() }, sentGame = 0;
+  let sent = { game: 0, squares: new Set() }, sentGame = 0;
 
   const replay = (rows) => {
     // Highest Game number only; the board is the replay of its moves in the snapshot's own
@@ -185,7 +185,7 @@
     hintShown = false;
     titleProp = (snap.props.find((p) => p.type === 'title') || {}).name;
     const g = replay(snap.rows);
-    if (sent.game !== g.game) sent = { game: g.game, cells: new Set() };
+    if (sent.game !== g.game) sent = { game: g.game, squares: new Set() };
     const seat = mySeat();
     const full = g.placed >= 9;
     const over = !!g.win || full;
@@ -300,7 +300,7 @@
           if (came) r = { ok: true, rowId: came.id };
           else unsure = true;
         }
-        if (r.ok && sent.game === values.Game) sent.cells.add(i);
+        if (r.ok && sent.game === values.Game) sent.squares.add(i);
       } catch (e) {
         r = { ok: false, reason: e.message || 'Your move was not saved.' };
       } finally {
@@ -308,7 +308,7 @@
         if (snapshot) render(snapshot);
       }
       if (!r.ok && !unsure) show('bad', r.reason || 'Your move was not saved.');
-    }, !over && !!seat && seat === g.turn && !busy && !unsure, sent.cells);
+    }, !over && !!seat && seat === g.turn && !busy && !unsure, sent.squares);
 
     $('moves').textContent = over ? '' : (seat ? '' : 'Seats are a convenience: anyone with the table can still add a row.');
     if (unsure) show('bad', UNSURE);
