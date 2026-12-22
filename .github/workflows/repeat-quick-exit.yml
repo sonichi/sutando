@@ -1,0 +1,34 @@
+name: repeat quick-exit test
+on:
+  push:
+    branches: [scratch/7427-exit-code-repeat]
+permissions:
+  contents: read
+jobs:
+  repeat:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        version: [new, old]
+        machine: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.version == 'new' && 'b23d38f2717ce7720c26cee5faada57655997ffe' || '3f37f4aa03ac33ea81f4bb0876218d8719a92ca6' }}
+          path: src
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: |
+          tmux -V
+          for i in 1 2 3 4; do cp -r src "copy$i"; done
+          for i in 1 2 3 4; do
+            (cd "copy$i"; python3 tests/start-cli-core-quick-exit-retry.test.py > "../log$i" 2>&1; echo $? > "../rc$i") &
+          done
+          wait
+          for i in 1 2 3 4; do
+            echo "RESULT ${{ matrix.version }} m${{ matrix.machine }} copy$i rc=$(cat rc$i) $(grep -E '^Ran ' log$i) unknown=$(grep -c 'Error.*(exit unknown)' log$i) failed=[$(grep -E '^(FAIL|ERROR): ' log$i | awk '{print $2}' | sort -u | tr '\n' ' ')]"
+          done
+          for i in 1 2 3 4; do [ "$(cat rc$i)" = 0 ] || { echo "== log$i"; tail -60 "log$i"; }; done
