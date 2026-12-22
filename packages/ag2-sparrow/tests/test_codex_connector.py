@@ -1290,6 +1290,30 @@ class ModelCardTest(CardWorld, unittest.TestCase):
         with mock.patch.object(cc.connector_cards, "absorb", side_effect=ValueError("bad ledger")):
             self.assertTrue(self.serve("task-1", "hello").startswith("STUB echo: Sutando task task-1 (source=ag2space"))
 
+    def test_a_server_for_another_account_never_uses_the_last_accounts_model_list(self):
+        def server(listed):
+            def request(method, params=None, timeout=0):
+                if method != "model/list":
+                    return {}
+                if listed is None:
+                    raise RuntimeError("model/list: refused")
+                return {"data": [{"id": mid, "displayName": mid} for mid in listed]}
+            return mock.Mock(request=mock.Mock(side_effect=request))
+        for move in ("replace_server", "restart_server"):
+            for account, listed, offered, model in (
+                    ("b", ["gpt-6.3-astra"], ["gpt-6.3-astra"], None), ("b", None, [], None),
+                    ("b", ["gpt-5.5", "gpt-6.3-astra"], ["gpt-5.5", "gpt-6.3-astra"], "gpt-5.5"),
+                    (None, None, [], None), ("a", None, ["gpt-5.5"], "gpt-5.5")):
+                with self.subTest(move=move, account=account, listed=listed):
+                    c, _ = self.connector()
+                    c.models.save(available=[{"id": "gpt-5.5", "name": "One"}], current="gpt-5.5", wanted="gpt-5.5",
+                                  confirmed="gpt-5.5", told="gpt-5.5")
+                    c.signin_account, c.rpc, c.rpc_factory = "a", server([]), lambda: server(listed)
+                    with mock.patch.object(c, "signin_mark", return_value=("mark", account)):
+                        getattr(c, move)()
+                    self.assertEqual([m["id"] for m in c.models.state()["available"]], offered, "the settings page")
+                    self.assertEqual(c.turn_model(None), model, "the saved pick")
+
     def test_every_model_codex_lists_is_offered_and_one_it_does_not_list_is_refused(self):
         self.assertEqual(self.serve("task-1", "/model"), "[no-send] the model card answers\n")
         ((_, card),) = self.posted()

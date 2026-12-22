@@ -877,8 +877,18 @@ class Connector:
         """Save the list before any card is asked for: the settings page reads only what is saved."""
         try:
             self.list_models(timeout=LIST_AT_START_S)
-        except OSError as e:   # the agent serves without it; a card asks again
+        except Exception as e:  # noqa: BLE001 - the agent serves without it; a card asks again
             log("model list not saved:", "%s: %s" % (type(e).__name__, e))
+
+    def list_for_account(self, before) -> None:
+        """After a new server: another account's list neither fills the settings page nor vouches for a pick."""
+        if not getattr(self.args, "state", None) or (before is not None and self.signin_account == before):
+            return
+        try:
+            self.models.save(available=[])
+        except OSError as e:
+            log("the last account's model list not cleared:", "%s: %s" % (type(e).__name__, e))
+        self.list_at_start()
 
     def turn_model(self, caps):
         """The model every turn runs on, whoever sends it: the owner's pick, or the last pick of theirs that
@@ -1228,13 +1238,14 @@ class Connector:
         """Replace the app-server process; the shared thread is resumed on next use."""
         log("restarting app-server; old pid", self.rpc.p.pid)
         self.rpc.close()
-        started = self.signin_mark()         # read before the spawn: what the new server can at least see
+        before, started = self.signin_account, self.signin_mark()   # read before the spawn: what the new server can see
         self.rpc = self.rpc_factory()
         self.shared_open = self.owner_open = None
         self.launches = {}
         self.thread_id = None
         self.signin_started, self.signin_account = started
         self.handshake()
+        self.list_for_account(before)
 
     def replace_server(self):
         """Start a new app-server and move to it only once it has answered: until then, and when it
@@ -1243,7 +1254,7 @@ class Connector:
         an account switched while it starts is then still a change, and the next check acts on it."""
         old = self.rpc
         log("starting a new app-server for the changed sign-in; old pid", old.p.pid)
-        started = self.signin_mark()
+        before, started = self.signin_account, self.signin_mark()
         new = self.rpc_factory()
         self.rpc = new
         try:
@@ -1263,6 +1274,7 @@ class Connector:
             old.close()
         except Exception as e:  # noqa: BLE001 - the new server serves; the old one is only left to exit
             log("the old app-server did not close cleanly:", type(e).__name__)
+        self.list_for_account(before)
 
     def signin_mark(self):
         """(the fingerprint of the sign-in now in auth.json, the fingerprint of its account alone: the
