@@ -1677,6 +1677,44 @@ class SelfRunClaude(SelfRunBase):
         self.assertEqual([(i["label"], i.get("disabled", False)) for i in account_menu(card)[:2]],
                          [("alice@example.com · Acme (current)", True), ("bob@work.io", False)])
 
+    def session_account(self, *extra, rc=0):
+        buf = io.StringIO()
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.cdir)}), contextlib.redirect_stdout(buf):
+            self.assertEqual(acc.main(["--workspace", str(self.ws), "session-account", *extra]), rc)
+        return json.loads(buf.getvalue())
+
+    def test_a_session_account_pair_is_asked_until_the_owner_keeps_it(self):
+        self.both_saved()
+        self.tap("Use alice@example.com · Acme", event="$card2")
+        pair = ["--start", "bob@work.io", "--dest", "alice@example.com", "--org", "Acme"]
+        self.assertFalse(self.session_account(*pair)["approved"])
+        self.assertEqual(self.session_account(*pair, "--approve"), {"status": "approved"})
+        self.assertTrue(self.session_account(*pair)["approved"])
+        self.assertFalse(self.session_account(*pair[:-1], "Other")["approved"], "another organisation")
+        self.assertNotIn("approved", self.session_account(), "no pair asked about, none answered")
+        self.assertEqual(self.session_account("--approve", rc=1), {"status": "not-approved"})
+
+    def test_a_switch_keeps_which_account_it_moved_the_folder_to_and_a_session_reads_it(self):
+        self.both_saved()
+        self.assertEqual(self.session_account(), {"status": "none", "why": "no-record"})
+        self.tap("Use alice@example.com · Acme", event="$card2")
+        moves = json.loads((self.ws / "state" / "claude-signin-moves.json").read_text())
+        entry = moves["folders"][acc.signins.signin_moves.folder_key(self.cdir)]
+        self.assertEqual((entry["to"], entry["by"]), (acc.signins.current_key(self.cdir), "tap"))
+        self.assertNotIn("@", json.dumps(moves), "identifiers only: no address in the record")
+        got = self.session_account()
+        self.assertEqual((got["status"], got["email"], got["label"], got["by"]),
+                         ("expected", "alice@example.com", "alice@example.com · Acme", "tap"))
+        self.sign_in(ACCT_B, OAUTH_B)  # signed in elsewhere since: the record no longer holds
+        self.assertEqual(self.session_account(), {"status": "none", "why": "moved"})
+
+    def test_a_record_that_cannot_be_written_never_fails_the_switch(self):
+        self.both_saved()
+        (self.ws / "state" / "claude-signin-moves.json").mkdir(parents=True)  # unwritable as a file
+        rc, out = self.tap("Use alice@example.com · Acme", event="$card2")
+        self.assertEqual((rc, out["status"], self.identity()), (0, "done", ACCT_A))
+        self.assertEqual(self.session_account(), {"status": "none", "why": "no-record"})
+
     def test_a_switch_can_always_be_undone(self):
         self.both_saved()
         self.tap("Use alice@example.com · Acme", event="$card2", source_message_id="$t1")
@@ -1764,15 +1802,34 @@ class SelfRunClaude(SelfRunBase):
         self.assertEqual((ok, words), (False, "bob@work.io is the account in use, so I kept it."))
         self.assertIsNotNone(self.item(acc.signins.SAVED_SERVICE, kb))
 
+    def test_a_full_size_sign_in_switches(self):
+        # V49: a Claude Code sign-in with its MCP sign-ins is about 3 KB. As hex it took twice that,
+        # past one `security -i` line, so every switch to a saved account was refused as too large.
+        self.both_saved()
+        mcp = {f"server-{n}|{n:04x}": {"serverName": f"server {n}", "accessToken": "t" * 380,
+                                        "refreshToken": "r" * 120} for n in range(5)}
+        self.sign_in(ACCT_B, OAUTH_B, other={"mcpOAuth": mcp})
+        record = json.loads(self.item(self.service))
+        self.assertGreater(len(json.dumps(record, separators=(",", ":"))) * 2, acc.signins.LINE_MAX)
+        rc, out = self.tap("Use alice@example.com · Acme", event="$card2")
+        self.assertEqual(rc, 0, out)
+        live = json.loads(self.item(self.service))
+        self.assertEqual((live["claudeAiOauth"], live["mcpOAuth"]), (OAUTH_A, mcp), "the MCP sign-ins are kept")
+        self.assertEqual(self.identity(), ACCT_A)
+        # The secret went on `security -i`'s stdin, never on an argv.
+        self.assertFalse(any(json.loads(line)[0] == "add-generic-password"
+                             for line in self.security_log.read_text().splitlines()))
+
     def test_a_sign_in_too_large_to_write_safely_changes_nothing(self):
         self.both_saved()
-        big = {"mcpOAuth": {"s": "x" * 3000}}   # the merged record would not fit one `security -i` line
+        big = {"mcpOAuth": {"s": "x" * 4500}}   # the merged record would not fit one `security -i` line
         self.sign_in(ACCT_B, OAUTH_B, other=big)
         before = self.item(self.service)
         calls = len(self.security_log.read_text().splitlines())
         rc, out = self.tap("Use alice@example.com · Acme", event="$card2")
-        self.assertEqual((rc, out["say"]), (1, "Couldn't switch to alice@example.com · Acme: the sign-in is too large "
-                                               "to write safely. Nothing changed."))
+        self.assertRegex(out["say"], r"^Couldn't switch to alice@example\.com · Acme: the sign-in is too large to "
+                                     r"write safely \(it is 4\.\d KB; about 3\.\d KB fits\)\. Nothing changed\.$")
+        self.assertEqual(rc, 1)
         self.assertNotIn('["-i"]', self.security_log.read_text().splitlines()[calls:])
         self.assertEqual((self.item(self.service), self.identity()), (before, ACCT_B))
 
@@ -1973,11 +2030,29 @@ class SelfRunClaudeEdges(SelfRunBase):
 
     def test_the_size_limit_is_checked_before_security_is_asked(self):
         with self.assertRaisesRegex(self.sg.Unwritable, "too large to write safely"):
-            self.sg._write(self.service, "me", "x" * 3000)
+            self.sg._write(self.service, "me", "x" * 3950)
+        with self.assertRaisesRegex(self.sg.Unwritable, "too large to write safely"):
+            self.sg._write(self.service, "me", "é" * 1000)   # not printable ASCII: hex, twice the room
         log = self.security_log.read_text() if self.security_log.exists() else ""
         self.assertNotIn('"-i"', log)
-        self.sg._write(self.service, "me", "x" * 1900)   # just under the line: written whole
-        self.assertEqual(self.item(self.service, "me"), "x" * 1900)
+        self.sg._write(self.service, "me", "x" * 3900)   # printable ASCII just under the line: written whole
+        self.assertEqual(self.item(self.service, "me"), "x" * 3900)
+        with self.assertRaises(self.sg.Unwritable) as raised:
+            self.sg._write(self.service, "me", "x" * 4600)
+        # Sizes only: the refusal says how big and how much fits, never any of the secret.
+        self.assertEqual(str(raised.exception), "too large to write safely (it is 4.6 KB; about 3.9 KB fits)")
+        # Escape-heavy: each quote and backslash takes two bytes on the line, so what fits is only an
+        # estimate, never more than the record, and still names no part of it.
+        with self.assertRaises(self.sg.Unwritable) as heavy:
+            self.sg._write(self.service, "me", '"\\' * 1500)
+        self.assertRegex(str(heavy.exception), r"^too large to write safely \(it is 3\.0 KB; about \d\.\d KB fits\)$")
+        self.assertNotIn('"', str(heavy.exception).split("(")[1])
+        self.assertNotIn("xxx", str(raised.exception))
+        quoted = 'q"\\ \\" $HOME `x` ;|&\''
+        self.sg._write(self.service, "me", quoted)        # quotes and backslashes survive the quoting
+        self.assertEqual(self.item(self.service, "me"), quoted)
+        self.sg._write(self.service, "me", "é" * 900)    # under the line as hex: written whole
+        self.assertEqual(self.item(self.service, "me"), "é" * 900)
 
     def test_forget_refusals(self):
         self.both_saved()

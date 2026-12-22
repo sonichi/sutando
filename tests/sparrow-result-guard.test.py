@@ -11,6 +11,7 @@ Exercises the production `_guarded_result_body`, not a copy of its recipe.
 """
 import importlib
 import json
+import os
 import pathlib
 import sys
 import tempfile
@@ -217,6 +218,24 @@ with tempfile.TemporaryDirectory() as td:
         "task-team-filter-off", BODY_WITH_MARKERS)
     check(controlled_withheld is not None and controlled != BODY_WITH_MARKERS,
           "filter opt-out does not disable delivery-control protection")
+    # Filter-off alone is not an attachment opt-in (the drain checks below add the
+    # room's own opt-in); a redirect stays withheld either way.
+    attach_only = "[file: /private/tmp/sutando-shots/members.png]\nscreenshot attached\n"
+    attached, attached_withheld = m._guarded_result_body("task-team-filter-off", attach_only)
+    check(attached_withheld is not None and attached != attach_only,
+          "a filter-off room without the attachment opt-in withholds an attachment")
+    redirect_only = "[channel: 1530802402603700415]\nrouted output\n"
+    redirected, redirected_withheld = m._guarded_result_body("task-team-filter-off", redirect_only)
+    check(redirected_withheld is not None and redirected != redirect_only,
+          "a filter-off room still withholds a redirect")
+    write_task(tasks, "task-team-filter-on", "team", collaborator="true")
+    scanned, scanned_withheld = m._guarded_result_body("task-team-filter-on", attach_only)
+    check(scanned_withheld is not None and scanned != attach_only,
+          "with the filter on, an attachment outside the task's folder is still withheld")
+    write_task(tasks, "task-team-filter-off-not-collab", "team", sensitive_data_filter="false")
+    lone, lone_withheld = m._guarded_result_body("task-team-filter-off-not-collab", attach_only)
+    check(lone_withheld is not None and lone != attach_only,
+          "a filter-off stamp without the collaborator stamp admits no attachment")
 
     # Absence is NOT owner provenance — a month-archived Team task is exactly
     # the case that would otherwise fall open.
@@ -396,6 +415,87 @@ check(all("redelivery" not in b for b in bodies),
 check(len(posted) == 1 and posted[0].get("no_send") is True,
       "the lease close uses the structured broker suppression field")
 check(inflight == set(), "and that lease is retired")
+
+def drain_attachment(tid, opt_in):
+    """Deliver a filter-off collaborator task's `[file:]` result through the real
+    drain; returns the media uploads it POSTed. `opt_in` writes the room's opt-in."""
+    root = pathlib.Path(tempfile.mkdtemp())
+    tasks = root / "tasks"; tasks.mkdir()
+    results = root / "results"; results.mkdir()
+    channel = root / "channel"; channel.mkdir()
+    room = "!filteroff:example.org"
+    m.TASKS_DIR, m.RESULTS_DIR = tasks, results
+    m.ARCHIVE_RESULTS_DIR = results / "archive"
+    _undo_state = _bind_state(root / "state")
+    saved_media, saved_rooms = m.TASK_MEDIA_FILE, m.TASK_ROOMS_FILE
+    m.TASK_MEDIA_FILE = root / "state" / "task-media.json"
+    m.TASK_ROOMS_FILE = root / "state" / "task-rooms.json"
+    m.TASK_ROOMS_FILE.write_text(json.dumps({tid: room}))
+    access = {"tierMap": {}}
+    if opt_in:
+        access["groups"] = {room: {"collaboratorAttachments": True}}
+    (channel / "access.json").write_text(json.dumps(access))
+    saved_env = os.environ.get("AG2_DEVICE_ENV")
+    os.environ["AG2_DEVICE_ENV"] = str(channel / ".env")
+    shot = tempfile.NamedTemporaryFile(prefix="sutando-attach-", suffix=".png",
+                                       dir="/tmp", delete=False)
+    shot.write(b"png bytes"); shot.close()
+    write_task(tasks, tid, "team", channel_id=room,
+               collaborator="true", sensitive_data_filter="false")
+    (results / f"{tid}.txt").write_text(f"[file: {shot.name}]\nscreenshot attached\n")
+    calls = []
+    real_req, real_route = m._req, m._route_withheld_review
+    m._req = lambda meth, path, payload=None, **kw: calls.append((path, payload)) or {}
+    m._route_withheld_review = lambda _path: True
+    try:
+        m._post_ready_results({tid})
+        return [c for c in calls if c[0].endswith("/media")]
+    finally:
+        m._req, m._route_withheld_review = real_req, real_route
+        m.TASK_MEDIA_FILE, m.TASK_ROOMS_FILE = saved_media, saved_rooms
+        if saved_env is None:
+            os.environ.pop("AG2_DEVICE_ENV", None)
+        else:
+            os.environ["AG2_DEVICE_ENV"] = saved_env
+        os.unlink(shot.name)
+        _undo_state()
+
+
+# A room that turned the filter off before attachments had their own switch keeps
+# its meaning: the file is never uploaded until the owner opts that room in.
+check(drain_attachment("task-filter-off-no-opt-in", opt_in=False) == [],
+      "an existing filter-off room uploads no attachment without the room's opt-in")
+uploads = drain_attachment("task-filter-off-opt-in", opt_in=True)
+check(len(uploads) == 1 and uploads[0][0] == "/v1/rooms/%21filteroff%3Aexample.org/media",
+      "the room's attachment opt-in uploads the file to that room")
+
+
+def room_opt_in_with(make_access):
+    """The bridge's opt-in read after `make_access(path)` sets up the channel's access.json."""
+    channel = pathlib.Path(tempfile.mkdtemp())
+    make_access(channel / "access.json")
+    saved_env = os.environ.get("AG2_DEVICE_ENV")
+    os.environ["AG2_DEVICE_ENV"] = str(channel / ".env")
+    try:
+        return m._room_allows_collaborator_attachments("!filteroff:example.org")
+    finally:
+        if saved_env is None:
+            os.environ.pop("AG2_DEVICE_ENV", None)
+        else:
+            os.environ["AG2_DEVICE_ENV"] = saved_env
+
+
+opted_in = json.dumps({"groups": {"!filteroff:example.org": {"collaboratorAttachments": True}}})
+check(room_opt_in_with(lambda p: p.write_text(opted_in)) is True,
+      "a readable opt-in reads as on (control for the cases below)")
+check(room_opt_in_with(lambda p: None) is False,
+      "a missing access.json reads as no attachment opt-in")
+check(room_opt_in_with(lambda p: p.mkdir()) is False,
+      "an unreadable access.json (a directory) reads as no attachment opt-in")
+check(room_opt_in_with(lambda p: p.write_text("{not json")) is False,
+      "a malformed access.json reads as no attachment opt-in")
+check(room_opt_in_with(lambda p: p.write_bytes(b"\xff\xfe{")) is False,
+      "an access.json that is not UTF-8 reads as no attachment opt-in")
 
 # The PROVENANCED path is this process's own record, which a collaborator cannot
 # forge, so it still closes silently. Same bytes, opposite verdict.

@@ -47,6 +47,17 @@ NAMED = {
     "room.question.inspect": "read",
     "room.message.redact": "execute",
     "room.media.upload": "execute",
+    "room.skills.shared.list": "read",
+    "room.skills.shared.fetch": "read",
+    "room.skills.package.stage": "execute",
+    "room.skills.publish": "execute",
+    "room.skills.install": "execute",
+    "room.skills.install.confirm": "execute",
+    "room.skills.collaboration.read": "read",
+    "room.skills.roles.set": "execute",
+    "room.skills.contribute": "execute",
+    "room.skills.contributions.review": "execute",
+    "room.skills.fork": "execute",
 }
 TOOLS = {"describe": "room.actions.describe", "read": "room.action.read", "execute": "room.action.execute",
          "operation": "operation.inspect"}
@@ -67,6 +78,31 @@ _NO_RECORD = ("this checkout's workspace records no connection of this worker's 
 
 class Refused(Exception):
     """Nothing was sent; the text says why and what to do instead. It never carries a secret."""
+
+
+class Session:
+    """Reuse the delegation for a single command. Each call still passes the credential and client gate."""
+
+    def __init__(self):
+        self._binding = self._client = None
+        self.known = []
+
+    def client(self, pp, room, actor, relay, bearer, send):
+        binding = room, actor, relay, bearer
+        if self._binding is None:
+            self._binding = binding
+            self._client = pp.Actions(relay, bearer, send, self.known)
+        if self._binding != binding:
+            raise Refused("the room or agent connection changed during this command")
+        return self._client
+
+    def follow_room(self, room):
+        """Follow an inspected operation to its own room. The client must pass that gate as the same agent."""
+        if self._binding:
+            self._binding = (room, *self._binding[1:])
+
+    def __call__(self, *args, **kwargs):
+        return run(*args, session=self, **kwargs)
 
 
 def permitted(verb: str, action) -> None:
@@ -176,11 +212,11 @@ def run(verb: str, room_id: str, action: str, arguments: Optional[dict] = None, 
         no_task: bool = False,
         agent_mxid: Optional[str] = None, operation_id: Optional[str] = None, workspace=None,
         environ: Optional[Mapping[str, str]] = None, vault=None,
-        request: Optional[Callable[..., tuple]] = None, gate=None) -> dict:
+        request: Optional[Callable[..., tuple]] = None, gate=None, session: Optional[Session] = None) -> dict:
     """One `room.commons.*` or named Action as this session's agent. Returns {ok, state, verb, room_id,
     action, acting_as, ...}: `result` when it completed, else `reason` (and the server's `code`)."""
     out = {"ok": False, "state": "not_sent", "verb": verb, "room_id": room_id, "action": action}
-    known: list = []
+    session = session or Session()
     try:
         if verb not in TOOLS:
             raise Refused(f"unknown verb {verb!r}; one of {', '.join(sorted(TOOLS))}")
@@ -203,7 +239,8 @@ def run(verb: str, room_id: str, action: str, arguments: Optional[dict] = None, 
         _, pp = _owners()
         relay, bearer, acting = credential(room_id, agent_mxid, workspace=workspace, environ=environ,
                                            vault=vault)
-        known.append(bearer)
+        if bearer not in session.known:
+            session.known.append(bearer)
         gate = _gateway.load_gate() if gate is None else gate
         if not _gateway.gate_allows(acting or agent_mxid, room_id, gate):
             raise Refused(f"client gate denied for {acting or agent_mxid}")
@@ -220,7 +257,8 @@ def run(verb: str, room_id: str, action: str, arguments: Optional[dict] = None, 
                 payload["asked_by"] = asked_by
         send = request or functools.partial(pp.http_json, max_bytes=REPLY_MAX)
         try:
-            env = pp.Actions(relay, bearer, send, known).tool(TOOLS[verb], payload)
+            client = session.client(pp, room_id, acting, relay, bearer, send)
+            env = client.tool(TOOLS[verb], payload)
         except pp.ProvisionError as e:
             # An execute that got no answer may still have run: its outcome is unknown, not "not sent".
             if verb == "execute":
@@ -229,12 +267,16 @@ def run(verb: str, room_id: str, action: str, arguments: Optional[dict] = None, 
             else:
                 out.update(state="failed", reason=str(e))
         else:
-            out.update(_outcome(verb, env, pp))
+            outcome = _outcome(verb, env, pp)
+            if (action.startswith("room.skills.") and verb in ("execute", "read") and outcome["ok"]
+                    and (env.get("status") != "completed" or env.get("action", action) != action)):
+                outcome = {"ok": False, "state": "unknown", "reason": "inspect the missing skill receipt"}
+            out.update(outcome)
     except Refused as e:
         out["reason"] = str(e)
     except _gateway.RoomConnectionError as e:
         out["reason"] = str(e)
-    if not known:
+    if not session.known:
         return out
     _, pp = _owners()
-    return json.loads(pp.scrub(json.dumps(out), known))
+    return json.loads(pp.scrub(json.dumps(out), session.known))

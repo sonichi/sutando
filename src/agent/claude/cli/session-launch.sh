@@ -359,12 +359,67 @@ resolve_claude_credential_proxy() {
   fi
 }
 
+# 0 when nobody but this user or root can swap anything on path $1, by its real path: every folder up to /
+# is theirs, is closed to group and others or sticky, and has no macOS access rule letting anyone else write.
+dir_chain_is_private() {
+  local d me
+  d="$(cd "$1" 2>/dev/null && pwd -P)" && [ -n "$d" ] || return 1
+  me="$(id -un)"
+  while :; do
+    [ -n "$(find "$d" -prune -type d \( -user "$(id -u)" -o -user 0 \) \( -perm -1000 -o ! -perm -020 ! -perm -002 \) 2>/dev/null)" ] || return 1
+    if [ "$(uname)" = Darwin ]; then
+      /bin/ls -lde "$d" 2>/dev/null | awk -v me="user:$me" '
+        /^ [0-9]+: / && / allow / && /add_file|add_subdirectory|delete|write|append|chown/ && $2 != me { bad = 1 }
+        END { exit (NR == 0 || bad) }' || return 1
+    fi
+    [ "$d" = / ] && return 0
+    d="$(dirname "$d")"
+  done
+}
+
+# Appends --plugin-dir for plugin folder $1 to SURFACE_ARGS, or returns 1 with one line on stderr.
+# Claude Code can refuse to start on a plugin path with a space, so such a folder goes in through a link.
+add_plugin_dir() {
+  local dir="$1" root="${HOME:-}/.cache/sutando/claude-plugins" target rest="" link base
+  case "$dir" in
+    *[[:space:]]*) ;;
+    *) SURFACE_ARGS+=(--plugin-dir "$dir"); return 0 ;;
+  esac
+  target="$dir"
+  # A plugin of this checkout keeps its place under it: our plugins find the repo from their own path.
+  for base in "$REPO" "$(cd "$REPO" 2>/dev/null && pwd -P)"; do
+    [ -n "$base" ] && [ "${dir#"$base"/}" != "$dir" ] || continue
+    case "${dir#"$base"/}" in *[[:space:]]*) ;; *) target="$base"; rest="/${dir#"$base"/}"; break ;; esac
+  done
+  # The link decides which code Claude runs, so it lives only where nobody else can change it: checked
+  # on the nearest folder that exists before anything is made, and on the link folder itself after.
+  base="$root"
+  while [ ! -e "$base" ] && [ ! -L "$base" ]; do base="$(dirname "$base")"; done
+  if [ -d "$dir" ] && [ ! -L "$root" ] && dir_chain_is_private "$base" \
+     && (umask 077; mkdir -p "$root") 2>/dev/null && [ ! -L "$root" ] && [ -O "$root" ] \
+     && chmod 700 "$root" 2>/dev/null && root="$(cd "$root" && pwd -P)" \
+     && [[ "$root" != *[[:space:]]* ]] && dir_chain_is_private "$root"; then
+    link="$root/$(printf '%s' "$target" | cksum | tr ' ' '-')"
+    # `ln -f` removes before it creates, so a session starting beside this one can find the link gone.
+    for _ in 1 2 3 4 5; do
+      if [ "$(readlink "$link" 2>/dev/null)" = "$target" ]; then
+        SURFACE_ARGS+=(--plugin-dir "$link$rest")
+        return 0
+      fi
+      [ -e "$link" ] && [ ! -L "$link" ] && break
+      ln -sfn "$target" "$link" 2>/dev/null || sleep 0.1
+    done
+  fi
+  echo "  ⚠ plugin not loaded: no private path without spaces could be made for $dir" >&2
+  return 1
+}
+
 # Appends --plugin-dir for each enabled skill's Claude plugin to SURFACE_ARGS.
 # Reads REPO, PY.
 add_skill_claude_plugins() {
   declare -F skill_manifest_claude_plugins >/dev/null || return 0
   while IFS= read -r -d '' _plugin_dir; do
-    SURFACE_ARGS+=(--plugin-dir "$_plugin_dir")
+    add_plugin_dir "$_plugin_dir" || true
   done < <(skill_manifest_claude_plugins "$REPO" "$PY")
 }
 
@@ -415,7 +470,8 @@ add_task_watch_mod() {
     echo "task-watch Mod: Claude Code ${have:-unknown} is not at least ${min:-unknown}; this session keeps the Monitor watcher" >&2
     return 0
   fi
-  SURFACE_ARGS+=(--plugin-dir "$dir")
+  # Without its plugin the marker stays empty, so the session keeps the Monitor watcher.
+  add_plugin_dir "$dir" || return 0
   TASK_WATCH_MOD=1
 }
 

@@ -28,6 +28,7 @@ lower-precedence candidate.
 | `REMOTE_TASK_URL` | yes | — | Relay base URL (e.g. `https://relay.example.com`). |
 | `REMOTE_TASK_TOKEN` | yes | — | Bearer token sent on every request. |
 | `REMOTE_TASK_PROVIDER` | no | `remote` | Label written as a task's `source:` when the task omits one. |
+| `REMOTE_INTAKE_OWNER` | no | `auto` | Set to `off` to omit the HTTPS poll's optional owner verification request and use direct registry lookups. |
 | `REMOTE_TASK_POLL_WAIT` | no | `25` | Long-poll seconds requested per `/v1/tasks` call. |
 | `REMOTE_TASK_ON_TASK` | no | — | Wake command run once per newly queued task file. Split with `shlex` and run without a shell, the file path appended as the last argument; `SPARROW_TASK_ID` and `SPARROW_TASK_FILE` are set and every relay credential is removed from its environment. Sparrow does not wait for it, kill it, or retry it; a non-zero exit or a start failure is logged once. |
 | `REMOTE_TASK_POLL_STALL_EXIT_S` | no | `600` | Seconds without a completed poll after which a live-but-stalled bridge stops its outbound worker, waits for any send it has in flight to finish (without polling meanwhile), and exits with code `69` so its restart owner relaunches it (`0` disables). Measured on the monotonic clock, so time the host spends asleep never counts, and re-anchored when an auth wait on a human ends, so a re-link never counts either. The launchd wrapper relaunches on `69` without an owner alert. |
@@ -89,6 +90,43 @@ A task object **must** carry a unique `"id"`. Recognized string fields
 and written into the local task file the core consumes. For s.space, the
 broker also supplies its room-policy `access_tier` attestation.
 
+**Optional owner verification.** A bounded HTTPS poll may include
+`X-Sparrow-Intake-Nonce` with 32 fresh lowercase hexadecimal characters. A
+broker that authenticates the agent's own registry bearer and rechecks the
+registry after the wait may answer with one task and a top-level sibling
+`intake_owner_v1`. An example for a single lease follows.
+
+```json
+{
+  "tasks": [{"id": "t123", "lease_id": "lease-0123456789ab", "access_tier": "team", "task": "hello"}],
+  "intake_owner_v1": {
+    "nonce": "0123456789abcdef0123456789abcdef",
+    "agent_mxid": "@bot:example.org",
+    "owner_mxid": "@alice:example.org",
+    "task_id": "t123",
+    "lease_id": "lease-0123456789ab",
+    "issued_at_ms": 1800000000000
+  }
+}
+```
+
+The broker supplies the field from its own registry. The nonce binds a
+response to its request. The authenticated HTTPS connection supplies the
+trust boundary. The bridge accepts only the exact response fields above on
+HTTP 200 from the requested URL. It requires the original credential, the
+local agent identity, a valid same-server owner, and matching task and lease
+IDs (`lease-` followed by 12 lowercase hexadecimal characters). The integer
+Unix timestamp must fall between the start and end of this poll and be at
+most 10 seconds old at intake. Time spent waiting before the broker's check
+does not age that check.
+
+The bridge can use the verification once for a new guarded task. Missing,
+invalid or expired evidence, batches, `ack_first`, wakes, prior attempts and
+deferred retries retain the previous intake path. A previously reserved
+generation retains the owner recorded at its acceptance. Task fields cannot
+supply the verification. It never becomes a task header or a reusable owner
+cache. Result review, room membership and delivery checks are unchanged.
+
 Owner replies to runtime action cards are interpreted before local task-file
 newline confinement. The action text excludes a well-formed broker reply-context
 envelope and the leading quote lines of a legacy Matrix rich-reply fallback
@@ -148,6 +186,10 @@ system event.
 An onboarding trigger may carry an `"onboarding"` object (`run_id`, and `step` on a
 `onboarding.step` task); it is passed as one compact JSON `onboarding:` header above the
 body only when `run_id` is a non-empty string, else dropped whole.
+An `agent_setup.linked` trigger may carry an `"agent_setup"` object (`agent_id`, `vendor`,
+`room_id`, `question_id`: the agent that was linked and the setup question it answers); it is
+passed the same way, as one compact JSON `agent_setup:` header above the body, only when
+`agent_id` is a non-empty string, else dropped whole.
 
 **`replaces_event_id` (an edited message).** When a sender edits a message whose
 task this agent already took, the broker serves the edit as a second task: its
@@ -265,6 +307,14 @@ Claim/acknowledge a task so the server stops redelivering it.
 ```
 body: { "id": "task-123", "lease_id": "<the served task's lease_id>", "durable": true }
 ```
+
+For an ordinary leased task outside the attempt protocol, a result can
+reach the broker before the post-publication ACK. Only an HTTP 409 with
+`error_code: task_already_terminal`, `execution_phase: responded` or
+`suppressed`, and explicit `terminal_reason: null` retires that pending
+ACK as obsolete. This does not confirm acceptance or result delivery.
+A newer lease keeps its own ACK. The staged `ack_first` handshake and
+attempt fencing keep their existing rules.
 
 The client acks each task as it is accepted. In a served batch, the tasks with no media and no
 media task ahead of them in their own conversation (`channel_id`) are written first and then
@@ -451,7 +501,10 @@ none; the key is absent when neither is known; the broker serves it only to the
 agent's owner). Schema and literal bodies are in `contracts/runtime_profile.v1/`. It carries no usage and no
 limit state: `health.quota` (`quota_status.v1`) is the heartbeat's one source of both.
 `src/runtime_profile.py` builds it from the seat's model, the runtime's own model list and the
-CLI's signed-in account; the adapter injects its reader, so a standalone Sparrow sends none. A
+CLI's signed-in account; the core's start script injects that reader. A standalone Sparrow bridge serving a
+claude-local agent reads the agent's own instead (`packages/ag2-sparrow/ag2_sparrow/claude_local_profile.py`): its
+session's model, and the plan and `identity` of its Claude folder, or the model alone when the session runs through
+the credential proxy or on an API key; a bridge serving any other adapter sends none. A
 pool worker's own lane sends its worker's block for the worker's own agent (`read_worker`): the
 model and folder its current run was launched on (the seat's launch record, which the pool writes
 at each start), no switch options, and the plan and `identity` of that folder while it is still
@@ -857,7 +910,18 @@ credentials are sent to the configured gateway, never to the supplied link.
 Selecting a channel environment does not supply room context for a bare MXC
 ref: without `--room`, the client reports the missing argument before HTTP.
 
-Outbound `[file: …]` markers upload through `POST /v1/rooms/<room>/media`. A
+Outbound `[file: …]` markers upload through `POST /v1/rooms/<room>/media`, into
+the room the task came from, before the result is posted. A result that redirects
+its text with `[channel:]` to any other room uploads nothing on this route: where
+that text lands is the broker's decision, made after the result is accepted, so a
+file uploaded ahead of it would be posted in a room its reply was sent away from.
+Each file is reported in the text instead, by file name only:
+`[attachment not sent: <file name> (a redirected reply carries no files; ask for it
+in this room)]`. Every other `[attachment not sent: …]` note on such a result names the
+file only as well, including when no origin room is recorded for the task, because the
+text is read in another room. A redirect that names the task's own room uploads as before;
+the comparison is on the room id as written, so a redirect that names that room any other
+way (by an alias, say) counts as another room and its files are held back too. A
 task the server marked with a `signal` object instead uploads against its own
 lease, `POST /v1/tasks/<id>/media` with `{ "ordinal": 0..9, "filename":
 "<name>", "content_b64": "…" }`, where `<id>` is the id the result is delivered

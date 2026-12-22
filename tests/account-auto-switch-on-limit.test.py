@@ -105,8 +105,9 @@ class Base(unittest.TestCase):
                              "at": int((at or {}).get(w, T0 - 1000 - i))}
         signins._write_index(self.ws, index)
 
-    def switch(self, ws, cdir, k, expect=""):
+    def switch(self, ws, cdir, k, expect="", by=None):
         self.expected.append(expect)
+        self.by = [*getattr(self, "by", []), by]
         """The card's switch, faked: a refused sign-in is marked as the real one marks it."""
         self.switches.append(k)
         time.sleep(self.slow)
@@ -455,6 +456,7 @@ class Command(Base):
             code = self.card.main(["--workspace", str(self.ws), "auto-switch", "--reset", "5:50 PM"],
                                   popen=self.popen, clock=lambda: T0)
         self.assertEqual((code, self.out[0]["status"], self.switches), (0, ls.SWITCHED, [key("B")]))
+        self.assertEqual(self.by, ["auto"], "an automatic switch is recorded as one")
         self.assertEqual(len(self.started), 1)
         self.assertEqual(self.started[0][1:], [str(self.card.MOVE_SCRIPT), "--workspace", str(self.ws), "--repo",
                                               str(REPO), "follow"])
