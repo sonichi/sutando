@@ -96,7 +96,8 @@ In the order a reviewer reads them. Say "N/A" if a question doesn't apply, so th
 - **Agent-native design rules.** If this adds or changes something a person or an agent can do
   or read, follow
   [`docs/agent-native-design-rules.md`](docs/agent-native-design-rules.md) and
-  answer its checklist.
+  answer its checklist. Item 30 requires one independent MCP agent to finish each core
+  journey. Link the run and the observed result. Mark any outstanding live check explicitly.
 - **Feature/documentation consistency.** If the PR adds, changes, or removes a
   user-visible feature, capability, or behavior, update the corresponding
   canonical document under `docs/` in the same PR. Use `docs/catalog.json` to
