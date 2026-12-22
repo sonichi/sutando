@@ -400,10 +400,12 @@ class TheLaunchers(Base):
             self.assertNotIn("--allow-core", text, name)
         core = [p for p in (ROOT / "src" / "agent").rglob("*") if p.is_file() and p.suffix in (".sh", ".py", ".ts")]
         self.assertTrue(core)
+        guard = ROOT / "src" / "agent" / "tmux-socket-guard.sh"
+        self.assertIn(guard, core)
         for p in core:
-            # The core launcher may name it only in the list of worker variables it clears.
-            text = re.sub(r"^SUTANDO_WORKER_ROUTING_VARS=\(.*?^\)$", "", p.read_text(errors="ignore"),
-                          flags=re.M | re.S)
+            text = p.read_text(errors="ignore")
+            if p == guard:  # it may name it, only in the one list of worker variables the core clears
+                text = re.sub(r"^SUTANDO_WORKER_ROUTING_VARS=\(.*?^\)$", "", text, count=1, flags=re.M | re.S)
             self.assertNotIn(C.MCP_WORKER_CREDENTIAL_ENV, text, p)
 
 
