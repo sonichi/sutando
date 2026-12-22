@@ -336,6 +336,64 @@ class Typing(unittest.TestCase):
         self.assertEqual(self.session.send_line("robot"), 0)
         self.assertEqual(pane_keys.stuck_panes(self.sock, tmux=TMUX), [])
 
+    def settled(self):
+        # In this process, as line-lock.sh asks it before each automated line.
+        out = io.StringIO()
+        with unittest.mock.patch.object(sys, "argv", ["x", "settle-line", self.sock, "=agent:"]), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            return pane_keys._main(), out.getvalue()
+
+    def test_what_is_asked_before_each_automated_line(self):
+        self.box()
+        self.assertEqual(self.settled(), (0, ""), "no person has typed here")
+        self.taken().release()
+        began = time.time()
+        self.assertEqual(self.settled(), (0, ""))
+        self.assertGreater(time.time() - began, pane_keys.SETTLE_S - 1)
+        self.leave("draft")
+        self.assertEqual(self.settled(), (pane_keys.BUSY, ""))
+        self.wait_out()
+        with unittest.mock.patch.object(pane_keys, "wait_line", return_value=False):
+            self.assertEqual(self.settled(), (pane_keys.BUSY, ""), "another sender has the socket")
+        with unittest.mock.patch.object(pane_keys, "acquire_guard", return_value=pane_keys.UNCERTAIN):
+            self.assertEqual(self.settled(), (0, ""), "the key send refuses a fenced socket itself")
+        hold = os.path.join(self.dir, "hold")
+        Path(hold).touch()
+        with unittest.mock.patch.dict(os.environ, {pane_keys.HOLD_ENV: hold}):
+            self.assertEqual(self.settled(), (0, ""), "and a held input")
+        self.assertIn("draft", self.screen())
+        rc, said = self.settled()
+        self.assertEqual((rc, "cut 5 characters" in said, self.mark()), (0, True, ""))
+
+    def test_what_a_key_is_told_while_a_finished_turn_is_in_the_way(self):
+        self.box("busy")
+        typist = self.taken()
+        self.assertTrue(typist.text("rm x "))
+        typist.release()
+
+        def told(*keys):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                return pane_keys._wait_for_person(self.sock, ["--tmux", TMUX, "-t", "=agent:", "--", *keys]), err.getvalue()
+        self.assertEqual(told("Escape"), (0, ""))
+        rc, said = told("Enter")
+        self.assertEqual((rc, "nothing sent" in said), (pane_keys.BUSY, True))
+        self.wait_out()
+        rc, said = told("Enter")
+        self.assertEqual((rc, "does not read its keyboard" in said), (pane_keys.BUSY, True))
+
+    def test_where_no_box_shows_the_cut_keys_go_once(self):
+        self.taken().release()
+        self.wait_out()
+        rc, said = self.settled()
+        self.assertEqual((rc, "no input box shown" in said, self.settled()), (0, True, (0, "")))
+        [since] = pane_keys.guard_path(self.sock).glob("typist-left-*")
+        since.write_text("not a record")
+        self.assertEqual(pane_keys.stuck_panes(self.sock, tmux=TMUX), [])
+        self.assertEqual(self.settled(), (pane_keys.BUSY, ""), "an unreadable record starts the clock again")
+        self.assertIsNone(pane_keys._pane_run(self.sock, ["--tmux", os.path.join(self.dir, "none")])("x"))
+        self.assertFalse(tmux_probe.tty_unread(os.path.join(self.dir, "none")))
+
     def test_a_bare_automated_key_cuts_it_too_and_says_so_without_the_text(self):
         self.box()
         self.leave("draft")
