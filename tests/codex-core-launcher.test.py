@@ -3264,4 +3264,5 @@ class CoreWindowRestartTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    from _helpers import suite_parts
+    suite_parts.main(__file__)
