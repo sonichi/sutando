@@ -29,8 +29,10 @@ worker_configured_roots=(); worker_inodes=(); worker_admin_inodes=()
 pids=(); CREATED=0; WORKERS_JOINED=0
 SPAWNING=0; SIGNAL_STATUS=0
 
+# The link itself, never its target. Called nine times per suite, so no interpreter start; BSD stat has no -c.
+if stat -c %d:%i / >/dev/null 2>&1; then LANE_STAT=(stat -c %d:%i --); else LANE_STAT=(stat -f %d:%i --); fi
 _lane_inode() {
-    python3 -c 'import os, sys; s = os.stat(sys.argv[1], follow_symlinks=False); print("%s:%s" % (s.st_dev, s.st_ino))' "$1" 2>/dev/null
+    "${LANE_STAT[@]}" "$1" 2>/dev/null
 }
 WTDIR_INODE="$(_lane_inode "$WTDIR")" || exit 1
 
