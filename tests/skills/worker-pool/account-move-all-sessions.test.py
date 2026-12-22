@@ -220,10 +220,15 @@ class Pool(unittest.TestCase):
     # The fake pane's id, process, cursor and history size: the same whatever it draws.
     SCREEN = ["4242", "0", "7", "0"]
 
+    WIDTH = 80
+
     def drawn_on(self, name, search, nocase=""):
-        """tmux's `#{C/r:…}` (`ri`: any case): the first screen line the pattern matches (1-based), 0 for none."""
-        lines = sup.plain_text(self.panes.get(name, "")).splitlines()
-        return next((i for i, ln in enumerate(lines, 1) if re.search(search, ln, re.I if nocase else 0)), 0)
+        """tmux's `#{C/r:…}` (`ri`: any case): the first drawn row the pattern matches (1-based), 0 for none.
+        tmux searches each row as drawn, its trailing blanks (no-break spaces too) trimmed, not `-J` lines."""
+        drawn = [ln[i:i + self.WIDTH] for ln in sup.plain_text(self.panes.get(name, "")).splitlines()
+                 for i in range(0, max(len(ln), 1), self.WIDTH)]
+        rows = [r.rstrip(" \t\u00a0") for r in drawn]
+        return next((i for i, ln in enumerate(rows, 1) if re.search(search, ln, re.I if nocase else 0)), 0)
 
     def screen(self, name, fmt=""):
         return [f"%{name}", *self.SCREEN,
@@ -790,6 +795,10 @@ class Edges(Pool):
         self.assertEqual(pam.unsafe("Do you want to proceed?\n❯ 1. Yes\n  2. No\n")[0], pam.DIALOG)
         row = "  ◯ general-purpose  Reviewing the diff · 3m 1s · ↓ 1.2k tokens\n"
         self.assertEqual(pam.background_work(row + "no prompt here\n"), "an agent")
+        flow = "  ◯ nightly-report  ▰▰▰▰▰▰▰▰▰▰▱▱  ↓ 1.7m\n"
+        self.assertEqual(pam.background_work("❯ \n" + FOOTER + flow), "an agent")
+        # Rows quoted in the transcript above the composer are history: only the footer counts.
+        self.assertEqual(pam.background_work(flow + row + IDLE), "")
         self.assertEqual(pam.capture("s", "x", lambda *a, **k: (_ for _ in ()).throw(OSError())), "")
 
     def test_rows_for_a_stopped_and_an_unanswering_worker(self):
@@ -1221,6 +1230,23 @@ class AdoptionEdges(Pool):
         self.before_keys = lambda: self.panes.__setitem__(self.session(W1), moved)
         self.assertEqual(self.go()["result"], "menu")
         self.assertEqual((self.escapes, pam.continued_for(self.ws, W1)), ([], {}))
+
+    def test_a_menu_panel_under_transcript_with_no_blank_line_gets_its_one_escape(self):
+        long_row = "  " + "transcript text " * 8
+        self.assertGreater(len(long_row), self.WIDTH, "a line the CLI wraps and capture-pane -J joins")
+        screen = ("● Picked up the task.\n  ⎿\u00a0\n" + long_row + "\n  QUEUE: 5 pending after this\n"
+                  "3 background updates waiting while this panel is open\n" + "▔" * self.WIDTH + "\n"
+                  "  What do you want to do?\n"
+                  "  ❯ 1. Stop and wait for limit to reset\n"
+                  "    2. Wait here, then continue automatically at Dec 19 at 1am\n"
+                  "    3. Add funds to continue with usage credits\n"
+                  "  Enter to confirm · Esc to cancel\n")
+        self.assertEqual(pam.stopped_at_limit(screen), "menu")
+        self.assertEqual(pam.menu_context(screen), ["  What do you want to do?", "  Enter to confirm · Esc to cancel"])
+        self.panes[self.session(W1)] = screen
+        self.sign_in("B")
+        self.go()
+        self.assertEqual(self.escapes, [(self.session(W1), ("Escape",))])
 
     def test_a_menu_whose_heading_or_working_state_changed_before_dispatch_gets_no_key(self):
         # The numbered choices stay drawn where they were; only what surrounds them changes.

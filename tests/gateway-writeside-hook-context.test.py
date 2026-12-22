@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Gateway write-side `hook:` / `summon:` headers — a Commons context reaches the task file.
+"""Gateway write-side `hook:` / `summon:` / `onboarding:` headers — a Commons context reaches the task file.
 
 The broker's hook task carries a structured `hook` object (hook_id, fire_id, caused_by,
 database, rows with each row's transition, trigger, decided_by, digest). The bridge
@@ -19,6 +19,7 @@ import json
 import sys
 import tempfile
 from pathlib import Path
+from unittest import mock
 
 from _helpers.hermetic_env import isolate_os_environ  # noqa: E402
 
@@ -26,6 +27,10 @@ from _helpers.hermetic_env import isolate_os_environ  # noqa: E402
 isolate_os_environ()
 
 REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO / "src"))
+tmp = Path(tempfile.mkdtemp(prefix="rgb-hook-test-"))
+# Before the bridge import: its signing key and state go to this scratch workspace, not the checkout's.
+mock.patch("workspace_default.resolve_workspace", return_value=tmp).start()
 
 
 def _load(name, path):
@@ -39,7 +44,6 @@ def _load(name, path):
 ltp = _load("local_task_protocol", REPO / "src" / "local_task_protocol.py")
 rgb = _load("remote_gateway_bridge", REPO / "src" / "remote-gateway-bridge.py")
 
-tmp = Path(tempfile.mkdtemp(prefix="rgb-hook-test-"))
 rgb.TASKS_DIR = tmp / "tasks"
 rgb.RESULTS_DIR = tmp / "results"
 rgb.ARCHIVE_RESULTS_DIR = tmp / "results" / "archive"
@@ -201,7 +205,67 @@ check("a summon: line inside the body is not promoted",
       "summon" not in ltp.parse_task_headers_trusted(
           _write_ctx(task="hi\nsummon: " + json.dumps(SUMMON))).headers)
 
+# 12. Onboarding: a guided-setup trigger's run context, the same writer, keyed by run_id.
+ONB = {"run_id": "gs-3f9a1c0e2b7d", "step": "room_created"}
+
+
+def _onb_lines(text):
+    return [l for l in text.splitlines() if l.startswith("onboarding: ")]
+
+
+text = _write_ctx(onboarding=ONB, event_type="onboarding.step", playbook="guided-setup")
+lines = _onb_lines(text)
+check("an onboarding context emits exactly one header line", len(lines) == 1, text)
+check("the onboarding line round-trips the whole object",
+      bool(lines) and json.loads(lines[0][len("onboarding: "):]) == ONB)
+check("the onboarding header sits above task:",
+      bool(lines) and text.index(lines[0]) < text.index("\ntask: "))
+th = ltp.parse_task_headers_trusted(text)
+check("parser promotes onboarding to a header",
+      json.loads(th.headers.get("onboarding", "{}")).get("run_id") == ONB["run_id"])
+check("a run_id alone is enough", len(_onb_lines(_write_ctx(onboarding={"run_id": "gs-1"}))) == 1)
+for bad in ("gs-1", {}, {"step": "room_created"}, {"run_id": ""}, {"run_id": 7}):
+    check(f"onboarding {json.dumps(bad)} omitted", "onboarding:" not in _write_ctx(onboarding=bad))
+check("an onboarding: line inside the body is not promoted",
+      "onboarding" not in ltp.parse_task_headers_trusted(
+          _write_ctx(task="hi\nonboarding: " + json.dumps(ONB))).headers)
+
+# 13. Agent setup: which agent an agent_setup.linked trigger is about, the same writer, keyed by agent_id.
+SETUP = {"agent_id": "agent-0000", "vendor": "example", "room_id": "!room0000:example.test",
+         "question_id": "q-0000"}
+
+
+def _setup_lines(text):
+    return [l for l in text.splitlines() if l.startswith("agent_setup: ")]
+
+
+text = _write_ctx(agent_setup=SETUP, event_type="agent_setup.linked")
+lines = _setup_lines(text)
+check("an agent_setup context emits exactly one header line", len(lines) == 1, text)
+check("the agent_setup line round-trips the whole object",
+      bool(lines) and json.loads(lines[0][len("agent_setup: "):]) == SETUP)
+check("the agent_setup header sits above task:",
+      bool(lines) and text.index(lines[0]) < text.index("\ntask: "))
+check("agent_setup is listed above task", rgb._TASK_FIELDS.index("agent_setup") < rgb._TASK_FIELDS.index("task"))
+th = ltp.parse_task_headers_trusted(text)
+check("parser promotes agent_setup to a header", json.loads(th.headers.get("agent_setup", "{}")) == SETUP)
+check("the event type travels beside it", th.headers.get("event_type") == "agent_setup.linked")
+plain = _write_ctx(event_type="agent_setup.linked")
+check("no agent_setup field, no header", not _setup_lines(plain))
+check("a task without the block keeps every other header",
+      set(ltp.parse_task_headers_trusted(plain).headers) == set(th.headers) - {"agent_setup"})
+check("an agent_id alone is enough", len(_setup_lines(_write_ctx(agent_setup={"agent_id": "agent-1"}))) == 1)
+for bad in ("agent-1", {}, {"question_id": "q-0000"}, {"agent_id": ""}, {"agent_id": 7}):
+    check(f"agent_setup {json.dumps(bad)} omitted", not _setup_lines(_write_ctx(agent_setup=bad)))
+check("an agent_setup: line inside the body is not promoted",
+      "agent_setup" not in ltp.parse_task_headers_trusted(
+          _write_ctx(task="hi\nagent_setup: " + json.dumps(SETUP))).headers)
+
 print()
+import task_envelope  # noqa: E402
+check("the bridge signs with a key in the scratch workspace", task_envelope.key_path().is_relative_to(tmp),
+      str(task_envelope.key_path()))
+
 if failures:
     print(f"{len(failures)} FAILED: {failures}")
     sys.exit(1)

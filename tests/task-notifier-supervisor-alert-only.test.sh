@@ -213,7 +213,7 @@ rm -f "$WORK"/unit/results/proactive-standby-unwatched-*.txt
 check "(20) two messages in one second keep separate result files" "$r" "$(ls "$WORK/unit/results")"
 rm -f "$WORK"/unit/results/proactive-standby-unwatched-*.txt
 
-# result_publish's exit code decides: only 1 or 2 (by contract nothing written) is a failure to retry.
+# result_publish's exit code decides: only 1, 2, 4 or 5 (by contract nothing written) is a failure to retry.
 # 0, 3 (renamed, directory sync unconfirmed) and anything unknown, a kill included, count as sent:
 # a retry could duplicate the DM, so a rare lost alert is accepted instead.
 # inbox_seat also runs through $PY (seat_inbox.py), so only result_publish.py's call is stubbed.
@@ -238,8 +238,8 @@ publish_rc() {  # publish_rc <result_publish exit> [workspace]: unwatched_alert'
 }
 : > "$WORK/pub.log"
 r=0
-for c in 0:0 3:0 137:0 127:0 1:1 2:1; do [ "$(publish_rc "${c%:*}")" = "${c#*:}" ] || { r=1; echo "    exit ${c%:*} read wrong"; }; done
-check "(22) only exit 1 or 2 (nothing written) is retried; 0, 3 and an unknown outcome such as a kill (137) count as sent" "$r" "$(cat "$WORK/pub.log")"
+for c in 0:0 3:0 137:0 127:0 1:1 2:1 4:1 5:1; do [ "$(publish_rc "${c%:*}")" = "${c#*:}" ] || { r=1; echo "    exit ${c%:*} read wrong"; }; done
+check "(22) only exit 1, 2, 4 or 5 (nothing written) is retried; 0, 3 and an unknown outcome such as a kill (137) count as sent" "$r" "$(cat "$WORK/pub.log")"
 grep -q "ended with exit 137, outcome unknown; counted as sent, not resent" "$WORK/pub.log" \
   && grep -q "exit 1, nothing written); it will be retried" "$WORK/pub.log" && r=0 || r=1
 check "(22) ...and an unknown outcome and a retried failure are each logged as such" "$r" "$(cat "$WORK/pub.log")"

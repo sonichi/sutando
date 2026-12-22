@@ -216,7 +216,8 @@ def run(ws: Path, cdir: Optional[Path], *, seat: Optional[str] = None, reset_at:
         return {"status": BUSY if why == SWITCH_BUSY else UNSUPPORTED, "why": why}
     if seat and not _shares(ws, cdir, seat, clh):
         return {"status": UNSUPPORTED, "why": "own-folder"}
-    switch, tell = switch or signins.switch, tell or tell_owner
+    switch = switch or (lambda w, c, k, e="": signins.switch(w, c, k, e, by=signins.signin_moves.AUTO))
+    tell = tell or tell_owner
     with _locked(ws):
         current, on = signins.current_key(cdir), clh.limit_account(ws, seat)
         if not current or not on:
@@ -241,7 +242,7 @@ def run(ws: Path, cdir: Optional[Path], *, seat: Optional[str] = None, reset_at:
             _keep(ws, led, now)
             note = all_limited_note(rows, held, now)
             return {"status": ALL_LIMITED, "note": note} if note else {"status": NONE}
-        left = signins.label_of(signins.oauth_account(str(cdir)) or {})
+        left = signins.label_for(ws, current, signins.oauth_account(str(cdir)) or {})
         # Kept before the switch: one cut off part-way is not made again inside the gap.
         led["last"] = {"at": now, "from": current, "to": "", "by": seat or "core"}
         _keep(ws, led, now)

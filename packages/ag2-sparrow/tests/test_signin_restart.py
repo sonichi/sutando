@@ -457,6 +457,7 @@ class LimitMenu(unittest.TestCase):
         two = (" What do you want to do?\n   1. Stop and wait for limit to reset\n \u276f 2. Switch to extra usage\n"
                " Enter to confirm \u00b7 Esc to cancel")
         self.assertTrue(launcher.limit_menu(two), "two options, the selector on the second")
+        self.assertTrue(launcher.limit_menu(LIMIT.replace("Enter", "enter").replace("Esc", "esc")), "a lower-case key hint")
         rows = LIMIT.splitlines()
         for why, pane in (
                 ("nothing", ""), ("nothing", None), ("an empty box", box()),

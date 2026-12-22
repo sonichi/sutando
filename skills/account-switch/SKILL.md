@@ -27,6 +27,16 @@ that sends the owner's "retry now" (the Claude core's limit hold acts on it; a C
 `--owner-dm` and leaving out `--room` go to the same DM; with `--signed-out`, `--lead` replaces the
 "isn't signed in anymore" line.
 
+Each switch this skill makes on a self-run Claude core (a tap or the automatic one) is kept in
+`state/claude-signin-moves.json` (`scripts/signin_moves.py`: folder, account key, time, tap or auto;
+identifiers only). A session's monitor reads it through `account_card.py session-account [--seat <tmux
+session>] --start <a> --dest <b> --org <org>` when that session's Claude Code asks "This session belongs to
+another account". It copies the session only when the account is the one this skill last moved the folder
+to, within 7 days, the folder still holds it, and the owner has approved that exact pair (start account,
+destination address, destination organisation as the screen draws it). Otherwise the owner gets one card:
+"Copy and continue", "Always for these two accounts" (which keeps the pair, `--approve`) or "Leave it".
+Never run it yourself.
+
 Never start a sign-in yourself, and never ask for, accept or repeat a sign-in code, link code,
 token or API key in chat. If the owner pastes one, do not use it; tell them to paste it into the add card's
 encrypted box (a self-run Claude core, or a Codex core for an API key) or in Settings, in the app's own box. An API
@@ -41,26 +51,55 @@ a new key with "Add API key…".
   organisations): a Claude core's from the folder's `.claude.json` `oauthAccount` organisation name when it
   names that email, a Codex core's from the workspace name Codex reports; the email alone when there is no
   name, never an id. A label too long for a button keeps the email whole and cuts the organisation ("…").
-- **Saved accounts (Codex core only).** The desktop keeps a copy of each ChatGPT sign-in the core has
-  had in `<app support>/accounts/codex/<key>.json` (ag2space-cinny-desktop#1264; `<app support>` is
-  `$SUTANDO_APP_SUPPORT`, else the folder of the desktop's `runtime.json`). `post` saves the
-  signed-in account there first, in the desktop's own format, so a later sign-in never loses it. The
-  other saved accounts are items of the "Account" menu (below). The key on a button is 16 hex of a hash of
-  Codex's account id and the person's email (the desktop's `codex_identity`: one ChatGPT workspace id is
-  shared by everyone in it); it names no account and carries no credential.
-  A file an earlier engine filed under the workspace id alone is read too and listed once under the
-  account's current key. A button made before then never switches (that file was shared by everyone in
-  the workspace, so it may hold another person now): it asks for a fresh card.
+- **Saved accounts, one store per runtime, on every install.** The engine keeps them, with or without the
+  desktop app, and the desktop's Settings reads and writes the same stores through their command lines (below).
+  A Codex core's ChatGPT sign-ins are kept by `scripts/codex_signins.py`: each whole `auth.json` in this
+  computer's Keychain (service `Sutando saved Codex sign-in`, in base64 parts because one `security -i` line
+  cannot carry a whole one), and `<workspace>/state/codex-signins.json` (0600) naming per key the label (the
+  email), which write is current and a domain-separated fingerprint of it; never a token. A new copy is read back whole
+  before the index names it, and only then is the previous one removed. `post` saves the signed-in account
+  first, so a later sign-in never loses it. The other saved accounts are items of the "Account" menu (below).
+  The key on a button is 16 hex of a hash of Codex's account id and the person's email (one ChatGPT workspace
+  id is shared by everyone in it); it names no account and carries no credential. A button made with an
+  earlier engine's workspace-only key never switches: it asks for a fresh card.
 - **Add account.** On a self-run Claude core, see "Add account… on a self-run Claude core" below.
   Anywhere else it answers with where to sign in: Settings → Connections → the Sutando (on this
   computer) row → "Switch account". The app's sign-in terminal shows the link and takes the code in its
   own box. Then the owner asks for the card again.
 
-A Claude core the desktop switches (its marker `.ag2-switch-consumer.json` in the core's Claude folder is
-fresh) lists the desktop's Keychain copies (`<app support>/accounts/claude/index.json`), and the desktop puts
-a pick in place. That path is unchanged.
+**One store, moved once.** The desktop app used to keep its own copies: Claude sign-ins under
+`<app support>/accounts/claude/` (keyed by the email alone, so one email in two organisations kept one copy)
+and Codex sign-ins as files under `<app support>/accounts/codex/` (and `codex-external/` for a core it did not
+bundle). `import-desktop` adds each of them here once and never drops one: a Claude copy goes under the account
+its token is (Anthropic's profile answer, else the identity the desktop kept beside it), a copy this store
+already holds (same token) or a working copy of that account already saved is kept as it is, a saved copy
+marked expired is replaced; a copy with no sign-in or no account that can be told is left and reported. The
+card runs it once per data folder (copies only); the desktop runs it with `--retire`, which leaves in its own
+index or folder only what was left, once each moved copy reads back here. No Keychain item is deleted.
 
-A **self-run Claude core** (no desktop marker) keeps its own saved sign-ins in this computer's Keychain
+**Removed stays removed.** `forget` first records the account's store key (16 hex, no address, no secret) in
+`<workspace>/state/claude-signins-forgotten.json` or `codex-signins-forgotten.json` (0600; no cap, since a
+dropped key would let that account back in while the desktop's copy remains: about 40 bytes per removal).
+`import-desktop` does not add a desktop copy of a recorded account again: it counts it in `forgotten` and leaves
+the desktop's copy where it is. Saving that account again on purpose (`save-current` with it signed in, `adopt`
+of a new sign-in) takes it off the record. If the record exists but is not, as a whole, what this version writes
+(invalid JSON, or valid JSON with any entry out of shape, another `v`, or an unknown field), it is never written over:
+`import-desktop` adds nothing new and reports each such copy in `left` with `retry: true`, and `forget` is
+refused with nothing removed, until the file is put right by hand; both answers name it by its path in the
+workspace (`state/claude-signins-forgotten.json`). Deleting it gives up the earlier removals.
+
+```bash
+python3 skills/account-switch/scripts/claude_signins.py version            # {"ok":true,"api":1,...}
+python3 skills/account-switch/scripts/claude_signins.py --workspace WS [--config-dir DIR] \
+    list | save-current | switch KEY [--expect KEY] | forget KEY | adopt STAGING
+python3 skills/account-switch/scripts/claude_signins.py --workspace WS import-desktop STORE [--retire]
+python3 skills/account-switch/scripts/codex_signins.py --workspace WS \
+    list [--auth-file F] | save-current --auth-file F | forget KEY [--auth-file F] | import-desktop DIR... [--retire]
+```
+
+Each prints one JSON object and never a secret.
+
+A **Claude core** (any; "self-run" below means the same) keeps its saved sign-ins in this computer's Keychain
 (`scripts/claude_signins.py`):
 
 - **Save.** Each `post` saves the folder's current sign-in: the `claudeAiOauth` object of Claude Code's
@@ -110,8 +149,7 @@ A **self-run Claude core** (no desktop marker) keeps its own saved sign-ins in t
   change of the folder's account, tapped or not, and on this version that move restarts idle workers. So
   "Use" is refused, and the card says so, while `skills/worker-pool/scripts/pool_account_move.py` exists
   without `adopts` (the no-restart move). With no pool installed, or a pool whose move adopts the
-  sign-in in place, the switch is made and the pool's move (`follow`) is started as after a desktop
-  switch, adding its one sentence about the workers.
+  sign-in in place, the switch is made and the pool's move (`follow`) is started, adding its one sentence about the workers.
 - **Whose sign-in is in the folder** is told by the token, never by `.claude.json` or by time: the index
   keeps a fingerprint (16 hex of a hash) of each refresh token saved. A token saved under K means the
   folder is on K: the card marks K as current, K's copy is refreshed, and `.claude.json` is put back to K
@@ -173,6 +211,21 @@ A **self-run Claude core** (no desktop marker) keeps its own saved sign-ins in t
   intent, and that card says so once. One add at a time; refused
   while a switch holds the saved sign-ins' lock. The core's folder, Keychain item, `.claude.json` and
   `.credentials.json` are never read or written by an add.
+- **Sign in again on a self-run Claude core** (`claude_add.begin(renew=True)`). The signed-out card (`post
+  --signed-out`) leads with a "Sign in again" button (`card:account:core:signin`) on a self-run Claude core whose
+  folder keeps its sign-in in the Keychain. It is the Add account sign-in above, card titled "Sign in again",
+  with two differences: the account the core is already on is signed in too (its saved copy is replaced by the
+  new sign-in, never by the expired one), and on success `claude_signins.put_in_use` writes the new sign-in into
+  the core's folder item in place of the one there (the rest of the item kept, read back), `.claude.json` takes
+  its identity when it names another account, and the account left is saved as a switch saves it. Answer:
+  "Signed in again as <label>. Sessions follow on their next request." Nothing restarts. The core folder's item is
+  marked (a 16-hex hash, never the item) when the tap starts the sign-in; if the item differs from that mark at
+  the end (a switch made while the sign-in page was open), or the saved copy changed meanwhile, the new sign-in
+  is not put in use, and the card says it is saved. The mark is bound to the folder's item name, so the same
+  item copied to another folder does not pass. No Sign in again while the core signs its requests with an API
+  key (an `apiKeyHelper`, ours or another): the button is not offered, and a sign-in that finds one is saved,
+  not put in use, and the card says so. While the core
+  is signed out, the task watcher runs these taps itself (below).
 - **Add API key… on a self-run Claude core** (`scripts/claude_api_keys.py`). A card ("Add API key", its own id)
   shows a box sealed to a key pair made for that one box (`card_seal`), "Save key" and "Cancel"; the owner pastes
   an Anthropic key (`sk-ant-…`), optionally followed by a space and a name. The gateway keeps only ciphertext
@@ -238,8 +291,8 @@ cannot be told, gets one line and no picks. Only the owner's click on that card,
 worker's watcher runs it only for a card posted on a worker's own connection.
 
 Claude Code sessions that share one Claude folder pick up a sign-in made there by themselves, on
-their next request, unless the folder holds a stored sign-in file (`.credentials.json`). When the
-desktop's answer says a Claude core's switch is made, `await-core` also starts the worker pool's pass
+their next request, unless the folder holds a stored sign-in file (`.credentials.json`). When a
+Claude core's switch is made, the card also starts the worker pool's pass
 (`skills/worker-pool/scripts/pool_account_move.py follow`, detached; only when that skill is installed)
 and its outcome adds one sentence saying so. The pool keeps one card, "Moving sessions to the new
 account". With no stored sign-in file nothing restarts: each session "will use the new account from its
@@ -248,8 +301,8 @@ why and the pool falls back to restarting each worker that shares the core's fol
 conversation once its turn and background work have ended ("Move now" for background work). Nothing
 claims a session is on the new account before a launch record shows it. Codex workers and workers with
 their own Claude folder are not part of it. No sign-in is copied or stored for this, and the stored
-sign-in file is only checked for, never opened: a core with no desktop store moves its workers onto
-whatever account the folder is signed in to.
+sign-in file is only checked for, never opened: a core moves its workers onto whatever account the
+folder is signed in to.
 
 ## A usage limit switches by itself
 
@@ -275,7 +328,7 @@ On a self-run Claude core, a usage limit no longer waits for a tap. The monitor 
   then name the earliest reset), a second limit within `ACCOUNT_SWITCH_AUTO_MIN_GAP_MIN` minutes
   (default 10) of the last automatic switch, a switch from the card under way, or the core's
   "continue" from an earlier switch still unconfirmed: the account card follows as before. It also
-  stays out where a tap would not switch in place (a core the desktop switches, an API key in use, a
+  stays out where a tap would not switch in place (an API key in use, a
   stored sign-in file, a worker on a folder of its own). Nor for one model's own limit (it, or the
   refusal just above a limit menu, names the model in use) while the runtime offers another model:
   that is the model switch's (`src/limit_auto_switch.py` `model_only`), and the card says only that
