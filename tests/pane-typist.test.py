@@ -9,6 +9,8 @@ from _helpers.hermetic_env import isolate_os_environ
 
 isolate_os_environ()
 
+import contextlib
+import io
 import os
 import shutil
 import pty
@@ -360,6 +362,45 @@ class Typing(unittest.TestCase):
         typist._turn_ends = time.monotonic()
         self.assertFalse(typist.renew())
 
+    def test_who_is_typing_decides_whether_a_send_may_go(self):
+        args = ["--tmux", TMUX, "-t", "=agent:", "--", "Enter"]
+
+        def may(args=args):
+            with contextlib.redirect_stderr(io.StringIO()):
+                return pane_keys._wait_for_person(self.sock, args)
+        since = pane_keys._held_since(self.sock, "%0")
+        self.assertEqual((may(), may(["--tmux", TMUX, "-t", "=nosuch:"])), (0, 0))
+        typist = self.taken()
+        self.assertEqual((may(), may(), since.exists()), (pane_keys.BUSY, pane_keys.BUSY, True))
+        since.write_text(str(time.time() - pane_keys.TYPIST_TURN_S - 1))
+        self.assertEqual(may(), 0)
+        since.write_text("not a time")
+        self.assertEqual(may(), pane_keys.BUSY)
+        typist.release()
+        self.assertEqual((may(), since.exists()), (0, False))
+        with unittest.mock.patch.object(pane_keys.subprocess, "run", side_effect=subprocess.TimeoutExpired("tmux", 2)):
+            self.assertEqual(may(), 124)
+        with unittest.mock.patch.object(pane_keys.subprocess, "run", side_effect=OSError):
+            self.assertEqual(may(), 0, "the send itself reports a tmux that cannot run")
+
+    def test_a_send_run_here_is_refused_before_it_makes_a_ticket(self):
+        self.taken()
+        for args in (["--tmux", TMUX, "-t", "%0", "--", "Enter"], ["--tmux", TMUX, "-t", "%0", "--fence", "1", "send-keys x"]):
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(pane_keys.run_guarded(self.sock, args), pane_keys.BUSY)
+        self.assertFalse((pane_keys.guard_path(self.sock) / "pending.json").exists())
+
+    def test_the_shell_senders_take_the_same_line_lock(self):
+        def main(*argv):
+            with unittest.mock.patch.object(sys, "argv", ["x", *argv]), contextlib.redirect_stdout(io.StringIO()) as out, \
+                    contextlib.redirect_stderr(io.StringIO()):
+                return pane_keys._main(), out.getvalue().strip()
+        rc, path = main("line-lock-path", self.sock, "=agent")
+        self.assertEqual((rc, path), (0, str(pane_keys.line_lock_path(self.sock, "agent"))))
+        with open(path, "ab") as mine, open(path, "ab") as other:
+            self.assertEqual(main("line-lock", self.sock, str(mine.fileno()), "0")[0], 0)
+            self.assertEqual(main("line-lock", self.sock, str(other.fileno()), "0")[0], pane_keys.BUSY)
+
     def test_a_tmux_that_does_not_say_who_is_typing_gets_no_keys(self):
         log, fake = Path(self.dir, "log"), Path(self.dir, "tmux")
         fake.write_text(f'#!/bin/sh\necho "$*" >> {log}\ncase "$*" in *display-message*) exec sleep 20;; esac\n')
@@ -370,8 +411,14 @@ class Typing(unittest.TestCase):
         self.assertNotIn("send-keys", log.read_text())
 
     def test_a_session_that_is_gone_is_not_taken(self):
+        self.assertFalse(ts.TerminalSession(self.sock, "other", tmux=TMUX).typist().take())
         self.tmux("kill-server")
         self.assertFalse(self.session.typist().take())
+
+    def test_a_pane_whose_program_cannot_be_told_is_not_taken(self):
+        with unittest.mock.patch.object(pt, "programs", return_value=[]):
+            self.assertFalse(self.session.typist().take())
+        self.assertEqual(self.lease(), "")
 
 
 if __name__ == "__main__":
