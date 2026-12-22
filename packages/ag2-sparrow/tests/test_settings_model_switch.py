@@ -138,6 +138,25 @@ class CodexTest(unittest.TestCase):
         self.assertNotIn("gpt-6-hidden", ids)
         self.assertEqual(page(codex_cli.main, self.work, "--set", "gpt-4o")[0], 1, "Codex does not list it")
 
+    def test_the_page_shows_and_takes_nothing_from_a_list_another_account_was_offered(self):
+        self.assertEqual(codex_t.run_connector(self.work, once=0), 0)
+        self.assertEqual(page(codex_cli.main, self.work, "--set", "gpt-6-sol")[1]["pending"], "gpt-6-sol")
+        ledger = self.work / "state" / "model.json"
+        mine = json.loads(ledger.read_text())
+        for listed_for in ("another account", None):       # None: saved by a version that did not say
+            ledger.write_text(json.dumps(dict(mine, listed_for=listed_for)))
+            before = ledger.read_text()
+            rc, shown = page(codex_cli.main, self.work)
+            self.assertEqual((rc, shown["available"], shown["pending"], shown["refused"]), (0, [], None, None))
+            rc, shown = page(codex_cli.main, self.work, "--set", "gpt-5.5")
+            self.assertEqual((rc, shown["pending"], "error" in shown), (1, None, True))
+            self.assertEqual(ledger.read_text(), before, "a refused pick changes nothing")
+        ledger.write_text(json.dumps(mine))
+        with mock.patch.object(codex_cli.signin_watch, "codex_identity", return_value=None):
+            self.assertEqual(page(codex_cli.main, self.work)[1]["available"], [], "a sign-in that cannot be read")
+        shown = page(codex_cli.main, self.work)[1]
+        self.assertEqual((shown["pending"], len(shown["available"])), ("gpt-6-sol", len(mine["available"])))
+
     def test_the_next_owner_and_collaborator_turns_carry_the_page_pick(self):
         self.assertEqual(codex_t.run_connector(self.work, once=0), 0)
         rc, shown = page(codex_cli.main, self.work, "--set", "gpt-6-sol")

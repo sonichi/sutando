@@ -17,6 +17,11 @@ def _parts(text) -> list:
     return re.findall(r"\d+(?:\.\d+)*|[a-z]+", str(text or "").lower())
 
 
+def read_for(state: dict, account) -> bool:
+    """Whether the saved list is the one `account` (a sign-in's fingerprint; None: unreadable) was offered."""
+    return account is not None and state.get(LISTED_FOR) == account
+
+
 class CodexModels(model_switch.ModelSwitch):
     """`account` names the sign-in the server runs on: a saved list counts only for the one it was read for."""
 
@@ -25,8 +30,7 @@ class CodexModels(model_switch.ModelSwitch):
         self.account = account
 
     def current_list(self) -> bool:
-        account = self.account()
-        return account is not None and self.state().get(LISTED_FOR) == account
+        return read_for(self.state(), self.account())
 
     def drop_other_list(self) -> None:
         """Another account's list is not shown on the settings page either."""
