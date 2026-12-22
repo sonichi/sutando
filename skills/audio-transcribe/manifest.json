@@ -1,10 +1,16 @@
 {
   "name": "audio-transcribe",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "owner": "github:sonichi/sutando",
   "license": "MIT",
   "stability": "experimental",
-  "description": "Transcribes audio files (voice notes, clips) to text via Gemini 2.5-flash.",
+  "description": "Transcribes audio files (voice notes, clips) to text with a local Whisper model (mlx-whisper on Apple Silicon, faster-whisper elsewhere); Gemini only when configured.",
+  "config": {
+    "AUDIO_TRANSCRIBE_BACKEND": "local",
+    "AUDIO_TRANSCRIBE_GEMINI_FALLBACK": "off",
+    "AUDIO_TRANSCRIBE_MLX_MODEL": "mlx-community/whisper-large-v3-turbo",
+    "AUDIO_TRANSCRIBE_FASTER_WHISPER_MODEL": "small"
+  },
   "provenance": {
     "source_repo": "https://github.com/sonichi/sutando"
   }
