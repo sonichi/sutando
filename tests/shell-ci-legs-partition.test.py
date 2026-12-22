@@ -38,6 +38,8 @@ def legs(workflow: str) -> "list[list[str]]":
 
 
 class ShellLegs(unittest.TestCase):
+    workflow = (REPO / ".github" / "workflows" / "ci.yml").read_text()
+
     @classmethod
     def setUpClass(cls):
         cls.tmp = tempfile.TemporaryDirectory()
@@ -66,20 +68,34 @@ class ShellLegs(unittest.TestCase):
         self.assertEqual(got.returncode, 0, (args, got.stdout[-800:], got.stderr[-800:]))
         return re.findall(r"^→ (\S+)", got.stdout, re.M)
 
+    def problems(self, workflow: str) -> "dict[str, list[str]]":
+        """Suites the workflow's legs run more than once, or in no leg; every leg's list is counted."""
+        ran = [(call, self.run_leg(call)) for call in legs(workflow)]
+        self.assertEqual({call[0] for call, _ in ran}, {"lanes", "tail"}, [call for call, _ in ran])
+        self.assertEqual([call for call, files in ran if not files], [], "a leg with nothing to run")
+        count = Counter(f for _, files in ran for f in files)
+        self.assertLessEqual(set(count), set(self.suites))
+        return {"twice": sorted(f for f, n in count.items() if n > 1), "never": sorted(set(self.suites) - set(count))}
+
     def test_the_legs_together_run_each_suite_once(self):
-        calls = legs((REPO / ".github" / "workflows" / "ci.yml").read_text())
-        self.assertEqual({c[0] for c in calls}, {"lanes", "tail"}, calls)
-        ran = {" ".join(c): self.run_leg(c) for c in calls}
-        self.assertTrue(all(ran.values()), {k: len(v) for k, v in ran.items()})
-        count = Counter(f for files in ran.values() for f in files)
-        self.assertEqual({f: n for f, n in count.items() if n != 1}, {}, "run more than once")
-        self.assertEqual(sorted(count), self.suites)
+        self.assertEqual(self.problems(self.workflow), {"twice": [], "never": []})
+
+    def with_lane_matrix(self, change) -> str:
+        """ci.yml with the lanes job's `shard:` list passed through `change`."""
+        head, job = self.workflow.split("\n  shell-standalone-tests:\n", 1)
+        shards = re.search(r"shard: \[([0-9, ]+)\]", job)
+        new = ", ".join(change(shards.group(1).split(", ")))
+        return head + "\n  shell-standalone-tests:\n" + job.replace(shards.group(0), f"shard: [{new}]", 1)
+
+    def test_a_leg_listed_twice_is_seen(self):
+        got = self.problems(self.with_lane_matrix(lambda s: [*s, s[0]]))
+        first = self.run_leg(next(call for call in legs(self.workflow) if call[0] == "lanes"))
+        self.assertEqual(got, {"twice": sorted(first), "never": []})
 
     def test_a_missing_leg_is_seen(self):
-        workflow = (REPO / ".github" / "workflows" / "ci.yml").read_text()
-        calls = legs(workflow)
-        ran = Counter(f for c in calls[1:] for f in self.run_leg(c))
-        self.assertLess(len(ran), len(self.suites), "control: dropping a leg must lose suites")
+        got = self.problems(self.with_lane_matrix(lambda s: s[1:]))
+        first = self.run_leg(next(call for call in legs(self.workflow) if call[0] == "lanes"))
+        self.assertEqual(got, {"twice": [], "never": sorted(first)})
 
 
 if __name__ == "__main__":
