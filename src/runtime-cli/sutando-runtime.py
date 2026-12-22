@@ -154,10 +154,15 @@ def _raw_tmux() -> int:  # pragma: no cover — live tmux firehose; needs an int
     import subprocess
     sock = os.environ.get("SUTANDO_TMUX_SOCKET") or "/tmp/sutando-tmux.sock"
     session = os.environ.get("SUTANDO_TMUX_SESSION") or "sutando-core"
+    try:
+        argv = TerminalSession(sock, session).attach_argv(read_only=True)
+    except ValueError as e:
+        print(f"SUTANDO_TMUX_SESSION: {e}", file=sys.stderr)
+        return 2
     print("⚠ RAW tmux view (read-only) — shows EVERYTHING the core prints, "
           "including secrets / tokens / private task content. Ctrl-b then d to "
           "detach.", flush=True)
-    return subprocess.call(TerminalSession(sock, session).attach_argv(read_only=True))
+    return subprocess.call(argv)
 
 
 def _watch_wss(activity: bool = False) -> int:  # pragma: no cover — LAN-WSS transport; needs aiohttp + a remote Server (S1 slice)

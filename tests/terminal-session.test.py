@@ -145,5 +145,18 @@ class RealTmux(unittest.TestCase):
         self.assertIs(sib.status(), True)
 
 
+class RawWatch(unittest.TestCase):
+    def test_a_bad_session_name_is_a_configuration_error(self):
+        cli = REPO / "src" / "runtime-cli" / "sutando-runtime.py"
+        done = subprocess.run(
+            [sys.executable, str(cli), "task", "watch", "--raw"], capture_output=True, text=True,
+            timeout=60, env={**os.environ, "SUTANDO_TMUX_SESSION": "core:0",
+                             "SUTANDO_TMUX_SOCKET": "/nonexistent/tmux.sock"})
+        self.assertEqual(done.returncode, 2, done.stderr)
+        self.assertIn("SUTANDO_TMUX_SESSION", done.stderr)
+        self.assertNotIn("Traceback", done.stderr)
+        self.assertEqual(done.stdout, "")
+
+
 if __name__ == "__main__":
     sys.exit(unittest.main())
