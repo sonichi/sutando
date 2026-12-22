@@ -114,8 +114,9 @@
   // a second one could add the row twice. watch: render hands it each snapshot onChange brings.
   let unsure = false, watch = null;
   const UNSURE = "We couldn't confirm your vote was saved. Reload to check.";
-  // The choice of a new vote this page saved, kept off until that vote is drawn as the viewer's.
-  let sentChoice = null;
+  // A new vote this page saved: every choice stays off until it is drawn as the viewer's,
+  // since another choice pressed before then would add a second vote.
+  let sent = false;
 
   // A voter's identity for counting. The created_by cell is account ids, stamped by the server,
   // so one vote per person can be counted without the viewer's consent (personId needs it).
@@ -244,7 +245,8 @@
     }
 
     refreshSaveComment();
-    if (myRow) sentChoice = null;
+    if (myRow) sent = false;
+    if (sent) show('warn', 'Your vote is saved. The choices come back when it shows here.');
     const box = $('choices');
     box.textContent = '';
     options.forEach((o) => {
@@ -252,7 +254,7 @@
       b.type = 'button';
       b.textContent = (consentKnown && myRow && myRow.cells.Choice === o.name) ? o.name + ' — your vote' : o.name;
       if (consentKnown && myRow && myRow.cells.Choice === o.name) b.className = 'chosen';
-      b.disabled = busy || unsure || sentChoice === o.name || (consentKnown && myRow && myRow.cells.Choice === o.name);
+      b.disabled = busy || unsure || sent || (consentKnown && myRow && myRow.cells.Choice === o.name);
       b.setAttribute('aria-label', 'Vote for ' + o.name);
       b.onclick = async () => {
         if (busy || unsure) return;                        // one vote in flight at a time
@@ -290,9 +292,8 @@
           if (!votedRowId && !r.ok && r.unknown) {
             const came = await arrived(before, (x) => x.cells.Choice === o.name);
             if (came) r = { ok: true, rowId: came.id };
-            else unsure = true;
           }
-          if (!votedRowId && r.ok) sentChoice = o.name;
+          if (!votedRowId && r.ok) sent = true;
           // The comment is its own write with its own retry, so retrying it never rewrites
           // Choice, and a refusal is reported instead of being dropped. The row is re-resolved
           // on every attempt: it can be deleted between the refusal and the retry, and reading
@@ -339,10 +340,20 @@
 
   // After an "unknown" answer the row may have been saved. db.read answers from this viewer's
   // copy, which a saved row can reach late: wait for onChange to bring it. null after 20 s.
-  function arrived(before, same) {
+  // The watch stays on after that: a row that comes later is on screen, so it is confirmed.
+  function arrived(before, same, late) {
     return new Promise((done) => {
-      const end = (row) => { clearTimeout(timer); watch = null; done(row); };
-      const timer = setTimeout(() => end(null), 20000);
+      let waiting = true;
+      const end = (row) => {
+        clearTimeout(timer);
+        watch = null;
+        if (waiting) return done(row);
+        if (!row) return;
+        unsure = false;
+        if (late) late(row);
+        if (snapshot) render(snapshot);
+      };
+      const timer = setTimeout(() => { waiting = false; unsure = true; done(null); }, 20000);
       const look = async (snap) => {
         if (!snap) return end(null);
         for (const row of snap.rows) {

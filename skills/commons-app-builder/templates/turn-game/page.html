@@ -72,7 +72,7 @@
 
   const LINES = [[0,1,2],[3,4,5],[6,7,8],[0,3,6],[1,4,7],[2,5,8],[0,4,8],[2,4,6]];
 
-  const drawBoard = (cells, winLine, onTap, enabled, held) => {
+  const drawBoard = (cells, winLine, onTap, enabled) => {
     const board = $('board');
     board.textContent = '';
     for (let i = 0; i < 9; i += 1) {
@@ -82,7 +82,7 @@
       b.textContent = cells[i] || '';
       const r = Math.floor(i / 3) + 1, c = (i % 3) + 1;
       b.setAttribute('aria-label', cells[i] ? (cells[i] + ' at row ' + r + ', column ' + c) : ('Play row ' + r + ', column ' + c));
-      b.disabled = !enabled || !!cells[i] || !!(held && held.has(i));
+      b.disabled = !enabled || !!cells[i];
       if (onTap) b.onclick = () => onTap(i, b);
       board.appendChild(b);
     }
@@ -143,9 +143,9 @@
   // a second one could add the row twice. watch: render hands it each snapshot onChange brings.
   let unsure = false, watch = null;
   const UNSURE = "We couldn't confirm your move was saved. Reload to check.";
-  // What this page saved and is not drawn yet, kept off until it is: squares of one game,
-  // and the game number a New game started.
-  let sent = { game: 0, squares: new Set() }, sentGame = 0;
+  // What this page saved and is not drawn yet. A move keeps the whole board off until the
+  // replay has moved on; a New game keeps that button off until its game number shows.
+  let sentMove = null, sentGame = 0;
 
   const replay = (rows) => {
     // Highest Game number only; the board is the replay of its moves in the snapshot's own
@@ -185,7 +185,7 @@
     hintShown = false;
     titleProp = (snap.props.find((p) => p.type === 'title') || {}).name;
     const g = replay(snap.rows);
-    if (sent.game !== g.game) sent = { game: g.game, squares: new Set() };
+    if (sentMove && (sentMove.game !== g.game || g.placed > sentMove.placed)) sentMove = null;
     const seat = mySeat();
     const full = g.placed >= 9;
     const over = !!g.win || full;
@@ -196,6 +196,7 @@
     if (g.win) st.textContent = g.winner + ' wins.';
     else if (full) st.textContent = 'A draw.';
     else if (!seat) st.textContent = 'Take a seat to play. ' + g.turn + ' is to move.';
+    else if (sentMove) st.textContent = 'Your move is saved. The board comes back when it shows here.';
     else if (seat === g.turn) st.textContent = 'Your turn as ' + seat + '.';
     else st.textContent = 'Waiting for ' + g.turn + '.';
 
@@ -262,7 +263,6 @@
         if (!r.ok && r.unknown) {
           const came = await arrived(before, (x) => Number(x.cells.Game) === values.Game);
           if (came) r = { ok: true, rowId: came.id };
-          else unsure = true;
         }
         if (r.ok) sentGame = values.Game;
       } catch (e) {
@@ -298,9 +298,8 @@
           const came = await arrived(before, (x) => Number(x.cells.Game || 1) === values.Game
             && Number(x.cells.Row) === values.Row && Number(x.cells.Col) === values.Col);
           if (came) r = { ok: true, rowId: came.id };
-          else unsure = true;
         }
-        if (r.ok && sent.game === values.Game) sent.squares.add(i);
+        if (r.ok) sentMove = { game: values.Game, placed: g.placed };
       } catch (e) {
         r = { ok: false, reason: e.message || 'Your move was not saved.' };
       } finally {
@@ -308,7 +307,7 @@
         if (snapshot) render(snapshot);
       }
       if (!r.ok && !unsure) show('bad', r.reason || 'Your move was not saved.');
-    }, !over && !!seat && seat === g.turn && !busy && !unsure, sent.squares);
+    }, !over && !!seat && seat === g.turn && !busy && !unsure && !sentMove);
 
     $('moves').textContent = over ? '' : (seat ? '' : 'Seats are a convenience: anyone with the table can still add a row.');
     if (unsure) show('bad', UNSURE);
@@ -319,10 +318,20 @@
 
   // After an "unknown" answer the row may have been saved. db.read answers from this viewer's
   // copy, which a saved row can reach late: wait for onChange to bring it. null after 20 s.
-  function arrived(before, same) {
+  // The watch stays on after that: a row that comes later is on screen, so it is confirmed.
+  function arrived(before, same, late) {
     return new Promise((done) => {
-      const end = (row) => { clearTimeout(timer); watch = null; done(row); };
-      const timer = setTimeout(() => end(null), 20000);
+      let waiting = true;
+      const end = (row) => {
+        clearTimeout(timer);
+        watch = null;
+        if (waiting) return done(row);
+        if (!row) return;
+        unsure = false;
+        if (late) late(row);
+        if (snapshot) render(snapshot);
+      };
+      const timer = setTimeout(() => { waiting = false; unsure = true; done(null); }, 20000);
       const look = async (snap) => {
         if (!snap) return end(null);
         const row = snap.rows.find((x) => !before.has(x.id) && same(x));

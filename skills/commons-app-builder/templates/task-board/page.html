@@ -341,10 +341,20 @@
 
   // After an "unknown" answer the row may have been saved. db.read answers from this viewer's
   // copy, which a saved row can reach late: wait for onChange to bring it. null after 20 s.
-  function arrived(before, same) {
+  // The watch stays on after that: a row that comes later is on screen, so it is confirmed.
+  function arrived(before, same, late) {
     return new Promise((done) => {
-      const end = (row) => { clearTimeout(timer); watch = null; done(row); };
-      const timer = setTimeout(() => end(null), 20000);
+      let waiting = true;
+      const end = (row) => {
+        clearTimeout(timer);
+        watch = null;
+        if (waiting) return done(row);
+        if (!row) return;
+        unsure = false;
+        if (late) late(row);
+        if (snapshot) render(snapshot);
+      };
+      const timer = setTimeout(() => { waiting = false; unsure = true; done(null); }, 20000);
       const look = async (snap) => {
         if (!snap) return end(null);
         for (const row of snap.rows) {
@@ -414,9 +424,12 @@
       r = await save((...opt) => db.createRow(id, values, ...opt));
       // Maybe saved: nothing is offered while the page waits for the row to show up.
       if (!r.ok && r.unknown) {
-        const came = await arrived(before, (x) => x.cells[titleProp] === text);
+        // A task that shows up late was not sent to an agent outside the room: its row offers that.
+        const came = await arrived(before, (x) => x.cells[titleProp] === text, (row) => {
+          if ($('title').value.trim() === text) $('title').value = '';
+          if (agent && !agent.userId) unsent.set(row.id, { agent, text, key: null, reason: 'the task showed up late', maybeSent: false });
+        });
         if (came) r = { ok: true, rowId: came.id };
-        else unsure = true;
       }
       // Cleared before Add comes back, and only if the reader has not typed something new.
       if (r.ok && $('title').value.trim() === text) $('title').value = '';

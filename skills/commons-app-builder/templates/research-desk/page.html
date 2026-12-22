@@ -257,8 +257,8 @@
   // a second one could add the row twice. watch: render hands it each snapshot onChange brings.
   let unsure = false, watch = null;
   const UNSURE = "We couldn't confirm your last change was saved. Reload to check.";
-  // Decisions this page saved, kept off until their review row is drawn: 'finding:verdict'.
-  const sentVerdicts = new Set();
+  // Decisions this page saved, by finding: both buttons stay off until the review row is drawn.
+  const sentVerdicts = new Map();
 
   // Per finding: the latest decision by a PERSON (it alone sets the state) and the latest review
   // of any kind (shown). A later agent review is displayed but never replaces a person's decision.
@@ -291,6 +291,11 @@
     titleProp = (snap.props.find((p) => p.type === 'title') || {}).name;
     $('add').disabled = !titleProp || busy || unsure;
     if (unsure) show('bad', UNSURE);
+    sentVerdicts.forEach((verdict, rowId) => {
+      const d = decided.get(rowId);
+      if (d && d.human && d.human.verdict === verdict) sentVerdicts.delete(rowId);
+    });
+    if (sentVerdicts.size) show('warn', 'Your decision is saved. Accept and Reject come back for that finding when it shows here.');
     if (!titleProp) show('bad', 'This database has no title column, so findings cannot be written.');
     if (!reviewsId) show('warn', 'The "Research Desk — Reviews" database is missing: findings can be proposed, but nobody can accept them.');
     if (!members) show('warn', 'Allow the page to see who is who, and authors and reviewers will fill in.');
@@ -366,7 +371,7 @@
           const b = document.createElement('button');
           b.type = 'button';
           b.textContent = v === 'Accepted' ? 'Accept' : 'Reject';
-          b.disabled = busy || unsure || sentVerdicts.has(row.id + ':' + v);
+          b.disabled = busy || unsure || sentVerdicts.has(row.id);
           b.onclick = () => decide(row, v);
           actions.appendChild(b);
         });
@@ -446,6 +451,14 @@
   // A refused State write, per finding: shown on every render until that finding's State write
   // succeeds or the viewer dismisses it (a re-render must not erase it).
   const stateWarnings = new Map();
+  // Keep the table's State column in step for the board view. The page itself trusts Reviews.
+  const syncState = async (row, verdict) => {
+    const st = await save((...opt) => db.write(id, row.id, 'State', verdict, ...opt));
+    if (st.ok) stateWarnings.delete(row.id);
+    else stateWarnings.set(row.id, 'Your decision on "' + String((titleProp && row.cells[titleProp]) || 'a finding').slice(0, 80)
+      + '" is saved, but the State column the table and board views show was not updated: '
+      + (st.reason || 'the write was refused') + '. The table may still say Proposed.');
+  };
   const decide = async (row, verdict) => {
     if (busy || unsure || !reviewsId || !reviewTitle) return;
     const before = new Set(reviews ? reviews.rows.map((rv) => rv.id) : []);
@@ -457,19 +470,12 @@
       r = await save((...opt) => db.createRow(reviewsId, values, ...opt));
       // Maybe saved: nothing is offered while the page waits for the row to show up.
       if (!r.ok && r.unknown) {
-        const came = await arrived(reviewsId, before, (rv) => rv.cells.Finding === row.id && rv.cells.Verdict === verdict);
+        const came = await arrived(reviewsId, before, (rv) => rv.cells.Finding === row.id && rv.cells.Verdict === verdict,
+          () => { syncState(row, verdict).then(() => { if (snapshot) render(snapshot); }, () => {}); });
         if (came) r = { ok: true, rowId: came.id };
-        else unsure = true;
       }
-      if (r.ok) sentVerdicts.add(row.id + ':' + verdict);
-      // Keep the table's State column in step for the board view. The page itself trusts Reviews.
-      if (r.ok) {
-        const st = await save((...opt) => db.write(id, row.id, 'State', verdict, ...opt));
-        if (st.ok) stateWarnings.delete(row.id);
-        else stateWarnings.set(row.id, 'Your decision on "' + String((titleProp && row.cells[titleProp]) || 'a finding').slice(0, 80)
-          + '" is saved, but the State column the table and board views show was not updated: '
-          + (st.reason || 'the write was refused') + '. The table may still say Proposed.');
-      }
+      if (r.ok) sentVerdicts.set(row.id, verdict);
+      if (r.ok) await syncState(row, verdict);
     } catch (e) {
       r = { ok: false, reason: e.message || 'The decision was not saved.' };
     } finally {
@@ -493,10 +499,20 @@
 
   // After an "unknown" answer the row may have been saved. db.read answers from this viewer's
   // copy, which a saved row can reach late: wait for onChange to bring it. null after 20 s.
-  function arrived(dbId, before, same) {
+  // The watch stays on after that: a row that comes later is on screen, so it is confirmed.
+  function arrived(dbId, before, same, late) {
     return new Promise((done) => {
-      const end = (row) => { clearTimeout(timer); watch = null; done(row); };
-      const timer = setTimeout(() => end(null), 20000);
+      let waiting = true;
+      const end = (row) => {
+        clearTimeout(timer);
+        watch = null;
+        if (waiting) return done(row);
+        if (!row) return;
+        unsure = false;
+        if (late) late(row);
+        if (snapshot) render(snapshot);
+      };
+      const timer = setTimeout(() => { waiting = false; unsure = true; done(null); }, 20000);
       const look = async (snap) => {
         if (!snap) return end(null);
         for (const row of snap.rows) {
@@ -541,9 +557,9 @@
       r = await save((...opt) => db.createRow(id, values, ...opt));
       // Maybe saved: nothing is offered while the page waits for the row to show up.
       if (!r.ok && r.unknown) {
-        const came = await arrived(id, before, (x) => x.cells[titleProp] === claim && x.cells.Source === source);
+        const came = await arrived(id, before, (x) => x.cells[titleProp] === claim && x.cells.Source === source,
+          () => { if ($('claim').value.trim() === claim) ['claim', 'source', 'basis', 'change'].forEach((k) => { $(k).value = ''; }); });
         if (came) r = { ok: true, rowId: came.id };
-        else unsure = true;
       }
       // Cleared before Add comes back.
       if (r.ok) ['claim', 'source', 'basis', 'change'].forEach((k) => { $(k).value = ''; });
