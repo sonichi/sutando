@@ -335,6 +335,7 @@ from .result_markers import parse_markers, render_skill_prelude
 from .result_markers import has_skip_action
 from .result_markers import neutralize_markers
 from . import undelivered_quarantine
+from . import claude_local_profile
 from . import deleted_binding
 from . import result_labels
 from .proactive_routing import (PROACTIVE_OUTBOX_DIRNAME, about_task, about_task_ts, proactive_filename,
@@ -5178,9 +5179,16 @@ def _with_recovery(health: "dict | None") -> "dict | None":
     return {**(health or {"alive": None, "motion": "unknown"}), "recovery": rec}
 
 
-# The agent's runtime profile (runtime_profile.v1): model, switch options, plan. Read by the
-# adapter's injected reader; a standalone sparrow sends none.
-_RUNTIME_PROFILE_READER = globals().get("_SUTANDO_RUNTIME_PROFILE_READER")
+# The agent's runtime profile (runtime_profile.v1). An injected reader always wins (None too); else a bridge
+# serving a claude-local job's root reads that agent's own (claude_local_profile), any other sends none.
+def _runtime_profile_reader(scope: dict):
+    """The injected reader when the start script defined one (None included), else the claude-local one."""
+    if "_SUTANDO_RUNTIME_PROFILE_READER" in scope:
+        return scope["_SUTANDO_RUNTIME_PROFILE_READER"]
+    return claude_local_profile.Reader(lambda: TASKS_DIR)
+
+
+_RUNTIME_PROFILE_READER = _runtime_profile_reader(globals())
 RUNTIME_PROFILE_CAPABILITY = "runtime_profile.v1"
 RUNTIME_PROFILE_MAX_BYTES = 8192
 # Between beats the profile is re-read this often; a change sends the beat early.
