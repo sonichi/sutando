@@ -526,23 +526,114 @@ resolve_claude_setup_token_env() {
   echo "  ✓ Claude signs in through the credential proxy (an account's setup token, else its sign-in)"
 }
 
-# Creates a new tmux session running claude with the fully-assembled args, then
-# polls up to ~5s for it to actually come up (a `new-session` accepting the
-# command proves tmux liked it, not that the child process is alive). Reads
-# TMUX_SOCKET, SESSION, ENV_ARGS, CWD_ARGS, SURFACE_ARGS, SETTINGS_ARGS,
-# SESSION_ARGS, BOOT_PROMPT. Returns 0 if the session came up live, 1 otherwise
+# Sets CLAUDE_CMD, the claude command line built from the caller's globals. Call it once per start:
+# the setup-token file it names is read once.
+build_claude_cmd() {
+  resolve_claude_setup_token_env
+  CLAUDE_CMD=(${CLAUDE_ROUTE_PREFIX[@]+"${CLAUDE_ROUTE_PREFIX[@]}"} ${SETUP_TOKEN_PREFIX[@]+"${SETUP_TOKEN_PREFIX[@]}"}
+    "${CLAUDE_BIN:-claude}" --name "$SESSION" ${SURFACE_ARGS[@]+"${SURFACE_ARGS[@]}"} --dangerously-skip-permissions --add-dir "$HOME"
+    ${SETTINGS_ARGS[@]+"${SETTINGS_ARGS[@]}"} ${SESSION_ARGS[@]+"${SESSION_ARGS[@]}"} -- "$BOOT_PROMPT")
+}
+
+# Creates the tmux session running claude, from the globals in the caller contract above.
+# Extra arguments run as further tmux commands in the same request.
+create_claude_session() {
+  claude_cli_resolves || return 1
+  build_claude_cmd
+  tmux -S "$TMUX_SOCKET" new-session -d -s "$SESSION" ${ENV_ARGS[@]+"${ENV_ARGS[@]}"} ${CWD_ARGS[@]+"${CWD_ARGS[@]}"} \
+    -e "CLAUDE_CONFIG_DIR=$CLAUDE_CONFIG_DIR" "${CLAUDE_CMD[@]}" "$@" || true
+}
+
+# create_claude_session, then polls up to ~5s for it to actually come up (a
+# `new-session` accepting the command proves tmux liked it, not that the child
+# process is alive). Returns 0 if the session came up live, 1 otherwise
 # (caller decides what that means — abort, retry, or a heal path).
 launch_claude_session() {
-  claude_cli_resolves || return 1
-  resolve_claude_setup_token_env
-  tmux -S "$TMUX_SOCKET" new-session -d -s "$SESSION" ${ENV_ARGS[@]+"${ENV_ARGS[@]}"} ${CWD_ARGS[@]+"${CWD_ARGS[@]}"} \
-    -e "CLAUDE_CONFIG_DIR=$CLAUDE_CONFIG_DIR" \
-    ${CLAUDE_ROUTE_PREFIX[@]+"${CLAUDE_ROUTE_PREFIX[@]}"} ${SETUP_TOKEN_PREFIX[@]+"${SETUP_TOKEN_PREFIX[@]}"} "${CLAUDE_BIN:-claude}" --name "$SESSION" ${SURFACE_ARGS[@]+"${SURFACE_ARGS[@]}"} --dangerously-skip-permissions --add-dir "$HOME" \
-    ${SETTINGS_ARGS[@]+"${SETTINGS_ARGS[@]}"} ${SESSION_ARGS[@]+"${SESSION_ARGS[@]}"} \
-    -- "$BOOT_PROMPT" || true
+  create_claude_session || return 1
   for _ in $(seq 1 25); do
     claude_named_session_running && return 0
     sleep 0.2
   done
+  return 1
+}
+
+# Starts claude in the existing pane $1, replacing what runs there. The pane is kept if claude
+# exits, so its last words can be read; claude_pane_settles ends that.
+respawn_claude_pane() {
+  build_claude_cmd
+  tmux -S "$TMUX_SOCKET" set-option -w -t "$1" remain-on-exit on 2>/dev/null || true
+  tmux -S "$TMUX_SOCKET" clear-history -t "$1" 2>/dev/null || true
+  tmux -S "$TMUX_SOCKET" respawn-pane -k -t "$1" ${ENV_ARGS[@]+"${ENV_ARGS[@]}"} ${CWD_ARGS[@]+"${CWD_ARGS[@]}"} \
+    -e "CLAUDE_CONFIG_DIR=$CLAUDE_CONFIG_DIR" "${CLAUDE_CMD[@]}"
+}
+
+# 0 when pane $1's command has exited, with its status and last screen lines in CLAUDE_QUIT.
+# Only what claude printed is read, never its arguments or environment.
+claude_pane_quit() {
+  local state text
+  state="$(tmux -S "$TMUX_SOCKET" display-message -p -t "$1" '#{pane_dead} #{pane_dead_status}' 2>/dev/null)" || return 1
+  case "$state" in "1 "*) ;; *) return 1 ;; esac
+  text="$(tmux -S "$TMUX_SOCKET" capture-pane -pJ -S -50 -t "$1" 2>/dev/null \
+    | sed -e 's/sk-ant-[A-Za-z0-9_-]*/[redacted]/g' -e 's/[[:space:]]*$//' | grep -v -e '^$' -e '^Pane is dead' \
+    | tail -3 | tr '\n' ' ' | cut -c1-500)" || text=""
+  CLAUDE_QUIT="${text:-no message }(exit ${state#1 })"
+}
+
+# Returns 0 once claude has been up in pane $1 for ~5s, so one that starts, prints why it will not
+# run and exits is not taken for a live session. Otherwise 1, with CLAUDE_QUIT set if it exited.
+claude_pane_settles() {
+  local seen="" i=0
+  CLAUDE_QUIT=""
+  while [ "$i" -lt 25 ]; do
+    [ -n "$1" ] && claude_pane_quit "$1" && return 1
+    if [ -z "$seen" ] && claude_named_session_running; then
+      [ -n "$1" ] || return 0
+      seen=1; i=0
+    fi
+    sleep 0.2; i=$((i + 1))
+  done
+  [ -n "$1" ] && tmux -S "$TMUX_SOCKET" set-option -wu -t "$1" remain-on-exit 2>/dev/null
+  # Read after the option is off: an exit just before that leaves a dead pane behind.
+  [ -n "$1" ] && claude_pane_quit "$1" && return 1
+  claude_named_session_running
+}
+
+# Drops every --plugin-dir from SURFACE_ARGS, and with it the task-watch Mod's marker, so the
+# session starts the Monitor watcher. Returns 1 when there was none to drop.
+drop_claude_plugins() {
+  local kept=() skip="" found="" arg
+  for arg in ${SURFACE_ARGS[@]+"${SURFACE_ARGS[@]}"}; do
+    if [ -n "$skip" ]; then skip=""; continue; fi
+    if [ "$arg" = --plugin-dir ]; then skip=1; found=1; continue; fi
+    kept+=("$arg")
+  done
+  [ -n "$found" ] || return 1
+  SURFACE_ARGS=(${kept[@]+"${kept[@]}"})
+  TASK_WATCH_MOD=""
+  export SUTANDO_TASK_WATCH_MOD=""
+  # The last -e for a name wins, over the earlier one and over what the session holds.
+  ENV_ARGS+=(-e "SUTANDO_TASK_WATCH_MOD=")
+  tmux -S "$TMUX_SOCKET" set-environment -t "=$SESSION" SUTANDO_TASK_WATCH_MOD "" 2>/dev/null || true
+}
+
+# Waits for the claude just started in pane $1; one that quits at start is started exactly once more,
+# in the same pane, without plugins. Sets CLAUDE_LAUNCH_NOTE (retried) or CLAUDE_LAUNCH_FAILURE (returns 1).
+confirm_claude_or_retry_without_plugins() {
+  local first
+  CLAUDE_LAUNCH_NOTE=""
+  claude_pane_settles "$1" && return 0
+  [ -n "$CLAUDE_QUIT" ] || return 1
+  first="$CLAUDE_QUIT"
+  if drop_claude_plugins; then
+    echo "  ⚠ core quit at start: $first; starting it once more without plugins" >&2
+    if respawn_claude_pane "$1" && claude_pane_settles "$1"; then
+      CLAUDE_LAUNCH_NOTE="core quit at start: $first; restarted without plugins"
+      return 0
+    fi
+    CLAUDE_LAUNCH_FAILURE="core quit at start: $first; without plugins: ${CLAUDE_QUIT:-did not come up}"
+  else
+    CLAUDE_LAUNCH_FAILURE="core quit at start: $first"
+  fi
+  tmux -S "$TMUX_SOCKET" kill-pane -t "$1" 2>/dev/null || true
   return 1
 }
