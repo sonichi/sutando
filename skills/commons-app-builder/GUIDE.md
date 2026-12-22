@@ -47,8 +47,8 @@ the whole call.
 | `app` | `{id, name, database}` when the page is opened as an app. It is absent when the page is opened on its own. |
 | `db.list()` | Resolves to `[{id, name}]`. |
 | `db.read(db, {bodies?})` | Resolves to `{id, name, props: [{id, name, type, options?}], rows: [{id, cells, body?}]}`; it rejects on refusal. `cells` is keyed by property name: selects and statuses come back as option names, person and `created_by` cells as arrays of account ids. |
-| `db.write(db, row, prop, value)` | Resolves to `{ok}` or `{ok: false, reason}`. It never rejects. |
-| `db.createRow(db, {prop: value})` | Resolves to `{ok, rowId}` or `{ok: false, reason}`. Every value must fit, or nothing is created. |
+| `db.write(db, row, prop, value)` | Resolves to `{ok}` or `{ok: false, reason}`, which may also carry `unknown: true` and a `retry` token (see "Write with retry"). It never rejects. |
+| `db.createRow(db, {prop: value})` | Resolves to `{ok, rowId}` or `{ok: false, reason}`, which may also carry `unknown: true` and a `retry` token (see "Write with retry"). Every value must fit, or nothing is created. |
 | `db.onChange(db, fn, {bodies?})` | Calls `fn(snapshot)` with the same shape as `read` (`null` once the database is gone), with changes coalesced. Returns an unsubscribe function. |
 | `members()` | Resolves to the room's joined members, `[{id, name, avatar, kind}]` (at most 200). |
 | `personId(cell)` | Resolves to the `me.id`-style id of a joined member named in a person or `created_by` cell, else `null`. |
@@ -68,10 +68,11 @@ they answer, writes are refused with "waiting for the viewer's answer", and `mem
 `personId()` reject with "page permission required". A "no" gives "not allowed by the viewer".
 Editing the page asks again.
 
-An event that was not sent is reported to `onEmitRefused` with the code `EVENT_REFUSED`. It has two
-meanings: the view refused it (for example a read-only view such as a shared call view), or the
-connection stayed down for about 5 seconds. Either way the event reached no one and will not be
-sent late. Don't resend it automatically in a loop.
+Where `artifact.onEmitRefused` exists (check first: older clients don't have it), it is called with
+`{id, name, code, error}` for an event that was refused after `emit` returned. `EVENT_REFUSED` means
+the view refused it (for example a read-only view), or the connection stayed down for about 5
+seconds. Either way it reached no one and won't be sent late. Don't resend it in a loop, and treat
+a code you don't know as "not sent".
 
 **Saving state.** `options` may hold only `expected_revision` (a `revision` from `read`) and
 `operation_id` (`[A-Za-z0-9_-]{1,128}`); anything else is refused as `INVALID_ARGUMENT`. A failed
@@ -149,10 +150,11 @@ board grouped by the status column if there is one.
   Stop after about two minutes. Put all of a new row's values in one `createRow`, not a
   `createRow` followed by writes. Disable the control while a write is in flight, and keep the
   user's input when the write fails.
-  When a failed write comes with a `retry` function, retry through it: the platform applies the
-  same operation once. Calling `createRow` again yourself is a new operation and can add a second
-  row; so is a second tap after the page was reloaded before the answer arrived. After a reload,
-  read first and check whether your row is already there before you create again.
+  A failed write may carry `unknown: true`: it may have been saved. If it also carries `retry` (a
+  token), make the same call again with the same values and `{retry: r.retry}` as the last
+  argument, and it is applied once. Without a token, read first and check whether your row is
+  there. Calling `createRow` again without the token is a new operation and can add a second row.
+  So is a second tap after a reload before the answer arrived.
 
   ```js
   async function save(call) {
