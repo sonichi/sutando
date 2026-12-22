@@ -137,6 +137,12 @@ the runner a leg already has before adding one, and keep the longest suite below
 than one suite per core makes suites with short waits fail, so the shared legs stay at one. A long
 unittest suite can be split across files with `tests/_helpers/suite_parts.py`, which puts every test in
 exactly one part.
+Outside CI the base file runs the whole suite and its part files run nothing, so running every
+file locally also runs each test once.
+
+Every leg uploads the list of suites it ran, and the coverage gate fails unless those lists together hold
+each discovered suite exactly once (`scripts/check-suites-ran-once.sh`). The shell legs are checked the same
+way, without running the suites, by `tests/shell-ci-legs-partition.test.py`.
 
 Shell suites that read the host's process table (`run-shell-suites.sh tail`) each run in a PID namespace of
 their own, so they share one runner without seeing one another. Where a namespace can't be made, the script
