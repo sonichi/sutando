@@ -651,16 +651,19 @@ def resolve_macos_notifications(repo_root: Optional[Path] = None) -> bool:
 
 
 _LAUNCH_ROUTES = ("powershell", "posix")
+# A Cygwin or MSYS Python names itself this way on a Windows host; it must give the native answer.
+_WINDOWS_PLATFORMS = ("win32", "cygwin", "msys")
 
 
 def resolve_launch_route(repo_root: Optional[Path] = None, platform: Optional[str] = None) -> str:
     """Which launchers start Sutando on this host: ``powershell`` (src/*.ps1) or ``posix`` (src/*.sh).
 
-    macOS and Linux are always ``posix``. Windows is ``powershell`` unless a host that embeds
+    macOS and Linux are always ``posix``. Windows, whichever Python answers (native, Cygwin or
+    MSYS), is ``powershell`` unless a host that embeds
     the engine sets ``launch.windows_route: "posix"``; any other value, or a config that
     cannot be read, keeps ``powershell`` so an existing Windows installation never changes route.
     """
-    if (platform or sys.platform) != "win32":
+    if (platform or sys.platform) not in _WINDOWS_PLATFORMS:
         return "posix"
     try:
         val = (load_config(repo_root).get("launch") or {}).get("windows_route")

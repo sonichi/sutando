@@ -30,7 +30,8 @@ sys.path.insert(0, str(REPO / "src"))
 
 import sutando_config  # noqa: E402
 
-WINDOWS = sys.platform == "win32"
+WINDOWS = sys.platform in sutando_config._WINDOWS_PLATFORMS
+WINDOWS_NAMES = ("win32", "cygwin", "msys")
 
 
 def _bash():
@@ -83,6 +84,16 @@ class Policy(unittest.TestCase):
             with self.subTest(local=local):
                 self.assertEqual(self._resolve(_repo(self.tmp, local), "win32"), ("powershell", ""))
 
+    def test_every_python_on_a_windows_host_gives_the_same_answer(self):
+        self.assertEqual(sutando_config._WINDOWS_PLATFORMS, WINDOWS_NAMES)
+        for local, want in ((None, "powershell"), ({"launch": {"windows_route": "posix"}}, "posix"),
+                            ({"launch": {"windows_route": "bash"}}, "powershell")):
+            got = {name: self._resolve(_repo(self.tmp, local), name)[0] for name in WINDOWS_NAMES}
+            self.assertEqual(got, dict.fromkeys(WINDOWS_NAMES, want), local)
+        got, err = self._resolve(_repo(self.tmp, local_text="[1]"), "cygwin")
+        self.assertEqual(got, "powershell")
+        self.assertIn("cannot read launch.windows_route", err)
+
     def test_windows_opts_in_to_posix(self):
         root = _repo(self.tmp, {"launch": {"windows_route": "posix"}})
         self.assertEqual(self._resolve(root, "win32"), ("posix", ""))
@@ -95,7 +106,7 @@ class Policy(unittest.TestCase):
         self.assertEqual(self._resolve(root, "win32")[0], "posix")
 
     def test_macos_and_linux_are_posix_whatever_the_config_says(self):
-        for platform in ("darwin", "linux"):
+        for platform in ("darwin", "linux", "freebsd14"):
             for route in ("powershell", "posix", "nonsense", 7):
                 with self.subTest(platform=platform, route=route):
                     root = _repo(self.tmp, {"launch": {"windows_route": route}})
@@ -140,6 +151,17 @@ class ShellReader(unittest.TestCase):
             self.assertEqual(r.stdout, "powershell" if WINDOWS else "posix", r.stderr)
             r = self._run(_workspace_env(ws, "posix"))
             self.assertEqual(r.stdout, "posix", r.stderr)
+
+    def test_a_cygwin_or_msys_python_reads_the_same_config_the_same_way(self):
+        code = ("import sys; sys.platform = sys.argv[1]; sys.path.insert(0, sys.argv[2]); "
+                "from sutando_config import resolve_launch_route; print(resolve_launch_route(), end='')")
+        with tempfile.TemporaryDirectory() as ws:
+            for route, want in ((None, "powershell"), ("posix", "posix")):
+                env = _workspace_env(ws, route)
+                got = {name: subprocess.run([sys.executable, "-c", code, name, str(REPO / "src")], env=env,
+                                            capture_output=True, text=True, timeout=120).stdout
+                       for name in WINDOWS_NAMES}
+                self.assertEqual(got, dict.fromkeys(WINDOWS_NAMES, want), route)
 
     def test_usage_lists_the_subcommand(self):
         text = (REPO / "scripts" / "sutando-config.sh").read_text(encoding="utf-8")
