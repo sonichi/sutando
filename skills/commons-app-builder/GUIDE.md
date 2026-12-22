@@ -159,15 +159,26 @@ board grouped by the status column if there is one.
   ```js
   async function save(call) {
     const until = Date.now() + 120000;
+    let opt, left = 3, maybe = false;      // opt stays undefined until the host sends a token
     for (;;) {
-      const r = await call();
-      if (r.ok || !/waiting for the viewer|rate limit|too many/i.test(r.reason || '') || Date.now() > until) return r;
-      hint('Allow this page to edit data in this room, and it will save.');
+      const r = await call(opt);
+      if (r.ok) return r;
+      if (r.unknown) {
+        maybe = true;
+        if (!r.retry || !left--) return r; // no token, or 3 retries used: the caller reads and checks
+        opt = {retry: r.retry};
+      } else if (!/waiting for the viewer|rate limit|too many/i.test(r.reason || '') || Date.now() > until) {
+        return maybe ? {...r, unknown: true} : r;
+      } else hint('Allow this page to edit data in this room, and it will save.');
       await new Promise((ok) => setTimeout(ok, 1500));
     }
   }
-  // save(() => db.createRow(id, {[titleProp]: text, Slot: 'Morning'}))
+  // save((opt) => db.createRow(id, {[titleProp]: text, Slot: 'Morning'}, opt))
   ```
+
+  `save` retries with the token up to 3 times. A result that still has `unknown: true` means the
+  row may have been saved: read, and look for it, before you offer the control again. `call` must
+  pass `opt` on: one that ignores it turns the retry into a new operation.
 - **Identity:** `mine = (await art.personId(row.cells['Created by'])) === art.me.id`. Cache
   the results, and use `members()` for names and avatars. Render names with `textContent`.
   Use `me.id` only as a namespace key in `artifact.state`. It is not proof of who wrote a value.
@@ -370,21 +381,41 @@ What's safe:
    few rows, so you can see the empty, loading and error states and click every control:
 
    ```js
-   const rows = [], calls = [];
+   const rows = [], calls = [], done = new Map();
+   // Set one before a tap: that write or create IS saved, but answers "unknown".
+   const fail = {token: false, bare: false};
+   const answer = (opt, apply) => {
+     if (opt && opt.retry) return done.get(opt.retry) || {ok: false, reason: 'retry token not known'};
+     const r = apply(), t = 't' + (done.size + 1);
+     if (fail.token) { fail.token = false; done.set(t, r); return {ok: false, unknown: true, reason: 'outcome unknown', retry: t}; }
+     if (fail.bare) { fail.bare = false; return {ok: false, unknown: true, reason: 'outcome unknown'}; }
+     return r;
+   };
    window.artifact = { ready: Promise.resolve(), me: {id: 'u1', name: 'Test', kind: 'human'},
      app: {id: 'a1', name: 'Test', database: 'd1'},
      members: async () => [{id: 'u1', name: 'Test', avatar: null, kind: 'human'}],
      personId: async (c) => (c && c[0] === '@test:x' ? 'u1' : null),
      db: { list: async () => [{id: 'd1', name: 'Signups — Entries'}],
-       read: async () => ({id: 'd1', name: 'Signups — Entries', rows,
+       read: async () => ({id: 'd1', name: 'Signups — Entries', rows: rows.map((r) => ({...r})),
          props: [{id: 'name', name: 'Name', type: 'title'}]}),
-       write: async (...a) => (calls.push(a), {ok: true}),
-       createRow: async (d, c) => (calls.push([d, c]), {ok: true, rowId: 'r' + calls.length}),
+       write: async (d, row, prop, value, opt) => (calls.push([d, row, prop, value]), answer(opt, () => {
+         const r = rows.find((x) => x.id === row);
+         if (r) r.cells[prop] = value;
+         return {ok: true};
+       })),
+       createRow: async (d, c, opt) => (calls.push([d, c]), answer(opt, () => {
+         rows.push({id: 'r' + (rows.length + 1), cells: {...c, 'Created by': ['@test:x']}});
+         return {ok: true, rowId: 'r' + rows.length};
+       })),
        onChange: () => () => {} } };
    ```
 
    Also run once with `write` answering `{ok: false, reason: "waiting for the viewer’s answer"}`
-   and once with no `window.artifact`.
+   and once with no `window.artifact`. Then, from no rows, run each control that creates a row
+   twice more: once with `fail.token = true` and once with `fail.bare = true`. The fake saved the
+   row both times, and a `{retry}` call is applied once (it answers the first result), so the page
+   passes only if `rows.length === 1` at the end and the control is not offered again. A page
+   that re-enables the button after `fail.bare`, so that a second tap makes two rows, fails.
 3. **Exercise each control's data path for real.** For each kind of write the page makes, make
    the same write with `databases.mutate` (the same columns and values the page sends), then
    `databases.query` it back. Delete only the test rows you added.
@@ -427,14 +458,30 @@ Request: "Build a Commons app: sign-ups for Saturday's cleanup, morning or after
    ```js
    const going = (snap, slot) => snap.rows.filter((r) => r.cells.Slot === slot && r.cells.State === 'Going');
    const titleProp = snap.props.find((p) => p.type === 'title').name;  // read, never assumed
+   const mine = async (snap, slot) => {
+     for (const r of going(snap, slot)) if (await art.personId(r.cells['Created by']) === art.me.id) return r;
+   };
    signUp.onclick = async () => {
      signUp.disabled = true;
-     const r = await save(() => db.createRow(id, {[titleProp]: art.me.name, Slot: slot, State: 'Going'}));
+     const r = await save((opt) => db.createRow(id, {[titleProp]: art.me.name, Slot: slot, State: 'Going'}, opt));
+     if (!r.ok && r.unknown) {
+       // It may have been saved. Read, and offer the button again only if my row is not there.
+       try {
+         const now = await db.read(id);
+         render(now);
+         if (await mine(now, slot)) return;
+       } catch (e) {
+         return show('error', 'Your sign-up may have been saved. Reload to check before trying again.');
+       }
+     }
      signUp.disabled = false;
      if (!r.ok) show('error', r.reason);
    };
-   cancel.onclick = () => save(() => db.write(id, row.id, 'State', 'Cancelled'));
+   cancel.onclick = () => save((opt) => db.write(id, row.id, 'State', 'Cancelled', opt));
    ```
+
+   After an unknown outcome the button stays disabled until the read answers: pressing it again
+   first is how a second row gets added.
 
    CSS: `.slots {display: grid; gap: 12px}`, with `@media (min-width: 640px) {.slots
    {grid-template-columns: 1fr 1fr}}`, `button {min-height: 44px}`, and the palette's custom
@@ -447,6 +494,7 @@ Request: "Build a Commons app: sign-ups for Saturday's cleanup, morning or after
    - `pages.read` returns the page's hash;
    - headless at 390px, light and dark, the empty state reads "No one yet: tap a slot", and
      both buttons write the expected `createRow` and `write` calls;
+   - with `fail.token`, and again with `fail.bare`, one tap on "Sign me up" leaves one row;
    - `databases.mutate` op `add` `{<title>: "Test", Slot: "Morning", State: "Going"}`, then `query`
      shows it, then op `delete` removes it.
 
