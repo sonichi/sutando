@@ -147,6 +147,40 @@ class Views(unittest.IsolatedAsyncioTestCase):
         Path(stop).touch()
         await self.relay.until(lambda: b"the-last-line" in self.relay.output[A])
 
+    def drawn(self, output, cols, rows):
+        """The screen those bytes leave in a second terminal of that size, as rows of text."""
+        Path(self.dir, "output").write_bytes(output)
+        self.tmux("kill-session", "-t", "=viewer")
+        self.tmux("new-session", "-d", "-s", "viewer", "-x", str(cols), "-y", str(rows), "exec cat")
+        self.tmux("set-option", "-t", "=viewer:", "status", "off")
+        self.tmux("resize-window", "-t", "=viewer:", "-x", str(cols), "-y", str(rows))
+        self.tmux("respawn-pane", "-k", "-t", "=viewer:", f"stty -echo; cat {self.dir}/output; exec cat")
+        for _ in range(20):
+            yield self.tmux("capture-pane", "-p", "-t", "=viewer:").splitlines()
+
+    async def test_the_viewer_ends_on_the_terminals_own_screen_after_a_burst_and_a_resize(self):
+        self.relay.ask("open")
+        await self.relay.until(lambda: b"hello-view" in self.relay.output.get(A, b""))
+        stop = os.path.join(self.dir, "stop")
+        self.tmux("respawn-pane", "-k", "-t", "=agent:",
+                  f"while [ ! -e {stop} ]; do seq 1 2000; done; seq 70001 70040; echo the-last-line; exec cat")
+        await self.relay.until(lambda: b"1999" in self.relay.output[A])
+        with unittest.mock.patch.object(tv, "SIZE_S", 0.05):
+            self.tmux("resize-window", "-t", "=agent:", "-x", "70", "-y", "15")
+            await self.relay.until(lambda: self.relay.kinds().count("size") == 2)
+        Path(stop).touch()
+        await self.relay.until(lambda: b"the-last-line" in self.relay.output[A])
+        await asyncio.sleep(10 * tv.PACE_S)
+        screen = self.tmux("capture-pane", "-p", "-t", "=agent:").splitlines()
+        self.assertIn("the-last-line", screen)
+        cols, rows = self.session.client_size()
+        seen = []
+        for seen in self.drawn(self.relay.output[A], cols, rows):
+            if seen[:len(screen)] == screen:
+                break
+            await asyncio.sleep(0.1)
+        self.assertEqual(seen[:len(screen)], screen)
+
     async def test_close_ends_only_that_view(self):
         self.relay.ask("open")
         self.relay.ask("open", B)
