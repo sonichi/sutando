@@ -2129,9 +2129,10 @@ const afterFirstWrite = (calls) => (calls.some((c) => c[0] === 'createRow' || c[
   const r = await run('research-desk', { bridge: b });
   r.byId.get('list').children[0].buttons().find((x) => x.textContent === 'Accept').click();
   await settle(40);
-  // The Reviews row lands, as it does in a real room: until then both verdicts stay off.
+  // The Reviews row lands, as it does in a real room: until then both verdicts stay off. It
+  // carries the id createRow answered (this fake's first call answers 'r1'), which is what opens them.
   b.fire('d2', { id: 'd2', name: 'Research Desk — Reviews', props: REVIEW_PROPS,
-    rows: [{ id: 'v1', cells: { Review: 'Claim T', Finding: 'r1', Verdict: 'Accepted', 'Created by': ['@me:x'] } }] });
+    rows: [{ id: 'r1', cells: { Review: 'Claim T', Finding: 'r1', Verdict: 'Accepted', 'Created by': ['@me:x'] } }] });
   await settle(30);
   r.byId.get('list').children[0].buttons().find((x) => x.textContent === 'Reject').click();
   await settle(40);
