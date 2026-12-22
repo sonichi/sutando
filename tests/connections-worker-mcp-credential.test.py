@@ -18,6 +18,7 @@ isolate_os_environ(SUTANDO_SUPPRESS_CCD_FALLBACK_BANNER="1")
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import threading
@@ -400,7 +401,10 @@ class TheLaunchers(Base):
         core = [p for p in (ROOT / "src" / "agent").rglob("*") if p.is_file() and p.suffix in (".sh", ".py", ".ts")]
         self.assertTrue(core)
         for p in core:
-            self.assertNotIn(C.MCP_WORKER_CREDENTIAL_ENV, p.read_text(errors="ignore"), p)
+            # The core launcher may name it only in the list of worker variables it clears.
+            text = re.sub(r"^SUTANDO_WORKER_ROUTING_VARS=\(.*?^\)$", "", p.read_text(errors="ignore"),
+                          flags=re.M | re.S)
+            self.assertNotIn(C.MCP_WORKER_CREDENTIAL_ENV, text, p)
 
 
 if __name__ == "__main__":
