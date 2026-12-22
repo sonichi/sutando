@@ -500,7 +500,8 @@ limit state: `health.quota` (`quota_status.v1`) is the heartbeat's one source of
 CLI's signed-in account; the core's start script injects that reader. A standalone Sparrow bridge serving a
 claude-local agent reads the agent's own instead (`packages/ag2-sparrow/ag2_sparrow/claude_local_profile.py`): its
 session's model, and the plan and `identity` of its Claude folder, or the model alone when the session runs through
-the credential proxy or on an API key; a bridge serving any other adapter sends none. A
+the credential proxy or on an API key. A bridge serving a local Codex or Antigravity agent sends what that
+connector reported (below); any other adapter's sends none. A
 pool worker's own lane sends its worker's block for the worker's own agent (`read_worker`): the
 model and folder its current run was launched on (the seat's launch record, which the pool writes
 at each start), no switch options, and the plan and `identity` of that folder while it is still
@@ -530,7 +531,7 @@ hex digits of the signed-in account's digest, never a name or address. Between b
 re-read every 15 seconds and a change other than `reported_at` sends the beat at once. It never
 exceeds 8192 bytes and is omitted when it cannot be built. A broker that answers `400` or `422` to
 a beat gets the same beat again at once with one optional part fewer, in this order, and beats
-without that part for the next hour: `health.quota`'s `weekly_scoped` lanes (the rest of the quota
+without that part for the next hour: `quota_status` (below), then `health.quota`'s `weekly_scoped` lanes (the rest of the quota
 block stays), then the profile, and only if that beat is refused too `health.recovery` and
 `health.quota`. After the hour the part is sent again.
 
@@ -542,6 +543,28 @@ block and no capability. With the skill's `QUOTA_SCOPED_WEEKLY_PUBLISH` on (the 
 `weekly_scoped`, a list of the account's model-scoped weekly limits read from Claude Code's `/usage`
 report (`{"model", "used_pct", "resets_at"}`, most used first; absent when none is current); example in
 `contracts/quota_status.v1/heartbeat-scoped.json`.
+
+`quota_status` (`quota_status.v2`, top level, `contracts/quota_status.v2/`) is any provider's usage and
+sign-in state, beside `health.quota` and never in its place: `provider`, `status` (`ok`, `not_logged_in`,
+`token_expired`), `checked_at`, and `windows`, each a `label`, `used_pct` and `resets_at`. An empty `windows` means the
+usage is not known. A broker that does not know it ignores it. A Sutando core sends none.
+
+A local Codex or Antigravity connector writes what it learns of its own runtime to `runtime-report.json` (0600)
+in its bridge's state dir (`packages/ag2-sparrow/ag2_sparrow/runtime_report.py`), and the bridge only reads that
+file. Nothing here starts a sign-in or a turn, and no token or key is in it.
+
+| | Codex | Antigravity |
+| --- | --- | --- |
+| Model | the one the last completed turn ran on; before any, the one the agent is set to | the one the last turn ran on, when agy names its models |
+| Plan | the server's `planType`, when it is a known name | never: agy does not say |
+| `identity` | `account/read`'s email, once the provider has answered on that sign-in | the email in agy's own log for the process that answered the turn |
+| `windows` | `account/rateLimits/read` at start and after a sign-in change, and the updates turns bring | the desktop app's reading, asked for after an owner's or collaborator's turn, at most every 5 minutes |
+| `not_logged_in` | the server names no account | a turn ended on agy's own "not signed in" |
+| `token_expired` | the login was refused even by a restarted server | never: agy renews its sign-in when it next runs |
+
+On an API key neither names an account or a window. After a change of account the old one's usage is dropped.
+Usage learned more than 24 hours ago is not sent. The Antigravity usage needs the desktop app running on that
+computer; without it the windows stay empty.
 
 ### Task lifecycle *(opt-in: `REMOTE_TASK_LIFECYCLE_V2=1`)*
 

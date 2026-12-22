@@ -1,0 +1,19 @@
+{
+  "client": "sutando-gateway-client",
+  "protocol_version": 1,
+  "provider": "remote-gateway",
+  "tier": "owner",
+  "inflight": 0,
+  "capabilities": [
+    "task-ack",
+    "heartbeat",
+    "quota_status.v2"
+  ],
+  "quota_status": {
+    "v": 2,
+    "provider": "antigravity",
+    "status": "not_logged_in",
+    "checked_at": 1789999990,
+    "windows": []
+  }
+}

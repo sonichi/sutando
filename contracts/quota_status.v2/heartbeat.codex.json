@@ -1,0 +1,48 @@
+{
+  "client": "sutando-gateway-client",
+  "protocol_version": 1,
+  "provider": "remote-gateway",
+  "tier": "owner",
+  "inflight": 0,
+  "capabilities": [
+    "task-ack",
+    "heartbeat",
+    "runtime_profile.v1",
+    "quota_status.v2"
+  ],
+  "runtime_profile": {
+    "v": 1,
+    "reported_at": 1789999990,
+    "model": {
+      "id": "gpt-5.5",
+      "display_name": "GPT-5.5",
+      "runtime": "codex"
+    },
+    "switch_options": [],
+    "plan": {
+      "name": "ChatGPT Pro"
+    },
+    "identity": {
+      "email": "owner@example.com"
+    },
+    "workers": []
+  },
+  "quota_status": {
+    "v": 2,
+    "provider": "codex",
+    "status": "ok",
+    "checked_at": 1789999990,
+    "windows": [
+      {
+        "label": "5-hour",
+        "used_pct": 100.0,
+        "resets_at": 1790010000
+      },
+      {
+        "label": "7-day",
+        "used_pct": 63.0,
+        "resets_at": 1790400000
+      }
+    ]
+  }
+}

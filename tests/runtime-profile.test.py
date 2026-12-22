@@ -46,7 +46,7 @@ CONTRACT_HASHES = {
     "response.claude.json": "97838535dbcf8ed3a9ff18cccfcda37c038e8b3dc67635661890c919f4af3060",
     "response.codex.json": "8142afabcc390e42dfd8b931f8550281d8ec830ada2f638e1d1893e38ef78866",
     "response.limited.json": "57cc952524e593d832a958825f37f09d8151843fbfef7d58b0df874083d15f60",
-    "schema.json": "09c70a511085c8ea41ccb1dc79de53b6249c42f933e34881bd015d954dbecb02",
+    "schema.json": "f3f8835ccb32e525c3fc6ffefbaf67fdcdf659f044bd650f9d16ac0cb30af102",
 }
 PICKER = (REPO / "tests" / "fixtures" / "pane-claude-model-picker.txt").read_text()
 DIGEST = "3f9a2b" + "0" * 10  # core_limit_hold.account_fingerprint's shape: 16 hex

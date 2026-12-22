@@ -336,6 +336,7 @@ from .result_markers import has_skip_action
 from .result_markers import neutralize_markers
 from . import undelivered_quarantine
 from . import claude_local_profile
+from . import runtime_report
 from . import deleted_binding
 from . import result_labels
 from .proactive_routing import (PROACTIVE_OUTBOX_DIRNAME, about_task, about_task_ts, proactive_filename,
@@ -5180,7 +5181,7 @@ def _with_recovery(health: "dict | None") -> "dict | None":
 
 
 # The agent's runtime profile (runtime_profile.v1). An injected reader always wins (None too); else a bridge
-# serving a claude-local job's root reads that agent's own (claude_local_profile), any other sends none.
+# serving a claude-local job's root reads that agent's own (claude_local_profile), any other its connector's report.
 def _runtime_profile_reader(scope: dict):
     """The injected reader when the start script defined one (None included), else the claude-local one."""
     if "_SUTANDO_RUNTIME_PROFILE_READER" in scope:
@@ -5188,7 +5189,13 @@ def _runtime_profile_reader(scope: dict):
     return claude_local_profile.Reader(lambda: TASKS_DIR)
 
 
+def _runtime_report_reader(scope: dict):
+    """The reader of what the connector it serves reports (runtime_report); None beside an injected core reader."""
+    return None if "_SUTANDO_RUNTIME_PROFILE_READER" in scope else runtime_report.Reader(lambda: _STATE)
+
+
 _RUNTIME_PROFILE_READER = _runtime_profile_reader(globals())
+_RUNTIME_REPORT_READER = _runtime_report_reader(globals())
 RUNTIME_PROFILE_CAPABILITY = "runtime_profile.v1"
 RUNTIME_PROFILE_MAX_BYTES = 8192
 # Between beats the profile is re-read this often; a change sends the beat early.
@@ -5204,6 +5211,8 @@ def _runtime_profile() -> "dict | None":
         return None
     try:
         block = _RUNTIME_PROFILE_READER()
+        if block is None and _RUNTIME_REPORT_READER is not None:
+            block = _RUNTIME_REPORT_READER.profile()
         if isinstance(block, dict) and len(json.dumps(block)) <= RUNTIME_PROFILE_MAX_BYTES:
             return block
     except Exception:  # noqa: BLE001 -- the profile is advisory; the beat goes out without it
@@ -5241,16 +5250,37 @@ def _quota_status() -> "dict | None":
     return None
 
 
-def _profile_key(profile: "dict | None") -> "str | None":
-    return None if profile is None else json.dumps({k: v for k, v in profile.items() if k != "reported_at"},
-                                                   sort_keys=True)
+# Any provider's usage and sign-in state (quota_status.v2), a top-level block beside health.quota's v1, read from
+# the connector's report. A broker that does not know the block ignores it; one that refuses it gets beats without.
+QUOTA_V2_CAPABILITY, QUOTA_V2_FIELD = runtime_report.QUOTA_CAPABILITY, runtime_report.QUOTA_FIELD
+QUOTA_V2_MAX_BYTES = 8192
+_quota_v2_refused_until = 0.0
+
+
+def _quota_v2() -> "dict | None":
+    """The connector's quota_status.v2 block when it has one and it fits the bound, else None. Never raises."""
+    if _RUNTIME_REPORT_READER is None or time.time() < _quota_v2_refused_until:
+        return None
+    try:
+        block = _RUNTIME_REPORT_READER.quota()
+        return block if isinstance(block, dict) and len(json.dumps(block)) <= QUOTA_V2_MAX_BYTES else None
+    except Exception:  # noqa: BLE001 -- the block is advisory; the beat goes out without it
+        return None
+
+
+def _profile_key(profile: "dict | None", quota: "dict | None" = None) -> "str | None":
+    """What a change of sends the beat early: both blocks without the times they were read."""
+    if profile is None and quota is None:
+        return None
+    return json.dumps([{k: v for k, v in (block or {}).items() if k not in ("reported_at", "checked_at")}
+                       for block in (profile, quota)], sort_keys=True)
 
 
 def _send_heartbeat(payload: dict, base: "dict | None") -> tuple:
-    """POST the beat; a 400/422 drops the quota block's scoped lanes first, then the profile,
-    then the recovery and quota blocks."""
+    """POST the beat; a 400/422 drops the quota_status.v2 block first, then the v1 quota block's
+    scoped lanes, then the profile, then the recovery and quota blocks."""
     global _core_recovery_refused_until, _runtime_profile_refused_until, _quota_status_refused_until
-    global _quota_scoped_refused_until
+    global _quota_scoped_refused_until, _quota_v2_refused_until
     while True:
         try:
             return _req("POST", "/v1/heartbeat", payload, timeout=10), payload
@@ -5259,7 +5289,12 @@ def _send_heartbeat(payload: dict, base: "dict | None") -> tuple:
             if e.code not in (400, 422):
                 raise
             quota = (payload.get("health") or {}).get("quota")
-            if isinstance(quota, dict) and QUOTA_SCOPED_LANES_KEY in quota:
+            if QUOTA_V2_FIELD in payload:
+                _quota_v2_refused_until = time.time() + CORE_RECOVERY_REFUSED_BACKOFF_S
+                _log(f"heartbeat refused with {QUOTA_V2_CAPABILITY}: HTTP {e.code} — sending without it")
+                payload = {k: v for k, v in payload.items() if k != QUOTA_V2_FIELD}
+                payload["capabilities"] = [c for c in payload["capabilities"] if c != QUOTA_V2_CAPABILITY]
+            elif isinstance(quota, dict) and QUOTA_SCOPED_LANES_KEY in quota:
                 _quota_scoped_refused_until = time.time() + CORE_RECOVERY_REFUSED_BACKOFF_S
                 _log(f"heartbeat refused with the quota block's {QUOTA_SCOPED_LANES_KEY}: HTTP {e.code}"
                      " — sending the block without them")
@@ -5313,8 +5348,8 @@ def _post_heartbeat(inflight: set[str], force: bool = False) -> bool:
     if not due and now - _runtime_profile_checked_at < RUNTIME_PROFILE_CHECK_S:
         return False
     _runtime_profile_checked_at = now
-    profile = _runtime_profile()
-    if not due and _profile_key(profile) == _runtime_profile_sent:
+    profile, quota_v2 = _runtime_profile(), _quota_v2()
+    if not due and _profile_key(profile, quota_v2) == _runtime_profile_sent:
         return False
     _last_heartbeat_at = now
     _last_core_health = health
@@ -5347,9 +5382,12 @@ def _post_heartbeat(inflight: set[str], force: bool = False) -> bool:
         if profile is not None:
             payload["runtime_profile"] = profile
             payload["capabilities"].append(RUNTIME_PROFILE_CAPABILITY)
+        if quota_v2 is not None:
+            payload[QUOTA_V2_FIELD] = quota_v2
+            payload["capabilities"].append(QUOTA_V2_CAPABILITY)
         card_input.sweep(_STATE)        # a card value nobody took goes within its TTL, with or without clicks
         reply, payload = _send_heartbeat(payload, base)
-        _runtime_profile_sent = _profile_key(payload.get("runtime_profile"))
+        _runtime_profile_sent = _profile_key(payload.get("runtime_profile"), payload.get(QUOTA_V2_FIELD))
         _log_recovery_sent(payload)
         _heartbeat_retry_at, _heartbeat_backoff = 0.0, 0.0
         _record_setup_hint(reply)

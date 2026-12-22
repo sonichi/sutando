@@ -1,0 +1,27 @@
+{
+  "quota_status": {
+    "v": 2,
+    "provider": "antigravity",
+    "status": "ok",
+    "checked_at": 1789999990,
+    "windows": [
+      {
+        "label": "Gemini models · 5-hour",
+        "used_pct": 12.0,
+        "resets_at": 1790010000
+      },
+      {
+        "label": "Gemini models · 7-day",
+        "used_pct": 40.0,
+        "resets_at": 1790400000
+      },
+      {
+        "label": "Claude and GPT models · 7-day",
+        "used_pct": 0.0,
+        "resets_at": null
+      }
+    ],
+    "received_at": 1790000000,
+    "stale": false
+  }
+}

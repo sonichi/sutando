@@ -1,0 +1,475 @@
+"""What a Codex or Antigravity connector reports of itself (runtime_report), through the bridge's heartbeat: the
+model, the sign-in and the usage it knows, nothing it does not, and nothing secret. Connectors run against their
+stubs under a throwaway HOME; no real account, Keychain or provider is touched.
+
+Run:
+    python3 packages/ag2-sparrow/tests/test_runtime_report.py
+"""
+import contextlib
+import hashlib
+import io
+import json
+import os
+import sys
+import tempfile
+import time
+import unittest
+import urllib.error
+from pathlib import Path
+from unittest import mock
+
+HERE = Path(__file__).resolve()
+sys.path.insert(0, str(HERE.parent))
+import test_antigravity_adapter as ta  # noqa: E402  (its hermetic env and Work)
+import test_codex_connector as tc  # noqa: E402
+
+_SANDBOX = tempfile.TemporaryDirectory()
+for name in ("STATE", "TASK", "RESULT"):
+    os.environ["AGENT_CONNECT_%s_DIR" % name] = str(Path(_SANDBOX.name) / name.lower())
+os.environ.setdefault("REMOTE_TASK_URL", "https://gw.example/relay")
+os.environ.setdefault("REMOTE_TASK_TOKEN", "dummy-secret")
+os.environ["REMOTE_TASK_PROVIDER"] = "remote-gateway"
+from ag2_sparrow import remote_gateway_bridge as rgb, runtime_report as rr  # noqa: E402
+
+from ag2_sparrow.adapters.antigravity import agy_usage, antigravity_connector as gc, gemini_key as gk  # noqa: E402
+from ag2_sparrow.adapters.codex import codex_connector as cc  # noqa: E402
+
+CONTRACTS = HERE.parents[3] / "contracts"
+V2 = CONTRACTS / "quota_status.v2"
+# The same bytes are pinned by the broker's own copy; change both or neither.
+CONTRACT_HASHES = {
+    "README.md": "7e5357e92ecc0246dd23c800bd3d002444138efffb4be2f1bf5c8625e6101579",
+    "heartbeat.antigravity.json": "06d069c0e3969d34ec99c9e257c550279eaac761b3cd51ccd4d5fa6281204e8e",
+    "heartbeat.codex.json": "c995d4c7cfc7bbcac9e28878e1872ceba28d9a29417c77a99373b468a511bde3",
+    "heartbeat.signed-out.json": "051ff6431a92005743d0a6bbf86536b4a31637789c0d006f18bdb6eaf2c847dd",
+    "response.antigravity.json": "2102b9589452bbd9ffa8deee254326e643486daaa9c6d8251c404381d1ec1c55",
+    "response.codex.json": "9542e792813015e878c4cef38eb755b3b76d887fcf624193be28bde4254d1976",
+    "response.signed-out.json": "fc7dad9c6bacd4c81eb5b0127efe498030f2672e982227ce8d9e7aadbcbac3f6",
+    "schema.json": "5f159a8168dad709decb6547c5072190e7b171a909a57faef462360cd297bcd0",
+}
+AT = 1789999990
+AGENT = "@agy-bot:s.space"
+
+
+def setUpModule():
+    ta.setUpModule()
+
+
+def tearDownModule():
+    ta.tearDownModule()
+
+
+def validate(test, folder, block):
+    """`block` against the contract's schema; without jsonschema a local run skips this check and CI fails."""
+    try:
+        import jsonschema
+    except ImportError:
+        if os.environ.get("CI"):
+            test.fail("jsonschema is not installed in CI: the contract's schema checks would not run")
+        return
+    schema = json.loads((CONTRACTS / folder / "schema.json").read_text(encoding="utf-8"))
+    jsonschema.Draft202012Validator(schema).validate(block)
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+        self.root = self.tmp / "work"
+        self.state = Path(str(self.root) + ".bridge") / "state"       # the agent's own bridge's, as installed
+        for folder in (self.root / "tasks", self.root / "state", self.state):
+            folder.mkdir(parents=True)
+        self.reader = rr.Reader(lambda: self.state, clock=lambda: self.now)
+        self.now = time.time()
+
+    def write(self, **fields):
+        path = self.state / rr.FILE
+        path.write_text(json.dumps({"v": 1, "runtime": "codex", "at": AT, "model": None, "plan": None, "email": None,
+                                    "quota": None, **fields}), encoding="utf-8")
+        path.chmod(0o600)
+        return path
+
+
+class Contract(Base):
+    def test_contract_bytes_are_pinned(self):
+        got = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(V2.iterdir())}
+        self.assertEqual(got, CONTRACT_HASHES)
+
+    def test_a_report_gives_exactly_the_blocks_of_each_fixture(self):
+        self.now = AT + 10
+        for case in ("antigravity", "codex", "signed-out"):
+            want = json.loads((V2 / ("heartbeat.%s.json" % case)).read_text(encoding="utf-8"))
+            q, p = want["quota_status"], want.get("runtime_profile")
+            self.write(runtime=q["provider"], quota={k: q[k] for k in ("status", "checked_at", "windows")},
+                       **({"model": {"id": p["model"]["id"], "name": p["model"]["display_name"]},
+                           "plan": (p["plan"] or {}).get("name"), "email": p["identity"]["email"]} if p else {}))
+            self.assertEqual((self.reader.profile(), self.reader.quota()), (p, q), case)
+            validate(self, "quota_status.v2", q)
+            if p:
+                validate(self, "runtime_profile.v1", p)
+
+
+class Reading(Base):
+    MODEL = {"id": "gpt-5.5", "name": "GPT-5.5"}
+
+    def test_what_is_not_known_is_left_out(self):
+        self.write(model=self.MODEL)
+        block = self.reader.profile()
+        self.assertEqual((block["plan"], "identity" in block, self.reader.quota()), (None, False, None))
+        self.write(email="owner@example.com", plan="ChatGPT Pro")
+        self.assertIsNone(self.reader.profile(), "a profile must name its model")
+
+    def test_an_unusable_window_is_dropped_and_never_a_zero(self):
+        good = {"label": "7-day", "used_pct": 63, "resets_at": None}
+        bad = [None, {}, {"label": "a"}, dict(good, label="b", used_pct=None), dict(good, label="c", used_pct=True),
+               dict(good, label=""), dict(good, label="d", used_pct=float("nan")), dict(good, label="e\nf"),
+               dict(good, label="over", resets_at=self.now - 1)]
+        self.write(quota={"status": "ok", "checked_at": self.now, "windows": bad + [good, good]})
+        self.assertEqual(self.reader.quota()["windows"], [dict(good, used_pct=63.0)])
+        self.write(quota={"status": "ok", "checked_at": self.now, "windows": None})
+        self.assertEqual(self.reader.quota()["windows"], [], "signed in, usage not known")
+
+    def test_old_unknown_or_broken_reports_say_nothing(self):
+        fresh = {"status": "ok", "checked_at": self.now, "windows": []}
+        self.write(quota=dict(fresh, checked_at=self.now - rr.QUOTA_MAX_AGE_S))
+        self.assertIsNone(self.reader.quota())
+        self.write(quota=dict(fresh, status="fine"))
+        self.assertIsNone(self.reader.quota())
+        path = self.write(model=self.MODEL, runtime="Not A Name", quota=fresh)
+        self.assertEqual((self.reader.profile(), self.reader.quota()), (None, None))
+        for text in ("", "[]", "{", "null", json.dumps({"v": 2, "runtime": "codex"})):
+            path.write_text(text, encoding="utf-8")
+            self.assertEqual((self.reader.profile(), self.reader.quota()), (None, None), text)
+        path.unlink()
+        self.assertEqual((self.reader.profile(), self.reader.quota()), (None, None))
+
+    @unittest.skipIf(os.name == "nt", "POSIX modes")
+    def test_a_link_or_a_file_others_can_read_is_not_read(self):
+        path = self.write(model=self.MODEL)
+        self.assertIsNotNone(self.reader.profile())
+        path.chmod(0o644)
+        self.assertIsNone(self.reader.profile())
+        path.chmod(0o600)
+        path.rename(self.tmp / "elsewhere.json")
+        path.symlink_to(self.tmp / "elsewhere.json")
+        self.assertIsNone(self.reader.profile())
+
+    def test_the_writers_file_is_private_and_an_unwritable_one_costs_nothing(self):
+        rr.Report(self.state, "codex").tell_model("gpt-5.5", "GPT-5.5")
+        self.assertEqual((self.state / rr.FILE).stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.reader.profile()["model"]["id"], "gpt-5.5")
+        logged = []
+        rr.Report(self.root / "nowhere", "codex", lambda *a: logged.append(a)).tell_model("gpt-5.5")
+        self.assertEqual((logged, (self.root / "nowhere").exists()), ([], False), "no bridge of its own: no report")
+        with mock.patch.object(os, "replace", side_effect=OSError):
+            rr.Report(self.state, "codex", lambda *a: logged.append(a)).tell_model("gpt-6")
+        self.assertEqual((len(logged), self.reader.profile()["model"]["id"]), (1, "gpt-5.5"))
+
+    def test_the_length_of_a_window_in_words(self):
+        self.assertEqual([rr.span(m) for m in (300, 10080, 1440, 90, 0, -5, None, True, 2.5)],
+                         ["5-hour", "7-day", "1-day", "90-minute", None, None, None, None, None])
+
+
+class Bridge(Base):
+    def setUp(self):
+        super().setUp()
+        for name, value in (("_STATE", self.state), ("_heartbeat_retry_at", 0.0), ("_last_heartbeat_at", 0.0),
+                            ("_last_core_health", None), ("_runtime_profile_refused_until", 0.0),
+                            ("_runtime_profile_checked_at", 0.0), ("_runtime_profile_sent", None),
+                            ("_quota_v2_refused_until", 0.0), ("_HEALTH_COMMAND", None),
+                            ("TASKS_DIR", self.root / "tasks")):
+            p = mock.patch.object(rgb, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def beat(self, refuse=lambda body: 0, force=True):
+        self.sent = []
+
+        def req(method, path, body, timeout=None):
+            self.sent.append(json.loads(json.dumps(body)))
+            if refuse(body):
+                raise urllib.error.HTTPError("u", refuse(body), "bad", {}, io.BytesIO(b""))
+            return {}
+        with mock.patch.object(rgb, "_health_snapshot", return_value=None), mock.patch.object(rgb, "_req", req), \
+                mock.patch.object(rgb, "_log"):
+            return self.sent[-1] if rgb._post_heartbeat(set(), force=force) else None
+
+    def report(self, used=40.0):
+        self.write(model=Reading.MODEL, email="owner@example.com", quota={
+            "status": "ok", "checked_at": time.time(), "windows": [{"label": "7-day", "used_pct": used, "resets_at": None}]})
+
+    def test_the_beat_carries_both_blocks_and_leaves_v1_alone(self):
+        self.report()
+        body = self.beat()
+        self.assertEqual(body["runtime_profile"]["identity"], {"email": "owner@example.com"})
+        self.assertEqual(body["quota_status"]["windows"][0]["used_pct"], 40.0)
+        self.assertLessEqual({"runtime_profile.v1", "quota_status.v2"}, set(body["capabilities"]))
+        self.assertNotIn("quota_status.v1", body["capabilities"])
+        self.assertNotIn("health", body, "no health row is made up to carry it")
+
+    def test_with_no_report_the_beat_is_as_before(self):
+        body = self.beat()
+        self.assertFalse({"runtime_profile", "quota_status"} & set(body))
+        self.assertFalse({"runtime_profile.v1", "quota_status.v2"} & set(body["capabilities"]))
+
+    def test_an_injected_core_reader_reads_no_connector_report(self):
+        self.assertIsNone(rgb._runtime_report_reader({"_SUTANDO_RUNTIME_PROFILE_READER": None}))
+        self.assertIsInstance(rgb._runtime_report_reader({}), rr.Reader)
+        self.report()
+        with mock.patch.object(rgb, "_RUNTIME_REPORT_READER", None):
+            self.assertNotIn("quota_status", self.beat())
+
+    def test_a_broker_that_refuses_v2_gets_the_beat_and_the_profile_without_it(self):
+        self.report()
+        body = self.beat(lambda b: 422 if "quota_status" in b else 0)
+        self.assertEqual((len(self.sent), "quota_status" in body, "runtime_profile" in body), (2, False, True))
+        self.assertNotIn("quota_status.v2", body["capabilities"])
+        self.beat(lambda b: 422 if "quota_status" in b else 0)
+        self.assertEqual(len(self.sent), 1, "held back")
+
+    def test_usage_that_moved_sends_the_beat_early(self):
+        self.report()
+        self.beat()
+        rgb._runtime_profile_checked_at = 0.0
+        self.assertIsNone(self.beat(force=False))
+        self.report(used=41.0)
+        rgb._runtime_profile_checked_at = 0.0
+        self.assertEqual(self.beat(force=False)["quota_status"]["windows"][0]["used_pct"], 41.0)
+
+    def test_a_broken_reader_never_costs_the_beat(self):
+        for boom in (mock.Mock(side_effect=OSError), mock.Mock(return_value={"pad": "x" * 9000})):
+            with mock.patch.object(rgb, "_RUNTIME_REPORT_READER", mock.Mock(profile=boom, quota=boom)):
+                self.assertIsNotNone(self.beat())
+
+
+class CodexReports(Base):
+    """The Codex connector against its stub app-server."""
+
+    def setUp(self):
+        super().setUp()
+        self.home = self.tmp / "codex-home"
+        self.home.mkdir()
+        p = mock.patch.dict(os.environ, {"CODEX_HOME": str(self.home)})
+        p.start()
+        self.addCleanup(p.stop)
+
+    def serve(self, tid="task-1", body="hi", extra=()):
+        tc.write_task(self.root, tid, body)
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(tc.run_connector(self.root, once=1, extra=extra), 0)
+        return self.reader.profile(), self.reader.quota()
+
+    def test_a_signed_in_account_with_usage(self):
+        (self.home / "stub-account").write_text("owner@example.com")
+        (self.home / "stub-limits").write_text("ok")
+        profile, quota = self.serve()
+        self.assertEqual(profile["model"], {"id": "stub-model", "display_name": "stub-model", "runtime": "codex"})
+        self.assertEqual((profile["plan"], profile["identity"]), ({"name": "ChatGPT Pro"}, {"email": "owner@example.com"}))
+        self.assertEqual((quota["provider"], quota["status"]), ("codex", "ok"))
+        self.assertEqual([(w["label"], w["used_pct"]) for w in quota["windows"]], [("5-hour", 10.0)])
+        validate(self, "runtime_profile.v1", profile)
+        validate(self, "quota_status.v2", quota)
+
+    def test_usage_the_server_will_not_say_stays_unknown(self):
+        (self.home / "stub-account").write_text("owner@example.com")
+        _profile, quota = self.serve()
+        self.assertEqual((quota["status"], quota["windows"]), ("ok", []), "the turn proved the sign-in, not the usage")
+
+    def test_nobody_signed_in(self):
+        report = rr.Report(self.state, "codex")
+        report.tell(email="before@example.com", model={"id": "gpt-5.5", "name": "GPT-5.5"})
+        c = self.connector({"account": None, "requiresOpenaiAuth": True})
+        c.report_at_start()
+        self.assertEqual((self.reader.quota()["status"], "identity" in self.reader.profile()), ("not_logged_in", False))
+
+    def test_a_refused_login_reads_expired_and_names_nobody(self):
+        (self.home / "stub-account").write_text("owner@example.com")
+        self.serve()
+        (self.home / "stub-locked").write_text("1")
+        profile, quota = self.serve("task-2")
+        self.assertEqual((quota["status"], quota["windows"], "identity" in profile), ("token_expired", [], False))
+
+    def connector(self, account, limits=None):
+        answers = {"account/read": account, "account/rateLimits/read": limits}
+
+        class Rpc:
+            asked = []
+
+            def request(self, method, params=None, timeout=120):
+                self.asked.append((method, params))
+                if answers.get(method) is None:
+                    raise RuntimeError("unknown method")
+                return answers[method]
+        args = cc.build_parser().parse_args(["--work", str(self.root)])
+        args.state, args.bridge_state = str(self.root / "state"), str(self.state)
+        self.rpc = Rpc()
+        c = cc.Connector(lambda: self.rpc, args)
+        self.answers = answers
+        return c
+
+    ACCOUNT = {"account": {"type": "chatgpt", "email": "owner@example.com", "planType": "plus"}, "requiresOpenaiAuth": True}
+
+    def test_an_update_is_merged_and_another_limit_is_named(self):
+        at = int(self.now) + 3600
+        week = {"usedPercent": 63, "windowDurationMins": 10080, "resetsAt": at}
+        c = self.connector(self.ACCOUNT, {"rateLimits": {}, "rateLimitsByLimitId": {
+            "other": {"limitName": "Other model", "primary": {"usedPercent": 5, "windowDurationMins": 300}},
+            "codex": {"planType": "pro", "primary": {"usedPercent": 20, "windowDurationMins": 300, "resetsAt": at},
+                      "secondary": week}}})
+        c.report_server()
+        self.assertEqual([w["label"] for w in self.reader.quota()["windows"]], ["5-hour", "7-day", "Other model · 5-hour"])
+        c.saw_rate_limits({"rateLimits": {"primary": {"usedPercent": 25, "windowDurationMins": 300}, "secondary": None}}, tell=False)
+        self.assertEqual([w["used_pct"] for w in self.reader.quota()["windows"]], [25.0, 63.0, 5.0])
+        c.report_model("gpt-5.5")
+        self.assertEqual(self.reader.profile()["plan"], {"name": "ChatGPT Pro"}, "the live plan, not the cached one")
+
+    def test_an_account_on_file_is_not_named_until_the_provider_answers(self):
+        c = self.connector(self.ACCOUNT)
+        c.report_model("gpt-5.5")
+        c.report_server()
+        self.assertEqual(("identity" in self.reader.profile(), self.reader.quota()), (False, None))
+        c.report_turn("completed", False)
+        self.assertEqual(self.reader.profile()["identity"], {"email": "owner@example.com"})
+
+    def test_a_new_account_never_shows_the_old_ones_usage(self):
+        c = self.connector(self.ACCOUNT, {"rateLimits": {"primary": {"usedPercent": 90, "windowDurationMins": 300}}})
+        c.report_model("gpt-5.5")
+        c.report_server()
+        self.answers["account/read"] = {"account": {"type": "apiKey"}, "requiresOpenaiAuth": True}
+        c.report_server()
+        c.report_turn("completed", False)
+        self.assertEqual((self.reader.quota()["windows"], "identity" in self.reader.profile()), ([], False))
+
+    def test_reporting_never_signs_in_or_starts_a_turn(self):
+        c = self.connector(self.ACCOUNT, {"rateLimits": {"primary": {"usedPercent": 1, "windowDurationMins": 300}}})
+        c.report_at_start()
+        c.report_server()
+        self.assertEqual({m for m, _p in self.rpc.asked}, {"account/read", "account/rateLimits/read"})
+        self.assertTrue(all(p == {"refreshToken": False} for m, p in self.rpc.asked if m == "account/read"))
+
+
+class AntigravityReports(unittest.TestCase):
+    """The Antigravity connector against its ACP stub; the desktop app's usage answer is written by hand."""
+
+    USAGE = {"provider": "antigravity", "status": "ok", "windows": [
+        {"kind": "model:Gemini models:session_5h", "used_pct": 12, "resets_at": "2099-12-04T00:26:13Z"},
+        {"kind": "model:Gemini models:weekly_7d", "used_pct": 40, "resets_at": None},
+        {"kind": "model:Gemini models:monthly", "used_pct": 1, "resets_at": None}, {"kind": "weekly_7d", "used_pct": 3}]}
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.w = ta.Work(tmp.name)
+        self.state = self.w.root / "state"
+        self.reader = rr.Reader(lambda: Path(str(self.w.root) + ".bridge") / "state")
+        (self.w.home / "models").write_text("")        # this agy names its models
+        for name, fake in (("key_saved", lambda agent_id, **kw: False), ("gemini_api_key_from_app", lambda agent_id="", **kw: "")):
+            p = mock.patch.object(gk, name, fake)
+            p.start()
+            self.addCleanup(p.stop)
+        self.connector = None
+
+    def serve(self, tid, body="STUB:TEXT hi", **kw):
+        self.w.task(tid, body, **kw)
+        args = self.w.args("--agent-id", AGENT)
+        if self.connector is None:
+            self.connector = gc.Connector(args)
+        self.connector.args = args
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.connector.serve()
+        return self.reader.profile(), self.reader.quota()
+
+    def sign_in(self, email):
+        (self.w.home / "account").write_text(email)
+
+    def answer(self, usage):
+        """What the desktop app does with a request: takes it, and leaves the answer beside it."""
+        request = self.state / agy_usage.REQUEST
+        asked = json.loads(request.read_text(encoding="utf-8"))
+        request.unlink()
+        agy_usage._write_private(str(self.state / agy_usage.RESULT), {"v": 1, "nonce": asked["nonce"], "usage": usage})
+        return asked
+
+    def test_a_turn_reports_the_model_and_the_sign_in_then_the_usage_the_app_left(self):
+        self.sign_in("owner@example.com")
+        profile, quota = self.serve("task-1")
+        self.assertEqual(profile["model"], {"id": "gemini-3.8-flash-medium", "display_name": "Gemini 3.8 Flash",
+                                            "runtime": "antigravity"})
+        self.assertEqual((profile["identity"], profile["plan"]), ({"email": "owner@example.com"}, None))
+        self.assertEqual((quota["status"], quota["windows"]), ("ok", []))
+        self.connector.report_usage()
+        self.assertEqual(self.answer(self.USAGE)["agent"], AGENT)
+        self.connector.report_usage()
+        windows = self.reader.quota()["windows"]
+        self.assertEqual([(w["label"], w["used_pct"]) for w in windows],
+                         [("Gemini models · 5-hour", 12.0), ("Gemini models · 7-day", 40.0)])
+        validate(self, "quota_status.v2", self.reader.quota())
+        validate(self, "runtime_profile.v1", self.reader.profile())
+        starts = self.w.methods().count("initialize")
+        self.assertEqual(starts, 1, "the usage read started no agy")
+
+    def test_an_answer_without_numbers_changes_nothing(self):
+        self.sign_in("owner@example.com")
+        self.serve("task-1")
+        for status in ("token_expired", "error", "throttled", "not_logged_in"):
+            self.connector.usage_later.drop()
+            self.connector.usage_later.want()
+            self.connector.report_usage()
+            self.answer({"provider": "antigravity", "status": status, "windows": []})
+            self.connector.report_usage()
+            self.assertEqual((self.reader.quota()["status"], self.reader.quota()["windows"]), ("ok", []), status)
+
+    def test_another_account_never_shows_the_old_ones_usage(self):
+        self.sign_in("owner@example.com")
+        self.serve("task-1")
+        self.connector.report.tell_quota(rr.OK, agy_usage.report_windows(self.USAGE))
+        self.serve("task-2")
+        self.assertEqual(len(self.reader.quota()["windows"]), 2, "the same sign-in keeps its usage")
+        self.connector.report.tell(email="before@example.com")
+        self.assertEqual(self.serve("task-3")[1]["windows"], [])
+
+    def test_a_signed_out_agy(self):
+        (self.w.home / "signed-in").unlink()
+        _profile, quota = self.serve("task-1")
+        self.assertEqual((quota["status"], quota["windows"]), ("not_logged_in", []))
+
+    def test_on_the_api_key_no_account_and_no_usage_are_named(self):
+        self.sign_in("owner@example.com")
+        self.serve("task-1")
+        self.connector.report.tell_quota(rr.OK, agy_usage.report_windows(self.USAGE))
+        self.connector.key_outcome = gk.USED
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.connector.report_turn("completed", "", mock.Mock(live=True, model=""))
+        self.assertEqual((self.reader.quota()["windows"], "identity" in self.reader.profile()), ([], False))
+        self.assertFalse(self.connector.usage_later._wanted)
+
+    def test_a_request_nobody_answers_is_taken_back_and_not_repeated_at_once(self):
+        clock = [100.0]
+        later = agy_usage.Later(self.state, AGENT, clock=lambda: clock[0])
+        later.tick()
+        self.assertFalse((self.state / agy_usage.REQUEST).exists(), "nothing asked before `want`")
+        later.want()
+        later.tick()
+        self.assertTrue((self.state / agy_usage.REQUEST).exists())
+        clock[0] += agy_usage.WAIT_S
+        later.tick()
+        self.assertFalse((self.state / agy_usage.REQUEST).exists())
+        later.want()
+        later.tick()
+        self.assertFalse((self.state / agy_usage.REQUEST).exists(), "not before EVERY_S")
+        clock[0] += later.EVERY_S
+        later.tick()
+        self.assertTrue((self.state / agy_usage.REQUEST).exists())
+
+    def test_the_owners_own_ask_is_never_taken_back(self):
+        later = agy_usage.Later(self.state, AGENT)
+        later.want()
+        later.tick()
+        agy_usage._write_private(str(self.state / agy_usage.REQUEST), {"v": 1, "nonce": "the-owners-ask"})
+        later.drop()
+        self.assertTrue((self.state / agy_usage.REQUEST).exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

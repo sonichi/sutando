@@ -129,10 +129,9 @@ def carries_secret(text) -> bool:
     return carries_key(said) or bool(_SIGN_IN_CODE.search(said)) or bool(_CODE_URL.search(said))
 
 
-def signed_in_as(log_dir, pid) -> str:
+def signed_in_email(log_dir, pid) -> str:
     """The account agy process `pid` authenticated as, from its own log (`acp-server-<time>-<pid>.log`,
-    `applyAuthResult: email=...`), shortened (account_switch.masked); '' when it says none. Only that line
-    is read."""
+    `applyAuthResult: email=...`), in full; '' when it says none. Only that line is read."""
     try:
         names = [n for n in os.listdir(log_dir) if n.startswith("acp-server-") and n.endswith("-%d.log" % int(pid))]
     except (OSError, TypeError, ValueError):
@@ -144,8 +143,13 @@ def signed_in_as(log_dir, pid) -> str:
         except OSError:
             continue
         if found:
-            return account_switch.masked(found[-1])
+            return found[-1]
     return ""
+
+
+def signed_in_as(log_dir, pid) -> str:
+    """signed_in_email, shortened for the chat (account_switch.masked)."""
+    return account_switch.masked(signed_in_email(log_dir, pid))
 
 
 def agy_log_dir(env) -> str:

@@ -65,7 +65,7 @@
       "properties": {
         "id": {"$ref": "#/$defs/model_id"},
         "display_name": {"$ref": "#/$defs/label"},
-        "runtime": {"enum": ["claude", "codex"]}
+        "runtime": {"enum": ["claude", "codex", "antigravity"]}
       }
     },
     "switch_options": {

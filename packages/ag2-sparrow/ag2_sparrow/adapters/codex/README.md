@@ -319,3 +319,11 @@ Both render the shared `ag2_sparrow.task_io.NON_OWNER_NOTE`.
 Tests: `python3 packages/ag2-sparrow/tests/test_codex_connector.py` (runs the connector
 against `stub_app_server.py`; no network, no `codex`). Under the repository coverage gate it
 runs through `tests/ag2-sparrow-codex-connector.test.py`.
+
+## What the heartbeat reports
+
+The connector writes the model the last turn ran on, the plan and signed-in address the server names, and the usage
+windows to `runtime-report.json` (0600) in the bridge's state dir; the bridge puts them on its heartbeat
+(`runtime_profile`, `quota_status`) for the agent's Account tab, which the owner alone can read. An address is named
+only once the provider has answered on that sign-in, and a refused login is reported as `token_expired`. See
+`docs/remote-gateway-protocol.md`.

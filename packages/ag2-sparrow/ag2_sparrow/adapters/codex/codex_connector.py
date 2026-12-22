@@ -34,7 +34,7 @@ import time
 import uuid
 
 from ... import (account_request, account_switch, card_desk, connector_cards, desktop_accounts, held_start, live_view,
-                 mcp_auth, mcp_stdio, model_switch, quota_notice, signin_watch)
+                 mcp_auth, mcp_stdio, model_switch, quota_notice, runtime_report, signin_watch)
 from ...acp_host import quoted
 from ...bounded_file_read import read_regular
 from ...collaborator_turn import TIER_BLOCK_END, TIER_BLOCK_HEADER, TIER_REWRITES, stage_own_attachments, with_staged_paths
@@ -296,6 +296,29 @@ SHARED_THREAD = "thread"     # under state/: the one shared thread's id (0600), 
 RESUME_MARKER = "resume-thread-taken"   # under state/: the --resume-thread id already carried over
 OWNER_THREAD = "owner-thread"   # under state/: the owner-only conversation (0600) only the owner's DM turns resume
 LEGACY_OWNER_ONLY = "owner-only"   # third line of an earlier version's state/threads/<key> file
+
+
+# The plan names a report may carry, by the server's own planType; one not here is not reported.
+PLANS = {"free": "ChatGPT Free", "go": "ChatGPT Go", "plus": "ChatGPT Plus", "pro": "ChatGPT Pro",
+         "team": "ChatGPT Team", "business": "ChatGPT Business", "enterprise": "ChatGPT Enterprise",
+         "edu": "ChatGPT Edu"}
+MAIN_LIMIT = "codex"        # the limitId of ordinary Codex usage; a snapshot that names none is this one
+
+
+def limit_windows(limits: dict) -> list:
+    """The report's windows from the kept snapshots (limit id -> snapshot), ordinary usage first; another limit's
+    windows are led by its own name. A window with no length says which of the two it is."""
+    out = []
+    for lid in sorted(limits, key=lambda i: (i != MAIN_LIMIT, i)):
+        snap = limits[lid]
+        lead = "" if lid == MAIN_LIMIT else "%s \u00b7 " % (snap.get("limitName") or lid)
+        for key in ("primary", "secondary"):
+            w = snap.get(key)
+            row = runtime_report.window(lead + (runtime_report.span(w.get("windowDurationMins")) or key + " limit"),
+                                        w.get("usedPercent"), w.get("resetsAt")) if isinstance(w, dict) else None
+            if row:
+                out.append(row)
+    return out
 
 
 def log(*a):
@@ -560,6 +583,17 @@ class Connector:
         self.card_retry_at = {}   # task id -> when a card line that could not be written is tried again
         self._models = self._accounts = self._quota = None
         self.rate_limits = {}
+        # What this agent's heartbeat says of its runtime; a connector under test has no state dir.
+        self.report = runtime_report.Report(getattr(args, "bridge_state", None), "codex", log) if state else None
+        # The model each thread runs on (its id -> the server's word), and the serving server's account/read.
+        self.thread_models, self.who = {}, {}
+
+        # Usage snapshots by limit id, and whether the provider has answered on this sign-in.
+        self.limits, self.signin_works = {}, False
+
+        # The server changed: its account and usage are read between turns.
+        self.report_due = False
+
         # The current turn's error when it said the account is out of usage, or its login no longer works.
         self.turn_limit = self.turn_unauth = None
         self.turn_worked = False
@@ -732,6 +766,7 @@ class Connector:
         if not isinstance(snap, dict):
             return ""
         self.rate_limits = snap
+        self.keep_limits([snap])
         return self.quota_hit() if tell and limit_reset(snap) is not None else ""
 
     def quota_hit(self, error=None, task: str = "", task_text: str = "") -> str:
@@ -772,10 +807,104 @@ class Connector:
     def usage_now(self) -> "dict | None":
         """The account's usage as the server reads it now (usage_state); None when it cannot be read."""
         try:
-            return usage_state(self.rpc.request("account/rateLimits/read", {}, timeout=USAGE_READ_S))
+            answer = self.rpc.request("account/rateLimits/read", {}, timeout=USAGE_READ_S)
+            self.saw_usage(answer)
+            return usage_state(answer)
         except Exception as e:  # noqa: BLE001 - advisory: the card asked for is shown as before
             log("usage not read:", "%s: %s" % (type(e).__name__, str(e)[:120]))
             return None
+
+    # ── the report its heartbeat carries (runtime_report): nothing here starts a sign-in or a turn ──
+    def keep_limits(self, snaps) -> None:
+        """Merge usage snapshots into the kept ones: an update is sparse, so what it leaves out stays."""
+        for snap in snaps:
+            held = self.limits.setdefault(str(snap.get("limitId") or MAIN_LIMIT), {})
+            held.update({k: v for k, v in snap.items() if v is not None})
+        self.signin_works = True
+        self.tell_signin()
+
+    def saw_usage(self, answer) -> None:
+        """An `account/rateLimits/read` answer: the whole picture, in place of what was kept."""
+        by_id = answer.get("rateLimitsByLimitId") if isinstance(answer, dict) else None
+        snaps = [dict(s, limitId=i) for i, s in by_id.items() if isinstance(s, dict)] if isinstance(by_id, dict) else []
+        if not snaps and isinstance(answer, dict) and isinstance(answer.get("rateLimits"), dict):
+            snaps = [answer["rateLimits"]]
+        if snaps:
+            self.limits = {}
+            self.keep_limits(snaps)
+
+    def tell_signin(self) -> None:
+        """Report the account and its usage, once the provider has answered on that sign-in: an account the server
+        only has on file may be one it no longer accepts. An API key names no account and has no windows."""
+        if not self.report or not self.signin_works:
+            return
+        try:
+            chatgpt = self.who.get("type") == "chatgpt"
+            plan = (self.limits.get(MAIN_LIMIT) or {}).get("planType") or self.who.get("planType")
+            self.report.tell(email=self.who.get("email") if chatgpt else None,
+                             plan=PLANS.get(str(plan)) if chatgpt else None)
+            self.report.tell_quota(runtime_report.OK, limit_windows(self.limits))
+        except Exception as e:  # noqa: BLE001 - advisory: it never stops task service
+            log("runtime report not told:", type(e).__name__)
+
+    def report_account(self) -> None:
+        """Ask the serving server, once, which account it is on. A new account's usage is never the old one's."""
+        self.report_due = False
+        if not self.report:
+            return
+        try:
+            said = self.rpc.request("account/read", {"refreshToken": False}, timeout=USAGE_READ_S) or {}
+        except Exception as e:  # noqa: BLE001 - advisory: the account stays unreported
+            log("account not read for the report:", type(e).__name__)
+            return
+        acct = said.get("account") if isinstance(said, dict) else None
+        acct = acct if isinstance(acct, dict) else {}
+        if [acct.get(k) for k in ("type", "email")] != [self.who.get(k) for k in ("type", "email")]:
+            self.new_signin()
+            self.report_due = False
+        self.who = acct
+        if not self.who and isinstance(said, dict) and said.get("requiresOpenaiAuth"):
+            self.report.tell(email=None, plan=None)
+            self.report.tell_quota(runtime_report.NOT_LOGGED_IN)
+
+    def report_server(self) -> None:
+        """Between turns, after the server changed: its account, then that account's usage."""
+        self.report_account()
+        if self.who.get("type") == "chatgpt":
+            self.usage_now()
+
+    def new_signin(self) -> None:
+        """A server on another sign-in: nothing kept from the one before describes it."""
+        self.who, self.limits, self.signin_works, self.report_due = {}, {}, False, True
+
+    def report_turn(self, status, signed_out) -> None:
+        """What a finished turn showed: the model it ran on and a sign-in that works, or one that was refused."""
+        if not self.report:
+            return
+        if signed_out:
+            self.new_signin()
+            self.report_due = False
+            self.report.tell(email=None, plan=None)
+            self.report.tell_quota(runtime_report.TOKEN_EXPIRED)
+        elif status == "completed":
+            self.report_model(self.rerouted or self.turn_ran_on or self.thread_models.get(self.last_thread))
+            self.signin_works = True
+            self.tell_signin()
+
+    def report_model(self, mid) -> None:
+        try:
+            names = {m["id"]: m["name"] for m in self.models.offered(self.models.state())}
+            self.report.tell_model(mid, names.get(mid) or re.sub(r"^gpt-", "GPT-", str(mid or "")))
+        except Exception as e:  # noqa: BLE001 - advisory: it never stops task service
+            log("runtime report not told:", type(e).__name__)
+
+    def report_at_start(self) -> None:
+        """The sign-in may have changed while nothing ran, so the last run's is dropped and read again; the model
+        stays, or is the one this agent is set to before any turn has run."""
+        self.report.tell(email=None, plan=None, quota=None)
+        if not self.report.held.get("model"):
+            self.report_model(self.models.state().get("confirmed") or self.args.model)
+        self.report_account()
 
     def usage_at_start(self) -> str:
         """Before the first task: a limit the account is at already is known (and told, once per limit) without
@@ -850,6 +979,7 @@ class Connector:
         note = SHARED_LOGIN if shared_login() else ""
         outcome = self.accounts.finished(params.get("loginId"), bool(params.get("success")), params.get("error") or "",
                                          note=note)
+        self.report_due = True
         if outcome:
             log("account ->", outcome + (" (login shared with the core)" if note else ""))
 
@@ -1085,6 +1215,7 @@ class Connector:
         if confined and active != CONFINED_PROFILE:
             raise Unconfined("thread/start answered with permission profile %r" % (active,))
         self.thread_id = res["thread"]["id"]
+        self.thread_models[self.thread_id] = res.get("model")
         self.bind_launch(tools)
         log("started thread", self.thread_id, caps.workspace, "ephemeral" if ephemeral else "durable")
 
@@ -1130,6 +1261,7 @@ class Connector:
         try:
             res, tools = self.resume_thread(caps, wanted, tools or {})
             self.thread_id = res["thread"]["id"]
+            self.thread_models[self.thread_id] = res.get("model")
             self.bind_launch(tools)
             log("resumed the %s" % what, self.thread_id, *(("with the ag2-space MCP tools",) if tools else ()))
         except (RuntimeError, TimeoutError) as e:
@@ -1228,6 +1360,7 @@ class Connector:
         self.shared_open = self.owner_open = None
         self.launches = {}
         self.thread_id = None
+        self.report_due = True
         self.signin_started, self.signin_account = started
         self.handshake()
 
@@ -1253,6 +1386,7 @@ class Connector:
         self.shared_open = self.owner_open = None
         self.launches = {}
         self.thread_id = None
+        self.new_signin()
         self.signin_started, self.signin_account = started
         try:
             old.close()
@@ -1681,6 +1815,7 @@ class Connector:
         held = {}       # task id -> (since when, its file's name, its tier): waiting for the selected account
         if getattr(self.args, "state", None):
             mcp_stdio.retire_grant(self.args.state)     # one left by a run that died mid-turn grants nothing
+            self.report_at_start()
             self.usage_at_start()       # a restart on an account out of usage: its first ask gets the limit's card
         while not stop_requested():
             try:    # a card's ledger entry, or a sign-in given up, never stops task service
@@ -1716,6 +1851,8 @@ class Connector:
                 if self.args.idle_exit and not held and time.time() - idle_since > self.args.idle_exit:
                     log("idle-exit")
                     return
+                if self.report_due:
+                    self.report_server()
                 try:
                     m = self.rpc.events.get(timeout=self.args.poll)
                     if m is not None:
@@ -1784,6 +1921,7 @@ class Connector:
             signed_out = status != "completed" and self.turn_unauth is not None
             if signed_out or status == "completed":
                 self.note_login_refused(signed_out)
+            self.report_turn(status, signed_out)
             quota = self.quota_hit(limit, task_id, task_text) if limit is not None else (
                 self.quota.cleared() if status == "completed" else "")
             if self.view:

@@ -1,0 +1,167 @@
+"""What a connector knows of its own runtime (the model, the sign-in, the usage), for the heartbeat of the gateway
+bridge that serves it.
+
+The connector and the bridge are separate processes. The connector writes one small private file when it learns
+something, in the bridge's own state dir, where its cards already wait for the bridge (never the agent's state,
+which keeps no full address); the bridge only reads it, so a beat never waits on a runtime or a provider:
+
+    <bridge state dir>/runtime-report.json (0600, written whole then renamed in)
+    {"v": 1, "runtime": "<the runtime's own name>", "at": <epoch s>,
+     "model": {"id", "name"} | null, "plan": str | null, "email": str | null,
+     "quota": {"status": "ok" | "not_logged_in" | "token_expired", "checked_at": <epoch s>,
+               "windows": [{"label", "used_pct", "resets_at": <epoch s> | null}]} | null}
+
+`Reader.profile` makes it the heartbeat's `runtime_profile` (runtime_profile.v1) and `Reader.quota` its
+`quota_status` (quota_status.v2). What a connector does not know is null and is left out: never a guess, never a 0.
+The report holds no token, code or key, and a connector never puts one in. The email is the owner's: the broker
+serves it to the agent's owner alone, as it does every profile's `identity`.
+"""
+from __future__ import annotations
+
+import json
+import math
+import os
+import re
+import time
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+from . import bounded_file_read, claude_signin_rules as rules
+
+VERSION, FILE = 1, "runtime-report.json"
+QUOTA_CAPABILITY, QUOTA_FIELD = "quota_status.v2", "quota_status"
+OK, NOT_LOGGED_IN, TOKEN_EXPIRED = "ok", "not_logged_in", "token_expired"
+STATUSES = (OK, NOT_LOGGED_IN, TOKEN_EXPIRED)
+MAX_WINDOWS, LABEL_MAX = 12, 64
+MAX_BYTES = 64 * 1024
+REFRESH_S = 60.0                    # the same facts told again move the report's time no sooner than this
+QUOTA_MAX_AGE_S = 86400.0           # usage learned longer ago than this is not reported
+_EPOCH_MIN, _EPOCH_MAX = 1_500_000_000, 4_102_444_800
+_RUNTIME = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
+_MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*(?:\[[A-Za-z0-9._-]+\])?")
+_MINUTES = ((1440, "day"), (60, "hour"), (1, "minute"))
+
+
+def _epoch(value: Any) -> Optional[int]:
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and _EPOCH_MIN <= value <= _EPOCH_MAX:
+        return int(value)
+    return None
+
+
+def _label(value: Any) -> Optional[str]:
+    text = value.strip() if isinstance(value, str) else ""
+    return text if 1 <= len(text) <= LABEL_MAX and text.isprintable() else None
+
+
+def span(minutes: Any) -> Optional[str]:
+    """A window's length in words ("5-hour", "7-day"), None for anything but a positive number of minutes."""
+    if isinstance(minutes, bool) or not isinstance(minutes, int) or minutes <= 0:
+        return None
+    size, word = next((s, w) for s, w in _MINUTES if minutes % s == 0)
+    return "%d-%s" % (minutes // size, word)
+
+
+def window(label: Any, used_pct: Any, resets_at: Any) -> Optional[dict]:
+    """One usage window, None when its label or its number is missing or unusable; an unreadable reset is null."""
+    name = _label(label)
+    if name is None or isinstance(used_pct, bool) or not isinstance(used_pct, (int, float)) \
+            or not math.isfinite(used_pct) or used_pct < 0:
+        return None
+    return {"label": name, "used_pct": min(float(used_pct), 100.0), "resets_at": _epoch(resets_at)}
+
+
+class Report:
+    """A connector's own side: `tell` what it learned; the file is written when that changed something or was confirmed again.
+    Never raises, and never fails a turn: with no bridge state dir nothing is written, and a failed write is logged."""
+
+    def __init__(self, bridge_state, runtime: str, log: Callable = lambda *a: None, clock: Callable[[], float] = time.time):
+        self.path, self.runtime, self._log, self._clock = Path(str(bridge_state)) / FILE, runtime, log, clock
+        self.held = {"model": None, "plan": None, "email": None, "quota": None}
+        kept = _load(self.path)
+        if kept.get("runtime") == runtime:
+            self.held.update({k: kept[k] for k in self.held if k in kept})
+        self._at = 0.0
+
+    def tell(self, **changes) -> None:
+        """Keep `changes` (model, plan, email, quota) and write the report when they differ from it, or it is REFRESH_S old."""
+        now = self._clock()
+        if all(self.held.get(k) == v for k, v in changes.items()) and 0 <= now - self._at < REFRESH_S:
+            return
+        self.held.update(changes)
+        if not self.path.parent.is_dir():
+            return
+        try:
+            from .detached_login import write_private       # POSIX only, and the bridge imports this module anywhere
+            write_private(self.path, {"v": VERSION, "runtime": self.runtime, "at": int(now), **self.held})
+            self._at = now
+        except Exception as e:  # noqa: BLE001 - advisory: the turn goes on without it
+            self._log("runtime report not written:", type(e).__name__)
+
+    def tell_model(self, model_id: Any, name: Any = None) -> None:
+        if model_id:
+            self.tell(model={"id": str(model_id), "name": str(name or model_id)})
+
+    def tell_quota(self, status: str, windows=()) -> None:
+        self.tell(quota={"status": status, "checked_at": int(self._clock()), "windows": list(windows)})
+
+
+def _load(path) -> dict:
+    data, _why = bounded_file_read.read_regular_bytes(str(path), MAX_BYTES, follow=False, private=True)
+    try:
+        got = json.loads(data.decode("utf-8")) if data is not None else None
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        got = None
+    return got if isinstance(got, dict) and got.get("v") == VERSION and _RUNTIME.fullmatch(str(got.get("runtime"))) else {}
+
+
+def profile(report: dict) -> Optional[dict]:
+    """The report's runtime_profile.v1 block; None without a usable model, which the block must name."""
+    model, at = report.get("model"), _epoch(report.get("at"))
+    mid = model.get("id") if isinstance(model, dict) else None
+    if at is None or not isinstance(mid, str) or len(mid) > 64 or not _MODEL_ID.fullmatch(mid):
+        return None
+    plan = report.get("plan")
+    block = {"v": 1, "reported_at": at,
+             "model": {"id": mid, "display_name": _label(model.get("name")) or mid, "runtime": report["runtime"]},
+             "switch_options": [], "plan": rules.plan(plan, None), "workers": []}
+    who = rules.identity(report.get("email"), None)
+    return {**block, "identity": who} if who else block
+
+
+def quota(report: dict, now: float) -> Optional[dict]:
+    """The report's quota_status.v2 block; None when it names no known sign-in state, or one learned too long ago.
+    A window that is over is left out, and one that cannot be read is never a 0."""
+    kept = report.get("quota")
+    kept = kept if isinstance(kept, dict) else {}
+    at, status = _epoch(kept.get("checked_at")), kept.get("status")
+    if at is None or now - at >= QUOTA_MAX_AGE_S or status not in STATUSES:
+        return None
+    rows = {}
+    for w in kept.get("windows") if status == OK and isinstance(kept.get("windows"), list) else []:
+        row = window(w.get("label"), w.get("used_pct"), w.get("resets_at")) if isinstance(w, dict) else None
+        if row and (row["resets_at"] is None or row["resets_at"] > now):
+            rows.setdefault(row["label"], row)
+    return {"v": 2, "provider": report["runtime"], "status": status, "checked_at": at,
+            "windows": list(rows.values())[:MAX_WINDOWS]}
+
+
+class Reader:
+    """The bridge's side: the report in its own state dir. Never raises; None when there is none."""
+
+    def __init__(self, bridge_state: Callable[[], Any], clock: Callable[[], float] = time.time):
+        self._state, self._clock = bridge_state, clock
+
+    def _report(self) -> dict:
+        return _load(os.path.join(str(self._state()), FILE))
+
+    def profile(self) -> Optional[dict]:
+        try:
+            return profile(self._report())
+        except Exception:  # noqa: BLE001 -- advisory; the beat goes out without it
+            return None
+
+    def quota(self) -> Optional[dict]:
+        try:
+            return quota(self._report(), self._clock())
+        except Exception:  # noqa: BLE001 -- advisory; the beat goes out without it
+            return None
