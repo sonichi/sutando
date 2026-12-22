@@ -855,9 +855,10 @@ class Connector:
         except Exception as e:  # noqa: BLE001 - advisory: it never stops task service
             log("runtime report not told:", type(e).__name__)
 
-    def report_account(self) -> None:
+    def report_account(self, reported=None) -> None:
         """Ask the serving server, once, which account it is on, and only then report what it said since it started. A
-        new account's usage is never the old one's; the same account keeps what is known of it."""
+        new account's usage is never the old one's; the same account keeps what is known of it. `reported`: the address
+        an earlier run's report names, when there is no account in memory to compare with."""
         unsure, waiting, works = self.report_due, self.unplaced, self.signin_works
         self.report_due = False
         try:
@@ -868,6 +869,7 @@ class Connector:
         acct = said.get("account") if isinstance(said, dict) else None
         acct = acct if isinstance(acct, dict) else {}
         same = bool(acct) and all(acct.get(k) == self.who.get(k) for k in ("type", "email", "workspaceName"))
+        same = same or bool(reported) and acct.get("type") == "chatgpt" and acct.get("email") == reported
         if not same:
             self.forget_memory()
             self.usage_due, works = True, works and unsure      # what an earlier account proved is not this one's
@@ -879,7 +881,7 @@ class Connector:
         elif works:
             self.tell_signin()
         elif not same:
-            self.report.forget_signin()
+            self.report.switched(runtime_report.OK if acct else None)
 
     def report_server(self) -> None:
         """Between turns, after the server or its sign-in changed: its account, then that account's usage."""
@@ -891,11 +893,19 @@ class Connector:
     def forget_memory(self) -> None:
         self.who, self.limits, self.unplaced, self.signin_works = {}, {}, [], False
 
-    def new_signin(self) -> None:
-        """The server is on another sign-in: nothing kept or reported from the one before describes it."""
+    def new_signin(self, status) -> None:
+        """The server is on another sign-in: nothing kept or reported from the one before describes it. `status`: what
+        is known of the new one (runtime_report.Report.switched)."""
         self.forget_memory()
         self.report_due = self.usage_due = True
-        self.report.forget_signin()
+        self.report.switched(status)
+
+    def login_status(self) -> "str | None":
+        """Whether the login file holds a sign-in; None when it cannot be read."""
+        now = self.signin.current()
+        if now is None:
+            return None
+        return runtime_report.OK if now[0] or now[1] else runtime_report.NOT_LOGGED_IN
 
     def unsure_signin(self) -> None:
         """The server may be on another sign-in: what is reported stays, and what it says from now on waits until it
@@ -921,12 +931,11 @@ class Connector:
             log("runtime report not told:", type(e).__name__)
 
     def report_at_start(self) -> None:
-        """The sign-in may have changed while nothing ran, so the last run's is dropped and read again; the model
-        stays, or is the one this agent is set to before any turn has run."""
-        self.report.forget_signin()
+        """The last run's report stays only when the server is still on the account it names; the model stays, or is the
+        one this agent is set to before any turn has run."""
         if not self.report.held.get("model"):
             self.report_model(self.models.state().get("confirmed") or self.args.model)
-        self.report_account()
+        self.report_account(self.report.held.get("email"))
         self.usage_due = False      # usage_at_start asks for it next
 
     def usage_at_start(self) -> str:
@@ -1003,7 +1012,7 @@ class Connector:
         outcome = self.accounts.finished(params.get("loginId"), bool(params.get("success")), params.get("error") or "",
                                          note=note)
         if params.get("success"):
-            self.new_signin()       # what this server says next is about the new account
+            self.new_signin(runtime_report.OK)       # what this server says next is about the new account
         if outcome:
             log("account ->", outcome + (" (login shared with the core)" if note else ""))
 
@@ -1386,7 +1395,10 @@ class Connector:
         self.shared_open = self.owner_open = None
         self.launches = {}
         self.thread_id = None
-        (self.unsure_signin if started[1] == self.signin_account else self.new_signin)()
+        if started[1] == self.signin_account:
+            self.unsure_signin()
+        else:
+            self.new_signin(self.login_status())
         self.usage_due = True
         self.signin_started, self.signin_account = started
         self.handshake()
@@ -1413,7 +1425,7 @@ class Connector:
         self.shared_open = self.owner_open = None
         self.launches = {}
         self.thread_id = None
-        self.new_signin()
+        self.new_signin(self.login_status())
         self.signin_started, self.signin_account = started
         try:
             old.close()

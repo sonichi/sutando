@@ -270,14 +270,26 @@ class AccountSwitch(unittest.TestCase):
             self.addCleanup(p.stop)
 
     def beat(self, state):
-        """(the account a beat names, whether it carries usage windows)."""
+        """(the account a beat names, how much of each window it says is used)."""
+        email, quota = self.sent(state)
+        return email, [w["used_pct"] for w in (quota or {}).get("windows", [])]
+
+    def sent(self, state):
+        """(the account a beat names, its quota_status block)."""
         sent = []
         with mock.patch.object(rgb, "_STATE", state), mock.patch.object(rgb, "TASKS_DIR", state / "no-tasks"), \
                 mock.patch.object(rgb, "_health_snapshot", return_value=None), mock.patch.object(rgb, "_log"), \
                 mock.patch.object(rgb, "_req", lambda m, p, body, timeout=None: sent.append(body) or {}):
             rgb._post_heartbeat(set(), force=True)
         return ((sent[-1].get("runtime_profile") or {}).get("identity") or {}).get("email"), \
-            [w["used_pct"] for w in (sent[-1].get("quota_status") or {}).get("windows", [])]
+            sent[-1].get("quota_status")
+
+    def assert_cleared(self, before, after, status="ok"):
+        """The beat after a switch replaces the old account's usage: an empty list, learned later than it."""
+        self.assertTrue(before["windows"])
+        self.assertEqual((after["status"], after["windows"]), (status, []))
+        self.assertGreater(after["checked_at"], before["checked_at"])
+        validate("quota_status.v2", after)
 
     @contextlib.contextmanager
     def beats(self, state):
@@ -308,11 +320,40 @@ class AccountSwitch(unittest.TestCase):
         case.answer(case.USAGE)
         case.connector.report_usage()
         self.assertEqual(self.beat(state), (self.OLD, [12.0, 40.0]))
+        _email, old = self.sent(state)
         case.sign_in(self.NEW)
         case.connector.host.close()
         with self.beats(state) as seen:
             case.serve("task-2")
         self.assert_never_mixed(seen, [])
+        email, first = self.sent(state)
+        self.assertEqual(email, self.NEW)
+        self.assert_cleared(old, first)
+
+    def test_antigravity_switched_in_the_app_between_turns(self):
+        case = AntigravityReports("test_a_signed_out_agy")
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        state = Path(str(case.w.root) + ".bridge") / "state"
+        moves = ["1.0"]
+        p = mock.patch.object(gc.desktop_accounts, "agy_switch_marker", lambda dirs=None: moves[-1])
+        p.start()
+        self.addCleanup(p.stop)
+        case.sign_in(self.OLD)
+        case.serve("task-1")
+        case.connector.report_usage()
+        case.answer(case.USAGE)
+        case.connector.report_usage()
+        _email, old = self.sent(state)
+        case.connector.app_switch_due = 0.0
+        case.connector.report_switch()
+        self.assertEqual(self.sent(state), (self.OLD, old), "nothing moved")
+        moves.append("2.0")
+        case.connector.app_switch_due = 0.0
+        case.connector.report_switch()
+        email, first = self.sent(state)
+        self.assertIsNone(email)
+        self.assert_cleared(old, first)
 
     def test_codex(self):
         case = CodexReports("test_nobody_signed_in")
@@ -409,13 +450,54 @@ class AccountSwitch(unittest.TestCase):
 
     def test_codex_an_ordinary_switch_drops_the_old_account_at_once(self):
         case, c = self.codex()
+        _email, old = self.sent(case.state)
         case.answers.update({"account/read": self.account(self.NEW), "account/rateLimits/read": None})
+        self.log_in(case, "acc-new")
         c.replace_server()
-        self.assertEqual(self.beat(case.state), (None, []), "before the new account's first answer")
+        email, first = self.sent(case.state)
+        self.assertIsNone(email, "before the new account's first answer")
+        self.assert_cleared(old, first)
         c.report_server()
         self.assertEqual(self.beat(case.state), (None, []), "the provider has not answered on it yet")
         c.report_turn("completed", False)
         self.assertEqual(self.beat(case.state), (self.NEW, []))
+
+    @staticmethod
+    def log_in(case, account):
+        (case.home / "auth.json").write_text(json.dumps({"tokens": {"account_id": account}}))
+
+    def test_codex_a_restart_onto_another_login_clears_the_usage_too(self):
+        case, c = self.codex()
+        _email, old = self.sent(case.state)
+        self.log_in(case, "acc-new")
+        c.restart_server()
+        self.assert_cleared(old, self.sent(case.state)[1])
+
+    def test_codex_a_switch_to_no_login_says_so(self):
+        case, c = self.codex()
+        _email, old = self.sent(case.state)
+        c.replace_server()
+        self.assert_cleared(old, self.sent(case.state)[1], "not_logged_in")
+
+    def test_codex_a_switch_to_a_login_that_cannot_be_read_sends_no_block(self):
+        case, c = self.codex()
+        (case.home / "auth.json").write_text("{half written")
+        c.replace_server()
+        self.assertEqual(self.sent(case.state), (None, None))
+
+    def test_codex_a_connector_started_again(self):
+        """The same account keeps what the last run reported until it is read again; another one clears it."""
+        case, c = self.codex()
+        _email, old = self.sent(case.state)
+        limits = case.answers["account/rateLimits/read"]
+        for who, windows in ((self.OLD, [91.0, 95.0]), (self.NEW, [])):
+            again = case.connector(self.account(who), None)
+            again.report_at_start()
+            self.assertEqual(self.beat(case.state), (self.OLD if windows else None, windows))
+        self.assert_cleared(old, self.sent(case.state)[1])
+        case.answers["account/rateLimits/read"] = limits
+        again.usage_at_start()
+        self.assertEqual(self.beat(case.state), (self.NEW, [91.0, 95.0]))
 
     def test_codex_restarted_onto_the_same_account_never_goes_blank(self):
         case, c = self.codex()
@@ -565,7 +647,7 @@ class CodexReports(Base):
         c = self.connector(self.ACCOUNT)
         c.report_model("gpt-5.5")
         c.report_server()
-        self.assertEqual(("identity" in self.blocks()[0], self.blocks()[1]), (False, None))
+        self.assertEqual(("identity" in self.blocks()[0], self.blocks()[1]["windows"]), (False, []))
         c.report_turn("completed", False)
         self.assertEqual(self.blocks()[0]["identity"], {"email": "owner@example.com"})
 

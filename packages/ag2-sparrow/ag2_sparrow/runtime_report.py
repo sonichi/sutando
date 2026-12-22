@@ -106,7 +106,8 @@ class Report:
 
     def tell_signin(self, status: str, email: Any = None, plan: Any = None, windows=None) -> None:
         """The account, its plan and its usage, in one write. With `windows` None the usage is not read anew: the held
-        one stays while the sign-in is the one it was read on, and is dropped when it is not."""
+        one stays while the sign-in is the one it was read on, and is dropped when it is not. Dropped usage is told as
+        an empty list, so that a receiver drops it too."""
         email, quota = email or None, self.held.get("quota")
         same = email == self.held.get("email") and isinstance(quota, dict) and quota.get("status") == status
         if windows is not None or not same:
@@ -117,11 +118,25 @@ class Report:
         """Usage read anew on the sign-in already told."""
         self._tell(quota=self._quota(OK, windows))
 
+    def switched(self, status: Optional[str]) -> None:
+        """The account changed and the new one has said nothing yet: no account is named, and the old one's usage is
+        replaced by an empty list. `status` is OK while a sign-in is there, NOT_LOGGED_IN when none is; None, when
+        that is not known, leaves the block out, and a receiver then keeps the last one it was sent."""
+        if status is None:
+            self.forget_signin()
+        else:
+            self.tell_signin(status, windows=())
+
     def forget_signin(self) -> None:
         self._tell(email=None, plan=None, quota=None)
 
     def _quota(self, status: str, windows) -> dict:
-        return {"status": status, "checked_at": int(self._clock()), "windows": list(windows)}
+        """A quota part told now; one that replaces windows is dated after them even within the same second."""
+        held, now = self.held.get("quota"), int(self._clock())
+        last = _epoch(held.get("checked_at")) if isinstance(held, dict) else None
+        if last is not None and not windows and held.get("windows") and 0 <= last - now < REFRESH_S:
+            now = last + 1
+        return {"status": status, "checked_at": now, "windows": list(windows)}
 
 
 def _load(path) -> dict:

@@ -567,8 +567,11 @@ connector writes the account and its usage in one write, and the bridge builds b
 so no beat pairs one account with another's usage. An Antigravity reading that arrives after the desktop app switched
 the computer's sign-in is not used; a sign-in changed by hand, outside the app, is seen at the next turn.
 
-When Codex's login file changes account, the old account and its usage leave the report at once, and the new one is
-named when the provider first answers on it. When its server restarts with the same account on file, the report stays
+When a connector learns that the account changed and has no usage for the new one yet, it reports an empty `windows`
+with a later `checked_at`, which replaces the old account's numbers at the broker: `ok` while a sign-in is there,
+`not_logged_in` when none is. No account is named until the new one has answered. Codex learns of it from its login
+file or its server, Antigravity from the desktop app's switch or its next turn. No block goes out, and the broker keeps
+the last one, only while Codex's login can be neither read nor asked about. When its server restarts with the same account on file, the report stays
 as it was; what the new server says is held until it has named its account, before the next task is taken.
 Usage learned more than 24 hours ago is not sent. The Antigravity usage needs the desktop app running on that
 computer; without it the windows stay empty.
