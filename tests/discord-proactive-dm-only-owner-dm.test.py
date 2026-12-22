@@ -8,6 +8,11 @@ channel) and records the channel every text is delivered to. No network.
   b) [dm-only] + [channel: <a Discord channel>]      -> delivered to the owner DM, not the channel
   c) control: [channel: <a Discord channel>] alone   -> delivered to that channel (the redirect is seen)
 """
+from _helpers.hermetic_env import isolate_os_environ
+
+# Before anything reads the environment: no outer credential selector survives.
+isolate_os_environ()
+
 import asyncio
 import importlib.util
 import os
@@ -18,8 +23,7 @@ import tempfile
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 
-# Isolate BEFORE any bridge import: channel_access_path() falls back to the real home.
-prior = {k: os.environ.get(k) for k in ("CLAUDE_CONFIG_DIR", "SUTANDO_DM_OWNER_ID")}
+# Isolate BEFORE any bridge import: it resolves its config root and workspace during import.
 os.environ["CLAUDE_CONFIG_DIR"] = tempfile.mkdtemp(prefix="ccd-dc-dmonly-")
 OWNER, OWNER_DM, SHARED = "111111111111111111", 222222222222222222, 333333333333333333
 os.environ["SUTANDO_DM_OWNER_ID"] = OWNER
@@ -28,6 +32,8 @@ _cfg.mkdir(parents=True, exist_ok=True)
 (_cfg / ".env").write_text("DISCORD_BOT_TOKEN=test-stub-token\n")
 (_cfg / "access.json").write_text('{"allowFrom": ["%s"], "groups": {}}\n' % OWNER)
 tmp = pathlib.Path(os.environ["CLAUDE_CONFIG_DIR"])
+os.environ["SUTANDO_WORKSPACE"] = str(tmp / "workspace")
+os.environ["SUTANDO_TEST_MODE"] = "1"
 BRIDGE = REPO / "src" / "discord-bridge.py"
 fail = 0
 
@@ -122,11 +128,6 @@ try:
     got = deliver("proactive-dc-redirect.txt", f"[channel: {SHARED}]\nfor the channel\n")
     check(got == [SHARED], f"c) control: without [dm-only] the redirect is taken (got {got})")
 finally:
-    for k, v in prior.items():
-        if v is None:
-            os.environ.pop(k, None)
-        else:
-            os.environ[k] = v
     shutil.rmtree(tmp, ignore_errors=True)
 
 if fail:
