@@ -96,16 +96,6 @@ XHR and WebSocket fail), `localStorage` throws, `alert`, `confirm` and `prompt` 
 `history.replaceState` is unavailable, and a `<form>` never submits. Inline all CSS and JS. Keep
 per-viewer memory in `artifact.state` under a key that includes `me.id`, or in `location.hash`.
 
-**Pictures and fonts.** Keep every picture inside the page: inline as a `data:` address, made in
-the page as a `blob:` address, or room media (an `mxc://` address in an `<img src>` or a
-`<video poster>`) where the client supports it. Where a client lets a page load a script or style
-library, the pictures that ship with that library load too. Pictures hosted on other websites are
-not loaded: newer clients show "Picture not loaded" in the picture's place, and a background
-picture or video poster from another site simply does not appear. Map tiles from other sites do
-not load. Fonts follow the same rule: inline them, or use what such a style library or font
-service provides where the client allows it; otherwise fall back to system fonts. Older clients
-may still load outside pictures, so rely on neither behaviour: keep pictures inside the page.
-
 ## 1. Clarify only if essential
 
 Ask only when a wrong guess would waste the build, for example when it is unclear who may
@@ -162,9 +152,13 @@ board grouped by the status column if there is one.
   user's input when the write fails.
   A failed write may carry `unknown: true`: it may have been saved. If it also carries `retry` (a
   token), make the same call again with the same values and `{retry: r.retry}` as the last
-  argument, and it is applied once. Without a token, read first and check whether your row is
-  there. Calling `createRow` again without the token is a new operation and can add a second row.
-  So is a second tap after a reload before the answer arrived.
+  argument, and it is applied once. Without a token, keep the control off and watch `db.onChange`
+  for your row. A read that shows no row is not proof: `db.read` answers from the viewer's own
+  copy of the database, and a saved row can reach that copy after the write's answer, or only
+  once the connection is back. If the row does not come, say so and ask for a reload: a freshly
+  opened page loads its copy from the server before it can read. Calling `createRow` again
+  without the token is a new operation and can add a second row. So is a second tap after a
+  reload before the answer arrived.
 
   ```js
   async function save(call) {
@@ -175,7 +169,7 @@ board grouped by the status column if there is one.
       if (r.ok) return r;
       if (r.unknown) {
         maybe = true;
-        if (!r.retry || !left--) return r; // no token, or 3 retries used: the caller reads and checks
+        if (!r.retry || !left--) return r; // no token, or 3 retries used: the caller watches for the row
         opt = {retry: r.retry};
       } else if (!/waiting for the viewer|rate limit|too many/i.test(r.reason || '') || Date.now() > until) {
         return maybe ? {...r, unknown: true} : r;
@@ -187,8 +181,8 @@ board grouped by the status column if there is one.
   ```
 
   `save` retries with the token up to 3 times. A result that still has `unknown: true` means the
-  row may have been saved: read, and look for it, before you offer the control again. `call` must
-  pass `opt` on: one that ignores it turns the retry into a new operation.
+  row may have been saved: keep the control off and watch for the row, as the worked example
+  does. `call` must pass `opt` on: one that ignores it turns the retry into a new operation.
 - **Identity:** `mine = (await art.personId(row.cells['Created by'])) === art.me.id`. Cache
   the results, and use `members()` for names and avatars. Render names with `textContent`.
   Use `me.id` only as a namespace key in `artifact.state`. It is not proof of who wrote a value.
@@ -392,12 +386,18 @@ What's safe:
 
    ```js
    const rows = [], calls = [], done = new Map();
-   // Set one before a tap: that write or create IS saved, but answers "unknown".
-   const fail = {token: false, bare: false};
+   // Set one before a tap: that write or create IS saved, but answers "unknown". With `late`
+   // the new row is not in the viewer's copy until arrive() sends it through onChange.
+   const fail = {token: false, bare: false, late: false};
+   let veiled = null, watcher = null;
+   const copy = () => ({id: 'd1', name: 'Signups — Entries', props: [{id: 'name', name: 'Name', type: 'title'}],
+     rows: rows.filter((r) => r !== veiled).map((r) => ({...r}))});
+   const arrive = () => { veiled = null; if (watcher) watcher(copy()); };
    const answer = (opt, apply) => {
      if (opt && opt.retry) return done.get(opt.retry) || {ok: false, reason: 'retry token not known'};
      const r = apply(), t = 't' + (done.size + 1);
      if (fail.token) { fail.token = false; done.set(t, r); return {ok: false, unknown: true, reason: 'outcome unknown', retry: t}; }
+     if (fail.late) { fail.late = false; fail.bare = true; veiled = rows[rows.length - 1]; }
      if (fail.bare) { fail.bare = false; return {ok: false, unknown: true, reason: 'outcome unknown'}; }
      return r;
    };
@@ -406,8 +406,7 @@ What's safe:
      members: async () => [{id: 'u1', name: 'Test', avatar: null, kind: 'human'}],
      personId: async (c) => (c && c[0] === '@test:x' ? 'u1' : null),
      db: { list: async () => [{id: 'd1', name: 'Signups — Entries'}],
-       read: async () => ({id: 'd1', name: 'Signups — Entries', rows: rows.map((r) => ({...r})),
-         props: [{id: 'name', name: 'Name', type: 'title'}]}),
+       read: async () => copy(),
        write: async (d, row, prop, value, opt) => (calls.push([d, row, prop, value]), answer(opt, () => {
          const r = rows.find((x) => x.id === row);
          if (r) r.cells[prop] = value;
@@ -417,15 +416,17 @@ What's safe:
          rows.push({id: 'r' + (rows.length + 1), cells: {...c, 'Created by': ['@test:x']}});
          return {ok: true, rowId: 'r' + rows.length};
        })),
-       onChange: () => () => {} } };
+       onChange: (d, fn) => { watcher = fn; return () => {}; } } };
    ```
 
    Also run once with `write` answering `{ok: false, reason: "waiting for the viewer’s answer"}`
    and once with no `window.artifact`. Then, from no rows, run each control that creates a row
-   twice more: once with `fail.token = true` and once with `fail.bare = true`. The fake saved the
-   row both times, and a `{retry}` call is applied once (it answers the first result), so the page
-   passes only if `rows.length === 1` at the end and the control is not offered again. A page
-   that re-enables the button after `fail.bare`, so that a second tap makes two rows, fails.
+   three more times, with `fail.token`, `fail.bare` and `fail.late` set to `true` in turn. The fake
+   saved the row every time, and a `{retry}` call is applied once (it answers the first result),
+   so the page passes only if `rows.length === 1` at the end and the control was never offered
+   again. With `fail.late`, call `arrive()` a little later: until then the page's reads show no
+   row, and a page that offers the button in that gap fails. Run `fail.late` once more without
+   `arrive()`: the page must say it could not confirm the save, and keep the control off.
 3. **Exercise each control's data path for real.** For each kind of write the page makes, make
    the same write with `databases.mutate` (the same columns and values the page sends), then
    `databases.query` it back. Delete only the test rows you added.
@@ -468,38 +469,36 @@ Request: "Build a Commons app: sign-ups for Saturday's cleanup, morning or after
    ```js
    const going = (snap, slot) => snap.rows.filter((r) => r.cells.Slot === slot && r.cells.State === 'Going');
    const titleProp = snap.props.find((p) => p.type === 'title').name;  // read, never assumed
-   // My row in this slot; undefined when it is not there; null when an author cannot be resolved.
    const mine = async (snap, slot) => {
-     let unsure = false;
-     for (const r of going(snap, slot)) {
-       const who = await art.personId(r.cells['Created by']);
-       if (who === art.me.id) return r;
-       if (who === null) unsure = true;
-     }
-     return unsure ? null : undefined;
+     for (const r of going(snap, slot)) if (await art.personId(r.cells['Created by']) === art.me.id) return r;
    };
+   // pending: render() keeps the button off while it is set. watch: render(snap) calls it, when
+   // it is set, with each snapshot db.onChange brings.
+   let pending = false, watch = null;
+   // db.read answers from this viewer's copy, which a saved row can reach late. So draw what
+   // the copy has now, then wait for onChange to bring my row: true if it came within 20 s.
+   const arrived = (slot) => new Promise((done) => {
+     const end = (seen) => { clearTimeout(timer); watch = null; done(seen); };
+     const timer = setTimeout(() => end(false), 20000);
+     watch = async (snap) => { try { if (await mine(snap, slot)) end(true); } catch (e) {} };
+     db.read(id).then(render, () => {});
+   });
    signUp.onclick = async () => {
-     signUp.disabled = true;               // back on only when my row is surely not there
+     pending = signUp.disabled = true;
      const r = await save((opt) => db.createRow(id, {[titleProp]: art.me.name, Slot: slot, State: 'Going'}, opt));
-     let found;
-     if (r.ok || r.unknown) {
-       // Saved, or maybe saved: read and draw before anything is offered again.
-       try {
-         const now = await db.read(id);
-         render(now);
-         found = r.ok || await mine(now, slot);
-       } catch (e) { found = null; }
-     }
-     if (found === undefined) { signUp.disabled = false; return show('error', r.reason); }
-     if (!found && !r.ok) show('error', 'Your sign-up may have been saved. Reload to check before trying again.');
+     if (!r.ok && !r.unknown) { pending = signUp.disabled = false; return show('error', r.reason); }
+     // Saved, or maybe saved: the button does not come back. No wait proves the row is absent.
+     if (await arrived(slot)) pending = false;   // drawn: render shows "Cancel" in the button's place
+     else if (!r.ok) show('error', "We couldn't confirm your sign-up. Reload to check.");
    };
    cancel.onclick = () => save((opt) => db.write(id, row.id, 'State', 'Cancelled', opt));
    ```
 
-   The button stays off after a save: the next render shows your row with "Cancel" in its place.
-   It comes back only after a definite refusal, or after an unknown outcome when the read worked,
-   every author resolved and your row is not there. A second tap before that is how a second row
-   gets added.
+   The button comes back only after a definite refusal. After a save, or an unknown outcome, it
+   stays off until `db.onChange` brings your row and the render shows "Cancel" in its place. Keep
+   `pending` outside the elements, so a re-render cannot bring the button back early. If the row
+   has not come after 20 seconds the page says so and the button still stays off: the viewer's
+   copy may simply be behind, and a reload, which loads the copy from the server, is the check.
 
    CSS: `.slots {display: grid; gap: 12px}`, with `@media (min-width: 640px) {.slots
    {grid-template-columns: 1fr 1fr}}`, `button {min-height: 44px}`, and the palette's custom
@@ -512,7 +511,9 @@ Request: "Build a Commons app: sign-ups for Saturday's cleanup, morning or after
    - `pages.read` returns the page's hash;
    - headless at 390px, light and dark, the empty state reads "No one yet: tap a slot", and
      both buttons write the expected `createRow` and `write` calls;
-   - with `fail.token`, and again with `fail.bare`, one tap on "Sign me up" leaves one row;
+   - with `fail.token`, `fail.bare` and `fail.late` (then `arrive()`), one tap on "Sign me up"
+     leaves one row and the button is never offered again; with `fail.late` and no `arrive()` the
+     page says it could not confirm the sign-up and the button stays off;
    - `databases.mutate` op `add` `{<title>: "Test", Slot: "Morning", State: "Going"}`, then `query`
      shows it, then op `delete` removes it.
 
