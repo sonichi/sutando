@@ -3,7 +3,8 @@
 `<suite>.test.py` ends with `suite_parts.main(__file__)`; each sibling `<suite>-part<N>.test.py`
 (N from 2) is the two-line file that calls the same. The part count is the number of files on
 disk, and every test goes to exactly one part, so adding or removing a part file can't drop a test.
-Outside CI the base file runs the whole suite; a test named on the command line always runs.
+Outside CI the base file runs the whole suite and a part file runs nothing and says so, so a local
+run of every discovered file also runs each test once. A test named on the command line always runs.
 """
 from __future__ import annotations
 
@@ -53,10 +54,14 @@ def main(file: str) -> None:
     path = Path(file).resolve()
     base = path.with_name(re.sub(r"-part[0-9]+(?=\.test\.py$)", "", path.name))
     files = parts_of(base)
+    in_ci = bool(os.environ.get("CI"))
     if path == base:
         module = "__main__"
-        loader = PartLoader(0, len(files)) if os.environ.get("CI") else unittest.defaultTestLoader
+        loader = PartLoader(0, len(files)) if in_ci else unittest.defaultTestLoader
     else:
+        if not in_ci and all(arg.startswith("-") for arg in sys.argv[1:]):
+            print(f"{path.name}: nothing to run outside CI; {base.name} runs the whole suite")
+            return
         spec = importlib.util.spec_from_file_location(re.sub(r"\W", "_", base.name[:-len(".test.py")]), base)
         module = importlib.util.module_from_spec(spec)
         sys.modules[spec.name] = module

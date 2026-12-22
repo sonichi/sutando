@@ -28,7 +28,7 @@ CI = REPO / ".github" / "workflows" / "ci.yml"
 LIST = "tests/python-load-sensitive-suites.txt"
 COSTS = "tests/python-suite-costs.txt"
 COPIED = ["scripts/discover-python-tests.sh", "scripts/select-load-sensitive-suites.sh",
-          "scripts/shard-by-cost.sh", LIST, COSTS]
+          "scripts/shard-by-cost.sh", "scripts/check-suites-ran-once.sh", LIST, COSTS]
 
 LANE_STUB = """#!/usr/bin/env bash
 # Records what the step hands the lane runner, and a passing record per file.
@@ -105,6 +105,27 @@ def run_legs(fx: Path, list_text: str, nproc: int = 8, shards=ALL_LEGS):
     return legs
 
 
+def ran_once_check(fx: Path, disc) -> list:
+    """The coverage gate's check over the lists these legs left: it passes them, and fails a lost or doubled suite."""
+    lists = sorted(fx.glob("suites-run.shard*.txt"))
+    if len(lists) != SERIAL_LEG:
+        return [f"{len(lists)} legs left a list of the suites they ran, not {SERIAL_LEG}"]
+    def check():
+        return subprocess.run(["bash", "scripts/check-suites-ran-once.sh", *(p.name for p in lists)], cwd=fx,
+                              capture_output=True, text=True)
+    fails, first = [], lists[0].read_text()
+    victim, rest = first.split("\n", 1)
+    for what, text, rc, says in (("as run", first, 0, f"{len(disc)} Python suites, each run once"),
+                                 ("one suite lost", rest, 1, "run by no leg"),
+                                 ("one suite doubled", first + victim + "\n", 1, "run more than once")):
+        lists[0].write_text(text)
+        got = check()
+        if got.returncode != rc or says not in got.stdout or (rc and victim not in got.stdout):
+            fails.append(f"check-suites-ran-once, {what}: exit {got.returncode}: {(got.stdout + got.stderr)[-300:]}")
+    lists[0].write_text(first)
+    return fails
+
+
 def main() -> int:
     fails = []
     disc = subprocess.run(["bash", str(REPO / "scripts" / "discover-python-tests.sh")], cwd=REPO,
@@ -127,6 +148,7 @@ def main() -> int:
     for shard, (rc, files, workers, err, _r) in legs.items():
         if rc != 0 or files is None:
             fails.append(f"leg {shard}: the step did not reach the lane runner (rc={rc}): {err.strip()}")
+    fails += ran_once_check(fx, disc)
     if fails:
         td_obj.cleanup()
         for f in fails:

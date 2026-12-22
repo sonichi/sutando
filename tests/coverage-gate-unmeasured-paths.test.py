@@ -84,10 +84,13 @@ else:
 
 FAKE_DIFF_COVER = r'''
 import json
+import subprocess
 import sys
 from pathlib import Path
 
 args = sys.argv[1:]
+diff = subprocess.run(["git", "diff", "base...HEAD"], capture_output=True, check=True).stdout.decode()
+Path("diff-seen.txt").write_text(diff, encoding="utf-8")
 Path("diff-cover-args.json").write_text(json.dumps(args))
 output = args[args.index("--markdown-report") + 1]
 Path(output).write_text("### fixture diff coverage\n\nControlled diff-cover report.\n")
@@ -208,6 +211,16 @@ class FullGateUnmeasuredPaths(unittest.TestCase):
         self._assert_summary(self._run_gate(xml="no-data"), 0)
         self.assertEqual(self._includes(), {"xml": set(CHANGED), "json": set(CHANGED), "report": None})
         self.assertNotIn("<class", (self.repo / "coverage.xml").read_text())
+
+    def test_a_non_ascii_name_reaches_diff_cover_and_the_unmeasured_list_as_written(self):
+        name = "outside/caf\u00e9.py"
+        (self.repo / name).write_text("value = 1\n")
+        self._git("add", "outside")
+        self._git("commit", "-qm", "accented filename fixture")
+        output, summary = self._assert_summary(self._run_gate(), 0)
+        self.assertIn(f"+++ b/{name}", (self.repo / "diff-seen.txt").read_text(encoding="utf-8"))
+        self.assertIn(name, self._includes()["json"])
+        self.assertIn(f"`{name}`", summary)
 
     def test_a_name_with_glob_characters_gets_the_full_reports(self):
         (self.repo / "outside" / "[ab].py").write_text("value = 1\n")

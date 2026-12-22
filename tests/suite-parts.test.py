@@ -2,8 +2,9 @@
 """Every test of a suite split by tests/_helpers/suite_parts.py runs in exactly one part.
 
 Drives real files: a base suite and its part files in a temp folder, run as CI and as a person
-would run them. Run: python3 tests/suite-parts.test.py
+would run them; then checks every split suite in this repository. Run: python3 tests/suite-parts.test.py
 """
+import importlib.util
 import os
 import re
 import shutil
@@ -13,7 +14,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
-HELPER = Path(__file__).resolve().parent / "_helpers" / "suite_parts.py"
+from _helpers import suite_parts
+
+TESTS = Path(__file__).resolve().parent
+HELPER = TESTS / "_helpers" / "suite_parts.py"
 PART = "from _helpers import suite_parts\nif __name__ == '__main__':\n    suite_parts.main(__file__)\n"
 BASE = ("import unittest\nclass A(unittest.TestCase):\n    pass\nclass B(unittest.TestCase):\n    pass\n"
         "for i in range(4):\n    setattr(A, f'test_a{i}', lambda self: None)\n"
@@ -49,14 +53,20 @@ class SuiteParts(unittest.TestCase):
                 self.assertEqual(sorted(sum(parts, [])), ALL)
                 self.assertTrue(all(parts), parts)
 
-    def test_outside_ci_the_base_file_runs_everything(self):
-        (self.dir / "big-part2.test.py").write_text(PART)
-        self.assertEqual(sorted(self.run_file("big.test.py", ci=False)[1]), ALL)
+    def test_outside_ci_running_every_file_runs_each_test_once(self):
+        for last in (2, 3):
+            (self.dir / f"big-part{last}.test.py").write_text(PART)
+        got = {p.name: self.run_file(p.name, ci=False) for p in sorted(self.dir.glob("*.test.py"))}
+        self.assertEqual({rc for rc, _, _ in got.values()}, {0}, got)
+        self.assertEqual(sorted(sum((ran for _, ran, _ in got.values()), [])), ALL)
+        self.assertEqual(sorted(got["big.test.py"][1]), ALL, "the base file alone runs the whole suite")
 
-    def test_a_named_test_runs_whichever_part_holds_it(self):
+    def test_a_named_test_runs_from_any_file(self):
         (self.dir / "big-part2.test.py").write_text(PART)
         for name in ("A.test_a0", "A.test_a1"):
-            self.assertEqual(self.run_file("big.test.py", name)[1], [name.split(".")[1]])
+            for file in ("big.test.py", "big-part2.test.py"):
+                for ci in (True, False):
+                    self.assertEqual(self.run_file(file, name, ci=ci)[1], [name.split(".")[1]], (file, ci))
 
     def test_a_gap_in_the_part_numbers_stops_every_part(self):
         (self.dir / "big-part3.test.py").write_text(PART)
@@ -65,6 +75,26 @@ class SuiteParts(unittest.TestCase):
             self.assertNotEqual(rc, 0)
             self.assertEqual(ran, [])
             self.assertIn("numbered 2..2", err)
+
+
+class SplitSuitesInThisRepo(unittest.TestCase):
+    def test_the_parts_of_each_split_suite_hold_every_test_once(self):
+        bases = sorted({p.with_name(re.sub(r"-part[0-9]+(?=\.test\.py$)", "", p.name))
+                        for p in TESTS.rglob("*-part[0-9]*.test.py")})
+        self.assertTrue(bases, "no split suite left: drop this helper")
+        for base in bases:
+            with self.subTest(suite=base.name):
+                spec = importlib.util.spec_from_file_location("split_suite", base)
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+                every = [t.id() for t in suite_parts._flat(unittest.defaultTestLoader.loadTestsFromModule(module))]
+                files = suite_parts.parts_of(base)
+                parts = [t.id() for i in range(len(files))
+                         for t in suite_parts._flat(suite_parts.PartLoader(i, len(files)).loadTestsFromModule(module))]
+                self.assertEqual(sorted(parts), sorted(every))
+                self.assertEqual(len(set(every)), len(every))
+                for file in files:
+                    self.assertIn("suite_parts.main(__file__)", file.read_text(), file.name)
 
 
 if __name__ == "__main__":
