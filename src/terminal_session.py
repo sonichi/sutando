@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import time
 from pathlib import Path
 from typing import Callable, Mapping, Optional, Sequence
 
@@ -21,6 +22,7 @@ import tmux_probe
 
 SEND_LINE = Path(__file__).resolve().parent.parent / "scripts" / "tmux-send-line.sh"  # lint-workspace-resolution: allow-repo-root
 
+SETTLE_S = 2.0
 STARTED, EXISTS, STOPPED, ABSENT, UNKNOWN = "started", "exists", "stopped", "absent", "unknown"
 
 
@@ -131,4 +133,8 @@ class TerminalSession:
         if self.status(timeout) is False:
             return ABSENT
         self._run("kill-session", "-t", self.target, timeout=timeout)
-        return STOPPED if self.status(timeout) is False else UNKNOWN
+        # Its last session takes the server along, and one that is exiting answers neither yes nor no.
+        give_up = time.monotonic() + SETTLE_S
+        while (seen := self.status(timeout)) is None and time.monotonic() < give_up:
+            time.sleep(0.05)
+        return STOPPED if seen is False else UNKNOWN

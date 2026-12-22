@@ -2,6 +2,7 @@
 """Run the production notifier scheduler with a simulated terminal and real completion receipts."""
 # Regression: a completed parent turn must release the inbox while its worker result is pending.
 # Run the scheduler case with PICKUP_TEST_NOTIFIER pointing to the base notifier to reproduce the failure.
+import contextlib
 import importlib.util
 import io
 import json
@@ -18,6 +19,7 @@ from unittest import mock
 
 REPO = Path(os.environ.get("PICKUP_TEST_REPO", Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(REPO / "src"))
+import tmux_pane_keys
 from delivery import codex_pickup as pickup
 from delivery.codex_pickup import mark, paths, yielded, record_event, warning, ready
 from runtime_observation import write
@@ -320,19 +322,26 @@ process_announced_queue
 
 
 class TransportTests(unittest.TestCase):
-    def run_transport(self, replacement=False, fail_paste=False):
-        with tempfile.TemporaryDirectory() as temp:
+    def run_transport(self, replacement=False, fail_paste=False, owned_by_other=False):
+        with tempfile.TemporaryDirectory() as temp, contextlib.ExitStack() as held:
             ws = Path(temp)
+            if owned_by_other:
+                line = held.enter_context(tmux_pane_keys.line_lock_path(ws / "socket", "core").open("ab"))
+                self.assertTrue(tmux_pane_keys.wait_line(line.fileno(), 0))
             shim = ws / "pickup.py"
             shim.write_text("""import os, sys
 from pathlib import Path
 sys.path.insert(0, os.environ['REPO'] + '/src')
 from delivery.codex_pickup import mark
+import tmux_pane_keys
 root = Path(os.environ['WORKSPACE_DIR'])
 if sys.argv[1] == 'mark':
     mark(sys.argv[2], sys.argv[3], sys.argv[4], sys.stdin.read())
     if os.environ.get('REPLACEMENT') == '1': (root/'replacement').touch()
 elif sys.argv[1] == 'send':
+    # A person takes the keyboard under this lock, so their Enter can never submit this prompt.
+    with tmux_pane_keys.line_lock_path(os.environ['TMUX_SOCKET'], 'core').open('ab') as line:
+        assert not tmux_pane_keys.wait_line(line.fileno(), 0), 'the line is not owned'
     if sys.argv[-1] == 'C-m':
         assert (root/'state/codex-notifier-inflight/task-a.txt').exists()
         (root/'entered').write_text(sys.argv[3])
@@ -358,8 +367,11 @@ log_notifier() { :; }
             env = {"PATH": os.environ['PATH'], "HOME": temp, "WORKSPACE_DIR": temp, "REPO": str(REPO),
                    "PICKUP_PY": str(shim), "NOTIFIER_PY": sys.executable, "TMUX_SOCKET": str(ws/'socket'),
                    "SESSION": "core", "TRACK_INFLIGHT": "1", "POLL_INTERVAL": ".01", "SUBMIT_CONFIRM_TIMEOUT": "1", "SUBMIT_RETRIES": "1",
-                   "LINE_WAIT": "1", "REPLACEMENT": str(int(replacement)), "FAIL_PASTE": str(int(fail_paste))}
+                   "LINE_WAIT": "0.2", "REPLACEMENT": str(int(replacement)), "FAIL_PASTE": str(int(fail_paste))}
             proc = subprocess.run(['bash', '-c', harness], env=env, capture_output=True, text=True, timeout=5)
+            if not owned_by_other:
+                with tmux_pane_keys.line_lock_path(ws / "socket", "core").open("ab") as line:
+                    self.assertTrue(tmux_pane_keys.wait_line(line.fileno(), 0), "given back")
             return proc.returncode, (ws/'entered').read_text() if (ws/'entered').exists() else None, (paths(ws)[0]/'task-a.txt').exists(), proc.stderr
 
     def test_actual_delivery_marks_before_enter_and_pins_pane(self):
@@ -367,6 +379,11 @@ log_notifier() { :; }
         self.assertEqual(rc, 0, err)
         self.assertEqual(pane, '%7')
         self.assertTrue(marked)
+
+    def test_a_line_someone_else_owns_is_not_typed_into(self):
+        rc, pane, marked, _ = self.run_transport(owned_by_other=True)
+        self.assertNotEqual(rc, 0)
+        self.assertEqual((pane, marked), (None, False))
 
     def test_replacement_after_mark_never_gets_enter(self):
         rc, pane, marked, err = self.run_transport(replacement=True)
