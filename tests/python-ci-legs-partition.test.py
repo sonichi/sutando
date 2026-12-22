@@ -156,13 +156,13 @@ def main() -> int:
             fails.append(f"leg {s_} is not ordered heaviest first")
     if sorted(leg7) != sorted(serial):
         fails.append(f"leg {SERIAL_LEG} runs {leg7}, not exactly the `serial` suites {serial}")
-    # The step's rule: shared legs take half again the host's core count, load legs two, the serial leg one. Checked
+    # The step's rule: shared legs take one more than the host's core count, load legs two, the serial leg one. Checked
     # on a 2-core and an 8-core host so a valid 2-core value is never read as hardcoding.
     for nproc in (2, 8):
         got = legs if nproc == 8 else run_legs(fx, real, nproc)
         shared = {s: got[s][2] for s in SHARED_LEGS}
-        if set(shared.values()) != {str(nproc * 3 // 2)}:
-            fails.append(f"on a {nproc}-core host legs 1-{SHARED_LEGS[-1]} run with {sorted(set(shared.values()))} workers, not {nproc * 3 // 2}")
+        if set(shared.values()) != {str(nproc + 1)}:
+            fails.append(f"on a {nproc}-core host legs 1-{SHARED_LEGS[-1]} run with {sorted(set(shared.values()))} workers, not {nproc + 1}")
         for s_ in LOAD_RANGE:
             if got[s_][2] != "2":
                 fails.append(f"on a {nproc}-core host leg {s_} runs with {got[s_][2]} workers, not 2")

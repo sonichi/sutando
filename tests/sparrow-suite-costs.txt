@@ -1,8 +1,8 @@
 # seconds  path — measured on ubuntu-latest: per-file median of the per-suite seconds CI
-# printed in 2 leg log(s) of run(s) 51178852390 (2026-12-22).
+# printed in 4 leg log(s) of run(s) 51178852390 51180514055 (2026-12-22).
 # Regenerate: scripts/gen-suite-costs.sh -r '<run-ids>' <leg-logs>... > tests/<python|shell|sparrow>-suite-costs.txt
 # A missing file counts as 1s; the table only steers balance, never which files run.
-1 packages/ag2-sparrow/tests/test_account_ask.py
+0 packages/ag2-sparrow/tests/test_account_ask.py
 7 packages/ag2-sparrow/tests/test_ack_retry.py
 3 packages/ag2-sparrow/tests/test_adapter_boundaries.py
 11 packages/ag2-sparrow/tests/test_adapter_differential.py
@@ -21,18 +21,18 @@
 0 packages/ag2-sparrow/tests/test_card_seal.py
 14 packages/ag2-sparrow/tests/test_claude_cloud_session_adapter.py
 9 packages/ag2-sparrow/tests/test_claude_code_account.py
-3 packages/ag2-sparrow/tests/test_claude_code_account_card.py
+2 packages/ag2-sparrow/tests/test_claude_code_account_card.py
 43 packages/ag2-sparrow/tests/test_claude_code_account_remote_switch.py
 62 packages/ag2-sparrow/tests/test_claude_code_adapter.py
 126 packages/ag2-sparrow/tests/test_claude_code_connect.py
 59 packages/ag2-sparrow/tests/test_claude_code_install.py
-7 packages/ag2-sparrow/tests/test_claude_code_isolated_turn.py
-9 packages/ag2-sparrow/tests/test_claude_code_model_card.py
+5 packages/ag2-sparrow/tests/test_claude_code_isolated_turn.py
+7 packages/ag2-sparrow/tests/test_claude_code_model_card.py
 1 packages/ag2-sparrow/tests/test_claude_code_model_switch.py
 3 packages/ag2-sparrow/tests/test_claude_code_quota_card.py
 15 packages/ag2-sparrow/tests/test_claude_code_room_tools.py
-1 packages/ag2-sparrow/tests/test_claude_local_profile.py
-25 packages/ag2-sparrow/tests/test_claude_routine_adapter.py
+0 packages/ag2-sparrow/tests/test_claude_local_profile.py
+24 packages/ag2-sparrow/tests/test_claude_routine_adapter.py
 3 packages/ag2-sparrow/tests/test_cloud_session_contract.py
 9 packages/ag2-sparrow/tests/test_cloud_session_interlock.py
 33 packages/ag2-sparrow/tests/test_codex_connector.py
@@ -40,12 +40,12 @@
 137 packages/ag2-sparrow/tests/test_codex_local_connect.py
 3 packages/ag2-sparrow/tests/test_codex_room_tools.py
 79 packages/ag2-sparrow/tests/test_connect_device.py
-1 packages/ag2-sparrow/tests/test_connector_cards.py
+0 packages/ag2-sparrow/tests/test_connector_cards.py
 0 packages/ag2-sparrow/tests/test_dns_fallback.py
 6 packages/ag2-sparrow/tests/test_dns_timeout.py
-1 packages/ag2-sparrow/tests/test_env_token_quotes.py
-1 packages/ag2-sparrow/tests/test_event_consumer.py
-1 packages/ag2-sparrow/tests/test_event_inbox_channel.py
+0 packages/ag2-sparrow/tests/test_env_token_quotes.py
+0 packages/ag2-sparrow/tests/test_event_consumer.py
+0 packages/ag2-sparrow/tests/test_event_inbox_channel.py
 0 packages/ag2-sparrow/tests/test_event_wiring.py
 0 packages/ag2-sparrow/tests/test_gateway_status.py
 107 packages/ag2-sparrow/tests/test_hatch_adapter.py
@@ -57,7 +57,7 @@
 0 packages/ag2-sparrow/tests/test_held_start.py
 0 packages/ag2-sparrow/tests/test_hitl_recovery.py
 0 packages/ag2-sparrow/tests/test_human_action.py
-1 packages/ag2-sparrow/tests/test_inflight_recovery.py
+0 packages/ag2-sparrow/tests/test_inflight_recovery.py
 0 packages/ag2-sparrow/tests/test_install_replaces_other_install.py
 23 packages/ag2-sparrow/tests/test_install_token_stdin.py
 0 packages/ag2-sparrow/tests/test_latency_gateway_timings.py
@@ -74,10 +74,10 @@
 16 packages/ag2-sparrow/tests/test_mcp_headers.py
 1 packages/ag2-sparrow/tests/test_mcp_name_shim.py
 7 packages/ag2-sparrow/tests/test_on_task_wake.py
-6 packages/ag2-sparrow/tests/test_openclaw_adapter.py
+5 packages/ag2-sparrow/tests/test_openclaw_adapter.py
 1 packages/ag2-sparrow/tests/test_poll_stall_exit.py
 11 packages/ag2-sparrow/tests/test_pool_advertisement_push.py
-2 packages/ag2-sparrow/tests/test_settings_model_switch.py
+1 packages/ag2-sparrow/tests/test_settings_model_switch.py
 1 packages/ag2-sparrow/tests/test_setup_fetch.py
 0 packages/ag2-sparrow/tests/test_signal_exit_log.py
 0 packages/ag2-sparrow/tests/test_signin_restart.py
