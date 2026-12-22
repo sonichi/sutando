@@ -330,6 +330,95 @@ class AccountSwitch(unittest.TestCase):
         self.assertEqual(email, self.NEW)
         self.assert_cleared(old, first)
 
+    def test_codex_started_again_on_the_same_address_in_another_scope(self):
+        """One address can belong to two workspaces: whatever else Codex names must match too, on both sides."""
+        def named(**more):
+            said = self.account(self.OLD)
+            said["account"].update(more)
+            return said
+        for why, login, account in (("another workspace's id", {"tokens": {"account_id": "acc-other"}}, named()),
+                                    ("another workspace's name", None, named(workspaceName="Other")),
+                                    ("another plan", None, named(planType="team")),
+                                    ("no id in the login file", {"tokens": {"id_token": ""}, "OPENAI_API_KEY": None}, named()),
+                                    ("a report that says no scope", "forget", named())):
+            with self.subTest(why):
+                case, _c = self.codex()
+                _email, old = self.sent(case.state)
+                if login == "forget":
+                    path = case.state / rr.FILE
+                    kept = json.loads(path.read_text(encoding="utf-8"))
+                    kept.pop("scope", None)
+                    path.write_text(json.dumps(kept), encoding="utf-8")
+                elif login:
+                    (case.home / "auth.json").write_text(json.dumps(login))
+                again = case.connector(account, None)
+                again.report_at_start()
+                email, first = self.sent(case.state)
+                self.assertIsNone(email)
+                self.assert_cleared(old, first)
+
+    def test_codex_running_and_moved_to_the_same_address_in_another_workspace(self):
+        for move in ("restart_server", "replace_server"):
+            with self.subTest(move):
+                case, c = self.codex()
+                _email, old = self.sent(case.state)
+                self.log_in(case, "acc-other")
+                getattr(c, move)()
+                self.assert_cleared(old, self.sent(case.state)[1])
+                c.saw_rate_limits(self.UPDATE, tell=False)
+                c.report_account()
+                self.assertEqual(self.beat(case.state), (self.OLD, [3.0]), "the new workspace's alone")
+
+    def test_codex_a_restarted_server_that_names_another_workspace(self):
+        """The login file shows no change; the server's own word is enough."""
+        case, c = self.codex()
+        case.answers["account/read"]["account"]["workspaceName"] = "Other"
+        c.restart_server()
+        c.saw_rate_limits(self.UPDATE, tell=False)
+        c.report_account()
+        self.assertEqual(self.beat(case.state), (self.OLD, [3.0]))
+
+    def test_the_scope_stays_on_this_computer_and_names_nobody(self):
+        case, _c = self.codex()
+        kept = (case.state / rr.FILE).read_text(encoding="utf-8")
+        self.assertRegex(json.loads(kept)["scope"], "^[0-9a-f]{64}$")
+        self.assertNotIn("acc-old", kept)
+        sent = json.dumps(case.blocks())
+        self.assertNotIn("scope", sent)
+        self.assertNotIn(json.loads(kept)["scope"], sent)
+
+    def antigravity(self, more=""):
+        """A connector on OLD with the usage the app read; `more` follows the address in agy's own log line."""
+        case = AntigravityReports("test_a_signed_out_agy")
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        case.sign_in(self.OLD + more)
+        case.serve("task-1")
+        case.connector.report_usage()
+        case.answer(case.USAGE)
+        case.connector.report_usage()
+        return case, Path(str(case.w.root) + ".bridge") / "state"
+
+    def test_antigravity_on_the_same_address_in_another_project(self):
+        business = ", authMethod=business, quotaProject=%s"
+        for started_again in (False, True):
+            for more, kept in ((business % "one", True), (business % "two", False), (business % "", False), ("", False)):
+                with self.subTest(started_again=started_again, more=more):
+                    case, state = self.antigravity(business % "one")
+                    _email, old = self.sent(state)
+                    self.assertTrue(old["windows"])
+                    case.sign_in(self.OLD + more)
+                    case.connector.host.close()
+                    if started_again:
+                        case.connector = None
+                    case.serve("task-2")
+                    email, first = self.sent(state)
+                    self.assertEqual(email, self.OLD)
+                    if kept:
+                        self.assertEqual(first, old)
+                    else:
+                        self.assert_cleared(old, first)
+
     def test_antigravity_switched_in_the_app_between_turns(self):
         case = AntigravityReports("test_a_signed_out_agy")
         case.setUp()
@@ -391,6 +480,7 @@ class AccountSwitch(unittest.TestCase):
         case = CodexReports("test_nobody_signed_in")
         case.setUp()
         self.addCleanup(case.doCleanups)
+        self.log_in(case, "acc-old")
         c = case.connector(self.account(self.OLD), {"rateLimits": {
             "primary": {"usedPercent": 91, "windowDurationMins": 300},
             "secondary": {"usedPercent": 95, "windowDurationMins": 10080}}})
@@ -476,6 +566,7 @@ class AccountSwitch(unittest.TestCase):
     def test_codex_a_switch_to_no_login_says_so(self):
         case, c = self.codex()
         _email, old = self.sent(case.state)
+        (case.home / "auth.json").unlink()
         c.replace_server()
         self.assert_cleared(old, self.sent(case.state)[1], "not_logged_in")
 
@@ -491,6 +582,7 @@ class AccountSwitch(unittest.TestCase):
         _email, old = self.sent(case.state)
         limits = case.answers["account/rateLimits/read"]
         for who, windows in ((self.OLD, [91.0, 95.0]), (self.NEW, [])):
+            self.log_in(case, "acc-old" if windows else "acc-new")
             again = case.connector(self.account(who), None)
             again.report_at_start()
             self.assertEqual(self.beat(case.state), (self.OLD if windows else None, windows))

@@ -567,6 +567,12 @@ connector writes the account and its usage in one write, and the bridge builds b
 so no beat pairs one account with another's usage. An Antigravity reading that arrives after the desktop app switched
 the computer's sign-in is not used; a sign-in changed by hand, outside the app, is seen at the next turn.
 
+Saved or kept usage counts as the same account's only when everything the runtime names of the account matches, not
+the address alone, since one address can belong to two workspaces: for Codex the login file's account id and the
+server's address, workspace and plan; for Antigravity the address, sign-in method and project in agy's own log. The
+report keeps one hash of these (`scope`), which never leaves the computer. When either side is not known, the usage is
+cleared.
+
 When a connector learns that the account changed and has no usage for the new one yet, it reports an empty `windows`
 with a later `checked_at`, which replaces the old account's numbers at the broker: `ok` while a sign-in is there,
 `not_logged_in` when none is. No account is named until the new one has answered. Codex learns of it from its login

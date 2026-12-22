@@ -9,16 +9,19 @@ which keeps no full address); the bridge only reads it, so a beat never waits on
     {"v": 1, "runtime": "<the runtime's own name>", "at": <epoch s>,
      "model": {"id", "name"} | null, "plan": str | null, "email": str | null,
      "quota": {"status": "ok" | "not_logged_in" | "token_expired", "checked_at": <epoch s>,
-               "windows": [{"label", "used_pct", "resets_at": <epoch s> | null}]} | null}
+               "windows": [{"label", "used_pct", "resets_at": <epoch s> | null}]} | null,
+     "scope": "<hash of all the runtime names of the account>" | null}
 
 `Reader.blocks` makes it the heartbeat's `runtime_profile` (runtime_profile.v1) and `quota_status` (quota_status.v2)
 from one read, and `Report.tell_signin` writes an account and its usage in one write, so no beat pairs one account
 with another's usage. What a connector does not know is null and is left out: never a guess, never a 0.
-The report holds no token, code or key, and a connector never puts one in. The email is the owner's: the broker
+`scope` tells whether usage is still this sign-in's: one address can belong to two workspaces, so an address alone
+never does. It is only compared here, by the connector, and no block carries it. The report holds no token, code or key, and a connector never puts one in. The email is the owner's: the broker
 serves it to the agent's owner alone, as it does every profile's `identity`.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -71,6 +74,11 @@ def window(label: Any, used_pct: Any, resets_at: Any) -> Optional[dict]:
     return {"label": name, "used_pct": min(float(used_pct), 100.0), "resets_at": _epoch(resets_at)}
 
 
+def scope_of(*named: Any) -> str:
+    """One hash of everything a runtime names of an account; the parts themselves are not kept."""
+    return hashlib.sha256(json.dumps(named).encode("utf-8")).hexdigest()
+
+
 class Report:
     """A connector's own side: `tell` what it learned; the file is written when that changed something or was confirmed again.
     Never raises, and never fails a turn: with no bridge state dir nothing is written, and a failed write is logged."""
@@ -78,7 +86,7 @@ class Report:
     def __init__(self, bridge_state, runtime: str, log: Callable = lambda *a: None, clock: Callable[[], float] = time.time):
         self.path = Path(str(bridge_state)) / FILE if bridge_state else None
         self.runtime, self._log, self._clock = runtime, log, clock
-        self.held = {"model": None, "plan": None, "email": None, "quota": None}
+        self.held = {"model": None, "plan": None, "email": None, "quota": None, "scope": None}
         kept = _load(self.path) if self.path else {}
         if kept.get("runtime") == runtime:
             self.held.update({k: kept[k] for k in self.held if k in kept})
@@ -104,15 +112,20 @@ class Report:
         if model_id:
             self._tell(model={"id": str(model_id), "name": str(name or model_id)})
 
-    def tell_signin(self, status: str, email: Any = None, plan: Any = None, windows=None) -> None:
+    def tell_signin(self, status: str, email: Any = None, plan: Any = None, windows=None,
+                    scope: Optional[str] = None) -> None:
         """The account, its plan and its usage, in one write. With `windows` None the usage is not read anew: the held
-        one stays while the sign-in is the one it was read on, and is dropped when it is not. Dropped usage is told as
+        one stays only while `scope` (scope_of) is known and is the one it was read on. Dropped usage is told as
         an empty list, so that a receiver drops it too."""
         email, quota = email or None, self.held.get("quota")
-        same = email == self.held.get("email") and isinstance(quota, dict) and quota.get("status") == status
+        same = self.in_scope(scope) and email == self.held.get("email") and isinstance(quota, dict) and quota.get("status") == status
         if windows is not None or not same:
             quota = self._quota(status, windows or ())
-        self._tell(email=email, plan=plan, quota=quota)
+        self._tell(email=email, plan=plan, quota=quota, scope=scope)
+
+    def in_scope(self, scope: Optional[str]) -> bool:
+        """Whether what is reported was learned on the sign-in `scope`; False when either is not known."""
+        return bool(scope) and scope == self.held.get("scope")
 
     def tell_usage(self, windows) -> None:
         """Usage read anew on the sign-in already told."""
@@ -128,7 +141,7 @@ class Report:
             self.tell_signin(status, windows=())
 
     def forget_signin(self) -> None:
-        self._tell(email=None, plan=None, quota=None)
+        self._tell(email=None, plan=None, quota=None, scope=None)
 
     def _quota(self, status: str, windows) -> dict:
         """A quota part told now; one that replaces windows is dated after them even within the same second."""

@@ -89,7 +89,7 @@ QUOTA_DETAIL_RE = re.compile(r"\s*(?:session/\w+:\s*)?(?:error\W{1,3})?" + _QUOT
 # without an address around it; not a path ("docs/4/...") nor another site's code.
 _SIGN_IN_CODE = re.compile(r"(?<![\w/.\-])4/0[0-9A-Za-z_\-]{20,}(?![\w/]|\.\w)")
 _CODE_URL = re.compile(r"(?:^|[?&\s])code=4(?:/|%2F)0[^&\s]{4,}", re.I)
-_AUTH_LINE = re.compile(r"applyAuthResult: email=([^,\s]+@[^,\s]+)")
+_AUTH_LINE = re.compile(r"applyAuthResult: email=([^,\s]+@[^,\s]+)(?:, authMethod=([^,\s]*), quotaProject=([^,\s]*))?")
 
 
 SIGNED_OUT_MARK = "is not signed in on this computer"   # the connector's NOT_SIGNED_IN, for session/new's -32000
@@ -129,27 +129,31 @@ def carries_secret(text) -> bool:
     return carries_key(said) or bool(_SIGN_IN_CODE.search(said)) or bool(_CODE_URL.search(said))
 
 
-def signed_in_email(log_dir, pid) -> str:
+def signed_in_account(log_dir, pid) -> "tuple[str, tuple | None]":
     """The account agy process `pid` authenticated as, from its own log (`acp-server-<time>-<pid>.log`,
-    `applyAuthResult: email=...`), in full; '' when it says none. Only that line is read."""
+    `applyAuthResult: email=..., authMethod=..., quotaProject=...`): (its address in full, everything the line names
+    of it); ('', None) when it says none, and None for a line that could be about more than one account of that
+    address. Only that line is read."""
     try:
         names = [n for n in os.listdir(log_dir) if n.startswith("acp-server-") and n.endswith("-%d.log" % int(pid))]
     except (OSError, TypeError, ValueError):
-        return ""
+        return "", None
     for name in sorted(names, reverse=True)[:1]:    # the newest only: an older log of a reused pid is another process
         try:
             with open(os.path.join(log_dir, name), encoding="utf-8", errors="replace") as f:
-                found = [m.group(1) for m in (_AUTH_LINE.search(line) for line in f) if m]
+                found = [m for m in (_AUTH_LINE.search(line) for line in f) if m]
         except OSError:
             continue
         if found:
-            return found[-1]
-    return ""
+            email, method, project = found[-1].groups()
+            # Only a personal sign-in is whole without a project: any other could be one of several.
+            return email, (email, method, project) if method == "consumer" or (method and project) else None
+    return "", None
 
 
 def signed_in_as(log_dir, pid) -> str:
-    """signed_in_email, shortened for the chat (account_switch.masked)."""
-    return account_switch.masked(signed_in_email(log_dir, pid))
+    """signed_in_account's address, shortened for the chat (account_switch.masked)."""
+    return account_switch.masked(signed_in_account(log_dir, pid)[0])
 
 
 def agy_log_dir(env) -> str:

@@ -745,11 +745,12 @@ class Connector:
         # As the host read it when this agy authenticated; on the key a switch of the sign-in changes nothing.
         probed = getattr(self.host, "probed", None)
         self.app_switch = None if keyed or probed is None else probed.rpartition("|")[2] if "|" in probed else ""
-        who = "" if keyed else agy_account.signed_in_email(
-            agy_account.agy_log_dir(getattr(self.args, "child_env", None)), self.agy_pid) if self.agy_pid else ""
-        if keyed or who != (self.report.held.get("email") or ""):
+        who, named = ("", None) if keyed or not self.agy_pid else agy_account.signed_in_account(
+            agy_account.agy_log_dir(getattr(self.args, "child_env", None)), self.agy_pid)
+        scope = runtime_report.scope_of(*named) if named else None
+        if not self.report.in_scope(scope):
             self.usage_later.drop()     # an answer still to come would be about another sign-in
-        self.report.tell_signin(runtime_report.OK, email=who, windows=() if keyed else None)
+        self.report.tell_signin(runtime_report.OK, email=who, windows=() if keyed else None, scope=scope)
         if not keyed:
             self.usage_later.want()
 

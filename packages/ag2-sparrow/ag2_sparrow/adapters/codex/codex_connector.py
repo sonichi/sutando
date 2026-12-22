@@ -588,6 +588,9 @@ class Connector:
         # The model each thread runs on (its id -> the server's word), and the serving server's account/read.
         self.thread_models, self.who = {}, {}
 
+        # All that names that account, as one hash (account_scope); None while it is not known.
+        self.scope = None
+
         # Usage snapshots by limit id, and whether the provider has answered on this sign-in.
         self.limits, self.signin_works = {}, False
 
@@ -851,14 +854,15 @@ class Connector:
             chatgpt = self.who.get("type") == "chatgpt"
             plan = (self.limits.get(MAIN_LIMIT) or {}).get("planType") or self.who.get("planType")
             self.report.tell_signin(runtime_report.OK, email=self.who.get("email") if chatgpt else None,
-                                    plan=PLANS.get(str(plan)) if chatgpt else None, windows=limit_windows(self.limits))
+                                    plan=PLANS.get(str(plan)) if chatgpt else None, windows=limit_windows(self.limits),
+                                    scope=self.scope)
         except Exception as e:  # noqa: BLE001 - advisory: it never stops task service
             log("runtime report not told:", type(e).__name__)
 
     def report_account(self, reported=None) -> None:
         """Ask the serving server, once, which account it is on, and only then report what it said since it started. A
-        new account's usage is never the old one's; the same account keeps what is known of it. `reported`: the address
-        an earlier run's report names, when there is no account in memory to compare with."""
+        new account's usage is never the old one's; the same account keeps what is known of it. `reported`: the scope
+        of an earlier run's report, when there is no account in memory to compare with."""
         unsure, waiting, works = self.report_due, self.unplaced, self.signin_works
         self.report_due = False
         try:
@@ -868,12 +872,13 @@ class Connector:
             said = {}
         acct = said.get("account") if isinstance(said, dict) else None
         acct = acct if isinstance(acct, dict) else {}
-        same = bool(acct) and all(acct.get(k) == self.who.get(k) for k in ("type", "email", "workspaceName"))
-        same = same or bool(reported) and acct.get("type") == "chatgpt" and acct.get("email") == reported
+        scope = self.account_scope(acct)
+        same = scope is not None and scope in (self.scope, reported)
         if not same:
             self.forget_memory()
-            self.usage_due, works = True, works and unsure      # what an earlier account proved is not this one's
-        self.who, self.unplaced, self.signin_works = acct, [], works
+            works = works and unsure        # what an earlier account proved is not this one's
+            self.usage_due = self.usage_due or scope is not None
+        self.who, self.scope, self.unplaced, self.signin_works = acct, scope, [], works
         if not acct and isinstance(said, dict) and said.get("requiresOpenaiAuth"):
             self.report.tell_signin(runtime_report.NOT_LOGGED_IN)
         elif waiting:
@@ -883,6 +888,18 @@ class Connector:
         elif not same:
             self.report.switched(runtime_report.OK if acct else None)
 
+    def account_scope(self, acct) -> "str | None":
+        """One hash of the account the server named (its address, workspace and plan) with the account id of the login
+        file it started on: one address can belong to several workspaces. None, which never matches, when the file
+        names no id, moved since the server started, or names another address than the server does."""
+        now = self.signin.current()
+        if not acct or now is None or not now[0] or signin_watch.fingerprint(now[:2]) != self.signin_account:
+            return None
+        email = str(acct.get("email") or "")
+        if now[1] and email and now[1].lower() != email.lower():
+            return None
+        return runtime_report.scope_of(now[0], *(acct.get(k) for k in ("type", "email", "workspaceName", "planType")))
+
     def report_server(self) -> None:
         """Between turns, after the server or its sign-in changed: its account, then that account's usage."""
         self.report_account()
@@ -891,7 +908,7 @@ class Connector:
             self.usage_now()
 
     def forget_memory(self) -> None:
-        self.who, self.limits, self.unplaced, self.signin_works = {}, {}, [], False
+        self.who, self.scope, self.limits, self.unplaced, self.signin_works = {}, None, {}, [], False
 
     def new_signin(self, status) -> None:
         """The server is on another sign-in: nothing kept or reported from the one before describes it. `status`: what
@@ -935,7 +952,7 @@ class Connector:
         one this agent is set to before any turn has run."""
         if not self.report.held.get("model"):
             self.report_model(self.models.state().get("confirmed") or self.args.model)
-        self.report_account(self.report.held.get("email"))
+        self.report_account(self.report.held.get("scope"))
         self.usage_due = False      # usage_at_start asks for it next
 
     def usage_at_start(self) -> str:
@@ -1395,7 +1412,7 @@ class Connector:
         self.shared_open = self.owner_open = None
         self.launches = {}
         self.thread_id = None
-        if started[1] == self.signin_account:
+        if started[1] == self.signin_account and self.scope is not None:
             self.unsure_signin()
         else:
             self.new_signin(self.login_status())
