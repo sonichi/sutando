@@ -343,8 +343,9 @@ elif sys.argv[1] == 'send':
 """)
             source = (REPO / "src/agent/codex/cli/task-notifier.sh").read_text()
             functions = '\n'.join(re.search(rf"^{name}\(\) \{{.*?^\}}", source, re.M|re.S).group()
-                                  for name in ["deliver_prompt", "send_prompt_keys"])
+                                  for name in ["deliver_prompt", "deliver_prompt_owned", "send_prompt_keys"])
             harness = """set -euo pipefail
+. "$REPO/src/line-lock.sh"
 core_target() { printf '=core:0'; }
 pane_incarnation() { printf '7:start'; }
 core_incarnation() { if [ -f "$WORKSPACE_DIR/replacement" ]; then printf '8:new'; else printf '7:start'; fi; }
@@ -357,7 +358,7 @@ log_notifier() { :; }
             env = {"PATH": os.environ['PATH'], "HOME": temp, "WORKSPACE_DIR": temp, "REPO": str(REPO),
                    "PICKUP_PY": str(shim), "NOTIFIER_PY": sys.executable, "TMUX_SOCKET": str(ws/'socket'),
                    "SESSION": "core", "TRACK_INFLIGHT": "1", "POLL_INTERVAL": ".01", "SUBMIT_CONFIRM_TIMEOUT": "1", "SUBMIT_RETRIES": "1",
-                   "REPLACEMENT": str(int(replacement)), "FAIL_PASTE": str(int(fail_paste))}
+                   "LINE_WAIT": "1", "REPLACEMENT": str(int(replacement)), "FAIL_PASTE": str(int(fail_paste))}
             proc = subprocess.run(['bash', '-c', harness], env=env, capture_output=True, text=True, timeout=5)
             return proc.returncode, (ws/'entered').read_text() if (ws/'entered').exists() else None, (paths(ws)[0]/'task-a.txt').exists(), proc.stderr
 
