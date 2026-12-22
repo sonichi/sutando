@@ -37,7 +37,7 @@ A token file holds one line, `<relay url>|<secret>`. It must be yours, mode 0600
 and the relay must be `https` (plain `http` is accepted for this computer only). Two sessions cannot
 share a credential: the relay keeps one connection per agent, and the newer one replaces the older.
 
-Every setting but the interpreter is re-read every 30 seconds, so turning it off ends open views without a restart. A changed token file is read at the next connection.
+Every setting but the interpreter is re-read every 30 seconds, so turning it off ends open views without a restart. The token file is checked every 5 seconds while connected: changing it, removing it or loosening its mode ends the connection and its open views.
 
 ## Files
 

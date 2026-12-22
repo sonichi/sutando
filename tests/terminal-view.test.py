@@ -178,6 +178,56 @@ class Views(unittest.IsolatedAsyncioTestCase):
         while self.clients():
             await asyncio.sleep(0.05)
 
+    async def credential_change(self, change):
+        """Open a view through keep(), change the token file, and return what was dialled with."""
+        path = os.path.join(self.dir, "token")
+        with open(path, "w") as f:
+            f.write("https://relay.example/relay|first")
+        os.chmod(path, 0o600)
+        relay = Relay()  # setUp's own answer() reads self.relay
+        dialled, closed, waiting = [], asyncio.Event(), asyncio.Event()
+
+        @contextlib.asynccontextmanager
+        async def connect(url, secret):
+            dialled.append(secret)
+            try:
+                yield relay
+            finally:
+                closed.set()
+
+        async def sleep(seconds):
+            waiting.set()
+            await asyncio.Event().wait()
+
+        with unittest.mock.patch.object(tv, "CREDENTIAL_S", 0.05), contextlib.redirect_stderr(io.StringIO()) as out:
+            held = asyncio.create_task(tv.keep(self.session, path, connect=connect, sleep=sleep))
+            try:
+                relay.ask("open")
+                await relay.until(lambda: relay.output.get(A))
+                self.assertFalse(closed.is_set())
+                change(path)
+                await asyncio.wait_for(waiting.wait(), 30)
+                self.assertTrue(closed.is_set())
+                while self.clients():
+                    await asyncio.sleep(0.05)
+            finally:
+                held.cancel()
+                await asyncio.gather(held, return_exceptions=True)
+        self.assertEqual(dialled, ["first"])
+        self.assertIn("not connected (credential changed)", out.getvalue())
+
+    async def test_a_replaced_credential_ends_the_open_views(self):
+        def replace(path):
+            with open(path, "w") as f:
+                f.write("https://relay.example/relay|second")
+        await self.credential_change(replace)
+
+    async def test_a_removed_credential_ends_the_open_views(self):
+        await self.credential_change(os.unlink)
+
+    async def test_an_unreadable_credential_ends_the_open_views(self):
+        await self.credential_change(lambda path: os.chmod(path, 0o644))
+
 
 class Files(unittest.TestCase):
     def setUp(self):

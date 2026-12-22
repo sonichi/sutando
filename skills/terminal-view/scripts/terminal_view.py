@@ -31,18 +31,18 @@ _REPO = Path(__file__).resolve().parents[3]
 for _d in ("shared", "src"):
     sys.path.insert(0, str(_REPO / _d))
 
-import skill_config  # noqa: E402
-import tmux_probe  # noqa: E402
-from bounded_file_read import read_private  # noqa: E402
-from gateway_credential_sources import gateway_url_problem, raw_token_line  # noqa: E402
-from terminal_session import TerminalSession  # noqa: E402
+import skill_config
+import tmux_probe
+from bounded_file_read import read_private
+from gateway_credential_sources import gateway_url_problem, raw_token_line
+from terminal_session import TerminalSession
 
 MANIFEST = SKILL_DIR / "manifest.json"
 HOST_PATH = "/app/sutando/agent-terminal/host"
 MAX_VIEWS = 4
 MAX_FRAME = 64 * 1024
 CHUNK = 32 * 1024
-CONFIG_S, SIZE_S = 30.0, 2.0
+CONFIG_S, SIZE_S, CREDENTIAL_S = 30.0, 2.0, 5.0
 RETRY_MIN_S, RETRY_MAX_S, REFUSED_S = 1.0, 60.0, 300.0
 SETTLED_S = 60.0
 # Replaced by another connection, credential refused, or no such feature there: asking again soon won't help.
@@ -242,18 +242,42 @@ async def answer(ws, session: TerminalSession) -> None:
         await asyncio.gather(*left, return_exceptions=True)
 
 
+async def until_changed(token_file: str, used: "tuple[str, str]") -> None:
+    """Return once the token file no longer holds the credential in use."""
+    while True:
+        await asyncio.sleep(CREDENTIAL_S)
+        try:
+            if await asyncio.to_thread(credential, token_file) != used:
+                return
+        except ValueError:
+            return
+
+
 async def keep(session: TerminalSession, token_file: str, *, connect=dial, sleep=asyncio.sleep) -> None:
     """Stay connected for one session, until cancelled."""
     failures, last = 0, None
     while True:
         code, why, began = None, "closed", time.monotonic()
         try:
-            url, secret = await asyncio.to_thread(credential, token_file)
-            async with connect(url, secret) as ws:
+            used = await asyncio.to_thread(credential, token_file)
+            async with connect(*used) as ws:
                 log(f"{session.name}: connected")
                 last = None
-                await answer(ws, session)
-            code = getattr(ws, "close_code", None)
+                serving = asyncio.create_task(answer(ws, session))
+                changed = asyncio.create_task(until_changed(token_file, used))
+                try:
+                    await asyncio.wait((serving, changed), return_when=asyncio.FIRST_COMPLETED)
+                    revoked = changed.done()
+                    if serving.done():
+                        serving.result()
+                finally:
+                    for task in (serving, changed):
+                        task.cancel()
+                    await asyncio.gather(serving, changed, return_exceptions=True)
+            if revoked:
+                why = "credential changed"
+            else:
+                code = getattr(ws, "close_code", None)
         except ValueError as e:
             why = str(e)
         except Exception as e:  # noqa: BLE001 - every connection failure is retried, at a pace
