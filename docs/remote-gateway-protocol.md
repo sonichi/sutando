@@ -566,6 +566,10 @@ On an API key neither names an account or a window. After a change of account th
 connector writes the account and its usage in one write, and the bridge builds both blocks of a beat from one read,
 so no beat pairs one account with another's usage. An Antigravity reading that arrives after the desktop app switched
 the computer's sign-in is not used; a sign-in changed by hand, outside the app, is seen at the next turn.
+
+When Codex's login file changes account, the old account and its usage leave the report at once, and the new one is
+named when the provider first answers on it. When its server restarts with the same account on file, the report stays
+as it was; what the new server says is held until it has named its account, before the next task is taken.
 Usage learned more than 24 hours ago is not sent. The Antigravity usage needs the desktop app running on that
 computer; without it the windows stay empty.
 

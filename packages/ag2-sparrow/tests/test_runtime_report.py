@@ -338,10 +338,115 @@ class AccountSwitch(unittest.TestCase):
             "usedPercent": 90, "windowDurationMins": 300}}})
         c.report_model("gpt-5.5")
         c.report_server()
-        c.login_over({"loginId": "login-1", "success": True})
+        case.answers["account/read"] = self.account(self.NEW)
         with self.beats(case.state) as seen:
+            c.login_over({"loginId": "login-1", "success": True})
             c.saw_rate_limits({"rateLimits": {"primary": {"usedPercent": 5, "windowDurationMins": 300}}}, tell=False)
-        self.assertEqual(seen, [(None, [5.0])], "not the old account's, and the new one is not named yet")
+            c.report_account()
+        self.assertEqual(seen, [(None, []), (self.NEW, [5.0])])
+
+    def codex(self):
+        """A connector on OLD, at 91% and 95%, whose report says so."""
+        case = CodexReports("test_nobody_signed_in")
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        c = case.connector(self.account(self.OLD), {"rateLimits": {
+            "primary": {"usedPercent": 91, "windowDurationMins": 300},
+            "secondary": {"usedPercent": 95, "windowDurationMins": 10080}}})
+        c.report_model("gpt-5.5")
+        c.report_server()
+        self.assertEqual(self.beat(case.state), (self.OLD, [91.0, 95.0]))
+        p = mock.patch.object(cc, "log")
+        p.start()
+        self.addCleanup(p.stop)
+        return case, c
+
+    @staticmethod
+    def account(email):
+        return {"account": {"type": "chatgpt", "email": email, "planType": "plus"}, "requiresOpenaiAuth": True}
+
+    UPDATE = {"rateLimits": {"primary": {"usedPercent": 3, "windowDurationMins": 300}}}
+
+    def test_codex_restarted_onto_another_account_before_a_turn(self):
+        """Whether or not the login file showed the change, and with no idle moment before the next task."""
+        for seen_on_disk in (True, False):
+            with self.subTest(seen_on_disk=seen_on_disk):
+                case, c = self.codex()
+                case.answers["account/read"] = self.account(self.NEW)
+                with self.beats(case.state) as seen, mock.patch.object(
+                        c, "signin_mark", lambda: ("m", "another" if seen_on_disk else c.signin_account)):
+                    c.restart_server()
+                    c.saw_rate_limits(self.UPDATE, tell=False)
+                    c.report_turn("completed", False)
+                    self.assertIn(self.beat(case.state), ((None, []), (self.OLD, [91.0, 95.0])))
+                    c.report_account()          # what serve does before it takes the next waiting task
+                self.assertEqual(self.beat(case.state), (self.NEW, [3.0]))
+                self.assertLessEqual({(e, tuple(w)) for e, w in seen}, {(None, ()), (self.OLD, (91.0, 95.0)), (self.NEW, (3.0,))})
+
+    def test_codex_restarted_onto_another_account_while_tasks_wait(self):
+        """Through serve, on the stub app-server: the server dies under the second task and comes back on another
+        account, with two more tasks already waiting."""
+        case = CodexReports("test_nobody_signed_in")
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        (case.home / "stub-account").write_text(self.OLD)
+        (case.home / "stub-limits").write_text("ok")
+        for n, body in enumerate(("hi", "[[stall-hard]]", "[[limit]]", "hi")):
+            tc.write_task(case.root, "task-%d" % n, body, mtime=time.time() - 60 + n)
+        restart, asked = cc.Connector.restart_server, []
+
+        def onto_another(c):
+            (case.home / "stub-account").write_text(self.NEW)
+            restart(c)
+        with self.beats(case.state) as seen, contextlib.redirect_stderr(io.StringIO()), \
+                mock.patch.object(cc.Connector, "restart_server", onto_another), \
+                mock.patch.object(cc.Connector, "report_server", lambda c: asked.append("idle")):
+            tc.run_connector(case.root, once=4, extra=["--turn-timeout", "1", "--interrupt-grace", "0.3"])
+        self.assertIn((self.OLD, [10.0]), seen)
+        self.assertEqual((seen[-1], asked), ((self.NEW, [100.0]), []), "named with no idle moment in between")
+        self.assertLessEqual({e for e, w in seen if w == [100.0]}, {self.NEW})
+        self.assertLessEqual({e for e, w in seen if w == [10.0]}, {self.OLD, None}, "None: no turn had named a model yet")
+
+    def test_codex_an_ordinary_switch_drops_the_old_account_at_once(self):
+        case, c = self.codex()
+        case.answers.update({"account/read": self.account(self.NEW), "account/rateLimits/read": None})
+        c.replace_server()
+        self.assertEqual(self.beat(case.state), (None, []), "before the new account's first answer")
+        c.report_server()
+        self.assertEqual(self.beat(case.state), (None, []), "the provider has not answered on it yet")
+        c.report_turn("completed", False)
+        self.assertEqual(self.beat(case.state), (self.NEW, []))
+
+    def test_codex_restarted_onto_the_same_account_never_goes_blank(self):
+        case, c = self.codex()
+        with self.beats(case.state) as seen:
+            c.restart_server()
+            self.assertEqual(self.beat(case.state), (self.OLD, [91.0, 95.0]))
+            c.saw_rate_limits(self.UPDATE, tell=False)
+            c.report_account()
+        self.assertEqual(self.beat(case.state), (self.OLD, [3.0, 95.0]), "its other window is still known")
+        self.assertEqual({e for e, _w in seen}, {self.OLD})
+
+    def test_codex_usage_after_the_server_said_its_account_changed(self):
+        case, c = self.codex()
+        case.answers["account/read"] = self.account(self.NEW)
+        c.idle_event({"method": "account/updated", "params": {"authMode": "chatgpt"}})
+        c.saw_rate_limits(self.UPDATE, tell=False)
+        self.assertEqual(self.beat(case.state), (self.OLD, [91.0, 95.0]))
+        c.report_account()
+        self.assertEqual(self.beat(case.state), (self.NEW, [3.0]))
+        c.report_server()
+        c.idle_event({"method": "account/updated", "params": {"authMode": "chatgpt"}})
+        c.report_account()
+        self.assertFalse(c.report_due or c.usage_due, "a notice about the same account asks the provider nothing")
+
+    def test_codex_a_refused_login_stays_expired_until_it_changes(self):
+        case, c = self.codex()
+        c.restart_server()
+        c.report_turn("failed", True)
+        self.assertFalse(c.report_due or c.usage_due, "nothing between turns overwrites it")
+        self.assertEqual(case.blocks()[1]["status"], "token_expired")
+        self.assertEqual(self.beat(case.state), (None, []))
 
     def test_a_write_that_lands_between_the_two_blocks(self):
         tmp = tempfile.TemporaryDirectory()
@@ -417,10 +522,16 @@ class CodexReports(Base):
         self.assertEqual((quota["status"], quota["windows"], "identity" in profile), ("token_expired", [], False))
 
     def connector(self, account, limits=None):
-        answers = {"account/read": account, "account/rateLimits/read": limits}
+        answers = {"account/read": account, "account/rateLimits/read": limits, "initialize": {"stub": True}}
 
         class Rpc:
-            asked = []
+            asked, p = [], mock.Mock(pid=1)
+
+            def notify(self, method, params=None):
+                pass
+
+            def close(self):
+                pass
 
             def request(self, method, params=None, timeout=120):
                 self.asked.append((method, params))
