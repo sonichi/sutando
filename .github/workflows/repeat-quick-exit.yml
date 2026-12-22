@@ -11,12 +11,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        version: [new, old]
-        machine: [1, 2, 3]
+        version: [new]
+        machine: [1, 2, 3, 4, 5]
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ matrix.version == 'new' && 'b23d38f2717ce7720c26cee5faada57655997ffe' || '3f37f4aa03ac33ea81f4bb0876218d8719a92ca6' }}
+          ref: bba8a2248e016667109af5e00d5611e70475470a
           path: src
       - uses: actions/setup-node@v4
         with:
@@ -25,7 +25,7 @@ jobs:
           tmux -V
           for i in 1 2 3 4; do cp -r src "copy$i"; done
           for i in 1 2 3 4; do
-            (cd "copy$i"; python3 tests/start-cli-core-quick-exit-retry.test.py > "../log$i" 2>&1; echo $? > "../rc$i") &
+            (cd "copy$i"; rc=0; python3 tests/start-cli-core-quick-exit-retry.test.py > "../log$i" 2>&1 || rc=$?; echo $rc > "../rc$i") &
           done
           wait
           for i in 1 2 3 4; do
