@@ -264,10 +264,15 @@ class Typing:
     async def _type(self, do: str, value) -> None:
         self._used = time.monotonic()
         try:
-            if not await asyncio.to_thread(self._typist.text if do == "text" else self._typist.key, value):
-                await self._off("lost")
+            typed = await asyncio.to_thread(self._typist.text if do == "text" else self._typist.key, value)
         except ValueError:
             await self._tell(self._view, "on", why="refused", idle_s=int(IDLE_S))
+            return
+        except Exception as e:  # noqa: BLE001 - the viewer must hear that the turn is over
+            log(f"{self._session.name}: typing failed ({type(e).__name__})")
+            typed = False
+        if not typed:
+            await self._off("lost")
 
     async def _renew(self, typist) -> None:
         while True:
@@ -275,14 +280,18 @@ class Typing:
             async with self._turn:
                 if typist is not self._typist:
                     return
-                if not await asyncio.to_thread(typing_allowed):
-                    why = "disabled"
-                elif time.monotonic() - self._used >= IDLE_S:
-                    why = "idle"
-                elif not await asyncio.to_thread(typist.renew):
+                try:
+                    if not await asyncio.to_thread(typing_allowed):
+                        why = "disabled"
+                    elif time.monotonic() - self._used >= IDLE_S:
+                        why = "idle"
+                    elif not await asyncio.to_thread(typist.renew):
+                        why = "lost"
+                    else:
+                        continue
+                except Exception as e:  # noqa: BLE001 - this task's failure would leave the viewer in control of nothing
+                    log(f"{self._session.name}: renewing failed ({type(e).__name__})")
                     why = "lost"
-                else:
-                    continue
                 self._renewing = None  # this task: _off must not cancel it
                 await self._off(why)
                 return
@@ -292,7 +301,10 @@ class Typing:
         self._view, self._typist, self._renewing = "", None, None
         if renewing is not None:
             renewing.cancel()
-        await asyncio.to_thread(typist.release)
+        try:
+            await asyncio.to_thread(typist.release)
+        except Exception as e:  # noqa: BLE001 - the lease lapses by itself; the viewer must still hear "off"
+            log(f"{self._session.name}: giving the pane back failed ({type(e).__name__})")
         log(f"{self._session.name}: typing off ({why})")
         if tell:
             await self._tell(view, "off", why=why)

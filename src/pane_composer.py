@@ -295,6 +295,11 @@ def box_text(capture: str) -> Optional[str]:
     return ("!" if glyph == "!" else "") + _SGR.sub("", _GHOST.sub("", "".join(rows))).strip()
 
 
+def box_edge(capture: str) -> bool:
+    """A rule or a prompt row is on screen: part of an input box, when box_text cannot read one."""
+    return any(_SGR.sub("", ln).startswith(("──", "❯", "›", "»")) for ln in capture.splitlines())
+
+
 _NUMBERED_ROW = re.compile(r"^\s*(?:❯\s*)?\d+\.\s")
 _CARET_ROW = re.compile(r"^\s*❯\s*\d+\.\s")
 # The CLI limit menu's own rows: its first option, and one of the others it always offers with it.

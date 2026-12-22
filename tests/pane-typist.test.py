@@ -37,16 +37,21 @@ HAVE_TMUX = shutil.which(TMUX) is not None
 
 
 # The input box of Claude Code, and the keys it cuts text with, `!` first switching it to shell mode.
+# `late` draws a second after it reads; `busy` reads nothing until a file appears; `deaf` ignores the keys that cut.
 BOX = r"""
-import os, sys, tty
+import os, sys, time, tty
 tty.setraw(0)
-text, shell, sent = "", False, open(sys.argv[1], "a", buffering=1)
+text, shell, sent, how = "", False, open(sys.argv[1], "a", buffering=1), sys.argv[2:]
 print("up", end="\r\n")
 while True:
     glyph = "!" if shell else "\u276f"
     print("\x1b[2J\x1b[H" + "\r\n".join(["up", "\u2500" * 40, glyph + "\u00a0" + text, "\u2500" * 40, "  footer"]), end="", flush=True)
-    for c in os.read(0, 4096).decode():
+    while "busy" in how and not os.path.exists(sys.argv[1] + ".go"): time.sleep(0.05)
+    read = os.read(0, 4096).decode()
+    if "late" in how: time.sleep(1)
+    for c in read:
         if c == "\r": sent.write(("!" if shell else "") + text + "\n"); text, shell = "", False
+        elif c in "\x15\x7f" and "deaf" in how: pass
         elif c == "\x15": text = ""
         elif c == "\x7f": shell, text = shell and bool(text), text[:-1]
         elif c == "!" and not text: shell = True
@@ -203,18 +208,20 @@ class Typing(unittest.TestCase):
         self.assertGreater(int(self.lease().split(":")[1]), time.time() + pt.LEASE_S + 10)
 
     def test_automated_sends_wait_for_the_person(self):
+        self.box()
         typist = self.taken()
         held = self.automated("-l", "robot")
         self.assertEqual((held.returncode, "a person is typing" in held.stderr), (pane_keys.BUSY, True))
         self.assertTrue(typist.text("person"))
+        self.assertTrue(typist.key("Enter"))
         typist.release()
-        self.assertEqual(self.automated("-l", "robot").returncode, 0)
-        self.arrives(b"personrobot")
+        self.assertEqual(self.session.send_line("robot"), 0)
+        self.arrives(b"person\nrobot\n")
 
-    def box(self):
+    def box(self, how=""):
         path = Path(self.dir, "box.py")
         path.write_text(BOX)
-        self.run_in_pane(f"exec '{sys.executable}' {path} {self.typed}")
+        self.run_in_pane(f"exec '{sys.executable}' {path} {self.typed} {how}")
 
     def screen(self):
         return self.tmux("capture-pane", "-p", "-t", "=agent:")
@@ -230,7 +237,7 @@ class Typing(unittest.TestCase):
 
     def wait_out(self):
         [since] = pane_keys.guard_path(self.sock).glob("typist-left-*")
-        since.write_text(f"{time.time() - pane_keys.LEFT_S - 1} {since.read_text().split()[1]}")
+        since.write_text(" ".join([str(time.time() - pane_keys.LEFT_S - 1), *since.read_text().split()[1:]]))
 
     def test_an_automated_line_never_joins_or_sends_what_a_person_left(self):
         self.box()
@@ -247,6 +254,87 @@ class Typing(unittest.TestCase):
             self.assertEqual(self.session.send_line("robot"), 0)
             self.arrives(b"robot\n")
             self.assertEqual(self.mark(), "")
+
+    def test_text_drawn_after_the_turn_ended_is_still_seen(self):
+        self.box("late")
+        typist = self.taken()
+        self.assertTrue(typist.text("rm x "))
+        typist.release()
+        self.assertNotIn("rm x", self.screen())
+        self.assertEqual(self.automated("Enter").returncode, pane_keys.BUSY)
+        self.assertEqual(self.session.send_line("robot"), pane_keys.BUSY)
+        self.assertEqual((self.typed.read_text(), "rm x" in self.screen()), ("", True))
+
+    def test_text_a_program_has_not_read_yet_is_not_taken_for_none(self):
+        self.box("busy")
+        typist = self.taken()
+        self.assertTrue(typist.text("rm x "))
+        typist.release()
+        self.wait_out()
+        self.assertEqual(self.session.send_line("robot"), pane_keys.BUSY)
+        Path(f"{self.typed}.go").touch()
+        self.wait(lambda: "rm x" in self.screen())
+        self.assertEqual((self.session.send_line("robot"), self.typed.read_text()), (pane_keys.BUSY, ""))
+
+    def test_an_empty_line_is_seen_twice_before_a_key_goes(self):
+        self.box()
+        self.taken().release()
+        self.assertEqual(self.automated("Enter").returncode, pane_keys.BUSY)
+        self.assertEqual(self.session.send_line("robot"), 0, "a line waits for the second look by itself")
+        self.arrives(b"robot\n")
+        self.assertEqual(self.mark(), "")
+
+    def test_text_taller_than_the_pane_is_waited_for_and_cut(self):
+        self.box()
+        typist = self.taken()
+        for _ in range(2):
+            self.assertTrue(typist.text("x" * 1000))
+        self.wait(lambda: self.screen().count("─" * 40) == 1)
+        typist.release()
+        self.assertIsNone(pane_composer.box_text(self.screen()))
+        self.assertEqual(self.session.send_line("robot"), pane_keys.BUSY)
+        self.assertEqual(self.automated("Enter").returncode, pane_keys.BUSY)
+        self.wait_out()
+        self.assertEqual(self.session.send_line("robot"), 0)
+        self.arrives(b"robot\n")
+
+    def test_a_pane_that_shows_no_input_box_again_holds_senders_once(self):
+        self.taken().release()
+        self.assertEqual(self.automated("-l", "robot").returncode, pane_keys.BUSY)
+        self.wait_out()
+        r = self.automated("-l", "robot")
+        self.assertEqual((r.returncode, "no input box" in r.stderr), (0, True), r.stderr)
+        self.assertEqual(self.automated("-l", "robot").returncode, 0)
+        self.wait(lambda: self.typed.read_bytes().endswith(b"robotrobot"))
+
+    def test_part_of_a_box_too_tall_to_read_is_not_taken_for_no_box(self):
+        self.box("deaf")
+        typist = self.taken()
+        for _ in range(2):
+            self.assertTrue(typist.text("x" * 1000))
+        self.wait(lambda: self.screen().count("─" * 40) == 1)
+        typist.release()
+        for _ in range(2):
+            self.wait_out()
+            self.assertEqual(self.automated("Enter").returncode, pane_keys.BUSY)
+        self.assertEqual(self.typed.read_text(), "")
+
+    def test_text_that_stays_after_several_tries_is_reported_and_never_sent(self):
+        self.box("deaf")
+        self.leave("draft")
+        for tries in range(pane_keys.STUCK_TRIES):
+            self.assertEqual(pane_keys.stuck_panes(self.sock, tmux=TMUX), [])
+            self.wait_out()
+            r = self.automated("Enter")
+            self.assertEqual((r.returncode, "could not be cut" in r.stderr, "draft" in r.stderr), (pane_keys.BUSY, True, False))
+        self.assertEqual(pane_keys.stuck_panes(self.sock, tmux=TMUX), ["%0"])
+        self.assertEqual(self.typed.read_text(), "")
+        typist = self.taken()
+        self.assertEqual(pane_keys.stuck_panes(self.sock, tmux=TMUX), [], "a person has it in hand")
+        typist.key("Enter")
+        typist.release()
+        self.assertEqual(self.session.send_line("robot"), 0)
+        self.assertEqual(pane_keys.stuck_panes(self.sock, tmux=TMUX), [])
 
     def test_a_bare_automated_key_cuts_it_too_and_says_so_without_the_text(self):
         self.box()
@@ -268,7 +356,7 @@ class Typing(unittest.TestCase):
         self.assertTrue(typist.key("Enter"))
         self.arrives(b"draft more\n")
         typist.release()
-        self.assertEqual((self.mark(), self.automated("Enter").returncode), ("", 0))
+        self.assertEqual((self.session.send_line("robot"), self.mark()), (0, ""))
 
     def test_a_lease_that_lapsed_with_text_left_holds_senders_too(self):
         self.box()
@@ -289,7 +377,7 @@ class Typing(unittest.TestCase):
         self.assertEqual((rc, "could not be cut" in said), (pane_keys.BUSY, True))
 
     def test_a_screen_tmux_does_not_show_is_not_taken_for_an_empty_one(self):
-        self.assertEqual(pane_keys.settle_left(self.sock, lambda *a: None, "%0", "a:1"), (pane_keys.BUSY, ""))
+        self.assertEqual(pane_keys.settle_left(self.sock, lambda *a: None, "%0", "a:1")[:2], (pane_keys.BUSY, ""))
 
     def test_the_input_box_is_read_for_either_program(self):
         rule, model = "─" * 9, "\n  gpt-6 default · /work"
@@ -314,7 +402,7 @@ class Typing(unittest.TestCase):
         for value in (f"{token}:{now - 1}", f"{token}:{now + 10 * pane_keys.TYPIST_MAX_S}", "junk",
                       f"{token}:", f"short:{now + 20}"):
             self.tmux("set-option", "-p", "-t", "=agent:", pane_keys.TYPIST_OPTION, value)
-            self.assertFalse(pane_keys.person_typing(self.sock, ["--tmux", TMUX, "-t", "=agent:"]), value)
+            self.assertFalse(pane_keys._typist(self.sock, ["--tmux", TMUX, "-t", "=agent:"])[1], value)
         self.assertEqual(self.automated("-l", "robot").returncode, 0)
         self.arrives(b"robot")
 
@@ -387,10 +475,9 @@ class Typing(unittest.TestCase):
         typist = self.taken()
         typist._lease = f"{typist._token}:{int(time.time()) - 1}"
         self.tmux("set-option", "-p", "-t", "=agent:", pane_keys.TYPIST_OPTION, typist._lease)
-        self.assertEqual(self.automated("-l", "AUTO").returncode, 0)
         self.assertFalse(typist.text("person"))
         self.assertFalse(typist.renew())
-        self.arrives(b"AUTO")
+        self.assertEqual(self.typed.read_bytes(), b"")
 
     def test_a_program_a_wrapper_shell_starts_next_is_not_typed_into(self):
         first = Path(self.dir, "first")
@@ -438,13 +525,12 @@ class Typing(unittest.TestCase):
         self.assertFalse(self.session.typist().take())
         self.assertEqual((self.lease(), self.typed.read_bytes()), ("", b""))
 
-    def test_a_respawned_pane_is_given_back_at_once(self):
+    def test_a_respawned_pane_is_given_back(self):
         typist = self.taken()
         self.tmux("respawn-pane", "-k", "-t", "=agent:", self.program)
         self.settle()
         typist.release()
-        self.assertEqual(self.automated("-l", "robot").returncode, 0)
-        self.arrives(b"robot")
+        self.assertEqual(self.lease(), "")
 
     def test_a_fenced_action_that_types_waits_and_one_that_ends_the_session_does_not(self):
         typist = self.taken()
@@ -492,7 +578,9 @@ class Typing(unittest.TestCase):
         since.write_text("not a time")
         self.assertEqual(may(), pane_keys.BUSY)
         typist.release()
-        self.assertEqual((may(), since.exists()), (0, False))
+        self.assertEqual((may(), since.exists()), (pane_keys.BUSY, False))
+        self.wait_out()
+        self.assertEqual((may(), may()), (0, 0))
         with unittest.mock.patch.object(pane_keys.subprocess, "run", side_effect=subprocess.TimeoutExpired("tmux", 2)):
             self.assertEqual(may(), 124)
         with unittest.mock.patch.object(pane_keys.subprocess, "run", side_effect=OSError):

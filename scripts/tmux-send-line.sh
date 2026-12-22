@@ -32,7 +32,7 @@ PY="$(bash "$REPO/scripts/sutando-config.sh" python-bin)"
 source "$REPO/src/line-lock.sh"
 hold_line "$PY" "$SOCK" "$SESSION" 600; RC=$?
 [ -z "$LINE_NOTE" ] || echo "tmux-send-line: $LINE_NOTE" >&2
-[ "$RC" != 75 ] || { echo "tmux-send-line: a person left unsent text at the prompt — not sent, retry later" >&2; exit 75; }
+[ "$RC" != 75 ] || { echo "tmux-send-line: a person's turn at the prompt left text unsent, or cannot be read yet — not sent, retry later" >&2; exit 75; }
 [ "$RC" = 0 ] || { echo "tmux-send-line: could not take the send lock" >&2; exit 7; }
 # The text pending at the current prompt is read by src/delivery/pane_gate.py, which
 # needs attributes on EITHER runtime: Codex draws a dim placeholder, Claude a grey

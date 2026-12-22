@@ -29,10 +29,10 @@ SESSION_ID_RE = re.compile(r"^\$\d+$")
 TITLE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 try:  # the package's layout, then src/ (or this file run as a script)
-    from .pane_composer import box_text
+    from .pane_composer import box_edge, box_text
     from .pane_key_policy import ACCOUNT_SCREEN_SHOWN, ACCOUNT_SCREEN_TITLES, action_needs_guard, send_needs_guard
 except ImportError:
-    from pane_composer import box_text
+    from pane_composer import box_edge, box_text
     from pane_key_policy import ACCOUNT_SCREEN_SHOWN, ACCOUNT_SCREEN_TITLES, action_needs_guard, send_needs_guard  # noqa: F401
 ACCOUNT_ANSWER = "--account-answer"
 SCREEN_ENV = "TMUX_PANE_KEYS_SCREEN_GUARD"
@@ -328,7 +328,12 @@ TYPIST_MAX_S = 120
 TYPIST_TURN_S = 1800
 # Text a finished turn left unsent holds automated keys back until it has not changed for this long.
 LEFT_S = 120
+# How long an input line must read empty after a turn, over two looks, before keys go.
+SETTLE_S = 3
+# Failed tries to cut that text before health-check reports the pane.
+STUCK_TRIES = 3
 UNREAD = object()
+SHELLS = frozenset(["sh", "bash", "zsh", "dash", "ksh", "fish", "csh", "tcsh"])
 
 
 def _value_after(args, flag, default=""):
@@ -356,9 +361,9 @@ def _typist(socket, args, now=None):
 
 
 def person_typing(socket, args, now=None):
-    """True while a person holds the pane this send is for, or text they left unsent there does."""
-    pane, held, ended = _typist(socket, args, now) or ("", False, "")
-    return held or bool(ended and _left(_pane_run(socket, args), pane))
+    """True while a person holds the pane this send is for, or their finished turn there is not settled yet."""
+    _, held, ended = _typist(socket, args, now) or ("", False, "")
+    return held or bool(ended)
 
 
 def _pane_run(socket, args):
@@ -384,42 +389,101 @@ def _left_since(socket, pane):
     return guard_path(socket) / ("typist-left-" + pane.lstrip("%"))
 
 
-def settle_left(socket, run, pane, ended, look=False):
-    """(0 when no text of a finished turn is in the way, else BUSY; what was done about it, or ""). Such text
-    is left alone until it has not changed for LEFT_S, then cut from the line. `look` only starts that clock.
-    Call it with the socket's mutex held. The text itself is never logged or stored."""
-    text, since = _left(run, pane), _left_since(socket, pane)
-    if text is None:
-        return 0, ""
-    if text is UNREAD:
-        return BUSY, ""
-    if not text:
-        run("if-shell", "-F", "-t", pane, "#{==:#{%s},%s}" % (TYPIST_OPTION, ended),
-            f"set-option -pu -t {pane} {TYPIST_OPTION}")
-        since.unlink(missing_ok=True)
-        return 0, ""
-    mark = hashlib.sha256((ended + text).encode()).hexdigest()
+def _unread_input(run, pane):
+    """True while keys sent to the pane wait for its program to read them: what it shows is out of date."""
     try:
-        began, was = since.read_text().split()
-        waited = time.time() - float(began) if was == mark else -1
+        import fcntl
+        import termios
+        fd = os.open((run("display-message", "-p", "-t", pane, "#{pane_tty}") or "").strip(),
+                     os.O_RDONLY | os.O_NOCTTY | os.O_NONBLOCK)
+        try:
+            return any(fcntl.ioctl(fd, termios.FIONREAD, bytes(4)))
+        finally:
+            os.close(fd)
+    except (ImportError, OSError):
+        return False
+
+
+def settle_left(socket, run, pane, ended, look=False):
+    """(0 when no text of a finished turn is in the way, else BUSY; what was done about it, or ""; seconds until
+    another look can tell more). One look never proves an empty line, since the last keys may not be drawn yet:
+    the same reading must hold for SETTLE_S. Text is left alone for LEFT_S, then cut. `look` only starts that
+    clock. Call it with the socket's mutex held. The text itself is never logged or stored."""
+    text, since = _left(run, pane), _left_since(socket, pane)
+    if text is UNREAD:
+        return BUSY, "", 0
+    unread = _unread_input(run, pane)
+    empty = text == "" and not unread
+    mark = hashlib.sha256(f"{ended} {unread} {text!r}".encode()).hexdigest()
+    began, tries = time.time(), 0
+
+    def note(tried):
+        since.write_text(f"{time.time()} {mark} {tried}")
+
+    try:
+        was_began, was, was_tries = since.read_text().split()
+        if was == mark and float(was_began) <= began:
+            began, tries = float(was_began), int(was_tries)
+        else:
+            note(0)
     except (OSError, ValueError):
-        waited = -1
-    if waited < 0:
-        since.write_text(f"{time.time()} {mark}")
-    if look or waited < LEFT_S:
-        return BUSY, ""
+        note(0)
+    left = (SETTLE_S if empty else LEFT_S) - (time.time() - began)
+    if text is None and tries and not unread and not _box_cut_off(run, pane):
+        return 0, "", 0  # its one wait is over; the mark stays, for a box that comes back with text in it
+    if look or left > 0:
+        return BUSY, "", max(left, 0)
+    if empty:
+        _unmark(run, pane, ended)
+        since.unlink(missing_ok=True)
+        return 0, "", 0
+    if unread:
+        note(tries + 1)
+        return BUSY, "the program does not read its keyboard; text a person left unsent could not be cut", LEFT_S
     # Cut, not erased, so the program's own Ctrl+Y brings the last line back; BSpace leaves shell mode.
+    # Text taller than the pane shows no box to read until enough of it is gone.
     for _ in range(3):
         for keys in (["C-e"], ["-N", "30", "C-u"], ["-N", "30", "C-k"], ["BSpace"]):
             run("copy-mode", "-q", "-t", pane, ";", "send-keys", "-t", pane, *keys)
         for _ in range(10):
             time.sleep(0.1)
-            if _left(run, pane) == "":
-                settle_left(socket, run, pane, ended)
-                return 0, (f"cut {len(text)} characters a person left unsent, unchanged for {LEFT_S}s;"
-                           " Ctrl+Y there brings the last line back")
-    since.write_text(f"{time.time()} {mark}")
-    return BUSY, "text a person left unsent could not be cut from the input line; trying again later"
+            now = _left(run, pane)
+            if now == "" and not _unread_input(run, pane):
+                _unmark(run, pane, ended)
+                since.unlink(missing_ok=True)
+                size = f"{len(text)} characters" if text else "text"
+                return 0, (f"cut {size} a person left unsent, unchanged for {LEFT_S}s;"
+                           " Ctrl+Y there brings the last line back"), 0
+    note(tries + 1)
+    if text is None and now is None and not _box_cut_off(run, pane):
+        return 0, f"no input box shown for {LEFT_S}s after a person's turn; sent the keys that cut text, going on", 0
+    return BUSY, "text a person left unsent could not be cut from the input line; trying again later", LEFT_S
+
+
+def _box_cut_off(run, pane):
+    """Part of an input box shows, and not just what an exited program left above a shell prompt."""
+    front = (run("display-message", "-p", "-t", pane, "#{pane_current_command}") or "").strip().lstrip("-")
+    return front not in SHELLS and box_edge(run("capture-pane", "-e", "-p", "-t", pane) or "")
+
+
+def _unmark(run, pane, ended):
+    run("if-shell", "-F", "-t", pane, "#{==:#{%s},%s}" % (TYPIST_OPTION, ended),
+        f"set-option -pu -t {pane} {TYPIST_OPTION}")
+
+
+def stuck_panes(socket, tmux="tmux"):
+    """Panes where text a person left unsent has withstood STUCK_TRIES tries to cut it and still holds senders back."""
+    found = []
+    for since in sorted(guard_path(socket).glob("typist-left-*")):
+        try:
+            tries = int(since.read_text().split()[2])
+        except (OSError, ValueError, IndexError):
+            continue
+        # A pane that is gone, or that a person has taken back, holds nothing.
+        pane = "%" + since.name.rpartition("-")[2]
+        if tries >= STUCK_TRIES and (_typist(socket, ["--tmux", tmux, "-t", pane]) or ("", False, ""))[2]:
+            found.append(pane)
+    return found
 
 
 def _held_since(socket, pane):
@@ -447,9 +511,9 @@ def _wait_for_person(socket, args):
         # Escape alone neither submits nor adds to what is there, and stopping an agent does not wait.
         if not ended or args[-2:] == ["--", "Escape"]:
             return 0
-        rc, done = settle_left(socket, _pane_run(socket, args), pane, ended)
+        rc, done, _ = settle_left(socket, _pane_run(socket, args), pane, ended)
         if done or rc:
-            print(f"tmux-pane-keys: {done or 'a person left unsent text in this pane; nothing sent'}", file=sys.stderr)
+            print(f"tmux-pane-keys: {done or "a person's turn in this pane just ended or left text unsent; nothing sent"}", file=sys.stderr)
         return rc
     try:
         waited = time.time() - float(since.read_text())
@@ -465,19 +529,25 @@ def _wait_for_person(socket, args):
 
 
 def settle_line(socket, target):
-    """Before an automated line, by the holder of its lock: settle_left for the pane it is for."""
+    """Before an automated line, by the holder of its lock: settle_left for the pane it is for. It waits out
+    SETTLE_S itself, so the usual line after a turn that left nothing only goes a little later."""
     args = ["-t", target]
     pane, _, ended = _typist(socket, args) or ("", False, "")
     if not ended:
         return 0, ""  # a live lease is the key send's to refuse
-    with hold_gate() as may, prepare_guard(socket).open("ab") as mutex:
-        if not may:
-            return 0, ""
-        if not wait_line(mutex.fileno(), 5):
-            return BUSY, ""
-        if acquire_guard(socket, mutex.fileno()):
-            return 0, ""  # a fenced socket gets no keys; the key send says so
-        return settle_left(socket, _pane_run(socket, args), pane, ended)
+    give_up = time.monotonic() + SETTLE_S + 1
+    while True:
+        with hold_gate() as may, prepare_guard(socket).open("ab") as mutex:
+            if not may:
+                return 0, ""
+            if not wait_line(mutex.fileno(), 5):
+                return BUSY, ""
+            if acquire_guard(socket, mutex.fileno()):
+                return 0, ""  # a fenced socket gets no keys; the key send says so
+            rc, done, left = settle_left(socket, _pane_run(socket, args), pane, ended)
+        if not 0 < left <= SETTLE_S or time.monotonic() > give_up:
+            return rc, done
+        time.sleep(min(left + 0.05, 0.5))
 
 
 def _sends_keys(args):

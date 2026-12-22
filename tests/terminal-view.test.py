@@ -419,6 +419,26 @@ class TypingViews(unittest.IsolatedAsyncioTestCase):
         await self.told(A, ("on", None), ("off", "lost"))
         self.assertNotIn("for-the-first", self.session.read())
 
+    async def test_a_turn_that_cannot_be_given_back_still_ends_for_the_viewer(self):
+        await self.allowed()
+        with unittest.mock.patch.object(tv.TerminalSession, "typist") as made:
+            typist = made.return_value
+            typist.release.side_effect = RuntimeError("a-secret")
+            self.type("take")
+            self.type("release")
+            await self.told(A, ("on", None), ("off", "released"))
+
+    async def test_an_unexpected_error_while_renewing_ends_the_turn(self):
+        await self.allowed(RENEW_S=0.05)
+        with unittest.mock.patch.object(tv.TerminalSession, "typist") as made:
+            made.return_value.renew.side_effect = RuntimeError
+            self.type("take")
+            await self.told(A, ("on", None), ("off", "lost"))
+            self.type("take")
+            made.return_value.text.side_effect = RuntimeError
+            self.type("text", "x")
+            await self.told(A, ("on", None), ("off", "lost"), ("on", None), ("off", "lost"))
+
     async def test_closing_the_view_ends_the_turn(self):
         await self.allowed()
         self.type("take")

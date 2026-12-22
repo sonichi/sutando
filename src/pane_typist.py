@@ -32,7 +32,6 @@ KEYS = frozenset(["Enter", "Escape", "Tab", "BTab", "BSpace", "DC", "Up", "Down"
                   "Home", "End", "PPage", "NPage", *(f"C-{c}" for c in "abcefghijklmnopqrstuvwxy")])
 # Invisible, but emoji and some scripts are spelled with them.
 JOINERS = "‌‍"
-SHELLS = frozenset(["sh", "bash", "zsh", "dash", "ksh", "fish", "csh", "tcsh"])
 
 
 def allowed_text(value) -> bool:
@@ -56,7 +55,7 @@ def programs(pid: int, tty: str, *, run=subprocess.run) -> "list[int]":
     except (OSError, ValueError, subprocess.SubprocessError):
         return []
     found = [pid] if pid in rows else []
-    while len(found) == 1 and rows[found[0]][2] in SHELLS:
+    while len(found) == 1 and rows[found[0]][2] in pane_keys.SHELLS:
         inner = [child for child, (parent, front, _) in rows.items() if parent == found[0] and front]
         if not inner:
             break
@@ -161,7 +160,7 @@ class Typist:
                 self._note_left(ended)
 
     def _note_left(self, ended: str) -> None:
-        """Start the clock on what is left unsent, or clear the mark when nothing is."""
+        """Start the clock on what is left unsent. Whether anything is, a later look decides."""
         def run(*command):
             r = self._session._run(*command, timeout=COMMAND_S)
             return r.stdout if r is not None and r.returncode == 0 else None
