@@ -1,0 +1,117 @@
+"""One interface to the terminal an agent runs in: start, send, read, status, attach, stop.
+
+Callers name what they want done to a session and never spell a tmux command, so the
+program underneath can change in one place. tmux is the only backend today. The rules
+that already have an owner stay there: `tmux_probe` decides present / absent / unknown,
+and `scripts/tmux-send-line.sh` is the one sender for a line typed into a pane.
+
+Every target is exact (`=name`), so a session never resolves to a sibling that shares
+its prefix. An operation that could not be observed says so; it never reads as absent.
+Dependency-light: stdlib plus `tmux_probe`.
+"""
+from __future__ import annotations
+
+import os
+import subprocess
+from pathlib import Path
+from typing import Callable, Mapping, Optional, Sequence
+
+import tmux_probe
+
+SEND_LINE = Path(__file__).resolve().parent.parent / "scripts" / "tmux-send-line.sh"
+
+STARTED, EXISTS, STOPPED, ABSENT, UNKNOWN = "started", "exists", "stopped", "absent", "unknown"
+
+
+def shell_line(argv: Sequence[str]) -> str:
+    """`argv` as one line that Bash and Zsh both run unchanged."""
+    # shlex.quote leaves '=' bare, but Zsh expands a word starting with '='.
+    return " ".join("'" + str(a).replace("'", "'\"'\"'") + "'" for a in argv)
+
+
+class TerminalSession:
+    """A named session on one server socket. Holds no state beyond its address."""
+
+    def __init__(self, socket, name: str, *, tmux: Optional[str] = None,
+                 runner: Callable = subprocess.run):
+        name = str(name)
+        name = name[1:] if name.startswith("=") else name
+        if not name or ":" in name or "." in name:
+            raise ValueError(f"not a session name: {name!r}")
+        self.socket, self.name = str(socket), name
+        self._tmux, self._runner = tmux, runner
+
+    @property
+    def target(self) -> str:
+        return "=" + self.name
+
+    @property
+    def pane_target(self) -> str:
+        # The colon is required: tmux reads a bare `=name` as a pane name, not a session.
+        return self.target + ":"
+
+    def _argv(self, *args: str) -> list[str]:
+        return [self._tmux or tmux_probe.tmux_binary(), "-S", self.socket, *args]
+
+    def _run(self, *args: str, timeout: float, **kw):
+        """The completed process, or None when tmux could not be run or did not answer."""
+        try:
+            return self._runner(self._argv(*args), capture_output=True, text=True,
+                                timeout=timeout, **kw)
+        except (OSError, subprocess.SubprocessError):
+            return None
+
+    def status(self, timeout: float = 10) -> Optional[bool]:
+        """True present, False absent, None unobserved (never to be read as absent)."""
+        r = self._run("has-session", "-t", self.target, timeout=timeout)
+        return None if r is None else tmux_probe.classify(r.returncode, r.stderr)
+
+    def start(self, command: Sequence[str], *, cwd=None, env: Optional[Mapping[str, str]] = None,
+              cols: int = 200, rows: int = 50, timeout: float = 15) -> str:
+        """STARTED, EXISTS (left alone) or UNKNOWN. `env` is the server's when this starts it."""
+        if self.status(timeout) is True:
+            return EXISTS
+        args = ["new-session", "-d", "-s", self.name, "-x", str(cols), "-y", str(rows)]
+        if cwd is not None:
+            args += ["-c", str(cwd)]
+        kw = {} if env is None else {"env": dict(env)}
+        r = self._run(*args, "--", *command, timeout=timeout, **kw)
+        if r is not None and r.returncode == 0:
+            return STARTED
+        # A racing starter wins the name: its session is there, and this call did not make it.
+        return EXISTS if r is not None and "duplicate session" in (r.stderr or "") else UNKNOWN
+
+    def send_line(self, line: str, *, runtime: str = "claude", refuse_if_pending: bool = False,
+                  timeout: float = 60) -> int:
+        """Type `line` and Enter through the shared sender; its exit codes, 125 when unknown."""
+        env = dict(os.environ)
+        if self._tmux and os.path.isabs(self._tmux):
+            env["PATH"] = os.path.dirname(self._tmux) + os.pathsep + env.get("PATH", "")
+        argv = ["bash", str(SEND_LINE), self.name, line, "--socket", self.socket, "--runtime", runtime]
+        if refuse_if_pending:
+            argv.append("--refuse-if-pending")
+        try:
+            return self._runner(argv, capture_output=True, text=True, timeout=timeout, env=env).returncode
+        except (OSError, subprocess.SubprocessError):
+            return 125
+
+    def read(self, *, styled: bool = False, join: bool = False, history: int = 0,
+             timeout: float = 10) -> Optional[str]:
+        """The visible screen, with `history` lines above it; None when it could not be read."""
+        args = ["capture-pane", *(["-e"] if styled else []), "-p", *(["-J"] if join else [])]
+        if history:
+            args += ["-S", f"-{int(history)}"]
+        r = self._run(*args, "-t", self.pane_target, timeout=timeout)
+        return r.stdout if r is not None and r.returncode == 0 else None
+
+    def attach_argv(self, *, read_only: bool = False) -> list[str]:
+        """The command that shows this session in a terminal. Bare `tmux` unless one was given."""
+        return [self._tmux or "tmux", "-S", self.socket, "attach-session", "-t", self.target,
+                *(["-r"] if read_only else [])]
+
+    def stop(self, timeout: float = 15) -> str:
+        """STOPPED or ABSENT once the session is observed gone, else UNKNOWN."""
+        if self.status(timeout) is False:
+            return ABSENT
+        self._run("kill-session", "-t", self.target, timeout=timeout)
+        return STOPPED if self.status(timeout) is False else UNKNOWN
