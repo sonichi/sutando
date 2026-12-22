@@ -115,6 +115,7 @@ class CodexCoreLauncherTests(unittest.TestCase):
             "src/agent/codex/cli/task-notifier-supervisor.sh",
             "src/tmux-pane-keys.sh",
             "src/tmux_pane_keys.py",
+            "src/tmux_probe.py",
             "src/bounded-wait.sh",
             "src/line-lock.sh",
             "src/agent/codex/cli/codex-observer.mjs",

@@ -31,9 +31,11 @@ TITLE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 try:  # the package's layout, then src/ (or this file run as a script)
     from .pane_composer import box_edge, box_text
     from .pane_key_policy import ACCOUNT_SCREEN_SHOWN, ACCOUNT_SCREEN_TITLES, action_needs_guard, send_needs_guard
+    from .tmux_probe import tty_unread
 except ImportError:
     from pane_composer import box_edge, box_text
     from pane_key_policy import ACCOUNT_SCREEN_SHOWN, ACCOUNT_SCREEN_TITLES, action_needs_guard, send_needs_guard  # noqa: F401
+    from tmux_probe import tty_unread
 ACCOUNT_ANSWER = "--account-answer"
 SCREEN_ENV = "TMUX_PANE_KEYS_SCREEN_GUARD"
 REQUIRE_ENV = "TMUX_PANE_KEYS_SCREEN_REQUIRED"
@@ -391,17 +393,7 @@ def _left_since(socket, pane):
 
 def _unread_input(run, pane):
     """True while keys sent to the pane wait for its program to read them: what it shows is out of date."""
-    try:
-        import fcntl
-        import termios
-        fd = os.open((run("display-message", "-p", "-t", pane, "#{pane_tty}") or "").strip(),
-                     os.O_RDONLY | os.O_NOCTTY | os.O_NONBLOCK)
-        try:
-            return any(fcntl.ioctl(fd, termios.FIONREAD, bytes(4)))
-        finally:
-            os.close(fd)
-    except (ImportError, OSError):
-        return False
+    return tty_unread((run("display-message", "-p", "-t", pane, "#{pane_tty}") or "").strip())
 
 
 def settle_left(socket, run, pane, ended, look=False):
@@ -513,7 +505,8 @@ def _wait_for_person(socket, args):
             return 0
         rc, done, _ = settle_left(socket, _pane_run(socket, args), pane, ended)
         if done or rc:
-            print(f"tmux-pane-keys: {done or "a person's turn in this pane just ended or left text unsent; nothing sent"}", file=sys.stderr)
+            done = done or "a person's turn in this pane just ended or left text unsent; nothing sent"
+            print(f"tmux-pane-keys: {done}", file=sys.stderr)
         return rc
     try:
         waited = time.time() - float(since.read_text())
