@@ -426,7 +426,8 @@ What's safe:
    so the page passes only if `rows.length === 1` at the end and the control was never offered
    again. With `fail.late`, call `arrive()` a little later: until then the page's reads show no
    row, and a page that offers the button in that gap fails. Run `fail.late` once more without
-   `arrive()`: the page must say it could not confirm the save, and keep the control off.
+   `arrive()`: the page must say it could not confirm the save, and keep the control off. Then
+   call `arrive()`: the message must go, and the row must show as saved.
 3. **Exercise each control's data path for real.** For each kind of write the page makes, make
    the same write with `databases.mutate` (the same columns and values the page sends), then
    `databases.query` it back. Delete only the test rows you added.
@@ -477,10 +478,14 @@ Request: "Build a Commons app: sign-ups for Saturday's cleanup, morning or after
    let pending = false, watch = null;
    // db.read answers from this viewer's copy, which a saved row can reach late. So draw what
    // the copy has now, then wait for onChange to bring my row: true if it came within 20 s.
-   const arrived = (slot) => new Promise((done) => {
-     const end = (seen) => { clearTimeout(timer); watch = null; done(seen); };
-     const timer = setTimeout(() => end(false), 20000);
-     watch = async (snap) => { try { if (await mine(snap, slot)) end(true); } catch (e) {} };
+   // The watch stays on after that. Whenever the row comes, it is on screen: settled() runs.
+   const arrived = (slot, settled) => new Promise((done) => {
+     const timer = setTimeout(() => done(false), 20000);
+     watch = async (snap) => {
+       try { if (!(await mine(snap, slot))) return; } catch (e) { return; }
+       clearTimeout(timer); watch = null;
+       done(true); settled();
+     };
      db.read(id).then(render, () => {});
    });
    signUp.onclick = async () => {
@@ -488,8 +493,9 @@ Request: "Build a Commons app: sign-ups for Saturday's cleanup, morning or after
      const r = await save((opt) => db.createRow(id, {[titleProp]: art.me.name, Slot: slot, State: 'Going'}, opt));
      if (!r.ok && !r.unknown) { pending = signUp.disabled = false; return show('error', r.reason); }
      // Saved, or maybe saved: the button does not come back. No wait proves the row is absent.
-     if (await arrived(slot)) pending = false;   // drawn: render shows "Cancel" in the button's place
-     else if (!r.ok) show('error', "We couldn't confirm your sign-up. Reload to check.");
+     // Once the row is drawn, render shows "Cancel" in the button's place and any message goes.
+     const settled = () => { pending = false; show('error', ''); };
+     if (!(await arrived(slot, settled)) && !r.ok) show('error', "We couldn't confirm your sign-up. Reload to check.");
    };
    cancel.onclick = () => save((opt) => db.write(id, row.id, 'State', 'Cancelled', opt));
    ```
@@ -499,6 +505,8 @@ Request: "Build a Commons app: sign-ups for Saturday's cleanup, morning or after
    `pending` outside the elements, so a re-render cannot bring the button back early. If the row
    has not come after 20 seconds the page says so and the button still stays off: the viewer's
    copy may simply be behind, and a reload, which loads the copy from the server, is the check.
+   The page keeps watching. If the row comes later it is on screen, so it is confirmed: the
+   message is cleared (`show('error', '')` here) and the sign-up is settled as saved.
 
    CSS: `.slots {display: grid; gap: 12px}`, with `@media (min-width: 640px) {.slots
    {grid-template-columns: 1fr 1fr}}`, `button {min-height: 44px}`, and the palette's custom
