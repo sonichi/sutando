@@ -41,8 +41,7 @@ def _workspace(workspace: Optional[Path]) -> Path:
 
 
 def _task_headers(path: Path, workspace: Path) -> Tuple[Optional[str], Optional[dict]]:
-    import local_task_protocol as protocol  # noqa: PLC0415
-    import task_archive as archive  # noqa: PLC0415
+    import local_task_protocol as protocol, task_archive as archive  # noqa: PLC0415,E401
     from task_envelope import attested_task_headers  # noqa: PLC0415
     task_id = archive.task_id_from_filename(path.name)
     if task_id is None or not path.name.startswith("task-"):
