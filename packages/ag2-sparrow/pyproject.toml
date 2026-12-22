@@ -21,9 +21,9 @@ classifiers = [
   "Operating System :: MacOS",
   "Intended Audience :: Developers",
 ]
-# One third-party runtime dep: `cryptography`, for a card's sealed input (card_seal: ECDH P-256, HKDF,
-# AES-GCM), which the stdlib has no primitives for. Everything else is stdlib-only (urllib/json/...).
-dependencies = ["cryptography>=42"]
+# Stdlib-only at run time (urllib/json/...). `cryptography` is the `seal` extra below, so an upgrader
+# that installs with --no-deps and then runs `pip check` is not stopped by it.
+dependencies = []
 
 [project.urls]
 Homepage = "https://ag2.space"
@@ -39,6 +39,9 @@ openclaw = []
 # Antigravity CLI adapter (ag2_sparrow/adapters/antigravity): stdlib-only, so the extra
 # only names the feature; `ag2-sparrow-antigravity-local install` sets it up.
 antigravity = []
+# A card's sealed input box (ag2_sparrow/card_seal: ECDH P-256, HKDF, AES-GCM); without it the
+# Add-account card refuses with NO_SEAL. Imported lazily, so nothing else needs it.
+seal = ["cryptography>=42"]
 
 [project.scripts]
 ag2-sparrow = "ag2_sparrow.remote_gateway_bridge:run"

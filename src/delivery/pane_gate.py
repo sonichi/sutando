@@ -63,6 +63,7 @@ from pane_composer import (BORDER_LINE, CLAUDE_COMPOSER, CLAUDE_IDLE, COMPOSER_P
                            composer_boxed, composer_frame_visible, composer_text, frame_plain,
                            pending_text, prompt_line)
 from quota_availability import provider_allows_now  # noqa: E402
+from delivery.session_account_gate import KIND as SESSION_ACCOUNT, SIGNATURE as SESSION_ACCOUNT_TITLE  # noqa: E402
 from workspace_default import resolve_workspace  # noqa: E402
 # The completed-turn grammar (TURN_DONE) is the sign-in reading's: one copy for both.
 from worker_auth_state import (TURN_DONE, VERB_MARKS, VERB_START, TurnPattern,  # noqa: E402,F401
@@ -130,6 +131,7 @@ CLAUDE_GATE_SIGNATURES: List[Tuple[str, "re.Pattern[str]"]] = [
     ("folder-trust", re.compile(r"trust the files in this folder|Do you trust|Trust this folder\?", re.I)),
     ("bypass-permissions", re.compile(r"Bypass Permissions mode|Yes, I accept", re.I)),
     ("login", re.compile(r"Select login method|Paste code here|Browser didn'?t open", re.I)),
+    (SESSION_ACCOUNT, SESSION_ACCOUNT_TITLE),
     ("press-enter", re.compile(r"Press Enter to continue", re.I)),
     ("selection", re.compile(r"(❯\s*\d+\.|\bSelect\b).*", re.S)),
     ("permission", re.compile(r"Do you want to (proceed|allow)|Allow this action|permission to", re.I)),

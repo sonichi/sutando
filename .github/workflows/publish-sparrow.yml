@@ -78,12 +78,12 @@ jobs:
           if python3 -c "import json,sys,urllib.request; d=json.load(urllib.request.urlopen('https://pypi.org/pypi/ag2-sparrow/json')); sys.exit(0 if '$VER' in d['releases'] else 1)"; then
             echo "::error::version $VER already on PyPI — bump __version__"; exit 1
           fi
-      # The package's declared runtime deps, read from pyproject so they cannot drift; installing
-      # the package itself would put its console scripts on PATH, which the suites assume absent.
+      # The package's declared runtime deps plus the `seal` extra the card_seal suites need, read from
+      # pyproject so they cannot drift; installing the package would put its console scripts on PATH.
       - name: Install ag2-sparrow runtime deps
         run: |
           set -e
-          python3 -c "import tomllib; print('\n'.join(tomllib.load(open('packages/ag2-sparrow/pyproject.toml', 'rb'))['project']['dependencies']))" > "$RUNNER_TEMP/sparrow-deps.txt"
+          python3 -c "import tomllib; p = tomllib.load(open('packages/ag2-sparrow/pyproject.toml', 'rb'))['project']; print('\n'.join(p['dependencies'] + p['optional-dependencies']['seal']))" > "$RUNNER_TEMP/sparrow-deps.txt"
           cat "$RUNNER_TEMP/sparrow-deps.txt"
           python3 -m pip install -r "$RUNNER_TEMP/sparrow-deps.txt"
       - name: Test before publish (package suites + src-drift guard)

@@ -435,12 +435,45 @@ jobs:
         with:
           python-version: '3.11'
 
-      # The package's one runtime dep (card_seal), as pip would install it with the wheel.
+      # The package's `seal` extra (card_seal), as `pip install 'ag2-sparrow[seal]'` would install it.
       - name: Install ag2-sparrow runtime deps
         run: python3 -m pip install 'cryptography>=42'
 
+      # ubuntu-24.04 ships no tmux: without it the launcher real-tmux tests skip on every run.
+      - name: Install tmux
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends tmux
+          tmux -V
+
       - name: Test before publish (package suites + src-drift guard)
         run: bash packages/ag2-sparrow/tools/publish_gate.sh 3 ${{ matrix.shard }}
+
+  # ubuntu-24.04 ships no tmux, so the python legs skip the real-server classes of the key sender. This job
+  # installs it and runs that suite, so the server-side fences (the account-screen guard among them) run.
+  real-tmux-tests:
+    name: key sender on a real tmux
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install tmux
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends tmux
+          tmux -V
+
+      - name: Run the key sender suites
+        run: |
+          set -euo pipefail
+          python3 tests/tmux-pane-keys.test.py
+          python3 tests/tmux-pane-keys-hold.test.py
 
   python-standalone-tests:
     name: python standalone tests (${{ matrix.shard }}/18)
@@ -686,7 +719,7 @@ jobs:
     # Carries the name the `main` ruleset requires. Splitting a suite into its
     # own job removes it from the required-context list; this keeps one gate
     # that fails when any suite fails, so a split cannot weaken protection.
-    needs: [changes, typecheck-and-test, node-tests, mod-harness-tests, shell-standalone-tests, shell-tail-tests, python-standalone-tests, sparrow-publish-gate]
+    needs: [changes, typecheck-and-test, node-tests, mod-harness-tests, shell-standalone-tests, shell-tail-tests, python-standalone-tests, real-tmux-tests, sparrow-publish-gate]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -731,5 +764,6 @@ jobs:
           check "shell-standalone-tests"  "${{ needs.shell-standalone-tests.result }}"
           check "shell-tail-tests"        "${{ needs.shell-tail-tests.result }}"
           check "python-standalone-tests" "${{ needs.python-standalone-tests.result }}"
+          check "real-tmux-tests"         "${{ needs.real-tmux-tests.result }}"
           check "sparrow-publish-gate"    "${{ needs.sparrow-publish-gate.result }}"
           exit "$rc"

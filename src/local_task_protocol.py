@@ -253,6 +253,9 @@ KNOWN_HEADER_KEYS = (
     # A guided-setup trigger's run (one JSON line: run_id, step). Bridge-written above task:,
     # so the guard defangs a forged body copy.
     "onboarding",
+    # An agent_setup.linked trigger's agent (one JSON line: agent_id, vendor, room_id, question_id).
+    # Bridge-written above task:, so the guard defangs a forged body copy.
+    "agent_setup",
     # The message this task is the sender's edit of (the broker's replaces_event_id) and the edit's
     # own time in ms, which orders two edits of one message. Bridge-written above task:.
     "edit_of", "edit_ts",
@@ -897,7 +900,8 @@ def find_archived_result(results_dir: Path, task_id: str) -> Path | None:
     """Locate an archived result across BOTH layouts in use.
 
     The messaging bridges archive as `archive/<YYYY-MM>/<id>.txt` via
-    `archive_path`; the gateway archives flat as `archive/<id>-<epoch>.txt`;
+    `archive_path`; the gateway archives as `archive/<YYYY-MM>/<id>-<epoch>.txt` (older
+    installs hold the same name flat, at the root);
     startup retention (`src/archive-stale-results.py`, run from `startup.sh`)
     moves stale results to `archive-<YYYY-MM-DD>/<id>.txt`, a SIBLING of
     `archive/` rather than a child of it.

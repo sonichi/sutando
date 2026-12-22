@@ -1064,7 +1064,7 @@ _alert_owner() {
     _ts=$(( $(date +%s) * 1000 + ALERT_SEQ ))
     while [ -e "$WORKSPACE_DIR/results/proactive-$_ts.txt" ]; do _ts=$((_ts + 1)); done
     printf '%s\n' "$1" | python3 "$REPO_DIR/src/result_publish.py" \
-        "$WORKSPACE_DIR/results/proactive-$_ts.txt" >/dev/null 2>&1 || _rc=$?
+        "$WORKSPACE_DIR/results/proactive-$_ts.txt" --machine-notice >/dev/null 2>&1 || _rc=$?
     [ "$_rc" -eq 0 ] || log "_alert_owner: could not queue the owner alert"
     bash "$REPO_DIR/src/macos-notify.sh" "$1" "Sutando sync" >/dev/null 2>&1 || true
     return "$_rc"

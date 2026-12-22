@@ -19,6 +19,7 @@ from unittest.mock import patch
 SCRIPT = (Path(__file__).resolve().parent.parent / "skills"
           / "collaboration-intelligence" / "scripts" / "notify_reviewers.py")
 PR = "https://github.com/o/r/pull/7"
+HEAD, OLD = "b" * 40, "a" * 40
 
 
 def _load():
@@ -36,8 +37,8 @@ class _R:
 class FakeGitHub:
     """Answers the gh calls the gate makes; anything else is a room_ops send."""
 
-    def __init__(self, files, author="dave", codeowners=None, fail=None, members=None):
-        self.files, self.author = files, author
+    def __init__(self, files, author="dave", codeowners=None, fail=None, members=None, reviews=()):
+        self.files, self.author, self.reviews = files, author, reviews
         self.codeowners = codeowners or {}
         self.fail = fail or {}
         self.members = members or {}
@@ -57,7 +58,9 @@ class FakeGitHub:
             if key in path:
                 return res
         if path == "repos/o/r/pulls/7":
-            return _R(out=f"main\t{self.author}\t{len(self.files)}\n")
+            return _R(out=f"main\t{self.author}\t{len(self.files)}\t{HEAD}\n")
+        if path == "repos/o/r/pulls/7/reviews":
+            return _R(out="".join(f"{r[0]}\t{r[1]}\t{(r[2:] or (HEAD,))[0]}\n" for r in self.reviews))
         if path == "repos/o/r/pulls/7/files":
             return _R(out="".join(f + "\n" for f in self.files))
         if "/contents/" in path:
@@ -175,7 +178,7 @@ class Gate(unittest.TestCase):
             def __call__(self, argv, **kw):
                 res = FakeGitHub.__call__(self, argv, **kw)
                 if argv[0] == "gh" and "repos/o/r/pulls/7" in argv:
-                    res = _R(out="main\tdave\t3000\n")
+                    res = _R(out=f"main\tdave\t3000\t{HEAD}\n")
                 return res
         short = Short(["src/a.py"], codeowners={".github/CODEOWNERS": "* @alice-gh\n"})
         rc, err = self._run(short)
@@ -234,6 +237,58 @@ class Gate(unittest.TestCase):
         self.assertEqual(gh.mentions, [])
         self.assertEqual(rc, 5, err)
 
+    def test_an_approval_already_given_needs_no_asked_owner(self):
+        owners = {".github/CODEOWNERS": "* @carol\n"}
+        given = FakeGitHub(["src/a.py"], codeowners=owners, reviews=[("Carol", "APPROVED"), ("carol", "COMMENTED")])
+        self.assertEqual(self._run(given)[0], 0)
+        for name, reviews in {"withdrawn": [("carol", "APPROVED"), ("carol", "CHANGES_REQUESTED")],
+                              "dismissed": [("carol", "APPROVED"), ("carol", "DISMISSED")],
+                              "by a non-owner": [("mallory", "APPROVED")]}.items():
+            with self.subTest(name):
+                rc, err = self._run(FakeGitHub(["src/a.py"], codeowners=owners, reviews=reviews))
+                self.assertEqual(rc, 8)
+                self.assertIn("can approve: carol", err)
+
+    def test_an_approval_of_an_older_head_still_needs_an_asked_owner(self):
+        owners = {".github/CODEOWNERS": "* @carol @bob-gh\n"}
+        stale = [("carol", "APPROVED", OLD)]
+        rc, err = self._run(FakeGitHub(["src/a.py"], codeowners=owners, reviews=stale), reviewers="alice,erin")
+        self.assertEqual(rc, 8)
+        self.assertIn("can approve: bob-gh, carol (approved an older head: carol)", err)
+        self.assertEqual(self._run(FakeGitHub(["src/a.py"], codeowners=owners, reviews=stale))[0], 0)
+
+    def test_an_alias_whose_roster_row_is_missing_is_not_a_crash(self):
+        roster = json.loads(self.roster_file.read_text())
+        roster["bob"]["same_actor_as"] = "gone"
+        roster["erin"] = "not a row"
+        self.roster_file.write_text(json.dumps(roster))
+        self.assertEqual(self.mod.same_actor_logins("bob-gh", roster), ["bob-gh", "gone"])
+        gh = FakeGitHub(["src/a.py"], author="gone", codeowners={".github/CODEOWNERS": "* @bob-gh @carol\n"})
+        rc, err = self._run(gh)
+        self.assertEqual(rc, 8, err)
+        self.assertIn("author gone (also bob-gh)", err)
+        self.assertIn("can approve: carol", err)
+
+    def test_the_authors_own_approval_under_another_login_does_not_count(self):
+        # The roster says bob-gh and bob-bot are one actor; the PR is bob-bot's.
+        roster = json.loads(self.roster_file.read_text())
+        roster["bob"]["same_actor_as"] = "bobbot"
+        roster["bobbot"] = {"gh": "bob-bot", "same_actor_as": "bob"}
+        self.roster_file.write_text(json.dumps(roster))
+        owners = {".github/CODEOWNERS": "* @bob-gh @carol\n"}
+        gh = FakeGitHub(["src/a.py"], author="bob-bot", codeowners=owners, reviews=[("bob-gh", "APPROVED")])
+        rc, err = self._run(gh)
+        self.assertEqual(rc, 8, err)
+        self.assertIn("can approve: carol", err)
+        self.assertNotIn("can approve: bob-gh", err)
+
+    def test_an_unreadable_review_list_is_refused(self):
+        gh = FakeGitHub(["src/a.py"], codeowners={".github/CODEOWNERS": "* @carol\n"},
+                        fail={"/reviews": _R(rc=1, err="gh: Server Error (HTTP 502)")})
+        rc, err = self._run(gh)
+        self.assertEqual(rc, 9)
+        self.assertIn("couldn't check code owners", err)
+
     def test_a_notice_is_not_gated(self):
         gh = FakeGitHub(["src/a.py"], codeowners={".github/CODEOWNERS": "* @carol\n"})
         rc, err = self._run(gh, ("--kind", "notice"))
@@ -288,14 +343,18 @@ class Matching(unittest.TestCase):
         self.assertEqual(self.owners(text, "x"), ["@a"])
         self.assertEqual(self.owners(text, "vendor/lib.c"), [], "a bare pattern unowns")
 
-    def test_a_team_owner_never_counts_as_an_asked_reviewer(self):
-        rules = self.mod.parse_codeowners("* @org/team\n")
-        bad = self.mod.codeowner_violations(["a"], "dave", ["team", "org"], rules)
-        self.assertEqual(bad, [("a", ["@org/team"])])
+    def test_a_team_owner_can_never_be_named_as_the_approver(self):
+        rules = self.mod.parse_codeowners("* @org/team dev@example.com\n")
+        missing = self.mod.unapproved_owned_files(["a"], ["dave"], ["team", "org"], rules)
+        self.assertEqual(missing, [{"files": ["a"], "owners": ["@org/team", "dev@example.com"],
+                                    "can_approve": [], "approved_earlier": []}])
 
     def test_login_matching_is_case_insensitive(self):
-        rules = self.mod.parse_codeowners("* @Qingyun-Wu\n")
-        self.assertEqual(self.mod.codeowner_violations(["a"], "x", ["qingyun-wu"], rules), [])
+        rules = self.mod.parse_codeowners("* @Qingyun-Wu @Dave\n")
+        self.assertEqual(self.mod.unapproved_owned_files(["a"], ["x"], ["QINGYUN-wu"], rules), [])
+        self.assertEqual(self.mod.unapproved_owned_files(["a"], ["DAVE"], [], rules),
+                         [{"files": ["a"], "owners": ["@Qingyun-Wu", "@Dave"], "can_approve": ["qingyun-wu"],
+                           "approved_earlier": []}])
 
 
 if __name__ == "__main__":
