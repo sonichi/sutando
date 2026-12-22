@@ -27,9 +27,10 @@ TAKE_S = 5.0
 DRAWN_S = 0.3
 MAX_TEXT = 1024
 WITHHELD = "WITHHELD"
-# Ctrl-D and Ctrl-Z are left out: they end or suspend the program, which is not a way to talk to it.
+# Left out: Ctrl-D and Ctrl-Z end or suspend the program. Ctrl-S puts Claude Code's typed text aside, to come
+# back later on a line that read as empty.
 KEYS = frozenset(["Enter", "Escape", "Tab", "BTab", "BSpace", "DC", "Up", "Down", "Left", "Right",
-                  "Home", "End", "PPage", "NPage", *(f"C-{c}" for c in "abcefghijklmnopqrstuvwxy")])
+                  "Home", "End", "PPage", "NPage", *(f"C-{c}" for c in "abcefghijklmnopqrtuvwxy")])
 # Invisible, but emoji and some scripts are spelled with them.
 JOINERS = "‌‍"
 SHELLS = frozenset(["sh", "bash", "zsh", "dash", "ksh", "fish", "csh", "tcsh"])

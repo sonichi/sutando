@@ -379,9 +379,9 @@ class TypingViews(unittest.IsolatedAsyncioTestCase):
     async def test_refused_input_keeps_the_turn(self):
         await self.allowed()
         self.type("take")
-        for do, value in (("text", "two\rlines"), ("text", 7), ("text", None), ("key", "C-d"), ("key", ["Enter"])):
+        for do, value in (("text", "two\rlines"), ("text", 7), ("text", None), ("key", "C-d"), ("key", "C-s"), ("key", ["Enter"])):
             self.type(do, value)
-        await self.told(A, ("on", None), *[("on", "refused")] * 5)
+        await self.told(A, ("on", None), *[("on", "refused")] * 6)
         self.type("text", "fine")
         await self.shown(b"fine")
         self.assertNotIn("two", self.session.read())
