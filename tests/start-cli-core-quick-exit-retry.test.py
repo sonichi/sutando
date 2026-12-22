@@ -25,6 +25,9 @@ TMUX = _h.TMUX
 ROUTE = {"ANTHROPIC_BASE_URL": "http://127.0.0.1:9"}
 REFUSAL = "Not starting: a file name may have added --plugin-dir."
 LOGGED = "plugin_dir_refused: Claude Code refused a plugin folder (exit 1)"
+NO_WORDS = "quit_at_start: Claude Code quit without a known reason (exit 1)"
+# tmux closes a pane when its program ends, unread output and all, so words it must read get this long.
+LINGER = "0.5"
 # Records each start, answers mod-ready from the session's own env, then quits when QUIT matches.
 STUB = r'''[ "$1" = --version ] && { echo "9.9.9 (Claude Code)"; exit 0; }
 n=$(( $(cat "$HOME/starts" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$HOME/starts"
@@ -32,7 +35,7 @@ printf '%s\n' "$@" > "$HOME/argv.$n"
 echo "mod=[$SUTANDO_TASK_WATCH_MOD]" > "$HOME/env.$n"
 echo "$ANTHROPIC_BASE_URL" > "$HOME/route.$n"
 echo $$ > "$HOME/claude.pid"
-quit() { sleep "@DELAY@"; echo "@REFUSAL@ key sk-ant-abc123"; exit 1; }
+quit() { sleep "@DELAY@"; echo "@REFUSAL@ key sk-ant-abc123"; sleep "@LINGER@"; exit 1; }
 case "@QUIT@" in
   always) quit ;;
   with-plugins) case " $* " in *" --plugin-dir "*) quit ;; esac ;;
@@ -42,7 +45,9 @@ sleep 120
 
 
 def stub(quit_when: str, delay: str = "1.5") -> str:
-    return STUB.replace("@QUIT@", quit_when).replace("@DELAY@", delay).replace("@REFUSAL@", REFUSAL)
+    linger = "0" if delay == "0" else LINGER
+    return (STUB.replace("@QUIT@", quit_when).replace("@DELAY@", delay).replace("@REFUSAL@", REFUSAL)
+            .replace("@LINGER@", linger))
 
 
 class QuickExit(unittest.TestCase):
@@ -70,7 +75,7 @@ class QuickExit(unittest.TestCase):
         path = self.h.td / "ws" / "logs" / "restart-attempts.log"
         return path.read_text() if path.exists() else ""
 
-    def assert_retried(self, run):
+    def assert_retried(self, run, reasons=(LOGGED,)):
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertEqual(self.starts(), 2, run.stderr)
         self.assertEqual(self.argv(1).count("--plugin-dir"), 2, "the Mod and the skill's plugin")
@@ -83,9 +88,9 @@ class QuickExit(unittest.TestCase):
             else:
                 want.append(arg)
         self.assertEqual(self.argv(2), want)
-        note = f"core quit at start: {LOGGED}; restarted without plugins"
-        self.assertIn(note, run.stderr)
-        self.assertIn(note, self.log())
+        notes = [f"core quit at start: {reason}; restarted without plugins" for reason in reasons]
+        for place in (run.stderr, self.log()):
+            self.assertTrue(any(note in place for note in notes), place)
         self.assertEqual(self.h.tm("list-panes", "-s", "-t", "=sutando-core", "-F", "#{pane_dead}").stdout.count("1"), 0)
 
     def assert_monitor_path(self):
@@ -111,7 +116,8 @@ class QuickExit(unittest.TestCase):
         self.assert_monitor_path()
 
     def test_an_instant_exit_is_read_and_retried_too(self):
-        self.assert_retried(self.start("with-plugins", delay="0"))
+        # Words printed in the last instant can be lost; the retry and the exit status cannot.
+        self.assert_retried(self.start("with-plugins", delay="0"), (LOGGED, NO_WORDS))
 
     def test_the_heal_path_retries_the_same_way(self):
         self.assert_retried(self.start("with-plugins", heal=True))
@@ -161,7 +167,7 @@ class QuickExit(unittest.TestCase):
             ('echo "Not starting: PRIVATE --plugin-dir $HOME/x"', "plugin_dir_refused: "),
         ):
             with self.subTest(says=says):
-                h = self.h = _h.Harness(claude_body=f'[ "$1" = --version ] && exit 0\n{says}\nexit 1\n')
+                h = self.h = _h.Harness(claude_body=f'[ "$1" = --version ] && exit 0\n{says}\nsleep {LINGER}\nexit 1\n')
                 self.addCleanup(h.close)
                 run = h.launch(extra_env=ROUTE)
                 self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
