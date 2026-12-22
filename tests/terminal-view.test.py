@@ -19,6 +19,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import unittest.mock
 from pathlib import Path
@@ -317,7 +318,9 @@ class TypingViews(unittest.IsolatedAsyncioTestCase):
         await self.relay.until(lambda: text in self.relay.output[A])
 
     def lease(self):
-        return self.tmux("show-options", "-pqv", "-t", "=agent:", "@sutando_typist")
+        # One that ended stays as a mark where no input box can be read.
+        value = self.tmux("show-options", "-pqv", "-t", "=agent:", "@sutando_typist")
+        return value if value and int(value.split(":")[1]) > time.time() else ""
 
     async def lapsed(self):
         for _ in range(100):
