@@ -11,7 +11,7 @@ core hangs on it forever unless the flag is pre-seeded (owner-hit 2026-07-14).
 This extracts the ACTUAL embedded seed program from session-launch.sh (source-tied —
 fails if the block is renamed/removed) and drives it with controlled env,
 asserting the four behaviors the review asked for:
-  - env set   ⇒ settings.json gains exactly `skipDangerousModePermissionPrompt: true`
+  - env set   ⇒ settings.json gains `skipDangerousModePermissionPrompt: true`
   - env unset ⇒ settings.json is never created / untouched
   - an existing settings.json is MERGED, not clobbered
   - a second run is idempotent (stays true, no error)
@@ -97,7 +97,8 @@ class TestDangerousModeSeed(unittest.TestCase):
             ccd.mkdir()
             _run(self.prog, ccd, accept_bypass=True, home=td)
             st = _run(self.prog, ccd, accept_bypass=True, home=td)
-            self.assertEqual(st, {"skipDangerousModePermissionPrompt": True})
+            # The auto-compact seed (see start-cli-autocompact-window-seed.test.py) adds its key too.
+            self.assertEqual(st, {"skipDangerousModePermissionPrompt": True, "autoCompactWindow": 1000000})
 
 
 if __name__ == "__main__":

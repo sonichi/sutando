@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Answer, in a scoped CLAUDE_CONFIG_DIR, the Claude Code first-run questions a detached
 session cannot: onboarding, folder trust for each dir it is given, and (on request) the
-bypass-permissions acknowledgement. The one seed for every launcher of a Sutando Claude
+bypass-permissions acknowledgement and, unless the owner or Claude Code already settled it, the
+auto-compact window. The one seed for every launcher of a Sutando Claude
 session; a host with its own launcher (a cloud pod) runs this file, never a copy of it.
 
 usage: seed_claude_config.py --config-dir DIR [--trust-dir DIR ...] [--accept-bypass]
@@ -12,6 +13,32 @@ asks about each one that lacks the key. Merge-only; a dir is trusted by the path
 import argparse
 import json
 import os
+
+
+_COMPACT_WINDOW = 1000000
+
+
+def _compact_unanswered(st, cfg):
+    """True only when nothing says how big the auto-compact window is or was asked about;
+    an unfamiliar shape counts as answered."""
+    if "autoCompactWindow" in st:
+        return False
+    ms = st.get("modelSettings")
+    if ms is not None and (not isinstance(ms, dict) or any(
+            not isinstance(v, dict) or "autoCompactWindow" in v for v in ms.values())):
+        return False
+    offer = cfg.get("autoCompactOffer")
+    if offer is None:
+        return True
+    if not isinstance(offer, dict):
+        return False
+    for models in offer.values():
+        if not isinstance(models, dict):
+            return False
+        for entry in models.values():
+            if not isinstance(entry, dict) or entry.get("resolved") is not None:
+                return False
+    return True
 
 
 def seed(ccd, trust_dirs=(), accept_bypass=False):
@@ -75,13 +102,19 @@ def seed(ccd, trust_dirs=(), accept_bypass=False):
                 st = {}
         except Exception:
             st = {}
+        wrote = []
         if st.get("skipDangerousModePermissionPrompt") is not True:
             st["skipDangerousModePermissionPrompt"] = True
+            wrote.append("  ✓ dangerous-mode-seed: skipDangerousModePermissionPrompt set in settings.json")
+        if _compact_unanswered(st, cfg):
+            st["autoCompactWindow"] = _COMPACT_WINDOW
+            wrote.append("  ✓ autocompact-seed: autoCompactWindow set to %d in settings.json" % _COMPACT_WINDOW)
+        if wrote:
             s_tmp = settings_path + ".tmp"
             with open(s_tmp, "w") as f:
                 json.dump(st, f, indent=2)
             os.replace(s_tmp, settings_path)
-            print("  ✓ dangerous-mode-seed: skipDangerousModePermissionPrompt set in settings.json")
+            print("\n".join(wrote))
     if changed:
         tmp = target + ".tmp"
         with open(tmp, "w") as f:
