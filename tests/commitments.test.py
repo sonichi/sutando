@@ -1133,9 +1133,9 @@ class PublishThroughTheGate(_Ws):
         self.assertEqual(path.read_text(), "Done.\n")
 
     def test_unrelated_results_unchanged(self):
-        proc = self.publish(self.ws / "results" / "proactive-9.txt", "FYI: CI is green.\n")
+        proc = self.publish(self.ws / "results" / "proactive-9.to-telegram.txt", "FYI: CI is green.\n")
         self.assertEqual((proc.returncode, proc.stderr), (0, ""))
-        self.assertEqual((self.ws / "results" / "proactive-9.txt").read_text(), "FYI: CI is green.\n")
+        self.assertEqual((self.ws / "results" / "proactive-9.to-telegram.txt").read_text(), "FYI: CI is green.\n")
 
     def test_a_gate_that_cannot_run_holds_a_task_result(self):
         broken = self.ws / "broken_gate.py"
@@ -1149,7 +1149,7 @@ class PublishThroughTheGate(_Ws):
         half = self.ws / "skills" / "half"
         half.mkdir(parents=True)
         (half / "manifest.json").write_text(json.dumps({"name": "half", "result_gate": "scripts/gone.py"}))
-        path = self.ws / "results" / "proactive-7.txt"
+        path = self.ws / "results" / "proactive-7.to-telegram.txt"
         proc = self.publish(path, "Alert: the watcher is down.\n")
         self.assertEqual((proc.returncode, proc.stderr), (0, ""))
         self.assertEqual(path.read_text(), "Alert: the watcher is down.\n")
