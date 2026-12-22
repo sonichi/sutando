@@ -91,6 +91,14 @@ class Gate(_Ws):
             with self.subTest(tid=tid):
                 self.assertEqual(self.check(self.task(tid, tpl), "Hello.\n"), ("", "Hello.\n"))
 
+    def test_a_non_task_result_a_mentions_you_false_task_and_an_unreadable_task_publish(self):
+        self.assertEqual(self.check(self.ws / "results" / "proactive-1.txt", "x\n"), ("", "x\n"))
+        p = self.task("task-15", "id: {tid}\nchannel_kind: dm\nmentions_you: false\ntask: hi\n")
+        self.assertEqual(self.check(p, "x\n"), ("", "x\n"))
+        with mock.patch.object(gate, "_task_headers", side_effect=OSError("gone")), \
+                mock.patch("sys.stderr"):
+            self.assertEqual(self.check(self.task("task-16"), "x\nowner-ask: none\n"), ("", "x\n"))
+
     def test_skip_markers_are_untouched(self):
         p = self.task("task-10")
         for body in ("[no-send]\n", "[REPLIED]\n", "[deduped: task-11]\n"):
