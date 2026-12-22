@@ -75,9 +75,10 @@ class Report:
     Never raises, and never fails a turn: with no bridge state dir nothing is written, and a failed write is logged."""
 
     def __init__(self, bridge_state, runtime: str, log: Callable = lambda *a: None, clock: Callable[[], float] = time.time):
-        self.path, self.runtime, self._log, self._clock = Path(str(bridge_state)) / FILE, runtime, log, clock
+        self.path = Path(str(bridge_state)) / FILE if bridge_state else None
+        self.runtime, self._log, self._clock = runtime, log, clock
         self.held = {"model": None, "plan": None, "email": None, "quota": None}
-        kept = _load(self.path)
+        kept = _load(self.path) if self.path else {}
         if kept.get("runtime") == runtime:
             self.held.update({k: kept[k] for k in self.held if k in kept})
         self._at = 0.0
@@ -88,7 +89,7 @@ class Report:
         if all(self.held.get(k) == v for k, v in changes.items()) and 0 <= now - self._at < REFRESH_S:
             return
         self.held.update(changes)
-        if not self.path.parent.is_dir():
+        if not self.path or not self.path.parent.is_dir():
             return
         try:
             from .detached_login import write_private       # POSIX only, and the bridge imports this module anywhere

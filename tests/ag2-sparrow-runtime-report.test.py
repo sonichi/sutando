@@ -12,6 +12,9 @@ if os.name == "nt":
     print("ok - package runtime-report suite is covered by the Linux coverage job")
     raise SystemExit(0)
 
+if os.environ.get("CI"):
+    import jsonschema  # noqa: F401  (without it the suite skips its schema checks)
+
 TARGET = (
     Path(__file__).resolve().parents[1]
     / "packages"

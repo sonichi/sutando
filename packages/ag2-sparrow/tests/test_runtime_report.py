@@ -18,6 +18,11 @@ import urllib.error
 from pathlib import Path
 from unittest import mock
 
+sys.path.append(str(Path(__file__).resolve().parents[3] / "tests"))
+from _helpers.hermetic_env import isolate_os_environ  # noqa: E402
+
+isolate_os_environ()
+
 HERE = Path(__file__).resolve()
 sys.path.insert(0, str(HERE.parent))
 import test_antigravity_adapter as ta  # noqa: E402  (its hermetic env and Work)
@@ -59,13 +64,12 @@ def tearDownModule():
     ta.tearDownModule()
 
 
-def validate(test, folder, block):
-    """`block` against the contract's schema; without jsonschema a local run skips this check and CI fails."""
+def validate(folder, block):
+    """`block` against the contract's schema; the publish gate has no jsonschema, so there it is skipped,
+    and the repository run (tests/ag2-sparrow-runtime-report.test.py) requires it in CI."""
     try:
         import jsonschema
     except ImportError:
-        if os.environ.get("CI"):
-            test.fail("jsonschema is not installed in CI: the contract's schema checks would not run")
         return
     schema = json.loads((CONTRACTS / folder / "schema.json").read_text(encoding="utf-8"))
     jsonschema.Draft202012Validator(schema).validate(block)
@@ -105,9 +109,9 @@ class Contract(Base):
                        **({"model": {"id": p["model"]["id"], "name": p["model"]["display_name"]},
                            "plan": (p["plan"] or {}).get("name"), "email": p["identity"]["email"]} if p else {}))
             self.assertEqual((self.reader.profile(), self.reader.quota()), (p, q), case)
-            validate(self, "quota_status.v2", q)
+            validate("quota_status.v2", q)
             if p:
-                validate(self, "runtime_profile.v1", p)
+                validate("runtime_profile.v1", p)
 
 
 class Reading(Base):
@@ -268,8 +272,8 @@ class CodexReports(Base):
         self.assertEqual((profile["plan"], profile["identity"]), ({"name": "ChatGPT Pro"}, {"email": "owner@example.com"}))
         self.assertEqual((quota["provider"], quota["status"]), ("codex", "ok"))
         self.assertEqual([(w["label"], w["used_pct"]) for w in quota["windows"]], [("5-hour", 10.0)])
-        validate(self, "runtime_profile.v1", profile)
-        validate(self, "quota_status.v2", quota)
+        validate("runtime_profile.v1", profile)
+        validate("quota_status.v2", quota)
 
     def test_usage_the_server_will_not_say_stays_unknown(self):
         (self.home / "stub-account").write_text("owner@example.com")
@@ -404,8 +408,8 @@ class AntigravityReports(unittest.TestCase):
         windows = self.reader.quota()["windows"]
         self.assertEqual([(w["label"], w["used_pct"]) for w in windows],
                          [("Gemini models · 5-hour", 12.0), ("Gemini models · 7-day", 40.0)])
-        validate(self, "quota_status.v2", self.reader.quota())
-        validate(self, "runtime_profile.v1", self.reader.profile())
+        validate("quota_status.v2", self.reader.quota())
+        validate("runtime_profile.v1", self.reader.profile())
         starts = self.w.methods().count("initialize")
         self.assertEqual(starts, 1, "the usage read started no agy")
 

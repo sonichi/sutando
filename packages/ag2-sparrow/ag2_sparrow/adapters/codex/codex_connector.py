@@ -583,8 +583,8 @@ class Connector:
         self.card_retry_at = {}   # task id -> when a card line that could not be written is tried again
         self._models = self._accounts = self._quota = None
         self.rate_limits = {}
-        # What this agent's heartbeat says of its runtime; a connector under test has no state dir.
-        self.report = runtime_report.Report(getattr(args, "bridge_state", None), "codex", log) if state else None
+        # What this agent's heartbeat says of its runtime (runtime_report).
+        self.report = runtime_report.Report(getattr(args, "bridge_state", None), "codex", log)
         # The model each thread runs on (its id -> the server's word), and the serving server's account/read.
         self.thread_models, self.who = {}, {}
 
@@ -836,7 +836,7 @@ class Connector:
     def tell_signin(self) -> None:
         """Report the account and its usage, once the provider has answered on that sign-in: an account the server
         only has on file may be one it no longer accepts. An API key names no account and has no windows."""
-        if not self.report or not self.signin_works:
+        if not self.signin_works:
             return
         try:
             chatgpt = self.who.get("type") == "chatgpt"
@@ -850,8 +850,6 @@ class Connector:
     def report_account(self) -> None:
         """Ask the serving server, once, which account it is on. A new account's usage is never the old one's."""
         self.report_due = False
-        if not self.report:
-            return
         try:
             said = self.rpc.request("account/read", {"refreshToken": False}, timeout=USAGE_READ_S) or {}
         except Exception as e:  # noqa: BLE001 - advisory: the account stays unreported
@@ -879,8 +877,6 @@ class Connector:
 
     def report_turn(self, status, signed_out) -> None:
         """What a finished turn showed: the model it ran on and a sign-in that works, or one that was refused."""
-        if not self.report:
-            return
         if signed_out:
             self.new_signin()
             self.report_due = False
