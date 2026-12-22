@@ -72,7 +72,7 @@ class Allowed(unittest.TestCase):
             self.assertFalse(pt.allowed_text(bad), repr(bad))
 
     def test_the_keys_that_end_or_suspend_a_program_are_not_offered(self):
-        for name in ("C-d", "C-z", "C-\\", "F1", "M-x", "", "Enter ; kill-server", "enter"):
+        for name in ("C-d", "C-s", "C-z", "C-\\", "F1", "M-x", "", "Enter ; kill-server", "enter"):
             self.assertNotIn(name, pt.KEYS)
 
 
@@ -161,7 +161,7 @@ class Typing(unittest.TestCase):
         typist = self.taken()
         for value in ("a\r", "", None):
             self.assertRaises(ValueError, typist.text, value)
-        for name in ("C-d", "C-z", "Enter ; kill-server", "nope", ["Enter"], None, 7):
+        for name in ("C-d", "C-s", "C-z", "Enter ; kill-server", "nope", ["Enter"], None, 7):
             self.assertRaises(ValueError, typist.key, name)
         self.assertTrue(typist.text("ok"))
         self.arrives(b"ok")

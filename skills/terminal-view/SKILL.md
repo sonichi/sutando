@@ -15,7 +15,7 @@ attaches a read-only tmux client and sends what it draws.
   relay is ever written to a terminal.
 - **Typing is one person's turn at a time.** With it on, the agent's owner can take the keyboard from a
   view. They can send printable text and named keys (Enter, Escape, Tab, arrows, Ctrl with a letter
-  except D and Z). Line breaks, other control characters, invisible formatting characters and tmux's own
+  except D, S and Z). Line breaks, other control characters, invisible formatting characters and tmux's own
   shortcuts are refused. The newest view to take the keyboard has it.
 - **Automated typing waits meanwhile.** Every guarded automated send to that pane reports "busy" until the
   turn ends. A turn never starts inside an automated line: it waits up to 5 seconds for that line's Enter,
