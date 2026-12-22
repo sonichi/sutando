@@ -32,6 +32,7 @@ KEYS = frozenset(["Enter", "Escape", "Tab", "BTab", "BSpace", "DC", "Up", "Down"
                   "Home", "End", "PPage", "NPage", *(f"C-{c}" for c in "abcefghijklmnopqrstuvwxy")])
 # Invisible, but emoji and some scripts are spelled with them.
 JOINERS = "‌‍"
+SHELLS = frozenset(["sh", "bash", "zsh", "dash", "ksh", "fish", "csh", "tcsh"])
 
 
 def allowed_text(value) -> bool:
@@ -55,7 +56,7 @@ def programs(pid: int, tty: str, *, run=subprocess.run) -> "list[int]":
     except (OSError, ValueError, subprocess.SubprocessError):
         return []
     found = [pid] if pid in rows else []
-    while len(found) == 1 and rows[found[0]][2] in pane_keys.SHELLS:
+    while len(found) == 1 and rows[found[0]][2] in SHELLS:
         inner = [child for child, (parent, front, _) in rows.items() if parent == found[0] and front]
         if not inner:
             break
@@ -151,7 +152,7 @@ class Typist:
         self._until = 0.0
         if self._pane:
             # The token alone: a pane respawned or left since is still this holder's to free.
-            ended = f"{self._token}:{int(time.time())}"
+            ended = self._value(0)
             r = self._session._run("if-shell", "-F", "-t", self._pane, self._mine_by_token(),
                                    f"set-option -p -t {self._pane} {pane_keys.TYPIST_OPTION} {ended} ;"
                                    " display-message -p mine", timeout=COMMAND_S)
@@ -176,8 +177,8 @@ class Typist:
     def _buffer(self) -> str:
         return "sutando-typist-" + self._token
 
-    def _value(self) -> str:
-        return f"{self._token}:{int(time.time()) + LEASE_S}"
+    def _value(self, lasts: int = LEASE_S) -> str:
+        return f"{self._token}:{int(time.time()) + lasts}:{self._pid}"
 
     def _mine_by_token(self) -> str:
         return "#{m:%s:*,#{%s}}" % (self._token, pane_keys.TYPIST_OPTION)
@@ -194,7 +195,7 @@ class Typist:
         mine = _all("#{==:#{pane_id},%s}" % self._pane, "#{==:#{pane_pid},%s}" % self._pid,
                     "#{==:#{%s},%s}" % (pane_keys.TYPIST_OPTION, self._lease),
                     "#{==:#{pane_synchronized},0}",
-                    "#{e|<|:#{T:#{l:%%s}},%s}" % self._lease.partition(":")[2])
+                    "#{e|<|:#{T:#{l:%%s}},%s}" % self._lease.split(":")[1])
         withhold, load, more = f"display-message -p {WITHHELD}", [], {}
         if typed:
             withhold = f"delete-buffer -b {self._buffer} ; {withhold}"

@@ -37,20 +37,23 @@ HAVE_TMUX = shutil.which(TMUX) is not None
 
 
 # The input box of Claude Code, and the keys it cuts text with, `!` first switching it to shell mode.
-# `late` draws a second after it reads; `busy` reads nothing until a file appears; `deaf` ignores the keys that cut.
+# Ctrl-T hides a `view`'s box. `late` draws a second after it reads; `busy` reads nothing until a file appears; `deaf` ignores the keys that cut.
 BOX = r"""
 import os, sys, time, tty
 tty.setraw(0)
-text, shell, sent, how = "", False, open(sys.argv[1], "a", buffering=1), sys.argv[2:]
+text, shell, view, sent, how = "", False, False, open(sys.argv[1], "a", buffering=1), sys.argv[2:]
 print("up", end="\r\n")
 while True:
+    if view: print("\x1b[2J\x1b[Hanother view", end="", flush=True)
     glyph = "!" if shell else "\u276f"
-    print("\x1b[2J\x1b[H" + "\r\n".join(["up", "\u2500" * 40, glyph + "\u00a0" + text, "\u2500" * 40, "  footer"]), end="", flush=True)
+    if not view: print("\x1b[2J\x1b[H" + "\r\n".join(["up", "\u2500" * 40, glyph + "\u00a0" + text, "\u2500" * 40, "  footer"]), end="", flush=True)
     while "busy" in how and not os.path.exists(sys.argv[1] + ".go"): time.sleep(0.05)
     read = os.read(0, 4096).decode()
     if "late" in how: time.sleep(1)
     for c in read:
         if c == "\r": sent.write(("!" if shell else "") + text + "\n"); text, shell = "", False
+        elif c == "\x14" and "view" in how: view = not view
+        elif c == "\x03": sys.exit()
         elif c in "\x15\x7f" and "deaf" in how: pass
         elif c == "\x15": text = ""
         elif c == "\x7f": shell, text = shell and bool(text), text[:-1]
@@ -284,40 +287,100 @@ class Typing(unittest.TestCase):
         self.arrives(b"robot\n")
         self.assertEqual(self.mark(), "")
 
-    def test_text_taller_than_the_pane_is_waited_for_and_cut(self):
-        self.box()
-        typist = self.taken()
-        for _ in range(2):
-            self.assertTrue(typist.text("x" * 1000))
-        self.wait(lambda: self.screen().count("─" * 40) == 1)
-        typist.release()
-        self.assertIsNone(pane_composer.box_text(self.screen()))
-        self.assertEqual(self.session.send_line("robot"), pane_keys.BUSY)
+    def held_for_good(self, text):
+        """Three automated keys, each after the longest wait, change nothing on the screen and get nowhere."""
+        shown = self.screen()
         self.assertEqual(self.automated("Enter").returncode, pane_keys.BUSY)
-        self.wait_out()
-        self.assertEqual(self.session.send_line("robot"), 0)
-        self.arrives(b"robot\n")
+        for _ in range(pane_keys.STUCK_TRIES):
+            self.assertEqual(pane_keys.stuck_panes(self.sock, tmux=TMUX), [])
+            self.wait_out()
+            r = self.automated("Enter")
+            self.assertEqual((r.returncode, "no input box" in r.stderr, text in r.stderr), (pane_keys.BUSY, True, False))
+        self.assertEqual(self.session.send_line("robot"), pane_keys.BUSY)
+        self.assertEqual((self.screen(), pane_keys.stuck_panes(self.sock, tmux=TMUX)), (shown, ["%0"]))
 
-    def test_a_pane_that_shows_no_input_box_again_holds_senders_once(self):
-        self.taken().release()
-        self.assertEqual(self.automated("-l", "robot").returncode, pane_keys.BUSY)
-        self.wait_out()
-        r = self.automated("-l", "robot")
-        self.assertEqual((r.returncode, "no input box" in r.stderr), (0, True), r.stderr)
-        self.assertEqual(self.automated("-l", "robot").returncode, 0)
-        self.wait(lambda: self.typed.read_bytes().endswith(b"robotrobot"))
+    def test_text_left_at_a_shell_prompt_is_never_added_to_or_run(self):
+        for shell in ("bash --norc --noprofile", "zsh -f", "zsh -f -o vi"):
+            if not shutil.which(shell.split()[0]):
+                continue
+            with self.subTest(shell=shell):
+                self.typed.touch()
+                self.tmux("kill-server")
+                self.wait(lambda: self.session.status() is False)
+                self.assertEqual(self.session.start(["env", "PS1=up> ", *shell.split()], cols=90, rows=20, cwd=self.dir), "started")
+                self.wait(lambda: "up>" in self.screen())
+                typist = self.taken()
+                self.assertTrue(typist.text("touch HIT \\"))
+                self.assertTrue(typist.key("Escape" if "vi" in shell else "Enter"))
+                self.wait(lambda: "HIT" in self.screen())
+                time.sleep(0.5)
+                typist.release()
+                self.held_for_good("HIT")
+                self.assertEqual([p.name for p in Path(self.dir).glob("*HIT*")], [])
 
-    def test_part_of_a_box_too_tall_to_read_is_not_taken_for_no_box(self):
-        self.box("deaf")
+    def test_text_behind_another_view_is_never_sent(self):
+        self.box("late view")
+        self.leave("draft")
+        self.tmux("send-keys", "-t", "=agent:", "C-t")
+        self.wait(lambda: "another view" in self.screen())
+        self.held_for_good("draft")
+        self.tmux("send-keys", "-t", "=agent:", "C-t")
+        self.wait(lambda: "draft" in self.screen())
+        self.assertEqual((self.automated("Enter").returncode, self.typed.read_text()), (pane_keys.BUSY, ""))
+
+    def test_text_taller_than_the_pane_under_a_wrapper_shell_is_never_sent(self):
+        path = Path(self.dir, "box.py")
+        path.write_text(BOX)
+        self.run_in_pane(f"'{sys.executable}' {path} {self.typed} deaf; :")
         typist = self.taken()
         for _ in range(2):
             self.assertTrue(typist.text("x" * 1000))
         self.wait(lambda: self.screen().count("─" * 40) == 1)
         typist.release()
-        for _ in range(2):
-            self.wait_out()
-            self.assertEqual(self.automated("Enter").returncode, pane_keys.BUSY)
+        self.held_for_good("xxx")
         self.assertEqual(self.typed.read_text(), "")
+
+    def test_a_held_pane_can_be_stopped_and_started_again(self):
+        # What the launcher does: /exit is refused, that reads as a person's doing, and the kill goes through.
+        self.tmux("new-session", "-d", "-s", "other", "exec cat")
+        typist = self.taken()
+        typist.release()
+        self.held_for_good("draft")
+
+        def fenced(action):
+            return subprocess.run(pane_keys.fence_argv(self.sock, typist._pane, "1", action, tmux=TMUX),
+                                  capture_output=True, timeout=30).returncode
+        self.assertEqual(fenced(f"send-keys -t {typist._pane} /exit Enter"), pane_keys.BUSY)
+        self.assertTrue(pane_keys.person_typing(self.sock, ["--tmux", TMUX, "-t", typist._pane]))
+        self.assertEqual(fenced("kill-session -t =agent"), 0)
+        self.assertIs(self.session.status(), False)
+        self.assertEqual(self.session.start(["sh", "-c", self.program], cols=90, rows=20), "started")
+        self.settle()
+        self.assertEqual((self.automated("-l", "robot").returncode, pane_keys.stuck_panes(self.sock, tmux=TMUX)), (0, []))
+
+    def test_a_program_started_again_is_not_held(self):
+        self.box("view")
+        self.leave("draft")
+        self.tmux("send-keys", "-t", "=agent:", "C-t")
+        self.held_for_good("draft")
+        self.tmux("respawn-pane", "-k", "-t", "=agent:", self.program)  # shows no box at all
+        self.settle()
+        self.assertFalse(pane_keys.person_typing(self.sock, ["--tmux", TMUX, "-t", "=agent:"]))
+        self.assertEqual(pane_keys.stuck_panes(self.sock, tmux=TMUX), [])
+        self.assertEqual(self.automated("-l", "robot").returncode, 0)
+
+    def test_a_program_its_wrapper_starts_again_is_not_held_once_its_box_shows(self):
+        path = Path(self.dir, "box.py")
+        path.write_text(BOX)
+        self.run_in_pane(f"while :; do '{sys.executable}' {path} {self.typed} view; sleep 1; done")
+        self.leave("draft")
+        self.tmux("send-keys", "-t", "=agent:", "C-t")
+        self.wait(lambda: "another view" in self.screen())
+        self.assertEqual(self.session.send_line("robot"), pane_keys.BUSY)
+        self.tmux("send-keys", "-t", "=agent:", "C-c")
+        self.wait(lambda: "❯" in self.screen())
+        self.assertEqual(self.session.send_line("robot"), 0)
+        self.wait(lambda: self.typed.read_text() == "robot\n")
 
     def test_text_that_stays_after_several_tries_is_reported_and_never_sent(self):
         self.box("deaf")
@@ -382,15 +445,15 @@ class Typing(unittest.TestCase):
         rc, said = told("Enter")
         self.assertEqual((rc, "does not read its keyboard" in said), (pane_keys.BUSY, True))
 
-    def test_where_no_box_shows_the_cut_keys_go_once(self):
+    def test_an_unreadable_record_starts_the_clock_again(self):
         self.taken().release()
-        self.wait_out()
-        rc, said = self.settled()
-        self.assertEqual((rc, "no input box shown" in said, self.settled()), (0, True, (0, "")))
         [since] = pane_keys.guard_path(self.sock).glob("typist-left-*")
         since.write_text("not a record")
         self.assertEqual(pane_keys.stuck_panes(self.sock, tmux=TMUX), [])
-        self.assertEqual(self.settled(), (pane_keys.BUSY, ""), "an unreadable record starts the clock again")
+        self.assertEqual(self.settled(), (pane_keys.BUSY, ""))
+        self.wait_out()
+        rc, said = self.settled()
+        self.assertEqual((rc, "no input box" in said), (pane_keys.BUSY, True))
         self.assertIsNone(pane_keys._pane_run(self.sock, ["--tmux", os.path.join(self.dir, "none")])("x"))
         self.assertFalse(tmux_probe.tty_unread(os.path.join(self.dir, "none")))
 
@@ -638,7 +701,7 @@ class Typing(unittest.TestCase):
         typist.release()
         self.assertEqual((may(), since.exists()), (pane_keys.BUSY, False))
         self.wait_out()
-        self.assertEqual((may(), may()), (0, 0))
+        self.assertEqual(may(), pane_keys.BUSY)
         with unittest.mock.patch.object(pane_keys.subprocess, "run", side_effect=subprocess.TimeoutExpired("tmux", 2)):
             self.assertEqual(may(), 124)
         with unittest.mock.patch.object(pane_keys.subprocess, "run", side_effect=OSError):

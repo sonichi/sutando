@@ -923,8 +923,8 @@ def check_pane_key_fence(socket: "str | None" = None) -> dict:
     stuck = sorted(f"{pane} on {path}" for path in sockets for pane in tmux_pane_keys.stuck_panes(path, tmux=_resolve_tmux_bin()))
     if stuck:
         return {"name": "pane-key-fence", "status": "fail", "detail": (
-            f"automated sends blocked in pane {', '.join(stuck)}: text a person left unsent on its input line "
-            "could not be cut; clear it there (Enter would send it)")}
+            f"automated sends blocked in pane {', '.join(stuck)}: a person's turn there ended and its input "
+            "line still holds text or cannot be read; open the pane, close any dialog and clear it there (Enter would send it)")}
     return {"name": "pane-key-fence", "status": "ok",
             "detail": "busy" if "busy" in states.values() else "clear"}
 
