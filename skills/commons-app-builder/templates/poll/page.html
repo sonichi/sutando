@@ -114,9 +114,9 @@
   // a second one could add the row twice. watch: render hands it each snapshot onChange brings.
   let unsure = false, watch = null;
   const UNSURE = "We couldn't confirm your vote was saved. Reload to check.";
-  // A new vote this page saved: every choice stays off until it is drawn as the viewer's,
-  // since another choice pressed before then would add a second vote.
-  let sent = false;
+  // A new vote this page saved: every choice stays off until it is drawn, since another choice
+  // pressed before then would add a second vote. votedId: that vote's row id, when createRow gave one.
+  let sent = false, votedId = null;
 
   // A voter's identity for counting. The created_by cell is account ids, stamped by the server,
   // so one vote per person can be counted without the viewer's consent (personId needs it).
@@ -245,7 +245,9 @@
     }
 
     refreshSaveComment();
-    if (myRow) sent = false;
+    // The row this page created is on screen: that settles it, whoever the page can tell wrote it.
+    const mineById = !!votedId && snap.rows.some((row) => row.id === votedId);
+    if (myRow || mineById) sent = false;
     if (sent) show('warn', 'Your vote is saved. The choices come back when it shows here.');
     const box = $('choices');
     box.textContent = '';
@@ -254,7 +256,8 @@
       b.type = 'button';
       b.textContent = (consentKnown && myRow && myRow.cells.Choice === o.name) ? o.name + ' — your vote' : o.name;
       if (consentKnown && myRow && myRow.cells.Choice === o.name) b.className = 'chosen';
-      b.disabled = busy || unsure || sent || (consentKnown && myRow && myRow.cells.Choice === o.name);
+      // Not allowed to see who is who: the page cannot change its own vote, and another would not count.
+      b.disabled = busy || unsure || sent || (!consentKnown && mineById) || (consentKnown && myRow && myRow.cells.Choice === o.name);
       b.setAttribute('aria-label', 'Vote for ' + o.name);
       b.onclick = async () => {
         if (busy || unsure) return;                        // one vote in flight at a time
@@ -293,7 +296,7 @@
             const came = await arrived(before, (x) => x.cells.Choice === o.name);
             if (came) r = { ok: true, rowId: came.id };
           }
-          if (!votedRowId && r.ok) sent = true;
+          if (!votedRowId && r.ok) { sent = true; votedId = r.rowId || null; }
           // The comment is its own write with its own retry, so retrying it never rewrites
           // Choice, and a refusal is reported instead of being dropped. The row is re-resolved
           // on every attempt: it can be deleted between the refusal and the retry, and reading

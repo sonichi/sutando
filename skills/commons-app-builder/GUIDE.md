@@ -145,6 +145,8 @@ board grouped by the status column if there is one.
 - **Read, then follow** with `onChange`: register the watch just before the first read, so no
   edit lands in between. Re-render from each snapshot rather than patching local state, so
   every viewer converges.
+- **`show(kind, text)`** in these examples is the page's own helper for its one message of that
+  kind. An empty `text` removes the message: don't draw an empty box for it.
 - **Write with retry.** Loop while the reason says the page is waiting for the viewer or the
   write was rate-limited. Show a one-line hint ("Allow this page to edit data, then it saves").
   Stop after about two minutes. Put all of a new row's values in one `createRow`, not a
@@ -470,8 +472,14 @@ Request: "Build a Commons app: sign-ups for Saturday's cleanup, morning or after
    ```js
    const going = (snap, slot) => snap.rows.filter((r) => r.cells.Slot === slot && r.cells.State === 'Going');
    const titleProp = snap.props.find((p) => p.type === 'title').name;  // read, never assumed
+   // myRowId: the id createRow returned. That row is mine even when the page is not allowed to
+   // see who is who, so render shows "Cancel" for it and never offers a second sign-up.
+   let myRowId = null;
    const mine = async (snap, slot) => {
-     for (const r of going(snap, slot)) if (await art.personId(r.cells['Created by']) === art.me.id) return r;
+     const rows = going(snap, slot);
+     const own = rows.find((r) => r.id === myRowId);
+     if (own) return own;
+     for (const r of rows) if (await art.personId(r.cells['Created by']) === art.me.id) return r;
    };
    // pending: render() keeps the button off while it is set. watch: render(snap) calls it, when
    // it is set, with each snapshot db.onChange brings.
@@ -492,6 +500,7 @@ Request: "Build a Commons app: sign-ups for Saturday's cleanup, morning or after
      pending = signUp.disabled = true;
      const r = await save((opt) => db.createRow(id, {[titleProp]: art.me.name, Slot: slot, State: 'Going'}, opt));
      if (!r.ok && !r.unknown) { pending = signUp.disabled = false; return show('error', r.reason); }
+     if (r.ok) myRowId = r.rowId;
      // Saved, or maybe saved: the button does not come back. No wait proves the row is absent.
      // Once the row is drawn, render shows "Cancel" in the button's place and any message goes.
      const settled = () => { pending = false; show('error', ''); };
@@ -506,7 +515,10 @@ Request: "Build a Commons app: sign-ups for Saturday's cleanup, morning or after
    has not come after 20 seconds the page says so and the button still stays off: the viewer's
    copy may simply be behind, and a reload, which loads the copy from the server, is the check.
    The page keeps watching. If the row comes later it is on screen, so it is confirmed: the
-   message is cleared (`show('error', '')` here) and the sign-up is settled as saved.
+   message is cleared (`show('error', '')` here) and the sign-up is settled as saved. After a
+   plain success the page remembers the id `createRow` returned and treats that row as yours, so
+   "Cancel" shows and the button stays away even when the page is not allowed to see who is who.
+   An unknown outcome gives no id, so there the page still looks for a row it can tell is yours.
 
    CSS: `.slots {display: grid; gap: 12px}`, with `@media (min-width: 640px) {.slots
    {grid-template-columns: 1fr 1fr}}`, `button {min-height: 44px}`, and the palette's custom

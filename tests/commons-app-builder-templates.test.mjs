@@ -2129,9 +2129,10 @@ const afterFirstWrite = (calls) => (calls.some((c) => c[0] === 'createRow' || c[
   const r = await run('research-desk', { bridge: b });
   r.byId.get('list').children[0].buttons().find((x) => x.textContent === 'Accept').click();
   await settle(40);
-  // The Reviews row lands, as it does in a real room: until then both verdicts stay off.
+  // The Reviews row lands, as it does in a real room: until then both verdicts stay off. It
+  // carries the id createRow answered (this fake's first call answers 'r1'), which is what opens them.
   b.fire('d2', { id: 'd2', name: 'Research Desk — Reviews', props: REVIEW_PROPS,
-    rows: [{ id: 'v1', cells: { Review: 'Claim T', Finding: 'r1', Verdict: 'Accepted', 'Created by': ['@me:x'] } }] });
+    rows: [{ id: 'r1', cells: { Review: 'Claim T', Finding: 'r1', Verdict: 'Accepted', 'Created by': ['@me:x'] } }] });
   await settle(30);
   r.byId.get('list').children[0].buttons().find((x) => x.textContent === 'Reject').click();
   await settle(40);
@@ -2379,6 +2380,78 @@ for (const c of CREATE_CONTROLS) {
       assert.equal(out.offered, false, 'the control is still off');
     });
   }
+}
+
+/* ===== a lock held until "my row is drawn" opens when THAT row shows, found by its id ===== */
+// The poll, when the page is not allowed to see who is who: it cannot tell the vote is the
+// viewer's, but it knows the id createRow returned.
+{
+  const b = single(pollOpts({ rows: [], consent: false }));
+  const timers = fakeTimers();
+  const r = await run('poll', { bridge: b, setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout });
+  const choice = (name) => r.byId.get('choices').buttons().find((x) => x.textContent.startsWith(name));
+  const first = choice('Coffee').click();
+  await timers.drain(() => { choice('Coffee').click(); choice('Tea').click(); });
+  check('poll/vote-without-who-is-who-settles-when-its-row-shows', () => {
+    assert.ok(first, 'the vote went through');
+    assert.equal(b.calls.filter((x) => x[0] === 'createRow').length, 1, JSON.stringify(b.calls));
+    assert.ok(!/The choices come back when it shows here/.test(r.text()), r.text());
+    assert.match(r.text(), /Allow the page to see who is who/);
+    assert.ok(r.byId.get('choices').buttons().every((x) => x.disabled), 'another vote would not count');
+  });
+}
+// The research desk, when someone else decides on the same finding before the viewer's own
+// review row is drawn: the latest decision is not the viewer's, but their row is on screen.
+{
+  const dbs = deskDbs(finding(), []);
+  const b = multi(dbs);
+  const timers = fakeTimers();
+  b.fail.quiet = true;
+  timers.at(1000, () => {
+    dbs.d2.rows.push({ id: 'o1', cells: { Review: 'Claim A', Finding: 'r1', Verdict: 'Rejected', 'Created by': ['@other:x'] } });
+    b.arrive();
+  });
+  const r = await run('research-desk', { bridge: b, setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout });
+  const button = (name) => r.byId.get('list').buttons().find((x) => x.textContent === name);
+  const first = button('Accept').click();
+  await timers.drain(() => {});
+  check('research-desk/decision-overtaken-by-another-unlocks-when-its-row-shows', () => {
+    assert.ok(first, 'the decision went through');
+    assert.equal(b.calls.filter((x) => x[0] === 'createRow').length, 1, JSON.stringify(b.calls));
+    assert.ok(!/Your decision is saved/.test(r.text()), r.text());
+    const open = ['Accept', 'Reject'].map(button).filter(Boolean);
+    assert.ok(open.length && open.every((x) => !x.disabled), 'the finding can be decided again');
+  });
+}
+
+// The same, when the other person's decision is the SAME verdict: it is not the viewer's row, so
+// it must not open the lock. Only the row with the id createRow returned does.
+{
+  const dbs = deskDbs(finding(), []);
+  const b = multi(dbs);
+  const timers = fakeTimers();
+  b.fail.quiet = true;
+  const r = await run('research-desk', { bridge: b, setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout });
+  const button = (name) => r.byId.get('list').buttons().find((x) => x.textContent === name);
+  const mid = {};
+  timers.at(1000, () => {
+    dbs.d2.rows.push({ id: 'o2', cells: { Review: 'Claim A', Finding: 'r1', Verdict: 'Accepted', 'Created by': ['@other:x'] } });
+    b.art.db.read('d2').then((s) => b.fire('d2', s));
+  });
+  timers.at(2000, () => { mid.text = r.text(); mid.reject = button('Reject'); mid.off = !!mid.reject && mid.reject.disabled; });
+  timers.at(3000, () => { b.arrive(); });
+  const first = button('Accept').click();
+  await timers.drain(() => {});
+  check('research-desk/another-persons-same-verdict-does-not-open-the-lock', () => {
+    assert.ok(first, 'the decision went through');
+    assert.match(mid.text, /Your decision is saved/, 'still locked while only the other row shows');
+    assert.ok(mid.off, 'Reject is off while only the other row shows');
+  });
+  check('research-desk/the-viewers-own-row-then-opens-it', () => {
+    assert.equal(b.calls.filter((x) => x[0] === 'createRow').length, 1, JSON.stringify(b.calls));
+    assert.ok(!/Your decision is saved/.test(r.text()), r.text());
+    assert.ok(button('Reject') && !button('Reject').disabled, 'the finding can be decided again');
+  });
 }
 
 if (unhandled.length) {
