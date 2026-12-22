@@ -1200,7 +1200,7 @@ class PublisherInProcess(_Ws):
         boom = self.gate("boom.py", "def check(path, text):\n    raise ValueError('x')\n")
         for mod in self.MODULES:
             path = self.ws / "results" / "task-20.txt"
-            with mock.patch.object(mod, "_declared_gates", lambda: []):
+            with mock.patch.object(mod, "_declared_gates", lambda kind="task": []):
                 rc, err = self.main(mod, path, "x\n", "--result-gate", str(refuse))
                 self.assertEqual(rc, mod.EXIT_RESULT_GATE_REFUSED, err)
                 self.assertIn("not yet", err)
