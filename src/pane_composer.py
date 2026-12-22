@@ -156,8 +156,23 @@ TIP_ROW = re.compile(r"Tip:\s")
 
 # Codex's box rule runs from column 0; a rule typed in the box is indented under the glyph.
 _BOX_RULE = re.compile(r"^─+$")
-#: Rows Codex draws under its box: the model footer, then its hint row or the footer's wrapped tail.
-_BOX_FOOTER_ROWS = 2
+_BOX_NOTE = (r"(?:tab to queue(?: message)?|← for agents|\? for shortcuts|esc (?:twice )?to interrupt"
+             r"|⚠ \d+ warnings?(?: · f2 to view)?|\d+% context left)")
+#: The row Codex draws under its model footer, whole: key hints and status notes, nothing else.
+_BOX_HINT_ROW = re.compile(rf"^\s*{_BOX_NOTE}(?:\s+(?:· )?{_BOX_NOTE})*\s*$")
+_BOX_WRAPPED = re.compile(r"^(?:\x1b\[[0-9;]*m)*  \x1b\[38;[0-9;:]+m\S")
+
+
+def _box_footer(rows, width: int, adapter) -> bool:
+    """`rows` (styled, none blank) are what Codex draws under its box: the model footer, then at
+    most its hint row or the footer's own wrapped tail (in a footer colour, its first word too
+    long for the row above). Any other row is not a frame this can vouch for."""
+    plain = [_SGR.sub("", row).rstrip() for row in rows]
+    if not plain or len(plain) > 2 or not adapter.idle_ready.search(plain[0]):
+        return False
+    if len(plain) == 1 or _BOX_HINT_ROW.match(plain[1]):
+        return True
+    return bool(_BOX_WRAPPED.match(rows[1])) and len(plain[0]) + 1 + len(plain[1].split()[0]) > width
 
 
 def _boxed_rows(rows, start: int, adapter) -> Optional[list]:
@@ -167,10 +182,10 @@ def _boxed_rows(rows, start: int, adapter) -> Optional[list]:
     if start == 0 or not _BOX_RULE.match(plain[start - 1]):
         return None
     end = next((i for i in range(start + 1, len(plain)) if plain[i] == plain[start - 1]), None)
-    below = [row for row in plain[end + 1:] if row] if end is not None else []
-    if not below or len(below) > _BOX_FOOTER_ROWS or not adapter.idle_ready.search(below[0]):
+    if end is None:
         return None
-    return rows[start:end]
+    below = [row for row, text in zip(rows[end + 1:], plain[end + 1:]) if text]
+    return rows[start:end] if _box_footer(below, len(plain[end]), adapter) else None
 
 
 def composer_text(capture: str, adapter=CLAUDE_COMPOSER) -> Optional[str]:

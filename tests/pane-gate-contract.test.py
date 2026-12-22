@@ -281,6 +281,7 @@ class CodexBoxedComposer(unittest.TestCase):
     RULE = "\x1b[38;5;244m" + "─" * 80
     FOOTER = "\x1b[39m  \x1b[38;5;223mGPT-6.3-Astra default\x1b[39m · \x1b[38;5;151m/tmp/wd\x1b[39m"
     WARNING = "\x1b[39m" + " " * 55 + "⚠ \x1b[38;5;179m1 warning\x1b[39m · \x1b[1mf2\x1b[0m to view"
+    FULL_FOOTER = FOOTER.replace("/tmp/wd", "/" + "d" * 51 + "/")
     HINTS = "  \x1b[1m←\x1b[0m for agents · \x1b[1m?\x1b[0m for shortcuts"
 
     def pane(self, *body, below=(FOOTER, WARNING), top=RULE):
@@ -295,8 +296,9 @@ class CodexBoxedComposer(unittest.TestCase):
                 self.assertEqual(state(pane, "codex"), "idle-ready")
 
     def test_a_typed_line_is_read_exactly(self):
-        for below in ((self.FOOTER, self.WARNING), (self.FOOTER,),
-                      (self.FOOTER.replace("/tmp/wd", "/tmp/"), "  \x1b[38;5;151mwd\x1b[39m")):
+        for below in ((self.FOOTER, self.WARNING), (self.FOOTER,), (self.FOOTER, "  \x1b[1mtab\x1b[0m to queue message"),
+                      (self.FOOTER, "  \x1b[1m←\x1b[0m for agents ⚠ \x1b[38;5;179m2 warnings\x1b[39m · \x1b[1mf2\x1b[0m to view"),
+                      (self.FULL_FOOTER, "  \x1b[38;5;151mwd\x1b[39m · \x1b[38;5;111msay hi\x1b[39m")):
             for text in (self.PROMPT, "/startup", "half typed"):
                 with self.subTest(text=text, below=below):
                     self.assertEqual(pg.composer_text(self.pane(text, below=below), pg.CODEX), text)
@@ -314,6 +316,11 @@ class CodexBoxedComposer(unittest.TestCase):
                  "no lower rule": f"{self.RULE}\n› {self.PROMPT}\n",
                  "no footer": self.pane(self.PROMPT, below=()),
                  "another row first": self.pane(self.PROMPT, below=("  Trust this folder?", self.FOOTER)),
+                 "an unknown second row": self.pane(self.PROMPT, below=(self.FOOTER, "  Continue? y/n")),
+                 "a hint with more after it": self.pane(self.PROMPT, below=(self.FOOTER, self.HINTS + "  Continue?")),
+                 "a coloured row the footer had room for": self.pane(
+                     self.PROMPT, below=(self.FOOTER, "  \x1b[38;5;151mContinue?\x1b[39m")),
+                 "a plain row under a full footer": self.pane(self.PROMPT, below=(self.FULL_FOOTER, "  Continue?")),
                  "a third row": self.pane(self.PROMPT, below=(self.FOOTER, self.WARNING, "  more"))}
         for name, pane in cases.items():
             with self.subTest(name):

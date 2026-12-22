@@ -73,6 +73,16 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual([call.args[-1] for call in self.send.call_args_list],
                          [recovery.BOOTSTRAP_PROMPT, "C-m"])
 
+    def test_an_empty_composer_in_an_unknown_frame_is_left_untouched_and_unclaimed(self):
+        rule = "\x1b[38;5;244m" + "─" * 80
+        pane = (rule + "\n\x1b[1m\x1b[39m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m\n" + rule
+                + "\n\x1b[39m  gpt-test default · /tmp/test\n  something new here\n")
+        self.assertEqual(recovery.classify_pane(pane, recovery.CODEX).state, "idle-ready")
+        self.capture.side_effect = [pane]
+        self.assertFalse(self.attempt())
+        self.send.assert_not_called()
+        self.assertFalse((self.ws / "state/codex-recovery.json").exists())
+
     def test_ambiguous_or_extra_composer_input_spends_claim_without_enter(self):
         prompt = recovery.BOOTSTRAP_PROMPT
         footer = "  \x1b[38;5;223mgpt-test default\x1b[39m · /tmp/test…  ⚠ 2 warnings · f2 to view"
