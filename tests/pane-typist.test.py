@@ -22,10 +22,10 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "src"))
 
-import pane_typist as pt  # noqa: E402
-import terminal_session as ts  # noqa: E402
-import tmux_pane_keys as pane_keys  # noqa: E402
-import tmux_probe  # noqa: E402
+import pane_typist as pt
+import terminal_session as ts
+import tmux_pane_keys as pane_keys
+import tmux_probe
 
 TMUX = tmux_probe.tmux_binary()
 HAVE_TMUX = shutil.which(TMUX) is not None
