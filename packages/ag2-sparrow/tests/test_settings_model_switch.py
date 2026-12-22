@@ -127,15 +127,21 @@ class CodexTest(unittest.TestCase):
         self.assertEqual(codex_t.run_connector(self.work, once=1), 0)
         return codex_t.result(self.work, tid)
 
-    def test_before_codex_listed_its_models_the_page_offers_the_allowlist(self):
+    def test_the_page_offers_what_codex_lists_once_the_connector_has_started(self):
+        self.assertEqual(page(codex_cli.main, self.work)[1]["available"], [], "not listed yet")
+        self.assertEqual(page(codex_cli.main, self.work, "--set", "gpt-6-sol")[0], 1)
+        self.assertEqual(codex_t.run_connector(self.work, once=0), 0)      # started, no turn and no card
         rc, shown = page(codex_cli.main, self.work)
-        self.assertEqual((rc, [m["id"] for m in shown["available"]], shown["current"]),
-                         (0, list(codex_connector.MODEL_ALLOWLIST), None))
-        self.assertEqual(page(codex_cli.main, self.work, "--set", "gpt-4o")[0], 1, "never off the allowlist")
+        self.assertEqual((rc, shown["current"]), (0, "gpt-5.6-sol"))
+        ids = [m["id"] for m in shown["available"]]
+        self.assertIn("gpt-99.3-nova", ids, "a model newer than this connector")
+        self.assertNotIn("gpt-6-hidden", ids)
+        self.assertEqual(page(codex_cli.main, self.work, "--set", "gpt-4o")[0], 1, "Codex does not list it")
 
     def test_the_next_owner_and_collaborator_turns_carry_the_page_pick(self):
+        self.assertEqual(codex_t.run_connector(self.work, once=0), 0)
         rc, shown = page(codex_cli.main, self.work, "--set", "gpt-6-sol")
-        self.assertEqual((rc, shown["pending"], shown["current"]), (0, "gpt-6-sol", None))
+        self.assertEqual((rc, shown["pending"], shown["current"]), (0, "gpt-6-sol", "gpt-5.6-sol"))
         owner = "id: task-t1\ntimestamp: 2026-11-14T00:00:00Z\nsource: ag2space\nchannel_id: !room:s.space\n" \
                 "access_tier: owner\ntask: hello\n"
         self.assertIn("model=gpt-6-sol", self.turn("task-t1", owner), "turn/start carries the pick")

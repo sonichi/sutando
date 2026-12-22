@@ -45,15 +45,13 @@ from ...task_io import (ALLOW_COLLABORATOR_FLAG, AUDIENCE_RULE,
                         make_dirs, non_owner_note, parse_task, pid_alive, exit_code, record_done, refusal_body,
                         release_lock, COLLABORATOR,
                         root_path, start_time, stop_requested, turn_policy, write_atomic)
-from . import device_login
+from . import codex_models, device_login
 
 CLIENT = {"name": "ag2-sparrow-codex", "version": "0.1.0"}
 APPROVAL_REQUESTS = ("item/commandExecution/requestApproval", "item/fileChange/requestApproval",
                      "item/permissions/requestApproval", "execCommandApproval", "applyPatchApproval")
 NON_OWNER_SANDBOX = "read-only"
-# The only models the card offers or accepts, and only while `model/list` names them; anything else is refused.
-MODEL_ALLOWLIST = ("gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna",
-                   "gpt-5.5", "gpt-5.2")
+LIST_AT_START_S = 15      # a slow model list never holds up the tasks waiting
 # A turn without integrations (turn_policy's restricted kind): Codex's own web search and the owner's
 # connectors, plugins, hooks and memories off; each configured MCP server is disabled by name in start_thread.
 NO_INTEGRATIONS = {"web_search": "disabled",
@@ -575,9 +573,8 @@ class Connector:
     def models(self):
         """The model card's state and rules; made on first use, once main has named the state dir."""
         if self._models is None:
-            self._models = model_switch.ModelSwitch(self.args.state, self.root, getattr(self.args, "bridge_state", None),
-                                                    "Codex", write_atomic, quoted, log, refresh=self.list_models,
-                                                    allowed=MODEL_ALLOWLIST)
+            self._models = codex_models.CodexModels(self.args.state, self.root, getattr(self.args, "bridge_state", None),
+                                                    "Codex", write_atomic, quoted, log, refresh=self.list_models)
         return self._models
 
     @property
@@ -862,10 +859,10 @@ class Connector:
         elif m.get("method") == "account/rateLimits/updated":
             self.saw_rate_limits(m.get("params") or {})
 
-    def list_models(self) -> bool:
+    def list_models(self, timeout=120) -> bool:
         """Ask the server which models it offers (`model/list`), for the card; False when it would not say."""
         try:
-            offered = [m for m in self.rpc.request("model/list", {"limit": 100}).get("data") or []
+            offered = [m for m in self.rpc.request("model/list", {"limit": 100}, timeout=timeout).get("data") or []
                        if isinstance(m, dict) and not m.get("hidden")]
         except (RuntimeError, TimeoutError) as e:
             log("model/list failed:", str(e)[:200])
@@ -876,13 +873,19 @@ class Connector:
                          self.models.state().get("current") or self.args.model or default)
         return True
 
+    def list_at_start(self) -> None:
+        """Save the list before any card is asked for: the settings page reads only what is saved."""
+        try:
+            self.list_models(timeout=LIST_AT_START_S)
+        except OSError as e:   # the agent serves without it; a card asks again
+            log("model list not saved:", "%s: %s" % (type(e).__name__, e))
+
     def turn_model(self, caps):
         """The model every turn runs on, whoever sends it: the owner's pick, or the last pick of theirs that
         took; else --model (None: Codex's own)."""
         if not getattr(self.args, "state", None):
             return self.args.model
-        kept = str(self.models.state().get("confirmed") or "")
-        return self.models.wanted() or (kept if self.models.ok(kept) else None) or self.args.model
+        return self.models.wanted() or self.models.confirmed() or self.args.model
 
     def card_task(self, task_id, headers, path, result_path):
         """The metrics row of a task that was a card matter (a tap, or the owner's /model or /account), else None."""
@@ -1217,6 +1220,8 @@ class Connector:
                 print(json.dumps({"threadId": tid, "status": th.get("status"), "name": th.get("name"),
                                   "cwd": th.get("cwd"), "canAcceptDirectInput": th.get("canAcceptDirectInput")}))
             return False
+        if getattr(self.args, "state", None):
+            self.list_at_start()
         return True
 
     def restart_server(self):

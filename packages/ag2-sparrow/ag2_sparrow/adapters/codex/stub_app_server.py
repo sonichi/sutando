@@ -51,13 +51,13 @@ def thread_obj(tid):
 
 
 # What `model/list` answers when asked with a limit (the model card's call): more than a card's six
-# buttons, one hidden, one off the connector's allowlist, one whose turns fail and one Codex moves turns from.
+# buttons, one hidden, one whose turns fail, one Codex moves turns from and one newer than this connector.
 MODELS = ([{"id": "gpt-5.6-sol", "displayName": "Stub Model", "isDefault": True},
            {"id": "gpt-6-sol", "displayName": "Stub Large"}, {"id": "gpt-6-hidden", "displayName": "Hidden", "hidden": True},
-           {"id": "stub-unlisted", "displayName": "Stub Unlisted"},
            {"id": "gpt-6-astra", "displayName": "Stub Broken"}, {"id": "gpt-6-luna", "displayName": "Stub Moved"}]
           + [{"id": mid, "displayName": "Stub %d" % n} for n, mid in
-             ((5, "gpt-5.6-terra"), (6, "gpt-5.6-luna"), (7, "gpt-5.5"), (8, "gpt-5.2"))])
+             ((5, "gpt-5.6-terra"), (6, "gpt-5.6-luna"), (7, "gpt-5.5"), (8, "gpt-5.2"))]
+          + [{"id": "gpt-99.3-nova", "displayName": "Stub New"}])
 BROKEN, MOVED = "gpt-6-astra", "gpt-6-luna"
 
 

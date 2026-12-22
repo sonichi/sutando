@@ -444,14 +444,13 @@ def list_cmd(_args) -> int:
 
 def model(args) -> int:
     """The app's settings page: the agent's model, and the owner's pick (`--set`), in the state the
-    model card keeps, within the card's allowlist; every next turn runs on the pick (model_settings)."""
+    model card keeps, among the models Codex last listed; every next turn runs on the pick (model_settings)."""
     local, problem = selected(args)
     cfg, problem = (None, problem) if problem else load_config(local)
     if problem:
         print(f"error: {problem}", file=sys.stderr)
         return EXIT_UNUSABLE
-    return model_settings.command(Path(cm.work_root(cfg)) / "state", args.set,
-                                  allowed=codex_connector.MODEL_ALLOWLIST)
+    return model_settings.command(Path(cm.work_root(cfg)) / "state", args.set)
 
 
 def session_options(p) -> None:
@@ -546,7 +545,7 @@ def main(argv=None) -> int:
                    "selector that names it").set_defaults(func=list_cmd)
     m = agent_option(sub.add_parser("model", help="print the agent's model as JSON (current, available, pending), "
                                                   "or pick the one every next turn runs on (--set)"))
-    m.add_argument("--set", metavar="ID", help="a model id on the card's allowlist")
+    m.add_argument("--set", metavar="ID", help="a model id Codex lists")
     m.set_defaults(func=model)
     args = ap.parse_args(argv)
     args.argv = list(sys.argv[1:] if argv is None else argv)
