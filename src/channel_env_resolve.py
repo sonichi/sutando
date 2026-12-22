@@ -17,8 +17,10 @@ This module owns the SELECTION, including the candidate ORDER:
   2. The `channels/<source>` candidates, which must satisfy both rules below.
   3. `$SUTANDO_APP_SUPPORT/channels/ag2space/.env`, the desktop app's own login
      file, last, for the `ag2space` source only and only while `$AG2_DEVICE_ENV`
-     is absent or blank. A pool worker's session, a named connection's bridge
-     and a seat never get it.
+     is absent or blank. Only a session its launcher marked as the core
+     (`$SUTANDO_CORE_SESSION` is `1`) gets it, never one that also names a pool
+     worker, a connection's bridge or a seat, and never through a link out of
+     the app-support dir.
 
 When none of those holds a primary token, `channel_values` reads the desktop's ACTIVE
 lane's own keys (`<NAME>_<LANE>`) from the launcher-named file (else the app's login file),
@@ -44,8 +46,8 @@ their existing owner, not re-stated here:
 Dependency-light (stdlib only, plus those two siblings) so a shell wrapper can
 call it on any host without importing a stack; only the active-lane lookup,
 `--room` and the app-file guard lazily import `gateway_serving` / `connections` /
-`gateway_credential_sources`, which own the active lane, its key names, a row's
-channel dir and who is a worker or a seat.
+`core_session_model` / `gateway_credential_sources`, which own the active lane, its
+key names, a row's channel dir and who is the core or a seat.
 """
 from __future__ import annotations
 
@@ -84,24 +86,21 @@ def device_env(source: str) -> Path | None:
     return path
 
 
-# Set in a pool worker's session (either id) or a named connection's bridge, never in the core's.
-NOT_THE_CORE_VARS = ("SUTANDO_WORKER_ID", "SUTANDO_INSTANCE_ID", "GATEWAY_INSTANCE")
-
-
 def _app_login_env(source: str) -> Path | None:
     """The desktop app's own login file, for a core process started without the launcher's pointer."""
     if source != DEVICE_ENV_SOURCE or (os.environ.get(DEVICE_ENV_VAR) or "").strip():
         return None
     root = (os.environ.get("SUTANDO_APP_SUPPORT") or "").strip()
-    # Workers, named bridges and seats have the pointer removed so they never use the core's login.
-    if not root or any((os.environ.get(v) or "").strip() for v in NOT_THE_CORE_VARS):
+    if not root:
         return None
     path = Path(root) / "channels" / DEVICE_ENV_SOURCE / ".env"
-    if not path.is_file():
+    if not path.is_file() or not Path(os.path.realpath(path)).is_relative_to(os.path.realpath(root)):
         return None
+    # A bridge the core starts inherits its mark, so a named instance and a seat are refused apart.
     try:
+        from core_session_model import is_core_session
         from gateway_credential_sources import is_seat
-        if is_seat(os.environ):
+        if not is_core_session(os.environ) or os.environ.get("GATEWAY_INSTANCE") or is_seat(os.environ):
             return None
     except Exception:  # noqa: BLE001 - who this is cannot be told: fail closed
         return None

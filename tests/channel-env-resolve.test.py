@@ -46,7 +46,7 @@ TOKEN_LINE = 'REMOTE_TASK_TOKEN="real-token"\n'
 
 
 _AMBIENT = ("SUTANDO_APP_SUPPORT", "AG2_DEVICE_ENV", "GATEWAY_INSTANCE", "SUTANDO_WORKER_ID",
-            "SUTANDO_INSTANCE_ID", "REMOTE_TASK_SEAT")
+            "SUTANDO_INSTANCE_ID", "SUTANDO_CORE_SESSION", "REMOTE_TASK_SEAT")
 
 
 class _Base(unittest.TestCase):
@@ -436,6 +436,7 @@ class TestAppLoginFile(_Base):
         app_env.write_text(body)
         (root / "channels" / "active-gateway-lane").write_text("s_dspace\n")
         os.environ["SUTANDO_APP_SUPPORT"] = str(root)
+        os.environ["SUTANDO_CORE_SESSION"] = "1"
         return self._tmpdir() / "channels", app_env
 
     def test_a_lane_only_app_file_is_found_without_the_pointer(self):
@@ -503,6 +504,32 @@ class TestAppLoginFile(_Base):
 
     def test_a_seat_gets_nothing(self):
         self._assert_excluded(REMOTE_TASK_SEAT="1")
+
+    def test_a_process_no_launcher_marked_as_the_core_gets_nothing(self):
+        for body in (self.PRIMARY, self.LANE):
+            for mark in (None, "", "0", "true"):
+                with self.subTest(body=body, mark=mark):
+                    channels, _ = self._app(body)
+                    os.environ.pop("SUTANDO_CORE_SESSION")
+                    if mark is not None:
+                        os.environ["SUTANDO_CORE_SESSION"] = mark
+                    self._assert_nothing(channels)
+
+    def test_a_link_out_of_the_app_support_dir_gets_nothing(self):
+        for body in (self.PRIMARY, self.LANE):
+            with self.subTest(body=body):
+                channels, app_env = self._app(body)
+                outside = self._tmpdir() / ".env"
+                app_env.rename(outside)
+                app_env.symlink_to(outside)
+                self._assert_nothing(channels)
+
+    def test_a_link_inside_the_app_support_dir_is_followed(self):
+        channels, app_env = self._app(self.PRIMARY)
+        kept = app_env.with_name("kept.env")
+        app_env.rename(kept)
+        app_env.symlink_to(kept)
+        self.assertEqual(m.resolve_channel_env(channels, "ag2space"), app_env)
 
     def test_an_unanswerable_guard_gives_nothing(self):
         channels, _ = self._app(self.PRIMARY)
@@ -642,9 +669,13 @@ class TestShellWrapper(_Base):
 
     def test_the_app_login_file_is_printed_when_only_app_support_is_set(self):
         dev = self._device_file()
-        r = self._run(self._tmpdir(), SUTANDO_APP_SUPPORT=str(dev.parent.parent.parent))
+        app = str(dev.parent.parent.parent)
+        r = self._run(self._tmpdir(), SUTANDO_APP_SUPPORT=app, SUTANDO_CORE_SESSION="1")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(r.stdout.strip(), str(dev))
+        unmarked = self._run(self._tmpdir(), SUTANDO_APP_SUPPORT=app)
+        self.assertNotEqual(unmarked.returncode, 0)
+        self.assertEqual(unmarked.stdout.strip(), "")
 
     def test_invalid_source_is_still_rejected_before_any_resolution(self):
         r = self._run(self._tmpdir(), source="../etc")
