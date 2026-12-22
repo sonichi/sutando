@@ -99,6 +99,8 @@ class RoomMembershipVerifier:
         # re-bound owner must never be answered from the previous identity's read.
         self._cache: Dict[Tuple[str, str, str], dict] = {}
         self._lock = threading.Lock()
+        # One entry per read in progress, as [lock, callers]; the last caller drops it.
+        self._reading: Dict[Tuple[str, str, str], list] = {}
 
     def _identity(self, reader: Callable[[], str]) -> str:
         try:
@@ -125,15 +127,27 @@ class RoomMembershipVerifier:
         owner = self._identity(self._owner_mxid) if agent else ""
         key = (room_id, agent, owner)
         with self._lock:
-            cached = self._cache.get(key)
-            if cached and now - cached["checked_at"] < self._ttl_s:
-                return dict(cached)
-        members = self._read_members(room_id) if agent and owner else None
-        out = membership_verdict(room_id, members, agent, owner, now=now)
-        with self._lock:
-            self._evict(now)
-            self._cache[key] = dict(out)
-        return out
+            reading = self._reading.setdefault(key, [threading.Lock(), 0])
+            reading[1] += 1
+        # The request thread and the outbound gate ask about one room together: the second waits here
+        # and takes the first one's answer. Other rooms hold other locks.
+        try:
+            with reading[0]:
+                with self._lock:
+                    cached = self._cache.get(key)
+                    if cached and now - cached["checked_at"] < self._ttl_s:
+                        return dict(cached)
+                members = self._read_members(room_id) if agent and owner else None
+                out = membership_verdict(room_id, members, agent, owner, now=now)
+                with self._lock:
+                    self._evict(now)
+                    self._cache[key] = dict(out)
+                return out
+        finally:
+            with self._lock:
+                reading[1] -= 1
+                if not reading[1]:
+                    del self._reading[key]
 
     def _evict(self, now: float) -> None:
         """Drop expired entries, then the oldest beyond the cap (caller holds the lock)."""

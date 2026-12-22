@@ -13,8 +13,10 @@ import os
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "src"))
@@ -120,6 +122,54 @@ class VerifierTests(unittest.TestCase):
         self.assertFalse(v.verified(ROOM), "re-read after the TTL sees the owner gone")
         self.assertEqual(gw.reads, 2)
         self.assertEqual(v.verdict(ROOM)["reason"], "owner not joined")
+
+    def _asked_while_first_reads(self, room, second_room):
+        """The first ask stays inside its gateway read until the second is waiting on it or has answered."""
+        gw = FakeGateway({ROOM: [AGENT, OWNER], "!other:example.org": [AGENT, OWNER]})
+        entered, release = threading.Event(), threading.Event()
+        read = gw.members
+
+        def held(room_id):
+            first = not entered.is_set()
+            entered.set()
+            got = read(room_id)
+            if first:
+                self.assertTrue(release.wait(30))
+            return got
+        gw.members = held
+        v = self.make(gw)
+        answers = {}
+        ask = lambda name, r: threading.Thread(target=lambda: answers.__setitem__(name, v.verified(r)), daemon=True)
+        first, second = ask("first", room), ask("second", second_room)
+        first.start()
+        self.assertTrue(entered.wait(30))
+        second.start()
+        deadline = time.monotonic() + 30
+        while "second" not in answers and time.monotonic() < deadline:
+            if any(callers == 2 for _, callers in getattr(v, "_reading", {}).values()):
+                break
+            time.sleep(0.005)
+        second_answered_first = "second" in answers
+        release.set()
+        for t in (first, second):
+            t.join(30)
+        self.assertEqual(answers, {"first": True, "second": True})
+        self.assertEqual(getattr(v, "_reading", {}), {}, "nothing is left behind once both have answered")
+        return gw.reads, second_answered_first
+
+    def test_two_threads_asking_about_one_room_share_one_read(self):
+        self.assertEqual(self._asked_while_first_reads(ROOM, ROOM), (1, False))
+
+    def test_a_slow_read_of_one_room_does_not_hold_another_room(self):
+        self.assertEqual(self._asked_while_first_reads(ROOM, "!other:example.org"), (2, True))
+
+    def test_a_reader_that_raises_leaves_the_room_askable(self):
+        gw = FakeGateway({ROOM: [AGENT, OWNER]})
+        v = self.make(gw)
+        with mock.patch.object(v, "_read_members", side_effect=MemoryError):
+            self.assertRaises(MemoryError, v.verified, ROOM)
+        self.assertEqual(v._reading, {})
+        self.assertTrue(v.verified(ROOM))
 
     def test_cache_is_keyed_on_room_agent_and_owner(self):
         gw = FakeGateway({ROOM: [AGENT, OWNER]})
