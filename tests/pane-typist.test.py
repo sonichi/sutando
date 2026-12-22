@@ -26,6 +26,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "src"))
 
+import pane_composer
 import pane_typist as pt
 import terminal_session as ts
 import tmux_pane_keys as pane_keys
@@ -33,6 +34,24 @@ import tmux_probe
 
 TMUX = tmux_probe.tmux_binary()
 HAVE_TMUX = shutil.which(TMUX) is not None
+
+
+# The input box of Claude Code, and the keys it cuts text with, `!` first switching it to shell mode.
+BOX = r"""
+import os, sys, tty
+tty.setraw(0)
+text, shell, sent = "", False, open(sys.argv[1], "a", buffering=1)
+print("up", end="\r\n")
+while True:
+    glyph = "!" if shell else "\u276f"
+    print("\x1b[2J\x1b[H" + "\r\n".join(["up", "\u2500" * 40, glyph + "\u00a0" + text, "\u2500" * 40, "  footer"]), end="", flush=True)
+    for c in os.read(0, 4096).decode():
+        if c == "\r": sent.write(("!" if shell else "") + text + "\n"); text, shell = "", False
+        elif c == "\x15": text = ""
+        elif c == "\x7f": shell, text = shell and bool(text), text[:-1]
+        elif c == "!" and not text: shell = True
+        elif c >= " ": text += c
+"""
 
 
 class Allowed(unittest.TestCase):
@@ -91,8 +110,13 @@ class Typing(unittest.TestCase):
         self.assertTrue(typist.take())
         return typist
 
-    def lease(self):
-        return self.tmux("show-options", "-pqv", "-t", "=agent:", pane_keys.TYPIST_OPTION)
+    def mark(self, pane="=agent:"):
+        return self.tmux("show-options", "-pqv", "-t", pane, pane_keys.TYPIST_OPTION)
+
+    def lease(self, pane="=agent:"):
+        # One that ended stays as a mark where no input box can be read.
+        value = self.mark(pane)
+        return value if value and int(value.split(":")[1]) > time.time() else ""
 
     def automated(self, *keys):
         return subprocess.run(pane_keys.argv(self.sock, "=agent:", *keys, tmux=TMUX),
@@ -186,6 +210,97 @@ class Typing(unittest.TestCase):
         typist.release()
         self.assertEqual(self.automated("-l", "robot").returncode, 0)
         self.arrives(b"personrobot")
+
+    def box(self):
+        path = Path(self.dir, "box.py")
+        path.write_text(BOX)
+        self.run_in_pane(f"exec '{sys.executable}' {path} {self.typed}")
+
+    def screen(self):
+        return self.tmux("capture-pane", "-p", "-t", "=agent:")
+
+    def leave(self, *texts, release=True):
+        typist = self.taken()
+        for text in texts:
+            self.assertTrue(typist.text(text))
+        self.wait(lambda: texts[-1] in self.screen())
+        if release:
+            typist.release()
+        return typist
+
+    def wait_out(self):
+        [since] = pane_keys.guard_path(self.sock).glob("typist-left-*")
+        since.write_text(f"{time.time() - pane_keys.LEFT_S - 1} {since.read_text().split()[1]}")
+
+    def test_an_automated_line_never_joins_or_sends_what_a_person_left(self):
+        self.box()
+        for texts, shown in ((("draft",), "draft"), (("!", "rm it"), "rm it")):
+            self.typed.write_text("")
+            self.leave(*texts)
+            self.assertEqual(self.session.send_line("robot"), pane_keys.BUSY)
+            for keys in (["Enter"], ["-l", "robot"]):
+                self.assertEqual(self.automated(*keys).returncode, pane_keys.BUSY)
+            self.assertEqual(self.automated("Escape").returncode, 0, "stopping a turn does not wait")
+            self.assertIn(shown, self.screen())
+            self.assertEqual(self.typed.read_text(), "")
+            self.wait_out()
+            self.assertEqual(self.session.send_line("robot"), 0)
+            self.arrives(b"robot\n")
+            self.assertEqual(self.mark(), "")
+
+    def test_a_bare_automated_key_cuts_it_too_and_says_so_without_the_text(self):
+        self.box()
+        self.leave("draft")
+        self.wait_out()
+        r = self.automated("Enter")
+        self.assertEqual((r.returncode, "cut 5 characters" in r.stderr, "draft" in r.stderr), (0, True, False), r.stderr)
+        self.arrives(b"\n")
+
+    def test_the_wait_starts_again_when_the_text_changes_or_a_person_returns(self):
+        self.box()
+        self.leave("draft")
+        self.wait_out()
+        self.tmux("send-keys", "-t", "=agent:", "-l", " more")  # at the computer itself
+        self.wait(lambda: "draft more" in self.screen())
+        self.assertEqual(self.automated("Enter").returncode, pane_keys.BUSY)
+        self.wait_out()
+        typist = self.taken()
+        self.assertTrue(typist.key("Enter"))
+        self.arrives(b"draft more\n")
+        typist.release()
+        self.assertEqual((self.mark(), self.automated("Enter").returncode), ("", 0))
+
+    def test_a_lease_that_lapsed_with_text_left_holds_senders_too(self):
+        self.box()
+        self.leave("draft", release=False)
+        self.tmux("set-option", "-p", "-t", "=agent:", pane_keys.TYPIST_OPTION, f"{'a' * 32}:{int(time.time()) - 1}")
+        self.assertTrue(pane_keys.person_typing(self.sock, ["--tmux", TMUX, "-t", "=agent:"]))
+        self.assertEqual(self.session.send_line("robot"), pane_keys.BUSY)
+        self.wait_out()
+        self.assertEqual(self.session.send_line("robot"), 0)
+        self.arrives(b"robot\n")
+
+    def test_text_that_cannot_be_cut_is_never_sent(self):
+        self.box()
+        self.leave("draft")
+        self.wait_out()
+        with unittest.mock.patch.object(pane_keys, "_left", return_value="draft"):
+            rc, said = pane_keys.settle_line(self.sock, "=agent:")
+        self.assertEqual((rc, "could not be cut" in said), (pane_keys.BUSY, True))
+
+    def test_a_screen_tmux_does_not_show_is_not_taken_for_an_empty_one(self):
+        self.assertEqual(pane_keys.settle_left(self.sock, lambda *a: None, "%0", "a:1"), (pane_keys.BUSY, ""))
+
+    def test_the_input_box_is_read_for_either_program(self):
+        rule, model = "─" * 9, "\n  gpt-6 default · /work"
+        for want, shown in (
+                ("", f"{rule}\n\x1b[38;5;246m❯\u00a0\x1b[39m\n{rule}\n  footer"), ("a  b", f"{rule}\n❯ a\n  b\n{rule}"),
+                ("!ls", f"{rule}\n\x1b[38;5;246m!\u00a0\x1b[39mls\n{rule}\n  ! for shell mode"), ("!", f"{rule}\n! \n{rule}"),
+                ("", "\x1b[1m›\x1b[0m \x1b[2mAsk Codex\x1b[0m" + model), ("a", "› a" + model), ("!ls", "! ls" + model),
+                ("a", "› a\n\n  ⌃c quit"), ("1. a", "› 1. a" + model), ("/m", "› /model  choose\n\n› /m" + model),
+                (None, "› 1. Yes\n  2. No\n\n  Press enter to confirm"), (None, f"{rule}\n Trust?\n ❯ 1. Yes\n{rule}"),
+                (None, "$ ls"), (None, "")):
+            self.assertEqual(pane_composer.box_text(shown), want, shown)
 
     def test_a_send_to_another_pane_does_not_wait(self):
         self.taken()
@@ -311,7 +426,7 @@ class Typing(unittest.TestCase):
             self.assertFalse(typist.text("unseen"), look_away)
             self.assertFalse(typist.renew())
             typist.release()
-            self.assertEqual(self.tmux("show-options", "-pqv", "-t", pane, pane_keys.TYPIST_OPTION), "")
+            self.assertEqual(self.lease(pane), "")
             self.tmux("kill-pane", "-t", "=agent:")
         self.assertEqual(self.typed.read_bytes(), b"")
 

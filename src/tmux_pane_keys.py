@@ -3,6 +3,7 @@ pending ticket record, revocation, uncertainty fence and explicit recovery.
 Stdlib only; vendored byte-identical into ag2-sparrow beside its shell script."""
 from pathlib import Path
 import contextlib
+import hashlib
 import json
 import os
 import re
@@ -28,8 +29,10 @@ SESSION_ID_RE = re.compile(r"^\$\d+$")
 TITLE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 try:  # the package's layout, then src/ (or this file run as a script)
+    from .pane_composer import box_text
     from .pane_key_policy import ACCOUNT_SCREEN_SHOWN, ACCOUNT_SCREEN_TITLES, action_needs_guard, send_needs_guard
 except ImportError:
+    from pane_composer import box_text
     from pane_key_policy import ACCOUNT_SCREEN_SHOWN, ACCOUNT_SCREEN_TITLES, action_needs_guard, send_needs_guard  # noqa: F401
 ACCOUNT_ANSWER = "--account-answer"
 SCREEN_ENV = "TMUX_PANE_KEYS_SCREEN_GUARD"
@@ -317,11 +320,15 @@ def hold_gate(hold=None):
 
 
 # A pane option, `<token>:<expiry epoch>`: a person is typing there (pane_typist), so automated keys wait.
+# Past its expiry it marks a turn that ended and may have left text on the input line (settle_left).
 TYPIST_OPTION = "@sutando_typist"
 TYPIST_RE = re.compile(r"^(%\d+) [0-9a-f]{32}:(\d{1,12})$")
 TYPIST_MAX_S = 120
 # A person's turn is never longer, so a pane that stays leased past it is not held by a person.
 TYPIST_TURN_S = 1800
+# Text a finished turn left unsent holds automated keys back until it has not changed for this long.
+LEFT_S = 120
+UNREAD = object()
 
 
 def _value_after(args, flag, default=""):
@@ -329,7 +336,7 @@ def _value_after(args, flag, default=""):
 
 
 def _typist(socket, args, now=None):
-    """(pane id, a live lease is on it) for the pane this send is for; None when tmux did not answer in time.
+    """(pane id, a live lease is on it, a lease that ended is) for this send's pane; None when tmux did not answer in time.
     Malformed, expired or implausibly far ahead is no lease: a stale one must never stop automated sends for good."""
     head = args[:args.index("--")] if "--" in args else args
     try:
@@ -339,16 +346,80 @@ def _typist(socket, args, now=None):
     except subprocess.TimeoutExpired:
         return None
     except (OSError, subprocess.SubprocessError):
-        return "", False
+        return "", False, ""
     shown = (r.stdout or "").strip() if r.returncode == 0 else ""
     lease = TYPIST_RE.match(shown)
     left = int(lease.group(2)) - (time.time() if now is None else now) if lease else 0
-    return shown.partition(" ")[0], 0 < left <= TYPIST_MAX_S
+    pane, _, value = shown.partition(" ")
+    held = 0 < left <= TYPIST_MAX_S
+    return pane, held, value if lease and not held else ""
 
 
 def person_typing(socket, args, now=None):
-    """True while a person holds the pane this send is for."""
-    return (_typist(socket, args, now) or ("", False))[1]
+    """True while a person holds the pane this send is for, or text they left unsent there does."""
+    pane, held, ended = _typist(socket, args, now) or ("", False, "")
+    return held or bool(ended and _left(_pane_run(socket, args), pane))
+
+
+def _pane_run(socket, args):
+    """run(*command) -> the server's output, None when it failed; for the server this send is for."""
+    tmux = _value_after(args[:args.index("--")] if "--" in args else args, "--tmux", "tmux")
+
+    def run(*command):
+        try:
+            r = subprocess.run([tmux, "-u", "-S", str(socket), *command], capture_output=True, text=True, timeout=2)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return r.stdout if r.returncode == 0 else None
+    return run
+
+
+def _left(run, pane):
+    """The text in the pane's input box; None when no box is on its screen, UNREAD when tmux did not show it."""
+    shown = run("capture-pane", "-e", "-p", "-t", pane)
+    return UNREAD if shown is None else box_text(shown)
+
+
+def _left_since(socket, pane):
+    return guard_path(socket) / ("typist-left-" + pane.lstrip("%"))
+
+
+def settle_left(socket, run, pane, ended, look=False):
+    """(0 when no text of a finished turn is in the way, else BUSY; what was done about it, or ""). Such text
+    is left alone until it has not changed for LEFT_S, then cut from the line. `look` only starts that clock.
+    Call it with the socket's mutex held. The text itself is never logged or stored."""
+    text, since = _left(run, pane), _left_since(socket, pane)
+    if text is None:
+        return 0, ""
+    if text is UNREAD:
+        return BUSY, ""
+    if not text:
+        run("if-shell", "-F", "-t", pane, "#{==:#{%s},%s}" % (TYPIST_OPTION, ended),
+            f"set-option -pu -t {pane} {TYPIST_OPTION}")
+        since.unlink(missing_ok=True)
+        return 0, ""
+    mark = hashlib.sha256((ended + text).encode()).hexdigest()
+    try:
+        began, was = since.read_text().split()
+        waited = time.time() - float(began) if was == mark else -1
+    except (OSError, ValueError):
+        waited = -1
+    if waited < 0:
+        since.write_text(f"{time.time()} {mark}")
+    if look or waited < LEFT_S:
+        return BUSY, ""
+    # Cut, not erased, so the program's own Ctrl+Y brings the last line back; BSpace leaves shell mode.
+    for _ in range(3):
+        for keys in (["C-e"], ["-N", "30", "C-u"], ["-N", "30", "C-k"], ["BSpace"]):
+            run("copy-mode", "-q", "-t", pane, ";", "send-keys", "-t", pane, *keys)
+        for _ in range(10):
+            time.sleep(0.1)
+            if _left(run, pane) == "":
+                settle_left(socket, run, pane, ended)
+                return 0, (f"cut {len(text)} characters a person left unsent, unchanged for {LEFT_S}s;"
+                           " Ctrl+Y there brings the last line back")
+    since.write_text(f"{time.time()} {mark}")
+    return BUSY, "text a person left unsent could not be cut from the input line; trying again later"
 
 
 def _held_since(socket, pane):
@@ -358,6 +429,7 @@ def _held_since(socket, pane):
 def typist_taken(socket, pane):
     """A person took the pane: automated sends count their wait for it afresh. Call it with the mutex held."""
     _held_since(socket, pane).unlink(missing_ok=True)
+    _left_since(socket, pane).unlink(missing_ok=True)
 
 
 def _wait_for_person(socket, args):
@@ -366,13 +438,19 @@ def _wait_for_person(socket, args):
     if seen is None:
         print("tmux-pane-keys: tmux did not say whether a person is typing; nothing sent", file=sys.stderr)
         return 124
-    pane, held = seen
+    pane, held, ended = seen
     if not pane:
         return 0
     since = _held_since(socket, pane)
     if not held:
         since.unlink(missing_ok=True)
-        return 0
+        # Escape alone neither submits nor adds to what is there, and stopping an agent does not wait.
+        if not ended or args[-2:] == ["--", "Escape"]:
+            return 0
+        rc, done = settle_left(socket, _pane_run(socket, args), pane, ended)
+        if done or rc:
+            print(f"tmux-pane-keys: {done or 'a person left unsent text in this pane; nothing sent'}", file=sys.stderr)
+        return rc
     try:
         waited = time.time() - float(since.read_text())
     except (OSError, ValueError):
@@ -384,6 +462,22 @@ def _wait_for_person(socket, args):
         return 0
     print("tmux-pane-keys: a person is typing in this pane; nothing sent", file=sys.stderr)
     return BUSY
+
+
+def settle_line(socket, target):
+    """Before an automated line, by the holder of its lock: settle_left for the pane it is for."""
+    args = ["-t", target]
+    pane, _, ended = _typist(socket, args) or ("", False, "")
+    if not ended:
+        return 0, ""  # a live lease is the key send's to refuse
+    with hold_gate() as may, prepare_guard(socket).open("ab") as mutex:
+        if not may:
+            return 0, ""
+        if not wait_line(mutex.fileno(), 5):
+            return BUSY, ""
+        if acquire_guard(socket, mutex.fileno()):
+            return 0, ""  # a fenced socket gets no keys; the key send says so
+        return settle_left(socket, _pane_run(socket, args), pane, ended)
 
 
 def _sends_keys(args):
@@ -458,6 +552,10 @@ def _main():
             rc = run_guarded(socket, args)
         elif action == "line-lock":     # <fd> <seconds>, on the caller's own open file
             return 0 if wait_line(int(args[0]), float(args[1])) else BUSY
+        elif action == "settle-line":   # <target>; stdout says what was done, if anything
+            rc, done = settle_line(socket, args[0])
+            print(done, end="")
+            return rc
         elif action == "recover":
             replace_unreadable_guard(socket)
             with prepare_guard(socket).open("ab") as stream:

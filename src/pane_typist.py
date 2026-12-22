@@ -23,6 +23,8 @@ LEASE_S, RENEW_S = 30, 10
 COMMAND_S, MARGIN_S = 2.0, 3.0
 # How long to wait for an automated line to finish.
 TAKE_S = 5.0
+# By then the program has drawn the last key.
+DRAWN_S = 0.3
 MAX_TEXT = 1024
 WITHHELD = "WITHHELD"
 # Ctrl-D and Ctrl-Z are left out: they end or suspend the program, which is not a way to talk to it.
@@ -145,13 +147,31 @@ class Typist:
         return self._send(f"send-keys -t {self._pane} {name}")
 
     def release(self) -> None:
-        """Give the pane back, unless someone else has taken it since."""
+        """Give the pane back, unless someone else has taken it since. The lease stays, ended: text left unsent
+        holds automated sends back until `tmux_pane_keys.settle_left` finds it gone or cuts it."""
         self._until = 0.0
         if self._pane:
             # The token alone: a pane respawned or left since is still this holder's to free.
-            self._session._run("if-shell", "-F", "-t", self._pane, self._mine_by_token(),
-                               f"set-option -pu -t {self._pane} {pane_keys.TYPIST_OPTION}", timeout=COMMAND_S)
+            ended = f"{self._token}:{int(time.time())}"
+            r = self._session._run("if-shell", "-F", "-t", self._pane, self._mine_by_token(),
+                                   f"set-option -p -t {self._pane} {pane_keys.TYPIST_OPTION} {ended} ;"
+                                   " display-message -p mine", timeout=COMMAND_S)
             self._session._run("delete-buffer", "-b", self._buffer, timeout=COMMAND_S)
+            if r is not None and "mine" in r.stdout:
+                self._note_left(ended)
+
+    def _note_left(self, ended: str) -> None:
+        """Start the clock on what is left unsent, or clear the mark when nothing is."""
+        def run(*command):
+            r = self._session._run(*command, timeout=COMMAND_S)
+            return r.stdout if r is not None and r.returncode == 0 else None
+        time.sleep(DRAWN_S)
+        try:
+            with pane_keys.prepare_guard(self._session.socket).open("ab") as mutex:
+                if pane_keys.wait_line(mutex.fileno(), 1):
+                    pane_keys.settle_left(self._session.socket, run, self._pane, ended, look=True)
+        except (OSError, ValueError):
+            pass  # the next automated send looks for itself
 
     @property
     def _buffer(self) -> str:

@@ -892,7 +892,8 @@ class OneSender(unittest.TestCase):
         for root in ("src", "skills", "scripts", "packages/ag2-sparrow/ag2_sparrow"):
             for path in (REPO / root).rglob("*"):
                 # pane_typist.py is a person's own typing: it holds the lease this sender yields to, under the same mutex.
-                if (path.suffix not in (".sh", ".py", ".ts", ".mjs", ".js") or path.name in (HELPER.name, "pane_typist.py")
+                # tmux_pane_keys.py is this sender's own guard: it cuts text a person left, holding that mutex.
+                if (path.suffix not in (".sh", ".py", ".ts", ".mjs", ".js") or path.name in (HELPER.name, "pane_typist.py", "tmux_pane_keys.py")
                         or "node_modules" in path.parts):
                     continue
                 for n, line in enumerate(path.read_text(errors="replace").splitlines(), 1):

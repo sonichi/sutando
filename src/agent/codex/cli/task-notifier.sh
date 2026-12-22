@@ -245,6 +245,12 @@ note_idle_timeout() {
   esac
 }
 
+# Text a person's turn left unsent keeps the pane from reading as idle, so it is settled while waiting.
+settle_left_text() {
+  hold_line "$NOTIFIER_PY" "$TMUX_SOCKET" "$SESSION" 0 && drop_line
+  [ -z "$LINE_NOTE" ] || log_notifier "$LINE_NOTE"
+}
+
 wait_for_core_idle() {
   local started cleared=0
   started="$(date +%s)"
@@ -252,6 +258,7 @@ wait_for_core_idle() {
     if ! tmux -S "$TMUX_SOCKET" has-session -t "=$SESSION" 2>/dev/null; then
       return 1
     fi
+    settle_left_text
     # Once per wait: a leftover that survives the clear is reported by the timeout below.
     if [ "$cleared" = 0 ] && clear_automation_leftover; then
       cleared=1
@@ -317,6 +324,7 @@ wait_for_composer() {
   [ -n "$pane" ] || return 1
   while [ "$(date +%s)" -lt "$deadline" ]; do
     composer_ready && { [ "$waited" -gt 0 ] && log_notifier "composer ready after ${waited} polls"; return 0; }
+    settle_left_text
     sleep "$COMPOSER_POLL"
     waited=$((waited + 1))
   done
@@ -358,7 +366,7 @@ deliver_prompt_owned() {
   fi
   # Held until the prompt has left the composer, so a person's own Enter never sends it.
   if ! hold_line "$NOTIFIER_PY" "$TMUX_SOCKET" "$SESSION" "$LINE_WAIT"; then
-    log_notifier "another sender has the composer, or a person is taking it; not typing $filename"
+    log_notifier "another sender has the composer, or a person is taking it or left text there; not typing $filename"
     return 1
   fi
   if [ "${TRACK_INFLIGHT:-0}" = 1 ]; then

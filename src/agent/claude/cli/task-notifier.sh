@@ -250,6 +250,7 @@ wait_for_core_healthy() {
   local started
   started="$(date +%s)"
   while ! core_is_healthy; do
+    settle_left_text
     target_pane_is_live || return 1
     if [ $(( $(date +%s) - started )) -ge "$CORE_READY_TIMEOUT" ]; then
       log_notifier "core did not become healthy within ${CORE_READY_TIMEOUT}s"
@@ -537,9 +538,19 @@ deliver_prompt() {
 
 # Held from the first byte typed until the prompt has left the composer, so a person's own Enter never sends it.
 own_line() {
-  hold_line "$NOTIFIER_PY" "$TMUX_SOCKET" "$SESSION" "$LINE_WAIT" && return 0
-  log_notifier "another sender has the composer, or a person is taking it; not typing $1"
+  local rc=0
+  hold_line "$NOTIFIER_PY" "$TMUX_SOCKET" "$SESSION" "$LINE_WAIT" || rc=$?
+  [ -z "$LINE_NOTE" ] || log_notifier "$LINE_NOTE"
+  [ "$rc" -ne 0 ] || return 0
+  if [ "$rc" -eq 75 ]; then log_notifier "a person left unsent text in the composer; not typing $1 yet"
+  else log_notifier "another sender has the composer, or a person is taking it; not typing $1"; fi
   return 1
+}
+
+# Text left in shell mode reads as an unhealthy pane, so it is settled while waiting for a healthy one.
+settle_left_text() {
+  hold_line "$NOTIFIER_PY" "$TMUX_SOCKET" "$SESSION" 0 && drop_line
+  [ -z "$LINE_NOTE" ] || log_notifier "$LINE_NOTE"
 }
 
 deliver_prompt_grown() {

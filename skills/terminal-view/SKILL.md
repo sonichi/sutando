@@ -24,6 +24,11 @@ attaches a read-only tmux client and sends what it draws.
   without a key, or 30 minutes in all; the setting is turned off (within 10 seconds); the session shows
   another pane, or its panes are synchronized; the program they took control of ends. If this worker dies
   or the computer sleeps, the turn lapses 30 seconds after it was last renewed.
+- **Text left unsent is never sent for you.** When a turn ends in the middle of a line, automated typing
+  still waits, so nothing is added to that line and no automated Enter submits it. Once the text has not
+  changed for 2 minutes, the next automated message cuts it from the line first and logs that it did, never
+  what it was. Ctrl+Y brings it back in Claude Code and Codex (the last line, if there were several).
+  This works where the input box of one of those two can be read; at a plain shell prompt it does not.
 - **Stopping the agent does not wait.** A stop from the launcher ends the session at once and leaves out
   the usual `/exit`, so an unsent draft is dropped, never submitted.
 - **"The program" is the pane's own process, or what its wrapper shell runs.** That inner program is

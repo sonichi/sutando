@@ -667,7 +667,7 @@ class Launcher:
     def stop_session(self, rec: dict, why: str) -> str:
         """/exit through the fence, CLAUDE_GRACE_S for the consumer to be gone, kill-session through
         the fence, the server's own exit; every refusal is one line and the session stays. While a person
-        types there /exit is left out: it would send their draft, and a stop does not wait for them."""
+        types there, or left text unsent, /exit is left out: it would send their draft, and a stop does not wait for them."""
         gen, title = rec.get("generation"), rec.get("title_token") or ""
         if not gen:
             return "nothing to stop"
@@ -679,7 +679,7 @@ class Launcher:
         person = rc == tmux_pane_keys.BUSY and tmux_pane_keys.person_typing(
             self.tm.sock, ["--tmux", str(self.tm.tmux), "-t", gen["pane_id"]])
         if person:
-            self.log("a person is typing in pane %s: ending the session without /exit" % gen["pane_id"])
+            self.log("a person is typing in pane %s, or left text unsent there: ending the session without /exit" % gen["pane_id"])
         elif rc != 0:
             return self.unsent(gen, title, rc, "/exit") or self.stopped(started)
         deadline = time.monotonic() + (0 if person else CLAUDE_GRACE_S)

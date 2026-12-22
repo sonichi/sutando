@@ -381,6 +381,19 @@ except BlockingIOError: print("owned")' "{lock}" >> "{seen}";; esac
         self.assertEqual((result.returncode, self.sendkeys_log_text()), (0, ""), result.stderr)
         self.assertIn("a person is taking it; not typing task-held.txt", result.stderr)
 
+    def test_text_a_person_left_is_settled_even_while_the_pane_does_not_read_as_healthy(self):
+        # Shell mode shows no idle footer, so waiting for a healthy pane first would hold the task for ever.
+        asked = self.root / "asked.log"
+        fake = self.bin / "tmux"
+        fake.write_text(fake.read_text().replace("#!/bin/bash\n", f"""#!/bin/bash
+case "$*" in *@sutando_typist*) echo x >> "{asked}";; esac
+""", 1))
+        self.pane_file.write_text("─" * 40 + "\n! ls\n" + "─" * 40 + "\n  ! for shell mode\n")
+        self.write_task("task-left.txt")
+        self.run_event("task-left.txt", timeout=30, env_extra={"SUTANDO_NOTIFIER_CORE_READY_TIMEOUT": "1"})
+        self.assertTrue(asked.exists())
+        self.assertEqual(self.sendkeys_log_text(), "")
+
     def test_a_novel_prompt_under_an_old_idle_footer_is_not_typed_into(self):
         # An unforeseen confirmation shares the window with a stale idle footer and
         # a blank bottom composer; the pane read alone must refuse.

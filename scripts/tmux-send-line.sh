@@ -6,7 +6,8 @@
 # · 8 pane no longer waits on a usage limit (--require-limit), or on it or a sign-in stop (--require-stopped)
 # · 9 line typed, Enter withheld: after the write the composer no longer holds exactly it, or the pane
 #   no longer waits on the limit (or the sign-in stop) with it (--require-limit/--require-stopped, claude)
-# · 75 another sender busy · 124 send timed out and revoked (both: before the line was typed)
+# · 75 another sender busy, or a person's remote turn left text unsent there: retry; once it has not changed
+#   for LEFT_S (src/tmux_pane_keys.py) it is cut and the line sent · 124 send timed out and revoked (both: before the line was typed)
 # · 125 send may have applied (fenced), or any failure after the line was typed (Enter not taken).
 set -u -o pipefail
 SESSION="${1:?session}"; LINE="${2:?line}"; shift 2; RUNTIME=claude
@@ -29,7 +30,10 @@ PY="$(bash "$REPO/scripts/sutando-config.sh" python-bin)"
 # under a lock, so two callers cannot interleave payloads before either Enter.
 # A person taking the keyboard waits for the same lock (src/pane_typist.py).
 source "$REPO/src/line-lock.sh"
-hold_line "$PY" "$SOCK" "$SESSION" 600 || { echo "tmux-send-line: could not take the send lock" >&2; exit 7; }
+hold_line "$PY" "$SOCK" "$SESSION" 600; RC=$?
+[ -z "$LINE_NOTE" ] || echo "tmux-send-line: $LINE_NOTE" >&2
+[ "$RC" != 75 ] || { echo "tmux-send-line: a person left unsent text at the prompt — not sent, retry later" >&2; exit 75; }
+[ "$RC" = 0 ] || { echo "tmux-send-line: could not take the send lock" >&2; exit 7; }
 # The text pending at the current prompt is read by src/delivery/pane_gate.py, which
 # needs attributes on EITHER runtime: Codex draws a dim placeholder, Claude a grey
 # ghost suggestion, and pane_gate.py's own prompt_line() strips whichever applies.
