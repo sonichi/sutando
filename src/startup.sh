@@ -5,6 +5,8 @@
 set -e
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
+# A run from inside the core inherits its setup-token client secret; it must reach no file or launch.
+. "$REPO/src/claude_setup_token.sh" && claude_drop_setup_token_client
 
 # --with-app is opt-in and parsed here so an unknown flag cannot silently do
 # nothing: every other argument is still ignored exactly as before.
@@ -586,19 +588,11 @@ else
 fi
 
 echo "Checking permissions..."
-# macOS 15+ silently writes a tiny PNG when Screen Recording is denied (exit 0).
-# Discriminator: real captures are hundreds-of-KB to MB; denied artifacts <2KB.
-# An all-black 5120x2880 PNG compresses to ~43KB (PNG handles flat colors well),
-# so 5KB is the safe floor — well above any denied output, well below any real
-# capture even on a locked / dark / blank desktop.
+# Preflight only: a real screencapture here makes macOS show its Screen Recording prompt.
+SCREEN_PERM=unknown
+[ -n "$PY" ] && SCREEN_PERM="$("$PY" "$REPO/src/sutando_platform.py" screen-recording-permission 2>/dev/null || echo unknown)"
 PERM_OK=1
-screencapture -x /tmp/sutando-permcheck.png 2>/dev/null || PERM_OK=0
-if [ "$PERM_OK" -eq 1 ]; then
-  # wc -c is portable across BSD (macOS) and GNU coreutils (Homebrew may override).
-  permcheck_size=$(wc -c < /tmp/sutando-permcheck.png 2>/dev/null | tr -d ' ' || echo 0)
-  if [ "${permcheck_size:-0}" -lt 5000 ]; then PERM_OK=0; fi
-fi
-rm -f /tmp/sutando-permcheck.png
+[ "$SCREEN_PERM" = "denied" ] && PERM_OK=0
 if [ "$PERM_OK" -eq 0 ]; then
   echo "  ⚠ Screen Recording not granted (or stale)"
   echo "    → System Settings → Privacy & Security → Screen & System Audio Recording"
@@ -608,8 +602,10 @@ if [ "$PERM_OK" -eq 0 ]; then
     echo "    → A screen-capture server is already running on :7845 with the old (denied) perm."
     echo "      Kill it before re-running: lsof -ti:7845 | xargs kill"
   fi
-else
+elif [ "$SCREEN_PERM" = "granted" ]; then
   echo "  ✓ Screen Recording"
+else
+  echo "  ~ Screen Recording could not be checked"
 fi
 
 # Check Accessibility (needed for context drop shortcut)
@@ -741,11 +737,37 @@ fi
 # a child of this tmux tree beside it races the wrapper for the port and dies
 # with the tree. The legacy bare-& launch below runs only when no launchd job
 # exists (older checkout without the template, or an install that refused).
+# The proxy keeps running either way; with the status line recorder on, sessions go direct.
+_sessions_go_direct() {
+  [ -r "$REPO/src/skill-manifest-config.sh" ] && [ -r "$REPO/src/claude_routing.sh" ] || return 1
+  . "$REPO/src/skill-manifest-config.sh"
+  . "$REPO/src/claude_routing.sh"
+  claude_direct_routing
+}
+_route_sessions_to_proxy() {
+  if _sessions_go_direct; then
+    claude_unset_local_proxy
+    echo "  ✓ Claude sessions call Anthropic directly (proxy left running, unused by them)"
+    return 0
+  fi
+  export ANTHROPIC_BASE_URL=http://localhost:7846
+}
 start_credential_proxy() {
   local _PROXY_LABEL="com.sutando.credential-proxy"
   local _PROXY_INSTALLER="$REPO/src/install-credential-proxy-launchd.sh"
   local _PROXY_SERVICE _PROXY_SCRIPT _state _exit
   _PROXY_SERVICE="gui/$(id -u)/$_PROXY_LABEL"
+  # Direct sessions need no proxy; a loaded job is left for proxy_retire.py to judge.
+  if _sessions_go_direct; then
+    claude_unset_local_proxy
+    echo "  ✓ Claude sessions call Anthropic directly; credential proxy not started"
+    return 0
+  fi
+  if claude_proxy_owner_off 2>/dev/null; then
+    claude_unset_local_proxy
+    echo "  credential proxy kept off (CREDENTIAL_PROXY_ENABLED is off); Claude will connect directly"
+    return 0
+  fi
   if [ -f "$_PROXY_INSTALLER" ] && [ -f "$REPO/src/launchd/$_PROXY_LABEL.plist" ]; then
     # An already-loaded job may carry a plist generated before the current pins existed;
     # the installer owns that comparison because it owns what the plist renders.
@@ -762,7 +784,7 @@ start_credential_proxy() {
   fi
   if lsof -i :7846 > /dev/null 2>&1; then
     echo "  ✓ credential proxy (already running)"
-    export ANTHROPIC_BASE_URL=http://localhost:7846
+    _route_sessions_to_proxy
     return 0
   fi
   if launchctl print "$_PROXY_SERVICE" > /dev/null 2>&1; then
@@ -771,7 +793,7 @@ start_credential_proxy() {
     for _ in $(seq 1 20); do lsof -i :7846 > /dev/null 2>&1 && break; sleep 0.5; done
     if lsof -i :7846 > /dev/null 2>&1; then
       echo "  ✓ credential proxy (launchd-supervised)"
-      export ANTHROPIC_BASE_URL=http://localhost:7846
+      _route_sessions_to_proxy
       return 0
     fi
     _state="$(launchctl print "$_PROXY_SERVICE" 2>/dev/null | awk -F' = ' '$1 ~ /^[[:space:]]*state$/ {print $2; exit}')"
@@ -792,11 +814,13 @@ start_credential_proxy() {
     _PROXY_SCRIPT="$REPO/skills/quota-tracker/scripts/credential-proxy.ts"
     [ -f "$_PROXY_SCRIPT" ] || _PROXY_SCRIPT="$(bash "$REPO/scripts/sutando-config.sh" claude-home-path skills/quota-tracker/scripts/credential-proxy.ts)"
   fi
+  # The child inherits the CLAUDE_CONFIG_DIR exported above (the core's own, from
+  # resolve_claude_config_dir), so it hashes to the same keychain item as the core.
   run_node_service credential-proxy "$_PROXY_SCRIPT" > /tmp/credential-proxy.log 2>&1 &
   sleep 1
   if lsof -i :7846 > /dev/null 2>&1; then
     echo "  ✓ credential proxy"
-    export ANTHROPIC_BASE_URL=http://localhost:7846
+    _route_sessions_to_proxy
   else
     echo "  ⚠ credential proxy failed — Claude will connect directly (check /tmp/credential-proxy.log)"
   fi

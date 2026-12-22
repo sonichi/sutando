@@ -122,9 +122,10 @@ def handback_and_reaper() -> None:
     finally:
         gb.undelivered_quarantine.place_as = real
     gb._reap_hidden_delivered()
+    month = gb._archive_dir()
     gb.RESULTS_DIR, gb.ARCHIVE_RESULTS_DIR = saved_dirs
     check(still and not (d / ".proactive-r.delivered-5").exists()
-          and (d / "archive" / "proactive-r-5.txt").read_text() == "kept\n"
+          and (month / "proactive-r-5.txt").read_text() == "kept\n"
           and (d / ".proactive-r.delivered-notanumber").exists(),
           "a hidden delivered file waits out an archive failure, then is archived; a foreign name is left")
 

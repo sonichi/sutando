@@ -57,6 +57,15 @@ ALLOW: dict[str, "tuple[str, ...] | None"] = {
         "s.space task(s) need answers",
     ),
     # The product name s.space in prose a person or agent reads, never a host a caller acts on.
+    # Recovery cards and notices name the app the owner opens, never a host.
+    "src/core-input-watch.py": ("panel in the s.space app on the Mac it runs on",),
+    "src/core-supervisor-relay.py": (
+        "on its card in your s.space DM",
+        "Model in the s.space app picks a model",
+        "Model in the s.space app changes it",
+        "finishes in the s.space app on {host}",
+    ),
+    "src/core_crash_loop.py": ("stays stopped until the s.space app restarts on the Mac it runs on",),
     "src/policy/guardrail.py": (
         "\"s.space\", \"GUEST tier\"",
         "the s.space broker attests",
@@ -64,6 +73,9 @@ ALLOW: dict[str, "tuple[str, ...] | None"] = {
     "packages/ag2-sparrow/ag2_sparrow/team_guardrail.py": (
         "\"s.space\", \"GUEST tier\"",
         "the s.space broker attests",
+    ),
+    "packages/ag2-sparrow/ag2_sparrow/adapters/antigravity/antigravity_connector.py": (
+        "S.space tools didn't start this turn",
     ),
     "packages/ag2-sparrow/ag2_sparrow/adapters/claude_cloud_session/session_adapter.py": (
         "standing s.space instructions",
@@ -114,6 +126,7 @@ ALLOW: dict[str, "tuple[str, ...] | None"] = {
     ),
     "packages/ag2-sparrow/ag2_sparrow/connect_bridge.py": (
         "code in s.space once",
+        "s.space answered a token for",
     ),
     "packages/ag2-sparrow/ag2_sparrow/connect_common.py": (
         "removed in s.space;",
@@ -125,6 +138,10 @@ ALLOW: dict[str, "tuple[str, ...] | None"] = {
         "new one in s.space\"",
         "s.space refused the code",
         "s.space's answer",
+        "s.space did not start the approval",
+        "the approval link s.space returned",
+        "s.space refused the approval",
+        "code from s.space instead",
     ),
     "skills/tutorial/scripts/getting_started.py": ("A short tour of s.space",),
     "skills/tutorial/scripts/tour_page.py": ("A short tour of s.space",),

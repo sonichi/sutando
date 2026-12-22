@@ -162,96 +162,11 @@ resolve_claude_config_dir_and_seed() {
     if [ -n "$PY" ] && "$PY" -c 'import sys' > /dev/null 2>&1; then
       # No override: claude starts in this checkout, which a git repo makes Claude Code ask
       # about (2026-10-22: a PR checkout's core restarted into that prompt and sat there).
-      _ccd="$_ccd" _cwd="${SUTANDO_CLAUDE_WORKING_DIR:-$(cd "$REPO" && pwd -P)}" _home="$(cd "$HOME" 2>/dev/null && pwd -P)" _accept_bypass="${SUTANDO_ACCEPT_BYPASS_PERMISSIONS:-}" "$PY" - <<'PY' || echo "  ⚠ onboarding-seed skipped (non-fatal)"
-import json, os
-ccd = os.environ["_ccd"]
-target = os.path.join(ccd, ".claude.json")
-try:
-    cfg = json.load(open(target)) if os.path.exists(target) else {}
-    if not isinstance(cfg, dict):
-        cfg = {}
-except Exception:
-    cfg = {}
-glob = {}
-try:
-    with open(os.path.join(os.path.expanduser("~"), ".claude.json")) as f:
-        g = json.load(f)
-        if isinstance(g, dict):
-            glob = g
-except Exception:
-    pass
-changed = False
-chrome_seeded = False
-if cfg.get("hasCompletedOnboarding") is not True:
-    cfg["hasCompletedOnboarding"] = True
-    changed = True
-# Claude-in-Chrome onboarding seed: a session launched with --chrome shows a
-# "Claude in Chrome" acknowledgement prompt on first run in a fresh scoped
-# config, which --dangerously-skip-permissions does not bypass. Pre-accept it
-# the same way as hasCompletedOnboarding.
-if cfg.get("hasCompletedClaudeInChromeOnboarding") is not True:
-    cfg["hasCompletedClaudeInChromeOnboarding"] = True
-    changed = True
-    chrome_seeded = True
-if cfg.get("theme") is None and glob.get("theme") is not None:
-    cfg["theme"] = glob["theme"]
-    changed = True
-# Claude Code's "Flicker-free output" upsell shows until this counter reaches 3
-# (what "Not now" writes); a headless core cannot take the trial (P1-24).
-upsell_seeded = False
-if (cfg.get("fullscreenUpsellSeenCount") or 0) < 3:
-    cfg["fullscreenUpsellSeenCount"] = 3
-    changed = True
-    upsell_seeded = True
-# A detached session cannot answer a trust prompt: trust only its start dir and the
-# --add-dir home folder, by physical path (what getcwd() reports).
-trusted_dirs = []
-for d in dict.fromkeys(x for x in (os.environ.get("_cwd"), os.environ.get("_home")) if x):
-    projects = cfg.get("projects")
-    if not isinstance(projects, dict):
-        projects = cfg["projects"] = {}
-    entry = projects.get(d)
-    if not isinstance(entry, dict):
-        entry = projects[d] = {}
-    if entry.get("hasTrustDialogAccepted") is not True:
-        entry["hasTrustDialogAccepted"] = True
-        changed = True
-        trusted_dirs.append(d)
-# Dangerous-mode seed (env-gated, detached-only). A session launched with
-# --dangerously-skip-permissions shows a "Bypass Permissions mode / Yes, I
-# accept" prompt on first run in a fresh scoped config, which that flag does
-# NOT bypass — a detached no-TTY session hangs on it forever. Pre-accept by
-# seeding skipDangerousModePermissionPrompt in <ccd>/settings.json, gated on
-# the dedicated SUTANDO_ACCEPT_BYPASS_PERMISSIONS opt-in so only a caller that
-# explicitly asked for headless auto-accept gets it.
-if os.environ.get("_accept_bypass"):
-    settings_path = os.path.join(ccd, "settings.json")
-    try:
-        st = json.load(open(settings_path)) if os.path.exists(settings_path) else {}
-        if not isinstance(st, dict):
-            st = {}
-    except Exception:
-        st = {}
-    if st.get("skipDangerousModePermissionPrompt") is not True:
-        st["skipDangerousModePermissionPrompt"] = True
-        s_tmp = settings_path + ".tmp"
-        with open(s_tmp, "w") as f:
-            json.dump(st, f, indent=2)
-        os.replace(s_tmp, settings_path)
-        print("  ✓ dangerous-mode-seed: skipDangerousModePermissionPrompt set in settings.json")
-if changed:
-    tmp = target + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(cfg, f, indent=2)
-    os.replace(tmp, target)
-    print("  ✓ onboarding-seed: hasCompletedOnboarding set in .claude.json")
-    if chrome_seeded:
-        print("  ✓ chrome-seed: hasCompletedClaudeInChromeOnboarding set in .claude.json")
-    for d in trusted_dirs:
-        print("  ✓ trust-seed: hasTrustDialogAccepted set for %s" % d)
-    if upsell_seeded:
-        print("  ✓ upsell-seed: fullscreenUpsellSeenCount set in .claude.json")
-PY
+      _seed=("$PY" "$(dirname "${BASH_SOURCE[0]}")/seed_claude_config.py" --config-dir "$_ccd"
+             --trust-dir "${SUTANDO_CLAUDE_WORKING_DIR:-$(cd "$REPO" && pwd -P)}"
+             --trust-dir "$(cd "$HOME" 2>/dev/null && pwd -P)")
+      [ -z "${SUTANDO_ACCEPT_BYPASS_PERMISSIONS:-}" ] || _seed+=(--accept-bypass)
+      "${_seed[@]}" || echo "  ⚠ onboarding-seed skipped (non-fatal)"
     fi
   else
     _ccd_rc=$?
@@ -260,6 +175,22 @@ PY
     [ "$_ccd_rc" = "2" ] || exit 1
     echo "  ✓ CLAUDE_CONFIG_DIR=$CLAUDE_CONFIG_DIR (caller-provided; config helper absent)"
   fi
+}
+
+# Runs the skills' `on_session_route` scripts before this launch decides its API routing
+# (resolve_claude_credential_proxy). Bounded and fail-open, like the config hooks below.
+apply_skill_session_route() {
+  [ -n "${PY:-}" ] && [ -f "$REPO/src/session_config_hooks.py" ] || return 0
+  "$PY" "$REPO/src/session_config_hooks.py" --route \
+    || echo "session-launch: session-route hooks failed (rc=$?) — launch continues" >&2
+}
+
+# Runs the skills' `on_session_config` scripts against this session's CLAUDE_CONFIG_DIR
+# (src/session_config_hooks.py names no skill). Bounded and fail-open.
+apply_skill_session_config() {
+  [ -n "${PY:-}" ] && [ -n "${CLAUDE_CONFIG_DIR:-}" ] && [ -f "$REPO/src/session_config_hooks.py" ] || return 0
+  "$PY" "$REPO/src/session_config_hooks.py" --config-dir "$CLAUDE_CONFIG_DIR" \
+    || echo "session-launch: session-config hooks failed (rc=$?) — launch continues" >&2
 }
 
 # 0 when the session's cwd is a folder other than this checkout.
@@ -387,6 +318,19 @@ apply_claude_obs_metering() {
 # whether/how to forward it into a new session's env (same
 # `[ -n "${ANTHROPIC_BASE_URL:-}" ]` check as before this file existed).
 resolve_claude_credential_proxy() {
+  CLAUDE_ROUTE_PREFIX=()
+  [ -r "$REPO/src/claude_routing.sh" ] && . "$REPO/src/claude_routing.sh"
+  if declare -F claude_routes_direct > /dev/null && claude_routes_direct; then
+    claude_unset_local_proxy
+    # tmux hands a new session its server's environment, which may still carry the proxy.
+    CLAUDE_ROUTE_PREFIX=(sh -c '. "$1"; shift; claude_unset_local_proxy; exec "$@"' sh "$REPO/src/claude_routing.sh")
+    if claude_direct_routing; then
+      echo "  ✓ Claude calls Anthropic directly (quota from the status line recorder)"
+    else
+      echo "  ✓ Claude calls Anthropic directly (CREDENTIAL_PROXY_ENABLED is off; no quota tracking)"
+    fi
+    return 0
+  fi
   _proxy_listener_up() {
     lsof -nP -iTCP:7846 -sTCP:LISTEN > /dev/null 2>&1
   }
@@ -415,12 +359,67 @@ resolve_claude_credential_proxy() {
   fi
 }
 
+# 0 when nobody but this user or root can swap anything on path $1, by its real path: every folder up to /
+# is theirs, is closed to group and others or sticky, and has no macOS access rule letting anyone else write.
+dir_chain_is_private() {
+  local d me
+  d="$(cd "$1" 2>/dev/null && pwd -P)" && [ -n "$d" ] || return 1
+  me="$(id -un)"
+  while :; do
+    [ -n "$(find "$d" -prune -type d \( -user "$(id -u)" -o -user 0 \) \( -perm -1000 -o ! -perm -020 ! -perm -002 \) 2>/dev/null)" ] || return 1
+    if [ "$(uname)" = Darwin ]; then
+      /bin/ls -lde "$d" 2>/dev/null | awk -v me="user:$me" '
+        /^ [0-9]+: / && / allow / && /add_file|add_subdirectory|delete|write|append|chown/ && $2 != me { bad = 1 }
+        END { exit (NR == 0 || bad) }' || return 1
+    fi
+    [ "$d" = / ] && return 0
+    d="$(dirname "$d")"
+  done
+}
+
+# Appends --plugin-dir for plugin folder $1 to SURFACE_ARGS, or returns 1 with one line on stderr.
+# Claude Code can refuse to start on a plugin path with a space, so such a folder goes in through a link.
+add_plugin_dir() {
+  local dir="$1" root="${HOME:-}/.cache/sutando/claude-plugins" target rest="" link base
+  case "$dir" in
+    *[[:space:]]*) ;;
+    *) SURFACE_ARGS+=(--plugin-dir "$dir"); return 0 ;;
+  esac
+  target="$dir"
+  # A plugin of this checkout keeps its place under it: our plugins find the repo from their own path.
+  for base in "$REPO" "$(cd "$REPO" 2>/dev/null && pwd -P)"; do
+    [ -n "$base" ] && [ "${dir#"$base"/}" != "$dir" ] || continue
+    case "${dir#"$base"/}" in *[[:space:]]*) ;; *) target="$base"; rest="/${dir#"$base"/}"; break ;; esac
+  done
+  # The link decides which code Claude runs, so it lives only where nobody else can change it: checked
+  # on the nearest folder that exists before anything is made, and on the link folder itself after.
+  base="$root"
+  while [ ! -e "$base" ] && [ ! -L "$base" ]; do base="$(dirname "$base")"; done
+  if [ -d "$dir" ] && [ ! -L "$root" ] && dir_chain_is_private "$base" \
+     && (umask 077; mkdir -p "$root") 2>/dev/null && [ ! -L "$root" ] && [ -O "$root" ] \
+     && chmod 700 "$root" 2>/dev/null && root="$(cd "$root" && pwd -P)" \
+     && [[ "$root" != *[[:space:]]* ]] && dir_chain_is_private "$root"; then
+    link="$root/$(printf '%s' "$target" | cksum | tr ' ' '-')"
+    # `ln -f` removes before it creates, so a session starting beside this one can find the link gone.
+    for _ in 1 2 3 4 5; do
+      if [ "$(readlink "$link" 2>/dev/null)" = "$target" ]; then
+        SURFACE_ARGS+=(--plugin-dir "$link$rest")
+        return 0
+      fi
+      [ -e "$link" ] && [ ! -L "$link" ] && break
+      ln -sfn "$target" "$link" 2>/dev/null || sleep 0.1
+    done
+  fi
+  echo "  ⚠ plugin not loaded: no private path without spaces could be made for $dir" >&2
+  return 1
+}
+
 # Appends --plugin-dir for each enabled skill's Claude plugin to SURFACE_ARGS.
 # Reads REPO, PY.
 add_skill_claude_plugins() {
   declare -F skill_manifest_claude_plugins >/dev/null || return 0
   while IFS= read -r -d '' _plugin_dir; do
-    SURFACE_ARGS+=(--plugin-dir "$_plugin_dir")
+    add_plugin_dir "$_plugin_dir" || true
   done < <(skill_manifest_claude_plugins "$REPO" "$PY")
 }
 
@@ -471,7 +470,8 @@ add_task_watch_mod() {
     echo "task-watch Mod: Claude Code ${have:-unknown} is not at least ${min:-unknown}; this session keeps the Monitor watcher" >&2
     return 0
   fi
-  SURFACE_ARGS+=(--plugin-dir "$dir")
+  # Without its plugin the marker stays empty, so the session keeps the Monitor watcher.
+  add_plugin_dir "$dir" || return 0
   TASK_WATCH_MOD=1
 }
 
@@ -559,6 +559,29 @@ claude_cli_resolves() {
   return 1
 }
 
+# Sets SETUP_TOKEN_PREFIX to start claude with a fresh per-launch client secret, read from a one-time
+# 0600 file (never an argv), for a launch src/claude_setup_token.py finds eligible; empty otherwise.
+resolve_claude_setup_token_env() {
+  SETUP_TOKEN_PREFIX=()
+  SETUP_TOKEN_FILE=""
+  [ -r "$REPO/src/claude_setup_token.sh" ] || return 0
+  . "$REPO/src/claude_setup_token.sh"
+  claude_drop_setup_token_client
+  # A tmux server started from inside the core holds a secret globally; no pane may inherit it.
+  case "$(tmux -S "$TMUX_SOCKET" show-environment -g CLAUDE_CODE_OAUTH_TOKEN 2>/dev/null)" in
+    "CLAUDE_CODE_OAUTH_TOKEN=$SUTANDO_SETUP_TOKEN_CLIENT_PREFIX"*)
+      tmux -S "$TMUX_SOCKET" set-environment -g -u CLAUDE_CODE_OAUTH_TOKEN 2>/dev/null || true ;;
+  esac
+  # Test harnesses use the host's real workspace; they must not change the launch they inspect.
+  [ "${SUTANDO_TEST_MODE:-}" != 1 ] || return 0
+  { [ -n "${PY:-}" ] && [ -f "$REPO/src/claude_setup_token.py" ]; } || return 0
+  SETUP_TOKEN_FILE="$("$PY" "$REPO/src/claude_setup_token.py" client --session "$SESSION" \
+    --config-dir "${CLAUDE_CONFIG_DIR:-}" 2>/dev/null)" || SETUP_TOKEN_FILE=""
+  [ -n "$SETUP_TOKEN_FILE" ] && [ -f "$SETUP_TOKEN_FILE" ] || { SETUP_TOKEN_FILE=""; return 0; }
+  SETUP_TOKEN_PREFIX=("$REPO/src/agent/claude/cli/setup-token/claude" "$SETUP_TOKEN_FILE" "$SESSION")
+  echo "  ✓ Claude signs in through the credential proxy (an account's setup token, else its sign-in)"
+}
+
 # Creates a new tmux session running claude with the fully-assembled args, then
 # polls up to ~5s for it to actually come up (a `new-session` accepting the
 # command proves tmux liked it, not that the child process is alive). Reads
@@ -567,9 +590,10 @@ claude_cli_resolves() {
 # (caller decides what that means — abort, retry, or a heal path).
 launch_claude_session() {
   claude_cli_resolves || return 1
+  resolve_claude_setup_token_env
   tmux -S "$TMUX_SOCKET" new-session -d -s "$SESSION" ${ENV_ARGS[@]+"${ENV_ARGS[@]}"} ${CWD_ARGS[@]+"${CWD_ARGS[@]}"} \
     -e "CLAUDE_CONFIG_DIR=$CLAUDE_CONFIG_DIR" \
-    "${CLAUDE_BIN:-claude}" --name "$SESSION" ${SURFACE_ARGS[@]+"${SURFACE_ARGS[@]}"} --dangerously-skip-permissions --add-dir "$HOME" \
+    ${CLAUDE_ROUTE_PREFIX[@]+"${CLAUDE_ROUTE_PREFIX[@]}"} ${SETUP_TOKEN_PREFIX[@]+"${SETUP_TOKEN_PREFIX[@]}"} "${CLAUDE_BIN:-claude}" --name "$SESSION" ${SURFACE_ARGS[@]+"${SURFACE_ARGS[@]}"} --dangerously-skip-permissions --add-dir "$HOME" \
     ${SETTINGS_ARGS[@]+"${SETTINGS_ARGS[@]}"} ${SESSION_ARGS[@]+"${SESSION_ARGS[@]}"} \
     -- "$BOOT_PROMPT" || true
   for _ in $(seq 1 25); do

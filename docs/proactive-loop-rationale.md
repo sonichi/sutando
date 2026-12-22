@@ -250,6 +250,13 @@ Skip step 6 (end the pass early after step 3) if and only if one of these applie
 
 3. **Check system health.** Run `python3 src/health-check.py`. If issues found, fix what you can (`--fix` flag), note what you can't.
 
+   **A `voice-*` line is about Gemini Live voice only.** It is never a reason to change the core's
+   or the desktop's provider, account, runtime or model settings. A close with 1007 "User location
+   is not supported" is Google refusing the network's region: report it; nothing on this machine
+   fixes it. Once the route reaches a supported region, voice can recover on the next connection
+   attempt; a startup failure stays parked until then, so a route change alone does not redial. A Codex failure in
+   `sandbox-delegation` goes to the owner too: provider and model settings are theirs to change.
+
    **⚠ A WARN IS A POINTER INTO THE RECORD, NOT NEW INFORMATION. Grep the PQ before investigating one.** Health-check warns are chronic by construction: they re-fire every pass until an owner decision lands, so the ones that survive are precisely the ones already investigated and parked. The warn text looks new every time and carries no memory of having been read — that mismatch is the whole trap.
 
    **Grep the SUBJECT, not the probe name.** A warn is named for its *detector*
@@ -622,7 +629,7 @@ Skip step 6 (end the pass early after step 3) if and only if one of these applie
    a duplicate. Which rows may go is the owner's call (a pending question -> "MEMORY.md byte
    budget"); the guard's job is only to stop the write that would decide it by accident.
 
-8. **If blocked, ask.** `python3 scripts/ask-owner.py "<question>" [--context "<why / options>"] [--task-file <workspace>/tasks/<task>.txt]` — through the store an installed skill declares it records the question as a row of the owner's Pending questions database (held in `<workspace>/state/pending-questions-outbox/` while the room is unreachable), queues it to the owner and fires the macOS notification. Never hand-edit; the per-host `pending-questions.md` is read-only history. The new question is queued and held before room-database work; after its row is confirmed, older questions are reconciled within the same 90-second subprocess-operation budget. A failed write keeps the outbox entry for a later explicit reconcile. Read the output: a `FAILED` line is not an ask. Confirm with `python3 src/pending_questions_reader.py list --json` that the ask id is listed. Don't stop — apply the Pivot-on-block rule and pick another menu item.
+8. **If blocked, ask.** `python3 scripts/ask-owner.py "<question>" [--context "<why>"] [--option 'Label=what it does' ...] [--task-file <workspace>/tasks/<task>.txt]` — through the store an installed skill declares it records the question as a row of the owner's Pending questions database (held in `<workspace>/state/pending-questions-outbox/` while the room is unreachable), queues it to the owner and fires the macOS notification. Never hand-edit; the per-host `pending-questions.md` is read-only history. The new question is queued and held before room-database work; after its row is confirmed, older questions are reconciled within the same 90-second subprocess-operation budget. A failed write keeps the outbox entry for a later explicit reconcile. Read the output: a `FAILED` line is not an ask. Confirm with `python3 src/pending_questions_reader.py list --json` that the ask id is listed. Don't stop — apply the Pivot-on-block rule and pick another menu item.
 
 9. **Ensure the streaming watcher is running.** **Read the `task-watcher` probe from the `health-check.py` run you already did in step 3 — do not re-derive liveness here.** That probe is the authoritative signal: it enumerates real watcher process trees (`_watcher_trees()` in `src/health-check.py`) and reports which of four states holds. Act on the state it names:
 

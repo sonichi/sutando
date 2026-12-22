@@ -162,8 +162,8 @@ const run = async (template, opts = {}) => {
     window: { artifact: bridge.art, addEventListener: () => {} },
     document: dom.document,
     location,
-    setTimeout,
-    clearTimeout,
+    setTimeout: opts.setTimeout || setTimeout,
+    clearTimeout: opts.clearTimeout || clearTimeout,
     Promise,
     Date,
     Number,
@@ -1773,6 +1773,45 @@ const AGENTS = [
     assert.match(r.text(), /retry the same request/);
   });
 }
+// 'send outcome unknown' may have been sent: the page points at the original request and does
+// not ask that request again.
+{
+  const b = fakeMulti({ dbs: deskDbs([{ id: 'r1', cells: { Finding: 'X', Source: 'https://x.example' } }]), primary: 'd1',
+    agents: AGENTS, sendAnswer: { ok: false, reason: 'send outcome unknown' } });
+  const r = await run('research-desk', { bridge: b });
+  const ask = () => r.byId.get('list').children[0].buttons().find((x) => /Ask my agent/.test(x.textContent));
+  ask().click(); await settle(20);
+  check('research-desk/send-outcome-unknown-points-at-the-original-request', () => {
+    assert.match(r.text(), /may already have been sent/);
+    assert.match(r.text(), /private DM with your agent/);
+    assert.match(r.text(), /do not send it again from here/);
+    assert.ok(!/Not sent|retry the same request|will not send/.test(r.text()), r.text());
+  });
+  ask().click(); await settle(20);
+  check('research-desk/send-outcome-unknown-second-press-makes-no-host-call', () => {
+    assert.equal(b.calls.filter((c) => c[0] === 'sendTask').length, 1, JSON.stringify(b.calls.map((c) => c[0])));
+    assert.match(r.text(), /may already have been sent/);
+  });
+}
+// The hold is on that request only: a different topic is a new request with a new key.
+{
+  const b = fakeMulti({ dbs: deskDbs(), primary: 'd1', agents: AGENTS,
+    sendAnswer: [{ ok: false, reason: 'send outcome unknown' }, { ok: true, eventId: 't2' }] });
+  const r = await run('research-desk', { bridge: b });
+  const sends = () => b.calls.filter((c) => c[0] === 'sendTask').map((c) => c[1]);
+  r.byId.get('ask-topic').value = 'Heat pumps';
+  r.byId.get('ask-topic-go').click(); await settle(20);
+  r.byId.get('ask-topic-go').click(); await settle(20);
+  check('research-desk/send-outcome-unknown-holds-the-same-topic', () => assert.equal(sends().length, 1));
+  r.byId.get('ask-topic').value = 'Heat pumps in cold climates';
+  r.byId.get('ask-topic-go').click(); await settle(20);
+  check('research-desk/a-changed-topic-is-a-new-request-with-a-new-key', () => {
+    assert.equal(sends().length, 2);
+    assert.notEqual(sends()[0].key, sends()[1].key);
+    assert.match(sends()[1].text, /cold climates/);
+    assert.match(r.text(), /answer arrives in your private DM/);
+  });
+}
 {
   const b = fakeMulti({ dbs: deskDbs([{ id: 'r1', cells: { Finding: 'X', Source: 'https://x.example', 'Created by': ['@me:x'] } }]),
     primary: 'd1', agents: [], consent: false });
@@ -2037,6 +2076,32 @@ const afterFirstWrite = (calls) => (calls.some((c) => c[0] === 'createRow' || c[
     assert.equal(sends[0].key, sends[1].key);
   });
 }
+// 'send outcome unknown' may have been sent: the row points at the original task.
+{
+  const b = fakeMulti({ dbs: boardDbs(), primary: 'd1', agents: AGENTS,
+    sendAnswer: [{ ok: false, reason: 'send outcome unknown' }, { ok: true, eventId: 't2' }] });
+  const r = await run('task-board', { bridge: b });
+  r.byId.get('title').value = 'Maybe sent';
+  r.byId.get('who').value = AGENTS[1].id;
+  r.byId.get('add').click();
+  await settle(40);
+  check('task-board/send-outcome-unknown-points-at-the-original-task', () => {
+    assert.match(r.text(), /may already have been sent to Home Agent/);
+    assert.match(r.text(), /private DM with Home Agent/);
+    assert.ok(!/not sent to Home Agent|Use "Send to|would not send/i.test(r.text()), r.text());
+  });
+  b.fire('d1', { id: 'd1', name: 'Task Board — Tasks', props: TASK_PROPS,
+    rows: [{ id: 'r1', cells: { Task: 'Maybe sent', Status: 'Requested' } }] });
+  await settle(20);
+  check('task-board/send-outcome-unknown-row-says-it-may-be-sent', () => {
+    assert.match(r.text(), /May already be sent to Home Agent: look in your private DM/);
+    assert.ok(!/Not sent to Home Agent/.test(r.text()), r.text());
+  });
+  check('task-board/send-outcome-unknown-offers-no-send-again', () => {
+    assert.ok(!r.byId.get('cols').buttons().some((x) => /again/.test(x.textContent)), r.text());
+    assert.equal(b.calls.filter((c) => c[0] === 'sendTask').length, 1);
+  });
+}
 {
   const findings = [{ id: 'r1', cells: { Finding: 'Claim S', Source: 'https://s.example' } }];
   const b = fakeMulti({ dbs: deskDbs(findings), primary: 'd1', agents: AGENTS,
@@ -2064,6 +2129,11 @@ const afterFirstWrite = (calls) => (calls.some((c) => c[0] === 'createRow' || c[
   const r = await run('research-desk', { bridge: b });
   r.byId.get('list').children[0].buttons().find((x) => x.textContent === 'Accept').click();
   await settle(40);
+  // The Reviews row lands, as it does in a real room: until then both verdicts stay off. It
+  // carries the id createRow answered (this fake's first call answers 'r1'), which is what opens them.
+  b.fire('d2', { id: 'd2', name: 'Research Desk — Reviews', props: REVIEW_PROPS,
+    rows: [{ id: 'r1', cells: { Review: 'Claim T', Finding: 'r1', Verdict: 'Accepted', 'Created by': ['@me:x'] } }] });
+  await settle(30);
   r.byId.get('list').children[0].buttons().find((x) => x.textContent === 'Reject').click();
   await settle(40);
   check('research-desk/state-warning-clears-after-a-successful-state-write', () =>
@@ -2111,6 +2181,276 @@ for (const tpl of ['task-board', 'research-desk']) {
     const help = r.byId.get('ask-help').textContent;
     assert.match(help, /You have no agent of your own in this room yet/);
     assert.ok(!/Reload the page|not allowed/i.test(help), help);
+  });
+}
+
+/* ===== a save whose outcome is unknown must not double the row, in every template ===== */
+// Makes a fake's createRow really add the row, and deliver it to the page through onChange, as a
+// room does. A page reads the viewer's copy, which may be behind: `veiled` rows are saved but not
+// in it. One switch per case, each for the next create:
+//   token  saved, answers "unknown" with a retry token     bare   saved, answers "unknown" alone
+//   late   as bare, and the row is not in the copy until arrive() delivers it through onChange
+//   lost   answers "unknown" and saves nothing             quiet  answers ok, the copy stays behind
+// A call carrying {retry} is applied once: it answers the first result.
+const withSwitches = (base, rowsOf, fire, author = '@me:x') => {
+  const done = new Map();
+  const veiled = new Set();
+  const fail = { token: false, bare: false, late: false, lost: false, quiet: false };
+  let lastDb = null;
+  base.fail = fail;
+  const read = base.art.db.read;
+  base.art.db.read = async (...a) => { const s = await read(...a); return s && { ...s, rows: s.rows.filter((r) => !veiled.has(r)) }; };
+  const deliver = (d) => base.art.db.read(d).then((s) => fire(d, s));
+  base.arrive = () => { veiled.clear(); return deliver(lastDb); };
+  base.art.db.createRow = async (d, cells, opt) => {
+    base.calls.push(['createRow', d, cells].concat(opt ? [opt] : []));
+    if (opt && opt.retry) return done.get(opt.retry) || { ok: false, reason: 'retry token not known' };
+    if (fail.lost) { fail.lost = false; return { ok: false, unknown: true, reason: 'outcome unknown' }; }
+    const rows = rowsOf(d);
+    const row = { id: 'n' + (rows.length + 1), cells: { ...cells, 'Created by': [author] } };
+    rows.push(row);
+    lastDb = d;
+    const r = { ok: true, rowId: row.id };
+    if (fail.late || fail.quiet) veiled.add(row); else deliver(d);
+    if (fail.quiet) { fail.quiet = false; return r; }
+    if (fail.token) { fail.token = false; done.set('t1', r); return { ok: false, unknown: true, reason: 'outcome unknown', retry: 't1' }; }
+    if (fail.late || fail.bare) { fail.late = false; fail.bare = false; return { ok: false, unknown: true, reason: 'outcome unknown' }; }
+    return r;
+  };
+  return base;
+};
+const single = (opts, author) => {
+  const base = fakeArtifact(opts);
+  return withSwitches(base, () => base.snapshot().rows, (d, s) => base.fire(s), author);
+};
+const multi = (dbs, author) => {
+  const base = fakeMulti({ dbs, primary: 'd1', agents: [] });
+  return withSwitches(base, (d) => dbs[d].rows, (d, s) => base.fire(d, s), author);
+};
+// Timers the test drives: the pages' pauses and their 20 s wait pass with no real waiting.
+const fakeTimers = () => {
+  const queue = [];
+  let now = 0, seq = 0;
+  return {
+    setTimeout: (fn, ms) => { queue.push({ id: ++seq, at: now + (ms || 0), fn }); return seq; },
+    clearTimeout: (id) => { const i = queue.findIndex((t) => t.id === id); if (i >= 0) queue.splice(i, 1); },
+    at: (ms, fn) => { queue.push({ id: ++seq, at: ms, fn }); },
+    // Fires every timer in order; `between` runs once the page has settled after each.
+    drain: async (between) => {
+      for (;;) {
+        await settle(8); between(); await settle(8);
+        if (!queue.length) return now;
+        queue.sort((a, b) => a.at - b.at || a.id - b.id);
+        const t = queue.shift();
+        now = t.at;
+        t.fn();
+      }
+    },
+  };
+};
+const X_WON = () => [mv('m1', 1, 'X', 1, 1), mv('m2', 1, 'O', 2, 1), mv('m3', 1, 'X', 1, 2),
+  mv('m4', 1, 'O', 2, 2), mv('m5', 1, 'X', 1, 3)];
+const finding = () => [{ id: 'r1', cells: { Finding: 'Claim A', Source: 'https://a.example', State: 'Proposed', 'Created by': ['@other:x'] } }];
+
+// Each create control: how to mount it, what the person fills in once, how they press it (true
+// when the press was possible), and how many rows have been added. other: a different choice of
+// the same kind (another vote, verdict or square), which would be a second row before the first
+// is drawn.
+const CREATE_CONTROLS = [
+  { name: 'tracker/add', template: 'tracker',
+    mount: (author) => { const b = single(trackerOpts({ rows: [] }), author); return { b, added: () => b.snapshot().rows.length }; },
+    fill: (r) => { r.byId.get('title').value = 'Fix the sink'; },
+    press: (r) => r.byId.get('title').value !== '' && r.byId.get('add').click() },
+  { name: 'planner/add', template: 'planner',
+    mount: (author) => { const b = single(plannerOpts({ rows: [] }), author); return { b, added: () => b.snapshot().rows.length }; },
+    fill: (r) => { r.byId.get('title').value = 'Dentist'; r.byId.get('day').value = '2026-11-12'; },
+    press: (r) => r.byId.get('title').value !== '' && r.byId.get('add').click() },
+  { name: 'task-board/add', template: 'task-board',
+    mount: (author) => { const dbs = boardDbs([]); const b = multi(dbs, author); return { b, added: () => dbs.d1.rows.length }; },
+    fill: (r) => { r.byId.get('title').value = 'Book the venue'; },
+    press: (r) => r.byId.get('title').value !== '' && r.byId.get('add').click() },
+  { name: 'research-desk/add', template: 'research-desk',
+    mount: (author) => { const dbs = deskDbs([], []); const b = multi(dbs, author); return { b, added: () => dbs.d1.rows.length }; },
+    fill: (r) => { r.byId.get('claim').value = 'Claim B'; r.byId.get('source').value = 'https://b.example'; },
+    press: (r) => r.byId.get('claim').value !== '' && r.byId.get('add').click() },
+  { name: 'research-desk/decide', template: 'research-desk',
+    mount: (author) => { const dbs = deskDbs(finding(), []); const b = multi(dbs, author); return { b, added: () => dbs.d2.rows.length }; },
+    fill: () => {},
+    press: (r) => { const a = r.byId.get('list').buttons().find((x) => x.textContent === 'Accept'); return !!a && a.click(); },
+    other: (r) => { const a = r.byId.get('list').buttons().find((x) => x.textContent === 'Reject'); return !!a && a.click(); } },
+  { name: 'poll/vote', template: 'poll',
+    mount: (author) => { const b = single(pollOpts({ rows: [] }), author); return { b, added: () => b.snapshot().rows.length }; },
+    fill: () => {},
+    press: (r) => r.byId.get('choices').buttons().find((x) => /^Coffee/.test(x.textContent)).click(),
+    other: (r) => r.byId.get('choices').buttons().find((x) => /^Tea/.test(x.textContent)).click() },
+  { name: 'turn-game/move', template: 'turn-game', anyAuthor: true,
+    mount: (author) => { const b = single(gameOpts({ rows: [], state: SEATED }), author); return { b, added: () => b.snapshot().rows.length }; },
+    fill: () => {},
+    press: (r) => r.byId.get('board').children[4].click(),
+    other: (r) => r.byId.get('board').children[0].click() },
+  { name: 'turn-game/new-game', template: 'turn-game', anyAuthor: true,
+    mount: (author) => { const b = single(gameOpts({ rows: X_WON(), state: SEATED }), author); return { b, added: () => b.snapshot().rows.length - 5 }; },
+    fill: () => {},
+    press: (r) => r.byId.get('seats').buttons().find((x) => x.textContent === 'New game').click() },
+];
+const UNSURE = /couldn't confirm/;
+for (const c of CREATE_CONTROLS) {
+  // One press, then an impatient person presses again at every moment the page allows it, until
+  // every timer has fired. creates: the create calls that were new operations (no retry token).
+  const drive = async (arm, author, others) => {
+    const m = c.mount(author);
+    const timers = fakeTimers();
+    arm(m.b, timers);
+    const r = await run(c.template, { bridge: m.b, setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout });
+    c.fill(r);
+    const first = c.press(r);
+    let said = false;
+    const seconds = (await timers.drain(() => {
+      if (UNSURE.test(r.text())) said = true;
+      c.press(r);
+      if (others && c.other) c.other(r);
+    })) / 1000;
+    return { first, seconds, said, added: m.added(), text: r.text(), offered: c.press(r),
+      creates: m.b.calls.filter((x) => x[0] === 'createRow' && x.length === 3).length };
+  };
+  const one = (out, rows = 1) => {
+    assert.ok(out.first, 'the first press went through');
+    assert.equal(out.creates, 1, 'new create operations: ' + out.creates);
+    assert.equal(out.added, rows, 'rows added: ' + out.added);
+  };
+  {
+    const out = await drive(() => {});
+    check(`${c.name}/saved-and-drawn-adds-one-row`, () => { one(out); assert.ok(!UNSURE.test(out.text)); });
+  }
+  {
+    const out = await drive((b) => { b.fail.quiet = true; });
+    check(`${c.name}/saved-but-not-drawn-yet-cannot-be-sent-twice`, () => { one(out); assert.ok(!UNSURE.test(out.text)); });
+  }
+  {
+    const out = await drive((b) => { b.fail.token = true; });
+    check(`${c.name}/unknown-with-a-token-is-retried-and-adds-one-row`, () => { one(out); assert.ok(!UNSURE.test(out.text), 'the retry settled it'); });
+  }
+  {
+    const out = await drive((b) => { b.fail.bare = true; });
+    check(`${c.name}/unknown-without-a-token-settles-when-the-row-is-in-the-copy`, () => { one(out); assert.ok(!UNSURE.test(out.text)); });
+  }
+  {
+    const out = await drive((b, timers) => { b.fail.late = true; timers.at(5000, () => { b.arrive(); }); });
+    check(`${c.name}/unknown-row-arriving-by-onchange-settles-as-saved`, () => {
+      one(out);
+      assert.ok(!UNSURE.test(out.text), 'no message: the row came');
+    });
+  }
+  {
+    const out = await drive((b) => { b.fail.late = true; });
+    check(`${c.name}/unknown-row-never-arriving-says-so-and-stays-off`, () => {
+      one(out);
+      assert.match(out.text, UNSURE);
+      assert.equal(out.offered, false, 'the control is still off');
+      assert.equal(out.seconds, 20, 'the message came when the 20 s wait ended');
+    });
+  }
+  {
+    const out = await drive((b) => { b.fail.lost = true; });
+    check(`${c.name}/unknown-that-saved-nothing-is-not-offered-again-either`, () => {
+      one(out, 0);
+      assert.match(out.text, UNSURE);
+      assert.equal(out.offered, false, 'the control is still off');
+    });
+  }
+  if (c.other) {
+    const out = await drive((b) => { b.fail.quiet = true; }, undefined, true);
+    check(`${c.name}/saved-but-not-drawn-yet-offers-no-other-choice`, () => { one(out); assert.ok(!UNSURE.test(out.text)); });
+  }
+  {
+    const out = await drive((b, timers) => { b.fail.late = true; timers.at(30000, () => { b.arrive(); }); });
+    check(`${c.name}/unknown-row-arriving-after-the-wait-clears-the-message`, () => {
+      one(out);
+      assert.ok(out.said, 'the message was shown when the 20 s wait ended');
+      assert.ok(!UNSURE.test(out.text), 'and is gone once the row is on screen');
+      assert.equal(out.seconds, 30);
+    });
+  }
+  if (!c.anyAuthor) {
+    // The row is in the copy, but its author does not resolve: it is not counted as the viewer's.
+    const out = await drive((b) => { b.fail.bare = true; }, '@gone:x');
+    check(`${c.name}/unknown-with-an-unresolved-author-says-so-and-stays-off`, () => {
+      one(out);
+      assert.match(out.text, UNSURE);
+      assert.equal(out.offered, false, 'the control is still off');
+    });
+  }
+}
+
+/* ===== a lock held until "my row is drawn" opens when THAT row shows, found by its id ===== */
+// The poll, when the page is not allowed to see who is who: it cannot tell the vote is the
+// viewer's, but it knows the id createRow returned.
+{
+  const b = single(pollOpts({ rows: [], consent: false }));
+  const timers = fakeTimers();
+  const r = await run('poll', { bridge: b, setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout });
+  const choice = (name) => r.byId.get('choices').buttons().find((x) => x.textContent.startsWith(name));
+  const first = choice('Coffee').click();
+  await timers.drain(() => { choice('Coffee').click(); choice('Tea').click(); });
+  check('poll/vote-without-who-is-who-settles-when-its-row-shows', () => {
+    assert.ok(first, 'the vote went through');
+    assert.equal(b.calls.filter((x) => x[0] === 'createRow').length, 1, JSON.stringify(b.calls));
+    assert.ok(!/The choices come back when it shows here/.test(r.text()), r.text());
+    assert.match(r.text(), /Allow the page to see who is who/);
+    assert.ok(r.byId.get('choices').buttons().every((x) => x.disabled), 'another vote would not count');
+  });
+}
+// The research desk, when someone else decides on the same finding before the viewer's own
+// review row is drawn: the latest decision is not the viewer's, but their row is on screen.
+{
+  const dbs = deskDbs(finding(), []);
+  const b = multi(dbs);
+  const timers = fakeTimers();
+  b.fail.quiet = true;
+  timers.at(1000, () => {
+    dbs.d2.rows.push({ id: 'o1', cells: { Review: 'Claim A', Finding: 'r1', Verdict: 'Rejected', 'Created by': ['@other:x'] } });
+    b.arrive();
+  });
+  const r = await run('research-desk', { bridge: b, setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout });
+  const button = (name) => r.byId.get('list').buttons().find((x) => x.textContent === name);
+  const first = button('Accept').click();
+  await timers.drain(() => {});
+  check('research-desk/decision-overtaken-by-another-unlocks-when-its-row-shows', () => {
+    assert.ok(first, 'the decision went through');
+    assert.equal(b.calls.filter((x) => x[0] === 'createRow').length, 1, JSON.stringify(b.calls));
+    assert.ok(!/Your decision is saved/.test(r.text()), r.text());
+    const open = ['Accept', 'Reject'].map(button).filter(Boolean);
+    assert.ok(open.length && open.every((x) => !x.disabled), 'the finding can be decided again');
+  });
+}
+
+// The same, when the other person's decision is the SAME verdict: it is not the viewer's row, so
+// it must not open the lock. Only the row with the id createRow returned does.
+{
+  const dbs = deskDbs(finding(), []);
+  const b = multi(dbs);
+  const timers = fakeTimers();
+  b.fail.quiet = true;
+  const r = await run('research-desk', { bridge: b, setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout });
+  const button = (name) => r.byId.get('list').buttons().find((x) => x.textContent === name);
+  const mid = {};
+  timers.at(1000, () => {
+    dbs.d2.rows.push({ id: 'o2', cells: { Review: 'Claim A', Finding: 'r1', Verdict: 'Accepted', 'Created by': ['@other:x'] } });
+    b.art.db.read('d2').then((s) => b.fire('d2', s));
+  });
+  timers.at(2000, () => { mid.text = r.text(); mid.reject = button('Reject'); mid.off = !!mid.reject && mid.reject.disabled; });
+  timers.at(3000, () => { b.arrive(); });
+  const first = button('Accept').click();
+  await timers.drain(() => {});
+  check('research-desk/another-persons-same-verdict-does-not-open-the-lock', () => {
+    assert.ok(first, 'the decision went through');
+    assert.match(mid.text, /Your decision is saved/, 'still locked while only the other row shows');
+    assert.ok(mid.off, 'Reject is off while only the other row shows');
+  });
+  check('research-desk/the-viewers-own-row-then-opens-it', () => {
+    assert.equal(b.calls.filter((x) => x[0] === 'createRow').length, 1, JSON.stringify(b.calls));
+    assert.ok(!/Your decision is saved/.test(r.text()), r.text());
+    assert.ok(button('Reject') && !button('Reject').disabled, 'the finding can be decided again');
   });
 }
 

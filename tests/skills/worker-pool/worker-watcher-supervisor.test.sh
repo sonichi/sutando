@@ -13,6 +13,10 @@
 # tmux is a recording stub: has-session answers from a list of "live" names,
 # new-session appends its argv to a log.
 set -u
+# Hermetic: the ensure forwards these from its own environment, so a caller's value would leak in.
+while IFS= read -r v; do
+  case "$v" in SUTANDO_NOTIFIER_ALERT_*|SUTANDO_STOP_INTERRUPT|SUTANDO_STANDBY_*) unset "$v" ;; esac
+done < <(compgen -e)
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 ENSURE="$REPO/skills/worker-pool/scripts/worker-watcher-supervisor.sh"

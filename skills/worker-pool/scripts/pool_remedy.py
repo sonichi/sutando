@@ -350,9 +350,17 @@ def input_watch_command(workspace, repo, worker_id, socket, seat) -> list:
     name = wi.tmux_session_name(worker_id)
     out = Path(workspace) / "state" / f"core-supervisor.{name}.json"
     tmux = shutil.which("tmux") or "tmux"
+    # The owner's "retry now" to this seat's limit pause restarts this worker, nothing else.
+    retry = shlex.join([sys.executable, str(_HERE / "pool_manage.py"), "--workspace", str(workspace),
+                        "--repo", str(repo), "retry", worker_id])
+    # A sign-in to another account restarts it too, but only while it still waits on the limit.
+    parked = shlex.join([*shlex.split(retry), "--parked-only"])
+    # What it owes is the pool's to read; a seat that owes work is held by a limit banner.
+    owes = shlex.join([*shlex.split(retry)[:-2], "owes", worker_id])
     watch = shlex.join([sys.executable, str(Path(repo) / "src" / "core-input-watch.py"),
                         f"--socket={socket}", f"--session={name}", f"--out={out}",
-                        f"--seat={seat}"])
+                        f"--seat={seat}", f"--retry-cmd={retry}", f"--account-change-cmd={parked}",
+                        f"--owes-work-cmd={owes}"])
     alive = f"{shlex.quote(tmux)} -S {shlex.quote(str(socket))} has-session -t {shlex.quote('=' + name)}"
     # The watcher ends with its seat; the next tick starts one for a new session.
     loop = (f"{watch} & w=$!; while {alive} 2>/dev/null && kill -0 $w 2>/dev/null; "
@@ -462,8 +470,9 @@ def apply(workspace, repo, decisions: dict, *, runner=None, spawn=None) -> dict:
             done[worker_id] = recover(workspace, repo, worker_id,
                                       runner=runner, spawn=spawn)
         elif decision in (ps.CARD_CAUSE, ps.CARD_FROZEN, ps.CARD_LOGIN, ps.CARD_HUMAN,
-                          ps.CARD_UNDELIVERED):
-            if decision in (ps.CARD_HUMAN, ps.CARD_UNDELIVERED) and sup.is_paused(workspace, worker_id):
+                          ps.CARD_UNDELIVERED, ps.CARD_BACKGROUND):
+            if (decision in (ps.CARD_HUMAN, ps.CARD_UNDELIVERED, ps.CARD_BACKGROUND)
+                    and sup.is_paused(workspace, worker_id)):
                 continue
             cards[worker_id] = wc.raise_card(workspace, worker_id, decision,
                                              runner=runner or subprocess.run)
@@ -541,6 +550,14 @@ def _repair_human_cards(workspace, tick) -> None:
             tick["decisions"][w] = ps.CARD_HUMAN
 
 
+def account_move_step(workspace, repo) -> dict:
+    """Sessions on the core's folder move onto the account it is signed in to now (pool_account_move)."""
+    try:
+        return _sibling("pool_account_move").run_pass(workspace, repo)
+    except Exception as e:  # noqa: BLE001 - one step of the sweep: reported, the rest still runs
+        return {"result": "failed", "why": type(e).__name__}
+
+
 def _sweep(a, runner=None) -> int:
     try:
         resumed = resume(a.workspace, a.repo) if a.resume else None
@@ -561,7 +578,7 @@ def _sweep(a, runner=None) -> int:
             if (o.get("session_alive") is True and not o.get("paused")
                     and w not in tick.get("wedged", [])
                     and o.get("work_outstanding") is not None and current
-                    and (o.get("pane") == ps.PANE_IDLE
+                    and (o.get("pane") in (ps.PANE_IDLE, ps.PANE_BACKGROUND)
                          or (o.get("pane") == ps.PANE_WORKING
                              and previous and current != previous))):
                 recovered.add(w)
@@ -584,6 +601,7 @@ def _sweep(a, runner=None) -> int:
         acted["cards_closed"] = wc.resolve_cleared(
             a.workspace, clear, wedges=now_asks, observations=tick["observations"], recovered=recovered,
             runner=runner)
+        acted["account_move"] = account_move_step(a.workspace, a.repo)
     if tick.get("sentinels_deferred"):
         acted["sentinels_deferred"] = tick["sentinels_deferred"]
     print(json.dumps({"decisions": tick["decisions"], "auth_expired": tick["auth_expired"],
