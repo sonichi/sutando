@@ -149,6 +149,8 @@ def main() -> int:
         m = {"name": name, "version": "1.0.0", "owner": "m", "stability": "stable",
              "config": config if config is not None else {"SW_PYTHON": ""},
              "supervised_worker": worker}
+        if config is None:  # an interpreter is executed, so its key is local-only
+            m["local_only_config"] = ["SW_PYTHON"]
         return _skill(tmp, name, m, files=files or {"loop.py": "# a worker\n"})
 
     good = {"name": "sw-loop", "script": "loop.py",

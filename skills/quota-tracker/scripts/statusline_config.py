@@ -44,8 +44,8 @@ def config(key: str, manifest: Path = MANIFEST) -> Any:
     env = os.environ.get(key)
     if env not in (None, ""):
         return env
-    from skill_config import dotenv_value
-    return dotenv_value(key, REPO) or manifest_config(key, manifest)
+    from skill_config import host_default
+    return host_default(key, manifest, repo_root=REPO)
 
 
 def enabled(manifest: Path = MANIFEST) -> bool:

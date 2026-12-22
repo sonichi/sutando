@@ -26,5 +26,6 @@
       "config": "STATUS_ACK_PYTHON",
       "needs": "python3.9+ with this checkout's src/ importable"
     }
-  }
+  },
+  "local_only_config": ["STATUS_ACK_PYTHON"]
 }

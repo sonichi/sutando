@@ -80,7 +80,7 @@ KNOWN_TOP = {
     "hooks", "documented_for_core", "core_description", "supervised_worker",
     "pending_questions_store", "claude_plugin", "orphan_reaper", "audience", "on_launch",
     "on_stop_requested", "on_session_config", "on_session_route", "playbook", "platform_card_taps",
-    "owner_question_gate", "result_gate",
+    "owner_question_gate", "result_gate", "local_only_config",
 }
 AUDIENCES = {"user", "developer"}
 # Fields a runtime scan activates straight from <repo>/skills, past the installers'
@@ -123,6 +123,16 @@ def _lint_manifest(skill_dir: Path) -> tuple[list[str], list[str]]:
         if k not in KNOWN_TOP:
             warn(f"unknown manifest field '{k}'")
 
+    # local_only_config: authority keys the synced host skill-config.json may not set (src/skill_config.py).
+    if "local_only_config" in m:
+        loc = m["local_only_config"]
+        if not isinstance(loc, list) or not all(isinstance(k, str) for k in loc):
+            err("local_only_config must be a list of config key names")
+        else:
+            for k in loc:
+                if k not in (m.get("config") or {}):
+                    err(f"local_only_config names '{k}', which config does not declare")
+
     # playbook: opts the skill into AgentTrigger dispatch (src/agent_triggers.py).
     if "playbook" in m and not isinstance(m["playbook"], bool):
         err("playbook must be a boolean")
@@ -162,6 +172,9 @@ def _lint_manifest(skill_dir: Path) -> tuple[list[str], list[str]]:
             elif interp["config"] not in (m.get("config") or {}):
                 warn(f"supervised_worker.interpreter.config '{interp['config']}' "
                      "is not declared in the config block")
+            elif interp["config"] not in (m.get("local_only_config") or []):
+                err(f"supervised_worker.interpreter.config '{interp['config']}' names an executable, "
+                    "so it must be listed in local_only_config")
 
     # Script fields core discovers by name (src/skill_roots.py): each must be a relative script
     # that resolves inside the skill, symlinks followed, the containment discovery applies.

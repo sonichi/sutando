@@ -3,7 +3,7 @@
 
 Precedence follows the skill-config convention:
 
-    environment override > manifest.json config default
+    environment override > host .env > host skill-config.json > manifest.json config default
 
 The shipped manifest defaults to enabled. An invalid value fails closed so a
 misconfigured product deployment never silently enables autonomous code work.
@@ -23,7 +23,11 @@ FALSE_VALUES = frozenset({"0", "false", "no", "off", "disabled"})
 MANIFEST_PATH = Path(__file__).resolve().parents[1] / "manifest.json"
 
 
-def _manifest_default(manifest_path: Path = MANIFEST_PATH) -> Optional[str]:
+def _manifest_default(manifest_path: Path = MANIFEST_PATH, host: bool = False) -> Optional[str]:
+    if host:  # the real environment: host .env > skill-config.json > manifest (src/skill_config.py)
+        sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src"))
+        import skill_config
+        return skill_config.host_default(ENV_NAME, manifest_path) or None
     try:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         config = manifest.get("config", {})
@@ -48,7 +52,7 @@ def self_development_enabled(
     env = os.environ if environ is None else environ
     raw = env.get(ENV_NAME)
     if raw is None:
-        raw = _manifest_default(manifest_path)
+        raw = _manifest_default(manifest_path, host=environ is None)
     normalized = (raw or "").strip().lower()
     if normalized in TRUE_VALUES:
         return True

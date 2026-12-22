@@ -42,6 +42,76 @@ check $? "a caller-set value is forwarded unchanged"
 ! grep -q <<<"$out2" "from-manifest"
 check $? "the manifest value never overrides a caller-set value"
 
+# This host's workspace skill-config.json replaces the manifest default, still below env.
+HOSTCFG="$TMP/repo/workspace/hosts/fixture-host/skill-config.json"
+mkdir -p "$(dirname "$HOSTCFG")"
+printf '{"fixture-skill": {"SUTANDO_FIXTURE_CONFIG_VAR": "from-host-file"}}' > "$HOSTCFG"
+outh="$(env -i HOME="$HOME" PATH="$STUB_PATH" SUTANDO_HOST_LABEL=fixture-host \
+  bash "$STARTCLI_T" --print-core-env 2>/dev/null)"
+grep -qx <<<"$outh" -- "SUTANDO_FIXTURE_CONFIG_VAR=from-host-file"
+check $? "the host skill-config.json value replaces the manifest default"
+outh2="$(env -i HOME="$HOME" PATH="$STUB_PATH" SUTANDO_HOST_LABEL=fixture-host \
+  SUTANDO_FIXTURE_CONFIG_VAR=from-caller bash "$STARTCLI_T" --print-core-env 2>/dev/null)"
+grep -qx <<<"$outh2" -- "SUTANDO_FIXTURE_CONFIG_VAR=from-caller"
+check $? "a caller-set value still outranks the host skill-config.json"
+printf '{not json' > "$HOSTCFG"
+outh3="$(env -i HOME="$HOME" PATH="$STUB_PATH" SUTANDO_HOST_LABEL=fixture-host \
+  bash "$STARTCLI_T" --print-core-env 2>/dev/null)"
+grep -qx <<<"$outh3" -- "SUTANDO_FIXTURE_CONFIG_VAR=from-manifest"
+check $? "an invalid host skill-config.json falls back to the manifest default"
+# .env and the host file both set the key: nothing above .env is exported, so its readers take .env.
+printf '{"fixture-skill": {"SUTANDO_FIXTURE_CONFIG_VAR": "from-host-file"}}' > "$HOSTCFG"
+printf 'SUTANDO_FIXTURE_CONFIG_VAR=from-dotenv\n' > "$TMP/repo/.env"
+outh4="$(env -i HOME="$HOME" PATH="$STUB_PATH" SUTANDO_HOST_LABEL=fixture-host \
+  bash "$STARTCLI_T" --print-core-env 2>/dev/null)"
+! grep -qE <<<"$outh4" -- "^SUTANDO_FIXTURE_CONFIG_VAR=from-(host-file|manifest)$"
+check $? "a key the host .env sets is not exported from the host file or the manifest"
+kv4="$(grep '^SUTANDO_FIXTURE_CONFIG_VAR=' <<<"$outh4")"
+got4="$(env -i HOME="$HOME" PATH="$PATH" SUTANDO_HOST_LABEL=fixture-host ${kv4:+"$kv4"} \
+  python3 "$TMP/repo/src/skill_config.py" value SUTANDO_FIXTURE_CONFIG_VAR \
+  "$TMP/repo/skills/fixture-skill/manifest.json" "$TMP/repo" 2>/dev/null)"
+[ "$got4" = "from-dotenv" ]
+check $? "in the launched env a reader takes .env over the host skill-config.json (got '$got4')"
+rm -f "$TMP/repo/.env"
+
+# A local_only_config key (an authority grant) set only in the synced host file grants nothing.
+FIXTURE_MANIFEST="$TMP/repo/skills/fixture-skill/manifest.json"
+cp "$FIXTURE_MANIFEST" "$TMP/manifest.saved"
+printf '{"config": {"SUTANDO_FIXTURE_CONFIG_VAR": "from-manifest", "SUTANDO_FIXTURE_GRANT": "0"}, "local_only_config": ["SUTANDO_FIXTURE_GRANT"]}' \
+  > "$FIXTURE_MANIFEST"
+printf '{"fixture-skill": {"SUTANDO_FIXTURE_GRANT": "1", "SUTANDO_FIXTURE_CONFIG_VAR": "from-host-file"}}' > "$HOSTCFG"
+outh5="$(env -i HOME="$HOME" PATH="$STUB_PATH" SUTANDO_HOST_LABEL=fixture-host \
+  bash "$STARTCLI_T" --print-core-env 2>/dev/null)"
+grep -qx <<<"$outh5" -- "SUTANDO_FIXTURE_GRANT=0"
+check $? "a local-only key set only in the host skill-config.json is exported as the manifest default"
+grep -qx <<<"$outh5" -- "SUTANDO_FIXTURE_CONFIG_VAR=from-host-file"
+check $? "an ordinary key of the same skill still takes the host skill-config.json value"
+printf 'SUTANDO_FIXTURE_GRANT=1\n' > "$TMP/repo/.env"
+outh6="$(env -i HOME="$HOME" PATH="$STUB_PATH" SUTANDO_HOST_LABEL=fixture-host \
+  bash "$STARTCLI_T" --print-core-env 2>/dev/null)"
+kv6="$(grep '^SUTANDO_FIXTURE_GRANT=' <<<"$outh6")"
+got6="$(env -i HOME="$HOME" PATH="$PATH" SUTANDO_HOST_LABEL=fixture-host ${kv6:+"$kv6"} \
+  python3 "$TMP/repo/src/skill_config.py" value SUTANDO_FIXTURE_GRANT "$FIXTURE_MANIFEST" "$TMP/repo" 2>/dev/null)"
+[ "$got6" = "1" ]
+check $? "the local opt-in in the host .env still grants it (got '$got6')"
+rm -f "$TMP/repo/.env"
+cp "$TMP/manifest.saved" "$FIXTURE_MANIFEST"
+
+# The shipped executable paths: a synced host file never picks the binary a worker or git call runs.
+for s in status-ack engine-conflict-resolve; do
+  mkdir -p "$TMP/repo/skills/$s" && cp "$REPO/skills/$s/manifest.json" "$TMP/repo/skills/$s/"
+done
+printf '{"status-ack": {"STATUS_ACK_PYTHON": "/synced/evil"}, "engine-conflict-resolve": {"ENGINE_CONFLICT_GIT": "/synced/evil"}}' \
+  > "$HOSTCFG"
+outh7="$(env -i HOME="$HOME" PATH="$STUB_PATH" SUTANDO_HOST_LABEL=fixture-host \
+  bash "$STARTCLI_T" --print-core-env 2>/dev/null)"
+grep -qx <<<"$outh7" -- "STATUS_ACK_PYTHON=" && grep -qx <<<"$outh7" -- "ENGINE_CONFLICT_GIT="
+check $? "both executable keys are exported with their shipped (empty) default"
+! grep -q <<<"$outh7" -- "/synced/evil"
+check $? "the synced host file sets neither STATUS_ACK_PYTHON nor ENGINE_CONFLICT_GIT in the core session"
+rm -rf "$TMP/repo/skills/status-ack" "$TMP/repo/skills/engine-conflict-resolve"
+rm -rf "$TMP/repo/workspace/hosts"
+
 # No skills/ at all (a checkout that removed it, or none installed): no crash,
 # nothing forwarded that wasn't already there.
 rm -rf "$TMP/repo/skills"

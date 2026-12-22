@@ -63,14 +63,10 @@ def manifest_config(manifest: Optional[Path] = None) -> dict:
 
 
 def config_value(key: str, cli=None, environ=None, manifest_cfg=None) -> str:
-    """CLI > env > manifest config (skills/MANIFEST.md); an empty value counts as unset."""
-    if cli is not None and str(cli).strip():
-        return str(cli).strip()
-    env = os.environ if environ is None else environ
-    if str(env.get(key) or "").strip():
-        return str(env[key]).strip()
-    cfg = manifest_config() if manifest_cfg is None else manifest_cfg
-    return str(cfg.get(key) or "").strip()
+    """CLI > env > host .env > skill-config.json > manifest config (src/skill_config.py); empty is unset."""
+    import skill_config
+    return skill_config.config_value(key, SKILL_DIR / "manifest.json", cli=cli, environ=environ,
+                                     manifest_cfg=manifest_config() if manifest_cfg is None else manifest_cfg)
 
 
 def _seconds(raw: str, default: int, floor: int, ceiling: int) -> int:

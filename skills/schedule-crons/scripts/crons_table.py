@@ -378,17 +378,10 @@ def plan_status(rd, maps: dict, db_name: str, host: str, name: str, status: str,
 
 # ---- the edge: workspace, config, capability, room --------------------------------
 
-def manifest_config(key: str) -> str:
-    try:
-        cfg = json.loads((HERE.parent / "manifest.json").read_text(encoding="utf-8"))
-        return str((cfg.get("config") or {}).get(key) or "").strip()
-    except (OSError, ValueError, AttributeError):
-        return ""
-
-
 def configured(key: str, cli: Optional[str], environ) -> str:
-    """CLI, then env, then this skill's manifest `config` (skills/MANIFEST.md precedence)."""
-    return (cli or "").strip() or (environ.get(key) or "").strip() or manifest_config(key)
+    """CLI > env > host .env > skill-config.json > this skill's manifest `config` (src/skill_config.py)."""
+    import skill_config
+    return skill_config.config_value(key, HERE.parent / "manifest.json", cli=cli, environ=environ)
 
 
 def crons_file(workspace: Path, host: str) -> Path:

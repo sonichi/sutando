@@ -88,7 +88,8 @@ def resolve_cloud_origin(
 ) -> str:
     """Resolve the cloud origin per the skill-config precedence.
 
-    env override > manifest `config` default > this install's DotSpace cloud.
+    env override > manifest `config` default > this install's DotSpace cloud. AG2_CLOUD_ORIGIN keys the
+    token, so like src/cloud_auth.py it never reads a host tier (it is local_only_config).
 
     An env var set to the empty string is treated as UNSET rather than as an
     override to "" — an empty origin would build a garbage URL, and the shell
