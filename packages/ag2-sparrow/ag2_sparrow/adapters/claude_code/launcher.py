@@ -211,7 +211,7 @@ def configured_tmux(cfg: dict, environ=None, job: "cm.Shape | None" = None) -> "
 _MENU_HEAD = re.compile(r"^\s*What do you want to do\?\s*$")
 _MENU_ROW = re.compile(r"^\s*(?P<sel>[\u276f>])?\s*(?P<n>\d+)\.\s+(?P<text>\S.*)$")
 _MENU_WAIT = re.compile(r"^(?:stop and )?wait for (?:the |your )?(?:[\w-]+ )?limit to reset\b", re.I)
-_MENU_FOOT = re.compile(r"\bEsc to cancel\b")
+_MENU_FOOT = re.compile(r"\bEsc to cancel\b", re.I)
 LIMIT_MENU_LINES = 12
 
 

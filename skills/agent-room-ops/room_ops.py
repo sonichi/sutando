@@ -26,6 +26,7 @@ graceful-degrade); this file is the unified CLI that dispatches to them.
                                (--task-file TASK | --no-task) [--operation-id ID] [--agent mxid]  # Commons Actions,
                                # plus the named room Actions in action.NAMED
     python3 room_ops.py action operation <room> <operation-id>      # what became of an execute (read-only)
+    python3 room_ops.py skills list|publish|contribute|install|resume|confirm <room> ...
     python3 room_ops.py capabilities                                 # supported commands + say flags
 
 Every subcommand prints a structured JSON result and **exits 0** for any
@@ -321,6 +322,10 @@ def _run(argv):
                    help="execute: reuse the id of an earlier attempt to retry it without acting twice")
     p.add_argument("--agent", dest="agent_mxid", default=os.environ.get("AGENT_MXID"))
 
+    p = sub.add_parser("skills", help="publish and install skills through MCP room Actions",
+                       usage="room_ops skills {list,publish,contribute,install,resume,confirm} <room> ...")
+    p.add_argument("skill_args", nargs=argparse.REMAINDER)
+
     sub.add_parser("capabilities", help="print, as JSON, the subcommands and `say` flags this "
                                         "copy supports, so a caller can pick a capable copy")
 
@@ -408,6 +413,11 @@ def _run(argv):
             _kw["thread_root"] = a.thread_root
         res = _say.say(a.message, a.room_id, a.agent_mxid, **_kw)
         _record_say(res)
+    elif a.cmd == "skills":
+        import room_skills
+        res = room_skills.run(a.skill_args)
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0 if res.get("ok") else 1
     elif a.cmd == "action":
         try:
             raw = Path(a.args_file).read_text(encoding="utf-8") if a.args_file else (a.args_json or "{}")

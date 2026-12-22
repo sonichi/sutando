@@ -178,6 +178,20 @@ def _self_mxid() -> str:
         return ""
 
 
+def _sender_mxid(room: Optional[str]) -> str:
+    """The agent a mention in `room` is posted as; '' when it cannot be told."""
+    try:
+        from channel_credentials import room_agent_mxid  # noqa: PLC0415
+        return (room_agent_mxid(room) or "") if room else ""
+    except Exception:  # noqa: BLE001 — no connection serves the room: the send itself reports it
+        return ""
+
+
+def _is_self(mxid: str, room: Optional[str]) -> bool:
+    """Whether `mxid` is this agent: its own id, or the one it posts as in `room` (a second connection's)."""
+    return bool(mxid) and mxid in (_self_mxid(), _sender_mxid(room))
+
+
 def _mention(mxid: str, room: str, text: str) -> str:
     rc, out = triggers._run([sys.executable, str(REPO / "skills" / "agent-room-ops" / "room_ops.py"),
                              "mention", mxid, text, room])
@@ -189,7 +203,7 @@ def _mention(mxid: str, room: str, text: str) -> str:
 
 
 def _notify_holder(rec: dict, room: Optional[str]) -> str:
-    if rec["holder"] == _self_mxid():
+    if _is_self(rec["holder"], room):
         return SELF
     if not room:
         return NOT_SENT
@@ -203,7 +217,7 @@ def _notify_holder(rec: dict, room: Optional[str]) -> str:
 
 
 def _escalate_holder(rec: dict, room: Optional[str]) -> str:
-    if rec["holder"] == _self_mxid():
+    if _is_self(rec["holder"], room):
         return SELF
     if not room:
         return NOT_SENT
@@ -226,7 +240,7 @@ def escalation_target(rec: dict, lead: Optional[str]) -> Optional[str]:
 
 def _escalate_lead(rec: dict, room: Optional[str], lead: str) -> str:
     """The owner's Escalate: ask the holder's lead, urgently, to find a solution for the overdue row."""
-    if lead == _self_mxid():
+    if _is_self(lead, room):
         return SELF
     if not room:
         return NOT_SENT
@@ -263,7 +277,7 @@ def _overdue_text(rec: dict, name: str) -> str:
 
 def _notify_lead(rec: dict, room: Optional[str], lead: str) -> str:
     """Report an overdue row to the holder's lead, with the lead's choices; the owner comes later."""
-    if lead == _self_mxid():
+    if _is_self(lead, room):
         return SELF
     if not room:
         return NOT_SENT
