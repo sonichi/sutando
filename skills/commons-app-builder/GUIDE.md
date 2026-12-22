@@ -468,30 +468,38 @@ Request: "Build a Commons app: sign-ups for Saturday's cleanup, morning or after
    ```js
    const going = (snap, slot) => snap.rows.filter((r) => r.cells.Slot === slot && r.cells.State === 'Going');
    const titleProp = snap.props.find((p) => p.type === 'title').name;  // read, never assumed
+   // My row in this slot; undefined when it is not there; null when an author cannot be resolved.
    const mine = async (snap, slot) => {
-     for (const r of going(snap, slot)) if (await art.personId(r.cells['Created by']) === art.me.id) return r;
+     let unsure = false;
+     for (const r of going(snap, slot)) {
+       const who = await art.personId(r.cells['Created by']);
+       if (who === art.me.id) return r;
+       if (who === null) unsure = true;
+     }
+     return unsure ? null : undefined;
    };
    signUp.onclick = async () => {
-     signUp.disabled = true;
+     signUp.disabled = true;               // back on only when my row is surely not there
      const r = await save((opt) => db.createRow(id, {[titleProp]: art.me.name, Slot: slot, State: 'Going'}, opt));
-     if (!r.ok && r.unknown) {
-       // It may have been saved. Read, and offer the button again only if my row is not there.
+     let found;
+     if (r.ok || r.unknown) {
+       // Saved, or maybe saved: read and draw before anything is offered again.
        try {
          const now = await db.read(id);
          render(now);
-         if (await mine(now, slot)) return;
-       } catch (e) {
-         return show('error', 'Your sign-up may have been saved. Reload to check before trying again.');
-       }
+         found = r.ok || await mine(now, slot);
+       } catch (e) { found = null; }
      }
-     signUp.disabled = false;
-     if (!r.ok) show('error', r.reason);
+     if (found === undefined) { signUp.disabled = false; return show('error', r.reason); }
+     if (!found && !r.ok) show('error', 'Your sign-up may have been saved. Reload to check before trying again.');
    };
    cancel.onclick = () => save((opt) => db.write(id, row.id, 'State', 'Cancelled', opt));
    ```
 
-   After an unknown outcome the button stays disabled until the read answers: pressing it again
-   first is how a second row gets added.
+   The button stays off after a save: the next render shows your row with "Cancel" in its place.
+   It comes back only after a definite refusal, or after an unknown outcome when the read worked,
+   every author resolved and your row is not there. A second tap before that is how a second row
+   gets added.
 
    CSS: `.slots {display: grid; gap: 12px}`, with `@media (min-width: 640px) {.slots
    {grid-template-columns: 1fr 1fr}}`, `button {min-height: 44px}`, and the palette's custom
