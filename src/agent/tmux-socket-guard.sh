@@ -70,3 +70,30 @@ sutando_tmux_socket_guard() {
   echo "start-cli: refusing to launch: $socket belongs to the desktop engine at $engine, not this checkout ($repo). Set SUTANDO_ALLOW_FOREIGN_CORE_CHECKOUT=1 to replace the desktop's core with this checkout on purpose." >&2
   return 1
 }
+
+# What a pool worker's launch exports to route its session; the core has none of these.
+SUTANDO_WORKER_ROUTING_VARS=(
+  SUTANDO_INSTANCE_ID SUTANDO_WORKER_ID SUTANDO_WORKER_RUNTIME SUTANDO_WORKER_INCARNATION_ID
+  SUTANDO_WORKER_ACT_AS_CORE SUTANDO_WORKER_BOOTSTRAP SUTANDO_WORKER_PLUGIN_DIRS
+  SUTANDO_TASKS_DIR SUTANDO_RESULTS_DIR SUTANDO_WORKSPACE_DIR
+  SUTANDO_INBOX_KIND SUTANDO_INBOX_RESOLVER SUTANDO_INBOX_RESOLVER_TIMEOUT
+  SUTANDO_POOL_DELIVERY_SCRIPT SUTANDO_WATCHER_CMD SUTANDO_WATCHER_BEAT
+  SUTANDO_TMUX_SESSION AG2_MCP_WORKER_CREDENTIAL
+)
+
+# Removes them from the global environment of the server on <socket> when it names a worker there
+# (a server a worker's launch started hands them to every later session). Never fails a launch.
+sutando_clear_worker_routing_env() {
+  local socket="$1" name line named=""
+  command -v tmux >/dev/null 2>&1 || return 0
+  for name in SUTANDO_INSTANCE_ID SUTANDO_WORKER_ID; do
+    line="$(tmux -S "$socket" show-environment -g "$name" 2>/dev/null || true)"
+    case "$line" in "$name="?*) named="${line#*=}" ;; esac
+  done
+  [ -n "$named" ] || return 0
+  for name in "${SUTANDO_WORKER_ROUTING_VARS[@]}"; do
+    tmux -S "$socket" set-environment -g -u "$name" 2>/dev/null || true
+  done
+  echo "start-cli: the tmux server on $socket was started for a pool worker; cleared that worker's routing variables from its environment so the core does not start as it." >&2
+  return 0
+}
