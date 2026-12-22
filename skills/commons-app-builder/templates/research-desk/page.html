@@ -149,7 +149,7 @@
       if (r.unknown) {
         // It may have been saved: the same call again with the token is applied once.
         maybe = true;
-        if (!r.retry || !left--) return r;             // no token, or 3 retries used: the caller reads and checks
+        if (!r.retry || !left--) return r;             // no token, or 3 retries used: the caller watches for the row
         opt = { retry: r.retry };
       } else if (!/waiting for the viewer|rate limit|too many/i.test(r.reason || '') || Date.now() > until) {
         return maybe ? Object.assign({}, r, { unknown: true }) : r;
@@ -253,10 +253,12 @@
   };
 
   let titleProp = null, reviewTitle = null, busy = false, snapshot = null, reviews = null, generation = 0;
-  // A new row whose outcome could not be settled: adding and deciding stay off, since a
-  // second one could double it.
-  let unsure = false;
-  const MAYBE = 'Your last change may have been saved. Reload this page and look for it before trying again.';
+  // A create that answered "unknown" and whose row never showed up: creating stays off, since
+  // a second one could add the row twice. watch: render hands it each snapshot onChange brings.
+  let unsure = false, watch = null;
+  const UNSURE = "We couldn't confirm your last change was saved. Reload to check.";
+  // Decisions this page saved, kept off until their review row is drawn: 'finding:verdict'.
+  const sentVerdicts = new Set();
 
   // Per finding: the latest decision by a PERSON (it alone sets the state) and the latest review
   // of any kind (shown). A later agent review is displayed but never replaces a person's decision.
@@ -288,7 +290,7 @@
     hintShown = false;
     titleProp = (snap.props.find((p) => p.type === 'title') || {}).name;
     $('add').disabled = !titleProp || busy || unsure;
-    if (unsure) show('bad', MAYBE);
+    if (unsure) show('bad', UNSURE);
     if (!titleProp) show('bad', 'This database has no title column, so findings cannot be written.');
     if (!reviewsId) show('warn', 'The "Research Desk — Reviews" database is missing: findings can be proposed, but nobody can accept them.');
     if (!members) show('warn', 'Allow the page to see who is who, and authors and reviewers will fill in.');
@@ -364,7 +366,7 @@
           const b = document.createElement('button');
           b.type = 'button';
           b.textContent = v === 'Accepted' ? 'Accept' : 'Reject';
-          b.disabled = busy || unsure;
+          b.disabled = busy || unsure || sentVerdicts.has(row.id + ':' + v);
           b.onclick = () => decide(row, v);
           actions.appendChild(b);
         });
@@ -431,6 +433,7 @@
   const render = async (snap) => {
     const gen = ++generation;                      // a newer render supersedes this one
     snapshot = snap;
+    if (watch && watch.db === id) watch.fn(snap);
     if (!snap) { clearNotes(); $('list').textContent = ''; $('sub').textContent = ''; show('bad', 'The Research Desk database was removed from this room.'); $('add').disabled = true; return; }
     const members = await people();
     const decided = await verdicts(members);
@@ -452,13 +455,13 @@
       const values = { Finding: row.id, Verdict: verdict };
       values[reviewTitle] = String((titleProp && row.cells[titleProp]) || row.id).slice(0, 200);
       r = await save((...opt) => db.createRow(reviewsId, values, ...opt));
-      // Saved, or maybe saved: read the reviews again, so the decision is drawn before the
-      // buttons are offered.
-      if (r.ok || r.unknown) {
-        const there = await landed(reviewsId, before, (rv) => rv.cells.Finding === row.id && rv.cells.Verdict === verdict);
-        if (!r.ok && there) r = { ok: true, rowId: there.id };
-        else if (!r.ok && there === null) unsure = true;
+      // Maybe saved: nothing is offered while the page waits for the row to show up.
+      if (!r.ok && r.unknown) {
+        const came = await arrived(reviewsId, before, (rv) => rv.cells.Finding === row.id && rv.cells.Verdict === verdict);
+        if (came) r = { ok: true, rowId: came.id };
+        else unsure = true;
       }
+      if (r.ok) sentVerdicts.add(row.id + ':' + verdict);
       // Keep the table's State column in step for the board view. The page itself trusts Reviews.
       if (r.ok) {
         const st = await save((...opt) => db.write(id, row.id, 'State', verdict, ...opt));
@@ -477,7 +480,7 @@
   };
 
   if (reviewsId) {
-    db.onChange(reviewsId, (s) => { reviews = s; if (s) reviewTitle = (s.props.find((p) => p.type === 'title') || {}).name; if (snapshot) render(snapshot); });
+    db.onChange(reviewsId, (s) => { reviews = s; if (watch && watch.db === reviewsId) watch.fn(s); if (s) reviewTitle = (s.props.find((p) => p.type === 'title') || {}).name; if (snapshot) render(snapshot); });
     try {
       reviews = await db.read(reviewsId);
       reviewTitle = (reviews.props.find((p) => p.type === 'title') || {}).name;
@@ -488,24 +491,25 @@
   await fillAgents();
   if (snapshot) await render(snapshot);    // the per-row "Ask my agent" buttons follow the list
 
-  // After a create that was saved, or may have been: read again and look for my new row.
-  // Answers the row; false when it is surely not there; null when the page cannot tell.
-  async function landed(dbId, before, same) {
-    let snap = null;
-    try { snap = await db.read(dbId); } catch (e) { return null; }
-    if (!snap) return null;
-    // Removed while this was in flight: it stays removed, so the old rows are not redrawn.
-    if (dbId === id) { if (snapshot) snapshot = snap; } else if (reviews) reviews = snap;
-    let unresolved = false;
-    for (const row of snap.rows) {
-      if (before.has(row.id) || !same(row)) continue;
-      try {
-        const who = await art.personId(row.cells['Created by']);
-        if (who && art.me && who === art.me.id) return row;
-        if (!who) unresolved = true;
-      } catch (e) { return null; }
-    }
-    return unresolved ? null : false;
+  // After an "unknown" answer the row may have been saved. db.read answers from this viewer's
+  // copy, which a saved row can reach late: wait for onChange to bring it. null after 20 s.
+  function arrived(dbId, before, same) {
+    return new Promise((done) => {
+      const end = (row) => { clearTimeout(timer); watch = null; done(row); };
+      const timer = setTimeout(() => end(null), 20000);
+      const look = async (snap) => {
+        if (!snap) return end(null);
+        for (const row of snap.rows) {
+          if (before.has(row.id) || !same(row)) continue;
+          try {
+            const who = await art.personId(row.cells['Created by']);
+            if (who && art.me && who === art.me.id) return end(row);
+          } catch (e) { return; }
+        }
+      };
+      watch = { db: dbId, fn: look };
+      db.read(dbId).then(look, () => {});
+    });
   }
   $('agent').addEventListener('focus', refreshAgents);
   $('agent').addEventListener('pointerdown', refreshAgents);
@@ -535,11 +539,11 @@
     let r = { ok: false, reason: '' };
     try {
       r = await save((...opt) => db.createRow(id, values, ...opt));
-      // Saved, or maybe saved: read again, so the row is drawn before Add is offered.
-      if (r.ok || r.unknown) {
-        const there = await landed(id, before, (row) => row.cells[titleProp] === claim && row.cells.Source === source);
-        if (!r.ok && there) r = { ok: true, rowId: there.id };
-        else if (!r.ok && there === null) unsure = true;
+      // Maybe saved: nothing is offered while the page waits for the row to show up.
+      if (!r.ok && r.unknown) {
+        const came = await arrived(id, before, (x) => x.cells[titleProp] === claim && x.cells.Source === source);
+        if (came) r = { ok: true, rowId: came.id };
+        else unsure = true;
       }
       // Cleared before Add comes back.
       if (r.ok) ['claim', 'source', 'basis', 'change'].forEach((k) => { $(k).value = ''; });

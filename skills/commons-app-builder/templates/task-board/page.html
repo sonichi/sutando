@@ -124,7 +124,7 @@
       if (r.unknown) {
         // It may have been saved: the same call again with the token is applied once.
         maybe = true;
-        if (!r.retry || !left--) return r;             // no token, or 3 retries used: the caller reads and checks
+        if (!r.retry || !left--) return r;             // no token, or 3 retries used: the caller watches for the row
         opt = { retry: r.retry };
       } else if (!/waiting for the viewer|rate limit|too many/i.test(r.reason || '') || Date.now() > until) {
         return maybe ? Object.assign({}, r, { unknown: true }) : r;
@@ -136,9 +136,10 @@
   const GROUP = Object.assign(Object.create(null),
     { Requested: 'todo', Working: 'doing', Blocked: 'doing', Done: 'done' });
   let titleProp = null, statusOpts = [], busy = false, snapshot = null, generation = 0;
-  // An add whose outcome could not be settled: Add stays off, since a second one could double it.
-  let unsure = false;
-  const MAYBE = 'The task may have been saved. Reload this page and look for it before adding it again.';
+  // A create that answered "unknown" and whose row never showed up: creating stays off, since
+  // a second one could add the row twice. watch: render hands it each snapshot onChange brings.
+  let unsure = false, watch = null;
+  const UNSURE = "We couldn't confirm the task was saved. Reload to check.";
 
   // ---- your own agents. userId is present only when the agent is a member of this room.
   let agents = [], agentsShown = false;
@@ -214,7 +215,7 @@
     const status = snap.props.find((p) => p.name === 'Status');
     statusOpts = (status && status.options) || [];
     $('add').disabled = !titleProp || busy || unsure;
-    if (unsure) show('bad', MAYBE);
+    if (unsure) show('bad', UNSURE);
     if (!titleProp) show('bad', 'This database has no title column, so tasks cannot be named.');
     $('sub').textContent = snap.rows.length + (snap.rows.length === 1 ? ' task' : ' tasks');
 
@@ -306,6 +307,7 @@
   const render = async (snap) => {
     const gen = ++generation;
     snapshot = snap;
+    if (watch) watch(snap);
     if (!snap) { clearNotes(); $('cols').textContent = ''; $('sub').textContent = ''; show('bad', 'The Task Board database was removed from this room.'); $('add').disabled = true; return; }
     let members = null;
     try { members = new Map((await art.members()).map((m) => [m.id, m])); } catch (e) { members = null; }
@@ -337,24 +339,25 @@
   db.onChange(id, render);                 // subscribe, then read: no edit is missed between them
   try { await render(await db.read(id)); } catch (e) { $('sub').textContent = ''; show('bad', e.message); }
 
-  // After a create that was saved, or may have been: read again and look for my new row.
-  // Answers the row; false when it is surely not there; null when the page cannot tell.
-  async function landed(before, same) {
-    let snap = null;
-    try { snap = await db.read(id); } catch (e) { return null; }
-    if (!snap) return null;
-    // Removed while this was in flight: it stays removed, so the old rows are not redrawn.
-    if (snapshot) snapshot = snap;
-    let unresolved = false;
-    for (const row of snap.rows) {
-      if (before.has(row.id) || !same(row)) continue;
-      try {
-        const who = await art.personId(row.cells['Created by']);
-        if (who && art.me && who === art.me.id) return row;
-        if (!who) unresolved = true;
-      } catch (e) { return null; }
-    }
-    return unresolved ? null : false;
+  // After an "unknown" answer the row may have been saved. db.read answers from this viewer's
+  // copy, which a saved row can reach late: wait for onChange to bring it. null after 20 s.
+  function arrived(before, same) {
+    return new Promise((done) => {
+      const end = (row) => { clearTimeout(timer); watch = null; done(row); };
+      const timer = setTimeout(() => end(null), 20000);
+      const look = async (snap) => {
+        if (!snap) return end(null);
+        for (const row of snap.rows) {
+          if (before.has(row.id) || !same(row)) continue;
+          try {
+            const who = await art.personId(row.cells['Created by']);
+            if (who && art.me && who === art.me.id) return end(row);
+          } catch (e) { return; }
+        }
+      };
+      watch = look;
+      db.read(id).then(look, () => {});
+    });
   }
   await fillAgents();
   $('who').addEventListener('focus', refreshAgents);
@@ -409,11 +412,11 @@
     let r = { ok: false, reason: '' };
     try {
       r = await save((...opt) => db.createRow(id, values, ...opt));
-      // Saved, or maybe saved: read again, so the row is drawn before Add is offered.
-      if (r.ok || r.unknown) {
-        const there = await landed(before, (row) => row.cells[titleProp] === text);
-        if (!r.ok && there) r = { ok: true, rowId: there.id };
-        else if (!r.ok && there === null) unsure = true;
+      // Maybe saved: nothing is offered while the page waits for the row to show up.
+      if (!r.ok && r.unknown) {
+        const came = await arrived(before, (x) => x.cells[titleProp] === text);
+        if (came) r = { ok: true, rowId: came.id };
+        else unsure = true;
       }
       // Cleared before Add comes back, and only if the reader has not typed something new.
       if (r.ok && $('title').value.trim() === text) $('title').value = '';

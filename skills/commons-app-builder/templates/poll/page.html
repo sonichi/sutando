@@ -100,7 +100,7 @@
       if (r.unknown) {
         // It may have been saved: the same call again with the token is applied once.
         maybe = true;
-        if (!r.retry || !left--) return r;             // no token, or 3 retries used: the caller reads and checks
+        if (!r.retry || !left--) return r;             // no token, or 3 retries used: the caller watches for the row
         opt = { retry: r.retry };
       } else if (!/waiting for the viewer|rate limit|too many/i.test(r.reason || '') || Date.now() > until) {
         return maybe ? Object.assign({}, r, { unknown: true }) : r;
@@ -110,10 +110,12 @@
   };
 
   let titleProp = null, myRow = null, consentKnown = true, busy = false, snapshot = null;
-  // A new vote whose outcome could not be settled: the choices stay off, since a second
-  // one could double it.
-  let unsure = false;
-  const MAYBE = 'Your vote may have been saved. Reload this page to see it before voting again.';
+  // A create that answered "unknown" and whose row never showed up: creating stays off, since
+  // a second one could add the row twice. watch: render hands it each snapshot onChange brings.
+  let unsure = false, watch = null;
+  const UNSURE = "We couldn't confirm your vote was saved. Reload to check.";
+  // The choice of a new vote this page saved, kept off until that vote is drawn as the viewer's.
+  let sentChoice = null;
 
   // A voter's identity for counting. The created_by cell is account ids, stamped by the server,
   // so one vote per person can be counted without the viewer's consent (personId needs it).
@@ -202,7 +204,7 @@
     $('sub').textContent = total + (total === 1 ? ' vote' : ' votes') +
       (consentKnown ? (myRow ? '  ·  you voted ' + myRow.cells.Choice : '  ·  you have not voted') : '  ·  your vote: ?');
     if (!consentKnown) show('warn', 'Allow the page to see who is who, and it will show your own vote and let you change it.');
-    if (unsure) show('bad', MAYBE);
+    if (unsure) show('bad', UNSURE);
     if (ignored > 0) show('warn', ignored + (ignored === 1 ? ' extra row' : ' extra rows') + ' from someone who already voted are not counted.');
 
     const res = $('results');
@@ -242,6 +244,7 @@
     }
 
     refreshSaveComment();
+    if (myRow) sentChoice = null;
     const box = $('choices');
     box.textContent = '';
     options.forEach((o) => {
@@ -249,7 +252,7 @@
       b.type = 'button';
       b.textContent = (consentKnown && myRow && myRow.cells.Choice === o.name) ? o.name + ' — your vote' : o.name;
       if (consentKnown && myRow && myRow.cells.Choice === o.name) b.className = 'chosen';
-      b.disabled = busy || unsure || (consentKnown && myRow && myRow.cells.Choice === o.name);
+      b.disabled = busy || unsure || sentChoice === o.name || (consentKnown && myRow && myRow.cells.Choice === o.name);
       b.setAttribute('aria-label', 'Vote for ' + o.name);
       b.onclick = async () => {
         if (busy || unsure) return;                        // one vote in flight at a time
@@ -283,13 +286,13 @@
             if (comment) values.Comment = comment;
             return db.createRow(id, values, ...opt);
           });
-          // A new vote that was saved, or may have been: read again, so it is drawn as the
-          // viewer's vote before the choices are offered.
-          if (!votedRowId && (r.ok || r.unknown)) {
-            const there = await landed(before, (row) => row.cells.Choice === o.name);
-            if (!r.ok && there) r = { ok: true, rowId: there.id };
-            else if (!r.ok && there === null) unsure = true;
+          // A new vote that may have been saved: nothing is offered while the page waits for it.
+          if (!votedRowId && !r.ok && r.unknown) {
+            const came = await arrived(before, (x) => x.cells.Choice === o.name);
+            if (came) r = { ok: true, rowId: came.id };
+            else unsure = true;
           }
+          if (!votedRowId && r.ok) sentChoice = o.name;
           // The comment is its own write with its own retry, so retrying it never rewrites
           // Choice, and a refusal is reported instead of being dropped. The row is re-resolved
           // on every attempt: it can be deleted between the refusal and the retry, and reading
@@ -322,6 +325,7 @@
   const render = async (snap) => {
     const gen = ++generation;                          // a newer render supersedes this one
     snapshot = snap;
+    if (watch) watch(snap);
     if (!snap) { clearNotes(); $('results').textContent = ''; $('choices').textContent = ''; $('sub').textContent = ''; show('bad', 'The Poll database was removed from this room.'); return; }
     const who = await findMine(snap);
     if (gen !== generation) return;                    // superseded while resolving ownership
@@ -333,24 +337,25 @@
   db.onChange(id, render);
   try { await render(await db.read(id)); } catch (e) { $('sub').textContent = ''; show('bad', e.message); }
 
-  // After a create that was saved, or may have been: read again and look for my new row.
-  // Answers the row; false when it is surely not there; null when the page cannot tell.
-  async function landed(before, same) {
-    let snap = null;
-    try { snap = await db.read(id); } catch (e) { return null; }
-    if (!snap) return null;
-    // Removed while this was in flight: it stays removed, so the old rows are not redrawn.
-    if (snapshot) snapshot = snap;
-    let unresolved = false;
-    for (const row of snap.rows) {
-      if (before.has(row.id) || !same(row)) continue;
-      try {
-        const who = await art.personId(row.cells['Created by']);
-        if (who && art.me && who === art.me.id) return row;
-        if (!who) unresolved = true;
-      } catch (e) { return null; }
-    }
-    return unresolved ? null : false;
+  // After an "unknown" answer the row may have been saved. db.read answers from this viewer's
+  // copy, which a saved row can reach late: wait for onChange to bring it. null after 20 s.
+  function arrived(before, same) {
+    return new Promise((done) => {
+      const end = (row) => { clearTimeout(timer); watch = null; done(row); };
+      const timer = setTimeout(() => end(null), 20000);
+      const look = async (snap) => {
+        if (!snap) return end(null);
+        for (const row of snap.rows) {
+          if (before.has(row.id) || !same(row)) continue;
+          try {
+            const who = await art.personId(row.cells['Created by']);
+            if (who && art.me && who === art.me.id) return end(row);
+          } catch (e) { return; }
+        }
+      };
+      watch = look;
+      db.read(id).then(look, () => {});
+    });
   }
 
   $('comment').addEventListener('input', refreshSaveComment);

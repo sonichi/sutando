@@ -112,7 +112,7 @@
       if (r.unknown) {
         // It may have been saved: the same call again with the token is applied once.
         maybe = true;
-        if (!r.retry || !left--) return r;             // no token, or 3 retries used: the caller reads and checks
+        if (!r.retry || !left--) return r;             // no token, or 3 retries used: the caller watches for the row
         opt = { retry: r.retry };
       } else if (!/waiting for the viewer|rate limit|too many/i.test(r.reason || '') || Date.now() > until) {
         return maybe ? Object.assign({}, r, { unknown: true }) : r;
@@ -136,9 +136,10 @@
   // Pending writes are tracked here, NOT on the elements: a watch update redraws them, and a
   // redraw must not re-enable a control whose write is still in flight.
   let busy = false, snapshot = null;
-  // An add whose outcome could not be settled: Add stays off, since a second one could double it.
-  let unsure = false;
-  const MAYBE = 'The item may have been saved. Reload this page and look for it before adding it again.';
+  // A create that answered "unknown" and whose row never showed up: creating stays off, since
+  // a second one could add the row twice. watch: render hands it each snapshot onChange brings.
+  let unsure = false, watch = null;
+  const UNSURE = "We couldn't confirm the item was saved. Reload to check.";
 
   // Resolved into locals and returned, so an older overlapping render cannot overwrite a newer
   // one. personId rejects until the viewer allows the page: show "?" rather than "not yours".
@@ -173,7 +174,7 @@
       ? want
       : (statusOpts[0] ? statusOpts[0].name : '');
     $('add').disabled = !titleProp || busy || unsure;
-    if (unsure) show('bad', MAYBE);
+    if (unsure) show('bad', UNSURE);
     if (!titleProp) show('bad', 'This database has no title column, so items cannot be named.');
     if (!consentKnown) show('warn', 'Allow the page to see who is who, and "yours" will fill in.');
 
@@ -261,6 +262,7 @@
   const render = async (snap) => {
     const gen = ++generation;                          // a newer render supersedes this one
     snapshot = snap;
+    if (watch) watch(snap);
     if (!snap) { clearNotes(); $('list').textContent = ''; $('sub').textContent = ''; show('bad', 'The Tracker database was removed from this room.'); $('add').disabled = true; return; }
     const who = await whose(snap);
     if (gen !== generation) return;                    // superseded while resolving ownership
@@ -272,24 +274,25 @@
   db.onChange(id, render);                 // subscribe, then read: no edit is missed between them
   try { await render(await db.read(id)); } catch (e) { $('sub').textContent = ''; show('bad', e.message); }
 
-  // After a create that was saved, or may have been: read again and look for my new row.
-  // Answers the row; false when it is surely not there; null when the page cannot tell.
-  async function landed(before, same) {
-    let snap = null;
-    try { snap = await db.read(id); } catch (e) { return null; }
-    if (!snap) return null;
-    // Removed while this was in flight: it stays removed, so the old rows are not redrawn.
-    if (snapshot) snapshot = snap;
-    let unresolved = false;
-    for (const row of snap.rows) {
-      if (before.has(row.id) || !same(row)) continue;
-      try {
-        const who = await art.personId(row.cells['Created by']);
-        if (who && art.me && who === art.me.id) return row;
-        if (!who) unresolved = true;
-      } catch (e) { return null; }
-    }
-    return unresolved ? null : false;
+  // After an "unknown" answer the row may have been saved. db.read answers from this viewer's
+  // copy, which a saved row can reach late: wait for onChange to bring it. null after 20 s.
+  function arrived(before, same) {
+    return new Promise((done) => {
+      const end = (row) => { clearTimeout(timer); watch = null; done(row); };
+      const timer = setTimeout(() => end(null), 20000);
+      const look = async (snap) => {
+        if (!snap) return end(null);
+        for (const row of snap.rows) {
+          if (before.has(row.id) || !same(row)) continue;
+          try {
+            const who = await art.personId(row.cells['Created by']);
+            if (who && art.me && who === art.me.id) return end(row);
+          } catch (e) { return; }
+        }
+      };
+      watch = look;
+      db.read(id).then(look, () => {});
+    });
   }
 
   $('add').onclick = async () => {
@@ -307,11 +310,11 @@
     let r = { ok: false, reason: '' };
     try {
       r = await save((...opt) => db.createRow(id, values, ...opt));
-      // Saved, or maybe saved: read again, so the row is drawn before Add is offered.
-      if (r.ok || r.unknown) {
-        const there = await landed(before, (row) => row.cells[titleProp] === text);
-        if (!r.ok && there) r = { ok: true, rowId: there.id };
-        else if (!r.ok && there === null) unsure = true;
+      // Maybe saved: nothing is offered while the page waits for the row to show up.
+      if (!r.ok && r.unknown) {
+        const came = await arrived(before, (x) => x.cells[titleProp] === text);
+        if (came) r = { ok: true, rowId: came.id };
+        else unsure = true;
       }
       // Cleared before Add comes back, and only the fields the reader has not typed into
       // since: a retry can last two minutes.
