@@ -35,6 +35,11 @@ apply_claude_tmux_defaults() {
   command -v tmux > /dev/null 2>&1 || return 0
   tmux -S "$TMUX_SOCKET" start-server 2>/dev/null || true
   tmux -S "$TMUX_SOCKET" set-option -g mouse on 2>/dev/null || true
+  # Shift+Enter and OSC 8 links reach the pane only with these; an array option, so append once.
+  [ "$(tmux -S "$TMUX_SOCKET" show-options -sv extended-keys 2>/dev/null)" = off ] \
+    && { tmux -S "$TMUX_SOCKET" set-option -s extended-keys on 2>/dev/null || true; }
+  tmux -S "$TMUX_SOCKET" show-options -sv terminal-features 2>/dev/null | grep -qxF 'xterm*:extkeys:hyperlinks' \
+    || tmux -S "$TMUX_SOCKET" set-option -sa terminal-features 'xterm*:extkeys:hyperlinks' 2>/dev/null || true
   # Clear any stale model pin. `setenv -u` with no -t hits tmux's DEFAULT session,
   # which on a multi-session socket is not necessarily the caller's, so target each.
   tmux -S "$TMUX_SOCKET" setenv -gu SUTANDO_CORE_MODEL 2>/dev/null || true

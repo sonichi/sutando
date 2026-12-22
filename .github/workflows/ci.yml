@@ -470,11 +470,12 @@ jobs:
           sudo apt-get install -y -qq --no-install-recommends tmux
           tmux -V
 
-      - name: Run the key sender suites
+      - name: Run the real-tmux suites
         run: |
           set -euo pipefail
           python3 tests/tmux-pane-keys.test.py
           python3 tests/tmux-pane-keys-hold.test.py
+          python3 tests/start-cli-tmux-tui-features.test.py
 
   python-standalone-tests:
     name: python standalone tests (${{ matrix.shard }}/19)
