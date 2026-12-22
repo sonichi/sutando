@@ -45,7 +45,8 @@ import channel_env_resolve as m  # noqa: E402
 TOKEN_LINE = 'REMOTE_TASK_TOKEN="real-token"\n'
 
 
-_AMBIENT = ("SUTANDO_APP_SUPPORT", "AG2_DEVICE_ENV")
+_AMBIENT = ("SUTANDO_APP_SUPPORT", "AG2_DEVICE_ENV", "GATEWAY_INSTANCE", "SUTANDO_WORKER_ID",
+            "SUTANDO_INSTANCE_ID", "REMOTE_TASK_SEAT")
 
 
 class _Base(unittest.TestCase):
@@ -418,6 +419,106 @@ class TestActiveLane(_Base):
         self.assertIsNone(m.active_lane_env(channels, "discord"))
 
 
+class TestAppLoginFile(_Base):
+    """A core process started before the launcher set `$AG2_DEVICE_ENV` has only
+    `$SUTANDO_APP_SUPPORT`: the app's own login file is the last choice."""
+
+    LANE_TOKEN = "https://gw.example/relay|fake-lane-secret"
+    PRIMARY = 'REMOTE_TASK_TOKEN="fake-app-token"\n'
+    LANE = f'AG2_REMOTE_TOKEN_S_DSPACE="{LANE_TOKEN}"\n'
+    NAMES = ("REMOTE_TASK_TOKEN", "AG2_REMOTE_TOKEN")
+
+    def _app(self, body: str) -> tuple[Path, Path]:
+        """(an empty channels tree, the app's login file)."""
+        root = self._tmpdir()
+        app_env = root / "channels" / "ag2space" / ".env"
+        app_env.parent.mkdir(parents=True)
+        app_env.write_text(body)
+        (root / "channels" / "active-gateway-lane").write_text("s_dspace\n")
+        os.environ["SUTANDO_APP_SUPPORT"] = str(root)
+        return self._tmpdir() / "channels", app_env
+
+    def test_a_lane_only_app_file_is_found_without_the_pointer(self):
+        channels, app_env = self._app(self.LANE)
+        self.assertEqual(m.active_lane_env(channels, "ag2space"), (app_env, "s_dspace"))
+        self.assertEqual(m.channel_values(channels, "ag2space", self.NAMES),
+                         {"AG2_REMOTE_TOKEN": self.LANE_TOKEN})
+        self.assertTrue(m.channel_configured(channels, "ag2space"))
+        self.assertIsNone(m.resolve_channel_env(channels, "ag2space"), "nothing to source")
+        self.assertEqual(m.resolve_launch_key_env(channels, "ag2space"), app_env)
+
+    def test_a_primary_token_in_the_app_file_is_found(self):
+        channels, app_env = self._app(self.PRIMARY)
+        self.assertEqual(m.resolve_channel_env(channels, "ag2space"), app_env)
+        self.assertEqual(m.resolve_launch_key_env(channels, "ag2space"), app_env)
+        self.assertEqual(m.channel_values(channels, "ag2space", self.NAMES),
+                         {"REMOTE_TASK_TOKEN": "fake-app-token"})
+
+    def test_a_blank_pointer_counts_as_absent(self):
+        channels, app_env = self._app(self.PRIMARY)
+        os.environ["AG2_DEVICE_ENV"] = "  "
+        self.assertEqual(m.resolve_channel_env(channels, "ag2space"), app_env)
+
+    def test_a_tree_file_still_wins(self):
+        channels, _ = self._app(self.PRIMARY + self.LANE)
+        (channels / "ag2space").mkdir(parents=True)
+        (channels / "ag2space" / "relay-client.env").write_text(TOKEN_LINE)
+        self.assertEqual(m.resolve_channel_env(channels, "ag2space"),
+                         channels / "ag2space" / "relay-client.env")
+
+    def test_a_tree_launch_key_file_still_beats_the_app_files_primary_token(self):
+        channels, _ = self._app(self.PRIMARY)
+        (channels / "ag2space").mkdir(parents=True)
+        (channels / "ag2space" / ".env").write_text(self.LANE)
+        self.assertEqual(m.resolve_launch_key_env(channels, "ag2space"), channels / "ag2space" / ".env")
+
+    def _assert_nothing(self, channels, source: str = "ag2space"):
+        self.assertIsNone(m.resolve_channel_env(channels, source))
+        self.assertIsNone(m.resolve_launch_key_env(channels, source))
+        self.assertIsNone(m.active_lane_env(channels, source))
+        self.assertEqual(m.channel_values(channels, source, self.NAMES), {})
+
+    def _assert_excluded(self, **env):
+        for body in (self.PRIMARY, self.LANE):
+            with self.subTest(env=env, body=body):
+                channels, _ = self._app(body)
+                with unittest.mock.patch.dict(os.environ, env):
+                    self._assert_nothing(channels)
+
+    def test_a_pointer_to_a_missing_file_does_not_fall_back(self):
+        self._assert_excluded(AG2_DEVICE_ENV=str(self._tmpdir() / "absent.env"))
+
+    def test_a_pointer_to_a_blank_file_does_not_fall_back(self):
+        blank = self._tmpdir() / "blank.env"
+        blank.write_text("REMOTE_TASK_TOKEN=\n")
+        self._assert_excluded(AG2_DEVICE_ENV=str(blank))
+
+    def test_a_worker_session_gets_nothing(self):
+        self._assert_excluded(SUTANDO_WORKER_ID="a" * 32)
+        self._assert_excluded(SUTANDO_INSTANCE_ID="a" * 32)
+        self._assert_excluded(SUTANDO_WORKER_ID="Not A Worker Id")
+
+    def test_a_named_connections_bridge_gets_nothing(self):
+        self._assert_excluded(GATEWAY_INSTANCE="s_dspace")
+
+    def test_a_seat_gets_nothing(self):
+        self._assert_excluded(REMOTE_TASK_SEAT="1")
+
+    def test_an_unanswerable_guard_gives_nothing(self):
+        channels, _ = self._app(self.PRIMARY)
+        with unittest.mock.patch.dict(sys.modules, {"gateway_credential_sources": None}):
+            self.assertIsNone(m.resolve_channel_env(channels, "ag2space"))
+
+    def test_no_app_support_gives_nothing(self):
+        channels, _ = self._app(self.PRIMARY)
+        os.environ.pop("SUTANDO_APP_SUPPORT")
+        self._assert_nothing(channels)
+
+    def test_another_source_gets_nothing(self):
+        channels, _ = self._app(self.PRIMARY + self.LANE)
+        self._assert_nothing(channels, "discord")
+
+
 class TestCli(_Base):
     """`main()` in-process. The wrapper cases below cover the same paths through
     bash, but only as a subprocess — which no coverage run can see."""
@@ -538,6 +639,12 @@ class TestShellWrapper(_Base):
         self.assertEqual(r.returncode, 1)
         self.assertEqual(r.stdout.strip(), "")
         self.assertIn("no channel dir", r.stderr)
+
+    def test_the_app_login_file_is_printed_when_only_app_support_is_set(self):
+        dev = self._device_file()
+        r = self._run(self._tmpdir(), SUTANDO_APP_SUPPORT=str(dev.parent.parent.parent))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.strip(), str(dev))
 
     def test_invalid_source_is_still_rejected_before_any_resolution(self):
         r = self._run(self._tmpdir(), source="../etc")

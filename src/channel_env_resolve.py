@@ -15,13 +15,17 @@ This module owns the SELECTION, including the candidate ORDER:
      through. The gateway bridge's `_channel_env_candidates` keeps the same
      first entry (pinned by tests/channel-env-order-contract.test.py).
   2. The `channels/<source>` candidates, which must satisfy both rules below.
+  3. `$SUTANDO_APP_SUPPORT/channels/ag2space/.env`, the desktop app's own login
+     file, last, for the `ag2space` source only and only while `$AG2_DEVICE_ENV`
+     is absent or blank. A pool worker's session, a named connection's bridge
+     and a seat never get it.
 
 When none of those holds a primary token, `channel_values` reads the desktop's ACTIVE
-lane's own keys (`<NAME>_<LANE>`) from the launcher-named file, where a host signed in only
-on a secondary homeserver keeps its token (and any URL); only an identity it lacks comes
-from the lane's channel dir as `connections.lane_channel_dir` names it. Only
-`gateway_serving.active_lane` names the lane; no other suffixed key is read, and no lane
-name is decoded into a directory.
+lane's own keys (`<NAME>_<LANE>`) from the launcher-named file (else the app's login file),
+where a host signed in only on a secondary homeserver keeps its token (and any URL); only
+an identity it lacks comes from the lane's channel dir as `connections.lane_channel_dir`
+names it. Only `gateway_serving.active_lane` names the lane; no other suffixed key is read,
+and no lane name is decoded into a directory.
 
 The channels dir is the caller's input; this module never guesses a home dir.
 The two rules a channels-tree candidate must satisfy are each answered by
@@ -38,9 +42,10 @@ their existing owner, not re-stated here:
     selects a blank `.env` over a sibling holding the real token.
 
 Dependency-light (stdlib only, plus those two siblings) so a shell wrapper can
-call it on any host without importing a stack; only the active-lane lookup and
-`--room` lazily import `gateway_serving` / `connections`, which own the active
-lane, its key names and a row's channel dir.
+call it on any host without importing a stack; only the active-lane lookup,
+`--room` and the app-file guard lazily import `gateway_serving` / `connections` /
+`gateway_credential_sources`, which own the active lane, its key names, a row's
+channel dir and who is a worker or a seat.
 """
 from __future__ import annotations
 
@@ -79,6 +84,30 @@ def device_env(source: str) -> Path | None:
     return path
 
 
+# Set in a pool worker's session (either id) or a named connection's bridge, never in the core's.
+NOT_THE_CORE_VARS = ("SUTANDO_WORKER_ID", "SUTANDO_INSTANCE_ID", "GATEWAY_INSTANCE")
+
+
+def _app_login_env(source: str) -> Path | None:
+    """The desktop app's own login file, for a core process started without the launcher's pointer."""
+    if source != DEVICE_ENV_SOURCE or (os.environ.get(DEVICE_ENV_VAR) or "").strip():
+        return None
+    root = (os.environ.get("SUTANDO_APP_SUPPORT") or "").strip()
+    # Workers, named bridges and seats have the pointer removed so they never use the core's login.
+    if not root or any((os.environ.get(v) or "").strip() for v in NOT_THE_CORE_VARS):
+        return None
+    path = Path(root) / "channels" / DEVICE_ENV_SOURCE / ".env"
+    if not path.is_file():
+        return None
+    try:
+        from gateway_credential_sources import is_seat
+        if is_seat(os.environ):
+            return None
+    except Exception:  # noqa: BLE001 - who this is cannot be told: fail closed
+        return None
+    return path
+
+
 def candidates(channel_dir: Path) -> list[Path]:
     """`.env` first so a correct existing layout keeps its precedence, then any
     sibling `*.env` sorted, so the pick is deterministic across hosts."""
@@ -110,9 +139,9 @@ _CHANNEL_DIR_RE = re.compile(r"^[a-z0-9._-]+$")
 
 def resolve_channel_env(channels_dir, source: str) -> Path | None:
     """The usable launcher-named file, else the first channels-tree candidate
-    that is BOTH contained and holds a non-empty token.
+    that is BOTH contained and holds a non-empty token, else the app's login file.
 
-    None when neither the launcher-named file nor any candidate qualifies.
+    None when none of them qualifies.
     """
     return _resolve_primary(channels_dir, source)
 
@@ -138,15 +167,15 @@ def _lane_value(name: str, lane: str, path: Path) -> str:
 
 
 def active_lane_env(channels_dir, source: str) -> "tuple[Path, str] | None":
-    """(launcher-named file, active lane) when no file `resolve_channel_env` would pick exists
+    """(launcher-named or app login file, active lane) when `resolve_channel_env` picks nothing
     and that file holds the active lane's own non-empty `AG2_REMOTE_TOKEN_<LANE>`."""
     if source != DEVICE_ENV_SOURCE or resolve_channel_env(channels_dir, source) is not None:
         return None
     named = (os.environ.get(DEVICE_ENV_VAR) or "").strip()
+    path = Path(named) if named else _app_login_env(source)
     lane = _active_lane()
-    if not named or not lane or not Path(named).is_file():
+    if path is None or not lane or not path.is_file():
         return None
-    path = Path(named)
     return (path, lane) if _lane_value("AG2_REMOTE_TOKEN", lane, path) else None
 
 
@@ -198,8 +227,11 @@ def channel_configured(channels_dir, source: str) -> bool:
 
 
 def _resolve_primary(channels_dir, source: str) -> Path | None:
-    named = device_env(source)
-    return named if named is not None else _resolve_in(channels_dir, source)
+    picked = device_env(source) or _resolve_in(channels_dir, source)
+    if picked is not None:
+        return picked
+    app = _app_login_env(source)
+    return app if app is not None and _has_token(app) else None
 
 
 LAUNCH_KEY_RE = re.compile(r"^\s*(AG2_REMOTE_TOKEN_[A-Za-z0-9_]+)=", re.M)
@@ -217,8 +249,11 @@ def resolve_launch_key_env(channels_dir, source: str) -> Path | None:
     """`resolve_channel_env`'s pick, else the first file in the same order and under the same
     containment that holds a launch key: a host signed in only on a secondary homeserver writes
     `AG2_REMOTE_TOKEN_<INST>` and no primary token."""
-    picked = _resolve_primary(channels_dir, source)
-    return picked if picked is not None else _resolve_launch_key_file(channels_dir, source)
+    picked = device_env(source) or _resolve_in(channels_dir, source)
+    if picked is not None:
+        return picked
+    # The app file's primary token stays behind every launch-key file.
+    return _resolve_launch_key_file(channels_dir, source) or _resolve_primary(channels_dir, source)
 
 
 def _resolve_launch_key_file(channels_dir, source: str) -> Path | None:
@@ -226,12 +261,11 @@ def _resolve_launch_key_file(channels_dir, source: str) -> Path | None:
     if named and Path(named).is_file() and _has_launch_key(Path(named)):
         return Path(named)
     channel_dir = Path(channels_dir) / source
-    if not channel_dir.is_dir():
-        return None
-    for candidate in candidates(channel_dir):
+    for candidate in candidates(channel_dir) if channel_dir.is_dir() else ():
         if channel_env_is_contained(candidate, channels_dir, source) and _has_launch_key(candidate):
             return candidate
-    return None
+    app = _app_login_env(source)
+    return app if app is not None and _has_launch_key(app) else None
 
 
 def resolve_room_channel_env(channels_dir, source: str, room_id: str) -> Path | None:
