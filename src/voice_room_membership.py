@@ -122,7 +122,6 @@ class RoomMembershipVerifier:
 
     def verdict(self, room_id: str) -> dict:
         """The cached verdict while fresh, else one new gateway read."""
-        now = self._clock()
         agent = self._identity(self._agent_mxid)
         owner = self._identity(self._owner_mxid) if agent else ""
         key = (room_id, agent, owner)
@@ -133,6 +132,7 @@ class RoomMembershipVerifier:
         # and takes the first one's answer. Other rooms hold other locks.
         try:
             with reading[0]:
+                now = self._clock()  # after the wait: an answer that expired meanwhile is not fresh
                 with self._lock:
                     cached = self._cache.get(key)
                     if cached and now - cached["checked_at"] < self._ttl_s:

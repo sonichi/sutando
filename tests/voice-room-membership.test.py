@@ -160,6 +160,40 @@ class VerifierTests(unittest.TestCase):
     def test_two_threads_asking_about_one_room_share_one_read(self):
         self.assertEqual(self._asked_while_first_reads(ROOM, ROOM), (1, False))
 
+    def test_a_caller_that_waited_past_the_lifetime_reads_again(self):
+        gw = FakeGateway({ROOM: [AGENT, OWNER]})
+        entered, release = threading.Event(), threading.Event()
+        read = gw.members
+
+        def held(room_id):
+            if entered.is_set():
+                return read(room_id)
+            entered.set()
+            got = read(room_id)
+            self.assertTrue(release.wait(30))
+            return got
+        gw.members = held
+        v = self.make(gw)
+        answers = {}
+        first, second = (threading.Thread(target=lambda n=n: answers.__setitem__(n, v.verdict(ROOM)), daemon=True)
+                         for n in ("first", "second"))
+        first.start()
+        self.assertTrue(entered.wait(30))
+        second.start()
+        deadline = time.monotonic() + 30
+        while not any(callers == 2 for _, callers in v._reading.values()):
+            self.assertLess(time.monotonic(), deadline, "the second caller never waited")
+            time.sleep(0.005)
+        gw.rosters[ROOM] = [AGENT]  # the owner leaves while the first read is still open
+        self.now[0] += vrm.VERDICT_TTL_S + 1
+        release.set()
+        for t in (first, second):
+            t.join(30)
+        self.assertTrue(answers["first"]["verified"])
+        self.assertEqual((gw.reads, answers["second"]["reason"]), (2, "owner not joined"))
+        self.assertEqual(answers["second"]["checked_at"], self.now[0])
+        self.assertEqual([e["checked_at"] for e in v._cache.values()], [self.now[0]])
+
     def test_a_slow_read_of_one_room_does_not_hold_another_room(self):
         self.assertEqual(self._asked_while_first_reads(ROOM, "!other:example.org"), (2, True))
 
