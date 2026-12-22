@@ -22,7 +22,7 @@ phone agent's tool table, and not at all on another platform.
 - A folder name is a plain name: no `/`, no `..`, no leading dot, no control or lookalike characters.
 - The place itself must be a real folder, not a link.
 - A folder that is already there is left exactly as it is. A file or a link with that name is refused.
-- Every tool here is an answering tool: a turn the voice model handles with one is not also sent to the core by the relay's turn check.
+- Every tool here is an action tool: the relay's turn check is told what it did and how it went, so the core gets only what is left of the request.
 
 ## Not here
 

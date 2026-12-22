@@ -1,10 +1,10 @@
-/** Which voice tools answer a turn themselves: each screen action is a real inline tool, and looking or a status call is not one. */
+/** Which voice tools answer a turn outright, and how an action on this computer is reported to the turn check. */
 
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { SCREEN_ACTION_TOOLS, answeringToolNames } from '../src/voice-answering-tools.js';
+import { SCREEN_ACTION_TOOLS, actionOutcome, answeringToolNames, reportActions } from '../src/voice-answering-tools.js';
 
 const src = (f: string) => readFileSync(join(import.meta.dirname ?? '.', '..', 'src', f), 'utf-8');
 
@@ -19,13 +19,38 @@ describe('answering tools', () => {
 		}
 	});
 
-	it('merges the skills\' tools with cancel_task and the screen actions', () => {
-		const set = answeringToolNames(['read_room', 'focus_window']);
-		for (const n of ['read_room', 'focus_window', 'cancel_task', 'switch_app', 'type_text', 'scroll']) assert.ok(set.has(n), n);
+	it('is the skills\' answering tools and cancel_task; a screen action, looking, status and work leave the turn to the check', () => {
+		assert.deepEqual([...answeringToolNames(['read_room'])], ['read_room', 'cancel_task']);
+	});
+});
+
+describe('actions on this computer', () => {
+	it('pass the tool\'s own word on, so a miss never reads as done', () => {
+		assert.equal(actionOutcome({ status: 'switched', app: 'Slack' }), 'switched');
+		assert.equal(actionOutcome({ status: 'not_found' }), 'not_found');
+		assert.equal(actionOutcome({ status: 'failed', error: 'no  such\napp' }), 'failed: no such app');
+		for (const odd of [undefined, null, 'ok', {}, { status: 3 }]) assert.equal(actionOutcome(odd), 'finished, result unknown');
+		assert.ok(actionOutcome({ error: 'x'.repeat(900) }).length < 180);
 	});
 
-	it('leaves looking, status and work to the turn check', () => {
-		const set = answeringToolNames([]);
-		for (const n of ['describe_screen', 'capture_screen', 'get_task_status', 'get_core_status', 'work']) assert.ok(!set.has(n), n);
+	it('are reported when they start; the result and a throw reach the caller unchanged, and other tools are not touched', async () => {
+		const seen: Array<[string, string, Promise<string>]> = [];
+		const boom = new Error('no permission');
+		const tools = [
+			{ name: 'switch_app', execute: async (a: { app: string }) => ({ status: 'switched', app: a.app }) },
+			{ name: 'scroll', execute: async () => { throw boom; } },
+			{ name: 'work', execute: async () => ({ status: 'pending' }) },
+		];
+		const [app, scroll, work] = reportActions(tools as never, new Set(['switch_app', 'scroll']), (...a) => { seen.push(a); }) as typeof tools;
+		assert.equal(work, tools[2]);
+		assert.deepEqual(await app.execute({ app: 'Slack' }), { status: 'switched', app: 'Slack' });
+		await assert.rejects(scroll.execute({} as never), boom);
+		assert.deepEqual(await Promise.all(seen.map(async ([n, a, o]) => [n, a, await o])), [['switch_app', '{"app":"Slack"}', 'switched'], ['scroll', '{}', 'failed: no permission']]);
+	});
+
+	it('the voice agent wires the screen actions and the skills\' actions to the session\'s relay agent', () => {
+		const agent = src('voice-agent.ts');
+		assert.match(agent, /new Set\(\[\.\.\.SCREEN_ACTION_TOOLS, \.\.\.personalVoiceSurface\.actionTools\]\)/);
+		assert.match(agent, /noteInlineAction = \(\.\.\.a\) => relayAgent\.noteInlineAction\(\.\.\.a\);/);
 	});
 });

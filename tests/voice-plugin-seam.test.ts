@@ -111,15 +111,16 @@ describe('collectVoiceSurface', () => {
 
 	it('no hooks: nothing is added', () => {
 		const merged = collectVoiceSurface([]);
-		assert.deepEqual([merged.tools, merged.promptRules, merged.contextLines(), merged.answeringTools, merged.turnCheckRules], [[], [], [], [], []]);
+		assert.deepEqual([merged.tools, merged.promptRules, merged.contextLines(), merged.answeringTools, merged.actionTools, merged.turnCheckRules], [[], [], [], [], [], []]);
 	});
 
 	it('collects the tools that fetch the answer themselves', () => {
 		const merged = collectVoiceSurface([
-			() => ({ answeringTools: ['read_room', ''] }),
+			() => ({ answeringTools: ['read_room', ''], actionTools: ['focus_window', ''] }),
 			() => ({ tools: [] }),
 		]);
 		assert.deepEqual(merged.answeringTools, ['read_room']);
+		assert.deepEqual(merged.actionTools, ['focus_window']);
 	});
 
 	it('collects the rules a skill gives the turn check', () => {

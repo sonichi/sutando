@@ -64,6 +64,6 @@ export const tools: ToolDefinition[] = [];
 /** The desk voice session only, and only on a Mac. */
 export function voiceSurface(): VoiceSurfaceContribution {
 	const offered = isMacOS() ? [makeFolderTool, focusWindowTool] : [];
-	// Each one does the request itself, so the relay's turn check does not also send it to the core.
-	return { tools: offered, answeringTools: offered.map(t => t.name) };
+	// Each one reports what it did, so the relay's turn check sends the core only what is left of the request.
+	return { tools: offered, actionTools: offered.map(t => t.name) };
 }
