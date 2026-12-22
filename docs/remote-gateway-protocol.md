@@ -186,6 +186,10 @@ system event.
 An onboarding trigger may carry an `"onboarding"` object (`run_id`, and `step` on a
 `onboarding.step` task); it is passed as one compact JSON `onboarding:` header above the
 body only when `run_id` is a non-empty string, else dropped whole.
+An `agent_setup.linked` trigger may carry an `"agent_setup"` object (`agent_id`, `vendor`,
+`room_id`, `question_id`: the agent that was linked and the setup question it answers); it is
+passed the same way, as one compact JSON `agent_setup:` header above the body, only when
+`agent_id` is a non-empty string, else dropped whole.
 
 **`replaces_event_id` (an edited message).** When a sender edits a message whose
 task this agent already took, the broker serves the edit as a second task: its
