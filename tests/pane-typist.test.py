@@ -11,9 +11,11 @@ isolate_os_environ()
 
 import os
 import shutil
+import pty
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import unittest.mock
@@ -33,10 +35,11 @@ HAVE_TMUX = shutil.which(TMUX) is not None
 
 class Allowed(unittest.TestCase):
     def test_only_one_run_of_printable_text(self):
-        for good in ("a", "héllo 世界", "-l", ";", "x" * pt.MAX_TEXT, "👍"):
+        for good in ("a", "héllo 世界", "-l", ";", "x" * pt.MAX_TEXT, "👍", "👩\u200d💻", "می\u200cخواهم"):
             self.assertTrue(pt.allowed_text(good), good)
         for bad in ("", "x" * (pt.MAX_TEXT + 1), "a\rb", "a\n", "\x1b[A", "\x03", "\x7f", "\x9b", " ",
-                    " ", "\ud800", None, 7, b"a", ["a"]):
+                    " ", "\ud800", None, 7, b"a", ["a"],
+                    "a\u202eb", "a\u200bb", "\ufeff", "\u2066", "\u00ad", "\U000e0041"):
             self.assertFalse(pt.allowed_text(bad), repr(bad))
 
     def test_the_keys_that_end_or_suspend_a_program_are_not_offered(self):
@@ -54,7 +57,13 @@ class Typing(unittest.TestCase):
         self.session = ts.TerminalSession(self.sock, "agent", tmux=TMUX)
         # Raw and unechoed, so the file holds the exact bytes a program in the pane would read.
         self.program = f"stty raw -echo; echo up; exec cat > {self.typed}"
-        self.assertEqual(self.session.start(["sh", "-c", self.program], cols=90, rows=20), "started")
+        self.run_in_pane(self.program)
+
+    def run_in_pane(self, program):
+        self.tmux("kill-server")
+        self.wait(lambda: self.session.status() is False)
+        self.typed.unlink(missing_ok=True)
+        self.assertEqual(self.session.start(["sh", "-c", program], cols=90, rows=20), "started")
         self.settle()
 
     def settle(self):
@@ -199,6 +208,166 @@ class Typing(unittest.TestCase):
                 self.assertFalse(self.session.typist().take())
             self.assertEqual(self.lease(), "")
         self.taken()
+
+    def test_control_never_lands_between_an_automated_line_and_its_enter(self):
+        # Echoing and line by line, with Codex's prompt: that sender pauses before its Enter.
+        self.run_in_pane(f"echo up; printf '› '; exec cat > {self.typed}")
+        codes = []
+        sender = threading.Thread(target=lambda: codes.append(self.session.send_line("AUTOMATED", runtime="codex")))
+        sender.start()
+        self.wait(lambda: "AUTOMATED" in self.tmux("capture-pane", "-p", "-t", "=agent:"))
+        typist = self.taken()
+        self.assertTrue(typist.text("person"))
+        self.assertTrue(typist.key("Enter"))
+        sender.join(30)
+        self.assertEqual(codes, [0])
+        self.arrives(b"AUTOMATED\nperson\n")
+
+    def test_taking_is_refused_when_an_automated_line_stays_open(self):
+        with pane_keys.line_lock_path(self.sock, "agent").open("ab") as line:
+            self.assertTrue(pane_keys.wait_line(line.fileno(), 0))
+            with unittest.mock.patch.object(pt, "TAKE_S", 0.2):
+                self.assertFalse(self.session.typist().take())
+            self.assertEqual(self.lease(), "")
+        self.taken()
+
+    def test_typed_text_is_in_no_log_argument_or_buffer(self):
+        master, slave = pty.openpty()
+        viewer = subprocess.Popen([TMUX, "-S", self.sock, "attach", "-r", "-t", "=agent"], stdin=slave, stdout=slave,
+                                  stderr=slave, env={**os.environ, "TERM": "xterm"})
+        os.close(slave)
+        self.addCleanup(os.close, master)
+        self.addCleanup(viewer.wait)
+        self.addCleanup(viewer.kill)
+        self.wait(lambda: self.tmux("list-clients"))
+        argvs = []
+
+        def runner(argv, **kw):
+            argvs.append(argv)
+            return subprocess.run(argv, **kw)
+        self.session._runner = runner
+        typist = self.taken()
+        self.assertTrue(typist.text("ZQ-SECRET"))
+        self.arrives(b"ZQ-SECRET")
+        logged = self.tmux("show-messages", "-t", self.tmux("list-clients", "-F", "#{client_name}"))
+        self.assertIn("paste-buffer", logged, "the log is there to read")
+        self.assertNotIn("ZQ-SECRET", logged + repr(argvs))
+        self.assertEqual(self.tmux("list-buffers"), "")
+
+    def test_withheld_text_is_not_left_in_a_buffer(self):
+        typist = self.taken()
+        self.tmux("set-option", "-pu", "-t", "=agent:", pane_keys.TYPIST_OPTION)
+        self.assertFalse(typist.text("ZQ-SECRET"))
+        self.assertEqual((self.tmux("list-buffers"), self.typed.read_bytes()), ("", b""))
+
+    def test_text_is_not_marked_as_a_paste(self):
+        self.run_in_pane(f"printf '\\033[?2004h'; {self.program}")
+        self.assertTrue(self.taken().text("plain"))
+        self.arrives(b"plain")
+
+    def test_nothing_is_typed_once_the_clock_on_the_wall_passed_the_lease(self):
+        # As after a sleep: the holder's own monotonic clock did not move.
+        typist = self.taken()
+        typist._lease = f"{typist._token}:{int(time.time()) - 1}"
+        self.tmux("set-option", "-p", "-t", "=agent:", pane_keys.TYPIST_OPTION, typist._lease)
+        self.assertEqual(self.automated("-l", "AUTO").returncode, 0)
+        self.assertFalse(typist.text("person"))
+        self.assertFalse(typist.renew())
+        self.arrives(b"AUTO")
+
+    def test_a_program_a_wrapper_shell_starts_next_is_not_typed_into(self):
+        first = Path(self.dir, "first")
+        self.run_in_pane(f"stty raw -echo; echo up; sh -c 'echo $$ > {first}; exec cat'; exec cat > {self.typed}"
+                         .replace("echo up;", f"touch {self.typed}; echo up;"))
+        self.wait(lambda: first.exists() and first.read_text().strip())
+        typist = self.taken()
+        self.assertTrue(typist.key("Left"), "while the first runs")
+        os.kill(int(first.read_text()), 15)
+        self.wait(lambda: not pt._alive(int(first.read_text())))
+        self.assertFalse(typist.text("rm -rf x"))
+        self.assertFalse(typist.renew())
+        time.sleep(0.2)
+        self.assertEqual(self.typed.read_bytes(), b"")
+
+    def test_programs_reads_through_shells_only(self):
+        def ps(*rows):
+            return lambda *a, **k: subprocess.CompletedProcess(a, 0, "\n".join(rows) + "\n")
+        wrapper, inner = "10 1 10 10 /bin/sh", "11 10 10 10 claude"
+        self.assertEqual(pt.programs(10, "/dev/ttys1", run=ps(wrapper, inner, "12 11 10 10 node")), [11])
+        self.assertEqual(pt.programs(10, "ttys1", run=ps("10 1 10 11 -zsh", "11 10 11 11 vim", "12 10 12 11 bg")), [11])
+        self.assertEqual(pt.programs(10, "ttys1", run=ps("10 1 10 10 -zsh")), [10], "a shell at its prompt")
+        self.assertEqual(pt.programs(10, "ttys1", run=ps("10 1 10 10 claude", "11 10 10 10 sh")), [10])
+        for unread in (ps(), ps("junk")):
+            self.assertEqual(pt.programs(10, "ttys1", run=unread), [])
+        self.assertTrue(pt._alive(1), "another user's process is alive, not gone")
+
+    def test_control_ends_when_the_session_shows_another_pane(self):
+        for look_away in (("new-window", "-t", "=agent:", "exec cat"), ("split-window", "-t", "=agent:", "exec cat")):
+            typist = self.taken()
+            pane = typist._pane
+            self.tmux(*look_away)
+            self.assertFalse(typist.text("unseen"), look_away)
+            self.assertFalse(typist.renew())
+            typist.release()
+            self.assertEqual(self.tmux("show-options", "-pqv", "-t", pane, pane_keys.TYPIST_OPTION), "")
+            self.tmux("kill-pane", "-t", "=agent:")
+        self.assertEqual(self.typed.read_bytes(), b"")
+
+    def test_synchronized_panes_are_not_typed_into(self):
+        typist = self.taken()
+        self.tmux("set-option", "-w", "-t", "=agent:", "synchronize-panes", "on")
+        self.assertFalse(typist.key("Enter"))
+        typist.release()
+        self.assertFalse(self.session.typist().take())
+        self.assertEqual((self.lease(), self.typed.read_bytes()), ("", b""))
+
+    def test_a_respawned_pane_is_given_back_at_once(self):
+        typist = self.taken()
+        self.tmux("respawn-pane", "-k", "-t", "=agent:", self.program)
+        self.settle()
+        typist.release()
+        self.assertEqual(self.automated("-l", "robot").returncode, 0)
+        self.arrives(b"robot")
+
+    def test_a_fenced_action_that_types_waits_and_one_that_ends_the_session_does_not(self):
+        typist = self.taken()
+        self.assertTrue(typist.text("draft "))
+
+        def fenced(action):
+            return subprocess.run(pane_keys.fence_argv(self.sock, typist._pane, "1", action, tmux=TMUX),
+                                  capture_output=True, timeout=30).returncode
+        self.assertEqual(fenced(f"copy-mode -q -t {typist._pane} ; send-keys -t {typist._pane} /exit Enter"),
+                         pane_keys.BUSY)
+        self.arrives(b"draft ")
+        self.assertEqual(fenced("kill-session -t =agent"), 0)
+        self.assertIs(self.session.status(), False)
+
+    def test_a_lease_rewritten_for_ever_stops_automated_sends_for_one_turn_only(self):
+        def forge(who):
+            self.tmux("set-option", "-p", "-t", "=agent:", pane_keys.TYPIST_OPTION, f"{who * 32}:{int(time.time()) + 60}")
+        forge("a")
+        self.assertEqual(self.automated("-l", "one").returncode, pane_keys.BUSY)
+        [since] = pane_keys.guard_path(self.sock).glob("typist-since-*")
+        since.write_text(str(time.time() - pane_keys.TYPIST_TURN_S - 1))
+        forge("b")
+        self.assertEqual(self.automated("-l", "two").returncode, 0)
+        self.taken()
+        self.assertEqual(self.automated("-l", "three").returncode, pane_keys.BUSY, "a person's own turn counts afresh")
+        self.arrives(b"two")
+
+    def test_a_persons_turn_ends_before_automated_sends_stop_waiting_for_it(self):
+        typist = self.taken()
+        typist._turn_ends = time.monotonic()
+        self.assertFalse(typist.renew())
+
+    def test_a_tmux_that_does_not_say_who_is_typing_gets_no_keys(self):
+        log, fake = Path(self.dir, "log"), Path(self.dir, "tmux")
+        fake.write_text(f'#!/bin/sh\necho "$*" >> {log}\ncase "$*" in *display-message*) exec sleep 20;; esac\n')
+        fake.chmod(0o755)
+        r = subprocess.run(pane_keys.argv(os.path.join(self.dir, "x"), "=agent:", "Enter", tmux=str(fake)),
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual((r.returncode, "nothing sent" in r.stderr), (124, True), r.stderr)
+        self.assertNotIn("send-keys", log.read_text())
 
     def test_a_session_that_is_gone_is_not_taken(self):
         self.tmux("kill-server")

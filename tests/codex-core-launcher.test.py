@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Hermetic integration tests for the persistent Codex core launcher."""
+import fcntl
 import json
 import os
 import shutil
@@ -116,6 +117,7 @@ class CodexCoreLauncherTests(unittest.TestCase):
             "src/tmux-pane-keys.sh",
             "src/tmux_pane_keys.py",
             "src/bounded-wait.sh",
+            "src/line-lock.sh",
             "src/agent/codex/cli/codex-observer.mjs",
             "src/agent/start-cli.sh",
             "src/agent/restart-guard.sh",
@@ -1528,6 +1530,33 @@ exit 0
         self.assertNotIn("Related prior workstream context", calls)
         self.assertIn("/tasks/task-123.txt", calls)
         self.assertIn("send-keys -t =sutando-core:0 C-m", calls)
+
+    def test_the_line_is_owned_from_its_first_byte_to_its_enter(self):
+        # A person takes the keyboard under this lock, so their Enter can never submit this prompt.
+        socket, keys = str(Path(self.tmp.name) / "test.sock"), str(self.root / "src/tmux_pane_keys.py")
+        lock = subprocess.check_output([sys.executable, keys, "line-lock-path", socket, "sutando-core"], text=True).strip()
+        env = dict(os.environ, PATH=f"{self.bin}:/usr/bin:/bin", TMUX_LOG=str(self.log), LOCK=lock, PY=sys.executable,
+                   SUTANDO_TMUX_SOCKET=socket, SUTANDO_TMUX_SESSION="sutando-core", SUTANDO_NOTIFIER_LINE_WAIT="0.2")
+        self._write_exe("tmux", '''#!/bin/bash
+for _a in "$@"; do [ "$_a" = capture-pane ] && { printf '\\xe2\\x80\\xba \\n\\xe2\\x86\\x90 for agents\\n'; exit 0; }; done
+case "$*" in *send-keys*) "$PY" -c 'import fcntl, sys
+f = open(sys.argv[1], "a")
+try: fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB); print("free")
+except BlockingIOError: print("owned")' "$LOCK" >> "$TMUX_LOG";; esac
+exit 0
+''')
+        argv = ["/bin/bash", str(self.root / "src/agent/codex/cli/task-notifier.sh"), "--event", "task-123.txt"]
+        result = subprocess.run(argv, env=env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        sends = self._tmux_calls().split()
+        self.assertGreaterEqual(len(sends), 2)
+        self.assertEqual(set(sends), {"owned"})
+        with open(lock, "ab") as line:
+            fcntl.flock(line, fcntl.LOCK_EX | fcntl.LOCK_NB)      # given back once delivered
+            result = subprocess.run(argv, env=env, capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("a person is taking it; not typing task-123.txt", result.stderr)
+        self.assertEqual(self._tmux_calls().split(), sends)
 
     def test_notifier_leaves_copy_mode_and_logs_before_each_submit(self):
         env = dict(os.environ, PATH=f"{self.bin}:/usr/bin:/bin", TMUX_LOG=str(self.log),

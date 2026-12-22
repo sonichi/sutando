@@ -666,7 +666,8 @@ class Launcher:
 
     def stop_session(self, rec: dict, why: str) -> str:
         """/exit through the fence, CLAUDE_GRACE_S for the consumer to be gone, kill-session through
-        the fence, the server's own exit; every refusal is one line and the session stays."""
+        the fence, the server's own exit; every refusal is one line and the session stays. While a person
+        types there /exit is left out: it would send their draft, and a stop does not wait for them."""
         gen, title = rec.get("generation"), rec.get("title_token") or ""
         if not gen:
             return "nothing to stop"
@@ -675,9 +676,13 @@ class Launcher:
         # A viewer's scroll can leave the pane in copy mode, where /exit would be swallowed: leave it first.
         pane = tmux_pane_keys.tmux_quote(gen["pane_id"])
         rc = self.fenced(gen, title, "copy-mode -q -t %s ; send-keys -t %s /exit Enter" % (pane, pane))
-        if rc != 0:
+        person = rc == tmux_pane_keys.BUSY and tmux_pane_keys.person_typing(
+            self.tm.sock, ["--tmux", str(self.tm.tmux), "-t", gen["pane_id"]])
+        if person:
+            self.log("a person is typing in pane %s: ending the session without /exit" % gen["pane_id"])
+        elif rc != 0:
             return self.unsent(gen, title, rc, "/exit") or self.stopped(started)
-        deadline = time.monotonic() + CLAUDE_GRACE_S
+        deadline = time.monotonic() + (0 if person else CLAUDE_GRACE_S)
         consumer = task_io.holder_consumer(self.root)
         while consumer and consumer.get("live") is not False and time.monotonic() < deadline:
             self.sleep(0.5)

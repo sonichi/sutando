@@ -3,6 +3,7 @@ pending ticket record, revocation, uncertainty fence and explicit recovery.
 Stdlib only; vendored byte-identical into ag2-sparrow beside its shell script."""
 from pathlib import Path
 import contextlib
+import hashlib
 import json
 import os
 import re
@@ -203,6 +204,23 @@ def lock_mutex(fd):
     return _lock_fd(fd)
 
 
+def line_lock_path(socket, session):
+    """One lock per session, beside the socket: held from the first byte of an automated line until its
+    Enter, and while a person takes the keyboard (pane_typist), so neither starts inside the other."""
+    name = str(session).lstrip("=")
+    return Path("%s.line-%s.lock" % (socket, hashlib.sha1(name.encode()).hexdigest()[:12]))
+
+
+def wait_line(fd, wait_s=None):
+    """Take the lock on an open line lock file: True once held, False after `wait_s` (None waits)."""
+    give_up = None if wait_s is None else time.monotonic() + wait_s
+    while _lock_fd(fd) == BUSY:
+        if give_up is not None and time.monotonic() >= give_up:
+            return False
+        time.sleep(0.05)
+    return True
+
+
 def acquire_guard(socket, fd):
     rc = _lock_fd(fd)
     if rc:
@@ -302,33 +320,83 @@ def hold_gate(hold=None):
 
 # A pane option, `<token>:<expiry epoch>`: a person is typing there (pane_typist), so automated keys wait.
 TYPIST_OPTION = "@sutando_typist"
-TYPIST_RE = re.compile(r"^[0-9a-f]{32}:(\d{1,12})$")
+TYPIST_RE = re.compile(r"^(%\d+) [0-9a-f]{32}:(\d{1,12})$")
 TYPIST_MAX_S = 120
+# A person's turn is never longer, so a pane that stays leased past it is not held by a person.
+TYPIST_TURN_S = 1800
 
 
 def _value_after(args, flag, default=""):
     return args[args.index(flag) + 1] if flag in args[:-1] else default
 
 
-def person_typing(socket, args, now=None):
-    """True while a person holds the pane this send is for. Unreadable, malformed, expired or implausibly
-    far ahead is False: a stale lease must never stop automated sends for good."""
+def _typist(socket, args, now=None):
+    """(pane id, a live lease is on it) for the pane this send is for; None when tmux did not answer in time.
+    Malformed, expired or implausibly far ahead is no lease: a stale one must never stop automated sends for good."""
     head = args[:args.index("--")] if "--" in args else args
     try:
-        r = subprocess.run([_value_after(head, "--tmux", "tmux"), "-S", str(socket), "display-message", "-p",
-                            "-t", _value_after(head, "-t"), "#{%s}" % TYPIST_OPTION],
+        r = subprocess.run([_value_after(head, "--tmux", "tmux"), "-u", "-S", str(socket), "display-message", "-p",
+                            "-t", _value_after(head, "-t"), "#{pane_id} #{%s}" % TYPIST_OPTION],
                            capture_output=True, text=True, timeout=2)
+    except subprocess.TimeoutExpired:
+        return None
     except (OSError, subprocess.SubprocessError):
-        return False
-    lease = TYPIST_RE.match((r.stdout or "").strip()) if r.returncode == 0 else None
-    left = int(lease.group(1)) - (time.time() if now is None else now) if lease else 0
-    return 0 < left <= TYPIST_MAX_S
+        return "", False
+    shown = (r.stdout or "").strip() if r.returncode == 0 else ""
+    lease = TYPIST_RE.match(shown)
+    left = int(lease.group(2)) - (time.time() if now is None else now) if lease else 0
+    return shown.partition(" ")[0], 0 < left <= TYPIST_MAX_S
+
+
+def person_typing(socket, args, now=None):
+    """True while a person holds the pane this send is for."""
+    return (_typist(socket, args, now) or ("", False))[1]
+
+
+def _held_since(socket, pane):
+    return guard_path(socket) / ("typist-since-" + pane.lstrip("%"))
+
+
+def typist_taken(socket, pane):
+    """A person took the pane: automated sends count their wait for it afresh. Call it with the mutex held."""
+    _held_since(socket, pane).unlink(missing_ok=True)
+
+
+def _wait_for_person(socket, args):
+    """0 when automated keys may go now, else the exit code of a send that typed nothing."""
+    seen = _typist(socket, args)
+    if seen is None:
+        print("tmux-pane-keys: tmux did not say whether a person is typing; nothing sent", file=sys.stderr)
+        return 124
+    pane, held = seen
+    if not pane:
+        return 0
+    since = _held_since(socket, pane)
+    if not held:
+        since.unlink(missing_ok=True)
+        return 0
+    try:
+        waited = time.time() - float(since.read_text())
+    except (OSError, ValueError):
+        waited = -1
+    if waited < 0:
+        since.write_text(str(time.time()))
+    elif waited > TYPIST_TURN_S:
+        print("tmux-pane-keys: this pane stayed leased for longer than a person's turn; sending", file=sys.stderr)
+        return 0
+    print("tmux-pane-keys: a person is typing in this pane; nothing sent", file=sys.stderr)
+    return BUSY
 
 
 def _sends_keys(args):
     """False for `--fence PREDICATE ACTION`: an action is its caller's, not a key into the pane."""
     head = args[:args.index("--")] if "--" in args else args
     return "--fence" not in head
+
+
+def _types(args):
+    """True when the send may put anything into the pane's program, a fenced action included."""
+    return _sends_keys(args) or action_needs_guard(args[args.index("--fence") + 2])
 
 
 def run_guarded(socket, args):
@@ -357,9 +425,9 @@ def _run_guarded(socket, args):
         signal.signal(signal.SIGTERM, interrupted)
         signal.signal(signal.SIGINT, interrupted)
         try:
-            if _sends_keys(list(args)) and person_typing(socket, list(args)):
-                print("tmux-pane-keys: a person is typing in this pane; nothing sent", file=sys.stderr)
-                return BUSY
+            rc = _wait_for_person(socket, list(args)) if _types(list(args)) else 0
+            if rc:
+                return rc
             begin_guard(socket, work / "ticket")
             with (work / "stdout").open("wb") as out, (work / "stderr").open("wb") as err:
                 result = subprocess.run(["bash", str(SCRIPT), "--guarded", str(work), *args],
@@ -390,6 +458,11 @@ def _main():
     try:
         if action == "run":
             rc = run_guarded(socket, args)
+        elif action == "line-lock-path":
+            print(line_lock_path(socket, *args))
+            return 0
+        elif action == "line-lock":     # <fd> <seconds>, on the caller's own open file
+            return 0 if wait_line(int(args[0]), float(args[1])) else BUSY
         elif action == "recover":
             replace_unreadable_guard(socket)
             with prepare_guard(socket).open("ab") as stream:

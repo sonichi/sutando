@@ -15,21 +15,31 @@ attaches a read-only tmux client and sends what it draws.
   relay is ever written to a terminal.
 - **Typing is one person's turn at a time.** With it on, the agent's owner can take the keyboard from a
   view. They can send printable text and named keys (Enter, Escape, Tab, arrows, Ctrl with a letter
-  except D and Z). Line breaks, other control characters and tmux's own shortcuts are refused. The
-  newest view to take the keyboard has it.
-- **Automated typing waits meanwhile.** Every automated send to that pane reports "busy" until the turn
-  ends. The turn ends when the person gives it back, closes the view or loses the connection, after 5
-  minutes without a key, or within 10 seconds of the setting being turned off. If this worker dies, the
-  turn lapses within 30 seconds.
+  except D and Z). Line breaks, other control characters, invisible formatting characters and tmux's own
+  shortcuts are refused. The newest view to take the keyboard has it.
+- **Automated typing waits meanwhile.** Every guarded automated send to that pane reports "busy" until the
+  turn ends. A turn never starts inside an automated line: it waits up to 5 seconds for that line's Enter,
+  then is refused.
+- **What ends a turn.** The person gives it back, closes the view or loses the connection; 5 minutes pass
+  without a key, or 30 minutes in all; the setting is turned off (within 10 seconds); the session shows
+  another pane, or its panes are synchronized; the program they took control of ends. If this worker dies
+  or the computer sleeps, the turn lapses 30 seconds after it was last renewed.
+- **Stopping the agent does not wait.** A stop from the launcher ends the session at once and leaves out
+  the usual `/exit`, so an unsent draft is dropped, never submitted.
+- **"The program" is the pane's own process, or what its wrapper shell runs.** That inner program is
+  checked just before each key, not in the same step as the key, so one key can still land in the moment
+  it ends. Control taken at a shell prompt covers whatever that shell runs next. A program that opens
+  another inside itself, such as an editor, receives keys as at the terminal.
 - **Typing is as strong as sitting at the terminal.** Whoever owns the agent's account can run anything
-  the program in that session can run. What they type passes through the relay's servers like the screen
-  does, so keep passwords out of it.
+  the program in that session can run. What they type passes through the relay like the screen does, and
+  the relay can read it, so keep passwords out of it.
 - **Only the sessions you name.** `TERMINAL_VIEW_SESSIONS` maps a tmux session to the credential of
   the agent it belongs to. The relay shows that session to that agent's owner and nobody else.
 - **It never changes the window's size.** The client takes the window's own size and follows it.
 - **At most 4 views per session.**
-- **The screen is sent as it is.** A terminal can show private content, and it passes through the
-  relay's servers unencrypted beyond TLS on each hop. Name only sessions you accept that for.
+- **The screen is sent as it is.** A terminal can show private content. It is encrypted between each
+  device and the relay, but not end to end: the relay can read it, and so can anyone who can read traffic
+  inside the relay's own network. Name only sessions you accept that for.
 
 ## Turning it on
 
