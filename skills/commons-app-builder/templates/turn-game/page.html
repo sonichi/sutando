@@ -316,7 +316,8 @@
     let snap = null;
     try { snap = await db.read(id); } catch (e) { return null; }
     if (!snap) return null;
-    snapshot = snap;
+    // Removed while this was in flight: it stays removed, so the old rows are not redrawn.
+    if (snapshot) snapshot = snap;
     return snap.rows.find((row) => !before.has(row.id) && same(row)) || false;
   }
 })();

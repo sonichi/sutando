@@ -494,7 +494,8 @@
     let snap = null;
     try { snap = await db.read(dbId); } catch (e) { return null; }
     if (!snap) return null;
-    if (dbId === id) snapshot = snap; else reviews = snap;
+    // Removed while this was in flight: it stays removed, so the old rows are not redrawn.
+    if (dbId === id) { if (snapshot) snapshot = snap; } else if (reviews) reviews = snap;
     let unresolved = false;
     for (const row of snap.rows) {
       if (before.has(row.id) || !same(row)) continue;
