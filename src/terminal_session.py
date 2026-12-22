@@ -13,6 +13,7 @@ Dependency-light: stdlib plus `tmux_probe`.
 from __future__ import annotations
 
 import os
+import secrets
 import subprocess
 import time
 from pathlib import Path
@@ -43,10 +44,21 @@ class TerminalSession:
             raise ValueError(f"not a session name: {name!r}")
         self.socket, self.name = str(socket), name
         self._tmux, self._runner = tmux, runner
+        self._running: tuple[str, str] = ("", "")
+
+    def pinned(self, session_id: str, created: str) -> "TerminalSession":
+        """This session as it runs now: a later one that takes the same name is not it."""
+        one = TerminalSession(self.socket, self.name, tmux=self._tmux, runner=self._runner)
+        one._running = (session_id, created)
+        return one
+
+    @property
+    def key(self) -> tuple:
+        return (self.socket, self.name, *self._running)
 
     @property
     def target(self) -> str:
-        return "=" + self.name
+        return self._running[0] or "=" + self.name
 
     @property
     def pane_target(self) -> str:
@@ -127,6 +139,19 @@ class TerminalSession:
         except ValueError:
             return None
 
+    def keeps_clients(self, timeout: float = 10) -> bool:
+        """True when a client of this session ends with it, rather than being moved to another session."""
+        r = self._run("show-options", "-Av", "-t", self.target, "detach-on-destroy", timeout=timeout)
+        return r is not None and r.returncode == 0 and r.stdout.strip() == "on"
+
+    def shown_by(self, pid: int, timeout: float = 10) -> bool:
+        """Whether the client with this pid shows this very session; True when tmux did not answer."""
+        r = self._run("list-clients", "-F", "#{client_pid} #{session_id} #{session_created}", timeout=timeout)
+        if r is None or r.returncode != 0:
+            return True
+        mine = [line.split()[1:] for line in r.stdout.splitlines() if line.split()[:1] == [str(pid)]]
+        return not mine or mine == [list(self._running)]
+
     def attach_argv(self, *, read_only: bool = False) -> list[str]:
         """The command that shows this session in a terminal. Bare `tmux` unless one was given."""
         return [self._tmux or "tmux", "-S", self.socket, "attach-session", "-t", self.target,
@@ -142,3 +167,27 @@ class TerminalSession:
         while (seen := self.status(timeout)) is None and time.monotonic() < give_up:
             time.sleep(0.05)
         return STOPPED if seen is False else UNKNOWN
+
+
+def live(sessions: Sequence[TerminalSession], timeout: float = 5) -> "Optional[dict[str, TerminalSession]]":
+    """{name: that session, pinned} for those of one server that run now; None when it could not be seen."""
+    if not sessions:
+        return {}
+    r = sessions[0]._run("list-sessions", "-F", "#{session_id} #{session_created} #{session_name}", timeout=timeout)
+    if r is None or r.returncode != 0:
+        return {} if r is not None and tmux_probe.classify(r.returncode, r.stderr) is False else None
+    rows = {name: (ident, created) for ident, created, name in
+            (line.split(" ", 2) for line in r.stdout.splitlines() if line.count(" ") >= 2)}
+    return {s.name: s.pinned(*rows[s.name]) for s in sessions if s.name in rows}
+
+
+def screens(sessions: Sequence[TerminalSession], timeout: float = 5) -> Optional[list[str]]:
+    """The styled screen of each, read in one command; None when any could not be read."""
+    if not sessions:
+        return []
+    mark = secrets.token_hex(16)
+    args = [a for s in sessions for a in ("capture-pane", "-e", "-p", "-t", s.pane_target, ";",
+                                          "display-message", "-p", mark, ";")]
+    r = sessions[0]._run(*args[:-1], timeout=timeout)
+    shown = r.stdout.split(mark + "\n") if r is not None and r.returncode == 0 else []
+    return shown[:-1] if len(shown) == len(sessions) + 1 else None

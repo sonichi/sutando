@@ -39,6 +39,9 @@ def load(name, path):
 
 
 tv = load("terminal_view_under_test", WORKER)
+import terminals as listing  # noqa: E402 - on the path the worker sets
+import tmux_pane_keys as pane_keys  # noqa: E402
+
 TMUX = tv.tmux_probe.tmux_binary()
 HAVE_TMUX = shutil.which(TMUX) is not None
 A, B = "a" * 32, "b" * 32
@@ -52,8 +55,8 @@ class Relay:
         self.output, self.changed = {}, asyncio.Condition()
         self.sends = 0
 
-    def ask(self, kind, view=A):
-        self.asked.put_nowait(json.dumps({"type": kind, "view": view}))
+    def ask(self, kind, view=A, **more):
+        self.asked.put_nowait(json.dumps({"type": kind, "view": view, **more}))
 
     def hang_up(self):
         self.asked.put_nowait(None)
@@ -82,7 +85,7 @@ class Relay:
             await asyncio.wait_for(self.changed.wait_for(fn), 30)
 
     def kinds(self, view=A):
-        return [f["type"] for f in self.frames if f["view"] == view]
+        return [f["type"] for f in self.frames if f.get("view") == view]
 
 
 @unittest.skipUnless(HAVE_TMUX, "tmux is not installed")
@@ -96,7 +99,7 @@ class Views(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.session.start(["sh", "-c", "echo hello-view; exec cat"], cols=90, rows=20),
                          "started")
         self.relay = Relay()
-        self.serving = asyncio.create_task(tv.answer(self.relay, self.session))
+        self.serving = asyncio.create_task(tv.answer(self.relay, tv.Terminals([(self.session, None)])))
         self.addAsyncCleanup(self.stop)
 
     def tmux(self, *args):
@@ -259,7 +262,7 @@ class Views(unittest.IsolatedAsyncioTestCase):
             await asyncio.Event().wait()
 
         with unittest.mock.patch.object(tv, "CREDENTIAL_S", 0.05), contextlib.redirect_stderr(io.StringIO()) as out:
-            held = asyncio.create_task(tv.keep(self.session, path, connect=connect, sleep=sleep))
+            held = asyncio.create_task(tv.keep(tv.Terminals([(self.session, None)]), path, connect=connect, sleep=sleep))
             try:
                 relay.ask("open")
                 await relay.until(lambda: relay.output.get(A))
@@ -502,11 +505,12 @@ class TypingViews(unittest.IsolatedAsyncioTestCase):
         await self.told(A, ("on", None))
         self.relay.hang_up()
         await asyncio.wait_for(self.serving, 30)
-        task = tv.LOOKS[self.session]
+        [key] = [k for k in tv.LOOKS if k[:2] == self.session.key[:2]]
+        task = tv.LOOKS[key]
         self.assertFalse(task.done())
-        await tv.stop_looking(self.session)
+        await tv.stop_looking(key)
         self.assertTrue(task.cancelled())
-        self.assertNotIn(self.session, tv.LOOKS)
+        self.assertNotIn(key, tv.LOOKS)
 
     async def test_looking_is_slower_after_a_minute_and_ends_with_the_mark(self):
         waits, now = [], [0.0]
@@ -566,6 +570,177 @@ class TypingViews(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("a-secret", out.getvalue())
 
 
+@unittest.skipUnless(HAVE_TMUX, "tmux is not installed")
+class Several(unittest.IsolatedAsyncioTestCase):
+    """Two terminals on one connection."""
+
+    tmux, stop = Views.tmux, Views.stop
+    type, states, told = TypingViews.type, TypingViews.states, TypingViews.told
+
+    async def asyncSetUp(self):
+        self.dir = tempfile.mkdtemp(prefix="tv-", dir="/tmp")
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
+        self.sock = os.path.join(self.dir, "s")
+        self.addCleanup(self.tmux, "kill-server")
+        for name, value in (("typing_allowed", lambda: True), ("LIST_S", 0.2), ("SIZE_S", 0.2)):
+            patch = unittest.mock.patch.object(tv, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.first, self.second = (tv.TerminalSession(self.sock, n, tmux=TMUX) for n in ("secret-one", "secret-two"))
+        for session, says in ((self.first, "in-one"), (self.second, "in-two")):
+            self.run_one(session, says)
+        self.terminals = tv.Terminals([(self.first, "Main"), (self.second, "Helper"),
+                                       (tv.TerminalSession(self.sock, "not-yet", tmux=TMUX), "Later")])
+        self.relay = Relay()
+        self.serving = asyncio.create_task(tv.answer(self.relay, self.terminals))
+        self.addAsyncCleanup(self.stop)
+        await self.relay.until(lambda: self.lists())
+
+    def run_one(self, session, says):
+        self.assertEqual(session.start(["sh", "-c", f"echo {says}; exec cat"], cols=90, rows=20), "started")
+
+    def lists(self):
+        return [f["list"] for f in self.relay.frames if f["type"] == "terminals"]
+
+    def ids(self):
+        return {t["name"]: t["id"] for t in self.lists()[-1]}
+
+    async def test_the_list_names_what_runs_now_by_random_ids(self):
+        self.assertEqual([(t["name"], t["state"], "line" in t) for t in self.lists()[0]],
+                         [("Main", "idle", False), ("Helper", "idle", False)])
+        ids = self.ids()
+        self.assertRegex(ids["Main"], r"^t-[0-9a-f]{16}$")
+        self.assertNotIn("secret", json.dumps(self.relay.frames))
+        self.run_one(tv.TerminalSession(self.sock, "not-yet", tmux=TMUX), "late")
+        await self.relay.until(lambda: "Later" in self.ids())
+        self.assertEqual({n: self.ids()[n] for n in ids}, ids, "the others keep theirs")
+
+    async def test_a_session_that_ends_leaves_the_list_and_never_gives_its_id_to_the_next(self):
+        old = self.ids()["Helper"]
+        self.relay.ask("open", A, terminal=old)
+        await self.relay.until(lambda: b"in-two" in self.relay.output.get(A, b""))
+        self.second.stop()
+        await self.relay.until(lambda: "exit" in self.relay.kinds() and "Helper" not in self.ids())
+        self.run_one(self.second, "another-one")
+        await self.relay.until(lambda: "Helper" in self.ids())
+        self.assertNotEqual(self.ids()["Helper"], old)
+        self.relay.ask("open", B, terminal=old)
+        await self.relay.until(lambda: "exit" in self.relay.kinds(B))
+        self.assertEqual((self.relay.kinds(B), self.relay.output.get(B)), (["exit"], None))
+
+    async def test_a_view_shows_the_terminal_it_asked_for_and_says_which(self):
+        ids = self.ids()
+        self.relay.ask("open", A)
+        self.relay.ask("open", B, terminal=ids["Helper"])
+        await self.relay.until(lambda: self.relay.output.get(A) and self.relay.output.get(B))
+        self.assertIn(b"in-one", self.relay.output[A])
+        self.assertIn(b"in-two", self.relay.output[B])
+        ready = {f["view"]: f for f in self.relay.frames if f["type"] == "ready"}
+        self.assertEqual((ready[A]["terminal"], ready[B]["terminal"]), (ids["Main"], ids["Helper"]))
+
+    async def test_an_id_that_is_not_in_the_list_opens_nothing(self):
+        for n, asked in enumerate(("t-0000000000000000", "secret-two", "=secret-two", "$1", "", 7, None, ["x"], {"a": 1})):
+            view = f"{n:032x}"
+            self.relay.ask("open", view, terminal=asked)
+            await self.relay.until(lambda: "exit" in self.relay.kinds(view))
+            self.assertEqual((self.relay.kinds(view), self.relay.output.get(view)), (["exit"], None), asked)
+
+    async def test_a_turn_in_one_terminal_leaves_the_other_alone(self):
+        ids = self.ids()
+        self.relay.ask("open", A, terminal=ids["Main"])
+        self.relay.ask("open", B, terminal=ids["Helper"])
+        await self.relay.until(lambda: self.relay.output.get(A) and self.relay.output.get(B))
+        self.type("take")
+        await self.told(A, ("on", None))
+        self.assertEqual(self.send("secret-one"), pane_keys.BUSY)
+        self.assertEqual(self.send("secret-two"), 0, "an automated line still goes there")
+        self.type("take", view=B)
+        await self.told(B, ("on", None))
+        self.type("text", "for-one")
+        self.type("text", "for-two", view=B)
+        await self.relay.until(lambda: b"for-one" in self.relay.output[A] and b"for-two" in self.relay.output[B])
+        self.assertNotIn("for-two", self.first.read())
+        self.assertNotIn("for-one", self.second.read())
+        self.type("release")
+        await self.told(A, ("on", None), ("off", "released"))
+        self.assertEqual(self.states(B), [("on", None)])
+        self.assertEqual(self.send("secret-one"), pane_keys.BUSY, "text left unsent in it still holds")
+
+    def send(self, name):
+        return subprocess.run(pane_keys.argv(self.sock, f"={name}:", "-l", "robot", tmux=TMUX),
+                              capture_output=True, timeout=30).returncode
+
+    async def test_a_view_is_not_moved_to_another_session(self):
+        self.relay.ask("open", A, terminal=self.ids()["Main"])
+        await self.relay.until(lambda: self.relay.output.get(A))
+        self.tmux("switch-client", "-c", self.tmux("list-clients", "-F", "#{client_name}"), "-t", "=secret-two")
+        await self.relay.until(lambda: "exit" in self.relay.kinds())
+        self.tmux("set-option", "-g", "detach-on-destroy", "off")  # tmux would move the client when its session ends
+        self.relay.ask("open", B, terminal=self.ids()["Main"])
+        await self.relay.until(lambda: "exit" in self.relay.kinds(B))
+        self.assertIsNone(self.relay.output.get(B))
+
+    async def test_a_server_that_does_not_answer_keeps_the_ids(self):
+        ids = self.ids()
+        with unittest.mock.patch.object(listing, "live", return_value=None):
+            self.assertIsNone(self.terminals.list())
+            self.assertIsNone(self.terminals.open(ids["Main"]))
+        self.assertEqual(self.terminals.open(ids["Main"])[1], ids["Main"])
+
+    async def test_nothing_is_listed_while_nothing_runs_and_a_failure_is_not_the_views(self):
+        self.tmux("kill-server")
+        await asyncio.sleep(0.3)
+        self.assertEqual(self.terminals.list(), [])
+        relay = Relay()
+        with contextlib.redirect_stderr(io.StringIO()) as out, \
+                unittest.mock.patch.object(self.terminals, "list", side_effect=RuntimeError("a-secret")):
+            told = asyncio.create_task(tv.tell_list(relay, self.terminals))
+            await asyncio.sleep(0.3)
+            told.cancel()
+        self.assertEqual(relay.frames, [])
+        self.assertIn("RuntimeError", out.getvalue())
+        self.assertNotIn("a-secret", out.getvalue())
+
+
+class Saying(unittest.TestCase):
+    """What the list says about a screen."""
+
+    RULE = "─" * 30
+
+    def claude(self, *above, box="❯ ", below="  ⏵⏵ bypass permissions on (shift+tab to cycle)"):
+        return "\n".join([*above, self.RULE, box, self.RULE, below])
+
+    def test_a_state_only_when_it_is_certain(self):
+        ask = " ❯ 1. Yes\n   2. No\n\n Esc to cancel · Tab to amend"
+        for want, screen in (
+                (("idle", ""), self.claude()), (("idle", ""), self.claude(box="❯ half typed")),
+                (("working", ""), self.claude("✻ Thinking… (12s · ↓ 1.2k tokens · esc to interrupt)")),
+                (("needs", "Waiting for a choice"), "● Bash(rm -rf /secret/path)\n\n Do you want to proceed?\n" + ask),
+                (("idle", ""), "$ ls\nsecret"), (("idle", ""), ""),
+                (("idle", ""), "Press Enter to continue"), (("idle", ""), " Something new?\n Enter to confirm")):
+            self.assertEqual(listing.doing(screen), want, screen)
+
+    def test_the_line_is_one_of_our_own_phrases(self):
+        for phrase in listing.NEEDS.values():
+            self.assertEqual(phrase, tv.clean(phrase, 80))
+
+    def test_a_name_is_cleaned(self):
+        for text, want in (("  A\tb \n c ", "A b c"), ("a\u202eb\u200d\u2066c\x1b[31m", "abc[31m"), ("a\u00a0\u3000b", "a b"),
+                           ("\u3164\u2800\u034f", ""), ("x" * 50, "x" * 40), ("Zoë 世界", "Zoë 世界"), ("y" * 39 + " z", "y" * 39)):
+            self.assertEqual(tv.clean(text), want)
+            self.assertTrue(tv.clean(text).isprintable())
+
+    def test_an_unchanged_screen_is_read_once(self):
+        one = tv.TerminalSession("/s", "one")
+        shown = tv.Terminals([(one, "One")])
+        with unittest.mock.patch.object(listing, "live", return_value={"one": one.pinned("$1", "9")}), \
+                unittest.mock.patch.object(listing, "screens", side_effect=[["a"], ["a"], ["b"], None]), \
+                unittest.mock.patch.object(listing, "doing", return_value=("needs", "x")) as doing:
+            said = [shown.list()[0] for _ in range(4)]
+        self.assertEqual(doing.call_count, 2)
+        self.assertEqual([(t["state"], t.get("line")) for t in said], [("needs", "x")] * 3 + [("idle", None)])
+
+
 class Files(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp(prefix="tv-")
@@ -601,11 +776,21 @@ class Files(unittest.TestCase):
 
     def test_configured_sessions(self):
         named = json.dumps({"agent": "/t"})
-        self.assertEqual(self.settings(TERMINAL_VIEW_SESSIONS=named), {("/s", "agent"): "/t"})
+        self.assertEqual(self.settings(TERMINAL_VIEW_SESSIONS=named), {("/s", "/t"): (("agent", None),)})
         self.assertEqual(self.settings(TERMINAL_VIEW_SESSIONS=named, TERMINAL_VIEW_ENABLED="0"), {})
 
+    def test_sessions_that_share_a_token_file_are_one_connections_terminals(self):
+        named = {"one": {"token": "/t", "name": " Main\u200b "}, "alone": "/u", "two": {"token": "/t"}, "three": "/t",
+                 "named": {"token": "/v", "name": "Just me"}}
+        self.assertEqual(self.settings(TERMINAL_VIEW_SESSIONS=json.dumps(named)), {
+            ("/s", "/t"): (("one", "Main"), ("two", "Terminal 2"), ("three", "Terminal 3")),
+            ("/s", "/u"): (("alone", None),), ("/s", "/v"): (("named", "Just me"),)})
+        many = json.dumps({f"s{n}": {"token": "/t", "name": "x"} for n in range(20)})
+        self.assertEqual(len(self.settings(TERMINAL_VIEW_SESSIONS=many)[("/s", "/t")]), listing.MAX_TERMINALS)
+
     def test_unusable_settings_show_nothing(self):
-        for named in ("", "{", "[]", '{"agent": "relative"}', '{"agent": 1}', '{"agent:0": "/t"}'):
+        for named in ("", "{", "[]", '{"agent": "relative"}', '{"agent": 1}', '{"agent": {"name": "x"}}', '{"agent": {"token": "/t", "name": 1}}',
+                      '{"agent:0": "/t"}'):
             self.assertEqual(self.settings(TERMINAL_VIEW_SESSIONS=named), {}, named)
 
 
@@ -633,23 +818,23 @@ class Retrying(unittest.IsolatedAsyncioTestCase):
             if len(waits) == 3:
                 raise asyncio.CancelledError
 
-        session = tv.TerminalSession("/s", "agent")
+        terminals = tv.Terminals([(tv.TerminalSession("/s", "agent"), None)])
         with unittest.mock.patch.object(tv, "credential", lambda path: ("wss://x", "s3cret")), \
                 contextlib.redirect_stderr(out), self.assertRaises(asyncio.CancelledError):
-            await tv.keep(session, "/t", connect=connect, sleep=sleep)
+            await tv.keep(terminals, "/t", connect=connect, sleep=sleep)
         self.assertEqual(out.getvalue(), "terminal-view: agent: not connected (OSError)\n")
 
     async def test_connections_follow_the_settings(self):
-        one, two = ("/s", "one"), ("/s", "two")
-        passes = [{one: "/a", two: "/b"}, {one: "/a", two: "/b"}, {one: "/c"}, {}]
+        one, two = (("one", None),), (("two", "Two"), ("three", "Three"))
+        passes = [{("/s", "/a"): one, ("/s", "/b"): two}] * 2 + [{("/s", "/c"): one}, {}]
         live, seen = set(), []
 
-        async def hold(session, token_file):
-            live.add((session.name, token_file))
+        async def hold(terminals, token_file):
+            live.add((terminals.label, token_file))
             try:
                 await asyncio.Event().wait()
             finally:
-                live.remove((session.name, token_file))
+                live.remove((terminals.label, token_file))
 
         async def sleep(seconds):
             await asyncio.sleep(0)
@@ -659,7 +844,7 @@ class Retrying(unittest.IsolatedAsyncioTestCase):
 
         with self.assertRaises(asyncio.CancelledError):
             await tv.serve(wanted=lambda: passes.pop(0), hold=hold, sleep=sleep)
-        both = {("one", "/a"), ("two", "/b")}
+        both = {("one", "/a"), ("two, three", "/b")}
         self.assertEqual(seen, [both, both, {("one", "/c")}, set()])
 
 
