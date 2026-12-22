@@ -359,6 +359,17 @@ resolve_claude_credential_proxy() {
   fi
 }
 
+# 0 when nobody but this user or root can swap anything on real path $1: every folder up to / is theirs,
+# and is closed to group and others or sticky.
+dir_chain_is_private() {
+  local d="$1"
+  while :; do
+    [ -n "$(find "$d" -prune -type d \( -user "$(id -u)" -o -user 0 \) \( -perm -1000 -o ! -perm -020 ! -perm -002 \) 2>/dev/null)" ] || return 1
+    [ "$d" = / ] && return 0
+    d="$(dirname "$d")"
+  done
+}
+
 # Appends --plugin-dir for plugin folder $1 to SURFACE_ARGS, or returns 1 with one line on stderr.
 # Claude Code can refuse to start on a plugin path with a space, so such a folder goes in through a link.
 add_plugin_dir() {
@@ -373,17 +384,18 @@ add_plugin_dir() {
     [ -n "$base" ] && [ "${dir#"$base"/}" != "$dir" ] || continue
     case "${dir#"$base"/}" in *[[:space:]]*) ;; *) target="$base"; rest="/${dir#"$base"/}"; break ;; esac
   done
-  link="$root/$(printf '%s' "$target" | cksum | tr ' ' '-')"
-  # The link decides which code Claude runs: only in a real folder this user owns, closed to others.
-  if [ -d "$dir" ] && [[ "$root" != *[[:space:]]* ]] && mkdir -p "$root" 2>/dev/null \
-     && [ ! -L "$root" ] && [ -O "$root" ] && chmod 700 "$root" 2>/dev/null; then
+  # The link decides which code Claude runs, so it lives only where nobody else can change it.
+  if [ -d "$dir" ] && (umask 077; mkdir -p "$root") 2>/dev/null && [ ! -L "$root" ] && [ -O "$root" ] \
+     && chmod 700 "$root" 2>/dev/null && root="$(cd "$root" && pwd -P)" \
+     && [[ "$root" != *[[:space:]]* ]] && dir_chain_is_private "$root"; then
+    link="$root/$(printf '%s' "$target" | cksum | tr ' ' '-')"
     [ "$(readlink "$link" 2>/dev/null)" = "$target" ] || ln -sfn "$target" "$link" 2>/dev/null || true
     if [ "$(readlink "$link" 2>/dev/null)" = "$target" ]; then
       SURFACE_ARGS+=(--plugin-dir "$link$rest")
       return 0
     fi
   fi
-  echo "  ⚠ plugin not loaded: no path without spaces could be made for $dir" >&2
+  echo "  ⚠ plugin not loaded: no private path without spaces could be made for $dir" >&2
   return 1
 }
 

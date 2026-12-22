@@ -53,6 +53,18 @@ rm -rf "$LINKS"; ln -s "$TMP/plain" "$LINKS"; add "$REPO/$MOD"
 [ "$rc" = 1 ] && [ -z "$got" ]; check $? "a link folder that is itself a link is refused" "$got"
 rm "$LINKS"
 
+chmod 777 "$HOME/.cache"; add "$REPO/$MOD"
+[ "$rc" = 1 ] && [ -z "$got" ]; check $? "a parent folder others can write to is refused" "$got"
+chmod 770 "$HOME/.cache"; add "$REPO/$MOD"
+[ "$rc" = 1 ] && [ -z "$got" ]; check $? "so is one the group can write to" "$got"
+chmod 700 "$HOME/.cache"
+
+mv "$HOME/.cache" "$TMP/cache-elsewhere"; ln -s "$TMP/cache-elsewhere" "$HOME/.cache"; add "$REPO/$MOD"
+[ "$rc" = 0 ] && [ "${got#"$TMP/cache-elsewhere/"}" != "$got" ]; check $? "a redirected parent is used by its real path" "$got"
+chmod 777 "$TMP/cache-elsewhere"; add "$REPO/$MOD"
+[ "$rc" = 1 ] && [ -z "$got" ]; check $? "and refused when others can write to it" "$got"
+chmod 700 "$TMP/cache-elsewhere"; rm "$HOME/.cache"; mv "$TMP/cache-elsewhere" "$HOME/.cache"
+
 HOME="$TMP/a home"; add "$REPO/$MOD"; HOME="$TMP/home"
 [ "$rc" = 1 ] && [ -z "$got" ] && grep -q "plugin not loaded" "$TMP/err"
 check $? "a home folder with a space: no plugin, one line says so" "$got"
