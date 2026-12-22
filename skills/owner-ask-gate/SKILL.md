@@ -1,6 +1,6 @@
 ---
 name: owner-ask-gate
-description: "Result gate: a result for the owner's DM must carry one `owner-ask:` line (none, card <id>, link, none-possible <reason>), so the owner is asked by a card or one link, never to type, forward or switch apps. Runs inside result_publish.py; nothing to invoke."
+description: "Result gate, off until OWNER_ASK_GATE=on: a result for the owner's DM must carry one `owner-ask:` line (none, card <id>, link, none-possible <reason>), so the owner is asked by a card or one link, never to type, forward or switch apps. Runs inside result_publish.py; nothing to invoke."
 user-invocable: false
 ---
 
@@ -18,9 +18,16 @@ Declarative. Whether a body asks the owner for manual work is a language judgmen
 model-judge helper for result gates, and prose matching is not an acceptable stand-in. So the gate
 reads no prose: the author declares the answer on one line, and the gate checks the line exists.
 
+## Off by default
+
+The skill ships with every checkout, so the gate is off until a computer turns it on: set
+`OWNER_ASK_GATE=on` in the checkout's `.env` or the environment. While it is off nothing is refused,
+and a valid `owner-ask:` line is still removed from the delivered body, so agents can start writing it
+first. Turn it on once that computer's agents write the line.
+
 ## What is refused
 
-Exit 4, nothing published, when the task is the owner's (`access_tier` owner or absent, attested
+With the gate on: exit 4, nothing published, when the task is the owner's (`access_tier` owner or absent, attested
 header `channel_kind: dm`, not cron, card click or playbook), the body does not lead with a skip
 marker (`[no-send]`, `[REPLIED]`, `[deduped:]`), and it has not exactly one valid line:
 
@@ -41,7 +48,7 @@ published body, gated or not. Room replies to other people and agents are never 
 
 ## Config
 
-Manifest `config`: `OWNER_ASK_GATE` (`on`; `off` disables) and `OWNER_ASK_ACCEPTED` (the accepted
+Manifest `config`: `OWNER_ASK_GATE` (`off`; `on` enables; environment or `.env` wins) and `OWNER_ASK_ACCEPTED` (the accepted
 kinds). Install with `bash skills/install.sh`; the engine finds the declaration on the next publish.
 
 ## Limits

@@ -8,7 +8,7 @@
   "result_gate": "scripts/owner_ask_gate.py",
   "result_gate_results": ["task", "proactive"],
   "config": {
-    "OWNER_ASK_GATE": "on",
+    "OWNER_ASK_GATE": "off",
     "OWNER_ASK_ACCEPTED": "none card link none-possible"
   },
   "provenance": {

@@ -70,6 +70,11 @@ def _config(key: str) -> str:
     return skill_config.config_value(key, manifest=MANIFEST)
 
 
+def _enabled() -> bool:
+    import skill_config  # noqa: PLC0415
+    return skill_config.enabled("OWNER_ASK_GATE", MANIFEST)
+
+
 def _skipped(text: str) -> bool:
     if text.lstrip().startswith("[deduped:"):
         return True
@@ -92,7 +97,7 @@ def check(path, text: str, workspace: Optional[Path] = None) -> Tuple[str, str]:
     path = Path(path)
     stripped = VALID.sub("", text)
     try:
-        if _config("OWNER_ASK_GATE").lower() in ("off", "0", "false", "no") or _skipped(text):
+        if not _enabled() or _skipped(text):
             return "", stripped
         if path.name.startswith("proactive-"):
             task_id = path.stem

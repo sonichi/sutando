@@ -9,6 +9,7 @@ Run: python3 tests/owner-ask-gate.test.py
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -40,6 +41,9 @@ class _Ws(unittest.TestCase):
         self.ws = Path(self._td.name)
         for d in ("tasks", "results", "state"):
             (self.ws / d).mkdir()
+        on = mock.patch.dict(os.environ, {"OWNER_ASK_GATE": "on"})  # the shipped default is off
+        on.start()
+        self.addCleanup(on.stop)
 
     def tearDown(self):
         self._td.cleanup()
@@ -114,7 +118,7 @@ class Gate(_Ws):
 
     def test_a_missing_task_file_or_a_disabled_gate_publishes(self):
         self.assertEqual(self.check(self.ws / "results" / "task-nofile.txt", "x\n"), ("", "x\n"))
-        with mock.patch.object(gate, "_config", side_effect=lambda k: "off" if k == "OWNER_ASK_GATE" else ""):
+        with mock.patch.dict(os.environ, {"OWNER_ASK_GATE": "off"}):
             self.assertEqual(self.check(self.task("task-13"), "x\nowner-ask: none\n"), ("", "x\n"))
 
     def test_a_kind_removed_from_the_accepted_list_is_refused(self):
@@ -161,8 +165,11 @@ class PublishThroughTheGate(_Ws):
             m["result_gate_results"] = scope
         (d / "manifest.json").write_text(json.dumps(m))
 
-    def publish(self, path, body, *flags):
+    def publish(self, path, body, *flags, switch="on"):
         env = isolated_child_env(SUTANDO_TEST_MODE="1", SUTANDO_WORKSPACE=str(self.ws))
+        env.pop("OWNER_ASK_GATE", None)
+        if switch:
+            env["OWNER_ASK_GATE"] = switch
         return subprocess.run([sys.executable, str(PUBLISH), str(path), *flags], input=body, text=True,
                               capture_output=True, env=env)
 
@@ -175,6 +182,19 @@ class PublishThroughTheGate(_Ws):
         proc = self.publish(path, "Done.\ncommitment: none\nowner-ask: none\n")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(path.read_text(), "Done.\n")
+
+    def test_after_an_upgrade_with_no_setting_changed_legacy_results_still_deliver(self):
+        self.assertIn("owner-ask-gate", [p.parent.parent.name for p in result_publish.proactive_result_gates()])
+        self.assertEqual(json.loads(gate.MANIFEST.read_text())["config"]["OWNER_ASK_GATE"], "off")
+        reply, update = self.task("task-40"), self.ws / "results" / "proactive-40.txt"
+        for path, body in ((reply, "Your report is ready.\ncommitment: none\n"), (update, "The build finished.\n")):
+            with self.subTest(path=path.name):
+                proc = self.publish(path, body, switch=None)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(path.read_text(), body.replace("commitment: none\n", ""))
+        early = self.ws / "results" / "proactive-41.txt"
+        self.assertEqual(self.publish(early, "Update.\nowner-ask: none\n", switch=None).returncode, 0)
+        self.assertEqual(early.read_text(), "Update.\n", "the line is removed before the gate is on")
 
     def test_another_declared_gate_is_not_run_on_a_proactive_result(self):
         self.declare("other-gate", "def check(path, text):\n    return 'never', text\n")
