@@ -673,8 +673,16 @@ if claude_named_tmux_session_exists; then
   # new-window returning an index proves tmux ACCEPTED the command, not that the
   # child lives; confirm before opening intake, same check as the fresh-start path.
   CLAUDE_LAUNCH_FAILURE=""
+  healed=""
   healed_pane="$(tmux -S "$TMUX_SOCKET" display-message -p -t "=$SESSION:$healed_idx" '#{pane_id}' 2>/dev/null)" || healed_pane=""
-  if [ -n "$healed_pane" ] && respawn_claude_pane "$healed_pane" && confirm_core "$healed_pane"; then
+  if [ -z "$healed_pane" ] || ! respawn_claude_pane "$healed_pane"; then
+    # The placeholder is all this window holds.
+    CLAUDE_LAUNCH_FAILURE="claude could not be started in it"
+    tmux -S "$TMUX_SOCKET" kill-window -t "=$SESSION:$healed_idx" 2>/dev/null || true
+  elif confirm_core "$healed_pane"; then
+    healed=1
+  fi
+  if [ -n "$healed" ]; then
     record_confirmed_core_runtime claude "$PY"
     clear_shutdown_sentinel
     CORE_WINDOW="$healed_idx"
@@ -683,7 +691,7 @@ if claude_named_tmux_session_exists; then
     echo "  ⚠ healed window did not come up${CLAUDE_LAUNCH_FAILURE:+ ($CLAUDE_LAUNCH_FAILURE)} — sentinel NOT cleared, no core is serving." >&2
     # A surviving sibling window keeps the session alive; a watcher would type into it.
     tmux -S "$TMUX_SOCKET" kill-session -t "=$WATCHER_SESSION" 2>/dev/null || true
-    [ -z "$CLAUDE_LAUNCH_FAILURE" ] || exit 1
+    exit 1
   fi
   if [ -t 1 ]; then
     echo "Attaching to healed $SESSION (Ctrl-b d to detach)..."

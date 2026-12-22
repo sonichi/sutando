@@ -135,6 +135,37 @@ class QuickExit(unittest.TestCase):
                 self.assertFalse(self.h.watcher()[0], "no notifier without a core")
                 self.assertEqual(self.h.tm("has-session", "-t", "=sutando-core").returncode, 0 if heal else 1)
 
+    def test_a_heal_that_cannot_start_claude_fails_and_leaves_no_window(self):
+        # tmux takes the new window but refuses to run claude in it: claude says nothing at all.
+        h = self.h = _h.Harness(claude_body=stub("never"))
+        self.addCleanup(h.close)
+        wrapper = h.td / "bin" / "tmux"
+        wrapper.write_text('#!/bin/bash\ncase " $* " in *" respawn-pane "*) exit 1 ;; esac\n'
+                           f'exec "{TMUX}" "$@"\n')
+        wrapper.chmod(0o755)
+        subprocess.run([TMUX, "-S", str(h.sock), "new-session", "-d", "-s", "sutando-core", "-n", "gateway",
+                        "sleep 120"], env=h.env, check=True)
+        run = h.launch(extra_env=ROUTE)
+        self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+        self.assertNotIn("Healed core window", run.stdout)
+        self.assertIn("claude could not be started", run.stderr)
+        self.assertEqual(h.tm("list-windows", "-t", "=sutando-core", "-F", "#{window_name}").stdout, "gateway\n")
+        self.assertFalse(h.watcher()[0], "no notifier without a core")
+
+    def test_only_a_short_message_without_secrets_is_logged(self):
+        token = "ghp_" + "a1B2" * 9
+        for says, want, never in (
+            (f'echo "refused with {token}"', "refused with [", token),
+            ('for n in 1 2 3 4 5 6 7 8; do echo "private chat line $n"; done', "left 8 lines on screen, not logged", "private chat"),
+        ):
+            with self.subTest(want=want):
+                h = self.h = _h.Harness(claude_body=f'[ "$1" = --version ] && exit 0\n{says}\nexit 1\n')
+                self.addCleanup(h.close)
+                run = h.launch(extra_env=ROUTE)
+                self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+                self.assertIn(f"core quit at start: {want}", run.stderr)
+                self.assertNotIn(never, run.stdout + run.stderr + self.log())
+
     def test_a_quick_exit_with_no_plugins_to_drop_is_not_retried(self):
         h = self.h = _h.Harness(claude_body=stub("always"))
         self.addCleanup(h.close)

@@ -567,16 +567,27 @@ respawn_claude_pane() {
     -e "CLAUDE_CONFIG_DIR=$CLAUDE_CONFIG_DIR" "${CLAUDE_CMD[@]}"
 }
 
-# 0 when pane $1's command has exited, with its status and last screen lines in CLAUDE_QUIT.
-# Only what claude printed is read, never its arguments or environment.
+# Reads a quit claude's screen on stdin, prints one line that is safe to log. A refusal is a few
+# lines; more may be a resumed conversation, so it is withheld, as is text the secret filter cannot check.
+claude_quit_text() {
+  local text count
+  text="$(sed -e 's/sk-ant-[A-Za-z0-9_-]*/[redacted]/g' -e 's/[[:space:]]*$//' | grep -v -e '^$' -e '^Pane is dead')"
+  [ -n "$text" ] || { printf 'no message '; return 0; }
+  count="$(printf '%s\n' "$text" | wc -l | tr -d ' ')"
+  [ "$count" -le 5 ] || { printf 'left %s lines on screen, not logged ' "$count"; return 0; }
+  printf '%s\n' "$text" | "${PY:-python3}" -c 'import sys
+sys.path.insert(0, sys.argv[1])
+from chat_secret_filter import filter_chat_secrets
+print(" ".join(filter_chat_secrets(sys.stdin.read()).text.split())[:500], end=" ")' "$REPO/src" 2>/dev/null \
+    || printf 'message not logged '
+}
+
+# 0 when pane $1's command has exited, with its status and what it said in CLAUDE_QUIT.
 claude_pane_quit() {
-  local state text
+  local state
   state="$(tmux -S "$TMUX_SOCKET" display-message -p -t "$1" '#{pane_dead} #{pane_dead_status}' 2>/dev/null)" || return 1
   case "$state" in "1 "*) ;; *) return 1 ;; esac
-  text="$(tmux -S "$TMUX_SOCKET" capture-pane -pJ -S -50 -t "$1" 2>/dev/null \
-    | sed -e 's/sk-ant-[A-Za-z0-9_-]*/[redacted]/g' -e 's/[[:space:]]*$//' | grep -v -e '^$' -e '^Pane is dead' \
-    | tail -3 | tr '\n' ' ' | cut -c1-500)" || text=""
-  CLAUDE_QUIT="${text:-no message }(exit ${state#1 })"
+  CLAUDE_QUIT="$(tmux -S "$TMUX_SOCKET" capture-pane -pJ -S -50 -t "$1" 2>/dev/null | claude_quit_text)(exit ${state#1 })"
 }
 
 # Returns 0 once claude has been up in pane $1 for ~5s, so one that starts, prints why it will not
