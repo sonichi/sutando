@@ -30,8 +30,13 @@ proxy is signed in to, not the one in its own `.claude.json`: its block carries 
 `identity`), and `.claude.json` is not read, since a plan or email shown there could name an account the session
 does not use. Whether it does is read only from where the variable is set, never its value: the bridge's own
 environment, the job's unit (its `env_keep` carries the variable into the session), and `env` in the session's
-settings.json. A unit that is there but cannot be read (broken, over UNIT_MAX, a binary plist) may be setting it,
-so it counts as the proxy; only a unit that does not exist counts as no proxy.
+settings.json. A unit that is there but cannot be read (broken, empty, over UNIT_MAX, a binary plist) may be setting
+it, so it counts as the proxy; only a unit that does not exist counts as no proxy. A launchd unit is read as a plist
+whatever its first line, a systemd unit as a unit file.
+
+A session on an API key is the same: ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN set in those places, or an
+`apiKeyHelper` in its settings.json, means the key's account, not the subscription in `.claude.json`, pays for it,
+so the block carries the model alone. Only whether each is set is looked at, never a key.
 """
 from __future__ import annotations
 
@@ -54,6 +59,9 @@ MAX_BYTES = 8192
 CONF = "claude-local.conf"                 # the job config's name (the claude-local Shape's)
 MODEL_RECORD = ("state", "model-switch.json")
 PROXY_VAR = "ANTHROPIC_BASE_URL"            # set: the credential proxy, not the session's own login, picks the account
+# Any of these set means the session's own login in `.claude.json` is not the account it runs on.
+ACCOUNT_VARS = (PROXY_VAR, "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")
+KEY_HELPER = "apiKeyHelper"                 # in settings.json: a command that hands Claude Code an API key
 UNIT_MAX = 64 * 1024
 TRANSCRIPT_TAIL = 512 * 1024               # the bytes of the transcript's end read for its last reply
 CONFIGS_MAX = 256
@@ -268,10 +276,11 @@ def job_unit(config: Path) -> Path:
 
 
 def unit_proxied(unit: Path) -> bool:
-    """Whether `unit` may run its job with ANTHROPIC_BASE_URL set (not empty). False only when the unit does not
-    exist or plainly does not set it; a unit that is there but cannot be read (unreadable, broken, longer than
-    UNIT_MAX, a binary plist) answers True, since it may set it. Only that answer leaves here: the unit's other
-    variables, and the variable's value, are never returned."""
+    """Whether `unit` may run its job with one of ACCOUNT_VARS set (not empty). False only when the unit does not
+    exist or plainly sets none; a unit that is there but cannot be read (unreadable, broken, empty, longer than
+    UNIT_MAX, a binary plist) answers True, since it may set one. A `.plist` is parsed as a plist whatever its first
+    line, anything else as a systemd unit. Only that answer leaves here: the unit's other variables, and the values,
+    are never returned."""
     try:
         with open(unit, "rb") as f:
             data = f.read(UNIT_MAX + 1)
@@ -283,24 +292,27 @@ def unit_proxied(unit: Path) -> bool:
         return True
     try:
         text = data.decode("utf-8")
-        if text.startswith("<?xml"):
-            env = plistlib.loads(data).get("EnvironmentVariables", {})
+        if unit.suffix == ".plist":
+            plist = plistlib.loads(data, fmt=plistlib.FMT_XML)
+            env = plist.get("EnvironmentVariables", {}) if isinstance(plist, dict) else None
             if not isinstance(env, dict):
                 return True
         else:
             env = cm.unit_environ(text)
     except Exception:  # noqa: BLE001 -- a unit that cannot be read may be setting it
         return True
-    return bool(env.get(PROXY_VAR))
+    return any(env.get(name) for name in ACCOUNT_VARS)
 
 
 def proxied(cfg: dict, in_unit: bool = False) -> bool:
-    """Whether the session's requests go through the credential proxy: ANTHROPIC_BASE_URL is set in this
-    process, in the job's unit (`in_unit`, from unit_proxied), or in `env` of its Claude home's settings.json.
-    Only whether it is set is looked at."""
+    """Whether the session runs on an account other than its own login: through the credential proxy or on an API
+    key. One of ACCOUNT_VARS set in this process, in the job's unit (`in_unit`, from unit_proxied) or in `env` of
+    its Claude home's settings.json, or an `apiKeyHelper` there. Only whether each is set is looked at."""
     settings = _json(claude_home(cfg) / "settings.json")
-    env = settings.get("env") if isinstance(settings, dict) else None
-    return in_unit or bool(os.environ.get(PROXY_VAR)) or (isinstance(env, dict) and bool(env.get(PROXY_VAR)))
+    settings = settings if isinstance(settings, dict) else {}
+    env = settings.get("env") if isinstance(settings.get("env"), dict) else {}
+    return (in_unit or bool(settings.get(KEY_HELPER))
+            or any(os.environ.get(name) or env.get(name) for name in ACCOUNT_VARS))
 
 
 # ---- the block --------------------------------------------------------------------------------

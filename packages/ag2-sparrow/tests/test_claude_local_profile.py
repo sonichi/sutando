@@ -539,20 +539,50 @@ class CredentialProxy(Base):
         unit.unlink()
         self.assertIs(clp.unit_proxied(unit), False, "only a unit that does not exist is no proxy")
         self.assertEqual(reader()["plan"]["name"], "Claude Max")
-        # A systemd unit is read the same way.
-        unit.write_text('[Service]\nEnvironment="PATH=/usr/bin"\nEnvironment="ANTHROPIC_BASE_URL=http://127.0.0.1:7070"\n')
-        self.assertIs(clp.unit_proxied(unit), True)
+        # A launchd unit is read as a plist whatever its first line: empty, or with no XML declaration, it cannot be.
+        unit.write_bytes(b"")
+        self.assertIs(clp.unit_proxied(unit), True, "an empty plist")
+        unit.write_text('<plist version="1.0"><dict><key>EnvironmentVariables</key><dict>'
+                        '<key>ANTHROPIC_BASE_URL</key><string>http://127.0.0.1:7070</string></dict></dict></plist>')
+        self.assertIs(clp.unit_proxied(unit), True, "a plist with no declaration that sets it")
+        unit.write_text('<plist version="1.0"><dict><key>EnvironmentVariables</key><dict>'
+                        '<key>PATH</key><string>/usr/bin</string></dict></dict></plist>')
+        self.assertIs(clp.unit_proxied(unit), False, "a plist with no declaration that plainly does not")
         unit.write_text('[Service]\nEnvironment="PATH=/usr/bin"\n')
-        self.assertIs(clp.unit_proxied(unit), False)
+        self.assertIs(clp.unit_proxied(unit), True, "a systemd text in a .plist is not read as one")
+        # A systemd unit is read as a unit file.
+        service = unit.with_suffix(".service")
+        service.write_text('[Service]\nEnvironment="PATH=/usr/bin"\nEnvironment="ANTHROPIC_BASE_URL=http://127.0.0.1:7070"\n')
+        self.assertIs(clp.unit_proxied(service), True)
+        service.write_text('[Service]\nEnvironment="PATH=/usr/bin"\n')
+        self.assertIs(clp.unit_proxied(service), False)
         # Longer than UNIT_MAX: what lies past it is not read, so it may set the variable there.
-        unit.write_text('[Service]\n' + '# padding\n' * (clp.UNIT_MAX // 10 + 1) + 'Environment="PATH=/usr/bin"\n')
-        self.assertIs(clp.unit_proxied(unit), True)
+        service.write_text('[Service]\n' + '# padding\n' * (clp.UNIT_MAX // 10 + 1) + 'Environment="PATH=/usr/bin"\n')
+        self.assertIs(clp.unit_proxied(service), True)
         # There, but this process may not open it.
         if os.geteuid() != 0:
-            unit.write_text('[Service]\n')
-            unit.chmod(0)
-            self.addCleanup(unit.chmod, 0o600)
-            self.assertIs(clp.unit_proxied(unit), True, "unreadable")
+            service.write_text('[Service]\n')
+            service.chmod(0)
+            self.addCleanup(service.chmod, 0o600)
+            self.assertIs(clp.unit_proxied(service), True, "unreadable")
+
+    def test_a_session_on_an_api_key_reports_the_model_alone(self):
+        # An apiKeyHelper in its settings: the key's account pays, not the subscription in .claude.json.
+        (self.claude_dir / "settings.json").write_text(json.dumps({"apiKeyHelper": "/usr/local/bin/give-key"}))
+        self.assert_model_only(clp.build(self.cfg))
+        (self.claude_dir / "settings.json").write_text(json.dumps({"apiKeyHelper": ""}))
+        self.assertEqual(clp.build(self.cfg)["plan"]["name"], "Claude Max", "an empty helper is none")
+        for name in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"):
+            (self.claude_dir / "settings.json").write_text(json.dumps({"env": {name: FAKE_SECRET}}))
+            block = clp.build(self.cfg)
+            self.assert_model_only(block)
+            self.assertNotIn(FAKE_SECRET, json.dumps(block))
+            (self.claude_dir / "settings.json").write_text("{}")
+            with mock.patch.dict(os.environ, {name: FAKE_SECRET}):
+                self.assert_model_only(clp.build(self.cfg))
+            unit = self.write_unit(**{name: FAKE_SECRET})
+            self.assertIs(clp.unit_proxied(unit), True, name)
+        self.assertEqual(clp.ACCOUNT_VARS, ("ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"))
 
     def test_settings_env_or_the_bridges_own_environment_also_mean_the_proxy(self):
         (self.claude_dir / "settings.json").write_text(json.dumps({"env": {"ANTHROPIC_BASE_URL": self.PROXY}}))
