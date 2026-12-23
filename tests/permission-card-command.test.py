@@ -180,6 +180,67 @@ class FullCommand(unittest.TestCase):
         self.assertGreater(left, 0)
 
 
+def made_up_key(prefix="sk-ant-api03-", n=80):
+    import random
+    rnd = random.Random(7)
+    return prefix + "".join(rnd.choice("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789") for _ in range(n))
+
+
+def leaks(text, key, width=6):
+    """A run of `width` characters of the key that appears in the text."""
+    return next((key[i:i + width] for i in range(len(key) - width + 1) if key[i:i + width] in text), None)
+
+
+def key_screen(rows, hidden=False):
+    return ("".join(f" │ {r}\n" for r in rows) + "╌" * 40 + "\n │ This shell -c script runs rm and could not be checked\n"
+            " Do you want to proceed?\n ❯ 1. Yes\n   2. No\n" + (" ↑ 3 more lines \n" if hidden else ""))
+
+
+class Secrets(unittest.TestCase):
+    redact = staticmethod(__import__("chat_redaction").redact_chat_body)
+
+    def test_a_key_wrapped_at_every_position_is_blotted_out_whole(self):
+        key = made_up_key()
+        self.assertEqual(len(key), 93)
+        for hidden in (False, True):
+            for k in range(1, len(key)):
+                with self.subTest(split=k, hidden=hidden):
+                    screen = key_screen(["echo start", "export K=" + key[:k], key[k:] + " && echo ok"], hidden)
+                    text = dialog_command.card_text(screen, redact=self.redact)
+                    self.assertIsNone(leaks(text, key), text)
+
+    def test_a_key_whose_start_is_hidden_is_blotted_out_by_its_shape(self):
+        key = made_up_key()
+        for cut in (14, 30, 55):
+            with self.subTest(cut=cut):
+                text = dialog_command.card_text(key_screen([key[cut:], "echo ok"], hidden=True), redact=self.redact)
+                self.assertIsNone(leaks(text, key), text)
+                self.assertIn("[REDACTED]", text)
+
+    def test_shortening_never_cuts_through_a_key(self):
+        key = made_up_key()
+        for pad in range(1000, 1500, 29):
+            with self.subTest(pad=pad):
+                line = "a" * pad + " K=" + key + " " + "b" * 3000
+                screen = key_screen(["echo " + line], hidden=False)
+                text = dialog_command.card_text(screen, redact=self.redact)
+                self.assertIsNone(leaks(text, key), text)
+        long_cmd = [f"echo step-{n}" for n in range(30)] + ["K=" + key] + [f"echo after-{n}" for n in range(30)]
+        text = dialog_command.card_text(second_case(), redact=self.redact, command=lambda: ["\n".join(long_cmd[:30] + long_cmd[31:] + ["cd work && for d in alpha beta; do\n  echo \"$d\" | tr a-z A-Z; done"])])
+        self.assertIsNotNone(text)
+
+    def test_a_key_in_a_full_command_from_a_record_is_blotted_out(self):
+        key = made_up_key()
+        full = "export K=" + key + "\n" + FULL_SECOND
+        text = dialog_command.card_text(second_case(), redact=self.redact, command=lambda: [(full, "record")])
+        self.assertIsNone(leaks(text, key), text)
+        self.assertIn("rm -rf ./build-cache", text)
+
+    def test_a_dialog_with_a_clean_command_is_not_marked(self):
+        text = dialog_command.card_text(key_screen(["echo start", "ls -la /tmp"]), redact=self.redact)
+        self.assertNotIn("[REDACTED", text)
+
+
 class Card(unittest.TestCase):
     def requirement(self, prompt, history=None):
         return tui_gate.requirement_for("blocked-human", "selection", prompt, "sess", "awaiting user", "fallback",
@@ -228,15 +289,15 @@ def write_transcript(path, calls):
     """A transcript with Bash calls (id, command, answered)."""
     import json
     path.parent.mkdir(parents=True, exist_ok=True)
-    rows = ["not json"]
+    rows = ["not json", json.dumps({"type": "assistant", "message": {"content": [
+        {"type": "tool_use", "id": "r", "name": "Read", "input": {"file_path": "x"}}, {"type": "tool_use", "id": "e", "name": "Bash", "input": {}}]}}),
+        json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "r", "content": "ok"}]}})]
     for tid, cmd, done in calls:
         rows.append(json.dumps({"type": "assistant", "message": {"content": [
             {"type": "text", "text": "x"}, {"type": "tool_use", "id": tid, "name": "Bash", "input": {"command": cmd}}]}}))
         if done:
             rows.append(json.dumps({"type": "user", "message": {"content": [
                 {"type": "tool_result", "tool_use_id": tid, "content": "ok"}]}}))
-    rows.append(json.dumps({"type": "assistant", "message": {"content": [
-        {"type": "tool_use", "id": "r", "name": "Read", "input": {"file_path": "x"}}, {"type": "tool_use", "id": "e", "name": "Bash", "input": {}}]}}))
     path.write_text("\n".join(rows) + "\n")
 
 
@@ -248,7 +309,7 @@ class Transcripts(unittest.TestCase):
 
     def test_the_pending_bash_call_of_a_subagent_is_found_from_either_path(self):
         write_transcript(self.main, [("a", "echo done", True)])
-        write_transcript(self.sub / "agent-1.jsonl", [("b", FULL_SECOND, False), ("c", "echo ok", True)])
+        write_transcript(self.sub / "agent-1.jsonl", [("c", "echo ok", True), ("b", FULL_SECOND, False)])
         for start in (self.main, self.sub / "agent-1.jsonl"):
             self.assertEqual(transcript_pending.pending_commands(str(start)), [FULL_SECOND])
 
@@ -257,20 +318,76 @@ class Transcripts(unittest.TestCase):
         self.assertEqual(transcript_pending.pending_commands(str(self.main)), ["make build"])
         self.assertEqual(transcript_pending.pending_commands(str(self.root / "none.jsonl")), [])
 
-    def test_only_the_one_pending_call_holding_the_visible_text_is_used(self):
-        write_transcript(self.sub / "agent-1.jsonl", [("b", FULL_SECOND, False), ("c", "rm -rf ./old", False)])
-        text = dialog_command.card_text(second_case(), redact=lambda t: t,
-                                        command=lambda: transcript_pending.pending_commands(str(self.main)))
+    def card(self, **kw):
+        return dialog_command.card_text(second_case(), redact=lambda t: t, **kw)
+
+    def records(self):
+        return lambda: [(c, "record") for c in transcript_pending.pending_commands(str(self.main))]
+
+    def test_only_the_one_pending_call_ending_with_the_visible_text_is_used(self):
+        write_transcript(self.sub / "agent-1.jsonl", [("b", FULL_SECOND, False)])
+        write_transcript(self.sub / "agent-2.jsonl", [("c", "rm -rf ./old", False)])
+        text = self.card(command=self.records())
         self.assertIn("rm -rf ./build-cache", text)
         self.assertNotIn("./old", text)
-        write_transcript(self.sub / "agent-2.jsonl", [("d", FULL_SECOND.replace("rm -rf ./build-cache", "rm -rf ./other"), False)])
-        text = dialog_command.card_text(second_case(), redact=lambda t: t,
-                                        command=lambda: transcript_pending.pending_commands(str(self.main)))
+        self.assertIn("taken from the session's record", text)
+        write_transcript(self.sub / "agent-3.jsonl", [("d", FULL_SECOND.replace("rm -rf ./build-cache", "rm -rf ./other"), False)])
+        text = self.card(command=self.records())
         self.assertNotIn("rm -rf", text)
         self.assertIn("may be missing", text)
 
+    def test_a_command_that_only_holds_the_visible_line_in_its_middle_is_not_the_one(self):
+        screen = (" │ echo finished 2>/dev/null\n" + "╌" * 40 + "\n │ This shell -c script runs rm and could not be checked\n"
+                  " Do you want to proceed?\n ❯ 1. Yes\n   2. No\n ↑ 5 more lines \n")
+        old = "ls /tmp\necho finished 2>/dev/null; echo all safe"
+        text = dialog_command.card_text(screen, redact=lambda t: t, command=lambda: [(old, "record")])
+        self.assertNotIn("ls /tmp", text)
+        self.assertIn("may be missing", text)
+        waiting = 'for d in a b; do\n  rm -rf "$HOME/$d"\ndone; echo finished 2>/dev/null'
+        text = dialog_command.card_text(screen, redact=lambda t: t, command=lambda: [(old, "record"), (waiting, "hook")])
+        self.assertIn('rm -rf "$HOME/$d"', text)
+        self.assertNotIn("record", text)
+
+    def test_a_very_short_visible_text_proves_nothing(self):
+        screen = second_case().replace(" │ cd work && for d in alpha beta; do\n │   echo \"$d\" | tr a-z A-Z; done\n", " │ done\n")
+        text = dialog_command.card_text(screen, redact=lambda t: t, command=lambda: ["rm -rf ./x; done"])
+        self.assertNotIn("rm -rf", text)
+
+    def test_an_answer_from_the_hook_has_no_record_warning_and_a_record_match_has(self):
+        self.assertNotIn("session's record", self.card(command=lambda: [FULL_SECOND]))
+        self.assertNotIn("session's record", self.card(command=lambda: [FULL_SECOND, (FULL_SECOND, "record")]))
+        self.assertIn("session's record", self.card(command=lambda: [(FULL_SECOND, "record")]))
+
+    def test_an_old_unanswered_call_from_a_killed_helper_is_not_waiting(self):
+        write_transcript(self.sub / "agent-1.jsonl", [("old", FULL_SECOND, False), ("later", "echo more", True)])
+        self.assertEqual(transcript_pending.pending_commands(str(self.main)), [])
+        self.assertNotIn("rm -rf", self.card(command=self.records()))
+
+    def test_a_call_started_before_a_finished_call_is_left_behind(self):
+        import json
+        path = self.sub / "agent-1.jsonl"
+        write_transcript(path, [("a", "echo first", False), ("b", FULL_SECOND, False)])
+        rows = path.read_text().splitlines()
+        rows.append(json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "a", "content": "ok"}]}}))
+        path.write_text("\n".join(rows) + "\n")
+        self.assertEqual(transcript_pending.pending_commands(str(self.main)), [])
+
+    def test_two_calls_waiting_in_one_message_are_not_guessed(self):
+        import json
+        path = self.sub / "agent-1.jsonl"
+        write_transcript(path, [])
+        row = {"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "id": "x", "name": "Bash", "input": {"command": "echo one"}},
+            {"type": "tool_use", "id": "y", "name": "Bash", "input": {"command": "echo two"}}]}}
+        path.write_text(path.read_text() + json.dumps(row) + "\n")
+        self.assertEqual(transcript_pending.pending_commands(str(self.main)), [])
+        row["message"]["content"][0]["id"] = "z"
+        done = {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "z", "content": "ok"}]}}
+        path.write_text(path.read_text() + json.dumps(done) + "\n")
+        self.assertEqual(transcript_pending.pending_commands(str(self.main)), [])
+
     def test_the_same_command_from_the_hook_and_a_transcript_counts_once(self):
-        text = dialog_command.card_text(second_case(), redact=lambda t: t, command=lambda: [FULL_SECOND, FULL_SECOND + "\n"])
+        text = dialog_command.card_text(second_case(), redact=lambda t: t, command=lambda: [FULL_SECOND, (FULL_SECOND + "\n", "record")])
         self.assertIn("rm -rf ./build-cache", text)
 
     def test_a_screen_with_no_candidates_keeps_the_screen_text(self):
@@ -343,7 +460,7 @@ class HookRecord(unittest.TestCase):
         self.event("PreToolUse", tool_input={"command": "ls"}, transcript_path=str(sess / "subagents" / "agent-a.jsonl"))
         with mock.patch.object(M.cli_wedge, "core_target", return_value="=s:0"), \
                 mock.patch.object(M.core_block_signal, "pane_identity", return_value=("sess", "%5", 77)):
-            self.assertEqual(M.hook_commands("/s", "sess", self.dir), [FULL_SECOND])
+            self.assertEqual(M.hook_commands("/s", "sess", self.dir), [(FULL_SECOND, "record")])
 
     def test_the_card_takes_the_command_through_escalate(self):
         mgr = HitlManager(HitlStore(pathlib.Path(tempfile.mkdtemp())))

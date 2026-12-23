@@ -1,8 +1,9 @@
-"""Bash calls a Claude Code session has started and not yet had answered, from its own transcripts.
+"""The Bash call a Claude Code session is waiting on, from its own transcripts.
 
-A permission dialog holds exactly such a call: a tool_use with no tool_result yet. The session's
-transcript and those of its subagents (`<session>/subagents/agent-*.jsonl`) hold it in full
-when the screen shows only part of it. Read-only; unreadable files are skipped.
+A permission dialog holds a tool_use with no tool_result yet. The session's transcript and those
+of its subagents (`<session>/subagents/agent-*.jsonl`) hold it in full when the screen shows only
+part of it. An unanswered call that a later turn or a later finished call has passed is a leftover
+(a killed helper), never the one waiting. Read-only; unreadable files are skipped.
 """
 from __future__ import annotations
 
@@ -38,7 +39,9 @@ def _blocks(entry: dict):
 
 
 def pending_in(path: Path) -> List[str]:
-    """Commands of the Bash calls in one transcript that have no result."""
+    """The Bash command this transcript is waiting on, or [] when it is not certain: the one
+    unanswered Bash call of the last assistant message, with no assistant message after it and no
+    result of any other call after it (a call that ended later means this one was left behind)."""
     try:
         size = path.stat().st_size
         with open(path, "rb") as fh:
@@ -46,26 +49,36 @@ def pending_in(path: Path) -> List[str]:
             lines = fh.read().decode("utf-8", "replace").splitlines()
     except OSError:
         return []
-    calls, answered = {}, set()
-    for line in lines:
+    calls, owner, answered, results, last_assistant = {}, {}, set(), [], -1
+    for n, line in enumerate(lines):
         try:
             entry = json.loads(line)
         except ValueError:
             continue
         if not isinstance(entry, dict):
             continue
+        if entry.get("type") == "assistant":
+            last_assistant = n
         for b in _blocks(entry):
-            if b.get("type") == "tool_use" and b.get("name") == "Bash" and b.get("id"):
-                command = (b.get("input") or {}).get("command")
+            if b.get("type") == "tool_use" and b.get("id"):
+                owner[b["id"]] = n
+                command = (b.get("input") or {}).get("command") if b.get("name") == "Bash" else None
                 if isinstance(command, str) and command.strip():
                     calls[b["id"]] = command
             elif b.get("type") == "tool_result" and b.get("tool_use_id"):
                 answered.add(b["tool_use_id"])
-    return [c for i, c in calls.items() if i not in answered]
+                results.append((n, b["tool_use_id"]))
+    open_calls = [i for i in calls if i not in answered and owner[i] == last_assistant]
+    if len(open_calls) != 1:
+        return []
+    started = owner[open_calls[0]]
+    if any(n > started and owner.get(tid, -1) != started for n, tid in results):
+        return []
+    return [calls[open_calls[0]]]
 
 
 def pending_commands(transcript: str) -> List[str]:
-    """Every unanswered Bash command in the session's transcript and its subagents'."""
+    """The waiting Bash command of each of the session's transcripts and its subagents'."""
     out: List[str] = []
     for path in session_files(transcript):
         out += pending_in(path)

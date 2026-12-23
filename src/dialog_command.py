@@ -140,39 +140,121 @@ def _squash(text: str) -> str:
     return "".join((text or "").split())
 
 
-def _the_one(candidates, visible: str) -> Optional[str]:
-    """The one distinct candidate command holding `visible` (whitespace ignored); None for none or several."""
-    if isinstance(candidates, str):
-        candidates = [candidates]
+MIN_VISIBLE = 12
+RECORD_NOTE = ("The full command is taken from the session's record, not from the screen: "
+               "compare it with the screen, which shows only its end.")
+_PLACEHOLDER = "[REDACTED]"
+_KEYLIKE = re.compile(r"[A-Za-z0-9_+=-]{24,}")
+
+
+def _the_one(candidates, visible: str):
+    """(command, from_record) for the one distinct candidate that ENDS with `visible` (whitespace
+    ignored); None for none, several, or too little visible text. A candidate is a command (the
+    CLI's own request for this dialog) or a (command, "record") pair (found in transcripts)."""
+    sv = _squash(visible)
+    if len(sv) < MIN_VISIBLE:
+        return None
     seen = {}
-    for c in candidates or []:
-        if isinstance(c, str) and _squash(visible) in _squash(c):
-            seen.setdefault(_squash(c), c)
-    return next(iter(seen.values())) if len(seen) == 1 else None
+    for c in candidates if isinstance(candidates, (list, tuple)) else [candidates]:
+        command, origin = (c, "hook") if isinstance(c, str) else (c[0], c[1]) if isinstance(c, tuple) and len(c) == 2 else (None, None)
+        if isinstance(command, str) and _squash(command).endswith(sv):
+            have = seen.setdefault(_squash(command), [command, set()])
+            have[1].add(origin)
+    if len(seen) != 1:
+        return None
+    command, origins = next(iter(seen.values()))
+    return command, "hook" not in origins
+
+
+def _marked(text: str, redacted: str):
+    """Index ranges of `text` the redaction changed (the shared start and end are skipped)."""
+    import difflib
+    lo = 0
+    while lo < min(len(text), len(redacted)) and text[lo] == redacted[lo]:
+        lo += 1
+    hi = 0
+    while hi < min(len(text), len(redacted)) - lo and text[-1 - hi] == redacted[-1 - hi]:
+        hi += 1
+    a, b = text[lo:len(text) - hi], redacted[lo:len(redacted) - hi]
+    sm = difflib.SequenceMatcher(None, a, b, autojunk=False)
+    return [(lo + i1, lo + i2) for tag, i1, i2, _, _ in sm.get_opcodes() if tag in ("replace", "delete")]
+
+
+def scrub_lines(lines: list, redact, screen: bool, hidden: bool) -> list:
+    """`lines` with secrets blotted out before any cutting. Lines read off the screen may be one
+    line wrapped, so a key split over two lines is found on the joined text as well as line by
+    line; with the start hidden a key's own prefix may be gone, so long key-like runs go too."""
+    flat = "\n".join(lines)
+    forms = [flat]
+    if screen:
+        forms.append("".join(lines))
+    mark = [False] * len("".join(lines))
+    starts, pos = [], 0
+    for ln in lines:
+        starts.append(pos)
+        pos += len(ln)
+    for form in forms:
+        where, j = {}, 0
+        for i, ch in enumerate(form):
+            if ch != "\n":
+                where[i] = j
+                j += 1
+        red = redact(form)
+        spans = _marked(form, red) if red != form else []
+        for i1, i2 in spans:
+            for k in range(i1, i2):
+                if k in where:
+                    mark[where[k]] = True
+        if screen and hidden:
+            for m in _KEYLIKE.finditer(form):
+                run = m.group(0)
+                if any(c.isdigit() for c in run) and any(c.isalpha() for c in run):
+                    for k in range(m.start(), m.end()):
+                        mark[where[k]] = True
+    out = []
+    for n, ln in enumerate(lines):
+        buf, run = [], False
+        for k, ch in enumerate(ln):
+            if mark[starts[n] + k]:
+                if not run:
+                    buf.append(_PLACEHOLDER)
+                run = True
+            else:
+                buf.append(ch)
+                run = False
+        out.append("".join(buf))
+    return out
 
 
 def card_text(screen: Optional[str], history=None, redact=None, command=None) -> Optional[str]:
     """The card body for a command dialog: the command in a code block, the reason, the question;
-    None when `screen` is no command dialog. When the dialog's top is cut, `command` (a callable
-    returning the CLI's candidate full commands) is used when exactly one holds the visible text, else `history` (a longer capture) if it shows the top. `redact` is applied to the
-    whole text; without one nothing is shown."""
+    None when `screen` is no command dialog. When the dialog's top is cut, the full command comes
+    from `command` (a callable returning candidates, see `_the_one`) only when exactly one
+    candidate ENDS with the visible text, and the card says when that came from a transcript;
+    else from `history` (a longer capture) when it shows the top; else the screen text with a
+    warning. Secrets are blotted out of every line before any cutting; `redact` is also applied
+    to the whole text, and without one nothing is shown."""
     got = read(screen)
     if got is None or redact is None:
         return None
-    lines = got["command"]
+    lines, note, screen_lines = got["command"], "", True
     if got["missing"] and command is not None:
-        full = _the_one(command(), "".join(lines))
-        if full:
-            lines, got["missing"] = full.splitlines() or lines, ""
+        found = _the_one(command(), "".join(lines))
+        if found:
+            lines, screen_lines = found[0].splitlines() or lines, False
+            note = RECORD_NOTE if found[1] else ""
+            got["missing"] = ""
     if got["missing"].startswith("The top of") and history is not None:
         longer = read(history())
-        if longer is not None and not longer["missing"] and _squash("".join(lines)) in _squash("".join(longer["command"])):
+        if longer is not None and not longer["missing"] and _squash("".join(longer["command"])).endswith(_squash("".join(lines))):
             lines, got["missing"] = longer["command"], ""
+    lines = scrub_lines(lines, redact, screen_lines, bool(got["missing"]))
     text, _ = shorten(lines, focus_words(got["reason"], lines))
     fence = _fence(text)
     parts = [f"{fence}\n{text}\n{fence}"]
-    if got["missing"]:
-        parts.insert(0, got["missing"])
+    for line in (got["missing"], note):
+        if line:
+            parts.insert(0, line)
     if got["reason"]:
         parts.append(got["reason"])
     parts.append(got["question"])

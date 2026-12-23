@@ -990,7 +990,7 @@ def hook_commands(socket, session, state_dir):
     transcript = core_block_signal.transcript_of(rec, ident[2])
     if transcript:
         import transcript_pending
-        out += transcript_pending.pending_commands(transcript)
+        out += [(c, "record") for c in transcript_pending.pending_commands(transcript)]
     return out
 
 
