@@ -140,9 +140,15 @@ menu: if the screen changed since the tap, nothing is typed. The record publishe
 `switch_models` (keys), `model_labels` and `menu` (the runtime's words, at most 8, never a
 purchase).
 
-A worker seat's limit card is never offered or run a model switch: its model is switched from its
-own model card (Change on its Model row in its profile). The card, the notice and the
-reply point there in one sentence (`hitl.recovery.SEAT_MODEL_SWITCH`). Codex rows are shown but not switchable yet.
+A Claude pool worker's limit card offers the same rows, less the model that worker runs. A tap
+switches it in place with `scripts/switch-model.sh <model> --confirm --target worker --shared-folder`,
+as its own model card does: the core starts on its own pick, so its model does not change. The CLI
+takes no `/model` under its limit menu, so a worker's menu is dismissed first with one Escape (never
+on the session-account screen), and the switch runs only once the menu is gone. A wait-for-the-reset
+banner still up after the switch gets one Escape too, and `continue` follows once the worker is idle, unless it was already
+working again when the tap ran. With no list read yet, the card points to Change on the Model row in its
+profile (`hitl.recovery.SEAT_MODEL_SWITCH`), as the text notice and its reply do. Codex rows are shown
+but not switchable yet.
 
 A tap goes through the HITL reply handler (owner only, the card's own room, revision and guard)
 to `state/recovery/actions/<hitl_id>.json`. The monitor watching that card's session runs it
