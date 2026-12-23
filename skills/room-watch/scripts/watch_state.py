@@ -61,7 +61,7 @@ from typing import Optional
 REPO = Path(__file__).resolve().parents[3]  # lint-workspace-resolution: allow-repo-root
 if str(REPO / "src") not in sys.path:
     sys.path.insert(0, str(REPO / "src"))
-from agent_triggers import WATCH_OBSERVE, watch_mode_value  # noqa: E402
+from agent_triggers import WATCH_OBSERVE  # noqa: E402
 from file_lock import locked_file  # noqa: E402
 from workspace_default import status_path, write_status  # noqa: E402
 from local_task_protocol import (  # noqa: E402
@@ -205,13 +205,13 @@ def _flag(headers, key) -> bool:
 
 
 def reports(workspace: Optional[Path], room: str, headers: dict) -> bool:
-    """Whether this message may be reported: the platform says the agent watches here, or it mentions
-    the owner. Unreadable state reports nothing."""
+    """Whether this message may be reported: the platform says exactly that the agent watches here, or
+    it mentions the owner. A value this engine does not know, or unreadable state, reports nothing."""
     try:
         _entry(workspace, room)
     except StateCorrupt:
         return False
-    return (watch_mode_value(headers.get("watch_mode")) == WATCH_OBSERVE
+    return (headers.get("watch_mode") == WATCH_OBSERVE
             or _flag(headers, "owner_mentioned"))
 
 

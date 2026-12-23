@@ -303,7 +303,7 @@ class OwnerWatch(unittest.TestCase):
     def test_only_a_room_the_platform_says_is_watched_is_reported(self):
         ask = "ask Robin"
         self.assertEqual(self.classify(self.task(ask)), (0, "report: ask_owner"))
-        for mode in (None, "", "answer"):
+        for mode in (None, "", "answer", "loud", "OBSERVE"):
             with self.subTest(mode=mode):
                 self.assertEqual(self.classify(self.task(ask, watch_mode=mode)), (3, "[no-send]"))
         self.assertEqual(self.classify(self.task(ask, watch_mode=None, owner_mentioned="true")),
