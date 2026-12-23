@@ -290,6 +290,23 @@ class VerifierTests(unittest.TestCase):
         self.assertTrue(any("verified" in line and ROOM in line for line in self.logs))
         self.assertEqual(v.service_once(), 0)
 
+    def test_a_question_about_a_room_it_does_not_serve_is_left_then_dropped_when_stale(self):
+        other = "!theirs:other.example"
+        gw = FakeGateway({ROOM: [AGENT, OWNER], other: [AGENT, OWNER]})
+        v = vrm.RoomMembershipVerifier(self.tmp, gw.members, gw.agent_mxid, gw.owner_mxid, log=self.logs.append,
+                                       clock=lambda: self.now[0], serves=lambda room: room == ROOM)
+        mine, theirs = self._request("mine", {"room_id": ROOM}), self._request("theirs", {"room_id": other})
+        os.utime(theirs, (self.now[0], self.now[0]))
+        self.assertEqual(v.service_once(), 1)
+        self.assertFalse(mine.exists())
+        self.assertTrue(theirs.exists(), "left for the connection that serves it")
+        self.now[0] += vrm.VERDICT_TTL_S
+        self.assertEqual(v.service_once(), 0)
+        self.assertFalse(theirs.exists(), "nobody waits for it any more")
+        self.assertFalse((self.tmp / f"theirs{vrm.VERDICT_SUFFIX}").exists())
+        self.assertEqual(gw.reads, 1)
+        v._drop_if_stale(theirs)  # answered and removed by the other connection meanwhile
+
     def test_malformed_requests_are_dropped_not_answered(self):
         gw = FakeGateway({ROOM: [AGENT, OWNER]})
         v = self.make(gw)
