@@ -1520,6 +1520,13 @@ def _handle_hitl_action(task: dict):
         out = handler.offer_task(task)
     except Exception as e:  # noqa: BLE001 — a broken click must not stall the poll loop
         _log(f"hitl: task-relay click {task_id} not applied: {diagnostics.describe(e)}")
+        if not getattr(handler, "last_words", ""):
+            return False
+        out = "applied"
+    words = getattr(handler, "last_words", "")
+    if words:
+        # The owner's own message, not a recorded click. To the core: the card's session is the stopped one.
+        task["task"], task["requested_worker"] = words, "core"
         return False
     if out == "rejected":
         return "rejected:" + (getattr(handler, "last_reason", "") or "stale or malformed")

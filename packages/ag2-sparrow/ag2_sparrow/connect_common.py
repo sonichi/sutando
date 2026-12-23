@@ -2052,6 +2052,7 @@ def _retire_run(shape: Shape, ident: dict) -> str:
         if time.monotonic() >= deadline:
             return f"pid {pid} did not retire within {shape.stop_timeout_s} s"
         _signal_exact(pid, start, RETIRE_SIGNAL)
+    # Asked once: a launcher has one thread. With more, its manager may still name it while they end.
     after = job_identity(shape)
     if after is None:
         return f"its state after pid {pid} retired cannot be read"

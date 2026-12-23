@@ -290,5 +290,13 @@ rc=$(SUTANDO_CORE_INPUT_HOLD="$T/hold" TMUX_HOLD_AFTER_MODEL="$T/hold" TMUX_DIAL
 rm -f "$T/hold" "$T/state/model-switch.json"
 rc=$(SUTANDO_CORE_INPUT_HOLD="$T/hold" run opus); [ "$rc" = 0 ] && grep -q -- "-l /model opus" "$TMUX_LOG" \
   && ok "70 with the hold named but not set the switch runs as before" || fail "70" "rc=$rc $(cat "$T/err")"
+rm -f "$T/state/model-switch.json"
+# --- Claude Code echoes an id it does not know as it was typed, with no display name
+UNKNOWN="claude-opus-5-6 and saved as your default for new sessions\n     Claude Code doesn't recognize the model \"claude-opus-5-6\", so it assumes a context window of 1m tokens"
+rc=$(TMUX_ACCEPT_NAME="$UNKNOWN" run claude-opus-5-6); R=$(python3 -c "import json;print(json.load(open('$T/state/model-switch.json'))['model'])" 2>/dev/null)
+[ "$rc" = 0 ] && [ "$R" = "claude-opus-5-6" ] && ok "71 an id the CLI does not know, echoed as typed, is accepted" || fail "71" "rc=$rc R=$R $(cat "$T/err")"
+rm -f "$T/state/model-switch.json"
+rc=$(TMUX_ACCEPT_NAME="claude-opus-5-65" run claude-opus-5-6 --accept-timeout 1); [ "$rc" = 8 ] && [ ! -e "$T/state/model-switch.json" ] \
+  && ok "72 a longer id's line is not this one's: exit 8, NO record" || fail "72" "rc=$rc $(cat "$T/err")"
 
-echo; [ $fails -eq 0 ] && echo "switch-model: all 70 checks pass" || { echo "switch-model: $fails FAILED"; exit 1; }
+echo; [ $fails -eq 0 ] && echo "switch-model: all 72 checks pass" || { echo "switch-model: $fails FAILED"; exit 1; }

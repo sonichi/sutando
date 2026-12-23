@@ -1,0 +1,27 @@
+{
+  "name": "terminal-view",
+  "enabled": false,
+  "access_tier": "owner",
+  "version": "0.1.0",
+  "owner": "github:sonichi/sutando",
+  "license": "MIT",
+  "stability": "experimental",
+  "description": "Shows an agent's terminal, read-only, to its owner on the web, a phone or another computer. Dials out to the agent's own relay and streams the tmux sessions named in TERMINAL_VIEW_SESSIONS. Off unless TERMINAL_VIEW_ENABLED is true; manifest present to DECLARE config per this convention.",
+  "provenance": {
+    "source_repo": "https://github.com/sonichi/sutando"
+  },
+  "config": {
+    "TERMINAL_VIEW_ENABLED": "0",
+    "TERMINAL_VIEW_SOCKET": "",
+    "TERMINAL_VIEW_SESSIONS": "",
+    "TERMINAL_VIEW_PYTHON": ""
+  },
+  "supervised_worker": {
+    "name": "terminal-view",
+    "script": "scripts/terminal_view.py",
+    "interpreter": {
+      "config": "TERMINAL_VIEW_PYTHON",
+      "needs": "python3.11+ with websockets 14 or newer"
+    }
+  }
+}

@@ -509,6 +509,119 @@ class TaskRelayClickTests(unittest.TestCase):
         stale = dict(other); stale["hitl_action"] = dict(other["hitl_action"], action_id="skip")
         self.assertTrue(str(rgb._handle_hitl_action(stale)).startswith("rejected:"))
 
+    # -- words typed with a tap on a session's card --------------------------------
+
+    SEAT_SESSION = "sutando-worker-ab12cd34"
+    WORDS = "switch to opus 5.6"
+
+    def _session_card(self, seat="worker Mira (ab12cd34)"):
+        session = self.SEAT_SESSION if seat else "sutando-core"
+        subject = {"session": session, "source": "tui", "recovery": True, "episode": "usage-limit"}
+        req = self.mgr.create(HumanRequirement(
+            kind="core-blocked", runtime="claude", message="At its usage limit.", title="usage limit",
+            guard=f"usage-limit:{os.urandom(4).hex()}", device={"id": f"{session}-{os.urandom(3).hex()}"},
+            actions=[Action(id="refresh_options", kind="recovery", label="Refresh options")],
+            subject={**subject, "seat": seat} if seat else subject))
+        self.mgr.record_projection(req.id, req.revision, f"$card-{req.id}", {"room_id": "!dm:ag2.space"})
+        return req
+
+    def _tap(self, req, answer=WORDS, revision=None, **kw):
+        action = {"hitl_id": req.id, "expected_revision": revision or req.revision,
+                  "action_id": "refresh_options", "guard": req.guard}
+        if answer is not None:
+            action["answer"] = answer
+        return self._task(hitl_action=action, task="Refresh options",
+                          source_message_id=f"$tap-{os.urandom(4).hex()}", **kw)
+
+    def _handed_off(self, req):
+        return (TMP / "state" / "recovery" / "actions" / f"{req.id}.json").exists()
+
+    def test_words_typed_with_a_tap_reach_the_core_once_as_the_owners_message(self):
+        req = self._session_card()
+        tap = self._tap(req)
+        served = json.loads(json.dumps(tap))
+        acks = []
+        self.assertTrue(rgb._take_served_task(tap, set(), acks), "queued as a task, not consumed")
+        self.assertTrue(self._handed_off(req), "the button's own action still goes to its monitor")
+        self.assertFalse(rgb._control_result_path(served["id"]).exists(), "the message is not closed unanswered")
+        files = list((TMP / "tasks").glob(f"*{served['id']}*.txt"))
+        self.assertEqual(len(files), 1)
+        text = files[0].read_text()
+        headers, body = text.split("\ntask: ", 1)
+        self.assertTrue(body.startswith(self.WORDS), body)
+        for part in ("Refresh options", "worker Mira (ab12cd34)", self.SEAT_SESSION, req.id):
+            self.assertIn(part, body.split("\n", 1)[0])
+        self.assertIn("requested_worker: core", headers, "never the stopped worker a room may be bound to")
+        self.assertNotIn("hitl_click", headers, "a message to act on, not a recorded click")
+        # The monitor answered the tap and the card asks again; the relay then serves the same tap.
+        (TMP / "state" / "recovery" / "actions" / f"{req.id}.json").unlink()
+        self.mgr.reopen(req.id)
+        before = self.mgr.get(req.id).revision
+        rgb._take_served_task(served, set(), [])
+        self.assertEqual([f.read_text() for f in (TMP / "tasks").glob(f"*{tap['id']}*.txt")], [text])
+        self.assertEqual((self.mgr.get(req.id).revision, self._handed_off(req)), (before, False), "nothing ran again")
+
+    def test_words_survive_a_stop_between_the_tap_and_its_task(self):
+        """A typed `<label>: <words>` reply names no revision, so a second serve would press the button again."""
+        req = self._session_card()
+        typed = self._task(reply_to_event=f"$card-{req.id}", task=f"Refresh options: {self.WORDS}",
+                           source_message_id="$typed-once")
+        first, again = dict(typed), dict(typed)
+        self.assertIs(rgb._handle_hitl_action(first), False)
+        (TMP / "state" / "recovery" / "actions" / f"{req.id}.json").unlink()
+        self.mgr.reopen(req.id)
+        self.assertIs(rgb._handle_hitl_action(again), False)
+        self.assertEqual(again["task"], first["task"])
+        self.assertFalse(self._handed_off(req), "the button is not pressed a second time")
+        self.assertEqual(self.mgr.get(req.id).status, "pending")
+
+    def test_words_arrive_even_when_the_button_could_not_be_handed_over(self):
+        from ag2_sparrow.hitl import recovery
+        tap = self._tap(self._session_card())
+        with mock.patch.object(recovery, "write_action", side_effect=OSError("disk full")):
+            self.assertIs(rgb._handle_hitl_action(tap), False)
+        self.assertTrue(tap["task"].startswith(self.WORDS), tap["task"])
+
+    def test_words_on_the_cores_own_card_wait_in_its_queue(self):
+        req = self._session_card(seat=None)
+        tap = self._tap(req)
+        self.assertIs(rgb._handle_hitl_action(tap), False)
+        self.assertIn("about the core, tmux session sutando-core", tap["task"])
+        self.assertEqual(tap["requested_worker"], "core")
+
+    def test_words_on_a_card_that_moved_on_still_arrive_and_say_the_button_did_nothing(self):
+        req = self._session_card()
+        tap = self._tap(req, revision=req.revision + 5)
+        self.assertIs(rgb._handle_hitl_action(tap), False)
+        self.assertTrue(tap["task"].startswith(self.WORDS))
+        self.assertIn("that button did nothing", tap["task"])
+        self.assertFalse(self._handed_off(req))
+
+    def test_a_tap_with_no_words_is_consumed_as_before(self):
+        for answer in (None, "", "   ", ["a label"], "Refresh options", "refresh_options"):
+            with self.subTest(answer=answer):
+                req = self._session_card()
+                tap = self._tap(req, answer=answer)
+                self.assertEqual(rgb._handle_hitl_action(tap), "applied")
+                self.assertEqual((tap["task"], "requested_worker" in tap), ("Refresh options", False))
+
+    def test_words_give_no_one_but_the_owner_anything(self):
+        req = self._session_card()
+        for kw, outcome in (({"user_id": "@someone-else:ag2.space"}, "ignored"),
+                            ({"access_tier": "team"}, "refused:"),
+                            ({"channel_id": "!elsewhere:ag2.space"}, "rejected:")):
+            with self.subTest(**kw):
+                tap = self._tap(req, **kw)
+                self.assertTrue(str(rgb._handle_hitl_action(tap)).startswith(outcome))
+                self.assertEqual((tap["task"], "requested_worker" in tap), ("Refresh options", False))
+                self.assertFalse(self._handed_off(req))
+
+    def test_a_note_on_a_card_that_is_not_about_a_session_stays_with_the_card(self):
+        tap = self._task(hitl_action={"hitl_id": self.req.id, "expected_revision": self.req.revision,
+                                      "action_id": "allow", "guard": self.req.guard, "answer": "only this once"})
+        self.assertEqual(rgb._handle_hitl_action(tap), "applied")
+        self.assertEqual(self.mgr.get(self.req.id).answer, "only this once")
+
     def test_applied_click_closes_silently(self):
         t = self._task(hitl_action={"hitl_id": self.req.id, "expected_revision": self.req.revision,
                                     "action_id": "allow", "guard": self.req.guard})

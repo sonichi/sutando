@@ -140,9 +140,15 @@ menu: if the screen changed since the tap, nothing is typed. The record publishe
 `switch_models` (keys), `model_labels` and `menu` (the runtime's words, at most 8, never a
 purchase).
 
-A worker seat's limit card is never offered or run a model switch: its model is switched from its
-own model card (Change on its Model row in its profile). The card, the notice and the
-reply point there in one sentence (`hitl.recovery.SEAT_MODEL_SWITCH`). Codex rows are shown but not switchable yet.
+A Claude pool worker's limit card offers the same rows, less the model that worker runs. A tap
+switches it in place with `scripts/switch-model.sh <model> --confirm --target worker --shared-folder`,
+as its own model card does: the core starts on its own pick, so its model does not change. The CLI
+takes no `/model` under its limit menu, so a worker's menu is dismissed first with one Escape (never
+on the session-account screen), and the switch runs only once the menu is gone. A wait-for-the-reset
+banner still up after the switch gets one Escape too, and `continue` follows once the worker is idle, unless it was already
+working again when the tap ran. With no list read yet, the card points to Change on the Model row in its
+profile (`hitl.recovery.SEAT_MODEL_SWITCH`), as the text notice and its reply do. Codex rows are shown
+but not switchable yet.
 
 A tap goes through the HITL reply handler (owner only, the card's own room, revision and guard)
 to `state/recovery/actions/<hitl_id>.json`. The monitor watching that card's session runs it
@@ -217,6 +223,16 @@ the card. The reply handler records the revision the accepted tap answered
 hand-off runs only when its revision is the one the card accepted. A hand-off of any other tap
 (one made before the card last asked again, or one that is not the tap the card is running) is
 never run and never changes the card or its receipt; it adds one `stale` audit line.
+
+**Words typed with a tap.** The monitor reads the button only, so words the owner types with a tap
+on a card about a session (`<label>: <words>`, or the client's `answer`) go on to the core as his
+message, after the same owner, tier and room checks, naming the card, the button and the session
+(`hitl.replies.owed_words`, `last_words`). The button runs as usual. On the core's own card the
+message waits in the task queue the core reads when it is back, like any message sent meanwhile. The
+card keeps the ids of the taps whose words it took (`words_from`), so a tap served again neither
+presses the button nor asks a second time; only a hand-off the bridge stopped before writing is
+written again, and the monitor runs one tap once. If the card had changed, the words still arrive and say
+that the button did nothing.
 
 A receipt names its own tap: beside `action_id` it carries the optional field `tap_revision`, the
 card revision the tap answered, written in the receipt's one atomic file (left out when the
