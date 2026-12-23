@@ -74,7 +74,7 @@ _DIR_FSYNC = os.name != "nt"
 
 
 def _replace_write_through(src: str, dst: str) -> None:
-    """Windows: replace `dst` with `src`, returning only once the rename is on disk."""
+    """Windows: replace `dst` with `src`, asking not to return until the file is moved on the disk."""
     import ctypes
 
     move = ctypes.WinDLL("kernel32", use_last_error=True).MoveFileExW
