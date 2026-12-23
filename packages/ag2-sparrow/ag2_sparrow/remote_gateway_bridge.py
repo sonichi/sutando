@@ -5408,6 +5408,68 @@ _QUOTA_STATE_READER = globals().get("_SUTANDO_QUOTA_STATE_READER")
 QUOTA_STATE_CAPABILITY = "quota_state.v1"
 QUOTA_STATES = {"unconfirmed": ("account_changed",)}
 _quota_state_refused_until = 0.0
+# The account's own reading a quota state may carry (never a limit state); a broker that refuses it gets none.
+QUOTA_ACCOUNT_READING_KEY = "account_reading"
+# What the broker lists in `accepts` when it takes the reading; one place, the name may still change.
+QUOTA_ACCOUNT_READING_ACCEPT = "quota_state.account_reading"
+QUOTA_ACCOUNT_READING_MAX_BYTES = 768
+_QUOTA_READING_WINDOWS = ("five_hour", "seven_day")
+_quota_reading_refused_until = 0.0
+# What the LAST heartbeat answer said the broker accepts: empty at start and for an answer without `accepts`.
+_broker_accepts: "frozenset[str]" = frozenset()
+# What the account reading was taken for (opaque to the bridge), re-checked by the adapter at the moment of sending.
+_quota_reading_basis = None
+_QUOTA_READING_CHECK = globals().get("_SUTANDO_QUOTA_READING_CHECK")
+
+
+def _note_broker_accepts(reply) -> None:
+    """Keep what the heartbeat answer lists as accepted, replacing the last answer's list."""
+    global _broker_accepts
+    listed = reply.get("accepts") if isinstance(reply, dict) else None
+    _broker_accepts = frozenset(x for x in listed if isinstance(x, str)) if isinstance(listed, list) else frozenset()
+
+
+def _quota_num(value) -> "float | None":
+    ok = isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    return float(value) if ok else None
+
+
+def _quota_account_reading(got) -> "dict | None":
+    """The account reading in exactly its contract shape, else None (it is dropped, not repaired)."""
+    if not isinstance(got, dict) or got.get("scope") != "account" or _quota_num(got.get("checked_at")) is None:
+        return None
+    if not set(got) <= {"scope", "checked_at", *_QUOTA_READING_WINDOWS}:
+        return None  # the broker takes exact keys
+    out = {"scope": "account", "checked_at": min(int(got["checked_at"]), int(time.time()))}  # never ahead of now
+    for name in _QUOTA_READING_WINDOWS:
+        win = got.get(name)
+        if win is None:
+            continue
+        if not isinstance(win, dict) or set(win) != {"used_pct", "resets_at"}:
+            return None
+        used = _quota_num(win.get("used_pct")) if isinstance(win, dict) else None
+        reset = _quota_num(win.get("resets_at")) if isinstance(win, dict) else None
+        if used is None or reset is None or not 0 <= used <= 100:
+            return None
+        out[name] = {"used_pct": used, "resets_at": int(reset)}
+    return out if len(out) > 2 and len(json.dumps(out)) <= QUOTA_ACCOUNT_READING_MAX_BYTES else None
+
+
+def _without_stale_reading(payload: dict) -> dict:
+    """`payload` without the account reading unless, now, the last answer still lists it and the
+    adapter says the folder's account and switch generation are still those it was taken for."""
+    state = (payload.get("health") or {}).get("quota_state")
+    if not isinstance(state, dict) or QUOTA_ACCOUNT_READING_KEY not in state:
+        return payload
+    try:
+        current = QUOTA_ACCOUNT_READING_ACCEPT in _broker_accepts and callable(_QUOTA_READING_CHECK) \
+            and bool(_QUOTA_READING_CHECK(_quota_reading_basis))
+    except Exception:  # noqa: BLE001 -- unsure is not current
+        current = False
+    if current:
+        return payload
+    return {**payload, "health": {**payload["health"], "quota_state": {
+        k: v for k, v in state.items() if k != QUOTA_ACCOUNT_READING_KEY}}}
 
 
 def _quota_state() -> "dict | None":
@@ -5418,7 +5480,15 @@ def _quota_state() -> "dict | None":
         got = _QUOTA_STATE_READER()
         state, reason = got.get("state"), got.get("reason")
         if got.get("v") == 1 and isinstance(state, str) and reason in QUOTA_STATES.get(state, ()):
-            return {"v": 1, "state": state, "reason": reason}
+            out = {"v": 1, "state": state, "reason": reason}
+            reading = None if (time.time() < _quota_reading_refused_until
+                               or QUOTA_ACCOUNT_READING_ACCEPT not in _broker_accepts) \
+                else _quota_account_reading(got.get(QUOTA_ACCOUNT_READING_KEY))
+            global _quota_reading_basis
+            if reading is not None:
+                out[QUOTA_ACCOUNT_READING_KEY] = reading
+                _quota_reading_basis = got.get("_basis")
+            return out
     except Exception:  # noqa: BLE001 -- advisory; the beat goes out without it
         pass
     return None
@@ -5452,16 +5522,24 @@ def _send_heartbeat(payload: dict, base: "dict | None") -> tuple:
     """POST the beat; a 400/422 drops the quota state first, then the quota block's scoped lanes,
     then the profile, then the recovery and quota blocks."""
     global _core_recovery_refused_until, _runtime_profile_refused_until, _quota_status_refused_until
-    global _quota_scoped_refused_until, _quota_state_refused_until
+    global _quota_scoped_refused_until, _quota_state_refused_until, _quota_reading_refused_until
     while True:
         try:
+            payload = _without_stale_reading(payload)
             return _req("POST", "/v1/heartbeat", payload, timeout=10), payload
         except urllib.error.HTTPError as e:
             extra = [k for k in ("recovery", "quota") if k in (payload.get("health") or {})]
             if e.code not in (400, 422):
                 raise
             quota = (payload.get("health") or {}).get("quota")
-            if "quota_state" in (payload.get("health") or {}):
+            held_state = (payload.get("health") or {}).get("quota_state")
+            if isinstance(held_state, dict) and QUOTA_ACCOUNT_READING_KEY in held_state:
+                _quota_reading_refused_until = time.time() + CORE_RECOVERY_REFUSED_BACKOFF_S
+                _log(f"heartbeat refused with the quota state's {QUOTA_ACCOUNT_READING_KEY}: HTTP {e.code}"
+                     " — sending the state without it")
+                payload = {**payload, "health": {**payload["health"], "quota_state": {
+                    k: v for k, v in held_state.items() if k != QUOTA_ACCOUNT_READING_KEY}}}
+            elif "quota_state" in (payload.get("health") or {}):
                 _quota_state_refused_until = time.time() + CORE_RECOVERY_REFUSED_BACKOFF_S
                 _log(f"heartbeat refused with {QUOTA_STATE_CAPABILITY}: HTTP {e.code} — sending without it")
                 payload = {**payload, "health": {k: v for k, v in payload["health"].items() if k != "quota_state"},
@@ -5559,6 +5637,7 @@ def _post_heartbeat(inflight: set[str], force: bool = False) -> bool:
             payload["capabilities"].append(RUNTIME_PROFILE_CAPABILITY)
         card_input.sweep(_STATE)        # a card value nobody took goes within its TTL, with or without clicks
         reply, payload = _send_heartbeat(payload, base)
+        _note_broker_accepts(reply)
         _runtime_profile_sent = _profile_key(payload.get("runtime_profile"))
         _log_recovery_sent(payload)
         _heartbeat_retry_at, _heartbeat_backoff = 0.0, 0.0

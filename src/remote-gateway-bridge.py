@@ -196,17 +196,24 @@ def _sutando_quota_state_reader():
         import core_recovery_state
         import quota_status
         if not _OWN_DIRS:
-            return lambda: quota_status.unknown(WS, runtime=core_recovery_state.recorded_runtime(WS))
+            return lambda: quota_status.unknown(WS, runtime=core_recovery_state.recorded_runtime(WS), with_basis=True)
         import connections
         worker = connections.lane_worker((os.environ.get("GATEWAY_INSTANCE") or "").strip(), WS)
         if not worker:
             return None
-        return lambda: quota_status.unknown(WS, worker=worker, own_folder=_sutando_worker_has_own_folder)
+        return lambda: quota_status.unknown(WS, worker=worker, own_folder=_sutando_worker_has_own_folder,
+                                            with_basis=True)
     except Exception:  # noqa: BLE001 -- the block's own reader already logged a broken module
         return None
 
 
 _SUTANDO_QUOTA_STATE_READER = _sutando_quota_state_reader()
+
+
+def _SUTANDO_QUOTA_READING_CHECK(basis):
+    """Whether the folder's account and switch generation are still those a reading was taken for."""
+    import quota_status
+    return quota_status.reading_basis_current(WS, basis)
 
 
 def _sutando_runtime_profile():

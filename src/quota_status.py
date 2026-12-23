@@ -23,7 +23,8 @@ flipped; otherwise the held block is refreshed at most every five minutes.
 
 `unknown()` says why no block is served, when that is known, as the `quota_state.v1` object the bridge
 sends as `health.quota_state` in place of the block: `{"v": 1, "state": "unconfirmed", "reason":
-"account_changed"}`. It never carries a number or a name.
+"account_changed"}`. It carries no name and no limit state. When the Mac holds a current reading for the account the folder is
+signed in to, it also carries `account_reading` (`account_reading()`), marked as that account's, not the session's.
 
 The literal wire example is `contracts/quota_status.v1/heartbeat.json`.
 """
@@ -49,6 +50,9 @@ LIMIT_STATES = ("allowed", "overage", "rejected")
 WINDOWS = (("five_hour", "5h"), ("seven_day", "7d"))
 STATE_CAPABILITY = "quota_state.v1"
 UNCONFIRMED = {"v": VERSION, "state": "unconfirmed", "reason": "account_changed"}
+# The account's own reading is shown only while it is this fresh (its own `last_checked`).
+ACCOUNT_READING_MAX_AGE_S = 600.0
+ACCOUNT_SCOPE = "account"
 MIN_POINTS = 1.0
 MAX_HOLD_S = 300.0
 
@@ -196,9 +200,12 @@ def read(workspace: Path, runtime: Optional[str] = None, now: Optional[float] = 
 
 
 def unknown(workspace: Path, runtime: Optional[str] = None, worker: Optional[str] = None,
-            own_folder: Optional[Callable[[str], Optional[bool]]] = None) -> Optional[dict]:
+            own_folder: Optional[Callable[[str], Optional[bool]]] = None,
+            now: Optional[float] = None, with_basis: bool = False) -> Optional[dict]:
     """Why `read` serves no block, as the `quota_state.v1` object, when the reason is known: the core
-    (or a pool worker on the core's Claude folder) is between two accounts. Else None. No number, no name.
+    (or a pool worker on the core's Claude folder) is between two accounts. Else None. No name; the folder
+    account's own reading rides along as `account_reading` when there is a current one; the bridge
+    sends it only to a broker that said it accepts it.
     A worker's run is read before and after, as `read_worker` does: a run replaced meanwhile gets no reason."""
     before = None
     if worker is not None:
@@ -212,7 +219,66 @@ def unknown(workspace: Path, runtime: Optional[str] = None, worker: Optional[str
         return None
     if worker is not None and worker_account(workspace, worker, own_folder) != before:
         return None
-    return dict(UNCONFIRMED)
+    out = dict(UNCONFIRMED)
+    got, basis = _reading_with_basis(workspace, now)
+    if got is not None:
+        out["account_reading"] = got
+        if with_basis:
+            out["_basis"] = basis  # the sender re-checks it at the moment of sending, and never sends it
+    return out
+
+
+def account_reading(workspace: Path, now: Optional[float] = None) -> Optional[dict]:
+    """The reading `_reading_with_basis` makes, or None."""
+    return _reading_with_basis(workspace, now)[0]
+
+
+def reading_basis_current(workspace: Path, basis: Any, now: Optional[float] = None) -> bool:
+    """Whether the folder's account and its change generation are still what a reading was taken for
+    (`basis`, from `unknown(with_basis=True)`), and the reading is still there. Checked at the moment of sending."""
+    try:
+        change = _folder_basis(workspace)
+        return change is not None and tuple(basis) == change and _reading_with_basis(workspace, now)[0] is not None
+    except Exception:  # noqa: BLE001 - unsure is not current
+        return False
+
+
+def _folder_basis(workspace: Path) -> Optional[tuple]:
+    import core_limit_hold
+    change = core_limit_hold.folder_change(Path(workspace))
+    keys = ("account", "gen", "since", "epoch", "lineage", "history")
+    return None if change is None else tuple(change.get(k) for k in keys)
+
+
+def _reading_with_basis(workspace: Path, now: Optional[float] = None) -> tuple:
+    """(reading, basis) of the account the core's folder is signed in to, for a display while it is
+    not known which account the session is on: {"scope": "account", "checked_at", "five_hour",
+    "seven_day"} with each window's used_pct and resets_at, from that account's own quota record entry
+    (its login checked by `record_for_seat`) for the account of the folder's present sign-in change
+    (basis: account, generation, time, read before and after, so a change meanwhile gives none), read
+    within ACCOUNT_READING_MAX_AGE_S, its windows not yet reset. (None, None) otherwise. It carries no
+    limit state, no resume time and no name: nothing may hold, resume or switch anything by it."""
+    try:
+        basis = _folder_basis(workspace)
+        raw = _quota_record(workspace)
+        if basis is None or raw is None:
+            return None, None
+        at = time.time() if now is None else now
+        record = record_for_seat(raw, basis[0])
+        checked = _epoch(record.get("last_checked")) if record else None
+        if checked is None or not at - ACCOUNT_READING_MAX_AGE_S <= checked <= at:  # never dated ahead of now
+            return None, None
+        out = {"scope": ACCOUNT_SCOPE, "checked_at": checked}
+        for name, short in WINDOWS:
+            win = _window(record, short)
+            if win is not None and win["resets_at"] is not None and win["resets_at"] > at \
+                    and math.isfinite(win["used_pct"]) and win["used_pct"] >= 0:
+                out[name] = {"used_pct": min(win["used_pct"], 100.0), "resets_at": win["resets_at"]}
+        if len(out) <= 2 or _folder_basis(workspace) != basis:
+            return None, None
+        return out, basis
+    except Exception:  # noqa: BLE001 - no reading is shown rather than a guess
+        return None, None
 
 
 def read_worker(workspace: Path, worker: str, own_folder: Optional[Callable[[str], Optional[bool]]] = None,
