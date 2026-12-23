@@ -102,9 +102,11 @@ Add `"workers"` to the agent's own entry and its list follows the pool by itself
   the workers, oldest first. A session the setting names itself, under any token file, stays as written there.
 - Only running workers on `TERMINAL_VIEW_SOCKET` are shown, and never a Codex app-server seat: its pane is a log.
 - It reads the pool's records (`state/roster.json`, `state/workers/<id>/incarnations.json`, and with `true`
-  `state/connections.json`). One that cannot be read leaves the last list standing and is logged once. No roster
-  means no workers.
-- A view that is already open ends with its session, not when a worker leaves the list. Retiring a worker ends its session.
+  `state/connections.json`). While one cannot be read, the workers it decides are not shown (all of them for the
+  roster or `state/connections.json`, that worker for a record of its own), and it is logged once. The sessions the
+  setting names stay. No roster means no workers.
+- An open view of a worker ends, and gives back the keyboard if it holds it, within a few seconds of the worker
+  leaving the list, even while its session still runs.
 
 To write the workers down once instead,
 `python3 skills/worker-pool/scripts/pool_sessions.py terminal-view --socket <socket> --token <file> --first

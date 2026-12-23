@@ -22,8 +22,9 @@ through this module drops what it held. One-shot readers keep calling `gather`.
 (False, why) and records nothing — the caller keeps the answer it holds (agent-api files the
 answer task before it asks for the close).
 
-`clicks` returns the owner's decision-card clicks after the adapter closed each clicked question's
-row: [{ask_id, action_id, label, consequence, actionable, token, stale, deferred, handed_before,
+`clicks` returns the owner's clicks on the decision cards the calling session sent (the core's pass
+also takes a retired or removed worker's, and a card naming no sender) after the adapter closed
+each clicked question's row: [{ask_id, action_id, label, consequence, actionable, token, stale, deferred, handed_before,
 closed, close_message, ...}]; only an `actionable` one is a decision, handed to this caller alone
 until its lease runs out unacked (then re-offered once to the next caller with a new token; after
 that it is listed as `needs_attention`, never offered again). A `chose` can therefore arrive twice:
@@ -283,7 +284,7 @@ def resolve(workspace, ask_id: str, status: str, adapter=None) -> tuple:
 
 
 def clicks(workspace, adapter=None) -> tuple:
-    """(choices, None), or (None, why) when there is no adapter or it cannot take the clicks."""
+    """(this session's choices, None), or (None, why) when there is no adapter or it cannot take the clicks."""
     mod, why = _adapter(adapter)
     if mod is None or not hasattr(mod, "clicks"):
         return None, f"no store: {why}" if mod is None else f"adapter {why} takes no card clicks"
@@ -300,6 +301,17 @@ def due_clicks(workspace, adapter=None) -> tuple:
         return None, f"no store: {why}" if mod is None else f"adapter {why} takes no card clicks"
     try:
         return mod.due_clicks(Path(workspace)), None
+    except Exception as e:  # noqa: BLE001
+        return None, f"adapter failed ({type(e).__name__}: {e})"
+
+
+def held_clicks(workspace, adapter=None) -> tuple:
+    """([{ask_id, asker, overdue}] clicks waiting on another session, None), or (None, why). Read-only."""
+    mod, why = _adapter(adapter)
+    if mod is None or not hasattr(mod, "held_clicks"):
+        return None, f"no store: {why}" if mod is None else f"adapter {why} lists no other session's clicks"
+    try:
+        return list(mod.held_clicks(Path(workspace))), None
     except Exception as e:  # noqa: BLE001
         return None, f"adapter failed ({type(e).__name__}: {e})"
 
@@ -464,6 +476,12 @@ def click_line(c: dict) -> str:
             f"re-offered if no ack comes within the lease — {q}")
 
 
+def held_line(h: dict) -> str:
+    who = "the core session" if h["asker"] == "core" else f"worker {h['asker']}"
+    return (f"- [{h['ask_id']}] answered, waiting for {who}, which sent the card — not yours, do not act on it; "
+            "that session runs `clicks` to take it" + (" (overdue: tell it)" if h["overdue"] else ""))
+
+
 def _norm_title(text: str) -> str:
     from result_markers import neutralize_markers  # noqa: PLC0415 — the rows' title rule
     return " ".join(neutralize_markers(text or "").split())[:120].casefold()
@@ -603,10 +621,12 @@ def main(argv=None) -> int:
         if args.json:
             print(json.dumps(done, ensure_ascii=False, indent=1))
         elif not done:
-            print("no question-card clicks waiting")
+            print("no question-card clicks waiting for this session")
         for c in [] if args.json else done:
             print(click_line(c))
             print(f"    {c['close_message']}")
+        for h in held_clicks(args.workspace, store)[0] or []:
+            print(held_line(h), file=sys.stderr if args.json else sys.stdout)
         return 0
     if args.command == "resolve":
         ok, msg = resolve(args.workspace, args.ask_id, "Answered" if args.answered else "Resolved", store)

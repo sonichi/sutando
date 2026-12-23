@@ -58,20 +58,21 @@ class Pool:
     def __init__(self, workspace, named, own_agents: bool, log):
         self._workspace, self._named, self._own_agents, self._log = workspace, frozenset(named), own_agents, log
         self.readable = False
-        self._last: "list[worker_terminals.WorkerTerminal]" = []
         self._said: "dict[str, str]" = {}
 
     def now(self, like: TerminalSession) -> "list[tuple[TerminalSession, str]]":
         """Those on the server of `like`, except sessions the setting names itself."""
-        self._last, problem, own_agent = worker_terminals.read(
-            self._workspace, self._last, own_agents=self._own_agents)
+        try:
+            workers, problem, own_agent = worker_terminals.read(self._workspace, own_agents=self._own_agents)
+        except Exception as e:  # noqa: BLE001 - records that cannot be judged show no worker
+            workers, problem, own_agent = [], f"the pool's records could not be read ({type(e).__name__})", ()
         self.readable = not problem
-        self.say("records", f"{problem}; what was last read of it stands" if problem else "")
+        self.say("records", f"{problem}; its workers are not shown" if problem else "")
         hidden = len(set(own_agent) - self._named)
         self.say("own", f'not shown: {hidden} with an agent of their own; "workers": "all" shows them'
                  if hidden else "")
         here, out = os.path.realpath(like.socket), []
-        for worker in self._last:
+        for worker in workers:
             if worker.session not in self._named and os.path.realpath(worker.socket) == here:
                 try:
                     out.append((like.sibling(worker.session), clean(worker.name) or "Worker"))
@@ -98,6 +99,7 @@ class Terminals:
         self.addresses = {session.key[:2] for session, _ in self._sessions}
         self._known: "dict[str, tuple[TerminalSession, str]]" = {}  # by tmux name: (the running one, its id)
         self._seen: "dict[str, tuple[str, tuple[str, str]]]" = {}   # by id: (last screen, what it said)
+        self._shown: "frozenset[tuple]" = frozenset()
 
     def look(self, *, fresh: bool = False) -> "list[tuple[TerminalSession, str, str | None]] | None":
         """Bring the table up to date: (the running session, its id, its name) of each terminal in the list's order.
@@ -109,6 +111,8 @@ class Terminals:
             self.addresses.update(session.key[:2] for session, _ in wanted)
             running = live([session for session, _ in wanted])
             if running is None:
+                # What tmux did not answer for stands, but never for a session that is no longer wanted.
+                self._shown = frozenset(k for k in self._shown if k[1] in {session.name for session, _ in wanted})
                 return None
             for name in [n for n in self._known if n not in running or running[n].key != self._known[n][0].key]:
                 self._seen.pop(self._known.pop(name)[1], None)
@@ -118,7 +122,12 @@ class Terminals:
             if self._pool:
                 self._pool.say("many", f"more than {MAX_TERMINALS} terminals run; the newest workers are not shown"
                                if len(here) > MAX_TERMINALS else "")
+            self._shown = frozenset(session.key for session, _, _ in here[:MAX_TERMINALS])
             return here[:MAX_TERMINALS]
+
+    def shows(self, session: TerminalSession) -> bool:
+        """Whether that very session was a terminal here at the last look, so a view of it may go on."""
+        return session.key in self._shown
 
     def open(self, asked=FIRST) -> "tuple[TerminalSession, str] | None":
         """(the running session, its id) for an id from the list, or for the first terminal when none was asked."""

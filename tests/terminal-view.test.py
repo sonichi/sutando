@@ -767,12 +767,64 @@ class Several(unittest.IsolatedAsyncioTestCase):
                 await self.relay.until(lambda: "exit" in self.relay.kinds(view))
                 self.assertEqual(len(self.relay.output[view]), sent)
 
+    async def test_a_tmux_that_stops_answering_ends_the_view_quietly_and_its_turn(self):
+        shim, trouble = Path(self.dir, "tmux"), Path(self.dir, "trouble")
+        shim.write_text(f'#!/bin/sh\ncase "$*" in *attach-session*) ;; *) [ -e {trouble} ] && exec sleep 30;; esac\n'
+                        f'exec "{TMUX}" "$@"\n')
+        shim.chmod(0o755)
+        self.terminals._sessions = [(tv.TerminalSession(self.sock, "secret-one", tmux=str(shim)), "Main")]
+        self.terminals._known.clear()
+        cases = [(draws, held) for draws in (True, False) for held in (False, True)]
+        for n, (draws, held) in enumerate(cases):
+            with self.subTest(draws=draws, held=held), unittest.mock.patch.multiple(tv, CONFIRM_S=0.5, PROBE_S=0.5):
+                trouble.unlink(missing_ok=True)
+                view = f"{n:032x}"
+                self.tmux("respawn-pane", "-k", "-t", "=secret-one:",
+                          "exec yes mine" if draws else "echo mine; exec cat")
+                self.relay.ask("open", view)
+                await self.relay.until(lambda: b"mine" in self.relay.output.get(view, b""))
+                if held:
+                    self.type("take", view=view)
+                    await self.told(view, ("on", None))
+                trouble.write_text("")
+                await asyncio.sleep(0.3)  # what was asked before
+                sent, began = len(self.relay.output[view]), time.monotonic()
+                await self.relay.until(lambda: "exit" in self.relay.kinds(view))
+                # One look at the size may be on its way, and then the limit.
+                self.assertLess(time.monotonic() - began, tv.SIZE_S + tv.CONFIRM_S + 1.5)
+                self.assertEqual(len(self.relay.output[view]), sent, "nothing is sent while it does not answer")
+                if held:
+                    await self.told(view, ("on", None), ("off", "ended"))
+                    self.type("text", "typed-late", view=view)
+                    await asyncio.sleep(0.3)
+                    trouble.unlink()
+                    self.assertNotIn("typed-late", self.first.read())
+
     async def test_nothing_is_said_before_the_session_is_confirmed(self):
         with unittest.mock.patch.object(tv, "CONFIRM_S", 0.5, create=True), \
                 unittest.mock.patch.object(tv.TerminalSession, "shown_by", return_value=None, create=True):
             self.relay.ask("open", A)
             await self.ended()
         self.assertEqual((self.relay.kinds(), self.relay.output), (["exit"], {}))
+
+    async def test_an_answer_that_takes_too_long_is_cut_short_and_refused_when_late(self):
+        given = []
+
+        def slow(session, pid, timeout=2):
+            given.append(timeout)
+            time.sleep(timeout + 0.15)  # past what it was given, and then a yes
+            return True
+        with unittest.mock.patch.object(tv, "CONFIRM_S", 0.5), unittest.mock.patch.object(tv.TerminalSession, "shown_by", slow):
+            began = time.monotonic()
+            self.relay.ask("open", A)
+            await asyncio.sleep(0.4)
+            waiting = (self.relay.kinds(), dict(self.relay.output))
+            await self.relay.until(lambda: self.relay.kinds())
+            took = time.monotonic() - began
+        self.assertEqual(waiting, ([], {}), "nothing while it is not confirmed")
+        self.assertEqual((self.relay.kinds(), self.relay.output), (["exit"], {}), "a late yes shows nothing")
+        self.assertLess(took, 1.5)
+        self.assertTrue(given and max(given) <= 0.5, given)
 
     async def test_a_server_that_does_not_answer_keeps_the_ids(self):
         ids = self.ids()
@@ -802,13 +854,15 @@ class Following(unittest.IsolatedAsyncioTestCase):
 
     tmux, stop, run_one = Views.tmux, Views.stop, Several.run_one
     lists, ids = Several.lists, Several.ids
+    type, states, told = TypingViews.type, TypingViews.states, TypingViews.told
 
     async def asyncSetUp(self):
         self.dir = tempfile.mkdtemp(prefix="tv-", dir="/tmp")
         self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
         self.sock, self.ws = os.path.join(self.dir, "s"), Path(self.dir, "ws")
         self.addCleanup(self.tmux, "kill-server")
-        for name, value in (("typing_allowed", lambda: False), ("LIST_S", 0.1), ("SIZE_S", 0.2)):
+        self.typing = False
+        for name, value in (("typing_allowed", lambda: self.typing), ("LIST_S", 0.1), ("SIZE_S", 0.2)):
             patch = unittest.mock.patch.object(tv, name, value)
             patch.start()
             self.addCleanup(patch.stop)
@@ -910,24 +964,29 @@ class Following(unittest.IsolatedAsyncioTestCase):
         await self.named("Main", "Helper", "Helper")
         self.assertNotIn(old, [t["id"] for t in self.lists()[-1]], "nor when the same worker is back")
 
-    async def test_an_unreadable_roster_leaves_the_list_as_it_was(self):
+    async def test_an_unreadable_roster_shows_no_workers(self):
         self.add("one", "Helper")
         terminals = self.terminals()
         before = terminals.list()
         for broken in ('{"workers": {"one": {"st', "", "[]", "{}", '{"workers": []}', '{"workers": null}'):
             self.write("roster.json", broken)
-            self.assertEqual(terminals.list(), before, broken)
-        self.assertEqual(self.logged, ["roster.json cannot be read; what was last read of it stands"])
-        self.assertEqual(terminals.open(before[1]["id"])[1], before[1]["id"])
+            self.assertEqual(self.shown(terminals), ["Main"], broken)
+        self.assertEqual(self.logged, ["roster.json cannot be read; its workers are not shown"])
+        self.assertIsNone(terminals.open(before[1]["id"]))
+        self.assertEqual(terminals.open(before[0]["id"])[1], before[0]["id"], "the agent's own is not the pool's")
         self.add("two", "Second")
         self.assertEqual(self.shown(terminals), ["Main", "Helper", "Second"])
+        self.assertNotIn(before[1]["id"], [t["id"] for t in terminals.list()])
         self.write("roster.json", "{")
         terminals.list()
         self.assertEqual(len(self.logged), 2, "said again after it could be read")
         self.write("roster.json", {"workers": {}})
-        self.assertEqual(self.shown(terminals), ["Main"], "an empty pool is not an unreadable one")
+        self.assertEqual(self.shown(terminals), ["Main"])
+        with unittest.mock.patch.object(listing.worker_terminals, "read", side_effect=RuntimeError("a-secret")):
+            self.assertEqual(self.shown(terminals), ["Main"])
+        self.assertEqual(self.logged[2:], ["the pool's records could not be read (RuntimeError); its workers are not shown"])
 
-    async def test_one_workers_unreadable_run_stops_only_that_worker_from_changing(self):
+    async def test_one_workers_unreadable_run_leaves_only_that_worker_out(self):
         self.add("one", "Helper")
         terminals = self.terminals()
         self.assertEqual(self.shown(terminals), ["Main", "Helper"])
@@ -935,9 +994,72 @@ class Following(unittest.IsolatedAsyncioTestCase):
         self.add("two", "Second")
         self.write("workers/two/incarnations.json", "{")
         self.add("three", "Third")
-        self.assertEqual(self.shown(terminals), ["Main", "Helper", "Third"])
-        self.retire("one", kill=False)
         self.assertEqual(self.shown(terminals), ["Main", "Third"])
+        self.run_of("one")
+        self.assertEqual(self.shown(terminals), ["Main", "Helper", "Third"])
+
+    def lease(self, wid):
+        value = self.tmux("show-options", "-pqv", "-t", f"=sutando-worker-{wid}:", "@sutando_typist")
+        return value if value and int(value.split(":")[1]) > time.time() else ""
+
+    async def watching(self, **how):
+        """Views A of worker `one`, which holds its keyboard, and B of the agent's own session."""
+        self.typing = True
+        self.add("one", "Helper")
+        await self.connect(self.terminals(**how))
+        await self.named("Main", "Helper")
+        self.relay.ask("open", A, terminal=self.ids()["Helper"])
+        self.relay.ask("open", B, terminal=self.ids()["Main"])
+        await self.relay.until(lambda: self.relay.output.get(A) and self.relay.output.get(B))
+        self.type("take")
+        await self.told(A, ("on", None))
+        self.assertTrue(self.lease("one"))
+
+    async def gone(self):
+        """The worker's view ended and gave its keyboard back, though its session runs on; the agent's went on."""
+        async with self.relay.changed:
+            await asyncio.wait_for(self.relay.changed.wait_for(lambda: "exit" in self.relay.kinds()), 5)
+        self.assertEqual(self.states(), [("on", None), ("off", "ended")])
+        self.assertEqual(self.lease("one"), "")
+        self.assertIs(self.session("sutando-worker-one").status(), True)
+        sent = len(self.relay.output[A])
+        self.type("text", "typed-late")
+        self.tmux("send-keys", "-t", "=sutando-worker-one:", "drawn-late", "Enter")
+        self.tmux("send-keys", "-t", "=agent:", "still-here", "Enter")
+        await self.relay.until(lambda: b"still-here" in self.relay.output[B])
+        self.assertEqual(len(self.relay.output[A]), sent, "nothing more of it is sent")
+        self.assertNotIn("typed-late", self.session("sutando-worker-one").read())
+        self.assertEqual((self.relay.kinds(B), self.states()[-1]), (["ready", "size"], ("off", "ended")))
+
+    async def test_a_worker_that_leaves_the_pool_while_watched_ends_its_view_and_its_turn(self):
+        await self.watching()
+        self.retire("one", kill=False)
+        await self.gone()
+        await self.named("Main")
+
+    async def test_a_worker_that_gets_an_agent_of_its_own_while_watched_ends_its_view_and_its_turn(self):
+        await self.watching()
+        self.connections("one")
+        await self.gone()
+
+    async def test_an_unreadable_record_ends_the_view_of_a_worker_and_its_turn(self):
+        for path in ("roster.json", "workers/one/incarnations.json", "connections.json"):
+            with self.subTest(path=path):
+                await self.watching()
+                self.write(path, "{")
+                await self.gone()
+                await self.stop()
+                for name in ("agent", "sutando-worker-one"):
+                    self.session(name).stop()
+                self.connections()
+                self.run_one(self.session("agent"), "in-agent")
+
+    async def test_a_worker_asked_for_with_its_own_agent_is_watched_on_whatever_connections_says(self):
+        await self.watching(own_agents=True)
+        self.connections("one")
+        self.write("connections.json", "{")
+        await asyncio.sleep(0.6)
+        self.assertEqual(("exit" in self.relay.kinds(), self.states()), (False, [("on", None)]))
 
     async def test_without_a_pool_only_the_configured_sessions_are_listed(self):
         terminals = self.terminals()
@@ -957,7 +1079,7 @@ class Following(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.shown(every), ["Main", "Helper", "Own"])
         self.write("connections.json", "{")
         self.add("three", "New")
-        self.assertEqual(self.shown(terminals), ["Main", "Helper"], "whose agent a new one is cannot be told")
+        self.assertEqual(self.shown(terminals), ["Main"], "whose agent any of them is cannot be told")
         self.assertEqual(self.shown(every), ["Main", "Helper", "Own", "New"])
         # Named in the setting, it is shown as written there.
         by_hand = self.terminals((self.session("sutando-worker-two"), "By hand"), named=("agent", "sutando-worker-two"),
@@ -1173,6 +1295,27 @@ class Dialling(unittest.TestCase):
             refused = RuntimeError("302")
             return tv.dial("wss://relay.example/", "s").process_redirect(refused) is refused
         self.assertTrue(asyncio.run(look()))
+
+
+class DiallingAsAsked(unittest.TestCase):
+    """What the library is asked for, where it is not installed too."""
+
+    def dial(self, **has):
+        connect = type("connect", (), {"__init__": lambda self, *a, **k: setattr(self, "asked", (a, k)), **has})
+        client = SimpleNamespace(connect=connect)
+        with unittest.mock.patch.dict(sys.modules, {"websockets": SimpleNamespace(), "websockets.asyncio": SimpleNamespace(),
+                                                    "websockets.asyncio.client": client}):
+            return tv.dial("wss://relay.example/", "s3cret")
+
+    def test_the_secret_goes_in_a_header_and_never_after_a_redirect(self):
+        made = self.dial(process_redirect=lambda self, exc: "followed")
+        self.assertEqual(made.asked, (("wss://relay.example/",), {
+            "additional_headers": {"Authorization": "Bearer s3cret"}, "max_size": tv.MAX_FRAME}))
+        self.assertEqual(made.process_redirect("302"), "302")
+
+    def test_a_library_that_cannot_refuse_a_redirect_is_not_used(self):
+        with self.assertRaisesRegex(RuntimeError, "14 or newer"):
+            self.dial()
 
 
 class Hosting(unittest.TestCase):

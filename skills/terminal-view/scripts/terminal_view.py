@@ -50,8 +50,8 @@ MAX_VIEWS = 4
 MAX_FRAME = 64 * 1024
 # A busy terminal is sent as one batch per PACE_S; tmux skips what a slower reader missed.
 BATCH, SETTLE_S, PACE_S = 4 * 1024, 0.005, 0.05
-# How long a view waits, sending nothing, for tmux to say which session its client is on.
-CONFIRM_S = 5.0
+# How long a view waits, sending nothing, for tmux to say which session its client is on, and one asking of it.
+CONFIRM_S, PROBE_S = 5.0, 2.0
 CONFIG_S, SIZE_S, CREDENTIAL_S, LIST_S = 30.0, 2.0, 5.0, 2.0
 RETRY_MIN_S, RETRY_MAX_S, REFUSED_S = 1.0, 60.0, 300.0
 SETTLED_S = 60.0
@@ -223,10 +223,11 @@ async def show(ws, session: TerminalSession, view: str, terminal: "str | None" =
 
         async def confirmed() -> bool:
             give_up = time.monotonic() + CONFIRM_S
-            while client.poll() is None:
-                shown = await asyncio.to_thread(session.shown_by, client.pid)
+            while client.poll() is None and (left := give_up - time.monotonic()) > 0:
+                shown = await asyncio.to_thread(session.shown_by, client.pid, min(PROBE_S, left))
+                # An answer that comes after the limit is no answer, whatever it says.
                 if shown is not None or time.monotonic() > give_up:
-                    return shown is True
+                    return shown is True and time.monotonic() <= give_up
                 await asyncio.sleep(0.05)
             return False
 
@@ -241,10 +242,11 @@ async def show(ws, session: TerminalSession, view: str, terminal: "str | None" =
         async def follow_size(size) -> None:
             while True:
                 await asyncio.sleep(SIZE_S)
-                now = await asyncio.to_thread(session.client_size)
+                # First, and alone on its limit: a view that draws nothing ends here when tmux stops answering.
                 if not await confirmed():
                     client.kill()
                     return
+                now = await asyncio.to_thread(session.client_size, PROBE_S)
                 if now is not None and now != size:
                     size = now
                     _set_size(master, size)
@@ -404,8 +406,9 @@ def _request(message) -> "tuple[str, str, dict] | None":
     return None
 
 
-async def tell_list(ws, terminals: Terminals) -> None:
-    """Send the list now and whenever it changes. Nothing is sent while no session of it runs."""
+async def tell_list(ws, terminals: Terminals, looked=None) -> None:
+    """Send the list now and whenever it changes. Nothing is sent while no session of it runs.
+    `looked` is awaited after each look, before the list of it is sent."""
     last = None
     while True:
         try:
@@ -413,6 +416,8 @@ async def tell_list(ws, terminals: Terminals) -> None:
         except Exception as e:  # noqa: BLE001 - the views do not need the list
             log(f"{terminals.label}: the list could not be made ({type(e).__name__})")
             now = None
+        if looked is not None:
+            await looked()
         if now and now != last:
             await ws.send(json.dumps({"type": "terminals", "list": now}))
             last = now
@@ -424,6 +429,19 @@ async def answer(ws, terminals: Terminals, glances: "Glances | None" = None) -> 
     views: "dict[str, asyncio.Task]" = {}
     # Each view's own keyboard, set once it is open: one per running session, never changed.
     keyboards: "dict[str, Typing]" = {}
+    showing: "dict[str, TerminalSession]" = {}
+
+    async def end_unlisted() -> None:
+        """End each view of a terminal that is no longer one of these, and with it its turn at the keyboard."""
+        for view, session in list(showing.items()):
+            task = views.get(view)
+            if task is None or terminals.shows(session):
+                continue
+            log(f"{session.name}: no longer shown; view ended")
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            with contextlib.suppress(Exception):  # a closed connection is the receive loop's to report
+                await ws.send(json.dumps({"type": "exit", "view": view}))
 
     async def run(view: str, asked) -> None:
         name = terminals.label
@@ -434,6 +452,7 @@ async def answer(ws, terminals: Terminals, glances: "Glances | None" = None) -> 
                 return
             session, ident = found
             name = session.name
+            showing[view] = session
             log(f"{name}: view opened")
             keyboards[view] = next((k for k in keyboards.values() if k.key == session.key), None) or Typing(ws, session)
             await show(ws, session, view, ident if terminals.listed else None)
@@ -443,11 +462,13 @@ async def answer(ws, terminals: Terminals, glances: "Glances | None" = None) -> 
                 await ws.send(json.dumps({"type": "exit", "view": view}))
         finally:
             views.pop(view, None)
+            showing.pop(view, None)
             keyboard = keyboards.pop(view, None)
             if keyboard is not None:
                 await keyboard.ended(view)
 
-    listing = asyncio.create_task(tell_list(ws, terminals)) if terminals.listed else None
+    listing = asyncio.create_task(tell_list(ws, terminals, end_unlisted)) if terminals.listed else None
+
     async def quietly(work) -> None:
         with contextlib.suppress(Exception):  # a closed connection is the receive loop's to report
             await work
