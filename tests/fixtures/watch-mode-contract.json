@@ -185,7 +185,64 @@
         "user_id": "@member:hs.example",
         "access_tier": "guest",
         "requested_access_tier": "team",
-        "mentions_you": "true",
+        "mentions_you": "false",
+        "watch_mode": "observe"
+      },
+      "answered_in_room": false
+    },
+    {
+      "name": "the owner speaks without a mention, watching for the owner",
+      "card": {
+        "visibility": "all",
+        "trigger": "always",
+        "watchMode": "observe"
+      },
+      "from": "owner",
+      "addressed": false,
+      "task": {
+        "source": "ag2space",
+        "channel_id": "!room:hs.example",
+        "channel_kind": "room",
+        "user_id": "@owner:hs.example",
+        "access_tier": "owner",
+        "mentions_you": "false"
+      },
+      "answered_in_room": true,
+      "playbook": "room-watch"
+    },
+    {
+      "name": "the owner speaks without a mention, in a room nobody set",
+      "card": {},
+      "from": "owner",
+      "addressed": false,
+      "task": {
+        "source": "ag2space",
+        "channel_id": "!room:hs.example",
+        "channel_kind": "room",
+        "user_id": "@owner:hs.example",
+        "access_tier": "owner",
+        "mentions_you": "false"
+      },
+      "answered_in_room": true,
+      "playbook": "room-watch"
+    },
+    {
+      "name": "the owner speaks without a mention where they must mention it, watching for the owner",
+      "card": {
+        "visibility": "all",
+        "trigger": "always",
+        "watchMode": "observe",
+        "ownerTrigger": "mention"
+      },
+      "from": "owner",
+      "addressed": false,
+      "task": {
+        "source": "ag2space",
+        "channel_id": "!room:hs.example",
+        "channel_kind": "room",
+        "user_id": "@owner:hs.example",
+        "access_tier": "owner",
+        "mentions_you": "false",
         "watch_mode": "observe"
       },
       "answered_in_room": false

@@ -65,7 +65,7 @@ from agent_triggers import WATCH_OBSERVE, watch_mode_value  # noqa: E402
 from file_lock import locked_file  # noqa: E402
 from workspace_default import status_path, write_status  # noqa: E402
 from local_task_protocol import (  # noqa: E402
-    parse_task_headers, parse_task_headers_trusted, sender_words)
+    parse_task_headers, parse_task_headers_by_layout, sender_words)
 
 STATE_NAME = "room-watch.json"
 HOLD = 3
@@ -551,9 +551,7 @@ def _dispatch(args, workspace: Optional[Path], now: float) -> int:
             print("[no-send]")
             return HOLD
         parsed = parse_task_headers(text)
-        # A task-mid file (declared above `task:`) is the gateway's: its later lines are headers.
-        mid = (parsed.headers.get("task_layout") or "").strip() == "mid"
-        headers = parse_task_headers_trusted(text).headers if mid else parsed.headers
+        headers = parse_task_headers_by_layout(text).headers
         room = str(headers.get("channel_id") or "")
         why = None
         if not room or reports(workspace, room, headers):

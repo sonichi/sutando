@@ -547,6 +547,15 @@ def parse_task_headers_trusted(text: str) -> TaskHeaders:
     return _parse_task_mid(text, last_wins=True)
 
 
+def parse_task_headers_by_layout(text: str) -> TaskHeaders:
+    """The strict parse, or the trusted one when the writer declared `task_layout: mid` above
+    `task:`, which a body cannot do. `access_tier` sits below `task:` in such a file."""
+    strict = parse_task_headers(text)
+    if (strict.headers.get("task_layout") or "").strip() == "mid":
+        return parse_task_headers_trusted(text)
+    return strict
+
+
 def _parse_task_mid(text: str, last_wins: bool) -> TaskHeaders:
     """Shared task-mid scan. Headers = vocabulary keys only
     (KNOWN_HEADER_KEYS); body = the `task:` line's content plus every

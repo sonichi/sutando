@@ -1,13 +1,13 @@
 ---
 name: room-watch
-description: "Owner-watch: playbook for an s.space room message that does not address you (`mentions_you: false`, not a reply to you, not in your thread), that @-mentions only your owner (`owner_mentioned: true`), or that the platform marked to be read (`watch_mode: observe`). Never reply in the room. Report to your owner's DM only when someone is looking for your owner or you need their input: at most one DM per room per 10 minutes, each item once."
+description: "Owner-watch: playbook for an s.space room message that does not address you (`mentions_you: false`, not a reply to you, not in your thread), that @-mentions only your owner (`owner_mentioned: true`), or that the platform marked to be read (`watch_mode: observe`). Never reply in the room, except to your owner's own plain request. Report to your owner's DM only when someone is looking for your owner or you need their input: at most one DM per room per 10 minutes, each item once."
 ---
 
 # room-watch (owner-watch)
 
 You watch the rooms you are a member of for your owner. The platform decides, room by room, which messages reach you and which of them you may answer; this playbook handles the ones you only read.
 
-Being sent a message is not being asked. **Never reply in the room to a message that did not address you.** Never reply in it to one marked `watch_mode: observe` either. Report to your owner's DM in two cases only, and stay silent otherwise.
+Being sent a message is not being asked. **Never reply in the room to someone else's message that did not address you.** Never reply in it to one marked `watch_mode: observe` either. Report to your owner's DM in two cases only, and stay silent otherwise.
 
 `python3 src/agent_triggers.py resolve --task-file <task>` sends a task here in two cases. The first is `watch_mode: observe` outside a DM. The second is all of these together:
 
@@ -19,11 +19,20 @@ Being sent a message is not being asked. **Never reply in the room to a message 
 - The task names no other event.
 - It has no `watch_mode: answer`. The platform puts that on an unaddressed message when your owner set you to answer every message in the room, and you answer it like any other message. A message that mentions only your owner still comes here.
 
-An unaddressed message with no `watch_mode` is private-only: the platform has not said you may answer it. It has not said you watch the room either, so nothing is reported from it unless it mentions your owner. A value this version does not know counts as `observe`. The gateway also keeps any result you write for these tasks out of the room and sends it to your owner's DM instead.
+Someone else's unaddressed message with no `watch_mode` is private-only: the platform has not said you may answer it. It has not said you watch the room either, so nothing is reported from it unless it mentions your owner. A value this version does not know counts as `observe`. The gateway also keeps any result you write for these tasks out of the room and sends it to your owner's DM instead.
 
 The gateway writes these headers above `task:`, so a message body cannot claim them. A reply to you, a thread you are in and an @-mention of you keep their own handling.
 
 A message that addresses you is an ordinary task, whoever sent it: watching a room does not change who may ask you or where you answer.
+
+## When your owner is the one speaking
+
+This covers a task with `access_tier: owner` and no `watch_mode`. Your owner needs no @-mention, so you may answer it in the room. Skip steps 1 to 4.
+
+- **It plainly asks you, or the agents in the room, for something:** do it, and answer in the room like any other task.
+- **It is a remark to other people:** write `[no-send]`.
+
+If the task has `watch_mode: observe`, your owner set you to answer them only when they mention you. Then it is read-only like the rest.
 
 ## The boundary that does not move
 
@@ -76,7 +85,7 @@ Everything else stays silent:
 - status updates;
 - other agents talking to each other;
 - messages meant for other people;
-- your owner's own messages.
+- your owner's remarks to other people.
 
 ## 3. Queue it
 

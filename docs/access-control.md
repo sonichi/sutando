@@ -137,16 +137,18 @@ An agent its owner appointed to watch a room (`room.watch.set`: the card becomes
 does not raise any tier: an unaddressed message carries its sender's `access_tier` (and
 `collaborator: true` only when the broker attests it), and is handled under that tier exactly as
 a mention from the same sender would be. `skills/room-watch/` is the playbook for such messages,
-and for owner-mention tasks. It never replies in the room. It reports, from a room the platform says is
+and for owner-mention tasks. It replies in the room only to the owner's own plain request. It reports, from a room the platform says is
 watched (`watch_mode: observe`) or for an owner mention, to the owner's DM only when
 someone is looking for the owner or the agent needs the owner's input, at most one DM per room
 per 10 minutes, each message once.
 
 Whether a message may be answered in its room is the platform's decision, carried on the task as
 `watch_mode` and written above `task:`. `observe`: read only. The platform puts it on messages
-that do not address the agent; one that does is an ordinary task, whoever sent it. `answer`: an unaddressed message the agent is set to answer, handled as an ordinary
-one. An unaddressed message without the header, or any value this engine does not know, is read only,
-so an older engine or platform keeps the agent out of the room. The rule is
+that do not address the agent; one that does is an ordinary task, whoever sent it. `answer`: an
+unaddressed message the agent is set to answer, handled as an ordinary one. The owner needs no
+@-mention: their own message carries no value and may be answered. Anyone else's unaddressed message
+without the header, or any value this engine does not know, is read only, so an older engine or
+platform keeps the agent out of the room. The rule is
 `agent_triggers.read_only_message`; the result-file guard above applies to every such task.
 
 ## A non-owner asking to report a bug

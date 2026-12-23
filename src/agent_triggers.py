@@ -22,8 +22,10 @@ This module is the one owner of that vocabulary:
   this agent (it names neither the agent nor its owner, or @-mentions only the owner) runs
   UNADDRESSED_PLAYBOOK under the same manifest opt-in. It never changes the sender's tier.
 - read_only_message is the one answer to "may this message be answered in its room?". The platform
-  decides per room and says so in `watch_mode`; a value this engine does not know, or none on a
-  message that does not address the agent, means no.
+  decides per room and says so in `watch_mode`; a value this engine does not know, or none on
+  someone else's message that does not address the agent, means no.
+- The owner's own message needs no @-mention: the platform puts no value on it, and it may be
+  answered. UNADDRESSED_PLAYBOOK says when the owner is asking this agent for something.
 
 Stdlib plus the vendored local_task_protocol (for --task-file), copied verbatim into
 ag2-sparrow by tools/sync_from_src.py.
@@ -151,34 +153,46 @@ def watch_mode_value(value) -> Optional[str]:
     return WATCH_ANSWER if value == WATCH_ANSWER else WATCH_OBSERVE
 
 
+def _owner_mention(headers) -> bool:
+    return str(headers.get("owner_mentioned") or "").strip().lower() == "true"
+
+
+def owner_speaking(headers) -> bool:
+    """True for the owner's own room message that names nobody here and carries no watch_mode. A
+    missing access_tier is not the owner's."""
+    return (headers.get("access_tier") == "owner" and watch_mode_value(headers.get("watch_mode")) is None
+            and unaddressed_room_message(headers) and not _owner_mention(headers))
+
+
 def read_only_message(headers) -> bool:
-    """True when nothing may be posted in the room for this message: the platform says observe, or it
-    does not address this agent and the platform did not say the agent answers such messages here."""
+    """True when nothing may be posted in the room for this message: the platform says observe, or
+    someone other than the owner sent it, it does not address this agent, and the platform did not
+    say the agent answers such messages here."""
     if headers.get("channel_kind") == "dm":
         return False
     mode = watch_mode_value(headers.get("watch_mode"))
     if mode == WATCH_OBSERVE:
         return True
-    if not unaddressed_room_message(headers):
+    if not unaddressed_room_message(headers) or owner_speaking(headers):
         return False
-    owner_mention = str(headers.get("owner_mentioned") or "").strip().lower() == "true"
-    return owner_mention or mode != WATCH_ANSWER
+    return _owner_mention(headers) or mode != WATCH_ANSWER
 
 
 def resolve_task(headers, skills_root: Path) -> Optional[Path]:
-    """resolve_playbook for a task's own headers, then UNADDRESSED_PLAYBOOK for a read-only message."""
+    """resolve_playbook for a task's own headers, then UNADDRESSED_PLAYBOOK for a read-only
+    message or the owner's own that names nobody."""
     path = resolve_playbook(headers.get("event_type"), headers.get("playbook"), skills_root)
-    if path is None and read_only_message(headers):
+    if path is None and (read_only_message(headers) or owner_speaking(headers)):
         path = _skill_file(skills_root, UNADDRESSED_PLAYBOOK)
     return path
 
 
 def _task_headers(task_file: Path) -> dict:
     try:
-        from .local_task_protocol import parse_task_headers  # the vendored package layout
+        from .local_task_protocol import parse_task_headers_by_layout  # the vendored package layout
     except ImportError:
-        from local_task_protocol import parse_task_headers
-    return parse_task_headers(task_file.read_text(encoding="utf-8", errors="replace")).headers
+        from local_task_protocol import parse_task_headers_by_layout
+    return parse_task_headers_by_layout(task_file.read_text(encoding="utf-8", errors="replace")).headers
 
 
 def _main(argv) -> int:

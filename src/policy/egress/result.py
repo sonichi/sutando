@@ -37,14 +37,16 @@ from typing import NamedTuple
 # derives its classification from parse_markers rather than a parallel grammar.
 try:  # pragma: no cover - the packaged twin exercises the relative imports
     from .result_markers import parse_markers  # packaged sibling (ag2-sparrow)
-    from .local_task_protocol import canonical_access_tier, find_archived_task, parse_task_headers
+    from .local_task_protocol import (
+        canonical_access_tier, find_archived_task, parse_task_headers, parse_task_headers_by_layout)
     from .task_archive import find_task_file
     from .file_lock import lock_fd, unlock_fd
     from .agent_triggers import read_only_message
     from .public_digest import anonymous_fetch, configured_sources, verified_public_digests
 except ImportError:
     from result_markers import parse_markers  # monorepo src/ on sys.path
-    from local_task_protocol import canonical_access_tier, find_archived_task, parse_task_headers
+    from local_task_protocol import (
+        canonical_access_tier, find_archived_task, parse_task_headers, parse_task_headers_by_layout)
     from task_archive import find_task_file
     from file_lock import lock_fd, unlock_fd
     from agent_triggers import read_only_message
@@ -356,7 +358,7 @@ def is_owner_mention_task(task_text) -> bool:
 
 def is_read_only_task(task_text) -> bool:
     """True when the task's room message is to be read, not answered (agent_triggers owns the rule)."""
-    return read_only_message(parse_task_headers(task_text or "").headers)
+    return read_only_message(parse_task_headers_by_layout(task_text or "").headers)
 
 
 def result_refused_by_room(task_text, body: str) -> bool:
