@@ -59,6 +59,13 @@ attaches a read-only tmux client and sends what it draws.
   device and the relay, but not end to end: the relay can read it, and so can anyone who can read traffic
   inside the relay's own network. Name only sessions you accept that for.
 
+## The glance
+
+With `AGENT_GLANCE_ENABLED` on too (the `agent-glance` skill), the same connection sends one small event for each coding agent in
+the terminal list: what it is working on, its last lines and the question it asks. With `AGENT_GLANCE_ANSWERS` on, the owner can
+answer that question. An agent that is not in the list sends nothing. The contract is `docs/agent-glance.md`. Both settings are
+separate from `TERMINAL_VIEW_TYPING`: an answer goes to the hook that asked and types nothing. Each needs the relay's support.
+
 ## Turning it on
 
 Set these where the host keeps its environment (CLI > env > host `.env` > manifest):
@@ -109,6 +116,7 @@ Every setting but the interpreter is re-read every 30 seconds, so turning it off
 
 - `scripts/terminal_view.py`: the worker. `src/terminal_session.py` owns every tmux command it runs.
 - `scripts/terminals.py`: the list, its ids and what it says about each terminal.
+- `scripts/glances.py`: the glance: whose events are sent, and where an answer may land.
 - `src/worker_terminals.py`: the pool's workers, read from the records the pool keeps.
 - `src/pane_typist.py`: a person's turn at the keyboard. `src/tmux_pane_keys.py` makes automated sends wait for it.
-- `tests/terminal-view.test.py`, `tests/pane-typist.test.py`: a real throwaway tmux server and an in-memory relay connection.
+- `tests/terminal-view.test.py`, `tests/pane-typist.test.py`, `tests/agent-glance-send.test.py`: a real throwaway tmux server and an in-memory relay connection.

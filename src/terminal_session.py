@@ -190,6 +190,20 @@ def live(sessions: Sequence[TerminalSession], timeout: float = 5) -> "Optional[d
     return {s.name: s.pinned(*rows[s.name]) for s in sessions if s.name in rows}
 
 
+def panes(sessions: Sequence[TerminalSession], timeout: float = 5) -> "Optional[list[tuple[TerminalSession, str, str, bool]]]":
+    """(session, pane id, its tty, whether the session shows it) for each pane of these pinned sessions of one
+    server; None when it could not be seen."""
+    if not sessions:
+        return []
+    r = sessions[0]._run("list-panes", "-a", "-F", "#{pane_id} #{pane_tty} #{window_active}#{pane_active} " + IDENTITY,
+                         timeout=timeout)
+    if r is None or r.returncode != 0:
+        return [] if r is not None and tmux_probe.classify(r.returncode, r.stderr) is False else None
+    rows = [line.split(" ", 3) for line in r.stdout.splitlines() if line.count(" ") >= 3]
+    return [(s, pane, tty.removeprefix("/dev/"), front == "11") for pane, tty, front, identity in rows
+            for s in sessions if s.is_running(identity)]
+
+
 def screens(sessions: Sequence[TerminalSession], timeout: float = 5) -> Optional[list[str]]:
     """The styled screen of each pinned session, read in one command; None when any could not be read."""
     if not sessions:

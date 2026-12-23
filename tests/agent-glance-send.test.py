@@ -1,0 +1,370 @@
+#!/usr/bin/env python3
+"""agent-glance over terminal-view's connection: which agents' events go out, and where an answer may land.
+Real panes on a throwaway tmux server, real glance records, and the relay replaced in memory.
+
+Run: python3 tests/agent-glance-send.test.py
+"""
+from __future__ import annotations
+
+from _helpers.hermetic_env import isolate_os_environ
+
+isolate_os_environ()
+
+import asyncio
+import contextlib
+import importlib.util
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+REPO = Path(__file__).resolve().parent.parent
+_spec = importlib.util.spec_from_file_location("terminal_view_tests", REPO / "tests" / "terminal-view.test.py")
+base = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(base)
+tv, Relay, TMUX, A = base.tv, base.Relay, base.TMUX, base.A
+import glances  # noqa: E402 - on the path the worker sets
+
+sys.path.insert(0, str(REPO / "skills" / "agent-glance" / "scripts"))
+import glance  # noqa: E402
+import glance_state as gs  # noqa: E402
+
+BASH = {"command": "npm run db:migrate", "description": "Apply pending migrations"}
+
+
+@unittest.skipUnless(base.HAVE_TMUX, "tmux is not installed")
+class Sending(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.dir = tempfile.mkdtemp(prefix="gl-", dir="/tmp")
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
+        self.sock, self.root = os.path.join(self.dir, "s"), Path(self.dir, "records")
+        self.addCleanup(self.tmux, "kill-server")
+        env = mock.patch.dict(os.environ, {"AGENT_GLANCE_ENABLED": "1", "AGENT_GLANCE_ANSWERS": "1"})
+        env.start()
+        self.addCleanup(env.stop)
+        for where, name, value in ((tv, "LIST_S", 0.1), (glances, "EVERY_S", 0.1), (glances, "OFF_S", 0.1),
+                                   (gs, "dialog_gone", lambda *a, **k: False), (glance.answer, "__kwdefaults__",
+                                    {**glance.answer.__kwdefaults__, "gone": lambda pane: False})):
+            patch = mock.patch.object(where, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.sessions = {n: tv.TerminalSession(self.sock, n, tmux=TMUX) for n in ("one", "two", "secret")}
+        for name, session in self.sessions.items():
+            self.assertEqual(session.start(["sh", "-c", f"echo screen-{name}; exec cat"], cols=90, rows=20), "started")
+        self.logged = []
+
+    def tmux(self, *args):
+        return subprocess.run([TMUX, "-S", self.sock, *args], capture_output=True, text=True).stdout.strip()
+
+    def agent(self, name, *payloads, **more):
+        """A Claude Code running in that session, as its hooks have reported it; its record's path."""
+        path, now = gs.record_path(self.root, f"session-{name}-{len(more)}"), time.time()
+        pane, pid = self.tmux("display-message", "-p", "-t", f"={name}:", "#{pane_id} #{pane_pid}").split()
+
+        def change(rec):
+            rec.update({"claude": [2, 1, 354], "pid": int(pid), "pane": [self.sock, pane], **more})
+            for p in payloads:
+                gs.apply(rec, p, now)
+        gs.update(path, change, session=f"session-{name}-{len(more)}", now=now)
+        return path
+
+    def ask(self, path, given=BASH, call="t1"):
+        """The question a waiting hook opens; this process stands in for the hook."""
+        def change(rec):
+            gs.apply(rec, {"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": given,
+                           "tool_use_id": call}, time.time())
+            return gs.ask(rec, {"tool_name": "Bash", "tool_input": given}, time.time(), waiter=os.getpid())["id"]
+        return gs.update(path, change)
+
+    def done(self, path, call="t1"):
+        gs.update(path, lambda r: gs.apply(r, {"hook_event_name": "PostToolUse", "tool_use_id": call}, time.time()))
+
+    def given(self, path):
+        return [(q["given"] or {}).get("picks") for q in gs.load(path)["questions"]]
+
+    async def connect(self, *names, listed=True, terminals=None):
+        terminals = terminals or tv.Terminals([(self.sessions[n], n.title() if listed else None) for n in names])
+        self.held = glances.Glances(terminals, self.logged.append, self.root)
+        self.addCleanup(self.held.close)
+        return await self.again(terminals)
+
+    async def again(self, terminals):
+        relay = Relay()
+        serving = asyncio.create_task(tv.answer(relay, terminals, self.held))
+
+        async def stop():
+            serving.cancel()
+            await asyncio.gather(serving, return_exceptions=True)
+        self.addAsyncCleanup(stop)
+        self.hang_up = stop
+        return relay
+
+    def events(self, relay):
+        return [f for f in relay.frames if f["type"] == "glance"]
+
+    async def until(self, relay, state, count=1):
+        await relay.until(lambda: len([f for f in self.events(relay) if f["event"]["state"] == state]) >= count)
+        return [f for f in self.events(relay) if f["event"]["state"] == state][-1]
+
+    async def said(self, relay, question, picks=(("allow",),), request="r1"):
+        relay.asked.put_nowait(json.dumps({"type": "glance_answer", "request": request, "question": question,
+                                           "picks": picks}))
+        found = lambda: [f["result"] for f in relay.frames if f["type"] == "glance_result" and f["request"] == request]
+        await relay.until(found)
+        return found()[-1]
+
+    async def test_the_listed_agents_are_sent_under_their_lists_ids_and_the_others_are_not(self):
+        self.agent("one", {"hook_event_name": "UserPromptSubmit", "prompt": "Fix the login"})
+        self.agent("two")
+        self.agent("secret", {"hook_event_name": "UserPromptSubmit", "prompt": "hidden words"})
+        relay = await self.connect("one", "two")
+        await self.until(relay, "working")
+        await self.until(relay, "ready")
+        await relay.until(lambda: any(f["type"] == "terminals" for f in relay.frames))
+        ids = {t["name"]: t["id"] for f in relay.frames if f["type"] == "terminals" for t in f["list"]}
+        got = {f["terminal"]: f["event"] for f in self.events(relay)}
+        self.assertEqual(set(got), set(ids.values()))
+        self.assertEqual((got[ids["One"]]["headline"]["text"], got[ids["One"]]["lines"]), ("Fix the login", ["screen-one"]))
+        everything = json.dumps(relay.frames)
+        for private in ("hidden", "secret", "session-", self.sock, self.dir, '"%', "npm"):
+            self.assertNotIn(private, everything)
+
+    async def test_an_event_is_sent_when_it_changes_and_all_again_on_a_new_connection(self):
+        path = self.agent("one")
+        relay = await self.connect("one")
+        first = await self.until(relay, "ready")
+        await asyncio.sleep(0.5)
+        self.assertEqual(len(self.events(relay)), 1, "nothing changed")
+        gs.update(path, lambda r: gs.apply(r, {"hook_event_name": "UserPromptSubmit", "prompt": "go"}, time.time()))
+        await self.until(relay, "working")
+        self.tmux("send-keys", "-t", "=one:", "-l", "new-line")
+        await relay.until(lambda: "new-line" in self.events(relay)[-1]["event"]["lines"][-1])
+        await self.hang_up()
+        relay = await self.again(self.held._terminals)
+        again = await self.until(relay, "working")
+        self.assertEqual((again["terminal"], again["event"]["agent"]), (first["terminal"], first["event"]["agent"]))
+
+    async def test_no_agent_is_sent_more_than_once_a_second(self):
+        self.tmux("respawn-pane", "-k", "-t", "=one:", "while :; do date; sleep 0.05; done")
+        self.agent("one")
+        with mock.patch.object(glances, "EVERY_S", 1.0):
+            relay = await self.connect("one")
+            await self.until(relay, "ready")
+            before, began = len(self.events(relay)), time.monotonic()
+            await asyncio.sleep(2.5)
+            self.assertLessEqual(len(self.events(relay)) - before, time.monotonic() - began)
+            self.assertGreater(len(self.events(relay)), before)
+
+    async def test_an_answer_reaches_the_question_it_names_once(self):
+        path = self.agent("one")
+        question = self.ask(path)
+        relay = await self.connect("one")
+        event = (await self.until(relay, "needs_you"))["event"]
+        self.assertEqual((event["question"]["id"], event["question"]["detail"], event["question"]["answerable"]),
+                         (question, BASH["command"], True))
+        self.assertEqual(await self.said(relay, question, [["nonsense"]], "bad"), "invalid")
+
+        async def agent_takes_it():
+            while self.given(path) == [None]:
+                await asyncio.sleep(0.02)
+            gs.update(path, lambda r: gs.take(r, question))
+            self.done(path)
+        taking = asyncio.create_task(agent_takes_it())
+        self.assertEqual(await self.said(relay, question), "applied")
+        await taking
+        after = self.ask(path, call="t2")           # the very same command, asked again
+        self.assertEqual(await self.said(relay, question, [["deny"]], "late"), "gone")
+        self.assertEqual(await self.said(relay, question, [["allow"]], "twice"), "applied")
+        self.assertEqual((self.given(path), gs.load(path)["questions"][0]["id"]), ([None], after))
+
+    async def test_an_answer_for_an_agent_that_is_not_in_the_list_is_gone(self):
+        path = self.agent("secret")
+        question = self.ask(path)
+        self.agent("one")
+        relay = await self.connect("one")
+        await self.until(relay, "ready")
+        self.assertEqual(await self.said(relay, question), "gone")
+        for n, odd in enumerate((None, 7, ["q"], {"id": question}, "")):
+            self.assertEqual(await self.said(relay, odd, request=f"odd{n}"), "gone")
+        self.assertEqual(self.given(path), [None])
+
+    async def test_with_answers_off_nothing_is_ever_given(self):
+        path = self.agent("one")
+        question = self.ask(path)
+        relay = await self.connect("one")
+        await self.until(relay, "needs_you")
+        with mock.patch.dict(os.environ, {"AGENT_GLANCE_ANSWERS": "0"}):
+            self.assertEqual(await self.said(relay, question), "terminal")
+        self.assertEqual(self.given(path), [None])
+
+    async def test_an_answer_that_waited_too_long_is_not_given(self):
+        path = self.agent("one")
+        question = self.ask(path)
+        await self.connect("one")
+        self.assertEqual(self.held.answer(question, [["allow"]], time.monotonic() - 6), "terminal")
+        with mock.patch.object(glances, "panes", return_value=None):
+            self.assertEqual(self.held.answer(question, [["allow"]], time.monotonic()), "terminal", "not seen whose it is")
+        self.assertEqual(self.given(path), [None])
+
+    async def test_too_many_answers_at_once_are_refused_and_an_unusable_request_is_ignored(self):
+        relay = await self.connect("one")
+        with mock.patch.object(glances, "ANSWERING", 0):
+            self.assertEqual(await self.said(relay, "q-1"), "terminal")
+        for request in (None, 7, "", "x" * 65):
+            relay.asked.put_nowait(json.dumps({"type": "glance_answer", "request": request, "question": "q", "picks": []}))
+        self.assertEqual(await self.said(relay, "q-1", request="after"), "gone")
+        self.assertEqual(len([f for f in relay.frames if f["type"] == "glance_result"]), 2)
+
+    async def test_a_failing_answer_is_logged_by_type_only(self):
+        relay = await self.connect("one")
+        with mock.patch.object(self.held, "answer", side_effect=RuntimeError("a-secret")):
+            relay.asked.put_nowait('{"type":"glance_answer","request":"r","question":"q","picks":[]}')
+            for _ in range(100):
+                if self.logged:
+                    break
+                await asyncio.sleep(0.02)
+        self.assertEqual(self.logged, ["one: an answer failed (RuntimeError)"])
+
+    async def test_a_terminal_that_leaves_the_list_is_told_to_have_ended_without_its_content(self):
+        path = self.agent("one", {"hook_event_name": "UserPromptSubmit", "prompt": "Fix the login"})
+        self.ask(path)
+        relay = await self.connect("one", "two")
+        shown = await self.until(relay, "needs_you")
+        self.sessions["one"].stop()
+        end = await self.until(relay, "offline")
+        self.assertEqual((end["terminal"], end["event"]["agent"]), (shown["terminal"], shown["event"]["agent"]))
+        self.assertGreaterEqual(end["event"]["seq"], shown["event"]["seq"])
+        self.assertEqual([end["event"][k] for k in ("why", "headline", "lines", "question", "waiting", "answer")],
+                         ["ended", None, [], None, 0, None])
+
+    async def test_a_program_that_ended_keeps_its_last_words_and_the_next_one_takes_its_place(self):
+        self.tmux("respawn-pane", "-k", "-t", "=one:", "sh -c 'exec cat'; exec sh")
+        await asyncio.sleep(0.3)
+        shell = self.tmux("display-message", "-p", "-t", "=one:", "#{pane_pid}")
+        child = subprocess.run(["pgrep", "-P", shell], capture_output=True, text=True).stdout.split()[0]
+        self.agent("one", {"hook_event_name": "UserPromptSubmit", "prompt": "Fix the login"}, pid=int(child))
+        relay = await self.connect("one")
+        first = await self.until(relay, "working")
+        os.kill(int(child), 9)
+        end = await self.until(relay, "offline")
+        self.assertEqual((end["event"]["headline"]["text"], end["event"]["lines"]), ("Fix the login", []))
+        self.agent("one")
+        new = await self.until(relay, "ready")
+        await asyncio.sleep(0.4)
+        self.assertEqual(new["terminal"], first["terminal"])
+        self.assertEqual(self.events(relay)[-1], new, "the old one does not end the new one's place")
+
+    async def test_a_record_is_matched_by_its_process_not_by_a_pane_number_alone(self):
+        self.agent("secret", {"hook_event_name": "UserPromptSubmit", "prompt": "hidden words"})
+        pane = self.tmux("display-message", "-p", "-t", "=one:", "#{pane_id}")
+        path = gs.record_path(self.root, "session-secret-0")
+        for more in ({"pane": [self.sock, pane]}, {"pane": [self.sock, pane], "pid": 2 ** 22 + 1}, {"pane": None},
+                     {"pane": [self.sock + "2", pane]}):
+            gs.update(path, lambda r: r.update(more))
+            await self.connect("one")
+            self.assertEqual(self.held.events(), {}, more)
+        # The right process with another server's address would have that server's pane of this number read.
+        self.agent("one", pane=[self.sock + "2", pane])
+        await self.connect("one")
+        self.assertEqual(self.held.events(), {})
+
+    async def test_a_pane_that_moves_while_it_is_read_is_not_sent(self):
+        self.agent("one")
+        await self.connect("one", "two")
+        await self.hang_up()
+        real = gs.event
+
+        def moved(rec):
+            self.tmux("swap-pane", "-s", "=one:", "-t", "=secret:")
+            return real(rec)
+        with mock.patch.object(gs, "event", moved):
+            self.assertIsNone(self.held.events())
+
+    async def test_an_agent_without_hooks_shows_only_its_lines(self):
+        pid = int(self.tmux("display-message", "-p", "-t", "=one:", "#{pane_pid}"))
+        real = glances._programs
+        for name, kind in (("claude", "claude-code"), ("codex", "codex"), ("vim", None)):
+            with mock.patch.object(glances, "_programs", lambda ttys: {**real(ttys), pid: (real(ttys)[pid][0], name)}):
+                await self.connect("one")
+                got = list(self.held.events().values())
+            if kind is None:
+                self.assertEqual(got, [])
+                continue
+            event = got[0]["event"]
+            self.assertEqual([event[k] for k in ("kind", "state", "why", "headline", "lines", "question")],
+                             [kind, None, "no_hooks", None, ["screen-one"], None])
+            self.assertRegex(event["agent"], r"^a-[0-9a-f]{16}$")
+
+    async def test_a_lone_terminal_without_a_list_names_none(self):
+        self.agent("one")
+        relay = await self.connect("one", listed=False)
+        self.assertNotIn("terminal", await self.until(relay, "ready"))
+
+    async def test_a_followed_worker_with_its_own_agent_sends_nothing_until_it_is_let_in(self):
+        ws = Path(self.dir, "ws", "state")
+        (ws / "workers" / "w").mkdir(parents=True)
+        self.tmux("rename-session", "-t", "=secret", "worker-w")
+        (ws / "roster.json").write_text(json.dumps({"workers": {"w": {"state": "live", "label": "Own"}}}))
+        (ws / "workers" / "w" / "incarnations.json").write_text(json.dumps({"incarnations": [
+            {"ended_at": None, "tmux": {"socket": self.sock, "session_name": "worker-w"}}]}))
+        (ws / "connections.json").write_text(json.dumps({"schema_version": 1, "connections": [
+            {"server": "relay.example", "instance": "w", "gateway_url": "https://relay.example/relay", "token_ref": "r",
+             "primary": False, "verified": True, "server_source": "gateway", "added_by": "owner",
+             "added_at": "2026-01-01T00:00:00Z", "agent_mxid": "@w:relay.example", "worker": "w"}]}))
+        self.agent("worker-w", {"hook_event_name": "UserPromptSubmit", "prompt": "hidden words"})
+        question = self.ask(gs.record_path(self.root, "session-worker-w-0"))
+        for every, count in ((False, 0), (True, 1)):
+            pool = tv.Pool(ws.parent, ("one",), every, lambda text: None)
+            await self.connect(terminals=tv.Terminals([(self.sessions["one"], "Main")], pool))
+            self.assertEqual(len(self.held.events()), count)
+            if not every:
+                self.assertEqual(self.held.answer(question, [["allow"]], time.monotonic()), "gone")
+
+    async def test_off_sends_nothing_and_turning_it_off_clears_what_was_shown(self):
+        self.agent("one", {"hook_event_name": "UserPromptSubmit", "prompt": "Fix the login"})
+        with mock.patch.dict(os.environ, {"AGENT_GLANCE_ENABLED": "0"}):
+            relay = await self.connect("one")
+            await asyncio.sleep(0.4)
+            self.assertEqual(self.events(relay), [])
+            self.assertEqual(await self.said(relay, "q-1"), "terminal")
+        await self.until(relay, "working")
+        with mock.patch.dict(os.environ, {"AGENT_GLANCE_ENABLED": "0"}):
+            self.assertIsNone((await self.until(relay, "offline"))["event"]["headline"])
+            with mock.patch.object(glances, "SKILL", Path(self.dir)):
+                self.assertEqual(self.held.events(), {}, "nor without the skill")
+
+    async def test_a_slow_glance_holds_up_neither_output_nor_keys(self):
+        self.agent("one")
+        with mock.patch.object(tv, "typing_allowed", lambda: True), \
+                mock.patch.object(glances.Glances, "events", lambda held: time.sleep(3) or {}), \
+                mock.patch.object(glances.Glances, "answer", lambda held, *a: time.sleep(3) or "gone"):
+            relay = await self.connect("one")
+            for n in range(40):
+                relay.asked.put_nowait(json.dumps({"type": "glance_answer", "request": f"r{n}", "question": "q", "picks": []}))
+            relay.ask("open")
+            await relay.until(lambda: b"screen-one" in relay.output.get(A, b""))
+            relay.asked.put_nowait(json.dumps({"type": "typing", "view": A, "do": "take"}))
+            relay.asked.put_nowait(json.dumps({"type": "typing", "view": A, "do": "text", "v": "typed"}))
+            began = time.monotonic()
+            await relay.until(lambda: b"typed" in relay.output[A])
+            self.assertLess(time.monotonic() - began, 2)
+            results = [f["result"] for f in relay.frames if f["type"] == "glance_result"]
+            self.assertEqual(results, ["terminal"] * (40 - glances.ANSWERING), "the rest are still being looked at")
+
+    async def test_events_let_waiting_output_leave_first(self):
+        left = [5000, 5000, 0]
+        ws = mock.Mock()
+        ws.transport.get_write_buffer_size.side_effect = lambda: left.pop(0)
+        await glances._quiet(ws)
+        self.assertEqual(left, [])
+
+
+if __name__ == "__main__":
+    sys.exit(unittest.main())

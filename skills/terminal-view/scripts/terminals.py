@@ -96,7 +96,7 @@ class Terminals:
         self._known: "dict[str, tuple[TerminalSession, str]]" = {}  # by tmux name: (the running one, its id)
         self._seen: "dict[str, tuple[str, tuple[str, str]]]" = {}   # by id: (last screen, what it said)
 
-    def _look(self) -> "list[tuple[TerminalSession, str, str | None]] | None":
+    def look(self) -> "list[tuple[TerminalSession, str, str | None]] | None":
         """Bring the table up to date: (the running session, its id, its name) of each terminal in the list's order.
         None when tmux did not answer, which is not an empty table."""
         with self._looking:
@@ -117,14 +117,14 @@ class Terminals:
 
     def open(self, asked=FIRST) -> "tuple[TerminalSession, str] | None":
         """(the running session, its id) for an id from the list, or for the first terminal when none was asked."""
-        here = [(session, ident) for session, ident, _ in self._look() or ()]
+        here = [(session, ident) for session, ident, _ in self.look() or ()]
         if asked is FIRST:
             return here[0] if here else None
         return next((found for found in here if self.listed and found[1] == asked), None)
 
     def list(self) -> "list[dict] | None":
         """What a viewer may choose from now; None when that could not be seen."""
-        here = self._look()
+        here = self.look()
         if here is None:
             return None
         shown = screens([session for session, _, _ in here]) or [None] * len(here)

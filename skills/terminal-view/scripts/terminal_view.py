@@ -5,6 +5,7 @@ One outbound connection per agent credential, to that agent's relay. Several ses
 relay is then sent a list of them and names the one to show by its id (terminals.py). The relay asks for a view; a read-only tmux client is attached on a private pty and its output is sent. While
 TERMINAL_VIEW_TYPING is off nothing the relay sends reaches a terminal. While it is on, one view at a
 time may take the keyboard, and only runs of printable text and the keys `pane_typist` names get in.
+With the agent-glance skill on, the same connection carries its events and the owner's answers (glances.py).
 
 sparrowd runs it as the manifest's supervised_worker. While TERMINAL_VIEW_ENABLED is off it connects
 to nothing and keeps waiting, so the supervisor never restarts it in a loop.
@@ -37,6 +38,7 @@ import skill_config
 import tmux_probe
 from bounded_file_read import read_private
 from gateway_credential_sources import gateway_url_problem, raw_token_line
+from glances import Glances
 from pane_typist import RENEW_S
 from terminal_session import TerminalSession
 from terminals import FIRST, MAX_TERMINALS, Pool, Terminals, clean
@@ -387,9 +389,12 @@ class Typing:
 
 
 def _request(message) -> "tuple[str, str, dict] | None":
-    """(open|close|typing, view id, the frame) from a relay frame, or None to ignore it."""
+    """(open|close|typing|glance_answer, view id, the frame) from a relay frame, or None to ignore it. A
+    glance_answer has no view."""
     try:
         frame = json.loads(message) if isinstance(message, str) else {}
+        if frame["type"] == "glance_answer":
+            return frame["type"], "", frame
         kind, view = frame["type"], frame["view"]
         if len(bytes.fromhex(view)) == 16 and (kind in ("open", "close") or (
                 kind == "typing" and frame["do"] in ("take", "release", "text", "key"))):
@@ -414,7 +419,7 @@ async def tell_list(ws, terminals: Terminals) -> None:
         await asyncio.sleep(LIST_S)
 
 
-async def answer(ws, terminals: Terminals) -> None:
+async def answer(ws, terminals: Terminals, glances: "Glances | None" = None) -> None:
     """Serve one connection's requests until it closes; its views end with it."""
     views: "dict[str, asyncio.Task]" = {}
     # Each view's own keyboard, set once it is open: one per running session, never changed.
@@ -443,6 +448,11 @@ async def answer(ws, terminals: Terminals) -> None:
                 await keyboard.ended(view)
 
     listing = asyncio.create_task(tell_list(ws, terminals)) if terminals.listed else None
+    async def quietly(work) -> None:
+        with contextlib.suppress(Exception):  # a closed connection is the receive loop's to report
+            await work
+
+    glancing = {asyncio.create_task(quietly(glances.tell(ws)))} if glances else set()
 
     try:
         async for message in ws:
@@ -450,7 +460,11 @@ async def answer(ws, terminals: Terminals) -> None:
             if request is None:
                 continue
             kind, view, frame = request
-            if kind == "typing":
+            if kind == "glance_answer":
+                if glances:
+                    glancing.add(task := asyncio.create_task(quietly(glances.reply(ws, frame))))
+                    task.add_done_callback(glancing.discard)
+            elif kind == "typing":
                 if view in keyboards:
                     # Awaited here, so keys land in the order they were pressed.
                     await keyboards[view].ask(view, frame["do"], frame.get("v"))
@@ -463,7 +477,7 @@ async def answer(ws, terminals: Terminals) -> None:
                     continue
                 views[view] = asyncio.create_task(run(view, frame.get("terminal", FIRST)))
     finally:
-        left = [*views.values(), *([listing] if listing else [])]
+        left = [*views.values(), *([listing] if listing else []), *glancing]
         for task in left:
             task.cancel()
         await asyncio.gather(*left, return_exceptions=True)
@@ -482,14 +496,16 @@ async def until_changed(token_file: str, used: "tuple[str, str]") -> None:
 
 async def keep(terminals: Terminals, token_file: str, *, connect=dial, sleep=asyncio.sleep) -> None:
     """Stay connected for the terminals of one credential, until cancelled."""
+    glances = Glances(terminals, log)
     try:
-        await _connections(terminals, token_file, connect, sleep)
+        await _connections(terminals, glances, token_file, connect, sleep)
     finally:
+        glances.close()
         for key in [k for k in LOOKS if k[:2] in terminals.addresses]:
             await stop_looking(key)
 
 
-async def _connections(terminals: Terminals, token_file: str, connect, sleep) -> None:
+async def _connections(terminals: Terminals, glances: Glances, token_file: str, connect, sleep) -> None:
     failures, last = 0, None
     while True:
         code, why, began = None, "closed", time.monotonic()
@@ -498,7 +514,7 @@ async def _connections(terminals: Terminals, token_file: str, connect, sleep) ->
             async with connect(*used) as ws:
                 log(f"{terminals.label}: connected")
                 last = None
-                serving = asyncio.create_task(answer(ws, terminals))
+                serving = asyncio.create_task(answer(ws, terminals, glances))
                 changed = asyncio.create_task(until_changed(token_file, used))
                 try:
                     await asyncio.wait((serving, changed), return_when=asyncio.FIRST_COMPLETED)

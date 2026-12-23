@@ -1,12 +1,13 @@
 ---
 name: agent-glance
-description: One small event per running Claude Code, built from its own hooks - what it is working on in its own words, the last lines of its terminal, and the question it is asking, which another program on this computer can answer. The groundwork for a phone view. Off by default (AGENT_GLANCE_ENABLED); answering is a second switch (AGENT_GLANCE_ANSWERS). Not slash-invoked.
+description: One small event per running Claude Code, built from its own hooks - what it is working on in its own words, the last lines of its terminal, and the question it is asking, which another program on this computer can answer. The groundwork for a phone view, sent by terminal-view. Off by default (AGENT_GLANCE_ENABLED); answering is a second switch (AGENT_GLANCE_ANSWERS). Not slash-invoked.
 ---
 
 # agent-glance
 
 The event, the answer's way back and the privacy rules are in [`docs/agent-glance.md`](../../docs/agent-glance.md).
-Nothing here leaves the computer: there is no relay or screen for it yet.
+This skill itself sends nothing. While the `terminal-view` skill is on, that skill's connection carries the events of the
+agents in its terminal list to their owner, and the answers back. There is no screen for it yet.
 
 ## Turn it on
 

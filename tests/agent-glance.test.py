@@ -61,6 +61,24 @@ def view(rec, screen=None):
     return gs.event(rec, read=lambda pane, styled=False: screen, sleep=lambda s: None)
 
 
+class Bounds(unittest.TestCase):
+    """The relay refuses an event over its bounds whole, so a question over them is shown as one that is too long."""
+
+    def test_a_choice_over_the_relays_bounds_is_not_shown(self):
+        def choice(options=2, parts=1, label="x", about="y"):
+            return {"questions": [{"question": f"Which {p}?", "options": [
+                {"label": f"{label}{n}", "description": about} for n in range(options)]} for p in range(parts)]}
+        for given, why in ((choice(16), None), (choice(17), "too_long"), (choice(parts=4), None), (choice(parts=5), "too_long"),
+                           (choice(label="x" * 2001), "too_long"), (choice(about="y" * 2001), "too_long"),
+                           (choice(about=7), "not_readable")):
+            question = view(asked("AskUserQuestion", given)[0])["question"]
+            self.assertEqual((question["why_not"], bool(question["asks"])), (why, why is None))
+
+    def test_a_subagent_whose_type_shows_nothing_has_no_name(self):
+        rec, _ = asked(agent_id="a1", agent_type="\u200b")
+        self.assertIsNone(view(rec)["question"]["from"])
+
+
 class Recorded(unittest.TestCase):
     """Every state, from what the real CLI sent."""
 

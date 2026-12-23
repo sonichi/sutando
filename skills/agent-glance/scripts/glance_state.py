@@ -31,6 +31,7 @@ VERSION = 1
 # The first Claude Code whose hooks say that a turn was interrupted; before it "working" can be stale.
 MIN_CLAUDE = (2, 1, 335)
 HEADLINE_MAX, DETAIL_MAX, MESSAGE_MAX = 280, 2000, 4000
+ASKS_MAX, OPTIONS_MAX = 4, 16
 LINES_MAX, LINE_MAX, CALLS_MAX = 12, 400, 64
 KEEP_S = 24 * 3600
 NOTIFIED = {"permission_prompt", "elicitation_dialog", "elicitation_url_dialog", "agent_needs_input"}
@@ -187,6 +188,8 @@ def _choice(given: dict) -> Optional[dict]:
         if len(set(words)) != len(words) or any(
                 len({o["label"] for o in a["options"]}) != len(a["options"]) or len(a["options"]) < 2 for a in asks):
             return None
+        if not all(isinstance(o["about"], (str, type(None))) for a in asks for o in a["options"]):
+            return None
     except (KeyError, TypeError, AttributeError):
         return None
     return {"kind": "choice", "asks": asks}
@@ -198,7 +201,8 @@ def _seen_whole(shown: dict) -> Optional[str]:
     parts = [shown.get("detail") or "", shown.get("tool") or ""]
     for a in shown["asks"]:
         parts += [a["text"], *(str(o.get(k) or "") for o in a["options"] for k in ("label", "about"))]
-    if len(shown.get("detail") or "") > DETAIL_MAX or len(text) > 4 * DETAIL_MAX:
+    if (len(text) > 4 * DETAIL_MAX or max(map(len, parts)) > DETAIL_MAX or len(shown["asks"]) > ASKS_MAX
+            or any(len(a["options"]) > OPTIONS_MAX for a in shown["asks"])):
         return "too_long"
     return None if all(map(visible, parts)) else "hidden_characters"
 
@@ -222,7 +226,7 @@ def ask(rec: dict, payload: dict, now: float, *, waiter: Optional[int]) -> dict:
     call = next((c for c in rec["calls"] if (c["agent"], c["tool"], c["sha"]) == (agent, tool, sha)
                  and not any(q["call"] == c["id"] for q in rec["questions"])), None)
     q = {"id": "q-" + secrets.token_hex(12), "asked": now, "agent": agent, "call": call["id"] if call else None,
-         "from": one_line(payload["agent_type"], 60)[0] if agent and payload.get("agent_type") else None,
+         "from": (one_line(payload["agent_type"], 60)[0] or None) if agent and payload.get("agent_type") else None,
          "shown": shown, "why_not": why, "waiter": None if why else waiter, "given": None}
     rec["questions"].append(q)
     return q
