@@ -12,7 +12,7 @@ exposes a tiny HTTP protocol; this client pulls *your* tasks down into the local
 Full spec: docs/remote-gateway-protocol.md
 
   Protocol (versioned, Bearer-auth):
-  GET  {REMOTE_TASK_URL}/v1/tasks?wait=<sec>&capabilities=voice-outcome-v1&capabilities=watch-observe-v1
+  GET  {REMOTE_TASK_URL}/v1/tasks?wait=<sec>&capabilities=voice-outcome-v1[&capabilities=watch-observe-v1]
        → 200 {"tasks": [ {<task fields...>}, ... ]}   (long-poll; [] on timeout)
   POST {REMOTE_TASK_URL}/v1/tasks/<task-id>/ack
        → body {"id": "<task-id>"}  → 200 on accepted
@@ -506,7 +506,24 @@ VOICE_OUTCOME_CONTRACT = "voice-outcome-v1"
 # The word that a message marked `watch_mode: observe` is read and never answered here. The
 # platform sends such messages only to a poll that names it.
 OBSERVE_CAPABILITY = "watch-observe-v1"
-_POLL_PROOF = f"&capabilities={VOICE_OUTCOME_CONTRACT}&capabilities={OBSERVE_CAPABILITY}"
+# Host-injected () -> bool: whether this engine has a playbook for a message it only reads.
+# None (standalone default) never says OBSERVE_CAPABILITY, so the platform starts no watch.
+OBSERVE_PLAYBOOK_INSTALLED: "Callable[[], bool] | None" = None
+
+
+def _declared_contracts() -> list:
+    """The contracts the heartbeat declares and every poll names again, asked each time."""
+    words = [VOICE_OUTCOME_CONTRACT]
+    try:
+        if OBSERVE_PLAYBOOK_INSTALLED is not None and OBSERVE_PLAYBOOK_INSTALLED() is True:
+            words.append(OBSERVE_CAPABILITY)
+    except Exception:  # noqa: BLE001 — a check that cannot answer is not support
+        pass
+    return words
+
+
+def _poll_proof() -> str:
+    return "".join(f"&capabilities={word}" for word in _declared_contracts())
 # The only source the broker serves with `ack_first`.
 _VOICE_ASK_SOURCE = "matrixrtc-voice"
 # The lane's `ask_sutando` correlation ids, under which a relay ask is served.
@@ -5043,7 +5060,7 @@ def _post_heartbeat(inflight: set[str], force: bool = False) -> bool:
             "inflight": len(inflight),
             "package_version": _PACKAGE_VERSION,
             "capabilities": ["task-ack", "heartbeat", "result-skip-markers",
-                             "core-status", "team-collaborator", VOICE_OUTCOME_CONTRACT, OBSERVE_CAPABILITY],
+                             "core-status", "team-collaborator", *_declared_contracts()],
         }
         # Only include when present so a status-less node never clobbers the
         # broker's last-known core-status (the broker only records on presence).
@@ -12385,7 +12402,7 @@ def _serve_once(budget_s: float) -> int:
         left = intake_end - ONCE_ACK_RESERVE_S - time.monotonic()
         if left >= 1:
             try:
-                resp = _req("GET", f"/v1/tasks?wait={max(1, int(left))}{_POLL_PROOF}",
+                resp = _req("GET", f"/v1/tasks?wait={max(1, int(left))}{_poll_proof()}",
                             timeout=POLL_READ_TIMEOUT_S, deadline=time.monotonic() + left)
                 answered = True
             except (TimeoutError, socket.timeout):
@@ -12596,7 +12613,7 @@ def main() -> int | None:
             _RESP_META.last = None
             try:
                 # The whole poll is bounded, not each socket read: a body that drips held it open.
-                resp = _req("GET", f"/v1/tasks?wait={_poll_wait(inflight)}{_POLL_PROOF}",
+                resp = _req("GET", f"/v1/tasks?wait={_poll_wait(inflight)}{_poll_proof()}",
                             timeout=POLL_READ_TIMEOUT_S,
                             deadline=time.monotonic() + POLL_READ_TIMEOUT_S)
                 last_poll_ok = poll_grace_since = time.time()

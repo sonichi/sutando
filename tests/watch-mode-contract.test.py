@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -105,9 +106,66 @@ class SharedFile(unittest.TestCase):
         raw = (REPO / "tests" / "fixtures" / "watch-mode-contract.json").read_bytes()
         self.assertEqual(hashlib.sha256(raw).hexdigest(), CONTRACT_SHA256)
 
-    def test_every_poll_says_the_word_the_platform_waits_for(self):
-        raw = (REPO / "tests" / "fixtures" / "watch-mode-contract.json").read_text()
-        self.assertIn(f"&capabilities={json.loads(raw)['observe_capability']}", rgb._POLL_PROOF)
+
+class Declared(unittest.TestCase):
+    """The engine says it reads such messages only where the playbook for them is installed."""
+    WORD = json.loads((REPO / "tests" / "fixtures" / "watch-mode-contract.json").read_text())[
+        "observe_capability"]
+
+    def said(self, installed):
+        with tempfile.TemporaryDirectory() as d, \
+                patch.multiple(rgb, _STATE=Path(d), _heartbeat_retry_at=0.0, _last_heartbeat_at=0.0,
+                               _last_core_health=None, OBSERVE_PLAYBOOK_INSTALLED=installed), \
+                patch.object(rgb, "_health_snapshot", return_value=None), \
+                patch.object(rgb, "_req") as req:
+            self.assertTrue(rgb._post_heartbeat(set(), force=True))
+            beat = self.WORD in req.call_args.args[2]["capabilities"]
+            poll = f"&capabilities={self.WORD}" in rgb._poll_proof()
+        self.assertEqual(beat, poll, "the heartbeat and the poll say the same")
+        self.assertIn("&capabilities=voice-outcome-v1", rgb._poll_proof())
+        return poll
+
+    def test_an_engine_with_the_playbook_says_the_word_the_platform_waits_for(self):
+        self.assertTrue(self.said(lambda: True))
+
+    def test_an_engine_without_it_says_nothing(self):
+        def broken():
+            raise OSError("skills unreadable")
+        for name, installed in (("no host", None), ("not installed", lambda: False),
+                                ("not a plain yes", lambda: "yes"), ("cannot tell", broken)):
+            self.assertFalse(self.said(installed), name)
+
+    def test_the_answer_is_asked_again_for_every_poll(self):
+        answers = iter([False, True])
+        with patch.object(rgb, "OBSERVE_PLAYBOOK_INSTALLED", lambda: next(answers)):
+            self.assertEqual([self.WORD in rgb._poll_proof() for _ in range(2)], [False, True])
+
+    def test_installed_means_the_playbook_a_read_only_message_resolves_to(self):
+        self.assertTrue(at.reads_unaddressed(REPO / "skills"))
+        with tempfile.TemporaryDirectory() as d:
+            skill = Path(d) / at.UNADDRESSED_PLAYBOOK
+            self.assertFalse(at.reads_unaddressed(Path(d)), "no skill")
+            skill.mkdir()
+            (skill / "SKILL.md").write_text("x")
+            self.assertFalse(at.reads_unaddressed(Path(d)), "not a playbook")
+            (skill / "manifest.json").write_text(json.dumps({"playbook": True}))
+            self.assertTrue(at.reads_unaddressed(Path(d)))
+            self.assertEqual(at.resolve_task({"watch_mode": "observe", "mentions_you": "false"},
+                                             Path(d)), skill / "SKILL.md")
+            (skill / "SKILL.md").unlink()
+            self.assertFalse(at.reads_unaddressed(Path(d)), "no SKILL.md")
+
+    def test_the_sutando_launcher_asks_its_own_checkout(self):
+        """The real launcher in a fresh process: this checkout has the playbook, so it says it."""
+        code = ("import importlib.util, sys\n"
+                f"spec = importlib.util.spec_from_file_location('rgb_launcher', {str(REPO / 'src' / 'remote-gateway-bridge.py')!r})\n"
+                "m = importlib.util.module_from_spec(spec); sys.modules['rgb_launcher'] = m\n"
+                "spec.loader.exec_module(m)\n"
+                "print('PROOF', m._poll_proof(), m.OBSERVE_PLAYBOOK_INSTALLED())\n")
+        out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60,
+                             cwd=str(TMP), env={**os.environ, "SUTANDO_WORKSPACE_DIR": str(TMP)})
+        self.assertIn(f"PROOF &capabilities=voice-outcome-v1&capabilities={self.WORD} True",
+                      out.stdout, out.stderr[-600:])
 
 
 class Contract(_Gateway):

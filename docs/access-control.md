@@ -140,7 +140,9 @@ a mention from the same sender would be. `skills/room-watch/` is the playbook fo
 and for owner-mention tasks. It replies in the room only to the owner's own plain request. It reports, from a room the platform says is
 watched (`watch_mode: observe`) or for an owner mention, to the owner's DM only when
 someone is looking for the owner or the agent needs the owner's input, at most one DM per room
-per 10 minutes, each message once.
+per 10 minutes, each message once. The engine tells the platform it can watch
+(`watch-observe-v1`) only while that playbook is installed; without it the platform starts no
+watch for the agent.
 
 Whether a message may be answered in its room is the platform's decision, carried on the task as
 `watch_mode` and written above `task:`. `observe`: read only. The platform puts it on messages

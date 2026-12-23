@@ -168,11 +168,16 @@ written as before.
 declares (below). One agent's credential may be used by more than one bridge, so
 an s.space broker serves a voice relay ask only to a poll that names the
 contract itself, and serves a poll without it the tasks behind that ask; a relay
-that predates the parameter ignores it. It also carries
-`&capabilities=watch-observe-v1`: this bridge reads a message marked
-`watch_mode: observe` and never answers it in its room. A platform that watches
-rooms sends such a message only to a poll that says so, because an older engine
-would answer it.
+that predates the parameter ignores it. A poll also carries
+`&capabilities=watch-observe-v1` when the engine behind this bridge has a
+playbook for a message it only reads: the bridge reads a message marked
+`watch_mode: observe` and never answers it in its room, and the playbook decides
+what is worth telling the owner. The host says whether it has one
+(`OBSERVE_PLAYBOOK_INSTALLED`, asked for every poll and heartbeat; Sutando's
+launcher answers from its `skills/room-watch`). A bridge with no host, or whose
+host has no such playbook, never says the word. A platform that watches rooms
+sends such a message only to a poll that says so, and starts no watch for an
+agent that does not.
 
 **`ack_first` (acknowledging first).** An s.space broker marks a voice relay ask
 it serves with `"ack_first": true`, at most one per response. The bridge handles
@@ -379,7 +384,8 @@ body: {
   "tier": "<REMOTE_TASK_TIER>",
   "inflight": <int>,            // tasks currently claimed but not yet resulted
   "capabilities": ["task-ack", "heartbeat", "result-skip-markers", "core-status",
-                   "team-collaborator", "voice-outcome-v1", "watch-observe-v1"]
+                   "team-collaborator", "voice-outcome-v1"
+                   /* , "watch-observe-v1" where the read-only playbook is installed */]
 }
 ```
 
@@ -388,9 +394,9 @@ acknowledging an `ack_first` task before publishing it under `GET /v1/tasks`, an
 `dm_only` and `consolidated_into` under `POST /v1/results`. An s.space broker
 keeps the declaration to decide whether a new call may use the voice relay; the
 poll and every result carry the contract again, because a Mac can be downgraded
-after the declaration was read. `watch-observe-v1` is declared here so that people
-can be shown whether the agent is watching yet; only the poll's word gets it a
-read-only message.
+after the declaration was read. `watch-observe-v1` is declared here, under the same
+condition as on the poll, so that people can be shown whether the agent is watching
+yet; only the poll's word gets it a read-only message.
 
 `status` and `step` come from the core's
 `state/core-status.json`, with the health-check overlay described under

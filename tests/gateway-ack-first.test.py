@@ -842,7 +842,7 @@ class Heartbeat(unittest.TestCase):
                 patch.object(gw, "_req") as req:
             self.assertTrue(gw._post_heartbeat(set(), force=True))
         capabilities = req.call_args.args[2]["capabilities"]
-        for entry in ("task-ack", "result-skip-markers", "voice-outcome-v1", "watch-observe-v1"):
+        for entry in ("task-ack", "result-skip-markers", "voice-outcome-v1"):
             self.assertIn(entry, capabilities)
 
 
@@ -1118,9 +1118,9 @@ class ThroughTheLoop(unittest.TestCase):
         self.bridges.wait_for(self.task.exists, bridge, "the relay ask published")
         self.bridges.polls_after(bridge)
         self.bridges.stop(bridge)
-        self.assertIn((ASK_A, "wait=1&capabilities=voice-outcome-v1&capabilities=watch-observe-v1"), self.relay.served)
+        self.assertIn((ASK_A, "wait=1&capabilities=voice-outcome-v1"), self.relay.served)
         self.assertTrue(self.relay.polls[polled:])
-        self.assertTrue(all(q.endswith("&capabilities=voice-outcome-v1&capabilities=watch-observe-v1") for q in self.relay.polls[polled:]),
+        self.assertTrue(all(q.endswith("&capabilities=voice-outcome-v1") for q in self.relay.polls[polled:]),
                         "a poll of the updated bridge did not carry the contract")
 
     def test_a_relay_ask_is_acknowledged_before_the_rest_of_its_batch(self):

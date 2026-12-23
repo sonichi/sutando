@@ -187,6 +187,12 @@ def resolve_task(headers, skills_root: Path) -> Optional[Path]:
     return path
 
 
+def reads_unaddressed(skills_root: Path) -> bool:
+    """Whether UNADDRESSED_PLAYBOOK is installed under skills_root: a read-only message has
+    somewhere to go."""
+    return _skill_file(skills_root, UNADDRESSED_PLAYBOOK) is not None
+
+
 def _task_headers(task_file: Path) -> dict:
     try:
         from .local_task_protocol import parse_task_headers_by_layout  # the vendored package layout

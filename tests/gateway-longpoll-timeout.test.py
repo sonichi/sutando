@@ -406,7 +406,7 @@ class LongPollTimeoutTest(unittest.TestCase):
             loop._alive = [True, True, False]
             loop.run()
         self.assertEqual(loop.polls, [f"/v1/tasks?wait={self.gw.POLL_WAIT}"
-                                      "&capabilities=voice-outcome-v1&capabilities=watch-observe-v1"] * 2)
+                                      "&capabilities=voice-outcome-v1"] * 2)
 
 
 class AckFirstInTheLoopTest(unittest.TestCase):
