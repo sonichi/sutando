@@ -84,46 +84,62 @@ mtime_of() {  # epoch mtime, or EMPTY if no variant yields a numeric answer
   printf ''
 }
 
-if ! mkdir "$LOCKDIR" 2>/dev/null; then
-  # Age MUST come from the directory's own mtime (mkdir sets it atomically with
-  # the claim); a ts file written after mkdir reopens the race.
-  held_ts="$(mtime_of "$LOCKDIR")"
-  if [ -z "$held_ts" ]; then
-    # Unreadable age -> assume LIVE and defer: fail closed, since the
-    # alternative is a spurious destructive kill.
-    log "another restart is in progress (age unreadable) — deferring, NOT restarting"
-    exit 4
-  fi
-  age=$(( $(date +%s) - held_ts ))
-  if [ "$age" -gt "$LOCK_STALE_S" ]; then
-    log "reaping stale restart lock (age ${age}s > ${LOCK_STALE_S}s, holder $(cat "$LOCKDIR/rid" 2>/dev/null || echo '?'))"
-    # Rename first, then judge what was taken: a peer may have replaced or renewed
-    # the lock since its age was read, and deleting that one allows two restarts.
-    taken="$LOCKDIR.reaped-$RID"
-    if mv "$LOCKDIR" "$taken" 2>/dev/null; then
-      taken_ts="$(mtime_of "$taken")"
-      if [ -z "$taken_ts" ] || [ "$(( $(date +%s) - taken_ts ))" -le "$LOCK_STALE_S" ]; then
-        [ -e "$LOCKDIR" ] || mv "$taken" "$LOCKDIR" 2>/dev/null || true
-        rm -rf "$taken"
-        log "the stale lock was replaced by a live one — another restart is in progress; deferring"
-        exit 4
-      fi
-      rm -rf "$taken"
+# Taking, reaping, renewing and releasing each read the lock and then change it, so
+# each runs whole under a kernel lock, which the kernel frees if this run dies.
+LOCK_GUARD="$WS/state/locks/graceful-restart.guard"
+GUARD_WAIT_S="${GR_GUARD_WAIT_S:-10}"           # test override; the guarded steps take milliseconds
+. "$REPO/scripts/python-binary.sh"
+GUARD_PY="$(resolve_python "$REPO")"
+guarded() {  # runs "$@" under the guard and returns its status; 75 = guard not obtained, "$@" not run
+  local rc=0
+  [ -n "$GUARD_PY" ] || return 75
+  exec 9>>"$LOCK_GUARD"
+  "$GUARD_PY" -c 'import fcntl, sys, time
+end = time.monotonic() + float(sys.argv[1])
+while True:
+    try:
+        fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        break
+    except OSError:
+        if time.monotonic() >= end:
+            sys.exit(1)
+        time.sleep(0.05)' "$GUARD_WAIT_S" || rc=75
+  [ "$rc" = 75 ] || "$@" || rc=$?
+  exec 9>&-
+  return "$rc"
+}
+
+take_lock() {
+  if ! mkdir "$LOCKDIR" 2>/dev/null; then
+    # Age MUST come from the directory's own mtime (mkdir sets it atomically with
+    # the claim); a ts file written after mkdir reopens the race.
+    local held_ts age
+    held_ts="$(mtime_of "$LOCKDIR")"
+    if [ -z "$held_ts" ]; then
+      # Unreadable age -> assume LIVE and defer: fail closed, since the
+      # alternative is a spurious destructive kill.
+      log "another restart is in progress (age unreadable) — deferring, NOT restarting"
+      return 4
     fi
-    mkdir "$LOCKDIR" 2>/dev/null || { log "lost the race to reap — another restart is in progress; deferring"; exit 4; }
-  else
-    log "another restart is in progress (holder $(cat "$LOCKDIR/rid" 2>/dev/null || echo '?'), age ${age}s) — deferring, NOT restarting"
-    exit 4
+    age=$(( $(date +%s) - held_ts ))
+    if [ "$age" -gt "$LOCK_STALE_S" ]; then
+      log "reaping stale restart lock (age ${age}s > ${LOCK_STALE_S}s, holder $(cat "$LOCKDIR/rid" 2>/dev/null || echo '?'))"
+      rm -rf "$LOCKDIR"
+      mkdir "$LOCKDIR" 2>/dev/null || { log "lost the race to reap — another restart is in progress; deferring"; return 4; }
+    else
+      log "another restart is in progress (holder $(cat "$LOCKDIR/rid" 2>/dev/null || echo '?'), age ${age}s) — deferring, NOT restarting"
+      return 4
+    fi
   fi
-fi
-# Never write over a name: a stall since the mkdir can have cost us the lock, and
-# renaming a peer's lock to ours would let us restart beside it.
-if ! ( set -C; printf '%s' "$RID" > "$LOCKDIR/rid" ) 2>/dev/null; then
-  log "another run took the lock before this one could name it — deferring, NOT restarting"
-  exit 4
-fi
+  printf '%s' "$RID" > "$LOCKDIR/rid"
+}
+lock_rc=0
+guarded take_lock || lock_rc=$?
+[ "$lock_rc" = 75 ] && log "another restart is taking the lock (or no python3 to guard it) — deferring, NOT restarting"
+[ "$lock_rc" = 0 ] || exit 4
 # Release only OUR lock. Guarded by the rid so a reaper's lock is never removed.
 RESTART_DECIDED=0
+release_lock() { ! own_lock || rm -rf "$LOCKDIR"; }
 cleanup_lock() {
   retire_prep_task
   # Production ends in `exec` so this never runs and retention is structural.
@@ -132,7 +148,7 @@ cleanup_lock() {
      { [ "$DRY_RUN" != 1 ] || [ "${GR_RETAIN_LOCK_ON_DECISION:-0}" = 1 ]; }; then
     return 0
   fi
-  own_lock && rm -rf "$LOCKDIR"
+  guarded release_lock || true
   # Always succeed, or this status overrides the caller's exit code via the trap.
   return 0
 }
@@ -143,15 +159,16 @@ own_lock() {
   [ "$(cat "$LOCKDIR/rid" 2>/dev/null || echo '')" = "$RID" ]
 }
 
-# Renew BEFORE checking: a lock that is ours and fresh cannot be reaped for another
-# LOCK_STALE_S. `-c`, or a lock that is gone would come back as a plain file.
+renew_lock() { own_lock || return 1; touch "$LOCKDIR" 2>/dev/null || return 2; }
+# Once this returns, the lock is ours and fresh: no peer can take it for LOCK_STALE_S.
 hold_lock_or_defer() {
-  if ! touch -c "$LOCKDIR" 2>/dev/null; then
-    log "could not renew the restart lock $1, so another run may take it — deferring, NOT restarting"
-    exit 4
-  fi
-  own_lock && return 0
-  log "lost the restart lease $1 (holder is now $(cat "$LOCKDIR/rid" 2>/dev/null || echo 'gone')) — deferring, NOT restarting"
+  local rc=0
+  guarded renew_lock || rc=$?
+  case "$rc" in
+    0) return 0 ;;
+    1) log "lost the restart lease $1 (holder is now $(cat "$LOCKDIR/rid" 2>/dev/null || echo 'gone')) — deferring, NOT restarting" ;;
+    *) log "could not renew the restart lock $1, so another run may take it — deferring, NOT restarting" ;;
+  esac
   exit 4
 }
 

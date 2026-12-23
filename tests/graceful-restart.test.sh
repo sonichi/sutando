@@ -694,7 +694,7 @@ sleep 0.3; kill -TERM "$gr20e" 2>/dev/null; wait "$gr20e" 2>/dev/null; rc20e=$?
   && say ok "TERM 0.3s in -> exit 143, no 'command not found'" \
   || say FAIL "early TERM -> exit $rc20e: $(grep -i 'not found' "$TMP/ws20e.out" | head -1)"
 
-echo "21. a run held up past the lock's age never restarts beside the one that replaced it"
+echo "21. a run held up past the lock's age never restarts beside another"
 # REAL restarts into a stub launcher. Run A is parked at a named step until released,
 # and the lock is aged by hand, so no step depends on how fast the machine is.
 cat > "$TMP/launch21.sh" <<'LAUNCH'
@@ -710,9 +710,9 @@ done
 { echo '#!/bin/bash'; echo '/bin/mkdir "$@" || exit 1'; echo 'case "$*" in *"$PARK_AT21") '"$park21"' ;; esac'; } > "$TMP/bin21/mkdir"
 chmod +x "$TMP/bin21/mkdir"
 run21() {  # $1 workspace, $2 sync command, $3 PATH prefix; output on stdout
-  GR_WS="$1" GR_SYNC_CMD="$2" GR_POLL_S=1 GR_START_CLI="$TMP/launch21.sh" PATH="$3$PATH" bash "$GR" 2>&1
+  GR_WS="$1" GR_SYNC_CMD="$2" GR_POLL_S=1 GR_GUARD_WAIT_S="${GUARD21:-60}" GR_START_CLI="$TMP/launch21.sh" PATH="$3$PATH" bash "$GR" 2>&1
 }
-case21() {  # $1 label, $2 live|dead core, $3 sync command of A, $4 step A parks at ("" = in its sync), $5 before|after: when the lock is aged
+case21() {  # $1 label, $2 live|dead core, $3 sync command of A, $4 step A parks at ("" = in its sync), $5 before|after: when the lock is aged, $6 who restarts
   local ws="$TMP/ws21-$1" a_rc=0 b_rc=0 a_pid lock n b_rid
   mkws "$ws"; lock="$ws/state/locks/graceful-restart.lock"
   [ "$2" = dead ] && rm -f "$ws/state/cores/$HOST.alive"
@@ -723,22 +723,47 @@ case21() {  # $1 label, $2 live|dead core, $3 sync command of A, $4 step A parks
   while [ ! -e "$PARK21/held" ] && kill -0 "$a_pid" 2>/dev/null; do sleep 0.05; done
   [ -e "$PARK21/held" ] || { say FAIL "$1 SETUP: A never reached the step it parks at"; return; }
   [ "$5" = after ] && touch -t 202001010000 "$lock"
-  run21 "$ws" true "" > "$TMP/b21-$1.out" || b_rc=$?
-  b_rid="$(cat "$lock/rid" 2>/dev/null)"
+  GUARD21=1 run21 "$ws" true "" > "$TMP/b21-$1.out" || b_rc=$?
   touch "$PARK21/go"; wait "$a_pid" || a_rc=$?
   n="$(wc -l < "$RESTARTS21" | tr -d ' ')"
-  [ "$n" = 1 ] && [ "$b_rc" = 0 ] && [ "$a_rc" = 4 ] && [ "$(cat "$RESTARTS21")" = "$b_rid" ] \
-    && say ok "$1: one restart, by the run that holds the lock; the held-up run deferred (4)" \
-    || say FAIL "$1: $n restarts (A rc=$a_rc, B rc=$b_rc): $(tail -1 "$TMP/a21-$1.out")"
-  [ -n "$b_rid" ] && [ "$(cat "$lock/rid" 2>/dev/null)" = "$b_rid" ] && ! ls "$lock".reaped-* >/dev/null 2>&1 \
-    && say ok "$1: the new holder's lock is untouched" || say FAIL "$1: the new holder's lock was changed"
-  ! grep -q "restarting core (" "$TMP/a21-$1.out" \
-    && say ok "$1: the held-up run never announced a restart" || say FAIL "$1: the held-up run announced a restart"
+  [ "$n:$a_rc:$b_rc" = "$( [ "$6" = A ] && echo 1:0:4 || echo 1:4:0 )" ] \
+    && say ok "$1: one restart, by $6; the other run deferred (4)" \
+    || say FAIL "$1: $n restarts (A rc=$a_rc, B rc=$b_rc), want one by $6: $(tail -1 "$TMP/a21-$1.out")"
+  [ -s "$RESTARTS21" ] && [ "$(cat "$lock/rid" 2>/dev/null)" = "$(cat "$RESTARTS21")" ] \
+    && say ok "$1: the lock names the run that restarted" || say FAIL "$1: the lock does not name the run that restarted"
+  [ "$(cat "$TMP/a21-$1.out" "$TMP/b21-$1.out" | grep -c "restarting core (")" = 1 ] \
+    && say ok "$1: only that run announced a restart" || say FAIL "$1: both runs announced a restart"
 }
-case21 in-prep dead "$park21" "" after
-case21 just-before-the-restart live true tasks/archive after
-case21 while-taking-a-stale-lock dead true graceful-restart.lock before
-case21 before-naming-its-lock dead true graceful-restart.lock after
+case21 in-prep dead "$park21" "" after B
+case21 just-before-the-restart live true tasks/archive after B
+case21 while-taking-a-stale-lock dead true graceful-restart.lock before A
+case21 before-naming-its-lock dead true graceful-restart.lock after A
+
+# A holder reaching its last check while a peer is halfway through reaping its lock.
+WS21M="$TMP/ws21-mid"; mkws "$WS21M"; rm -f "$WS21M/state/cores/$HOST.alive"; LOCK21M="$WS21M/state/locks/graceful-restart.lock"
+export RESTARTS21="$TMP/restarts21-mid" PARK_AT21=graceful-restart.lock; : > "$RESTARTS21"; mkdir -p "$TMP/park21-midA" "$TMP/park21-midB"
+PARK21="$TMP/park21-midA" run21 "$WS21M" "$park21" "" > "$TMP/a21-mid.out" & a21=$!
+wait_for '[ -e "$TMP/park21-midA/held" ]' || say FAIL "mid-reap SETUP: A never reached prep"
+touch -t 202001010000 "$LOCK21M"
+PARK21="$TMP/park21-midB" run21 "$WS21M" true "$TMP/bin21:" > "$TMP/b21-mid.out" & b21=$!
+wait_for '[ -e "$TMP/park21-midB/held" ]' || say FAIL "mid-reap SETUP: B never began to reap"
+touch "$TMP/park21-midA/go"
+wait_for 'grep -q "prep READY" "$TMP/a21-mid.out"' || say FAIL "mid-reap SETUP: A never got to its last check"
+sleep 1; [ ! -s "$RESTARTS21" ] && kill -0 "$a21" 2>/dev/null \
+  && say ok "mid-reap: the holder's last check waits for the reap to finish" || say FAIL "mid-reap: the holder did not wait"
+touch "$TMP/park21-midB/go"; ra21=0; rb21=0; wait "$a21" || ra21=$?; wait "$b21" || rb21=$?
+[ "$ra21:$rb21:$(wc -l < "$RESTARTS21" | tr -d ' ')" = 4:0:1 ] \
+  && say ok "mid-reap: one restart, by the reaper; the old holder deferred (4)" || say FAIL "mid-reap: A rc=$ra21 B rc=$rb21, $(wc -l < "$RESTARTS21" | tr -d ' ') restarts"
+
+# A run killed inside the guarded step must not block restarts for good.
+WS21K="$TMP/ws21-killed"; mkws "$WS21K"; export PARK21="$TMP/park21-killed" RESTARTS21="$TMP/restarts21-killed"; : > "$RESTARTS21"; mkdir -p "$PARK21"
+GR_WS="$WS21K" GR_SYNC_CMD=true PATH="$TMP/bin21:$PATH" bash "$GR" >/dev/null 2>&1 & k21=$!
+wait_for '[ -e "$PARK21/held" ]' || say FAIL "killed SETUP: the run never reached the guarded step"
+kill -KILL "$k21"; wait "$k21" 2>/dev/null; touch "$PARK21/go"
+touch -t 202001010000 "$WS21K/state/locks/graceful-restart.lock"
+run21 "$WS21K" true "" > "$TMP/killed21.out"; rc21=$?
+[ "$rc21" = 0 ] && [ "$(wc -l < "$RESTARTS21" | tr -d ' ')" = 1 ] \
+  && say ok "after a run is killed inside the guarded step, the next one can restart" || say FAIL "after a kill: rc=$rc21: $(tail -1 "$TMP/killed21.out")"
 
 # The other side: a run held up just as long whose lock nobody took still restarts.
 WS21="$TMP/ws21-kept"; mkws "$WS21"
@@ -751,7 +776,7 @@ run21 "$WS21" "touch -t 202001010000 '$WS21/state/locks/graceful-restart.lock'" 
 
 # A lock that still names us but cannot be renewed may expire during the restart.
 mkdir -p "$TMP/bin21-touch"
-printf '#!/bin/bash\n[ "$1" = -c ] && exit 1\nexec "%s" "$@"\n' "$(command -v touch)" > "$TMP/bin21-touch/touch"
+printf '#!/bin/bash\ncase "$*" in *graceful-restart.lock) exit 1;; esac\nexec "%s" "$@"\n' "$(command -v touch)" > "$TMP/bin21-touch/touch"
 chmod +x "$TMP/bin21-touch/touch"
 WS21R="$TMP/ws21-norenew"; mkws "$WS21R"; : > "$RESTARTS21"
 run21 "$WS21R" true "$TMP/bin21-touch:" > "$TMP/a21-norenew.out"; rc21=$?
