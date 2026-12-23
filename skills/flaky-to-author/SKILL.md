@@ -15,7 +15,8 @@ python3 skills/flaky-to-author/scripts/flaky-to-author.py --repo OWNER/NAME \
 
 It prints the author, the tracker issue (assigned to them), the `flaky:` line to cite, the
 author's agent from the reviewer roster and the `notify_reviewers.py` command that sends the ask.
-For a shell suite NAME is the check's title, as the file or the failing run prints it.
+For a shell suite, or a Python suite that reports with its own `check("title", …)`, NAME is the
+check's title, as the file or the failing run prints it (without a trailing `— detail`).
 `--help` lists the author rule and the exit codes; `--dry-run` writes nothing and sends nothing.
 
 For a shared GitHub login marked with `identity_caveat` and without a usable direct agent, the
