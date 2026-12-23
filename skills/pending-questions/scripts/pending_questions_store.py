@@ -250,6 +250,10 @@ class ScriptDbClient:
                 self._wanted = False
                 self._end_session()
 
+    def end_session(self):
+        """Close the connection the writes went over; the next request opens a new one."""
+        self._end_session()
+
     def _end_session(self):
         proc, self._proc = self._proc, None
         if proc is None:
@@ -478,6 +482,29 @@ class RoomDbStore:
         self._keys[ask_id] = rid
         return True
 
+    def fresh_rows(self) -> list:
+        """Every row, read over a new connection: the connection that wrote holds its own copy of
+        what it wrote, which proves nothing about the server."""
+        end = getattr(self.client, "end_session", None)
+        if end:
+            end()
+        return self.client.rows(DB_SCHEMA) or []
+
+    def unconfirmed(self, rows: list, ask_id: str, closed: bool = False) -> Optional[str]:
+        """Why `rows` (from `fresh_rows`) do not show the row complete (and, with `closed`,
+        terminal); None when they do."""
+        for r in rows:
+            cells = r.get("cells") or {}
+            if cells.get("ask_id") != ask_id or not self.owns(cells):
+                continue
+            if not (r.get("body") or "").strip() or _mark(cells, "recovery") == INCOMPLETE:
+                return "its row is still incomplete (no body yet); kept until it lands"
+            if closed and effective_status(cells) not in TERMINAL:
+                return "its row is not closed on a new connection; kept"
+            self._keys[ask_id] = r["id"]
+            return None
+        return "no row for it on a new connection; kept until one is seen"
+
     def _locked(self, fn):
         remaining = getattr(self.client, "remaining_timeout", None)
         if remaining is not None:
@@ -591,29 +618,45 @@ class Outbox(HeldRecords):
         incomplete); once that exact ask id's row is confirmed complete the history marker is
         committed, and only then is the entry deleted — a marker that cannot be written keeps
         the entry. (flushed ids, errors)."""
-        flushed, errors = [], []
+        flushed, errors, filed = [], [], []
         for e in self.entries():
             q = e["question"]
             try:
                 store.insert(q, e["sent"] or f"**Sent:** record not kept; held in the outbox since {e['saved_at']}")
-                if not store.complete(q.ask_id):
-                    raise StoreError("the row is still incomplete after the replay")
+                filed.append(e)
+            except RateLimited as ex:  # the rest stay held; the next pass waits
+                errors.append(f"{q.ask_id}: {type(ex).__name__}: {ex}; the remaining questions stay held")
+                break
+            except Exception as ex:  # noqa: BLE001 — one entry's failure leaves the rest to try
+                errors.append(f"{q.ask_id}: {type(ex).__name__}: {ex}")
+        if not filed:
+            return flushed, errors
+        try:
+            rows = store.fresh_rows()
+        except Exception as ex:  # noqa: BLE001 — nothing is confirmed, so nothing is deleted
+            return flushed, errors + [f"{e['ask_id']}: {type(ex).__name__}: {ex}" for e in filed]
+        for e in filed:
+            q = e["question"]
+            try:
+                why = store.unconfirmed(rows, q.ask_id)
+                if why:
+                    raise StoreError(why)
                 if e.get("redeliver"):
                     store.redeliver(q, e["sent"])  # a row born with an older record takes this one
                 self.commit_history(q.ask_id)
                 self.delete(q.ask_id)
                 flushed.append(q.ask_id)
-            except Exception as ex:  # noqa: BLE001 — one entry's failure leaves the rest to try
+            except Exception as ex:  # noqa: BLE001
                 errors.append(f"{q.ask_id}: {type(ex).__name__}: {ex}")
         return flushed, errors
 
     def replay_closes(self, store) -> tuple:
         """Apply each local close record to its row. The record goes only once the row is
-        closed by this replay or seen closed already AND complete (its body landed): a row
+        closed by this replay or seen closed already AND complete (its body landed), both read over a new connection after the writes: a row
         this store view does not show is ambiguous (empty, stale or the wrong store) and an
         incomplete one is still being filed, so in both cases the record stays and is reported.
         (closed ids, errors)."""
-        closed, errors = [], []
+        closed, errors, written = [], [], []
         held = {e["ask_id"] for e in self.entries()}
         for ask_id, rec in self.closes().items():
             try:
@@ -625,14 +668,26 @@ class Outbox(HeldRecords):
                                          "no row for it in this store view; kept until one is seen") from None
                     if effective_status(g.current) not in TERMINAL:
                         raise StoreError(f"its row is not closed ({g})") from None
-                if not store.complete(ask_id):
-                    raise StoreError("its row is still incomplete (no body yet); kept until it lands")
-                self.commit_history(ask_id)
-                self.delete_close(ask_id)
-                closed.append(ask_id)
+                written.append(ask_id)
             except RateLimited as ex:  # the rest keep their records; the next pass waits
                 errors.append(f"close {ask_id}: {type(ex).__name__}: {ex}; the remaining closes are kept")
                 break
+            except Exception as ex:  # noqa: BLE001
+                errors.append(f"close {ask_id}: {type(ex).__name__}: {ex}")
+        if not written:
+            return closed, errors
+        try:
+            rows = store.fresh_rows()
+        except Exception as ex:  # noqa: BLE001 — nothing is confirmed, so every record stays
+            return closed, errors + [f"close {i}: {type(ex).__name__}: {ex}" for i in written]
+        for ask_id in written:
+            try:
+                why = store.unconfirmed(rows, ask_id, closed=True)
+                if why:
+                    raise StoreError(why)
+                self.commit_history(ask_id)
+                self.delete_close(ask_id)
+                closed.append(ask_id)
             except Exception as ex:  # noqa: BLE001
                 errors.append(f"close {ask_id}: {type(ex).__name__}: {ex}")
         return closed, errors

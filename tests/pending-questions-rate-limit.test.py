@@ -262,15 +262,19 @@ class SessionFaults(unittest.TestCase):
 
 
 FAKE_DOC_CLIENT = textwrap.dedent('''
-    import json, os
+    import copy, json, os
     from contextlib import asynccontextmanager
 
     STATE = os.environ["FAKE_STATE"]
+    ACCEPT = int(os.environ.get("FAKE_ACCEPT_PUTS", "1000000"))
 
     class Doc:
+        """`database` is this connection's own copy; only the first ACCEPT writes reach the server."""
         def __init__(self):
             d = json.load(open(STATE)) if os.path.exists(STATE) else {"database": {}, "bodies": {}, "settles": 0}
-            self.database, self.bodies, self.settles = d["database"], d["bodies"], d["settles"]
+            self.server, self.settles = d, d["settles"]
+            self.database, self.bodies = copy.deepcopy(d["database"]), dict(d["bodies"])
+            self.accepted = 0
 
         def row_body(self, db, row):
             return self.bodies.get(db + "|" + row, "")
@@ -278,18 +282,29 @@ FAKE_DOC_CLIENT = textwrap.dedent('''
         async def put_database(self, writes):
             for m, w in writes.items():
                 self.database.setdefault(m, {}).update(w)
+                if self.accepted < ACCEPT:
+                    self.server["database"].setdefault(m, {}).update(w)
+            self.accepted += 1
 
         async def put_row_body(self, db, row, body):
             self.bodies[db + "|" + row] = body
+            if self.accepted < ACCEPT:
+                self.server["bodies"][db + "|" + row] = body
+            self.accepted += 1
 
         async def settle(self, sec):
             self.settles += 1
-            json.dump({"database": self.database, "bodies": self.bodies, "settles": self.settles}, open(STATE, "w"))
+            self.server["settles"] = self.settles
+            json.dump(self.server, open(STATE, "w"))
             if self.settles == int(os.environ.get("FAKE_DIE_AT", "0")):
                 os._exit(3)
 
     @asynccontextmanager
     async def open_room_collab(url, room, token, kind="doc"):
+        n = int(open(STATE + ".opens").read()) if os.path.exists(STATE + ".opens") else 0
+        open(STATE + ".opens", "w").write(str(n + 1))
+        if n + 1 == int(os.environ.get("FAKE_REFUSE_OPEN", "0")):
+            raise RuntimeError("HTTP 429 Too Many Requests Retry-After: 90")
         yield Doc()
 ''')
 
@@ -341,6 +356,76 @@ class FakeRoom(unittest.TestCase):
         with self.store.operation():
             again, errors = store_mod.Outbox(self.ws).replay_closes(self.store)
         self.assertEqual((set(again) | set(closed), held.closes(), errors), (set(ids), {}, []))
+        self.assertEqual(self.server_closed(), sorted(ids))
+
+    def seed(self, n=4):
+        ids = [f"ask-{i}" for i in range(n)]
+        with self.store.operation():
+            for i in ids:
+                self.store.insert_raw(i, "q", "body")
+        held = outbox_mod.Outbox(self.ws)
+        for i in ids:
+            held.close(i, "Answered")
+        return ids, held
+
+    def server_closed(self):
+        cells = json.loads(self.state.read_text())["database"].get("cells", {})
+        return sorted(cells[k.rsplit("|", 1)[0] + "|ask_id"]["v"] for k, v in cells.items() if k.endswith("|closed") and v)
+
+    def test_a_server_that_ignores_the_writes_gets_no_record_deleted(self):
+        ids, held = self.seed()
+        unittest.mock.patch.dict("os.environ", {"FAKE_ACCEPT_PUTS": "0"}).start()
+        with self.store.operation():
+            closed, errors = store_mod.Outbox(self.ws).replay_closes(self.store)
+        self.assertEqual((closed, self.server_closed(), set(held.closes())), ([], [], set(ids)))
+        self.assertEqual(len(errors), 4)
+
+    def test_a_server_that_takes_one_of_four_writes_gets_one_record_deleted(self):
+        ids, held = self.seed()
+        unittest.mock.patch.dict("os.environ", {"FAKE_ACCEPT_PUTS": "1"}).start()
+        with self.store.operation():
+            closed, errors = store_mod.Outbox(self.ws).replay_closes(self.store)
+        self.assertEqual(closed, ["ask-0"])
+        self.assertEqual(self.server_closed(), ["ask-0"])
+        self.assertEqual(set(held.closes()), {"ask-1", "ask-2", "ask-3"})
+
+    def test_a_refused_confirming_connection_keeps_every_record(self):
+        ids, held = self.seed()
+        opens = int((self.state.parent / "state.json.opens").read_text())
+        unittest.mock.patch.dict("os.environ", {"FAKE_REFUSE_OPEN": str(opens + 2)}).start()
+        with self.store.operation():
+            closed, errors = store_mod.Outbox(self.ws).replay_closes(self.store)
+        self.assertEqual((closed, set(held.closes())), ([], set(ids)))
+        self.assertEqual(self.server_closed(), ids, "the writes themselves landed")
+        self.assertTrue(self.backoff.exists())
+        self.assertTrue(all("429" in e for e in errors))
+
+    def test_a_new_question_the_server_ignores_stays_held(self):
+        held = store_mod.Outbox(self.ws)
+        held.save(store_mod.Question.from_dict(self.question(1)), "sent")
+        unittest.mock.patch.dict("os.environ", {"FAKE_ACCEPT_PUTS": "0"}).start()
+        with self.store.operation():
+            flushed, errors = held.flush(self.store)
+        self.assertEqual((flushed, [e["ask_id"] for e in held.entries()]), ([], ["ask-1"]))
+        self.assertTrue(errors)
+
+    def test_a_new_question_whose_confirming_connection_is_refused_stays_held(self):
+        held = store_mod.Outbox(self.ws)
+        held.save(store_mod.Question.from_dict(self.question(1)), "sent")
+        unittest.mock.patch.dict("os.environ", {"FAKE_REFUSE_OPEN": "2"}).start()
+        with self.store.operation():
+            flushed, errors = held.flush(self.store)
+        self.assertEqual((flushed, [e["ask_id"] for e in held.entries()]), ([], ["ask-1"]))
+        self.assertTrue(self.backoff.exists())
+
+    def test_a_question_whose_write_is_refused_stops_the_flush(self):
+        held = store_mod.Outbox(self.ws)
+        for n in (1, 2, 3):
+            held.save(store_mod.Question.from_dict(self.question(n)), "sent")
+        unittest.mock.patch.dict("os.environ", {"FAKE_REFUSE_OPEN": "1"}).start()
+        with self.store.operation():
+            flushed, errors = held.flush(self.store)
+        self.assertEqual((flushed, len(held.entries()), len(errors)), ([], 3, 1))
 
     def test_a_question_asked_during_the_wait_is_filed_after_it(self):
         self.backoff.write_text(json.dumps({"until": time.time() + 600, "n": 1}))
