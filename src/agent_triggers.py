@@ -21,6 +21,9 @@ This module is the one owner of that vocabulary:
 - resolve_task also reads a room message's mention facts: one the broker says does not address
   this agent (it names neither the agent nor its owner, or @-mentions only the owner) runs
   UNADDRESSED_PLAYBOOK under the same manifest opt-in. It never changes the sender's tier.
+- read_only_message is the one answer to "may this message be answered in its room?". The platform
+  decides per room and says so in `watch_mode`; a value this engine does not know, or none on a
+  message that does not address the agent, means no.
 
 Stdlib plus the vendored local_task_protocol (for --task-file), copied verbatim into
 ag2-sparrow by tools/sync_from_src.py.
@@ -55,10 +58,14 @@ EVENT_TYPE_MAX = 64
 # A bridge with no skills tree forwards only these; the core still needs the manifest opt-in.
 REGISTRY_PLAYBOOKS = frozenset(EVENT_PLAYBOOKS.values())
 
-# A room message that does not address this agent (an owner mention included): owner-watch, not an event.
+# A room message this agent only reads (an owner mention included): owner-watch, not an event.
 UNADDRESSED_PLAYBOOK = "room-watch"
 # Any of these exactly "true" means the message is a reply, thread turn or owner mention to answer.
 _ADDRESSED_FLAGS = ("replied_to_you", "reply_to_me", "you_in_thread")
+
+# `watch_mode`, the platform's word on one room message: "observe" is to be read, never answered in the
+# room, even when it names this agent; "answer" is an unaddressed one the agent is set to answer.
+WATCH_OBSERVE, WATCH_ANSWER = "observe", "answer"
 
 # A playbook id names a directory directly under skills/: no separators, no dots.
 PLAYBOOK_ID_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
@@ -137,10 +144,31 @@ def unaddressed_room_message(headers) -> bool:
     return all(flag(key) != "true" for key in _ADDRESSED_FLAGS)
 
 
+def watch_mode_value(value) -> Optional[str]:
+    """None when the platform said nothing; a value this engine does not know reads as observe."""
+    if value is None or value == "":
+        return None
+    return WATCH_ANSWER if value == WATCH_ANSWER else WATCH_OBSERVE
+
+
+def read_only_message(headers) -> bool:
+    """True when nothing may be posted in the room for this message: the platform says observe, or it
+    does not address this agent and the platform did not say the agent answers such messages here."""
+    if headers.get("channel_kind") == "dm":
+        return False
+    mode = watch_mode_value(headers.get("watch_mode"))
+    if mode == WATCH_OBSERVE:
+        return True
+    if not unaddressed_room_message(headers):
+        return False
+    owner_mention = str(headers.get("owner_mentioned") or "").strip().lower() == "true"
+    return owner_mention or mode != WATCH_ANSWER
+
+
 def resolve_task(headers, skills_root: Path) -> Optional[Path]:
-    """resolve_playbook for a task's own headers, then UNADDRESSED_PLAYBOOK for an unaddressed message."""
+    """resolve_playbook for a task's own headers, then UNADDRESSED_PLAYBOOK for a read-only message."""
     path = resolve_playbook(headers.get("event_type"), headers.get("playbook"), skills_root)
-    if path is None and unaddressed_room_message(headers):
+    if path is None and read_only_message(headers):
         path = _skill_file(skills_root, UNADDRESSED_PLAYBOOK)
     return path
 

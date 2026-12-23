@@ -40,12 +40,14 @@ try:  # pragma: no cover - the packaged twin exercises the relative imports
     from .local_task_protocol import canonical_access_tier, find_archived_task, parse_task_headers
     from .task_archive import find_task_file
     from .file_lock import lock_fd, unlock_fd
+    from .agent_triggers import read_only_message
     from .public_digest import anonymous_fetch, configured_sources, verified_public_digests
 except ImportError:
     from result_markers import parse_markers  # monorepo src/ on sys.path
     from local_task_protocol import canonical_access_tier, find_archived_task, parse_task_headers
     from task_archive import find_task_file
     from file_lock import lock_fd, unlock_fd
+    from agent_triggers import read_only_message
     from policy.egress.public_digest import anonymous_fetch, configured_sources, verified_public_digests
 
 TEAM_LEAK_RESULT = (
@@ -352,10 +354,16 @@ def is_owner_mention_task(task_text) -> bool:
     return (headers.get(OWNER_MENTION_HEADER) or "").strip() == "true"
 
 
-def owner_mention_result_refused_by_room(task_text, body: str) -> bool:
-    """An owner-mention task may close its room turn silently and nothing more:
-    any other result goes to the owner's DM, never to the room that mentioned him."""
-    return is_owner_mention_task(task_text) and not is_suppression_only(body)
+def is_read_only_task(task_text) -> bool:
+    """True when the task's room message is to be read, not answered (agent_triggers owns the rule)."""
+    return read_only_message(parse_task_headers(task_text or "").headers)
+
+
+def result_refused_by_room(task_text, body: str) -> bool:
+    """An owner-mention or read-only task may close its room turn silently and nothing more:
+    any other result goes to the owner's DM, never to the room the message came from."""
+    return ((is_owner_mention_task(task_text) or is_read_only_task(task_text))
+            and not is_suppression_only(body))
 
 
 VERDICT_DELIVER = "deliver"

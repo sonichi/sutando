@@ -338,7 +338,7 @@ from . import deleted_binding
 from . import result_labels
 from .proactive_routing import (PROACTIVE_OUTBOX_DIRNAME, about_task, about_task_ts, proactive_filename,
                                 proactive_item_id, read_attachment, resolve_attachment_path)
-from .team_guardrail import ag2space_tier_lines, owner_mention_lines
+from .team_guardrail import ag2space_tier_lines, owner_mention_lines, read_only_lines
 from . import team_result_guard
 from . import health_command
 from . import __version__ as _PACKAGE_VERSION
@@ -3001,6 +3001,8 @@ _TASK_FIELDS = ("id", "timestamp", "session_scope",
                 # The broker's word that the message mentioned the owner, not this agent.
                 # Above "task" so the strict parser reads it and a body cannot claim it.
                 "owner_mentioned",
+                # The platform's word on whether this message may be answered in its room.
+                "watch_mode",
                 # Who asked a relay task; its user_id is the account it runs for. Above "task"
                 # so the strict parser reads it, and the dedup fold checks it.
                 "asked_by",
@@ -7357,6 +7359,8 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
     # Last, after every tier block: it keeps their limits and replaces their reply step.
     if task.get("owner_mentioned") == "true":
         lines.extend(owner_mention_lines(f"results/{tid}.txt"))
+    elif "watch_mode: observe" in lines:
+        lines.extend(read_only_lines(f"results/{tid}.txt"))
     from .local_task_protocol import apply_task_stamper
     task_text = apply_task_stamper("\n".join(lines) + "\n")
     tmp = _stage_durable(_held_dir() / dest.name if hold else dest, task_text)
@@ -10880,7 +10884,7 @@ def _owner_mention_refused(tid: str, body: str) -> "bool | None":
         text = tfile.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return None
-    return team_result_guard.owner_mention_result_refused_by_room(text, body)
+    return team_result_guard.result_refused_by_room(text, body)
 
 
 def _owner_mention_dm_name(tid: str) -> str:
@@ -10918,7 +10922,7 @@ def _queue_owner_mention_dm(tid: str, text: str) -> bool:
 def _owner_mention_disposition(tid: str, raw: str) -> "bool | None":
     """Every result consumer asks this first, before the tier guard.
 
-    True = an owner-mention result the room must not get: its DM is queued and the
+    True = an owner-mention or read-only result the room must not get: its DM is queued and the
     caller closes the room lease silently. False = deliver as usual. None = retry.
     """
     refused = _owner_mention_refused(tid, raw)
@@ -10926,7 +10930,7 @@ def _owner_mention_disposition(tid: str, raw: str) -> "bool | None":
         return refused
     if not _queue_owner_mention_dm(tid, parse_markers(raw).body):
         return None
-    _log(f"owner mention {tid}: result sent to the owner's DM, not the room")
+    _log(f"owner mention or read-only {tid}: result sent to the owner's DM, not the room")
     return True
 
 

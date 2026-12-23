@@ -298,18 +298,18 @@ class OwnerWatch(unittest.TestCase):
             encoding="utf-8")
         self.assertEqual(self.classify(p), (0, "report: unanswered_reply_to_owner"))
 
-    def test_a_room_switched_off_is_silent(self):
-        self.assertEqual(self.cli(["owner-watch", "--room", ROOM, "status"]), (0, "on"))
-        self.assertEqual(self.cli(["owner-watch", "--room", ROOM, "off"]), (0, "off"))
-        path = self.task("can you look at this?", owner_mentioned="true")
-        self.assertEqual(self.classify(path), (3, "[no-send]"))
-        # Off is honoured at report time as well, whatever the classifier said.
-        code, out = self.cli(["report", "--room", ROOM, "--event", "$x", "--reason", "owner_mentioned",
-                              "--summary", "s"])
-        self.assertEqual((code, out), (3, "off"))
-        # Other rooms stay on; switching back on reports again.
-        self.assertIsNotNone(self.handle("ask Qingyun", room="!other:hs.example"))
-        self.cli(["owner-watch", "--room", ROOM, "on"])
+    def test_the_platforms_word_decides_and_one_default_covers_silence(self):
+        unstated = self.task("ask Qingyun")
+        observed = self.task("ask Qingyun", watch_mode="observe")
+        self.assertEqual(self.classify(unstated), (0, "report: ask_owner"))
+        with mock.patch.object(ws, "REPORT_BY_DEFAULT", False):
+            self.assertEqual(self.classify(unstated), (3, "[no-send]"))
+            self.assertEqual(self.classify(observed), (0, "report: ask_owner"))
+
+    def test_an_old_per_room_switch_is_ignored(self):
+        state = self.ws / "state" / "room-watch.json"
+        state.parent.mkdir(parents=True, exist_ok=True)
+        state.write_text(json.dumps({ROOM: {"owner_watch": False}}))
         self.assertIsNotNone(self.handle("ask Qingyun"))
 
     def test_batching_merges_items_into_one_dm_per_room_per_window(self):
@@ -401,19 +401,6 @@ class OwnerWatch(unittest.TestCase):
             now += 600
         self.assertEqual(sent, queued, "all 51, in order, each once")
         self.assertEqual(len(sent), 51)
-
-    def test_a_room_switched_off_after_the_claim_cancels_the_send(self):
-        batch = self.handle("ask Qingyun", now=1000.0, send=False)
-        self.cli(["owner-watch", "--room", ROOM, "off"], now=1010.0)
-        self.assertEqual(self.cli(["check", "--claim", batch["claim"]], now=1020.0), (3, "cancelled"))
-        self.cli(["owner-watch", "--room", ROOM, "on"], now=1030.0)
-        self.assertEqual(self.cli(["flush"], now=5000.0), (3, ""), "the cancelled batch is gone")
-        # Switched off between the check and the ack: the ack cancels too and starts no window.
-        batch = self.handle("ask Qingyun again", now=6000.0, send=False)
-        self.assertEqual(self.cli(["check", "--claim", batch["claim"]], now=6001.0), (0, "ok"))
-        self.cli(["owner-watch", "--room", ROOM, "off"], now=6002.0)
-        self.assertEqual(self.cli(["ack", "--claim", batch["claim"]], now=6003.0), (3, "cancelled"))
-        self.assertEqual(self.cli(["flush"], now=9000.0), (3, ""))
 
     def test_a_reported_id_is_remembered_for_seven_days(self):
         def report(event, now):
@@ -577,20 +564,18 @@ class OwnerWatch(unittest.TestCase):
     def test_an_unreadable_state_path_fails_closed(self):
         state = self.ws / "state" / "room-watch.json"
         state.mkdir(parents=True)  # a directory where the file should be: reading it fails
-        self.assertEqual(self.cli(["owner-watch", "--room", ROOM, "status"])[1], "off")
+        self.assertEqual(self.classify(self.task("ask Qingyun")), (3, "[no-send]"))
         code, out = self.cli(["flush"], now=2000.0)
         self.assertEqual(code, 3)
         self.assertTrue(out.startswith("state unreadable"), out)
 
     def test_corrupt_state_fails_closed_and_is_kept(self):
         self.handle("ask Qingyun", now=1000.0)
-        self.cli(["owner-watch", "--room", ROOM, "off"], now=1001.0)
         state = self.ws / "state" / "room-watch.json"
         good = state.read_bytes()
         for bad in (good[: len(good) // 2], b'{"r":', b"[1, 2]", json.dumps({ROOM: "garbage"}).encode(),
                     json.dumps({ROOM: {"claim": {"id": "c", "expires": "soon", "items": []}}}).encode()):
             state.write_bytes(bad)
-            self.assertEqual(self.cli(["owner-watch", "--room", ROOM, "status"])[1], "off")
             self.assertEqual(self.classify(self.task("ask Qingyun", owner_mentioned="true")),
                              (3, "[no-send]"))
             for argv in (["report", "--room", ROOM, "--event", "$z", "--reason", "ask_owner",
@@ -602,11 +587,6 @@ class OwnerWatch(unittest.TestCase):
             copies = [p for p in state.parent.iterdir() if p.name.startswith("room-watch.json.corrupt-")]
             self.assertIn(bad, [p.read_bytes() for p in copies], "a copy is kept")
 
-    def test_switching_a_room_off_drops_its_queue(self):
-        self.handle("ask Qingyun", now=1000.0)
-        self.assertIsNone(self.handle("@qingyun ping", now=1100.0))
-        self.cli(["owner-watch", "--room", ROOM, "off"], now=1200.0)
-        self.assertEqual(self.cli(["flush"], now=2000.0)[0], 3)
 
 
 if __name__ == "__main__":

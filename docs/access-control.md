@@ -126,7 +126,7 @@ result-file path: before the tier guard, both the live drain and the orphan
 sweep send an owner-mention result other than `[no-send]` / `[REPLIED]` /
 `[deduped:]` to the owner's DM (a `.to-ag2space` proactive file) and close the
 room's turn with `no_send` (rule:
-`policy/egress/result.owner_mention_result_refused_by_room`). The guard covers
+`policy/egress/result.result_refused_by_room`). The guard covers
 that path only: a core that posts directly through room_ops and then writes
 `[REPLIED]` is bound by the instruction alone.
 
@@ -137,10 +137,17 @@ An agent its owner appointed to watch a room (`room.watch.set`: the card becomes
 does not raise any tier: an unaddressed message carries its sender's `access_tier` (and
 `collaborator: true` only when the broker attests it), and is handled under that tier exactly as
 a mention from the same sender would be. `skills/room-watch/` is the playbook for such messages,
-and for owner-mention tasks: owner-watch, on by default in every room the agent is in and
-switchable off per room. It never replies in the room. It reports to the owner's DM only when
+and for owner-mention tasks. It never replies in the room. It reports to the owner's DM only when
 someone is looking for the owner or the agent needs the owner's input, at most one DM per room
 per 10 minutes, each message once.
+
+Whether a message may be answered in its room is the platform's decision, carried on the task as
+`watch_mode` and written above `task:`. `observe`: read only, even when the message mentions the agent
+(the owner has replies to other people off in that room; the owner's own messages to the agent are
+never marked). `answer`: an unaddressed message the agent is set to answer, handled as an ordinary
+one. An unaddressed message without the header, or any value this engine does not know, is read only,
+so an older engine or platform keeps the agent out of the room. The rule is
+`agent_triggers.read_only_message`; the result-file guard above applies to every such task.
 
 ## A non-owner asking to report a bug
 

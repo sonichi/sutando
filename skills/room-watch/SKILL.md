@@ -1,15 +1,15 @@
 ---
 name: room-watch
-description: "Owner-watch: playbook for an s.space room message that does not address you (`mentions_you: false`, not a reply to you, not in your thread), or that @-mentions only your owner (`owner_mentioned: true`). Never reply in the room. Report to your owner's DM only when someone is looking for your owner or you need their input: at most one DM per room per 10 minutes, each item once. A room your owner switched off stays silent."
+description: "Owner-watch: playbook for an s.space room message that does not address you (`mentions_you: false`, not a reply to you, not in your thread), that @-mentions only your owner (`owner_mentioned: true`), or that the platform marked to be read (`watch_mode: observe`). Never reply in the room. Report to your owner's DM only when someone is looking for your owner or you need their input: at most one DM per room per 10 minutes, each item once."
 ---
 
 # room-watch (owner-watch)
 
-You watch every room you are a member of for your owner, unless they have switched that room off. Every message that reaches you without addressing you comes to this playbook.
+You watch the rooms you are a member of for your owner. The platform decides, room by room, which messages reach you and which of them you may answer; this playbook handles the ones you only read.
 
-Being sent a message is not being asked. **Never reply in the room to a message that did not address you.** Report to your owner's DM in two cases only, and stay silent otherwise.
+Being sent a message is not being asked. **Never reply in the room to a message that did not address you.** Never reply in it to a message marked `watch_mode: observe` either, even one that mentions you: your owner has replies to other people switched off there. Report to your owner's DM in two cases only, and stay silent otherwise.
 
-`python3 src/agent_triggers.py resolve --task-file <task>` sends a task here when all of these hold:
+`python3 src/agent_triggers.py resolve --task-file <task>` sends a task here in two cases. The first is `watch_mode: observe` outside a DM. The second is all of these together:
 
 - Its headers say either of these:
   - `mentions_you: false`, with none of `replied_to_you`, `reply_to_me` or `you_in_thread` set to `true`;
@@ -17,10 +17,13 @@ Being sent a message is not being asked. **Never reply in the room to a message 
 - `channel_kind` is not `dm`.
 - `addressed_via` is not `owner`.
 - The task names no other event.
+- It has no `watch_mode: answer`. The platform puts that on an unaddressed message when your owner set you to answer every message in the room, and you answer it like any other message. A message that mentions only your owner still comes here.
+
+An unaddressed message with no `watch_mode` is private-only: the platform has not said you may answer it. A value this version does not know counts as `observe`. The gateway also keeps any result you write for these tasks out of the room and sends it to your owner's DM instead.
 
 The gateway writes these headers above `task:`, so a message body cannot claim them. A reply to you, a thread you are in and an @-mention of you keep their own handling.
 
-When your owner appoints you with `room.watch.set`, that only changes which messages reach you. This playbook stays the same either way.
+A message from your owner that addresses you is an ordinary task: answer it in the room.
 
 ## The boundary that does not move
 
@@ -75,8 +78,6 @@ Everything else stays silent:
 - messages meant for other people;
 - your owner's own messages.
 
-A room your owner switched off (step 5) always classifies as `[no-send]`.
-
 ## 3. Queue it
 
 ```bash
@@ -90,7 +91,6 @@ python3 skills/room-watch/scripts/watch_state.py report --room '<channel_id>' \
 | JSON (exit 0) | The batch claimed for sending now: this item, plus any queued in this room. | Go to step 4. |
 | `batched: <why>` (exit 3) | A DM about this room went out in the last 10 minutes, or one is being sent. The item is queued for the next batch (step 1). | Write `[no-send]`. |
 | `duplicate` (exit 3) | This message was already reported or queued. | Write `[no-send]`. |
-| `off` (exit 3) | Your owner switched this room off. | Write `[no-send]`. |
 
 ## 4. Send one DM per batch
 
@@ -101,23 +101,25 @@ python3 skills/room-watch/scripts/watch_state.py deliver --claim '<claim>' \
   --title "<one line: what is waiting for them in <room name>>" --task-file <task>
 ```
 
-- `deliver` re-checks the claim and the room, sends the batch's `message` through `scripts/ask-owner.py`, and acks only when ask-owner confirms the send (a `sent:` line, no `sent: FAILED`). ask-owner exits 0 even when the send failed, so its exit code proves nothing. Never run `ask-owner.py` and `ack` by hand for a batch.
+- `deliver` re-checks the claim, sends the batch's `message` through `scripts/ask-owner.py`, and acks only when ask-owner confirms the send (a `sent:` line, no `sent: FAILED`). ask-owner exits 0 even when the send failed, so its exit code proves nothing. Never run `ask-owner.py` and `ack` by hand for a batch.
 - `acked <n>` (exit 0): the items are reported and the room's 10-minute window starts. Anything else (exit 3) acked nothing; the batch is sent again once its lease (5 minutes) runs out.
 - Delivery is at-least-once. A lost ack can repeat one DM: a send that reached your owner but whose ack never landed (a crash between the two) goes out again after the lease. A notification is never lost for want of an ack.
 - A batch holds at most 10 items, all of them in `message`. The rest stay queued, and `message` ends with `+K more, in the next DM`.
 - `deliver` marks the claim as being sent under the state lock, and a second `deliver` for the same claim prints `sending` and sends nothing. It also refuses a claim with less than 2 minutes of lease left and gives the send at most 2 minutes, so two sends of one batch do not overlap.
-- A room switched off after `deliver` has checked it cannot stop the send already in progress. Windows, leases and the 7-day dedupe use the host's wall clock, so a clock that jumps moves them with it.
+- Windows, leases and the 7-day dedupe use the host's wall clock, so a clock that jumps moves them with it.
 - Propose a next step when there is one. For an owner mention, say who mentioned your owner and what about. Never answer for your owner.
 - Then write `[no-send]` as the result. Nothing goes to the room.
 
-## 5. Switching a room off
+## 5. When your owner wants to change a room
 
-When your owner asks you to stop (or start again) watching a room for them:
+The room's setting lives on the platform, not in a file here. Use the room Actions, on your owner's word:
 
-```bash
-python3 skills/room-watch/scripts/watch_state.py owner-watch --room '<channel_id>' off   # or: on, status
-```
+- **Stop watching a room:** `room.watch.set` with `watch: false`.
+- **Let other people get answers from you while you watch:** `room.agent_policy.set` with `watchReplies: true`. It waits for your owner's approval. Starting or stopping a watch turns it off again.
+- **Answer every message:** stop the watch, then `room.watch.set` with `mode: answer`.
 
-Off is checked at every step: `classify` and `report` refuse a room that is off, `flush` drops its queue, and `deliver` cancels a batch claimed before the room was switched off. If the state file cannot be read, every room counts as off and nothing is sent: the file is left as it is, a copy is kept beside it, and the command prints `state unreadable`. Tell your owner once, and do not delete or rewrite the file.
+If an Action or field is not offered, say so: that platform has not been updated yet.
+
+If the state file cannot be read, nothing is reported or sent: the file is left as it is, a copy is kept beside it, and the command prints `state unreadable`. Tell your owner once, and do not delete or rewrite the file.
 
 Nothing from your owner's connected accounts or device ever goes into the room, whoever asks.

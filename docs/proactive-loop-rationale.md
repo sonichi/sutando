@@ -251,7 +251,7 @@ Skip step 6 (end the pass early after step 3) if and only if one of these applie
 1.6. **Owner-watch flush.** room-watch queues a "someone is looking for you" item when the room
    already had an owner DM in the last 10 minutes. Sending the queue from the loop means a quiet room
    does not hold it until unrelated traffic arrives there. Each line `flush` prints is one room's
-   batch, sent as one DM; a room the owner switched off has its queue dropped instead.
+   batch, sent as one DM.
 
 2. **Pending questions are not surfaced on a pass.** A question is sent to the owner once, when it is asked (`scripts/ask-owner.py`), and reminded only on demand (`python3 src/check-pending-questions.py --notify`); a per-pass voice file or macOS notification was a scheduled reminder under another name. The pass runs `python3 src/check-pending-questions.py` (flagless: reconcile and list; the only send is the one pointer owed for a decision card the gateway never posted, which completes the ask rather than reminding) so anything the outbox holds is filed, and `python3 src/pending_questions_reader.py list` only when the owner asks what is waiting or the pass is blocked on an answer. These are core's public entries over the store an installed skill declares (`pending_questions_store` in its manifest); the loop names no skill's private CLI.
 

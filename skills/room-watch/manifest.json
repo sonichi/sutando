@@ -5,7 +5,7 @@
   "license": "MIT",
   "stability": "experimental",
   "playbook": true,
-  "description": "Owner-watch: playbook for a room message that does not address the agent, or that @-mentions only its owner. Never replies in the room. Reports to the owner's DM only when someone is looking for the owner or the agent needs the owner's input, at most one DM per room per 10 minutes, each item once, and never for a room the owner switched off. The sender's access tier stays the authorization boundary.",
+  "description": "Owner-watch: playbook for a room message that does not address the agent, that @-mentions only its owner, or that the platform marked to be read (watch_mode: observe). Never replies in the room. Reports to the owner's DM only when someone is looking for the owner or the agent needs the owner's input, at most one DM per room per 10 minutes, each item once. The sender's access tier stays the authorization boundary.",
   "provenance": {
     "source_repo": "https://github.com/sonichi/sutando"
   }

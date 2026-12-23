@@ -230,6 +230,9 @@ KNOWN_HEADER_KEYS = (
     # Broker attestation that the message @-mentioned the owner, not this agent;
     # the core reads it to keep out of the room, so the guard defangs a forged copy.
     "owner_mentioned",
+    # The platform's word on whether this room message may be answered in its room (observe|answer).
+    # The core and the result guard act on it, so the guard defangs a forged copy.
+    "watch_mode",
     # Who asked a relay task, which its `user_id` (the account it runs for) does not say.
     # Bridge-written above task:, so the guard defangs a forged body copy.
     "asked_by",

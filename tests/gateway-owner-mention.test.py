@@ -121,9 +121,9 @@ class SharedPolicyInSrc(unittest.TestCase):
 
     def test_refusal_rule(self):
         task = "id: t\nowner_mentioned: true\ntask: hi\n"
-        self.assertTrue(egress.owner_mention_result_refused_by_room(task, "tell Chi"))
-        self.assertFalse(egress.owner_mention_result_refused_by_room(task, "[no-send]"))
-        self.assertFalse(egress.owner_mention_result_refused_by_room("id: t\ntask: hi\n", "tell Chi"))
+        self.assertTrue(egress.result_refused_by_room(task, "tell Chi"))
+        self.assertFalse(egress.result_refused_by_room(task, "[no-send]"))
+        self.assertFalse(egress.result_refused_by_room("id: t\ntask: hi\n", "tell Chi"))
 
     def test_instruction_lines(self):
         from policy.guardrail import owner_mention_lines

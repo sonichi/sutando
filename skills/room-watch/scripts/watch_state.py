@@ -13,16 +13,15 @@ Usage:
   watch_state.py forget    --room <id>
       drops the watch verdict only; the room's reply history stays
 
-Owner-watch (on by default in every room; the owner can switch a room off):
-  watch_state.py owner-watch --room <id> on|off|status
-      `off` is honoured before any DM; prints `on` or `off`
+Owner-watch (the platform says per room, in the task's `watch_mode`; REPORT_BY_DEFAULT covers a
+message it says nothing about):
   watch_state.py classify  --task-file <task> --owner <mxid> [--owner-name <name>]...
                            [--answered] [--needs-input <why>]
       prints `report: <reason>` (exit 0) or `[no-send]` (exit 3)
   watch_state.py report    --room <id> --event <event id> --reason <reason> --summary <text>
                            [--sender <name>] [--link <url>] [--window 600] [--lease 300]
       queues one item for the owner's DM. Prints the batch claimed for sending now as JSON
-      (exit 0), or `off`, `duplicate` or `batched: <why>` (exit 3)
+      (exit 0), or `duplicate` or `batched: <why>` (exit 3)
   watch_state.py flush     [--room <id>] [--window 600] [--lease 300]
       claims each room's due batch and prints it as one JSON line (exit 0), or nothing (exit 3)
   watch_state.py deliver   --claim <id> --title <one line> [--task-file <task>]
@@ -30,9 +29,9 @@ Owner-watch (on by default in every room; the owner can switch a room off):
       ask-owner confirms the send (a `sent:` line and no `sent: FAILED`). Prints `acked <n>`
       (exit 0), or why nothing was acked (exit 3)
   watch_state.py check     --claim <id>
-      `ok` (exit 0) while the claim may still be sent, or `cancelled` / `expired` / `unknown` (exit 3)
+      `ok` (exit 0) while the claim may still be sent, or `expired` / `unknown` (exit 3)
   watch_state.py ack       --claim <id>
-      marks the batch reported and starts the room's window (exit 0), or `cancelled` / `unknown`
+      marks the batch reported and starts the room's window (exit 0), or `unknown`
 
 Delivery is at-least-once, not exactly-once. A batch is claimed, not delivered, when it is
 printed; only a confirmed send acks it. A claim that is not acked within its lease goes back to
@@ -43,7 +42,7 @@ marks the claim as being sent under the state lock, so a second deliver for the 
 refused without sending: two sends of one batch do not overlap. A batch holds at most DM_LIST
 items; the rest stay queued for the next DM, which the message says.
 
-Unreadable or malformed state fails closed: every room counts as off, nothing is queued or
+Unreadable or malformed state fails closed: nothing is reported, queued or
 sent, the file is left as it is and a copy is kept beside it (`room-watch.json.corrupt-<hash>`).
 Times are wall-clock: a clock that jumps moves windows, leases and the 7-day dedupe with it.
 """
@@ -74,6 +73,9 @@ WATCH_FIELDS = ("watching", "source", "checked_at", "event_id")
 # Owner-watch: at most one DM per room per window; a reported event id is remembered for a week;
 # a claimed batch must be acked within its lease or it goes back to the queue; a DM lists so many items.
 DM_WINDOW = 600
+# Whether a message the platform says nothing about (no `watch_mode`) may be reported to the owner.
+# It never decides whether to answer in the room: agent_triggers.read_only_message does.
+REPORT_BY_DEFAULT = True
 REPORTED_TTL = 7 * 86400
 LEASE = 300
 SEND_TIMEOUT = 120
@@ -100,8 +102,7 @@ def _valid_entry(e) -> bool:
     if not isinstance(e, dict):
         return False
     claim = e.get("claim")
-    return ((e.get("owner_watch") is None or isinstance(e["owner_watch"], bool))
-            and (e.get("last_dm_at") is None or isinstance(e["last_dm_at"], _NUM))
+    return ((e.get("last_dm_at") is None or isinstance(e["last_dm_at"], _NUM))
             and (e.get("pending") is None or _valid_items(e["pending"]))
             and (e.get("reported") is None or isinstance(e["reported"], (list, dict)))
             and (claim is None or (isinstance(claim, dict) and isinstance(claim.get("id"), str)
@@ -206,19 +207,14 @@ def _flag(headers, key) -> bool:
     return str(headers.get(key) or "").strip().lower() == "true"
 
 
-def owner_watch_on(workspace: Optional[Path], room: str) -> bool:
-    """On unless the owner switched this room off; unreadable state counts as off."""
+def reports(workspace: Optional[Path], room: str, headers: dict) -> bool:
+    """Whether a message of this room may be reported: the platform's word on it, else the default.
+    Unreadable state reports nothing."""
     try:
-        return _entry(workspace, room).get("owner_watch") is not False
+        _entry(workspace, room)
     except StateCorrupt:
         return False
-
-
-def set_owner_watch(workspace: Optional[Path], room: str, on: bool) -> None:
-    def change(entry):
-        entry["owner_watch"] = on
-        return entry
-    _update(workspace, room, change)
+    return headers.get("watch_mode") is not None or REPORT_BY_DEFAULT
 
 
 def _names(owner: str, names) -> list:
@@ -280,11 +276,6 @@ def _claimed(entry: dict) -> list:
     return list(claim.get("items") or []) if isinstance(claim, dict) else []
 
 
-def _drop_queue(entry: dict) -> None:
-    entry.pop("pending", None)
-    entry.pop("claim", None)
-
-
 def _release_expired(entry: dict, now: float) -> None:
     """A claim not acked within its lease goes back to the front of the queue to be sent again.
     Its send may have reached the owner and lost only its ack; then that DM repeats (at-least-once)."""
@@ -314,9 +305,6 @@ def _due(entry: dict, window: float, now: float) -> bool:
 def _claim(room: str, entry: dict, window: float, lease: float, now: float) -> Optional[dict]:
     """Claim the first DM_LIST queued items for one DM when it is due; the rest stay queued.
     The claim lasts `lease` seconds."""
-    if entry.get("owner_watch") is False:
-        _drop_queue(entry)
-        return None
     _release_expired(entry, now)
     items = list(entry.get("pending") or [])
     if entry.get("claim") or not items or not _due(entry, window, now):
@@ -336,10 +324,6 @@ def report(workspace: Optional[Path], room: str, item: dict, window: float, now:
     out: list = []
 
     def change(entry):
-        if entry.get("owner_watch") is False:
-            _drop_queue(entry)
-            out.append((None, "off"))
-            return entry
         event = item["event"]
         reported = _reported(entry, now)
         entry["reported"] = reported
@@ -363,7 +347,7 @@ def report(workspace: Optional[Path], room: str, item: dict, window: float, now:
 
 def flush(workspace: Optional[Path], room: Optional[str], window: float, now: float,
           lease: float = LEASE) -> list:
-    """Claim every due batch (one room, or all); a room switched off drops its queue."""
+    """Claim every due batch (one room, or all)."""
     path = status_path(STATE_NAME, workspace)
     rooms = [room] if room else [r for r, e in _load(path).items()
                                  if isinstance(e, dict) and (e.get("pending") or e.get("claim"))]
@@ -387,8 +371,7 @@ def _room_of(workspace: Optional[Path], claim: str) -> Optional[str]:
 
 
 def check(workspace: Optional[Path], claim: str, now: float, need: float = 0) -> str:
-    """Just before sending: `ok` only while the claim has `need` seconds of lease left and its room
-    is still on. A room switched off after this check is not stopped from the send in progress."""
+    """Just before sending: `ok` only while the claim has `need` seconds of lease left."""
     room = _room_of(workspace, claim)
     if room is None:
         return "unknown"
@@ -396,10 +379,7 @@ def check(workspace: Optional[Path], claim: str, now: float, need: float = 0) ->
 
     def change(entry):
         current = (entry.get("claim") or {}).get("id") == claim
-        if entry.get("owner_watch") is False:
-            _drop_queue(entry)
-            out.append("cancelled")
-        elif not current or now + need >= entry["claim"]["expires"]:
+        if not current or now + need >= entry["claim"]["expires"]:
             out.append("expired")
         else:
             out.append("ok")
@@ -419,10 +399,6 @@ def ack(workspace: Optional[Path], claim: str, now: float) -> str:
     out: list = []
 
     def change(entry):
-        if entry.get("owner_watch") is False:
-            _drop_queue(entry)
-            out.append("cancelled")
-            return entry
         if (entry.get("claim") or {}).get("id") == claim:
             items = _claimed(entry)
             entry.pop("claim", None)
@@ -452,7 +428,7 @@ def _take(workspace: Optional[Path], claim: str, now: float, need: float, token:
 
     Returns (verdict, items, more). `ok` only for the one caller that set the mark; a second
     caller with the same claim gets `sending` and must not send. The claim is re-read here, under
-    the lock, so a claim released, re-claimed or switched off since the caller got it is refused."""
+    the lock, so a claim released or re-claimed since the caller got it is refused."""
     room = _room_of(workspace, claim)
     if room is None:
         return "unknown", [], 0
@@ -460,10 +436,7 @@ def _take(workspace: Optional[Path], claim: str, now: float, need: float, token:
 
     def change(entry):
         batch = entry.get("claim") or {}
-        if entry.get("owner_watch") is False:
-            _drop_queue(entry)
-            out.append(("cancelled", [], 0))
-        elif batch.get("id") != claim or now + need >= batch["expires"]:
+        if batch.get("id") != claim or now + need >= batch["expires"]:
             out.append(("expired", [], 0))
         elif batch.get("sending"):
             out.append(("sending: another deliver is sending this claim", [], 0))
@@ -527,9 +500,6 @@ def _main(argv, workspace: Optional[Path] = None, now: Optional[float] = None) -
     r.add_argument("--source", choices=("watch", "policy"), required=True)
     f = sub.add_parser("forget")
     f.add_argument("--room", required=True)
-    o = sub.add_parser("owner-watch")
-    o.add_argument("--room", required=True)
-    o.add_argument("mode", choices=("on", "off", "status"))
     c = sub.add_parser("classify")
     c.add_argument("--task-file", required=True)
     c.add_argument("--owner", required=True)
@@ -576,10 +546,6 @@ def _dispatch(args, workspace: Optional[Path], now: float) -> int:
         print(record(workspace, args.room, args.agent, args.source, result, now))
     elif args.cmd == "forget":
         forget(workspace, args.room)
-    elif args.cmd == "owner-watch":
-        if args.mode != "status":
-            set_owner_watch(workspace, args.room, args.mode == "on")
-        print("on" if owner_watch_on(workspace, args.room) else "off")
     elif args.cmd == "classify":
         try:
             text = Path(args.task_file).read_text(encoding="utf-8", errors="replace")
@@ -592,7 +558,7 @@ def _dispatch(args, workspace: Optional[Path], now: float) -> int:
         headers = parse_task_headers_trusted(text).headers if mid else parsed.headers
         room = str(headers.get("channel_id") or "")
         why = None
-        if not room or owner_watch_on(workspace, room):
+        if not room or reports(workspace, room, headers):
             why = owner_watch_reason(headers, sender_words(parsed), args.owner, args.owner_name,
                                      args.answered, args.needs_input)
         print("[no-send]" if why is None else f"report: {why}")
