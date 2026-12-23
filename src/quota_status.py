@@ -9,7 +9,7 @@ and a proxy record to its `acct_` label). With `worker`, a pool worker on the co
 gets the core's block; one on its own folder the record of the account its current run was launched
 on (`core_limit_hold.seat_launch`): the top level when it is that login's, else its entry under
 `accounts`; an unknown account has no block. While the core is between two accounts (its folder
-signed in to another one and no reading has proved which its requests are on) there is no block.
+sign-in changed under it and the session is not confirmed there yet) there is no block.
 The block carries only the 5-hour and 7-day used percentages and reset times, the limit state, when a limit resumes, and when the
 record was last checked; with `scoped`, also each fresh model-scoped weekly lane of the usage report (`scoped_lanes`). Never the account digest, the `accounts` map, headers, the rejection
 ledger, the model or anything else in the record.
@@ -303,7 +303,7 @@ def worker_account(workspace: Path, worker: str,
 
 
 def _core_move(workspace: Path) -> tuple:
-    """(is between accounts, when it moved in place to its folder's) for the core; (False, None) unread."""
+    """(is between accounts, when it was confirmed on its folder's new one) for the core; (False, None) unread."""
     try:
         import core_limit_hold
         return core_limit_hold.between_accounts(Path(workspace)), core_limit_hold.moved_at(Path(workspace))

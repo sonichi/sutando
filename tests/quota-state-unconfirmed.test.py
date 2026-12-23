@@ -130,7 +130,9 @@ class Served(unittest.TestCase):
         self.assertIsNone(qs.unknown(self.ws))
         self.assertEqual(qs.read(self.ws, now=self.clock)["seven_day"]["used_pct"], 99.0)
         self.between()
-        self.assertTrue(self.line("second"), "a reading of other windows proves the move")
+        self.clock += int(clh.MOVE_SETTLE_S)                 # the folder has read the same for the settle period
+        self.assertFalse(self.line("second"))
+        self.assertTrue(self.line("second"), "and a request has finished since: the session is confirmed")
         self.assertIsNone(qs.unknown(self.ws))
         block = qs.read(self.ws, now=self.clock)
         self.assertEqual((block["v"], block["seven_day"]["used_pct"], block["limit_state"]), (1, 43.0, "allowed"))
