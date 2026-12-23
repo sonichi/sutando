@@ -420,8 +420,9 @@ def _execute(verb: str, arg: Optional[str], req, target: Target, runner: Runner,
 #: How long a worker's limit menu may take to leave its screen after Escape.
 MENU_CLOSE_S = 3.0
 MENU_POLL_S = 0.3
-#: switch-model.sh typed /model but read no acceptance of that model.
-SWITCH_UNCONFIRMED_RC = 8
+#: switch-model.sh's refusals made before /model is typed. Any other failure may follow a switch the
+#: CLI took (1: not recorded, 7: the send may have applied, 8: not confirmed, 15: the pane changed).
+SWITCH_NOT_SENT_RCS = frozenset({2, 3, 4, 5, 14})
 
 
 #: The banner of the CLI's own wait for the reset, the one Escape cancels.
@@ -470,11 +471,11 @@ def _switch_seat(arg: str, req, target: Target, runner: Runner, env: Dict, follo
     rc = _rc(runner, ["bash", str(REPO / "scripts" / "switch-model.sh"), entry["arg"], "--confirm",
                       "--socket", target.socket, "--session", target.session,
                       "--target", "worker", "--shared-folder"], env, SWITCH_TIMEOUT_S)
-    if rc in (None, SWITCH_UNCONFIRMED_RC):
-        why = f"I could not confirm that this worker switched to {name}. Check its terminal before you try again."
+    if rc in SWITCH_NOT_SENT_RCS:
+        why = f"This worker did not switch to {name}; it stays on its current model."
         return "failed", why, why, {}
     if rc != 0:
-        why = f"This worker did not switch to {name}; it stays on its current model."
+        why = f"I could not confirm that this worker switched to {name}. Check its terminal before you try again."
         return "failed", why, why, {}
     from delivery import pane_gate
     after = _pane_text(target)

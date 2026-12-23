@@ -473,9 +473,12 @@ class Executor(Base):
                     self.mgr.resolve(req.id)
 
     def test_a_seat_switch_that_is_not_accepted_says_so_and_sends_no_continue(self):
-        for run, said in ((Run(rc=15), "it stays on its current model"),
-                          (Run(rc=RA.SWITCH_UNCONFIRMED_RC), "could not confirm"), (Hang(), "could not confirm")):
-            with self.subTest(said=said):
+        kept, unsure = "it stays on its current model", "could not confirm"
+        cases = [(Run(rc=rc), kept) for rc in (2, 3, 4, 5, 14)]
+        # 1: accepted but not recorded; 7: the send may have applied; 15: the pane changed after it.
+        cases += [(Run(rc=rc), unsure) for rc in (1, 7, 8, 15, 99)] + [(Hang(), unsure)]
+        for run, said in cases:
+            with self.subTest(rc=run.rc, run=type(run).__name__):
                 req, receipt, _run, owed = self.switch_seat([self.IDLE], run=run)
                 self.assertEqual((receipt["outcome"], owed), ("failed", []))
                 self.assertIn(said, receipt["reason"])
