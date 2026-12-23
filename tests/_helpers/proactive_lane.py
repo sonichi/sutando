@@ -67,6 +67,7 @@ class Lane:
             d.mkdir(parents=True, exist_ok=True)
         self.posts: list = []
         self.logs: list = []
+        self._owner_dms: list = []
         self.owner_dm = OWNER_DM
         self.respond = respond or (lambda payload: {"ok": True, "event_id": f"$evt{len(self.posts)}"})
 
@@ -74,7 +75,18 @@ class Lane:
         if method == "POST" and path == "/v1/room" and (payload or {}).get("op") == "message":
             self.posts.append(dict(payload))
             return self.respond(payload)
-        return registry_reply(self.gb, method, path, payload, self.owner_dm) or {"ok": True}
+        was_dm = (payload or {}).get("room_id") if (payload or {}).get("op") == "members" else None
+        room = was_dm if was_dm in self._owner_dms else self.owner_dm
+        return registry_reply(self.gb, method, path, payload, room) or {"ok": True}
+
+    @property
+    def owner_dm(self) -> str:
+        return self._owner_dms[-1]
+
+    @owner_dm.setter
+    def owner_dm(self, room: str) -> None:
+        """A DM that moved keeps its two members: a message stored for the old room is still theirs."""
+        self._owner_dms.append(room)
 
     def write(self, name: str, body: str) -> Path:
         p = self.results / name

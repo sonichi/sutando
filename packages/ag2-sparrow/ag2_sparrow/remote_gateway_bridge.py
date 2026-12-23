@@ -2812,7 +2812,7 @@ def _load_routing() -> None:
     if not _ROUTING["identity"] and not _ROUTING["gateway"]:
         _ROUTING["identity"], _ROUTING["gateway"] = current  # a reading set before any binding adopts this one
     elif (_ROUTING["identity"], _ROUTING["gateway"]) != current:  # re-enrolled: the old reading is not ours
-        _ROUTING.update(owner_dm="", persisted="", persisted_private=False,
+        _ROUTING.update(owner_dm="", persisted="", persisted_private=False, checked_owner="",
                         identity=current[0], gateway=current[1])
     try:
         d = json.loads(_routing_file().read_text(encoding="utf-8"))
@@ -2837,7 +2837,8 @@ def _uncommitted() -> bool:
     """The reading differs from the record, or names a room the record has not marked private."""
     return _ROUTING["owner_dm"] != _ROUTING["persisted"] or (
         bool(_ROUTING["owner_dm"]) and not _ROUTING["persisted_private"]) or (
-        bool(_ROUTING.get("checked_owner")) and _ROUTING["checked_owner"] != _ROUTING.get("persisted_owner", ""))
+        bool(_ROUTING["owner_dm"]) and bool(_ROUTING.get("checked_owner"))
+        and _ROUTING["checked_owner"] != _ROUTING.get("persisted_owner", ""))
 
 
 def refresh_routing(force: bool = False) -> None:
@@ -2862,7 +2863,7 @@ def refresh_routing(force: bool = False) -> None:
         if now - _ROUTING.get("shared_logged", 0.0) >= ROUTING_REFRESH_S:
             _ROUTING["shared_logged"] = now
             _log(f"owner_dm_room {candidate} has members besides the agent and its owner: not an owner DM")
-        _ROUTING["owner_dm"], _ROUTING["shared"] = "", candidate
+        _ROUTING["owner_dm"], _ROUTING["shared"], _ROUTING["checked_owner"] = "", candidate, ""
     elif private is True:
         _ROUTING["owner_dm"], _ROUTING["checked_owner"] = candidate, owner
         if _ROUTING.get("shared") == candidate:

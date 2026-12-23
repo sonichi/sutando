@@ -1939,7 +1939,8 @@ def main() -> int:
     _rec = json.loads(rtc._routing_file().read_text())
     check(_rec == {"identity": "@agent-t:example.org", "gateway": rtc._redact_url(rtc.URL),
                    "binding": rtc.gateway_instance.binding_digest("@agent-t:example.org", rtc.URL),
-                   "owner_dm": "!dm:example.org", "private": True} and len(_rec["binding"]) == 64,
+                   "owner_dm": "!dm:example.org", "owner": "@owner:example.org", "private": True}
+          and len(_rec["binding"]) == 64,
           "the reading is persisted under the state dir, bound to this identity and this gateway")
     _real_replace = rtc.os.replace; _faults = []
     def _fail_routing_once(src, dst):
@@ -2013,6 +2014,8 @@ def main() -> int:
     rtc._reenroll_identity = lambda: "@agent-t:example.org"
     rtc._ROUTING["next"] = 0.0
     check(rtc.proactive_room() == "!dm:example.org", "back under the bound identity, the persisted reading returns")
+    # The sends below need the owner read at each send: the registry has this agent's row again.
+    STATE["agents"] = [{"id": "@agent-t:example.org", "owner": "@owner:example.org", "owner_dm_room": "!dm:example.org"}]
     check(rtc.GATEWAY_INSTANCE == "" and bool(rtc.PROACTIVE_ROOM), "precondition: the harness bridge is the primary, pin set")
     _inst = rtc.GATEWAY_INSTANCE; rtc.GATEWAY_INSTANCE = "dev"  # a named secondary: pin set AND a DM reading present
     n_posts = len(STATE["room_posts"]); (rtc.RESULTS_DIR / "proactive-t1f.txt").write_text("the primary's nudge\n")
