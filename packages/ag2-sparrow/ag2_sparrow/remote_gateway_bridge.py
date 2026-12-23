@@ -7793,6 +7793,10 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
             recent = _recent_tasks_value(task.get("recent_tasks")) if sender_tier == "owner" else ""
             if recent:
                 lines.append(f"recent_tasks: {recent}")
+            owner_rules = local_task_protocol.owner_rules_value(
+                task.get("owner_rules"), lambda text: filter_chat_secrets(text).text)
+            if owner_rules:
+                lines.append(f"owner_rules: {owner_rules}")
             if collaborator_enabled:
                 lines.append("collaborator: true")
                 if task.get("sensitive_data_filter") is False:
@@ -7951,6 +7955,10 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
     # name it here (absolute) so the marker written is the one the guard confines.
     if sender_tier == "team" and isinstance(task.get("signal"), dict):
         lines.extend(_signal_task_media_lines(str(RESULTS_DIR / tid)))
+    # Every tier: the engine's one rendering of the owner_rules header written above.
+    if TASK_PRELUDE == "sutando":
+        lines.extend(local_task_protocol.render_owner_rules_block(next(
+            (ln[len("owner_rules: "):] for ln in lines if ln.startswith("owner_rules: ")), "")))
     # ===SKILL INSTRUCTIONS=== (owner-tier only): prose/numbered lines only, no
     # header-shaped lines, so appending after access_tier keeps it the last one.
     if sender_tier == "owner" and TASK_PRELUDE == "sutando":
