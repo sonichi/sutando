@@ -25,8 +25,9 @@ session monitor that sees the limit runs the account card's `auto-switch`, which
 
 `run` returns {"status": ...}: `switched` (the owner was told in one line; no card), `already` (the
 folder left that account; no card), `busy` (ask again shortly), and `off`, `unsupported`, `unread`,
-`recent`, `none`, `unattributed` (the session's folder changed its sign-in under it, so the limit
-cannot be counted against one account: nothing is marked limited and no account is moved away from),
+`recent`, `none`, `unattributed` (the session's folder changed its sign-in under it within the last
+hour, core_limit_hold.LIMIT_SETTLE_S, so the limit may be the account left's: nothing is marked limited
+and no account is moved away from),
 `moved` (the sign-in in use changed under the switch: no other account is
 tried), `unconfirmed` (a switch failed without confirming it changed nothing: no other
 account is tried), `all-limited` (the caller's own limit card follows, led by `note` when given).
@@ -221,15 +222,15 @@ def run(ws: Path, cdir: Optional[Path], *, seat: Optional[str] = None, reset_at:
     switch = switch or (lambda w, c, k, e="": signins.switch(w, c, k, e, by=signins.signin_moves.AUTO))
     tell = tell or tell_owner
     with _locked(ws):
-        current, on = signins.current_key(cdir), clh.limit_account(ws, seat)
+        current, on = signins.current_key(cdir), clh.limit_account(ws, seat, now=now)
         if not current or not on:
             return {"status": UNREAD}
         if clh.account_continue_open(ws, now):
             return {"status": BUSY, "why": "continue-open"}
         if on != current:
             return {"status": ALREADY, "from": on, "to": current}
-        if not clh.limit_attributable(ws, seat):
-            # Its folder's sign-in changed under it: which account this limit is, is not known.
+        if not clh.limit_attributable(ws, seat, now=now):
+            # Its folder's sign-in changed under it too recently: which account this limit is, is not known.
             return {"status": UNATTRIBUTED}
         led = _ledger(ws)
         led["limited"][current] = float(reset_at) if reset_at and float(reset_at) > now else now + UNKNOWN_RESET_S

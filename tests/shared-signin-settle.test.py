@@ -40,6 +40,8 @@ import usage_report as ur
 
 T0 = 1_795_176_000
 SETTLE = int(clh.MOVE_SETTLE_S)
+LONG = int(clh.LIMIT_SETTLE_S)
+SOON = T0 + SETTLE + 600   # inside the hour after a change at T0
 EMAIL = "person@example.com"
 OLD = {"accountUuid": "11111111-0000-0000-0000-000000000001", "emailAddress": EMAIL,
        "organizationUuid": "aaaaaaaa-0000-0000-0000-000000000001", "organizationName": "Team Org",
@@ -347,7 +349,7 @@ class NotProofOfAnAccount(Sessions):
         self.unmixed()
         self.assertEqual((self.rec()["account"], self.rec()["limit_state"]), (self.new, "allowed"))
 
-    def test_a_limit_is_filed_again_only_by_a_run_launched_after_the_change(self):
+    def test_a_run_launched_after_the_change_files_its_limit_at_once(self):
         self.moved()
         self.assertTrue(self.line(CORE, "new", T0 + SETTLE + 5))
         self.assertFalse(self.limit(CORE, T0 + SETTLE + 60), "nothing ties it to a request of this account")
@@ -466,7 +468,7 @@ class ReactingToALimit(Sessions):
         decision = self.held(T0 + SETTLE + 61)
         self.assertEqual((decision.launch, decision.hold["status"], decision.hold["kind"]), (False, "held", "usage-limit"))
         self.assertTrue(decision.hold["notice"] and "limit" in decision.line, "and the owner is told")
-        self.assertEqual(clh.limit_account(self.ws), self.new, "what the automatic switch moves away from")
+        self.assertEqual(clh.limit_account(self.ws, None, now=SOON), self.new, "what the automatic switch moves away from")
         self.untouched()
 
     def test_a_core_that_can_never_be_confirmed_is_held_too(self):
@@ -477,7 +479,7 @@ class ReactingToALimit(Sessions):
             self.assertFalse(self.hits_its_limit(CORE, T0 + SETTLE + 60))
         self.untouched()
         self.assertFalse(self.held(T0 + SETTLE + 61).launch)
-        self.assertEqual(clh.limit_account(self.ws), self.new, "two requests have finished since the change")
+        self.assertEqual(clh.limit_account(self.ws, None, now=SOON), self.new, "two requests have finished since the change")
 
     def test_a_worker_at_its_limit_screen_is_held_from_the_screen_alone(self):
         self.moved(CORE, W1)
@@ -488,26 +490,71 @@ class ReactingToALimit(Sessions):
         seat = W1["SUTANDO_TMUX_SESSION"]
         hold = clh.hold_while_wedged(self.ws, self.BANNER, T0 + SETTLE + 61, seat=seat, seat_label="one")
         self.assertEqual((hold["status"], hold["kind"], hold["seat"]), ("held", "usage-limit", seat))
-        self.assertEqual(clh.limit_account(self.ws, seat), self.new)
+        self.assertEqual(clh.limit_account(self.ws, seat, now=SOON), self.new)
         self.untouched()
 
     def test_after_a_change_no_limit_is_attributable_and_before_one_it_is(self):
         self.launch(CORE)
         self.assertTrue(self.line(CORE, "old", T0 - 60))
-        self.assertTrue(clh.limit_attributable(self.ws), "nothing changed under it")
+        self.assertTrue(clh.limit_attributable(self.ws, None, now=SOON), "nothing changed under it")
         self.label(NEW)
         self.assertFalse(self.line(CORE, "new", T0))
-        self.assertFalse(clh.limit_attributable(self.ws), "unconfirmed")
+        self.assertFalse(clh.limit_attributable(self.ws, None, now=SOON), "unconfirmed")
         self.assertTrue(self.line(CORE, "new", T0 + SETTLE + 5))
-        self.assertFalse(clh.limit_attributable(self.ws), "confirmed, and still: a failure names no request")
+        self.assertFalse(clh.limit_attributable(self.ws, None, now=SOON), "confirmed, and still: a failure names no request")
         self.launch(CORE, at=T0 + SETTLE + 100, on=self.new)
-        self.assertTrue(clh.limit_attributable(self.ws), "a run launched after the change")
+        self.assertTrue(clh.limit_attributable(self.ws, None, now=SOON), "a run launched after the change")
+
+    def test_an_hour_after_the_last_change_a_limit_is_the_folders_accounts_again(self):
+        """No request started before the change can still be alive: the limit is filed and the switch may act."""
+        self.assertEqual(clh.LIMIT_SETTLE_S, 60 * 60.0)
+        self.moved()
+        self.assertFalse(self.hits_its_limit(CORE, T0 + LONG - 1), "a late failure of the account left, still possible")
+        self.assertFalse(clh.limit_attributable(self.ws, None, now=T0 + LONG - 1))
+        self.assertEqual(clh.limit_account(self.ws, None, now=T0 + LONG - 1), self.old)
+        self.assertFalse(self.held(T0 + LONG - 1).launch, "held all the same")
+        self.untouched()
+        self.assertTrue(clh.limit_attributable(self.ws, None, now=T0 + LONG + 1))
+        self.assertEqual(clh.limit_account(self.ws, None, now=T0 + LONG + 1), self.new, "what the switch moves away from")
+        self.assertTrue(self.hits_its_limit(CORE, T0 + LONG + 1), "filed, though the session was never confirmed")
+        rec = self.rec()
+        self.assertEqual(rec["accounts"][self.new]["limit_state"], "rejected")
+        self.assertEqual(rec["accounts"][self.old]["limit_state"], "allowed")
+        self.assertNotIn("utilization_7d", rec["accounts"][self.new], "a limit, and no reading")
+
+    def test_a_second_change_inside_the_hour_starts_it_over(self):
+        self.moved()
+        self.label(OLD)
+        clh.observe_session_switch(self.ws, None, T0 + LONG - 600)
+        self.assertFalse(clh.limit_attributable(self.ws, None, now=T0 + LONG + 1))
+        self.assertFalse(self.hits_its_limit(CORE, T0 + LONG + 1))
+        self.untouched()
+        self.assertFalse(clh.limit_attributable(self.ws, None, now=T0 + 2 * LONG - 601))
+        self.assertTrue(clh.limit_attributable(self.ws, None, now=T0 + 2 * LONG - 600))
+
+    def test_a_change_whose_time_cannot_be_read_never_settles(self):
+        self.moved()
+        (self.ws / "state" / clh.SWITCH_FILE).write_text("{not json")
+        for at in (T0 + LONG + 1, T0 + 100 * LONG):
+            self.assertFalse(clh.limit_attributable(self.ws, None, now=at))
+            self.assertFalse(self.hits_its_limit(CORE, at))
+        (self.ws / "state" / clh.SWITCH_FILE).unlink()               # a change with no record of when
+        self.assertFalse(clh.limit_attributable(self.ws, None, now=T0 + 100 * LONG))
+        self.untouched()
+
+    def test_a_session_with_no_seat_is_held_to_the_same_hour(self):
+        other = ASessionThatIsNeitherTheCoreNorAWorker.OTHER
+        self.moved()
+        self.assertFalse(self.limit(other, T0 + LONG - 1))
+        self.assertTrue(self.limit(other, T0 + LONG + 1))
+        self.assertEqual(self.rec()["accounts"][self.new]["limit_state"], "rejected")
+        self.assertEqual(self.rec()["account"], self.old, "the core is between accounts: the top level stays")
 
     def test_a_limit_shown_before_two_requests_finished_is_still_held_and_counted_against_the_account_left(self):
         self.moved()
         self.assertFalse(self.hits_its_limit(CORE, T0 + 5))
         self.assertFalse(self.held(T0 + 6).launch, "the core is held whichever account it was")
-        self.assertEqual(clh.limit_account(self.ws), self.old, "its banner may predate the change: no switch")
+        self.assertEqual(clh.limit_account(self.ws, None, now=SOON), self.old, "its banner may predate the change: no switch")
         self.untouched()
 
 
@@ -603,7 +650,7 @@ class TheRule(Sessions):
         self.launch(CORE, at=T0 + 30, on=self.new)
         clh.observe_session_switch(self.ws, None, T0 + 40)
         self.assertEqual(self.change()[2], clh.PENDING, "what was read between is not known")
-        self.assertEqual(clh.limit_account(self.ws), self.new, "a limit it shows cannot predate its launch")
+        self.assertEqual(clh.limit_account(self.ws, None, now=SOON), self.new, "a limit it shows cannot predate its launch")
         self.assertFalse(self.line(CORE, "new", T0 + 41))
         self.assertTrue(self.line(CORE, "new", T0 + 40 + SETTLE + 5))
 
@@ -627,14 +674,14 @@ class TheRule(Sessions):
     def test_the_account_in_use_is_the_folders_and_a_limit_shown_meanwhile_is_the_account_lefts(self):
         self.moved()
         self.assertEqual(clh.account_in_use(self.ws), self.new)
-        self.assertEqual(clh.limit_account(self.ws), self.old, "its banner may predate the change")
+        self.assertEqual(clh.limit_account(self.ws, None, now=SOON), self.old, "its banner may predate the change")
         self.assertTrue(clh.between_accounts(self.ws))
         self.assertIsNone(clh.moved_at(self.ws))
         self.line(CORE, "new", T0 + 30)
         self.line(CORE, "new", T0 + 60)
-        self.assertEqual((self.change()[2], clh.limit_account(self.ws)), (clh.LIKELY, self.new))
+        self.assertEqual((self.change()[2], clh.limit_account(self.ws, None, now=SOON)), (clh.LIKELY, self.new))
         self.assertTrue(self.line(CORE, "new", T0 + SETTLE + 30))
-        self.assertEqual((clh.limit_account(self.ws), clh.between_accounts(self.ws)), (self.new, False))
+        self.assertEqual((clh.limit_account(self.ws, None, now=SOON), clh.between_accounts(self.ws)), (self.new, False))
         self.assertEqual(clh.moved_at(self.ws), T0 + SETTLE + 30)
 
     def test_a_worker_confirmed_before_the_core_leaves_the_top_level_alone(self):
@@ -724,8 +771,8 @@ class WhatCannotBeReadIsWithheld(Sessions):
             self.assertEqual(clh._launch_record(self.ws), {"unread": True})
             self.nothing_filed_or_served(CORE, at + 20)
             self.assertIsNone(clh.account_in_use(self.ws))
-            self.assertIsNone(clh.limit_account(self.ws))
-            self.assertFalse(clh.limit_attributable(self.ws))
+            self.assertIsNone(clh.limit_account(self.ws, None, now=SOON))
+            self.assertFalse(clh.limit_attributable(self.ws, None, now=SOON))
         self.launch_file().write_text(good)
         self.assertTrue(self.line(CORE, "new", at + 60), "readable again: filed again")
 
@@ -745,18 +792,18 @@ class WhatCannotBeReadIsWithheld(Sessions):
         self.assertFalse(self.line(W1, "new", T0 + SETTLE + 21))
         self.assertFalse(self.limit(W1, T0 + SETTLE + 22))
         self.assertEqual(self.rec(), before)
-        self.assertFalse(clh.limit_attributable(self.ws, W1["SUTANDO_TMUX_SESSION"]))
+        self.assertFalse(clh.limit_attributable(self.ws, W1["SUTANDO_TMUX_SESSION"], now=SOON))
 
     def test_no_launch_record_at_all_is_judged_by_the_folders_recorded_changes(self):
         """An install from before launch records: allowed as before, until its folder is on record as changed."""
         self.assertTrue(self.line(CORE, "old", T0 - 60), "no launch, no change on record: filed as before")
         self.assertTrue(self.limit(CORE, T0 - 50))
-        self.assertTrue(clh.limit_attributable(self.ws))
+        self.assertTrue(clh.limit_attributable(self.ws, None, now=SOON))
         self.label(NEW)
         clh.observe_session_switch(self.ws, None, T0)
         self.assertFalse(self.line(CORE, "old", T0 + SETTLE + 60, started=T0 - 30), "then it is not 'no change'")
         self.assertFalse(self.limit(CORE, T0 + SETTLE + 61))
-        self.assertFalse(clh.limit_attributable(self.ws))
+        self.assertFalse(clh.limit_attributable(self.ws, None, now=SOON))
         self.assertEqual(list(self.rec()["accounts"]), [self.old])
         self.assertTrue(self.line(CORE, "new", T0 + SETTLE + 70), "a reading tied to a request started since")
 
@@ -881,7 +928,7 @@ class Held(Sessions):
         self.assertEqual((rec["account"], list(rec["accounts"]), rec["identity"]["organization"]),
                          (self.old, [self.old], "Team Org"))
         self.assertEqual(self.change(), (self.old, self.new, clh.HELD))
-        self.assertEqual((clh.account_in_use(self.ws), clh.limit_account(self.ws)), (self.old, self.old))
+        self.assertEqual((clh.account_in_use(self.ws), clh.limit_account(self.ws, None, now=SOON)), (self.old, self.old))
         self.assertFalse(clh.between_accounts(self.ws))
         self.assertIsNone(clh.moved_at(self.ws))
         self.assertEqual(self.served(T0 + SETTLE + 601)["seven_day"]["used_pct"], 99.0)

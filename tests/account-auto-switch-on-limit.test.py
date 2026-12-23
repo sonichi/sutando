@@ -337,6 +337,25 @@ class Policy(Base):
         self.assertEqual(ls.limited(self.ws, T0), {}, "neither account is marked limited")
         self.assertEqual(self.on(), key("B"), "and the folder stays where it is")
         self.assertNotIn(out["status"], cqn.AUTO_HANDLED, "so the monitor's own limit card tells the owner")
+        late = T0 - 1800 + clh.LIMIT_SETTLE_S
+        self.assertEqual(self.run_limit(now=late - 1, reset_at=late + 3600)["status"], ls.UNATTRIBUTED)
+        self.assertEqual((self.switches, ls.limited(self.ws, late)), ([], {}))
+        out = self.run_limit(now=late + 1, reset_at=late + 3600)   # no request from before the change is alive
+        self.assertEqual((out["status"], out["from"], self.switches), (ls.SWITCHED, key("B"), [out["to"]]))
+        self.assertIn(key("B"), ls.limited(self.ws, late + 2), "now it is B's limit")
+
+    def test_a_second_change_inside_the_hour_starts_the_wait_over(self):
+        self.save("A", "B", "C")
+        clh.observe_session_switch(self.ws, None, T0 - 7200)
+        self.sign_in("B")
+        clh.observe_session_switch(self.ws, None, T0 - 4000)
+        self.sign_in("C")                              # a second move, 20 minutes ago
+        clh.observe_session_switch(self.ws, None, T0 - 1200)
+        import json as _json
+        (self.ws / "state" / clh.SIGNIN_USE_FILE).write_text(_json.dumps({
+            "launched_at": clh._launch_record(self.ws)["at"], "gen": 2, "to": key("C"), "requests_ms": 9.0, "grown": 2}))
+        self.assertEqual(self.run_limit()["status"], ls.UNATTRIBUTED, "an hour from the first move, not from the last")
+        self.assertEqual((self.switches, ls.limited(self.ws, T0)), ([], {}))
 
     def test_a_limit_first_recorded_after_a_relaunch_is_unattributed_too(self):
         self.save("A", "B")

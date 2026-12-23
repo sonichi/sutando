@@ -456,7 +456,7 @@ def _withheld(workspace, now: Optional[float], status: Any = None, limit: bool =
     try:
         import core_limit_hold as clh
         ws = Path(workspace)
-        return clh.limit_withheld(ws) if limit else clh.reading_withheld(ws, status, now=now)
+        return clh.limit_withheld(ws, now=now) if limit else clh.reading_withheld(ws, status, now=now)
     except Exception:  # noqa: BLE001
         return True
 
@@ -542,13 +542,15 @@ def record_usage_report(workspace, report: Any, stale_after_s: float, now: Optio
 
 def record_rate_limit(workspace, now: Optional[float] = None, detail: str = "",
                       config_dir: Optional[str] = None, core_dir: Optional[str] = None) -> bool:
-    """Record one StopFailure `rate_limit` under the session's account; True when written. Not written
-    once the session's folder has changed its sign-in under it (core_limit_hold.limit_withheld): a
-    failure names no request, so it may be the old account's."""
+    """Record one StopFailure `rate_limit` under the session's account; True when written. A failure
+    names no request, so after the session's folder changed its sign-in under it the limit is filed
+    under no account until core_limit_hold.LIMIT_SETTLE_S has passed (limit_withheld): until then it
+    may be the old account's. After that it is the folder's account's, confirmed or not."""
     at = time.time() if now is None else now
     change = _account_change(workspace)
-    if _between_accounts(change) or _withheld(workspace, at, limit=True):
+    if change is UNREAD or _withheld(workspace, at, limit=True):
         return False
-    key, is_core, bound, identity = _who(workspace, config_dir, core_dir, change)
+    held = change if change and not _between_accounts(change) else None
+    key, is_core, bound, identity = _who(workspace, config_dir, core_dir, held)
     return _update(workspace, lambda prev: route(
         prev, key, is_core, lambda e: record_with_rate_limit(e, at, detail), bound, identity), 2.0)

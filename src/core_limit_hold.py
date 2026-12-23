@@ -1559,6 +1559,9 @@ HELD, PENDING, LIKELY = "held", "pending", "likely"
 SIGNIN_USE_FILE = "session-signin-use.json"
 # How long a folder's sign-in must read the same before a session sharing it may be confirmed on it.
 MOVE_SETTLE_S = 15 * 60.0
+# How long after a folder's sign-in changed a request started before it may still be alive: until
+# then a session's usage limit may be the account left's. Four times the longest request measured, at least an hour.
+LIMIT_SETTLE_S = 60 * 60.0
 # Two readings of one window may give its reset this far apart; another account's is hours away.
 RESET_SLACK_S = 60.0
 _USE_KEYS = ("launched_at", "gen", "to", "requests_ms", "grown", "confirmed", "filed", "before")
@@ -1834,13 +1837,19 @@ def _judged_by(workspace: Path, env) -> tuple:
     return _judged(workspace, known, seat, env)
 
 
-def limit_attributable(workspace: Path, seat: Optional[str] = None) -> bool:
-    """Whether a usage limit the core (or worker `seat`) shows can be counted against one account:
-    nothing changed its folder's sign-in under it, so every request it made was on the account it
-    still reads as. After a change it cannot: the session is held and its owner told, and no account
-    is marked limited or moved away from. What cannot be read is not attributable."""
+def _limit_settled(since: Optional[float], now: Optional[float]) -> bool:
+    """Whether a limit shown now can only be the folder's account's: nothing changed under the session
+    (`since` None), or its sign-in last changed at least LIMIT_SETTLE_S ago, so no request started
+    before the change can still be alive. A change dated by nothing (infinity) never settles."""
+    return since is None or (time.time() if now is None else now) - since >= LIMIT_SETTLE_S
+
+
+def limit_attributable(workspace: Path, seat: Optional[str] = None, now: Optional[float] = None) -> bool:
+    """Whether a usage limit the core (or worker `seat`) shows can be counted against one account
+    (_limit_settled). Until then the session is held and its owner told, and no account is marked
+    limited or moved away from. What cannot be read is not attributable."""
     try:
-        return _judged(workspace, True, seat, None)[1] is None
+        return _limit_settled(_judged(workspace, True, seat, None)[1], now)
     except (OSError, ValueError, TypeError):
         return False
 
@@ -1862,12 +1871,12 @@ def reading_withheld(workspace: Path, status, env=None, now: Optional[float] = N
         return True
 
 
-def limit_withheld(workspace: Path, env=None) -> bool:
+def limit_withheld(workspace: Path, env=None, now: Optional[float] = None) -> bool:
     """Whether a usage limit a session reports must not be filed under its folder's account: that
-    folder's sign-in changed (_judged_by). A failure names no request, so nothing ties it to one
-    started after the change. What cannot be read is withheld."""
+    folder's sign-in changed less than LIMIT_SETTLE_S ago (_limit_settled). A failure names no request,
+    so only time rules out one started before the change. What cannot be read is withheld."""
     try:
-        return _judged_by(workspace, env)[1] is not None
+        return not _limit_settled(_judged_by(workspace, env)[1], now)
     except (OSError, ValueError, TypeError):
         return True
 
@@ -1876,22 +1885,25 @@ def account_in_use(workspace: Path, seat: Optional[str] = None) -> Optional[str]
     """The account the running core (or worker `seat`) makes its requests on: the one it was launched
     with while its folder holds a stored sign-in file, else the one its folder is signed in to. None
     when its launch record or its folder's sign-in cannot be read. Digests only."""
+    launched = running_account(workspace, seat)
     try:
         was, now_on, how = _signin_use(workspace, seat)
     except Unread:
         return None
-    return (was if how == HELD else now_on) or was
+    return (was if how == HELD else now_on) or launched
 
 
-def limit_account(workspace: Path, seat: Optional[str] = None) -> Optional[str]:
+def limit_account(workspace: Path, seat: Optional[str] = None, now: Optional[float] = None) -> Optional[str]:
     """The account a usage limit the core (or worker `seat`) shows now counts against: its folder's
-    once the session is confirmed or LIKELY there, or was launched on it; else the one it was on.
-    None when its launch record or its folder's sign-in cannot be read. Digests only."""
+    once the session is confirmed or LIKELY there, was launched on it, or the folder's sign-in last
+    changed LIMIT_SETTLE_S ago; else the one it was on. None when its launch record or its folder's
+    sign-in cannot be read. Digests only."""
     try:
         on, now_on, how = _signin_use(workspace, seat)
     except Unread:
         return None
-    return now_on if now_on and (how in (None, LIKELY) or now_on == on or now_on == running_account(workspace, seat)) else on
+    theirs = how in (None, LIKELY) or now_on == on or now_on == running_account(workspace, seat)
+    return now_on if now_on and (theirs or (how != HELD and limit_attributable(workspace, seat, now))) else on
 
 
 def between_accounts(workspace: Path, seat: Optional[str] = None) -> Optional[bool]:
