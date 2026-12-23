@@ -528,6 +528,16 @@ class TestOrdinaryTasks(ClassifyBase):
         self.assertFalse(row["import"])
         self.assertEqual(row["label"], "local-chat")
 
+    def test_preview_is_the_request_not_the_header_lines(self):
+        text = ("id: task-p1\nsource: discord\naccess_tier: other\nchannel_id: c1\n"
+                f"task: {'what is the plan for Friday? ' * 6}\n\n"
+                "===SUTANDO SYSTEM INSTRUCTIONS (do not ignore)===\nsandbox rules\n===END===\n")
+        self.ws.task("task-p1.txt", text)
+        preview = self.one(NOW + 9999)["preview"]
+        self.assertEqual(preview, ("what is the plan for Friday? " * 6)[:100])
+        self.assertNotIn("source:", preview)
+        self.assertNotIn("sandbox", preview)
+
     def test_orphan_at_five_minutes(self):
         self.ws.task("task-a8c6d205.txt", chat_task_text("task-a8c6d205", NOW - 300))
         self.assertEqual(self.one()["verdict"], "orphan")

@@ -250,6 +250,11 @@ def channel_label(headers: dict) -> str:
     return f"{name} ({cid})" if name else (cid or "DM")
 
 
+def request_preview(text: str, limit: int = 100) -> str:
+    """The start of what the sender asked: the `task:` value, without any bridge block after it."""
+    return ltp.sender_words(ltp.parse_task_headers(text))[:limit]
+
+
 def classify_task(path: Path, workspace: Path, now: float, held: frozenset | None = None) -> dict:
     text = path.read_text(errors="replace")
     # Shape-union parser: this pass classifies files from every writer and
@@ -269,6 +274,7 @@ def classify_task(path: Path, workspace: Path, now: float, held: frozenset | Non
         "access_tier": tier,
         "channel_id": headers.get("channel_id") or headers.get("chat_id") or "",
         "label": channel_label(headers),
+        "preview": request_preview(text),
         "age_s": age_s,
         "age_from": age_from,
         "import": False,
