@@ -575,6 +575,54 @@ class ReactingToALimit(Sessions):
         self.assertIsNone(clh.limit_failure_turn(str(self.root / "missing.jsonl")))
         self.untouched()
 
+    def test_a_turn_that_reaches_further_back_than_may_be_read_is_unknown_not_partly_known(self):
+        self.moved()
+        self.prompts(CORE, T0 + SETTLE + 5)
+        filler = {"type": "assistant", "timestamp": _iso(T0 + SETTLE + 6), "isApiErrorMessage": True,
+                  "message": {"model": "<synthetic>", "content": [{"type": "text", "text": "x" * 4000}]}}
+        for _ in range(40):
+            self.chained(CORE, filler)                               # a long turn: 160 kB of entries
+        self.fails(CORE, T0 + SETTLE + 60)
+        path, size = self.transcript(CORE), self.transcript(CORE).stat().st_size
+        self.assertEqual(clh.limit_failure_turn(str(path)), (T0 + SETTLE + 60, T0 + SETTLE + 5), "within the bound")
+        read = []
+        real = clh._transcript_tail
+        with mock.patch.object(clh, "TURN_SCAN_STEPS", (8_000, 32_000)), \
+                mock.patch.object(clh, "_transcript_tail", side_effect=lambda p, s, n: read.append(n) or real(p, s, n)):
+            self.assertIsNone(clh.limit_failure_turn(str(path)), "the prompt lies beyond the last step")
+            self.assertFalse(clh.limit_attributable(self.ws))
+            self.assertFalse(self.limit(CORE, T0 + SETTLE + 61))
+        self.assertEqual(set(read), {8_000, 32_000}, "each step read once per call, none larger than the last")
+        self.assertLess(max(read), size)
+
+    def test_what_is_appended_while_a_transcript_is_read_is_not_read(self):
+        """The size is taken once; a session writing on does not stretch the read or change its answer."""
+        self.moved()
+        self.assertTrue(self.hits_its_limit(CORE, T0 + SETTLE + 60, turn=T0 + SETTLE + 5))
+        path = self.transcript(CORE)
+        stood, real = path.stat().st_size, clh._transcript_tail
+        sizes = []
+
+        def appended_meanwhile(p, size, span):
+            sizes.append(size)
+            with open(p, "a") as fh:                                 # the session writes a served reply meanwhile
+                fh.write(json.dumps({"type": "assistant", "uuid": f"late-{len(sizes)}", "timestamp": _iso(T0 + SETTLE + 70),
+                                     "message": {"model": "claude-opus-5-5", "content": []}}) + "\n")
+            return real(p, size, span)
+        with mock.patch.object(clh, "_transcript_tail", side_effect=appended_meanwhile):
+            self.assertEqual(clh.limit_failure_turn(str(path)), (T0 + SETTLE + 60, T0 + SETTLE + 5),
+                             "the file as it stood: the failure stands")
+        self.assertEqual(sizes, [stood], "one size, taken at entry")
+        self.assertGreater(path.stat().st_size, stood)
+        self.assertEqual(real(path, stood, 10 ** 9), real(path, stood, stood), "never past the size it was given")
+        self.assertIsNone(clh.limit_failure_turn(str(path)), "read again, the reply that followed is seen")
+        self.asks(CORE, T0 + SETTLE + 80)                            # the same for a reading's own tie
+        before = path.stat().st_size
+        self.asks(CORE, T0 + SETTLE + 81, answered=T0 + SETTLE + 82)
+        with mock.patch.object(Path, "stat", return_value=mock.Mock(st_size=before)):
+            self.assertFalse(clh.reading_bound(str(path), T0 + SETTLE), "as it stood: the newest start unanswered")
+        self.assertTrue(clh.reading_bound(str(path), T0 + SETTLE))
+
     def test_a_limit_that_a_served_reply_followed_no_longer_stands(self):
         self.moved()
         self.assertTrue(self.hits_its_limit(CORE, T0 + SETTLE + 60, turn=T0 + SETTLE + 5))

@@ -87,8 +87,18 @@ SAME_RESET_S = 60 * 60
 LONG_RESET_S = 24 * 3600
 LONG_RESET_RECHECK_S = 6 * 3600
 TRANSCRIPT_TAIL_BYTES = 256 * 1024
-# How far back a limit failure's chain to its turn's prompt is followed; a longer turn stays untied.
-TURN_SCAN_MAX_BYTES = 64 * 1024 * 1024
+# How far back a limit failure's chain to its turn's prompt is followed, in at most these steps;
+# a turn that reaches further back stays untied. No call reads more than the last step.
+TURN_SCAN_STEPS = (TRANSCRIPT_TAIL_BYTES, 2 * 1024 * 1024, 16 * 1024 * 1024)
+
+
+def _transcript_tail(path: Path, size: int, span: int) -> list:
+    """The lines of the last `span` bytes of the first `size` bytes of `path`: the file as it stood when
+    its size was taken. What is appended after that is never read, however long the read takes."""
+    start = max(0, size - span)
+    with open(path, "rb") as fh:
+        fh.seek(start)
+        return fh.read(size - start).decode("utf-8", "replace").splitlines()
 # The 429's own headers land a moment after it; only a later response says the provider served.
 SERVED_SLACK_S = 5
 PANE_SOURCE = "cli-pane"
@@ -1702,9 +1712,7 @@ def reading_bound(transcript, bound: float) -> Optional[bool]:
     the transcript records no request start, or cannot be read: nothing ties a reading to its request."""
     try:
         path = Path(str(transcript))
-        with open(path, "rb") as fh:
-            fh.seek(max(0, path.stat().st_size - TRANSCRIPT_TAIL_BYTES))
-            lines = fh.read().decode("utf-8", "replace").splitlines()
+        lines = _transcript_tail(path, path.stat().st_size, TRANSCRIPT_TAIL_BYTES)
     except (OSError, ValueError, TypeError):
         return None
     starts, newest, answered = {}, None, None
@@ -1741,18 +1749,16 @@ def limit_failure_turn(transcript) -> Optional[tuple]:
     """(when it was written, when its turn began) for the usage-limit failure that stands at the end
     of a session's transcript, by the failure entry's own parent chain back to the prompt that began
     its turn. None when no limit failure stands there (none, or a served reply came after it), the
-    transcript cannot be read, or the chain does not reach a prompt: then nothing ties it to a turn."""
+    transcript cannot be read, or the chain does not reach a prompt within TURN_SCAN_STEPS: then nothing
+    ties it to a turn. The file is read as it stood at entry; what is appended meanwhile is not."""
     try:
         path = Path(str(transcript))
         size = path.stat().st_size
     except (OSError, ValueError, TypeError):
         return None
-    span = TRANSCRIPT_TAIL_BYTES
-    while True:
+    for span in TURN_SCAN_STEPS:
         try:
-            with open(path, "rb") as fh:
-                fh.seek(max(0, size - span))
-                lines = fh.read().decode("utf-8", "replace").splitlines()
+            lines = _transcript_tail(path, size, span)
         except OSError:
             return None
         nodes, failure = {}, None
@@ -1779,9 +1785,9 @@ def limit_failure_turn(transcript) -> Optional[tuple]:
             if prompt:
                 return (at, began) if at is not None and began is not None else None
             cur = parent
-        if span >= min(size, TURN_SCAN_MAX_BYTES) or not isinstance(cur, str) or cur in walked:
-            return None  # all that may be read was, or the chain ends or loops before any prompt
-        span *= 8
+        if span >= size or not isinstance(cur, str) or cur in walked:
+            return None  # the whole file as it stood was read, or the chain ends or loops before any prompt
+    return None  # the chain runs further back than may be read: unknown, never a partial answer
 
 
 def _contradicted(workspace: Path, seen: dict, now_on: str, resets: dict, now: float) -> bool:
