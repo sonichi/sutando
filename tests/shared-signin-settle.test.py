@@ -2,8 +2,9 @@
 """A session that shares its Claude folder's sign-in is on whatever account that folder is signed in to.
 After the sign-in changes under it, nothing it reports is filed or served until it is confirmed there:
 the folder has read the same for the settle period, and the session's transcript records a served reply
-to a request that started after that. The settle period only withholds; a finished request proves no
-account, and neither does a window. A reading whose windows contradict the folder's account is withheld.
+to the newest request it started, and that one started after that. The settle period only withholds; a
+finished request proves no account, and neither does a window. What cannot be tied to its own request, a
+limit included, is withheld, and so is a reading whose windows contradict the folder's account.
 
 Covers src/core_limit_hold.py (the rule), src/quota_record.py (what is filed), src/quota_status.py (what
 is served) and the usage report fetcher's cadence. Two accounts share one email and differ in organisation.
@@ -122,15 +123,24 @@ class Sessions(unittest.TestCase):
         return self.root / f"transcript-{env.get('SUTANDO_TMUX_SESSION') or env.get('NAME') or 'core'}.jsonl"
 
     def asks(self, env, at, answered=None, error=False):
-        """The session starts a request at `at`; it is answered at `answered`, or fails there with `error`."""
+        """The session starts a request at `at` and returns its id; it is answered at `answered`."""
         self.asked += 1
-        rows = [{"type": "api-request", "id": f"req-{self.asked}", "timestamp": _iso(at)}] if self.STARTS else []
+        rid = f"req-{self.asked}"
+        if self.STARTS:
+            self.write(env, {"type": "api-request", "id": rid, "timestamp": _iso(at)})
         if answered is not None:
-            model = "<synthetic>" if error else "claude-opus-5-5"
-            rows.append({"type": "assistant", "requestRef": f"req-{self.asked}", "timestamp": _iso(answered),
-                         "isApiErrorMessage": error, "message": {"model": model, "content": []}})
+            self.answer(env, rid, answered, error)
+        return rid
+
+    def answer(self, env, rid, at, error=False):
+        """A served reply names its request; a failure, as the CLI writes it, names none."""
+        row = {"type": "assistant", "timestamp": _iso(at), "isApiErrorMessage": error,
+               "message": {"model": "<synthetic>" if error else "claude-opus-5-5", "content": []}}
+        self.write(env, row if error else {**row, "requestRef": rid})
+
+    def write(self, env, row):
         with open(self.transcript(env), "a") as fh:
-            fh.writelines(json.dumps(r) + "\n" for r in rows)
+            fh.write(json.dumps(row) + "\n")
 
     def line(self, env, of, at, request=True, five=True, cost=True, started=None):
         """One status line render of a session at `at`, as the hook runs it: True when its reading was
@@ -146,8 +156,7 @@ class Sessions(unittest.TestCase):
 
     def limit(self, env, at):
         with mock.patch.dict(os.environ, env):
-            return qr.record_rate_limit(self.ws, now=at, config_dir=self.folder, core_dir=self.folder,
-                                        transcript=str(self.transcript(env)))
+            return qr.record_rate_limit(self.ws, now=at, config_dir=self.folder, core_dir=self.folder)
 
     def rec(self):
         return json.loads((self.ws / "state" / "quota-state.json").read_text())
@@ -306,9 +315,9 @@ class NotProofOfAnAccount(Sessions):
 
     def test_a_request_started_on_the_old_account_that_finishes_after_the_period_is_not_filed(self):
         self.moved()
-        self.asks(CORE, T0 - 30)                                     # in flight across the move
-        self.assertFalse(self.line(CORE, "new", T0 + SETTLE + 5, request=False), "the total is kept here")
-        self.asks(CORE, T0 - 30, answered=T0 + SETTLE + 60)          # and answered only now
+        early = self.asks(CORE, T0 - 30)                             # in flight across the move
+        self.assertFalse(self.line(CORE, "new", T0 + SETTLE + 5, request=False))
+        self.answer(CORE, early, T0 + SETTLE + 60)                   # and answered only now
         self.spent["core"] += 500
         self.assertFalse(self.line(CORE, "old", T0 + SETTLE + 61, request=False), "the old account's answer")
         self.assertEqual(self.change()[2], clh.PENDING)
@@ -324,12 +333,44 @@ class NotProofOfAnAccount(Sessions):
         self.assertFalse(self.line(CORE, "old", T0 + SETTLE + 61, request=False))
         self.asks(CORE, T0 - 20, answered=T0 + SETTLE + 70, error=True)
         self.assertFalse(self.limit(CORE, T0 + SETTLE + 70), "the session is not confirmed")
-        self.assertTrue(self.line(CORE, "new", T0 + SETTLE + 90))
         self.unmixed()
-        self.asks(CORE, T0 + SETTLE + 100, answered=T0 + SETTLE + 101, error=True)
-        self.assertTrue(self.limit(CORE, T0 + SETTLE + 101), "a request started after the period: its own limit")
+
+    def test_a_delayed_failure_of_the_old_account_after_a_new_request_started_marks_no_account(self):
+        """Confirmed on the new account, a new request under way, then the old account's failure arrives."""
+        self.moved()
+        early = self.asks(CORE, T0 - 20)                             # the old account's, in flight across the move
+        self.assertTrue(self.line(CORE, "new", T0 + SETTLE + 5))
+        self.assertIsNone(self.change(), "confirmed")
+        self.asks(CORE, T0 + SETTLE + 20)                            # the newest start is the new account's
+        self.answer(CORE, early, T0 + SETTLE + 25, error=True)
+        self.assertFalse(self.limit(CORE, T0 + SETTLE + 25), "a failure names no request: it is filed nowhere")
+        self.unmixed()
+        self.assertEqual((self.rec()["account"], self.rec()["limit_state"]), (self.new, "allowed"))
+
+    def test_a_limit_is_filed_again_only_by_a_run_launched_after_the_change(self):
+        self.moved()
+        self.assertTrue(self.line(CORE, "new", T0 + SETTLE + 5))
+        self.assertFalse(self.limit(CORE, T0 + SETTLE + 60), "nothing ties it to a request of this account")
+        self.launch(CORE, at=T0 + SETTLE + 100, on=self.new)
+        self.assertTrue(self.line(CORE, "new", T0 + SETTLE + 110))
+        self.assertTrue(self.limit(CORE, T0 + SETTLE + 120))
         self.assertEqual((self.rec()["account"], self.rec()["limit_state"]), (self.new, "rejected"))
         self.assertEqual(self.rec()["accounts"][self.old]["limit_state"], "allowed")
+
+    def test_a_reading_while_the_newest_request_is_unanswered_is_not_filed(self):
+        self.moved()
+        self.assertTrue(self.line(CORE, "new", T0 + SETTLE + 5))
+        self.asks(CORE, T0 + SETTLE + 20)                            # under way
+        self.assertFalse(self.line(CORE, "new", T0 + SETTLE + 21, request=False))
+        self.assertTrue(self.line(CORE, "new", T0 + SETTLE + 40), "the newest one, answered")
+
+    def test_an_older_request_that_answers_last_ties_no_reading_to_the_newest(self):
+        self.moved()
+        early = self.asks(CORE, T0 - 30)                             # in flight across the move
+        self.asks(CORE, T0 + SETTLE + 5)                             # a later one starts
+        self.answer(CORE, early, T0 + SETTLE + 10)                   # and the old one answers after it
+        self.assertFalse(self.line(CORE, "new", T0 + SETTLE + 11, request=False))
+        self.assertIsNotNone(self.change())
 
     def test_with_two_sessions_one_late_old_answer_touches_neither_entry(self):
         self.moved(CORE, W1)
@@ -406,11 +447,41 @@ class ASessionThatIsNeitherTheCoreNorAWorker(Sessions):
         rec = self.rec()
         self.assertEqual((rec["account"], rec["limit_state"], list(rec["accounts"])), (self.old, "allowed", [self.old]))
 
-    def test_after_the_period_its_old_numbers_are_still_not_filed_and_the_top_level_is_not_its(self):
+    def test_its_old_accounts_answer_after_the_period_is_not_filed_when_nothing_is_on_record_to_compare(self):
+        """Started on the old account, answered after the period, before any reading of the new one exists."""
+        self.launch(CORE)
+        self.assertTrue(self.line(self.OTHER, "old", T0 - 60))
+        self.label(NEW)
+        clh.observe_session_switch(self.ws, None, T0)
+        self.assertFalse(self.line(self.OTHER, "old", T0 + SETTLE + 60, started=T0 - 30, five=False))
+        self.assertEqual(list(self.rec()["accounts"]), [self.old], "no entry for the new account was made")
+        self.unmixed()
+
+    def test_its_old_accounts_limit_error_after_the_period_marks_no_account(self):
+        self.launch(CORE)
+        self.assertTrue(self.line(self.OTHER, "old", T0 - 60))
+        self.label(NEW)
+        clh.observe_session_switch(self.ws, None, T0)
+        self.asks(self.OTHER, T0 - 30, answered=T0 + SETTLE + 60, error=True)
+        self.assertFalse(self.limit(self.OTHER, T0 + SETTLE + 60))
+        self.assertEqual(list(self.rec()["accounts"]), [self.old])
+        self.unmixed()
+
+    def test_with_no_request_starts_in_its_transcript_it_files_nothing_once_the_folder_has_changed(self):
+        self.moved()
+        with mock.patch.object(type(self), "STARTS", False):
+            self.assertFalse(self.line(self.OTHER, "new", T0 + SETTLE + 60))
+        with mock.patch.dict(os.environ, self.OTHER):
+            self.assertFalse(qr.record_statusline(self.ws, _reading("new", 5), now=T0 + SETTLE + 61,
+                                                  config_dir=self.folder, core_dir=self.folder), "no transcript")
+        self.assertEqual(list(self.rec()["accounts"]), [self.old])
+
+    def test_after_the_period_a_reading_tied_to_a_new_request_is_filed_and_the_top_level_is_not_its(self):
         self.moved(CORE, W1)
         self.assertTrue(self.line(W1, "new", T0 + SETTLE + 5))
-        self.assertFalse(self.line(self.OTHER, "old", T0 + SETTLE + 10, request=False), "contradicts the record")
+        self.assertFalse(self.line(self.OTHER, "old", T0 + SETTLE + 10), "contradicts the record")
         self.assertTrue(self.line(self.OTHER, "new", T0 + SETTLE + 20))
+        self.assertFalse(self.limit(self.OTHER, T0 + SETTLE + 21), "a limit from it is filed nowhere")
         self.unmixed()
         self.assertEqual(self.rec()["account"], self.old, "while the core is between, no one moves the top level")
 
@@ -489,15 +560,6 @@ class TheRule(Sessions):
         self.assertEqual((clh.limit_account(self.ws), clh.between_accounts(self.ws)), (self.new, False))
         self.assertEqual(clh.moved_at(self.ws), T0 + SETTLE + 30)
 
-    def test_a_usage_limit_is_filed_under_neither_account_until_the_session_is_confirmed(self):
-        self.moved()
-        self.assertFalse(self.limit(CORE, T0 + 5))
-        self.assertTrue(self.line(CORE, "new", T0 + SETTLE + 5))
-        self.assertTrue(self.limit(CORE, T0 + SETTLE + 60))
-        rec = self.rec()
-        self.assertEqual((rec["account"], rec["limit_state"]), (self.new, "rejected"))
-        self.assertEqual(rec["accounts"][self.old]["limit_state"], "allowed")
-
     def test_a_worker_confirmed_before_the_core_leaves_the_top_level_alone(self):
         self.moved(CORE, W1)
         self.assertTrue(self.line(W1, "new", T0 + SETTLE + 5))
@@ -522,24 +584,57 @@ class TheRule(Sessions):
 
     def test_a_transcript_that_cannot_be_read_confirms_nothing(self):
         self.moved()
-        self.assertIsNone(clh.request_started_since(None, T0))
-        self.assertIsNone(clh.request_started_since(str(self.root / "missing.jsonl"), T0))
+        self.assertIsNone(clh.reading_bound(None, T0))
+        self.assertIsNone(clh.reading_bound(str(self.root / "missing.jsonl"), T0))
         self.transcript(CORE).write_text("not json\n[]\n" + json.dumps({"type": "api-request", "id": 7}) + "\n")
-        self.assertIsNone(clh.request_started_since(str(self.transcript(CORE)), T0))
+        self.assertIsNone(clh.reading_bound(str(self.transcript(CORE)), T0))
         self.assertFalse(self.line(CORE, "new", T0 + SETTLE + 5, request=False))
 
-    def test_unread_guards_file_as_before(self):
+
+class WhatCannotBeReadIsWithheld(Sessions):
+    """No account is a default: where the evidence is missing or unreadable, nothing is filed or served."""
+
+    def confirmed(self):
         self.moved()
         self.assertTrue(self.line(CORE, "new", T0 + SETTLE + 5))
-        for name in ("reading_contradicted", "limit_unbound", "folder_unsettled"):
+        return T0 + SETTLE + 5
+
+    def test_a_guard_that_fails_withholds(self):
+        at = self.confirmed()
+        for name in ("reading_withheld", "session_account_change", "reading_bound", "_changed_under", "_seen_use"):
             with mock.patch.object(clh, name, side_effect=OSError):
-                self.assertTrue(self.line(CORE, "new", T0 + SETTLE + 20, request=False))
-                self.assertTrue(self.limit(CORE, T0 + SETTLE + 21))
-        with mock.patch.object(clh, "_confirmed_use", side_effect=OSError):
-            self.assertFalse(clh.reading_contradicted(self.ws, _reading("new", 1), CORE, now=T0))
-            self.assertFalse(clh.limit_unbound(self.ws, None, CORE))
+                self.assertFalse(self.line(CORE, "new", at + 20), name)
+        self.launch(W1, at=at + 10, on=self.new)                     # a run nothing changed under
+        self.assertTrue(self.line(W1, "new", at + 15))
+        for name in ("limit_withheld", "session_account_change", "_changed_under"):
+            with mock.patch.object(clh, name, side_effect=OSError):
+                self.assertFalse(self.limit(W1, at + 21), name)
+        self.assertTrue(self.limit(W1, at + 25), "and files again once it can be read")
+        self.rec()["accounts"][self.new]["limit_state"] == "rejected" or self.fail("the limit was not filed")
+        self.assertTrue(self.line(CORE, "new", at + 30), "and files again once it can be read")
+
+    def test_an_unreadable_switch_record_is_not_no_change(self):
+        at = self.confirmed()
+        (self.ws / "state" / clh.SWITCH_FILE).write_text("not json")
+        self.assertEqual(clh.last_signin_change(self.ws, self.folder), {"unread": True})
+        self.assertFalse(self.line(CORE, "new", at + 20))
+        other = ASessionThatIsNeitherTheCoreNorAWorker.OTHER
+        self.assertFalse(self.line(other, "new", at + 21))
+        self.assertFalse(self.limit(other, at + 22))
+        (self.ws / "state" / clh.SWITCH_FILE).write_text("[]")
+        self.assertEqual(clh.last_signin_change(self.ws, self.folder), {"unread": True})
+        self.assertIsNone(clh.last_signin_change(self.ws, None))
+
+    def test_a_usage_report_is_not_filed_and_no_block_is_served_when_the_sessions_state_cannot_be_read(self):
+        at = self.confirmed()
+        with mock.patch.object(clh, "session_account_change", side_effect=OSError), mock.patch.dict(os.environ, CORE):
+            self.assertFalse(qr.record_usage_report(self.ws, _report("new", 15), 1800, now=at + 5,
+                                                    config_dir=self.folder, core_dir=self.folder))
         with mock.patch.object(clh, "between_accounts", side_effect=OSError):
-            self.assertTrue(self.line(CORE, "new", T0 + SETTLE + 30, request=False))
+            self.assertIsNone(self.served(at + 6), "no block")
+            self.assertIsNone(qs.unknown(self.ws), "and no reason it cannot vouch for")
+            self.assertTrue(self.line(CORE, "new", at + 7), "its own entry is still its own")
+        self.assertEqual(self.served(at + 8)["seven_day"]["used_pct"], 20.0)
 
 
 class Kept(Sessions):

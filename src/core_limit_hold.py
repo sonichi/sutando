@@ -1290,14 +1290,18 @@ def observe_switch(workspace: Path, folder, launched: Optional[str] = None,
 
 def last_signin_change(workspace: Path, folder) -> Optional[dict]:
     """The last change of `folder`'s sign-in the monitors observed ({"account", "gen", "since"}), read only;
-    None when none is kept."""
+    None when none is kept. A record that is there and cannot be read is {"unread": True}, never None."""
     if not folder:
         return None
     try:
         data = json.loads(status_read_path(SWITCH_FILE, Path(workspace)).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except FileNotFoundError:
         return None
-    seen = data.get(_folder_key(folder)) if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return {"unread": True}
+    if not isinstance(data, dict):
+        return {"unread": True}
+    seen = data.get(_folder_key(folder))
     return seen if isinstance(seen, dict) else None
 
 
@@ -1580,7 +1584,7 @@ def _changed_under(record: dict, launched: str, now_on: str, switch: Optional[di
     another account was read between is not known. One not yet in `switch` is dated by nothing: infinity."""
     switch = switch if isinstance(switch, dict) else {}
     at, since = _number(record.get("at")) or 0.0, _number(switch.get("since"))
-    if switch and switch.get("account") != now_on:
+    if switch and (switch.get("unread") or switch.get("account") != now_on):
         return float("inf")
     later = bool(switch) and int(switch.get("gen") or 0) >= 1 and since is not None and since > at
     if launched == now_on and not later:
@@ -1636,10 +1640,11 @@ def _recorded_windows(workspace: Path, account: str, now: float) -> dict:
     return _still_open({name: qa.parse_when(entry.get(f"resets_at_{short}")) for name, short in _RECORD_WINDOWS}, now)
 
 
-def request_started_since(transcript, bound: float, answered: bool = True) -> Optional[bool]:
-    """Whether the session's transcript records a request that started at or after `bound`: with
-    `answered`, one a served reply refers to; else the last one started. None when the transcript
-    records no request start at all, or cannot be read: nothing binds a reading to when it was asked."""
+def reading_bound(transcript, bound: float) -> Optional[bool]:
+    """Whether what a session shows now can be tied to a request that started at or after `bound`: the
+    last served reply in its transcript names the newest request the transcript records as started, and
+    that one started then. False when the newest is unanswered or an older one answered last. None when
+    the transcript records no request start, or cannot be read: nothing ties a reading to its request."""
     try:
         path = Path(str(transcript))
         with open(path, "rb") as fh:
@@ -1647,7 +1652,7 @@ def request_started_since(transcript, bound: float, answered: bool = True) -> Op
             lines = fh.read().decode("utf-8", "replace").splitlines()
     except (OSError, ValueError, TypeError):
         return None
-    starts, last, found = {}, None, False
+    starts, newest, answered = {}, None, None
     for line in lines:
         try:
             entry = json.loads(line)
@@ -1658,12 +1663,12 @@ def request_started_since(transcript, bound: float, answered: bool = True) -> Op
         if entry.get("type") == "api-request":
             at = qa.parse_when(entry.get("timestamp"))
             if at is not None and isinstance(entry.get("id"), str):
-                starts[entry["id"]], last = at, at
+                starts[entry["id"]], newest = at, entry["id"]
         elif entry.get("type") == "assistant" and _served_turn(entry):
-            found = found or starts.get(entry.get("requestRef"), float("-inf")) >= bound
-    if last is None:
+            answered = entry.get("requestRef")
+    if newest is None:
         return None
-    return found if answered else last >= bound
+    return answered == newest and starts[newest] >= bound
 
 
 def _contradicted(workspace: Path, seen: dict, now_on: str, resets: dict, now: float) -> bool:
@@ -1679,8 +1684,8 @@ def observe_session_use(workspace: Path, status, env=None, now: Optional[float] 
     """Called with each status line input of the session `env` describes, whose folder holds no stored
     sign-in file. Such a session is on whatever account its folder is signed in to. After that sign-in
     changes under it (observe_switch) nothing it reports counts until it is confirmed there: the folder
-    has read the same for MOVE_SETTLE_S, its transcript records a served reply to a request that
-    started after that (request_started_since), and the reading is not contradicted (_contradicted).
+    has read the same for MOVE_SETTLE_S, its transcript ties what it shows to a request that started
+    after that (reading_bound), and the reading is not contradicted (_contradicted).
     Finished requests alone confirm nothing, and neither does any window a reading shows. A transcript
     that records no request starts leaves the session unconfirmed. Every change starts over. Never raises."""
     try:
@@ -1717,13 +1722,16 @@ def observe_session_use(workspace: Path, status, env=None, now: Optional[float] 
             if _number(new.get("confirmed")) is not None:
                 if clear and resets:
                     new["filed"] = resets
-            elif now - since >= MOVE_SETTLE_S and clear and (grew or spent is None or kept is None) and request_started_since(
-                    status.get("transcript_path") if isinstance(status, dict) else None, since + MOVE_SETTLE_S):
+            elif now - since >= MOVE_SETTLE_S and clear and reading_bound(_transcript(status), since + MOVE_SETTLE_S):
                 new.update(confirmed=now, filed=resets)
         if new != seen:
             write_status(_seat_file(SIGNIN_USE_FILE, seat), new, workspace=Path(workspace))
     except (OSError, ValueError, TypeError):
         pass
+
+
+def _transcript(status):
+    return status.get("transcript_path") if isinstance(status, dict) else None
 
 
 def _confirmed_use(workspace: Path, seat: Optional[str]) -> tuple:
@@ -1754,49 +1762,62 @@ def session_moved_at(workspace: Path, env=None) -> Optional[float]:
     return moved_at(workspace, seat) if known else None
 
 
-def folder_unsettled(workspace: Path, folder, now: Optional[float] = None) -> bool:
-    """Whether `folder`'s sign-in is on record as changed and has not read the same for MOVE_SETTLE_S
-    since, or reads now as another account than the record's. No record at all is settled."""
-    switch = last_signin_change(workspace, folder)
-    if not switch:
-        return False
-    now = time.time() if now is None else now
-    if switch.get("account") != account_fingerprint(str(folder)):
-        return True
-    return int(switch.get("gen") or 0) >= 1 and now - float(switch.get("since") or 0) < MOVE_SETTLE_S
+def _untracked_since(workspace: Path, env) -> tuple:
+    """(folder's account, when its sign-in last changed) for a session that is neither the core nor a
+    pool worker; the time is None when no change of that folder is on record, infinity when unread."""
+    folder = (os.environ if env is None else env).get("CLAUDE_CONFIG_DIR")
+    switch = last_signin_change(workspace, folder) or {}
+    now_on = account_fingerprint(str(folder)) if folder else None
+    if switch.get("unread") or (switch and switch.get("account") != now_on):
+        return now_on, float("inf")
+    return now_on, (float(switch.get("since") or 0) if int(switch.get("gen") or 0) >= 1 else None)
 
 
-def reading_contradicted(workspace: Path, status, env=None, now: Optional[float] = None) -> bool:
-    """Whether a reading must not be filed under its folder's account because its windows contradict
-    it (_contradicted): for a session confirmed after a change, and for one that is neither the core
-    nor a pool worker in a folder whose sign-in has changed. False for any other, and unread."""
+def reading_withheld(workspace: Path, status, env=None, now: Optional[float] = None) -> bool:
+    """Whether a reading must not be filed under its folder's account. After that folder's sign-in
+    changed (under a core or worker session; at any time on record, for any other session), a reading
+    is filed only when its transcript ties it to a request started after the settle period
+    (reading_bound) and its windows do not contradict the account (_contradicted). What cannot be
+    checked is withheld. False for a session nothing changed under."""
     try:
         now = time.time() if now is None else now
         resets = resets_from_statusline(status)
         known, seat = session_seat(env)
         if known:
-            seen, now_on, _since = _confirmed_use(workspace, seat)
-            return bool(now_on) and _contradicted(workspace, seen, now_on, resets, now)
-        folder = (os.environ if env is None else env).get("CLAUDE_CONFIG_DIR")
-        switch = last_signin_change(workspace, folder) or {}
-        now_on = account_fingerprint(str(folder)) if folder else None
-        return bool(now_on) and int(switch.get("gen") or 0) >= 1 and _contradicted(workspace, {}, now_on, resets, now)
+            record = _launch_record(workspace, seat)
+            launched, folder = _record_account(record), _record_folder(record, seat)
+            if not launched or not folder or stored_signin(folder):
+                return False
+            now_on = account_fingerprint(folder)
+            since = _changed_under(record, launched, now_on, last_signin_change(workspace, folder)) if now_on else None
+            seen = _seen_use(workspace, seat, record)
+        else:
+            (now_on, since), seen = _untracked_since(workspace, env), {}
+        if since is None:
+            return False
+        if not now_on or reading_bound(_transcript(status), since + MOVE_SETTLE_S) is not True:
+            return True
+        return _contradicted(workspace, seen, now_on, resets, now)
     except (OSError, ValueError, TypeError):
-        return False
+        return True
 
 
-def limit_unbound(workspace: Path, transcript, env=None) -> bool:
-    """Whether a usage limit a session reports cannot be tied to its folder's account: the session was
-    confirmed there after a change, and its transcript does not record that its last request started
-    after the settle period. False for a session nothing changed under, and unread."""
+def limit_withheld(workspace: Path, env=None) -> bool:
+    """Whether a usage limit a session reports must not be filed under its folder's account: that
+    folder's sign-in changed (under a core or worker session; at any time on record, for any other).
+    A failure names no request, so nothing ties it to one started after the change. Unread is withheld."""
     try:
         known, seat = session_seat(env)
-        seen, now_on, since = _confirmed_use(workspace, seat) if known else ({}, None, None)
-        if not now_on or since is None:
+        if not known:
+            return _untracked_since(workspace, env)[1] is not None
+        record = _launch_record(workspace, seat)
+        launched, folder = _record_account(record), _record_folder(record, seat)
+        if not launched or not folder or stored_signin(folder):
             return False
-        return request_started_since(transcript, since + MOVE_SETTLE_S, answered=False) is not True
+        now_on = account_fingerprint(folder)
+        return not now_on or _changed_under(record, launched, now_on, last_signin_change(workspace, folder)) is not None
     except (OSError, ValueError, TypeError):
-        return False
+        return True
 
 
 def account_in_use(workspace: Path, seat: Optional[str] = None) -> Optional[str]:

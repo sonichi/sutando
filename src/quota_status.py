@@ -189,7 +189,7 @@ def read(workspace: Path, runtime: Optional[str] = None, now: Optional[float] = 
         return None
     between, since = _core_move(workspace)
     raw = _quota_record(workspace)
-    if raw is None or between:  # between accounts neither one's numbers are the core's: not known yet
+    if raw is None or between is not False:  # between accounts, or unread: no account's numbers are the core's
         return None
     # record_for_account applies trusted_record to a status line record; a proxy record needs its label.
     return project(qa.record_for_account(raw, _core_account(workspace), workspace), now, scoped, since)
@@ -208,7 +208,7 @@ def unknown(workspace: Path, runtime: Optional[str] = None, worker: Optional[str
             return None
         import core_recovery_state
         runtime = core_recovery_state.recorded_runtime(Path(workspace))
-    if runtime == "codex" or not _core_move(workspace)[0]:
+    if runtime == "codex" or _core_move(workspace)[0] is not True:
         return None
     if worker is not None and worker_account(workspace, worker, own_folder) != before:
         return None
@@ -309,12 +309,12 @@ def worker_account(workspace: Path, worker: str,
 
 
 def _core_move(workspace: Path) -> tuple:
-    """(is between accounts, when it was confirmed on its folder's new one) for the core; (False, None) unread."""
+    """(is between accounts, when it was confirmed on its folder's new one) for the core; (None, None) unread."""
     try:
         import core_limit_hold
         return core_limit_hold.between_accounts(Path(workspace)), core_limit_hold.moved_at(Path(workspace))
-    except Exception:  # noqa: BLE001 -- unread is served as before
-        return False, None
+    except Exception:  # noqa: BLE001 -- unread: neither a block nor a reason
+        return None, None
 
 
 def _core_account(workspace: Path) -> Optional[str]:
