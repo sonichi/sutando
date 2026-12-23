@@ -672,6 +672,27 @@ class Dialling(unittest.TestCase):
         self.assertTrue(asyncio.run(look()))
 
 
+class DiallingAsAsked(unittest.TestCase):
+    """What the library is asked for, where it is not installed too."""
+
+    def dial(self, **has):
+        connect = type("connect", (), {"__init__": lambda self, *a, **k: setattr(self, "asked", (a, k)), **has})
+        client = SimpleNamespace(connect=connect)
+        with unittest.mock.patch.dict(sys.modules, {"websockets": SimpleNamespace(), "websockets.asyncio": SimpleNamespace(),
+                                                    "websockets.asyncio.client": client}):
+            return tv.dial("wss://relay.example/", "s3cret")
+
+    def test_the_secret_goes_in_a_header_and_never_after_a_redirect(self):
+        made = self.dial(process_redirect=lambda self, exc: "followed")
+        self.assertEqual(made.asked, (("wss://relay.example/",), {
+            "additional_headers": {"Authorization": "Bearer s3cret"}, "max_size": tv.MAX_FRAME}))
+        self.assertEqual(made.process_redirect("302"), "302")
+
+    def test_a_library_that_cannot_refuse_a_redirect_is_not_used(self):
+        with self.assertRaisesRegex(RuntimeError, "14 or newer"):
+            self.dial()
+
+
 class Hosting(unittest.TestCase):
     def test_shipped_off_and_started_only_with_an_interpreter(self):
         manifest = json.loads((SKILL / "manifest.json").read_text())
