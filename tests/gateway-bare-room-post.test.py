@@ -18,6 +18,8 @@ import importlib.util
 import io
 import json
 import os
+import re
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -250,13 +252,20 @@ class Drain(unittest.TestCase):
         mod._post_proactive()
         self.assertEqual((self.posts, f.exists()), ([], False))
 
-    def test_a_person_can_still_send_one_that_was_set_aside(self):
-        from ag2_sparrow.outbox import requeue_item
-        f, mod, backend, item, _ = self.expired()
+    def test_the_logged_command_sends_one_that_was_set_aside_and_copying_it_back_does_not(self):
+        f, mod, *_ = self.expired()
         mod._post_proactive()
         (kept,) = (self.ws / "results" / "undelivered").glob("proactive-1800000001*")
-        requeue_item(backend.root, item, operator="owner", reason="send it")
-        kept.rename(f)
+        f.write_text(kept.read_text())  # a copy, with today's date
+        mod._post_proactive()
+        self.assertEqual((self.posts, f.exists()), ([], False))
+        (line,) = self.said("NOT sent")[-1:]
+        self.assertIn("moving or copying the file back does not", line)
+        root = f"--root {shlex.quote(str(mod._proactive_outbox_root()))}"
+        argv = re.sub(r'--root (?:"[^"]*"\S*|\S+)', lambda _m: root, line.split("does not): python3 ")[1])
+        done = subprocess.run([sys.executable, *shlex.split(argv)], cwd=REPO, env=dict(os.environ), capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertTrue(f.exists(), "the command puts the file back")
         mod._post_proactive()
         self.assertEqual(self.posts, [(BARE, "hello")])
 
