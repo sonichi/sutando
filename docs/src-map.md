@@ -69,6 +69,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`claude_setup_token.sh`** — Sourced.
 - **`claude_signed_in.py`** — Detect a Claude config dir that is not signed in on its own, and tell the owner how to sign it in.
 - **`claude_signin_handoff.py`** — Claude Code's own sign-in, left waiting for the code a person types somewhere else (a phone).
+- **`claude_signin_rules.py`** — The rules for what a Claude sign-in may show on a runtime profile: the account digest and its `acct_` label, one line of identity text, the plan name, and the email and organisation.
 - **`cli_wedge.py`** — CLI progress detector for the core's tmux pane — advisory only.
 - **`cli_wedge_patterns.py`** — The abnormal-banner table of the CLI progress detector: text on a pane that says the CLI is parked (a login prompt, a provider limit, a compaction, an error it sits on), as data.
 - **`client-frame-hub.ts`** — Client-frame hub: optional voice plugins register handlers; the host offers them every client JSON frame it does not own.
