@@ -627,6 +627,17 @@ PROACTIVE_ROOM_KEEP = _legacy_keeps_proactive_room if not GATEWAY_INSTANCE else 
 OWNS_UNADDRESSED = _owns_unaddressed
 
 
+def _ag2space_serves_bare_room(room: str) -> bool:
+    """A pool worker's claim gate has already picked its one lane; among the core's, its connections do."""
+    if _LANE_WORKER:
+        return True
+    from connections import serves_bare_room
+    return serves_bare_room(GATEWAY_INSTANCE, room, WS)  # noqa: F821
+
+
+SERVES_BARE_ROOM = _ag2space_serves_bare_room
+
+
 def _ag2space_lane_server() -> str:
     """The homeserver this lane's connection row names: a secondary lane's relay answer on another
     server is refused."""
