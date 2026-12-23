@@ -37,6 +37,8 @@ sandboxed command that tries to read, write and connect outside the folder. When
 line, `non-owner codex refused: <why>`, exits `3`, and nothing is answered. It refuses on: a codex older than
 0.156 (update it), Windows, a system where codex's sandbox cannot start (Ubuntu 24.04 with its default limit on user namespaces is one), and a sign-in kept in the system
 keychain instead of `auth.json`. Never run codex another way to get an answer.
+`confined_codex.py --check` runs the checks alone; `health-check` runs it as `confined-codex` on a host that
+takes non-owner tasks. A refused moderation judge gives no verdict and logs the reason.
 
 The team and guest instructions the bridge injects run two scripts the bridge owns. They are
 sandbox infrastructure, not a skill, and must keep working with every skill removed.

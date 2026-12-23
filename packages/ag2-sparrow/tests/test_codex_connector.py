@@ -2630,6 +2630,14 @@ class EdgePathTest(unittest.TestCase):
             c.run_task(owner, said, cc.turn_policy(owner, True).capabilities)
             self.assertEqual(seen[-1][0], said, "an owner's turn reads the files where they are")
 
+    def test_the_restrictions_are_the_shared_ones(self):
+        """One list with the one-shot runner: a second copy here could fall behind it."""
+        from ag2_sparrow import confined_codex
+        self.assertEqual(cc.NO_INTEGRATIONS, {"web_search": confined_codex.WEB_SEARCH,
+                                              "features": dict.fromkeys(confined_codex.FEATURES_OFF, False)})
+        self.assertIs(cc.confined_permissions, confined_codex.confined_permissions)
+        self.assertEqual(cc.CONFINED_PROFILE, confined_codex.PROFILE)
+
     def test_a_restricted_turn_is_not_run_when_the_thread_is_not_confined(self):
         class Answers(FakeRpc):
             answer = {"thread": {"id": "th1"}, "activePermissionProfile": None}

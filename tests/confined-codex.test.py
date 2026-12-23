@@ -11,7 +11,6 @@ from _helpers.hermetic_env import isolate_os_environ
 # Before anything reads the environment: no outer credential selector survives.
 isolate_os_environ()
 
-import ast
 import contextlib
 import importlib.util
 import io
@@ -40,8 +39,11 @@ RUNNER = ROOT / "src/policy/confined_codex.py"
 OWNERS = {"src/policy/confined_codex.py", "packages/ag2-sparrow/ag2_sparrow/confined_codex.py"}
 # Owner-only runs, which keep the owner's own codex setup.
 OWNER_RUNS = {"skills/make-viral-video/scripts/build.sh"}
-CODE = (".py", ".sh", ".ps1", ".ts", ".js", ".mjs")
-SPELLED = re.compile(r"\bcodex exec\s+(?:-|\\)")
+# A codex program (by name, or a variable named for it) followed by `exec` as its first argument, in a shell line,
+# an argument list, YAML or JSON. `codex exec --sandbox read-only` in backticks names the thing and runs nothing.
+PROGRAM = r"(?:\$\{?\w*codex\w*\}?|\b\w*codex(?:_?(?:bin|path|cmd|exe|binary))?(?:\.exe|\.cmd)?)"
+SPELLED = re.compile(PROGRAM + r"""(?:["'\]})]*\s*,\s*\[?\s*["']exec["']|["'}]*[ \t]+(?:\\\n\s*)?exec\s+(?:-|\\|\$|["']))""", re.I)
+NAMED = re.compile(r"codex exec --sandbox(\s+read-only)?`")
 SHELL_RUN = re.compile(r"^(?!\s*(?:#|echo|printf)).*\bcodex exec\b", re.M)
 
 # argv is logged; FAKE_* choose what this codex answers.
@@ -56,7 +58,7 @@ if a[:2] == ["features", "list"]:
     if conf.get("unknown"):
         sys.exit("Error: Unknown feature flag: hooks")
     for name in %r:
-        print(name, " stable ", "true" if name == conf.get("on") else "false")
+        print(name, " removed " if name == conf.get("removed") else " under development ", "true" if name == conf.get("on") else "false")
 elif a[:2] == ["mcp", "list"]:
     print(conf.get("mcp", "[]"))
 elif a[0] == "sandbox":
@@ -150,6 +152,13 @@ class TheTurn(Host):
         self.assertEqual(self.calls()[0]["cwd"], str(work))
         self.assertEqual(os.listdir(work), [])
 
+    def test_check_alone_starts_no_turn(self):
+        self.assertEqual(self.main("--check"), (0, ""))
+        self.assertEqual((len(self.calls("sandbox")), self.calls(), os.listdir(self.tmp)), (1, [], []))
+        for argv in ([], ["--check", "--", "hi"]):
+            with self.assertRaises(SystemExit):
+                self.main(*argv)
+
     def test_codexs_own_failure_is_passed_on(self):
         self.fake(rc=7)
         self.assertEqual(self.main("--", "hi")[0], 7)
@@ -196,6 +205,10 @@ class Refusals(Host):
     def test_a_feature_that_stays_on(self):
         self.fake(on="memories")
         self.refused("codex keeps these on: memories")
+
+    def test_a_switch_codex_has_removed_or_renamed(self):
+        self.fake(removed="apps")
+        self.refused("no longer has these switches, so it cannot show they are off: apps")
 
     def test_a_tool_server_set_for_the_whole_machine(self):
         self.fake(mcp='[{"name": "x", "enabled": true}, {"name": "y", "enabled": false}]')
@@ -277,47 +290,61 @@ class Parts(unittest.TestCase):
 
 
 def tracked() -> "list[str]":
-    out = subprocess.run(["git", "ls-files", "-co", "--exclude-standard", "src", "scripts", "packages", "skills",
-                          "docs", "*.md"], cwd=ROOT, capture_output=True, text=True, check=True).stdout.splitlines()
-    return [p for p in out if p not in OWNERS | OWNER_RUNS and "/tests/" not in p and ".test." not in p
-            and p.endswith((".md", *CODE)) and not Path(p).name.startswith("CHANGELOG") and (ROOT / p).is_file()]
+    """Every text file of the repo but the owners of a run, the changelog and test files."""
+    out = subprocess.run(["git", "ls-files", "-co", "--exclude-standard"], cwd=ROOT, capture_output=True, text=True,
+                         check=True).stdout.splitlines()
+    return [p for p in out if p not in OWNERS | OWNER_RUNS and ".test." not in p
+            and not re.match(r"test_.*\.py$", Path(p).name) and not Path(p).name.startswith("CHANGELOG")
+            and (ROOT / p).is_file()]
 
 
 def spelled_out(name: str, text: str) -> "list[str]":
-    """Codex runs in `text` that do not go through the runner. Naming `codex exec --sandbox read-only` is fine."""
-    bad = [f"{name}: {text[m.start():m.start() + 60]!r}" for m in SPELLED.finditer(text)
-           if not re.match(r"codex exec --sandbox(\s+read-only)?`", text[m.start():])]
+    """Codex runs in `text` that do not go through the runner."""
+    bad = [f"{name}: {text[m.start():m.start() + 60]!r}" for m in SPELLED.finditer(text) if not NAMED.match(text, m.start())]
     if name.endswith(".sh"):
         bad += [f"{name}: {m.group(0).strip()[:80]!r}" for m in SHELL_RUN.finditer(text)]
-    if name.endswith(".ps1") and re.search(r"""@\(\s*['"]exec['"]""", text):
+    if name.endswith((".ps1", ".psm1")) and re.search(r"""@\(\s*['"]exec['"]""", text):
         bad.append(f"{name}: a PowerShell argument list starting with exec")
-    if name.endswith(".py"):
-        for node in ast.walk(ast.parse(text)):
-            if isinstance(node, (ast.List, ast.Tuple)):
-                words = [e.value for e in node.elts if isinstance(e, ast.Constant)]
-                if "exec" in words and ("codex" in words or "--sandbox" in words):
-                    bad.append(f"{name}:{node.lineno}: an argv literal")
     return bad
 
 
 class OneRunner(unittest.TestCase):
-    """Structural: a non-owner run that does not go through the runner is the defect."""
+    """Guards against an accident, a new call site that spells out its own run. A pattern scan cannot stop
+    someone who builds the command another way; the review of a new non-owner path still has to look."""
 
     def test_no_file_spells_out_its_own_run(self):
-        self.assertEqual([hit for name in tracked()
-                          for hit in spelled_out(name, (ROOT / name).read_text(encoding="utf8", errors="replace"))], [])
+        bad = []
+        for name in tracked():
+            with contextlib.suppress(UnicodeDecodeError):
+                bad += spelled_out(name, (ROOT / name).read_text(encoding="utf8"))
+        self.assertEqual(bad, [])
 
-    def test_the_scan_sees_each_way_of_spelling_one(self):
+    def test_the_scan_sees_the_usual_ways_of_spelling_one(self):
         for name, text in (
                 ("a.py", 'argv = ["codex", "exec", "--sandbox", "read-only"]'),
-                ("a.py", 'argv = [CODEX, "exec", "--sandbox", "read-only"]'),
+                ("a.py", 'argv = [CODEX_BIN, "exec", "hi"]'),
                 ("a.py", 'T = "Stage 1: codex exec --sandbox read-only -C /tmp -- x"'),
+                ("a.ts", "spawn('codex', ['exec', '--sandbox', 'read-only'])"),
+                ("a.js", "execFile(codexPath, [\n  'exec', prompt])"),
+                ("a.js", "exec(`codex exec -- ${x}`)"),
                 ("a.sh", 'run -- \\\n    codex exec "$X"'),
+                ("a.sh", '"$CODEX" exec "$X"'),
+                ("a.sh", '${CODEX_BIN} exec --json'),
+                ("a.sh", 'codex  exec  -- hi'),
+                ("a.yml", "      - run: codex exec --json hi"),
+                ("a.json", '{"command": "codex", "args": ["x"], "argv": ["codex", "exec", "x"]}'),
                 ("a.ps1", "$args = @('exec', '--sandbox', 'read-only')"),
+                ("a.ps1", "& $CODEX exec -o $out"),
                 ("a.md", "run `codex exec --sandbox read-only -- <prompt>`")):
             with self.subTest(text=text):
                 self.assertTrue(spelled_out(name, text))
-        self.assertEqual(spelled_out("a.md", "`codex exec --sandbox read-only` is it"), [])
+        for said in ("`codex exec --sandbox read-only` is it", "it starts `codex exec` itself", "codex executes"):
+            self.assertEqual(spelled_out("a.md", said), [])
+
+    def test_the_scan_reads_the_whole_repo(self):
+        tops = {p.split("/")[0] for p in tracked()}
+        self.assertLessEqual({"src", "scripts", "packages", "skills", "docs", "hooks", ".github", "tools", "bin",
+                              "contracts", "tests"}, tops)
 
     def test_the_instruction_names_the_runner_beside_it(self):
         spec = importlib.util.spec_from_file_location(

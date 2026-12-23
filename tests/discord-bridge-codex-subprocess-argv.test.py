@@ -11,7 +11,9 @@ from _helpers.hermetic_env import isolate_os_environ
 isolate_os_environ()
 
 import asyncio
+import contextlib
 import importlib.util
+import io
 import os
 import sys
 import types
@@ -53,6 +55,32 @@ class _FakeProc:
         return (b"", b"")
 
 
+class _Refused(_FakeProc):
+    returncode = 3
+
+    async def communicate(self):
+        return (b"", b"WARNING: x\nnon-owner codex refused: update it\n")
+
+
+class _Hangs:
+    returncode = None
+
+    def __init__(self):
+        self.ended = []
+
+    async def communicate(self):
+        await asyncio.sleep(30)
+
+    async def wait(self):
+        return 143
+
+    def terminate(self):
+        self.ended.append("terminate")
+
+    def kill(self):
+        self.ended.append("kill")
+
+
 async def _fake_exec(*argv, **kwargs):
     captured["argv"] = list(argv)
     captured["kwargs"] = kwargs
@@ -72,6 +100,16 @@ async def _run():
     await mod._run_codex_subprocess("hello", "gpt-x", 5)
     argv2 = captured["argv"]
     check("argv appends -m <model> when model given", "-m" in argv2 and "gpt-x" in argv2, str(argv2))
+    # A run that gives nothing says why in the log: a refusal, and a timeout that ends the runner.
+    for proc, said in ((_Refused(), "exit 3: non-owner codex refused: update it"), (_Hangs(), "no answer in 0.05s")):
+        async def spawn(*argv, _proc=proc, **kwargs):
+            return _proc
+        mod.asyncio.create_subprocess_exec = spawn
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            answer = await mod._run_codex_subprocess("hello", None, 0.05)
+        check(f"no answer, and the log says {said!r}", answer == "" and said in out.getvalue(), out.getvalue())
+    check("a timeout ends the runner with TERM", proc.ended == ["terminate"], str(proc.ended))
 
 
 asyncio.run(_run())
@@ -80,4 +118,4 @@ print()
 if failures:
     print(f"FAIL — {len(failures)}: {failures}")
     sys.exit(1)
-print("PASS — codex subprocess argv (skip-git-repo-check)")
+print("PASS — moderation judge subprocess")

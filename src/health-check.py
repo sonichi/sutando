@@ -101,7 +101,7 @@ from gateway_serving import (  # noqa: E402
 from task_archive import find_task_file  # noqa: E402
 from sutando_config import config_get  # noqa: E402
 import skill_roots  # noqa: E402
-from policy.guardrail import CONFINED_CODEX_COMMAND  # noqa: E402
+from policy.guardrail import CONFINED_CODEX_ARGV, CONFINED_CODEX_COMMAND  # noqa: E402
 import system_load  # noqa: E402
 # Workspace = runtime-state root (tasks/, results/, state/). REPO_DIR stays the
 # source-code root (src/, skills/, logs/, .env, build_log.md). Before PR #762's
@@ -10933,7 +10933,11 @@ def _codex_delegation_consumer(tasks_dir=None, channels_dir=None, scan_cap: int 
     """
     if _codex_runtime_selected():
         return "core runtime is codex"
+    return _non_owner_consumer(tasks_dir, channels_dir, scan_cap)
 
+
+def _non_owner_consumer(tasks_dir=None, channels_dir=None, scan_cap: int = 500):
+    """The non-owner half of `_codex_delegation_consumer`: why someone else's task could arrive, or None."""
     try:
         import itertools
 
@@ -11051,6 +11055,25 @@ def check_codex_presence(which=shutil.which, consumer=None) -> dict:
 
 # The bridge writes this verbatim when the sandbox could not produce a reply.
 SANDBOX_UNAVAILABLE_MARK = "Sandbox unavailable"
+
+
+def check_confined_codex(which=shutil.which, consumer=None, run=subprocess.run) -> dict:
+    """Whether a non-owner codex run could be confined here, asked before a sender finds out."""
+    name = "confined-codex"
+    if not which("codex"):
+        return {"name": name, "status": "ok", "detail": "codex is not on PATH (see codex-presence)"}
+    if not (_non_owner_consumer if consumer is None else consumer)():
+        return {"name": name, "status": "ok", "detail": "no non-owner ingress on this host; not checked"}
+    try:
+        proc = run([*CONFINED_CODEX_ARGV, "--check"], capture_output=True, text=True,
+                   stdin=subprocess.DEVNULL, timeout=60)
+        why = "" if proc.returncode == 0 else ((proc.stderr or "").strip().splitlines() or [f"exit {proc.returncode}"])[-1]
+    except (OSError, subprocess.SubprocessError) as exc:
+        why = f"the check did not finish ({type(exc).__name__})"
+    if not why:
+        return {"name": name, "status": "ok", "detail": "a non-owner codex run is confined on this host"}
+    return {"name": name, "status": "warn",
+            "detail": f"non-owner tasks are refused on this host, not answered: {why}"}
 
 
 def check_sandbox_delegation(window_sec: int = 86400) -> dict:
@@ -14262,6 +14285,7 @@ def run_all_checks() -> list[dict]:
     checks.append(check_codex_task_notifier())
     checks.append(check_claude_task_notifier())
     checks.append(check_codex_presence())
+    checks.append(check_confined_codex())
     checks.append(check_sandbox_delegation())
     checks.append(check_skill_symlinks())
     checks.append(check_core_model_pin())

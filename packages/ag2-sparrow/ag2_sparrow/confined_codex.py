@@ -2,6 +2,7 @@
 """Run one non-owner codex turn that can read its own folder and nothing of the owner's, or refuse.
 
     confined_codex.py [-o OUT] [-m MODEL] [--cwd DIR] -- PROMPT
+    confined_codex.py --check        # the checks only; no turn, no model
 
 The turn starts in an empty folder (or DIR) under a permissions profile that allows that folder and what
 Codex needs to run: no other read, no write, no network. It gets a private CODEX_HOME holding a link to the
@@ -173,10 +174,14 @@ def check_integrations(codex, args, env, cwd):
     if proc.returncode != 0:
         line = (proc.stderr.strip().splitlines() or ["exit %d" % proc.returncode])[0]
         raise Refused("this codex does not take the settings that confine a turn; update it (%s)" % line[:160])
-    state = {w[0]: w[-1] for w in (line.split() for line in proc.stdout.splitlines()) if len(w) > 1}
-    left = [name for name in FEATURES_OFF if state.get(name) != "false"]
+    state = {w[0]: w[1:] for w in (line.split() for line in proc.stdout.splitlines()) if len(w) > 1}
+    left = [name for name in FEATURES_OFF if state.get(name, [""])[-1] != "false"]
     if left:
         raise Refused("codex keeps these on: " + ", ".join(left))
+    # Codex takes the option for a name it has removed or renamed, and then it turns nothing off.
+    gone = [name for name in FEATURES_OFF if "removed" in state[name][:-1]]
+    if gone:
+        raise Refused("this codex no longer has these switches, so it cannot show they are off: " + ", ".join(gone))
     proc = _run([codex, "mcp", "list", "--json"] + args, env, cwd)
     try:
         servers = json.loads(proc.stdout) if proc.returncode == 0 else None
@@ -254,7 +259,7 @@ def _end(proc):
 
 
 def run(prompt, out=None, model=None, cwd=None):
-    """Run the turn; codex's exit code. Raises Refused before codex is started."""
+    """Run the turn; codex's exit code. Raises Refused before codex is started. No prompt: only check."""
     if not sys.platform.startswith(("darwin", "linux")):
         raise Refused("no codex fence is known to hold on this system (%s)" % sys.platform)
     codex = shutil.which(CODEX)
@@ -277,6 +282,8 @@ def run(prompt, out=None, model=None, cwd=None):
         check_fence(codex, args, env, work, [
             os.path.expanduser("~"), real, login, home, os.path.join(home, "config.toml"), os.path.abspath(__file__),
             os.path.dirname(out) if out else None])
+        if prompt is None:
+            return 0
         argv = [codex] + EXEC_COMMAND.split()[1:] + args + (["-o", out] if out else []) + (["-m", model] if model else [])
         proc = subprocess.Popen(argv + ["--", prompt], env=env, cwd=work, stdin=subprocess.DEVNULL)
         try:
@@ -293,8 +300,11 @@ def main(argv=None):
     ap.add_argument("-o", dest="out", help="file for the final message")
     ap.add_argument("-m", dest="model")
     ap.add_argument("--cwd", help="folder the turn may read (default: a new empty one)")
-    ap.add_argument("prompt")
+    ap.add_argument("--check", action="store_true", help="only check that a turn could be confined here")
+    ap.add_argument("prompt", nargs="?")
     a = ap.parse_args(argv)
+    if a.check == (a.prompt is not None):
+        ap.error("give a prompt, or --check and no prompt")
     try:
         return run(a.prompt, a.out, a.model, a.cwd)
     except (Refused, OSError) as e:

@@ -1391,7 +1391,7 @@ async def _run_codex_subprocess(prompt, model, timeout_s):
         except Exception:
             return ""
         try:
-            await asyncio.wait_for(proc.communicate(), timeout=timeout_s)
+            _, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout_s)
         except asyncio.TimeoutError:
             try:
                 # The runner ends codex and removes its folder on TERM; KILL would leave both.
@@ -1402,8 +1402,11 @@ async def _run_codex_subprocess(prompt, model, timeout_s):
                     proc.kill()
                 except Exception:
                     pass
+            print(f"  [mod-judge] no verdict: codex gave no answer in {timeout_s}s", flush=True)
             return ""
         if proc.returncode != 0:
+            why = (stderr or b"").decode("utf-8", "replace").strip().splitlines()[-1:] or ["no reason given"]
+            print(f"  [mod-judge] no verdict: exit {proc.returncode}: {why[0][:300]}", flush=True)
             return ""
         try:
             with open(out_path, "r", encoding="utf-8", errors="replace") as fp:
