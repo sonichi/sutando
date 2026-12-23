@@ -633,6 +633,29 @@ class HeldResultGoesToTheOwnerDmTests(_DrainFixture):
         self.assertEqual(self.mod._proactive_attachments(got), ["/tmp/a.png"])
         self.assertIsNone(self.mod._proactive_thread_root(got))
 
+    def test_a_file_error_during_the_move_leaves_it_held_and_the_next_pass_moves_it(self):
+        self._pass()
+        self.now[0] += self.mod.VOICE_ROOM_HOLD_MAX_S
+        rename, unlink, body = Path.rename, Path.unlink, self.held.read_text()
+
+        def refuse(real, when):
+            def call(path, *a, **k):
+                if when(path):
+                    raise PermissionError(1, "Operation not permitted", str(path))
+                return real(path, *a, **k)
+            return call
+        cases = (("claim", mock.patch.object(Path, "rename", refuse(rename, lambda p: p.name == self.held.name))),
+                 ("replace", mock.patch.object(os, "replace", refuse(os.replace, lambda p: str(p).endswith(".dm")))))
+        for name, patch in cases:
+            with self.subTest(name), patch:
+                self.assertFalse(self.mod._ag2space_proactive_claim_gate(self.held))
+            self.assertEqual((self._names(), self.held.read_text()), ([self.held.name], body))
+        self.assertEqual(sum("could not be moved to the owner DM" in line for line in self.logs), 1)
+        with mock.patch.object(Path, "unlink", refuse(unlink, lambda p: p.name.endswith(".dm"))):
+            self._pass()
+        self._pass()
+        self.assertEqual(self.gw.posts, [self.dm_post])
+
     def test_an_unreadable_file_and_one_that_changed_are_left_alone(self):
         self.held.write_bytes(b"[channel: \xff")
         for _ in range(2):
