@@ -26,7 +26,9 @@ dialog_command = __import__("dialog_command")
 tui_gate = __import__("hitl.tui_gate", fromlist=["x"])
 HitlManager = __import__("hitl.manager", fromlist=["x"]).HitlManager
 HitlStore = __import__("hitl.manager", fromlist=["x"]).HitlStore
+core_block_signal = __import__("core_block_signal")
 
+HIDDEN4 = "The top 4 lines of this dialog are hidden, so the start of the command may be missing."
 REAL = (HERE / "fixtures" / "permission_card" / "claude-rm-prompt-start-scrolled-off.txt").read_text()
 TOP = "────────────────────────────────────────────────────────────────────────\n Bash command\n\n"
 
@@ -46,11 +48,12 @@ class Reading(unittest.TestCase):
         self.assertFalse(any("│" in ln for ln in got["command"]))
         self.assertIn("can't rule out a dangerous removal", got["reason"])
         self.assertEqual(got["question"], "Do you want to proceed?")
-        self.assertIn("first 4 lines", got["missing"])
+        self.assertEqual(got["missing"], HIDDEN4)
 
     def test_the_card_has_the_command_in_a_code_block_the_reason_and_the_note(self):
         text = dialog_command.card_text(REAL, redact=lambda t: t)
-        self.assertTrue(text.startswith("Note: the first 4 lines of the command are not shown"))
+        self.assertTrue(text.startswith(HIDDEN4))
+        self.assertNotIn("first 4 lines of the command", text)
         self.assertIn("```\n2>/dev/null | awk", text)
         self.assertIn('grep -i -E "sutando|ag2|$N"; crontab -l', text)
         self.assertIn("can't rule out a dangerous removal", text)
@@ -61,7 +64,7 @@ class Reading(unittest.TestCase):
         got = dialog_command.read(whole(5))
         self.assertEqual(got["missing"], "")
         text = dialog_command.card_text(whole(5), redact=lambda t: t)
-        self.assertNotIn("Note:", text)
+        self.assertNotIn("hidden", text)
         self.assertNotIn("left out", text)
         self.assertIn("echo step-0", text)
         self.assertIn("echo step-4", text)
@@ -85,11 +88,11 @@ class Reading(unittest.TestCase):
     def test_a_start_cut_by_the_screen_is_looked_up_in_scrollback_else_said_missing(self):
         cut = "\n".join(ln for ln in whole(3).splitlines()[3:] if ln.strip()) + "\n"
         self.assertIn("scrolled off the screen", dialog_command.read(cut)["missing"])
-        self.assertIn("scrolled off", dialog_command.card_text(cut, redact=lambda t: t))
+        self.assertIn("may be missing", dialog_command.card_text(cut, redact=lambda t: t))
         asked = []
         text = dialog_command.card_text(cut, history=lambda: asked.append(1) or whole(3), redact=lambda t: t)
         self.assertEqual(asked, [1])
-        self.assertNotIn("Note:", text)
+        self.assertNotIn("hidden", text)
         self.assertIn("echo step-0", text)
 
     def test_scrollback_is_not_asked_when_the_terminal_says_lines_are_hidden(self):
@@ -102,10 +105,78 @@ class Reading(unittest.TestCase):
         text = dialog_command.card_text(screen, redact=lambda t: t)
         self.assertIn("`````\n", text)
 
+    def test_a_title_line_is_not_part_of_the_command(self):
+        got = dialog_command.read(whole(2))
+        self.assertEqual(got["command"][0], "echo step-0")
+        only_title = TOP + " │ Bash command\n" + "╌" * 20 + "\n │ why\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n"
+        self.assertIsNone(dialog_command.read(only_title))
+
     def test_a_dialog_without_a_command_is_not_read(self):
         for screen in ("Pick one:\n Do you want to continue?\n ❯ 1. Yes\n   2. No\n",
                        "Do you want to proceed?\n ❯ 1. Yes\n   2. No\n", "nothing here", "", None):
             self.assertIsNone(dialog_command.read(screen))
+
+
+def second_case(visible_extra=""):
+    """A neutral dialog with 6 lines hidden by the terminal; the visible part holds no rm."""
+    return (" │ cd work && for d in alpha beta; do\n │   echo \"$d\" | tr a-z A-Z; done\n"
+            + visible_extra + "╌" * 40 + "\n │ This shell -c script runs rm and could not be checked\n"
+            " Do you want to proceed?\n ❯ 1. Yes\n   2. No\n ↑ 6 more lines \n Esc to cancel\n")
+
+
+FULL_SECOND = ("rm -rf ./build-cache\n" + "\n".join(f"echo prep-{n}" for n in range(30))
+               + "\ncd work && for d in alpha beta; do\n  echo \"$d\" | tr a-z A-Z; done")
+
+
+class FullCommand(unittest.TestCase):
+    def test_a_hidden_start_is_taken_from_the_cli_record_when_it_holds_the_visible_text(self):
+        screen = second_case()
+        plain = dialog_command.card_text(screen, redact=lambda t: t)
+        self.assertNotIn("rm -rf", plain)
+        self.assertTrue(plain.startswith("The top 6 lines of this dialog are hidden, so the start of the command may be missing."))
+        text = dialog_command.card_text(screen, redact=lambda t: t, command=lambda: FULL_SECOND)
+        self.assertIn("rm -rf ./build-cache", text)
+        self.assertNotIn("hidden", text)
+
+    def test_a_record_that_does_not_hold_the_visible_text_is_not_used(self):
+        for other in ("rm -rf ./other\necho unrelated", "", None):
+            text = dialog_command.card_text(second_case(), redact=lambda t: t, command=lambda o=other: o)
+            self.assertNotIn("./other", text)
+            self.assertIn("may be missing", text)
+
+    def test_whitespace_differences_between_screen_and_record_do_not_matter(self):
+        full = FULL_SECOND.replace("  echo", "\techo").replace("for d in", "for   d  in")
+        self.assertIn("rm -rf", dialog_command.card_text(second_case(), redact=lambda t: t, command=lambda: full))
+
+    def test_a_long_command_keeps_the_lines_with_the_word_the_reason_names(self):
+        full = "\n".join(f"echo step-{n}" for n in range(40)) + "\nrm -rf ./build-cache\n" \
+               + "\n".join(f"echo after-{n}" for n in range(40)) + "\ncd work && for d in alpha beta; do\n  echo \"$d\" | tr a-z A-Z; done"
+        text = dialog_command.card_text(second_case(), redact=lambda t: t, command=lambda: full)
+        self.assertIn("rm -rf ./build-cache", text)
+        self.assertIn("echo step-0", text)
+        self.assertIn("lines left out", text)
+        self.assertLess(text.count("\n"), 50)
+
+    def test_the_words_come_from_the_reason_and_only_those_in_the_command(self):
+        cmd = ["echo this", "rm -rf x", "format-disk --all"]
+        self.assertEqual(dialog_command.focus_words("This shell -c script runs rm and could not be checked", cmd), ["rm"])
+        self.assertEqual(dialog_command.focus_words("can't rule out a dangerous removal", cmd), [])
+        self.assertEqual(dialog_command.focus_words("", cmd), [])
+
+    def test_a_long_line_holding_the_word_keeps_a_window_around_it(self):
+        line = "a" * 5000 + " rm -rf ./cache " + "b" * 5000
+        text, _ = dialog_command.shorten([line], ["rm"])
+        self.assertIn("rm -rf ./cache", text)
+        self.assertLess(len(text), 4200)
+        text, _ = dialog_command.shorten(["rm -rf ./cache " + "b" * 9000], ["rm"])
+        self.assertIn("rm -rf ./cache", text)
+
+    def test_many_matching_lines_are_capped_and_counted(self):
+        cmd = [f"echo {n}" for n in range(30)] + [f"rm file-{n}" for n in range(40)] + [f"echo {n}" for n in range(30)]
+        text, left = dialog_command.shorten(cmd, ["rm"])
+        self.assertIn("rm file-0", text)
+        self.assertIn("rm file-39", text)
+        self.assertGreater(left, 0)
 
 
 class Card(unittest.TestCase):
@@ -121,6 +192,11 @@ class Card(unittest.TestCase):
         self.assertEqual(req.subject["option_for_action"], {"deny": 1, "allow": 0})
         self.assertEqual(req.subject["options"], ["Yes", "No"])
         self.assertEqual((req.guard, req.kind), (tui_gate.guard_for("sess", REAL, "blocked-human"), "permission"))
+
+    def test_a_press_enter_dialog_shows_its_command_too(self):
+        req = tui_gate.requirement_for("blocked-human", "press-enter", REAL, "sess", "d", "fallback")
+        self.assertIn("```\n2>/dev/null | awk", req.message)
+        self.assertEqual([a.kind for a in req.actions], ["continue", "open_terminal"])
 
     def test_a_secret_in_the_command_is_redacted(self):
         token = "ghp_" + "A1" * 18
@@ -144,7 +220,63 @@ class Card(unittest.TestCase):
         req = M.escalate(mgr, "blocked-human", "awaiting user: selection", "selection", cut, "sess",
                          history=lambda: whole(3))
         self.assertIn("echo step-0", req.message)
-        self.assertNotIn("Note:", req.message)
+        self.assertNotIn("hidden", req.message)
+
+
+class HookRecord(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+
+    def event(self, name, **extra):
+        payload = {"hook_event_name": name, "tool_name": "Bash", "tool_use_id": "t1", **extra}
+        return core_block_signal.record_event(self.dir, "/s", "%5", 77, payload, "claude", "sess")
+
+    def record(self):
+        return core_block_signal.read(self.dir, "/s", "%5")
+
+    def test_a_permission_request_keeps_its_command_redacted_and_a_notification_keeps_it(self):
+        token = "ghp_" + "A1" * 18
+        self.event("PermissionRequest", tool_input={"command": f"rm -rf ./x && export GH={token}"})
+        got = core_block_signal.pending_command(self.record(), 77)
+        self.assertIn("rm -rf ./x", got)
+        self.assertNotIn(token, got)
+        self.event("Notification", notification_type="permission_prompt", tool_name=None, tool_use_id=None)
+        self.assertEqual(core_block_signal.pending_command(self.record(), 77), got)
+
+    def test_the_command_goes_with_the_dialog_and_with_its_pane_process(self):
+        self.event("PermissionRequest", tool_input={"command": "rm -rf ./x"})
+        self.assertIsNone(core_block_signal.pending_command(self.record(), 78))
+        self.assertIsNone(core_block_signal.pending_command(None, 77))
+        self.event("PostToolUse", tool_input={"command": "rm -rf ./x"})
+        self.assertIsNone(core_block_signal.pending_command(self.record(), 77))
+
+    def test_other_events_and_empty_commands_store_none(self):
+        self.event("PreToolUse", tool_input={"command": "ls"})
+        self.assertIsNone(core_block_signal.pending_command(self.record(), 77))
+        self.event("PermissionRequest", tool_input={"command": "  "})
+        self.assertIsNone(core_block_signal.pending_command(self.record(), 77))
+        self.event("PermissionRequest", tool_input="not a dict")
+        self.assertIsNone(core_block_signal.pending_command(self.record(), 77))
+
+    def test_a_command_that_cannot_be_redacted_is_not_kept(self):
+        with mock.patch.dict(sys.modules, {"chat_redaction": None}):
+            self.event("PermissionRequest", tool_input={"command": "rm -rf ./x"})
+        self.assertIsNone(core_block_signal.pending_command(self.record(), 77))
+
+    def test_the_monitor_reads_the_command_of_its_pane(self):
+        self.event("PermissionRequest", tool_input={"command": "rm -rf ./x"})
+        with mock.patch.object(M.cli_wedge, "core_target", return_value="=s:0"), \
+                mock.patch.object(M.core_block_signal, "pane_identity", return_value=("sess", "%5", 77)):
+            self.assertEqual(M.hook_command("/s", "sess", self.dir), "rm -rf ./x")
+        with mock.patch.object(M.cli_wedge, "core_target", return_value=None):
+            self.assertIsNone(M.hook_command("/s", "sess", self.dir))
+        self.assertIsNone(M.hook_command("/s", "sess", tempfile.mkdtemp()))
+
+    def test_the_card_takes_the_command_through_escalate(self):
+        mgr = HitlManager(HitlStore(pathlib.Path(tempfile.mkdtemp())))
+        req = M.escalate(mgr, "blocked-human", "awaiting user: selection", "selection", second_case(), "sess",
+                         command=lambda: FULL_SECOND)
+        self.assertIn("rm -rf ./build-cache", req.message)
 
 
 class Capture(unittest.TestCase):

@@ -10,7 +10,7 @@ supervisor reads.
 Writer contract (one writer: `record_event`; `write` is its replace step):
   path    <state_dir>/core-block-signal/<socket-key>.<pane-id>.json
   record  {"schema": 1, "state": "blocked"|"clear", "reason": "permission"|"question"|null,
-           "interaction": {"tool_use_id", "tool", "input_sha"} | null,
+           "interaction": {"tool_use_id", "tool", "input_sha", "command"?} | null,
            "event": <hook event>, "runtime": "claude"|"codex", "session": <tmux session>,
            "pane_id": "%N", "pane_pid": <int>, "ts": <unix seconds>, "source": "hook"}
   writes  read-decide-replace under an flock on <path>.lock; the replace is a temp file +
@@ -90,7 +90,36 @@ def interaction(payload: dict) -> Optional[dict]:
     sha = None
     if "tool_input" in payload:
         sha = hashlib.sha1(json.dumps(payload["tool_input"], sort_keys=True, default=str).encode()).hexdigest()
-    return {"tool_use_id": tid or None, "tool": tool or None, "input_sha": sha}
+    out = {"tool_use_id": tid or None, "tool": tool or None, "input_sha": sha}
+    command = _permission_command(payload)
+    if command:
+        out["command"] = command
+    return out
+
+
+COMMAND_MAX = 20000
+
+
+def _permission_command(payload: dict) -> Optional[str]:
+    """The shell command a PermissionRequest asks about, secrets redacted, or None; a command that
+    cannot be redacted is not kept."""
+    ti = payload.get("tool_input")
+    command = ti.get("command") if isinstance(ti, dict) and payload.get("hook_event_name") == "PermissionRequest" else None
+    if not isinstance(command, str) or not command.strip():
+        return None
+    try:
+        from chat_redaction import redact_chat_body
+        return redact_chat_body(command[:COMMAND_MAX])
+    except Exception:  # noqa: BLE001 — a hook never fails the CLI
+        return None
+
+
+def pending_command(rec: Optional[dict], pane_pid: Optional[int]) -> Optional[str]:
+    """The command of the permission request a still-blocked record waits on, or None."""
+    if not rec or rec.get("state") != BLOCKED or pane_pid is None or rec.get("pane_pid") != pane_pid:
+        return None
+    command = (rec.get("interaction") or {}).get("command")
+    return command if isinstance(command, str) and command else None
 
 
 def same_interaction(blocked: Optional[dict], event: Optional[dict]) -> bool:

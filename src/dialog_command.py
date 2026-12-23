@@ -20,6 +20,7 @@ _TITLE = re.compile(r"^\s*(?:Bash command|Command|Shell command)\s*$", re.I)
 MAX_LINES = 24
 HEAD_LINES = 12
 MAX_CHARS = 3600
+MAX_FOCUS_LINES = 8
 
 
 def _unbox(line: str) -> str:
@@ -63,9 +64,9 @@ def read(screen: Optional[str]) -> Optional[dict]:
     more = _MORE_ABOVE.match(next((ln for ln in lines[q:] if _MORE_ABOVE.match(ln)), ""))
     missing = ""
     if more:
-        missing = f"the first {more.group(1)} lines of the command are not shown by the terminal"
+        missing = f"The top {more.group(1)} lines of this dialog are hidden, so the start of the command may be missing."
     elif top is None:
-        missing = "the start of the command is not shown: it scrolled off the screen"
+        missing = "The top of this dialog scrolled off the screen, so the start of the command may be missing."
     if not command:
         return None
     return {"command": command, "reason": reason, "question": lines[q].strip(), "missing": missing}
@@ -76,36 +77,92 @@ def _fence(text: str) -> str:
     return "`" * max(3, run + 1)
 
 
-def shorten(command: list) -> Tuple[str, int]:
-    """(text, lines left out): the whole command when it fits, else its start and end."""
+_STOP = frozenset("""a an and or the this that these those it its to of in on at is are was be been being as so but if
+you your we they not no can could would should will may might do does did don't doesn't can't cannot
+run runs ran running read go ahead tell what whether sure way shell script command commands code claude
+check checked checking rule ruled out dangerous removal removing delete deletes unable unsure unclear
+because since with without for from by into than then there here too also only just such""".split())
+
+
+def focus_words(reason: str, command: list) -> list:
+    """Words the reason names that the command holds as whole words ("runs rm" -> rm)."""
+    body = "\n".join(command)
+    words = []
+    for w in re.findall(r"[A-Za-z][A-Za-z0-9_-]{1,}", reason or ""):
+        lw = w.lower()
+        if lw not in _STOP and lw not in words and re.search(rf"(?<![\w-]){re.escape(w)}(?![\w-])", body, re.I):
+            words.append(lw)
+    return words
+
+
+def shorten(command: list, focus=()) -> Tuple[str, int]:
+    """(text, lines left out): the whole command when it fits, else its start, its end and
+    every line holding a `focus` word (as many as fit), with each gap counted."""
     left = 0
     if len(command) > MAX_LINES:
-        left = len(command) - 2 * HEAD_LINES
-        command = command[:HEAD_LINES] + [f"… {left} lines left out …"] + command[-HEAD_LINES:]
+        keep = set(range(HEAD_LINES)) | set(range(len(command) - HEAD_LINES, len(command)))
+        hits = [i for i, ln in enumerate(command) if i not in keep
+                and any(re.search(rf"(?<![\w-]){re.escape(w)}(?![\w-])", ln, re.I) for w in focus)]
+        if len(hits) > MAX_FOCUS_LINES:
+            half = MAX_FOCUS_LINES // 2
+            hits = hits[:half] + hits[-half:]
+        keep |= set(hits)
+        out, gap = [], 0
+        for i, ln in enumerate(command):
+            if i in keep:
+                if gap:
+                    out.append(f"… {gap} lines left out …")
+                    left += gap
+                    gap = 0
+                out.append(ln)
+            else:
+                gap += 1
+        command = out
     text = "\n".join(command)
     if len(text) > MAX_CHARS:
-        half = MAX_CHARS // 2
-        text = f"{text[:half]}\n… {len(text) - 2 * half} characters left out …\n{text[-half:]}"
+        text = _cut_chars(text, focus)
     return text, left
 
 
-def card_text(screen: Optional[str], history=None, redact=None) -> Optional[str]:
+def _cut_chars(text: str, focus) -> str:
+    """`text` cut to MAX_CHARS: its start and end, and a window around the first focus word."""
+    third = MAX_CHARS // 3
+    hit = next((m for w in focus for m in [re.search(rf"(?<![\w-]){re.escape(w)}(?![\w-])", text, re.I)] if m), None)
+    if hit is None or hit.start() < third or hit.start() > len(text) - third:
+        return f"{text[:third * 3 // 2]}\n… {len(text) - third * 3} characters left out …\n{text[-third * 3 // 2:]}"
+    lo = max(third, hit.start() - third // 2)
+    hi = min(len(text) - third, lo + third)
+    return (f"{text[:third]}\n… {lo - third} characters left out …\n{text[lo:hi]}\n"
+            f"… {len(text) - third - hi} characters left out …\n{text[-third:]}")
+
+
+def _squash(text: str) -> str:
+    return "".join((text or "").split())
+
+
+def card_text(screen: Optional[str], history=None, redact=None, command=None) -> Optional[str]:
     """The card body for a command dialog: the command in a code block, the reason, the question;
-    None when `screen` is no command dialog. `history` (a callable returning a longer capture) is
-    asked only when the start is missing and the terminal does not say lines are hidden.
-    `redact` is applied to the whole text; without one nothing is shown."""
+    None when `screen` is no command dialog. When the dialog's top is cut, `command` (a callable
+    returning the CLI's own full command for the pending request) is used if it contains the visible
+    text, else `history` (a longer capture) if it shows the top. `redact` is applied to the
+    whole text; without one nothing is shown."""
     got = read(screen)
     if got is None or redact is None:
         return None
-    if got["missing"].startswith("the start") and history is not None:
+    lines = got["command"]
+    if got["missing"] and command is not None:
+        full = command()
+        if isinstance(full, str) and _squash("".join(lines)) in _squash(full):
+            lines, got["missing"] = full.splitlines() or lines, ""
+    if got["missing"].startswith("The top of") and history is not None:
         longer = read(history())
-        if longer is not None and not longer["missing"]:
-            got = longer
-    text, _ = shorten(got["command"])
+        if longer is not None and not longer["missing"] and _squash("".join(lines)) in _squash("".join(longer["command"])):
+            lines, got["missing"] = longer["command"], ""
+    text, _ = shorten(lines, focus_words(got["reason"], lines))
     fence = _fence(text)
     parts = [f"{fence}\n{text}\n{fence}"]
     if got["missing"]:
-        parts.insert(0, f"Note: {got['missing']}.")
+        parts.insert(0, got["missing"])
     if got["reason"]:
         parts.append(got["reason"])
     parts.append(got["question"])

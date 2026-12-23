@@ -976,6 +976,17 @@ def hook_verdict(socket, session, state_dir, now):
     return core_block_signal.verdict(core_block_signal.read(state_dir, socket, pane_id), pane_pid, now)
 
 
+def hook_command(socket, session, state_dir):
+    """The full command of the permission request the core pane's hook record waits on, or None."""
+    if not core_block_signal.has_records(state_dir, socket):
+        return None
+    target = cli_wedge.core_target(socket, session)
+    ident = core_block_signal.pane_identity(socket, target) if target else None
+    if ident is None:
+        return None
+    return core_block_signal.pending_command(core_block_signal.read(state_dir, socket, ident[1]), ident[2])
+
+
 def capture(socket, session):
     """Plain capture. Kept for its own direct tests; the main loop now calls
     `capture_styled()` once and derives this text from it instead (below)."""
@@ -1228,7 +1239,7 @@ def host_reports(state, kind, states=(), kinds=()):
 
 
 def escalate(manager, state, detail, kind, prompt, session, seat=None, queued=0, runtime=None,
-             workspace=None, account=None, history=None):
+             workspace=None, account=None, history=None, command=None):
     """Raise ONE requirement per episode. The Manager dedups on
     (runtime, kind, device) + guard, so the prompt IS the episode key: the same
     prompt returns the same record, a different one mints a new card. A usage
@@ -1255,7 +1266,7 @@ def escalate(manager, state, detail, kind, prompt, session, seat=None, queued=0,
                                        guard=(sag.card_guard(session, (account or {}).get("ref"))
                                               if kind == sag.KIND else
                                               core_card.episode_guard(session, state, kind, prompt)),
-                                       controls=controls, history=history,
+                                       controls=controls, history=history, command=command,
                                        model_names=recovery_actions.model_names(workspace, runtime) if controls else None)
         if kind == sag.KIND:
             req.title, req.message = account_card_copy(account or {})
@@ -2028,7 +2039,8 @@ def main():
                 req = None if host_reports(state, kind, a.no_card_state, a.no_card_kind) else escalate(
                     hitl, state, detail, kind, prompt, a.session, seat=a.seat or None,
                     queued=queued, runtime=runtime, workspace=workspace, account=account_card,
-                    history=lambda: capture_history(a.socket, a.session))
+                    history=lambda: capture_history(a.socket, a.session),
+                    command=lambda: hook_command(a.socket, a.session, state_dir))
                 if not a.seat:
                     notice_queued(hitl, req, workspace, state, kind)
             elif verdict == "resolve":
