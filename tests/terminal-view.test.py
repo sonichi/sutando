@@ -774,6 +774,25 @@ class Several(unittest.IsolatedAsyncioTestCase):
             await self.ended()
         self.assertEqual((self.relay.kinds(), self.relay.output), (["exit"], {}))
 
+    async def test_an_answer_that_takes_too_long_is_cut_short_and_refused_when_late(self):
+        given = []
+
+        def slow(session, pid, timeout=2):
+            given.append(timeout)
+            time.sleep(timeout + 0.15)  # past what it was given, and then a yes
+            return True
+        with unittest.mock.patch.object(tv, "CONFIRM_S", 0.5), unittest.mock.patch.object(tv.TerminalSession, "shown_by", slow):
+            began = time.monotonic()
+            self.relay.ask("open", A)
+            await asyncio.sleep(0.4)
+            waiting = (self.relay.kinds(), dict(self.relay.output))
+            await self.relay.until(lambda: self.relay.kinds())
+            took = time.monotonic() - began
+        self.assertEqual(waiting, ([], {}), "nothing while it is not confirmed")
+        self.assertEqual((self.relay.kinds(), self.relay.output), (["exit"], {}), "a late yes shows nothing")
+        self.assertLess(took, 1.5)
+        self.assertTrue(given and max(given) <= 0.5, given)
+
     async def test_a_server_that_does_not_answer_keeps_the_ids(self):
         ids = self.ids()
         with unittest.mock.patch.object(listing, "live", return_value=None):

@@ -48,8 +48,8 @@ MAX_VIEWS = 4
 MAX_FRAME = 64 * 1024
 # A busy terminal is sent as one batch per PACE_S; tmux skips what a slower reader missed.
 BATCH, SETTLE_S, PACE_S = 4 * 1024, 0.005, 0.05
-# How long a view waits, sending nothing, for tmux to say which session its client is on.
-CONFIRM_S = 5.0
+# How long a view waits, sending nothing, for tmux to say which session its client is on, and one asking of it.
+CONFIRM_S, PROBE_S = 5.0, 2.0
 CONFIG_S, SIZE_S, CREDENTIAL_S, LIST_S = 30.0, 2.0, 5.0, 2.0
 RETRY_MIN_S, RETRY_MAX_S, REFUSED_S = 1.0, 60.0, 300.0
 SETTLED_S = 60.0
@@ -221,10 +221,11 @@ async def show(ws, session: TerminalSession, view: str, terminal: "str | None" =
 
         async def confirmed() -> bool:
             give_up = time.monotonic() + CONFIRM_S
-            while client.poll() is None:
-                shown = await asyncio.to_thread(session.shown_by, client.pid)
+            while client.poll() is None and (left := give_up - time.monotonic()) > 0:
+                shown = await asyncio.to_thread(session.shown_by, client.pid, min(PROBE_S, left))
+                # An answer that comes after the limit is no answer, whatever it says.
                 if shown is not None or time.monotonic() > give_up:
-                    return shown is True
+                    return shown is True and time.monotonic() <= give_up
                 await asyncio.sleep(0.05)
             return False
 
