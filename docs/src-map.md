@@ -264,7 +264,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`runtime_observation.py`** — Runtime observations: one leased record per seat, written by whatever observes that seat's CLI.
 - **`runtime_profile.py`** — The core's runtime profile (`runtime_profile.v1`): its model, the switches it offers, its plan name and the account it is signed in to.
 - **`safe_number.py`** — One reader for a number from untrusted JSON (a ledger, a record, a payload).
-- **`saved_rule_check.py`** — Read a saved rule back and say whether it is loaded every session or only read on demand.
+- **`saved_rule_check.py`** — Read a saved rule back and say whether it is configured to load every session or only read on demand.
 - **`scan-call-logs.py`** — Proactive call log scanner — detects issues and classifies by actionability.
 - **`schedule-crons-session-hint.sh`** — SessionStart hook — reminds the core agent to run /startup at the start of every session (including post-compaction restarts).
 - **`screen-capture-server.py`** — Screen capture HTTP server — runs in a terminal (has Screen Recording permission on macOS; needs no special setup on Windows).

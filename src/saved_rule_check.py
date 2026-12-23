@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read a saved rule back and say whether it is loaded every session or only read on demand.
+"""Read a saved rule back and say whether it is configured to load every session or only read on demand.
 
 Writing a rule down and having it in the next session's context are two facts. This
 reads the named file back and answers both, so a confirmation to the person can be
@@ -9,7 +9,8 @@ checked rather than assumed:
 
 It prints one verdict line, then the sentence to say:
 
-    loaded-every-session   the text itself is in what every session is given: the personal
+    loaded-every-session   configured to load, not seen loading: only a real session shows
+                           that. The text itself is in what every session is given: the personal
                            instructions as the session-start hook injects them (and only
                            while that text is within what Claude Code delivers of a hook's
                            output), or the part of the memory index the CLI loads
@@ -235,7 +236,7 @@ def check(file: Path, text: str, cwd: Optional[Path]) -> tuple[str, str]:
 
 def sentence(verdict: str, file: Path, reason: str) -> str:
     if verdict == "loaded-every-session":
-        return f"saved to {file}, and it is loaded every session"
+        return f"saved to {file}; configured to load every session; actual load unverified"
     if verdict == "load-unverified":
         return f"saved to {file} and read back; that every session loads it is not verified ({reason})"
     if verdict == "read-on-demand":

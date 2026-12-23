@@ -340,6 +340,11 @@ with tempfile.TemporaryDirectory() as tmp:
     yes, why = chs.active_hook([local, proj], "SessionStart", script)
     check(not yes and "not an object" in why, "a settings file that is not an object is unknown, not active", why)
     check(chs.effective_setting([missing], "x") == (None, None), "a key no file sets is (None, None)")
+    local.write_text(json.dumps({"disableAllHooks": False}))
+    proj.write_text("{not json")
+    yes, why = chs.active_hook([local, proj], "SessionStart", script)
+    check(not yes and f"{proj} cannot be read" in why,
+          "an unreadable lower-precedence file is unknown, not an exception", why)
 
     # A copy under another matcher is not ours: re-pointing it would drop or change a trigger.
     def run_rows(rows, requested):

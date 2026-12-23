@@ -93,7 +93,7 @@ class SavedRuleCheck(unittest.TestCase):
         run = subprocess.run([sys.executable, str(SCRIPT), "--file", str(self.index), "--text", RULE],
                              capture_output=True, text=True, env=self.env(), timeout=120, cwd=str(self.other))
         self.assertEqual(run.returncode, 0, run.stderr)
-        self.assertEqual(run.stdout.splitlines()[1], f"say: saved to {self.index}, and it is loaded every session")
+        self.assertEqual(run.stdout.splitlines()[1], f"say: saved to {self.index}; configured to load every session; actual load unverified")
         missing = subprocess.run([sys.executable, str(SCRIPT), "--file", str(self.mem / "none.md"), "--text", RULE],
                                  capture_output=True, text=True, env=self.env(), timeout=120, cwd=str(self.other))
         self.assertEqual(missing.returncode, 1, missing.stdout)
@@ -126,12 +126,12 @@ class SavedRuleCheck(unittest.TestCase):
     def test_a_rule_stated_in_the_loaded_part_of_the_index_is_loaded_every_session(self):
         self.index.write_text(f"# Memory Index\n- {RULE}\n")
         self.assert_verdict(self.run_check(self.index), 0, "loaded-every-session",
-                            f"say: saved to {self.index}, and it is loaded every session")
+                            f"say: saved to {self.index}; configured to load every session; actual load unverified")
 
     def test_line_200_loads_and_line_201_does_not(self):
         filler = "".join(f"- filler {i}\n" for i in range(199))
         self.index.write_text(filler + f"- {RULE}\n")
-        self.assert_verdict(self.run_check(self.index), 0, "loaded-every-session", "loaded every session")
+        self.assert_verdict(self.run_check(self.index), 0, "loaded-every-session", "configured to load every session; actual load unverified")
         self.index.write_text("- one more\n" + filler + f"- {RULE}\n")
         self.assert_verdict(self.run_check(self.index), 0, "read-on-demand",
                             f"say: saved to {self.index}; it is read on demand")
@@ -160,7 +160,7 @@ class SavedRuleCheck(unittest.TestCase):
 
         self.index.write_text(f"# Memory Index\n[{RULE}](feedback_release_approval)\n")
         self.assert_verdict(self.run_check(self.index), 0, "loaded-every-session",
-                            f"saved to {self.index}, and it is loaded every session")
+                            f"saved to {self.index}; configured to load every session; actual load unverified")
 
     # ── read-back failure: never a save ──
     def test_a_failed_read_back_is_not_saved(self):
@@ -195,7 +195,7 @@ class SavedRuleCheck(unittest.TestCase):
 
         # In the folder the CLI loads: the normal answer, with a note about the engine's folder.
         got = self.run_check(self.index, SUTANDO_MEMORY_DIR=str(override))
-        self.assert_verdict(got, 0, "loaded-every-session", f"saved to {self.index}, and it is loaded every session")
+        self.assert_verdict(got, 0, "loaded-every-session", f"saved to {self.index}; configured to load every session; actual load unverified")
         self.assertIn(f"note: the engine reads a different folder, {override}", got[3])
         got = self.run_check(topic, SUTANDO_MEMORY_DIR=str(override))
         self.assert_verdict(got, 0, "read-on-demand", f"saved to {topic}; it is read on demand")
@@ -208,7 +208,7 @@ class SavedRuleCheck(unittest.TestCase):
 
         # One folder for both: the normal answer and no note.
         same = self.run_check(self.index, SUTANDO_MEMORY_DIR=str(self.mem))
-        self.assert_verdict(same, 0, "loaded-every-session", "loaded every session")
+        self.assert_verdict(same, 0, "loaded-every-session", "configured to load every session; actual load unverified")
         self.assertNotIn("note:", same[3])
 
     # ── the personal instructions file ──
@@ -216,7 +216,7 @@ class SavedRuleCheck(unittest.TestCase):
         personal = self.ws / "PERSONAL_CLAUDE.md"
         personal.write_text(f"{RULE}\n\n{MARKER}\n\nBelow: CODE-BELOW\n")
         self.assert_verdict(self.run_check(personal), 0, "loaded-every-session",
-                            f"saved to {personal}, and it is loaded every session")
+                            f"saved to {personal}; configured to load every session; actual load unverified")
         self.assert_verdict(self.run_check(personal, text="Below: CODE-BELOW"), 0, "read-on-demand",
                             "it is read on demand")
         self.assert_verdict(self.run_check(personal, core=False), 0, "read-on-demand", "it is read on demand")
@@ -231,7 +231,7 @@ class SavedRuleCheck(unittest.TestCase):
 
         at_cap = 5_000 + (src.HOOK_CONTEXT_CAP - injected_size(5_000))
         self.assertEqual(injected_size(at_cap), 10_000)
-        self.assert_verdict(self.run_check(personal), 0, "loaded-every-session", "loaded every session")
+        self.assert_verdict(self.run_check(personal), 0, "loaded-every-session", "configured to load every session; actual load unverified")
 
         self.assertEqual(injected_size(at_cap + 1), 10_001)
         got = self.run_check(personal)
@@ -241,7 +241,7 @@ class SavedRuleCheck(unittest.TestCase):
 
         # A marker that brings the injected part back under the cap makes the rule loaded again.
         personal.write_text(f"{RULE}\n\n{MARKER}\n\n" + "x" * 20_000 + "\n")
-        self.assert_verdict(self.run_check(personal), 0, "loaded-every-session", "loaded every session")
+        self.assert_verdict(self.run_check(personal), 0, "loaded-every-session", "configured to load every session; actual load unverified")
         self.assertEqual(src.hook_characters("a\U0001F600"), 3)
 
     # ── the script running is not the CLI loading it: the active registration decides ──
@@ -259,7 +259,7 @@ class SavedRuleCheck(unittest.TestCase):
                                 f"say: saved to {personal} and read back; that every session loads it is not verified")
             self.assertIn(reason_part, got[3])
 
-        self.assert_verdict(self.run_check(personal), 0, "loaded-every-session", "loaded every session")
+        self.assert_verdict(self.run_check(personal), 0, "loaded-every-session", "configured to load every session; actual load unverified")
 
         self.register(matcher=None)
         unverified("hook is not registered")
@@ -275,17 +275,24 @@ class SavedRuleCheck(unittest.TestCase):
         user.write_text(json.dumps({"disableAllHooks": True}))
         unverified(f"hooks are turned off (disableAllHooks) in {user}")
         local.write_text(json.dumps({"disableAllHooks": False}))
-        self.assert_verdict(self.run_check(personal), 0, "loaded-every-session", "loaded every session")
+        self.assert_verdict(self.run_check(personal), 0, "loaded-every-session", "configured to load every session; actual load unverified")
         local.write_text("{not json")
         unverified("cannot be read")
+        local.unlink()
+        # A lower-precedence file that cannot be read, after a higher one already answered the key.
+        local.write_text(json.dumps({"disableAllHooks": False}))
+        self.register(matcher=None)
+        user.write_text("{not json")
+        unverified(f"{user} cannot be read")
+        self.register()
         local.unlink()
         user.unlink()
 
         self.register(matcher="*")
-        self.assert_verdict(self.run_check(personal), 0, "loaded-every-session", "loaded every session")
+        self.assert_verdict(self.run_check(personal), 0, "loaded-every-session", "configured to load every session; actual load unverified")
         self.settings.unlink()
         self.register(path=user)
-        self.assert_verdict(self.run_check(personal), 0, "loaded-every-session", "loaded every session")
+        self.assert_verdict(self.run_check(personal), 0, "loaded-every-session", "configured to load every session; actual load unverified")
 
         self.trust(self.other)
         unverified("is not recorded as a trusted folder")
@@ -294,7 +301,7 @@ class SavedRuleCheck(unittest.TestCase):
 
     def test_auto_memory_that_is_off_is_load_unverified_and_a_named_folder_is_followed(self):
         self.index.write_text(f"- {RULE}\n")
-        self.assert_verdict(self.run_check(self.index), 0, "loaded-every-session", "loaded every session")
+        self.assert_verdict(self.run_check(self.index), 0, "loaded-every-session", "configured to load every session; actual load unverified")
 
         got = self.run_check(self.index, CLAUDE_CODE_DISABLE_AUTO_MEMORY="1")
         self.assert_verdict(got, 0, "load-unverified", "is not verified")
@@ -311,7 +318,7 @@ class SavedRuleCheck(unittest.TestCase):
         (named / "MEMORY.md").write_text(f"- {RULE}\n")
         self.register(autoMemoryDirectory=str(named))
         got = self.run_check(named / "MEMORY.md")
-        self.assert_verdict(got, 0, "loaded-every-session", "loaded every session")
+        self.assert_verdict(got, 0, "loaded-every-session", "configured to load every session; actual load unverified")
         self.assertIn("note: the engine reads a different folder", got[3])
         got = self.run_check(self.index)
         self.assert_verdict(got, 1, "not-saved", "say: not saved")

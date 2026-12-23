@@ -279,7 +279,10 @@ def active_hook(settings_paths: Iterable[Path], event: str, script: Path) -> tup
     for path in paths:
         if not path.is_file():
             continue
-        hooks = load(path).get("hooks")
+        try:
+            hooks = load(path).get("hooks")
+        except (OSError, ValueError) as exc:
+            return False, f"{path} cannot be read ({exc.__class__.__name__})"
         entries = hooks.get(event) if isinstance(hooks, dict) else None
         for entry in entries if isinstance(entries, list) else []:
             if not isinstance(entry, dict):
