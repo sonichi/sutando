@@ -86,6 +86,7 @@ Format: `- Brief description of what changed. ([#NNN])`
 
 ## Fixed
 
+- Voice in a room: with pool workers running, the session could be refused in a room the core's agent and the owner are both in ("agent not joined"), because each worker's gateway bridge also answered the voice client's room question, for its own agent. Only the core's bridge answers it now. ([#PRNUM])
 - ag2-sparrow: a task for the `agent_setup.linked` event now reaches the agent with the server's `agent_setup` block (`agent_id`, `vendor`, `room_id`, `question_id`) as one compact JSON `agent_setup:` header above the body, as `onboarding:` already travels, so the agent can tell which agent was linked. The bridge dropped the block before. It is written only when `agent_id` is a non-empty string, and a line imitating it in a message body is not read as a header.
 - account-switch: Add account… on a self-run Claude core no longer answers "I can't encrypt a sign-in code on this computer" on a fresh desktop install. The core runs the card scripts with the `python3` on its PATH (Homebrew's, or the engine's own), and neither has `cryptography`. Now a script that cannot seal runs again with the engine's Python (`SUTANDO_PY`), and `card_seal` takes the copy the desktop app already ships for that Python beside it (`engine/runtime/sparrow-crypto`), last on the path so an installed copy still wins. ([#7368])
 
