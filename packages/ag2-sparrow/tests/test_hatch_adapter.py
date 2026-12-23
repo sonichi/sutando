@@ -7923,6 +7923,16 @@ class DeliveryDestination(unittest.TestCase):
         self.assertEqual((agent_identity.published_lane_record(state, "") or {}).get("agent_id"),
                          "@new:other.space")
 
+    def test_a_room_id_with_no_server_is_a_room_only_the_lane_that_serves_it_posts_to(self):
+        bare = "!" + "A" * 43
+        body = f"[channel: {bare}]\nhi"
+        self.assertEqual(delivery_destination.route(body), ("send", bare, "hi"))
+        self.assertEqual(delivery_destination.route(f"[channel: {bare}x]\nhi"), ("foreign", None, ""))
+        for own in ("ag2.space", ""):
+            self.assertIsNone(delivery_destination.drain_room(body, own), "a producer cannot tell which lane serves it")
+            for serves in (True, False):
+                self.assertIs(delivery_destination.deliverable_here(bare, own, lambda room: serves), serves)
+
     def test_the_drain_delegates_to_it(self):
         from ag2_sparrow import remote_gateway_bridge as gb
         state = Path(tempfile.mkdtemp())
@@ -7931,7 +7941,7 @@ class DeliveryDestination(unittest.TestCase):
                 mock.patch.object(gb, "_STATE", state), \
                 mock.patch.object(gb, "_reenroll_identity", return_value="@a:ag2.space"):
             self.assertFalse(gb._room_is_deliverable_here("!r:ag2.space"))
-        d.assert_called_once_with("!r:ag2.space", "ag2.space")
+        d.assert_called_once_with("!r:ag2.space", "ag2.space", gb._serves_bare_room)
         with mock.patch.object(delivery_destination, "route", return_value=("x", None, "")) as r:
             self.assertEqual(gb._proactive_route("b"), ("x", None, ""))
         r.assert_called_once_with("b", skip_after_channel=gb.DELIVERY_SKIP_AFTER_CHANNEL)
