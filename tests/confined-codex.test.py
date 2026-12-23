@@ -335,25 +335,6 @@ class Parts(unittest.TestCase):
         rules = cc.confined_permissions(str(root / "codex"), "linux", only_file=True)["permissions"][cc.PROFILE]["filesystem"]
         self.assertEqual([k for k in rules if k.startswith("/")], [str(root / "codex")])
 
-    def test_only_old_leftovers_of_its_own_are_swept(self):
-        tmp = Path(os.path.realpath(tempfile.mkdtemp(prefix="sweep-")))
-        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
-        target = tmp / "someone-elses"
-        for d in (target, tmp / (cc.OURS + "old"), tmp / (cc.OURS + "new"), tmp / "other-old"):
-            d.mkdir()
-            (d / "f").touch()
-        (tmp / (cc.OURS + "link")).symlink_to(target)
-        (tmp / (cc.OURS + "file")).touch()
-        for d in (target, tmp / (cc.OURS + "old"), tmp / "other-old", tmp / (cc.OURS + "file")):
-            os.utime(d, (1, 1))
-        with mock.patch.object(cc.tempfile, "gettempdir", return_value=str(tmp)):
-            with mock.patch.object(cc.os, "getuid", return_value=os.getuid() + 1):
-                cc.sweep()
-            self.assertTrue((tmp / (cc.OURS + "old")).exists(), "another user's")
-            cc.sweep()
-        self.assertEqual(sorted(os.listdir(tmp)), sorted(["someone-elses", "other-old"] + [cc.OURS + n for n in ("new", "link", "file")]))
-        self.assertEqual(os.listdir(target), ["f"])
-
     def test_a_process_that_ignores_term_is_killed(self):
         code = "import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print(1, flush=True); time.sleep(60)"
         proc = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE)

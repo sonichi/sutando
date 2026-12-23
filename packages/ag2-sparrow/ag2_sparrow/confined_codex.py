@@ -8,8 +8,11 @@ The turn starts in an empty folder (or DIR) under a permissions profile that all
 Codex needs to run: no other read, no write, no network. It gets a private CODEX_HOME holding a link to the
 sign-in and the model settings only, so no tool server, hook, memory, skill, instruction or history of the
 owner's. The fence is tried with a real sandboxed command first; when it does not hold, codex is not
-started. A skill placed directly in the folder codex starts in (.agents/skills, .codex/skills) would still
-load as an instruction: with --cwd, put what the turn only reads one folder down. Exit: codex's own code, or REFUSED (3) with one line on stderr naming the reason.
+started. Exit: codex's own code, or REFUSED (3) with one line on stderr naming the reason.
+
+A skill placed directly in the folder codex starts in (.agents/skills, .codex/skills) would still load as an
+instruction: with --cwd, put what the turn only reads one folder down. Killed with SIGKILL, the runner
+leaves its temp folders behind; nothing removes them later.
 
 `src/policy/` is canonical; the ag2-sparrow package carries a copy. Stdlib only.
 """
@@ -23,7 +26,6 @@ import socket
 import subprocess
 import sys
 import tempfile
-import time
 
 REFUSED = 3
 EXEC_COMMAND = "codex exec --skip-git-repo-check --ephemeral"
@@ -33,9 +35,7 @@ FEATURES_OFF = ("apps", "plugins", "hooks", "memories", "browser_use", "browser_
                 "in_app_browser")
 WEB_SEARCH = "disabled"
 PROFILE = "sparrow_restricted"
-# What this runner names its temp folders, and how old one is when no run can still be using it.
-OURS = "confined-codex-"
-LEFTOVER_S = 24 * 3600
+OURS = "confined-codex-"         # what this runner names its temp folders
 # The only owner settings passed on: which model answers, and how it is reached.
 MODEL_KEYS = ("model", "model_provider", "model_providers", "model_reasoning_effort", "openai_base_url",
               "chatgpt_base_url", "forced_login_method", "forced_chatgpt_workspace_id")
@@ -225,20 +225,6 @@ def sample_file(folder):
         return None
 
 
-def sweep(now=None):
-    """Remove this user's own OURS folders that a killed run left behind."""
-    for parent in {tempfile.gettempdir(), "/tmp"}:
-        try:
-            with os.scandir(parent) as entries:
-                old = [e.path for e in entries if e.name.startswith(OURS) and e.is_dir(follow_symlinks=False)
-                       and e.stat(follow_symlinks=False).st_uid == os.getuid()
-                       and (now or time.time()) - e.stat(follow_symlinks=False).st_mtime > LEFTOVER_S]
-        except OSError:
-            continue
-        for path in old:
-            shutil.rmtree(path, ignore_errors=True)
-
-
 def untouched(folder):
     """Whether a folder of the check still holds its one file, as written."""
     try:
@@ -297,7 +283,6 @@ def run(prompt, out=None, model=None, cwd=None):
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sig, lambda signum, _frame: sys.exit(128 + signum))
     real = os.path.abspath(os.environ.get("CODEX_HOME") or os.path.join(os.path.expanduser("~"), ".codex"))
-    sweep()
     base = os.path.realpath(tempfile.mkdtemp(prefix=OURS))
     try:
         home, work = os.path.join(base, "home"), os.path.realpath(cwd) if cwd else os.path.join(base, "work")
