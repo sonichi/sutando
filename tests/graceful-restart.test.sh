@@ -333,9 +333,9 @@ printf '{"status":"running","ts":%s}\n' "$(date +%s)" > "$WS10/state/core-status
 keep_busy "$WS10" "$TMP/ws10_goidle" >/dev/null 2>&1 &
 keeper10=$!
 # Not SIGSTOP: that can freeze A while a helper takes the kernel lock for it, and then
-# B can never get in. A's `sleep` is always outside the guarded step.
+# B can never get in. A's 1 s poll sleep is always outside the guarded step.
 mkdir -p "$TMP/bin10"
-printf '#!/bin/bash\ntouch "%s/ws10_held"\nwhile [ ! -e "%s/ws10_go" ]; do /bin/sleep 0.05; done\nexec /bin/sleep "$@"\n' "$TMP" "$TMP" > "$TMP/bin10/sleep"
+printf '#!/bin/bash\n[ "$1" = 1 ] || exec /bin/sleep "$@"\ntouch "%s/ws10_held"\nwhile [ ! -e "%s/ws10_go" ]; do /bin/sleep 0.05; done\nexec /bin/sleep "$@"\n' "$TMP" "$TMP" > "$TMP/bin10/sleep"
 chmod +x "$TMP/bin10/sleep"
 PATH="$TMP/bin10:$PATH" GR_WS="$WS10" GR_SYNC_CMD="true" GR_POLL_S=1 GR_LOCK_STALE_S=300 bash "$GR" --dry-run >"$TMP/ws10_A.out" 2>&1 &
 A=$!
@@ -354,11 +354,15 @@ else
 fi
 touch "$TMP/ws10_go"         # A resumes holding a lease it no longer owns
 touch "$TMP/ws10_goidle"     # release both from the busy gate
-wait "$A" 2>/dev/null; wait "$B" 2>/dev/null
+ra10=0; rb10=0; wait "$A" 2>/dev/null || ra10=$?; wait "$B" 2>/dev/null || rb10=$?
 kill "$keeper10" 2>/dev/null || true; wait "$keeper10" 2>/dev/null || true
 decisions=$(cat "$TMP/ws10_A.out" "$TMP/ws10_B.out" 2>/dev/null | grep -c "would exec" || true)
 if [ "$decisions" = 1 ]; then
   say ok "exactly ONE restart decision after a lease loss (the resumed holder deferred)"
+  # A crashed holder also decides nothing, so its exit code and reason are checked too.
+  [ "$ra10:$rb10" = "4:$DRY_OK" ] && grep -q "lost the restart lease" "$TMP/ws10_A.out" && grep -q "would exec" "$TMP/ws10_B.out" \
+    && say ok "the resumed holder exited 4 for the lost lease; the reaper made the decision" \
+    || say FAIL "case 10: A rc=$ra10, B rc=$rb10: $(tail -1 "$TMP/ws10_A.out")"
 else
   say FAIL "$decisions restart decisions after a lease loss — concurrent destructive restart: $(grep -h 'would exec\|lost the restart lease' "$TMP/ws10_A.out" "$TMP/ws10_B.out" 2>/dev/null | tr '\n' ' ' | cut -c1-160)"
 fi
