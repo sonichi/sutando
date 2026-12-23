@@ -1263,8 +1263,13 @@ not promise downstream Matrix delivery.
   `results/proactive-result-*.to-ag2space.txt` whose body's `[channel: !room]`
   redirect names a Matrix room. An unverified room's file is left in place,
   logged once per hold, and re-checked on every scan; it is released when the
-  room verifies and is never posted or rerouted to the owner DM before that,
-  with no age limit. Nothing else is ever held by this check: an untagged
+  room verifies. After 10 minutes of refusals in a row it goes to the owner's DM
+  instead, under one line saying why: the bridge claims the file and rewrites it to
+  the `[dm-only]` shape, so from then on it names no room and is sent once, to the DM.
+  The time counts while the bridge runs and the machine is awake; a restart starts it
+  again. It stays held, for its room, while there is no usable owner DM, when the
+  result guard withholds its body from that room, or when an earlier send to the room
+  may have gone through (the last two are logged once). Nothing else is ever held by this check: an untagged
   `proactive-result-*.txt` (whatever its body opens with), a tagged file with
   no room line or a skip marker, and any other `proactive-*.txt` follow the
   ordinary claim rules. Verdicts are cached 60 s per room on both sides;
