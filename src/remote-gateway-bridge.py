@@ -195,13 +195,15 @@ def _sutando_quota_state_reader():
             return None
         import core_recovery_state
         import quota_status
+        reading = skill_config.enabled("QUOTA_ACCOUNT_READING_PUBLISH", _QUOTA_TRACKER_MANIFEST)
         if not _OWN_DIRS:
-            return lambda: quota_status.unknown(WS, runtime=core_recovery_state.recorded_runtime(WS))
+            return lambda: quota_status.unknown(WS, runtime=core_recovery_state.recorded_runtime(WS), reading=reading)
         import connections
         worker = connections.lane_worker((os.environ.get("GATEWAY_INSTANCE") or "").strip(), WS)
         if not worker:
             return None
-        return lambda: quota_status.unknown(WS, worker=worker, own_folder=_sutando_worker_has_own_folder)
+        return lambda: quota_status.unknown(WS, worker=worker, own_folder=_sutando_worker_has_own_folder,
+                                            reading=reading)
     except Exception:  # noqa: BLE001 -- the block's own reader already logged a broken module
         return None
 

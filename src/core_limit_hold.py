@@ -2025,6 +2025,24 @@ def between_accounts(workspace: Path, seat: Optional[str] = None) -> Optional[bo
         return None
 
 
+def folder_change(workspace: Path, seat: Optional[str] = None) -> Optional[dict]:
+    """{"account", "gen", "since"} of the folder's present sign-in when the core (or worker `seat`) is
+    not confirmed on it yet (between_accounts); None otherwise and for anything unread. Read only,
+    digests only: a display may name the account's reading from it, nothing may decide with it."""
+    try:
+        record = _launch_record(workspace, seat)
+        _, now_on, state = _signin_use(workspace, seat)
+        if state not in (PENDING, LIKELY) or not now_on:
+            return None
+        switch = _switch_seen(workspace, _record_folder(record, seat)) or {}
+        since, gen = _number(switch.get("since")), switch.get("gen")
+        if switch.get("account") != now_on or since is None or not isinstance(gen, int):
+            return None  # the change on record is not for the account the folder reads as now
+        return {"account": now_on, "gen": gen, "since": since}
+    except Exception:  # noqa: BLE001 - unread is no reading
+        return None
+
+
 def windows_apart(one, other, now: float) -> bool:
     """Whether two {window: resets_at} readings show a still-open window ending over RESET_SLACK_S
     apart: they are two accounts' readings. False when they share no open window."""

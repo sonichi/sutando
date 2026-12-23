@@ -1,0 +1,269 @@
+#!/usr/bin/env python3
+"""While it is not known which account a session is on, the quota state carries the current reading of
+the account its folder is signed in to, marked as the account's: from that account's own record entry,
+read after the folder's sign-in changed to it, fresh, with no limit state, name or digest. Nothing
+that holds, resumes or switches work reads it, and the block is still not served.
+
+Run: python3 tests/quota-account-reading.test.py
+"""
+from __future__ import annotations
+
+from _helpers.hermetic_env import isolate_os_environ
+
+isolate_os_environ()
+
+import importlib.util
+import json
+import os
+import sys
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+HERE = Path(__file__).resolve().parent
+spec = importlib.util.spec_from_file_location("served_base", HERE / "quota-state-unconfirmed.test.py")
+base = importlib.util.module_from_spec(spec)
+sys.modules["served_base"] = base
+spec.loader.exec_module(base)
+ca, clh, qr, qs, rgb = base.ca, base.clh, base.qr, base.qs, base.rgb
+SECOND_DIGEST = ca.account_digest(base.SECOND)
+
+
+class Reading(base.Served):
+    def record(self):
+        return json.loads((self.ws / "state" / "quota-state.json").read_text())
+
+    def edit_second(self, **fields):
+        data = self.record()
+        data["accounts"][SECOND_DIGEST].update(fields)
+        (self.ws / "state" / "quota-state.json").write_text(json.dumps(data))
+
+    def reading(self, at=None):
+        got = qs.unknown(self.ws, now=self.clock + 1 if at is None else at, reading=True)
+        return None if got is None else got.get("account_reading")
+
+    def test_a_genuine_fresh_read_is_shown_as_the_accounts_own(self):
+        self.between()
+        got = qs.unknown(self.ws, now=self.clock + 1, reading=True)
+        self.assertEqual({k: got[k] for k in ("v", "state", "reason")}, base.STATE)
+        reading = got["account_reading"]
+        self.assertEqual(reading["scope"], "account")
+        self.assertEqual(reading["seven_day"], {"used_pct": 43.0, "resets_at": base.RESETS["second"][1]})
+        self.assertEqual(reading["five_hour"], {"used_pct": 5.0, "resets_at": base.RESETS["second"][0]})
+        self.assertIsInstance(reading["checked_at"], int)
+        self.assertEqual(set(got), {"v", "state", "reason", "account_reading"})
+        self.assertEqual(set(reading), {"scope", "checked_at", "five_hour", "seven_day"})
+
+    def test_with_the_switch_off_the_sent_object_is_exactly_the_three_keys(self):
+        self.between()
+        self.assertEqual(qs.unknown(self.ws, now=self.clock + 1), base.STATE)
+        self.assertEqual(set(qs.unknown(self.ws, now=self.clock + 1)), {"v", "state", "reason"})
+        self.assertIsNotNone(qs.account_reading(self.ws, now=self.clock + 1), "there is a reading; it is just not sent")
+        manifest = json.loads((HERE.parent / "skills" / "quota-tracker" / "manifest.json").read_text())
+        self.assertEqual(manifest["config"]["QUOTA_ACCOUNT_READING_PUBLISH"], "false")
+
+    def test_it_carries_no_limit_state_no_name_and_no_digest(self):
+        self.between()
+        sent = json.dumps(qs.unknown(self.ws, now=self.clock + 1, reading=True))
+        for held in ("limit_state", "resumes_at", "weekly_scoped", base.EMAIL, "Org", SECOND_DIGEST[:6],
+                     ca.account_digest(base.FIRST)[:6], "99", "72"):
+            self.assertNotIn(held, sent)
+
+    def test_the_block_is_still_not_served_and_the_session_is_still_unconfirmed(self):
+        self.between()
+        self.assertIsNone(qs.read(self.ws, now=self.clock, scoped=True))
+        self.assertTrue(clh.between_accounts(self.ws))
+        self.assertIsNotNone(self.reading())
+        self.assertTrue(clh.between_accounts(self.ws), "showing it confirms nothing")
+
+    def test_equal_percentages_on_both_accounts_show_the_folders_accounts_own_numbers(self):
+        with mock.patch.dict(base.USED, {"first": (5, 43)}):
+            self.between()
+            got = self.reading()
+            self.assertEqual(got["seven_day"], {"used_pct": 43.0, "resets_at": base.RESETS["second"][1]})
+            self.assertNotEqual(got["seven_day"]["resets_at"], base.RESETS["first"][1])
+
+    def test_equal_reset_times_show_the_folders_accounts_own_percentages(self):
+        with mock.patch.dict(base.RESETS, {"first": base.RESETS["second"]}):
+            self.between()
+            got = self.reading()
+            self.assertEqual((got["five_hour"]["used_pct"], got["seven_day"]["used_pct"]), (5.0, 43.0))
+
+    def test_the_other_accounts_late_result_is_never_shown(self):
+        self.between()
+        self.clock += 30
+        self.assertFalse(self.line("first"), "its own late reading is withheld while unconfirmed")
+        got = self.reading()
+        self.assertEqual(got["seven_day"]["used_pct"], 43.0)
+        self.assertNotEqual(got["seven_day"]["used_pct"], base.USED["first"][1])
+
+    def test_a_top_level_record_of_the_other_account_is_not_the_folders_reading(self):
+        self.between()
+        data = self.record()
+        data.update(account=__import__("quota_availability").account_label(ca.account_digest(base.FIRST)), utilization_7d=0.99,
+                    last_checked=time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(self.clock + 5)))
+        (self.ws / "state" / "quota-state.json").write_text(json.dumps(data))
+        self.assertEqual(self.reading()["seven_day"]["used_pct"], 43.0)
+
+    def test_a_folder_the_record_does_not_yet_show_changed_gives_no_reading(self):
+        self.between()
+        self.sign_in(self.folder, base.FIRST)
+        self.assertNotIn("account_reading", qs.unknown(self.ws, now=self.clock + 1, reading=True) or {})
+
+    def test_a_stale_read_is_not_shown(self):
+        self.between()
+        self.assertIsNotNone(self.reading(self.clock + 1))
+        self.assertIsNone(self.reading(self.clock + qs.ACCOUNT_READING_MAX_AGE_S + 60))
+
+    def test_the_other_accounts_entry_is_never_used_however_fresh(self):
+        self.between()
+        data = self.record()
+        first = ca.account_digest(base.FIRST)
+        data["accounts"][first] = {**data["accounts"].get(first, data["accounts"][SECOND_DIGEST]),
+                                   "last_checked": time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(self.clock + 5)),
+                                   "utilization_7d": 0.99}
+        (self.ws / "state" / "quota-state.json").write_text(json.dumps(data))
+        self.assertEqual(self.reading()["seven_day"]["used_pct"], 43.0)
+
+    def test_a_window_that_has_reset_is_left_out_and_none_left_is_no_reading(self):
+        self.between()
+        got = qs.account_reading(self.ws, now=self.clock + 1)
+        self.assertIn("five_hour", got)
+        data = self.record()
+        entry = data["accounts"][SECOND_DIGEST]
+        entry["headers"] = {k: v for k, v in entry.get("headers", {}).items() if "7d" not in k and "5h" not in k}
+        for key in [k for k in entry if k.startswith(("utilization_", "resets_at_"))]:
+            entry.pop(key)
+        (self.ws / "state" / "quota-state.json").write_text(json.dumps(data))
+        self.assertIsNone(qs.account_reading(self.ws, now=self.clock + 1))
+
+    def test_after_a_switch_back_and_forth_it_is_the_present_accounts_own_entry(self):
+        self.between()
+        self.assertIsNotNone(self.reading())
+        self.clock += 60
+        self.sign_in(self.folder, base.FIRST)
+        self.line("first")
+        got = qs.unknown(self.ws, now=self.clock + 1, reading=True) or {}
+        self.assertNotEqual((got.get("account_reading") or {}).get("seven_day", {}).get("used_pct"), 43.0,
+                            "back on the first account: never the second's numbers")
+        self.clock += 60
+        self.sign_in(self.folder, base.SECOND)
+        self.line("first")
+        got = qs.unknown(self.ws, now=self.clock + 1, reading=True)
+        self.assertEqual(got["account_reading"]["seven_day"]["used_pct"], 43.0, "the account's own entry, still current")
+
+    def test_the_folder_change_is_only_given_while_unconfirmed_and_whole(self):
+        self.assertIsNone(clh.folder_change(self.ws), "nothing changed")
+        self.between()
+        change = clh.folder_change(self.ws)
+        self.assertEqual((change["account"], isinstance(change["gen"], int)), (SECOND_DIGEST, True))
+        with mock.patch.object(clh, "_switch_seen", return_value={"account": SECOND_DIGEST}):
+            self.assertIsNone(clh.folder_change(self.ws), "an entry that is not whole is no change")
+        with mock.patch.object(clh, "_signin_use", side_effect=clh.Unread("x")):
+            self.assertIsNone(clh.folder_change(self.ws))
+        with mock.patch.object(clh, "_signin_use", return_value=("a", None, clh.PENDING)):
+            self.assertIsNone(clh.folder_change(self.ws), "no account read from the folder")
+
+    def test_the_account_a_folder_changed_to_with_no_entry_shows_nothing(self):
+        self.sign_in(self.folder, {**base.SECOND, "organizationUuid": "cccccccc-0000-0000-0000-000000000003"})
+        self.line("first")
+        got = qs.unknown(self.ws, now=self.clock + 1, reading=True)
+        self.assertTrue(got is None or "account_reading" not in got)
+
+    def test_a_worker_on_the_cores_folder_gets_the_cores_reading_and_a_codex_one_none(self):
+        self.between()
+        self.worker(self.folder)
+        self.assertEqual(qs.unknown(self.ws, worker="w1", now=self.clock + 1, reading=True)["account_reading"]["seven_day"]["used_pct"], 43.0)
+        self.worker(self.folder, runtime="codex")
+        self.assertIsNone(qs.unknown(self.ws, worker="w1", now=self.clock + 1, reading=True))
+
+    def test_an_unreadable_record_shows_no_reading(self):
+        self.between()
+        (self.ws / "state" / "quota-state.json").write_text("{")
+        self.assertIsNone(self.reading())
+        with mock.patch.object(clh, "folder_change", side_effect=OSError):
+            self.assertIsNone(qs.account_reading(self.ws, now=self.clock))
+
+    def test_no_reader_in_the_repo_uses_it_to_hold_resume_or_switch(self):
+        repo = HERE.parent
+        users = []
+        for root in ("src", "skills", "packages"):
+            for path in (repo / root).rglob("*.py"):
+                if "test" in path.name or "__pycache__" in path.parts:
+                    continue
+                if "account_reading" in path.read_text(errors="replace"):
+                    users.append(str(path.relative_to(repo)))
+        self.assertEqual(sorted(users), ["packages/ag2-sparrow/ag2_sparrow/remote_gateway_bridge.py", "src/quota_status.py"])
+
+
+class Switch(unittest.TestCase):
+    def test_the_adapter_sends_the_reading_only_with_its_switch(self):
+        src = (HERE.parent / "src" / "remote-gateway-bridge.py").read_text()
+        self.assertIn('skill_config.enabled("QUOTA_ACCOUNT_READING_PUBLISH", _QUOTA_TRACKER_MANIFEST)', src)
+        self.assertEqual(src.count("reading=reading"), 2, "the core's lane and a worker's lane")
+
+    def test_the_function_itself_defaults_to_no_reading(self):
+        import inspect
+        self.assertIs(inspect.signature(qs.unknown).parameters["reading"].default, False)
+
+
+class Contract(unittest.TestCase):
+    def test_the_example_is_what_the_bridge_sends_and_a_reading_there_is_what_the_reader_makes(self):
+        example = json.loads((HERE.parent / "contracts" / "quota_state.v1" / "heartbeat-unconfirmed-with-reading.json").read_text())
+        state = example["health"]["quota_state"]
+        with mock.patch.object(rgb, "_QUOTA_STATE_READER", lambda: state), mock.patch.object(rgb, "_quota_reading_refused_until", 0.0), \
+                mock.patch.object(rgb, "_quota_state_refused_until", 0.0):
+            self.assertEqual(rgb._quota_state(), state)
+        self.assertEqual(set(state["account_reading"]), {"scope", "checked_at", "five_hour", "seven_day"})
+
+
+class Bridge(unittest.TestCase):
+    READING = {"scope": "account", "checked_at": 1_795_176_000,
+               "seven_day": {"used_pct": 43.0, "resets_at": 1_795_400_000}}
+
+    def served(self, got):
+        with mock.patch.object(rgb, "_QUOTA_STATE_READER", lambda: got), \
+                mock.patch.object(rgb, "_quota_state_refused_until", 0.0), \
+                mock.patch.object(rgb, "_quota_reading_refused_until", 0.0):
+            return rgb._quota_state()
+
+    def test_a_reading_in_the_contract_shape_is_sent_with_the_state(self):
+        got = self.served({**base.STATE, "account_reading": self.READING})
+        self.assertEqual(got["account_reading"], self.READING)
+        self.assertEqual({k: got[k] for k in ("v", "state", "reason")}, base.STATE)
+
+    def test_a_reading_that_is_not_in_that_shape_is_dropped_and_the_state_goes_alone(self):
+        for bad in ({**self.READING, "scope": "session"}, {**self.READING, "seven_day": {"used_pct": 143, "resets_at": 1}},
+                    {**self.READING, "seven_day": {"used_pct": "43", "resets_at": 1}}, {"scope": "account", "checked_at": 1},
+                    "x", {**self.READING, "limit_state": "rejected"}):
+            with self.subTest(bad=bad):
+                got = self.served({**base.STATE, "account_reading": bad})
+                if isinstance(bad, dict) and bad.get("limit_state"):
+                    self.assertNotIn("limit_state", json.dumps(got))
+                else:
+                    self.assertEqual(got, base.STATE)
+
+    def test_a_broker_that_refuses_the_reading_gets_the_state_without_it_and_the_reading_is_held_back(self):
+        sent = []
+
+        def fake_req(method, path, payload, timeout=10):
+            sent.append(json.loads(json.dumps(payload)))
+            if "account_reading" in payload["health"]["quota_state"]:
+                raise rgb.urllib.error.HTTPError("u", 422, "bad", {}, __import__("io").BytesIO())
+            return {"ok": True}
+        payload = {"capabilities": ["quota_state.v1"],
+                   "health": {"quota_state": {**base.STATE, "account_reading": self.READING}}}
+        with mock.patch.object(rgb, "_req", fake_req), mock.patch.object(rgb, "_quota_reading_refused_until", 0.0), \
+                mock.patch.object(rgb, "_quota_state_refused_until", 0.0):
+            reply, final = rgb._send_heartbeat(payload, None)
+            self.assertEqual(final["health"]["quota_state"], base.STATE)
+            self.assertEqual(len(sent), 2)
+            self.assertGreater(rgb._quota_reading_refused_until, time.time())
+            self.assertEqual(rgb._quota_state_refused_until, 0.0, "the state itself is still sent")
+            with mock.patch.object(rgb, "_QUOTA_STATE_READER", lambda: {**base.STATE, "account_reading": self.READING}):
+                self.assertEqual(rgb._quota_state(), base.STATE)
+
+
+if __name__ == "__main__":
+    unittest.main()

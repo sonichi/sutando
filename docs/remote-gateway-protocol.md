@@ -550,13 +550,23 @@ report (`{"model", "used_pct", "resets_at"}`, most used first; absent when none 
 `health.quota_state` (`quota_state.v1`) says why a lane sends no `health.quota`, when that is known,
 and is only ever sent in its place, never beside it: `{"v": 1, "state": "unconfirmed", "reason":
 "account_changed"}` while the agent's Claude folder is signed in to another account than the one its
-session is known to make requests on. It carries no number and no account. A client that does not
-know it shows what it shows for a missing block; one that does may say "Usage isn't known for this
-account yet. It updates once the account is confirmed for this agent." (a later reading or a restart
-can confirm it; neither is promised by this object). New states or reasons are added as new values; a client ignores one it does not
+session is known to make requests on. It carries no account name. It may also carry `account_reading`,
+the current reading of the account the folder is signed in to, which is that account's and not this
+session's: `{"scope": "account", "checked_at": <epoch>, "five_hour"?: {"used_pct", "resets_at"},
+"seven_day"?: {"used_pct", "resets_at"}}`, at least one window, from that account's own quota record
+entry, read within the last 10 minutes, its windows not yet reset. It has no limit state and no resume
+time, and is never a reason to hold, resume or switch anything. A client that does not know it shows
+what it shows for a missing block; one that does may show the numbers as the account's and say "Usage
+isn't known for this agent's session yet" (a later reading or a restart can confirm it; neither is
+promised by this object). The field is sent only with `QUOTA_ACCOUNT_READING_PUBLISH` (quota-tracker config, default `false`),
+to be turned on once the broker accepts it: a broker that checks `quota_state` strictly drops the
+whole state on an extra key while still answering 200, and no refusal then tells the sender. A broker
+that refuses the field with 400 or 422 gets the same state without it, and beats without the field for
+the next hour. New states or reasons are added as new values; a client ignores one it does not
 know. A broker that answers `400` or `422` gets the same beat at once without it, before any other
-part is dropped, and beats without it for the next hour. Example:
-`contracts/quota_state.v1/heartbeat-unconfirmed.json`.
+part is dropped, and beats without it for the next hour. Examples:
+`contracts/quota_state.v1/heartbeat-unconfirmed.json`,
+`contracts/quota_state.v1/heartbeat-unconfirmed-with-reading.json`.
 
 ### Task lifecycle *(opt-in: `REMOTE_TASK_LIFECYCLE_V2=1`)*
 

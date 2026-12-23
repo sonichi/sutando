@@ -5242,6 +5242,32 @@ _QUOTA_STATE_READER = globals().get("_SUTANDO_QUOTA_STATE_READER")
 QUOTA_STATE_CAPABILITY = "quota_state.v1"
 QUOTA_STATES = {"unconfirmed": ("account_changed",)}
 _quota_state_refused_until = 0.0
+# The account's own reading a quota state may carry (never a limit state); a broker that refuses it gets none.
+QUOTA_ACCOUNT_READING_KEY = "account_reading"
+_QUOTA_READING_WINDOWS = ("five_hour", "seven_day")
+_quota_reading_refused_until = 0.0
+
+
+def _quota_num(value) -> "float | None":
+    ok = isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    return float(value) if ok else None
+
+
+def _quota_account_reading(got) -> "dict | None":
+    """The account reading in exactly its contract shape, else None (it is dropped, not repaired)."""
+    if not isinstance(got, dict) or got.get("scope") != "account" or _quota_num(got.get("checked_at")) is None:
+        return None
+    out = {"scope": "account", "checked_at": int(got["checked_at"])}
+    for name in _QUOTA_READING_WINDOWS:
+        win = got.get(name)
+        if win is None:
+            continue
+        used = _quota_num(win.get("used_pct")) if isinstance(win, dict) else None
+        reset = _quota_num(win.get("resets_at")) if isinstance(win, dict) else None
+        if used is None or reset is None or not 0 <= used <= 100:
+            return None
+        out[name] = {"used_pct": used, "resets_at": int(reset)}
+    return out if len(out) > 2 else None
 
 
 def _quota_state() -> "dict | None":
@@ -5252,7 +5278,12 @@ def _quota_state() -> "dict | None":
         got = _QUOTA_STATE_READER()
         state, reason = got.get("state"), got.get("reason")
         if got.get("v") == 1 and isinstance(state, str) and reason in QUOTA_STATES.get(state, ()):
-            return {"v": 1, "state": state, "reason": reason}
+            out = {"v": 1, "state": state, "reason": reason}
+            reading = None if time.time() < _quota_reading_refused_until \
+                else _quota_account_reading(got.get(QUOTA_ACCOUNT_READING_KEY))
+            if reading is not None:
+                out[QUOTA_ACCOUNT_READING_KEY] = reading
+            return out
     except Exception:  # noqa: BLE001 -- advisory; the beat goes out without it
         pass
     return None
@@ -5286,7 +5317,7 @@ def _send_heartbeat(payload: dict, base: "dict | None") -> tuple:
     """POST the beat; a 400/422 drops the quota state first, then the quota block's scoped lanes,
     then the profile, then the recovery and quota blocks."""
     global _core_recovery_refused_until, _runtime_profile_refused_until, _quota_status_refused_until
-    global _quota_scoped_refused_until, _quota_state_refused_until
+    global _quota_scoped_refused_until, _quota_state_refused_until, _quota_reading_refused_until
     while True:
         try:
             return _req("POST", "/v1/heartbeat", payload, timeout=10), payload
@@ -5295,7 +5326,14 @@ def _send_heartbeat(payload: dict, base: "dict | None") -> tuple:
             if e.code not in (400, 422):
                 raise
             quota = (payload.get("health") or {}).get("quota")
-            if "quota_state" in (payload.get("health") or {}):
+            held_state = (payload.get("health") or {}).get("quota_state")
+            if isinstance(held_state, dict) and QUOTA_ACCOUNT_READING_KEY in held_state:
+                _quota_reading_refused_until = time.time() + CORE_RECOVERY_REFUSED_BACKOFF_S
+                _log(f"heartbeat refused with the quota state's {QUOTA_ACCOUNT_READING_KEY}: HTTP {e.code}"
+                     " — sending the state without it")
+                payload = {**payload, "health": {**payload["health"], "quota_state": {
+                    k: v for k, v in held_state.items() if k != QUOTA_ACCOUNT_READING_KEY}}}
+            elif "quota_state" in (payload.get("health") or {}):
                 _quota_state_refused_until = time.time() + CORE_RECOVERY_REFUSED_BACKOFF_S
                 _log(f"heartbeat refused with {QUOTA_STATE_CAPABILITY}: HTTP {e.code} — sending without it")
                 payload = {**payload, "health": {k: v for k, v in payload["health"].items() if k != "quota_state"},
