@@ -122,13 +122,8 @@ class Client:
         return env["result"]
 
 
-def for_env_file(env_path: str, environ=None, timeout: float = TIMEOUT_S) -> "Optional[Client]":
-    """A client for the relay token in the agent's private env file, else the one in `environ`."""
-    from .bounded_file_read import read_private
-    from .gateway_credential_sources import plain_token
-    text, _why = read_private(env_path)
-    for source in (text or "", f"REMOTE_TASK_TOKEN={(environ or {}).get('REMOTE_TASK_TOKEN') or ''}"):
-        _key, url, secret = plain_token(source)
-        if url and secret:
-            return Client(url, secret.strip(), timeout)
-    return None
+def for_environ(env, timeout: float = TIMEOUT_S) -> "Optional[Client]":
+    """A client for the relay credential a Sparrow given `env` would use; None when there is none."""
+    from .gateway_credential_io import relay_credential
+    url, secret = relay_credential(env)
+    return Client(url, secret, timeout) if url and secret else None

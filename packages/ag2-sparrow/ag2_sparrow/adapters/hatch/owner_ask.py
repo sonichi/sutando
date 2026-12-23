@@ -43,9 +43,9 @@ class NotAsked(Exception):
 
 
 def client(cfg: dict) -> agent_actions.Client:
-    got = agent_actions.for_env_file(str(_cli.device_env_path()), os.environ)
+    got = agent_actions.for_environ(dict(os.environ, AG2_DEVICE_ENV=str(_cli.device_env_path())))
     if got is None:
-        raise NotAsked("I'm not signed in to S.space", "no relay token to call S.space with")
+        raise NotAsked("I'm not signed in here", "no relay token to call the server with")
     return got
 
 
@@ -60,8 +60,6 @@ def prompt_for(fields: dict, proposal: str) -> str:
     where = "a DM" if fields.get("channel_kind") == "dm" else (fields.get("room_name") or "a room")
     lines = [proposal.strip() or NO_PROPOSAL, "",
              f"Asked by {_plain(who, 100)} in {_plain(where, 100)}: “{_plain(fields.get('snippet') or '', MESSAGE_MAX)}”"]
-    if fields.get("room_id") and fields.get("event_id"):
-        lines.append(f"https://matrix.to/#/{fields['room_id']}/{fields['event_id']}")
     return "\n".join(lines)
 
 
@@ -71,7 +69,7 @@ def _owner(call: agent_actions.Client, cfg: dict) -> str:
                            for k in ("actor", "runtime", "delegation"))
     want = (cfg.get("AGENT_MXID") or "").strip().lower()
     if want and str(actor.get("id") or "").lower() != want:
-        raise NotAsked("I'm signed in to S.space as another agent", "the relay token is another agent's")
+        raise NotAsked("I'm signed in here as another agent", "the relay token is another agent's")
     owner = str(via.get("delegated_by") or runtime.get("owner_id") or "")
     if not valid_mxid(owner):
         raise NotAsked("I can't tell who my owner is", "ag2.whoami names no owner")
@@ -146,7 +144,7 @@ def ensure(cfg: dict, result_dir: Path, tid: str, fields: dict, dm: str, proposa
         if e.transient:
             raise  # whether it was sent is unknown: the record stays, and a repeat asks the same
         task_hold.drop_ask(result_dir, tid)
-        raise NotAsked("S.space didn't take the question", str(e)) from None
+        raise NotAsked("the question wasn't accepted", str(e)) from None
     record = {**record, "state": "open" if question_id else "unknown", "question_id": question_id or ""}
     task_hold.write_ask(result_dir, tid, record)
     return record if question_id else _tell_owner(call, result_dir, tid, record)

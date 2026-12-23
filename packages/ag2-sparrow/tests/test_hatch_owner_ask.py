@@ -17,8 +17,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.append(str(Path(__file__).resolve().parents[3] / "tests"))
+from _helpers.hermetic_env import isolate_os_environ  # noqa: E402
 
+isolate_os_environ()
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from ag2_sparrow import agent_actions, task_hold  # noqa: E402
 from ag2_sparrow.adapters.hatch import cli, keepalive, owner_ask, runtime_text, task_fields  # noqa: E402
 
@@ -167,7 +170,6 @@ class Asking(Base):
         self.assertEqual([o["id"] for o in args["options"]], ["approve", "decline"])
         self.assertTrue(args["prompt"].startswith(PROPOSAL), args["prompt"])
         self.assertIn("Asked by Dot in Design: “Post our launch date", args["prompt"])
-        self.assertIn(f"https://matrix.to/#/{ROOM}/$ask", args["prompt"])
         self.assertNotIn("task_id", call)
         self.assertEqual(task_hold.read(self.results, TID)["reason"], task_hold.OWNER_GO)
         line = next(self.results.glob("proactive-about-*")).read_text()
@@ -213,8 +215,8 @@ class Asking(Base):
                 self.space, name, a)
         cases = ((no_dm, "I have no direct chat with them"),
                  (lambda: setattr(self.space, "owner", ""), "I can't tell who my owner is"),
-                 (lambda: setattr(self.space, "actor", ASKER), "signed in to S.space as another agent"),
-                 (refused, "S.space didn't take the question"))
+                 (lambda: setattr(self.space, "actor", ASKER), "signed in here as another agent"),
+                 (refused, "the question wasn't accepted"))
         for n, (arrange, why) in enumerate(cases):
             with self.subTest(why):
                 self.dm, self.space.owner, self.space.actor = DM, OWNER, AGENT
@@ -231,7 +233,7 @@ class Asking(Base):
         with mock.patch.object(cli, "device_env_path", lambda: self.state / "absent"), mock.patch.dict(os.environ):
             os.environ.pop("REMOTE_TASK_TOKEN", None)
             self.assertEqual(self.hold()[0], cli.REPLY_NOT_POSTED)
-        self.assertIn("I'm not signed in to S.space", self.said())
+        self.assertIn("I'm not signed in here", self.said())
 
     def bound_to(self, prompt, room=DM):
         """A card someone else sent under this item's operation id."""
