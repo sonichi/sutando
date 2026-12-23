@@ -757,7 +757,9 @@ Every owner-private send passes one guard right before it leaves: the owner is
 read from the registry and the room's members are read again, and the send goes
 only when one complete, well-formed read lists exactly the agent and its owner.
 Anyone else, a missing member, a malformed row or a failed read holds it. A
-configured owner is not an answer at the send. The agent and owner a message was
+configured owner is not an answer at the send. A send is also held when the
+registry, read for it, names a different owner DM than its room; a registry
+that names none decides nothing. The agent and owner a message was
 first queued for are stored with its outbox item and kept through a room
 upgrade and recovery; if either differs at the send (another connection, or a
 relink to another owner) it is held, never sent to the new owner. A card, its

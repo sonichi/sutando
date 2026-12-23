@@ -524,6 +524,17 @@ class OwnerDmCheckedAtSend(unittest.TestCase):
         self.assertEqual(self.calls, [], "the registry names another owner than the room's members: held")
         self.assertTrue(self.manager.needs_projection(req.id))
 
+    def test_a_card_is_held_when_the_registry_names_another_owner_dm_than_the_one_still_read(self):
+        req = self._requirement()
+        inner, agent, owner = B._req, B._reenroll_identity(), B._hitl_owner()
+        B._req = lambda method, path, payload=None, timeout=None: (
+            {"agents": [{"id": agent, "owner": owner, "owner_dm_room": "!moved:example.invalid"}]}
+            if method == "GET" and path == "/v1/agents" else inner(method, path, payload, timeout))
+        self.assertEqual(B._project_hitl(log=lambda *a: None), 0)
+        self.assertEqual(self.calls, [], "the older room still holds exactly the two, but is no longer the owner DM named")
+        self.assertTrue(self.manager.needs_projection(req.id))
+        self.assertEqual(B._ROUTING["next"], 0.0, "the routing refresh is made due")
+
     def test_a_held_card_waits_between_checks(self):
         req = self._requirement()
         wire = {"room_id": "!room:example.invalid", "extra_content": {hs.WIRE_FIELD: {"id": req.id}}}

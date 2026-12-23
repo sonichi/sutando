@@ -395,6 +395,43 @@ def main() -> int:
     check("proactive-plain-2.txt" in holds and "owner" in holds["proactive-plain-2.txt"]["reason"],
           f"h) and the hold is recorded with its reason for the health surface: {holds}")
 
+    print("j) a registry that names another owner DM, read for the send, holds it")
+    gw = Gateway(); ws, mod = connection(gw, AGENT_A)
+    plain = ws / "results" / "proactive-plain-4.txt"
+    plain.write_text("[dm-only]\nfor the owner\n", encoding="utf-8")
+    gw.rows[AGENT_A]["owner_dm_room"] = DM_A2
+    gw.members[DM_A2] = [AGENT_A, OWNER_A]
+    check(mod._ROUTING["owner_dm"] == DM_A and mod._ROUTING["next"] > time.time(),
+          "j) premise: the connection still reads the older room, exactly the agent and its owner, as its owner DM")
+    mod._post_proactive()
+    check(gw.posts == [] and plain.exists(),
+          f"j) the registry now names another owner DM: nothing goes to the older room: {gw.rooms()}")
+    if hasattr(mod, "_hold_backoff_reset"):
+        mod._hold_backoff_reset()
+    mod._post_proactive(); mod._post_proactive()
+    check(gw.posts == [], f"j) and it is not re-routed to the room the registry names: {gw.rooms()}")
+
+    gw = Gateway(); ws, mod = connection(gw, AGENT_A)
+    (ws / "results" / "proactive-plain-5.txt").write_text("[dm-only]\nfor the owner\n", encoding="utf-8")
+    del gw.rows[AGENT_A]["owner_dm_room"]
+    mod._post_proactive()
+    check(gw.rooms() == [DM_A], f"j) a registry row with no owner DM field decides nothing: sent as before ({gw.rooms()})")
+
+    gw = Gateway(); ws, mod = connection(gw, AGENT_A)
+    (ws / "results" / "proactive-plain-6.txt").write_text("[dm-only]\nfor the owner\n", encoding="utf-8")
+    real_registry, calls = mod._registry_owner, []
+
+    def fails_for_the_extra_read(timeout=None):
+        calls.append(timeout)
+        if len(calls) == 2:  # the binding's read, then this one, then the guard's own
+            raise OSError("registry unreachable")
+        return real_registry(timeout)
+    mod._registry_owner = fails_for_the_extra_read
+    mod._post_proactive()
+    mod._registry_owner = real_registry
+    check(gw.rooms() == [DM_A] and len(calls) >= 3,
+          f"j) the extra read failing holds nothing: the guard's own read decides, and it is sent ({len(calls)} reads)")
+
     print("i) a held message is not asked about again without a pause")
     gw = Gateway(); ws, mod = connection(gw, AGENT_A)
     clock = [1000.0]
@@ -407,8 +444,8 @@ def main() -> int:
         clock[0] += 0.1
         mod._post_proactive()
     in_20s = (gw.reads.count("/v1/agents"), gw.reads.count("members"))
-    check(gw.posts == [] and plain.exists() and max(in_20s) <= 2,
-          f"i) one held message costs at most 2 registry and 2 members reads in 20 s of passes: {in_20s}")
+    check(gw.posts == [] and plain.exists() and in_20s[0] <= 3 and in_20s[1] <= 2,
+          f"i) one held message costs at most 3 registry and 2 members reads in 20 s of passes: {in_20s}")
     gw.reads.clear()
     for _ in range(36000):  # an hour of passes
         clock[0] += 0.1

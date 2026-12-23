@@ -2336,7 +2336,7 @@ def _hitl_send_hold(payload: dict) -> "str | None":
     room = payload.get("room_id")
     if not room or room != _ROUTING["owner_dm"]:
         return f"a card for {room}, which is not this connection's current owner DM; held, not posted"
-    return _owner_dm_send_hold(room)
+    return _owner_private_send_hold(room)
 
 
 def _hitl_sender():
@@ -9895,6 +9895,21 @@ def _owner_dm_send_hold(room, bound=None) -> "str | None":
     return f"owner DM {room}: its members could not be read as exactly the agent and its owner; held, not posted"
 
 
+def _owner_private_send_hold(room, bound=None) -> "str | None":
+    """Why an owner-private send must wait, or None: held when the registry, read for this send,
+    names a different owner DM than this room; otherwise whatever _owner_dm_send_hold says. A
+    registry that names no owner DM, or cannot be read here, decides nothing. Never re-routes."""
+    if isinstance(bound, dict) or (room and room == _ROUTING["owner_dm"]):
+        try:
+            named = _registry_owner(OWNER_DM_SEND_CHECK_TIMEOUT_S)[1]
+        except Exception:  # noqa: BLE001 - this read holds nothing; the guard below makes its own
+            named = ""
+        if named and named != room:
+            _ROUTING["next"] = 0.0  # the refresh is due: it reads the owner DM the registry names now
+            return f"the registry names another owner DM than {room} for this connection; held, not posted"
+    return _owner_dm_send_hold(room, bound)
+
+
 def _proactive_dispatch_veto(item_id: str, payload: bytes) -> "str | None":
     """Asked by the outbox right before the send: a message about a task that has been
     answered, has ended, waits on the owner or is being cancelled is withdrawn; a message to
@@ -9904,8 +9919,12 @@ def _proactive_dispatch_veto(item_id: str, payload: bytes) -> "str | None":
         tid = env.get("task_id")
     except (UnicodeDecodeError, ValueError, AttributeError):
         return None
-    hold = (_owner_dm_send_hold(env.get("room_id"), env.get(_OWNER_PRIVATE_KEY))
-            if isinstance(env, dict) else None)
+    hold = None
+    if isinstance(env, dict):
+        # A person's release of a stored room is sent there past the guard alone, as before.
+        released = released_by_operator(read_item(_proactive_outbox_root(), item_id) or {})
+        guard = _owner_dm_send_hold if released else _owner_private_send_hold
+        hold = guard(env.get("room_id"), env.get(_OWNER_PRIVATE_KEY))
     if hold is not None:
         # Told to the drain apart from any other deferral: only this one waits between checks.
         _PROACTIVE_SEND.__dict__.setdefault("seen", {})["owner_private_hold"] = hold
