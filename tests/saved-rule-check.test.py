@@ -211,6 +211,68 @@ class SavedRuleCheck(unittest.TestCase):
         self.assert_verdict(same, 0, "loaded-every-session", "configured to load every session; actual load unverified")
         self.assertNotIn("note:", same[3])
 
+    # ── a worktree or subfolder shares the repository's one memory folder ──
+    def git(self, *argv, cwd):
+        run = subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *argv],
+                             cwd=str(cwd), capture_output=True, text=True, timeout=60,
+                             env=hermetic_env(home=self.root / "home"))
+        self.assertEqual(run.returncode, 0, run.stderr)
+
+    def test_a_worktree_session_loads_the_main_checkouts_memory_folder(self):
+        main, tree = self.root / "main-checkout", self.root / "linked-worktree"
+        main.mkdir()
+        self.git("init", "-q", cwd=main)
+        self.git("commit", "-q", "--allow-empty", "-m", "first", cwd=main)
+        self.git("worktree", "add", "-q", str(tree), cwd=main)
+        (main / "sub").mkdir()
+        self.trust(tree, main / "sub")
+        for folder in (tree, main / "sub"):
+            (folder / ".claude").mkdir()
+            self.register(path=folder / ".claude" / "settings.json")
+        by_main = self.home / "projects" / claude_project_slug(main) / "memory"
+        by_tree = self.home / "projects" / claude_project_slug(tree) / "memory"
+        for folder in (by_main, by_tree):
+            folder.mkdir(parents=True)
+            (folder / "MEMORY.md").write_text(f"- {RULE}\n")
+        env = dict(SUTANDO_CLAUDE_WORKING_DIR=str(tree), SUTANDO_MEMORY_DIR=str(by_main))
+
+        got = self.run_check(by_main / "MEMORY.md", **env)
+        self.assert_verdict(got, 0, "loaded-every-session", "configured to load every session; actual load unverified")
+        self.assertNotIn("note:", got[3])
+        got = self.run_check(by_tree / "MEMORY.md", **env)
+        self.assert_verdict(got, 0, "read-on-demand", "it is read on demand")
+        self.assertIn("not one a session is given", got[3])
+
+        # The engine reading the worktree-named folder does not make the CLI load it.
+        got = self.run_check(by_tree / "MEMORY.md", **dict(env, SUTANDO_MEMORY_DIR=str(by_tree)))
+        self.assert_verdict(got, 1, "not-saved", "say: not saved")
+        self.assertIn(f"the CLI loads memory from {by_main}", got[3])
+
+        sub = dict(env, SUTANDO_CLAUDE_WORKING_DIR=str(main / "sub"))
+        self.assert_verdict(self.run_check(by_main / "MEMORY.md", **sub), 0, "loaded-every-session",
+                            "configured to load every session")
+
+    def test_a_repository_git_cannot_name_is_load_unverified(self):
+        self.index.write_text(f"- {RULE}\n")
+        note = self.ws / "notes.md"
+        note.write_text(f"{RULE}\n")
+        for failure in (mock.Mock(returncode=128, stdout="", stderr="fatal: detected dubious ownership"),
+                        mock.Mock(returncode=0, stdout="/somewhere/bare.git\n", stderr=""), OSError("no git")):
+            real = subprocess.run
+
+            def fake(argv, *a, _failure=failure, **k):
+                if argv[0] != "git":
+                    return real(argv, *a, **k)
+                if isinstance(_failure, Exception):
+                    raise _failure
+                return _failure
+
+            with mock.patch.object(src.subprocess, "run", side_effect=fake):
+                got = self.run_check(self.index)
+                self.assert_verdict(got, 0, "load-unverified", "is not verified")
+                self.assertIn("the memory folder the CLI loads is unknown", got[3])
+                self.assert_verdict(self.run_check(note), 0, "read-on-demand", "it is read on demand")
+
     # ── the personal instructions file ──
     def test_personal_file_above_the_marker_in_a_core_session_only(self):
         personal = self.ws / "PERSONAL_CLAUDE.md"

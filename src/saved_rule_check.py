@@ -28,8 +28,10 @@ Nothing is measured twice. What is injected is whatever `src/personal-claude-com
 prints in this environment; what the CLI loads of the index is health-check.py's
 `_index_effective_text` + `_index_loaded_prefix`. The CLI's memory folder is
 `autoMemoryDirectory` when the settings name one, else
-`<claude home>/projects/<slug of the core's working folder>/memory`, that folder being what
-`scripts/core-working-dir.sh` resolves (`--cwd` names another); the engine's is
+`<claude home>/projects/<slug of the project folder>/memory`. The project folder is the
+repository that holds the core's working folder: the main checkout, for a linked worktree or a
+subfolder; the working folder itself outside a repository. The working folder is what
+`scripts/core-working-dir.sh` resolves (`--cwd` names another). The engine's folder is
 `util_paths.memory_dir()`. The settings read are the working folder's
 `.claude/settings.local.json` and `.claude/settings.json`, then `<claude home>/settings.json`;
 managed settings and a launch-time `--settings` value cannot be seen from here.
@@ -141,14 +143,33 @@ def memory_load_gap(cwd: Path) -> str:
     return ""
 
 
-def cli_memory_dir(cwd: Path) -> Path:
+def memory_project_root(cwd: Path) -> Optional[Path]:
+    """The folder the CLI names a session's memory after: the repository's main checkout, else ``cwd``.
+
+    Every worktree and subfolder of one repository shares one memory folder. None when git cannot say.
+    """
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    try:
+        run = subprocess.run(["git", "-C", str(cwd), "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                             capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=30, env=env)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if run.returncode != 0:
+        return cwd if "not a git repository" in run.stderr else None
+    common = Path(run.stdout.rstrip("\n"))
+    return common.parent if common.name == ".git" else None
+
+
+def cli_memory_dir(cwd: Path) -> Optional[Path]:
+    """The memory folder the CLI loads for a session in ``cwd``; None when it cannot be told."""
     try:
         named, _ = effective_setting(cli_settings(cwd), "autoMemoryDirectory")
     except ValueError:
         named = None
     if isinstance(named, str) and named.strip():
         return Path(os.path.expanduser(named))
-    return claude_home_path("projects", claude_project_slug(cwd), "memory")
+    root = memory_project_root(cwd)
+    return None if root is None else claude_home_path("projects", claude_project_slug(root), "memory")
 
 
 def _inside(path: Path, folder: Path) -> bool:
@@ -205,6 +226,10 @@ def check(file: Path, text: str, cwd: Optional[Path]) -> tuple[str, str]:
         return "read-on-demand", "it is below the always-loaded part of the file"
 
     cli_dir, engine_dir = cli_memory_dir(cwd), memory_dir()
+    if cli_dir is None:
+        if _inside(file, engine_dir) or _inside(file, claude_home_path("projects")):
+            return "load-unverified", f"git could not say which repository {cwd} belongs to, so the memory folder the CLI loads is unknown"
+        return "read-on-demand", "the file is not one a session is given"
     in_cli = _inside(file, cli_dir)
     if not (in_cli or _inside(file, engine_dir)):
         return "read-on-demand", "the file is not one a session is given"
