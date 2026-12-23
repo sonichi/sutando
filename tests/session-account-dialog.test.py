@@ -25,6 +25,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _helpers.hermetic_env import isolate_os_environ
+from _helpers.launch_seat import seat_env
 
 isolate_os_environ()
 
@@ -1394,7 +1395,7 @@ class MonitorTick(unittest.TestCase):
         folder = Path(td.name) / "claude"
         folder.mkdir()
         (folder / ".claude.json").write_text(json.dumps({"oauthAccount": ACCT}))
-        env = mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(folder)})
+        env = mock.patch.dict(os.environ, seat_env(folder, self.ws))
         env.start()
         self.addCleanup(env.stop)
         self.info = {"status": "none", "why": "no-record"}

@@ -27,6 +27,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "tests"))
 from _helpers.hermetic_env import isolate_os_environ
+from _helpers.launch_seat import seat_env
 
 isolate_os_environ(SUTANDO_SUPPRESS_CCD_FALLBACK_BANNER="1")
 
@@ -97,7 +98,7 @@ class Seat(unittest.TestCase):
             (self.ws / d).mkdir(parents=True)
         self.cfg = Path(self.td.name) / "claude"
         self.cfg.mkdir()
-        env = patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.cfg)})
+        env = patch.dict(os.environ, seat_env(self.cfg, self.ws))
         env.start()
         self.addCleanup(env.stop)
         self.sign_in("A")
@@ -196,11 +197,13 @@ class Seat(unittest.TestCase):
         if not seat:
             argv = [a for a in argv if not a.startswith("--seat=")]
         err = io.StringIO()
+        # The automatic switch's child reads the configured seat too; its answers are account_card's tests'.
         with patch.object(M, "capture_styled", lambda s, sess: self.pane if self.session in self.alive else ""), \
                 patch.object(M, "_load_runtime_health", lambda: _RH()), \
                 patch.object(M, "gateway_alive", lambda *a: True), \
                 patch.object(M, "_ensure_tmux_on_path", lambda: None), \
                 patch.object(M, "session_runtime", lambda *a: runtime), \
+                patch.object(M.core_quota_notice, "auto_asker", lambda *a, **k: lambda *x, **y: {}), \
                 patch.object(clh, "_spawn_relaunch", side_effect=self.relaunch), \
                 patch.object(M.time, "time", return_value=self.now), \
                 patch.object(clh.time, "time", return_value=self.now), \
@@ -630,7 +633,7 @@ class TheSpawnRecordsTheAccount(unittest.TestCase):
             (ws / "state").mkdir(parents=True)
             cfg.mkdir()
             clh.record_launch_account(ws, "acct-old", seat="sutando-worker-x", config_dir=str(cfg))
-            with patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(cfg)}):
+            with patch.dict(os.environ, seat_env(cfg, ws)):
                 sw.record_launch_account(ws, "sutando-worker-x", sw.launch_account(WID))
             self.assertIsNone(clh.running_account(ws, "sutando-worker-x"))
             self.assertIsNone(clh.running_account(ws), "the core's own record is another file")
@@ -650,7 +653,7 @@ class TheSpawnRecordsTheAccount(unittest.TestCase):
             (ws / "state" / "workers" / WID).mkdir(parents=True)
             cfg.mkdir()
             (cfg / "settings.json").write_text(json.dumps({"model": "opus"}))
-            with patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(cfg)}):
+            with patch.dict(os.environ, seat_env(cfg, ws)):
                 self.assertEqual(sw.launch_model(ws, WID, str(cfg)), "opus", "no pick: the folder's default")
                 (ws / "state" / "workers" / WID / "model").write_text("claude-sonnet-5\n")
                 started = sw.launch_model(ws, WID, str(cfg))

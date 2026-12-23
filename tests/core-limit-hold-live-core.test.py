@@ -29,6 +29,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _helpers.hermetic_env import isolate_os_environ  # noqa: E402
+from _helpers.launch_seat import seat_env  # noqa: E402
 
 isolate_os_environ()
 
@@ -580,7 +581,7 @@ class ConfigNamesAnotherAccount(_Base):
         """A real sign-in folder for the core, and the next launch read from it."""
         cfg = Path(self.td.name) / "claude"
         cfg.mkdir()
-        for p in (mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(cfg)}),
+        for p in (mock.patch.dict(os.environ, seat_env(cfg, self.ws)),
                   mock.patch.object(clh, "launch_identity", lambda ws, config_dir=None: (
                       "claude-opus-5-5", clh.account_fingerprint(str(cfg))))):
             p.start()

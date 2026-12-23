@@ -8,6 +8,7 @@ Run: python3 tests/claude-account-identity.test.py
 from __future__ import annotations
 
 from _helpers.hermetic_env import isolate_os_environ
+from _helpers.launch_seat import seat_env
 
 isolate_os_environ()
 
@@ -133,6 +134,9 @@ class Workspace(unittest.TestCase):
         patch = mock.patch.object(ca, "core_config_dir", return_value=self.core)
         patch.start()
         self.addCleanup(patch.stop)
+        seat = mock.patch.dict(os.environ, seat_env(self.core, self.ws))
+        seat.start()
+        self.addCleanup(seat.stop)
         self.a, self.b = ca.account_digest(ORG_A), ca.account_digest(ORG_B)
 
     @staticmethod
