@@ -1243,7 +1243,11 @@ not promise downstream Matrix delivery.
   (`src/voice_room_membership.py`): `verified` only when `/v1/room`
   `{"op": "members"}` lists BOTH the agent and the owner from `GET /v1/agents`;
   an unreadable room, a missing identity or no bridge for that server is a refusal and
-  the session stays on the owner DM. The same verdict gates the claim of a
+  the session stays on the owner DM. The room's server (the part of its id after
+  the first colon) decides, not membership: for a room on a server this install
+  has no connection to, no bridge answers, the voice client gives up after 6 s and
+  the session stays on the owner DM, even if a connected agent is a member of that
+  room. The same verdict gates the claim of a
   voice result, and only this shape: a file named
   `results/proactive-result-*.to-ag2space.txt` whose body's `[channel: !room]`
   redirect names a Matrix room. An unverified room's file is left in place,
