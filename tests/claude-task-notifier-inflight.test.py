@@ -43,7 +43,7 @@ class NarrowCaptureTests(FakeTmuxHarness):
     def test_a_long_retry_banner_wrapped_by_the_pane_still_holds(self):
         self.write_task("task-wide.txt")
         self.pane_file.write_text('  ⎿  API Error (529 {"type":"overloaded_error"}) · Retrying in 1 seconds… (attempt 1/10)\n' + IDLE_FOOTER + "\n")
-        result = self.run_event("task-wide.txt", timeout=8)
+        result = self.run_event("task-wide.txt")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.sendkeys_log_text(), "", "a wrapped live banner was typed over")
         self.assertIn("did not become healthy", result.stderr)
@@ -51,13 +51,7 @@ class NarrowCaptureTests(FakeTmuxHarness):
     def test_a_long_prose_row_wrapped_by_the_pane_still_delivers(self):
         self.write_task("task-wide2.txt")
         self.pane_file.write_text("⏺ I verified the docs that say Connection error handling is covered by tests and nothing more.\n" + IDLE_FOOTER + "\n")
-        import threading
-        def _finish():
-            for _ in range(60):
-                if "ENTER" in self.sendkeys_log_text():
-                    self.write_result("task-wide2.txt"); return
-                time.sleep(0.1)
-        t = threading.Thread(target=_finish); t.start()
+        t = self.finish_on("task-wide2.txt", lambda log: "ENTER" in log)
         result = self.run_event("task-wide2.txt")
         t.join(timeout=5)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -79,32 +73,21 @@ class RePickTests(FakeTmuxHarness):
         self.assertIn("awaiting its result", second.stderr)
         self.assertTrue((self.inflight_dir / "task-dup.txt").is_file(), "no in-flight marker after a confirmed submit")
 
-    def _finish_on(self, name, predicate):
-        import threading
-        def _run():
-            for _ in range(100):
-                if predicate(self.sendkeys_log_text()):
-                    self.write_result(name)
-                    return
-                time.sleep(0.1)
-        t = threading.Thread(target=_run); t.start()
-        return t
-
     def test_a_staged_but_unsent_prompt_is_resumed_at_the_enter_not_retyped(self):
         # Every C-m swallowed: the prompt stays in the composer, no marker. The next
         # pick must press Enter on it, not wait on a submit that never happened.
         self.write_task("task-swal.txt")
         self.swallow_enter_flag.write_text("1")
         first = self.run_event("task-swal.txt", env_extra={"SUTANDO_NOTIFIER_COMPLETION_TIMEOUT": "1",
-                                                          "SUTANDO_NOTIFIER_SUBMIT_RETRIES": "2"}, timeout=20)
+                                                          "SUTANDO_NOTIFIER_SUBMIT_RETRIES": "2"})
         self.assertEqual(first.returncode, 0, first.stderr)
         self.assertIn("NOT confirmed", first.stderr)
         # The marker precedes the Enter by design; beside a still-staged prompt it means resume.
         self.assertTrue((self.inflight_dir / "task-swal.txt").is_file(), "the submit attempt left no marker")
         enters = self.sendkeys_log_text().count("ENTER")
         self.swallow_enter_flag.unlink()
-        t = self._finish_on("task-swal.txt", lambda log: log.count("ENTER") > enters)
-        second = self.run_event("task-swal.txt", env_extra={"SUTANDO_NOTIFIER_COMPLETION_TIMEOUT": "5"}, timeout=20)
+        t = self.finish_on("task-swal.txt", lambda log: log.count("ENTER") > enters)
+        second = self.run_event("task-swal.txt", env_extra={"SUTANDO_NOTIFIER_COMPLETION_TIMEOUT": "5"})
         t.join(timeout=5)
         self.assertEqual(second.returncode, 0, second.stderr)
         self.assertIn("staged but unsent; resuming", second.stderr)
@@ -116,7 +99,7 @@ class RePickTests(FakeTmuxHarness):
         self.write_task("task-mid.txt")
         prompt = self.expected_prompt("task-mid.txt")
         self.pane_file.write_text(f"❯ {prompt}\n" + IDLE_FOOTER.split("\n", 1)[1] + "\n")
-        t = self._finish_on("task-mid.txt", lambda log: "ENTER" in log)
+        t = self.finish_on("task-mid.txt", lambda log: "ENTER" in log)
         result = self.run_event("task-mid.txt")
         t.join(timeout=5)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -144,7 +127,7 @@ class RePickTests(FakeTmuxHarness):
         self.assertEqual(first.returncode, 0, first.stderr)
         self.pane_pid_file.write_text("9999\n")
         self.pane_file.write_text(IDLE_FOOTER + "\n")
-        t = self._finish_on("task-inc.txt", lambda log: log.count("ENTER") >= 2)
+        t = self.finish_on("task-inc.txt", lambda log: log.count("ENTER") >= 2)
         second = self.run_event("task-inc.txt")
         t.join(timeout=5)
         self.assertEqual(second.returncode, 0, second.stderr)
@@ -157,7 +140,7 @@ class RePickTests(FakeTmuxHarness):
         self.write_task("task-ab.txt")
         prompt = self.expected_prompt("task-a b.txt")
         self.pane_file.write_text(f"❯ {prompt}\n" + IDLE_FOOTER.split("\n", 1)[1] + "\n")
-        result = self.run_event("task-ab.txt", timeout=10)
+        result = self.run_event("task-ab.txt")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.sendkeys_log_text(), "", "an ambiguous staged prompt was submitted")
         self.assertIn("another pending task", result.stderr)
@@ -165,7 +148,7 @@ class RePickTests(FakeTmuxHarness):
     def test_the_marker_exists_before_the_enter_is_pressed(self):
         # No crash window: a submit that reached the pane is already on record.
         self.write_task("task-ord.txt")
-        t = self._finish_on("task-ord.txt", lambda log: "ENTER" in log)
+        t = self.finish_on("task-ord.txt", lambda log: "ENTER" in log)
         result = self.run_event("task-ord.txt")
         t.join(timeout=5)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -182,7 +165,7 @@ class RePickTests(FakeTmuxHarness):
         self.assertEqual((self.inflight_dir / "task-race.txt").read_text().strip(), "4242",
                          "the marker named the core that appeared after the Enter")
         self.pane_file.write_text(IDLE_FOOTER + "\n")
-        t = self._finish_on("task-race.txt", lambda log: log.count("ENTER") >= 2)
+        t = self.finish_on("task-race.txt", lambda log: log.count("ENTER") >= 2)
         second = self.run_event("task-race.txt")
         t.join(timeout=5)
         self.assertEqual(second.returncode, 0, second.stderr)
@@ -192,7 +175,7 @@ class RePickTests(FakeTmuxHarness):
         # Empty identity would read as live forever; the paste never happens.
         self.write_task("task-noid.txt")
         self.pane_pid_file.write_text("")
-        result = self.run_event("task-noid.txt", timeout=10)
+        result = self.run_event("task-noid.txt")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.sendkeys_log_text(), "", "typed with no incarnation to record")
         self.assertIn("incarnation unreadable", result.stderr)
@@ -205,7 +188,7 @@ class RePickTests(FakeTmuxHarness):
         self.inflight_dir.mkdir(parents=True, exist_ok=True)
         (self.inflight_dir / "task-mk.txt").write_text("4242\n")
         self.pane_file.write_text(f"❯ {prompt}\n" + IDLE_FOOTER.split("\n", 1)[1] + "\n")
-        t = self._finish_on("task-mk.txt", lambda log: "ENTER" in log)
+        t = self.finish_on("task-mk.txt", lambda log: "ENTER" in log)
         result = self.run_event("task-mk.txt")
         t.join(timeout=5)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -221,7 +204,7 @@ class RePickTests(FakeTmuxHarness):
         marker = self.inflight_dir / "task-unr.txt"
         marker.write_text("4242\n"); marker.chmod(0o000)
         try:
-            result = self.run_event("task-unr.txt", timeout=10)
+            result = self.run_event("task-unr.txt")
         finally:
             marker.chmod(0o644)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -239,7 +222,7 @@ class RePickTests(FakeTmuxHarness):
             time.sleep(0.3)
             self.pane_file.write_text(IDLE_FOOTER + "\n")
         t = threading.Thread(target=_answer_then_clear); t.start()
-        result = self.run_event("task-late.txt", timeout=12)
+        result = self.run_event("task-late.txt")
         t.join(timeout=5)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.sendkeys_log_text(), "", "a task answered during the wait was delivered again")
@@ -252,7 +235,7 @@ class RePickTests(FakeTmuxHarness):
         self.swallow_enter_flag.write_text("1")
         self.fail_capture_after_enter_flag.write_text("1")
         result = self.run_event("task-cap.txt", env_extra={"SUTANDO_NOTIFIER_COMPLETION_TIMEOUT": "1",
-                                                          "SUTANDO_NOTIFIER_SUBMIT_RETRIES": "2"}, timeout=20)
+                                                          "SUTANDO_NOTIFIER_SUBMIT_RETRIES": "2"})
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertGreaterEqual(self.sendkeys_log_text().count("ENTER"), 2,
                                 "a failed capture was taken as the prompt having left the composer")
@@ -262,12 +245,12 @@ class RePickTests(FakeTmuxHarness):
         # `task-a b.txt` completing must not suppress `task-ab.txt`: identity is the
         # marker's filename, never whitespace-stripped pane text.
         self.write_task("task-a b.txt")
-        t = self._finish_on("task-a b.txt", lambda log: "ENTER" in log)
+        t = self.finish_on("task-a b.txt", lambda log: "ENTER" in log)
         first = self.run_event("task-a b.txt", env_extra={"SUTANDO_NOTIFIER_COMPLETION_TIMEOUT": "1"})
         t.join(timeout=5)
         self.assertEqual(first.returncode, 0, first.stderr)
         self.write_task("task-ab.txt")
-        t = self._finish_on("task-ab.txt", lambda log: log.count("ENTER") >= 2)
+        t = self.finish_on("task-ab.txt", lambda log: log.count("ENTER") >= 2)
         second = self.run_event("task-ab.txt")
         t.join(timeout=5)
         self.assertEqual(second.returncode, 0, second.stderr)
@@ -321,7 +304,7 @@ class MainLoopWiringTest(FakeTmuxHarness):
         self.assertEqual(len(hits), 1, f"expected one queue entry for {name}, found {hits}")
         return hits[0]
 
-    def _finish(self, name, proc, timeout=10):
+    def _finish(self, name, proc, timeout=60):
         # The main loop ends only with its watcher, so a process-exit wait after a
         # result proves nothing; pickup is the queue entry going, marker already clear.
         marker = self.inflight_dir / name
@@ -364,7 +347,7 @@ class MainLoopWiringTest(FakeTmuxHarness):
                 "fswatch never attached to the watched tasks dir",
             )
             self.write_task("task-live.txt")
-            deadline = time.time() + 20
+            deadline = time.time() + 60  # only stops a hang
             while time.time() < deadline:
                 if "TYPE Sutando task ready: task-live.txt" in self.sendkeys_log_text():
                     break
@@ -528,7 +511,7 @@ class MainLoopWiringTest(FakeTmuxHarness):
                 "fswatch never attached to the watched tasks dir",
             )
             self.write_task("task-unrelated.txt")
-            deadline = time.time() + 20
+            deadline = time.time() + 60  # only stops a hang
             while time.time() < deadline:
                 if "TYPE Sutando task ready: task-unrelated.txt" in self.sendkeys_log_text():
                     break
@@ -578,7 +561,7 @@ class MainLoopWiringTest(FakeTmuxHarness):
                 "fswatch never attached to the watched tasks dir",
             )
             self.write_task("task-unrelated.txt")
-            deadline = time.time() + 20
+            deadline = time.time() + 60  # only stops a hang
             while time.time() < deadline:
                 if "TYPE Sutando task ready: task-unrelated.txt" in self.sendkeys_log_text():
                     break
