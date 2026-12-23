@@ -407,7 +407,9 @@ relay token Sparrow already holds. The proposal, the operation id (`hold-<task i
 question's id are kept in `RESULT_DIR/.task-holds/<task id>.ask`, written before the call, so
 a repeat asks with the same words and never makes a second card. An id already used for other
 words is looked up: that card counts only when its question, DM, owner and words are these;
-otherwise the item is held and no replacement is sent. If the owner cannot be asked (no owner
+otherwise the item is held, no replacement is sent, the owner is told once in their DM, and the
+item ends after 7 days like any other. (The server finds an earlier question by its operation
+id only when the ask named a task.) If the owner cannot be asked (no owner
 DM, no token, a refusal), `hold` tells the asker so and closes the item; if it is unknown
 whether the card was sent, it exits 3 and holds nothing. The answer is read back from
 S.space, never from quoted text: only the owner's own `approve` on that card frees the item,

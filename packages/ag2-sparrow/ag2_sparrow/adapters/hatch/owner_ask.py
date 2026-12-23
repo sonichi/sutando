@@ -149,6 +149,20 @@ def ensure(cfg: dict, result_dir: Path, tid: str, fields: dict, dm: str, proposa
         raise NotAsked("S.space didn't take the question", str(e)) from None
     record = {**record, "state": "open" if question_id else "unknown", "question_id": question_id or ""}
     task_hold.write_ask(result_dir, tid, record)
+    return record if question_id else _tell_owner(call, result_dir, tid, record)
+
+
+def _tell_owner(call: agent_actions.Client, result_dir: Path, tid: str, record: dict) -> dict:
+    """Say in the owner's DM, once, that a card there is not one this can act on. A failure is left to `sweep`."""
+    body = (f"There is already a question card from me for this request, and I can't confirm that it asks exactly "
+            f"this. I won't act on it. If you want me to do this, tell me here:\n\n{record['prompt']}")
+    try:
+        call.execute("room.message.send", {"body": body}, record["room"], f"{record['operation_id']}-unmatched")
+    except agent_actions.ActionError as e:
+        print(f"NOTE hold: your owner was not told about {tid} yet ({e})", file=sys.stderr)
+        return record
+    record = {**record, "told": True}
+    task_hold.write_ask(result_dir, tid, record)
     return record
 
 
@@ -167,7 +181,12 @@ def verdict(question: dict, record: dict) -> str:
 
 
 def check(cfg: dict, result_dir: Path, task_dir: Path, tid: str, record: dict, instance: str = "") -> dict:
-    """Read the item's question once and act on it; the record as it then stands."""
+    """Read the item's question once and act on it; the record as it then stands. A card that could not be
+    matched is never read: its item ends when a card of its own would have lapsed."""
+    if record["state"] == "unknown":
+        if time.time() - record["at"] < EXPIRES_S:
+            return record if record.get("told") else _tell_owner(client(cfg), result_dir, tid, record)
+        return _end(result_dir, task_dir, tid, {**record, "state": "expired"}, instance)
     now = verdict(_question(client(cfg), record["question_id"], record["room"]), record)
     if now in ("pending", "mismatch"):
         if now == "mismatch":
@@ -178,9 +197,14 @@ def check(cfg: dict, result_dir: Path, task_dir: Path, tid: str, record: dict, i
         task_hold.write_ask(result_dir, tid, record)  # before the release: an open item always says why
         task_hold.release(result_dir, tid)
         return record
+    return _end(result_dir, task_dir, tid, record, instance)
+
+
+def _end(result_dir: Path, task_dir: Path, tid: str, record: dict, instance: str) -> dict:
+    """Tell the asker how it ended and close the item."""
     sender = (task_fields(task_dir / f"{tid}.txt", result_dir, instance) or {}).get("sender") or ""
     _cli.answer_now(result_dir, task_dir, tid, instance,
-                    (f"{sender} " if valid_mxid(sender) else "") + ENDED[now] + "\n")
+                    (f"{sender} " if valid_mxid(sender) else "") + ENDED[record["state"]] + "\n")
     task_hold.write_ask(result_dir, tid, record)
     return record
 
@@ -247,13 +271,14 @@ def _mtime(path: Path, default: float) -> float:
 def sweep(cfg: dict, result_dir: Path, task_dir: Path, instance: str = "") -> int:
     """Read the open cards, oldest first, so one that lapsed or whose answer never arrived still ends."""
     done = 0
-    waiting = sorted(((r["at"], tid, r) for tid, r in task_hold.asks(result_dir).items() if r["state"] == "open"),
+    waiting = sorted(((r["at"], tid, r) for tid, r in task_hold.asks(result_dir).items()
+                      if r["state"] in ("open", "unknown")),
                      key=lambda x: x[:2])
     for _at, tid, record in waiting[:CHECKS_PER_RUN]:
         if not (task_dir / f"{tid}.txt").exists():
             continue
         try:
-            done += check(cfg, result_dir, task_dir, tid, record, instance)["state"] != "open"
+            done += check(cfg, result_dir, task_dir, tid, record, instance)["state"] != record["state"]
         except (agent_actions.ActionError, NotAsked, OSError, ValueError) as e:
             print(f"NOTE hold: the card of {tid} could not be read ({diagnostics.describe(e)})", file=sys.stderr)
             break

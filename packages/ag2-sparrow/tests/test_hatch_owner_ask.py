@@ -32,7 +32,7 @@ class Space:
     def __init__(self):
         self.questions, self.operations, self.calls = {}, {}, []
         self.fail, self.owner, self.actor = [], OWNER, AGENT
-        self.safe_refuses = self.lookup = False
+        self.safe_refuses = self.lookup = self.no_messages = False
         space = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -76,6 +76,8 @@ class Space:
         if name == "room.action.read":
             q = self.questions[a["arguments"]["question_id"]]
             return True, {"result": {"room_id": q["room_id"], "question": q}}
+        if a["action"] == "room.message.send":
+            return (False, {"code": "UPSTREAM_UNAVAILABLE"}) if self.no_messages else (True, {"result": {"event_id": "$m"}})
         if name == "room.action.execute_safe" and self.safe_refuses:
             return False, {"code": "ACTION_REQUIRES_EXECUTE"}
         words = json.dumps([a["arguments"], a["room_id"]], sort_keys=True)
@@ -233,7 +235,7 @@ class Asking(Base):
 
     def bound_to(self, prompt, room=DM):
         """A card someone else sent under this item's operation id."""
-        self.space.tool("room.action.execute", {"operation_id": f"hold-{TID}", "room_id": room, "arguments": {
+        self.space.tool("room.action.execute", {"action": "room.question.ask", "operation_id": f"hold-{TID}", "room_id": room, "arguments": {
             "prompt": prompt, "target_members": [OWNER], "expires_in_seconds": 1}})
 
     def test_an_earlier_card_is_adopted_only_when_it_is_this_very_card(self):
@@ -262,6 +264,26 @@ class Asking(Base):
         got = self.items()
         self.assertTrue(got[TID]["held"])
         self.assertNotIn("owner_approved", got[ANSWER])
+        self.assertEqual(owner_ask.sweep(self.cfg, self.results, self.tasks), 0)
+
+    def told(self):
+        return [a for _n, a in self.space.calls if a.get("action") == "room.message.send"]
+
+    def test_the_owner_is_told_once_of_a_card_that_could_not_be_matched_and_it_still_lapses(self):
+        self.bound_to("Pay Dot")
+        self.space.no_messages = True
+        self.assertEqual(self.hold()[0], cli.REPLY_POSTED)
+        self.assertFalse(self.record().get("told"))
+        self.space.no_messages = False
+        for _ in range(2):
+            self.assertEqual(owner_ask.sweep(self.cfg, self.results, self.tasks), 0)
+        first, second = self.told()
+        self.assertEqual((second["room_id"], second["operation_id"]), (DM, f"hold-{TID}-unmatched"))
+        self.assertIn("I won't act on it", second["arguments"]["body"])
+        self.assertIn(PROPOSAL, second["arguments"]["body"])
+        task_hold.write_ask(self.results, TID, {**self.record(), "at": time.time() - owner_ask.EXPIRES_S - 1})
+        self.assertEqual(owner_ask.sweep(self.cfg, self.results, self.tasks), 1)
+        self.assertEqual(self.said(), f"{ASKER} {owner_ask.ENDED['expired']}\n")
         self.assertEqual(owner_ask.sweep(self.cfg, self.results, self.tasks), 0)
 
 

@@ -396,7 +396,7 @@ def _ask_fields(record) -> "dict | None":
     if not (isinstance(record, dict) and record.get("state") in ASK_STATES
             and all(isinstance(record.get(k), str) and record[k] for k in texts)
             and isinstance(record.get("question_id", ""), str) and _valid_since(record.get("at"))
-            and (record["state"] in ("sending", "unknown") or record.get("question_id"))):
+            and (record["state"] in ("sending", "unknown", "expired") or record.get("question_id"))):
         return None
     return record
 

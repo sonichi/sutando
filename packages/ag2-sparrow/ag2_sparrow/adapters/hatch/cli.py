@@ -1644,7 +1644,7 @@ def _ask_owner(cfg: dict, result_dir: Path, task_dir: Path, tid: str, instance: 
         return REPLY_UNCONFIRMED
     if record["state"] == "unknown":
         print(f"NOTE: a card hold did not send stands under {record['operation_id']}, and it could not be matched "
-              "to this proposal. The item is held and no other card is sent; tell your owner in their DM",
+              "to this proposal. The item is held and no other card is sent; your owner is told in their DM",
               file=sys.stderr)
     return None
 
