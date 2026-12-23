@@ -632,8 +632,6 @@ def record_launch_account(workspace: Path, account: Optional[str], now: Optional
             record["model"] = model.strip()
     try:
         write_status(_seat_file(LAUNCH_ACCOUNT_FILE, seat), record, workspace=Path(workspace))
-        # A sign-in change first read at this launch is dated by it: it did not happen under this run.
-        observe_switch(Path(workspace), config_dir if seat else _launch_config_dir(), account, record["at"])
     except (OSError, ValueError):
         pass
 
@@ -1247,6 +1245,10 @@ def _state_lock(workspace: Path, name: str):
         yield
 
 
+# How often the last reading of a folder's unchanged sign-in is re-stamped in the switch record.
+SIGHTING_EVERY_S = 10.0
+
+
 def _folder_key(folder) -> str:
     import hashlib
     return hashlib.sha256(os.path.realpath(str(folder)).encode()).hexdigest()[:16]
@@ -1280,7 +1282,9 @@ def observe_switch(workspace: Path, folder, launched: Optional[str] = None,
                 seen = {"account": account, "gen": 1 if launched and launched != account else 0, "since": now}
             elif seen.get("account") != account:
                 seen = {"account": account, "gen": int(seen.get("gen") or 0) + 1, "since": now,
-                        "from": seen.get("account")}
+                        "from": seen.get("account"), "from_seen": seen.get("seen") or seen.get("since")}
+            elif now - float(seen.get("seen") or seen.get("since") or 0) >= SIGHTING_EVERY_S:
+                seen = {**seen, "seen": now}  # when this account was last read here, kept coarsely
             if data.get(fk) != seen:
                 data[fk] = seen
                 write_status(SWITCH_FILE, data, workspace=Path(workspace))
@@ -1564,14 +1568,17 @@ def _number(value) -> Optional[float]:
 
 def _changed_under(record: dict, launched: str, now_on: str, switch: Optional[dict]) -> Optional[float]:
     """When the sign-in of a running session's folder last changed under it, None when it has not:
-    the folder still reads as the launch account and no change was seen since the launch. A change
-    not yet in `switch` (the folder's last recorded one) is dated by nothing: infinity."""
+    the folder still reads as the launch account and no change was seen since the launch (one first
+    read after a launch that already read the new account is not). A change not yet in `switch` (the
+    folder's last recorded one) is dated by nothing: infinity."""
     switch = switch if isinstance(switch, dict) else {}
     at, since = _number(record.get("at")) or 0.0, _number(switch.get("since"))
     if switch and switch.get("account") != now_on:
         return float("inf")
     later = bool(switch) and int(switch.get("gen") or 0) >= 1 and since is not None and since > at
-    if launched == now_on and not later:
+    # The account left was last read before this launch, which read the new one: the change came first.
+    before = _number(switch.get("from_seen")) is not None and switch["from_seen"] < at
+    if launched == now_on and (not later or before):
         return None
     return max(at, since) if since is not None else float("inf")
 
