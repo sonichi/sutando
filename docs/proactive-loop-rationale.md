@@ -788,6 +788,7 @@ read, or while no verification was fresh), or raised before a relink, even one
 that later came back to the same owner, is not migrated and stays held until it
 is resolved. The list names it as such, and counts, once each and only while
 they last, the held items its bounded record keeps by name alone.
+
 To recover a held item by hand:
 
 1. Read its reason in that list and look in the owner DM to see whether the
