@@ -619,6 +619,16 @@
    "canonical_for": "task wedge classes, detection policy, origin status and measurement limits",
    "last_verified": "2026-11-02"
   },
+  "docs/agent-glance.md": {
+   "title": "Agent glance: the event, and the answer's way back",
+   "audience": [
+    "contributors",
+    "maintainers"
+   ],
+   "status": "draft",
+   "canonical_for": "the agent glance event, how an answer reaches the agent, and who may read or answer",
+   "last_verified": "2026-12-22"
+  },
   "docs/agent-native-design-rules.md": {
    "title": "Agent-native design rules",
    "audience": [
