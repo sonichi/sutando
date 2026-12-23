@@ -246,6 +246,41 @@ class Adoption(Moves):
             self.assertEqual(clh.session_account_change(self.ws), (self.team, self.own, clh.LIKELY))
 
 
+    def test_a_record_that_cannot_be_read_proves_nothing(self):
+        self.launch()
+        self.sign_in(self.folder, OWN)
+        (self.ws / "state" / "quota-state.json").write_text("not json")
+        for _ in range(4):
+            self.assertFalse(self.line("own"))
+        with mock.patch.dict(os.environ, CORE_ENV):
+            self.assertEqual(clh.session_account_change(self.ws), (self.team, self.own, clh.LIKELY))
+        (self.ws / "state" / "quota-state.json").write_text(json.dumps({"accounts": []}))
+        self.assertFalse(self.line("own"), "a record that names no such account says nothing either")
+
+
+class Unread(Moves):
+    """What cannot be read changes nothing: each reader answers as it did before it asked."""
+
+    def test_the_block_is_served_as_before_when_the_cores_move_cannot_be_read(self):
+        self.on_team_with_its_report()
+        with mock.patch.object(clh, "between_accounts", side_effect=OSError):
+            self.assertEqual(self.served()["weekly_scoped"][0]["used_pct"], 100.0)
+
+    def test_no_fetch_is_owed_when_the_move_cannot_be_read(self):
+        with mock.patch.object(clh, "session_moved_at", side_effect=OSError):
+            self.assertIsNone(qr.moved_at(self.ws))
+            self.assertIsNone(ur.owed(self.ws, {}))
+
+    def test_a_report_is_kept_when_its_windows_cannot_be_compared(self):
+        held = qr.record_from_usage_report({"source": "statusline"}, qr.lanes_from_usage_report(_report("team", 100)),
+                                           T0, 1800)
+        with mock.patch.object(clh, "windows_apart", side_effect=OSError):
+            out = qr.record_from_statusline(held, _reading("own", 1), T0 + 10, now=T0 + 10)
+        self.assertEqual(out["usage_report"], held["usage_report"])
+        self.assertFalse(qr.report_of_another_account(held["usage_report"], None, T0))
+        self.assertFalse(qr.report_of_another_account(None, RESETS["own"][1], T0))
+
+
 class StaysOnItsLaunchAccount(Moves):
     STORED = True
 

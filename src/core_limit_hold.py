@@ -1678,10 +1678,7 @@ _RECORD_WINDOWS = (("five_hour", "5h"), ("seven_day", "7d"))
 def moved_at(workspace: Path, seat: Optional[str] = None) -> Optional[float]:
     """When a reading proved the core (or worker `seat`) moved to the account its folder is signed in
     to, during this launch; None when it never moved in place, is not there now, or unread."""
-    try:
-        seen = _seen_use(workspace, seat, _launch_record(workspace, seat))
-    except (OSError, ValueError, TypeError):
-        return None
+    seen = _seen_use(workspace, seat, _launch_record(workspace, seat))
     at = seen.get("moved_at")
     proved = seen.get("on") == seen.get("to") and isinstance(at, (int, float)) and not isinstance(at, bool)
     return float(at) if proved else None
@@ -1738,11 +1735,8 @@ def limit_account(workspace: Path, seat: Optional[str] = None) -> Optional[str]:
 
 def between_accounts(workspace: Path, seat: Optional[str] = None) -> bool:
     """Whether the core (or worker `seat`) is PENDING or LIKELY: no reading has yet proved which account
-    its requests are on, so neither account's numbers are its own for certain. Never raises."""
-    try:
-        return _signin_use(workspace, seat)[2] in (PENDING, LIKELY)
-    except (OSError, ValueError, TypeError):
-        return False
+    its requests are on, so neither account's numbers are its own for certain."""
+    return _signin_use(workspace, seat)[2] in (PENDING, LIKELY)
 
 
 def windows_apart(one, other, now: float) -> bool:
