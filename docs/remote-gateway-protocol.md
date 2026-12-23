@@ -547,6 +547,16 @@ block and no capability. With the skill's `QUOTA_SCOPED_WEEKLY_PUBLISH` on (the 
 report (`{"model", "used_pct", "resets_at"}`, most used first; absent when none is current); example in
 `contracts/quota_status.v1/heartbeat-scoped.json`.
 
+`health.quota_state` (`quota_state.v1`) says why a lane sends no `health.quota`, when that is known,
+and is only ever sent in its place, never beside it: `{"v": 1, "state": "unconfirmed", "reason":
+"account_changed"}` while the agent's Claude folder is signed in to another account than the one its
+session is known to make requests on. It carries no number and no account. A client that does not
+know it shows what it shows for a missing block; one that does may say that usage is not known for
+this account yet. New states or reasons are added as new values; a client ignores one it does not
+know. A broker that answers `400` or `422` gets the same beat at once without it, before any other
+part is dropped, and beats without it for the next hour. Example:
+`contracts/quota_state.v1/heartbeat-unconfirmed.json`.
+
 ### Task lifecycle *(opt-in: `REMOTE_TASK_LIFECYCLE_V2=1`)*
 
 - **Ack** adds `worker_id` (one lease-holder id per install, `state/relay-lease-worker-id`) and

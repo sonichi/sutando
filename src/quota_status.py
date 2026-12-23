@@ -18,7 +18,11 @@ ledger, the model or anything else in the record.
 change check beats early only when a percentage moved by at least one point or the limit state
 flipped; otherwise the held block is refreshed at most every five minutes.
 
-    quota_status.py show     the block as it would be sent now (read-only)
+    quota_status.py show     the block as it would be sent now, else why there is none (read-only)
+
+`unknown()` says why no block is served, when that is known, as the `quota_state.v1` object the bridge
+sends as `health.quota_state` in place of the block: `{"v": 1, "state": "unconfirmed", "reason":
+"account_changed"}`. It never carries a number or a name.
 
 The literal wire example is `contracts/quota_status.v1/heartbeat.json`.
 """
@@ -42,6 +46,8 @@ CAPABILITY = "quota_status.v1"
 VERSION = 1
 LIMIT_STATES = ("allowed", "overage", "rejected")
 WINDOWS = (("five_hour", "5h"), ("seven_day", "7d"))
+STATE_CAPABILITY = "quota_state.v1"
+UNCONFIRMED = {"v": VERSION, "state": "unconfirmed", "reason": "account_changed"}
 MIN_POINTS = 1.0
 MAX_HOLD_S = 300.0
 
@@ -186,6 +192,21 @@ def read(workspace: Path, runtime: Optional[str] = None, now: Optional[float] = 
         return None
     # record_for_account applies trusted_record to a status line record; a proxy record needs its label.
     return project(qa.record_for_account(raw, _core_account(workspace), workspace), now, scoped, since)
+
+
+def unknown(workspace: Path, runtime: Optional[str] = None, worker: Optional[str] = None,
+            own_folder: Optional[Callable[[str], Optional[bool]]] = None) -> Optional[dict]:
+    """Why `read` serves no block, as the `quota_state.v1` object, when the reason is known: the core
+    (or a pool worker on the core's Claude folder) is between two accounts. Else None. No number, no name."""
+    if worker is not None:
+        run, _account, worker_runtime, shared = worker_account(workspace, worker, own_folder)
+        if run is None or worker_runtime == "codex" or not shared:
+            return None
+        import core_recovery_state
+        runtime = core_recovery_state.recorded_runtime(Path(workspace))
+    if runtime == "codex" or not _core_move(workspace)[0]:
+        return None
+    return dict(UNCONFIRMED)
 
 
 def read_worker(workspace: Path, worker: str, own_folder: Optional[Callable[[str], Optional[bool]]] = None,
@@ -356,7 +377,8 @@ def main(argv=None) -> int:
     if args not in (["show"], ["show", "--scoped"]):
         print("usage: quota_status.py show [--scoped]", file=sys.stderr)
         return 2
-    print(json.dumps(read(Path(resolve_workspace(migrate=False)), scoped="--scoped" in args), indent=2))
+    workspace = Path(resolve_workspace(migrate=False))
+    print(json.dumps(read(workspace, scoped="--scoped" in args) or unknown(workspace), indent=2))
     return 0
 
 

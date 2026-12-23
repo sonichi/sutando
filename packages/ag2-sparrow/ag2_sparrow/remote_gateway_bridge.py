@@ -5237,6 +5237,27 @@ QUOTA_SCOPED_LANES_KEY = "weekly_scoped"
 _quota_scoped_refused_until = 0.0
 
 
+# Why there is no quota block (quota_state.v1), sent in its place; a broker that refuses it gets none.
+_QUOTA_STATE_READER = globals().get("_SUTANDO_QUOTA_STATE_READER")
+QUOTA_STATE_CAPABILITY = "quota_state.v1"
+QUOTA_STATES = {"unconfirmed": ("account_changed",)}
+_quota_state_refused_until = 0.0
+
+
+def _quota_state() -> "dict | None":
+    """The adapter's reason for no quota block, only in the contract's exact shape. Never raises."""
+    if not callable(_QUOTA_STATE_READER) or time.time() < _quota_state_refused_until:
+        return None
+    try:
+        got = _QUOTA_STATE_READER()
+        state, reason = got.get("state"), got.get("reason")
+        if got.get("v") == 1 and isinstance(state, str) and reason in QUOTA_STATES.get(state, ()):
+            return {"v": 1, "state": state, "reason": reason}
+    except Exception:  # noqa: BLE001 -- advisory; the beat goes out without it
+        pass
+    return None
+
+
 def _without_scoped_lanes(block: dict) -> dict:
     return {k: v for k, v in block.items() if k != QUOTA_SCOPED_LANES_KEY}
 
@@ -5262,10 +5283,10 @@ def _profile_key(profile: "dict | None") -> "str | None":
 
 
 def _send_heartbeat(payload: dict, base: "dict | None") -> tuple:
-    """POST the beat; a 400/422 drops the quota block's scoped lanes first, then the profile,
-    then the recovery and quota blocks."""
+    """POST the beat; a 400/422 drops the quota state first, then the quota block's scoped lanes,
+    then the profile, then the recovery and quota blocks."""
     global _core_recovery_refused_until, _runtime_profile_refused_until, _quota_status_refused_until
-    global _quota_scoped_refused_until
+    global _quota_scoped_refused_until, _quota_state_refused_until
     while True:
         try:
             return _req("POST", "/v1/heartbeat", payload, timeout=10), payload
@@ -5274,7 +5295,12 @@ def _send_heartbeat(payload: dict, base: "dict | None") -> tuple:
             if e.code not in (400, 422):
                 raise
             quota = (payload.get("health") or {}).get("quota")
-            if isinstance(quota, dict) and QUOTA_SCOPED_LANES_KEY in quota:
+            if "quota_state" in (payload.get("health") or {}):
+                _quota_state_refused_until = time.time() + CORE_RECOVERY_REFUSED_BACKOFF_S
+                _log(f"heartbeat refused with {QUOTA_STATE_CAPABILITY}: HTTP {e.code} — sending without it")
+                payload = {**payload, "health": {k: v for k, v in payload["health"].items() if k != "quota_state"},
+                           "capabilities": [c for c in payload["capabilities"] if c != QUOTA_STATE_CAPABILITY]}
+            elif isinstance(quota, dict) and QUOTA_SCOPED_LANES_KEY in quota:
                 _quota_scoped_refused_until = time.time() + CORE_RECOVERY_REFUSED_BACKOFF_S
                 _log(f"heartbeat refused with the quota block's {QUOTA_SCOPED_LANES_KEY}: HTTP {e.code}"
                      " — sending the block without them")
@@ -5302,9 +5328,10 @@ def _send_heartbeat(payload: dict, base: "dict | None") -> tuple:
 
 def _with_quota(health: "dict | None") -> "dict | None":
     block = _quota_status()
-    if block is None:
-        return health
-    return {**(health or {"alive": None, "motion": "unknown"}), "quota": block}
+    if block is not None:
+        return {**(health or {"alive": None, "motion": "unknown"}), "quota": block}
+    state = _quota_state()  # only ever in place of the block, never beside it
+    return health if state is None else {**(health or {"alive": None, "motion": "unknown"}), "quota_state": state}
 
 
 def _post_heartbeat(inflight: set[str], force: bool = False) -> bool:
@@ -5359,6 +5386,8 @@ def _post_heartbeat(inflight: set[str], force: bool = False) -> bool:
                 payload["capabilities"].append(CORE_RECOVERY_CAPABILITY)
             if "quota" in health:
                 payload["capabilities"].append(QUOTA_STATUS_CAPABILITY)
+            if "quota_state" in health:
+                payload["capabilities"].append(QUOTA_STATE_CAPABILITY)
         if profile is not None:
             payload["runtime_profile"] = profile
             payload["capabilities"].append(RUNTIME_PROFILE_CAPABILITY)
