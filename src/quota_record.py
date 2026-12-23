@@ -449,30 +449,24 @@ def _core_between(workspace) -> bool:
         return True
 
 
-def _withheld(workspace, now: Optional[float], status: Any = None, limit: bool = False) -> bool:
-    """Whether what a session reports must not be filed under its folder's account
-    (core_limit_hold.reading_withheld, limit_withheld). These only withhold; none says which account
-    it is. What cannot be read is withheld too: no account is a default."""
+def _decision(workspace, status: Any = None, now: Optional[float] = None) -> tuple:
+    """core_limit_hold.filing_decision for this session; its HOLD when that cannot be read."""
     try:
-        import core_limit_hold as clh
-        ws = Path(workspace)
-        return clh.limit_withheld(ws) if limit else clh.reading_withheld(ws, status, now=now)
+        from core_limit_hold import filing_decision
+        return filing_decision(Path(workspace), status, now=now)
     except Exception:  # noqa: BLE001
-        return True
+        return ("hold",)
 
 
-def _without_windows(workspace, status: Any, now: Optional[float]) -> Any:
-    """`status` without the usage windows that are not known to be the folder's account's
-    (core_limit_hold.windows_left_out); None when that cannot be read or none is left: nothing is filed."""
-    try:
-        from core_limit_hold import windows_left_out
-        out = windows_left_out(Path(workspace), status, now=now)
-    except Exception:  # noqa: BLE001
-        return None
-    if not out:
-        return status
-    kept = {k: v for k, v in status["rate_limits"].items() if k not in out}
-    return {**status, "rate_limits": kept} if windows_from_statusline({"rate_limits": kept}) else None
+def _filed_as_decided(workspace, decision: tuple, key: str, status: Any, now: Optional[float], build):
+    """`build` for the write under the record's lock, only if the decision made before it still stands:
+    made again there it is the same, and the key the write goes under is the account it was bound to.
+    Anything else files nothing."""
+    def checked(prev):
+        if decision[0] != "file" or (decision[1] is not None and key != decision[1]):
+            return None
+        return build(prev) if _decision(workspace, status, now) == decision else None
+    return checked
 
 
 UNREAD = ("", "", "unread")
@@ -521,16 +515,18 @@ def record_statusline(workspace, status: Any, now: Optional[float] = None,
     change = _account_change(workspace)
     if windows_from_statusline(status) is None or _between_accounts(change):
         return False
-    if _withheld(workspace, now, status=status):
+    decision = _decision(workspace, status, now)
+    if decision[0] != "file":
         return False
-    status = _without_windows(workspace, status, now)
-    if status is None:
+    kept = {k: v for k, v in status["rate_limits"].items() if k not in decision[3]}
+    filed = {**status, "rate_limits": kept}
+    if windows_from_statusline(filed) is None:
         return False
     seen = observed_at(status, now)
     key, is_core, bound, identity = _who(workspace, config_dir, core_dir, change)
-    return _update(workspace, lambda prev: route(
+    return _update(workspace, _filed_as_decided(workspace, decision, key, status, now, lambda prev: route(
         prev, key, is_core,
-        lambda e: record_from_statusline(e, status, seen, now, bound=bound), bound, identity), LOCK_WAIT_S)
+        lambda e: record_from_statusline(e, filed, seen, now, bound=bound), bound, identity)), LOCK_WAIT_S)
 
 
 def session_off_its_folder(workspace) -> bool:
@@ -552,7 +548,9 @@ def record_usage_report(workspace, report: Any, stale_after_s: float, now: Optio
     key, is_core, bound, identity = _who(workspace, config_dir, core_dir, None)
     if not bound or (probed is not None and key != probed):  # the key it is filed under is the one probed
         return False
-    return _update(workspace, lambda prev: route(
+    # Checked again under the lock: a sign-in change between the check above and the write files nothing.
+    return _update(workspace, lambda prev: None if session_off_its_folder(workspace) or _who(
+        workspace, config_dir, core_dir, None)[0] != key else route(
         prev, key, is_core, lambda e: record_from_usage_report(e, lanes, at, stale_after_s),
         bound, identity), LOCK_WAIT_S)
 
@@ -560,13 +558,14 @@ def record_usage_report(workspace, report: Any, stale_after_s: float, now: Optio
 def record_rate_limit(workspace, now: Optional[float] = None, detail: str = "",
                       config_dir: Optional[str] = None, core_dir: Optional[str] = None) -> bool:
     """Record one StopFailure `rate_limit` under the session's account; True when written. Not written
-    once the session's folder has changed its sign-in under it (core_limit_hold.limit_withheld), until
+    once the session's folder has changed its sign-in under it (core_limit_hold.filing_decision), until
     the session is launched again: a failure names no request, so it may be the old account's."""
     at = time.time() if now is None else now
     change = _account_change(workspace)
-    if change is UNREAD or _withheld(workspace, at, limit=True):
+    decision = _decision(workspace, None, at)
+    if change is UNREAD or decision[0] != "file":
         return False
     held = change if change and not _between_accounts(change) else None
     key, is_core, bound, identity = _who(workspace, config_dir, core_dir, held)
-    return _update(workspace, lambda prev: route(
-        prev, key, is_core, lambda e: record_with_rate_limit(e, at, detail), bound, identity), 2.0)
+    return _update(workspace, _filed_as_decided(workspace, decision, key, None, at, lambda prev: route(
+        prev, key, is_core, lambda e: record_with_rate_limit(e, at, detail), bound, identity)), 2.0)
