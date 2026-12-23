@@ -481,10 +481,10 @@ def held_line(h: dict) -> str:
     who = "the core session" if h["asker"] == "core" else f"worker {h['asker']}"
     if h.get("handed"):
         at = h.get("handed_at")
-        since = time.strftime(" since %Y-%m-%d %H:%M UTC", time.gmtime(at)) if isinstance(at, (int, float)) else ""
-        return (f"- [{h['ask_id']}] answered, and {who}, which sent the card, has taken the answer — not yours, "
-                f"do not act on it; only its `ack` is missing{since}"
-                + (" (overdue: tell it to acknowledge)" if h["overdue"] else ""))
+        when = time.strftime(", at %Y-%m-%d %H:%M UTC", time.gmtime(at)) if isinstance(at, (int, float)) else ""
+        return (f"- [{h['ask_id']}] answered, handed to {who}, which sent the card{when} — not yours, do not act "
+                "on it; that session has not confirmed acting on it"
+                + (" (overdue: tell it to check the outcome, then acknowledge)" if h["overdue"] else ""))
     return (f"- [{h['ask_id']}] answered, waiting for {who}, which sent the card — not yours, do not act on it; "
             "that session runs `clicks` to take it" + (" (overdue: tell it)" if h["overdue"] else ""))
 
