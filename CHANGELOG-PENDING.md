@@ -87,6 +87,7 @@ Format: `- Brief description of what changed. ([#NNN])`
 
 ## Fixed
 
+- Windows: approval cards can be saved. Every save failed there because the store tried to sync its folder, which Windows does not allow; the card file itself is still synced. ([#7471])
 - Words you type with a tap on a blocked core's or worker's card ("Refresh options: switch to opus") now reach the core as your message and get an answer; they were stored on the card and nothing read them. ([#7460])
 - s.space: when several agent sessions run on one computer, your answer to a decision card goes only to the session that sent the card, and wakes it. Words typed with the tap go along. If that worker has been retired, the core takes the answer. ([#7463])
 - Voice: when a voice session's room is checked by two parts of the gateway bridge at once, the bridge reads the room's members once and both use that answer. ([#7436])
