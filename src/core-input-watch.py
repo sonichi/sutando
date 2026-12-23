@@ -976,15 +976,22 @@ def hook_verdict(socket, session, state_dir, now):
     return core_block_signal.verdict(core_block_signal.read(state_dir, socket, pane_id), pane_pid, now)
 
 
-def hook_command(socket, session, state_dir):
-    """The full command of the permission request the core pane's hook record waits on, or None."""
+def hook_commands(socket, session, state_dir):
+    """Full commands the core pane's session may be asking about: the hook's pending permission
+    request, and the unanswered Bash calls in the session's transcripts. Candidates, not a verdict."""
     if not core_block_signal.has_records(state_dir, socket):
-        return None
+        return []
     target = cli_wedge.core_target(socket, session)
     ident = core_block_signal.pane_identity(socket, target) if target else None
     if ident is None:
-        return None
-    return core_block_signal.pending_command(core_block_signal.read(state_dir, socket, ident[1]), ident[2])
+        return []
+    rec = core_block_signal.read(state_dir, socket, ident[1])
+    out = [c for c in [core_block_signal.pending_command(rec, ident[2])] if c]
+    transcript = core_block_signal.transcript_of(rec, ident[2])
+    if transcript:
+        import transcript_pending
+        out += transcript_pending.pending_commands(transcript)
+    return out
 
 
 def capture(socket, session):
@@ -2040,7 +2047,7 @@ def main():
                     hitl, state, detail, kind, prompt, a.session, seat=a.seat or None,
                     queued=queued, runtime=runtime, workspace=workspace, account=account_card,
                     history=lambda: capture_history(a.socket, a.session),
-                    command=lambda: hook_command(a.socket, a.session, state_dir))
+                    command=lambda: hook_commands(a.socket, a.session, state_dir))
                 if not a.seat:
                     notice_queued(hitl, req, workspace, state, kind)
             elif verdict == "resolve":

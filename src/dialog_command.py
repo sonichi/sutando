@@ -140,19 +140,29 @@ def _squash(text: str) -> str:
     return "".join((text or "").split())
 
 
+def _the_one(candidates, visible: str) -> Optional[str]:
+    """The one distinct candidate command holding `visible` (whitespace ignored); None for none or several."""
+    if isinstance(candidates, str):
+        candidates = [candidates]
+    seen = {}
+    for c in candidates or []:
+        if isinstance(c, str) and _squash(visible) in _squash(c):
+            seen.setdefault(_squash(c), c)
+    return next(iter(seen.values())) if len(seen) == 1 else None
+
+
 def card_text(screen: Optional[str], history=None, redact=None, command=None) -> Optional[str]:
     """The card body for a command dialog: the command in a code block, the reason, the question;
     None when `screen` is no command dialog. When the dialog's top is cut, `command` (a callable
-    returning the CLI's own full command for the pending request) is used if it contains the visible
-    text, else `history` (a longer capture) if it shows the top. `redact` is applied to the
+    returning the CLI's candidate full commands) is used when exactly one holds the visible text, else `history` (a longer capture) if it shows the top. `redact` is applied to the
     whole text; without one nothing is shown."""
     got = read(screen)
     if got is None or redact is None:
         return None
     lines = got["command"]
     if got["missing"] and command is not None:
-        full = command()
-        if isinstance(full, str) and _squash("".join(lines)) in _squash(full):
+        full = _the_one(command(), "".join(lines))
+        if full:
             lines, got["missing"] = full.splitlines() or lines, ""
     if got["missing"].startswith("The top of") and history is not None:
         longer = read(history())

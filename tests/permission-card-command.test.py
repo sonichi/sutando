@@ -27,6 +27,7 @@ tui_gate = __import__("hitl.tui_gate", fromlist=["x"])
 HitlManager = __import__("hitl.manager", fromlist=["x"]).HitlManager
 HitlStore = __import__("hitl.manager", fromlist=["x"]).HitlStore
 core_block_signal = __import__("core_block_signal")
+transcript_pending = __import__("transcript_pending")
 
 HIDDEN4 = "The top 4 lines of this dialog are hidden, so the start of the command may be missing."
 REAL = (HERE / "fixtures" / "permission_card" / "claude-rm-prompt-start-scrolled-off.txt").read_text()
@@ -134,7 +135,7 @@ class FullCommand(unittest.TestCase):
         plain = dialog_command.card_text(screen, redact=lambda t: t)
         self.assertNotIn("rm -rf", plain)
         self.assertTrue(plain.startswith("The top 6 lines of this dialog are hidden, so the start of the command may be missing."))
-        text = dialog_command.card_text(screen, redact=lambda t: t, command=lambda: FULL_SECOND)
+        text = dialog_command.card_text(screen, redact=lambda t: t, command=lambda: [FULL_SECOND])
         self.assertIn("rm -rf ./build-cache", text)
         self.assertNotIn("hidden", text)
 
@@ -223,6 +224,60 @@ class Card(unittest.TestCase):
         self.assertNotIn("hidden", req.message)
 
 
+def write_transcript(path, calls):
+    """A transcript with Bash calls (id, command, answered)."""
+    import json
+    path.parent.mkdir(parents=True, exist_ok=True)
+    rows = ["not json"]
+    for tid, cmd, done in calls:
+        rows.append(json.dumps({"type": "assistant", "message": {"content": [
+            {"type": "text", "text": "x"}, {"type": "tool_use", "id": tid, "name": "Bash", "input": {"command": cmd}}]}}))
+        if done:
+            rows.append(json.dumps({"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": tid, "content": "ok"}]}}))
+    rows.append(json.dumps({"type": "assistant", "message": {"content": [
+        {"type": "tool_use", "id": "r", "name": "Read", "input": {"file_path": "x"}}, {"type": "tool_use", "id": "e", "name": "Bash", "input": {}}]}}))
+    path.write_text("\n".join(rows) + "\n")
+
+
+class Transcripts(unittest.TestCase):
+    def setUp(self):
+        self.root = pathlib.Path(tempfile.mkdtemp())
+        self.main = self.root / "s1.jsonl"
+        self.sub = self.root / "s1" / "subagents"
+
+    def test_the_pending_bash_call_of_a_subagent_is_found_from_either_path(self):
+        write_transcript(self.main, [("a", "echo done", True)])
+        write_transcript(self.sub / "agent-1.jsonl", [("b", FULL_SECOND, False), ("c", "echo ok", True)])
+        for start in (self.main, self.sub / "agent-1.jsonl"):
+            self.assertEqual(transcript_pending.pending_commands(str(start)), [FULL_SECOND])
+
+    def test_the_main_session_is_read_too_and_missing_files_are_skipped(self):
+        write_transcript(self.main, [("a", "make build", False)])
+        self.assertEqual(transcript_pending.pending_commands(str(self.main)), ["make build"])
+        self.assertEqual(transcript_pending.pending_commands(str(self.root / "none.jsonl")), [])
+
+    def test_only_the_one_pending_call_holding_the_visible_text_is_used(self):
+        write_transcript(self.sub / "agent-1.jsonl", [("b", FULL_SECOND, False), ("c", "rm -rf ./old", False)])
+        text = dialog_command.card_text(second_case(), redact=lambda t: t,
+                                        command=lambda: transcript_pending.pending_commands(str(self.main)))
+        self.assertIn("rm -rf ./build-cache", text)
+        self.assertNotIn("./old", text)
+        write_transcript(self.sub / "agent-2.jsonl", [("d", FULL_SECOND.replace("rm -rf ./build-cache", "rm -rf ./other"), False)])
+        text = dialog_command.card_text(second_case(), redact=lambda t: t,
+                                        command=lambda: transcript_pending.pending_commands(str(self.main)))
+        self.assertNotIn("rm -rf", text)
+        self.assertIn("may be missing", text)
+
+    def test_the_same_command_from_the_hook_and_a_transcript_counts_once(self):
+        text = dialog_command.card_text(second_case(), redact=lambda t: t, command=lambda: [FULL_SECOND, FULL_SECOND + "\n"])
+        self.assertIn("rm -rf ./build-cache", text)
+
+    def test_a_screen_with_no_candidates_keeps_the_screen_text(self):
+        for cands in ([], None, ["unrelated"]):
+            self.assertIn("may be missing", dialog_command.card_text(second_case(), redact=lambda t: t, command=lambda c=cands: c))
+
+
 class HookRecord(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp()
@@ -267,15 +322,33 @@ class HookRecord(unittest.TestCase):
         self.event("PermissionRequest", tool_input={"command": "rm -rf ./x"})
         with mock.patch.object(M.cli_wedge, "core_target", return_value="=s:0"), \
                 mock.patch.object(M.core_block_signal, "pane_identity", return_value=("sess", "%5", 77)):
-            self.assertEqual(M.hook_command("/s", "sess", self.dir), "rm -rf ./x")
+            self.assertEqual(M.hook_commands("/s", "sess", self.dir), ["rm -rf ./x"])
         with mock.patch.object(M.cli_wedge, "core_target", return_value=None):
-            self.assertIsNone(M.hook_command("/s", "sess", self.dir))
-        self.assertIsNone(M.hook_command("/s", "sess", tempfile.mkdtemp()))
+            self.assertEqual(M.hook_commands("/s", "sess", self.dir), [])
+        self.assertEqual(M.hook_commands("/s", "sess", tempfile.mkdtemp()), [])
+
+    def test_every_event_keeps_the_transcript_the_cli_names_even_with_no_permission_hook(self):
+        self.event("PreToolUse", tool_input={"command": "ls"}, transcript_path="/t/proj/s1/subagents/agent-a.jsonl")
+        self.assertEqual(core_block_signal.transcript_of(self.record(), 77), "/t/proj/s1/subagents/agent-a.jsonl")
+        self.event("Notification", notification_type="permission_prompt", tool_name=None, tool_use_id=None)
+        self.assertEqual(core_block_signal.transcript_of(self.record(), 77), "/t/proj/s1/subagents/agent-a.jsonl")
+        self.assertIsNone(core_block_signal.transcript_of(self.record(), 78))
+        self.assertIsNone(core_block_signal.transcript_of(None, 77))
+
+    def test_the_monitor_adds_the_pending_calls_of_the_transcript(self):
+        root = pathlib.Path(tempfile.mkdtemp())
+        sess = root / "s1"
+        write_transcript(root / "s1.jsonl", [])
+        write_transcript(sess / "subagents" / "agent-a.jsonl", [("t1", FULL_SECOND, False)])
+        self.event("PreToolUse", tool_input={"command": "ls"}, transcript_path=str(sess / "subagents" / "agent-a.jsonl"))
+        with mock.patch.object(M.cli_wedge, "core_target", return_value="=s:0"), \
+                mock.patch.object(M.core_block_signal, "pane_identity", return_value=("sess", "%5", 77)):
+            self.assertEqual(M.hook_commands("/s", "sess", self.dir), [FULL_SECOND])
 
     def test_the_card_takes_the_command_through_escalate(self):
         mgr = HitlManager(HitlStore(pathlib.Path(tempfile.mkdtemp())))
         req = M.escalate(mgr, "blocked-human", "awaiting user: selection", "selection", second_case(), "sess",
-                         command=lambda: FULL_SECOND)
+                         command=lambda: [FULL_SECOND])
         self.assertIn("rm -rf ./build-cache", req.message)
 
 
