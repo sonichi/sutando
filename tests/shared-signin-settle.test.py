@@ -163,13 +163,14 @@ class TheMoveAsItHappened(Sessions):
         for env in (CORE, W1, W2, IDLE):
             self.assertTrue(self.line(env, "old", T0 - 60))
         launched = {p.name: p.read_text() for p in (self.ws / "state").glob("core-launch-account*.json")}
-        self.label(NEW)                                              # t0: the move
-        clh.observe_session_switch(self.ws, None, T0)                # which a session monitor sees
-        self.label(OLD)                                              # +1 s: the folder reads as old again
-        filed = [self.line(W2, "old", T0 + 1),                       # a late reply of the account left
-                 self.line(CORE, "new", T0 + 4), self.line(W1, "new", T0 + 17), self.line(W2, "new", T0 + 66),
-                 self.line(W1, "new", T0 + 173)]                     # the reading that was misfiled
-        self.assertEqual(filed, [False] * 5)
+        self.label(NEW)
+        clh.observe_session_switch(self.ws, None, T0)                # the move at t0, seen by a session monitor
+        self.label(OLD)
+
+        late = self.line(W2, "old", T0 + 1)                          # the folder reads as old again from +1 s
+        filed = [self.line(CORE, "new", T0 + 4), self.line(W1, "new", T0 + 17), self.line(W2, "new", T0 + 66),
+                 self.line(W1, "new", T0 + 173)]
+        self.assertEqual([late] + filed, [False] * 5, "the late reply, and the reading once filed under old")
         self.unmixed()
         self.assertEqual((self.rec()["account"], list(self.rec()["accounts"])), (self.old, [self.old]))
         self.assertIsNone(self.served(T0 + 173))
