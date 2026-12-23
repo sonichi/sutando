@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """start-cli.sh must ignore $SUTANDO_CORE_MODEL and clear it from every
-tmux session scope, not just tmux's default target."""
+tmux session scope, not just tmux's default target. The core starts on its own recorded pick
+(<workspace>/state/core-model, src/core_model_pick.py) as --model, the exact name kept ([1m] included),
+never on the Claude folder's default a worker's /model also writes; nothing kept: no flag."""
 from __future__ import annotations
 
 from _helpers.hermetic_env import isolate_os_environ
@@ -30,13 +32,27 @@ def _isolated_workspace(td: Path) -> str:
     return str(ws)
 
 
-def _launch_argv(model_env: "str | None") -> list[str]:
-    """Run start-cli.sh through its no-tmux fallback and return claude's argv."""
+def _launch_argv(model_env: "str | None", core_pick: "str | None" = None, folder_model: "str | None" = None) -> list[str]:
+    """Run start-cli.sh through its no-tmux fallback and return claude's argv. With `core_pick`, the core's
+    kept pick is in the workspace, and python resolves it; `folder_model` is the Claude folder's default."""
+    import shutil
     with tempfile.TemporaryDirectory() as td:
         td = Path(td)
         bind = td / "bin"
         bind.mkdir()
         args_file = td / "argv.txt"
+        ws = _isolated_workspace(td)
+        if core_pick is not None:
+            (Path(ws) / "state" / "core-model").write_text(core_pick + "\n")
+            # Only what resolving the workspace needs (no tmux, which sits in /usr/bin on CI).
+            for tool in ("python3", "dirname", "uname", "readlink"):
+                found = sys.executable if tool == "python3" else shutil.which(tool)
+                if found:
+                    (bind / tool).symlink_to(found)
+        if folder_model is not None:
+            cfg = td / "cfg"
+            cfg.mkdir()
+            (cfg / "settings.json").write_text('{"model": "%s"}\n' % folder_model)
 
         # Stub claude: record argv (one per line), exit 0.
         claude = bind / "claude"
@@ -56,8 +72,10 @@ def _launch_argv(model_env: "str | None") -> list[str]:
             # start-cli.sh stamps <workspace>/state/session-starts.log; without
             # this redirect the run appends a fake launch to the LIVE workspace.
             "SUTANDO_TEST_MODE": "1",
-            "SUTANDO_WORKSPACE": _isolated_workspace(td),
+            "SUTANDO_WORKSPACE": ws,
         }
+        if folder_model is not None:
+            env["CLAUDE_CONFIG_DIR"] = str(td / "cfg")
         if model_env is not None:
             env["SUTANDO_CORE_MODEL"] = model_env
 
@@ -95,6 +113,36 @@ def case_env_set_is_ignored() -> list[str]:
     return fails
 
 
+def _model_of(argv: list[str]) -> "str | None":
+    return argv[argv.index("--model") + 1] if "--model" in argv else None
+
+
+def case_recorded_pick_is_passed() -> list[str]:
+    fails = []
+    for pick in ("opus", "sonnet[1m]", "claude-opus-5-1[1m]", "default"):
+        argv = _launch_argv(None, core_pick=pick)
+        if not argv:
+            return ["pick) claude was never exec'd"]
+        if _model_of(argv) != pick:
+            fails.append(f"pick) the kept pick {pick!r} did not reach claude exactly: {argv}")
+    return fails
+
+
+def case_relaunch_after_a_worker_switch_is_the_cores_own() -> list[str]:
+    """A worker's /model left its pick as the shared folder's default: the core still starts on its own."""
+    argv = _launch_argv("haiku", core_pick="fable[1m]", folder_model="haiku")
+    return [] if _model_of(argv) == "fable[1m]" else [f"relaunch) expected --model fable[1m], got {argv}"]
+
+
+def case_a_pick_that_is_no_model_name_is_not_passed() -> list[str]:
+    fails = []
+    for bad in ("--dangerously-skip-permissions", "opus; rm -rf /", ""):
+        argv = _launch_argv(None, core_pick=bad)
+        if "--model" in argv:
+            fails.append(f"bad-pick) {bad!r} reached claude: {argv}")
+    return fails
+
+
 def case_tmux_defaults_clear_both_scopes() -> list[str]:
     """Both tmux scopes must be cleared; -g is invisible to a per-session query.
     Static so it still runs where tmux is absent, rather than skipping.
@@ -119,11 +167,12 @@ def case_tmux_defaults_clear_both_scopes() -> list[str]:
 
     src = SCRIPT.read_text()
     code = "\n".join(ln for ln in src.splitlines() if not ln.lstrip().startswith("#"))
-    # The pass-through must be gone, not merely bypassed.
+    # The env pass-through must be gone, not merely bypassed: --model comes only from the core's kept pick.
     if "MODEL_ARGS" in code:
         fails.append("clear) MODEL_ARGS is back — an empty array is one edit from a pin")
-    if "--model" in code:
-        fails.append("clear) start-cli.sh reintroduced a --model flag")
+    model_lines = [ln for ln in code.splitlines() if "--model" in ln]
+    if model_lines != ['[[ "$CORE_PICK" =~ $_pick_re ]] && SESSION_ARGS+=(--model "$CORE_PICK")']:
+        fails.append(f"clear) --model must come only from the core's kept pick: {model_lines}")
     # A server takes its global env from whoever starts it, so the launcher's own
     # unset must precede its own call into the tmux-defaults helper (which is
     # where the actual tmux calls live now). Behaviourally covered by fresh-socket.
@@ -392,6 +441,9 @@ def case_bare_invocation_still_warns_on_a_pinned_live_core() -> list[str]:
 def main() -> int:
     cases = [
         ("default", case_default_no_model_flag),
+        ("pick", case_recorded_pick_is_passed),
+        ("relaunch", case_relaunch_after_a_worker_switch_is_the_cores_own),
+        ("bad-pick", case_a_pick_that_is_no_model_name_is_not_passed),
         ("env-ignored", case_env_set_is_ignored),
         ("tmux-clear", case_tmux_defaults_clear_both_scopes),
         ("tmux-launch", case_tmux_launch_clears_a_pinned_socket),

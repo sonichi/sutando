@@ -2,7 +2,8 @@
 """Owner pending questions, one CLI:
 
   pq.py ask "<question>" [--context ..] [--urgency live|durable] [--task-file ..]
-        [--default-action ..] [--reason ..] [--option 'Label=what it does'] [--priority ..]
+        [--default-action ..] [--reason ..] [--option 'Label=what it does'] [--acts-on-answer self]
+        [--priority ..]
   pq.py list [--json]              # what is waiting on the owner — read-only, no reconcile
   pq.py reconcile                  # the explicit pass: outbox replay, local closes, legacy ingest
   pq.py resolve <ask-id> [--answered]

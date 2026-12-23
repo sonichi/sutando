@@ -20,13 +20,15 @@ from pathlib import Path
 # This file is bundled verbatim into ag2_sparrow, where its siblings are
 # package submodules; in src/ they are flat modules. Support both.
 try:  # pragma: no cover - exercised by whichever context imports it
-    from .local_task_protocol import find_archived_task, find_result, valid_archive_lookup_id
+    from .local_task_protocol import (
+        find_archived_task, find_result, instance_local_id, valid_archive_lookup_id)
     from .result_markers import (
         build_requeued_task,
         dedup_cross_channel_target,
         dedup_cross_sender_target,
         dedup_decision,
         dedup_requeue_count,
+        dedup_same_relay_asker,
         task_channel_id,
         task_source,
         task_user_id,
@@ -34,13 +36,15 @@ try:  # pragma: no cover - exercised by whichever context imports it
     )
     from .task_archive import find_task_file
 except ImportError:  # pragma: no cover - flat src/ import path
-    from local_task_protocol import find_archived_task, find_result, valid_archive_lookup_id
+    from local_task_protocol import (
+        find_archived_task, find_result, instance_local_id, valid_archive_lookup_id)
     from result_markers import (
         build_requeued_task,
         dedup_cross_channel_target,
         dedup_cross_sender_target,
         dedup_decision,
         dedup_requeue_count,
+        dedup_same_relay_asker,
         task_channel_id,
         task_source,
         task_user_id,
@@ -50,6 +54,7 @@ except ImportError:  # pragma: no cover - flat src/ import path
 
 __all__ = [
     "plan_dedup_recovery",
+    "resolve_holder_id",
     "classify_holder_delivery",
     "report_disposition",
     "REPORT_TEMPLATE",
@@ -149,6 +154,7 @@ def plan_dedup_recovery(
     # nothing" and carry these bytes into the re-ask. Reject; never echo them.
     if holder and not valid_archive_lookup_id(holder):
         return "report", MALFORMED_TEMPLATE
+    holder = resolve_holder_id(Path(tasks_dir), task_id, holder)
     orig_text = _read(find_task_file(Path(tasks_dir), task_id)
                       or find_archived_task(Path(tasks_dir), task_id))
     holder_text = _read(find_result(Path(results_dir), holder)) if holder else None
@@ -166,11 +172,13 @@ def plan_dedup_recovery(
     if holder_delivery_state is not None and holder and not (cross_channel or cross_sender):
         state = holder_delivery_state(holder)
         if state != "missing":
-            compatible = (orig_text and holder_task and destination
+            same_route = ((task_channel_id(holder_task) == destination
+                           and task_user_id(orig_text)
+                           and task_user_id(orig_text) == task_user_id(holder_task))
+                          if destination else dedup_same_relay_asker(orig_text, holder_task))
+            compatible = (orig_text and holder_task
                           and task_source(orig_text) == task_source(holder_task)
-                          and task_channel_id(holder_task) == destination
-                          and task_user_id(orig_text)
-                          and task_user_id(orig_text) == task_user_id(holder_task))
+                          and same_route)
             if not compatible:
                 return "report", (
                     "⚠️ The holder's delivery destination or sender could not be verified. "
@@ -215,6 +223,19 @@ def plan_dedup_recovery(
         return "requeue", new_task_id
 
     return "report", template.format(holder=holder)
+
+
+def _find_task(tasks_dir: Path, task_id: str) -> "Path | None":
+    return find_task_file(tasks_dir, task_id) or find_archived_task(tasks_dir, task_id)
+
+
+def resolve_holder_id(tasks_dir: Path, task_id: str, holder: str) -> str:
+    """The holder under the name its task is stored by. A named gateway instance prefixes the
+    ids it stores, and a marker may name the holder by the unprefixed id its task file shows."""
+    local = instance_local_id(task_id, holder) if holder else None
+    if local is None or _find_task(tasks_dir, holder) or not _find_task(tasks_dir, local):
+        return holder
+    return local
 
 
 def fresh_reask_id() -> str:

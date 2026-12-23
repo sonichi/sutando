@@ -53,7 +53,7 @@ signal.signal(signal.SIGTERM, term)
 while True:
     time.sleep(0.2)
 PYS
-  cp "$REPO/src/launchd/gateway-bridge-wrapper.sh" "$d/src/launchd/"; cp "$REPO/src/result_publish.py" "$REPO/src/result_labels.py" "$d/src/"
+  cp "$REPO/src/launchd/gateway-bridge-wrapper.sh" "$REPO/src/launchd/gateway-bridge-lib.sh" "$d/src/launchd/"; cp "$REPO/src/result_publish.py" "$REPO/src/result_labels.py" "$d/src/"
   printf '#!/bin/bash\nexec "%s" "$@"\n' "$PY" > "$d/shims/python3"
   printf '#!/bin/bash\nexit 0\n' > "$d/shims/osascript"
   chmod +x "$d/shims/python3" "$d/shims/osascript"
@@ -82,14 +82,16 @@ read -r s2 _ o2 _ sa2 _ <<<"$(run_case exit steady)"
 read -r s3 t3 _ a3 sa3 _ <<<"$(run_case steady 75)"
 read -r s4 _ o4 _ _ _ <<<"$(run_case steady 0)"
 
-echo "steady supervisor, steady bridge -> starts=$s1 terms=$t1 overlaps=$o1 wrapper-alive=$a1 stub-alive=$sa1 argv-ok=$ok1 (want 1 1 0 1 0 1)"
+echo "steady supervisor, steady bridge -> starts=$s1 terms=$t1 overlaps=$o1 wrapper-alive=$a1 stub-alive=$sa1 argv-ok=$ok1 (want 1 >=1 0 1 0 1)"
 echo "exiting supervisor, steady bridge -> starts=$s2 overlaps=$o2 stub-alive=$sa2 (want >1 starts, 0 overlaps, 0 alive)"
 echo "steady supervisor, bridge rc 75  -> starts=$s3 terms=$t3 wrapper-alive=$a3 stub-alive=$sa3 (want 1 1 0 0: stand-down takes it down)"
 echo "steady supervisor, bridge exit 0 -> starts=$s4 overlaps=$o4 (want 1 start across the bridge's relaunches, 0 overlaps)"
 
 [ "$s1" -eq 1 ] || { echo "FAIL: the agent-bridge supervisor was started $s1 times while the bridge ran (want exactly 1)"; fail=1; }
 [ "$ok1" -eq 1 ] || { echo "FAIL: the supervisor was not started as 'sparrowd.py --agent-bridges'"; fail=1; }
-[ "$t1" -eq 1 ] || { echo "FAIL: TERM to the wrapper did not reach the supervisor"; fail=1; }
+# The wrapper's signal handler and its final clean-up each send TERM, so a supervisor
+# that is slow to exit gets two.
+[ "$t1" -ge 1 ] || { echo "FAIL: TERM to the wrapper did not reach the supervisor"; fail=1; }
 [ "$a1" -eq 1 ] || { echo "FAIL: the wrapper did not stay up with a steady bridge"; fail=1; }
 [ "$sa1" -eq 0 ] || { echo "FAIL: the supervisor outlived the wrapper"; fail=1; }
 [ "$s2" -gt 1 ] || { echo "FAIL: an exited supervisor was not relaunched"; fail=1; }

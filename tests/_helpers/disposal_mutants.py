@@ -321,10 +321,10 @@ MUTANTS: dict[str, tuple[str, str, str]] = {
         "        done = disposal.Retired(disposal.Retirement.PLACED)\n"),
     "archive-by-pathname": (
         "a sent result is archived by renaming whatever holds its name",
-        "    done = disposal.retire_generation(RESULTS_DIR, path, generation, _log, ARCHIVE_RESULTS_DIR,\n"
+        "    done = disposal.retire_generation(RESULTS_DIR, path, generation, _log, _archive_dir(),\n"
         "                                      _names(f\"{tid}-{int(time.time())}\"))\n",
-        "    ARCHIVE_RESULTS_DIR.mkdir(parents=True, exist_ok=True)\n"
-        "    path.rename(ARCHIVE_RESULTS_DIR / f\"{tid}-{int(time.time())}.txt\")\n"
+        "    _archive_dir().mkdir(parents=True, exist_ok=True)\n"
+        "    path.rename(_archive_dir() / f\"{tid}-{int(time.time())}.txt\")\n"
         "    done = disposal.Retired(disposal.Retirement.PLACED)\n"),
     "archive-rereads-generation": (
         "the archive retires the generation it finds at the name, not the one that was sent",

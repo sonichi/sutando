@@ -17,6 +17,9 @@ export WORKSPACE_DIR="$SB/ws"
 mkdir -p "$WORKSPACE_DIR/tasks" "$WORKSPACE_DIR/state"
 BEAT="$WORKSPACE_DIR/state/watchers/core.alive"
 
+# GNU first: its `stat -f` succeeds with the file system's status, which changes by itself.
+mtime() { stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null; }
+
 # The beat writer is identified as a CHILD of the watcher, by pid. Matching its
 # argv compares two spellings of one temp path and silently matches nothing.
 beat_child_of() { for c in $(pgrep -P "$1" 2>/dev/null); do ps -o command= -p "$c" 2>/dev/null | grep -q 'pool_beat.py' && { echo "$c"; return; }; done; }
@@ -25,8 +28,12 @@ check "beat is absent before the watcher starts" '[ ! -f "$BEAT" ]'
 
 # INJECTED: the core must not locate the skill itself, so the test hands it the
 # path exactly as a spawner would (tests/ may name the skill; src/ may not).
-export SUTANDO_WATCHER_BEAT="$REPO/skills/worker-pool/scripts/pool_beat.py"
-check "the injected beat script exists" '[ -f "$SUTANDO_WATCHER_BEAT" ]'
+POOL_BEAT="$REPO/skills/worker-pool/scripts/pool_beat.py"
+check "the injected beat script exists" '[ -f "$POOL_BEAT" ]'
+# The real script at a 0.3 s beat: at its own 30 s, one still running after the watcher would go unseen here.
+export SUTANDO_WATCHER_BEAT="$SB/pool_beat.py"
+printf 'import os, sys\nos.execv(sys.executable, [sys.executable, %s, *sys.argv[1:], "--interval", "0.3"])\n' \
+    "'$POOL_BEAT'" > "$SUTANDO_WATCHER_BEAT"
 
 # Explicit tasks dir: without it the watcher resolves a DIFFERENT workspace and the
 # test silently measures nothing.
@@ -44,16 +51,22 @@ check "watcher still alive (beat did not come from a crash path)" 'kill -0 "$WAT
 BEAT_PID="$(beat_child_of "$WATCHER_PID")"
 check "the beat writer is a live child of the watcher (pid=${BEAT_PID:-none})" '[ -n "$BEAT_PID" ] && kill -0 "$BEAT_PID" 2>/dev/null'
 
-_before="$(stat -f %m "$BEAT" 2>/dev/null || echo 0)"
+_first="$(mtime "$BEAT")"
+for _ in $(seq 1 40); do [ "$(mtime "$BEAT")" != "$_first" ] && break; sleep 0.25; done
+check "the beat advances while the watcher lives (control)" '[ -n "$_first" ] && [ "$(mtime "$BEAT")" -gt "$_first" ]'
+
 kill -TERM "-$WATCHER_PID" 2>/dev/null
 for _ in $(seq 1 40); do kill -0 "$WATCHER_PID" 2>/dev/null || break; sleep 0.25; done
 check "watcher exited" '! kill -0 "$WATCHER_PID" 2>/dev/null'
 
 # The beat FILE remains (that is what makes a post-restart recency read possible);
-# what must stop is its refreshing.
+# what must stop is its refreshing. Measured from here: a last beat before the exit is a normal one.
+for _ in $(seq 1 20); do kill -0 "$BEAT_PID" 2>/dev/null || break; sleep 0.25; done
+_before="$(mtime "$BEAT")"
 sleep 2
-_after="$(stat -f %m "$BEAT" 2>/dev/null || echo 0)"
-check "beat stopped advancing once the watcher exited" '[ "$_before" = "$_after" ]'
+_after="$(mtime "$BEAT")"
+check "beat stopped advancing once the watcher exited ($_before, then $_after)" \
+    '[ -n "$_before" ] && [ "$_before" = "$_after" ]'
 check "beat file itself is left behind for the recency read" '[ -f "$BEAT" ]'
 
 # No leaked beat writers: the child must die with its parent.
@@ -94,5 +107,5 @@ check "the watcher itself still runs unaffected" 'kill -0 "$W2" 2>/dev/null'
 kill -TERM "-$W2" 2>/dev/null; sleep 0.5; rm -rf "$SB2"
 
 echo ""
-if [ "$fails" -eq 0 ]; then echo "ALL PASS — watcher writes its beat (15 checks)"; else echo "$fails FAILURE(S)"; fi
+if [ "$fails" -eq 0 ]; then echo "ALL PASS — watcher writes its beat (16 checks)"; else echo "$fails FAILURE(S)"; fi
 exit $([ "$fails" -eq 0 ] && echo 0 || echo 1)

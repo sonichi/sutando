@@ -92,7 +92,7 @@ class FileAttachTests(unittest.TestCase):
         self.assertEqual(len(posts), 1)
         self.assertIn("[no-send]", (posts[0][2] or {}).get("body", ""),
                       "raw marker preserved so the server suppresses delivery")
-        self.assertTrue(list((self.mod.ARCHIVE_RESULTS_DIR).glob("t1-*.txt")))
+        self.assertTrue(list((self.mod.ARCHIVE_RESULTS_DIR).glob("*/t1-*.txt")))
 
     # 1b — a skip-marker POST that fails must NOT archive: the open lease is
     # only recoverable while the result file survives for the next drain.
@@ -112,7 +112,7 @@ class FileAttachTests(unittest.TestCase):
                     self.mod._post_ready_results(inflight)
                 self.assertTrue((self.mod.RESULTS_DIR / f"{tid}.txt").exists(),
                                 "failed POST must keep the result for retry")
-                self.assertFalse(list((self.mod.ARCHIVE_RESULTS_DIR).glob(f"{tid}-*.txt")),
+                self.assertFalse(list((self.mod.ARCHIVE_RESULTS_DIR).rglob(f"{tid}-*.txt")),
                                  "failed POST must not archive")
                 self.assertIn(tid, inflight, "failed POST must stay in flight")
 
@@ -184,10 +184,10 @@ class FileAttachTests(unittest.TestCase):
         fd, fpath = tempfile.mkstemp(prefix="sutando-attach-test-", suffix=".txt", dir="/tmp")
         os.write(fd, b"x"); os.close(fd)
         self.addCleanup(lambda: os.path.exists(fpath) and os.unlink(fpath))
-        with patch.object(self.mod.os.path, "getsize", side_effect=OSError("boom")):
+        with patch.object(self.mod.os, "fstat", side_effect=OSError(13, "boom")):
             ok, reason = self.mod._upload_attachment("!r:s", fpath)
-        self.assertFalse(ok); self.assertIn("stat failed", reason)
-        with patch("builtins.open", side_effect=OSError("denied")):
+        self.assertFalse(ok); self.assertIn("read failed", reason)
+        with patch.object(self.mod.os, "open", side_effect=OSError(13, "denied")):
             ok, reason = self.mod._upload_attachment("!r:s", fpath)
         self.assertFalse(ok); self.assertIn("read failed", reason)
 

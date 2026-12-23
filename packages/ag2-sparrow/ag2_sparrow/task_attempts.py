@@ -1494,10 +1494,12 @@ def _quoted(value) -> str:
 def _said(answer) -> str:
     if not isinstance(answer, dict):
         return "no answer: the question expired unanswered"
-    if answer.get("kind") == "choice" and answer.get("label"):
-        return f"chose {_quoted(answer['label'])} (option {_quoted(answer.get('option_id'))})"
     if answer.get("kind") == "choice":
-        return f"chose option {_quoted(answer.get('option_id'))}"
+        note = answer.get("note")
+        with_note = f", with note {_quoted(note)}" if isinstance(note, str) and note else ""
+        if answer.get("label"):
+            return f"chose {_quoted(answer['label'])} (option {_quoted(answer.get('option_id'))}){with_note}"
+        return f"chose option {_quoted(answer.get('option_id'))}{with_note}"
     return f"answered {_quoted(answer.get('text') or '')}"
 
 

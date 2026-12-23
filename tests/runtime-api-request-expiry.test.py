@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Expiry journeys through the shipped daemon/CLI and private Unix sockets."""
+"""Mirrored request journeys through the shipped daemon/CLI and private Unix sockets."""
 import json
 import os
 import signal
@@ -390,6 +390,58 @@ class ExpiryJourneyTests(unittest.TestCase):
             self.assertEqual(self.raw(record["rid"]), record["expired_row"])
         self.assert_expired_projection(records, ledgers)
         self.assert_stable_after_restart(records)
+
+    def test_owner_answer_recorded_during_downtime_settles_after_restart(self):
+        answered = self.issue("elicitation")
+        waiting = self.issue("elicitation")
+        rid, req = answered["rid"], answered["req"]
+        self.project()
+        original = self.manager.store.projection(req.id)
+        waiting_before = self.snapshots([waiting])
+
+        self.stop()
+        self.assertEqual(self.reply(req, action="opt2"), "applied")
+        recorded_card = self.manager.get(req.id)
+        self.assertEqual(recorded_card.status, "in_progress")
+        self.assertEqual(recorded_card.chosen_action, "opt2")
+        self.assertEqual(self.raw(rid), answered["row"])
+
+        self.start()
+        # Observe periodic settlement before a CLI wait can perform it itself.
+        deadline = time.monotonic() + 6
+        row = self.raw(rid)
+        while row["status"] == "pending" and time.monotonic() < deadline:
+            self.assertIsNone(self.proc.poll(), self.server_log.read_text())
+            time.sleep(0.05)
+            row = self.raw(rid)
+        self.assertEqual(row["status"], "resolved", self.server_log.read_text())
+        expected = {"requestId": rid, "status": "resolved",
+                    "result": {"answer": "Beta"}, "resolvedBy": "owner"}
+        self.assertEqual(self.cli("request", "get", rid), expected)
+        self.assertEqual(self.cli("request", "wait", rid, "--timeout", "0.1"), expected)
+        self.assertEqual(self.cli("task", "status", answered["tid"]),
+                         {"taskId": answered["tid"], "state": "pending"})
+        self.assertEqual(self.cli("task", "status", waiting["tid"])["state"],
+                         "waiting_for_input")
+        self.assertEqual(self.snapshots([waiting]), waiting_before)
+        resolved_card = self.manager.get(req.id)
+        self.assertEqual(resolved_card.status, "resolved")
+        self.assertEqual(resolved_card.chosen_action, "opt2")
+
+        self.assertEqual(self.reply(req, action="opt1"), "rejected")
+        start = len(self.deliveries)
+        self.project()
+        edits = self.deliveries[start:]
+        self.assertEqual(len(edits), 1)
+        edit = edits[0]
+        self.assertEqual(edit["op"], "edit")
+        self.assertEqual(edit["event_id"], original["event_id"])
+        wire = edit["extra_content"][WIRE_FIELD]
+        self.assertEqual((wire["id"], wire["status"], wire["revision"]),
+                         (req.id, "resolved", resolved_card.revision))
+        self.assertEqual(self.project(), [])
+        self.assertEqual(self.manager.get(req.id), resolved_card)
+        self.assertEqual(self.raw(rid), row)
 
     def test_mirror_write_failure_retries_across_restart(self):
         record = self.issue("elicitation", 5)

@@ -16,6 +16,7 @@ import fcntl
 import importlib.util
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -278,7 +279,8 @@ def recover(workspace, repo, worker_id, *, runner=None, spawn=None) -> dict:
         return {"worker_id": worker_id, "outcome": FAILED, "why": str(e),
                 "closed_runs": closed}
     return {"worker_id": worker_id, "outcome": RECOVERED, "closed_runs": closed,
-            "session_id": out.get("runtime_session_id")}
+            "session_id": out.get("runtime_session_id"),
+            **({"plugin_dirs_skipped": out["plugin_dirs_skipped"]} if out.get("plugin_dirs_skipped") else {})}
 
 
 SUPERVISOR_SCRIPT = "skills/worker-pool/scripts/worker-watcher-supervisor.sh"
@@ -305,14 +307,10 @@ def ensure_supervisor(workspace, repo, worker_id, *, runner=None) -> dict:
            "SUTANDO_INSTANCE_ID": worker_id,
            "SUTANDO_WORKER_ID": worker_id,
            "SUTANDO_WORKER_RUNTIME": runtime,
-           "SUTANDO_TASKS_DIR": str(pd.deliveries_dir(workspace, worker_id)),
            "SUTANDO_TMUX_SESSION": wi.tmux_session_name(worker_id),
-           "SUTANDO_INBOX_KIND": "deliveries",
-           "SUTANDO_WORKSPACE_DIR": str(workspace),
-           "SUTANDO_RESULTS_DIR": str(pd.results_dir(workspace)),
            # The timer's env carries none of the spawner's; the standby watcher needs
            # the resolver or it announces nothing for a delivery inbox.
-           "SUTANDO_INBOX_RESOLVER": str(Path(repo) / "skills" / "worker-pool" / "scripts" / "resolve-inbox-entry"),
+           **sw.inbox_env(workspace, worker_id, Path(repo) / "skills" / "worker-pool" / "scripts"),
            "SUTANDO_POOL_DELIVERY_SCRIPT": str(Path(repo) / "skills" / "worker-pool" / "scripts" / "pool_delivery.py")}
     if runtime == "codex":
         env["SUTANDO_TASK_EVENT_HANDLER"] = ""
@@ -342,20 +340,37 @@ def ensure_supervisors(workspace, repo, observations: dict, *, runner=None) -> d
 
 INPUT_WATCH_SUFFIX = "-input"
 WATCHING = "watching"
+# How long a monitor gets to finish its tick before it is left for the next sweep, and a new one to write its
+# first reading (a monitor writes its state file at the end of its first tick).
+WATCH_TICK_WAIT_S, WATCH_START_S = 10.0, 30.0
+WATCH_FAILED_FILE = "pool-input-watch-failed.json"
+_STAMP = re.compile(r"--launch-stamp=([0-9a-f]{32})\b")
 
 
 seat_label = wc.seat_label
 
 
-def input_watch_command(workspace, repo, worker_id, socket, seat) -> list:
+def _watch_out(workspace, name) -> Path:
+    return Path(workspace) / "state" / f"core-supervisor.{name}.json"
+
+
+def input_watch_command(workspace, repo, worker_id, socket, seat, version="") -> list:
     """The tmux argv for this seat's input watcher. `--socket=` is spelled joined so
     the core launchers' `--socket <sock>` liveness match never mistakes it for theirs."""
     name = wi.tmux_session_name(worker_id)
-    out = Path(workspace) / "state" / f"core-supervisor.{name}.json"
+    out = _watch_out(workspace, name)
     tmux = shutil.which("tmux") or "tmux"
+    # The owner's "retry now" to this seat's limit pause restarts this worker, nothing else.
+    retry = shlex.join([sys.executable, str(_HERE / "pool_manage.py"), "--workspace", str(workspace),
+                        "--repo", str(repo), "retry", worker_id])
+    # A sign-in to another account restarts it too, but only while it still waits on the limit.
+    parked = shlex.join([*shlex.split(retry), "--parked-only"])
+    # What it owes is the pool's to read; a seat that owes work is held by a limit banner.
+    owes = shlex.join([*shlex.split(retry)[:-2], "owes", worker_id])
     watch = shlex.join([sys.executable, str(Path(repo) / "src" / "core-input-watch.py"),
                         f"--socket={socket}", f"--session={name}", f"--out={out}",
-                        f"--seat={seat}"])
+                        f"--seat={seat}", f"--retry-cmd={retry}", f"--account-change-cmd={parked}",
+                        f"--owes-work-cmd={owes}", *([f"--launch-stamp={version}"] if version else [])])
     alive = f"{shlex.quote(tmux)} -S {shlex.quote(str(socket))} has-session -t {shlex.quote('=' + name)}"
     # The watcher ends with its seat; the next tick starts one for a new session.
     loop = (f"{watch} & w=$!; while {alive} 2>/dev/null && kill -0 $w 2>/dev/null; "
@@ -364,9 +379,20 @@ def input_watch_command(workspace, repo, worker_id, socket, seat) -> list:
             "bash", "-c", loop]
 
 
-def ensure_input_watch(workspace, repo, worker_id, *, runner=None) -> dict:
+def _monitor_code():
+    import core_monitor_reload
+    return core_monitor_reload
+
+
+def watch_version(repo) -> str:
+    """The version of the monitor code in `repo` now (core_monitor_reload.code_version)."""
+    return _monitor_code().code_version(Path(repo) / "src")
+
+
+def ensure_input_watch(workspace, repo, worker_id, *, runner=None, version=None) -> dict:
     """One core-input-watch per live worker seat, idempotent by its tmux session,
-    so a gate on the worker's pane reaches the owner as a card naming the seat."""
+    so a gate on the worker's pane reaches the owner as a card naming the seat. It is started with the
+    `version` of the code it loads, which `replace_input_watch` compares."""
     run = runner or subprocess.run
     socket, name = sup._open_tmux(workspace, worker_id)
     if not socket:
@@ -385,7 +411,8 @@ def ensure_input_watch(workspace, repo, worker_id, *, runner=None) -> dict:
         if has(name) is not True:
             return {"worker_id": worker_id, "outcome": NOT_RUNNING}
         cmd = input_watch_command(workspace, repo, worker_id, socket,
-                                  seat_label(workspace, worker_id))
+                                  seat_label(workspace, worker_id),
+                                  watch_version(repo) if version is None else version)
         r = run(cmd, capture_output=True, text=True, timeout=15)
     except (OSError, subprocess.TimeoutExpired) as e:
         return {"worker_id": worker_id, "outcome": SUPERVISOR_FAILED, "why": str(e)}
@@ -395,9 +422,190 @@ def ensure_input_watch(workspace, repo, worker_id, *, runner=None) -> dict:
     return {"worker_id": worker_id, "outcome": WATCHING, "started": True}
 
 
+def _answering(workspace, name, socket, pids, mine: bool, pane) -> str:
+    """Why this seat's monitor (`pids`) may be in the middle of an answer, "" when it is not. `mine`: the sweep
+    has its tick lock, which proves it idle only when that very process says it takes that lock. For any other
+    monitor (an older one, or one that could not take it) a gate on the pane or in its reading counts too."""
+    import tmux_pane_keys
+    mr = _monitor_code()
+    try:
+        last = json.loads(_watch_out(workspace, name).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        last = {}
+    except (OSError, ValueError):
+        last = None
+    if not isinstance(last, dict):
+        return "its last reading could not be read"
+    lock = last.get("tick_lock")
+    lock = lock if isinstance(lock, dict) and lock.get("pid") in pids else {}
+    if not mine and lock.get("held") is not False:
+        return "it is in the middle of a tick"
+    if last.get("auto_answered"):
+        return "it has just answered a prompt"
+    if tmux_pane_keys.fence_status(str(socket)) == "busy":
+        return "a key is being sent"
+    if lock.get("held") is not True and (last.get("state") in mr.GATE_STATES
+                        or pane not in (ps.PANE_IDLE, ps.PANE_BACKGROUND, ps.PANE_WORKING)):
+        return "a prompt is on the worker's screen"
+    return ""
+
+
+def _watch_pids(socket, name, run) -> list:
+    """The monitor processes of seat `name`: children of its `-input` session's pane that are, by their own
+    argv, this seat's monitor. Raises core_monitor_reload.Indeterminate when that cannot be read."""
+    mr = _monitor_code()
+    shown = run(["tmux", "-S", str(socket), "display-message", "-p", "-t", f"={name}{INPUT_WATCH_SUFFIX}:",
+                 "#{pane_pid}"], capture_output=True, text=True, timeout=15)
+    pane = (shown.stdout or "").strip()
+    if shown.returncode != 0 or not pane.isdigit():
+        raise mr.Indeterminate("its tmux pane could not be read")
+    r = run(["pgrep", "-P", pane], capture_output=True, text=True, timeout=15)
+    if r.returncode not in (0, 1):
+        raise mr.Indeterminate(f"pgrep failed (exit {r.returncode})")
+    pids = [int(p) for p in (r.stdout or "").split() if p.isdigit()]
+    return [p for p in pids if _is_seat_monitor(mr._argv(p), name)]
+
+
+def _is_seat_monitor(argv, name) -> bool:
+    mr = _monitor_code()
+    return mr.is_monitor(argv) and mr._flag(argv, "--session") == name and bool(mr._flag(argv, "--seat"))
+
+
+def _watch_failed(workspace, version: str, observations: dict) -> bool:
+    """Whether a monitor started on `version` never reported: no other is moved to that code until it does,
+    its worker is gone, or the code changes."""
+    path = Path(workspace) / "state" / WATCH_FAILED_FILE
+    try:
+        rec = json.loads(path.read_text(encoding="utf-8"))
+        if rec["version"] != version or (observations.get(rec["worker"]) or {}).get("session_alive") is not True:
+            return False
+        return not _reported(workspace, wi.tmux_session_name(rec["worker"]), float(rec["at"]))
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError, KeyError, TypeError, wi.IdentityError):
+        return True
+
+
+def _reported(workspace, name, since: float) -> bool:
+    try:
+        return _watch_out(workspace, name).stat().st_mtime > since
+    except OSError:
+        return False
+
+
+def replace_input_watch(workspace, repo, worker_id, version, pane, *, runner=None, sleep=time.sleep,
+                        clock=time.time) -> dict | None:
+    """Replace this seat's monitor when it was started from other code than `version`: None when it was not, or
+    has none, else the outcome. Only the monitor and its own `-input` session are ever ended, only between two
+    of its ticks, and a new one starts only once the old one is gone."""
+    from local_record import write_whole
+    run, mr = runner or subprocess.run, _monitor_code()
+    socket, name = sup._open_tmux(workspace, worker_id)
+    if not socket:
+        return None
+    base = {"worker_id": worker_id, "outcome": WATCHING}
+    watch = f"={name}{INPUT_WATCH_SUFFIX}"
+    try:
+        shown = run(["tmux", "-S", str(socket), "display-message", "-p", "-t", watch + ":", "#{pane_start_command}"],
+                    capture_output=True, text=True, timeout=15)
+        started = shown.stdout or ""
+        if shown.returncode != 0 or mr.MONITOR not in started:
+            return None
+        stamp = _STAMP.search(started)
+        if stamp and stamp.group(1) == version:
+            return None
+        with mr.locked(mr.tick_lock_path(str(_watch_out(workspace, name))), WATCH_TICK_WAIT_S, sleep) as mine:
+            pids = _watch_pids(socket, name, run)
+            if not pids:
+                return {**base, "outdated": "its process was not found"}
+            why = _answering(workspace, name, socket, pids, mine, pane)
+            if why:
+                return {**base, "outdated": why}
+            for pid in pids:
+                if not mr.stop(pid, lambda p: _is_seat_monitor(mr._argv(p), name)):
+                    return {**base, "outdated": "it did not stop"}
+            run(["tmux", "-S", str(socket), "kill-session", "-t", watch], capture_output=True, text=True, timeout=15)
+        at = clock()
+        out = ensure_input_watch(workspace, repo, worker_id, runner=runner, version=version)
+        if out.get("started"):
+            while not _reported(workspace, name, at) and clock() - at < WATCH_START_S:
+                sleep(0.5)
+            if _reported(workspace, name, at):
+                return {**out, "replaced": True}
+            out = {"why": "the new monitor gave no reading"}
+    except mr.Indeterminate as e:
+        return {**base, "outdated": str(e)}
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return {"worker_id": worker_id, "outcome": SUPERVISOR_FAILED, "why": str(e)}
+    with contextlib.suppress(OSError):
+        write_whole(Path(workspace) / "state" / WATCH_FAILED_FILE, {"version": version, "worker": worker_id, "at": at})
+    return {"worker_id": worker_id, "outcome": SUPERVISOR_FAILED, "replaced": True,
+            "why": f"the old monitor was stopped and {out.get('why') or 'the new one was not started'}"}
+
+
 def ensure_input_watches(workspace, repo, observations: dict, *, runner=None) -> dict:
-    return {w: ensure_input_watch(workspace, repo, w, runner=runner)
-            for w, o in observations.items() if o.get("session_alive") is True}
+    """One monitor per live seat, then at most one of them moved onto the code `repo` has now."""
+    alive = {w: o for w, o in observations.items() if o.get("session_alive") is True}
+    if not alive:
+        return {}
+    version = watch_version(repo)
+    out = {w: ensure_input_watch(workspace, repo, w, runner=runner, version=version) for w in alive}
+    if not version or any(r["outcome"] == SUPERVISOR_FAILED for r in out.values()) \
+            or _watch_failed(workspace, version, observations):
+        return out
+    for w, r in out.items():
+        if r["outcome"] != WATCHING or r.get("started"):
+            continue
+        got = replace_input_watch(workspace, repo, w, version, alive[w].get("pane"), runner=runner)
+        out[w] = got or r
+        if got and "outdated" not in got:
+            break
+    return out
+
+
+def retry_limit(workspace, repo, worker_id, *, runner=None):
+    """Route the recovery task and wake its limited worker through the guarded sender."""
+    if (sup.is_paused(workspace, worker_id)
+            or worker_id not in sup.supervised_workers(workspace)
+            or sup.work_outstanding(workspace, worker_id) is not True):
+        return {"worker_id": worker_id, "outcome": "no-work-or-paused"}
+    run = runner or subprocess.run
+    socket, session = sup._open_tmux(workspace, worker_id)
+    row = (sw.pr.load_roster(workspace) or {}).get("workers", {}).get(worker_id, {})
+    runtime = row.get("runtime") or "claude"
+    if not socket or runtime != "claude":
+        return {"worker_id": worker_id, "outcome": "unsupported-or-no-session"}
+    try:
+        capture = run(["tmux", "-S", str(socket), "capture-pane", "-e", "-p", "-J", "-t", session],
+                      capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return {"worker_id": worker_id, "outcome": "capture-failed"}
+    if (capture.returncode != 0
+            or sup.classify_pane_text(capture.stdout, runtime) != ps.PANE_LIMIT
+            or sup.pane_gate.pending_text(capture.stdout, sup.pane_gate.CLAUDE) != ""):
+        return {"worker_id": worker_id, "outcome": "pane-changed-or-pending"}
+    ask = _sibling("pool_ask")
+    try:
+        delivery = ask.ask(workspace, worker_id,
+            "The usage-limit recovery probe is due. Re-arm your session-role task watcher "
+            "using the normal worker bootstrap, then process your outstanding deliveries. "
+            "Do not run core startup or core schedules. If still usage-limited, leave the "
+            "deliveries pending; supervision will back off. Reply [no-send] when re-armed.",
+            allow_handoff=False)  # the pane prompt below names the routed payload
+    except (OSError, ValueError) as exc:
+        return {"worker_id": worker_id, "outcome": "delivery-failed", "why": str(exc)}
+    task_id = delivery["task_id"]
+    if sup.is_paused(workspace, worker_id) or suspension(workspace):
+        return {"worker_id": worker_id, "outcome": "rearm-queued", "task_id": task_id}
+    prompt = f"Read {delivery.get('task_file') or pd.payload_path(Path(workspace), task_id)} and complete that routed recovery task."
+    try:
+        sent = sup.pane_gate.deliver(prompt, session, runtime, socket_path=str(socket),
+            refuse_if_pending=True, require_limit=True, runner=run,
+            script=Path(repo) / "scripts/tmux-send-line.sh")
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {"worker_id": worker_id, "outcome": "wake-failed", "task_id": task_id, "why": str(exc)}
+    return {"worker_id": worker_id, "outcome": "rearm-sent" if sent.code == 0 else "wake-refused",
+            "task_id": task_id, "send_code": sent.code}
 
 
 def apply(workspace, repo, decisions: dict, *, runner=None, spawn=None) -> dict:
@@ -420,11 +628,14 @@ def apply(workspace, repo, decisions: dict, *, runner=None, spawn=None) -> dict:
             done[worker_id] = recover(workspace, repo, worker_id,
                                       runner=runner, spawn=spawn)
         elif decision in (ps.CARD_CAUSE, ps.CARD_FROZEN, ps.CARD_LOGIN, ps.CARD_HUMAN,
-                          ps.CARD_UNDELIVERED):
-            if decision in (ps.CARD_HUMAN, ps.CARD_UNDELIVERED) and sup.is_paused(workspace, worker_id):
+                          ps.CARD_UNDELIVERED, ps.CARD_BACKGROUND):
+            if (decision in (ps.CARD_HUMAN, ps.CARD_UNDELIVERED, ps.CARD_BACKGROUND)
+                    and sup.is_paused(workspace, worker_id)):
                 continue
             cards[worker_id] = wc.raise_card(workspace, worker_id, decision,
                                              runner=runner or subprocess.run)
+        elif decision == ps.RETRY_LIMIT:
+            rearms[worker_id] = retry_limit(workspace, repo, worker_id, runner=runner)
         elif decision == ps.REARM_WATCHER:
             rearms[worker_id] = ensure_supervisor(workspace, repo, worker_id,
                                                   runner=runner)
@@ -497,6 +708,14 @@ def _repair_human_cards(workspace, tick) -> None:
             tick["decisions"][w] = ps.CARD_HUMAN
 
 
+def account_move_step(workspace, repo) -> dict:
+    """Sessions on the core's folder move onto the account it is signed in to now (pool_account_move)."""
+    try:
+        return _sibling("pool_account_move").run_pass(workspace, repo)
+    except Exception as e:  # noqa: BLE001 - one step of the sweep: reported, the rest still runs
+        return {"result": "failed", "why": type(e).__name__}
+
+
 def _sweep(a, runner=None) -> int:
     try:
         resumed = resume(a.workspace, a.repo) if a.resume else None
@@ -517,7 +736,7 @@ def _sweep(a, runner=None) -> int:
             if (o.get("session_alive") is True and not o.get("paused")
                     and w not in tick.get("wedged", [])
                     and o.get("work_outstanding") is not None and current
-                    and (o.get("pane") == ps.PANE_IDLE
+                    and (o.get("pane") in (ps.PANE_IDLE, ps.PANE_BACKGROUND)
                          or (o.get("pane") == ps.PANE_WORKING
                              and previous and current != previous))):
                 recovered.add(w)
@@ -540,6 +759,9 @@ def _sweep(a, runner=None) -> int:
         acted["cards_closed"] = wc.resolve_cleared(
             a.workspace, clear, wedges=now_asks, observations=tick["observations"], recovered=recovered,
             runner=runner)
+        acted["account_move"] = account_move_step(a.workspace, a.repo)
+    if tick.get("sentinels_deferred"):
+        acted["sentinels_deferred"] = tick["sentinels_deferred"]
     print(json.dumps({"decisions": tick["decisions"], "auth_expired": tick["auth_expired"],
                       **acted}, indent=2, sort_keys=True))
     outcomes = list(acted["recoveries"].values()) + list(((resumed or {}).get("restarted") or {}).values())

@@ -36,6 +36,8 @@ python3 skills/secret-vault/secret-vault.py get KEY                        # pri
 python3 skills/secret-vault/secret-vault.py env KEY1 KEY2 -- python3 x.py  # inject as env vars
 ```
 
+If an integration needs a key that isn't in the vault yet, ask the user to send `vault set KEY value` via Slack or Discord — the bridge intercepts it securely before it touches disk.
+
 ## Vault python usage
 
 ```python
@@ -126,7 +128,7 @@ user-facing reply instead of N separate ones:
 - `[thread: <root event id>]` — a leading line, before or after `[channel:]` (or with no `[channel:]`, for the owner's DM): the s.space gateway posts a proactive body (`results/proactive-*.txt`) INSIDE that thread, through the same `thread_root` field `room_ops.py say --thread-root` sends (an `m.thread` relation built by the gateway). Only a whitespace-free id starting with `$` counts; any other value is ignored — the body is posted top level and the gateway logs the malformed marker. The marker is stripped from the posted body in every case, and bridges without threads (Discord, Telegram, Slack, dm-result) just post the stripped body. The root must be in the room the body is posted to: under `[dm-only]`, or when the leading lines name two different rooms (a voice result's own `[channel:]` under the origin's), the root is dropped, the body posted top level and the drop logged. On a task result the marker is stripped and ignored, except a voice task's result, which is forwarded as a proactive file and honoured. A skip marker (`[no-send]`, `[REPLIED]`, `[deduped:]`) belongs on the first line; placed directly after the leading markers (`[thread:]`, `[thread]`, `[reply:]`, a standalone `[dm-only]`) it is still a skip, the same verdict the broker reaches on the body it is sent, so nothing is posted. Directly after a `[channel:]` it is a skip too for the s.space gateway and voice (`parse_markers(..., skip_after_channel=True)` on the guarded body): nothing is posted to that room and the lease closes `no_send`. The team guard reads the plain `parse_markers`, where it stays text, so a non-owner's redirect-plus-skip is still withheld for owner review. The gateway's suppression journal reads the delivery verdict, so a guarded result it closes this way (a `[dm-only]` drops the redirect, so the guard does not withhold it) still gets its `suppressed-team-results/` record. Discord, Telegram and Slack still use the plain verdict. **Rule:** an update about a thread already in use carries `[thread: <root>]` so it stays in that thread; a new topic goes top level, with no marker. The root is the thread's first event (a task's `thread_root` header, or the `event_id` the root post returned).
 - `[thread]` (bare, no id) — a task result's leading line that is exactly `[thread]` on a line of its own (indentation and trailing blanks allowed; `[thread]ing …`, `[thread] text`, or `[thread]` after another marker on the same line is prose and left alone; `neutralize_markers` quotes only the standalone form), in any order with `[channel:]`/`[thread:]`/`[reply:]` and after any skip marker: the s.space gateway adds `"thread": "ask"` to its ordinary `POST /v1/results`, and the broker answers in a new thread rooted on the task's own asking message. No event id is sent, so it can only thread on the message the task was asked in. An ask already in a thread is answered in that thread with or without it; the broker ignores the flag and posts a plain reply when the task has no source message, the body carries `[channel:]`, or the ask cannot root a thread (a broker that predates the field ignores it too). A `[channel:]` redirect drops the field. Everything else is unchanged: the tier guard runs first and the marker is read from the guarded body, attribution and the outbox/lease/idempotency path are the same, and attachments upload as before. Only `"ask"` is sent and backend#2138 defines it as valid, so a 400 for it is a bug to investigate: it parks like any other 4xx, with no re-post. It is stripped everywhere: on a proactive file, an orphan-recovered result, the voice task bridge (local and relay watchers: `stripVoiceControlLines` in `src/skip_marker_ownership.ts`, never spoken or logged; skip and ownership decisions read the raw body through `bodyIsSkipMarked`, which mirrors `parse_markers`: `[thread]` directly above `[no-send]`, `[REPLIED]` or `[deduped:]` is a skip in voice, gateway and broker alike) or any other bridge it has no effect. Wire contract: `docs/remote-gateway-protocol.md` `POST /v1/results`. **Rule:** threading a task answer is the agent's judgment — a side discussion of several messages that would crowd the main timeline is one example, not the list; when unsure, reply in the timeline.
 - `[dm-only]` — privacy guard: suppresses any `[channel:]` redirect on the same body (regardless of marker order), so a body carrying private data can never be *redirected* out to a shared channel. It marks dm-only intent but does not by itself force a DM — that stays the consumer's job. In practice the private producer (the morning briefing's calendar + email) is emitted as a proactive result (`results/proactive-*.txt`), which every bridge already delivers to the owner's DM; `[dm-only]` reinforces that by guaranteeing no stray `[channel:]` redirect overrides it. **Detected anywhere in the body** — that is what makes the guard undefeatable by marker order, and over-triggering it fails safe. **Stripped only when the marker stands alone on its line**, before delivery and before voice speaks it; a marker mentioned inline in prose is detected but the text is delivered verbatim. Parsed by `result_markers.parse_markers`.
-- `[file: /path]` / `[send: /path]` / `[attach: /path]` — Discord bridge extracts and attaches the file alongside the text body.
+- `[file: /path]` / `[send: /path]` / `[attach: /path]` — Discord bridge extracts and attaches the file alongside the text body. On s.space, a task result's files are uploaded to the room the task came from, so a result that also redirects its text to another room with `[channel:]` sends no file: the reply says `[attachment not sent: <file name> (a redirected reply carries no files; ask for it in this room)]`. A proactive message (`results/proactive-*.txt`) is different: its files are uploaded after its text, to the room that text was delivered to.
 
 Why private parsers are forbidden (incident history): private copies drift —
 `discord-bridge.py` and `dm-result.py` each carried a regex that only matched
@@ -248,6 +250,13 @@ Moved verbatim from CLAUDE.md "Task bridge" (2026-09-21 context-budget diet):
 >
 > Existing consumers (`discord-bridge.py`, `telegram-bridge.py`, `slack-bridge.py`, `task-bridge.ts`, `agent-api.py`) all key off the legacy `task-{id}.txt` shape — specific tracked task_id or `task-*` glob — so a `<key>.task-{id}.txt` filename slides past them. The matching scan inside `skills/phone-conversation/scripts/conversation-server.ts` reads-and-deletes the file, then injects its body into the live Gemini session via the same `transport.sendContent` path the work-tool result drain uses.
 
+## Core status wrapper
+
+**Use the wrapper, not a `>` redirect.** A redirect truncates before it writes, so a reader polling
+in that window sees a zero-length file — graceful-restart's `busy()` gate read that as "idle" and
+authorised a kill (#3156). `scripts/core-status.sh` writes via temp-file + `os.replace`, so the swap
+is atomic, and it stamps `ts` itself so a caller cannot omit or misformat it.
+
 ## Core liveness signal
 
 Each running sutando-core writes `<workspace>/state/cores/<hostname>.alive`
@@ -262,6 +271,22 @@ Payload schema + locality/socket field semantics: [Core liveness payload schema]
 ## Session Continuity
 
 On each context compaction, `src/session-handoff.sh` saves a snapshot to `<workspace>/session-state.md` (system status, recent commits, open PRs, quota, tasks). Read this file at session start to understand what the previous session was doing. It lives under the workspace (per the workspace contract), not the repo root.
+
+The recent-conversation section comes from `src/context_resume.py`. Its `--turns`
+limit counts cleaned, nonempty user/assistant turns (including tool summaries),
+and its `--chars` limit counts the complete markdown payload, including role
+prefixes and separators. Newest turns take priority and render in chronological
+order.
+A newest turn that exceeds the character limit is shortened with `[…truncated]`;
+a budget too small for its role prefix and marker produces only `…`. The CLI adds
+one final stdout newline outside the payload budget.
+
+Both limits must be nonnegative. Zero emits no context (the CLI exits 1 with its
+usual no-conversation diagnostic); a negative limit exits 1 with a limit error.
+The reader retains at most the requested number of cleaned turns while scanning
+the full transcript. This bounds retained turn count, not transcript scan time or
+the memory needed to parse an individual JSON line. Shared transcript-cleaning
+rules and session-state publication are unchanged.
 
 ## Voice session context
 

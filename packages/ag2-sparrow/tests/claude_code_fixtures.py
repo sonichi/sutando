@@ -127,9 +127,30 @@ if read("claude-ignore-hup", ""):
 if read("claude-signal-parent", ""):
     os.kill(os.getppid(), getattr(signal, "SIG" + read("claude-signal-parent", "")))
 if read("claude-exit-on-exit", ""):
+    import re as _re
+    def shown(model):
+        # Claude Code echoes a display name for an id ("Fable 5.2"), and an alias as typed.
+        m = _re.match(r"claude-([a-z]+)-([0-9]+(?:-[0-9]+)*)", model)
+        tag = " (1M context)" if model.endswith("[1m]") else ""
+        return "%s %s%s" % (m.group(1).capitalize(), m.group(2).replace("-", "."), tag) if m else model
+    def box():
+        # The input box as Claude Code draws it: a rule, the prompt row, a rule, the footer.
+        print("\u2500" * 40 + "\n" + read("claude-prompt", "\u276f ") + "\n" + "\u2500" * 40 + "\n  \u23f5\u23f5 bypass permissions on",
+              flush=True)
+    box()
     for line in sys.stdin:
+        line = line.lstrip("\x1b")
         if line.strip() == "/exit":
             break
+        if line.startswith("/model ") and read("claude-model-asks", "") and not read("claude-model-asked", ""):
+            open(os.path.join(home, "claude-model-asked"), "w").write(line.strip())
+            print("Switch model?  Yes, switch / No, go back", flush=True)
+        elif line.startswith("/model ") and not read("claude-model-deaf", ""):
+            print("Set model to " + shown(line.split(None, 1)[1].strip()), flush=True)
+            box()
+        elif line.strip() == "" and read("claude-model-asked", ""):
+            print("Set model to " + shown(read("claude-model-asked", "").split(None, 1)[1]), flush=True)
+            box()
     sys.exit(0)
 time.sleep(float(read("claude-linger", "0")))
 sys.exit(int(read("claude-exit", "0")))
@@ -198,21 +219,20 @@ CONTENDER = ("import sys; sys.path.insert(0, %r); from ag2_sparrow import connec
              "cm.AGENT_LOCK_WAIT_S = 0.3; cm.LAUNCH_WAIT_S = 0.3\n"
              "print('install', cm.install(other.LOCAL, {}, %r), flush=True)\n"
              "print('launch', cm.launch_admission(%r)[1] or 'admitted', flush=True)")
-# The manager's start, as every Runner start does it: the production admission, then the root. Its stop
-# (stdin closed) is recorded as a signal, which ends a wait in admission at once, as in production.
-LAUNCHED = ("import os, signal, sys, threading; sys.path.insert(0, %r)\n"
+# The manager's start: the production admission, then the root; closing its stdin reads as a stop signal, which
+# ends the wait in admission. One thread, as every real launcher has: `_retire_run` counts on that.
+LAUNCHED = ("import os, select, signal, sys; sys.path.insert(0, %r)\n"
             "from ag2_sparrow import connect_common as cm, holder_lock, task_io\n"
             "signal.signal(cm.RETIRE_SIGNAL, lambda *a: os._exit(75))\n"
             "install = %r\n"
             "if install: holder_lock.install_id = lambda: install\n"
-            "state, stopped = {'sig': None}, threading.Event()\n"
-            "def eof():\n"
-            "    sys.stdin.read(); state['sig'] = 15; stopped.set()\n"
-            "threading.Thread(target=eof, daemon=True).start()\n"
-            "fd, why = cm.launch_admission(sys.argv[1], state, wait_s=5)\n"
+            "class State:\n"
+            "    def get(self, key):\n"
+            "        return 15 if key == 'sig' and select.select([sys.stdin], [], [], 0)[0] else None\n"
+            "fd, why = cm.launch_admission(sys.argv[1], State(), wait_s=5)\n"
             "if why: print('refused', why, flush=True); sys.exit(75)\n"
             "o = task_io.acquire_lock(sys.argv[1], %r); cm.end_admission(fd)\n"
-            "print('held', flush=True); stopped.wait(); task_io.release_lock(o)")
+            "print('held', flush=True); sys.stdin.read(); task_io.release_lock(o)")
 # The real launcher entry point (hold_and_supervise), a sleep for its consumer; argv: root, a file whose
 # absence holds it between admission and the root ('' for none), a file it appends to once it acts.
 REAL_LAUNCHER = ("import os, subprocess, sys, time; sys.path.insert(0, %r)\n"
@@ -276,6 +296,10 @@ def hold(root, name="first-launcher", script=STAND_IN, install=""):
     return p
 
 
+# The tree's pane waits for its launcher's `go`, sent once the launcher recorded the server: one killed before that
+# leaves nothing that could take the root later.
+PANE_GATE = "import sys\nif not sys.stdin.readline(): sys.exit(0)\n"
+
 # claude-local's tree: a daemonized server (no descendant of the launcher) whose pane takes the root, recorded by
 # the launcher with itself in the supervisor record; argv as REAL_LAUNCHER's, and its stop ends the server too.
 TMUX_TREE = ("import os, signal, subprocess, sys, time; sys.path.insert(0, %r)\n"
@@ -283,10 +307,13 @@ TMUX_TREE = ("import os, signal, subprocess, sys, time; sys.path.insert(0, %r)\n
              "root, acted = sys.argv[1], sys.argv[3]\n"
              "server_code = ('import os, subprocess, sys\\n'\n"
              "    'p = subprocess.Popen([sys.executable, \"-c\", sys.argv[1]] + sys.argv[2:], stdin=subprocess.PIPE)\\n'\n"
-             "    'print(os.getpid(), p.pid, flush=True); sys.exit(p.wait())')\n"
+             "    'print(os.getpid(), p.pid, flush=True); go = sys.stdin.readline().encode()\\n'\n"
+             "    'if go: p.stdin.write(go); p.stdin.flush()\\n'\n"
+             "    'else: p.stdin.close()\\n'\n"
+             "    'sys.exit(p.wait())')\n"
              "daemon = 'import subprocess, sys; subprocess.Popen(sys.argv[1:], start_new_session=True)'\n"
              "f = subprocess.Popen([sys.executable, '-c', daemon, sys.executable, '-c', server_code, %r] + sys.argv[1:4],\n"
-             "                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True)\n"
+             "                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)\n"
              "server, pane = map(int, f.stdout.readline().split()); f.wait()\n"
              "def stop(signum=None, frame=None):\n"
              "    if signum == signal.SIGURG and os.path.exists(acted + '.stop-fails'):\n"
@@ -305,6 +332,7 @@ TMUX_TREE = ("import os, signal, subprocess, sys, time; sys.path.insert(0, %r)\n
              "records.save_supervisor(root, dict(records.load_supervisor(root), launcher=task_io.process_identity(),\n"
              "    generation={'server_pid': server, 'server_start': start, 'pane_pid': pane, 'pane_id': '%%0',\n"
              "                'session_id': '$0', 'session_created': '0', 'start_command': 'hold', 'nonce': '0' * 32}))\n"
+             "f.stdin.write('go\\n'); f.stdin.flush()\n"
              "sys.stdin.read(); stop()")
 
 
@@ -319,7 +347,7 @@ def launched(root, adapter, install="", real=False, pause="", acted="", shim=Fal
     """The manager's start, not waited for: its launcher waits in admission until the operation that
     started it releases the agent lock."""
     if real:
-        code = TMUX_TREE % (str(PKG), REAL_LAUNCHER % (str(PKG),)) if tmux else REAL_LAUNCHER % (str(PKG),)
+        code = TMUX_TREE % (str(PKG), PANE_GATE + REAL_LAUNCHER % (str(PKG),)) if tmux else REAL_LAUNCHER % (str(PKG),)
         argv = [sys.executable, "-c", SHIM, code] if shim else [sys.executable, "-c", code]
         argv += [str(root), pause, acted or os.devnull]
     else:
@@ -831,6 +859,12 @@ def contract_shape(expect: dict, rc: int, out: dict) -> str:
     bad += ["reason %r" % reason for k in ("reason_suffix",) if k in expect and not reason.endswith(expect[k])]
     bad += ["%s not marked" % k for k in expect.get("marked") or [] if k not in (out.get("stuck") or {})]
     bad += ["%s still marked" % k for k in expect.get("unmarked") or [] if k in (out.get("stuck") or {})]
+    tasks = out.get("tasks") or {}
+    for k, want in (expect.get("listed") or {}).items():
+        got_task = {f: (tasks.get(k) or {}).get(f) for f in want}
+        if got_task != want:
+            bad.append("%s listed as %r, not %r" % (k, tasks.get(k), want))
+    bad += ["%s still listed" % k for k in expect.get("unlisted") or [] if k in tasks]
     return "; ".join(bad)
 
 
@@ -992,3 +1026,37 @@ READY_PANE = """ ▐▛███▛█   Claude Code
 def cm_dict(req):
     from ag2_sparrow.hitl.manager import _req_to_dict
     return _req_to_dict(req)
+
+
+ISOLATED_REPLY = "an isolated answer"
+# A stand-in for the isolated turn's `claude -p`: records what it was given, prints the CLI's JSON result.
+ISOLATED_STUB = r"""import json, os, sys
+rec = os.path.join(%(dir)r, "isolated-runs.jsonl")
+text = sys.stdin.read()
+with open(rec, "a") as f:
+    f.write(json.dumps({"argv": sys.argv[1:], "cwd": os.getcwd(), "listing": sorted(os.listdir(".")),
+                        "files": {n: open(n, "rb").read().decode("latin-1") for n in os.listdir(".")},
+                        "env": dict(os.environ), "stdin": text}) + "\n")
+try:
+    reply = open(os.path.join(%(dir)r, "isolated-reply")).read()
+except OSError:
+    reply = %(reply)r
+if reply == "EXIT1":
+    sys.exit(1)
+print(json.dumps({"type": "result", "is_error": False, "result": reply}))
+"""
+
+
+def write_isolated_stub(d):
+    d = Path(d)
+    py = d / "claude-isolated.py"
+    py.write_text(ISOLATED_STUB % {"dir": str(d), "reply": ISOLATED_REPLY})
+    sh = d / "claude-isolated"
+    sh.write_text('#!/bin/sh\nexec "%s" "%s" "$@"\n' % (sys.executable, py))
+    sh.chmod(0o755)
+    return sh
+
+
+def isolated_runs(d):
+    p = Path(d) / "isolated-runs.jsonl"
+    return [json.loads(line) for line in p.read_text().splitlines()] if p.exists() else []

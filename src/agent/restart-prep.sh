@@ -62,6 +62,12 @@ fi
 if [ "$sync_ok" = 1 ]; then
   synced=true
   rm -f "$sync_log"
+elif [ "$sync_rc" = 4 ]; then
+  # sync-workspace.sh exit 4: the push landed, the pull did not finish. Nothing local is
+  # lost, so a restart may go ahead; the sync's own alert tells the owner.
+  synced=true
+  log "sync-workspace pushed, but its pull was incomplete (exit 4); restarting anyway"
+  rm -f "$sync_log"
 else
   # 124 GNU timeout, 143 TERM, 137 KILL — a TERM-ignoring child only dies at 137. A
   # pre-kill path must not report an immediate nonzero exit as if it hung for the bound.

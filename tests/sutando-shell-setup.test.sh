@@ -42,7 +42,7 @@ assert_eq() {
 
 assert_grep() {
   local pattern="$1" haystack="$2" msg="${3:-}"
-  if echo "$haystack" | grep -qE "$pattern"; then return 0; fi
+  if grep -qE <<<"$haystack" "$pattern"; then return 0; fi
   echo "  FAIL ${msg}: pattern '$pattern' not in haystack"
   echo "    haystack: $(echo "$haystack" | head -3)"
   return 1
@@ -50,7 +50,7 @@ assert_grep() {
 
 assert_nogrep() {
   local pattern="$1" haystack="$2" msg="${3:-}"
-  if ! echo "$haystack" | grep -qE "$pattern"; then return 0; fi
+  if ! grep -qE <<<"$haystack" "$pattern"; then return 0; fi
   echo "  FAIL ${msg}: pattern '$pattern' unexpectedly present"
   return 1
 }

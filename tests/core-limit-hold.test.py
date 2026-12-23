@@ -45,14 +45,16 @@ def iso(epoch: float) -> str:
 
 
 def limited_record(now: float, *, reset_in: float = 3600, rejected: bool = True,
-                   model: str = "claude-opus-5-5", ago: float = 30) -> dict:
-    """The proxy's record after the CLI's request was refused."""
+                   model: str = "claude-opus-5-5", ago: float = 30, lane: str = "7d_oi") -> dict:
+    """The proxy's record after the CLI's request was refused. `lane` is the window that ran out:
+    by default one model's own weekly lane, which another model can go on from; `7d` and `5h`
+    are the account-wide windows."""
     status = "rejected" if rejected else "allowed"
     headers = {
         "anthropic-ratelimit-unified-status": status,
-        "anthropic-ratelimit-unified-7d-status": status,
-        "anthropic-ratelimit-unified-7d-utilization": "1.0",
-        "anthropic-ratelimit-unified-7d-reset": str(int(now + reset_in)),
+        f"anthropic-ratelimit-unified-{lane}-status": status,
+        f"anthropic-ratelimit-unified-{lane}-utilization": "1.0",
+        f"anthropic-ratelimit-unified-{lane}-reset": str(int(now + reset_in)),
     }
     return {
         "available": not rejected,
@@ -65,8 +67,20 @@ def limited_record(now: float, *, reset_in: float = 3600, rejected: bool = True,
     }
 
 
+def unattributed_429(now: float, ago: float = 1) -> dict:
+    """A 429 the record's headers do not speak for: no provider status came with it."""
+    rec = limited_record(now, rejected=False, ago=ago)
+    del rec["headers"]["anthropic-ratelimit-unified-status"]
+    return rec
+
+
+# The clock a test class runs on: an owner's reply is stamped "now" on it, as the gateway stamps it.
+_STAMP = [None]
+
+
 def owner_task(tasks: Path, name: str, body: str, tier: str = "owner",
-               stamp: str = "2099-01-01T00:00:00Z") -> Path:
+               stamp: str = None) -> Path:
+    stamp = stamp or iso(_STAMP[0] if _STAMP[0] is not None else time.time())
     path = tasks / f"{name}.txt"
     path.write_text(f"id: {name}\nsource: ag2space\ntimestamp: {stamp}\naccess_tier: {tier}\ntask: {body}\n")
     return path
@@ -88,6 +102,14 @@ class Classifier(unittest.TestCase):
         for text in ("", "API Error: 500 internal server error", "Segmentation fault",
                      "fetch failed", "The core exited with status 1"):
             self.assertIsNone(clh.classify_text(text, now), text)
+
+    def test_the_limit_menu_alone_is_a_usage_limit(self):
+        # 2026-11-24 08:26 UTC on the VM: the hold took the bare menu as a rate limit, so no quota card.
+        menu = ("❯ /rate-limit-options\nWhat do you want to do?\n❯ 1. Stop and wait for limit to reset\n"
+                "  2. Wait here, then continue automatically at Nov 28 at 1pm\n  3. Switch to usage credits\n"
+                "Enter to confirm · Esc to cancel\n")
+        self.assertEqual(clh.classify_text(menu, time.time()).kind, "usage-limit")
+        self.assertEqual(clh.classify_text("API Error: 429 rate limited", time.time()).kind, "rate-limit")
 
     def test_reset_from_cli_text(self):
         at = datetime(2026, 10, 17, 10, 0, tzinfo=timezone.utc).timestamp()
@@ -116,7 +138,7 @@ class Decide(unittest.TestCase):
         self.assertEqual(hold["kind"], "usage-limit")
         self.assertEqual(hold["model"], "claude-opus-5-5")
         self.assertEqual(hold["reset_at"], now + 3600)
-        self.assertIn("core paused: usage limit on claude-opus-5-5, resets", hold["reason"])
+        self.assertIn("core paused: weekly usage limit on claude-opus-5-5, resets", hold["reason"])
         status = json.loads((self.ws / "state" / "core-status.json").read_text())
         self.assertEqual((status["status"], status["step"]), ("paused", hold["reason"]))
         # Revives every two minutes until the reset: none launches.
@@ -131,8 +153,7 @@ class Decide(unittest.TestCase):
 
     def test_no_reset_backs_off_and_grows_only_on_new_evidence(self):
         now = 1_800_000_000.0
-        rec = limited_record(now, rejected=False, ago=1)  # a 429 with no rejected window
-        rec["last_checked"] = iso(now - 1)
+        rec = unattributed_429(now)  # a 429 the provider's headers say nothing of
         d = clh.decide(self.ws, now, quota=rec)
         self.assertFalse(d.launch)
         self.assertEqual(d.hold["until"], now + clh.BACKOFF_BASE_S)
@@ -140,7 +161,7 @@ class Decide(unittest.TestCase):
         t = now + clh.BACKOFF_BASE_S + 1
         self.assertTrue(clh.decide(self.ws, t, quota=rec).launch)
         # The relaunched core is refused again: a fresh 429, a longer hold.
-        rec2 = limited_record(t + 30, rejected=False, ago=1)
+        rec2 = unattributed_429(t + 30)
         d = clh.decide(self.ws, t + 30, quota=rec2)
         self.assertFalse(d.launch)
         self.assertEqual(d.hold["strikes"], 2)
@@ -149,7 +170,7 @@ class Decide(unittest.TestCase):
         t2 = d.hold["until"] + 1
         self.assertTrue(clh.decide(self.ws, t2, quota=rec2).launch)
         later = t2 + clh.BACKOFF_BASE_S + 60
-        d = clh.decide(self.ws, later, quota=limited_record(later, rejected=False, ago=1))
+        d = clh.decide(self.ws, later, quota=unattributed_429(later))
         self.assertEqual(d.hold["strikes"], 1)
         self.assertEqual(d.hold["until"], later + clh.BACKOFF_BASE_S)
 
@@ -186,6 +207,103 @@ class Decide(unittest.TestCase):
         self.assertFalse(clh.decide(self.ws, now, quota=rec).launch)
         clh.clear(self.ws, now + 1)
         self.assertTrue(clh.decide(self.ws, now + 2, quota=rec).launch)
+
+    def test_a_checked_clear_lifts_only_the_pause_it_was_given_while_it_binds(self):
+        now = 1_800_000_000.0
+        later = limited_record(now + 30)
+        for case in ("same", "newer pause", "released", "another account", "unknown account", "expired",
+                     "expired, no launch named"):
+            with self.subTest(case):
+                (self.ws / "state" / clh.HOLD_FILE).unlink(missing_ok=True)
+                clh.decide(self.ws, now, quota=limited_record(now), launch_account="acct-a")
+                checked = clh.read_hold(self.ws)
+                identity = (None, "acct-a")
+                if case == "newer pause":
+                    clh.clear(self.ws, now + 20, by="retry")
+                    clh.decide(self.ws, now + 30, quota=later, launch_account="acct-a")
+                    self.assertEqual(clh.read_hold(self.ws)["status"], "held")
+                elif case == "released":
+                    clh.clear(self.ws, now + 30, by="account-change")
+                elif case == "another account":
+                    identity = (None, "acct-b")
+                elif case == "unknown account":
+                    identity = (None, None)
+                at = checked["until"] + 1 if case.startswith("expired") else now + 60
+                if case == "expired, no launch named":
+                    identity = None  # an account change or the screen: a held record is theirs to lift
+                before = clh.read_hold(self.ws)
+                got = clh.clear(self.ws, at, by="switch", expect=checked, identity=identity)
+                if case in ("same", "unknown account", "expired, no launch named"):
+                    self.assertEqual((got["status"], got["cleared_by"]), ("cleared", "switch"))
+                else:
+                    self.assertIsNone(got)
+                    self.assertEqual(clh.read_hold(self.ws), before, "nothing written")
+
+    def test_reinstate_puts_back_only_the_clear_made_in_its_name(self):
+        # A put-back must not undo a clear someone else made, such as the owner's own "retry now".
+        now = 1_800_000_000.0
+        clh.decide(self.ws, now, quota=limited_record(now))
+        clh.clear(self.ws, now + 1, by="owner-retry", mirror=False)
+        cleared = clh.read_hold(self.ws)
+        for by in ("runtime-switch:other", None):
+            with self.subTest(by=by):
+                self.assertEqual(clh.reinstate(self.ws, now + 2, by=by, mirror=False), cleared)
+                self.assertEqual(clh.read_hold(self.ws), cleared, "another's clear stands")
+        back = clh.reinstate(self.ws, now + 3, by="owner-retry", mirror=False)
+        self.assertEqual((back["status"], back["reinstated_at"]), ("held", now + 3))
+        self.assertNotIn("cleared_by", clh.read_hold(self.ws))
+
+    def test_hold_writers_wait_for_the_guard(self):
+        import threading
+        now = 1_800_000_000.0
+        clh.decide(self.ws, now, quota=limited_record(now))
+        for name, write in (("clear", lambda: clh.clear(self.ws, now + 1, by="x")),
+                            ("reinstate", lambda: clh.reinstate(self.ws, now + 2, by="x")),
+                            ("decide", lambda: clh.decide(self.ws, now + 7200, quota={}))):
+            with self.subTest(name):
+                before = clh.read_hold(self.ws)
+                with clh._hold_guard(self.ws):
+                    worker = threading.Thread(target=write)
+                    worker.start()
+                    worker.join(0.3)
+                    self.assertTrue(worker.is_alive(), "blocked while another process holds the guard")
+                    self.assertEqual(clh.read_hold(self.ws), before)
+                worker.join(5)
+                self.assertFalse(worker.is_alive())
+                self.assertNotEqual(clh.read_hold(self.ws), before)
+
+    def test_a_recorded_action_step_waits_for_the_guard_and_keeps_the_status_it_finds(self):
+        import threading
+        now = 1_800_000_000.0
+        clh.decide(self.ws, now, quota=limited_record(now))
+        clh._write_hold(self.ws, dict(clh.read_hold(self.ws), actions=[{"task": "task-a"}]))
+        with clh._hold_guard(self.ws):
+            worker = threading.Thread(target=clh._mark, args=(self.ws, "task-a", "answered"))
+            worker.start()
+            worker.join(0.3)
+            self.assertTrue(worker.is_alive(), "blocked while another writer holds the guard")
+            clh._write_hold(self.ws, dict(clh.read_hold(self.ws), status="cleared"))
+        worker.join(5)
+        hold = clh.read_hold(self.ws)
+        self.assertEqual((hold["status"], hold["actions"][0].get("answered")), ("cleared", True))
+
+    def test_an_owner_action_pass_never_writes_back_a_hold_cleared_meanwhile(self):
+        # A write amends the record as it stands, so a hold cleared since the pass's read stays cleared.
+        from unittest import mock
+        now = 1_800_000_000.0
+        clh.decide(self.ws, now, quota=limited_record(now))
+        (self.ws / "tasks").mkdir(exist_ok=True)
+        (self.ws / "tasks" / "task-a.txt").write_text(f"id: task-a\ntimestamp: {iso(now + 60)}\ntask: retry now\n")
+
+        def refusal(path, workspace, hold, sole):
+            clh.clear(self.ws, now + 61, by="runtime-switch:x")
+            return "not-owner"
+        with mock.patch.object(clh, "_owner_action", return_value=None), mock.patch.object(clh, "_refusal", refusal), \
+                mock.patch.object(clh, "_audit"):
+            clh.handle_owner_actions(self.ws, now + 61)
+        hold = clh.read_hold(self.ws)
+        self.assertEqual((hold["status"], hold.get("cleared_by")), ("cleared", "runtime-switch:x"))
+        self.assertEqual(hold["refused"], ["task-a"])
 
     def test_cli_transcript_evidence(self):
         now = time.time()
@@ -311,6 +429,8 @@ class Launcher(unittest.TestCase):
             "ANTHROPIC_BASE_URL": "http://127.0.0.1:9", "SUTANDO_TEST_MODE": "1",
             "SUTANDO_WORKSPACE": str(self.ws), "SUTANDO_RESTART_GRACE_S": "1",
             "SUTANDO_TMUX_SOCKET": str(td / "run" / "tmux.sock"),
+            # The held inbox would outlive the test and run the real launcher (core_held_inbox.py).
+            "SUTANDO_NO_HELD_INBOX": "1",
         }
 
     def tearDown(self):
@@ -337,7 +457,7 @@ class Launcher(unittest.TestCase):
             rc, out, healed = self.revive()
             self.assertEqual(rc, 75, out[-600:])
             self.assertFalse(healed, "a held core was relaunched")
-            self.assertIn("core paused: usage limit on claude-opus-5-5, resets", out)
+            self.assertIn("core paused: weekly usage limit on claude-opus-5-5, resets", out)
         hold = json.loads((self.ws / "state" / clh.HOLD_FILE).read_text())
         # The reset passes: move the hold's end into the past, nothing else.
         hold["until"] = time.time() - 1
@@ -402,6 +522,28 @@ class Launcher(unittest.TestCase):
         self.assertEqual({p.name for p in task_queue.pending_files(self.ws)}, {"task-200.txt"})
 
 
+    def test_the_desktop_card_is_presented_once_with_the_hold(self):
+        app = Path(self.td.name) / "app"
+        (app / "engine").mkdir(parents=True)
+        calls = Path(self.td.name) / "card-calls"
+        (app / "engine" / "local-card.py").write_text(
+            "import sys\nopen(%r, 'a').write(repr(sys.argv[1:]) + '\\n')\n" % str(calls))
+        self.env["SUTANDO_APP_SUPPORT"] = str(app)
+        self.write_quota(limited_record(time.time()))
+        for _ in range(3):
+            self.assertEqual(self.revive()[0], 75)
+        for _ in range(50):
+            if calls.exists():
+                break
+            time.sleep(0.1)
+        lines = calls.read_text().splitlines()
+        self.assertEqual(len(lines), 1, lines)
+        self.assertIn("'present', 'core-model'", lines[0])
+        self.assertIn("usage limit on claude-opus-5-5", lines[0])
+        notice = next((self.ws / "results").glob("proactive-*.txt")).read_text()
+        self.assertIn("card I left you", notice)
+
+
 class StatusSurfaces(unittest.TestCase):
     def _load(self, name, rel):
         spec = importlib.util.spec_from_file_location(name, str(REPO / rel))
@@ -424,7 +566,7 @@ class StatusSurfaces(unittest.TestCase):
         self.assertEqual(d["health"], "paused")
         self.assertEqual(rh.severity_of("paused"), "warn")
         self.assertEqual(rh.severity_gate({"health": "paused", "confirm": 9}), "report")
-        self.assertIn("core paused: usage limit on claude-opus-5-5", d["detail"])
+        self.assertIn("core paused: weekly usage limit on claude-opus-5-5", d["detail"])
 
     def test_health_check_recovery_holds(self):
         hc = self._load("hc_limit", "src/health-check.py")
@@ -471,6 +613,19 @@ class EdgePaths(unittest.TestCase):
         rec["recent_rejections"][1]["snippet"] = "rate limited, retry-after: 90"
         lim = clh.record_evidence(rec, now)
         self.assertEqual((lim.kind, lim.reset_at), ("rate-limit", now - 1 + 90))
+
+    def test_a_late_429_from_another_account_is_not_this_seats_limit(self):
+        now, a, b = 1_800_000_000.0, "a" * 16, "b" * 16
+        rec = dict(limited_record(now), account=f"acct_{a[:6]}")
+        rec["recent_rejections"][0]["account"] = f"acct_{a[:6]}"
+        self.assertIsNotNone(clh.record_evidence(rec, now, a), "the record's own account")
+        self.assertIsNone(clh.record_evidence(rec, now, b), "A's 429 landed after the seat switched to B")
+        rec["account"] = f"acct_{b[:6]}"
+        self.assertIsNone(clh.record_evidence(rec, now), "B's record: A's late 429 is not in its ledger")
+        self.assertIsNone(clh.record_evidence(limited_record(now), now, b), "unbound: not this known seat's")
+        self.assertIsNotNone(clh.record_evidence(limited_record(now), now), "the seat's account unknown: as before")
+        rec["account"] = f"acct_{a[:6]}"
+        self.assertIsNone(clh.record_evidence(rec, now), "labeled, but the seat's account is unread: diagnostic only")
 
     def test_transcript_unreadable_and_odd_lines(self):
         now = time.time()
@@ -530,7 +685,7 @@ class EdgePaths(unittest.TestCase):
             self.assertEqual(clh.main(["clear"]), 0)
             self.assertEqual(clh.main(["gate"]), 0)
         text = out.getvalue()
-        self.assertIn("core paused: usage limit", text)
+        self.assertIn("core paused: weekly usage limit", text)
         self.assertIn("hold lifted", text)
         self.assertIn("no hold in force", text)
 
@@ -573,10 +728,15 @@ class ReviewFixes(unittest.TestCase):
 
     def test_far_reset_is_rechecked(self):
         now = 1_800_000_000.0
-        far = clh.Limit("usage-limit", now, now + 5 * 86400, None, "provider-record")
+        far = clh.Limit("rate-limit", now, now + 5 * 86400, None, "provider-record")
         self.assertEqual(clh._hold_until(far, 1, now), now + 6 * 3600)
         near = clh.Limit("usage-limit", now, now + 7200, None, "provider-record")
         self.assertEqual(clh._hold_until(near, 1, now), now + 7200 + clh.RESET_GRACE_S)
+
+    def test_a_usage_limit_waits_for_its_own_far_reset(self):
+        now = 1_800_000_000.0
+        weekly = clh.Limit("usage-limit", now, now + 5 * 86400, None, "provider-record")
+        self.assertEqual(clh._hold_until(weekly, 1, now), now + 5 * 86400 + clh.RESET_GRACE_S)
 
     def test_429_must_be_a_status(self):
         now = time.time()
@@ -601,6 +761,8 @@ class OwnerRecovery(unittest.TestCase):
         self.switch.write_text(f'#!/bin/bash\necho "$@" >> {self.calls}\nexit 0\n')
         self.switch.chmod(0o755)
         self.now = 1_800_000_000.0
+        _STAMP[0] = self.now
+        self.addCleanup(_STAMP.__setitem__, 0, None)
         clh.decide(self.ws, self.now, quota=limited_record(self.now))
 
     def tearDown(self):
@@ -697,7 +859,15 @@ class AccountChange(unittest.TestCase):
         self.cfg = self.ws / "claude-config"
         self.cfg.mkdir()
         self.now = time.time()
-        (self.ws / "state" / "quota-state.json").write_text(json.dumps(limited_record(self.now)))
+        (self.ws / "state" / "quota-state.json").write_text(json.dumps(self.a_record(self.now)))
+
+    def a_record(self, now: float) -> dict:
+        """Account A's refusal, labeled by the proxy with the account its request was sent with."""
+        label = clh.qa.account_label(clh.account_digest(
+            {"accountUuid": "acct-a", "organizationUuid": "org-acct-a", "emailAddress": "a@example.com"}))
+        rec = dict(limited_record(now), account=label)
+        rec["recent_rejections"] = [dict(r, account=label) for r in rec["recent_rejections"]]
+        return rec
 
     def tearDown(self):
         self.td.cleanup()
@@ -725,6 +895,180 @@ class AccountChange(unittest.TestCase):
         self.assertIsNone(clh.active_hold(self.ws))
         self.assertEqual(self.gate(), 0, "the old account's evidence re-armed the hold")
 
+    def test_a_live_core_held_under_one_account_is_released_once_it_is_on_another(self):
+        """VM 2026-11-23: the core stayed paused after the owner switched to an account with quota.
+        The monitor lifts the hold as soon as the account in use is not the one the hold was seen under."""
+        import os
+        from unittest import mock
+        self.sign_in("acct-a", "a@example.com")
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.cfg)}):
+            clh.hold_while_wedged(self.ws, "You've hit your usage limit · resets 3pm", self.now)
+            self.assertEqual(clh.read_hold(self.ws)["status"], "held")
+            self.assertIsNone(clh.release_on_account_change(self.ws, self.now + 1), "the same account stays held")
+            self.sign_in("acct-b", "b@example.com")
+            released = clh.release_on_account_change(self.ws, self.now + 2)
+        self.assertEqual((released["status"], released["cleared_by"]), ("cleared", "account-change"))
+
+    def test_a_pause_for_the_account_signed_in_meanwhile_is_not_released_in_the_old_ones_name(self):
+        # The release clears only A's hold it read: a pause for B written while it resolved the
+        # account in use is not lifted as an account change.
+        import os
+        from unittest import mock
+        self.sign_in("acct-a", "a@example.com")
+        real = clh.launch_identity
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.cfg)}):
+            clh.hold_while_wedged(self.ws, "You've hit your usage limit · resets 3pm", self.now)
+            self.sign_in("acct-b", "b@example.com")
+            b = real(self.ws)[1]
+            newer = dict(clh.read_hold(self.ws), account=b, started_at=self.now + 1, set_at=self.now + 1,
+                         evidence_at=self.now + 1)
+
+            def launch_identity(*a, **kw):
+                clh._write_hold(self.ws, newer)
+                return real(*a, **kw)
+            with mock.patch.object(clh, "launch_identity", launch_identity):
+                released = clh.release_on_account_change(self.ws, self.now + 2)
+        hold = clh.read_hold(self.ws)
+        self.assertIsNone(released)
+        self.assertEqual((hold["status"], hold["account"], hold["set_at"]), ("held", b, self.now + 1))
+
+    def test_a_limit_on_screen_is_the_running_cores_account_not_the_config_switched_to(self):
+        """VM 2026-11-24: the desktop wrote account B into the config (no restart yet); the core still
+        running on A hit A's limit on screen; the hold was recorded under B, and every launch on B was
+        refused. The screen's limit belongs to the account the core was launched with."""
+        import os
+        from unittest import mock
+        self.sign_in("acct-a", "a@example.com")
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.cfg)}):
+            a = clh.launch_identity(self.ws)[1]
+        clh.record_launch_account(self.ws, a, self.now)   # the core was launched on A
+        self.assertEqual(clh.running_account(self.ws), a)
+        self.sign_in("acct-b", "b@example.com")       # the config names B; the core still runs A
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.cfg)}):
+            clh.hold_while_wedged(self.ws, "You've hit your weekly limit · resets Nov 28 at 1pm (UTC)", self.now)
+            hold = clh.read_hold(self.ws)
+            self.assertEqual((hold["status"], hold["account"]), ("held", a), "A's limit, recorded under A")
+            self.assertNotEqual(hold["account"], clh.launch_identity(self.ws)[1])
+        self.assertEqual(self.gate(), 0, "the restart on B is not held by A's limit")
+        self.assertNotEqual(clh.running_account(self.ws), a, "the gate keeps the account it launched (B)")
+
+    def test_a_launch_account_that_cannot_be_kept_or_read_is_none(self):
+        from unittest import mock
+        clh.record_launch_account(self.ws, "")
+        with mock.patch.object(clh, "write_status", side_effect=OSError):
+            clh.record_launch_account(self.ws, "acct-a", self.now)
+        self.assertIsNone(clh.running_account(self.ws))
+
+    def test_with_no_launch_on_record_the_config_account_is_used_as_before(self):
+        import os
+        from unittest import mock
+        self.sign_in("acct-a", "a@example.com")
+        self.assertIsNone(clh.running_account(self.ws))
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.cfg)}):
+            clh.hold_while_wedged(self.ws, "You've hit your usage limit · resets 3pm", self.now)
+            self.assertEqual(clh.read_hold(self.ws)["account"], clh.launch_identity(self.ws)[1])
+
+    def test_a_hold_with_no_account_or_an_unreadable_one_now_is_left_alone(self):
+        t = self.now
+        clh._write_hold(self.ws, {"status": "held", "kind": "usage-limit", "model": None, "evidence_at": t,
+                                  "set_at": t, "until": t + 600, "strikes": 1, "reason": "paused"})
+        self.assertIsNone(clh.release_on_account_change(self.ws, t, account="B"))
+        clh._write_hold(self.ws, dict(clh.read_hold(self.ws), account="A"))
+        self.assertIsNone(clh.release_on_account_change(self.ws, t, account=""))
+        self.assertEqual(clh.read_hold(self.ws)["status"], "held")
+
+    def test_a_limit_hit_before_any_hold_is_not_pinned_on_the_account_signed_in_next(self):
+        """The owner's report: account A ran with no hold on record, hit its limit and the core
+        died; the owner signed in to account B before the next launch. The gate had never
+        written A down, so it saw no switch, read A's refusal as B's, and held B until A's
+        reset, days away. B was at 13% of its limit."""
+        quota = self.ws / "state" / "quota-state.json"
+        quota.unlink()
+        self.sign_in("acct-a", "a@example.com")
+        self.assertEqual(self.gate(), 0, "account A launches with nothing against it")
+        record = clh.read_hold(self.ws)
+        self.assertEqual((record["status"], record["account"]), ("none", clh.account_fingerprint(str(self.cfg))),
+                         "a launch with no hold must still leave its account on record")
+        self.assertIsNone(clh.active_hold(self.ws))
+        self.assertIsNone(clh.binding_hold(self.ws))
+        quota.write_text(json.dumps(self.a_record(time.time())))     # A is refused; the core dies
+        self.sign_in("acct-b", "b@example.com")                       # the owner signs in to B
+        self.assertEqual(self.gate(), 0, "account A's limit held account B, which had quota")
+        self.assertIsNone(clh.active_hold(self.ws))
+        self.assertEqual(clh.read_hold(self.ws)["account"], clh.account_fingerprint(str(self.cfg)))
+        self.assertEqual(self.gate(), 0, "account A's old evidence re-armed a hold on account B")
+
+    def test_the_same_account_is_still_held_by_its_own_first_limit(self):
+        quota = self.ws / "state" / "quota-state.json"
+        quota.unlink()
+        self.sign_in("acct-a", "a@example.com")
+        self.assertEqual(self.gate(), 0)
+        quota.write_text(json.dumps(self.a_record(time.time())))
+        self.assertEqual(self.gate(), clh.HOLD_EXIT, "the account that hit the limit is the one held")
+        self.assertEqual(clh.read_hold(self.ws)["account"], clh.account_fingerprint(str(self.cfg)))
+
+    def test_a_legacy_hold_without_an_account_is_not_claimed_by_the_account_launching_now(self):
+        """A record written before accounts were recorded carries none. The account launching
+        now may already be the new one, so it must not be stamped onto that record: the old
+        limit would become this account's."""
+        t = self.now
+        clh._write_hold(self.ws, {"status": "held", "kind": "usage-limit", "model": None,
+                                  "evidence_at": t - 30, "set_at": t - 20, "until": t - 1, "strikes": 1,
+                                  "reason": "core paused: usage limit on its model, retrying later",
+                                  "notice": "legacy.txt", "notice_queued": True})
+        launched = clh.decide(self.ws, t, quota=limited_record(t, ago=30), launch_account="B")
+        self.assertTrue(launched.launch, "an expired legacy hold with unchanged evidence lets the core out")
+        record = clh.read_hold(self.ws)
+        self.assertEqual(record["status"], "released")
+        self.assertNotIn("account", record, "the launch account was stamped onto a legacy hold")
+        # In force, it still binds whoever launches (an unknown side keeps it binding) and stays unclaimed.
+        clh._write_hold(self.ws, {"status": "held", "kind": "usage-limit", "model": None,
+                                  "evidence_at": t - 30, "set_at": t - 20, "until": t + 600, "strikes": 1,
+                                  "reason": "core paused: usage limit on its model, retrying later",
+                                  "notice": "legacy.txt", "notice_queued": True})
+        self.assertFalse(clh.decide(self.ws, t, quota=limited_record(t, ago=30), launch_account="B").launch)
+        self.assertNotIn("account", clh.read_hold(self.ws))
+
+    def test_the_launch_that_expires_a_legacy_hold_is_remembered_so_the_next_switch_is_seen(self):
+        """A expires a legacy hold (no account on it) and launches; A is then refused and the
+        owner signs in to B. The record must remember that A launched, or A's refusal holds B."""
+        legacy = {"status": "held", "kind": "usage-limit", "model": None, "strikes": 1,
+                  "reason": "core paused: usage limit on its model, retrying later",
+                  "notice": "legacy.txt", "notice_queued": True}
+        for next_account, launches in (("B", True), ("A", False)):
+            with self.subTest(next_account=next_account):
+                t = time.time() + 5000
+                clh._write_hold(self.ws, dict(legacy, evidence_at=t - 30, set_at=t - 20, until=t - 1))
+                self.assertTrue(clh.decide(self.ws, t, quota=limited_record(t, ago=30), launch_account="A").launch)
+                record = clh.read_hold(self.ws)
+                self.assertNotIn("account", record, "the old limit was pinned on the account that outlived it")
+                self.assertEqual(record["launch_account"], "A")
+                # A is refused ten seconds before the next launch.
+                after = clh.decide(self.ws, t + 20, quota=limited_record(t + 20, ago=10), launch_account=next_account)
+                self.assertEqual(after.launch, launches,
+                                 "account A's refusal held account B" if launches else "account A's own refusal did not hold it")
+
+    def test_a_released_or_cleared_record_without_an_account_still_learns_the_launch_account(self):
+        """A record left by an earlier hold (released by the gate, or cleared by the owner) from
+        before accounts were recorded carries none. The next launch must write its account down,
+        or the report repeats: A hits its limit, the owner signs in to B, and B is held."""
+        for status in ("released", "cleared"):
+            with self.subTest(status=status):
+                t = time.time() + 1000
+                clh._write_hold(self.ws, {"status": status, "kind": "usage-limit", "model": None,
+                                          "evidence_at": t - 900, "set_at": t - 890, "until": t - 600,
+                                          "released_at": t - 600, "strikes": 1,
+                                          "reason": "core paused: usage limit on its model, retrying later"})
+                first = clh.decide(self.ws, t, quota=limited_record(t, ago=900), launch_account="A")
+                self.assertTrue(first.launch, "account A launches: the old evidence is already on record")
+                self.assertEqual(clh.read_hold(self.ws)["account"], "A",
+                                 f"a {status} record with no account did not learn the launch account")
+                # A is refused ten seconds later and the core dies; the owner signs in to B.
+                switched = clh.decide(self.ws, t + 20, quota=limited_record(t + 20, ago=10), launch_account="B")
+                self.assertTrue(switched.launch, f"after a {status} record, account A's limit held account B")
+                self.assertEqual(clh.read_hold(self.ws)["account"], "B")
+                self.assertIsNone(clh.active_hold(self.ws, t + 21))
+
     def test_unreadable_account_keeps_the_hold(self):
         self.sign_in("acct-a", "a@example.com")
         self.assertEqual(self.gate(), clh.HOLD_EXIT)
@@ -733,9 +1077,17 @@ class AccountChange(unittest.TestCase):
         (self.cfg / ".claude.json").write_text(json.dumps({"oauthAccount": {}}))
         self.assertEqual(self.gate(), clh.HOLD_EXIT)
 
-    def test_a_hold_without_an_account_still_binds(self):
-        self.assertFalse(clh.decide(self.ws, self.now).launch)
-        self.assertFalse(clh.decide(self.ws, self.now + 1, launch_account="abc").launch)
+    def test_a_hold_set_while_the_account_was_unread_binds_no_account_read_since(self):
+        t = self.now
+        self.assertTrue(clh.decide(self.ws, t, quota=self.a_record(t)).launch,
+                        "a labeled refusal is diagnostic only while the core's account is unread")
+        self.assertFalse(clh.decide(self.ws, t + 1, quota=limited_record(t)).launch, "an unlabeled one: as before")
+        self.assertTrue(clh.read_hold(self.ws)["account_unread"])
+        self.assertFalse(clh.decide(self.ws, t + 2, quota=limited_record(t)).launch, "still unread: still held")
+        b = clh.account_digest({"accountUuid": "acct-b", "organizationUuid": "org-acct-b", "emailAddress": "b@example.com"})
+        self.assertTrue(clh.decide(self.ws, t + 3, quota=limited_record(t), launch_account=b).launch,
+                        "an account read since is not held by a hold that never knew whose limit it was")
+        self.assertIsNone(clh.active_hold(self.ws, t + 4))
 
     def decide(self, at: float, evidence_at: float, account: str) -> "clh.Decision":
         return clh.decide(self.ws, at, quota=limited_record(at, ago=at - evidence_at), launch_account=account)
@@ -803,6 +1155,8 @@ class OwnerActionCrash(unittest.TestCase):
         self.switch.write_text(f'#!/bin/bash\necho "$@" >> {self.calls}\nexit 0\n')
         self.switch.chmod(0o755)
         self.now = 1_800_000_000.0
+        _STAMP[0] = self.now
+        self.addCleanup(_STAMP.__setitem__, 0, None)
         self.rec = limited_record(self.now)
         clh.decide(self.ws, self.now, quota=self.rec)
 
@@ -824,10 +1178,10 @@ class OwnerActionCrash(unittest.TestCase):
             raise Crash()
         real_record = clh._write_hold
 
-        def record_crashing(ws, hold):
+        def record_crashing(ws, hold, seat=None):
             if hold.get("actions"):
                 raise Crash()
-            return real_record(ws, hold)
+            return real_record(ws, hold, seat)
         patch = {"answer": mock.patch.object(local_record, "write_text_whole", side_effect=write_crashing),
                  "clear": mock.patch.object(clh, "clear", side_effect=clear_crashing),
                  "record": mock.patch.object(clh, "_write_hold", side_effect=record_crashing)}[point]
@@ -870,10 +1224,10 @@ class OwnerActionCrash(unittest.TestCase):
         owner_task(self.ws / "tasks", "task-9", "retry now")
         real_mark = clh._mark
 
-        def mark_crashing(ws, task, step):
+        def mark_crashing(ws, task, step, seat=None):
             if step == "answered":
                 raise Crash()
-            return real_mark(ws, task, step)
+            return real_mark(ws, task, step, seat)
         with mock.patch.object(clh, "_mark", side_effect=mark_crashing), self.assertRaises(Crash):
             clh.handle_owner_actions(self.ws, self.now + 60, switch_cmd=None)
         month = self.ws / "results" / "archive" / "2026-10"
@@ -886,11 +1240,33 @@ class OwnerActionCrash(unittest.TestCase):
         self.assertFalse((self.ws / "tasks" / "task-9.txt").exists())
 
     def test_crash_after_the_switch_before_the_record(self):
-        # Nothing durable says the switch ran, so the next pass runs it again: the same model,
-        # written to the same settings key, which is harmless. The owner still gets one answer.
-        text = self._crash_then_revive("switch to sonnet", "record")
-        self.assertIn("sonnet", text)
-        self.assertEqual(self.calls.read_text().split(), ["sonnet", "--offline"] * 2)
+        # The reply was claimed durably before the switch ran (recovery_gate), so a crash before
+        # its record is an interruption: the next passes say so, and the switch never runs twice.
+        from unittest import mock
+        owner_task(self.ws / "tasks", "task-9", "switch to sonnet")
+        real_record = clh._write_hold
+
+        def record_crashing(ws, hold, seat=None):
+            if hold.get("actions"):
+                raise Crash()
+            return real_record(ws, hold, seat)
+        with mock.patch.object(clh, "_write_hold", side_effect=record_crashing), self.assertRaises(Crash):
+            clh.handle_owner_actions(self.ws, self.now + 60, switch_cmd=str(self.switch))
+        for minute in (2, 4):
+            clh.handle_owner_actions(self.ws, self.now + minute * 60, switch_cmd=str(self.switch))
+        self.assertEqual(self.calls.read_text().split(), ["sonnet", "--offline"], "at most one execution")
+        text = (self.ws / "results" / "task-9.txt").read_text()
+        self.assertIn("interrupted", text)
+        self.assertFalse((self.ws / "tasks" / "task-9.txt").exists(), "the core would act on it again")
+
+    def test_an_expired_reply_after_startup_runs_nothing(self):
+        # The launcher's startup sweep goes through the same gate as the live monitor.
+        owner_task(self.ws / "tasks", "task-12", "switch to sonnet", stamp=iso(self.now + 1))
+        later = self.now + 20 * 60
+        self.assertIsNotNone(clh.active_hold(self.ws, later), "the hold still stands when the core starts")
+        self.assertEqual(clh.handle_owner_actions(self.ws, later, switch_cmd=str(self.switch)), [])
+        self.assertFalse(self.calls.exists() and self.calls.read_text().strip(), "an expired reply ran")
+        self.assertIn("more than 10 minutes old", (self.ws / "results" / "task-12.txt").read_text())
 
 
 class NoticeRetry(unittest.TestCase):
@@ -972,6 +1348,149 @@ class AdapterEdges(unittest.TestCase):
             self.assertIsNone(hc._core_limit_hold(time.time()))
 
 
+class ModelSwitchWayOut(unittest.TestCase):
+    """#6291: the hold names its way out, and a switch away from the held model is let through."""
+
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        self.ws = Path(self.td.name)
+        (self.ws / "state").mkdir()
+        self.now = time.time()
+        clh.decide(self.ws, self.now, quota=limited_record(self.now), launch_model="claude-opus-5-5")
+
+    def tearDown(self):
+        self.td.cleanup()
+
+    def pick(self, model):
+        (self.ws / "state" / "model-switch.json").write_text(json.dumps({"model": model}))
+
+    def test_a_hold_binds_only_the_model_family_it_was_seen_on(self):
+        self.assertIsNotNone(clh.binding_hold(self.ws, self.now + 1))
+        self.pick("opus")
+        self.assertIsNotNone(clh.binding_hold(self.ws, self.now + 1))
+        self.pick("sonnet")
+        self.assertIsNone(clh.binding_hold(self.ws, self.now + 1))
+        self.assertIsNotNone(clh.active_hold(self.ws, self.now + 1), "the record itself stays")
+
+    def test_watchdog_reads_the_seat_the_launcher_resolves_without_its_env(self):
+        """Sutando.app runs health-check without CLAUDE_CONFIG_DIR; the gate reads the resolved
+        seat's settings.json, so the watchdog must too, or it revives a core the gate holds."""
+        import os
+        from unittest import mock
+        spec = importlib.util.spec_from_file_location("hc_6293_seat", str(REPO / "src" / "health-check.py"))
+        hc = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(hc)
+        seat = self.ws / ".claude-sutando"
+        seat.mkdir()
+        self.pick("sonnet")  # a stale record: the model was changed outside switch-model
+        (seat / "settings.json").write_text(json.dumps({"model": "opus"}))
+        env = {"SUTANDO_TEST_MODE": "1", "SUTANDO_WORKSPACE": str(self.ws)}
+        with mock.patch.dict(os.environ, env), mock.patch.object(hc, "WORKSPACE_DIR", self.ws):
+            os.environ.pop("CLAUDE_CONFIG_DIR", None)
+            self.assertIsNotNone(hc._core_limit_hold(self.now + 1),
+                                 "the watchdog would revive a core the launcher gate holds (exit 75)")
+            self.assertEqual(clh.launch_identity(self.ws)[0], "opus")
+            (seat / "settings.json").write_text(json.dumps({"model": "sonnet"}))
+            self.pick("opus")
+            self.assertIsNone(hc._core_limit_hold(self.now + 1), "a seat switched away is revived")
+
+    def test_an_unresolvable_seat_falls_back_to_the_model_switch_record(self):
+        import os
+        from unittest import mock
+        import sutando_config
+        self.pick("sonnet")
+        with mock.patch.object(sutando_config, "resolve_claude_sutando_config_dir",
+                               side_effect=ValueError("both config fields set")), \
+                mock.patch.dict(os.environ, {}):
+            os.environ.pop("CLAUDE_CONFIG_DIR", None)
+            self.assertEqual(clh.launch_identity(self.ws), ("sonnet", None))
+
+    def test_health_check_revives_a_core_switched_away_from_the_hold(self):
+        from unittest import mock
+        spec = importlib.util.spec_from_file_location("hc_6291", str(REPO / "src" / "health-check.py"))
+        hc = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(hc)
+        with mock.patch.object(hc, "WORKSPACE_DIR", self.ws):
+            self.assertIsNotNone(hc._core_limit_hold(self.now + 1))
+            self.pick("sonnet")
+            self.assertIsNone(hc._core_limit_hold(self.now + 1))
+
+    def test_held_cli(self):
+        cli = [sys.executable, str(REPO / "src" / "core_limit_hold.py"), "held", "--workspace", str(self.ws)]
+        r = subprocess.run(cli, capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("usage limit on claude-opus-5-5", r.stdout)
+        hold = clh.read_hold(self.ws)
+        (self.ws / "state" / clh.HOLD_FILE).write_text(json.dumps(dict(hold, until=self.now - 1)))
+        self.assertEqual(subprocess.run(cli, capture_output=True, text=True, timeout=60).returncode, 1)
+
+    def test_held_cli_in_process(self):
+        import contextlib
+        import io
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(clh.main(["held", "--workspace", str(self.ws)]), 0)
+        self.assertIn("usage limit on claude-opus-5-5", out.getvalue())
+        with tempfile.TemporaryDirectory() as empty:
+            self.assertEqual(clh.main(["held", "--workspace", empty]), 1)
+
+    def test_card_is_started_detached_with_the_reason_and_a_bounded_ttl(self):
+        from unittest import mock
+        entry = self.ws / "local-card.py"
+        entry.write_text("")
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td)
+            (ws / "state").mkdir()
+            with mock.patch("subprocess.Popen") as popen:
+                clh.decide(ws, self.now, quota=limited_record(self.now, reset_in=3 * 86400),
+                           card_entry=str(entry))
+                clh.decide(ws, self.now + 60, quota=limited_record(self.now, reset_in=3 * 86400),
+                           card_entry=str(entry))
+            self.assertEqual(popen.call_count, 1)
+            argv, kw = popen.call_args
+            argv = argv[0]
+            self.assertEqual(argv[1:4], [str(entry), "present", "core-model"])
+            self.assertIn("usage limit on claude-opus-5-5", argv[5])
+            self.assertEqual(argv[5].count("resets"), 1, argv[5])
+            # The card lasts as long as the hold, which waits for the usage limit's own reset.
+            self.assertEqual(argv[6], "--ttl")
+            self.assertAlmostEqual(int(argv[7]), 3 * 86400 + clh.RESET_GRACE_S, delta=2)
+            self.assertTrue(kw["start_new_session"])
+            self.assertTrue(clh.read_hold(ws)["card_presented"])
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td)
+            (ws / "state").mkdir()
+            with mock.patch("subprocess.Popen", side_effect=OSError("no python")):
+                self.assertFalse(clh.decide(ws, self.now, quota=limited_record(self.now),
+                                            card_entry=str(entry)).launch)
+            self.assertFalse(clh.read_hold(ws)["card_presented"], "a failed card never stops the hold")
+            self.assertTrue(clh.read_hold(ws)["notice_queued"])
+
+    def test_card_outlives_no_part_of_a_hold_6_to_24h_long(self):
+        """A reset 6-24h away holds until reset + grace; notice_queued stops a re-present, so
+        a card capped at 6h left the owner without one for the rest of the pause."""
+        from unittest import mock
+        entry = self.ws / "local-card.py"
+        entry.write_text("")
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td)
+            (ws / "state").mkdir()
+            with mock.patch("subprocess.Popen") as popen:
+                d = clh.decide(ws, self.now, quota=limited_record(self.now, reset_in=20 * 3600),
+                               card_entry=str(entry))
+            self.assertFalse(d.launch)
+            argv = popen.call_args[0][0]
+            ttl = int(argv[argv.index("--ttl") + 1])
+            self.assertGreaterEqual(self.now + ttl, d.hold["until"] - 1,
+                                    "the card expires before the hold it offers a way out of")
+
+    def test_no_card_presenter_keeps_the_plain_notice(self):
+        body = next((self.ws / "results").glob("proactive-*.txt")).read_text()
+        self.assertNotIn("card I left you", body)
+        self.assertIn("Agent Settings, Runtime, Model", body)
+        self.assertNotIn("card_presented", clh.read_hold(self.ws))
+
+
 def gateway_task(ws: Path, name: str, words: str, tier: str = "owner", *, stamp: bool = True,
                  forged_line: str = "") -> Path:
     """A task in the AG2 Space gateway's live layout (task_layout: mid, trailing headers,
@@ -1017,6 +1536,8 @@ class WitnessFindings(unittest.TestCase):
         self.switch.write_text(f'#!/bin/bash\necho "$@" >> {self.calls}\nexit 0\n')
         self.switch.chmod(0o755)
         self.now = 1_800_000_000.0
+        _STAMP[0] = self.now
+        self.addCleanup(_STAMP.__setitem__, 0, None)
         clh.decide(self.ws, self.now, quota=limited_record(self.now))
 
     def tearDown(self):
@@ -1241,6 +1762,134 @@ class WitnessFindings(unittest.TestCase):
         clh.decide(self.ws, after + 90, quota=limited_record(after + 30, ago=1))
         self.assertEqual(len(self.notices()), 2)
 
+
+
+class QuotaAllowed(unittest.TestCase):
+    """A 429 on an account the provider says has quota is not a limit."""
+
+    # The proxy's ledger holds the 429's body as it arrived: compressed, so unreadable here.
+    ENCODED = "\ufffd8\x00\x00\ufffd\ufffd\ufffd\ufffd\ufffd\ufffdt\ufffd\x1eL\ufffd&7"
+    ALLOWED = {"anthropic-ratelimit-unified-status": "allowed",
+               "anthropic-ratelimit-unified-7d-status": "allowed",
+               "anthropic-ratelimit-unified-7d-utilization": "0.41"}
+
+    def setUp(self):
+        self.td = tempfile.TemporaryDirectory()
+        self.ws = Path(self.td.name)
+        (self.ws / "state").mkdir()
+        self.now = 1_800_000_000.0
+        _STAMP[0] = self.now
+        self.addCleanup(_STAMP.__setitem__, 0, None)
+
+    def tearDown(self):
+        self.td.cleanup()
+
+    def fable_429(self, snippet: str, own=ALLOWED) -> dict:
+        rec = limited_record(self.now, rejected=False, model="claude-fable-5-2", ago=20)
+        rec["headers"] = dict(self.ALLOWED)
+        rej = rec["recent_rejections"][0]
+        rej["snippet"] = snippet
+        if own is not None:
+            rej["limit_headers"] = dict(own)
+        return rec
+
+    def launches(self, rec: dict, model: str = "claude-fable-5-2") -> bool:
+        return clh.decide(self.ws, self.now, quota=rec, launch_model=model).launch
+
+    def test_a_throttle_with_quota_left_does_not_pause_the_core(self):
+        for snippet in (self.ENCODED, '{"type":"error","error":{"type":"rate_limit_error","message":"Error"}}'):
+            d = clh.decide(self.ws, self.now, quota=self.fable_429(snippet), launch_model="claude-fable-5-2")
+            self.assertTrue(d.launch, d.line)
+            self.assertIsNone(clh.active_hold(self.ws, self.now))
+            self.assertFalse((self.ws / "results").exists(), "no pause notice for a throttle")
+
+    def test_a_named_usage_limit_or_retry_time_still_holds(self):
+        d = clh.decide(self.ws, self.now, quota=self.fable_429("You've reached your Fable limit."),
+                       launch_model="claude-fable-5-2")
+        self.assertFalse(d.launch)
+        self.assertEqual((d.hold["kind"], d.hold["model"]), ("usage-limit", "claude-fable-5-2"))
+        lim = clh.record_evidence(self.fable_429("rate limited, retry-after: 90"), self.now)
+        self.assertEqual((lim.kind, lim.reset_at), ("rate-limit", self.now - 20 + 90))
+
+    def test_an_exhausted_account_still_holds(self):
+        rec = limited_record(self.now, model="claude-fable-5-2")
+        rec["recent_rejections"][0]["snippet"] = self.ENCODED
+        rec["recent_rejections"][0]["limit_headers"] = dict(rec["headers"])
+        d = clh.decide(self.ws, self.now, quota=rec, launch_model="claude-fable-5-2")
+        self.assertFalse(d.launch)
+        self.assertEqual(d.hold["kind"], "usage-limit")
+
+    def test_a_headerless_429_keeps_the_backoff_whatever_answered_just_before(self):
+        # An allowed response 1 s before writes the record's headers; the 429 carried none.
+        for own in (None, {}):
+            rec = self.fable_429(self.ENCODED, own=own)
+            rec["last_checked"] = iso(self.now - 21)
+            self.assertFalse(self.launches(rec), own)
+            clh.clear(self.ws, self.now)
+            (self.ws / "state" / clh.HOLD_FILE).unlink()
+
+    def test_an_allowed_throttle_finishing_last_does_not_hide_a_rejected_account(self):
+        # Two seats on one proxy: B's rejected 429 wrote the record's headers, A's throttle body ended last.
+        rec = limited_record(self.now, model="claude-fable-5-2", ago=3)
+        rej_b = rec["recent_rejections"][0]
+        rej_b["limit_headers"] = dict(rec["headers"])
+        rec["recent_rejections"].append(dict(rej_b, ts=iso(self.now - 1), snippet=self.ENCODED,
+                                             limit_headers=dict(self.ALLOWED)))
+        lim = clh.record_evidence(rec, self.now)
+        self.assertIsNotNone(lim)
+        self.assertEqual(lim.kind, "usage-limit")
+        self.assertFalse(self.launches(rec))
+
+    def test_an_unrecognised_or_differently_cased_status_is_not_allowed(self):
+        for status in ("foo", "", "Rejected"):
+            own = dict(self.ALLOWED, **{"anthropic-ratelimit-unified-status": status})
+            self.assertIsNotNone(clh.record_evidence(self.fable_429(self.ENCODED, own=own), self.now), status)
+        own = dict(self.ALLOWED, **{"anthropic-ratelimit-unified-status": "Allowed"})
+        self.assertIsNone(clh.record_evidence(self.fable_429(self.ENCODED, own=own), self.now))
+
+    def test_another_requests_allowed_headers_do_not_clear_this_429(self):
+        # Interleaved: this 429 was rejected on its own response, another request answered allowed after.
+        rec = self.fable_429(self.ENCODED, own={"anthropic-ratelimit-unified-status": "rejected",
+                                                "anthropic-ratelimit-unified-7d-status": "rejected"})
+        rec["last_checked"] = iso(self.now - 19)
+        self.assertFalse(self.launches(rec))
+
+    def transcript(self, text: str, served: str = "") -> Path:
+        proj = self.ws / "projects"
+        proj.mkdir(exist_ok=True)
+        now = time.time()
+        lines = [{"type": "user"}]
+        if served:
+            lines += [{"type": "assistant", "timestamp": iso(now - 60),
+                       "message": {"model": served, "content": [{"type": "text", "text": "ok"}]}},
+                      {"type": "user"}]
+        lines.append({"isApiErrorMessage": True, "timestamp": iso(now - 20), "type": "assistant",
+                      "message": {"model": "<synthetic>", "content": [{"type": "text", "text": text}]}})
+        (proj / "s.jsonl").write_text("".join(json.dumps(x) + "\n" for x in lines))
+        return proj
+
+    def test_the_clis_not_your_usage_limit_error_does_not_pause_the_core(self):
+        text = "API Error: Server is temporarily limiting requests (not your usage limit) · Rate limited"
+        self.assertIsNone(clh.classify_text(text, self.now))
+        d = clh.decide(self.ws, time.time(), quota=None, projects_dir=self.transcript(text),
+                       launch_model="claude-fable-5-2")
+        self.assertTrue(d.launch, d.line)
+
+    def _fable_cap_holds_fable_only(self, served: str):
+        proj = self.transcript("You've reached your Fable limit.", served)
+        now = time.time()
+        for other in ("sonnet", "claude-sonnet-5"):
+            self.assertTrue(clh.decide(self.ws, now, quota=None, projects_dir=proj, launch_model=other).launch,
+                            (served, other))
+        d = clh.decide(self.ws, now, quota=None, projects_dir=proj, launch_model="claude-fable-5-2")
+        self.assertFalse(d.launch)
+        self.assertEqual((d.hold["kind"], d.hold["model"]), ("usage-limit", "fable"))
+
+    def test_a_fable_cap_on_the_first_turn_holds_fable_only(self):
+        self._fable_cap_holds_fable_only("")
+
+    def test_a_fable_cap_after_a_sonnet_turn_holds_fable_not_sonnet(self):
+        self._fable_cap_holds_fable_only("claude-sonnet-5")
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

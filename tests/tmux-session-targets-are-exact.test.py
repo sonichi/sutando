@@ -46,8 +46,6 @@ FOLLOW_UP = {
     "src/agent/claude/cli/task-notifier.sh": 1,
     "src/agent/codex/cli/start-cli.sh": 4,
     "src/agent/codex/cli/task-notifier-supervisor.sh": 1,
-    "src/runtime-api/instance_registry.py": 1,
-    "src/runtime-cli/sutando-runtime.py": 1,
     "src/tmux-status.ts": 1,
 }
 

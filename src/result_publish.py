@@ -11,7 +11,7 @@ only what to say and where. The staged name starts with a dot and ends in
 `.tmp`, so no drain's `*.txt` glob can match it, and it is unique per call so
 two publishers of one name never rename each other's bytes. Shell writers use
 the CLI: `python3 src/result_publish.py <path>` with the body on stdin.
-`--title`/`--outcome` publish the result's Activity labels first, bound to this body
+`--title`/`--outcome`/`--parent` publish the result's Activity labels first, bound to this body
 (`result_labels`); a `[no-send]` reason is the outcome when none is given.
 Publishing a task's live `results/` body clears that task's delegation marker
 (`task_delegation`), best effort: the hand-off it recorded has ended.
@@ -23,6 +23,22 @@ with a destination header, or a proactive result routed to the owner's channel);
 `--allow-undeliverable` publishes anyway. A skip-marked body for such a task is
 published straight into the month's `results/archive/`: the same missing bridge is
 the one that would otherwise retire it, so a live copy stays in `results/` forever.
+
+An installed skill may declare a `result_gate` (skills/MANIFEST.md): for a task's result
+(`task-*.txt`) the CLI runs each gate's `check(path, text)` on the body before publishing, and
+publishes the text it returns. A gate's refusal publishes nothing (exit 4). A gate that is declared
+but cannot run (its script missing or outside its skill, a load failure, or it raises) holds the
+body too (exit 5). A gate sees only the results its manifest's `result_gate_results` lists
+(default: task results only). A proactive result (`proactive-*.txt`) loads only the gates that list
+`proactive`, with the same refusal and hold outcomes; `--machine-notice` is a script's own opt-out
+that skips them. With none declared, or in a copy without the engine's skill scan, nothing
+changes. `--result-gate <path>` adds a gate to the task results' declared ones; it never replaces them.
+
+CLI exit codes: 0 published; 2 refused or misused (nothing written); 3 published, but the
+directory could not be synced afterwards (`PublishedUnconfirmed`), so the body is visible and a
+retry under a new name would duplicate it; 4 refused by a result gate and 5 held because a declared
+gate cannot run (nothing written either way); any other nonzero (1) failed before the rename, so
+nothing was published.
 """
 from __future__ import annotations
 
@@ -31,10 +47,23 @@ import secrets
 import sys
 from pathlib import Path
 
-__all__ = ["STAGED_SUFFIX", "stage_text", "is_staged_for", "publish_staged", "publish_text",
-           "undeliverable_reason", "retired_path", "result_labels_for", "main"]
+__all__ = ["STAGED_SUFFIX", "PublishedUnconfirmed", "EXIT_PUBLISHED_UNCONFIRMED", "RESULT_GATE",
+           "EXIT_RESULT_GATE_REFUSED", "EXIT_RESULT_GATE_UNAVAILABLE", "ResultGateUnavailable",
+           "result_gates", "proactive_result_gates", "apply_result_gates", "is_task_result",
+           "is_proactive_result", "stage_text",
+           "is_staged_for", "publish_staged", "publish_text", "undeliverable_reason", "retired_path",
+           "result_labels_for", "main"]
 
 STAGED_SUFFIX = ".tmp"
+EXIT_PUBLISHED_UNCONFIRMED = 3
+EXIT_RESULT_GATE_REFUSED = 4
+EXIT_RESULT_GATE_UNAVAILABLE = 5
+RESULT_GATE = "result_gate"
+RESULT_GATE_RESULTS = "result_gate_results"
+
+
+class PublishedUnconfirmed(OSError):
+    """The rename happened, so the body is published; syncing its directory afterwards failed."""
 
 
 def stage_text(path: str | Path, text: str, mode: int = 0o666) -> Path:
@@ -54,6 +83,15 @@ def stage_text(path: str | Path, text: str, mode: int = 0o666) -> Path:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(text)
             fh.flush()
+            if target.name.startswith("task-") and target.suffix == ".txt" and target.parent.name == "results":
+                try:
+                    if __package__:
+                        from . import result_commit
+                    else:
+                        import result_commit
+                    result_commit.mark(fh.fileno(), text)
+                except (OSError, ImportError, AttributeError, NotImplementedError):
+                    pass  # optional hint, never a prerequisite for publication
             os.fsync(fh.fileno())
     except BaseException:
         tmp.unlink(missing_ok=True)
@@ -76,11 +114,14 @@ def publish_staged(tmp: str | Path, path: str | Path) -> Path:
     target = Path(path)
     os.replace(tmp, target)
     if os.name != "nt":
-        dfd = os.open(target.parent, os.O_RDONLY)
         try:
-            os.fsync(dfd)
-        finally:
-            os.close(dfd)
+            dfd = os.open(target.parent, os.O_RDONLY)
+            try:
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
+        except OSError as exc:
+            raise PublishedUnconfirmed(exc.errno, f"published {target}, but syncing its directory failed: {exc}") from exc
     _clear_delegation(target)
     return target
 
@@ -126,6 +167,72 @@ def _helpers():
     return local_task_protocol, result_markers, task_archive, workspace_default
 
 
+def worker_published_path(path: str | Path, environ=None, workspace=None) -> Path:
+    """Where this session publishes `path`: a proactive file from a pool worker's session that acts as
+    its own agent carries the worker's stamp (`connections.session_proactive_name`), so only that
+    worker's lane delivers it. The core's session, a worker acting through the core, a copy of this
+    module without the engine's `connections`, and every task result publish under the name given.
+
+    A relative `path` is anchored to the workspace, never to the process's cwd: the session's cwd
+    is the repo, so a bare "results/..." would otherwise resolve wherever the caller happened to be
+    and land where no reader looks."""
+    path = Path(path)
+    if not path.is_absolute():
+        if workspace is not None:
+            ws = Path(workspace)
+        else:
+            try:
+                from . import workspace_default
+            except ImportError:
+                import workspace_default
+            ws = workspace_default.resolve_workspace(migrate=False)
+        path = (ws / path).resolve()
+    try:
+        import connections
+    except ImportError:
+        return path
+    named = path.with_name(connections.session_proactive_name(path.name, environ, workspace))
+    return _own_results_path(connections, named, environ, workspace)
+
+
+def _identity_refusals() -> tuple:
+    """The engine's refusals of whose agent a pool worker's note is sent as; none in a copy without it."""
+    try:
+        import connections
+    except ImportError:
+        return ()
+    return (connections.ConnectionsError,)
+
+
+def _own_results_path(connections, path: Path, environ, workspace) -> Path:
+    """Where `path`, aimed at the shared results/ or the session's worker's own, is published. A task's
+    result goes to its task's current home (`connections.task_home`): a late answer to work handed back to
+    the core lands where the core reads it. A proactive file goes to the session's worker's own results/
+    when that worker's lane delivers it (`lane_claims_proactive`); any other target is unchanged."""
+    from proactive_routing import lane_claims_proactive
+    worker = connections.session_worker(environ)
+    own = connections.worker_dirs(worker, workspace) if worker else None
+    shared = connections.record_path(workspace).parent.parent / "results"
+    if path.parent.resolve() not in {d.resolve() for d in [shared] + ([own[1]] if own else [])}:
+        return path
+    if path.name.startswith("proactive-"):
+        dest = own[1] if own and lane_claims_proactive(path.name, worker) else shared
+    elif path.name.startswith("task-") and path.suffix == ".txt":
+        dest = connections.task_home(path.stem, workspace)["results"]
+    else:
+        dest = own[1] if own else path.parent
+    return path if dest.resolve() == path.parent.resolve() else dest / path.name
+
+
+def _task_home(task_id: str, workspace: Path) -> dict:
+    """The task's folders (`connections.task_home`); the shared ones in a copy without the engine's `connections`."""
+    try:
+        import connections
+    except ImportError:
+        return {"tasks": workspace / "tasks", "results": workspace / "results"}
+    return connections.task_home(task_id, workspace)
+
+
 def _unrouted_cron_task(path: str | Path) -> str | None:
     """The task id when `path` is the live result of a `source: cron` task naming no destination.
 
@@ -140,9 +247,10 @@ def _unrouted_cron_task(path: str | Path) -> str | None:
         return None
     try:
         workspace = wsd.resolve_workspace(migrate=False).resolve()
-        if target.parent != workspace / "results":
+        home = _task_home(task_id, workspace)
+        if target.parent not in (workspace / "results", home["results"].resolve()):
             return None
-        tasks_dir = workspace / "tasks"
+        tasks_dir = home["tasks"]
         task_file = (archive.find_task_file(tasks_dir, task_id)
                      or protocol.find_archived_task(tasks_dir, task_id))
         if task_file is None:
@@ -195,6 +303,77 @@ def retired_path(path: str | Path, text: str) -> Path | None:
     return dest
 
 
+class ResultGateUnavailable(RuntimeError):
+    """A declared result gate cannot run; the body waits until it can."""
+
+
+def is_task_result(path) -> bool:
+    """True for a task's result file, the only kind a result gate sees."""
+    name = Path(path).name
+    return name.startswith("task-") and name.endswith(".txt")
+
+
+def is_proactive_result(path) -> bool:
+    """True for a proactive result file, which loads only the gates that ask for it."""
+    name = Path(path).name
+    return name.startswith("proactive-") and name.endswith(".txt")
+
+
+def proactive_result_gates() -> list:
+    """The declared gate scripts whose manifest lists `proactive` in `result_gate_results`; [] when none."""
+    return _declared_gates("proactive")
+
+
+def result_gates(extra=None) -> list:
+    """The declared result-gate scripts, then `extra` when given; [] when none is declared and this
+    copy has no skill scan. A declaration whose script is missing or outside its skill, or an `extra`
+    that is not a file, raises ResultGateUnavailable."""
+    if extra and not Path(extra).is_file():
+        raise ResultGateUnavailable(f"--result-gate {extra} is not a file")
+    return _declared_gates() + ([Path(extra)] if extra else [])
+
+
+def _declared_gates(kind: str = "task") -> list:
+    try:
+        try:
+            from . import skill_roots
+        except ImportError:
+            import skill_roots
+    except ImportError:
+        return []
+    roots = skill_roots.skill_roots(_helpers()[3].resolve_workspace(migrate=False))
+    scopes = {n: v for n, v in skill_roots.declared_values(RESULT_GATE_RESULTS, roots)}
+
+    def wants(name):
+        listed = scopes.get(name)
+        return kind in (listed if isinstance(listed, list) else ["task"])
+
+    usable = [(n, s) for n, s in skill_roots.declared_scripts(RESULT_GATE, roots, (".py",)) if wants(n)]
+    declared = {n for n, _ in skill_roots.declared_values(RESULT_GATE, roots) if wants(n)}
+    broken = sorted(declared - {n for n, _ in usable})
+    if broken:
+        raise ResultGateUnavailable(f"{', '.join(broken)} declares {RESULT_GATE} but its script is "
+                                    "missing or outside the skill (an incomplete install)")
+    return [script for _, script in usable]
+
+
+def apply_result_gates(path, text: str, scripts) -> "tuple[str, str]":
+    """(refusal or "", the body to publish) after each gate's `check(path, text)` in turn; a gate
+    that fails to load or raises is ResultGateUnavailable, never an allow."""
+    import importlib.util
+    for script in scripts:
+        try:
+            spec = importlib.util.spec_from_file_location("result_gate", script)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            refusal, text = mod.check(str(path), text)
+        except Exception as exc:  # noqa: BLE001 — any failure of a declared gate holds the body
+            raise ResultGateUnavailable(f"{script} failed ({type(exc).__name__}: {exc})") from exc
+        if refusal:
+            return str(refusal), text
+    return "", text
+
+
 def _labels_module():
     try:
         from . import result_labels
@@ -215,11 +394,11 @@ def _no_send_reason(text: str) -> str:
     return text[at + len("[no-send]"):] if at >= 0 else ""
 
 
-def result_labels_for(text: str, title=None, outcome=None) -> "tuple[dict, list]":
-    """(labels, notes) for a body: each flag fitted to its limit, with a note when cut; a
-    `[no-send]` body with no --outcome takes its reason as the outcome."""
+def result_labels_for(text: str, title=None, outcome=None, parent=None) -> "tuple[dict, list]":
+    """(labels, notes) for a body: each flag fitted to its limit, with a note when cut or not a
+    task id; a `[no-send]` body with no --outcome takes its reason as the outcome."""
     labels_mod = _labels_module()
-    labels, notes = labels_mod.check(title, outcome)
+    labels, notes = labels_mod.check(title, outcome, parent)
     if "outcome" not in labels and not labels_mod.clean(outcome):
         reason = labels_mod.fit(_no_send_reason(text), labels_mod.OUTCOME_MAX)
         if reason:
@@ -227,18 +406,21 @@ def result_labels_for(text: str, title=None, outcome=None) -> "tuple[dict, list]
     return labels, notes
 
 
-_USAGE = ("usage: result_publish.py [--allow-undeliverable] [--title TEXT] [--outcome TEXT] <path>"
+_USAGE = ("usage: result_publish.py [--allow-undeliverable] [--title TEXT] [--outcome TEXT]"
+          " [--parent TASK_ID] [--result-gate PATH] [--machine-notice] <path>"
           "   (body on stdin)")
 
 
 def _parse(args: list[str]):
-    """(path, allow, title, outcome), or None for a malformed command line."""
-    allow, flags, paths = False, {}, []
+    """(path, allow, title, outcome, parent, gate, machine), or None for a malformed command line."""
+    allow, machine, flags, paths = False, False, {}, []
     it = iter(args)
     for a in it:
         if a == "--allow-undeliverable":
             allow = True
-        elif a in ("--title", "--outcome"):
+        elif a == "--machine-notice":
+            machine = True
+        elif a in ("--title", "--outcome", "--parent", "--result-gate"):
             value = next(it, None)
             if value is None or a in flags:
                 return None
@@ -249,16 +431,56 @@ def _parse(args: list[str]):
             paths.append(a)
     if len(paths) != 1:
         return None
-    return paths[0], allow, flags.get("--title"), flags.get("--outcome")
+    return (paths[0], allow, flags.get("--title"), flags.get("--outcome"), flags.get("--parent"),
+            flags.get("--result-gate"), machine)
 
 
 def main(argv: list[str]) -> int:
+    try:
+        return _main(argv)
+    except PublishedUnconfirmed as exc:
+        print(f"result_publish: {exc}", file=sys.stderr)
+        return EXIT_PUBLISHED_UNCONFIRMED
+
+
+def _main(argv: list[str]) -> int:
     parsed = _parse(argv[1:])
     if parsed is None:
         print(_USAGE, file=sys.stderr)
         return 2
-    path, allow, title, outcome = parsed
+    path, allow, title, outcome, parent, gate, machine = parsed
+    rel = Path(path)
+    if not rel.is_absolute() and (len(rel.parts) != 2 or rel.parts[0] != "results" or rel.parts[1] in (".", "..")):
+        # A relative path is anchored to the workspace; anything but results/<name> lands where no lane reads.
+        print(f"result_publish: refused, relative path {path} is not results/<name>, so it would "
+              "land where no reader looks; pass results/<id>.txt or the absolute path", file=sys.stderr)
+        return 2
+    try:
+        stamped = worker_published_path(path)
+    except _identity_refusals() as exc:
+        print(f"result_publish: refused, {exc}; nothing was published", file=sys.stderr)
+        return 2
+    if stamped.name != Path(path).name:
+        print(f"result_publish: publishing {Path(path).name} as {stamped.name}: a pool worker's "
+              "proactive file carries its worker's stamp, so its own lane delivers it", file=sys.stderr)
+    if stamped.parent != Path(path).parent:
+        print(f"result_publish: publishing into {stamped.parent}: the results folder of its task's home or of "
+              "this pool worker, whose lane delivers it", file=sys.stderr)
+    path = str(stamped)
     text = sys.stdin.read()
+    try:
+        if is_task_result(path):
+            gates = result_gates(gate)
+        else:
+            gates = proactive_result_gates() if is_proactive_result(path) and not machine else []
+        refusal, text = apply_result_gates(path, text, gates)
+    except ResultGateUnavailable as exc:
+        print(f"result_publish: held, a result gate cannot run: {exc}; nothing was published; "
+              "retry once the gate is fixed", file=sys.stderr)
+        return EXIT_RESULT_GATE_UNAVAILABLE
+    if refusal:
+        print(f"result_publish: refused, {refusal}; nothing was published", file=sys.stderr)
+        return EXIT_RESULT_GATE_REFUSED
     reason = None if allow else undeliverable_reason(path, text)
     if reason:
         print(f"result_publish: refused, {reason}: nothing would deliver this body; send it "
@@ -278,18 +500,18 @@ def main(argv: list[str]) -> int:
         labels_mod = _labels_module()
     except ImportError:
         # Labels are optional: a copy without its label writer still publishes the result.
-        if title is not None or outcome is not None:
+        if title is not None or outcome is not None or parent is not None:
             print("result_publish: warning: no result_labels module; published without "
-                  "--title/--outcome", file=sys.stderr)
+                  "--title/--outcome/--parent", file=sys.stderr)
         publish_text(path, text)
         return 0
-    labels, notes = result_labels_for(text, title, outcome)
+    labels, notes = result_labels_for(text, title, outcome, parent)
     for note in notes:
         print(f"result_publish: warning: {note}", file=sys.stderr)
     try:
         labels_mod.write(Path(path), labels, text)
     except Exception as exc:  # noqa: BLE001 — labels are optional; the result never waits on them
-        print(f"result_publish: warning: published without --title/--outcome: {exc}",
+        print(f"result_publish: warning: published without --title/--outcome/--parent: {exc}",
               file=sys.stderr)
     publish_text(path, text)
     return 0
