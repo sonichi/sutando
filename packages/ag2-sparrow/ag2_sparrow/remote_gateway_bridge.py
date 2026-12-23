@@ -2230,16 +2230,19 @@ def _private_holds_file() -> Path:
 
 
 _PRIVATE_HOLDS_KEPT = 200
+_PRIVATE_HOLD_RESEEN_S = 300
 
 
 def _note_private_hold(what: str, reason: str) -> None:
     """Record that `what` is held and why, with when it first was, for the health surface."""
     holds = _read_private_json(_private_holds_file()) or {}
     prior = holds.get(what) if isinstance(holds.get(what), dict) else {}
-    if prior.get("reason") == reason:
+    now = int(time.time())
+    if prior.get("reason") == reason and now - int(prior.get("seen") or 0) < _PRIVATE_HOLD_RESEEN_S:
         return
     holds.pop(what, None)
-    holds[what] = {"reason": reason, "since": prior.get("since") or int(time.time())}
+    # `seen` is when it was last found held: a reader drops a record nothing has renewed.
+    holds[what] = {"reason": reason, "since": prior.get("since") or now, "seen": now}
     try:
         _atomic_private_json(_private_holds_file(), dict(list(holds.items())[-_PRIVATE_HOLDS_KEPT:]))
     except OSError as e:

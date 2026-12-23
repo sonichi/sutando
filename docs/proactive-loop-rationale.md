@@ -776,10 +776,13 @@ lets the next run queue it anew. A run that died before its file was written
 resumes under the same name. A ledger that cannot be read queues nothing.
 
 A held item is reported by the `stale-proactive-backlog` health check with its
-reason. To recover one by hand:
+reason, and the `owner_private_holds.py` script beside the other core modules lists every one. A card posted
+before owner records existed is named as such there: today's members cannot say
+whom it was meant for, so it is not migrated and stays held until it is
+resolved. To recover a held item by hand:
 
-1. Read the reason there (or in the bridge log) and look in the owner DM to see
-   whether the message arrived.
+1. Read its reason in that list and look in the owner DM to see whether the
+   message arrived.
 2. If the cause can be put right (someone else in the owner DM, a registry row
    or member list that could not be read), put it right: the next pass sends
    the held item by itself. An item the outbox set aside is sent again only

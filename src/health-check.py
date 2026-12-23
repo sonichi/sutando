@@ -9587,29 +9587,15 @@ def check_stale_proactive_backlog(threshold_age_sec: int = 3600,
 
 def _owner_private_holds(now: float, threshold_age_sec: int) -> tuple:
     """({held proactive file: reason}, [(card or notice, age, reason)] held past the threshold),
-    from the gateway's hold record and the owner-notice ledger. A proactive file is reported by
-    its own age above, so only its reason is taken here."""
+    from owner_private_holds. A proactive file is reported by its own age above, so only its
+    reason is taken here; the unreadable ledger is reported at any age."""
+    import owner_private_holds  # noqa: PLC0415
     reasons, held = {}, []
-    state = WORKSPACE_DIR / "state"
-    for path in sorted(state.glob("owner-private-holds*.json")):
-        try:
-            record = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        for what, entry in (record.items() if isinstance(record, dict) else ()):
-            if not isinstance(entry, dict):
-                continue
-            if str(what).startswith("proactive-"):
-                reasons[what] = str(entry.get("reason") or "")
-            elif now - float(entry.get("since") or now) >= threshold_age_sec:
-                held.append((str(what), int(now - float(entry["since"])), str(entry.get("reason") or "")))
-    import owner_notice  # noqa: PLC0415
-    try:
-        for key, why, since in owner_notice.held_entries(WORKSPACE_DIR):
-            if now - since >= threshold_age_sec:
-                held.append((f"owner notice {key}", int(now - since), why))
-    except owner_notice.LedgerUnreadable as exc:
-        held.append(("the owner-notice ledger", 0, f"it cannot be read ({exc}); no notice is queued until it is repaired"))
+    for what, age, why in owner_private_holds.held(WORKSPACE_DIR, now):
+        if what.startswith("proactive-"):
+            reasons[what] = why
+        elif age >= threshold_age_sec or what == "the owner-notice ledger":
+            held.append((what, age, why))
     return reasons, held
 
 
