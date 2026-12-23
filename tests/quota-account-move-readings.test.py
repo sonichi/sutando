@@ -234,6 +234,49 @@ class Adoption(Moves):
         self.assertTrue(self.line("own"), "and its next readings are not taken for the account left")
         self.assertEqual(self.served()["seven_day"]["used_pct"], 20.0)
 
+    def adopted_by_matching_the_record(self):
+        """No window of the account left is kept: every line since the launch already shows the new one."""
+        self.assertTrue(qr.record_statusline(self.ws, _reading("own", 0), now=T0, config_dir=self.elsewhere,
+                                             core_dir=self.folder))
+        self.launch()
+        self.sign_in(self.folder, OWN)
+        self.assertEqual([self.line("own") for _ in range(3)], [False, False, True])
+        self.assertEqual(clh.account_in_use(self.ws), self.own)
+
+    def test_a_late_reading_after_a_move_proved_by_a_match_is_not_filed_under_the_new_account(self):
+        self.adopted_by_matching_the_record()
+        self.assertFalse(self.line("team"), "sent before the move, answered after")
+        self.assertFalse(self.line("team", five=False), "whichever windows it carries")
+        rec = self.rec()
+        self.assertEqual((rec["account"], rec["utilization_7d"], rec["resets_at_7d"]),
+                         (self.own, 0.2, qr.iso(RESETS["own"][1])))
+        self.assertEqual(list(rec["accounts"]), [self.own], "and under no other key either")
+        self.assertEqual(clh.account_in_use(self.ws), self.own, "the move stays proved")
+        self.assertTrue(self.line("own"), "its own readings are still filed")
+        self.sign_in(self.folder, TEAM)                      # its kept windows are still the new account's
+        self.assertFalse(self.line("own"))
+        self.assertTrue(self.line("team"), "so a real move back is proved by a reading that differs")
+        self.assertEqual(self.rec()["account"], self.team)
+
+    def test_long_after_such_a_move_other_windows_are_the_sessions_own_as_on_the_ordinary_path(self):
+        self.adopted_by_matching_the_record()
+        self.clock += int(clh.MOVE_SETTLE_S) + 60
+        self.assertTrue(self.line("team"))
+
+    def test_a_window_of_the_account_left_that_the_matching_reading_lacks_is_kept(self):
+        self.assertTrue(qr.record_statusline(self.ws, _reading("own", 0), now=T0, config_dir=self.elsewhere,
+                                             core_dir=self.folder))
+        self.launch()
+        with mock.patch.dict(os.environ, CORE_ENV):
+            only_five = _reading("team", 1)
+            del only_five["rate_limits"]["seven_day"]
+            clh.observe_session_use(self.ws, only_five, now=self.clock)
+        self.sign_in(self.folder, OWN)
+        self.assertEqual([self.line("own", five=False) for _ in range(3)], [False, False, True])
+        use = json.loads((self.ws / "state" / clh.SIGNIN_USE_FILE).read_text())
+        self.assertEqual(use["left"], {"five_hour": RESETS["team"][0]})
+        self.assertFalse(self.line("team"))
+
     def test_finished_requests_on_the_old_windows_stay_likely(self):
         self.assertTrue(qr.record_statusline(self.ws, _reading("own", 0), now=T0, config_dir=self.elsewhere,
                                              core_dir=self.folder))

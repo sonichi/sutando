@@ -1605,7 +1605,8 @@ def observe_session_use(workspace: Path, status, env=None, now: Optional[float] 
     differ proves the session is on the folder's account. Finished requests alone (the request total
     grew twice) only make it LIKELY. A switch back to the account the session is on proves nothing of
     the move it undoes: a reading of other windows than its own then puts the session on the account
-    the folder was signed in to between (`back_from`). Never raises."""
+    the folder was signed in to between (`back_from`). A move proved by matching the record keeps the
+    matching windows (`proved`): a reading of others is the account left's. Never raises."""
     try:
         known, seat = session_seat(env)
         record = _launch_record(workspace, seat) if known else {}
@@ -1638,7 +1639,8 @@ def observe_session_use(workspace: Path, status, env=None, now: Optional[float] 
             if new.get("back_from") and _other_windows(_still_open(new.get("own"), now), resets):
                 # Not its own windows: it took the sign-in the folder has since left, and is still on it.
                 new.update(on=new.pop("back_from"), moved_at=now, left=resets, own=resets)
-            elif resets and _other_windows(left, resets) is not False:
+            elif resets and _other_windows(left, resets) is not False \
+                    and not _other_windows(_still_open(new.get("proved"), now), resets):
                 new["own"] = resets
         else:
             if spent is not None and spent != kept:
@@ -1651,7 +1653,8 @@ def observe_session_use(workspace: Path, status, env=None, now: Optional[float] 
             if new["on"] != new["to"] and int(new.get("grown") or 0) >= 2 \
                     and _other_windows(_recorded_windows(workspace, new["to"], now), resets) is False:
                 # LIKELY, and showing the windows the folder's account is recorded with: it is on it.
-                new.update(on=new["to"], moved_at=now, left={}, own=resets)
+                kept = {k: v for k, v in left.items() if k not in resets}
+                new.update(on=new["to"], moved_at=now, left=kept, own=resets, proved=resets)
         if new != seen:
             write_status(_seat_file(SIGNIN_USE_FILE, seat), new, workspace=Path(workspace))
     except (OSError, ValueError, TypeError):
@@ -1713,8 +1716,11 @@ def reading_of_account_left(workspace: Path, status, env=None, now: Optional[flo
     moved off within MOVE_SETTLE_S: the late answer to a request sent before the move. Never raises."""
     try:
         now = time.time() if now is None else now
-        left = _still_open(_just_moved(workspace, env, now).get("left"), now)
-        return _other_windows(left, resets_from_statusline(status)) is False
+        moved, resets = _just_moved(workspace, env, now), resets_from_statusline(status)
+        if _other_windows(_still_open(moved.get("left"), now), resets) is False:
+            return True
+        # A move proved by matching windows may know none of the account left: other windows are its.
+        return _other_windows(_still_open(moved.get("proved"), now), resets) is True
     except (OSError, ValueError, TypeError):
         return False
 
