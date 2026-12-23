@@ -339,7 +339,7 @@ from . import claude_local_profile
 from . import deleted_binding
 from . import result_labels
 from .proactive_routing import (PROACTIVE_OUTBOX_DIRNAME, about_task, about_task_ts, is_bare_room, proactive_filename,
-                                proactive_item_id, read_attachment, resolve_attachment_path)
+                                is_owner_notice, proactive_item_id, read_attachment, resolve_attachment_path)
 from .team_guardrail import ag2space_tier_lines, owner_mention_lines
 from . import team_result_guard
 from ._gateway_timings import GatewayTimings
@@ -10020,6 +10020,13 @@ def _post_proactive() -> None:
         if _outbound_spent():
             _hand_back(claim, f)            # the budget ran out while it was prepared: queued, unsent
             break
+        if is_owner_notice(f.name) and not _owner_notice_dm_verified(dest_room):
+            _ROUTING["next"] = 0.0  # the next pass reads the owner DM again before anything is placed
+            _log_backoff(("owner-notice-held", f.name),
+                         f"owner notice {f.name} held: {dest_room} could not be read, right before the send, "
+                         "as a room of only this agent and its owner; nothing was sent")
+            _hand_back(claim, f)
+            continue
         _send_proactive(claim, f, envelope, room_override is None, noticed, tier)
 
 
@@ -10032,6 +10039,18 @@ def _guard_proactive_for_room(name: str, text: str, body: str, room: str) -> "tu
         return body, False
     _log(f"[team-guard] withheld proactive {name} for {room}: {withheld}")
     return team_result_guard.TEAM_LEAK_RESULT, True
+
+
+OWNER_NOTICE_CHECK_TIMEOUT_S = 10
+
+
+def _owner_notice_dm_verified(room: str) -> bool:
+    """Whether `room`, read now, holds only this agent and the owner its registry row names."""
+    try:
+        owner = _registry_owner(OWNER_NOTICE_CHECK_TIMEOUT_S)[0]
+    except Exception:  # noqa: BLE001 - an owner that cannot be read is unknown, never verified
+        return False
+    return _owner_dm_is_private(room, owner) is True
 
 
 def _send_proactive(claim: Path, f: Path, envelope: dict, owner_dm: bool, noticed: set,

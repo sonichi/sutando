@@ -130,6 +130,21 @@ def proactive_filename(ts, channel: "str | None" = None, worker: "str | None" = 
     return f"proactive-{ts}{by}.to-{channel}.txt"
 
 
+OWNER_NOTICE_PREFIX = "proactive-owner-notice-"
+
+
+def owner_notice_filename(token: str) -> str:
+    """The name of a notice for the owner alone; its reader is is_owner_notice()."""
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", token or ""):
+        raise ValueError(f"not an owner-notice token: {token!r}")
+    return f"{OWNER_NOTICE_PREFIX}{token}.txt"
+
+
+def is_owner_notice(name) -> bool:
+    """Whether a proactive name was spelled by owner_notice_filename()."""
+    return Path(name).name.startswith(OWNER_NOTICE_PREFIX)
+
+
 def proactive_worker(name) -> "str | None":
     """The pool worker whose session wrote the proactive file `name` (its `.by-<worker>` tag), or
     None for a file the core's session wrote."""

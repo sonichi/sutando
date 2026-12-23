@@ -433,9 +433,8 @@ Skip step 6 (end the pass early after step 3) if and only if one of these applie
        --state "$WORKSPACE/state/idle-streak.json"
    # -> post <hash>   (changed set: surface it)   |   quiet <hash>  (unchanged)
 
-   # Check owner_channel.py --workspace "$WORKSPACE" before posting.
-   # A refusal means no send and no surface-hash commit.
-   # 2. Post the message. THEN, and only then, stamp the set as surfaced:
+   # 2. Queue the message for the owner's DM: src/owner_notice.py --key <hash> --message "<FYI>".
+   # THEN, and only once a later run of it prints `sent`, stamp the set as surfaced:
    echo '[["3166","owner"],["3274","owner"]]' |
      python3 skills/proactive-loop/scripts/idle-surface-hash.py \
        --state "$WORKSPACE/state/idle-streak.json" --commit
@@ -736,11 +735,23 @@ Skip step 6 (end the pass early after step 3) if and only if one of these applie
 
 ## Bound-room speech gate
 
-Recent owner activity identifies a destination, not who owns its voice.
-`src/owner_channel.py` consults the workspace bindings before the core posts:
-unbound rooms are allowed; a bound room is refused while its worker is alive
-or its liveness is unknown. Only a readable sentinel whose PID is positively
-dead releases the room for recovery. Missing or unreadable evidence is not
-proof of death. The supervisor relay uses the same policy after validating
-the destination. A refused proactive FYI must not commit its surface hash,
-because no message was sent.
+Two kinds of speech are kept apart. Speech in a room names that room:
+`src/owner_channel.py --channel <room>` consults the workspace bindings before
+the core posts there. Unbound rooms are allowed; a bound room is refused while
+its worker is alive or its liveness is unknown. Only a readable sentinel whose
+PID is positively dead releases the room for recovery. Missing or unreadable
+evidence is not proof of death. The gate answers whose voice a room is, not who
+reads it, so it names no room by itself: with no `--channel` it refuses, and
+recent owner activity is never a destination. The supervisor relay uses the
+same policy after validating the destination.
+
+## Owner-private notices
+
+A notice for the owner alone (the idle-surface FYI) names no room.
+`src/owner_notice.py` queues it `[dm-only]` under an owner-notice name in the
+proactive outbox. The gateway places it only in the owner DM of its own
+connection and, right before the send, reads that room's members again: unless
+they are the agent and the owner its registry row names, nothing is sent and
+the notice waits for a later pass. The key is surfaced only when a later run
+finds the outbox receipt naming the DM the connection's routing record marks
+checked; `pending` and `held` commit nothing, because no message was sent.
