@@ -269,6 +269,7 @@ class StaleProactiveBacklogTest(unittest.TestCase):
         self.assertIn("owner notice k1", verdict["detail"])
         self.assertIn("no known outcome", verdict["detail"])
         ledger.write_text("{not json")
+        (self.ws / "state" / "owner-private-holds.lane.json").write_text("{not json")
         self._holds("not a record")
         verdict = hc.check_stale_proactive_backlog()
         self.assertEqual(verdict["status"], "warn")

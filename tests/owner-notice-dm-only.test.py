@@ -546,6 +546,19 @@ def main() -> int:
     mod._post_proactive()
     check(len(gw.posts) == 6 and owner_notice.notify(ws, "g5", FYI, "e2")[0] == "sent", "g) and is delivered once")
 
+    owner_notice.notify(ws, "g6", FYI)
+    mod._post_proactive()
+    for item in outbox._items_dir(root).glob("*.json"):
+        d = json.loads(item.read_text())
+        if d.get("item_id", "").startswith(entry("g6")["name"]):
+            item.write_text(json.dumps({**d, "destination": DM_B}))
+    check(owner_notice.notify(ws, "g6", FYI)[0] == "held" and "receipt" in entry("g6")["held"],
+          "g) a receipt for a room it was not queued for is held")
+    gw.registry_down = True
+    check(mod._owner_read_now(1) == "" and mod._payload_binding(b"\xff") is None,
+          "g) an owner that cannot be read, and a payload that cannot be parsed, name nobody")
+    gw.registry_down = False
+
     print("g) more unresolved notices than the bound, and acknowledged ones past it")
     gw = Gateway(); ws, mod = connection(gw, AGENT_A)
     ledger = ws / "state" / "owner-notices.json"

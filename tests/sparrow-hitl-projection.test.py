@@ -577,6 +577,21 @@ class OwnerDmCheckedAtSend(unittest.TestCase):
         self.assertIsNotNone(B._hitl_send_hold({"room_id": "!room:example.invalid", **wire}, store))
         self.assertIsNotNone(B._hitl_send_hold({"room_id": "!room:example.invalid"}, store), "a post naming no card is held")
 
+    def test_a_card_for_the_owner_dm_is_not_rerouted_and_a_held_one_waits_between_checks(self):
+        req = self._requirement()
+        wire = {"extra_content": {hs.WIRE_FIELD: {"id": req.id}}}
+        self.assertIn("not re-routed", B._hitl_send_hold({"room_id": "!elsewhere:example.invalid", **wire},
+                                                         self.manager.store))
+        self.roster, send = "unreadable", B._hitl_sender(self.manager.store)
+        self.assertEqual((send({"room_id": "!room:example.invalid", **wire}), len(self.reads)), ({}, 1))
+        self.assertEqual((send({"room_id": "!room:example.invalid", **wire}), len(self.reads)), ({}, 1),
+                         "found held a moment ago: no second read yet")
+
+        class Unreadable:
+            def recipients(self, req_id):
+                raise OSError("store unreadable")
+        self.assertIsNone(B._card_recipient(Unreadable(), req.id))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
