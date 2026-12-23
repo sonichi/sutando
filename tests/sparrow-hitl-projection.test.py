@@ -487,6 +487,63 @@ class OwnerDmCheckedAtSend(unittest.TestCase):
         B._bind_hitl_cards(self.manager, "default", "!room:example.invalid")
         self.assertEqual(B._read_private_json(B._hitl_bindings_file()) or {}, {}, "an already posted card gets no late record")
 
+    def _upgraded_after(self, req):
+        """The connection first read its current owner after `req` was raised: an upgrade, or a relink."""
+        B._ROUTING.update(owner_since=req.created_at + 60)
+
+    def test_an_old_card_never_posted_is_held_after_the_upgrade(self):
+        req = self._requirement()
+        self._upgraded_after(req)
+        for _ in range(2):
+            B._hitl_backoff_reset()
+            self.assertEqual(B._project_hitl(log=lambda *a: None), 0)
+        self.assertEqual(self.calls, [], "a card raised before this owner was read is not sent to them")
+        self.assertNotIn(req.id, B._read_private_json(B._hitl_bindings_file()) or {}, "and gets no record")
+        self.assertTrue(self.manager.needs_projection(req.id), "it stays pending, uncharged")
+        self.assertIn("no stored owner and room record", B._read_private_json(B._private_holds_file())[f"hitl:{req.id}"]["reason"])
+        new = self._requirement(guard="after")
+        new.created_at = B._ROUTING["owner_since"] + 1
+        self.manager.store.save(new, self.manager.store.projection(new.id))
+        B._hitl_backoff_reset()
+        self.assertEqual(B._project_hitl(log=lambda *a: None), 1)
+        self.assertEqual([p["extra_content"][hs.WIRE_FIELD]["id"] for _, _, p in self.calls], [new.id],
+                         "a card raised since, under its own id, is sent")
+
+    def test_an_old_card_whose_send_had_no_known_outcome_is_held_after_the_upgrade(self):
+        req = self._requirement()
+        inner = B._req
+
+        def lost_answer(method, path, payload=None, timeout=None):
+            if (payload or {}).get("op") == "message":
+                self.calls.append((method, path, payload))
+                raise TimeoutError("the answer never came back")
+            return inner(method, path, payload, timeout)
+        B._req = lost_answer
+        with self.assertRaises(TimeoutError):
+            B._project_hitl(log=lambda *a: None)
+        self.assertEqual(len(self.calls), 1)
+        self.assertIsNone(self.manager.projection_target(req.id), "no outcome was recorded for it")
+        B._req = inner
+        B._hitl_bindings_file().unlink()
+        self._upgraded_after(req)
+        for _ in range(2):
+            B._hitl_backoff_reset()
+            self.assertEqual(B._project_hitl(log=lambda *a: None), 0)
+        self.assertEqual(len(self.calls), 1, "it is not sent again to whoever the owner is now")
+        self.assertNotIn(req.id, B._read_private_json(B._hitl_bindings_file()) or {})
+
+    def test_holds_the_record_has_no_room_for_are_counted(self):
+        with mock.patch.object(B, "_PRIVATE_HOLDS_KEPT", 3):
+            for i in range(5):
+                B._note_private_hold(f"hitl:card-{i}", "held")
+            B._note_private_hold("hitl:card-4", "held")
+        record = B._read_private_json(B._private_holds_file())
+        self.assertEqual(sorted(k for k in record if k.startswith("hitl:")), ["hitl:card-2", "hitl:card-3", "hitl:card-4"])
+        self.assertEqual(record["+omitted"], 2)
+        import owner_private_holds
+        self.assertEqual(owner_private_holds.omitted(self.ws), 2)
+        self.assertEqual(len(owner_private_holds.held(self.ws)), 3)
+
     def test_a_room_card_is_not_owner_private_but_its_owner_dm_fallback_is(self):
         B._bind_hitl_cards(self.manager, "default", "!room:example.invalid")
         req = self.manager.create(hs.HumanRequirement(

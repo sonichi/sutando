@@ -2232,6 +2232,7 @@ def _private_holds_file() -> Path:
 
 _PRIVATE_HOLDS_KEPT = 200
 _PRIVATE_HOLD_RESEEN_S = 300
+_PRIVATE_HOLDS_OMITTED = "+omitted"
 
 
 def _note_private_hold(what: str, reason: str) -> None:
@@ -2241,11 +2242,17 @@ def _note_private_hold(what: str, reason: str) -> None:
     now = int(time.time())
     if prior.get("reason") == reason and now - int(prior.get("seen") or 0) < _PRIVATE_HOLD_RESEEN_S:
         return
+    omitted = holds.pop(_PRIVATE_HOLDS_OMITTED, 0)
     holds.pop(what, None)
     # `seen` is when it was last found held: a reader drops a record nothing has renewed.
     holds[what] = {"reason": reason, "since": prior.get("since") or now, "seen": now}
+    over = max(0, len(holds) - _PRIVATE_HOLDS_KEPT)
+    kept = dict(list(holds.items())[over:])
+    if over or omitted:
+        # How many holds this record has had no room for, so a reader can say the list is short.
+        kept[_PRIVATE_HOLDS_OMITTED] = (omitted if isinstance(omitted, int) else 0) + over
     try:
-        _atomic_private_json(_private_holds_file(), dict(list(holds.items())[-_PRIVATE_HOLDS_KEPT:]))
+        _atomic_private_json(_private_holds_file(), kept)
     except OSError as e:
         _log_backoff(("private-holds", type(e).__name__), f"held-item record not written ({diagnostics.describe(e)})")
 
@@ -2266,14 +2273,19 @@ def _hitl_bindings_file() -> Path:
 
 def _bind_hitl_cards(manager, drive: str, owner_dm: str) -> None:
     """Record, once per card and before its first send, the room it goes to, whether that is the
-    owner DM, and the agent and owner it is for. A card already posted with no record gets none:
-    what it was is not known. Records of cards the store no longer holds are dropped."""
+    owner DM, and the agent and owner it is for. Only a card raised while this connection's
+    current owner was already its checked owner gets a record: for one raised earlier, or already
+    posted, whom it was for is not known, and it is left without one. Records of cards the store
+    no longer holds are dropped."""
     stored = _read_private_json(_hitl_bindings_file()) or {}
-    agent, owner = _reenroll_identity(), _hitl_owner()
+    agent, owner = _reenroll_identity(), _ROUTING.get("checked_owner") or ""
+    since = float(_ROUTING.get("owner_since") or 0.0)
     live, changed = set(), False
     for req in manager.store.all():
         live.add(req.id)
-        if req.id in stored or manager.projection_target(req.id) or not (agent and owner):
+        if req.id in stored or manager.projection_target(req.id) or not (agent and owner and since):
+            continue
+        if not isinstance(req.created_at, (int, float)) or req.created_at < since:
             continue
         room = req.room or owner_dm
         stored[req.id] = {"drive": drive, "room": room, "private": room == owner_dm, "agent": agent, "owner": owner}
@@ -2875,11 +2887,12 @@ def _routing_file() -> Path:
 
 
 def _routing_record(identity: str, gateway_url: str, owner_dm: str, *,
-                    private: bool = False, owner: str = "") -> "dict | None":
+                    private: bool = False, owner: str = "", owner_since: float = 0.0) -> "dict | None":
     """The owner-routing record as persisted: the redacted URL and the keyed binding of the full
     one, never the full URL. None when no binding can be made, so nothing unbound is written.
     `private` only for a room whose membership was checked; a migrated legacy record is not.
-    `owner` is the owner that check was made against, kept only beside a checked room."""
+    `owner` is the owner that check was made against, kept only beside a checked room, and
+    `owner_since` when this connection first read that owner without a break."""
     binding = gateway_instance.binding_digest(identity, gateway_url, create=True)
     if not binding:
         return None
@@ -2887,6 +2900,8 @@ def _routing_record(identity: str, gateway_url: str, owner_dm: str, *,
               "owner_dm": gateway_instance.owner_room(owner_dm, identity)}
     if private and owner and record["owner_dm"]:
         record["owner"] = owner
+        if owner_since:
+            record["owner_since"] = owner_since
     return {**record, "private": True} if private else record
 
 
@@ -2906,7 +2921,7 @@ def _load_routing() -> None:
     if not _ROUTING["identity"] and not _ROUTING["gateway"]:
         _ROUTING["identity"], _ROUTING["gateway"] = current  # a reading set before any binding adopts this one
     elif (_ROUTING["identity"], _ROUTING["gateway"]) != current:  # re-enrolled: the old reading is not ours
-        _ROUTING.update(owner_dm="", persisted="", persisted_private=False, checked_owner="",
+        _ROUTING.update(owner_dm="", persisted="", persisted_private=False, checked_owner="", owner_since=0.0,
                         identity=current[0], gateway=current[1])
     try:
         d = json.loads(_routing_file().read_text(encoding="utf-8"))
@@ -2925,6 +2940,11 @@ def _load_routing() -> None:
     _ROUTING["persisted"] = on_disk
     _ROUTING["persisted_private"] = d.get("private") is True
     _ROUTING["persisted_owner"] = str(d.get("owner") or "") if on_disk else ""
+    since = d.get("owner_since") if on_disk else 0.0
+    _ROUTING["persisted_owner_since"] = float(since) if isinstance(since, (int, float)) else 0.0
+    if not _ROUTING.get("checked_owner") and _ROUTING["owner_dm"] and _ROUTING["owner_dm"] == disk:
+        # A reading taken from disk comes with the owner, and the time, it was checked against.
+        _ROUTING["checked_owner"], _ROUTING["owner_since"] = _ROUTING["persisted_owner"], _ROUTING["persisted_owner_since"]
 
 
 def _uncommitted() -> bool:
@@ -2932,7 +2952,8 @@ def _uncommitted() -> bool:
     return _ROUTING["owner_dm"] != _ROUTING["persisted"] or (
         bool(_ROUTING["owner_dm"]) and not _ROUTING["persisted_private"]) or (
         bool(_ROUTING["owner_dm"]) and bool(_ROUTING.get("checked_owner"))
-        and _ROUTING["checked_owner"] != _ROUTING.get("persisted_owner", ""))
+        and (_ROUTING["checked_owner"], _ROUTING.get("owner_since", 0.0))
+        != (_ROUTING.get("persisted_owner", ""), _ROUTING.get("persisted_owner_since", 0.0)))
 
 
 def refresh_routing(force: bool = False) -> None:
@@ -2958,7 +2979,11 @@ def refresh_routing(force: bool = False) -> None:
             _ROUTING["shared_logged"] = now
             _log(f"owner_dm_room {candidate} has members besides the agent and its owner: not an owner DM")
         _ROUTING["owner_dm"], _ROUTING["shared"], _ROUTING["checked_owner"] = "", candidate, ""
+        _ROUTING["owner_since"] = 0.0
     elif private is True:
+        if owner != _ROUTING.get("checked_owner") or not _ROUTING.get("owner_since"):
+            # A new owner, or one first read now: what was queued earlier was not queued for them.
+            _ROUTING["owner_since"] = now
         _ROUTING["owner_dm"], _ROUTING["checked_owner"] = candidate, owner
         if _ROUTING.get("shared") == candidate:
             _ROUTING["shared"] = ""
@@ -2967,12 +2992,14 @@ def refresh_routing(force: bool = False) -> None:
         return
     if _uncommitted():  # until durably published, a cleared reading too
         record = _routing_record(_reenroll_identity(), URL, _ROUTING["owner_dm"], private=True,
-                                 owner=_ROUTING.get("checked_owner", ""))
+                                 owner=_ROUTING.get("checked_owner", ""),
+                                 owner_since=_ROUTING.get("owner_since", 0.0))
         if record is None or not _durable_write(_routing_file(), json.dumps(record)):
             _ROUTING["next"] = now + ROUTING_RETRY_S  # in memory it holds; the write is retried soon
             return
         _ROUTING["persisted"], _ROUTING["persisted_private"] = _ROUTING["owner_dm"], True
         _ROUTING["persisted_owner"] = record.get("owner", "")
+        _ROUTING["persisted_owner_since"] = record.get("owner_since", 0.0)
     _ROUTING["next"] = now + (ROUTING_REFRESH_S if _ROUTING["owner_dm"] else ROUTING_RETRY_S)
 
 

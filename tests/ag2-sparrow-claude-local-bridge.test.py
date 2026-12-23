@@ -91,7 +91,7 @@ class Base(unittest.TestCase):
         self.req = card.manager(self.store_root)[1].create(card.build(
             card.KIND_STALL, incident="inc", install_id=self.opaque, room="", stall=STALL, tail=["l"],
             attach_cmd="ag2-sparrow-claude-local attach", failed_check="pane static"))
-        rgb._ROUTING.update(owner_dm=DM, persisted=DM, loaded=True, next=1e18)
+        rgb._ROUTING.update(owner_dm=DM, persisted=DM, loaded=True, next=1e18, checked_owner=OWNER, owner_since=1.0)
 
     def project(self):
         sent = []

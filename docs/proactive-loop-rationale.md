@@ -776,10 +776,14 @@ lets the next run queue it anew. A run that died before its file was written
 resumes under the same name. A ledger that cannot be read queues nothing.
 
 A held item is reported by the `stale-proactive-backlog` health check with its
-reason, and the `owner_private_holds.py` script beside the other core modules lists every one. A card posted
-before owner records existed is named as such there: today's members cannot say
-whom it was meant for, so it is not migrated and stays held until it is
-resolved. To recover a held item by hand:
+reason, and the `owner_private_holds.py` script beside the other core modules lists every one. A card gets
+its record only when it was raised while the connection's current owner was
+already its checked owner (the routing record keeps since when). A card raised
+before that (before an upgrade, or before a relink), whether it was posted,
+never posted or sent with no known outcome, gets none: today's members cannot
+say whom it was meant for, so it is not migrated and stays held until it is
+resolved. The list names it as such, and says how many holds its bounded record
+had no room for. To recover a held item by hand:
 
 1. Read its reason in that list and look in the owner DM to see whether the
    message arrived.

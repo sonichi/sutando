@@ -9582,8 +9582,16 @@ def check_stale_proactive_backlog(threshold_age_sec: int = 3600,
     if held:
         held.sort(key=lambda item: -item[1])
         what, age, why = held[0]
-        parts.append(f"{len(held)} owner-private item(s) held unsent; oldest {what} ({_age_hm(age)}): {why}")
+        more = owner_private_holds_omitted()
+        parts.append(f"{len(held)} owner-private item(s) held unsent"
+                     + (f" (and {more} more not listed)" if more else "")
+                     + f"; oldest {what} ({_age_hm(age)}): {why}")
     return {"name": name, "status": "warn", "detail": "; ".join(parts) + partial}
+
+
+def owner_private_holds_omitted() -> int:
+    import owner_private_holds  # noqa: PLC0415
+    return owner_private_holds.omitted(WORKSPACE_DIR)
 
 
 def _owner_private_holds(now: float, threshold_age_sec: int) -> tuple:

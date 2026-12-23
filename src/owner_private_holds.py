@@ -7,7 +7,8 @@ CLI lists them. A hold nothing has renewed within HOLD_EXPIRES_S is no longer be
 is left out.
 
 CLI: `owner_private_holds.py [--workspace <ws>]` prints one line per held item,
-`<what>\t<held for>\t<reason>`, oldest first; exit 0 with none, 3 with any.
+`<what>\t<held for>\t<reason>`, oldest first, then how many more the record had no room
+for; exit 0 with none, 3 with any.
 """
 from __future__ import annotations
 
@@ -21,6 +22,20 @@ from workspace_default import resolve_workspace, status_path
 HOLD_EXPIRES_S = 3600
 CARD_PREFIX = "hitl:"
 LEGACY_CARD_MARK = "no stored owner and room record"
+OMITTED_KEY = "+omitted"
+
+
+def omitted(workspace: Path) -> int:
+    """How many holds the gateway's bounded record had no room for: the list is short by these."""
+    total = 0
+    for path in sorted(status_path("x", Path(workspace)).parent.glob("owner-private-holds*.json")):
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        count = record.get(OMITTED_KEY) if isinstance(record, dict) else 0
+        total += count if isinstance(count, int) else 0
+    return total
 
 
 def held(workspace: Path, now: "float | None" = None) -> "list[tuple[str, int, str]]":
@@ -54,12 +69,15 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--workspace", default="", help="default: the resolved workspace")
     a = ap.parse_args(argv)
-    items = held(Path(a.workspace) if a.workspace else resolve_workspace())
+    workspace = Path(a.workspace) if a.workspace else resolve_workspace()
+    items, more = held(workspace), omitted(workspace)
     for what, age, why in items:
         print(f"{what}\t{age // 3600}h{age % 3600 // 60:02d}m\t{why}")
-    if not items:
+    if more:
+        print(f"and {more} more held item(s) not listed: the hold record keeps the newest only")
+    if not items and not more:
         print("nothing is held")
-    return 3 if items else 0
+    return 3 if items or more else 0
 
 
 if __name__ == "__main__":
