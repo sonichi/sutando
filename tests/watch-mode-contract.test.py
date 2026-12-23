@@ -19,7 +19,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from _helpers.hermetic_env import isolate_os_environ  # noqa: E402
+from _helpers.hermetic_env import hermetic_env, isolate_os_environ  # noqa: E402
 
 # Before anything below reads the environment: no outer credential selector survives.
 isolate_os_environ()
@@ -163,7 +163,7 @@ class Declared(unittest.TestCase):
                 "spec.loader.exec_module(m)\n"
                 "print('PROOF', m._poll_proof(), m.OBSERVE_PLAYBOOK_INSTALLED())\n")
         out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60,
-                             cwd=str(TMP), env={**os.environ, "SUTANDO_WORKSPACE_DIR": str(TMP)})
+                             cwd=str(TMP), env=hermetic_env(SUTANDO_WORKSPACE_DIR=str(TMP)))
         self.assertIn(f"PROOF &capabilities=voice-outcome-v1&capabilities={self.WORD} True",
                       out.stdout, out.stderr[-600:])
 
