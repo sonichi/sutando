@@ -612,5 +612,6 @@ One entry per agent-facing module. 5 without a usable header comment.
 
 ## `src/sandbox/`
 
+- **`codex-argv.sh`** — The start of every non-owner codex command, for bash callers.
 - **`codex-bounded.sh`** — Bounded runner for sandboxed codex (or any) delegation.
 - **`review-pr.sh`** — review-pr <pr-number> [--max secs] [--stall secs] — read-only Codex review of a PR.

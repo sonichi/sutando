@@ -311,10 +311,7 @@ class LoaderVoiceRoomTests(_LoaderFixture):
         self.assertNotIn(late.name, self.mod._VOICE_ROOM_HELD)
 
 
-class DrainRoomGateTests(_LoaderFixture):
-    """The production drain (`_post_proactive`, with the loader's own gates
-    injected) judged on the body it CLAIMS, not only on the one it peeked."""
-
+class _DrainFixture(_LoaderFixture):
     def setUp(self):
         super().setUp()
         self.mod._ROUTING.update(owner_dm=DM_ROOM, loaded=True, next=time.time() + 3600)
@@ -326,6 +323,11 @@ class DrainRoomGateTests(_LoaderFixture):
 
     def _names(self):
         return sorted(p.name for p in (Path(self.ws) / "results").iterdir() if p.is_file())
+
+
+class DrainRoomGateTests(_DrainFixture):
+    """The production drain (`_post_proactive`, with the loader's own gates
+    injected) judged on the body it CLAIMS, not only on the one it peeked."""
 
     def _completing_rename(self, target: Path, body: str, on_claim=None, handback_fails=False):
         """A Path.rename that finishes writing `target` just before it is claimed:
@@ -442,6 +444,227 @@ class DrainRoomGateTests(_LoaderFixture):
         self.assertNotIn(nudge.name, self._names())
         self.assertNotIn(untagged.name, self._names())
         self.assertFalse(any("room gate failed" in line for line in self.logs), "nothing room-bound was held")
+
+
+class HeldResultGoesToTheOwnerDmTests(_DrainFixture):
+    """A result whose room stays unverified goes to the owner's DM after the limit: one of the two, once."""
+    ANSWER = "the answer"
+
+    def setUp(self):
+        super().setUp()
+        self.now = [1000.0]
+        self.mod._voice_hold_clock = lambda: self.now[0]
+        self.held = self._result("proactive-result-task-30-30.to-ag2space.txt",
+                                 f"[channel: {FORGED_ROOM}]\n{self.ANSWER}")
+        self.dm_post = (DM_ROOM, f"{self.mod.VOICE_HELD_DM_LINE}\n\n{self.ANSWER}")
+
+    def _pass(self, after=0.0, times=1):
+        self.now[0] += after
+        for _ in range(times):
+            self.mod._post_proactive()
+
+    def _verify_room(self):
+        self.gw.rosters[FORGED_ROOM] = [AGENT, OWNER]
+        self.mod.VOICE_ROOM_VERIFIER._cache.clear()
+
+    def _expire(self, times=2):
+        self._pass()
+        self._pass(self.mod.VOICE_ROOM_HOLD_MAX_S, times)
+
+    def _archived(self):
+        return [p.name for p in (Path(self.ws) / "results").rglob("proactive-result-task-30-30*.txt")]
+
+    def test_it_is_held_until_the_limit_then_sent_once_and_archived(self):
+        self._pass()
+        self._pass(self.mod.VOICE_ROOM_HOLD_MAX_S - 1, 3)
+        self.assertEqual((self.gw.posts, self._names()), ([], [self.held.name]))
+        self._pass(1, 4)
+        self.assertEqual(self.gw.posts, [self.dm_post])
+        self.assertEqual(self._names(), [])
+        self.assertEqual(len(self._archived()), 1, "one file all along, now archived")
+
+    def test_a_room_that_verifies_before_the_limit_gets_it_and_restarts_the_count(self):
+        self._pass()
+        self._pass(self.mod.VOICE_ROOM_HOLD_MAX_S - 1)
+        self.assertFalse(self.mod._voice_room_allowed(self.held.name, FORGED_ROOM))
+        self._verify_room()
+        self.assertTrue(self.mod._voice_room_allowed(self.held.name, FORGED_ROOM))
+        self.gw.rosters.pop(FORGED_ROOM)
+        self.mod.VOICE_ROOM_VERIFIER._cache.clear()
+        self._pass(5, 2)
+        self.assertEqual(self.gw.posts, [], "refused again: a new count")
+        self._verify_room()
+        self._pass(self.mod.VOICE_ROOM_HOLD_MAX_S, 3)
+        self.assertEqual(self.gw.posts, [(FORGED_ROOM, self.ANSWER)])
+
+    def test_a_room_that_verifies_once_the_move_is_made_gets_nothing(self):
+        self._expire(times=1)
+        self.assertEqual(self.gw.posts, [])
+        self._verify_room()
+        self._pass(times=3)
+        self.assertEqual(self.gw.posts, [self.dm_post])
+
+    def test_a_room_that_verifies_while_the_dm_send_fails_gets_nothing_and_the_dm_is_retried(self):
+        real, failed = self.gw.req, []
+
+        def refuse_once(method, path, payload=None, **kw):
+            if (payload or {}).get("op") == "message" and not failed:
+                failed.append(payload["room_id"])
+                self._verify_room()
+                raise ConnectionRefusedError("refused")
+            return real(method, path, payload, **kw)
+        self.mod._req = refuse_once
+        self._expire()
+        self.assertEqual((failed, self.gw.posts, self._names()), ([DM_ROOM], [], [self.held.name]))
+        record = next(p for p in self.mod._proactive_outbox_root().rglob("*.json") if "next_attempt_at" in p.read_text())
+        item = json.loads(record.read_text())
+        item["retry"]["next_attempt_at"] = item["retry"]["started_at"]
+        record.write_text(json.dumps(item))
+        self._pass(times=3)
+        self.assertEqual(self.gw.posts, [self.dm_post])
+
+    def test_an_uncertain_dm_send_is_set_aside_and_never_goes_to_the_room(self):
+        real, sent = self.gw.req, []
+
+        def lost_answer(method, path, payload=None, **kw):
+            if (payload or {}).get("op") == "message":
+                sent.append(payload["room_id"])
+                raise TimeoutError("timed out")
+            return real(method, path, payload, **kw)
+        self.mod._req = lost_answer
+        self._expire()
+        self._verify_room()
+        self._pass(times=3)
+        self.assertEqual(sent, [DM_ROOM])
+        self.assertEqual(self._names(), [], "in undelivered/, as any uncertain send")
+
+    def test_a_crash_on_either_side_of_the_move_leaves_one_file_for_one_place(self):
+        for crash_after_move, want in ((False, (FORGED_ROOM, self.ANSWER)), (True, self.dm_post)):
+            with self.subTest(crash_after_move=crash_after_move):
+                self.gw.posts.clear()
+                self.gw.rosters.pop(FORGED_ROOM, None)
+                self.mod.VOICE_ROOM_VERIFIER._cache.clear()
+                name = f"proactive-result-task-3{1 + crash_after_move}-3.to-ag2space.txt"
+                self.held.unlink(missing_ok=True)
+                self.held = self._result(name, f"[channel: {FORGED_ROOM}]\n{self.ANSWER}")
+                real = os.replace
+
+                def crash(src, dst, *a, **k):
+                    if str(src).endswith(".dm"):
+                        if crash_after_move:
+                            real(src, dst, *a, **k)
+                        raise KeyboardInterrupt
+                    return real(src, dst, *a, **k)
+                self._pass()
+                self.now[0] += self.mod.VOICE_ROOM_HOLD_MAX_S
+                with mock.patch.object(self.mod, "_hand_back", lambda *a: None), \
+                        mock.patch.object(os, "replace", crash), self.assertRaises(KeyboardInterrupt):
+                    self.mod._post_proactive()
+                self.assertEqual(len(self._names()), 1)
+                self.assertIn(".sending.", self._names()[0])
+                self.mod._VOICE_ROOM_HELD.clear()
+                with mock.patch.object(self.mod, "_pid_alive", lambda pid: False):
+                    self.mod._recover_orphan_proactive()
+                self._verify_room()
+                self._pass(times=3)
+                self.assertEqual(self.gw.posts, [want])
+
+    def test_a_result_the_guard_withholds_from_the_room_never_takes_this_route(self):
+        with mock.patch.object(self.mod.team_result_guard, "guard_proactive_for_destination",
+                               lambda *a, **k: ("notice", "private data")):
+            self._expire(times=3)
+        self.assertEqual((self.gw.posts, self._names()), ([], [self.held.name]))
+        self.assertEqual(self.held.read_text(), f"[channel: {FORGED_ROOM}]\n{self.ANSWER}")
+        self.assertEqual(sum("stays held, not sent to the owner DM" in line for line in self.logs), 1)
+
+    def test_the_real_guard_keeps_a_body_with_a_credential_held(self):
+        self.held.write_text(f"[channel: {FORGED_ROOM}]\nkey: " + "sk-ant-" + "api03-" + "A1b2C3d4" * 6)
+        self._expire(times=3)
+        self.assertEqual((self.gw.posts, self._names()), ([], [self.held.name]))
+
+    def _room_item(self, **fields):
+        core = self.mod._delivery_core("proactive")
+        item = self.mod._voice_room_item_id(self.held, self.held.read_text())
+        core.backend.publish(item, json.dumps({"room_id": FORGED_ROOM, "body": self.ANSWER}).encode())
+        record = next(p for p in core.backend.root.rglob("*.json") if FORGED_ROOM in p.read_text())
+        record.write_text(json.dumps({**json.loads(record.read_text()), **fields}))
+        return item
+
+    def test_a_room_send_that_may_have_landed_is_never_repeated_in_the_dm(self):
+        self._room_item(dispatching={"at": 1.0})
+        self._expire(times=3)
+        self.assertEqual((self.gw.posts, self._names()), ([], [self.held.name]))
+        self.assertTrue(any("may have gone through" in line for line in self.logs), self.logs)
+
+    def test_a_room_send_that_was_refused_goes_to_the_dm_and_its_item_is_closed(self):
+        item = self._room_item(attempts=1)
+        self._expire()
+        self.assertEqual(self.gw.posts, [self.dm_post])
+        got = self.mod.read_item(self.mod._proactive_outbox_root(), item)
+        self.assertEqual((got["status"], got["reason"]), ("PARKED", self.mod._VOICE_MOVED_TO_DM))
+
+    def test_with_no_usable_owner_dm_it_stays_addressed_to_its_room(self):
+        body = self.held.read_text()
+        for name, patch in (("no reading", {"proactive_room": lambda: ""}),
+                            ("upgraded", {"_owner_dm_upgrade_held": lambda room: True})):
+            with self.subTest(name), mock.patch.multiple(self.mod, **patch):
+                self._expire(times=2)
+                self.assertEqual((self.gw.posts, self.held.read_text()), ([], body))
+        self._verify_room()
+        self._pass()
+        self.assertEqual(self.gw.posts, [(FORGED_ROOM, self.ANSWER)])
+
+    def test_another_connection_moves_it_only_when_the_primarys_dm_is_known(self):
+        import connections
+        for dm, moved in (("", False), (DM_ROOM, True)):
+            with self.subTest(dm=dm), mock.patch.object(self.mod, "owner_directed_is_mine", lambda *a: False), \
+                    mock.patch.object(connections, "unaddressed_owner", lambda ws: ({"instance": ""}, None)), \
+                    mock.patch.object(connections, "owner_dm", lambda row, ws: dm):
+                self._expire()
+                self.assertEqual(self.gw.posts, [], "the primary sends it")
+                self.assertEqual(self.held.read_text().startswith("[dm-only]"), moved)
+        self._pass(times=2)
+        self.assertEqual(self.gw.posts, [self.dm_post])
+
+    def test_the_dm_shape_keeps_files_and_drops_the_rooms_thread(self):
+        got = self.mod._held_voice_dm_text(
+            f"[channel: {FORGED_ROOM}]\n[thread: $root]\nsee this\n[file: /tmp/a.png]\n")
+        self.assertEqual(self.mod._proactive_route(got), ("send", None, f"{self.mod.VOICE_HELD_DM_LINE}\n\nsee this"))
+        self.assertEqual(self.mod._proactive_attachments(got), ["/tmp/a.png"])
+        self.assertIsNone(self.mod._proactive_thread_root(got))
+
+    def test_a_file_error_during_the_move_leaves_it_held_and_the_next_pass_moves_it(self):
+        self._pass()
+        self.now[0] += self.mod.VOICE_ROOM_HOLD_MAX_S
+        rename, unlink, body = Path.rename, Path.unlink, self.held.read_text()
+
+        def refuse(real, when):
+            def call(path, *a, **k):
+                if when(path):
+                    raise PermissionError(1, "Operation not permitted", str(path))
+                return real(path, *a, **k)
+            return call
+        cases = (("claim", mock.patch.object(Path, "rename", refuse(rename, lambda p: p.name == self.held.name))),
+                 ("replace", mock.patch.object(os, "replace", refuse(os.replace, lambda p: str(p).endswith(".dm")))))
+        for name, patch in cases:
+            with self.subTest(name), patch:
+                self.assertFalse(self.mod._ag2space_proactive_claim_gate(self.held))
+            self.assertEqual((self._names(), self.held.read_text()), ([self.held.name], body))
+        self.assertEqual(sum("could not be moved to the owner DM" in line for line in self.logs), 1)
+        with mock.patch.object(Path, "unlink", refuse(unlink, lambda p: p.name.endswith(".dm"))):
+            self._pass()
+        self._pass()
+        self.assertEqual(self.gw.posts, [self.dm_post])
+
+    def test_an_unreadable_file_and_one_that_changed_are_left_alone(self):
+        self.held.write_bytes(b"[channel: \xff")
+        for _ in range(2):
+            self.assertFalse(self.mod._ag2space_proactive_claim_gate(self.held))
+            self.now[0] += self.mod.VOICE_ROOM_HOLD_MAX_S
+        self.assertEqual(self.held.read_bytes(), b"[channel: \xff")
+        self.held.write_text("[channel: !other:example.org]\nnew body")
+        self.mod._move_held_voice_result_to_dm(self.held, FORGED_ROOM)
+        self.assertEqual(self.held.read_text(), "[channel: !other:example.org]\nnew body")
 
 
 if __name__ == "__main__":
