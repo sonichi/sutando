@@ -37,6 +37,7 @@ shapes through the client's own put_database / put_row_body.
 from __future__ import annotations
 
 import argparse
+import contextlib
 from contextlib import nullcontext
 import asyncio
 import json
@@ -149,7 +150,9 @@ def room_store(workspace: Path, environ=None, timeout: float = 90.0, collab_url:
             "--user-id", user, "--skill-scripts", str(scripts)]
     if url_override:
         argv += ["--collab-url", url_override]
-    return RoomDbStore(ScriptDbClient(argv, timeout), label=f"the owner's {'room' if shared else 'DM room'} {room}",
+    client = ScriptDbClient(argv, timeout, session_argv=argv + ["--session"],
+                            backoff_path=status_path("pending-questions-db-backoff.json", Path(workspace)))
+    return RoomDbStore(client, label=f"the owner's {'room' if shared else 'DM room'} {room}",
                        lock=status_path("pending-questions-db.lock", Path(workspace)), host=host_label(),
                        link=db_link(room, DB_SCHEMA["id"])), room
 
@@ -980,6 +983,30 @@ async def _serve(args, req: dict) -> object:
         return result
 
 
+async def _serve_session(args) -> None:
+    """One connection for every request line on stdin; an open that failed answers each the same."""
+    cap = _load_capability(args.skill_scripts)
+    from room_collab_client import open_room_collab  # noqa: PLC0415
+    async with contextlib.AsyncExitStack() as stack:
+        doc, failed = None, None
+        try:
+            url, token = _credentials(cap, args.collab_url or None, args.room)
+            doc = await stack.enter_async_context(open_room_collab(url, args.room, token, kind="db"))
+        except (Exception, SystemExit) as e:  # noqa: BLE001
+            failed = e
+        while line := await asyncio.to_thread(sys.stdin.readline):
+            try:
+                if failed is not None:
+                    raise failed
+                req = json.loads(line)
+                result = await apply(doc, req, args.user_id, int(time.time() * 1000), db_link(args.room, req["schema"]["id"]))
+                await doc.settle(SETTLE_SEC)
+                reply = {"ok": True, "result": result}
+            except (Exception, SystemExit) as e:  # noqa: BLE001
+                reply = {"ok": False, "error": f"{type(e).__name__}: {e}"}
+            print(json.dumps(reply, ensure_ascii=False), flush=True)
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="Serve one pending-questions room-database request.")
     ap.add_argument("command", choices=("serve",))
@@ -987,7 +1014,11 @@ def main(argv=None) -> int:
     ap.add_argument("--user-id", required=True)
     ap.add_argument("--skill-scripts", required=True)
     ap.add_argument("--collab-url", default=None)
+    ap.add_argument("--session", action="store_true")
     args = ap.parse_args(argv)
+    if args.session:
+        asyncio.run(_serve_session(args))
+        return 0
     try:
         _load_capability(args.skill_scripts)
         req = json.loads(sys.stdin.read())

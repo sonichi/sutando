@@ -984,6 +984,9 @@ def main() -> int:
         (_st / _f).unlink()
     check(_wrtc._QUOTA_STATUS_READER is None and rtc._QUOTA_STATUS_READER is not None,
           "quota-tracker's switch is on by default; a lane of an unknown pool worker carries no quota")
+    check(_wrtc._QUOTA_STATE_READER is None and callable(rtc._QUOTA_STATE_READER)
+          and rtc._QUOTA_STATE_READER() is None,
+          "the reason for no quota block has a reader on the core's lanes, which gives none while a block may be sent")
     # A pool worker's own lane carries the quota of the account its seat was launched on.
     import connections as _conn
     _lane_worker = _conn.lane_worker
@@ -996,6 +999,8 @@ def main() -> int:
     finally:
         _wl.lane_dirs, _conn.lane_worker = _lane_dirs, _lane_worker
     check(_w1rtc._QUOTA_STATUS_READER is not None, "a pool worker's own lane gets a seat-bound quota reader")
+    check(callable(_w1rtc._QUOTA_STATE_READER) and _w1rtc._QUOTA_STATE_READER() is None,
+          "a pool worker's own lane gets a reader of why it has no quota block; an unknown run gives no reason")
     from unittest import mock as _wmock
     import core_limit_hold as _wclh
     _w1dir = rtc.WS / "state" / "workers" / "w1"
@@ -1105,6 +1110,16 @@ def main() -> int:
           and "quota_status.v1" in hbq.get("capabilities", [])
           and "account" not in hbq["health"]["quota"],
           "the adapter's reader puts the core's quota on the heartbeat as health.quota, no account")
+    from unittest import mock as _smock
+    with _smock.patch.object(_clh, "between_accounts", return_value=True):
+        STATE["heartbeats"].clear(); rtc._last_heartbeat_at = 0.0; rtc._last_core_health = None
+        rtc._post_heartbeat(set(), force=True)
+        hbs = STATE["heartbeats"][-1] if STATE["heartbeats"] else {}
+    check((hbs.get("health") or {}).get("quota_state") == {"v": 1, "state": "unconfirmed", "reason": "account_changed"}
+          and "quota" not in (hbs.get("health") or {}) and "quota_state.v1" in hbs.get("capabilities", [])
+          and "quota_status.v1" not in hbs.get("capabilities", []),
+          "between two accounts the heartbeat says why there is no quota block, and sends no block")
+    STATE["heartbeats"].clear(); rtc._last_heartbeat_at = 0.0; rtc._last_core_health = None
     # The model-scoped weekly lanes ride by default; QUOTA_SCOPED_WEEKLY_PUBLISH=false keeps them off the beat.
     import datetime as _qdt
     _qiso = lambda dt: _qdt.datetime.fromtimestamp(time.time() + dt, _qdt.timezone.utc).isoformat()
@@ -1146,7 +1161,8 @@ def main() -> int:
         _qspec.loader.exec_module(_qrtc)
     finally:
         del os.environ["QUOTA_STATUS_PUBLISH"]
-    check(_qrtc._QUOTA_STATUS_READER is None, "QUOTA_STATUS_PUBLISH=false: no quota reader")
+    check(_qrtc._QUOTA_STATUS_READER is None and _qrtc._QUOTA_STATE_READER is None,
+          "QUOTA_STATUS_PUBLISH=false: no quota reader, and none of why there is no block")
     _saved_qs = sys.modules.get("quota_status")
     sys.modules["quota_status"] = None  # the next import raises ImportError
     import io as _qio
@@ -1162,7 +1178,8 @@ def main() -> int:
             sys.modules.pop("quota_status", None)
         else:
             sys.modules["quota_status"] = _saved_qs
-    check(_brtc._QUOTA_STATUS_READER is None and callable(getattr(_brtc, "_post_heartbeat", None))
+    check(_brtc._QUOTA_STATUS_READER is None and _brtc._QUOTA_STATE_READER is None
+          and callable(getattr(_brtc, "_post_heartbeat", None))
           and _qerr.getvalue().count("quota status off: ModuleNotFoundError") == 1,
           "a broken quota module: the bridge still loads, logs once, and sends no quota block")
     _brtc._last_heartbeat_at = 0.0

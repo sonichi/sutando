@@ -18,7 +18,12 @@ ledger, the model or anything else in the record.
 change check beats early only when a percentage moved by at least one point or the limit state
 flipped; otherwise the held block is refreshed at most every five minutes.
 
-    quota_status.py show     the block as it would be sent now (read-only)
+    quota_status.py show     the block as it would be sent now, else why there is none (read-only);
+                             that reason is a `quota_state.v1` object, never a quota block
+
+`unknown()` says why no block is served, when that is known, as the `quota_state.v1` object the bridge
+sends as `health.quota_state` in place of the block: `{"v": 1, "state": "unconfirmed", "reason":
+"account_changed"}`. It never carries a number or a name.
 
 The literal wire example is `contracts/quota_status.v1/heartbeat.json`.
 """
@@ -42,6 +47,8 @@ CAPABILITY = "quota_status.v1"
 VERSION = 1
 LIMIT_STATES = ("allowed", "overage", "rejected")
 WINDOWS = (("five_hour", "5h"), ("seven_day", "7d"))
+STATE_CAPABILITY = "quota_state.v1"
+UNCONFIRMED = {"v": VERSION, "state": "unconfirmed", "reason": "account_changed"}
 MIN_POINTS = 1.0
 MAX_HOLD_S = 300.0
 
@@ -186,6 +193,26 @@ def read(workspace: Path, runtime: Optional[str] = None, now: Optional[float] = 
         return None
     # record_for_account applies trusted_record to a status line record; a proxy record needs its label.
     return project(qa.record_for_account(raw, _core_account(workspace), workspace), now, scoped, since)
+
+
+def unknown(workspace: Path, runtime: Optional[str] = None, worker: Optional[str] = None,
+            own_folder: Optional[Callable[[str], Optional[bool]]] = None) -> Optional[dict]:
+    """Why `read` serves no block, as the `quota_state.v1` object, when the reason is known: the core
+    (or a pool worker on the core's Claude folder) is between two accounts. Else None. No number, no name.
+    A worker's run is read before and after, as `read_worker` does: a run replaced meanwhile gets no reason."""
+    before = None
+    if worker is not None:
+        before = worker_account(workspace, worker, own_folder)
+        run, _account, worker_runtime, shared = before
+        if run is None or worker_runtime == "codex" or not shared:
+            return None
+        import core_recovery_state
+        runtime = core_recovery_state.recorded_runtime(Path(workspace))
+    if runtime == "codex" or not _core_move(workspace)[0]:
+        return None
+    if worker is not None and worker_account(workspace, worker, own_folder) != before:
+        return None
+    return dict(UNCONFIRMED)
 
 
 def read_worker(workspace: Path, worker: str, own_folder: Optional[Callable[[str], Optional[bool]]] = None,
@@ -356,7 +383,11 @@ def main(argv=None) -> int:
     if args not in (["show"], ["show", "--scoped"]):
         print("usage: quota_status.py show [--scoped]", file=sys.stderr)
         return 2
-    print(json.dumps(read(Path(resolve_workspace(migrate=False)), scoped="--scoped" in args), indent=2))
+    import core_recovery_state
+    workspace = Path(resolve_workspace(migrate=False))
+    runtime = core_recovery_state.recorded_runtime(workspace)  # as the gateway adapter reads it
+    block = read(workspace, runtime=runtime, scoped="--scoped" in args)
+    print(json.dumps(block or unknown(workspace, runtime=runtime), indent=2))
     return 0
 
 

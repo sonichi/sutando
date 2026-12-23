@@ -27,6 +27,7 @@ import time
 from contextlib import contextmanager, nullcontext
 import json
 import re
+import select
 import subprocess
 import sys
 from dataclasses import asdict, dataclass
@@ -59,6 +60,10 @@ ROW_SAFE_RE = re.compile(r"^[A-Za-z0-9_-]{1,120}$")
 
 class StoreError(Exception):
     """A store declining or failing to write; the message is the reason."""
+
+
+class RateLimited(StoreError):
+    """The room refused for too many requests, or a recent refusal is still being waited out."""
 
 
 class GuardFailed(StoreError):
@@ -209,23 +214,61 @@ class DbClient(Protocol):
     def guarded(self, schema: dict, row: str, cells: dict, expect: dict) -> dict: ...
 
 
-class ScriptDbClient:
-    """A DbClient that runs an injected script: one JSON request on stdin, one
-    JSON reply on stdout, bounded by `timeout`; anything else is a StoreError."""
+RATE_LIMITED_RE = re.compile(r"\b(?:http|status(?: code)?|code)\W{0,3}429\b|\b429 too many|too many requests", re.I)
+RETRY_AFTER_RE = re.compile(r"retry-after\W{0,4}(\d+)", re.I)
+BACKOFF_BASE_S, BACKOFF_MAX_S = 300.0, 3600.0
 
-    def __init__(self, argv: list, timeout: float = 90.0):
+
+class ScriptDbClient:
+    """A DbClient that runs an injected script: one JSON request on stdin, one JSON reply on
+    stdout, bounded by `timeout`; anything else is a StoreError. Inside `operation()`, with a
+    `session_argv`, one process holds one connection for every request. A rate-limit refusal
+    is remembered in `backoff_path`; no request is sent until its wait has passed."""
+
+    def __init__(self, argv: list, timeout: float = 90.0, session_argv: Optional[list] = None,
+                 backoff_path: Optional[Path] = None):
         self.argv, self.timeout = list(argv), timeout
+        self.session_argv = list(session_argv) if session_argv else None
+        self.backoff_path = Path(backoff_path) if backoff_path else None
         self._deadline = None
+        self._proc = None
+        self._wanted = False
 
     @contextmanager
     def operation(self):
         previous = self._deadline
         deadline = time.monotonic() + self.timeout
         self._deadline = min(previous, deadline) if previous is not None else deadline
+        opened = self._wanted is False and self.session_argv is not None
+        if opened:
+            self._wanted = True
         try:
             yield
         finally:
             self._deadline = previous
+            if opened:
+                self._wanted = False
+                self._end_session()
+
+    def writes_open(self) -> bool:
+        """False once two thirds of the operation's time is used: what was written still has to be confirmed."""
+        return self._deadline is None or self._deadline - time.monotonic() > self.timeout / 3
+
+    def end_session(self):
+        """Close the connection the writes went over; the next request opens a new one."""
+        self._end_session()
+
+    def _end_session(self):
+        proc, self._proc = self._proc, None
+        if proc is None:
+            return
+        try:
+            proc.stdin.close()
+            proc.wait(10)
+            proc.stdout.close()
+        except (OSError, subprocess.TimeoutExpired):
+            proc.kill()
+            proc.wait()
 
     def remaining_timeout(self):
         timeout = self.timeout
@@ -235,24 +278,81 @@ class ScriptDbClient:
                 raise StoreError("room database: operation deadline exceeded")
         return timeout
 
-    def _call(self, req: dict):
-        timeout = self.remaining_timeout()
+    def _backoff(self) -> dict:
         try:
-            r = subprocess.run(self.argv, input=json.dumps(req), capture_output=True,
-                               text=True, timeout=timeout)
+            rec = json.loads(self.backoff_path.read_text()) if self.backoff_path else {}
+            return rec if isinstance(rec, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def _backed_off(self) -> bool:
+        return float(self._backoff().get("until") or 0) > time.time()
+
+    def _note_rate_limit(self, text: str) -> None:
+        if not self.backoff_path:
+            return
+        n = int(self._backoff().get("n") or 0)
+        sent = RETRY_AFTER_RE.search(text)
+        wait = max(min(BACKOFF_BASE_S * 2 ** n, BACKOFF_MAX_S), float(sent.group(1)) if sent else 0.0)
+        try:
+            self.backoff_path.parent.mkdir(parents=True, exist_ok=True)
+            self.backoff_path.write_text(json.dumps({"until": time.time() + wait, "n": n + 1}))
+        except OSError:
+            pass
+
+    def _exchange(self, req: dict, timeout: float):
+        """(reply, returncode, stderr) of one request, through the session when one is open."""
+        if self._proc is None and self._wanted:
+            try:
+                self._proc = subprocess.Popen(self.session_argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                              stderr=subprocess.DEVNULL, text=True)
+            except OSError:
+                self._wanted = False
+        if self._proc is not None:
+            proc = self._proc
+            try:
+                proc.stdin.write(json.dumps(req) + "\n")
+                proc.stdin.flush()
+                if not select.select([proc.stdout], [], [], timeout)[0]:
+                    raise StoreError(f"room database: no reply within {timeout:.2f}s")
+                line = proc.stdout.readline()
+            except (OSError, StoreError) as e:
+                proc.kill()
+                proc.wait()
+                self._proc = None
+                raise (e if isinstance(e, StoreError) else StoreError(f"room database: session lost ({e})")) from None
+            if not line:
+                self._proc = None
+                raise StoreError("room database: the session ended without a reply")
+            return line, 0, ""
+        try:
+            r = subprocess.run(self.argv, input=json.dumps(req), capture_output=True, text=True, timeout=timeout)
         except subprocess.TimeoutExpired:
             raise StoreError(f"room database: no reply within {timeout:.2f}s") from None
         except OSError as e:
             raise StoreError(f"room database: could not run the adapter ({e})") from None
+        return r.stdout, r.returncode, r.stderr
+
+    def _call(self, req: dict):
+        if self._backed_off():
+            until = time.strftime("%H:%M:%S", time.localtime(float(self._backoff()["until"])))
+            raise RateLimited(f"room database: rate limited; not tried again until {until}")
+        out, code, err = self._exchange(req, self.remaining_timeout())
         try:
-            reply = json.loads(r.stdout or "")
+            reply = json.loads(out or "")
         except ValueError:
             reply = None
-        if r.returncode != 0 or not isinstance(reply, dict) or not reply.get("ok"):
+        if code != 0 or not isinstance(reply, dict) or not reply.get("ok"):
             why = (reply or {}).get("error") if isinstance(reply, dict) else None
-            tail = " ".join((r.stderr or "").split())[-200:]
-            raise StoreError(f"room database: {why or 'adapter exit ' + str(r.returncode)}"
-                             + (f" ({tail})" if tail and not why else ""))
+            tail = " ".join((err or "").split())[-200:]
+            msg = (f"room database: {why or 'adapter exit ' + str(code)}"
+                   + (f" ({tail})" if tail and not why else ""))
+            if RATE_LIMITED_RE.search(msg):
+                self._note_rate_limit(msg)
+                raise RateLimited(msg)
+            raise StoreError(msg)
+        if self.backoff_path and self._backoff():
+            self.backoff_path.unlink(missing_ok=True)
         return reply.get("result")
 
     def add_row(self, schema, row, cells, body):
@@ -386,6 +486,32 @@ class RoomDbStore:
         self._keys[ask_id] = rid
         return True
 
+    def writes_open(self) -> bool:
+        return getattr(self.client, "writes_open", lambda: True)()
+
+    def fresh_rows(self) -> list:
+        """Every row, read over a new connection: the connection that wrote holds its own copy of
+        what it wrote, which proves nothing about the server."""
+        end = getattr(self.client, "end_session", None)
+        if end:
+            end()
+        return self.client.rows(DB_SCHEMA) or []
+
+    def unconfirmed(self, rows: list, ask_id: str, closed: bool = False) -> Optional[str]:
+        """Why `rows` (from `fresh_rows`) do not show the row complete (and, with `closed`,
+        terminal); None when they do."""
+        for r in rows:
+            cells = r.get("cells") or {}
+            if cells.get("ask_id") != ask_id or not self.owns(cells):
+                continue
+            if not (r.get("body") or "").strip() or _mark(cells, "recovery") == INCOMPLETE:
+                return "its row is still incomplete (no body yet); kept until it lands"
+            if closed and effective_status(cells) not in TERMINAL:
+                return "its row is not closed on a new connection; kept"
+            self._keys[ask_id] = r["id"]
+            return None
+        return "no row for it on a new connection; kept until one is seen"
+
     def _locked(self, fn):
         remaining = getattr(self.client, "remaining_timeout", None)
         if remaining is not None:
@@ -499,31 +625,53 @@ class Outbox(HeldRecords):
         incomplete); once that exact ask id's row is confirmed complete the history marker is
         committed, and only then is the entry deleted — a marker that cannot be written keeps
         the entry. (flushed ids, errors)."""
-        flushed, errors = [], []
+        flushed, errors, filed = [], [], []
         for e in self.entries():
             q = e["question"]
+            if not store.writes_open():
+                errors.append(f"stopped filing to leave time to confirm; {q.ask_id} and later wait for the next run")
+                break
             try:
                 store.insert(q, e["sent"] or f"**Sent:** record not kept; held in the outbox since {e['saved_at']}")
-                if not store.complete(q.ask_id):
-                    raise StoreError("the row is still incomplete after the replay")
+                filed.append(e)
+            except RateLimited as ex:  # the rest stay held; the next pass waits
+                errors.append(f"{q.ask_id}: {type(ex).__name__}: {ex}; the remaining questions stay held")
+                break
+            except Exception as ex:  # noqa: BLE001 — one entry's failure leaves the rest to try
+                errors.append(f"{q.ask_id}: {type(ex).__name__}: {ex}")
+        if not filed:
+            return flushed, errors
+        try:
+            rows = store.fresh_rows()
+        except Exception as ex:  # noqa: BLE001 — nothing is confirmed, so nothing is deleted
+            return flushed, errors + [f"{e['ask_id']}: {type(ex).__name__}: {ex}" for e in filed]
+        for e in filed:
+            q = e["question"]
+            try:
+                why = store.unconfirmed(rows, q.ask_id)
+                if why:
+                    raise StoreError(why)
                 if e.get("redeliver"):
                     store.redeliver(q, e["sent"])  # a row born with an older record takes this one
                 self.commit_history(q.ask_id)
                 self.delete(q.ask_id)
                 flushed.append(q.ask_id)
-            except Exception as ex:  # noqa: BLE001 — one entry's failure leaves the rest to try
+            except Exception as ex:  # noqa: BLE001
                 errors.append(f"{q.ask_id}: {type(ex).__name__}: {ex}")
         return flushed, errors
 
     def replay_closes(self, store) -> tuple:
         """Apply each local close record to its row. The record goes only once the row is
-        closed by this replay or seen closed already AND complete (its body landed): a row
+        closed by this replay or seen closed already AND complete (its body landed), both read over a new connection after the writes: a row
         this store view does not show is ambiguous (empty, stale or the wrong store) and an
         incomplete one is still being filed, so in both cases the record stays and is reported.
         (closed ids, errors)."""
-        closed, errors = [], []
+        closed, errors, written = [], [], []
         held = {e["ask_id"] for e in self.entries()}
         for ask_id, rec in self.closes().items():
+            if not store.writes_open():
+                errors.append(f"stopped closing to leave time to confirm; {ask_id} and later wait for the next run")
+                break
             try:
                 try:
                     store.close(ask_id, rec["status"])
@@ -533,8 +681,23 @@ class Outbox(HeldRecords):
                                          "no row for it in this store view; kept until one is seen") from None
                     if effective_status(g.current) not in TERMINAL:
                         raise StoreError(f"its row is not closed ({g})") from None
-                if not store.complete(ask_id):
-                    raise StoreError("its row is still incomplete (no body yet); kept until it lands")
+                written.append(ask_id)
+            except RateLimited as ex:  # the rest keep their records; the next pass waits
+                errors.append(f"close {ask_id}: {type(ex).__name__}: {ex}; the remaining closes are kept")
+                break
+            except Exception as ex:  # noqa: BLE001
+                errors.append(f"close {ask_id}: {type(ex).__name__}: {ex}")
+        if not written:
+            return closed, errors
+        try:
+            rows = store.fresh_rows()
+        except Exception as ex:  # noqa: BLE001 — nothing is confirmed, so every record stays
+            return closed, errors + [f"close {i}: {type(ex).__name__}: {ex}" for i in written]
+        for ask_id in written:
+            try:
+                why = store.unconfirmed(rows, ask_id, closed=True)
+                if why:
+                    raise StoreError(why)
                 self.commit_history(ask_id)
                 self.delete_close(ask_id)
                 closed.append(ask_id)
