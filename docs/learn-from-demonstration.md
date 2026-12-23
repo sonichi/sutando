@@ -13,26 +13,26 @@ When the user says "learn this", "remember my preference", "I always do it this 
 4. **Read it back, then confirm briefly.** Run `python3 src/saved_rule_check.py --file <the file you wrote> --text "<the rule>"` and say what it prints, naming the file:
    - `loaded-every-session` → "saved to <file>, and it is loaded every session". Only this outcome may be called a standing rule. For a memory rule, the file to check and name is `MEMORY.md`.
    - `read-on-demand` → "saved to <file>; it is read on demand".
-   - `not-saved` (the read-back failed, the file is a handoff note, or the memory folders differ) → say it was not saved and why. Never confirm a save from the write alone.
+   - `not-saved` (the read-back failed, the file is a handoff note, or the file is in a memory folder the CLI does not load) → say it was not saved and why. Never confirm a save from the write alone.
 
 ### Where a rule that must last is kept
 
 "Saved" means the write succeeded and the rule's text was read back from a place a later session is given or can load from: not a handoff note, and not a memory folder other than the one the CLI loads (below). "Loaded every session" is a second, separate fact: the rule's own text is in context without anyone opening a file. It holds only for:
 
-- `PERSONAL_CLAUDE.md`, the part above the `<!-- COMPACT-CORE-END -->` line (the whole file when it has no such line): `src/personal-claude-compact-hint.sh` injects it at session start, on resume and after a compaction, in core sessions only (`SUTANDO_CORE_SESSION=1`).
+- `PERSONAL_CLAUDE.md`, the part above the `<!-- COMPACT-CORE-END -->` line (the whole file when it has no such line): `src/personal-claude-compact-hint.sh` injects it whenever a session starts (every source Claude Code documents: `startup`, `resume`, `clear`, `compact`, `fork`), in core sessions only (`SUTANDO_CORE_SESSION=1`). Two limits: Claude Code delivers at most 10,000 characters of a hook's text, and over that the session gets a file path and a preview of up to 2,000 characters, so a rule in an injected part longer than that is read on demand until the marker is moved up or the part shortened; and a subagent is not counted, because whether this hook runs for one is not documented.
 - The core-memory index `MEMORY.md`, as the CLI loads it: the first 200 lines or 25,000 bytes, whichever ends first. A rule counts only when an index line inside that part states the rule itself. A line that only points to a memory file does not: the rule's text is then not in context.
 - `CLAUDE.md` / `AGENTS.md`, for rules shared by every install (a change to the repository, not a per-user save).
 
 Read on demand only:
 
 - A topic memory file (`user_profile.md`, `feedback_*.md`). Nothing loads it; a session opens it when an index line sends it there. A rule written only there is saved and read on demand, however its index line reads.
-- `PERSONAL_CLAUDE.md` below the marker, the same file in a session that is not the core, and `notes/`.
+- `PERSONAL_CLAUDE.md` below the marker, the same file in a session that is not the core or when its injected part is over 10,000 characters, and `notes/`.
 
 Not a place to keep a rule:
 
 - A handoff (relay) note. `session-state.md` shows it for one handoff and the next handoff rebuilds the file without it (`skills/relay/SKILL.md`). The note may at most point to where the rule was saved.
 
-**Which memory folder.** The CLI loads memory from `<claude home>/projects/<slug of the core's working folder>/memory`, that folder being the one `scripts/core-working-dir.sh` resolves; the engine reads `$SUTANDO_MEMORY_DIR` when set, else the same shape for the checkout. They differ when the core is launched from a separate working folder or an override is set. `saved_rule_check.py` compares the two and answers `not-saved` when they differ: do not claim the save, and report the two folders.
+**Which memory folder.** The CLI loads memory from `<claude home>/projects/<slug of the core's working folder>/memory`, that folder being the one `scripts/core-working-dir.sh` resolves; the engine reads `$SUTANDO_MEMORY_DIR` when set, else the same shape for the checkout. They differ when the core is launched from a separate working folder or an override is set. When they differ, `saved_rule_check.py` answers by where the file is. In the folder the CLI loads: the normal answer, with a note that the engine reads a different folder. Only in the engine's folder: `not-saved`, naming the folder to save it in; do not claim the save.
 
 Examples:
 - "I prefer dark mode mockups" → update user_profile.md with design preference

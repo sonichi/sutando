@@ -271,7 +271,7 @@ with tempfile.TemporaryDirectory() as tmp:
           "a copy BEFORE the correct entry is rewritten once, a non-dict entry kept", json.dumps(odd))
 
     # A hook an earlier release registered under a narrower matcher moves to the new one.
-    wide = "startup|resume|compact"
+    wide = ""
     shared = {"hooks": {"SessionStart": [
         {"matcher": "compact", "hooks": [{"type": "command", "command": "echo not-sutando"},
                                          {"type": "command", "command": old_cmd, "timeout": 9}]}]}}
@@ -292,6 +292,16 @@ with tempfile.TemporaryDirectory() as tmp:
     check(status == "matcher updated" and json.loads(path.read_text())["hooks"]["SessionStart"]
           == [entry("echo not-sutando"), entry(new_cmd, matcher=wide)],
           "this checkout's own old registration reports matcher updated; a foreign old-matcher entry stays", status)
+    path.write_text(json.dumps({"hooks": {"SessionStart": [entry(new_cmd, matcher="startup|resume|compact")]}}))
+    status, _ = chs.install(path, event="SessionStart", command=new_cmd, matcher=wide,
+                            replaces_matcher=["compact", "startup|resume|compact"])
+    check(status == "matcher updated"
+          and json.loads(path.read_text())["hooks"]["SessionStart"] == [entry(new_cmd, matcher=wide)],
+          "each of several earlier matchers is moved", status)
+    rc = chs.main(["install", "--settings", str(path), "--command", new_cmd, "--matcher", wide,
+                   "--replaces-matcher", "compact", "--replaces-matcher", "startup|resume|compact"])
+    check(rc == 0 and json.loads(path.read_text())["hooks"]["SessionStart"] == [entry(new_cmd, matcher=wide)],
+          "the command line takes several earlier matchers and re-running changes nothing")
     path.write_text(json.dumps({"hooks": {"SessionStart": [entry(new_cmd)]}}))
     status, _ = chs.install(path, event="SessionStart", command=new_cmd, matcher=wide)
     check(status == "installed" and len(json.loads(path.read_text())["hooks"]["SessionStart"]) == 2,

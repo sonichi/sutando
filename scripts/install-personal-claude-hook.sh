@@ -2,10 +2,10 @@
 # Idempotently wire the PERSONAL_CLAUDE.md inject hook into the project-level
 # .claude/settings.json. Called by startup.sh and safe to run standalone.
 # Mirrors scripts/install-session-start-hook.sh — same target-dir resolution,
-# same idempotent merge — and registers under the SessionStart matcher
-# "startup|resume|compact", so the always-loaded part is in context at a fresh
-# start and on a resume as well as after a compaction. An install that still
-# has the earlier compact-only registration is moved to this matcher in place.
+# same idempotent merge — and registers under the empty SessionStart matcher,
+# which matches every source (startup, resume, clear, compact, fork), so the
+# always-loaded part is in context however the session began. An install that
+# still has an earlier narrower registration is moved to this matcher in place.
 
 set -euo pipefail
 
@@ -44,5 +44,5 @@ fi
 # entry once and removes dead copies of the SAME hook — entries whose script no longer
 # exists, e.g. left by a test run from a temp copy of the repo. Other hooks are untouched.
 "$PY" "$REPO/src/claude_hooks_settings.py" install --settings "$SETTINGS" \
-  --event SessionStart --command "$HOOK_CMD" --matcher "startup|resume|compact" \
-  --replaces-matcher compact --label "PERSONAL_CLAUDE inject hook"
+  --event SessionStart --command "$HOOK_CMD" --matcher "" \
+  --replaces-matcher compact --replaces-matcher "startup|resume|compact" --label "PERSONAL_CLAUDE inject hook"

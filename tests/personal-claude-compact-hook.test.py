@@ -1,5 +1,5 @@
 """
-Tests for the PERSONAL_CLAUDE.md inject hook (session start, resume, compaction):
+Tests for the PERSONAL_CLAUDE.md inject hook (every SessionStart source):
   - src/personal-claude-compact-hint.sh (hint output)
   - scripts/install-personal-claude-hook.sh (settings.json wiring)
 
@@ -10,10 +10,10 @@ Covers:
   - Per-host hosts/<host>/PERSONAL_CLAUDE.md wins over workspace root
   - Missing file → no output, exit 0 (silent no-op)
   - COMPACT-CORE-END marker → only the core is injected + pointer to the tail
-  - Installer: fresh install registers under matcher "startup|resume|compact"
+  - Installer: fresh install registers under the empty matcher (every source)
   - Installer: idempotent (no duplicate on re-run)
-  - Installer: an earlier compact-only registration is moved in place, not duplicated
-  - Each of startup/resume/compact: the above-marker rule is injected and the
+  - Installer: an earlier narrower registration is moved in place, not duplicated
+  - Each of startup/resume/clear/compact/fork: the above-marker rule is injected and the
     below-marker one is not in a core session; nothing in a non-core session
 """
 
@@ -26,6 +26,8 @@ import tempfile
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 HINT = os.path.join(REPO, "src", "personal-claude-compact-hint.sh")
 INSTALLER = os.path.join(REPO, "scripts", "install-personal-claude-hook.sh")
+# Every SessionStart source Claude Code documents.
+SOURCES = ("startup", "resume", "clear", "compact", "fork")
 
 sys.path.insert(0, REPO)
 from src.util_paths import _host_label  # noqa: E402
@@ -75,7 +77,7 @@ with tempfile.TemporaryDirectory() as ws:
             r.returncode == 0
             and payload["hookSpecificOutput"]["hookEventName"] == "SessionStart"
             and "always test before shipping" in ctx
-            and "injected at session start, on resume and after context compaction" in ctx
+            and "injected whenever a session starts, including after a resume, a clear, a fork" in ctx
         ):
             ok("workspace-root PERSONAL_CLAUDE.md injected as additionalContext")
         else:
@@ -123,7 +125,7 @@ with tempfile.TemporaryDirectory() as ws:
     except (json.JSONDecodeError, KeyError) as e:
         fail("marker split", f"bad output {r.stdout[:200]!r} ({e})")
 
-# ── Test 5: installer fresh install registers the three sources ───────────────
+# ── Test 5: installer fresh install registers every source ────────────────────
 with tempfile.TemporaryDirectory() as tmp:
     env = dict(os.environ)
     env["SUTANDO_CLAUDE_WORKING_DIR"] = tmp
@@ -143,8 +145,8 @@ with tempfile.TemporaryDirectory() as tmp:
             ),
             None,
         )
-        if r.returncode == 0 and entry is not None and entry.get("matcher") == "startup|resume|compact":
-            ok('installer registers hook under matcher "startup|resume|compact"')
+        if r.returncode == 0 and entry is not None and entry.get("matcher") == "":
+            ok("installer registers hook under the empty matcher, which matches every source")
         else:
             fail("installer fresh", f"rc={r.returncode} entry={entry!r} err={r.stderr[:200]!r}")
     except (OSError, json.JSONDecodeError, KeyError) as e:
@@ -168,38 +170,39 @@ with tempfile.TemporaryDirectory() as tmp:
         fail("installer idempotent", f"rc={r2.returncode} n={len(cmds)} out={r2.stdout[:120]!r}")
 
 
-# ── Test 6b: an earlier compact-only registration is upgraded in place ────────
-with tempfile.TemporaryDirectory() as tmp:
-    env = dict(os.environ)
-    env["SUTANDO_CLAUDE_WORKING_DIR"] = tmp
-    os.makedirs(os.path.join(tmp, ".claude"))
-    settings_path = os.path.join(tmp, ".claude", "settings.json")
-    old_entry = {"matcher": "compact", "hooks": [{"type": "command", "command": f'bash "{HINT}"', "timeout": 30}]}
-    other = {"matcher": "compact", "hooks": [{"type": "command", "command": "echo not-sutando"}]}
-    with open(settings_path, "w") as f:
-        json.dump({"hooks": {"SessionStart": [other, old_entry]}}, f)
-    r = subprocess.run(["bash", INSTALLER], capture_output=True, text=True, env=env, timeout=30)
-    with open(settings_path) as f:
-        got = json.load(f)["hooks"]["SessionStart"]
-    want = [other, dict(old_entry, matcher="startup|resume|compact")]
-    if r.returncode == 0 and got == want and "matcher updated" in r.stdout:
-        ok("compact-only registration is moved to the three-source matcher in place, once")
-    else:
-        fail("installer upgrade", f"rc={r.returncode} got={got!r} out={r.stdout[:160]!r} err={r.stderr[:160]!r}")
-    r2 = subprocess.run(["bash", INSTALLER], capture_output=True, text=True, env=env, timeout=30)
-    with open(settings_path) as f:
-        again = json.load(f)["hooks"]["SessionStart"]
-    if r2.returncode == 0 and again == want and "already installed" in r2.stdout:
-        ok("upgraded registration is stable on re-run")
-    else:
-        fail("installer upgrade re-run", f"rc={r2.returncode} got={again!r} out={r2.stdout[:160]!r}")
+# ── Test 6b: an earlier narrower registration is upgraded in place ────────────
+for old_matcher in ("compact", "startup|resume|compact"):
+  with tempfile.TemporaryDirectory() as tmp:
+      env = dict(os.environ)
+      env["SUTANDO_CLAUDE_WORKING_DIR"] = tmp
+      os.makedirs(os.path.join(tmp, ".claude"))
+      settings_path = os.path.join(tmp, ".claude", "settings.json")
+      old_entry = {"matcher": old_matcher, "hooks": [{"type": "command", "command": f'bash "{HINT}"', "timeout": 30}]}
+      other = {"matcher": "compact", "hooks": [{"type": "command", "command": "echo not-sutando"}]}
+      with open(settings_path, "w") as f:
+          json.dump({"hooks": {"SessionStart": [other, old_entry]}}, f)
+      r = subprocess.run(["bash", INSTALLER], capture_output=True, text=True, env=env, timeout=30)
+      with open(settings_path) as f:
+          got = json.load(f)["hooks"]["SessionStart"]
+      want = [other, dict(old_entry, matcher="")]
+      if r.returncode == 0 and got == want and "matcher updated" in r.stdout:
+          ok(f"a {old_matcher!r} registration is moved to the every-source matcher in place, once")
+      else:
+          fail("installer upgrade", f"rc={r.returncode} got={got!r} out={r.stdout[:160]!r} err={r.stderr[:160]!r}")
+      r2 = subprocess.run(["bash", INSTALLER], capture_output=True, text=True, env=env, timeout=30)
+      with open(settings_path) as f:
+          again = json.load(f)["hooks"]["SessionStart"]
+      if r2.returncode == 0 and again == want and "already installed" in r2.stdout:
+          ok(f"upgraded {old_matcher!r} registration is stable on re-run")
+      else:
+          fail("installer upgrade re-run", f"rc={r2.returncode} got={again!r} out={r2.stdout[:160]!r}")
 
-# ── Test 6c: the same part is injected for startup, resume and compact ────────
+# ── Test 6c: the same part is injected for every documented source ────────────
 with tempfile.TemporaryDirectory() as ws:
     with open(os.path.join(ws, "PERSONAL_CLAUDE.md"), "w") as f:
         f.write("RULE-ABOVE-MARKER\n\n<!-- COMPACT-CORE-END -->\n\nRULE-BELOW-MARKER\n")
     outputs = {}
-    for source in ("startup", "resume", "compact"):
+    for source in SOURCES:
         payload = json.dumps({"hook_event_name": "SessionStart", "source": source})
         for core in (True, False):
             env = dict(os.environ)
@@ -225,8 +228,8 @@ with tempfile.TemporaryDirectory() as ws:
                 ok(f"{source}: above-marker rule injected, below-marker rule not")
             else:
                 fail(f"{source} core", f"ctx={ctx[:200]!r}")
-    if len(outputs) == 3 and len(set(outputs.values())) == 1:
-        ok("startup, resume and compact inject the same text")
+    if len(outputs) == len(SOURCES) and len(set(outputs.values())) == 1:
+        ok("every source injects the same text")
     else:
         fail("same text for all sources", f"{len(outputs)} outputs, {len(set(outputs.values()))} distinct")
 

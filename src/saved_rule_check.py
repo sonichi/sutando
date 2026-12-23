@@ -10,13 +10,14 @@ checked rather than assumed:
 It prints one verdict line, then the sentence to say:
 
     loaded-every-session   the text itself is in what every session is given: the personal
-                           instructions as the session-start hook injects them, or the
-                           part of the memory index the CLI loads
+                           instructions as the session-start hook injects them (and only
+                           while that text is within what Claude Code delivers of a hook's
+                           output), or the part of the memory index the CLI loads
     read-on-demand         the text is in the file, and nothing puts it in context unless
                            a session opens the file; a memory file is this even when a
                            loaded index line points to it
-    not-saved              the read-back failed, the file is a handoff note, or the memory
-                           folder the CLI loads from is not the one the engine reads
+    not-saved              the read-back failed, the file is a handoff note, or the file is
+                           in a memory folder the engine reads and the CLI does not load
 
 Nothing is measured twice. What is injected is whatever `src/personal-claude-compact-hint.sh`
 prints in this environment; what the CLI loads of the index is health-check.py's
@@ -48,6 +49,8 @@ from workspace_default import resolve_workspace  # noqa: E402
 PERSONAL_FILE = "PERSONAL_CLAUDE.md"
 INDEX_FILE = "MEMORY.md"
 HINT_SCRIPT = REPO / "src" / "personal-claude-compact-hint.sh"
+# Claude Code's documented cap on one hook string; over it the session gets a path and a preview.
+HOOK_CONTEXT_CAP = 10_000
 
 
 def _health_check():
@@ -70,6 +73,11 @@ def injected_personal_text() -> str:
         return json.loads(run.stdout)["hookSpecificOutput"]["additionalContext"]
     except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
         return ""
+
+
+def hook_characters(text: str) -> int:
+    """Length as the CLI counts it; UTF-16 units, so a character outside the BMP counts twice."""
+    return len(text.encode("utf-16-le")) // 2
 
 
 def core_working_dir() -> Optional[Path]:
@@ -120,8 +128,15 @@ def check(file: Path, text: str, cwd: Optional[Path]) -> tuple[str, str]:
         resolved = personal_path(PERSONAL_FILE)
         if resolved.resolve() != file.resolve():
             return "read-on-demand", f"sessions are given {resolved}, not this copy"
-        if text in injected_personal_text():
-            return "loaded-every-session", "injected at session start, on resume and after a compaction"
+        injected = injected_personal_text()
+        size = hook_characters(injected)
+        if text in injected and size > HOOK_CONTEXT_CAP:
+            return "read-on-demand", (f"the injected part is {size} characters and Claude Code delivers at most "
+                                      f"{HOOK_CONTEXT_CAP} of a hook's text (over that, a file path and a short "
+                                      "preview): move the marker up or shorten the part above it")
+        if text in injected:
+            return "loaded-every-session", ("injected whenever a session starts: startup, resume, clear, "
+                                            "compact and fork")
         if os.environ.get("SUTANDO_CORE_SESSION") != "1":
             return "read-on-demand", "this is not a core session, so nothing injects the file here"
         return "read-on-demand", "it is below the always-loaded part of the file"
@@ -130,11 +145,14 @@ def check(file: Path, text: str, cwd: Optional[Path]) -> tuple[str, str]:
     if cwd is None:
         return "cannot-answer", "the core's working folder could not be resolved"
     cli_dir, engine_dir = cli_memory_dir(cwd), memory_dir()
-    if not (_inside(file, cli_dir) or _inside(file, engine_dir)):
+    in_cli = _inside(file, cli_dir)
+    if not (in_cli or _inside(file, engine_dir)):
         return "read-on-demand", "the file is not one a session is given"
-    if cli_dir.resolve() != engine_dir.resolve():
-        return "not-saved", (f"the CLI loads memory from {cli_dir} and the engine reads {engine_dir}; "
-                             "they must be the same folder")
+    differ = cli_dir.resolve() != engine_dir.resolve()
+    if differ and not in_cli:
+        return "not-saved", (f"the file is in {engine_dir}, which only the engine reads; "
+                             f"the CLI loads memory from {cli_dir}: save the rule there")
+    note = f" (note: the engine reads a different folder, {engine_dir})" if differ else ""
     hc = _health_check()
     if hc is None:
         return "cannot-answer", "health-check.py's index measurement is not importable"
@@ -145,12 +163,12 @@ def check(file: Path, text: str, cwd: Optional[Path]) -> tuple[str, str]:
     loaded = hc._index_loaded_prefix(hc._index_effective_text(index))[0]
     if file.resolve() == (cli_dir / INDEX_FILE).resolve():
         if text in loaded:
-            return "loaded-every-session", "stated in the part of the memory index the CLI loads"
-        return "read-on-demand", "it is past the part of the memory index the CLI loads"
+            return "loaded-every-session", "stated in the part of the memory index the CLI loads" + note
+        return "read-on-demand", "it is past the part of the memory index the CLI loads" + note
     if any(_points_to(line, file) for line in loaded.splitlines()):
         return "read-on-demand", ("an index line the CLI loads points to this file, but the rule itself "
-                                  "is not stated there")
-    return "read-on-demand", "no index line in the part the CLI loads points to this file"
+                                  "is not stated there" + note)
+    return "read-on-demand", "no index line in the part the CLI loads points to this file" + note
 
 
 def sentence(verdict: str, file: Path, reason: str) -> str:

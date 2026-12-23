@@ -168,17 +168,31 @@ class SavedRuleCheck(unittest.TestCase):
         refused = self.run_check(self.index, SUTANDO_CLAUDE_WORKING_DIR="relative/folder")
         self.assertEqual((refused[0], refused[1]), (2, "cannot-answer"), refused[3])
 
-    def test_a_memory_dir_override_that_differs_is_not_saved(self):
-        override = Path(self._tmp.name).resolve() / "override-memory"
+    def test_folders_that_differ_are_answered_by_where_the_file_is(self):
+        override = self.root / "override-memory"
         override.mkdir()
         (override / "MEMORY.md").write_text(f"- {RULE}\n")
         self.index.write_text(f"- {RULE}\n")
-        for file in (override / "MEMORY.md", self.index):
-            got = self.run_check(file, SUTANDO_MEMORY_DIR=str(override))
-            self.assert_verdict(got, 1, "not-saved", "say: not saved")
-            self.assertIn(str(override), got[3])
+        topic = self.mem / "feedback_release_approval.md"
+        topic.write_text(f"{RULE}\n")
+
+        # In the folder the CLI loads: the normal answer, with a note about the engine's folder.
+        got = self.run_check(self.index, SUTANDO_MEMORY_DIR=str(override))
+        self.assert_verdict(got, 0, "loaded-every-session", f"saved to {self.index}, and it is loaded every session")
+        self.assertIn(f"note: the engine reads a different folder, {override}", got[3])
+        got = self.run_check(topic, SUTANDO_MEMORY_DIR=str(override))
+        self.assert_verdict(got, 0, "read-on-demand", f"saved to {topic}; it is read on demand")
+        self.assertIn("note: the engine reads a different folder", got[3])
+
+        # Only in the engine's folder: not saved, and the reason names the folder to use.
+        got = self.run_check(override / "MEMORY.md", SUTANDO_MEMORY_DIR=str(override))
+        self.assert_verdict(got, 1, "not-saved", "say: not saved")
+        self.assertIn(f"the CLI loads memory from {self.mem}: save the rule there", got[3])
+
+        # One folder for both: the normal answer and no note.
         same = self.run_check(self.index, SUTANDO_MEMORY_DIR=str(self.mem))
         self.assert_verdict(same, 0, "loaded-every-session", "loaded every session")
+        self.assertNotIn("note:", same[3])
 
     # ── the personal instructions file ──
     def test_personal_file_above_the_marker_in_a_core_session_only(self):
@@ -189,6 +203,29 @@ class SavedRuleCheck(unittest.TestCase):
         self.assert_verdict(self.run_check(personal, text="Below: CODE-BELOW"), 0, "read-on-demand",
                             "it is read on demand")
         self.assert_verdict(self.run_check(personal, core=False), 0, "read-on-demand", "it is read on demand")
+
+    def test_an_injected_part_over_the_hook_cap_is_not_loaded_every_session(self):
+        personal = self.ws / "PERSONAL_CLAUDE.md"
+
+        def injected_size(padding):
+            personal.write_text("x" * padding + f"\n{RULE}\n")
+            with mock.patch.dict(os.environ, self.env(), clear=True):
+                return src.hook_characters(src.injected_personal_text())
+
+        at_cap = 5_000 + (src.HOOK_CONTEXT_CAP - injected_size(5_000))
+        self.assertEqual(injected_size(at_cap), 10_000)
+        self.assert_verdict(self.run_check(personal), 0, "loaded-every-session", "loaded every session")
+
+        self.assertEqual(injected_size(at_cap + 1), 10_001)
+        got = self.run_check(personal)
+        self.assert_verdict(got, 0, "read-on-demand", f"saved to {personal}; it is read on demand")
+        self.assertIn("10001 characters", got[3])
+        self.assertIn("move the marker up or shorten the part above it", got[3])
+
+        # A marker that brings the injected part back under the cap makes the rule loaded again.
+        personal.write_text(f"{RULE}\n\n{MARKER}\n\n" + "x" * 20_000 + "\n")
+        self.assert_verdict(self.run_check(personal), 0, "loaded-every-session", "loaded every session")
+        self.assertEqual(src.hook_characters("a\U0001F600"), 3)
 
     def test_a_personal_copy_that_sessions_are_not_given_is_on_demand(self):
         host = self.ws / "hosts" / _host_label()

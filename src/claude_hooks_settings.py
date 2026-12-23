@@ -34,7 +34,7 @@ file therefore hand the hook to whichever launched last.
 
     python3 src/claude_hooks_settings.py install --settings <path> \\
         --event SessionStart --command 'bash "<repo>/src/x.sh"' \\
-        [--matcher compact] [--replaces-matcher <old matcher>] [--prepend] [--label "x hook"]
+        [--matcher compact] [--replaces-matcher <old matcher> ...] [--prepend] [--label "x hook"]
     python3 src/claude_hooks_settings.py repair-paths --repo <repo> --settings <path> [...]
 """
 
@@ -246,12 +246,12 @@ def install(
     command: str,
     matcher: str = "",
     prepend: bool = False,
-    replaces_matcher: Optional[str] = None,
+    replaces_matcher: "str | Iterable[str] | None" = None,
 ) -> tuple[str, list[str]]:
     """Prune dead same-family entries, re-point copies from another checkout, then add ``command`` under ``matcher`` once.
 
-    ``replaces_matcher`` names the matcher an earlier release registered this hook under: that
-    registration is moved to ``matcher`` instead of being kept beside the new one.
+    ``replaces_matcher`` names the matcher, or matchers, an earlier release registered this hook
+    under: that registration is moved to ``matcher`` instead of being kept beside the new one.
     Returns (status, removed); status is "re-pointed" when an existing copy was rewritten.
     """
     settings = load(settings_path)
@@ -259,8 +259,10 @@ def install(
     project_dir = settings_path.resolve().parent.parent
     removed = prune_dead(settings, event, family_of(command), project_dir=project_dir)
     adopted = 0
-    if replaces_matcher is not None and replaces_matcher != matcher:
-        adopted = adopt_matcher(settings, event, command, replaces_matcher, matcher)
+    olds = [replaces_matcher] if isinstance(replaces_matcher, str) else list(replaces_matcher or [])
+    for old in olds:
+        if old != matcher:
+            adopted += adopt_matcher(settings, event, command, old, matcher)
     repointed = repoint_other_checkouts(settings, event, command, matcher)
     entries = settings.setdefault("hooks", {}).setdefault(event, [])
     present = any(
@@ -415,7 +417,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     p.add_argument("--command", required=True)
     p.add_argument("--matcher", default="")
     p.add_argument("--prepend", action="store_true")
-    p.add_argument("--replaces-matcher", default=None)
+    p.add_argument("--replaces-matcher", action="append", default=None)
     p.add_argument("--label", default=None)
     r = sub.add_parser("repair-paths")
     r.add_argument("--repo", required=True)
