@@ -99,10 +99,10 @@ per-viewer memory in `artifact.state` under a key that includes `me.id`, or in `
 **Pictures and fonts.** Keep every picture inside the page: inline as a `data:` address, made in
 the page as a `blob:` address, or room media (an `mxc://` address in an `<img src>` or a
 `<video poster>`) where the client supports it. Where a client lets a page load a script or style
-library, the pictures that ship with that library load too. Newer web clients do not load
-pictures hosted on other websites: they show "Picture not loaded" in the picture's place, and a
-background picture or video poster from another site simply does not appear. Map tiles from
-other sites do not load. Fonts follow the same rule: inline them, or use what such a style
+library, the pictures that ship with that library load too. Newer web clients may refuse
+pictures hosted on other websites: they can show "Picture not loaded" in the picture's place, and
+a background picture or video poster from another site may not appear. Map tiles from other
+sites may not load. Fonts follow the same rule: inline them, or use what such a style
 library or font service provides where the client allows it; otherwise fall back to system fonts.
 Older clients still load outside pictures, so rely on neither behaviour: keep pictures inside
 the page.
