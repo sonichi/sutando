@@ -449,14 +449,15 @@ def _core_between(workspace) -> bool:
         return True
 
 
-def _withheld(workspace, now: Optional[float], status: Any = None, limit: bool = False) -> bool:
+def _withheld(workspace, now: Optional[float], status: Any = None, limit: bool = False,
+              transcript: Any = None) -> bool:
     """Whether what a session reports must not be filed under its folder's account
     (core_limit_hold.reading_withheld, limit_withheld). These only withhold; none says which account
     it is. What cannot be read is withheld too: no account is a default."""
     try:
         import core_limit_hold as clh
         ws = Path(workspace)
-        return clh.limit_withheld(ws) if limit else clh.reading_withheld(ws, status, now=now)
+        return clh.limit_withheld(ws, transcript=transcript) if limit else clh.reading_withheld(ws, status, now=now)
     except Exception:  # noqa: BLE001
         return True
 
@@ -541,13 +542,15 @@ def record_usage_report(workspace, report: Any, stale_after_s: float, now: Optio
 
 
 def record_rate_limit(workspace, now: Optional[float] = None, detail: str = "",
-                      config_dir: Optional[str] = None, core_dir: Optional[str] = None) -> bool:
-    """Record one StopFailure `rate_limit` under the session's account; True when written. Not written
-    once the session's folder has changed its sign-in under it (core_limit_hold.limit_withheld), until
-    the session is launched again: a failure names no request, so it may be the old account's."""
+                      config_dir: Optional[str] = None, core_dir: Optional[str] = None,
+                      transcript: Any = None) -> bool:
+    """Record one StopFailure `rate_limit` under the session's account; True when written. After the
+    session's folder changed its sign-in under it, only a failure whose own turn (by the entry's parent
+    chain in `transcript`) began after the settle period is filed (core_limit_hold.limit_withheld):
+    any other may be the old account's, and is filed under no account."""
     at = time.time() if now is None else now
     change = _account_change(workspace)
-    if change is UNREAD or _withheld(workspace, at, limit=True):
+    if change is UNREAD or _withheld(workspace, at, limit=True, transcript=transcript):
         return False
     held = change if change and not _between_accounts(change) else None
     key, is_core, bound, identity = _who(workspace, config_dir, core_dir, held)

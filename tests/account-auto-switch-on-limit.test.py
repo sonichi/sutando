@@ -322,40 +322,59 @@ class Policy(Base):
         self.assertEqual(clh.confirm_account_continue(self.ws, True, T0 + 1), "resumed")
         self.assertEqual(self.run_limit(now=T0 + 2)["status"], ls.SWITCHED)
 
-    def session_after_a_move(self, to, gen=1):
+    def session_after_a_move(self, to, moved_at, gen=1):
         """The core, not launched again, with two requests finished since its folder moved to `to`."""
         import json as _json
+        self.transcript = self.ws / "transcript.jsonl"
         (self.ws / "state" / clh.SIGNIN_USE_FILE).write_text(_json.dumps({
             "launched_at": clh._launch_record(self.ws)["at"], "gen": gen, "to": key(to), "requests_ms": 9.0,
-            "grown": 2, "confirmed": T0 - 600}))
+            "grown": 2, "transcript": str(self.transcript)}))
+        self.entries = 0
 
-    def test_a_limit_after_the_folder_moved_under_the_session_marks_no_account_and_moves_nothing_however_late(self):
+    def turn_ends_on_a_limit(self, began, failed):
+        """A turn begun at `began` ends at `failed` on a usage limit, as the CLI writes both entries."""
+        import json as _json
+        from datetime import datetime, timezone
+        stamp = lambda at: datetime.fromtimestamp(at, tz=timezone.utc).isoformat()  # noqa: E731
+        self.entries += 2
+        prompt, failure = f"e{self.entries - 1}", f"e{self.entries}"
+        with open(self.transcript, "a") as fh:
+            fh.write(_json.dumps({"type": "user", "uuid": prompt, "parentUuid": None, "timestamp": stamp(began),
+                                  "message": {"content": "carry on"}}) + "\n")
+            fh.write(_json.dumps({"type": "assistant", "uuid": failure, "parentUuid": prompt, "timestamp": stamp(failed),
+                                  "isApiErrorMessage": True, "error": "rate_limit",
+                                  "message": {"model": "<synthetic>", "content": []}}) + "\n")
+
+    def test_a_limit_from_a_turn_begun_before_the_move_marks_no_account_and_moves_nothing_however_late(self):
         self.save("A", "B", "C")
         clh.observe_session_switch(self.ws, None, T0 - 7200)
         self.sign_in("B")                              # the folder moves; the core is not launched again
         clh.observe_session_switch(self.ws, None, T0 - 3600)
-        self.session_after_a_move("B")
-        self.assertEqual(clh.limit_account(self.ws), key("B"), "confirmed on B: the limit reads as B's")
-        for now in (T0 - 3400, T0, T0 + 3601, T0 + 86400):   # the same failure, or a new one: it names no request
+        self.session_after_a_move("B", T0 - 3600)
+        self.turn_ends_on_a_limit(began=T0 - 3700, failed=T0 - 3500)   # the old account's, answered after the move
+        self.assertEqual(clh.limit_account(self.ws), key("B"), "two requests finished since: it reads as B's")
+        for now in (T0 - 3400, T0, T0 + 86400):        # the same failure, looked at again and again
             out = self.run_limit(now=now, reset_at=now + 3600)
             self.assertEqual((out["status"], self.switches, self.moves), (ls.UNATTRIBUTED, [], []), now)
             self.assertEqual(ls.limited(self.ws, now), {}, "neither account is marked limited")
             self.assertEqual(self.on(), key("B"), "and the folder stays where it is")
             self.assertNotIn(out["status"], cqn.AUTO_HANDLED, "so the monitor's own limit card tells the owner")
 
-    def test_once_the_session_is_launched_again_its_limit_marks_the_folders_account_and_switches(self):
+    def test_a_limit_from_a_turn_begun_after_the_move_settled_marks_the_folders_account_and_switches(self):
         self.save("A", "B", "C")
         clh.observe_session_switch(self.ws, None, T0 - 7200)
         self.sign_in("B")
         clh.observe_session_switch(self.ws, None, T0 - 3600)
-        self.session_after_a_move("B")
-        self.assertEqual(self.run_limit(reset_at=T0 + 3600)["status"], ls.UNATTRIBUTED)
-        self.moved_to("B", T0 - 60)                    # launched again, on B
+        self.session_after_a_move("B", T0 - 3600)
+        settled = T0 - 3600 + clh.MOVE_SETTLE_S
+        self.turn_ends_on_a_limit(began=settled - 1, failed=settled + 30)
+        self.assertEqual(self.run_limit(reset_at=T0 + 3600)["status"], ls.UNATTRIBUTED, "begun inside the period")
+        self.turn_ends_on_a_limit(began=settled + 60, failed=settled + 90)
         out = self.run_limit(reset_at=T0 + 3600)
         self.assertEqual((out["status"], out["from"], self.switches), (ls.SWITCHED, key("B"), [out["to"]]))
         self.assertIn(key("B"), ls.limited(self.ws, T0 + 1), "B's own limit")
 
-    def test_a_limit_first_recorded_after_a_relaunch_is_unattributed(self):
+    def test_a_limit_with_no_failure_to_tie_it_to_or_first_recorded_after_a_relaunch_is_unattributed(self):
         self.save("A", "B")
         clh.observe_session_switch(self.ws, None, T0 - 60)
         self.sign_in("B")
