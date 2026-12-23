@@ -21,10 +21,19 @@ def _inventory(cwd: str) -> list:
     binary = shutil.which("sparrow")
     if not binary or not os.path.isabs(binary):
         return []
+    deadline = time.monotonic() + LIMIT_S
+
+    def read(*args):
+        proc = subprocess.run([binary, *args], cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, timeout=max(0, deadline - time.monotonic()), check=True)
+        return json.loads(proc.stdout)
+
     try:
-        proc = subprocess.run([binary, "--agent", "glance", "list_agents"], cwd=cwd, stdin=subprocess.DEVNULL,
-                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=LIMIT_S, check=True)
-        data = json.loads(proc.stdout)
+        # Without discovery a CLI in the wrong directory can return a manually attached global pair.
+        status = read("discovery", "status")
+        if not isinstance(status, dict) or status.get("enabled") is not True:
+            return []
+        data = read("--agent", "glance", "list_agents")
         if isinstance(data, dict) and isinstance(data.get("sessions"), list):
             return data["sessions"]
     except (OSError, ValueError, subprocess.SubprocessError, RecursionError):
@@ -76,13 +85,16 @@ class Activity:
         if not pins:
             self._previous.clear()
             return {}
-        # Read each project once, within one deadline, even for a list with several workers.
-        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        # Share one inventory per project. A slow CLI must not stall subsequent batches.
+        pool = concurrent.futures.ThreadPoolExecutor(max_workers=4)
+        try:
             jobs = {pool.submit(_inventory, path): path for path in {cwd for cwd, _ in pins.values()}}
             done, late = concurrent.futures.wait(jobs, timeout=LIMIT_S + 0.2)
             for job in late:
                 job.cancel()
             snapshots = {jobs[job]: job.result() for job in done}
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
         still = _bindings(seats)
         now, previous = int(time.time()), self._previous
         self._previous = {}

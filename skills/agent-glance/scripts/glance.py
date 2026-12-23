@@ -28,7 +28,7 @@ def events(root: Path) -> "list[dict]":
 
 
 def answer(root: Path, question: str, picks: "list[list[str]]", *, wait_s: float = 5.0, gone=gs.dialog_gone,
-           clock=time.monotonic, sleep=time.sleep) -> str:
+           clock=time.monotonic, sleep=time.sleep, allowed=None) -> str:
     """Give one answer and follow it for up to `wait_s`; a key of glance_state.SAID."""
     if not gs.answers_enabled():
         return "terminal"
@@ -40,7 +40,14 @@ def answer(root: Path, question: str, picks: "list[list[str]]", *, wait_s: float
         if q and not q["given"] and rec["pane"] and gone(rec["pane"]):
             gs.update(path, lambda r: gs.withdraw(r, question))
             return "gone"
-        said, until = gs.update(path, lambda r: gs.answer(r, question, picks, time.time())), clock() + wait_s
+
+        def give(r):
+            # A disconnect or loss of eligibility during the dialog check withdraws a pending tap.
+            if allowed is not None and not allowed():
+                return "gone"
+            return gs.answer(r, question, picks, time.time())
+
+        said, until = gs.update(path, give), clock() + wait_s
         while said == "sent" and clock() < until:
             sleep(0.1)
             done = (gs.load(path) or {}).get("answer") or {}

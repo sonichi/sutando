@@ -24,7 +24,7 @@ from glance_activity import Activity
 from terminal_session import TerminalSession, panes
 
 SKILL = Path(__file__).resolve().parents[2] / "agent-glance"
-EVERY_S, OFF_S = 1.0, 30.0
+EVERY_S, OFF_S, REFRESH_S = 1.0, 30.0, 5.0
 # An answer is begun only while its result can still leave within our own 10 s; glance.answer may look for LOOK_S first.
 ANSWER_S, LOOK_S = 9.0, 4.5
 ANSWERING = 8
@@ -44,6 +44,14 @@ class Seat(NamedTuple):
     def source(self) -> tuple:
         program = (self.record["agent"], self.record["pid"]) if self.record else (self.kind, self.pid)
         return self.terminal, self.session.key, self.pane, program
+
+
+class _Batch(dict):
+    """Only the frames go on the wire. Their pinned sources stay on the computer."""
+
+    def __init__(self, frames, seats):
+        super().__init__(frames)
+        self.sources = {s.record["agent"]: s.source for s in seats if s.record}
 
 
 def _programs(ttys: "set[str]") -> "dict[int, tuple[str, str]] | None":
@@ -79,6 +87,8 @@ class Glances:
         self._was: "dict[str, str]" = {}                 # agent: the terminal it was last seen running in
         self._raw: "dict[tuple[str, int], str]" = {}     # (terminal, pid): the id given to a program without hooks
         self._answering, self._failed, self._on = 0, "", False
+        self._reading = None
+        self._shown = {}  # question -> (connection, pinned source), replaced whenever withdrawn
 
     def _skill(self):
         """agent-glance's own interface, or None while it is off or not installed."""
@@ -147,21 +157,38 @@ class Glances:
             still = self._seats(gs) if self._skill() is not None else None
             if still is None or {s.source for s in seen[0]} - {s.source for s in still[0]}:
                 return None
-        self._was = {s.record["agent"]: s.terminal for s in seen[0] if s.record}
-        return out
+        return _Batch(out, seen[0])
 
-    def answer(self, question, picks, began: float) -> str:
-        """Hand one answer to the agent that asked, or say why not (glance_state.SAID)."""
-        glance = self._skill()
-        if glance is None or not glance.gs.answers_enabled():
+    async def _refresh(self):
+        # Cancelling a wait cannot stop a running thread. Drop late results and never queue another look behind one.
+        if self._reading is not None and not self._reading.done():
+            return None
+        self._reading = self._looks.submit(self.events)
+        return await asyncio.wait_for(asyncio.wrap_future(self._reading), REFRESH_S)
+
+    def answer(self, question, picks, began: float, shown=None) -> str:
+        """A rejected preflight is definite. Once handed over, a failure might still have applied the answer."""
+        def allowed():
+            return bool(shown and self._shown.get(question) is shown and time.monotonic() < began + ANSWER_S)
+
+        try:
+            glance = self._skill()
+            if glance is None or not glance.gs.answers_enabled():
+                return "terminal"
+            if shown is not None and not allowed():
+                return "gone"
+            seen = self._seats(glance.gs)
+            left = began + ANSWER_S - time.monotonic() - LOOK_S
+            if seen is None or left <= 0:
+                return "terminal"
+            if not allowed() or not any(s.pane and s.record and s.source == shown[1] and
+                                        question in [*(q["id"] for q in s.record["questions"]),
+                                                     (s.record["answer"] or {}).get("question")] for s in seen[0]):
+                return "gone"
+        except Exception as e:  # noqa: BLE001 - no answer has been handed over
+            self._log(f"{self._terminals.label}: an answer check failed ({type(e).__name__})")
             return "terminal"
-        seen = self._seats(glance.gs)
-        if seen is None:
-            return "terminal"
-        if not any(question in [*(q["id"] for q in r["questions"]), (r["answer"] or {}).get("question")] for r in seen[1]):
-            return "gone"
-        left = began + ANSWER_S - time.monotonic() - LOOK_S
-        return glance.answer(self._root, question, picks, wait_s=min(5.0, left)) if left > 0 else "terminal"
+        return glance.answer(self._root, question, picks, wait_s=min(5.0, left), allowed=allowed)
 
     async def reply(self, ws, frame: dict) -> None:
         """Answer one `glance_answer`. Without a result the relay says the answer may still count, so a failure
@@ -173,8 +200,10 @@ class Glances:
         if self._answering < ANSWERING:
             self._answering += 1
             try:
+                question = frame.get("question")
+                shown = self._shown.get(question) if isinstance(question, str) else None
                 said = await asyncio.get_running_loop().run_in_executor(
-                    _answers, self.answer, frame.get("question"), frame.get("picks"), began)
+                    _answers, self.answer, question, frame.get("picks"), began, shown if shown and shown[0] is ws else ())
             except Exception as e:  # noqa: BLE001 - the type only: a message could quote the question
                 self._log(f"{self._terminals.label}: an answer failed ({type(e).__name__})")
                 return
@@ -184,33 +213,54 @@ class Glances:
 
     async def tell(self, ws) -> None:
         """Send every agent's event now, and again whenever it changes, for as long as this connection lasts."""
+        self._shown, self._was = {}, {}
+        try:
+            await self._publish(ws)
+        finally:
+            self._shown, self._was = {}, {}
+
+    async def _publish(self, ws):
         sent: "dict[str, dict]" = {}
         while True:
             # Let any backpressure wait finish before capturing and rechecking eligibility.
             await _quiet(ws)
             now, failed = None, ""
             try:
-                now = await asyncio.get_running_loop().run_in_executor(self._looks, self.events)
+                now = await self._refresh()
             except Exception as e:  # noqa: BLE001 - the views do not need the glance
                 failed = type(e).__name__
             if failed and failed != self._failed:
                 self._log(f"{self._terminals.label}: the glance could not be made ({failed})")
             self._failed = failed
-            if not now:
-                self._was = {}
-                now = {}
-            # On removal or an uncertain refresh, retract the cached content before sending any replacements.
-            left = {agent: _ended(frame) for agent, frame in sent.items() if agent not in now}
+            uncertain = now is None
+            sources = getattr(now, "sources", {})
+            now = now or {}
+            # An idempotent retry can ask for a result already shown, never grant a new question from a past answer.
+            keep = {}
+            for agent, source in sources.items():
+                event = now[agent]["event"]
+                q = event["question"]
+                for key in (q["id"] if q and q["answerable"] else None, (event["answer"] or {}).get("question")):
+                    shown = self._shown.get(key)
+                    if shown and shown[1] == source:
+                        keep[key] = shown
+            self._shown = keep
+            self._was = {agent: source[0] for agent, source in sources.items()}
+            why = "unavailable" if uncertain else "ended"
+            left = {agent: _ended(frame, why) for agent, frame in sent.items() if agent not in now}
             for agent, frame in {**left, **now}.items():
                 if sent.get(agent) != frame:
                     await ws.send(json.dumps(frame, ensure_ascii=False))
+                    q = frame["event"]["question"]
+                    if q and q["answerable"] and agent in sources:
+                        self._shown.setdefault(q["id"], (ws, sources[agent]))
             sent = now
-            await asyncio.sleep(EVERY_S if self._on else OFF_S)
+            await asyncio.sleep(EVERY_S if self._on or uncertain else OFF_S)
 
     def close(self) -> None:
         self._looks.shutdown(wait=False)
 
 
-def _ended(frame: dict) -> dict:
-    return {**frame, "event": {**frame["event"], "state": "offline", "why": "ended", "since": int(time.time()),
+def _ended(frame: dict, why: str) -> dict:
+    return {**frame, "event": {**frame["event"], "state": "offline", "why": why, "since": int(time.time()),
                                "headline": None, "lines": [], "question": None, "waiting": 0, "answer": None}}

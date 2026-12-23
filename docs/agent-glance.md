@@ -25,7 +25,7 @@ One per running agent, the same for any kind of agent. A newer `seq` replaces th
 |---|---|
 | `v`, `agent`, `kind`, `seq` | Version 1; a random id; `claude-code` (later `codex`, …); a counter that only goes up |
 | `state`, `since` | One of the five below and when it began (Unix seconds); `null` when the hooks do not report |
-| `why` | For `stopped`: `you`, `other` or `error:<type>`. For `offline`: `ended`. With no state: `old_version` or `no_hooks` |
+| `why` | For `stopped`: `you`, `other` or `error:<type>`. For `offline`: `ended` or `unavailable` when eligibility is uncertain. With no state: `old_version` or `no_hooks` |
 | `headline` | `text`; `by`: `agent`, or `you` until the agent has spoken (then the text is the owner's request); `clipped` when cut at the end |
 | `lines` | The last lines of the terminal, up to 12, plain text. Only the agent's own empty input box is left out |
 | `question` | The oldest open question, or `null`. `waiting` counts all of them |
@@ -172,6 +172,12 @@ terminal shows one agent**: the one in the pane in front, else the one that repo
 The relay passes events only to the owner's signed-in screens, asks afresh who is answering, sends an answer at most once and only for
 a question this connection has shown, and keeps the latest event in memory at most. TLS protects the way to and from the relay; the
 relay itself can read the content, as it can the terminal view's.
+
+A refresh that fails or takes longer than five seconds withdraws the previously sent frames with
+`state: "offline"` and `why: "unavailable"`. A late refresh cannot republish them. The view must remove
+content and controls until a fresh authorized snapshot arrives. A reconnect cannot replay an earlier
+connection's answers. Only questions actually shown on this connection may be answered. Eligibility is
+checked on receipt, and the authorization to hand over that answer is checked again under the record lock.
 
 ## Other agents
 

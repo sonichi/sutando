@@ -20,6 +20,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -88,10 +89,125 @@ class Eligibility(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(first, restored)
                 self.assertTrue(first["question"]["answerable"])
                 self.assertEqual(cleared["agent"], first["agent"])
+                self.assertEqual(cleared["why"], "unavailable")
                 self.assertEqual([cleared[k] for k in ("lines", "headline", "question", "waiting", "answer")],
                                  [[], None, None, 0, None])
                 self.assertNotIn("private", str(self.logged))
                 self.assertEqual(await self.publish(failure), [], "a reconnect may not replay a previous connection")
+
+    async def start(self, relay):
+        task = asyncio.create_task(self.held.tell(relay))
+
+        async def stop():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+        self.addAsyncCleanup(stop)
+        return stop
+
+    async def tap(self, relay, question=None):
+        before = len(relay.frames)
+        await self.held.reply(relay, {"request": "tap", "question": question or self.question, "picks": [["deny"]]})
+        return next((f["result"] for f in relay.frames[before:] if f["type"] == "glance_result"), None)
+
+    async def test_timeout_retracts_once_does_not_queue_or_resurrect_a_late_result(self):
+        relay = Relay()
+        gate, started = threading.Event(), threading.Event()
+        real = self.held.events
+        captured = real()
+        calls = []
+
+        def poll():
+            calls.append(1)
+            if len(calls) == 2:
+                started.set()
+                gate.wait(2)
+                return captured
+            return captured if len(calls) == 1 else {}
+
+        with mock.patch.object(self.held, "events", side_effect=poll), \
+                mock.patch.object(glances, "REFRESH_S", 0.04, create=True), mock.patch.object(glances, "EVERY_S", 0.01):
+            stop = await self.start(relay)
+            try:
+                self.assertTrue(await asyncio.to_thread(started.wait, 0.8))
+                await asyncio.sleep(0.14)
+                self.assertEqual([f["event"]["state"] for f in relay.frames], ["needs_you", "offline"])
+                self.assertEqual(relay.frames[-1]["event"]["why"], "unavailable")
+                self.assertEqual(self.held._was, {})
+                self.assertEqual(len(calls), 2)
+                with mock.patch.object(glance, "answer", return_value="sent") as give:
+                    self.assertEqual(await self.tap(relay), "gone")
+                    give.assert_not_called()
+            finally:
+                gate.set()
+            await asyncio.sleep(0.08)
+            self.assertGreater(len(calls), 2)
+            self.assertEqual(len([f for f in relay.frames if f["type"] == "glance"]), 2)
+            self.assertEqual(self.held._was, {})
+            await stop()
+
+    async def test_a_question_must_have_been_sent_on_this_connection(self):
+        first, second = Relay(), Relay()
+        with mock.patch.object(glance, "answer", return_value="sent") as give:
+            self.assertEqual(await self.tap(first), "gone")
+            stop = await self.start(first)
+            await asyncio.wait_for(first.until(lambda: any(f["type"] == "glance" for f in first.frames)), 1)
+            self.assertEqual(await self.tap(second), "gone")
+            self.assertEqual(await self.tap(first), "sent")
+            await stop()
+            self.assertEqual(await self.tap(first), "gone")
+            self.assertEqual(await self.tap(second), "gone")
+            self.assertEqual(give.call_count, 1)
+            await self.start(second)
+            await asyncio.wait_for(second.until(lambda: any(f["type"] == "glance" for f in second.frames)), 1)
+            self.assertEqual(await self.tap(first), "gone")
+            self.assertEqual(await self.tap(second), "sent")
+            self.assertEqual(give.call_count, 2)
+
+    async def test_unseen_question_on_a_visible_agent_is_refused(self):
+        relay = Relay()
+        await self.start(relay)
+        await asyncio.wait_for(relay.until(lambda: relay.frames), 1)
+        other = gs.update(self.path, lambda rec: gs.ask(
+            rec, {"tool_name": "Bash", "tool_input": BASH}, time.time(), waiter=os.getpid())["id"])
+        with mock.patch.object(glance, "answer", return_value="sent") as give:
+            self.assertEqual(await self.tap(relay, other), "gone")
+            give.assert_not_called()
+
+    async def test_preflight_exception_refuses_but_handoff_exception_is_indeterminate(self):
+        relay = Relay()
+        with mock.patch.object(glances, "EVERY_S", 10):
+            await self.start(relay)
+            await asyncio.wait_for(relay.until(lambda: relay.frames), 1)
+            with mock.patch.object(self.held, "_seats", side_effect=OSError("private")), \
+                    mock.patch.object(glance, "answer") as give:
+                self.assertEqual(await self.tap(relay), "terminal")
+                give.assert_not_called()
+            with mock.patch.object(glance, "answer", side_effect=RuntimeError("private")):
+                self.assertIsNone(await self.tap(relay))
+            self.assertNotIn("private", str(self.logged))
+
+    async def test_disconnect_during_dialog_check_prevents_handoff(self):
+        relay = Relay()
+        stop = await self.start(relay)
+        await asyncio.wait_for(relay.until(lambda: relay.frames), 1)
+        entered, release = threading.Event(), threading.Event()
+
+        def checking(pane):
+            entered.set()
+            release.wait(2)
+            return False
+
+        with mock.patch.object(glance.answer, "__kwdefaults__", {**glance.answer.__kwdefaults__, "gone": checking}), \
+                mock.patch.object(gs, "answer", return_value="applied") as commit:
+            tapping = asyncio.create_task(self.tap(relay))
+            try:
+                self.assertTrue(await asyncio.to_thread(entered.wait, 1))
+                await stop()
+            finally:
+                release.set()
+            self.assertEqual(await tapping, "gone")
+            commit.assert_not_called()
 
     async def test_eligibility_is_checked_after_waiting_for_output(self):
         relay = Relay()
@@ -215,7 +331,12 @@ class SparrowActivity(unittest.TestCase):
         self.stack.close()
         with mock.patch.object(shutil, "which", return_value="/bin/sparrow"), \
                 mock.patch.object(subprocess, "run") as run:
-            run.return_value.stdout = json.dumps({"sessions": self.rows}).encode()
+            run.return_value.stdout = b'{"enabled":false}'
+            self.assertEqual(self.activity._inventory("/wrong-project"), [])
+            run.assert_called_once()
+            self.assertEqual(run.call_args.args[0], ["/bin/sparrow", "discovery", "status"])
+            run.side_effect = [mock.Mock(stdout=b'{"enabled":true}'),
+                               mock.Mock(stdout=json.dumps({"sessions": self.rows}).encode())]
             self.assertEqual(self.activity._inventory("/project"), self.rows)
             self.assertEqual(run.call_args.args[0], ["/bin/sparrow", "--agent", "glance", "list_agents"])
             self.assertEqual(run.call_args.kwargs["cwd"], "/project")
