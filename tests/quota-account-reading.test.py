@@ -182,6 +182,26 @@ class Reading(base.Served):
         self.assertFalse(qs.reading_basis_current(self.ws, None, self.clock + 1))
         self.assertFalse(qs.reading_basis_current(self.ws, "x", self.clock + 1))
 
+    def test_showing_a_reading_writes_nothing_and_takes_no_filing_decision(self):
+        self.between()
+        before = {p: p.read_bytes() for p in (self.ws / "state").rglob("*") if p.is_file()}
+        with mock.patch.object(clh, "filing_decision", side_effect=AssertionError("a display decides no filing")):
+            self.assertIsNotNone(qs.unknown(self.ws, now=self.clock + 1, with_basis=True))
+            self.assertTrue(qs.reading_basis_current(self.ws, qs.unknown(self.ws, now=self.clock + 1, with_basis=True)["_basis"], self.clock + 1))
+        after = {p: p.read_bytes() for p in (self.ws / "state").rglob("*") if p.is_file()}
+        self.assertEqual(before, after)
+
+    def test_the_basis_binds_what_the_filing_decision_binds_of_the_change(self):
+        self.between()
+        basis = qs.unknown(self.ws, now=self.clock + 1, with_basis=True)["_basis"]
+        self.assertEqual(len(basis), 6)
+        for name, val in (("_epoch", "other-epoch"), ("_lineage", "other-lineage")):
+            with self.subTest(name), mock.patch.object(clh, name, return_value=val):
+                self.assertFalse(qs.reading_basis_current(self.ws, basis, self.clock + 1))
+        with mock.patch.object(clh, "_history_seen", return_value={"id": "another-history"}):
+            self.assertFalse(qs.reading_basis_current(self.ws, basis, self.clock + 1))
+        self.assertTrue(qs.reading_basis_current(self.ws, basis, self.clock + 1))
+
     def test_the_same_account_after_another_change_is_another_generation(self):
         self.between()
         basis = qs.unknown(self.ws, now=self.clock + 1, with_basis=True)["_basis"]

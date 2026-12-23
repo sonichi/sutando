@@ -2073,9 +2073,10 @@ def between_accounts(workspace: Path, seat: Optional[str] = None) -> Optional[bo
 
 
 def folder_change(workspace: Path, seat: Optional[str] = None) -> Optional[dict]:
-    """{"account", "gen", "since"} of the folder's present sign-in when the core (or worker `seat`) is
-    not confirmed on it yet (between_accounts); None otherwise and for anything unread. Read only,
-    digests only: a display may name the account's reading from it, nothing may decide with it."""
+    """What the folder's present sign-in change is, as the filing decision binds it (account, generation,
+    time, epoch id, lineage, the switch record's history id), when the core (or worker `seat`) is not
+    confirmed on it yet (between_accounts); None otherwise and for anything unread. Read only, digests
+    only: nothing is filed or decided from it, a display only compares it again at the moment of sending."""
     try:
         record = _launch_record(workspace, seat)
         _, now_on, state = _signin_use(workspace, seat)
@@ -2085,7 +2086,9 @@ def folder_change(workspace: Path, seat: Optional[str] = None) -> Optional[dict]
         since, gen = _number(switch.get("since")), switch.get("gen")
         if switch.get("account") != now_on or since is None or not isinstance(gen, int):
             return None  # the change on record is not for the account the folder reads as now
-        return {"account": now_on, "gen": gen, "since": since}
+        history = (_history_seen(workspace) or {}).get("id")
+        return {"account": now_on, "gen": gen, "since": since, "epoch": _epoch(switch),
+                "lineage": _lineage(switch), "history": history}
     except Exception:  # noqa: BLE001 - unread is no reading
         return None
 

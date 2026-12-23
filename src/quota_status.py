@@ -246,7 +246,8 @@ def reading_basis_current(workspace: Path, basis: Any, now: Optional[float] = No
 def _folder_basis(workspace: Path) -> Optional[tuple]:
     import core_limit_hold
     change = core_limit_hold.folder_change(Path(workspace))
-    return None if change is None else (change["account"], change["gen"], change["since"])
+    keys = ("account", "gen", "since", "epoch", "lineage", "history")
+    return None if change is None else tuple(change.get(k) for k in keys)
 
 
 def _reading_with_basis(workspace: Path, now: Optional[float] = None) -> tuple:
