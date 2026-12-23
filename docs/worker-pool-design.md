@@ -645,9 +645,10 @@ or worker) sharing this host. **Unless a worker has its own agent id,** it share
 with the core on every chat bridge, so a room post or @-mention from one is indistinguishable,
 bridge-side, from the sender's own output: it reaches no one and triggers nothing, however it is
 addressed. `pool_ask.py --workspace "$WS" --to <label|id|core> --ask "..."` writes a real task into
-the recipient's own inbox instead. A worker that does have its own agent can be reached in a room,
-and `pool_ask.py` itself posts there when the hand-off flag is on: see "s.space hand-off for a
-worker with its own agent" below.
+the recipient's own inbox instead. **None of this limits agents that have their own id:** two of
+them can post in a room and @-mention each other as usual, whether or not they share a host. For a
+core-to-worker ask, `pool_ask.py` itself posts there when the hand-off flag is on: see "s.space
+hand-off for a worker with its own agent" below.
 
 ## Sets
 
