@@ -228,7 +228,7 @@ os.replace(staged, tasks / f'{task_id}.txt')
         $sandboxCaptures = @(Read-Captures 'codex')
         if ($sandboxCaptures.Count -ne $index + 1) { throw "Sandbox task did not execute exactly once: $mode" }
         $sandbox = $sandboxCaptures[$index]
-        if (($sandbox.arguments[0..3] -join ' ') -ne 'exec --sandbox read-only --skip-git-repo-check') {
+        if (($sandbox.arguments[0..7] -join ' ') -ne 'exec --sandbox read-only --skip-git-repo-check --disable apps --disable plugins') {
             throw "Sandbox restrictions were not preserved: $mode"
         }
         foreach ($forbidden in @('--resume', '--session-id', '--dangerously-bypass-approvals-and-sandbox', '--yolo')) {

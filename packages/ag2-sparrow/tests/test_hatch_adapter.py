@@ -7931,7 +7931,7 @@ class DeliveryDestination(unittest.TestCase):
                 mock.patch.object(gb, "_STATE", state), \
                 mock.patch.object(gb, "_reenroll_identity", return_value="@a:ag2.space"):
             self.assertFalse(gb._room_is_deliverable_here("!r:ag2.space"))
-        d.assert_called_once_with("!r:ag2.space", "ag2.space")
+        d.assert_called_once_with("!r:ag2.space", "ag2.space", gb._serves_bare_room)
         with mock.patch.object(delivery_destination, "route", return_value=("x", None, "")) as r:
             self.assertEqual(gb._proactive_route("b"), ("x", None, ""))
         r.assert_called_once_with("b", skip_after_channel=gb.DELIVERY_SKIP_AFTER_CHANNEL)

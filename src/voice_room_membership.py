@@ -27,6 +27,8 @@ import time
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
+from proactive_routing import is_bare_room
+
 CHECK_DIR_NAME = "voice-room-checks"
 REQUEST_SUFFIX = ".request.json"
 VERDICT_SUFFIX = ".verdict.json"
@@ -41,6 +43,10 @@ _KEY_RE = re.compile(r"^[A-Za-z0-9._-]{1,160}$")
 MembersFn = Callable[[str], Optional[List[str]]]
 
 
+def _is_room_id(room: object) -> bool:
+    return isinstance(room, str) and (bool(_MATRIX_ROOM_RE.match(room)) or is_bare_room(room))
+
+
 def membership_verdict(room_id: str, members: Optional[List[str]],
                        agent: str, owner: str, now: Optional[float] = None) -> dict:
     """Pure verdict: verified only when BOTH the agent and its owner are joined.
@@ -48,7 +54,7 @@ def membership_verdict(room_id: str, members: Optional[List[str]],
     now = time.time() if now is None else now
     out = {"room_id": room_id, "verified": False, "agent_joined": False,
            "owner_joined": False, "reason": "", "checked_at": now, "ttl_s": VERDICT_TTL_S}
-    if not _MATRIX_ROOM_RE.match(room_id or ""):
+    if not _is_room_id(room_id):
         out["reason"] = "not a matrix room id"
         return out
     if not agent:
@@ -183,6 +189,8 @@ class RoomMembershipVerifier:
                 self._drop_if_stale(req)
                 continue
             out = self.verdict(room_id)
+            if not self._serves(room_id):
+                continue  # served by another connection since the read began: the answer is theirs
             try:
                 write_verdict(self.check_dir / (key + VERDICT_SUFFIX), out)
             except OSError as e:
@@ -208,7 +216,7 @@ class RoomMembershipVerifier:
         except (OSError, ValueError):
             return None
         room = body.get("room_id") if isinstance(body, dict) else None
-        return room if isinstance(room, str) and _MATRIX_ROOM_RE.match(room) else None
+        return room if _is_room_id(room) else None
 
     def run(self, stop: threading.Event, poll_s: float = 0.25) -> None:
         """Daemon loop: a request is answered within one poll interval."""

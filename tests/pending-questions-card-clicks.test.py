@@ -22,6 +22,7 @@ import importlib.util
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -348,6 +349,59 @@ class AnswerGoesToItsAsker(_Room):
         self.assertEqual(self.chosen(None), [], "inside the lease it is not offered again")
         set_lease(self.m, card, observed_at=time.time(), elapsed=cards.HANDED_LEASE_SEC)
         self.assertEqual(self.chosen(None), [ask_id])
+
+    def test_retired_workers_handed_answer_recovers_across_cli_processes(self):
+        self.addCleanup(shutil.rmtree, self.ws)
+        ask_id, card = self.ask_and_answer(self.W1, "Proceed with the draft?")
+        other_id, other_card = self.ask_and_answer(self.W2, "Proceed with the summary?")
+
+        def run(worker, *args, expected_exit=0):
+            env = self.env.copy()
+            if worker is not None:
+                env["SUTANDO_INSTANCE_ID"] = worker
+            result = subprocess.run([sys.executable, str(PQ / "pq.py"), *args, "--workspace", str(self.ws)],
+                                    env=env, capture_output=True, text=True, timeout=120)
+            self.assertEqual(result.returncode, expected_exit, result.stdout + result.stderr)
+            return result
+
+        [original] = json.loads(run(self.W1, "clicks", "--json").stdout)
+        self.assertEqual((original["ask_id"], original["actionable"], original["reoffered"]),
+                         (ask_id, True, False))
+        old_token = original["token"]
+        self.assertTrue(old_token)
+        self.assertEqual(self.store.status_of(ask_id), "Answered")
+
+        (self.ws / "state" / "roster.json").unlink()
+        set_lease(self.m, card, observed_at=time.time(), elapsed=cards.HANDED_LEASE_SEC)
+        claim = self.m.get(card).subject["claim"]
+        room_state = (self.ws / "room.json").read_bytes()
+        held = run(None, "clicks", "--json")
+        self.assertEqual(json.loads(held.stdout), [])
+        self.assertIn(f"[{ask_id}] answered, handed to worker {self.W1}", held.stderr)
+        self.assertNotIn(old_token, held.stderr)
+        self.assertEqual(self.m.get(card).subject["claim"], claim)
+
+        self.roster({self.W1: "retired", self.W2: "live"})
+        [reoffer] = json.loads(run(None, "clicks", "--json").stdout)
+        self.assertEqual((reoffer["ask_id"], reoffer["action_id"], reoffer["consequence"],
+                          reoffer["actionable"], reoffer["reoffered"]),
+                         (ask_id, "approve", "do it", True, True))
+        new_token = reoffer["token"]
+        self.assertTrue(new_token)
+        self.assertNotEqual(new_token, old_token)
+        stale = run(self.W1, "ack", ask_id, "--token", old_token, expected_exit=1)
+        self.assertIn(f"stale ack for {ask_id}", stale.stdout)
+        self.assertEqual(self.m.get(card).status, STATUS_IN_PROGRESS)
+        self.assertEqual(token_of(self.m, card), new_token)
+
+        run(None, "ack", ask_id, "--token", new_token)
+        self.assertEqual(self.m.get(card).status, STATUS_RESOLVED)
+        self.assertFalse((self.m.store.root / f"{card}.json").exists(), "settled card archived")
+        self.assertEqual(json.loads(run(None, "clicks", "--json").stdout), [])
+        self.assertNotIn("claim", self.m.get(other_card).subject)
+        self.assertEqual((self.ws / "room.json").read_bytes(), room_state)
+        [other] = json.loads(run(self.W2, "clicks", "--json").stdout)
+        self.assertEqual((other["ask_id"], other["actionable"]), (other_id, True))
 
     def test_an_unreadable_roster_proves_no_worker_gone(self):
         ask_id, _ = self.ask_and_answer(self.W1, "Ship it?")

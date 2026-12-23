@@ -287,6 +287,26 @@ function Test-StaleClaudeSession($call) {
     return "$stdout`n$($call.Stderr)" -match '(?i)No conversation found with session ID'
 }
 
+# The start of every non-owner codex command, from its one owner; $null when it cannot be read.
+function Get-SandboxedCodexArguments {
+    $candidates = @()
+    $python = Get-Command python -ErrorAction SilentlyContinue
+    if ($python) { $candidates += ,@($python.Source) }
+    $py = Get-Command py -ErrorAction SilentlyContinue
+    if ($py) { $candidates += ,@($py.Source, '-3') }
+    foreach ($candidate in $candidates) {
+        try {
+            $exe = $candidate[0]
+            $prefixArgs = @($candidate | Select-Object -Skip 1)
+            $argv = @(& $exe @prefixArgs (Join-Path $PSScriptRoot 'policy/guardrail.py') codex-argv 2>$null)
+            if ($LASTEXITCODE -eq 0 -and $argv.Count -gt 1 -and $argv[0] -eq 'codex') {
+                return @($argv | Select-Object -Skip 1)
+            }
+        } catch { continue }
+    }
+    return $null
+}
+
 function Invoke-CodexSandbox($prompt, $systemInstructions, $taskId, $tier, $stderrPath) {
     if (-not $CODEX) {
         return 'Sandbox unavailable (codex exit 127) — no reply generated.'
@@ -305,7 +325,12 @@ $prompt
 Trusted execution policy:
 $systemInstructions
 "@
-    $args = @('exec', '--sandbox', 'read-only', '--skip-git-repo-check')
+    $sandboxArgs = Get-SandboxedCodexArguments
+    if (-not $sandboxArgs) {
+        Log "${taskId}: the sandboxed codex command could not be read; codex not started"
+        return 'Sandbox unavailable (codex exit 127) — no reply generated.'
+    }
+    $args = @($sandboxArgs)
     if ($tier -eq 'guest') { $args += @('-C', [IO.Path]::GetTempPath()) }
     $args += @('-o', $staging, '--', $sandboxPrompt)
     $null | & $CODEX @args 2>$stderrPath | Out-Null
