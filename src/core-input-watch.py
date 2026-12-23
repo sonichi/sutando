@@ -401,7 +401,7 @@ def account_dialog_step(memo, workspace, script, socket, session, seat, runtime,
     key = f"{ref}|{d.stage if d else ''}"
     card = {"info": info, "ref": ref, "email": d.email if d else "", "why": memo.get("why", ""),
             "account": account.__dict__ if account else None, "shown": d.shown if d else "",
-            "dont_ask": bool(d and sag.draws_dont_ask(d))}
+            "dont_ask": bool(d and sag.picks_dont_ask(d))}
     if key in memo.get("tried", ()):
         return False, {**memo, "prompt": prompt, "card": card}, card
     if not enabled:
@@ -458,13 +458,16 @@ def account_card_copy(card):
     copies = f"this copies the session's history and the files it read to {dest}"
     if account.get("org"):
         copies += "; that organisation's admins may be able to read it"
-    again = ("picks that row on the screen and confirms it"
-             if card.get("dont_ask") else "copies the session and continues, because this screen does not draw that row")
+    again = (("picks that row on the screen and confirms it, and I remember the pair, so neither Claude Code nor I "
+              "will ask again") if card.get("dont_ask") else
+             ("copies the session and continues, and I remember the pair: Claude Code may still ask, and I "
+              "answer it for you"))
     body = (f"After an account switch, Claude Code is asking whether this session should continue on {dest}. "
             f"It will not take any work until this is answered.\n\n{why}\n\n"
-            f"Continue, and don't ask again: {again}, and I remember the pair, so neither Claude Code nor "
-            f"I will ask again about a session started on {start} continuing on {dest}; {copies}. "
-            f"Continue this once: the same, and you are asked again next time. Leave it: nothing is pressed. "
+            f"Continue, and don't ask again: {again}. This covers every session on this computer, the core and "
+            f"its workers, that started on {start} and continues on {dest}; {copies}. "
+            "Continue this once: copies this session only, and you are asked again next time. "
+            "Leave it: nothing is pressed. "
             "Escape on that screen would close Claude Code, so it is never pressed.")
     return "Confirm the account this session continues on", body
 

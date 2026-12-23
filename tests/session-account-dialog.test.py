@@ -174,8 +174,11 @@ class Recogniser(unittest.TestCase):
 
     def test_the_dont_ask_again_row_is_chosen_where_it_is_drawn_unless_the_card_asks_for_this_once(self):
         self.assertTrue(sag.CHOOSE_DONT_ASK_AGAIN)
-        d = sag.parse(account_screen(caret=0, org="Acme Corp", four=True, started=STARTED))
-        self.assertEqual((sag.target(d), sag.moves(d), sag.draws_dont_ask(d)), (3, ["Down"] * 3, True))
+        named = sag.parse(account_screen(caret=0, org="Acme Corp", four=True, started=STARTED))
+        self.assertEqual((sag.target(named), sag.draws_dont_ask(named), sag.picks_dont_ask(named)), (2, True, False),
+                         "an account with an organisation goes through the copy screen, which names it")
+        d = sag.parse(account_screen(caret=0, four=True, started=STARTED))
+        self.assertEqual((sag.target(d), sag.moves(d), sag.picks_dont_ask(d)), (3, ["Down"] * 3, True))
         self.assertEqual((sag.target(d, False), sag.moves(d, False)), (2, ["Down", "Down"]), "this once: the copy row")
         three = sag.parse(account_screen(org="Acme Corp"))
         self.assertEqual((sag.target(three), sag.draws_dont_ask(three)), (2, False), "only where it is drawn")
@@ -439,12 +442,12 @@ class Engine(unittest.TestCase):
 
     def test_the_dont_ask_again_row_is_chosen_and_the_screen_after_it_answered(self):
         for caret in (0, 1, 2, 3):
-            pane = FakePane(caret=caret, org="Acme Corp", four=True)
+            pane = FakePane(caret=caret, four=True)
             self.assertEqual(pane.answer(), sag.ANSWERED, caret)
             self.assertEqual(pane.keys, ["Down"] * (3 - caret) + ["Enter", "Up", "Enter"], caret)
             self.assertEqual((pane.stage, pane.exited), (None, False), caret)
             self.assertNotIn("Escape", pane.keys)
-        self.assertIn("Continue, and don't ask again for first@example\\.com → user@example\\.com \\(Acme Corp\\)",
+        self.assertIn("Continue, and don't ask again for first@example\\.com → user@example\\.com",
                       pane.preds[-3])
         self.assertIn("Continue this session as user@example\\.com", pane.preds[-1])
 
@@ -456,15 +459,11 @@ class Engine(unittest.TestCase):
 
     def test_the_screen_after_the_fourth_row_names_the_account_or_gets_no_second_enter(self):
         for name, kw in {"another address": {"continue_email": OTHER},
-                         "another organisation": {"continue_org": "Other Org"}}.items():
-            pane = FakePane(caret=3, org="Acme Corp", four=True, **kw)
+                         "an organisation the first screen did not name": {"continue_org": "Other Org"}}.items():
+            pane = FakePane(caret=3, four=True, **kw)
             self.assertEqual(pane.answer(), sag.MISMATCH, name)
             self.assertEqual(pane.keys, ["Enter"], name)
-        for org in (None, "Acme Corp"):
-            pane = FakePane(caret=3, org="Acme Corp", four=True, continue_org=org)
-            self.assertEqual(pane.answer(), sag.ANSWERED, "its title may omit the organisation the first screen drew")
-            self.assertEqual(pane.keys, ["Enter", "Up", "Enter"])
-        pane = FakePane(caret=3, org="Acme Corp", four=True)
+        pane = FakePane(caret=3, four=True)
         real = pane.press
         pane.press = lambda key, real=real, p=pane: (real(key), (setattr(p, "stage", sag.COPY), setattr(p, "caret", 1))
                                                      if key == "Enter" and p.stage == sag.CONTINUE_AS else None)[0]
@@ -472,6 +471,19 @@ class Engine(unittest.TestCase):
         self.assertEqual(pane.answer(clock=lambda: next(clock), wait_s=3), sag.UNCONFIRMED,
                          "the copy question is not what that row opens")
         self.assertEqual(pane.keys, ["Enter"])
+
+    def test_a_screen_with_no_organisation_never_confirms_an_approval_that_names_one(self):
+        account = sag.Account(STARTED, EMAIL, "Acme Corp")
+        first = sag.parse(account_screen(org="Acme Corp", four=True, started=STARTED))
+        for screen in (continue_screen(), copy_screen()):
+            d = sag.parse(screen)
+            self.assertFalse(sag.matches(d, account) or sag.same_account(d, first))
+        self.assertTrue(sag.matches(sag.parse(continue_screen(org="Acme Corp")), account))
+        # Even were the "don't ask again" row chosen, a screen naming no organisation ends the flow there.
+        pane = FakePane(caret=3, org="Acme Corp", four=True, continue_org=None)
+        with mock.patch.object(sag, "picks_dont_ask", sag.draws_dont_ask):
+            self.assertEqual(pane.answer(), sag.MISMATCH)
+        self.assertEqual((pane.keys, pane.stage), (["Enter"], sag.CONTINUE_AS), "its Continue is never pressed")
 
     def test_a_lone_continue_as_screen_never_gets_a_key(self):
         for org, caret in ((None, 1), ("Acme Corp", 1), (None, 0)):
@@ -482,7 +494,8 @@ class Engine(unittest.TestCase):
     def test_the_approved_pair_and_organisation_is_answered_through_both_screens(self):
         pane = FakePane(org="Acme Corp", four=True)
         self.assertEqual(pane.answer(), sag.ANSWERED)
-        self.assertEqual(pane.keys, ["Down", "Down", "Down", "Enter", "Up", "Enter"])
+        self.assertEqual(pane.keys, ["Down", "Down", "Enter", "Up", "Enter"])
+        self.assertIn("Copy this session to user@example\\.com \\(Acme Corp\\)", pane.preds[-1])
 
     def test_the_same_address_in_another_organisation_is_refused_on_the_first_screen(self):
         pane = FakePane(org="Acme Corp", four=True)
@@ -544,8 +557,8 @@ class Engine(unittest.TestCase):
 
     def test_a_start_account_that_changes_between_the_read_and_the_enter_is_withheld(self):
         for when in ("before the recapture", "at the send"):
-            pane = FakePane(caret=3, org="Acme Corp", four=True)
-            other = account_screen(caret=3, org="Acme Corp", four=True, started="someone@example.net")
+            pane = FakePane(caret=2, org="Acme Corp", four=True)
+            other = account_screen(caret=2, org="Acme Corp", four=True, started="someone@example.net")
             if when == "at the send":
                 pane.before_key = lambda p=pane, o=other: setattr(p, "text", lambda: o)
             else:
@@ -1097,11 +1110,13 @@ class EscapeNeverReachesIt(unittest.TestCase):
         self.assertIn('"by": "owner"', log)
 
     def test_the_cards_dont_ask_again_button_drives_the_real_fourth_row_end_to_end(self):
-        req = mock.Mock(subject={"account_email": EMAIL, "account_ref": "r", "account_start": STARTED,
-                                 "account_org": "Acme Corp", "account_paired": True})
-        for verb, keys in ((recovery.CONTINUE_ACCOUNT_ALWAYS, ["Down", "Down", "Down", "Enter", "Up", "Enter"]),
-                           (recovery.CONTINUE_ACCOUNT, ["Down", "Down", "Enter", "Up", "Enter"])):
-            pane = FakePane(org="Acme Corp", four=True)
+        copy, fourth = ["Down", "Down", "Enter", "Up", "Enter"], ["Down", "Down", "Down", "Enter", "Up", "Enter"]
+        for org, verb, keys in ((None, recovery.CONTINUE_ACCOUNT_ALWAYS, fourth), (None, recovery.CONTINUE_ACCOUNT, copy),
+                                ("Acme Corp", recovery.CONTINUE_ACCOUNT_ALWAYS, copy),
+                                ("Acme Corp", recovery.CONTINUE_ACCOUNT, copy)):
+            req = mock.Mock(subject={"account_email": EMAIL, "account_ref": "r", "account_start": STARTED,
+                                     "account_org": org or "", "account_paired": True})
+            pane = FakePane(org=org, four=True)
             t = self.target(pane.text(), answer=lambda a, d, p=pane: sag.answer(p.read, p.send, a, dont_ask=d,
                                                                                  sleep=lambda s: None))
             t.approve_pair = lambda a: True
@@ -1212,31 +1227,48 @@ class MonitorHook(unittest.TestCase):
         acted, _, card = self.step(prompt=screen)
         self.assertEqual((acted, card["why"], self.answers), (False, M.NEW_PAIR, []))
         self.assertEqual(self.pairs[-1], sag.Account(STARTED, EMAIL, "Acme Corp"), "the lookup is asked about this pair")
-        self.assertTrue(card["dont_ask"])
-        self.assertIn("picks that row on the screen and confirms it", M.account_card_copy(card)[1])
+        self.assertFalse(card["dont_ask"], "its row's screen may not name the organisation")
         title, body = M.account_card_copy(card)
         self.assertIn("this copies the session's history and the files it read to user@example.com (Acme Corp); "
                       "that organisation's admins may be able to read it", body)
         self.assertIn(f"you have not said a session may be copied from {STARTED} to user@example.com (Acme Corp)", body)
         self.info = {**self.info, "approved": True}
-        _, _, card = self.step(prompt=account_screen(started=STARTED), enabled=False)
+        _, _, card = self.step(prompt=account_screen(started=STARTED, four=True), enabled=False)
         self.assertNotIn("admins", M.account_card_copy(card)[1], "no organisation, no organisation sentence")
+        self.assertTrue(card["dont_ask"])
+        self.assertIn("picks that row on the screen and confirms it", M.account_card_copy(card)[1])
 
-    def test_an_approved_pair_on_the_four_row_screen_is_answered_through_its_fourth_row(self):
-        pane = FakePane(org="Acme Corp", four=True)
-        drive = lambda socket, session, account: sag.answer(pane.read, pane.send, account, sleep=lambda s: None)
-        acted, _, card = M.account_dialog_step({}, self.ws, "x", "/tmp/none.sock", "sutando-core", "", "claude",
-                                               "blocked-human", sag.KIND, pane.text(), True, lookup=self.lookup,
-                                               answer=drive)
-        self.assertEqual((acted, card["why"]), (True, sag.ANSWERED))
-        self.assertEqual(pane.keys, ["Down", "Down", "Down", "Enter", "Up", "Enter"])
+    def drive(self, pane, memo=None, seat="", dont_ask=None):
+        """One monitor step whose keys go to `pane`."""
+        answer = lambda socket, session, account: sag.answer(pane.read, pane.send, account, dont_ask=dont_ask,
+                                                             sleep=lambda s: None)
+        return M.account_dialog_step(memo or {}, self.ws, "x", "/tmp/none.sock",
+                                     "sutando-worker-a" if seat else "sutando-core", seat, "claude", "blocked-human",
+                                     sag.KIND, pane.text(), True, lookup=self.lookup, answer=answer)
+
+    def test_an_approved_pair_on_the_four_row_screen_is_answered_on_the_core_and_on_a_worker(self):
+        copy, fourth = ["Down", "Down", "Enter", "Up", "Enter"], ["Down", "Down", "Down", "Enter", "Up", "Enter"]
+        for seat in ("", "worker w (1)"):
+            for org, keys in (("Acme Corp", copy), (None, fourth)):
+                pane = FakePane(org=org, four=True)
+                acted, _, card = self.drive(pane, seat=seat)
+                self.assertEqual((acted, card["why"], pane.keys), (True, sag.ANSWERED, keys), (seat, org))
+            self.assertEqual(self.lookups[-1], "sutando-worker-a" if seat else "", "the seat's own sign-in is looked up")
+
+    def test_a_second_screen_naming_no_organisation_goes_back_to_the_owner_as_a_card(self):
+        pane = FakePane(org="Acme Corp", four=True, copy_org=None)
+        acted, memo, card = self.drive(pane, seat="worker w (1)")
+        self.assertEqual((acted, card["why"], pane.keys), (False, sag.MISMATCH, ["Down", "Down", "Enter"]))
+        acted, _, card = self.drive(pane, memo, seat="worker w (1)")
+        self.assertEqual((acted, card["why"], len(pane.keys)), (False, M.LONE_SECOND, 3), "a card, and no further key")
 
     def test_the_card_text_says_what_its_button_does_where_the_row_is_not_drawn(self):
         self.info = {**self.info, "approved": False}
         _, _, card = self.step(prompt=account_screen(started=STARTED))
         self.assertFalse(card["dont_ask"])
         body = M.account_card_copy(card)[1]
-        self.assertIn("copies the session and continues, because this screen does not draw that row", body)
+        self.assertIn("copies the session and continues, and I remember the pair: Claude Code may still ask, and I "
+                      "answer it for you. This covers every session on this computer, the core and its workers", body)
         self.assertNotIn("Always for these two accounts", body)
 
     def test_a_lone_second_screen_always_goes_to_the_owner_with_no_key(self):
@@ -1396,7 +1428,7 @@ class MonitorTick(unittest.TestCase):
         self.assertEqual([a.label for a in card.actions[:3]],
                          ["Continue, and don't ask again", "Continue this once", "Leave it"])
         self.assertFalse(card.subject["account_dont_ask"], "a three-row screen draws no such row")
-        self.assertIn("this screen does not draw that row", card.message)
+        self.assertIn("Claude Code may still ask, and I answer it for you", card.message)
         ref = card.subject["account_ref"]
         self.assertTrue(ref.startswith("folder:"), "no move on record: keyed on the folder's last change")
         self.assertEqual((card.subject["account_email"], card.guard), (EMAIL, sag.card_guard("sutando-core", ref)))

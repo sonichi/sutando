@@ -57,8 +57,8 @@ _STARTED_AS = re.compile(r"^Started as\s+(\S.*)$")
 _EMAIL = re.compile(r"[^\s@]{1,64}@[^\s@]{1,190}")
 COPY_ROWS = ("Continue", "Go Back")
 CONTINUE = "Continue"
-# The first screen's optional fourth row skips this question for good. It is chosen when drawn, and only
-# for an account pair the owner approved (the caller's check); the screen it opens is answered the same way.
+# The first screen's optional fourth row skips this question for good. It is chosen only for a pair the
+# owner approved (the caller's check) that names no organisation (`picks_dont_ask`).
 CHOOSE_DONT_ASK_AGAIN = True
 
 ANSWERED, NOT_SHOWN, MISMATCH = "answered", "not-shown", "other-account"
@@ -122,18 +122,14 @@ def org_of(d: "Dialog") -> Optional[str]:
 
 
 def matches(d: "Dialog", account: Account) -> bool:
-    """The screen names exactly `account`: its address (without case), its organisation (exactly; the
-    "Continue this session as" title may draw none), and on the first screen its start account (exactly)."""
-    org = org_of(d)
-    return (same_email(d.email, account.email) and (org == account.org or (d.stage == CONTINUE_AS and org == ""))
+    """The screen names exactly `account`: its address (without case), its organisation (exactly: a screen
+    that draws none never matches an account that has one), and on the first screen its start account."""
+    return (same_email(d.email, account.email) and org_of(d) == account.org
             and (d.stage != ACCOUNT or d.started == account.start))
 
 
 def same_account(d: "Dialog", first: "Dialog") -> bool:
-    """`d` names the account the first screen did, as drawn; the "Continue this session as" title may omit
-    the organisation."""
-    if d.stage == CONTINUE_AS:
-        return same_email(d.email, first.email) and org_of(d) in ("", org_of(first))
+    """`d` names the account the first screen did, exactly as drawn, organisation included."""
     return d.shown == first.shown
 
 
@@ -218,13 +214,19 @@ def draws_dont_ask(d: Dialog) -> bool:
     return bool(d.started) and dont_ask_label(d.started, d.shown) in d.rows
 
 
+def picks_dont_ask(d: Dialog) -> bool:
+    """Whether an answer may choose the "don't ask again" row: drawn, and the account has no organisation.
+    The screen it opens may not name one, where the copy screen does, so there it could not be confirmed."""
+    return draws_dont_ask(d) and org_of(d) == ""
+
+
 def target_label(d: Dialog, dont_ask: Optional[bool] = None) -> str:
     """The row the answer chooses: a second screen's Continue; on ACCOUNT the copy row, or "don't ask
-    again" when the screen draws it and `dont_ask` (default CHOOSE_DONT_ASK_AGAIN) is on."""
+    again" when `picks_dont_ask` and `dont_ask` (default CHOOSE_DONT_ASK_AGAIN) is on."""
     if d.stage in SECOND:
         return CONTINUE
     want = CHOOSE_DONT_ASK_AGAIN if dont_ask is None else dont_ask
-    return dont_ask_label(d.started, d.shown) if want and draws_dont_ask(d) else copy_label(d.shown)
+    return dont_ask_label(d.started, d.shown) if want and picks_dont_ask(d) else copy_label(d.shown)
 
 
 def ends_dialog(d: Dialog, t: int) -> bool:
@@ -326,7 +328,7 @@ def answer(read: Callable[[], Optional[Capture]], send: Callable[[Pane, str, str
            clock: Callable[[], float] = time.monotonic, settle_s: float = SETTLE_S, wait_s: float = WAIT_S) -> str:
     """Continue the session on `account`, through both screens: every screen read must name exactly that
     account and organisation (`matches`) and the same one as drawn as the first. The first screen's "don't
-    ask again" row is chosen when drawn unless `dont_ask` is False (then the copy row, this once). `read()`
+    ask again" row is chosen as `picks_dont_ask` says unless `dont_ask` is False (the copy row). `read()`
     is (text, Pane) from one capture; `send(pane, predicate, key, answer)` sends `key` to that pane only
     while the tmux server finds `predicate` true ("sent", "not-sent", "unknown"). ANSWERED only once the
     second screen was answered and a readable capture of the same pane incarnation then shows neither

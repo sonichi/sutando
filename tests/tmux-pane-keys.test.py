@@ -305,11 +305,11 @@ class AccountScreenOnRealTmux(unittest.TestCase):
         sag, pane, d = self.identified("copy")
         self.assertIsNotNone(d, self.capture("copy"))
         self.assertEqual((len(d.rows), d.caret, sag.target(d), sag.target(d, False), d.shown),
-                         (4, 2, 3, 2, "b.c@example.com (Example Org)"))
+                         (4, 2, 2, 2, "b.c@example.com (Example Org)"))
         bound = sag.enter_fence(pane, d, 2)
         _, other, d_exit = self.identified("exit")
         self.assertEqual((d_exit.caret, sag.moves(d_exit), sag.moves(d_exit, False)),
-                         (0, ["Down", "Down", "Down"], ["Down", "Down"]))
+                         (0, ["Down", "Down"], ["Down", "Down"]))
         # The Enter bound to the copy row, sent to a pane whose selection is still on Exit, is withheld.
         moved = sag.enter_fence(other, d, 2)
         r = subprocess.run(tmux_pane_keys.fence_keys_argv(self.sock, other.pane_id, moved, "Enter",
@@ -335,7 +335,7 @@ class AccountScreenOnRealTmux(unittest.TestCase):
         self.start(self.four_rows(3), "fourth")
         self.start([r.replace("Continue, and", "Continue and") for r in self.four_rows(3)], "reworded")
         sag, pane, d = self.identified("fourth")
-        self.assertEqual((d.caret, sag.target(d)), (3, 3))
+        self.assertEqual((d.caret, sag.draws_dont_ask(d)), (3, True))
         fence = sag.enter_fence(pane, d, 3)
         self.assertIsNotNone(fence)
         _, other, _ = self.identified("reworded")

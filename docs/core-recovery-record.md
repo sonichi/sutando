@@ -115,7 +115,7 @@ the recovery actions for its state, picked by `recovery_actions.card_controls`:
 | Limit menu (`/rate-limit-options`) | every choice the menu shows, in its own words, but a purchase or a model switch (keystrokes), Refresh options; the core also gets Restart core |
 | Paused by the relaunch hold | Retry now, Switch to <model>, Switch runtime, Refresh options |
 | Other blocked prompt (core) | Refresh options, Restart core |
-| "This session belongs to another account" (core or worker seat) | Continue, and don't ask again (the same verified answer the monitor gives, for exactly the account and organisation the card names, `delivery.session_account_gate`, choosing the screen's "don't ask again" row where it is drawn, and the owner's consent for that pair kept), Continue this once (the copy row), Leave it (nothing pressed); never Escape, which exits the CLI on that screen |
+| "This session belongs to another account" (core or worker seat) | Continue, and don't ask again (the same verified answer the monitor gives, for exactly the account and organisation the card names, `delivery.session_account_gate`, choosing the screen's "don't ask again" row where it is drawn and the account has no organisation, else the copy row, whose screen names the organisation; the owner's consent for that pair is kept for every session on this computer), Continue this once (the copy row), Leave it (nothing pressed); never Escape, which exits the CLI on that screen |
 | Crash loop (`core_crash_loop`) | the core: Restart core; a stopped service: none (only an app restart clears it) |
 
 No card offers a purchase or an account change: a step-up id (`buy_credits`, `add_account`,

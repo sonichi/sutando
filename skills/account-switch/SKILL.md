@@ -34,9 +34,11 @@ session>] --start <a> --dest <b> --org <org>` when that session's Claude Code as
 another account". It copies the session only when the account is the one this skill last moved the folder
 to, within 7 days, the folder still holds it, and the owner has approved that exact pair (start account,
 destination address, destination organisation as the screen draws it). A switch the owner confirms on this
-card approves the pair it will draw (the account the folder was on, then the new one); an automatic switch
-approves nothing. Otherwise the owner gets one card: "Continue, and don't ask again" (chooses the screen's
-row of that name where it is drawn, and keeps the pair, `--approve`), "Continue this once" or "Leave it".
+card approves the pair it will draw (the account the folder was on, then the new one), for the core and every
+worker that signs in from that folder; an automatic switch approves nothing. Otherwise the owner gets one card:
+"Continue, and don't ask again" (keeps the pair, `--approve`, and copies the session; the screen's own row of that
+name is chosen only when the account has no organisation, because the screen after it may not name one),
+"Continue this once" or "Leave it".
 Never run it yourself.
 
 Never start a sign-in yourself, and never ask for, accept or repeat a sign-in code, link code,

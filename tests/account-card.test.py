@@ -1730,6 +1730,19 @@ class SelfRunClaude(SelfRunBase):
                                        ("bob@work.io", "carol@example.net", "Acme", False)):
             self.assertEqual(moves.approved(self.ws, start, dest, org), want, (start, dest, org))
 
+    def test_a_tapped_switchs_approval_covers_a_worker_on_the_cores_folder_and_no_other_folder(self):
+        import core_limit_hold as clh
+        self.both_saved()
+        self.tap("Use alice@example.com · Acme", event="$card2")
+        clh.record_launch_account(self.ws, "k", seat="sutando-worker-a", config_dir=str(self.cdir))
+        clh.record_launch_account(self.ws, "k", seat="sutando-worker-b", config_dir=str(self.ws / "own-folder"))
+        pair = ["--start", "bob@work.io", "--dest", "alice@example.com", "--org", "Acme"]
+        core = self.session_account(*pair)
+        self.assertEqual((core["status"], core["approved"]), ("expected", True))
+        self.assertEqual(self.session_account("--seat", "sutando-worker-a", *pair), core, "one approval, one switch")
+        self.assertEqual(self.session_account("--seat", "sutando-worker-b", *pair)["status"], "none",
+                         "a worker with a folder of its own was not moved, so its screen goes to the owner")
+
     def test_a_record_that_cannot_be_written_never_fails_the_switch(self):
         self.both_saved()
         (self.ws / "state" / "claude-signin-moves.json").mkdir(parents=True)  # unwritable as a file

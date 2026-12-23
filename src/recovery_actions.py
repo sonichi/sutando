@@ -420,8 +420,8 @@ NOT_REMEMBERED = " This pair could not be remembered, so the next session that a
 
 def _continue_account(req, target: Target, now: float, always: bool = False):
     """The card's continue buttons: the same verified answer the monitor gives, for exactly the pair and
-    organisation the card names. With `always` the screen's "don't ask again" row is chosen where it is
-    drawn, and the owner's consent for that pair is kept first; without it the session is copied this once."""
+    organisation the card names. With `always` the screen's "don't ask again" row is chosen where the gate
+    allows it, and the owner's consent for that pair is kept first; without it the session is copied this once."""
     subject = (req.subject or {}) if req is not None else {}
     email = str(subject.get("account_email") or "")
     if not email or not subject.get("account_paired") or target.answer_account is None:
