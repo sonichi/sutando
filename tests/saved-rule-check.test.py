@@ -5,6 +5,7 @@ Every case writes the rule the way a save would, then asks the checker. The verd
 about the file's content and place, never about what an agent said it did.
 """
 import contextlib
+import json
 import importlib.util
 import io
 import os
@@ -39,12 +40,27 @@ class SavedRuleCheck(unittest.TestCase):
         (root / "home").mkdir()
         self.ws = root / "ws"
         self.home = root / "claude-home"
+        self.work = root / "working-folder"
         self.other = root / "other-working-folder"
-        for folder in (self.ws, self.home, self.other):
+        for folder in (self.ws, self.home, self.work, self.other):
             folder.mkdir()
-        self.mem = self.home / "projects" / claude_project_slug(REPO) / "memory"
+        self.mem = self.home / "projects" / claude_project_slug(self.work) / "memory"
         self.mem.mkdir(parents=True)
         self.index = self.mem / "MEMORY.md"
+        self.settings = self.work / ".claude" / "settings.json"
+        self.settings.parent.mkdir()
+        self.register()
+        self.trust(self.work)
+
+    def register(self, matcher="", path=None, **keys):
+        """Write a settings file holding the personal-instructions hook under ``matcher`` (None: no hook)."""
+        hook = {"matcher": matcher, "hooks": [{"type": "command", "command": f'bash "{src.HINT_SCRIPT}"'}]}
+        body = dict({"hooks": {"SessionStart": [] if matcher is None else [hook]}}, **keys)
+        (path or self.settings).write_text(json.dumps(body))
+
+    def trust(self, *folders):
+        record = {"projects": {str(f): {"hasTrustDialogAccepted": True} for f in folders}}
+        (self.home / ".claude.json").write_text(json.dumps(record))
 
     def tearDown(self):
         self._tmp.cleanup()
@@ -55,6 +71,7 @@ class SavedRuleCheck(unittest.TestCase):
         for name in ("SUTANDO_MEMORY_DIR", "SUTANDO_PRIVATE_DIR", "SUTANDO_CORE_SESSION", "CLAUDE_HOME",
                      "SUTANDO_CLAUDE_WORKING_DIR"):
             env.pop(name, None)
+        env.update(SUTANDO_CLAUDE_WORKING_DIR=str(self.work), SUTANDO_MEMORY_DIR=str(self.mem))
         if core:
             env["SUTANDO_CORE_SESSION"] = "1"
         env.update(extra)
@@ -226,6 +243,79 @@ class SavedRuleCheck(unittest.TestCase):
         personal.write_text(f"{RULE}\n\n{MARKER}\n\n" + "x" * 20_000 + "\n")
         self.assert_verdict(self.run_check(personal), 0, "loaded-every-session", "loaded every session")
         self.assertEqual(src.hook_characters("a\U0001F600"), 3)
+
+    # ── the script running is not the CLI loading it: the active registration decides ──
+    def test_a_missing_disabled_or_narrower_hook_is_load_unverified(self):
+        personal = self.ws / "PERSONAL_CLAUDE.md"
+        personal.write_text(f"{RULE}\n")
+        local = self.work / ".claude" / "settings.local.json"
+        user = self.home / "settings.json"
+        with mock.patch.dict(os.environ, self.env(), clear=True):
+            self.assertIn(RULE, src.injected_personal_text(), "the script itself must succeed in every case below")
+
+        def unverified(reason_part):
+            got = self.run_check(personal)
+            self.assert_verdict(got, 0, "load-unverified",
+                                f"say: saved to {personal} and read back; that every session loads it is not verified")
+            self.assertIn(reason_part, got[3])
+
+        self.assert_verdict(self.run_check(personal), 0, "loaded-every-session", "loaded every session")
+
+        self.register(matcher=None)
+        unverified("hook is not registered")
+        self.settings.unlink()
+        unverified("hook is not registered")
+
+        self.register(matcher="compact")
+        unverified("registered only for compact")
+
+        self.register(disableAllHooks=True)
+        unverified(f"hooks are turned off (disableAllHooks) in {self.settings}")
+        self.register()
+        user.write_text(json.dumps({"disableAllHooks": True}))
+        unverified(f"hooks are turned off (disableAllHooks) in {user}")
+        local.write_text(json.dumps({"disableAllHooks": False}))
+        self.assert_verdict(self.run_check(personal), 0, "loaded-every-session", "loaded every session")
+        local.write_text("{not json")
+        unverified("cannot be read")
+        local.unlink()
+        user.unlink()
+
+        self.register(matcher="*")
+        self.assert_verdict(self.run_check(personal), 0, "loaded-every-session", "loaded every session")
+        self.settings.unlink()
+        self.register(path=user)
+        self.assert_verdict(self.run_check(personal), 0, "loaded-every-session", "loaded every session")
+
+        self.trust(self.other)
+        unverified("is not recorded as a trusted folder")
+        (self.home / ".claude.json").unlink()
+        unverified("is not recorded as a trusted folder")
+
+    def test_auto_memory_that_is_off_is_load_unverified_and_a_named_folder_is_followed(self):
+        self.index.write_text(f"- {RULE}\n")
+        self.assert_verdict(self.run_check(self.index), 0, "loaded-every-session", "loaded every session")
+
+        got = self.run_check(self.index, CLAUDE_CODE_DISABLE_AUTO_MEMORY="1")
+        self.assert_verdict(got, 0, "load-unverified", "is not verified")
+        self.assertIn("auto memory is turned off (CLAUDE_CODE_DISABLE_AUTO_MEMORY=1)", got[3])
+
+        self.register(autoMemoryEnabled=False)
+        got = self.run_check(self.index)
+        self.assert_verdict(got, 0, "load-unverified", "is not verified")
+        self.assertIn(f"auto memory is turned off (autoMemoryEnabled) in {self.settings}", got[3])
+
+        # A named memory folder is the one the CLI loads; the default one is then the engine's alone.
+        named = self.root / "named-memory"
+        named.mkdir()
+        (named / "MEMORY.md").write_text(f"- {RULE}\n")
+        self.register(autoMemoryDirectory=str(named))
+        got = self.run_check(named / "MEMORY.md")
+        self.assert_verdict(got, 0, "loaded-every-session", "loaded every session")
+        self.assertIn("note: the engine reads a different folder", got[3])
+        got = self.run_check(self.index)
+        self.assert_verdict(got, 1, "not-saved", "say: not saved")
+        self.assertIn(f"the CLI loads memory from {named}", got[3])
 
     def test_a_personal_copy_that_sessions_are_not_given_is_on_demand(self):
         host = self.ws / "hosts" / _host_label()

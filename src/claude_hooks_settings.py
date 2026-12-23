@@ -239,6 +239,66 @@ def adopt_matcher(settings: dict, event: str, command: str, old: str, new: str) 
     return moved
 
 
+def effective_setting(settings_paths: Iterable[Path], key: str):
+    """``key`` from the first of ``settings_paths`` (highest precedence first) that sets it.
+
+    Returns (value, path), or (None, None) when no file sets it. Raises ValueError for a file
+    that exists and cannot be read as a settings object: its content is then unknown.
+    """
+    for path in settings_paths:
+        if not Path(path).is_file():
+            continue
+        try:
+            data = json.loads(Path(path).read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ValueError(f"{path} cannot be read ({exc.__class__.__name__})") from exc
+        if not isinstance(data, dict):
+            raise ValueError(f"{path}: top level is not an object")
+        if key in data:
+            return data[key], Path(path)
+    return None, None
+
+
+_ALL_SOURCES = ("", "*")
+
+
+def active_hook(settings_paths: Iterable[Path], event: str, script: Path) -> tuple[bool, str]:
+    """Is ``script`` registered for every occurrence of ``event`` and are hooks on? (yes/no, why).
+
+    ``settings_paths`` are the files the CLI reads for the session, highest precedence first.
+    Managed settings and a launch-time ``--settings`` value are not visible from here.
+    """
+    paths = [Path(p) for p in settings_paths]
+    try:
+        off, where = effective_setting(paths, "disableAllHooks")
+    except ValueError as exc:
+        return False, str(exc)
+    if off is True:
+        return False, f"hooks are turned off (disableAllHooks) in {where}"
+    narrower = []
+    for path in paths:
+        if not path.is_file():
+            continue
+        hooks = load(path).get("hooks")
+        entries = hooks.get(event) if isinstance(hooks, dict) else None
+        for entry in entries if isinstance(entries, list) else []:
+            if not isinstance(entry, dict):
+                continue
+            for hook in entry.get("hooks", []) or []:
+                target = script_path_of(str(hook.get("command", ""))) if isinstance(hook, dict) else None
+                if not target or not _judgeable(target) or not _exists(target, path.resolve().parent.parent):
+                    continue
+                found = Path(target) if Path(target).is_absolute() else path.resolve().parent.parent / target
+                if found.resolve() != Path(script).resolve():
+                    continue
+                if entry.get("matcher", "") in _ALL_SOURCES:
+                    return True, f"registered for every {event} in {path}"
+                narrower.append(str(entry.get("matcher")))
+    if narrower:
+        return False, f"the {event} hook is registered only for {', '.join(narrower)}"
+    return False, f"the {event} hook is not registered in the settings the CLI reads"
+
+
 def install(
     settings_path: Path,
     *,

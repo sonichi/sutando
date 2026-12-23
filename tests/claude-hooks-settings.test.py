@@ -307,6 +307,40 @@ with tempfile.TemporaryDirectory() as tmp:
     check(status == "installed" and len(json.loads(path.read_text())["hooks"]["SessionStart"]) == 2,
           "without replaces_matcher another matcher's entry is still not ours", status)
 
+    # Is a hook active in the settings the CLI reads: registered for every occurrence, hooks on.
+    act = tmp / "active" / ".claude"
+    act.mkdir(parents=True)
+    script = new_tree / "src" / "watcher-rearm-session-hint.sh"
+    proj, local, missing = act / "settings.json", act / "settings.local.json", act / "absent.json"
+    proj.write_text(json.dumps({"hooks": {"SessionStart": [
+        "not-a-dict", entry("echo not-sutando", matcher=""), entry(old_cmd, matcher=""), entry(new_cmd, matcher="")]}}))
+    yes, why = chs.active_hook([missing, local, proj], "SessionStart", script)
+    check(yes and str(proj) in why, "a hook under the empty matcher is active; another tree's copy is not it", why)
+    proj.write_text(json.dumps({"hooks": {"SessionStart": [entry(new_cmd, matcher="compact|resume")]}}))
+    yes, why = chs.active_hook([local, proj], "SessionStart", script)
+    check(not yes and "registered only for compact|resume" in why, "a narrower matcher is not every occurrence", why)
+    proj.write_text(json.dumps({"hooks": {"SessionStart": {"not": "a list"}}}))
+    yes, why = chs.active_hook([local, proj], "SessionStart", script)
+    check(not yes and "not registered" in why, "a malformed event value reads as not registered", why)
+    proj.write_text(json.dumps({"hooks": []}))
+    check(not chs.active_hook([proj], "SessionStart", script)[0], "a malformed hooks value reads as not registered")
+    rel_root = tmp / "active"
+    (rel_root / "src").mkdir()
+    (rel_root / "src" / "x.sh").write_text("#!/bin/bash\n")
+    proj.write_text(json.dumps({"hooks": {"SessionStart": [entry('bash "src/x.sh"', matcher="*")]}}))
+    check(chs.active_hook([proj], "SessionStart", rel_root / "src" / "x.sh")[0],
+          "a relative hook path is read against the settings file's project")
+    proj.write_text(json.dumps({"hooks": {"SessionStart": [entry(new_cmd, matcher="")]}, "disableAllHooks": True}))
+    local.write_text(json.dumps({"disableAllHooks": False}))
+    check(chs.active_hook([local, proj], "SessionStart", script)[0], "the higher-precedence file decides disableAllHooks")
+    local.write_text(json.dumps({}))
+    yes, why = chs.active_hook([local, proj], "SessionStart", script)
+    check(not yes and "disableAllHooks" in why and str(proj) in why, "hooks turned off are not active", why)
+    local.write_text("[]")
+    yes, why = chs.active_hook([local, proj], "SessionStart", script)
+    check(not yes and "not an object" in why, "a settings file that is not an object is unknown, not active", why)
+    check(chs.effective_setting([missing], "x") == (None, None), "a key no file sets is (None, None)")
+
     # A copy under another matcher is not ours: re-pointing it would drop or change a trigger.
     def run_rows(rows, requested):
         path = tmp / f"matcher-{len(list(tmp.glob('matcher-*')))}" / ".claude" / "settings.json"

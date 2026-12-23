@@ -13,6 +13,10 @@ It prints one verdict line, then the sentence to say:
                            instructions as the session-start hook injects them (and only
                            while that text is within what Claude Code delivers of a hook's
                            output), or the part of the memory index the CLI loads
+    load-unverified        the text was read back from the right place, but the settings the
+                           CLI reads do not establish that sessions load it: the hook is
+                           not registered for every start, hooks or auto memory are off, or
+                           the working folder is not recorded as trusted
     read-on-demand         the text is in the file, and nothing puts it in context unless
                            a session opens the file; a memory file is this even when a
                            loaded index line points to it
@@ -22,11 +26,14 @@ It prints one verdict line, then the sentence to say:
 Nothing is measured twice. What is injected is whatever `src/personal-claude-compact-hint.sh`
 prints in this environment; what the CLI loads of the index is health-check.py's
 `_index_effective_text` + `_index_loaded_prefix`. The CLI's memory folder is
+`autoMemoryDirectory` when the settings name one, else
 `<claude home>/projects/<slug of the core's working folder>/memory`, that folder being what
 `scripts/core-working-dir.sh` resolves (`--cwd` names another); the engine's is
-`util_paths.memory_dir()`.
+`util_paths.memory_dir()`. The settings read are the working folder's
+`.claude/settings.local.json` and `.claude/settings.json`, then `<claude home>/settings.json`;
+managed settings and a launch-time `--settings` value cannot be seen from here.
 
-exit 0 loaded-every-session or read-on-demand, 1 not-saved, 2 cannot answer
+exit 0 loaded-every-session, load-unverified or read-on-demand, 1 not-saved, 2 cannot answer
 """
 
 from __future__ import annotations
@@ -43,6 +50,7 @@ from typing import Optional
 REPO = Path(__file__).resolve().parent.parent  # lint-workspace-resolution: allow-repo-root
 sys.path.insert(0, str(REPO / "src"))
 
+from claude_hooks_settings import active_hook, effective_setting  # noqa: E402
 from util_paths import claude_home_path, claude_project_slug, memory_dir, personal_path  # noqa: E402
 from workspace_default import resolve_workspace  # noqa: E402
 
@@ -88,10 +96,56 @@ def core_working_dir() -> Optional[Path]:
                              stdin=subprocess.DEVNULL, timeout=30)
     except (OSError, subprocess.SubprocessError):
         return None
-    return Path(run.stdout) if run.returncode == 0 and run.stdout.strip() else None
+    folder = run.stdout.rstrip("\n")
+    return Path(folder) if run.returncode == 0 and folder else None
+
+
+def cli_settings(cwd: Path) -> list[Path]:
+    """The settings files the CLI reads for a session in ``cwd``, highest precedence first."""
+    return [cwd / ".claude" / "settings.local.json", cwd / ".claude" / "settings.json",
+            claude_home_path("settings.json")]
+
+
+def folder_trusted(cwd: Path) -> bool:
+    """True when the CLI's own record marks ``cwd`` as trusted; hooks are held back until then."""
+    try:
+        record = json.loads(claude_home_path(".claude.json").read_text(encoding="utf-8"))
+        entry = record["projects"][str(cwd)]
+        return entry.get("hasTrustDialogAccepted") is True
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return False
+
+
+def hook_load_gap(cwd: Path) -> str:
+    """Why the session-start hook's injection is not established for ``cwd`` ('' when it is)."""
+    active, why = active_hook(cli_settings(cwd), "SessionStart", HINT_SCRIPT)
+    if not active:
+        return why
+    if not folder_trusted(cwd):
+        return f"{cwd} is not recorded as a trusted folder, and hooks wait for that"
+    return ""
+
+
+def memory_load_gap(cwd: Path) -> str:
+    """Why auto memory's load is not established for ``cwd`` ('' when it is)."""
+    if os.environ.get("CLAUDE_CODE_DISABLE_AUTO_MEMORY") == "1":
+        return "auto memory is turned off (CLAUDE_CODE_DISABLE_AUTO_MEMORY=1)"
+    try:
+        enabled, where = effective_setting(cli_settings(cwd), "autoMemoryEnabled")
+    except ValueError as exc:
+        return str(exc)
+    if enabled is False:
+        return f"auto memory is turned off (autoMemoryEnabled) in {where}"
+    return ""
 
 
 def cli_memory_dir(cwd: Path) -> Path:
+    try:
+        named, _ = effective_setting(cli_settings(cwd), "autoMemoryDirectory")
+    except ValueError:
+        named = None
+    if isinstance(named, str) and named.strip():
+        return Path(os.path.expanduser(named))
     return claude_home_path("projects", claude_project_slug(cwd), "memory")
 
 
@@ -124,6 +178,10 @@ def check(file: Path, text: str, cwd: Optional[Path]) -> tuple[str, str]:
     if is_handoff_file(file):
         return "not-saved", "a handoff note lasts one handoff; save the rule to memory or the personal instructions"
 
+    cwd = cwd or core_working_dir()
+    if cwd is None:
+        return "cannot-answer", "the core's working folder could not be resolved"
+
     if file.name == PERSONAL_FILE:
         resolved = personal_path(PERSONAL_FILE)
         if resolved.resolve() != file.resolve():
@@ -135,15 +193,15 @@ def check(file: Path, text: str, cwd: Optional[Path]) -> tuple[str, str]:
                                       f"{HOOK_CONTEXT_CAP} of a hook's text (over that, a file path and a short "
                                       "preview): move the marker up or shorten the part above it")
         if text in injected:
+            gap = hook_load_gap(cwd)
+            if gap:
+                return "load-unverified", gap
             return "loaded-every-session", ("injected whenever a session starts: startup, resume, clear, "
                                             "compact and fork")
         if os.environ.get("SUTANDO_CORE_SESSION") != "1":
             return "read-on-demand", "this is not a core session, so nothing injects the file here"
         return "read-on-demand", "it is below the always-loaded part of the file"
 
-    cwd = cwd or core_working_dir()
-    if cwd is None:
-        return "cannot-answer", "the core's working folder could not be resolved"
     cli_dir, engine_dir = cli_memory_dir(cwd), memory_dir()
     in_cli = _inside(file, cli_dir)
     if not (in_cli or _inside(file, engine_dir)):
@@ -163,6 +221,9 @@ def check(file: Path, text: str, cwd: Optional[Path]) -> tuple[str, str]:
     loaded = hc._index_loaded_prefix(hc._index_effective_text(index))[0]
     if file.resolve() == (cli_dir / INDEX_FILE).resolve():
         if text in loaded:
+            gap = memory_load_gap(cwd)
+            if gap:
+                return "load-unverified", gap + note
             return "loaded-every-session", "stated in the part of the memory index the CLI loads" + note
         return "read-on-demand", "it is past the part of the memory index the CLI loads" + note
     if any(_points_to(line, file) for line in loaded.splitlines()):
@@ -174,6 +235,8 @@ def check(file: Path, text: str, cwd: Optional[Path]) -> tuple[str, str]:
 def sentence(verdict: str, file: Path, reason: str) -> str:
     if verdict == "loaded-every-session":
         return f"saved to {file}, and it is loaded every session"
+    if verdict == "load-unverified":
+        return f"saved to {file} and read back; that every session loads it is not verified ({reason})"
     if verdict == "read-on-demand":
         return f"saved to {file}; it is read on demand"
     return f"not saved ({reason})"
@@ -191,7 +254,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     if verdict == "cannot-answer":
         return 2
     print(f"say: {sentence(verdict, file, reason)}")
-    return 0 if verdict in ("loaded-every-session", "read-on-demand") else 1
+    return 0 if verdict in ("loaded-every-session", "load-unverified", "read-on-demand") else 1
 
 
 if __name__ == "__main__":
