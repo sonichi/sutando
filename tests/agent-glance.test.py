@@ -356,6 +356,36 @@ class Questions(unittest.TestCase):
         gs.apply(rec, {"hook_event_name": "PostToolBatch", "tool_calls": [{"tool_use_id": "t1"}]}, 4)
         self.assertEqual([q["id"] for q in rec["questions"]], [two["id"]])
 
+    def test_a_subagent_cannot_confirm_a_main_answer_with_the_same_call_id(self):
+        for event in ({"hook_event_name": "PostToolUse", "tool_use_id": "t1"},
+                      {"hook_event_name": "PostToolBatch", "tool_calls": [{"tool_use_id": "t1"}]}):
+            with self.subTest(event=event):
+                rec, q = asked()
+                gs.answer(rec, q["id"], [["allow"]], 3)
+                gs.take(rec, q["id"])
+                asked(rec=rec, call="t1", agent_id="sub")
+                gs.apply(rec, {**event, "agent_id": "sub"}, 4)
+                self.assertEqual(rec["answer"]["state"], "sent")
+                self.assertEqual(rec["questions"], [q])
+                self.assertEqual([c["agent"] for c in rec["calls"]], [None])
+                gs.apply(rec, event, 5)
+                self.assertEqual(rec["answer"]["state"], "applied")
+
+    def test_identical_calls_need_an_unambiguous_match_to_confirm_an_answer(self):
+        for request_id in (None, "t2", "absent"):
+            with self.subTest(request_id=request_id):
+                rec = record()
+                for call in ("t1", "t2"):
+                    gs.apply(rec, pre(call=call), 2)
+                req = request() if request_id is None else request(tool_use_id=request_id)
+                q = gs.ask(rec, req, 3, waiter=os.getpid())
+                gs.answer(rec, q["id"], [["allow"]], 4)
+                gs.take(rec, q["id"])
+                gs.apply(rec, {"hook_event_name": "PostToolUse", "tool_use_id": "t1"}, 5)
+                self.assertEqual(rec["answer"]["state"], "sent")
+                gs.apply(rec, {"hook_event_name": "PostToolUse", "tool_use_id": "t2"}, 6)
+                self.assertEqual(rec["answer"]["state"], "applied" if request_id == "t2" else "sent")
+
 
 class DialogGone(unittest.TestCase):
     RUNNING = "● Bash(sleep 9)\n✶ Migrating… (4s · esc to interrupt)\n" + "─" * 30 + "\n❯ \n" + "─" * 30 + "\n  esc to interrupt"

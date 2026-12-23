@@ -219,9 +219,13 @@ def ask(rec: dict, payload: dict, now: float, *, waiter: Optional[int]) -> dict:
     why = "not_readable" if shown is None else _seen_whole(shown) or late
     if why in ("too_long", "hidden_characters", "not_readable"):
         shown = None  # part of a question is a guess at the rest
-    call = next((c for c in rec["calls"] if (c["agent"], c["tool"], c["sha"]) == (agent, tool, sha)
-                 and not any(q["call"] == c["id"] for q in rec["questions"])), None)
-    q = {"id": "q-" + secrets.token_hex(12), "asked": now, "agent": agent, "call": call["id"] if call else None,
+    # PermissionRequest can omit the call id. Concurrent identical commands then have no safe tie-breaker.
+    claimed = {q["call"] for q in rec["questions"] if q["agent"] == agent}
+    matches = [c["id"] for c in rec["calls"] if (c["agent"], c["tool"], c["sha"]) == (agent, tool, sha)
+               and isinstance(c["id"], str) and c["id"] and c["id"] not in claimed
+               and ("tool_use_id" not in payload or payload["tool_use_id"] == c["id"])]
+    call = matches[0] if len(matches) == 1 else None
+    q = {"id": "q-" + secrets.token_hex(12), "asked": now, "agent": agent, "call": call,
          "from": one_line(payload["agent_type"], 60)[0] if agent and payload.get("agent_type") else None,
          "shown": shown, "why_not": why, "waiter": None if why else waiter, "given": None}
     rec["questions"].append(q)
@@ -367,9 +371,9 @@ def apply(rec: dict, payload: dict, now: float) -> None:
         ended = {payload.get("tool_use_id")} if event == "PostToolUse" else {
             c.get("tool_use_id") for c in payload.get("tool_calls") or [] if isinstance(c, dict)}
         ended.discard(None)
-        _close(rec, lambda q: q["call"] in ended or (event == "PostToolBatch" and q["agent"] == agent), event, payload,
+        _close(rec, lambda q: q["agent"] == agent and (q["call"] in ended or event == "PostToolBatch"), event, payload,
                named=ended)
-        rec["calls"] = [c for c in rec["calls"] if c["id"] not in ended]
+        rec["calls"] = [c for c in rec["calls"] if c["agent"] != agent or c["id"] not in ended]
         if main:
             _working(rec)
     elif event == "SubagentStop":
