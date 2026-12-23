@@ -15,6 +15,8 @@ import re
 from typing import Callable, Optional
 from urllib.parse import urlsplit
 
+from shell_scenarios import printed_as, shell_scenarios
+
 CITE_HINT = "Put each flaky: line on its own line, with nothing after the scenario name"
 
 _KEY = re.compile(r"<!--\s*flaky-key\s+(\{.*?\})\s*-->")
@@ -605,13 +607,14 @@ def scenarios(text: str) -> list:
     """(title, 0-based line, kind) per scenario a test file defines, in file order: kind "def" for a
     Python test function or class, "call" for the quoted title of a test()/it()/describe() call
     (with .only/.skip/.each and its table) or a pytest parametrize id, "key" for a top-level key of
-    the object a defineSurface('name', {...}) call registers (a WebKit acceptance page). The one
-    discovery rule both the router (flaky-to-author.py) and the owner gate (flaky_gate.py) use."""
+    the object a defineSurface('name', {...}) call registers (a WebKit acceptance page), "shell" for a
+    check a shell suite reports by title (shell_scenarios.py). The one discovery rule both the router (flaky-to-author.py) and the owner gate (flaky_gate.py) use."""
     text = text or ""
     found = [(m.group(1), m.start(1), "def") for m in _PY_TEST.finditer(text)]
     found += [(name, pos, "key" if sure else "unsure-key") for name, pos, sure in _surface_keys(text)]
     found += [(m.group(2), m.start(), "call") for m in _TITLE_CALL.finditer(text)]
     found += [(m.group(2), m.start(), "call") for m in _PARAM_ID.finditer(text)]
+    found += [(title, pos, "shell") for title, pos in shell_scenarios(text)]
     for m in _PARAM_IDS.finditer(text):
         found += [(q.group(2), m.start(1) + q.start(), "call") for q in _STRING.finditer(m.group(1))]
     return [(t, text.count("\n", 0, pos), kind) for t, pos, kind in sorted(found, key=lambda f: f[1])]
@@ -620,6 +623,16 @@ def scenarios(text: str) -> list:
 def scenario_titles(text: str) -> list:
     """Every scenario title `scenarios()` finds, once each, first seen first."""
     return list(dict.fromkeys(t for t, _, _ in scenarios(text)))
+
+
+def written_name(text: str, name: str) -> str:
+    """The title the file gives the scenario called `name`: `name` itself when a scenario has it, else
+    the one shell check that prints it (`waits (6s)` is `waits (…s)`), else `name` unchanged."""
+    titles = scenario_titles(text)
+    if name in titles:
+        return name
+    prints = [t for t, _, kind in scenarios(text) if kind == "shell" and printed_as(t, name)]
+    return prints[0] if len(set(prints)) == 1 else name
 
 
 def canonical_run(url: str, repo: str) -> Optional[str]:
