@@ -97,7 +97,7 @@ class Terminals:
         self.addresses = {session.key[:2] for session, _ in self._sessions}
         self._known: "dict[str, tuple[TerminalSession, str]]" = {}  # by tmux name: (the running one, its id)
         self._seen: "dict[str, tuple[str, tuple[str, str]]]" = {}   # by id: (last screen, what it said)
-        self._shown: "frozenset[tuple]" = frozenset()               # the sessions of the last look that tmux answered
+        self._shown: "frozenset[tuple]" = frozenset()
 
     def _look(self) -> "list[tuple[TerminalSession, str, str | None]] | None":
         """Bring the table up to date: (the running session, its id, its name) of each terminal in the list's order.
