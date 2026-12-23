@@ -98,13 +98,13 @@ class _Gateway(unittest.TestCase):
 
 class Contract(_Gateway):
     def test_every_platform_case(self):
-        self.assertGreaterEqual(len(CASES), 5)
+        self.assertGreaterEqual(len(CASES), 4)
         self.assertEqual({c["answered_in_room"] for c in CASES}, {True, False})
         for i, case in enumerate(CASES):
             with self.subTest(case["name"]):
                 check = self.assert_answered if case["answered_in_room"] else self.assert_read_only
                 text = check(f"task-watch-{i}", case["task"])
-                self.assertEqual("to read, even if it mentions you" in text,
+                self.assertEqual("sent to you to read, not to answer" in text,
                                  case["task"].get("watch_mode") == "observe")
 
 

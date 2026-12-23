@@ -143,9 +143,8 @@ someone is looking for the owner or the agent needs the owner's input, at most o
 per 10 minutes, each message once.
 
 Whether a message may be answered in its room is the platform's decision, carried on the task as
-`watch_mode` and written above `task:`. `observe`: read only, even when the message mentions the agent
-(the owner has replies to other people off in that room; the owner's own messages to the agent are
-never marked). `answer`: an unaddressed message the agent is set to answer, handled as an ordinary
+`watch_mode` and written above `task:`. `observe`: read only. The platform puts it on messages
+that do not address the agent; one that does is an ordinary task, whoever sent it. `answer`: an unaddressed message the agent is set to answer, handled as an ordinary
 one. An unaddressed message without the header, or any value this engine does not know, is read only,
 so an older engine or platform keeps the agent out of the room. The rule is
 `agent_triggers.read_only_message`; the result-file guard above applies to every such task.

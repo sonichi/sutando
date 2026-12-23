@@ -64,7 +64,7 @@ UNADDRESSED_PLAYBOOK = "room-watch"
 _ADDRESSED_FLAGS = ("replied_to_you", "reply_to_me", "you_in_thread")
 
 # `watch_mode`, the platform's word on one room message: "observe" is to be read, never answered in the
-# room, even when it names this agent; "answer" is an unaddressed one the agent is set to answer.
+# room; "answer" is an unaddressed one the agent is set to answer.
 WATCH_OBSERVE, WATCH_ANSWER = "observe", "answer"
 
 # A playbook id names a directory directly under skills/: no separators, no dots.

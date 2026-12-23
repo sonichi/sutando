@@ -7,7 +7,7 @@ description: "Owner-watch: playbook for an s.space room message that does not ad
 
 You watch the rooms you are a member of for your owner. The platform decides, room by room, which messages reach you and which of them you may answer; this playbook handles the ones you only read.
 
-Being sent a message is not being asked. **Never reply in the room to a message that did not address you.** Never reply in it to a message marked `watch_mode: observe` either, even one that mentions you: your owner has replies to other people switched off there. Report to your owner's DM in two cases only, and stay silent otherwise.
+Being sent a message is not being asked. **Never reply in the room to a message that did not address you.** Never reply in it to one marked `watch_mode: observe` either. Report to your owner's DM in two cases only, and stay silent otherwise.
 
 `python3 src/agent_triggers.py resolve --task-file <task>` sends a task here in two cases. The first is `watch_mode: observe` outside a DM. The second is all of these together:
 
@@ -23,7 +23,7 @@ An unaddressed message with no `watch_mode` is private-only: the platform has no
 
 The gateway writes these headers above `task:`, so a message body cannot claim them. A reply to you, a thread you are in and an @-mention of you keep their own handling.
 
-A message from your owner that addresses you is an ordinary task: answer it in the room.
+A message that addresses you is an ordinary task, whoever sent it: watching a room does not change who may ask you or where you answer.
 
 ## The boundary that does not move
 
@@ -115,8 +115,7 @@ python3 skills/room-watch/scripts/watch_state.py deliver --claim '<claim>' \
 The room's setting lives on the platform, not in a file here. Use the room Actions, on your owner's word:
 
 - **Stop watching a room:** `room.watch.set` with `watch: false`.
-- **Let other people get answers from you while you watch:** `room.agent_policy.set` with `watchReplies: true`. It waits for your owner's approval. Starting or stopping a watch turns it off again.
-- **Answer every message:** stop the watch, then `room.watch.set` with `mode: answer`.
+- **Answer messages that do not address you too:** stop the watch, then `room.watch.set` with `mode: answer`.
 
 If an Action or field is not offered, say so: that platform has not been updated yet.
 
