@@ -39,7 +39,7 @@ EVENT_TYPE = "message.created"
 # The one action kind the runtime driver executes; every other kind is
 # finished by the requirement's own producer (hook, client, probe).
 TUI_ACTION_KIND = "tui_select"
-# On a card, the event ids of the taps whose words were taken: a redelivered one is not applied again.
+# On a card, {event id: accepted revision} of the taps whose words were taken: a redelivered one is not applied again.
 WORDS_FROM = "words_from"
 WORDS_KEPT = 8
 
@@ -194,15 +194,17 @@ class HitlReplyHandler:
             return claimed
         card = self._manager.get(reply.hitl_id)
         words = owed_words(card, reply)
-        if words and eid and eid in (card.subject.get(WORDS_FROM) or []):
+        if words and eid and eid in (card.subject.get(WORDS_FROM) or {}):
             self.last_outcome = "applied"
             self.last_words = words_message(card, reply.action_id, words, applied=True)
-            self._resume_hand_off(card, reply, actor, event)
+            self._resume_hand_off(card, dataclasses.replace(reply, expected_revision=card.subject[WORDS_FROM][eid]),
+                                  actor, event)
             self._log(f"hitl: {reply.hitl_id} redelivered; its words are still owed")
             return claimed
 
         def keep_words(req: HumanRequirement) -> None:
-            req.subject = {**req.subject, WORDS_FROM: [*(req.subject.get(WORDS_FROM) or []), eid][-WORDS_KEPT:]}
+            taken = {**(req.subject.get(WORDS_FROM) or {}), eid: req.accepted_revision}
+            req.subject = {**req.subject, WORDS_FROM: dict(list(taken.items())[-WORDS_KEPT:])}
         try:
             action = self._manager.apply_action(reply, **({"patch": keep_words} if words and eid else {}))
         except (StaleRequirementError, MalformedActionError) as e:
@@ -243,13 +245,13 @@ class HitlReplyHandler:
 
     def _resume_hand_off(self, card: HumanRequirement, reply: ActionReply, actor: str, event: Dict[str, Any]) -> None:
         """A stop between accepting a tap and handing its button over leaves the card in progress with no
-        hand-off: write it again. The monitor runs one tap once, so one already taken changes nothing."""
+        hand-off: write it again. Only for the tap the card is on now (`reply` names its accepted revision),
+        so a late copy of an earlier tap never replaces a newer one's; the monitor runs one tap once."""
         if (self._workspace is None or card.status != STATUS_IN_PROGRESS or card.chosen_action != reply.action_id
-                or card.accepted_revision is None or not recovery.is_recovery(reply.action_id)
+                or card.accepted_revision != reply.expected_revision or not recovery.is_recovery(reply.action_id)
                 or reply.action_id in (card.subject.get("option_for_action") or {})):
             return
-        recovery.write_action(self._workspace, dataclasses.replace(reply, expected_revision=card.accepted_revision),
-                              actor, reply.room, tapped_at=recovery.event_time(event) or card.updated_at)
+        recovery.write_action(self._workspace, reply, actor, reply.room, tapped_at=recovery.event_time(event) or card.updated_at)
 
     def _audit_not_owner(self, event: Dict[str, Any], actor: str) -> None:
         """The owner's recovery audit gets the refusal, for a card this store holds tapped in the room

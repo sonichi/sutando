@@ -151,6 +151,20 @@ class ReplyHandlerTests(unittest.TestCase):
         self.assertTrue(self._word_tap(req))
         self.assertIsNone(self._hand_off(req))
 
+    def test_a_late_copy_of_an_earlier_tap_leaves_the_newer_taps_hand_off_alone(self):
+        for words in ("and hurry", None):
+            with self.subTest(second_tap_words=words):
+                req = self._session_card(n=str(words))
+                self._word_tap(req, eid="$first")
+                self.mgr.reopen(req.id)
+                second = self.mgr.get(req.id).revision
+                self._word_tap(self.mgr.get(req.id), eid="$second", answer=words)
+                newer = self._hand_off(req)
+                self.assertEqual(newer["expected_revision"], second)
+                self.assertTrue(self._word_tap(req, eid="$first"), "its words are still owed")
+                self.assertEqual(self._hand_off(req), newer)
+                self.mgr.resolve(req.id)
+
     def test_owner_reply_applies_and_unblocks(self):
         out = self.h.offer(event(reply_for(self.req, "allow")))
         self.assertEqual(out, ["$e1"])
