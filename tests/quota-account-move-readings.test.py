@@ -294,7 +294,7 @@ class Adoption(Moves):
             self.assertEqual(clh.session_account_change(self.ws), (self.team, self.own, clh.LIKELY))
         self.assertEqual(self.rec()["accounts"][self.own]["utilization_5h"], 0.05, "the new account keeps its own")
 
-    def test_a_week_both_accounts_share_proves_nothing_while_a_late_answer_can_arrive(self):
+    def test_a_week_both_accounts_share_never_proves_a_move(self):
         """Both accounts' weeks end together and no 5-hour window is read; the session stays on the first."""
         together = {"own": (RESETS["own"][0], RESETS["team"][1])}
         with mock.patch.dict(RESETS, together):
@@ -304,6 +304,8 @@ class Adoption(Moves):
             self.assertTrue(self.line("team", five=False))
             self.sign_in(self.folder, OWN)
             self.assertEqual([self.line("team", five=False) for _ in range(5)], [False] * 5)
+            self.clock += int(clh.MOVE_SETTLE_S) + 60        # long after: still nothing tells the two apart
+            self.assertEqual([self.line("team", five=False) for _ in range(3)], [False] * 3)
         self.assertEqual(clh.account_in_use(self.ws), self.team)
         with mock.patch.dict(os.environ, CORE_ENV):
             self.assertEqual(clh.session_account_change(self.ws), (self.team, self.own, clh.LIKELY))

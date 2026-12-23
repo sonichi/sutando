@@ -1606,7 +1606,8 @@ def observe_session_use(workspace: Path, status, env=None, now: Optional[float] 
     grew twice) only make it LIKELY. A switch back to the account the session is on proves nothing of
     the move it undoes: a reading of other windows than its own then puts the session on the account
     the folder was signed in to between (`back_from`). A move proved by matching the record keeps the
-    matching windows (`proved`): a reading of others is the account left's. Never raises."""
+    matching windows (`proved`): a reading of others is the account left's. Such a match never counts
+    while the reading also shows the windows this session reported before the switch. Never raises."""
     try:
         known, seat = session_seat(env)
         record = _launch_record(workspace, seat) if known else {}
@@ -1647,12 +1648,13 @@ def observe_session_use(workspace: Path, status, env=None, now: Optional[float] 
                 # A smaller total is a new conversation's: counted from there, never as a request.
                 new.update(requests_ms=spent, grown=int(new.get("grown") or 0) + (kept is not None and spent > kept))
             if not left:
-                new["left"] = resets
+                new.update(left=resets, assumed=True)
             elif _other_windows(left, resets):
                 new.update(on=new["to"], moved_at=now, left=left, own=resets)
-            # Windows that are also the account left's prove nothing while its late answers can still arrive.
-            settled = _other_windows(left, resets) is not False or now - float(switch.get("since") or 0) > MOVE_SETTLE_S
-            if new["on"] != new["to"] and int(new.get("grown") or 0) >= 2 and "seven_day" in resets and settled \
+            # Windows the session itself showed before the switch are the account left's: they prove nothing.
+            late = now - float(switch.get("since") or 0) <= MOVE_SETTLE_S
+            unsure = _other_windows(left, resets) is False and (late or not new.get("assumed"))
+            if new["on"] != new["to"] and int(new.get("grown") or 0) >= 2 and "seven_day" in resets and not unsure \
                     and _other_windows(_recorded_windows(workspace, new["to"], now), resets) is False:
                 # LIKELY, and showing the week the folder's account is recorded with: it is on it.
                 kept = {k: v for k, v in left.items() if k not in resets}
