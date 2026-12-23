@@ -324,7 +324,8 @@ class Gate(unittest.TestCase):
                       "Another flake: restarted in tests/restart.test.sh. Merge?",
                       "Another flake: tests/restart.test.sh, restarted. Merge?",
                       "Another flake: tests/restart.test.sh::restarted. Merge?",
-                      "The restarted check flaked. Merge?", "A flake in the check named restarted. Merge?",
+                      "The restarted check flaked. Merge?", "The check restarted broke once more. Merge?",
+                      "A flake: the scenario did not restart. Merge?", "A flake in the check named restarted. Merge?",
                       "One flake; did not restart also failed. Merge?", "The flaky restarted, too. Merge?"):
             with self.subTest(prose=prose):
                 rc, err = self.ordinary(prose)

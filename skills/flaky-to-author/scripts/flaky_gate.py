@@ -85,7 +85,7 @@ def _marked_as_test(prose: str, title: str, file: str) -> bool:
     near = r"[^\w.;!?\n]*(?:\s[\w'’]+){0,2}[^\w.;!?\n]*"
     marks = (rf"['\"`‘“*]{name}['\"`’”*]", rf"::\s*{name}", rf"{name}{near}{path}", rf"{path}{near}{name}",
              rf"{name} {_TEST_NOUN}\b", rf"{name} {_BROKE}\b", rf"\bflak(?:y|ey) {name}",
-             rf"\b{_TEST_NOUN}(?: (?:called|named|titled) |: ?){name}")
+             rf"\b{_TEST_NOUN}(?: (?:called |named |titled )?|: ?){name}")
     return any(re.search(m, prose, re.I) for m in marks)
 
 
