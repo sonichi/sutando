@@ -71,11 +71,10 @@ AG2SPACE_PROVENANCE = "a team-tier sender the s.space broker attests as a collab
 
 # The start of EVERY non-owner codex run, spawned or written into an instruction. Codex refuses
 # to start on a feature name it does not know, so a version without these does not run.
-SANDBOXED_CODEX_ARGV = (
-    "codex", "exec", "--sandbox", "read-only", "--skip-git-repo-check",
-    "--disable", "apps", "--disable", "plugins",
+SANDBOXED_CODEX_COMMAND = (
+    "codex exec --sandbox read-only --skip-git-repo-check --disable apps --disable plugins"
 )
-SANDBOXED_CODEX_COMMAND = " ".join(SANDBOXED_CODEX_ARGV)
+SANDBOXED_CODEX_ARGV = tuple(SANDBOXED_CODEX_COMMAND.split())
 
 
 # Here so one edit reaches every surface: Discord learned the stdin/exit-code
