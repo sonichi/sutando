@@ -361,7 +361,7 @@ def _voice_room_served_here(room: str) -> bool:
         _log_backoff(("voice-room-lane-unknown",),  # noqa: F821
                      "voice-room: question left unanswered: this lane's own agent is unknown")
         return False
-    return _delivery_destination.deliverable_here(room, own)  # noqa: F821
+    return _delivery_destination.deliverable_here(room, own, _serves_bare_room)  # noqa: F821
 
 
 VOICE_ROOM_VERIFIER = RoomMembershipVerifier(

@@ -4,8 +4,9 @@
 export const SESSION_CONTEXT_TYPE = 'session.context';
 export const SESSION_CONTEXT_ACK_TYPE = 'session.context.ack';
 
-/** Matrix room id as the gateway's `_proactive_route` accepts it. */
-export const MATRIX_ROOM_ID_RE = /^![^\s:]+:\S+$/;
+/** Matrix room id as the gateway's `_proactive_route` accepts it: `!opaque:server`, or a room v12 id, which names no server. */
+export const MATRIX_ROOM_ID_RE = /^!(?:[^\s:]+:\S+|[A-Za-z0-9_-]{43})$/;
+export const NOT_A_ROOM_ID = 'not a matrix room id';
 /** Display names are prose from the client; capped before they reach a prompt. */
 export const ROOM_NAME_MAX_CHARS = 120;
 export const SESSION_CONTEXT_CAPABILITY_MAX_CHARS = 64;
@@ -22,6 +23,12 @@ export function parseSessionContextFrame(msg: Record<string, unknown> | null | u
 	const rawName = typeof msg.room_name === 'string' ? msg.room_name.replace(/[\r\n]+/g, ' ').trim() : '';
 	const name = rawName.slice(0, ROOM_NAME_MAX_CHARS);
 	return name ? { id, name } : { id };
+}
+
+/** The id a frame names when it is no room id this engine can use, so the client is told; null for a DM frame. */
+export function unusableRoomId(msg: Record<string, unknown> | null | undefined): string | null {
+	const id = typeof msg?.room_id === 'string' ? msg.room_id.trim() : '';
+	return id && !MATRIX_ROOM_ID_RE.test(id) ? id.replace(/\s+/g, ' ').slice(0, 255) : null;
 }
 
 /** Capabilities a frame announces: trimmed, deduplicated, bounded; `[]` when absent

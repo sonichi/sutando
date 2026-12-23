@@ -8,7 +8,7 @@ import { z } from 'zod';
 import type { ToolDefinition } from 'bodhi-realtime-agent';
 import { resolveWorkspace } from '../../src/workspace_default.js';
 import type { VoiceSessionOrigin } from '../../src/task-bridge.js';
-import { MATRIX_ROOM_ID_RE, parseSessionContextFrame, type VoiceSessionRoom } from './session-context.js';
+import { MATRIX_ROOM_ID_RE, NOT_A_ROOM_ID, parseSessionContextFrame, unusableRoomId, type VoiceSessionRoom } from './session-context.js';
 
 /** The bridge tag: results are claimed by the gateway bridge as `.to-ag2space`. */
 export const ORIGIN_CHANNEL = 'ag2space';
@@ -58,7 +58,7 @@ const _unverified = (room: string, reason: string): VoiceRoomVerdict =>
 /** Ask the gateway bridge whether owner and agent are joined in `room`. A fresh
  *  verdict on disk answers at once; silence until `timeoutMs` is a refusal. */
 export async function requestVoiceRoomVerdict(room: string, opts: { timeoutMs?: number; pollMs?: number } = {}): Promise<VoiceRoomVerdict> {
-	if (!MATRIX_ROOM_ID_RE.test(room)) return _unverified(room, 'not a matrix room id');
+	if (!MATRIX_ROOM_ID_RE.test(room)) return _unverified(room, NOT_A_ROOM_ID);
 	const cached = readVoiceRoomVerdict(room);
 	if (cached) return cached;
 	const timeoutMs = opts.timeoutMs ?? VOICE_ROOM_VERDICT_TIMEOUT_MS;
@@ -138,7 +138,7 @@ export type SessionRoomChange = 'none' | 'entered' | 'left';
 export interface SessionRoomBinding {
 	change: SessionRoomChange;
 	room: VoiceSessionRoom | null;
-	/** Set when the frame named a room the gateway bridge would not vouch for. */
+	/** Set when the frame named a room the gateway bridge would not vouch for, or an id that is no room's. */
 	refused?: { id: string; reason: string };
 }
 
@@ -186,7 +186,10 @@ export function createRoomBinding(port: OriginPort): RoomBinding {
 			const room = parseSessionContextFrame(msg);
 			if (room === undefined) return undefined;
 			const mine = ++seq;
-			if (!room) return applyVerified(null);
+			if (!room) {
+				const id = unusableRoomId(msg);
+				return id ? { ...applyVerified(null), refused: { id, reason: NOT_A_ROOM_ID } } : applyVerified(null);
+			}
 			if (bound && bound.id !== room.id) {
 				released = bound;
 				setBound(null);
