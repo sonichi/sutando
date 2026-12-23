@@ -1739,6 +1739,8 @@ def _changed_under(record: dict, launched: str, now_on: str, switch: Optional[di
         same = isinstance(history.get("id"), str) and kept == history["id"]
         if not same and (isinstance(kept, str) or history.get("lost")):
             return float("inf")
+    if not switch and isinstance(record.get("switch_lineage"), str):
+        return float("inf")  # the entry it was launched under is not there: unknown until it is written anew
     if switch:
         # The same for the folder's own entries: one written anew starts a lineage the launch did not find.
         line = record.get("switch_lineage")
@@ -1843,16 +1845,28 @@ def reading_bound(transcript, bound: float) -> Optional[bool]:
     return answered == newest and starts[newest] >= bound
 
 
+def _left_out(workspace: Path, seen: dict, now_on: str, resets: dict, now: float) -> Optional[set]:
+    """Which windows of a reading are not known to be the folder's account's, each decided by its own
+    evidence and never by another window's. A window that account has on record must end at the same
+    time: one that does not makes the whole reading another account's (None). A window it has none on
+    record for is left out while it still ends when this session's did before the change: it may be
+    the account left's. Agreement in one window says nothing for another, and no percentage is looked at."""
+    known, before = _recorded_windows(workspace, now_on, now), _still_open(seen.get("before"), now)
+    out = set()
+    for name, reset in resets.items():
+        if name in known:
+            if abs(reset - known[name]) > RESET_SLACK_S:
+                return None
+        elif name in before and abs(reset - before[name]) <= RESET_SLACK_S:
+            out.add(name)
+    return out
+
+
 def _contradicted(workspace: Path, seen: dict, now_on: str, resets: dict, now: float) -> bool:
-    """Whether a reading's windows say it is not the folder's account's. With that account's own open
-    windows on record, a reading that ends at other times is not its. With none on record to compare,
-    a reading that still shows the windows this session showed before the change is not known to be
-    its. Either only ever blocks; neither says which account the reading is, and no percentage is
-    looked at: two accounts can show the same one."""
-    known = _other_windows(_recorded_windows(workspace, now_on, now), resets)
-    if known is not None:
-        return known
-    return _other_windows(_still_open(seen.get("before"), now), resets) is False
+    """Whether nothing of a reading can be filed under the folder's account (_left_out): a window ends
+    at another time than that account's own, or every window it shows is left out. Only ever blocks."""
+    out = _left_out(workspace, seen, now_on, resets, now)
+    return out is None or (bool(resets) and out == set(resets))
 
 
 def observe_session_use(workspace: Path, status, env=None, now: Optional[float] = None) -> None:
@@ -1902,6 +1916,8 @@ def observe_session_use(workspace: Path, status, env=None, now: Optional[float] 
                 # A smaller total is a new conversation's: counted from there, never as a request.
                 new.update(requests_ms=spent, grown=int(new.get("grown") or 0) + grew)
             clear = not _contradicted(workspace, new, switch["account"], resets, now)
+            out = (_left_out(workspace, new, switch["account"], resets, now) or set()) if clear else set()
+            resets = {k: v for k, v in resets.items() if k not in out}
             if _number(new.get("confirmed")) is not None:
                 if clear and resets:
                     new["filed"] = resets
@@ -2005,6 +2021,17 @@ def reading_withheld(workspace: Path, status, env=None, now: Optional[float] = N
         return _contradicted(workspace, seen, now_on, resets_from_statusline(status), now)
     except (OSError, ValueError, TypeError):
         return True
+
+
+def windows_left_out(workspace: Path, status, env=None, now: Optional[float] = None) -> tuple:
+    """The usage windows of a reading that must not be filed with the rest of it (_left_out), for a
+    session its folder's sign-in changed under; () for any other, and when the whole reading is
+    withheld anyway (reading_withheld says so). Raises what cannot be read."""
+    now = time.time() if now is None else now
+    now_on, since, seen = _judged_by(workspace, env)
+    if since is None or not now_on:
+        return ()
+    return tuple(sorted(_left_out(workspace, seen, now_on, resets_from_statusline(status), now) or ()))
 
 
 def limit_withheld(workspace: Path, env=None) -> bool:

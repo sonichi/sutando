@@ -461,6 +461,20 @@ def _withheld(workspace, now: Optional[float], status: Any = None, limit: bool =
         return True
 
 
+def _without_windows(workspace, status: Any, now: Optional[float]) -> Any:
+    """`status` without the usage windows that are not known to be the folder's account's
+    (core_limit_hold.windows_left_out); None when that cannot be read or none is left: nothing is filed."""
+    try:
+        from core_limit_hold import windows_left_out
+        out = windows_left_out(Path(workspace), status, now=now)
+    except Exception:  # noqa: BLE001
+        return None
+    if not out:
+        return status
+    kept = {k: v for k, v in status["rate_limits"].items() if k not in out}
+    return {**status, "rate_limits": kept} if windows_from_statusline({"rate_limits": kept}) else None
+
+
 UNREAD = ("", "", "unread")
 
 
@@ -508,6 +522,9 @@ def record_statusline(workspace, status: Any, now: Optional[float] = None,
     if windows_from_statusline(status) is None or _between_accounts(change):
         return False
     if _withheld(workspace, now, status=status):
+        return False
+    status = _without_windows(workspace, status, now)
+    if status is None:
         return False
     seen = observed_at(status, now)
     key, is_core, bound, identity = _who(workspace, config_dir, core_dir, change)
