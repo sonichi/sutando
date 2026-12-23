@@ -1749,11 +1749,24 @@ def _changed_under(record: dict, launched: str, now_on: str, switch: Optional[di
     launch must have found this very history (`history_epoch`). A launch that found another one, or
     one whose record has since vanished, or a history that began with a record written anew and that
     the launch did not find, is a change of no known time, whatever the accounts say. A launch that
-    found none, in a history that did not begin with a loss, is taken as unchanged while nothing shows
-    a change, and after one can be confirmed only once the session has adopted that history (_adopted),
-    and then no earlier than its adoption. The folder's own entries carry a lineage in
+    kept no id knows nothing of before. It is unchanged only at first sight, while its folder has no
+    entry at all; once there is one it is unknown until the session adopts it (_adopted), and from then
+    changed no earlier than its adoption, also when the folder reads as the launch account. The folder's own entries carry a lineage in
     the same way (_lineage): an entry written anew for this folder alone ends it, and a later ordinary
     change does not bring it back."""
+    since = _changed_as_launched(record, launched, now_on, switch, history)
+    if any(isinstance(record.get(k), str) for k in _LAUNCH_IDS[:2]) and "adopted_at" not in record:
+        return since
+    # A launch that kept no id knows nothing of before: once its folder has an entry it is never unchanged.
+    adopted = _number(record.get("adopted_at"))
+    if adopted is None:
+        return float("inf") if switch else since
+    return max(adopted, since or 0.0)
+
+
+def _changed_as_launched(record: dict, launched: str, now_on: str, switch: Optional[dict],
+                         history: Optional[dict] = None) -> Optional[float]:
+    """_changed_under for a launch record taken at its word."""
     switch = switch if isinstance(switch, dict) else {}
     at, since = _number(record.get("at")) or 0.0, _number(switch.get("since"))
     if switch and (switch.get("unread") or switch.get("account") != now_on):
@@ -1785,7 +1798,7 @@ def _changed_under(record: dict, launched: str, now_on: str, switch: Optional[di
     later = bool(switch) and int(switch.get("gen") or 0) >= 1 and since is not None and (since > at or another)
     if launched == now_on and not later:
         return None
-    return max(at, since, _number(record.get("adopted_at")) or 0.0) if since is not None and same else float("inf")
+    return max(at, since) if since is not None and same else float("inf")
 
 
 def _signin_use(workspace: Path, seat: Optional[str]) -> tuple:

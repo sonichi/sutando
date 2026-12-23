@@ -880,8 +880,11 @@ class OneIntactHistory(_Histories):
         """No record then, none recorded by the launch: adopted at its first reading (AdoptedWithoutARelaunch)."""
         self.launch(CORE, read_first=False)
         self.assertIsNone(clh._launch_record(self.ws)["history_epoch"])
-        self.assertTrue(self.line(CORE, "old", T0 - 60), "nothing shows a change")
-        self.assertTrue(self.limit(CORE, T0 - 50))
+        first = T0 - 3000
+        self.assertFalse(self.line(CORE, "old", first), "adopted: the same account is not proof nothing changed")
+        self.assertFalse(self.limit(CORE, first + 10))
+        self.assertFalse(self.line(CORE, "old", first + SETTLE + 5, started=first + 5))
+        self.assertTrue(self.line(CORE, "old", first + SETTLE + 60))
         self.label(NEW)
         clh.observe_session_switch(self.ws, None, T0)
         self.assertIsNotNone(self.change())
@@ -1088,7 +1091,8 @@ class TwoAccountsWithTheSameWindows(Sessions):
     def test_a_session_launched_before_records_kept_a_history_id_is_confirmed_by_its_own_request_only(self):
         self.elsewhere_files()
         self.launch(CORE, read_first=False)
-        self.assertTrue(self.line(CORE, "old", T0 - 60))
+        self.assertFalse(self.line(CORE, "old", T0 - 3000))
+        self.assertTrue(self.line(CORE, "old", T0 - 3000 + SETTLE + 60))
         self.label(NEW)
         for at, started in ((0, None), (SETTLE - 5, None), (SETTLE + 5, T0 + 5), (10 * SETTLE, T0 + SETTLE - 1)):
             self.assertFalse(self.line(CORE, "new", T0 + at, started=started))
@@ -1252,6 +1256,38 @@ class AdoptedWithoutARelaunch(Sessions):
         for later in (2, 3, 10):
             self.assertFalse(self.line(CORE, "new", up + later * SETTLE), "adopted once: never into another history")
         self.assertEqual(self.kept()["adopted"]["at"], up)
+
+    def same_account_is_not_unchanged(self, record):
+        up = self.before_the_upgrade(on=OLD, record=record)
+        self.assertFalse(self.line(CORE, "old", up), "an account and back may have gone unrecorded")
+        self.assertFalse((self.ws / "state" / "quota-state.json").exists(), "nothing is filed")
+        self.assertIsNotNone(self.change())
+        self.assertEqual(qs.unknown(self.ws), REASON)
+        self.assertFalse(self.limit(CORE, up + 5), "nor is a limit this account's")
+        self.assertFalse(clh.limit_attributable(self.ws))
+        self.assertFalse(self.line(CORE, "old", up + SETTLE - 5))
+        self.assertFalse(self.line(CORE, "old", up + SETTLE + 5, started=up + 5), "a request from before the wait ended")
+        self.assertFalse(self.line(CORE, "old", up + 5 * SETTLE, request=False))
+        self.assertFalse((self.ws / "state" / "quota-state.json").exists())
+        self.assertTrue(self.line(CORE, "old", up + 5 * SETTLE + 5))
+        self.assertIsNone(self.change())
+        self.assertFalse(self.limit(CORE, up + 5 * SETTLE + 10), "a limit stays held until its next launch")
+        self.unmixed()
+
+    def test_a_record_written_anew_that_reads_the_launch_account_is_not_unchanged(self):
+        self.same_account_is_not_unchanged(record=False)
+
+    def test_an_entry_from_before_the_upgrade_that_reads_the_launch_account_is_not_unchanged(self):
+        self.same_account_is_not_unchanged(record=True)
+
+    def test_before_its_folder_has_any_entry_a_limit_is_taken_at_first_sight_and_never_after(self):
+        """The one assumption kept: no entry was ever written for the folder, and the launch found none."""
+        self.launch(CORE, read_first=False)
+        self.assertTrue(clh.limit_attributable(self.ws))
+        self.assertFalse(self.line(CORE, "old", T0))                 # its first reading writes the entry
+        self.assertFalse(clh.limit_attributable(self.ws))
+        self.assertTrue(self.line(CORE, "old", T0 + SETTLE + 5))
+        self.assertFalse(clh.limit_attributable(self.ws), "confirmed for its usage, not for its limits")
 
     def test_an_adoption_that_cannot_be_read_holds(self):
         self.files_from(NEW, "new")
