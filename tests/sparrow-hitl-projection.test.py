@@ -460,7 +460,8 @@ class OwnerDmCheckedAtSend(unittest.TestCase):
                                    "room": "!room:example.invalid", "since": 1.0}])
         B._ROUTING.update(checked_owner="@new-owner:example.invalid", owner_since=5.0)
         B._stamp_owner_verified()
-        self.manager.store.save(req, self.manager.store.projection(req.id), recipients=[{"agent": "x"}])
+        self.manager.store.raised_for(req.id, [{"agent": "x"}])
+        self.manager.store.save(req, self.manager.store.projection(req.id))
         self.assertEqual(self.manager.store.recipients(req.id), stored)
 
     def test_a_card_for_the_old_owner_dm_is_held_after_a_relink(self):

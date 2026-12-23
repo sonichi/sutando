@@ -789,6 +789,13 @@ that later came back to the same owner, is not migrated and stays held until it
 is resolved. The list names it as such, and counts, once each and only while
 they last, the held items its bounded record keeps by name alone.
 
+A held item is not asked about on every pass: it is checked again after 30
+seconds, doubling to 5 minutes, and at once when the owner DM reading changes.
+The wait is kept in memory, so after a restart each held item is checked once
+and then waits again. After a hard kill while a message was held, it is
+delivered by itself about 5 minutes after the restart, once the dead process's
+claim times out.
+
 To recover a held item by hand:
 
 1. Read its reason in that list and look in the owner DM to see whether the

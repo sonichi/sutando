@@ -273,6 +273,7 @@ def main() -> int:
     queued = drain(mod, ws, "proactive-morning-16.txt")
     check(queued and len(gw.posts) == 1, f"p) an unreadable member list at send time holds: posts={len(gw.posts)}")
     gw.unreachable.discard(DM)
+    mod._hold_backoff_reset()  # a later pass, once the held file is due to be checked again
     queued = drain(mod, ws, "proactive-morning-16.txt")
     check(not queued and len(gw.posts) == 2, f"p) once readable and private again it is sent: posts={len(gw.posts)}")
 

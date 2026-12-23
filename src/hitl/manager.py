@@ -190,6 +190,7 @@ class HitlStore:
         self._lock_fd: Optional[int] = None
         self._lock_depth = 0
         self.last_skipped: tuple = ()
+        self._raised_for: Dict[str, List[Dict]] = {}
 
     @staticmethod
     def valid_id(req_id: str) -> bool:
@@ -218,11 +219,14 @@ class HitlStore:
                 os.close(self._lock_fd)
                 self._lock_fd = None
 
-    def save(self, req: HumanRequirement, projection: Optional[Dict] = None,
-             recipients: Optional[List[Dict]] = None) -> None:
-        """`recipients` is given once, when the record is created; every later save keeps what
-        that first one stored, so who a card was raised for is never rewritten."""
+    def raised_for(self, req_id: str, recipients: List[Dict]) -> None:
+        """Whom a card about to be saved for the first time is for. The save that creates its
+        record stores it; a record that already exists keeps what its first save stored."""
+        self._raised_for[req_id] = list(recipients)
+
+    def save(self, req: HumanRequirement, projection: Optional[Dict] = None) -> None:
         raw = self._load_raw(req.id)
+        recipients = self._raised_for.pop(req.id, None)
         payload = {
             "requirement": _req_to_dict(req),
             "projection": projection
@@ -364,7 +368,8 @@ class HitlManager:
                 req.chosen_action = choice
                 req.decided_by = POLICY_DECIDER
                 req.transition(STATUS_IN_PROGRESS)
-            self.store.save(req, recipients=creation_recipients(self.store.root))
+            self.store.raised_for(req.id, creation_recipients(self.store.root))
+            self.store.save(req)
         if req.decided_by != POLICY_DECIDER and req.status not in TERMINAL_STATUSES:
             _activity(req.blocked_task_ids, "WAITING", req.kind)  # policy-answered: nobody is waiting
         return req

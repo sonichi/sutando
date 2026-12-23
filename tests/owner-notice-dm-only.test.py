@@ -87,14 +87,17 @@ class Gateway:
         self.upgraded: dict = {}
         self.registry_down = False
         self.posts: list[dict] = []
+        self.reads: list[str] = []
 
     def req(self, method, path, payload=None, timeout=None, **_kw):
         op = (payload or {}).get("op")
         if path == "/v1/agents":
+            self.reads.append(path)
             if self.registry_down:
                 raise OSError("registry unreachable")
             return {"agents": [{"id": a, **row} for a, row in self.rows.items()]}
         if path == "/v1/room" and op == "members":
+            self.reads.append("members")
             raw = self.raw.get(payload["room_id"])
             if isinstance(raw, Exception):
                 raise raw
@@ -142,6 +145,8 @@ def connection(gw: Gateway, agent: str, ws: "Path | None" = None):
 def reread(mod) -> None:
     """What a later pass does once its windows have passed: the owner and the owner DM are read again."""
     mod._HITL_OWNER.update(mxid="", at=0.0, bad_at=None)
+    if hasattr(mod, "_hold_backoff_reset"):
+        mod._hold_backoff_reset()
     mod.refresh_routing(force=True)
 
 
@@ -389,6 +394,55 @@ def main() -> int:
     holds = json.loads((ws_of(plain) / "state" / "owner-private-holds.json").read_text())
     check("proactive-plain-2.txt" in holds and "owner" in holds["proactive-plain-2.txt"]["reason"],
           f"h) and the hold is recorded with its reason for the health surface: {holds}")
+
+    print("i) a held message is not asked about again without a pause")
+    gw = Gateway(); ws, mod = connection(gw, AGENT_A)
+    clock = [1000.0]
+    mod._hold_clock = lambda: clock[0]
+    plain = ws / "results" / "proactive-plain-3.txt"
+    plain.write_text("[dm-only]\nfor the owner\n", encoding="utf-8")
+    gw.raw[DM_A] = OSError("members read timed out")
+    gw.reads.clear()
+    for _ in range(200):  # the drain woken again and again, as a hand-back wakes it, over 20 s
+        clock[0] += 0.1
+        mod._post_proactive()
+    in_20s = (gw.reads.count("/v1/agents"), gw.reads.count("members"))
+    check(gw.posts == [] and plain.exists() and max(in_20s) <= 2,
+          f"i) one held message costs at most 2 registry and 2 members reads in 20 s of passes: {in_20s}")
+    gw.reads.clear()
+    for _ in range(36000):  # an hour of passes
+        clock[0] += 0.1
+        mod._post_proactive()
+    in_hour = gw.reads.count("members")
+    check(in_hour <= 16, f"i) and no more than one check every 5 minutes once it has waited: {in_hour} in an hour")
+    gw.raw.pop(DM_A)
+    gw.reads.clear()
+    waited = 0.0
+    while gw.posts == [] and waited <= getattr(mod, "HOLD_RECHECK_MAX_S", 0.0) + 1:
+        clock[0] += 1.0
+        waited += 1.0
+        mod._post_proactive()
+    check(gw.rooms() == [DM_A] and not plain.exists() and waited <= getattr(mod, "HOLD_RECHECK_MAX_S", 0.0),
+          f"i) once it can be delivered it goes within one wait, with no outside help: after {waited:.0f} s")
+    plain.write_text("[dm-only]\nfor the owner, again\n", encoding="utf-8")
+    gw.raw[DM_A] = OSError("members read timed out")
+    mod._post_proactive(); mod._post_proactive()
+    mod._hold_backoff_reset()  # a restart: the wait is in memory only
+    gw.reads.clear()
+    for _ in range(50):
+        clock[0] += 0.1
+        mod._post_proactive()
+    check(gw.reads.count("members") == 1 and gw.posts[1:] == [],
+          f"i) after a restart it is checked once and then waits again: {gw.reads.count('members')}")
+    gw.raw.pop(DM_A)
+    gw.rows[AGENT_A]["owner_dm_room"] = DM_A2
+    gw.members[DM_A2] = [AGENT_A, OWNER_A]
+    mod._ROUTING["next"] = 0.0
+    mod._post_proactive()
+    reasons = [r.get("reason") for r in outbox.list_items(ws / "results" / proactive_routing.PROACTIVE_OUTBOX_DIRNAME)
+               if r.get("status") == "PARKED"]
+    check(mod._ROUTING["owner_dm"] == DM_A2 and reasons == ["destination-changed"] and len(gw.posts) == 1,
+          f"i) a changed owner DM reading makes a held message due at once: it is looked at and set aside, not re-routed ({reasons})")
 
     if owner_notice is None:
         print("g) skipped: this tree has no owner-private notice path")

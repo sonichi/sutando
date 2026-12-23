@@ -2178,6 +2178,43 @@ def _hitl_backoff_bump(log=print) -> None:
 def _hitl_backoff_reset() -> None:
     _HITL_BACKOFF["delay"] = 0.0
     _HITL_BACKOFF["until"] = 0.0
+    _hold_backoff_reset()
+
+
+def _hold_backoff_reset() -> None:
+    _HOLD_BACKOFF.clear()
+
+
+# A held owner-private item is checked again after 30 s, doubling to 5 min: each check costs
+# the gateway a registry read and a members read, and a hand-back wakes the drain at once.
+HOLD_RECHECK_FIRST_S = 30.0
+HOLD_RECHECK_MAX_S = 300.0
+_HOLD_BACKOFF: "dict[str, tuple]" = {}
+_hold_clock = time.monotonic
+
+
+def _routing_mark() -> tuple:
+    return (_ROUTING["owner_dm"], _ROUTING.get("checked_owner") or "", _ROUTING.get("owner_since") or 0.0)
+
+
+def _hold_not_due(what: str) -> bool:
+    """Whether `what` was found held too recently to check again. Kept in memory only: after a
+    restart each held item is checked once and then waits. A changed owner DM reading makes it
+    due at once."""
+    entry = _HOLD_BACKOFF.get(what)
+    return entry is not None and entry[2] == _routing_mark() and _hold_clock() < entry[1]
+
+
+def _hold_checked(what: str, held: bool) -> None:
+    """Record the outcome of one check of `what`: held lengthens its wait, anything else ends it."""
+    if not held:
+        _HOLD_BACKOFF.pop(what, None)
+        return
+    now = _hold_clock()
+    for name in [n for n, e in _HOLD_BACKOFF.items() if now - e[1] > 4 * HOLD_RECHECK_MAX_S]:
+        del _HOLD_BACKOFF[name]  # a file that left some other way is forgotten
+    delay = min(max(_HOLD_BACKOFF.get(what, (0.0,))[0] * 2, HOLD_RECHECK_FIRST_S), HOLD_RECHECK_MAX_S)
+    _HOLD_BACKOFF[what] = (delay, now + delay, _routing_mark())
 
 
 def _hitl_modules():
@@ -2333,7 +2370,10 @@ def _hitl_sender(store):
     charges nothing and retries it on a later pass."""
     def send(payload: dict):
         what = "hitl:" + ",".join(_hitl_payload_ids(payload) or ["unknown"])
+        if _hold_not_due(what):
+            return {}
         hold = _hitl_send_hold(payload, store)
+        _hold_checked(what, hold is not None)
         if hold is not None:
             _note_private_hold(what, hold)
             _log_backoff(("hitl-owner-dm-held", hold), f"hitl: {hold}")
@@ -10140,6 +10180,10 @@ def _post_proactive() -> None:
             continue  # racing consumer already claimed it
         if route == "foreign":
             continue
+        if f.name in _HOLD_BACKOFF:
+            refresh_routing()  # reads only when a refresh is due; a changed reading makes the item due
+        if _hold_not_due(f.name):
+            continue  # found held a moment ago: not claimed, and no read is made for it yet
         if route == "send" and peek_room is not None and GATEWAY_INSTANCE and not _own_homeserver():
             _log_backoff(("proactive-lane-unknown", f.name),
                          f"proactive {f.name} held: lane {GATEWAY_INSTANCE}'s own identity is unknown, so it "
@@ -10269,6 +10313,7 @@ def _post_proactive() -> None:
         if (dest_room and dest_room == _ROUTING["owner_dm"]) or is_owner_notice(f.name):
             bound = _owner_private_binding(f.name, dest_room)
             if bound is None:
+                _hold_checked(f.name, True)
                 _note_private_hold(f.name, "it cannot be bound to this connection's agent, owner and owner DM")
                 _log_backoff(("owner-private-unbound", f.name),
                              f"proactive {f.name} held: it cannot be bound to this connection's agent, owner and "
@@ -10342,6 +10387,7 @@ def _send_proactive(claim: Path, f: Path, envelope: dict, owner_dm: bool, notice
     item = read_item(core.backend.root, item_id) or {}
     status, room = item.get("status"), stored_room or envelope["room_id"]
     if status == "DELIVERED":
+        _hold_checked(f.name, False)
         _clear_private_hold(f.name)
         dest_dir = _archive_dir()
         dest_dir.mkdir(parents=True, exist_ok=True)
@@ -10417,6 +10463,7 @@ def _send_proactive(claim: Path, f: Path, envelope: dict, owner_dm: bool, notice
     if result.status is DrainStatus.ATTEMPTED:
         _log(f"proactive send for {f.name} was not delivered ({result.detail}) — will retry")
     elif result.status is DrainStatus.DEFERRED:
+        _hold_checked(f.name, True)
         _note_private_hold(f.name, result.detail)
         _log_backoff(("proactive-deferred", f.name), f"proactive {f.name} deferred ({result.detail}) — not sent yet")
     if "auth" in seen:
