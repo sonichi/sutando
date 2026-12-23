@@ -153,11 +153,34 @@ class Served(unittest.TestCase):
         self.worker(self.elsewhere)
         self.assertIsNone(qs.unknown(self.ws, worker="w1"))
 
-    def show(self):
+    def test_a_worker_run_replaced_during_the_read_gets_no_reason(self):
+        """Its shared run ends and a Codex run, or one on a folder of its own, takes the lane mid-read."""
+        self.between()
+        real = clh.between_accounts
+        for replace in (lambda: self.worker(self.folder, runtime="codex"), lambda: self.worker(self.elsewhere)):
+            self.worker(self.folder)
+
+            def replaced_meanwhile(*a, _replace=replace, **kw):
+                _replace()
+                return real(*a, **kw)
+            with mock.patch.object(clh, "between_accounts", side_effect=replaced_meanwhile):
+                self.assertIsNone(qs.unknown(self.ws, worker="w1"), "the old run's reason on the new lane")
+        self.worker(self.folder)
+        self.assertEqual(qs.unknown(self.ws, worker="w1"), STATE, "an unchanged run still gets it")
+
+    def show(self, runtime=None):
+        import core_recovery_state
         out = io.StringIO()
-        with mock.patch.object(qs, "resolve_workspace", return_value=str(self.ws)), mock.patch("sys.stdout", out):
+        with mock.patch.object(qs, "resolve_workspace", return_value=str(self.ws)), mock.patch("sys.stdout", out), \
+                mock.patch.object(core_recovery_state, "recorded_runtime", return_value=runtime):
             self.assertEqual(qs.main(["show", "--scoped"]), 0)
         return json.loads(out.getvalue())
+
+    def test_show_after_a_switch_to_codex_prints_neither_a_block_nor_a_reason(self):
+        self.assertIsNone(self.show(runtime="codex"), "a Claude record says nothing of a Codex core")
+        self.between()
+        self.assertEqual(self.show(runtime="claude"), STATE)
+        self.assertIsNone(self.show(runtime="codex"), "as the heartbeat, which sends neither")
 
     def test_show_prints_the_reason_when_that_is_why_there_is_no_block(self):
         self.assertEqual(self.show()["seven_day"]["used_pct"], 99.0)
