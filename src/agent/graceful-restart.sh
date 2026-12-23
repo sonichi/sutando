@@ -97,14 +97,31 @@ if ! mkdir "$LOCKDIR" 2>/dev/null; then
   age=$(( $(date +%s) - held_ts ))
   if [ "$age" -gt "$LOCK_STALE_S" ]; then
     log "reaping stale restart lock (age ${age}s > ${LOCK_STALE_S}s, holder $(cat "$LOCKDIR/rid" 2>/dev/null || echo '?'))"
-    rm -rf "$LOCKDIR"
+    # Rename first, then judge what was taken: a peer may have replaced or renewed
+    # the lock since its age was read, and deleting that one allows two restarts.
+    taken="$LOCKDIR.reaped-$RID"
+    if mv "$LOCKDIR" "$taken" 2>/dev/null; then
+      taken_ts="$(mtime_of "$taken")"
+      if [ -z "$taken_ts" ] || [ "$(( $(date +%s) - taken_ts ))" -le "$LOCK_STALE_S" ]; then
+        [ -e "$LOCKDIR" ] || mv "$taken" "$LOCKDIR" 2>/dev/null || true
+        rm -rf "$taken"
+        log "the stale lock was replaced by a live one — another restart is in progress; deferring"
+        exit 4
+      fi
+      rm -rf "$taken"
+    fi
     mkdir "$LOCKDIR" 2>/dev/null || { log "lost the race to reap — another restart is in progress; deferring"; exit 4; }
   else
     log "another restart is in progress (holder $(cat "$LOCKDIR/rid" 2>/dev/null || echo '?'), age ${age}s) — deferring, NOT restarting"
     exit 4
   fi
 fi
-printf '%s' "$RID" > "$LOCKDIR/rid"
+# Never write over a name: a stall since the mkdir can have cost us the lock, and
+# renaming a peer's lock to ours would let us restart beside it.
+if ! ( set -C; printf '%s' "$RID" > "$LOCKDIR/rid" ) 2>/dev/null; then
+  log "another run took the lock before this one could name it — deferring, NOT restarting"
+  exit 4
+fi
 # Release only OUR lock. Guarded by the rid so a reaper's lock is never removed.
 RESTART_DECIDED=0
 cleanup_lock() {
@@ -124,6 +141,15 @@ cleanup_lock() {
 # the REAPER's: renewing or acting on it then restarts alongside them.
 own_lock() {
   [ "$(cat "$LOCKDIR/rid" 2>/dev/null || echo '')" = "$RID" ]
+}
+
+# Renew BEFORE checking: a lock that is ours and fresh cannot be reaped for another
+# LOCK_STALE_S. `-c`, or a lock that is gone would come back as a plain file.
+hold_lock_or_defer() {
+  touch -c "$LOCKDIR" 2>/dev/null || true
+  own_lock && return 0
+  log "lost the restart lease $1 (holder is now $(cat "$LOCKDIR/rid" 2>/dev/null || echo 'gone')) — deferring, NOT restarting"
+  exit 4
 }
 
 # A handler MUST exit explicitly: cleanup_lock alone returns and bash resumes
@@ -188,6 +214,9 @@ write_prep_task() {
 }
 do_restart() {
   local reason="$1"
+  retire_prep_task
+  # The last step before the kill: a stall during prep can cost us the lock.
+  hold_lock_or_defer "before the restart"
   if [ "$DRY_RUN" = 1 ]; then
     # Echo the REAL argv: without it the passthrough is unobservable in dry-run.
     log "DRY-RUN — would exec 'start-cli.sh --restart${RESTART_ARGS_STR}' now ($reason). Skipping the actual kill."
@@ -195,7 +224,6 @@ do_restart() {
     # indistinguishable from a real restart to anyone reading the status.
     exit 5
   fi
-  retire_prep_task
   log "restarting core ($reason)… — start-cli.sh's own trace continues in logs/restart-attempts.log"
   # The `+` guard keeps an empty array valid under `set -u` on bash 3.2.
   # GR_START_CLI is a test seam: dry-run never reaches this line.
@@ -227,22 +255,15 @@ else
     i=$((i + 1))
     [ $((i % 15)) -eq 0 ] && log "still busy — waiting (no give-up timer on a healthy core)…"
     # RENEW the DIRECTORY's mtime (the clock the reaper reads): mkdir stamps it
-    # once, so an unrenewed holder gets reaped mid-wait. Only while we own it.
-    if ! own_lock; then
-      log "lost the restart lease while waiting (holder is now $(cat "$LOCKDIR/rid" 2>/dev/null || echo 'gone')) — deferring, NOT restarting"
-      exit 4
-    fi
-    touch "$LOCKDIR" 2>/dev/null || true
+    # once, so an unrenewed holder gets reaped mid-wait.
+    hold_lock_or_defer "while waiting"
     sleep "$POLL_S"
   done
 fi
 
 # Re-check ownership after the gate: the wait can end via the core going idle
 # rather than a renewal tick, so the loop's own check is not sufficient.
-if ! own_lock; then
-  log "lost the restart lease before prep (holder is now $(cat "$LOCKDIR/rid" 2>/dev/null || echo 'gone')) — deferring, NOT restarting"
-  exit 4
-fi
+hold_lock_or_defer "before prep"
 
 # ---- Phase 2: prep, direct invocation ------------------------------------
 log "running prep (sync + record, orchestrator-side; the drain task above was the core-side half)…"
