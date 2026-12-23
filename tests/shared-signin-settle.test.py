@@ -693,14 +693,15 @@ class WhatCannotBeReadIsWithheld(Sessions):
     def test_an_unreadable_switch_record_is_not_no_change(self):
         at = self.confirmed()
         (self.ws / "state" / clh.SWITCH_FILE).write_text("not json")
-        self.assertEqual(clh.last_signin_change(self.ws, self.folder), {"unread": True})
+        self.assertEqual(clh._switch_seen(self.ws, self.folder), {"unread": True})
+        self.assertIsNone(clh.last_signin_change(self.ws, self.folder), "its other readers see none, as before")
         self.assertFalse(self.line(CORE, "new", at + 20))
         other = ASessionThatIsNeitherTheCoreNorAWorker.OTHER
         self.assertFalse(self.line(other, "new", at + 21))
         self.assertFalse(self.limit(other, at + 22))
         (self.ws / "state" / clh.SWITCH_FILE).write_text("[]")
-        self.assertEqual(clh.last_signin_change(self.ws, self.folder), {"unread": True})
-        self.assertIsNone(clh.last_signin_change(self.ws, None))
+        self.assertEqual(clh._switch_seen(self.ws, self.folder), {"unread": True})
+        self.assertIsNone(clh._switch_seen(self.ws, None))
 
     def launch_file(self, env=CORE):
         seat = env.get("SUTANDO_TMUX_SESSION")

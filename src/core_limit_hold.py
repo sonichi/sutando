@@ -1307,7 +1307,14 @@ def observe_switch(workspace: Path, folder, launched: Optional[str] = None,
 
 def last_signin_change(workspace: Path, folder) -> Optional[dict]:
     """The last change of `folder`'s sign-in the monitors observed ({"account", "gen", "since"}), read only;
-    None when none is kept. A record that is there and cannot be read is {"unread": True}, never None."""
+    None when none is kept."""
+    seen = _switch_seen(workspace, folder)
+    return None if seen is None or seen.get("unread") else seen
+
+
+def _switch_seen(workspace: Path, folder) -> Optional[dict]:
+    """last_signin_change for the checks that must not take an unreadable record for none: None when
+    none is kept, {"unread": True} when the record is there and cannot be read."""
     if not folder:
         return None
     try:
@@ -1626,7 +1633,7 @@ def _signin_use(workspace: Path, seat: Optional[str]) -> tuple:
         return launched, None, None
     if stored_signin(folder):
         return launched, now_on, HELD if now_on != launched else None
-    switch = last_signin_change(workspace, folder) or {}
+    switch = _switch_seen(workspace, folder) or {}
     if _changed_under(record, launched, now_on, switch) is None:
         return now_on, now_on, None
     seen = _seen_use(workspace, seat, record)
@@ -1773,7 +1780,7 @@ def _confirmed_use(workspace: Path, seat: Optional[str]) -> tuple:
     now_on = account_fingerprint(folder) if launched and folder and not record.get("unread") else None
     if not now_on or stored_signin(folder):
         return {}, None, None
-    switch = last_signin_change(workspace, folder) or {}
+    switch = _switch_seen(workspace, folder) or {}
     seen = _seen_use(workspace, seat, record)
     current = switch.get("account") == now_on and (seen.get("gen"), seen.get("to")) == (switch.get("gen"), now_on)
     if not current or _number(seen.get("confirmed")) is None:
@@ -1797,7 +1804,7 @@ def _untracked_since(workspace: Path, env) -> tuple:
     """(folder's account, when its sign-in last changed) for a session that is neither the core nor a
     pool worker; the time is None when no change of that folder is on record, infinity when unread."""
     folder = (os.environ if env is None else env).get("CLAUDE_CONFIG_DIR")
-    switch = last_signin_change(workspace, folder) or {}
+    switch = _switch_seen(workspace, folder) or {}
     now_on = _folder_account(folder) if folder else None
     if switch.get("unread") or (switch and switch.get("account") != now_on):
         return now_on, float("inf")
@@ -1818,7 +1825,7 @@ def _judged(workspace: Path, known: bool, seat: Optional[str], env) -> tuple:
     now_on = _folder_account(folder)
     if not now_on or stored_signin(folder):
         return now_on, None, {}
-    since = _changed_under(record, launched, now_on, last_signin_change(workspace, folder))
+    since = _changed_under(record, launched, now_on, _switch_seen(workspace, folder))
     return now_on, since, _seen_use(workspace, seat, record)
 
 
