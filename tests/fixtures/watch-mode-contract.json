@@ -16,8 +16,8 @@
         "channel_kind": "room",
         "user_id": "@member:hs.example",
         "access_tier": "guest",
-        "mentions_you": "true",
-        "requested_access_tier": "team"
+        "requested_access_tier": "team",
+        "mentions_you": "true"
       },
       "answered_in_room": true
     },
@@ -55,8 +55,8 @@
         "channel_kind": "room",
         "user_id": "@member:hs.example",
         "access_tier": "guest",
-        "mentions_you": "false",
         "requested_access_tier": "team",
+        "mentions_you": "false",
         "watch_mode": "observe"
       },
       "answered_in_room": false
@@ -75,11 +75,120 @@
         "channel_kind": "room",
         "user_id": "@member:hs.example",
         "access_tier": "guest",
-        "mentions_you": "false",
         "requested_access_tier": "team",
+        "mentions_you": "false",
         "watch_mode": "answer"
       },
       "answered_in_room": true
+    },
+    {
+      "name": "another of the owner's agents addresses it, watching for the owner",
+      "card": {
+        "visibility": "all",
+        "trigger": "always",
+        "watchMode": "observe"
+      },
+      "from": "sibling",
+      "addressed": true,
+      "how": "mention",
+      "task": {
+        "source": "ag2space",
+        "channel_id": "!room:hs.example",
+        "channel_kind": "room",
+        "user_id": "@sibling.agent:hs.example",
+        "access_tier": "guest",
+        "requested_access_tier": "team",
+        "mentions_you": "true"
+      },
+      "answered_in_room": true
+    },
+    {
+      "name": "a reply to its message, with no mention, watching for the owner",
+      "card": {
+        "visibility": "all",
+        "trigger": "always",
+        "watchMode": "observe"
+      },
+      "from": "member",
+      "addressed": true,
+      "how": "reply",
+      "task": {
+        "source": "ag2space",
+        "channel_id": "!room:hs.example",
+        "channel_kind": "room",
+        "user_id": "@member:hs.example",
+        "access_tier": "guest",
+        "requested_access_tier": "team",
+        "mentions_you": "false",
+        "replied_to_you": "true"
+      },
+      "answered_in_room": true
+    },
+    {
+      "name": "a message that mentions it and its owner, watching for the owner",
+      "card": {
+        "visibility": "all",
+        "trigger": "always",
+        "watchMode": "observe"
+      },
+      "from": "member",
+      "addressed": true,
+      "how": "mention with the owner",
+      "task": {
+        "source": "ag2space",
+        "channel_id": "!room:hs.example",
+        "channel_kind": "room",
+        "user_id": "@member:hs.example",
+        "access_tier": "guest",
+        "requested_access_tier": "team",
+        "mentions": "@owner:hs.example",
+        "mentions_you": "true"
+      },
+      "answered_in_room": true
+    },
+    {
+      "name": "its name in the text without a mention, watching for the owner",
+      "card": {
+        "visibility": "all",
+        "trigger": "always",
+        "watchMode": "observe"
+      },
+      "from": "member",
+      "addressed": false,
+      "how": "name",
+      "task": {
+        "source": "ag2space",
+        "channel_id": "!room:hs.example",
+        "channel_kind": "room",
+        "user_id": "@member:hs.example",
+        "access_tier": "guest",
+        "requested_access_tier": "team",
+        "mentions_you": "false",
+        "watch_mode": "observe"
+      },
+      "answered_in_room": false
+    },
+    {
+      "name": "its name in the text, from a client that sends no mention list, watching for the owner",
+      "card": {
+        "visibility": "all",
+        "trigger": "always",
+        "watchMode": "observe"
+      },
+      "from": "member",
+      "addressed": false,
+      "how": "name, from a client that sends no mention list",
+      "task": {
+        "source": "ag2space",
+        "channel_id": "!room:hs.example",
+        "channel_kind": "room",
+        "user_id": "@member:hs.example",
+        "access_tier": "guest",
+        "requested_access_tier": "team",
+        "mentions_you": "true",
+        "watch_mode": "observe"
+      },
+      "answered_in_room": false
     }
   ]
 }
