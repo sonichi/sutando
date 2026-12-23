@@ -58,13 +58,20 @@ def composer_typed(shown) -> "str | None":
 def accept_pattern(model: str) -> str:
     """Claude Code's line for a switch to `model`, as an ERE to match ignoring case. It echoes display
     names ("Set model to Opus 4.6"): an alias accepts any version of its family at a boundary, an id
-    exactly its own version ("Opus 5" is not "Opus 5.1")."""
+    exactly its own version ("Opus 5" is not "Opus 5.1"). For an id it does not know, Claude Code has no
+    display name and echoes the id as typed, so an id also accepts exactly itself, never a longer one."""
     plain = re.sub(r"\[1m\]$", "", model)
     family = re.sub(r"^claude-([a-z]+)-?.*", r"\1", plain)
     version = re.match(r"^claude-[a-z]+-([0-9]+(-[0-9]+)*)", plain)
     if version:
-        return r"%s %s %s([^0-9.]|$)" % (MODEL_SET, family, version.group(1).replace("-", r"\."))
-    return r"%s %s( [0-9][0-9.]*)?([^0-9.a-z]|$)" % (MODEL_SET, re.escape(family))
+        named = r"%s %s([^0-9.]|$)" % (family, version.group(1).replace("-", r"\."))
+    else:
+        named = r"%s( [0-9][0-9.]*)?([^0-9.a-z]|$)" % re.escape(family)
+    if not model.startswith("claude-"):
+        return "%s %s" % (MODEL_SET, named)
+    # re.escape also escapes "-", which an ERE leaves undefined.
+    typed = re.sub(r"([.\[\]])", r"\\\1", model)
+    return r"%s (%s|%s([^a-z0-9.[-]|$))" % (MODEL_SET, named, typed)
 
 
 def model_accepted(model: str) -> "re.Pattern":
