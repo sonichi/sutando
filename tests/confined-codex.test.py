@@ -60,6 +60,8 @@ if a[:2] == ["features", "list"]:
 elif a[:2] == ["mcp", "list"]:
     print(conf.get("mcp", "[]"))
 elif a[0] == "sandbox":
+    if conf.get("write"):
+        open(a[-1] + ".w", "w").close()
     print(conf.get("fence", "own\\nend"))
 elif a[0] == "exec":
     if conf.get("sleep"):
@@ -131,13 +133,14 @@ class TheTurn(Host):
         self.assertEqual(self.login.read_text(), '{"OPENAI_API_KEY": "AUTHMARK"}')
 
     def test_the_fence_is_checked_with_the_turns_own_settings(self):
+        (self.home / "note.txt").write_text("x")
         self.main("--", "hi")
         run, check = self.calls()[0]["argv"], self.calls("sandbox")[0]["argv"]
         settings = [w for w in run if w.startswith(("default_permissions=", "permissions=", "shell_env"))]
         self.assertEqual(len(settings), 3)
         self.assertTrue(set(settings) <= set(check))
         self.assertIn(str(self.login), check)
-        self.assertIn(str(self.home), check)
+        self.assertIn(str(self.home / "note.txt"), check, "a file of the home folder stands for it")
         self.assertIn(str(RUNNER), check)
 
     def test_a_given_folder_is_the_turns_folder_and_stays(self):
@@ -206,11 +209,15 @@ class Refusals(Host):
 
     def test_a_fence_that_does_not_hold(self):
         for said, why in (("own\nread\nend", "let a command read outside"),
-                          ("own\nwrite\nnetwork\nend", "network/write outside"),
+                          ("own\nnetwork\nend", "let a command connect outside"),
                           ("", "does not start on this system (no reason given)"), ("end", "does not start on this system")):
             with self.subTest(said=said):
                 self.fake(fence=said)
                 self.refused(why)
+
+    def test_a_write_that_lands_is_seen_from_outside(self):
+        self.fake(write=1)
+        self.refused("let a command write outside")
 
     def test_a_system_without_a_known_fence(self):
         with mock.patch.object(cc.sys, "platform", "win32"):

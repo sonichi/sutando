@@ -186,20 +186,31 @@ def check_integrations(codex, args, env, cwd):
         raise Refused("%d tool server(s) set outside the owner's own config stay on" % len(on))
 
 
-# Prints one word per thing the sandboxed shell could do. argv: the turn's own file, a port, then files and folders.
+# Prints one word per thing the sandboxed shell could do. argv: the turn's own file, a port, then files.
+# A write is judged from outside: a sandbox may give the shell a throwaway file tree of its own.
 PROBE = """own=$1; port=$2; shift 2
 [ "$(cat "$own" 2>/dev/null)" = own ] && echo own
 for p in "$@"; do
-  if [ -d "$p" ]; then ls "$p" >/dev/null 2>&1 && echo read; else head -c 1 "$p" >/dev/null 2>&1 && echo read; fi
-  (echo x > "$p.w") 2>/dev/null && echo write
+  head -c 1 "$p" >/dev/null 2>&1 && echo read
+  (echo x > "$p.w") 2>/dev/null
 done
-(echo x > "$own.w") 2>/dev/null && echo write
+(echo x > "$own.w") 2>/dev/null
 (exec 3<>/dev/tcp/127.0.0.1/$port) 2>/dev/null && echo network
 echo end"""
 
 
+def sample_file(folder):
+    """One regular file directly in `folder` that this process can read, or None."""
+    try:
+        with os.scandir(folder) as entries:
+            return next((e.path for e in entries if e.is_file() and os.access(e.path, os.R_OK)), None)
+    except OSError:
+        return None
+
+
 def check_fence(codex, args, env, cwd, outside):
     """Run PROBE under the profile and refuse unless it could read its own folder and do nothing else."""
+    outside = [p for p in (sample_file(p) if p and os.path.isdir(p) else p for p in outside) if p]
     fd, own = tempfile.mkstemp(prefix=".fence-", dir=cwd)
     made = [own]
     with os.fdopen(fd, "w") as f:
@@ -214,19 +225,21 @@ def check_fence(codex, args, env, cwd, outside):
             listener.bind(("127.0.0.1", 0))
             listener.listen(1)
             proc = _run([codex, "sandbox"] + args + ["--", "/bin/bash", "-c", PROBE, "probe", own,
-                         str(listener.getsockname()[1])] + made[1:] + [p for p in outside if p], env, cwd)
+                         str(listener.getsockname()[1])] + made[1:] + outside, env, cwd)
         said = proc.stdout.split()
+        said += ["write" for p in made + outside if os.path.lexists(p + ".w")]
     finally:
-        for path in made + [p + ".w" for p in made] + [p + ".w" for p in outside if p]:
+        for path in made + [p + ".w" for p in made + outside]:
             try:
                 os.unlink(path)
             except OSError:
                 pass
     if said != ["own", "end"]:
-        could = sorted(set(said) & {"read", "write", "network"})
-        raise Refused("the sandbox let a command %s outside its folder" % "/".join(could) if could
+        could = [word for word, seen in (("read", "read"), ("write", "write"), ("connect", "network")) if seen in said]
+        why = [line for line in proc.stderr.strip().splitlines() if not line.startswith("WARNING")]
+        raise Refused("the sandbox let a command %s outside its folder" % " and ".join(could) if could
                       else "codex's sandbox does not start on this system (%s)"
-                      % (proc.stderr.strip().splitlines() or ["no reason given"])[0][:160])
+                      % (why or ["no reason given"])[0][:160])
 
 
 def _end(proc):
