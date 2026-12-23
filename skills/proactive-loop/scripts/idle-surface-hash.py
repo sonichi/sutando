@@ -105,6 +105,8 @@ def main(argv=None) -> int:
     ap.add_argument("--commit", action="store_true",
                     help="record the hash when it differs")
     ap.add_argument("--items", help="JSON held-list; default reads stdin")
+    ap.add_argument("--episode", action="store_true",
+                    help="also print which surfacing this is, for owner_notice.py --episode")
     ap.add_argument("--pass-outcome", choices=("substantive", "noop"),
                     help="RECORD-ONLY: maintain streak + totals and exit; "
                          "reads no stdin and ignores --items")
@@ -146,6 +148,7 @@ def main(argv=None) -> int:
         prev = doc.get("last_surfaced_ids")
         have_ids = isinstance(prev, list)
         seen["changed"] = changed
+        seen["seq"] = int(doc.get("surface_seq") or 0)
         if changed:
             # Without the previous ids a hash change is unauditable: a renamed
             # id and a genuinely new blocker are the same opaque digest move.
@@ -163,6 +166,8 @@ def main(argv=None) -> int:
             print("backfilled: recorded ids for an existing hash", file=sys.stderr)
         if not (a.commit and (changed or not have_ids)):
             return ABORT
+        if changed:
+            doc["surface_seq"] = seen["seq"] + 1
         doc["last_surfaced_hash"] = h
         doc["last_surfaced_ids"] = lines
         doc["updated"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
@@ -172,7 +177,9 @@ def main(argv=None) -> int:
         # Fail OPEN on the decision, CLOSED on the write: a torn record must
         # never suppress the surface, and must never be overwritten either.
         compare_and_commit({})
-    print(f"{'post' if seen['changed'] else 'quiet'} {h}")
+    # The surfacing this verdict belongs to: the same on every run until one is committed.
+    episode = f" e{seen['seq'] + 1 if seen['changed'] else seen['seq']}" if a.episode else ""
+    print(f"{'post' if seen['changed'] else 'quiet'} {h}{episode}")
     return 0
 
 

@@ -9556,7 +9556,8 @@ def check_stale_proactive_backlog(threshold_age_sec: int = 3600,
             continue
         bucket.append((path.name, int(age)))
     partial = f" ({unreadable} entr{'y' if unreadable == 1 else 'ies'} unreadable)" if unreadable else ""
-    if not stale and not abandoned:
+    reasons, held = _owner_private_holds(now, threshold_age_sec)
+    if not stale and not abandoned and not held:
         status = "warn" if unreadable else "ok"
         # Name the window, not an absolute absence: a body younger than the
         # threshold is skipped above and is still undelivered.
@@ -9568,8 +9569,9 @@ def check_stale_proactive_backlog(threshold_age_sec: int = 3600,
     if stale:
         stale.sort(key=lambda item: -item[1])
         oldest_name, oldest_age = stale[0]
+        why = f", held: {reasons[oldest_name]}" if oldest_name in reasons else ""
         parts.append(f"{len(stale)} proactive body(ies) nobody has delivered; "
-                     f"oldest {oldest_name} ({_age_hm(oldest_age)}); "
+                     f"oldest {oldest_name} ({_age_hm(oldest_age)}{why}); "
                      f"deliver or remove them — nothing clears these on its own")
     if abandoned:
         abandoned.sort(key=lambda item: -item[1])
@@ -9577,7 +9579,33 @@ def check_stale_proactive_backlog(threshold_age_sec: int = 3600,
         parts.append(f"{len(abandoned)} claimed body(ies) abandoned mid-send; "
                      f"oldest {oldest_name} ({_age_hm(oldest_age)}); "
                      f"restart a consumer to run its startup .sending sweep")
+    if held:
+        held.sort(key=lambda item: -item[1])
+        what, age, why = held[0]
+        more = owner_private_holds_omitted()
+        parts.append(f"{len(held)} owner-private item(s) held unsent"
+                     + (f" (and {more} more held now, not listed)" if more else "")
+                     + f"; oldest {what} ({_age_hm(age)}): {why}")
     return {"name": name, "status": "warn", "detail": "; ".join(parts) + partial}
+
+
+def owner_private_holds_omitted() -> int:
+    import owner_private_holds  # noqa: PLC0415
+    return owner_private_holds.omitted(WORKSPACE_DIR)
+
+
+def _owner_private_holds(now: float, threshold_age_sec: int) -> tuple:
+    """({held proactive file: reason}, [(card or notice, age, reason)] held past the threshold),
+    from owner_private_holds. A proactive file is reported by its own age above, so only its
+    reason is taken here; the unreadable ledger is reported at any age."""
+    import owner_private_holds  # noqa: PLC0415
+    reasons, held = {}, []
+    for what, age, why in owner_private_holds.held(WORKSPACE_DIR, now):
+        if what.startswith("proactive-"):
+            reasons[what] = why
+        elif age >= threshold_age_sec or what == "the owner-notice ledger":
+            held.append((what, age, why))
+    return reasons, held
 
 
 def _is_watcher_argv(argv: str, pid: "int | None" = None) -> "bool | None":
