@@ -123,6 +123,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`dedup_soundness.py`** — Is a `[deduped: X]` sound?
 - **`detached_action.py`** — Run an action that can kill its caller (a restart of the session the caller lives in) in its own session, and know its outcome by a deadline.
 - **`detached_login.py`** — The process side of a sign-in that outlives the call that started it: a CLI's own sign-in run by a small detached supervisor, recorded by pid AND start time so that only that very process is ever signalled, and one lock over its state dir.
+- **`dialog_command.py`** — The command a Claude Code permission dialog asks about, read from a pane capture.
 - **`discord-bridge.py`** — Discord bridge for Sutando — listens for DMs, writes to tasks/, sends replies from results/.
 - **`discord-read.py`** — Read recent messages from a Discord channel via REST API.
 - **`discord_access.py`** — Shared Discord collaborator policy and verified task admission.

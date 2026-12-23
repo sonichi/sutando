@@ -1,0 +1,13 @@
+ │ 2>/dev/null | awk '{s+=$1} END{print s+0}')"; done
+ │ echo "## crons"; find . workspace -maxdepth 2 -name "crons*.json" -not -path
+ │ "./node_modules/*" 2>/dev/null; ls ~/Library/LaunchAgents 2>/dev/null |
+ │ grep -i -E "sutando|ag2|$N"; crontab -l 2>/dev/null | grep -c -E "$N"
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ │ Claude Code can't be sure it read this command the way the shell will, so it
+ │ can't rule out a dangerous removal. Read the command, and don't go ahead if
+ │ you can't tell what it does.
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. No
+ ↑ 4 more lines 
+ Esc to cancel · Tab to amend · ctrl+x ctrl+k twice to stop background agents

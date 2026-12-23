@@ -983,6 +983,12 @@ def capture(socket, session):
     return cli_wedge.capture_pane(socket, target) if target else None
 
 
+def capture_history(socket, session, lines=300):
+    """The pane with `lines` of scrollback above the screen; a dialog's long command may start there."""
+    target = cli_wedge.core_target(socket, session)
+    return cli_wedge.capture_pane(socket, target, history=lines) if target else None
+
+
 def capture_styled(socket, session):
     """Styled capture (escapes kept) -- the one tmux call the main loop makes;
     its plain text is derived via `_ANSI_SGR.sub()`, not a second capture."""
@@ -1222,7 +1228,7 @@ def host_reports(state, kind, states=(), kinds=()):
 
 
 def escalate(manager, state, detail, kind, prompt, session, seat=None, queued=0, runtime=None,
-             workspace=None, account=None):
+             workspace=None, account=None, history=None):
     """Raise ONE requirement per episode. The Manager dedups on
     (runtime, kind, device) + guard, so the prompt IS the episode key: the same
     prompt returns the same record, a different one mints a new card. A usage
@@ -1249,7 +1255,7 @@ def escalate(manager, state, detail, kind, prompt, session, seat=None, queued=0,
                                        guard=(sag.card_guard(session, (account or {}).get("ref"))
                                               if kind == sag.KIND else
                                               core_card.episode_guard(session, state, kind, prompt)),
-                                       controls=controls,
+                                       controls=controls, history=history,
                                        model_names=recovery_actions.model_names(workspace, runtime) if controls else None)
         if kind == sag.KIND:
             req.title, req.message = account_card_copy(account or {})
@@ -2021,7 +2027,8 @@ def main():
                 queued = 0 if a.seat else (core_gate_notice.queued_count(workspace) or 0)
                 req = None if host_reports(state, kind, a.no_card_state, a.no_card_kind) else escalate(
                     hitl, state, detail, kind, prompt, a.session, seat=a.seat or None,
-                    queued=queued, runtime=runtime, workspace=workspace, account=account_card)
+                    queued=queued, runtime=runtime, workspace=workspace, account=account_card,
+                    history=lambda: capture_history(a.socket, a.session))
                 if not a.seat:
                     notice_queued(hitl, req, workspace, state, kind)
             elif verdict == "resolve":
