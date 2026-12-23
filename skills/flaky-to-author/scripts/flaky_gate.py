@@ -16,6 +16,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from flaky_key import CITE_HINT, all_runs, key_matches, parse_cites, read_key, scenario_titles  # noqa: E402
+from shell_scenarios import named_in  # noqa: E402
 
 _FLAKY = re.compile(r"(?<![\w./-])flak(?:y|ey|e|es|ed|iness)(?![\w-]|[./]\w)", re.I)
 # What names a test outside a cite line: a test file path, or a Python test function.
@@ -74,7 +75,9 @@ def _names_title(prose: str, title: str) -> bool:
     # A title under 4 characters reads as ordinary prose, so only a quoted one counts.
     if len(title) < 4:
         return any(f"{q}{title}{q}" in prose for q in "'\"`")
-    return re.search(rf"(?<!\w){re.escape(title)}(?!\w)", prose, re.I) is not None
+    if re.search(rf"(?<!\w){re.escape(title)}(?!\w)", prose, re.I):
+        return True
+    return named_in(title, prose)  # as a run prints it: `waits (6s)` names the shell check `waits (…s)`
 
 
 def uncited_siblings(text: str, cites: list) -> list:

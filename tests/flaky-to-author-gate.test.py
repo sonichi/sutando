@@ -225,6 +225,52 @@ class Gate(unittest.TestCase):
             self.assertEqual(rc, 3, prose)
             self.assertIn(f"in {file}, which no flaky line covers", err)
 
+    SHELL = ("#!/usr/bin/env bash\n"
+             'check() { if [ "$1" = 0 ]; then echo "  ok  $2"; else echo "  FAIL $2"; fi; }\n'
+             'check $? "skips the wait (fast path, ${s}s elapsed)"\n\ncheck $? "keeps the caller\'s URL"\n')
+    SHELL_KEY = ("o/r", "tests/route.test.sh", "skips the wait (fast path, …s elapsed)")
+    SHELL_CITE = f"flaky: o/r#12 {SHELL_KEY[1]}::{SHELL_KEY[2]}"
+
+    def shell(self, question, **kw):
+        return run([question], issues={I12: tracker(**{"key": self.SHELL_KEY, **kw})},
+                   files={"repos/o/r/contents/tests/route.test.sh": self.SHELL})
+
+    def test_a_shell_flake_with_its_own_tracker_goes_on(self):
+        rc, err, _ = self.shell(f"Merge despite the flaky test below?\n{self.SHELL_CITE}")
+        self.assertEqual(rc, "proceeded", err)
+
+    def test_an_uncited_shell_flake_is_still_refused(self):
+        for question in ("Merge despite the flaky check 'skips the wait (fast path, 6s elapsed)'?",
+                         "Merge despite the flaky tests/route.test.sh?",
+                         "Merge despite the flaky check in tests/route.test.sh, skips the wait (fast path, 6s elapsed)? "
+                         "https://github.com/o/r/issues/12"):
+            rc, err, _ = self.shell(question)
+            self.assertEqual(rc, 3, question)
+            self.assertIn("names no flake as a line", err)
+
+    def test_a_shell_cite_is_held_to_its_tracker_like_any_other(self):
+        ask = "Merge despite the flaky test below?\n"
+        for cite, kw, why in (
+                (self.SHELL_CITE.replace("…", "6"), {}, "not tests/route.test.sh::skips the wait (fast path, 6s"),
+                (self.SHELL_CITE, {"state": "closed"}, "is not open"),
+                (self.SHELL_CITE, {"assignees": ()}, "has no assignee"),
+                (self.SHELL_CITE, {"key": None}, "no flaky key"),
+                (f"flaky: o/r#12 {self.SHELL_KEY[1]}::keeps the caller's URL", {}, "tracks tests/route.test.sh::skips")):
+            rc, err, _ = self.shell(ask + cite, **kw)
+            self.assertEqual(rc, 3, cite)
+            self.assertIn(why, err)
+
+    def test_another_shell_check_of_a_cited_file_needs_its_own_tracker(self):
+        rc, err, _ = self.shell(f"The flaky keeps the caller's URL check failed too. Merge?\n{self.SHELL_CITE}")
+        self.assertEqual(rc, 3)
+        self.assertIn("in tests/route.test.sh, which no flaky line covers", err)
+        cite = f"flaky: o/r#12 {self.SHELL_KEY[1]}::keeps the caller's URL"
+        for printed in ("skips the wait (fast path, 6s elapsed)", "skips the wait (fast path, …s elapsed)"):
+            rc, err, _ = self.shell(f"A flaky check: {printed}. Merge?\n{cite}",
+                                    key=(*self.SHELL_KEY[:2], "keeps the caller's URL"))
+            self.assertEqual(rc, 3, printed)
+            self.assertIn("which no flaky line covers", err)
+
     def test_a_define_surface_sibling_after_a_regex_needs_its_own_tracker(self):
         for regex in ("if (x) /[}]/.test(y);", "return /* hi */ /[}]/.test(x);",
                       "if (/[(]/.test(s)) /[}]/.test(y);", "return <div>Don't wait</div>;", "const r = n++ / (t / 100);",
