@@ -189,6 +189,8 @@ class RoomMembershipVerifier:
                 self._drop_if_stale(req)
                 continue
             out = self.verdict(room_id)
+            if not self._serves(room_id):
+                continue  # served by another connection since the read began: the answer is theirs
             try:
                 write_verdict(self.check_dir / (key + VERDICT_SUFFIX), out)
             except OSError as e:
@@ -214,7 +216,7 @@ class RoomMembershipVerifier:
         except (OSError, ValueError):
             return None
         room = body.get("room_id") if isinstance(body, dict) else None
-        return room if isinstance(room, str) and _MATRIX_ROOM_RE.match(room) else None
+        return room if _is_room_id(room) else None
 
     def run(self, stop: threading.Event, poll_s: float = 0.25) -> None:
         """Daemon loop: a request is answered within one poll interval."""

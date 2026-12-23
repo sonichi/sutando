@@ -131,6 +131,22 @@ class LoaderVoiceRoomTests(_LoaderFixture):
                 self.assertEqual(request.exists(), not answered)
         self.assertEqual(sum("own agent is unknown" in line for line in self.logs), 1)
 
+    def test_a_room_id_with_no_server_is_answered_by_the_lane_that_posts_there(self):
+        bare, checks = "!" + "A" * 43, self.mod.VOICE_ROOM_VERIFIER.check_dir
+        checks.mkdir(parents=True)
+        request, verdict = checks / "k.request.json", checks / "k.verdict.json"
+        for serves, members, want in ((False, [AGENT, OWNER], None), (True, [AGENT, OWNER], (True, "agent and owner joined")),
+                                      (True, [AGENT], (False, "owner not joined")), (True, [OWNER], (False, "agent not joined")),
+                                      (True, None, (False, "members unreadable"))):
+            with self.subTest(serves=serves, members=members), \
+                    mock.patch.object(self.mod, "SERVES_BARE_ROOM", lambda room: serves):
+                self.mod.VOICE_ROOM_VERIFIER._cache.clear()
+                self.gw.rosters = {bare: members} if members else {}
+                request.write_text(json.dumps({"room_id": bare}), encoding="utf-8")
+                self.assertEqual(self.mod.VOICE_ROOM_VERIFIER.service_once(), int(serves))
+                got = json.loads(verdict.read_text()) if verdict.exists() else None
+                self.assertEqual(got and (got["verified"], got["reason"]), want)
+
     def test_gateway_room_members_reads_the_members_op(self):
         self.assertEqual(self.mod._gateway_room_members(OK_ROOM), [AGENT, OWNER])
         self.assertIsNone(self.mod._gateway_room_members(FORGED_ROOM))
