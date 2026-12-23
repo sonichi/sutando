@@ -158,6 +158,32 @@ class Paths(Row):
         self.assertEqual(self.answer_cell(), f"Approve — answered {WHEN}")
 
 
+class Edges(unittest.TestCase):
+    def test_a_closer_whose_signature_cannot_be_read_gets_the_three_arguments(self):
+        c = {"ask_id": "ask-1", "label": "Approve", "tapped_at": AT, "words": None, "room": None}
+        seen = []
+        with mock.patch.object(cards.inspect, "signature", side_effect=ValueError("no signature")):
+            out = cards._close(lambda *a: seen.append(a) or ("closed", "m"), Path("/ws"), c, "t")
+        self.assertEqual((out, seen), (("closed", "m"), [(Path("/ws"), "ask-1", "t")]))
+
+    def test_a_receipt_time_that_is_not_a_time_is_no_time(self):
+        for bad in ("not a time", None, "", {}, True):
+            self.assertIsNone(adapter._epoch_of(bad))
+        self.assertEqual(adapter._epoch_of(AT), AT)
+        self.assertEqual(adapter._epoch_of("2026-12-23T04:26:40Z"), 1_798_000_000.0)
+        text = adapter.answer_text({"label": "Approve", "at": adapter._epoch_of("garbled")}, ROOM)
+        self.assertEqual(text, "Approve", "no time is better than a wrong one")
+
+    def test_the_reader_command_line_closes_with_its_how(self):
+        calls = []
+        with mock.patch.object(reader, "resolve", lambda *a, **kw: calls.append((a[1:3], kw)) or (True, "closed")), \
+                mock.patch.object(reader, "declared", lambda *a, **kw: None):
+            for argv, want in ((["resolve", "ask-1", "--answered", "--how", "chat", "--workspace", "/tmp"], ("Answered", "chat")),
+                               (["resolve", "ask-1", "--workspace", "/tmp"], ("Resolved", None))):
+                self.assertEqual(reader.main(argv), 0)
+                self.assertEqual((calls[-1][0][1], calls[-1][1].get("how")), want)
+
+
 class Readers(Row):
     def test_row_state_and_the_status_line_show_the_answer_and_closed_is_unchanged(self):
         adapter._close_for_click(self.ws, "ask-1", "tok", {"label": "Approve", "at": AT, "words": None, "room": None})
