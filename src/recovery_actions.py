@@ -13,7 +13,8 @@ a click supplies is an id the card itself offered:
                         restart a live core held at its limit screen; a held seat whose session is
                         alive gets Escape and `continue` once idle, and its pool's --retry-cmd only
                         if still blocked after VERIFY_S; else a refused turn gets `continue` once idle
-    switch_model:<m>    scripts/switch-model.sh <m> --confirm on that session (alias from the list)
+    switch_model:<m>    scripts/switch-model.sh <m> --confirm on that session (alias from the list); a
+                        worker's with --shared-folder, its open limit menu dismissed first by Escape
     switch_runtime:<r>  core only: src/agent/start-cli.sh --runtime <r> --restart, detached
     restart_core        core only: src/agent/start-cli.sh --restart, detached (detached_action): it
                         closes the tmux session this monitor runs in, so it never runs as its child
@@ -77,6 +78,7 @@ CONTINUE = ("continue", "Enter")
 _NAMED_CAP = re.compile(r"\breached your ([A-Za-z][\w.-]{0,24}) limit\b", re.I)
 
 
+_SGR = re.compile(r"\x1b\[[0-9;:]*m")
 _READ = object()
 
 
@@ -106,14 +108,27 @@ def model_names(workspace: Path, runtime: Optional[str]) -> Dict[str, str]:
     return {e["key"]: e["label"] for e in runtime_models.entries(workspace, runtime)}
 
 
+#: A pool worker's tmux session is this prefix and its worker id.
+WORKER_SESSION = "sutando-worker-"
+
+
+def session_model(workspace: Path, seat: Optional[str] = None) -> Optional[str]:
+    """The model the core (`seat` None) or the worker in tmux session `seat` runs, or None."""
+    if not seat:
+        return current_model(workspace)
+    import core_limit_hold
+    worker = seat[len(WORKER_SESSION):] if seat.startswith(WORKER_SESSION) else ""
+    return core_limit_hold.worker_model_in_use(workspace, worker)[0] if worker else None
+
+
 def switch_offer(workspace: Path, runtime: Optional[str], avoid: Optional[str] = None,
-                 seat: bool = False, launch_model=_READ) -> List[str]:
+                 seat: Optional[str] = None, launch_model=_READ) -> List[str]:
     """The rows of the runtime's own model list a card may offer (runtime_models.offer): none for
-    Codex (its model is a launch argument) and none for a worker seat (it shares the core's config
-    dir, where /model saves the default for every session)."""
-    if runtime == "codex" or seat:
+    Codex (its model is a launch argument). `seat` is a worker's tmux session: only a pool worker's
+    can be switched in place, whatever Claude folder it runs in (switch-model.sh --shared-folder)."""
+    if runtime == "codex" or (seat and not seat.startswith(WORKER_SESSION)):
         return []
-    current = current_model(workspace, launch_model)
+    current = session_model(workspace, seat) if seat else current_model(workspace, launch_model)
     return [e["key"] for e in runtime_models.offer(workspace, runtime, current, avoid)]
 
 
@@ -170,10 +185,11 @@ def runtime_offer(runtime: Optional[str]) -> List[str]:
     return ["codex"] if shutil.which("codex") else []
 
 
-def card_controls(workspace: Path, runtime: Optional[str], *, seat: bool, kind: Optional[str],
+def card_controls(workspace: Path, runtime: Optional[str], *, seat: Optional[str], kind: Optional[str],
                   prompt: Optional[str], limit: bool) -> List[str]:
-    """The recovery ids a blocked card offers. A seat's never act on the core; a limit menu's
-    own wait choices replace the switches (a /model cannot be typed under an open menu)."""
+    """The recovery ids a blocked card offers. `seat`, a worker's tmux session, never gets one that
+    acts on the core. On the core a limit menu's own wait choices replace the switches (a /model cannot
+    be typed under an open menu); a worker's menu is dismissed first (_switch_seat)."""
     from hitl import tui_gate
     if kind == sag.KIND:
         return runtime_carries([recovery.CONTINUE_ACCOUNT, recovery.CONTINUE_ACCOUNT_ALWAYS,
@@ -181,7 +197,7 @@ def card_controls(workspace: Path, runtime: Optional[str], *, seat: bool, kind: 
     options, caret = tui_gate.parse_options(prompt)
     menu = limit and caret is not None and bool(tui_gate.safe_limit_options(options))
     ids: List[str] = []
-    if limit and not menu:
+    if limit and (seat or not menu):
         cap = _NAMED_CAP.search(prompt or "")
         ids += [recovery.action_id(recovery.SWITCH_MODEL, m)
                 for m in switch_offer(workspace, runtime, cap.group(1) if cap else None, seat=seat)]
@@ -261,6 +277,11 @@ class Target:
             text = self.read_pane()
         except Exception:  # noqa: BLE001 - unread is never "not shown"
             text = None
+        return self.refusal_on(text)
+
+    @staticmethod
+    def refusal_on(text: Optional[str]) -> Optional[str]:
+        """escape_refusal's answer for one capture the caller already has."""
         if not text or not text.strip():
             return SCREEN_UNREAD
         return ACCOUNT_SCREEN if sag.shown(text) else None
@@ -336,8 +357,7 @@ def _execute(verb: str, arg: Optional[str], req, target: Target, runner: Runner,
             return "refused", why, why, {}
     if verb == recovery.SWITCH_MODEL:
         if target.seat:
-            why = f"This card does not switch a worker's model; nothing was changed. {recovery.SEAT_MODEL_SWITCH}"
-            return "refused", why, why, {}
+            return _switch_seat(arg, req, target, runner, env, follow_ups)
         entry = runtime_models.entry(ws, req.runtime if req is not None else None, arg)
         if entry is None or not entry.get("arg") or arg not in switch_offer(ws, req.runtime if req else None):
             why = "That model is not one the runtime offers now; nothing was changed."
@@ -400,6 +420,80 @@ def _execute(verb: str, arg: Optional[str], req, target: Target, runner: Runner,
         return "done", None, "Pressed Escape on the prompt.", {}
     why = "That button is not one this Mac runs."
     return "refused", why, why, {}
+
+
+#: How long a worker's limit menu may take to leave its screen after Escape.
+MENU_CLOSE_S = 3.0
+MENU_POLL_S = 0.3
+#: switch-model.sh's refusals made before /model is typed. Any other failure may follow a switch the
+#: CLI took (1: not recorded, 7: the send may have applied, 8: not confirmed, 15: the pane changed).
+SWITCH_NOT_SENT_RCS = frozenset({2, 3, 4, 5, 14})
+
+
+#: The banner of the CLI's own wait for the reset, the one Escape cancels.
+_AUTO_WAIT = re.compile(r"Continuing (?:automatically at|shortly)\b.*\besc to cancel", re.I)
+
+
+def _pane_text(target: Target) -> str:
+    """The pane as a styled capture now, "" when it cannot be read."""
+    try:
+        return (target.read_pane() if target.read_pane else None) or ""
+    except Exception:  # noqa: BLE001 - unread is empty; each caller says what that means
+        return ""
+
+
+def _limit_menu(text: str) -> bool:
+    """Whether the CLI's own usage-limit menu is the live dialog on this capture."""
+    import pane_composer
+    return pane_composer.limit_menu(_SGR.sub("", text))
+
+
+def _switch_seat(arg: str, req, target: Target, runner: Runner, env: Dict, follow_ups: List[tuple]):
+    """Switch a worker in place, as its own model card does; its refused turn then gets `continue`."""
+    runtime = req.runtime if req is not None else None
+    entry = runtime_models.entry(target.workspace, runtime, arg)
+    if entry is None or not entry.get("arg") or arg not in switch_offer(target.workspace, runtime,
+                                                                        seat=target.session):
+        why = "That model is not one this worker can switch to now; nothing was changed."
+        return "refused", why, why, {}
+    # One capture answers both: a second one could be unread, or show a turn Escape would stop.
+    shown = _pane_text(target)
+    why = target.refusal_on(shown) if target.read_pane else None
+    if why:
+        return "refused", why, why, {}
+    from delivery import pane_gate
+    menu, plain = _limit_menu(shown), _SGR.sub("", shown)
+    stopped = menu or (not pane_gate.turn_running(shown) and bool(
+        pane_gate.limit_standing(plain, runtime) or _NAMED_CAP.search(plain)))
+    if menu:
+        # The menu takes no /model; Escape only dismisses it. Unread after it is "not closed yet".
+        closed = target.send_key("Escape")
+        deadline = time.monotonic() + MENU_CLOSE_S
+        while closed and (not (shown := _pane_text(target)).strip() or _limit_menu(shown)):
+            if time.monotonic() >= deadline:
+                closed = False
+            else:
+                time.sleep(MENU_POLL_S)
+        if not closed:
+            why = "Its usage-limit menu did not close, so no model was switched."
+            return "failed", why, why, {}
+    name = entry["label"]
+    rc = _rc(runner, ["bash", str(REPO / "scripts" / "switch-model.sh"), entry["arg"], "--confirm",
+                      "--socket", target.socket, "--session", target.session,
+                      "--target", "worker", "--shared-folder"], env, SWITCH_TIMEOUT_S)
+    if rc in SWITCH_NOT_SENT_RCS:
+        why = f"This worker did not switch to {name}; it stays on its current model."
+        return "failed", why, why, {}
+    if rc != 0:
+        why = f"I could not confirm that this worker switched to {name}. Check its terminal before you try again."
+        return "failed", why, why, {}
+    after = _pane_text(target)
+    if _AUTO_WAIT.search(_SGR.sub("", after)) and pane_gate.limit_holds(after, pane_gate.CLAUDE):
+        target.send_key("Escape")  # its wait for the old model's reset; `continue` needs an idle composer
+    if stopped:  # a worker already working again is owed no turn
+        follow_ups.append(CONTINUE)
+    return ("done", None, f"Switched this worker to {name}; checking that it is working again.",
+            {"state": "running", "model": entry["arg"]})
 
 
 ACCOUNT_SCREEN = ("Its terminal is asking which account the session belongs to, where Escape would close "
