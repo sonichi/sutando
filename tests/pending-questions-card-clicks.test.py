@@ -283,20 +283,30 @@ class AnswerGoesToItsAsker(_Room):
         self.assertEqual(self.chosen(self.W1), [self.ask_id])
 
     def test_a_gone_workers_answer_goes_to_the_core_once(self):
-        for label, workers in (("retired", {self.W1: "retired"}), ("removed", {}), ("no roster", None)):
+        for label, workers in (("retired", {self.W1: "retired"}), ("removed", {})):
             with self.subTest(label):
                 self.roster({self.W1: "live", self.W2: "live"})
                 ask_id, card = self.ask_and_answer(self.W1, f"Ship it, {label}?")
-                if workers is None:
-                    (self.ws / "state" / "roster.json").unlink()
-                else:
-                    self.roster(workers)
+                self.roster(workers)
                 self.assertEqual(self.chosen(self.W2), [], "another worker never takes it")
                 self.assertEqual(self.chosen(None), [ask_id])
                 self.assertEqual(self.chosen(None), [])
                 self.assertTrue(reader.ack(self.ws, ask_id, token_of(self.m, card), ADAPTER)[0])
                 self.assertEqual(self.m.get(card).status, STATUS_RESOLVED)
                 self.assertFalse((self.m.store.root / f"{card}.json").exists(), "archived: no lane will post it")
+
+    def test_a_missing_roster_releases_the_answer_only_after_a_lease_and_with_no_live_watcher(self):
+        ask_id, card = self.ask_and_answer(self.W1, "Ship it?")
+        (self.ws / "state" / "roster.json").unlink()
+        self.assertEqual(self.chosen(None), [], "a pool still starting is no proof")
+        req = self.m.get(card)
+        req.updated_at -= cards.HANDED_LEASE_SEC
+        self.m.store.save(req)
+        sentinel = self.ws / "state" / f"watch-tasks-stream-{self.W1}.pid"
+        sentinel.write_text(f"{os.getpid()}\n")
+        self.assertEqual(self.chosen(None), [], "its watcher is alive")
+        sentinel.unlink()
+        self.assertEqual(self.chosen(None), [ask_id])
 
     def test_a_worker_retired_after_the_handoff_leaves_the_reoffer_to_the_core(self):
         ask_id, card = self.ask_and_answer(self.W1, "Ship it?")

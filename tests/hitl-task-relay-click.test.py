@@ -509,6 +509,47 @@ class TaskRelayClickTests(unittest.TestCase):
         stale = dict(other); stale["hitl_action"] = dict(other["hitl_action"], action_id="skip")
         self.assertTrue(str(rgb._handle_hitl_action(stale)).startswith("rejected:"))
 
+    def _asked_by(self, asker):
+        subject = {"ask_id": "a"} if asker is None else {"ask_id": "a", "asker": asker}
+        req = self.mgr.create(HumanRequirement(
+            kind="choice", runtime="pending-questions", message="ship it?", guard=f"ask-{os.urandom(5).hex()}",
+            device={"id": f"pq-{os.urandom(2).hex()}"}, subject=subject, turn_on_action=True,
+            actions=[Action(id="approve", kind="confirmation", label="Approve")]))
+        return self._task(task="Approve", hitl_action={
+            "hitl_id": req.id, "expected_revision": req.revision, "action_id": "approve", "guard": req.guard})
+
+    def test_a_click_is_addressed_to_the_session_that_sent_the_card(self):
+        t = self._asked_by("w1")
+        for pass_ in ("applied", "redelivered"):
+            t.pop("requested_worker", None)
+            with self.subTest(pass_):
+                self.assertIs(rgb._handle_hitl_action(t), False)
+                self.assertEqual(t.get("requested_worker"), "w1")
+        for asker in (None, 7):
+            t = self._asked_by(asker)
+            self.assertIs(rgb._handle_hitl_action(t), False)
+            self.assertNotIn("requested_worker", t, "no recorded sender: routed as before")
+
+    def test_the_task_router_delivers_the_click_to_its_asker_or_the_core(self):
+        scripts = str(REPO / "skills" / "worker-pool" / "scripts")
+        if scripts not in sys.path:
+            sys.path.insert(0, scripts)
+        import pool_route_handler as prh
+        roster = TMP / "state" / "roster.json"
+        roster.parent.mkdir(parents=True, exist_ok=True)
+        roster.write_text(json.dumps({"workers": {"w1": {"state": "live"}, "w2": {"state": "live"},
+                                                  "w3": {"state": "retired"}},
+                                      "bindings": {"!dm:ag2.space": "w2"}}))
+        self.addCleanup(roster.unlink)
+        for asker, expected in (("w1", (0, ["w1"])), ("core", (prh.DECLINE, ["core"])),
+                                ("w3", (prh.DECLINE, ["w3"])), (None, (0, ["w2"]))):
+            with self.subTest(asker=asker):
+                t = self._asked_by(asker)
+                self.assertIs(rgb._handle_hitl_action(t), False)
+                tid, _durable = rgb._write_task(t)
+                routed = prh.read_task(str(TMP / "tasks" / f"{tid}.txt"))
+                self.assertEqual(prh.classify(TMP, routed)[:2], expected)
+
     def test_applied_click_closes_silently(self):
         t = self._task(hitl_action={"hitl_id": self.req.id, "expected_revision": self.req.revision,
                                     "action_id": "allow", "guard": self.req.guard})

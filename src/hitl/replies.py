@@ -116,6 +116,9 @@ class HitlReplyHandler:
         # True after an applied click whose requirement asks for an agent turn
         # (turn_on_action): the caller keeps the click on the task path.
         self.last_turn = False
+        # The session that sent the card, when its producer recorded one (`subject.asker`):
+        # whom that turn is for.
+        self.last_asker = ""
 
     def claims(self, event: Dict[str, Any]) -> bool:
         content = event.get("content") or {}
@@ -134,6 +137,7 @@ class HitlReplyHandler:
         self.last_outcome = "ignored"
         self.last_reason = ""
         self.last_turn = False
+        self.last_asker = ""
         # AUTHORIZATION — the whole point: only the owner resolves.
         if not self._owner or actor != self._owner:
             self._log(f"hitl: action reply from non-owner {actor or '?'} ignored")
@@ -172,14 +176,14 @@ class HitlReplyHandler:
             # The click was applied but the turn it asked for was never written (a death in
             # between): the redelivery is the same click, so the turn is still owed, not stale.
             self.last_outcome = "applied"
-            self.last_turn = True
+            self._owe_turn(self._manager.get(reply.hitl_id))
             self._log(f"hitl: {reply.hitl_id} -> {redo.id} redelivered; the turn is still owed")
             return claimed
         self.last_outcome = "applied"
         note = ""
         req = self._manager.get(reply.hitl_id)
         if req is not None and getattr(req, "turn_on_action", False):
-            self.last_turn = True
+            self._owe_turn(req)
             note = "; a turn follows"
         # A recovery id the card maps to a dialog option is a keystroke the monitor drives.
         keyed = ((req.subject or {}).get("option_for_action") or {}) if req is not None else {}
@@ -192,6 +196,11 @@ class HitlReplyHandler:
             note = f"; recovery action {path.name}"
         self._log(f"hitl: {reply.hitl_id} -> {action.id} by {actor} (in_progress{note})")
         return claimed
+
+    def _owe_turn(self, req: Optional[HumanRequirement]) -> None:
+        self.last_turn = True
+        asker = (req.subject or {}).get("asker") if req is not None else None
+        self.last_asker = asker if isinstance(asker, str) else ""
 
     def _audit_not_owner(self, event: Dict[str, Any], actor: str) -> None:
         """The owner's recovery audit gets the refusal, for a card this store holds tapped in the room

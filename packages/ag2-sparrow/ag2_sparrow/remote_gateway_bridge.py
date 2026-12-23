@@ -1531,6 +1531,9 @@ def _handle_hitl_action(task: dict):
         # Recorded, and the requirement asked for a turn: the same relay task goes on to
         # the core (idempotent by id) with a header saying it is a click, not an order.
         task["hitl_click"] = "true"
+        asker = getattr(handler, "last_asker", "")
+        if asker:  # the turn is the card's sender's: the router delivers it there, and wakes it
+            task["requested_worker"] = asker
         return False
     if out == "ignored" and getattr(handler, "last_branch", None) == "fallback":
         # A non-owner typed a label as a reply: that is a message, not a click

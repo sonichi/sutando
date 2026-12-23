@@ -56,9 +56,10 @@ def session_asker(environ=None) -> str:
     return env.get("SUTANDO_WORKER_ID") or env.get("SUTANDO_INSTANCE_ID") or CORE
 
 
-def asker_gone(workspace, asker: str) -> bool:
-    """The worker that asked is retired, removed or on no roster. A stopped worker is still on it, and an
-    unreadable roster proves nothing: both keep their answers."""
+def asker_gone(workspace, asker: str, waited: bool = False) -> bool:
+    """The worker that asked is retired in the roster, or not in it. A stopped worker is still in it, and an
+    unreadable roster proves nothing: both keep their answers. A missing roster counts only once the answer
+    has `waited` out a lease and the worker has no live watcher."""
     import roster_membership  # noqa: PLC0415
     if asker == CORE:
         return False
@@ -66,13 +67,16 @@ def asker_gone(workspace, asker: str) -> bool:
         rows = json.loads((Path(workspace) / "state" / "roster.json").read_text(encoding="utf-8"))["workers"]
         return asker not in roster_membership.members(rows)
     except FileNotFoundError:
-        return True
+        from owner_channel import worker_alive  # noqa: PLC0415
+        return waited and not worker_alive(Path(workspace), asker)
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return False
 
 
-def is_callers(workspace, asker: str, caller: str) -> bool:
-    return asker == caller or (caller == CORE and asker_gone(workspace, asker))
+def is_callers(workspace, c: dict, caller: str, now: float) -> bool:
+    """`caller` may take this click: it sent the card, or it is the core and the sender is gone."""
+    return c["asker"] == caller or (
+        caller == CORE and asker_gone(workspace, c["asker"], now - c["tapped_at"] >= HANDED_LEASE_SEC))
 
 
 def manager_for(workspace):
@@ -199,7 +203,7 @@ def clicks(workspace: Path, closer, manager=None, now: Optional[float] = None,
     out = []
     with clicks_lock(manager):
         for c in answered_cards(manager):
-            if not is_callers(ws, c["asker"], caller):
+            if not is_callers(ws, c, caller, clock()):
                 continue
             claim = c.pop("claim")
             handed = claim.get("state") == HANDED
@@ -259,7 +263,7 @@ def due_clicks(workspace: Path, manager=None, now: Optional[float] = None,
             claim = c["claim"]
             owed = claim.get("state") != HANDED or lease_mod.expired(
                 _advanced(manager, c, claim, clock()).get("lease"), HANDED_LEASE_SEC)
-            if owed and is_callers(workspace, c["asker"], caller):
+            if owed and is_callers(workspace, c, caller, clock()):
                 out.append(c["ask_id"])
     return out
 
@@ -274,7 +278,7 @@ def held_clicks(workspace: Path, manager=None, now: Optional[float] = None,
     now = time.time() if now is None else now
     out = []
     for c in answered_cards(manager):
-        if is_callers(workspace, c["asker"], caller):
+        if is_callers(workspace, c, caller, now):
             continue
         handed = c["claim"].get("state") == HANDED
         overdue = (lease_mod.expired(c["claim"].get("lease"), HANDED_LEASE_SEC) if handed
