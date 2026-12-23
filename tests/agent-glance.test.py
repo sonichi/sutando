@@ -2,7 +2,9 @@
 """agent-glance: the record folded from Claude Code's hooks, the event built from it, and one answer's
 way back to the hook that asked. tests/fixtures/agent-glance/*.jsonl are payloads recorded from a real
 Claude Code 2.1.354 talking to a scripted model; ids and paths are the recording's own."""
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import stat
@@ -12,6 +14,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO = Path(__file__).resolve().parents[1]
 SKILL = REPO / "skills" / "agent-glance"
@@ -418,6 +421,139 @@ class OnDisk(unittest.TestCase):
         self.run_hook({"session_id": "next", "hook_event_name": "SessionStart", "source": "clear"})
         self.run_hook({"hook_event_name": "MessageDisplay", "message_id": "m", "index": 0, "delta": "late"})
         self.assertEqual([p.name for p in self.root.glob("*.json")], [gs.record_path(self.root, "next").name])
+
+
+class InProcess(unittest.TestCase):
+    """The hook, the command and the launch step called directly, on a throwaway folder."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp, self.root = Path(tmp.name), Path(tmp.name) / "records"
+        self.path = gs.record_path(self.root, "s")
+        env = {**ON, "CLAUDE_PID": str(os.getpid()), "AI_AGENT": "claude-code_2-1-354_harness", "TMUX": "/sock,et,9,0",
+               "TMUX_PANE": "%7", "CLAUDE_CODE_ENTRYPOINT": "cli", "CLAUDECODE": "", "CODEX_THREAD_ID": ""}
+        for p in (mock.patch.dict(os.environ, env), mock.patch.object(gs, "directory", lambda: self.root)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def hook(self, payload):
+        out = io.StringIO()
+        with mock.patch("sys.stdin", io.StringIO(json.dumps({"session_id": "s", **payload}))), \
+                contextlib.redirect_stdout(out):
+            self.assertEqual(hook.main(), 0)
+        return out.getvalue()
+
+    def command(self, *argv):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            return glance.main(list(argv)), out.getvalue()
+
+    def test_the_process_and_its_pane_are_read_from_the_hooks_environment(self):
+        self.assertEqual(hook.about_process(), {"claude": [2, 1, 354], "pid": os.getpid(), "pane": ["/sock,et", "%7"]})
+        self.assertEqual(hook.about_process({}), {"claude": None, "pid": os.getppid(), "pane": None})
+
+    def test_the_hook_prints_the_owners_decision_and_nothing_else(self):
+        self.assertEqual(self.hook(pre()), "")
+        with mock.patch.object(hook, "wait", lambda path, ident, pane: [["deny"]]):
+            said = json.loads(self.hook(request()))["hookSpecificOutput"]["decision"]
+        self.assertEqual((said["behavior"], said["interrupt"]), ("deny", True))
+        with mock.patch.object(hook, "wait", lambda path, ident, pane: None):
+            self.assertEqual(self.hook(request()), "")
+        self.assertEqual(self.hook({"session_id": ""}), "")
+
+    def test_waiting_ends_for_each_reason(self):
+        def waits(**more):
+            q = gs.update(self.path, lambda r: gs.ask(r, request(), 1, waiter=os.getpid()), session="s")
+            ticks = iter(range(99))
+            args = {"clock": lambda: next(ticks), "sleep": lambda s: None, "gone": lambda pane: False, **more}
+            return q["id"], lambda: hook.wait(self.path, q["id"], ["s", "%0"], **args)
+        ident, wait = waits(sleep=lambda s: gs.update(self.path, lambda r: gs.answer(r, ident, [["allow"]], 2)))
+        self.assertEqual(wait(), [["allow"]])
+        _, wait = waits(gone=lambda pane: True)
+        self.assertIsNone(wait())
+        self.assertEqual(len(gs.load(self.path)["questions"]), 1)  # the answered one, not yet ruled
+        parents = iter([1, 1, 2])
+        self.assertIsNone(waits(parent=lambda: next(parents))[1]())
+        ident, wait = waits(sleep=lambda s: gs.update(self.path, lambda r: r["questions"].clear()))
+        self.assertIsNone(wait())
+        _, wait = waits()
+        with mock.patch.dict(os.environ, {"AGENT_GLANCE_ANSWERS": "0"}):
+            self.assertIsNone(wait())
+
+    def test_a_new_session_tidies_up(self):
+        gone = subprocess.Popen([sys.executable, "-c", ""])
+        gone.wait()
+        now = time.time()
+        for name, rec in {"same process": {"pid": os.getpid()}, "same pane, ended": {"pid": gone.pid, "pane": ["/sock,et", "%7"]},
+                          "ended long ago": {"pid": gone.pid, "updated": 1.0}, "ended just now": {"pid": gone.pid, "updated": now},
+                          "running elsewhere": {"pid": os.getppid(), "updated": 1.0}}.items():
+            self.root.mkdir(exist_ok=True)
+            gs.record_path(self.root, name).write_text(json.dumps({**gs.new_record(name, now), **rec}))
+        gs.record_path(self.root, "broken").write_text("{")
+        self.hook({"hook_event_name": "SessionStart", "source": "startup"})
+        left = {(gs.load(p) or {}).get("session") for p in self.root.glob("*.json")}
+        self.assertEqual(left, {"s", "ended just now", "running elsewhere", None})
+        self.assertIsNone(gs.update(self.root / "none.json", lambda r: r))
+
+    def test_the_command(self):
+        self.hook(pre())
+        with mock.patch.object(gs, "capture", lambda pane, styled=False: "one\ntwo"):
+            code, out = self.command("show")
+            self.assertEqual((code, [e["state"] for e in json.loads(out)]), (0, ["working"]))
+            self.assertEqual(json.loads(self.command("show", "--agent", "a-other")[1]), [])
+            raw = json.loads(self.command("show", "--socket", "x", "--pane", "%1")[1])[0]
+        self.assertEqual((raw["state"], raw["why"], raw["lines"]), (None, "no_hooks", ["one", "two"]))
+        self.assertEqual(self.command("answer", "q-x", "allow")[0], 1)
+        with mock.patch.object(glance, "answer", lambda root, q, picks: {"1": "applied", "2": "sent"}[picks[0][0]]):
+            self.assertEqual([self.command("answer", "q", n)[0] for n in "12"], [0, 3])
+        with mock.patch.dict(os.environ, {"CLAUDECODE": "1"}):
+            self.assertIn("cannot answer for the owner", self.command("answer", "q", "1")[1])
+        with mock.patch.dict(os.environ, {"AGENT_GLANCE_ENABLED": "0"}):
+            self.assertEqual(self.command("show")[0], 1)
+
+    def test_an_answer_is_followed_until_it_lands(self):
+        for change, said in ((lambda r: r["answer"].update(state="applied"), "applied"),
+                             (lambda r: r.update(answer=None), "sent")):
+            q = gs.update(self.path, lambda r: (r["questions"].clear(), gs.ask(r, request(), 1, waiter=os.getpid()))[1],
+                          session="s")
+            self.assertEqual(glance.answer(self.root, q["id"], [["allow"]], gone=lambda pane: False,
+                                           sleep=lambda s, change=change: gs.update(self.path, change)), said)
+
+    def test_the_launch_step(self):
+        config, out = self.tmp / "config", io.StringIO()
+        with contextlib.redirect_stderr(out):
+            install_hooks.main(["--config-dir", str(config)])
+            self.hook(pre())
+            with mock.patch.dict(os.environ, {"AGENT_GLANCE_ENABLED": "0"}):
+                install_hooks.main(["--config-dir", str(config)])
+        self.assertEqual(out.getvalue(), "agent-glance: hooks installed\nagent-glance: hooks removed\n")
+        self.assertEqual((json.loads((config / "settings.json").read_text()), list(self.root.glob("*"))), ({}, []))
+        ours = install_hooks.entry("Stop")
+        beside = {**ours, "hooks": [{"type": "command", "command": "mine"}, *ours["hooks"]]}
+        self.assertEqual(install_hooks.without_ours([beside]), [{"hooks": [{"type": "command", "command": "mine"}]}])
+        (config / "settings.json").write_text('{"hooks": []}')
+        with self.assertRaises(ValueError):
+            install_hooks.install(str(config), True)
+
+    def test_a_pane_is_read_or_said_to_be_unreadable(self):
+        def ran(code):
+            return lambda argv, **kw: subprocess.CompletedProcess(argv, code, stdout="screen", stderr="")
+
+        def hangs(argv, **kw):
+            raise subprocess.TimeoutExpired(argv, 2)
+        self.assertEqual([gs.capture(["s", "%0"], run=r) for r in (ran(0), ran(1), hangs)], ["screen", None, None])
+        self.assertIsNone(gs.capture(None))
+
+    def test_odd_input(self):
+        rec = record()
+        gs.apply(rec, {"hook_event_name": "MessageDisplay", "message_id": "m", "delta": 5}, 1)
+        gs.apply(rec, {"hook_event_name": "Elicitation"}, 1)
+        self.assertEqual((rec["headline"], rec["terminal_wait"]), (None, True))
+        blank = {"questions": [{"question": " ", "options": [{"label": "a"}, {"label": "b"}]}]}
+        self.assertEqual(asked("AskUserQuestion", blank)[1]["why_not"], "not_readable")
+        with mock.patch("os.kill", side_effect=PermissionError):
+            self.assertTrue(gs.alive(1))
 
 
 class Install(unittest.TestCase):
