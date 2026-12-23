@@ -830,6 +830,7 @@ class WhatCannotBeReadIsWithheld(Sessions):
             at = T0 + 30 * 86400
             self.assertFalse(self.line(CORE, "new", at), entry)
             self.assertFalse(self.line(CORE, "old", at + 1), entry)
+            self.assertTrue(json.loads(record.read_text())[fk]["lost"], "written anew as a lost history")
             self.assertFalse(self.limit(CORE, at + 2), entry)
             self.assertFalse(self.line(other, "new", at + 3), entry)
             self.assertFalse(self.limit(other, at + 4), entry)
@@ -871,27 +872,6 @@ class WhatCannotBeReadIsWithheld(Sessions):
         record.unlink()
         self.assertEqual(clh.observe_switch(self.ws, other, self.old, T0 + 300)["gen"], 0, "no record at all: a first sight")
 
-    def test_a_confirmation_from_before_a_rewritten_history_does_not_match_the_same_generation_and_account(self):
-        """Confirmed on the new account at generation 1; the record is lost and written anew, again the new
-        account at generation 1. What was confirmed then is not confirmed now."""
-        at = self.confirmed()
-        record, fk = self.ws / "state" / clh.SWITCH_FILE, clh._folder_key(self.folder)
-        was = json.loads(record.read_text())[fk]
-        record.write_text("{not json")
-        clh.observe_session_switch(self.ws, None, at + 100)
-        now = json.loads(record.read_text())[fk]
-        self.assertEqual((now["gen"], now["account"]), (was["gen"], was["account"]), "the same generation and account")
-        self.assertNotEqual(now["since"], was["since"])
-        self.assertEqual(self.change()[2], clh.PENDING, "not confirmed for this change")
-        self.assertIsNone(clh.moved_at(self.ws))
-        self.assertIsNone(self.served(at + 101))
-        before = self.rec()
-        self.assertFalse(self.line(CORE, "new", at + 110, request=False), "before any new settled reply")
-        self.assertFalse(self.line(CORE, "new", at + 120), "a reply inside the new settle period")
-        self.assertEqual(self.rec(), before)
-        self.assertTrue(self.line(CORE, "new", at + 100 + SETTLE + 5), "a request started after it settled")
-        self.assertEqual(self.served(at + 100 + SETTLE + 6)["seven_day"]["used_pct"], 20.0)
-
     def rebuilt_at(self, when):
         """The switch record is corrupted and a monitor's reading at `when` writes it anew."""
         record, fk = self.ws / "state" / clh.SWITCH_FILE, clh._folder_key(self.folder)
@@ -900,31 +880,78 @@ class WhatCannotBeReadIsWithheld(Sessions):
         clh.observe_session_switch(self.ws, None, when)
         return was, json.loads(record.read_text())[fk]
 
-    def test_a_history_rebuilt_at_the_very_same_clock_time_still_matches_no_earlier_confirmation(self):
-        """A clock that is held, or injected: generation, account and time all repeat. The id does not."""
+    def never_confirmed_again(self, at):
+        """Nothing in the transcript, old or new, confirms a session across a lost history."""
+        self.assertEqual(self.change()[2], clh.PENDING)
+        self.assertIsNone(clh.moved_at(self.ws))
+        self.assertIsNone(self.served(at + 1))
+        before = self.rec()
+        self.assertFalse(self.line(CORE, "new", at + 10, request=False), "the reply it already had, looked at again")
+        self.assertFalse(self.line(CORE, "new", at + 20), "a new request, answered")
+        self.assertFalse(self.line(CORE, "new", at + 20 + 10 * SETTLE), "and one long after any settle period")
+        self.assertFalse(self.limit(CORE, at + 30 + 10 * SETTLE))
+        self.assertFalse(clh.limit_attributable(self.ws))
+        self.assertEqual(self.rec(), before)
+        self.assertIsNone(self.served(at + 40 + 10 * SETTLE))
+        self.assertEqual(self.change()[2], clh.LIKELY, "unconfirmed for good, until it is launched again")
+
+    def launched_again(self, at):
+        self.launch(CORE, at=at, on=self.new)
+        self.assertIsNone(self.change(), "a launch that found the rebuilt record came after it")
+        self.assertTrue(self.line(CORE, "new", at + 5), "its reading, tied to its own request, is filed")
+        self.assertTrue(clh.limit_attributable(self.ws))
+        self.assertEqual(self.served(at + 6)["seven_day"]["used_pct"], 20.0)
+
+    def test_a_history_rebuilt_at_the_very_same_clock_time_confirms_nothing_from_the_transcript_it_had(self):
+        """A clock that is held, or injected: generation, account and time all repeat, and the transcript
+        already holds an answered request from before the loss. None of it confirms the rebuilt record."""
         at = self.confirmed()
         was, now = self.rebuilt_at(T0)                               # the time the first change was recorded at
         self.assertEqual((now["gen"], now["account"], now["since"]), (was["gen"], was["account"], was["since"]))
         self.assertNotEqual(now["epoch"], was["epoch"])
-        self.assertTrue(len(now["epoch"]) >= 32 and len(was["epoch"]) >= 32)
-        self.assertEqual(self.change()[2], clh.PENDING, "the confirmation is of another history")
-        self.assertIsNone(clh.moved_at(self.ws))
-        self.assertIsNone(self.served(at + 1))
-        before = self.rec()
-        self.asks(CORE, at + 5)                                      # a request under way: nothing ties a reading
-        self.assertFalse(self.line(CORE, "new", at + 10, request=False), "the old confirmation files nothing")
-        self.assertEqual(self.rec(), before)
-        self.assertTrue(self.line(CORE, "new", at + 20), "confirmed again, by a request tied to this history")
+        self.assertTrue(now["lost"] and "lost" not in was)
+        self.never_confirmed_again(at)
+        self.launched_again(at + 20 * SETTLE)
 
-    def test_a_history_rebuilt_by_a_clock_set_back_matches_no_earlier_confirmation_either(self):
+    def test_a_history_rebuilt_by_a_clock_set_back_confirms_nothing_either(self):
         at = self.confirmed()
         was, now = self.rebuilt_at(T0 - 86400)                       # a day before the confirmation
-        self.assertLess(now["since"], at)
-        self.assertEqual(self.change()[2], clh.PENDING, "newer than the change by the clock, and still not of it")
-        self.assertIsNone(self.served(at + 1))
-        self.asks(CORE, at + 5)
-        self.assertFalse(self.line(CORE, "new", at + 10, request=False))
-        self.assertTrue(self.line(CORE, "new", at + 20))
+        self.assertLess(now["since"], was["since"])
+        self.never_confirmed_again(at)
+        self.launched_again(at + 20 * SETTLE)
+
+    def test_a_history_rebuilt_later_confirms_nothing_however_long_the_session_runs(self):
+        at = self.confirmed()
+        self.rebuilt_at(at + 100)
+        self.never_confirmed_again(at + 100)
+        self.launched_again(at + 100 + 20 * SETTLE)
+
+    def test_away_and_back_then_a_lost_history_is_a_change_though_the_launch_account_is_the_folders(self):
+        """A, B, A under the session; the history is lost; launch account and folder account are the same,
+        and the rebuilt record is dated at or before the launch. It is still not 'no change'."""
+        self.launch(CORE)
+        self.assertTrue(self.line(CORE, "old", T0 - 60))
+        self.label(NEW)
+        self.assertFalse(self.line(CORE, "new", T0))
+        self.label(OLD)
+        self.assertFalse(self.line(CORE, "new", T0 + 30))
+        record, fk = self.ws / "state" / clh.SWITCH_FILE, clh._folder_key(self.folder)
+        for when in (T0 - 3600, T0 - 7200, T0 + 40):                 # the launch's own time, before it, after it
+            record.write_text("{not json")
+            clh.observe_session_switch(self.ws, None, when)
+            entry = json.loads(record.read_text())[fk]
+            self.assertEqual((entry["account"], entry["lost"]), (self.old, True))
+            before = self.rec()
+            self.assertIsNotNone(self.change(), when)
+            self.assertFalse(self.line(CORE, "new", T0 + 2 * SETTLE), "a late reading of the other account")
+            self.assertFalse(self.line(CORE, "old", T0 + 2 * SETTLE + 5), "and one of its own")
+            self.assertFalse(self.limit(CORE, T0 + 2 * SETTLE + 6))
+            self.assertFalse(clh.limit_attributable(self.ws))
+            self.assertEqual(self.rec(), before)
+            self.assertIsNone(self.served(T0 + 2 * SETTLE + 7))
+        self.launch(CORE, at=T0 + 3 * SETTLE)                        # launched again, on the folder's account
+        self.assertIsNone(self.change())
+        self.assertTrue(self.line(CORE, "old", T0 + 3 * SETTLE + 5))
 
     def test_a_confirmation_older_than_its_change_is_none_whatever_its_id(self):
         at = self.confirmed()

@@ -631,7 +631,8 @@ def record_launch_account(workspace: Path, account: Optional[str], now: Optional
     """Keep the account the core (or worker `seat`) is being launched with. Never raises.
     Rewritten at every launch, so an account that cannot be read never leaves the last run's in
     place; a seat's record also names the folder it signs in from (`config_dir`) and, when given,
-    the worker run (incarnation id) it was written for (`run`) and the model it started on (`model`)."""
+    the worker run (incarnation id) it was written for (`run`) and the model it started on (`model`).
+    It also keeps the id of the folder's switch record as it stood (`switch_epoch`, None when none)."""
     record = {"account": account or None, "at": time.time() if now is None else now}
     if seat:
         record["config_dir"] = str(config_dir) if config_dir else None
@@ -640,6 +641,9 @@ def record_launch_account(workspace: Path, account: Optional[str], now: Optional
         if isinstance(model, str) and model.strip():
             record["model"] = model.strip()
     try:
+        # Which record of its folder's sign-in this launch found: what shows, by identity, that it came after it.
+        folder = (str(config_dir) if config_dir else None) if seat else _launch_config_dir()
+        record["switch_epoch"] = _epoch(_switch_seen(Path(workspace), folder))
         write_status(_seat_file(LAUNCH_ACCOUNT_FILE, seat), record, workspace=Path(workspace))
     except (OSError, ValueError):
         pass
@@ -1310,14 +1314,14 @@ def observe_switch(workspace: Path, folder, launched: Optional[str] = None,
                 data = {HISTORY_LOST: now}
             seen = data.get(fk)
             if fk not in data and HISTORY_LOST in data:
-                seen = {"account": account, "gen": 1, "since": now, "from": None}  # a change, of unknown count
+                seen = {"account": account, "gen": 1, "since": now, "from": None, "lost": True}
             elif fk not in data:
                 seen = {"account": account, "gen": 1 if launched and launched != account else 0, "since": now}
             elif not _whole_switch(seen):
                 # What it said cannot be read, so whether the sign-in changed is not known: it counts as changed now.
                 kept = seen if isinstance(seen, dict) else {}
                 gen, was = kept.get("gen"), kept.get("account")
-                seen = {"account": account, "since": now, "from": was if isinstance(was, str) else None,
+                seen = {"account": account, "since": now, "from": was if isinstance(was, str) else None, "lost": True,
                         "gen": (gen if isinstance(gen, int) and not isinstance(gen, bool) and gen >= 0 else 0) + 1}
             elif seen.get("account") != account:
                 seen = {"account": account, "gen": int(seen.get("gen") or 0) + 1, "since": now,
@@ -1670,12 +1674,21 @@ def _changed_under(record: dict, launched: str, now_on: str, switch: Optional[di
     """When the sign-in of a running session's folder last changed under it, None when it has not:
     the folder still reads as the launch account and no change was recorded after the launch. A change
     first recorded after the launch counts even when the launch already read the new account: whether
-    another account was read between is not known. One not yet in `switch` is dated by nothing: infinity."""
+    another account was read between is not known. One not yet in `switch` is dated by nothing: infinity.
+    So is a record written anew after its history was lost (`lost`): what happened before it is not
+    known, whatever the accounts and the clock say, so every session launched before it has a change of
+    no known time, and can never be confirmed. Only a launch that found that very record (by its id,
+    `switch_epoch`) came after it."""
     switch = switch if isinstance(switch, dict) else {}
     at, since = _number(record.get("at")) or 0.0, _number(switch.get("since"))
     if switch and (switch.get("unread") or switch.get("account") != now_on):
         return float("inf")
-    later = bool(switch) and int(switch.get("gen") or 0) >= 1 and since is not None and since > at
+    found = _epoch(switch) is not None and record.get("switch_epoch") == _epoch(switch)
+    if switch.get("lost"):
+        return None if found and launched == now_on else float("inf")
+    # By identity where the launch kept one: another record than the one it found is a change since.
+    another = isinstance(record.get("switch_epoch"), str) and not found
+    later = bool(switch) and int(switch.get("gen") or 0) >= 1 and since is not None and (since > at or another)
     if launched == now_on and not later:
         return None
     return max(at, since) if since is not None else float("inf")
