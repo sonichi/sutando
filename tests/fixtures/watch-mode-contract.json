@@ -246,6 +246,50 @@
         "watch_mode": "observe"
       },
       "answered_in_room": false
+    },
+    {
+      "name": "the owner asks another agent, watching for the owner",
+      "card": {
+        "visibility": "all",
+        "trigger": "always",
+        "watchMode": "observe"
+      },
+      "from": "owner",
+      "addressed": false,
+      "how": "mention of another agent",
+      "task": {
+        "source": "ag2space",
+        "channel_id": "!room:hs.example",
+        "channel_kind": "room",
+        "user_id": "@owner:hs.example",
+        "access_tier": "owner",
+        "mentions": "@sibling.agent:hs.example",
+        "mentions_you": "false",
+        "watch_mode": "observe"
+      },
+      "answered_in_room": false
+    },
+    {
+      "name": "the owner replies to another agent, watching for the owner",
+      "card": {
+        "visibility": "all",
+        "trigger": "always",
+        "watchMode": "observe"
+      },
+      "from": "owner",
+      "addressed": false,
+      "how": "reply to another agent",
+      "task": {
+        "source": "ag2space",
+        "channel_id": "!room:hs.example",
+        "channel_kind": "room",
+        "user_id": "@owner:hs.example",
+        "access_tier": "owner",
+        "mentions_you": "false",
+        "replied_to_you": "false",
+        "watch_mode": "observe"
+      },
+      "answered_in_room": false
     }
   ]
 }

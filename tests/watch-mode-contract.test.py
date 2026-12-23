@@ -42,7 +42,7 @@ from ag2_sparrow import task_io, team_result_guard as egress
 
 CONTRACT = os.environ.get("SUTANDO_TEST_WATCH_MODE_CONTRACT")
 CASES = json.loads(Path(CONTRACT or REPO / "tests" / "fixtures" / "watch-mode-contract.json").read_text())["cases"]
-CONTRACT_SHA256 = "99dd621f203b463d668c3dddd937356e13b3811e74b8c26dc22baf617c451ee8"
+CONTRACT_SHA256 = "603d3f32c9f7b5fed257d03a13ca44f67b141f16f1df88b0a9ed754a77522743"
 OWNER_DM = "!ownerdm:hs.example"
 ANSWER = "Here is what I found."
 
