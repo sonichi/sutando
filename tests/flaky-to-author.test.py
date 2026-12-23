@@ -293,6 +293,30 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual((rc, gh.writes), (3, []), "part of a title names no check")
         self.assertIn("no scenario 'skips the wait'", err)
 
+    CHECK_PY = ("def check(name: str, cond: bool, detail: str = '') -> None:\n"
+                "    print(('  ok   ' if cond else '  FAIL ') + name + (f' — {detail}' if detail else ''))\n\n\n"
+                "def scenario(h):\n"
+                "    pid = claim(h)\n"
+                '    check("the claim still names the dead watcher",\n'
+                "          pid == str(h.pid), pid)\n\n"
+                '    check(f"stops within {limit}s of the signal", stopped(h))\n')
+
+    def test_a_python_check_is_filed_and_cited_by_its_title(self):
+        argv = ["--repo", "o/r", "--test-file", "tests/t.test.py", "--run", RUN, "--scenario"]
+        for name, title, lines, count in (
+                ("the claim still names the dead watcher",) * 2 + ("5-8", 4),
+                ("stops within 15s of the signal", "stops within …s of the signal", "10-10", 1)):
+            gh = FakeGh(ranges=[(1, 4, "alice-gh"), (5, 10, "bob")])
+            gh.text = self.CHECK_PY
+            rc, out, err = run([*argv, name], gh, roster={"bob": {**ROSTER["alice"], "github": "bob"}})
+            self.assertIn(f"scenario: tests/t.test.py:{lines} on main", out, err)
+            self.assertIn(f"author: bob ({count} of {count} lines", out)
+            self.assertIn(f"cite: flaky: o/r#77 tests/t.test.py::{title}\n", out)
+        gh = FakeGh(ranges=[(1, 9, "bob")])
+        gh.text = self.CHECK_PY
+        rc, _, err = run([*argv, "the claim still names"], gh)
+        self.assertEqual((rc, gh.writes), (3, []), "part of a title names no check")
+
     def test_dry_run_writes_nothing(self):
         gh = FakeGh(ranges=[(1, 20, "alice-gh")])
         rc, out, _ = run(BASE + ["--dry-run"], gh)

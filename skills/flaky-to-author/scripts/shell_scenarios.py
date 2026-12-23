@@ -317,7 +317,7 @@ def _argument(part: tuple, local: dict, shifted: int) -> Optional[int]:
     return int(name) + shifted if name.isdigit() and name != "0" else local.get(name)
 
 
-def _title(parts: list) -> str:
+def title_of(parts: list) -> str:
     """The parts as one title, or "" when they span lines or keep too little fixed text."""
     title = re.sub(f"{VARIABLE}+", VARIABLE, "".join(s if k == "text" else VARIABLE for k, s in parts)).strip()
     fixed = re.sub(r"\W", "", title.replace(VARIABLE, ""))
@@ -364,7 +364,7 @@ def _checks(text: str) -> tuple:
             parts, verdict = _after_verdict(_printed(words))
             if not re.match(r"[\w\"'`(.\-/]", "".join(s for k, s in parts if k == "text")[:1] or ""):
                 continue  # `FAIL — 2 failed`: the suite's own summary, not a check
-        title = _title(parts)
+        title = title_of(parts)
         if title:
             out.append((title, words[0].start, words[-1].end, verdict))
     return tuple(out)
@@ -374,7 +374,11 @@ def shell_scenarios(text: str) -> list:
     """(title, offset) per check a shell suite names; [] for a file with no shell shebang. One check
     reported by an `ok` in one branch and a `bad` in others is one scenario, at its first line; a
     title that can pass in two places is listed twice, so nobody is named for it."""
-    checks = _checks(text or "")
+    return listed_checks(_checks(text or ""))
+
+
+def listed_checks(checks: tuple) -> list:
+    """The rule above, over ((title, start, end, verdict), ...)."""
     passes = {}
     for title, _, _, verdict in checks:
         passes[title] = passes.get(title, 0) + (verdict != "fail")
@@ -391,7 +395,11 @@ def shell_scenarios(text: str) -> list:
 def shell_extent(text: str, title: str) -> "tuple[int, int]":
     """1-based (first, last) lines of the check `title`: every line that reports it, and the lines
     just above with no blank line between and not part of an earlier check."""
-    checks = _checks(text)
+    return check_extent(text, _checks(text), title)
+
+
+def check_extent(text: str, checks: tuple, title: str) -> "tuple[int, int]":
+    """The rule above, over ((title, start, end, verdict), ...)."""
     mine = [(start, end) for t, start, end, _ in checks if t == title]
     first, last = _line(text, mine[0][0]), max(_line(text, end) for _, end in mine)
     floor = max((_line(text, end) + 1 for t, _, end, _ in checks if t != title and end <= mine[0][0]), default=0)
