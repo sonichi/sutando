@@ -364,6 +364,7 @@ class Policy(Base):
     def test_a_limit_from_a_turn_begun_after_the_move_settled_marks_the_folders_account_and_switches(self):
         self.save("A", "B", "C")
         clh.observe_session_switch(self.ws, None, T0 - 7200)
+        self.moved_to("A", T0 - 7000)                  # launched in the record's present history
         self.sign_in("B")
         clh.observe_session_switch(self.ws, None, T0 - 3600)
         self.session_after_a_move("B", T0 - 3600)

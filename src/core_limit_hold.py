@@ -637,7 +637,8 @@ def record_launch_account(workspace: Path, account: Optional[str], now: Optional
     Rewritten at every launch, so an account that cannot be read never leaves the last run's in
     place; a seat's record also names the folder it signs in from (`config_dir`) and, when given,
     the worker run (incarnation id) it was written for (`run`) and the model it started on (`model`).
-    It also keeps the id of the folder's switch record as it stood (`switch_epoch`, None when none)."""
+    It also keeps the id of the folder's switch record as it stood (`switch_epoch`, None when none)
+    and the id of that record's whole history (`history_epoch`, None when there was no record)."""
     record = {"account": account or None, "at": time.time() if now is None else now}
     if seat:
         record["config_dir"] = str(config_dir) if config_dir else None
@@ -649,6 +650,7 @@ def record_launch_account(workspace: Path, account: Optional[str], now: Optional
         # Which record of its folder's sign-in this launch found: what shows, by identity, that it came after it.
         folder = (str(config_dir) if config_dir else None) if seat else _launch_config_dir()
         record["switch_epoch"] = _epoch(_switch_seen(Path(workspace), folder))
+        record["history_epoch"] = (_history_seen(Path(workspace)) or {}).get("id")
         write_status(_seat_file(LAUNCH_ACCOUNT_FILE, seat), record, workspace=Path(workspace))
     except (OSError, ValueError):
         pass
@@ -1283,6 +1285,9 @@ def _state_lock(workspace: Path, name: str):
 # In the switch record: when a record that was there and could not be read was written anew. A folder
 # with no entry after that is not a first sight; its next reading counts as a change.
 HISTORY_LOST = "history_lost_at"
+# In the switch record: a random id for the record's whole history. It stays through every ordinary
+# change, and a record written anew (lost history, or a file that had vanished) starts another.
+HISTORY_EPOCH = "history_epoch"
 
 
 def _folder_key(folder) -> str:
@@ -1317,6 +1322,9 @@ def observe_switch(workspace: Path, folder, launched: Optional[str] = None,
             if not isinstance(data, dict):
                 # There, and not a record: every folder's history is lost, which is not the same as none.
                 data = {HISTORY_LOST: now}
+            fresh = not (isinstance(data.get(HISTORY_EPOCH), str) and data[HISTORY_EPOCH])
+            if fresh:
+                data[HISTORY_EPOCH] = uuid.uuid4().hex
             seen = data.get(fk)
             if fk not in data and HISTORY_LOST in data:
                 seen = {"account": account, "gen": 1, "since": now, "from": None, "lost": True}
@@ -1331,7 +1339,7 @@ def observe_switch(workspace: Path, folder, launched: Optional[str] = None,
             elif seen.get("account") != account:
                 seen = {"account": account, "gen": int(seen.get("gen") or 0) + 1, "since": now,
                         "from": seen.get("account")}
-            if data.get(fk) != seen or not _epoch(seen):
+            if data.get(fk) != seen or not _epoch(seen) or fresh:
                 # Every record written for a change, or anew, gets an id no clock gives: nothing kept for another matches.
                 seen = {**seen, "epoch": uuid.uuid4().hex} if data.get(fk) != seen or not _epoch(seen) else seen
                 data[fk] = seen
@@ -1368,6 +1376,22 @@ def _switch_seen(workspace: Path, folder) -> Optional[dict]:
         # After the record's history was lost, a folder with no entry yet is unknown, not unchanged.
         return {"unread": True} if HISTORY_LOST in data else None
     return data[fk] if _whole_switch(data[fk]) else {"unread": True}
+
+
+def _history_seen(workspace: Path) -> Optional[dict]:
+    """The switch record's history: None when no record was ever written (or it is gone),
+    {"unread": True} when it is there and cannot be read, else {"id": its history id or None for a
+    record from before they had one, "lost": whether this history began with a record written anew}."""
+    try:
+        data = json.loads(status_read_path(SWITCH_FILE, Path(workspace)).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        return {"unread": True}
+    if not isinstance(data, dict):
+        return {"unread": True}
+    value = data.get(HISTORY_EPOCH)
+    return {"id": value if isinstance(value, str) and value else None, "lost": HISTORY_LOST in data}
 
 
 def _epoch(seen) -> Optional[str]:
@@ -1675,19 +1699,35 @@ def _confirmed_for(seen: dict, switch: dict, now_on: str) -> Optional[float]:
     return at if _of_this_change(seen, switch, now_on) and at is not None and since is not None and at >= since else None
 
 
-def _changed_under(record: dict, launched: str, now_on: str, switch: Optional[dict]) -> Optional[float]:
+def _changed_under(record: dict, launched: str, now_on: str, switch: Optional[dict],
+                   history: Optional[dict] = None) -> Optional[float]:
     """When the sign-in of a running session's folder last changed under it, None when it has not:
     the folder still reads as the launch account and no change was recorded after the launch. A change
     first recorded after the launch counts even when the launch already read the new account: whether
     another account was read between is not known. One not yet in `switch` is dated by nothing: infinity.
-    So is a record written anew after its history was lost (`lost`): what happened before it is not
-    known, whatever the accounts and the clock say, so every session launched before it has a change of
-    no known time, and can never be confirmed. Only a launch that found that very record (by its id,
-    `switch_epoch`) came after it."""
+
+    A dated change is one the session can be confirmed after, and that is only so within one intact
+    history of the switch record (`history`, _history_seen), told by identity and never by a clock: the
+    launch must have found this very history (`history_epoch`). A launch that found another one, or
+    one whose record has since vanished, or a history that began with a record written anew and that
+    the launch did not find, is a change of no known time, whatever the accounts say. A launch that
+    found none, in a history that did not begin with a loss, is taken as unchanged while nothing shows
+    a change, and after one cannot be confirmed either."""
     switch = switch if isinstance(switch, dict) else {}
     at, since = _number(record.get("at")) or 0.0, _number(switch.get("since"))
     if switch and (switch.get("unread") or switch.get("account") != now_on):
         return float("inf")
+    kept = record.get("history_epoch")
+    if history is None:
+        if isinstance(kept, str):
+            return float("inf")  # the record it was launched under is gone
+        same = True  # none then, none now: a first sight
+    elif history.get("unread"):
+        return float("inf")
+    else:
+        same = isinstance(history.get("id"), str) and kept == history["id"]
+        if not same and (isinstance(kept, str) or history.get("lost")):
+            return float("inf")
     found = _epoch(switch) is not None and record.get("switch_epoch") == _epoch(switch)
     if switch.get("lost"):
         return None if found and launched == now_on else float("inf")
@@ -1696,7 +1736,7 @@ def _changed_under(record: dict, launched: str, now_on: str, switch: Optional[di
     later = bool(switch) and int(switch.get("gen") or 0) >= 1 and since is not None and (since > at or another)
     if launched == now_on and not later:
         return None
-    return max(at, since) if since is not None else float("inf")
+    return max(at, since) if since is not None and same else float("inf")
 
 
 def _signin_use(workspace: Path, seat: Optional[str]) -> tuple:
@@ -1717,7 +1757,7 @@ def _signin_use(workspace: Path, seat: Optional[str]) -> tuple:
     if stored_signin(folder):
         return launched, now_on, HELD if now_on != launched else None
     switch = _switch_seen(workspace, folder) or {}
-    if _changed_under(record, launched, now_on, switch) is None:
+    if _changed_under(record, launched, now_on, switch, _history_seen(workspace)) is None:
         return now_on, now_on, None
     seen = _seen_use(workspace, seat, record)
     current = _of_this_change(seen, switch, now_on)
@@ -1877,7 +1917,7 @@ def observe_session_use(workspace: Path, status, env=None, now: Optional[float] 
         switch = observe_session_switch(workspace, seat, now)
         if not switch:
             return
-        since = _changed_under(record, launched, switch["account"], switch)
+        since = _changed_under(record, launched, switch["account"], switch, _history_seen(workspace))
         spent, resets = requests_from_statusline(status), resets_from_statusline(status)
         seen = _seen_use(workspace, seat, record)
         new, kept = dict(seen), seen.get("requests_ms")
@@ -1928,7 +1968,7 @@ def _confirmed_use(workspace: Path, seat: Optional[str]) -> tuple:
     seen = _seen_use(workspace, seat, record)
     if _confirmed_for(seen, switch, now_on) is None:
         return {}, None, None
-    return seen, now_on, _changed_under(record, launched, now_on, switch)
+    return seen, now_on, _changed_under(record, launched, now_on, switch, _history_seen(workspace))
 
 
 def moved_at(workspace: Path, seat: Optional[str] = None) -> Optional[float]:
@@ -1968,7 +2008,7 @@ def _judged(workspace: Path, known: bool, seat: Optional[str], env) -> tuple:
     now_on = _folder_account(folder)
     if not now_on or stored_signin(folder):
         return now_on, None, {}
-    since = _changed_under(record, launched, now_on, _switch_seen(workspace, folder))
+    since = _changed_under(record, launched, now_on, _switch_seen(workspace, folder), _history_seen(workspace))
     return now_on, since, _seen_use(workspace, seat, record)
 
 
