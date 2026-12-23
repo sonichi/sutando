@@ -40,8 +40,8 @@ WAKES = {"subagent", "workflow", "teammate"}
 SHOWN = {"\n", "\t"}
 
 SAID = {
-    "sent": "Sent. The agent has not shown it yet.",
-    "applied": "The agent received your answer.",
+    "sent": "Sent. The agent has not confirmed it.",
+    "applied": "Confirmed: the agent's own report shows your answer took effect.",
     "not_applied": "Your answer was not used: the question was settled in the terminal first.",
     "gone": "That question is already closed, so nothing was sent.",
     "answered": "That question already has another answer, so nothing was sent.",
@@ -223,9 +223,13 @@ def ask(rec: dict, payload: dict, now: float, *, waiter: Optional[int]) -> dict:
     why = "not_readable" if shown is None else _seen_whole(shown) or late
     if why in ("too_long", "hidden_characters", "not_readable"):
         shown = None  # part of a question is a guess at the rest
-    call = next((c for c in rec["calls"] if (c["agent"], c["tool"], c["sha"]) == (agent, tool, sha)
-                 and not any(q["call"] == c["id"] for q in rec["questions"])), None)
-    q = {"id": "q-" + secrets.token_hex(12), "asked": now, "agent": agent, "call": call["id"] if call else None,
+    # PermissionRequest can omit the call id. Concurrent identical commands then have no safe tie-breaker.
+    claimed = {q["call"] for q in rec["questions"] if q["agent"] == agent}
+    matches = [c["id"] for c in rec["calls"] if (c["agent"], c["tool"], c["sha"]) == (agent, tool, sha)
+               and isinstance(c["id"], str) and c["id"] and c["id"] not in claimed
+               and ("tool_use_id" not in payload or payload["tool_use_id"] == c["id"])]
+    call = matches[0] if len(matches) == 1 else None
+    q = {"id": "q-" + secrets.token_hex(12), "asked": now, "agent": agent, "call": call,
          "from": (one_line(payload["agent_type"], 60)[0] or None) if agent and payload.get("agent_type") else None,
          "shown": shown, "why_not": why, "waiter": None if why else waiter, "given": None}
     rec["questions"].append(q)
@@ -289,26 +293,40 @@ def decision(q: dict, picks: List[List[str]], tool_input: dict) -> dict:
     return {"behavior": "deny", "message": "The owner said no.", "interrupt": True}
 
 
-def _close(rec: dict, which: Callable[[dict], bool], event: str, payload: dict) -> None:
-    """Drop the matching questions; a given answer is ruled by what this event says happened."""
+def ruling(q: dict, event: str, payload: dict, named: bool, alone: bool) -> Optional[str]:
+    """What this event proves of the answer given to `q`: "applied", "not_applied", or None for nothing.
+
+    `named`: the event names the question's own tool call. `alone`: no other question of the main agent was open.
+    """
+    picks, kind = q["given"]["picks"], q["shown"]["kind"]
+    if not q["given"]["handed"]:
+        return "not_applied"  # the question closed before the hook took the answer
+    if named and event in ("PostToolUse", "PostToolBatch"):
+        if kind == "permission":
+            return "applied" if picks == [["allow"]] else "not_applied"
+        response = payload.get("tool_response") if event == "PostToolUse" else None
+        got = response.get("answers") if isinstance(response, dict) else None
+        if not isinstance(got, dict):
+            return None
+        want = {a["text"]: ", ".join(x) for a, x in zip(q["shown"]["asks"], _labels(q, picks))}
+        return "applied" if got == want else "not_applied"
+    # An Interrupt names no call, so it speaks of a question only when that was the main agent's one.
+    if event == "Interrupt" and payload.get("reason") == "permission_denied" and alone and not q["agent"]:
+        return "applied" if picks == [["deny"]] else "not_applied"
+    return None
+
+
+def _close(rec: dict, which: Callable[[dict], bool], event: str, payload: dict, named=frozenset()) -> None:
+    """Drop the matching questions. A given answer stays `sent` unless this event proves more (`ruling`)."""
+    alone = sum(1 for q in rec["questions"] if not q["agent"]) == 1
     kept = []
     for q in rec["questions"]:
         if not which(q):
             kept.append(q)
             continue
         done = rec["answer"]
-        if not q["given"] or not done or done["question"] != q["id"]:
-            continue
-        ran, denied = event in ("PostToolUse", "PostToolBatch"), q["given"]["picks"] == [["deny"]]
-        if q["given"]["handed"] and not ran and not denied and payload.get("reason") != "permission_denied":
-            continue  # allowed, then the turn ended some other way: nothing said whether it landed
-        ok = q["given"]["handed"] and ran != denied
-        if ok and q["shown"]["kind"] == "choice" and event == "PostToolUse":
-            response = payload.get("tool_response")
-            got = response.get("answers") if isinstance(response, dict) else None
-            want = {a["text"]: ", ".join(x) for a, x in zip(q["shown"]["asks"], done["labels"])}
-            ok = not isinstance(got, dict) or got == want
-        done["state"] = "applied" if ok else "not_applied"
+        if q["given"] and done and done["question"] == q["id"]:
+            done["state"] = ruling(q, event, payload, q["call"] in named, alone) or done["state"]
     rec["questions"] = kept
 
 
@@ -357,8 +375,9 @@ def apply(rec: dict, payload: dict, now: float) -> None:
         ended = {payload.get("tool_use_id")} if event == "PostToolUse" else {
             c.get("tool_use_id") for c in payload.get("tool_calls") or [] if isinstance(c, dict)}
         ended.discard(None)
-        _close(rec, lambda q: q["call"] in ended or (event == "PostToolBatch" and q["agent"] == agent), event, payload)
-        rec["calls"] = [c for c in rec["calls"] if c["id"] not in ended]
+        _close(rec, lambda q: q["agent"] == agent and (q["call"] in ended or event == "PostToolBatch"), event, payload,
+               named=ended)
+        rec["calls"] = [c for c in rec["calls"] if c["agent"] != agent or c["id"] not in ended]
         if main:
             _working(rec)
     elif event == "SubagentStop":

@@ -39,6 +39,101 @@ import glance_state as gs  # noqa: E402
 BASH = {"command": "npm run db:migrate", "description": "Apply pending migrations"}
 
 
+class Eligibility(unittest.IsolatedAsyncioTestCase):
+    """Exercise the real publisher and record with a controlled terminal inventory."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.session = tv.TerminalSession(str(self.root / "s"), "one").pinned("$1", "100", "42", "50")
+        self.terminals = tv.Terminals([(self.session, "One")])
+        self.logged = []
+        self.held = glances.Glances(self.terminals, self.logged.append, self.root)
+        self.addCleanup(self.held.close)
+        self.path = gs.record_path(self.root, "one")
+
+        def ask(rec):
+            rec.update({"claude": [2, 1, 354], "pid": os.getpid(), "pane": [self.session.socket, "%1"]})
+            return gs.ask(rec, {"tool_name": "Bash", "tool_input": BASH}, time.time(), waiter=os.getpid())["id"]
+
+        self.stack = contextlib.ExitStack()
+        self.addCleanup(self.stack.close)
+        self.stack.enter_context(mock.patch.dict(os.environ, {"AGENT_GLANCE_ENABLED": "1", "AGENT_GLANCE_ANSWERS": "1"}))
+        self.question = gs.update(self.path, ask, session="one", now=time.time())
+        self.live = self.stack.enter_context(mock.patch.object(base.listing, "live", return_value={"one": self.session}))
+        self.stack.enter_context(mock.patch.object(glances, "panes", return_value=[(self.session, "%1", "tty", True)]))
+        self.programs = self.stack.enter_context(mock.patch.object(
+            glances, "_programs", return_value={os.getpid(): ("tty", "claude")}))
+        event = gs.event
+        self.read = self.stack.enter_context(mock.patch.object(
+            gs, "event", side_effect=lambda rec: event(rec, read=lambda pane: "private")))
+        for period in ("EVERY_S", "OFF_S"):
+            self.stack.enter_context(mock.patch.object(glances, period, 0))
+
+    async def publish(self, *observations):
+        relay = Relay()
+        with mock.patch.object(self.held, "events", side_effect=[*observations, asyncio.CancelledError()]):
+            with self.assertRaises(asyncio.CancelledError):
+                await self.held.tell(relay)
+        return [frame["event"] for frame in relay.frames]
+
+    async def test_refresh_failure_withdraws_content_and_controls_once_and_republishes_on_recovery(self):
+        shown = self.held.events()
+        for failure in (None, RuntimeError("private")):
+            with self.subTest(failure=type(failure).__name__):
+                events = await self.publish(shown, failure, failure, shown)
+                self.assertEqual([e["state"] for e in events], ["needs_you", "offline", "needs_you"])
+                first, cleared, restored = events
+                self.assertEqual(first, restored)
+                self.assertTrue(first["question"]["answerable"])
+                self.assertEqual(cleared["agent"], first["agent"])
+                self.assertEqual([cleared[k] for k in ("lines", "headline", "question", "waiting", "answer")],
+                                 [[], None, None, 0, None])
+                self.assertNotIn("private", str(self.logged))
+                self.assertEqual(await self.publish(failure), [], "a reconnect may not replay a previous connection")
+
+    async def test_eligibility_is_checked_after_waiting_for_output(self):
+        relay = Relay()
+
+        async def revoke(ws):
+            self.live.return_value = {}
+
+        with mock.patch.object(glances, "_quiet", revoke), \
+                mock.patch.object(asyncio, "sleep", side_effect=asyncio.CancelledError):
+            with self.assertRaises(asyncio.CancelledError):
+                await self.held.tell(relay)
+        self.assertEqual(relay.frames, [])
+
+    def test_a_removal_during_capture_fails_even_if_the_old_pane_still_exists(self):
+        self.assertTrue(self.held.events())
+        read = self.read.side_effect
+
+        def remove(record):
+            self.live.return_value = {}
+            return read(record)
+        self.read.side_effect = remove
+        self.assertIsNone(self.held.events())
+        self.assertEqual(self.held.answer(self.question, [["allow"]], time.monotonic()), "gone")
+
+    def test_a_different_process_on_the_same_pane_after_capture_is_not_the_same_agent(self):
+        self.programs.side_effect = [{os.getpid(): ("tty", "claude")}, {os.getpid() + 1: ("tty", "codex")}]
+        self.assertIsNone(self.held.events())
+
+    def test_unreadable_pool_does_not_authorize_an_old_question(self):
+        workers = base.listing.worker_terminals
+        worker = workers.WorkerTerminal("w", "Worker", self.session.socket, self.session.name)
+        main = self.session.sibling("main")
+        self.held._terminals = tv.Terminals([(main, "Main")], tv.Pool(self.root, ("main",), False, self.logged.append))
+        with mock.patch.object(workers, "read", return_value=workers.Reading([worker])) as inventory:
+            self.assertTrue(self.held.events())
+            inventory.return_value = workers.Reading([worker], "unreadable")
+            self.assertIsNone(self.held.events())
+            with mock.patch.object(glance, "answer") as give:
+                self.assertEqual(self.held.answer(self.question, [["allow"]], time.monotonic()), "terminal")
+                give.assert_not_called()
+
+
 @unittest.skipUnless(base.HAVE_TMUX, "tmux is not installed")
 class Sending(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):

@@ -4,15 +4,13 @@ AGENT_GLANCE_ENABLED is on, and takes out exactly those entries, and every recor
 from __future__ import annotations
 
 import argparse
-import json
-import os
 import shlex
 import sys
-import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import glance_state as gs
+import settings_update
 from skill_hooks import python_runner_prefix
 
 REPO = Path(__file__).resolve().parents[3]
@@ -49,16 +47,11 @@ def without_ours(groups: list) -> list:
     return out
 
 
-def install(config_dir: str, on: bool) -> str:
-    path = Path(config_dir) / "settings.json"
-    try:
-        settings = json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        settings = {}
-    hooks = settings.get("hooks", {}) if isinstance(settings, dict) else None
+def _wanted(settings: dict, on: bool) -> None:
+    """Bring `settings` to hold exactly our entries (`on`) or none of them, leaving every other hook as it is."""
+    hooks = settings.get("hooks", {})
     if not isinstance(hooks, dict) or not all(isinstance(g, list) for g in hooks.values()):
         raise ValueError("settings.json is not usable")
-    before = json.dumps(settings)
     wanted = {}
     for name in [*hooks, *(n for n in EVENTS if on and n not in hooks)]:
         old = hooks.get(name, [])
@@ -69,18 +62,11 @@ def install(config_dir: str, on: bool) -> str:
         settings["hooks"] = wanted
     elif hooks:
         del settings["hooks"]
-    if json.dumps(settings) == before:
-        return "unchanged"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix=".settings.json.", dir=str(path.parent))
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(settings, fh, indent=2)
-            fh.write("\n")
-        gs.replace_snapshot(Path(tmp), path)
-    finally:
-        Path(tmp).unlink(missing_ok=True)
-    return "installed" if on else "removed"
+
+
+def install(config_dir: str, on: bool) -> str:
+    changed = settings_update.update(Path(config_dir) / "settings.json", lambda settings: _wanted(settings, on))
+    return ("installed" if on else "removed") if changed else "unchanged"
 
 
 def main(argv=None) -> int:

@@ -57,6 +57,7 @@ class Pool:
 
     def __init__(self, workspace, named, own_agents: bool, log):
         self._workspace, self._named, self._own_agents, self._log = workspace, frozenset(named), own_agents, log
+        self.readable = False
         self._last: "list[worker_terminals.WorkerTerminal]" = []
         self._said: "dict[str, str]" = {}
 
@@ -64,6 +65,7 @@ class Pool:
         """Those on the server of `like`, except sessions the setting names itself."""
         self._last, problem, own_agent = worker_terminals.read(
             self._workspace, self._last, own_agents=self._own_agents)
+        self.readable = not problem
         self.say("records", f"{problem}; what was last read of it stands" if problem else "")
         hidden = len(set(own_agent) - self._named)
         self.say("own", f'not shown: {hidden} with an agent of their own; "workers": "all" shows them'
@@ -97,11 +99,13 @@ class Terminals:
         self._known: "dict[str, tuple[TerminalSession, str]]" = {}  # by tmux name: (the running one, its id)
         self._seen: "dict[str, tuple[str, tuple[str, str]]]" = {}   # by id: (last screen, what it said)
 
-    def look(self) -> "list[tuple[TerminalSession, str, str | None]] | None":
+    def look(self, *, fresh: bool = False) -> "list[tuple[TerminalSession, str, str | None]] | None":
         """Bring the table up to date: (the running session, its id, its name) of each terminal in the list's order.
-        None when tmux did not answer, which is not an empty table."""
+        None if tmux did not answer, or if fresh worker records were required and unavailable."""
         with self._looking:
             wanted = [*self._sessions, *(self._pool.now(self._sessions[0][0]) if self._pool else ())]
+            if fresh and self._pool and not self._pool.readable:
+                return None
             self.addresses.update(session.key[:2] for session, _ in wanted)
             running = live([session for session, _ in wanted])
             if running is None:

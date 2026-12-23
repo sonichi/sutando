@@ -5,7 +5,7 @@
     glance.py show --socket PATH --pane %N          the raw lines of an agent that has no record
     glance.py answer QUESTION PICK [PICK ...]       one PICK per part asked; join several with a comma
 
-`answer` exits 0 when the agent took the answer, 3 when it was sent and not yet seen to land, 1 when not.
+`answer` exits 0 when the agent's own report confirmed the answer, 3 when it was sent and not confirmed, 1 when not sent.
 """
 from __future__ import annotations
 

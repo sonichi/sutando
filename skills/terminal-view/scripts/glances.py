@@ -39,6 +39,11 @@ class Seat(NamedTuple):
     kind: str = ""
     pid: int = 0
 
+    @property
+    def source(self) -> tuple:
+        program = (self.record["agent"], self.record["pid"]) if self.record else (self.kind, self.pid)
+        return self.terminal, self.session.key, self.pane, program
+
 
 def _programs(ttys: "set[str]") -> "dict[int, tuple[str, str]] | None":
     """{pid: (its tty, its program's name)} of the processes on these panes' ttys; None when they could not be seen."""
@@ -86,7 +91,7 @@ class Glances:
 
     def _seats(self, gs) -> "tuple[list[Seat], list[dict]] | None":
         """(one agent for each terminal of the list, every record that runs in one of them); None when not seen."""
-        here = self._terminals.look()
+        here = self._terminals.look(fresh=True)
         shown = panes([session for session, _, _ in here]) if here is not None else None
         programs = _programs({tty for _, _, tty, _ in shown}) if shown is not None else None
         if programs is None:
@@ -101,7 +106,7 @@ class Glances:
                     and programs.get(r["pid"], ("",))[0] == mine[r["pane"][1]][0]]
             ended = [r for r in records if self._was.get(r["agent"]) == ident and not gs.alive(r["pid"])]
             placed.update(r["agent"] for r in live)
-            held += live + ended
+            held += live
             front = {tty: pane for pane, (tty, is_front) in mine.items() if is_front}
             silent = min(((pid, KINDS[name], front[tty]) for pid, (tty, name) in programs.items()
                           if tty in front and name in KINDS), default=None)
@@ -134,11 +139,11 @@ class Glances:
                                         why="no_hooks"), "kind": seat.kind}
             out[event["agent"]] = {"type": "glance", "event": event,
                                    **({"terminal": seat.terminal} if self._terminals.listed else {})}
-        # Asked again after the lines were read: a pane that left its session meanwhile was not this terminal's.
-        still = panes([seat.session for seat in seen[0]])
-        if still is None or any(s.pane and (s.session.key, s.pane) not in {(one.key, pane) for one, pane, _, _ in still}
-                                for s in seen[0]):
-            return None
+        # The worker can lose eligibility or change programs without the pane moving.
+        if seen[0]:
+            still = self._seats(gs) if self._skill() is not None else None
+            if still is None or {s.source for s in seen[0]} - {s.source for s in still[0]}:
+                return None
         self._was = {s.record["agent"]: s.terminal for s in seen[0] if s.record}
         return out
 
@@ -178,6 +183,8 @@ class Glances:
         """Send every agent's event now, and again whenever it changes, for as long as this connection lasts."""
         sent: "dict[str, dict]" = {}
         while True:
+            # Let any backpressure wait finish before capturing and rechecking eligibility.
+            await _quiet(ws)
             now, failed = None, ""
             try:
                 now = await asyncio.get_running_loop().run_in_executor(self._looks, self.events)
@@ -186,15 +193,15 @@ class Glances:
             if failed and failed != self._failed:
                 self._log(f"{self._terminals.label}: the glance could not be made ({failed})")
             self._failed = failed
-            if now is not None:
-                # The relay holds the last event until told otherwise, so an agent that left is said to have ended.
-                # First, since the next agent in its terminal takes its place.
-                left = {agent: _ended(frame) for agent, frame in sent.items() if agent not in now}
-                for agent, frame in {**left, **now}.items():
-                    if sent.get(agent) != frame:
-                        await _quiet(ws)
-                        await ws.send(json.dumps(frame, ensure_ascii=False))
-                sent = now
+            if not now:
+                self._was = {}
+                now = {}
+            # On removal or an uncertain refresh, retract the cached content before sending any replacements.
+            left = {agent: _ended(frame) for agent, frame in sent.items() if agent not in now}
+            for agent, frame in {**left, **now}.items():
+                if sent.get(agent) != frame:
+                    await ws.send(json.dumps(frame, ensure_ascii=False))
+            sent = now
             await asyncio.sleep(EVERY_S if self._on else OFF_S)
 
     def close(self) -> None:
