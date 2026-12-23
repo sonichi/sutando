@@ -13,7 +13,7 @@ trap 'rm -rf "$STUB"' EXIT
 cat > "$STUB/gh" <<'SH'
 #!/usr/bin/env bash
 . "$(dirname "$0")/confined_stub.sh"
-[ "$1" = "pr" ] && [ "$2" = "diff" ] && { printf 'diff --git a/x b/x\n+added line\n'; exit 0; }
+[ "$1" = "api" ] && { printf 'diff --git a/x b/x\n+added line\n'; exit 0; }
 exit 1
 SH
 # codex: write a verdict to -o, then exit $FAKE_CODEX_RC (sleep first when FAKE_CODEX_SLEEP is set)

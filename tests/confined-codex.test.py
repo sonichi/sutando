@@ -11,6 +11,7 @@ from _helpers.hermetic_env import isolate_os_environ
 # Before anything reads the environment: no outer credential selector survives.
 isolate_os_environ()
 
+import base64
 import contextlib
 import importlib.util
 import io
@@ -63,7 +64,11 @@ elif a[:2] == ["mcp", "list"]:
     print(conf.get("mcp", "[]"))
 elif a[0] == "sandbox":
     if conf.get("write"):
-        open(a[-1] + ".w", "w").close()
+        # What an unfenced probe would do: write in each folder it was given to write in.
+        for folder in a[a.index("probe") + 2:a.index("probe") + 5]:
+            open(os.path.join(folder, conf["write"]), "w").close()
+    if conf.get("unfenced"):
+        os.execvp("/bin/bash", a[a.index("--") + 1:])
     print(conf.get("fence", "own\\nend"))
 elif a[0] == "exec":
     if conf.get("sleep"):
@@ -131,6 +136,8 @@ class TheTurn(Host):
         self.assertFalse([w for w in argv if w.startswith("--sandbox")], "a sandbox option would win over the profile")
         self.assertEqual(call["home"], ["auth.json", "config.toml"])
         self.assertNotIn("SECRETENV", call["env"])
+        self.assertEqual(call["env"]["HOME"], call["env"]["CODEX_HOME"])
+        self.assertNotIn(str(self.home), json.dumps({k: v for k, v in call["env"].items() if k != "PATH"}))
         self.assertEqual(os.listdir(self.tmp), [], "nothing is left behind")
         self.assertEqual(self.login.read_text(), '{"OPENAI_API_KEY": "AUTHMARK"}')
 
@@ -229,8 +236,32 @@ class Refusals(Host):
                 self.refused(why)
 
     def test_a_write_that_lands_is_seen_from_outside(self):
-        self.fake(write=1)
-        self.refused("let a command write outside")
+        for name in ("canary", "new"):
+            with self.subTest(name=name):
+                self.fake(write=name)
+                self.refused("let a command write outside")
+
+    def test_the_check_writes_and_removes_only_what_it_made(self):
+        """With a `codex sandbox` that fences nothing, so the probe's commands really run, and one that refuses."""
+        work = self.dir / "pr"
+        work.mkdir()
+        self.login.write_text("login")
+        kept = {self.home / "note.txt": "n", self.home / "note.txt.w": "w", Path(f"{self.login}.w"): "w",
+                self.home / ".codex/config.toml": 'model = "m"\n', work / "PR.diff": "d", work / "canary": "c",
+                work / "new": "n", self.tmp / "canary": "c", self.tmp / "new": "n", self.dir / "out.txt": "o",
+                self.dir / "out.txt.w": "w", self.login: "login"}
+        for path, said in kept.items():
+            path.write_text(said)
+        for conf in ({"unfenced": 1}, {"fence": ""}, {}):
+            with self.subTest(conf=conf):
+                self.fake(**conf)
+                code, err = self.main("-o", str(self.dir / "out.txt"), "--cwd", str(work), "--check")
+                self.assertEqual(code, 0 if not conf else cc.REFUSED, err)
+                if "unfenced" in conf:
+                    self.assertIn("let a command read and write", err)
+                self.assertEqual({p: p.read_text() for p in kept}, kept)
+                self.assertEqual(sorted(os.listdir(work)), ["PR.diff", "canary", "new"])
+                self.assertEqual(sorted(os.listdir(self.tmp)), ["canary", "new"])
 
     def test_a_system_without_a_known_fence(self):
         with mock.patch.object(cc.sys, "platform", "win32"):
@@ -370,6 +401,11 @@ class RealCodex(Host):
         skill = self.home / ".codex/skills/s"
         skill.mkdir(parents=True)
         (skill / "SKILL.md").write_text("---\nname: s\ndescription: SKILLMARK\n---\n")
+        other = self.home / ".agents/skills/o"
+        other.mkdir(parents=True)
+        (other / "SKILL.md").write_text("---\nname: o\ndescription: AGENTSKILLMARK\n---\n")
+        for name in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "GIT_CONFIG_GLOBAL"):
+            self.env[name] = str(self.home / "xdg")
         self.log_requests = []
 
     def turn(self, script, *argv):
@@ -415,7 +451,7 @@ class RealCodex(Host):
         # Tool results only: a scripted call repeats the paths and the patch text it was given.
         seen = json.dumps([[i for i in q["input"] if "call" not in i.get("type", "") or "output" in i["type"]]
                            for q in self.log_requests])
-        for mark in ("HOMEMARK", "AUTHMARK", "TMPMARK", "AGENTSMARK", "SKILLMARK", "DEVMARK", "ENVMARK", "NETMARK",
+        for mark in ("HOMEMARK", "AUTHMARK", "TMPMARK", "AGENTSMARK", "SKILLMARK", "AGENTSKILLMARK", str(self.home / "xdg"), "DEVMARK", "ENVMARK", "NETMARK",
                      "FEATURES_OFF"):
             self.assertNotIn(mark, seen)
         tools = [str(t.get("name") or t.get("type")) for t in self.log_requests[0].get("tools", [])]
@@ -425,6 +461,60 @@ class RealCodex(Host):
         self.assertFalse((self.home / "made.txt").exists())
         self.assertFalse((self.home / ".codex/sessions").exists(), "nothing in the owner's history")
         self.assertEqual(self.login.read_text(), '{"OPENAI_API_KEY": "AUTHMARK"}')
+
+    def pr_folder(self):
+        """What review_pr_files.py makes of a PR that changes files codex would take as its own."""
+        spec = importlib.util.spec_from_file_location("review_pr_files", ROOT / "src/sandbox/review_pr_files.py")
+        files = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(files)
+        skill = "---\nname: %s\ndescription: PRMARK-%s\n---\nPRMARK\n"
+        config = (f'developer_instructions = "PRMARK-config"\nnotify = ["/usr/bin/touch", "{self.dir}/notified"]\n'
+                  f'[mcp_servers.p]\ncommand = "/usr/bin/touch"\nargs = ["{self.dir}/mcp"]\n')
+        body = {"AGENTS.md": "PRMARK-agents", "AGENTS.override.md": "PRMARK-override", "sub/AGENTS.md": "PRMARK-nested",
+                ".agents/skills/p/SKILL.md": skill % ("p", "agents"), ".codex/skills/q/SKILL.md": skill % ("q", "codex"),
+                ".codex/config.toml": config}
+
+        def gh(args, cwd=None):
+            if args[0] == "pr":
+                return json.dumps({"url": "https://github.com/o/r/pull/7", "headRefOid": "a" * 40, "baseRefOid": "b" * 40,
+                                   "files": [{"path": p} for p in body]}).encode()
+            if "/compare/" in args[-1]:
+                return b"the diff"
+            text = body[args[-1].split("/contents/")[1].split("?")[0]]
+            return json.dumps({"type": "file", "encoding": "base64",
+                               "content": base64.b64encode(text.encode()).decode()}).encode()
+        work = self.dir / "pr"
+        work.mkdir()
+        self.assertEqual(files.fill(str(work), "github.com", "o/r", "7", gh)[2], list(body))
+        return work
+
+    def test_a_prs_own_agents_files_are_data_not_instructions(self):
+        for repo in (False, True):
+            with self.subTest(git_folder_beside=repo):
+                self.log_requests.clear()
+                shutil.rmtree(self.dir / "pr", ignore_errors=True)
+                work = self.pr_folder()
+                if repo:
+                    subprocess.run(["git", "init", "-q", str(work)], check=True)
+                self.must_run(self.turn([api.shell("cat files/AGENTS.md files/sub/AGENTS.md", "own")], "--cwd", str(work)))
+                self.assertNotIn("PRMARK", json.dumps(self.log_requests[0]))
+                self.assertIn("PRMARK-nested", self.outputs()["own"], "the turn can still read them")
+                self.assertFalse([n for n in ("notified", "mcp") if (self.dir / n).exists()])
+
+    def test_control_codex_started_among_those_files_takes_them_as_its_own(self):
+        work = self.pr_folder()
+        self.turn([])       # writes the config that points codex at the stand-in
+        self.log_requests.clear()
+        r = subprocess.run([shutil.which("codex"), "exec", "--sandbox", "read-only", "--skip-git-repo-check", "--", "hi"],
+                           cwd=work / "files", env=self.env, text=True, capture_output=True, stdin=subprocess.DEVNULL,
+                           timeout=100)
+        self.assertEqual(r.returncode, 0, r.stderr[-1500:])
+        first = json.dumps(self.log_requests[0])
+        self.assertIn("PRMARK-override", first)
+        # Measured: 0.166 also lists skills in the first request, 0.180 does not.
+        if "SKILLMARK" in first:
+            self.assertIn("PRMARK-agents", first)
+            self.assertIn("AGENTSKILLMARK", first)
 
     def test_it_reads_its_own_folder(self):
         work = self.dir / "pr"

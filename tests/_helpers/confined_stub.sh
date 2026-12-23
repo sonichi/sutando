@@ -6,6 +6,8 @@ case "${0##*/} $1 ${2:-}" in
     while [ $# -gt 0 ]; do [ "$1" = "--disable" ] && { echo "$2 stable false"; shift; }; shift; done; exit 0;;
   "codex mcp list") echo '[]'; exit 0;;
   "codex sandbox "*) printf 'own\nend\n'; exit 0;;
+  "gh repo view") echo '{"url": "https://github.com/o/r"}'; exit 0;;
   "gh pr view")
-    case "$*" in *headRefOid*) echo '{"url": "https://github.com/o/r/pull/1", "headRefOid": "abc", "files": []}'; exit 0;; esac;;
+    a="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    printf '{"url": "https://%s/pull/%s", "headRefOid": "%s", "baseRefOid": "%s", "files": []}\n' "$4" "$5" "$a" "$a"; exit 0;;
 esac

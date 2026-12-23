@@ -68,6 +68,8 @@ class ToolServerInTheCodexConfig(confined.RealCodex):
     refusal = None
     # The inherited cases run in confined-codex.test.py.
     test_nothing_of_the_owners_is_reachable = test_it_reads_its_own_folder = None
+    test_a_prs_own_agents_files_are_data_not_instructions = None
+    test_control_codex_started_among_those_files_takes_them_as_its_own = None
 
     def setUp(self):
         super().setUp()

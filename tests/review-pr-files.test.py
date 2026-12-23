@@ -30,20 +30,30 @@ files = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(files)
 
 
+HEAD, BASE, MOVED = "a" * 40, "b" * 40, "c" * 40
+
+
 def text(body):
     return {"type": "file", "encoding": "base64", "content": base64.b64encode(body.encode()).decode()}
 
 
-def fake_gh(items, calls=None, **meta):
-    listing = {"url": "https://github.com/o/r/pull/7", "headRefOid": "abc", "files": [{"path": p} for p in items], **meta}
+def fake_gh(items, calls=None, heads=(HEAD, HEAD), diff=b"the diff", **meta):
+    """GitHub with one PR; `heads` is what each look at the PR gives as its head."""
+    looks = list(heads)
 
-    def gh(args):
+    def gh(args, cwd=None):
         if calls is not None:
-            calls.append(args)
+            calls.append((args, cwd))
+        if args[0] == "repo":
+            return b'{"url": "https://ghe.example/own/checkout"}'
         if args[0] == "pr":
-            return json.dumps(listing)
-        item = items[files.urlparse(args[1]).path.split("/contents/")[1].replace("%20", " ")]
-        return item if item is None or isinstance(item, str) else json.dumps(item)
+            return json.dumps({"url": "https://github.com/o/r/pull/7", "headRefOid": looks.pop(0), "baseRefOid": BASE,
+                               "files": [{"path": p} for p in items], **meta}).encode()
+        path = args[-1]
+        if "/compare/" in path:
+            return diff
+        item = items[path.split("/contents/")[1].split("?")[0].replace("%20", " ")]
+        return item if item is None or isinstance(item, bytes) else json.dumps(item).encode()
     return gh
 
 
@@ -52,47 +62,80 @@ class Fill(unittest.TestCase):
         self.root = Path(tempfile.mkdtemp(prefix="review-pr-files-"))
         self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
 
-    def tree(self):
-        return sorted(str(p.relative_to(self.root)) for p in self.root.rglob("*") if p.is_file())
+    def fill(self, gh, pr="7"):
+        return files.fill(str(self.root), "github.com", "o/r", pr, gh)
 
     def test_only_regular_files_that_stay_inside_are_written(self):
-        calls = []
         items = {"a b.py": text("one"), "d/e.py": text("two"), "link": {"type": "symlink", "target": "/etc"},
-                 "sub": {"type": "submodule"}, "gone.py": None, "bad.py": "not json", "../up.py": text("x"),
-                 "/abs.py": text("x"), "PR.diff": text("forged"), "big.bin": {"type": "file", "encoding": "none", "content": ""}}
-        self.assertEqual(files.fill(str(self.root), "7", "", b"the diff", fake_gh(items, calls)), ["a b.py", "d/e.py"])
-        self.assertEqual(self.tree(), ["PR.diff", "a b.py", "d/e.py"])
+                 "sub": {"type": "submodule"}, "gone.py": None, "bad.py": b"not json", "../up.py": text("x"),
+                 "/abs.py": text("x"), "PR.diff": text("its own"), "big.bin": {"type": "file", "encoding": "none", "content": ""}}
+        self.assertEqual(self.fill(fake_gh(items)), ("https://github.com/o/r/pull/7", HEAD, ["a b.py", "d/e.py", "PR.diff"]))
+        self.assertEqual(sorted(str(p.relative_to(self.root)) for p in self.root.rglob("*") if p.is_file()),
+                         ["PR.diff", "files/PR.diff", "files/a b.py", "files/d/e.py"])
         self.assertEqual((self.root / "PR.diff").read_bytes(), b"the diff")
-        self.assertEqual(calls[0][:3], ["pr", "view", "7"])
-        self.assertIn(["api", "repos/o/r/contents/d/e.py?ref=abc"], calls)
 
-    def test_the_repo_asked_for_is_the_repo_read(self):
+    def test_diff_and_files_are_asked_for_by_the_one_head_commit(self):
         calls = []
-        files.fill(str(self.root), "7", "x/y", b"d", fake_gh({}, calls))
-        self.assertEqual(calls[0][:5], ["pr", "view", "-R", "x/y", "7"])
+        self.fill(fake_gh({"a": text("1"), "b": text("2")}, calls))
+        api = [args[-1] for args, _ in calls if args[0] == "api"]
+        self.assertEqual(api, [f"repos/o/r/compare/{BASE}...{HEAD}", f"repos/o/r/contents/a?ref={HEAD}",
+                               f"repos/o/r/contents/b?ref={HEAD}"])
+        self.assertTrue(all(args[1:3] == ["--hostname", "github.com"] for args, _ in calls if args[0] == "api"))
+        self.assertEqual([args[2:4] for args, _ in calls if args[0] == "pr"], [["-R", "github.com/o/r"]] * 2)
+
+    def test_a_head_that_moves_meanwhile_stops_the_review(self):
+        with self.assertRaisesRegex(files.Unreadable, "new commits while it was read"):
+            self.fill(fake_gh({"a": text("1")}, heads=(HEAD, MOVED)))
+
+    def test_what_cannot_be_read_as_that_pr_stops_the_review(self):
+        for gh, why in ((lambda args, cwd=None: None, "cannot read PR"), (fake_gh({}, diff=b""), "empty or unreadable diff"),
+                        (fake_gh({}, diff=None), "empty or unreadable diff"),
+                        (fake_gh({}, url="https://github.com/o/private/pull/7"), "another PR"),
+                        (fake_gh({}, url="https://elsewhere/o/r/pull/7"), "another PR"),
+                        (fake_gh({}, heads=("main", "main")), "another PR")):
+            with self.subTest(why=why), self.assertRaisesRegex(files.Unreadable, why):
+                self.setUp()
+                self.fill(gh)
+
+    def test_the_repo_and_host_are_the_checkouts(self):
+        calls = []
+        self.assertEqual(files.target("/checkout", "", fake_gh({}, calls)), ("ghe.example", "own/checkout"))
+        self.assertEqual(calls, [(["repo", "view", "--json", "url"], "/checkout")])
+        self.assertEqual(files.target("/checkout", "x/y", fake_gh({})), ("ghe.example", "x/y"))
+        for repo, gh in (("a/b/c", fake_gh({})), ("-R/x y", fake_gh({})), ("", lambda args, cwd=None: None)):
+            with self.subTest(repo=repo), self.assertRaises(files.Unreadable):
+                files.target("/checkout", repo, gh)
 
     def test_the_size_limit_stops_the_copy(self):
         with mock.patch.object(files, "MAX_TOTAL_BYTES", 5):
-            self.assertEqual(files.fill(str(self.root), "7", "", b"d", fake_gh({"a": text("123"), "b": text("456")})), ["a"])
+            self.assertEqual(self.fill(fake_gh({"a": text("123"), "b": text("456")}))[2], ["a"])
 
-    def test_no_file_list_is_an_error(self):
-        self.assertIsNone(files.fill(str(self.root), "7", "", b"d", lambda args: None))
+    def main(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            return files.main(["--checkout", "/c", *argv, str(self.root)]), out.getvalue(), err.getvalue()
 
-    def test_main_wants_a_number_and_an_empty_folder(self):
-        with contextlib.redirect_stderr(io.StringIO()):
-            self.assertEqual(files.main(["--pr=-Ro/x", str(self.root)]), 2)
-            (self.root / "x").write_text("")
-            self.assertEqual(files.main(["--pr", "7", str(self.root)]), 2)
-        (self.root / "x").unlink()
-        for answer, want in (([], 0), (None, 1)):
-            with mock.patch.object(files, "fill", return_value=answer), \
-                    mock.patch.object(files.sys, "stdin", mock.Mock(buffer=io.BytesIO(b"d"))):
-                self.assertEqual(files.main(["--pr", "7", str(self.root)]), want)
+    def test_main(self):
+        with mock.patch.object(files, "target", return_value=("github.com", "o/r")):
+            with mock.patch.object(files, "fill", return_value=("URL", HEAD, [])):
+                self.assertEqual(self.main("--pr", "7"), (0, f"URL\n{HEAD}\n", ""))
+            with mock.patch.object(files, "fill", side_effect=files.Unreadable("why")):
+                self.assertEqual(self.main("--pr", "7"), (1, "", "review-pr: why\n"))
+        self.assertEqual(self.main("--pr=-Ro/x")[0], 2)
+        (self.root / "x").write_text("")
+        self.assertEqual(self.main("--pr", "7")[0], 2)
 
-    def test_gh_failing_or_missing_gives_nothing(self):
-        for ran, want in ((mock.Mock(returncode=0, stdout="x"), "x"), (mock.Mock(returncode=1, stdout="x"), None)):
-            with mock.patch.object(files.subprocess, "run", return_value=ran):
-                self.assertEqual(files.gh(["pr"]), want)
+    def test_gh_runs_without_what_would_point_it_elsewhere(self):
+        ran = mock.Mock(returncode=0, stdout=b"x")
+        with mock.patch.object(files.subprocess, "run", return_value=ran) as run, mock.patch.dict(
+                os.environ, {"GH_REPO": "o/p", "GH_HOST": "h", "GIT_DIR": "/d", "GIT_CONFIG_COUNT": "1", "GH_TOKEN": "t"}):
+            self.assertEqual(files.gh(["pr"], cwd="/c"), b"x")
+        self.assertEqual(run.call_args.kwargs["cwd"], "/c")
+        env = run.call_args.kwargs["env"]
+        self.assertEqual([k for k in env if k in ("GH_REPO", "GH_HOST") or k.startswith("GIT_")], [])
+        self.assertEqual(env["GH_TOKEN"], "t")
+        with mock.patch.object(files.subprocess, "run", return_value=mock.Mock(returncode=1, stdout=b"x")):
+            self.assertIsNone(files.gh(["pr"]))
         with mock.patch.object(files.subprocess, "run", side_effect=FileNotFoundError):
             self.assertIsNone(files.gh(["pr"]))
 
@@ -109,15 +152,18 @@ class Runner(unittest.TestCase):
         stub = '. "$(dirname "$0")/confined_stub.sh"\n'
         head = '#!/usr/bin/env bash\nD="$(dirname "$0")"\n'
         for name, body in (
-                ("gh", head + 'echo "$* | ${GH_REPO:-}${GH_HOST:-}" >> "$D/gh.log"\n' + stub + "echo 'diff --git a/x b/x'\n"),
+                ("gh", head + '[ "$1 $2" = "pr view" ] && echo x >> "$D/looks"\n'
+                 '[ -f "$D/moves" ] && [ "$(wc -l < "$D/looks" 2>/dev/null)" -gt 1 ] && [ "$1 $2" = "pr view" ] && '
+                 'echo "{\\"url\\": \\"https://$4/pull/$5\\", \\"headRefOid\\": \\"%s\\", \\"baseRefOid\\": \\"%s\\", '
+                 '\\"files\\": []}" && exit 0\n' % (MOVED, BASE) + 'echo "$* | ${GH_REPO:-}${GH_HOST:-}${GIT_DIR:-} | $PWD" >> "$D/gh.log"\n' + stub + "echo 'diff --git a/x b/x'\n"),
                 ("codex", head + stub + 'ls > "$D/saw"; pwd > "$D/cwd"\n'
                  'while [ $# -gt 0 ]; do [ "$1" = "-o" ] && echo VERDICT > "$2"; shift; done\n')):
             (self.dir / name).write_text(body)
             (self.dir / name).chmod(0o755)
 
-    def review(self, *args, **env):
+    def review(self, *args, cwd=None, **env):
         r = subprocess.run(["bash", str(ROOT / "src/sandbox/review-pr.sh"), *args], capture_output=True, text=True,
-                           stdin=subprocess.DEVNULL, timeout=60, env={
+                           stdin=subprocess.DEVNULL, timeout=60, cwd=cwd, env={
                                **os.environ, "PATH": f"{self.dir}:{os.environ['PATH']}", "CODEX_API_KEY": "test-only",
                                "TMPDIR": str(self.dir / "tmp"), **env})
         log = self.dir / "gh.log"
@@ -127,15 +173,42 @@ class Runner(unittest.TestCase):
         r, _ = self.review("7", "--non-owner")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("VERDICT", r.stdout)
-        self.assertEqual((self.dir / "saw").read_text().split(), ["PR.diff"])
+        self.assertEqual(sorted((self.dir / "saw").read_text().split()), ["PR.diff", "files"])
         self.assertFalse(Path((self.dir / "cwd").read_text().strip()).exists())
         self.assertEqual(os.listdir(self.dir / "tmp"), [])
 
-    def test_the_environment_cannot_point_gh_elsewhere(self):
-        r, log = self.review("7", "--non-owner", GH_REPO="o/private", GH_HOST="elsewhere")
+    def test_neither_folder_nor_environment_points_gh_elsewhere(self):
+        elsewhere = self.dir / "elsewhere"
+        subprocess.run(["git", "init", "-q", str(elsewhere)], check=True)
+        subprocess.run(["git", "-C", str(elsewhere), "remote", "add", "origin", "https://ghe.example/o/private"], check=True)
+        r, log = self.review("7", "--non-owner", cwd=elsewhere, GH_REPO="o/private", GH_HOST="ghe.example",
+                             GIT_DIR=str(elsewhere / ".git"))
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertNotIn("o/private", log)
-        self.assertNotIn("elsewhere", log)
+        rows = [row.split(" | ") for row in log.splitlines()]
+        self.assertEqual(rows[0], ["repo view --json url", "", str(ROOT)], "asked in the script's own checkout")
+        self.assertGreater(len(rows), 3)
+        for args, env, _ in rows[1:]:
+            self.assertEqual(env, "")
+            self.assertRegex(args, r"^(pr view -R github\.com/o/r 7 |api --hostname github\.com .*repos/o/r/)")
+        self.assertIn(f"Reviewed: https://github.com/o/r/pull/7 at {HEAD}\n", r.stdout)
+
+    def test_a_head_that_moves_meanwhile_stops_before_codex(self):
+        (self.dir / "moves").touch()
+        r, _ = self.review("7", "--non-owner")
+        self.assertEqual((r.returncode, r.stdout), (2, ""))
+        self.assertIn("got new commits while it was read", r.stderr)
+        self.assertFalse((self.dir / "saw").exists())
+        self.assertEqual(os.listdir(self.dir / "tmp"), [])
+
+    def test_no_temp_folder_removes_nothing(self):
+        """`mktemp` failing must not leave the caller's folder as the one to clean up."""
+        here = self.dir / "here"
+        here.mkdir()
+        (here / "keep").touch()
+        (self.dir / "mktemp").write_text("#!/bin/sh\nexit 1\n")
+        (self.dir / "mktemp").chmod(0o755)
+        r, log = self.review("7", cwd=here)
+        self.assertEqual((r.returncode, log, os.listdir(here)), (2, "", ["keep"]))
 
     def test_a_non_owner_cannot_name_another_repo(self):
         for args in (("o/private#7", "--non-owner"), ("7", "--non-owner", "--repo", "o/private"),

@@ -29,7 +29,7 @@ Non-owner tasks MUST be processed by their tier handler, never directly by the l
 Every non-owner codex run goes through **`src/policy/confined_codex.py`** (the ag2-sparrow package carries a
 copy). The turn can read one folder, by default a new empty one, and what codex needs to run: not the home
 folder, this repo, the workspace, `/tmp` or codex's own sign-in. It cannot write or use the network. It gets
-a private `CODEX_HOME` with a link to the sign-in and the owner's model settings only, so none of the
+a private home (`HOME` and `CODEX_HOME`) with a link to the sign-in and the owner's model settings only, so none of the
 owner's tool servers, connected apps, plugins, hooks, memories, skills, instructions or history.
 
 Before codex starts, the runner has codex report that those features and tool servers are off, and runs one
@@ -57,11 +57,11 @@ bash src/sandbox/codex-bounded.sh --stall 90 --max 240 -- <command...> < /dev/nu
 ```
 
 **`src/sandbox/review-pr.sh <N>`** is the read-only Codex review of a GitHub PR that the team
-tier runs for a PR-review request (owner-ping only on failure). It fetches the diff with
-`gh pr diff` (no checkout, never mutates git state), copies the PR's changed files at its head into a temp
-folder (`review_pr_files.py`), and runs codex confined to that folder under `codex-bounded.sh`. With
+tier runs for a PR-review request (owner-ping only on failure). It copies the PR's diff and changed files, all
+read at one head commit, into a temp folder (`review_pr_files.py`: no checkout, never mutates git state; it
+stops if the head moves meanwhile), and runs codex confined to that folder under `codex-bounded.sh`. With
 `--non-owner`, which the team instructions pass, only a PR of this checkout's own repo is reviewed. A bare number resolves
-against the cwd repo; qualify it (`owner/repo#N` or `--repo owner/repo`) otherwise.
+against the repo this checkout belongs to, wherever it is started; qualify it (`owner/repo#N` or `--repo owner/repo`) otherwise.
 
 Prints `VERDICT-MARKER: <token>` as stdout line 1. The token is a per-RUN nonce, never shown to
 Codex, so a diff or verdict quoting a marker literal cannot pose as it. **The verdict is only the

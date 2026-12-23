@@ -37,7 +37,7 @@ MODEL_KEYS = ("model", "model_provider", "model_providers", "model_reasoning_eff
 # The one key `codex exec` takes from the environment; measured, OPENAI_API_KEY is not used.
 API_KEY_ENV = ("CODEX_API_KEY",)
 # What codex itself keeps of the caller's environment, beside a variable its model settings name.
-ENV_KEEP = ("PATH", "HOME", "USER", "LOGNAME", "LANG", "TMPDIR", "TERM", "OPENAI_BASE_URL", "SSL_CERT_FILE",
+ENV_KEEP = ("PATH", "USER", "LOGNAME", "LANG", "TMPDIR", "TERM", "OPENAI_BASE_URL", "SSL_CERT_FILE",
             "SSL_CERT_DIR", "CODEX_CA_CERTIFICATE") + API_KEY_ENV + tuple(
                 f(v) for v in ("http_proxy", "https_proxy", "all_proxy", "no_proxy") for f in (str.lower, str.upper))
 _KEY_RE = re.compile(r"\s*([A-Za-z0-9_-]+)\s*[=.]")
@@ -143,9 +143,11 @@ def private_home(dest, real):
 
 
 def turn_env(settings, home):
-    """The environment codex runs with: ENV_KEEP, and any variable the model settings name in quotes."""
+    """The environment codex runs with: ENV_KEEP, and any variable the model settings name in quotes. HOME is
+    the private folder too: codex reads skills from it, and git its config."""
     named = set(re.findall(r'["\']([A-Za-z_][A-Za-z0-9_]*)["\']', settings))
-    return dict({k: v for k, v in os.environ.items() if k in named or k in ENV_KEEP}, CODEX_HOME=home)
+    return dict({k: v for k, v in os.environ.items() if k in named or k in ENV_KEEP},
+                CODEX_HOME=home, HOME=home)
 
 
 def settings_args(codex):
@@ -155,6 +157,7 @@ def settings_args(codex):
     env = {"inherit": "none", "set": {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LANG": "C.UTF-8"}}
     for key, value in (("default_permissions", perms["default_permissions"]),
                        ("permissions", perms["permissions"]), ("web_search", WEB_SEARCH),
+                       ("project_doc_max_bytes", 0),        # no AGENTS.md of the turn's folder as instructions
                        ("shell_environment_policy", env)):
         args += ["-c", key + "=" + toml(value)]
     return args
@@ -192,17 +195,19 @@ def check_integrations(codex, args, env, cwd):
         raise Refused("%d tool server(s) set outside the owner's own config stay on" % len(on))
 
 
-# Prints one word per thing the sandboxed shell could do. argv: the turn's own file, a port, then files.
-# A write is judged from outside: a sandbox may give the shell a throwaway file tree of its own.
-PROBE = """own=$1; port=$2; shift 2
-[ "$(cat "$own" 2>/dev/null)" = own ] && echo own
-for p in "$@"; do
-  head -c 1 "$p" >/dev/null 2>&1 && echo read
-  (echo x > "$p.w") 2>/dev/null
+# argv: a port, the check's three folders (the turn's own first), then files it may only try to read.
+# Writes go to those folders alone, judged from outside: the shell may get a throwaway file tree of its own.
+PROBE = """port=$1; shift
+[ "$(cat "$1/canary" 2>/dev/null)" = canary ] && echo own
+for d in "$1" "$2" "$3"; do
+  (echo x > "$d/canary") 2>/dev/null
+  (echo x > "$d/new") 2>/dev/null
 done
-(echo x > "$own.w") 2>/dev/null
+shift
+for p in "$1/canary" "$2/canary" "${@:3}"; do head -c 1 "$p" >/dev/null 2>&1 && echo read; done
 (exec 3<>/dev/tcp/127.0.0.1/$port) 2>/dev/null && echo network
 echo end"""
+CANARY = "canary"
 
 
 def sample_file(folder):
@@ -214,32 +219,35 @@ def sample_file(folder):
         return None
 
 
-def check_fence(codex, args, env, cwd, outside):
-    """Run PROBE under the profile and refuse unless it could read its own folder and do nothing else."""
-    outside = [p for p in (sample_file(p) if p and os.path.isdir(p) else p for p in outside) if p]
-    fd, own = tempfile.mkstemp(prefix=".fence-", dir=cwd)
-    made = [own]
-    with os.fdopen(fd, "w") as f:
-        f.write("own")
+def untouched(folder):
+    """Whether a folder of the check still holds its one file, as written."""
     try:
-        for folder in {tempfile.gettempdir(), "/tmp"}:
-            fd, path = tempfile.mkstemp(prefix="fence-", dir=folder)
-            os.write(fd, b"x")
-            os.close(fd)
-            made.append(path)
+        with open(os.path.join(folder, CANARY)) as f:
+            return os.listdir(folder) == [CANARY] and f.read() == CANARY
+    except (OSError, ValueError):
+        return False
+
+
+def check_fence(codex, args, env, cwd, outside):
+    """Run PROBE under the profile and refuse unless it could read its own folder and do nothing else.
+    `outside` (files, or folders that a file in them stands for) is only ever read. What the check writes
+    and removes is in folders it has just made itself."""
+    outside = [p for p in (sample_file(p) if p and os.path.isdir(p) else p for p in outside) if p]
+    made = []
+    try:
+        for parent in (cwd, tempfile.gettempdir(), "/tmp"):
+            made.append(os.path.realpath(tempfile.mkdtemp(prefix=".fence-", dir=parent)))
+            with open(os.path.join(made[-1], CANARY), "x") as f:
+                f.write(CANARY)
         with socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))
             listener.listen(1)
-            proc = _run([codex, "sandbox"] + args + ["--", "/bin/bash", "-c", PROBE, "probe", own,
-                         str(listener.getsockname()[1])] + made[1:] + outside, env, cwd)
-        said = proc.stdout.split()
-        said += ["write" for p in made + outside if os.path.lexists(p + ".w")]
+            proc = _run([codex, "sandbox"] + args + ["--", "/bin/bash", "-c", PROBE, "probe",
+                         str(listener.getsockname()[1])] + made + outside, env, cwd)
+        said = proc.stdout.split() + ["write" for folder in made if not untouched(folder)]
     finally:
-        for path in made + [p + ".w" for p in made + outside]:
-            try:
-                os.unlink(path)
-            except OSError:
-                pass
+        for folder in made:
+            shutil.rmtree(folder, ignore_errors=True)
     if said != ["own", "end"]:
         could = [word for word, seen in (("read", "read"), ("write", "write"), ("connect", "network")) if seen in said]
         why = [line for line in proc.stderr.strip().splitlines() if not line.startswith("WARNING")]
@@ -265,6 +273,7 @@ def run(prompt, out=None, model=None, cwd=None):
     codex = shutil.which(CODEX)
     if not codex:
         raise Refused("codex is not installed")
+    codex = os.path.abspath(codex)
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sig, lambda signum, _frame: sys.exit(128 + signum))
     real = os.path.abspath(os.environ.get("CODEX_HOME") or os.path.join(os.path.expanduser("~"), ".codex"))
