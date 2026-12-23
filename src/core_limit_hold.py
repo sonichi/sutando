@@ -52,10 +52,12 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import math
 import os
 import re
 import sys
 import time
+import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -86,6 +88,13 @@ SAME_RESET_S = 60 * 60
 LONG_RESET_S = 24 * 3600
 LONG_RESET_RECHECK_S = 6 * 3600
 TRANSCRIPT_TAIL_BYTES = 256 * 1024
+def _transcript_tail(path: Path, size: int, span: int) -> list:
+    """The lines of the last `span` bytes of the first `size` bytes of `path`: the file as it stood when
+    its size was taken. What is appended after that is never read, however long the read takes."""
+    start = max(0, size - span)
+    with open(path, "rb") as fh:
+        fh.seek(start)
+        return fh.read(size - start).decode("utf-8", "replace").splitlines()
 # The 429's own headers land a moment after it; only a later response says the provider served.
 SERVED_SLACK_S = 5
 PANE_SOURCE = "cli-pane"
@@ -622,7 +631,9 @@ def record_launch_account(workspace: Path, account: Optional[str], now: Optional
     """Keep the account the core (or worker `seat`) is being launched with. Never raises.
     Rewritten at every launch, so an account that cannot be read never leaves the last run's in
     place; a seat's record also names the folder it signs in from (`config_dir`) and, when given,
-    the worker run (incarnation id) it was written for (`run`) and the model it started on (`model`)."""
+    the worker run (incarnation id) it was written for (`run`) and the model it started on (`model`).
+    It also keeps the id of the folder's switch record as it stood (`switch_epoch`, None when none)
+    and the id of that record's whole history (`history_epoch`, None when there was no record)."""
     record = {"account": account or None, "at": time.time() if now is None else now}
     if seat:
         record["config_dir"] = str(config_dir) if config_dir else None
@@ -631,18 +642,40 @@ def record_launch_account(workspace: Path, account: Optional[str], now: Optional
         if isinstance(model, str) and model.strip():
             record["model"] = model.strip()
     try:
+        # Which record of its folder's sign-in this launch found: what shows, by identity, that it came after it.
+        folder = (str(config_dir) if config_dir else None) if seat else _launch_config_dir()
+        found = _switch_seen(Path(workspace), folder)
+        record["switch_epoch"], record["switch_lineage"] = _epoch(found), _lineage(found)
+        record["history_epoch"] = (_history_seen(Path(workspace)) or {}).get("id")
         write_status(_seat_file(LAUNCH_ACCOUNT_FILE, seat), record, workspace=Path(workspace))
     except (OSError, ValueError):
         pass
 
 
 def _launch_record(workspace: Path, seat: Optional[str] = None) -> dict:
+    """The launch record: {} when none was ever written (an install from before them), and
+    {"unread": True} when one is there and cannot be read. The two are never the same answer."""
     try:
         data = json.loads(status_read_path(_seat_file(LAUNCH_ACCOUNT_FILE, seat),
                                            Path(workspace)).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except FileNotFoundError:
         return {}
-    return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {"unread": True}
+    return data if isinstance(data, dict) else {"unread": True}
+
+
+class Unread(ValueError):
+    """A record a session's account is judged by is there and cannot be read: nothing is concluded."""
+
+
+def _folder_account(folder) -> Optional[str]:
+    """The account `folder` is signed in to; None when it holds no sign-in file at all. Raises Unread
+    when that file is there and names no account (corrupt, unreadable, or signed out)."""
+    account = account_fingerprint(str(folder))
+    if account or not os.path.lexists(os.path.join(str(folder), ".claude.json")):
+        return account
+    raise Unread("folder sign-in")
 
 
 def _record_account(record: dict) -> Optional[str]:
@@ -1245,6 +1278,14 @@ def _state_lock(workspace: Path, name: str):
         yield
 
 
+# In the switch record: when a record that was there and could not be read was written anew. A folder
+# with no entry after that is not a first sight; its next reading counts as a change.
+HISTORY_LOST = "history_lost_at"
+# In the switch record: a random id for the record's whole history. It stays through every ordinary
+# change, and a record written anew (lost history, or a file that had vanished) starts another.
+HISTORY_EPOCH = "history_epoch"
+
+
 def _folder_key(folder) -> str:
     import hashlib
     return hashlib.sha256(os.path.realpath(str(folder)).encode()).hexdigest()[:16]
@@ -1270,15 +1311,38 @@ def observe_switch(workspace: Path, folder, launched: Optional[str] = None,
                 return None
             try:
                 data = json.loads(status_read_path(SWITCH_FILE, Path(workspace)).read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                data = {}
-            data = data if isinstance(data, dict) else {}
-            seen = data.get(fk) if isinstance(data.get(fk), dict) else None
-            if seen is None:
-                seen = {"account": account, "gen": 1 if launched and launched != account else 0, "since": now}
+            except FileNotFoundError:
+                data = {}  # none was ever written: a first sight
+            except ValueError:
+                data = None
+            if not isinstance(data, dict):
+                # There, and not a record: every folder's history is lost, which is not the same as none.
+                data = {HISTORY_LOST: now}
+            fresh = not (isinstance(data.get(HISTORY_EPOCH), str) and data[HISTORY_EPOCH])
+            if fresh:
+                data[HISTORY_EPOCH] = uuid.uuid4().hex
+            seen = data.get(fk)
+            if fk not in data and HISTORY_LOST in data:
+                seen = {"account": account, "gen": 1, "since": now, "from": None, "lost": True,
+                        "lineage": uuid.uuid4().hex}
+            elif fk not in data:
+                seen = {"account": account, "gen": 1 if launched and launched != account else 0, "since": now,
+                        "lineage": uuid.uuid4().hex}
+            elif not _whole_switch(seen):
+                # What it said cannot be read, so whether the sign-in changed is not known: it counts as changed now.
+                kept = seen if isinstance(seen, dict) else {}
+                gen, was = kept.get("gen"), kept.get("account")
+                seen = {"account": account, "since": now, "from": was if isinstance(was, str) else None, "lost": True,
+                        "gen": (gen if isinstance(gen, int) and not isinstance(gen, bool) and gen >= 0 else 0) + 1,
+                        "lineage": uuid.uuid4().hex}  # what it said is lost for this folder: another lineage
             elif seen.get("account") != account:
-                seen = {"account": account, "gen": int(seen.get("gen") or 0) + 1, "since": now}
-            if data.get(fk) != seen:
+                seen = {"account": account, "gen": int(seen.get("gen") or 0) + 1, "since": now,
+                        "from": seen.get("account"), "lineage": _lineage(seen) or uuid.uuid4().hex}
+            if not _lineage(seen):
+                seen = {**seen, "lineage": uuid.uuid4().hex}
+            if data.get(fk) != seen or not _epoch(seen) or fresh:
+                # Every record written for a change, or anew, gets an id no clock gives: nothing kept for another matches.
+                seen = {**seen, "epoch": uuid.uuid4().hex} if data.get(fk) != seen or not _epoch(seen) else seen
                 data[fk] = seen
                 write_status(SWITCH_FILE, data, workspace=Path(workspace))
             base = _core_baseline(workspace, core_launch_at, account) if core_launch_at is not None else {}
@@ -1290,14 +1354,69 @@ def observe_switch(workspace: Path, folder, launched: Optional[str] = None,
 def last_signin_change(workspace: Path, folder) -> Optional[dict]:
     """The last change of `folder`'s sign-in the monitors observed ({"account", "gen", "since"}), read only;
     None when none is kept."""
+    seen = _switch_seen(workspace, folder)
+    return None if seen is None or seen.get("unread") else seen
+
+
+def _switch_seen(workspace: Path, folder) -> Optional[dict]:
+    """last_signin_change for the checks that must not take an unreadable record for none: None when
+    none is kept for `folder`, {"unread": True} when the record is there and cannot be read, or its
+    entry for `folder` is not whole (an account, a generation and a time, each of its own kind)."""
     if not folder:
         return None
     try:
         data = json.loads(status_read_path(SWITCH_FILE, Path(workspace)).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except FileNotFoundError:
         return None
-    seen = data.get(_folder_key(folder)) if isinstance(data, dict) else None
-    return seen if isinstance(seen, dict) else None
+    except (OSError, ValueError):
+        return {"unread": True}
+    if not isinstance(data, dict):
+        return {"unread": True}
+    fk = _folder_key(folder)
+    if fk not in data:
+        # After the record's history was lost, a folder with no entry yet is unknown, not unchanged.
+        return {"unread": True} if HISTORY_LOST in data else None
+    return data[fk] if _whole_switch(data[fk]) else {"unread": True}
+
+
+def _history_seen(workspace: Path) -> Optional[dict]:
+    """The switch record's history: None when no record was ever written (or it is gone),
+    {"unread": True} when it is there and cannot be read, else {"id": its history id or None for a
+    record from before they had one, "lost": whether this history began with a record written anew}."""
+    try:
+        data = json.loads(status_read_path(SWITCH_FILE, Path(workspace)).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        return {"unread": True}
+    if not isinstance(data, dict):
+        return {"unread": True}
+    value = data.get(HISTORY_EPOCH)
+    return {"id": value if isinstance(value, str) and value else None, "lost": HISTORY_LOST in data}
+
+
+def _lineage(seen) -> Optional[str]:
+    """The id of a folder's unbroken run of entries in the switch record: it stays through every
+    ordinary change of that folder's sign-in, and an entry written anew for the folder (it was not
+    whole, or the record's history was lost) starts another. None for an entry from before they had one."""
+    value = seen.get("lineage") if isinstance(seen, dict) else None
+    return value if isinstance(value, str) and value else None
+
+
+def _epoch(seen) -> Optional[str]:
+    """The id a switch record's entry was written with (a random one, new for every change and every
+    record written anew); None for an entry from before entries carried one."""
+    value = seen.get("epoch") if isinstance(seen, dict) else None
+    return value if isinstance(value, str) and value else None
+
+
+def _whole_switch(seen) -> bool:
+    """Whether a folder's entry in the switch record says what it must: an account, a generation and a
+    time, each of its own kind. One that does not is no evidence that nothing changed."""
+    gen, since = (seen.get("gen"), seen.get("since")) if isinstance(seen, dict) else (None, None)
+    return (isinstance(seen, dict) and isinstance(seen.get("account"), str) and bool(seen["account"])
+            and isinstance(gen, int) and not isinstance(gen, bool) and gen >= 0
+            and isinstance(since, (int, float)) and not isinstance(since, bool) and math.isfinite(since))
 
 
 # The first account the core's folder read after the core's launch, set once per core launch.
@@ -1525,13 +1644,16 @@ def session_seat(env=None) -> tuple:
 
 
 # After its folder signs in to another account a session is HELD on its launch account (a stored
-# sign-in file), else PENDING, then LIKELY on the folder's once two requests have finished since.
+# sign-in file); else it is on the folder's account, PENDING then LIKELY until that is confirmed.
 HELD, PENDING, LIKELY = "held", "pending", "likely"
 SIGNIN_USE_FILE = "session-signin-use.json"
-# A reading of the account just left may still arrive this long after the move (a request sent before it).
+# How long a folder's sign-in must read the same before a session sharing it may be confirmed on it.
 MOVE_SETTLE_S = 15 * 60.0
 # Two readings of one window may give its reset this far apart; another account's is hours away.
 RESET_SLACK_S = 60.0
+_USE_KEYS = ("launched_at", "gen", "to", "epoch", "requests_ms", "grown", "confirmed", "filed", "before", "adopted")
+_LAUNCH_IDS = ("history_epoch", "switch_lineage", "switch_epoch")
+_RECORD_WINDOWS = (("five_hour", "5h"), ("seven_day", "7d"))
 
 
 def requests_from_statusline(status) -> Optional[float]:
@@ -1555,33 +1677,156 @@ def resets_from_statusline(status) -> dict:
 
 
 def _seen_use(workspace: Path, seat: Optional[str], record: dict) -> dict:
-    """What observe_session_use kept for this launch, {} when nothing."""
+    """What observe_session_use kept for this launch, {} when nothing. Only the keys in use are read:
+    a file an earlier version wrote carries others, which say nothing here."""
     try:
         seen = json.loads(status_read_path(_seat_file(SIGNIN_USE_FILE, seat),
                                            Path(workspace)).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
-    same = isinstance(seen, dict) and seen.get("launched_at") == record.get("at") and isinstance(seen.get("on"), str)
-    return seen if same and seen["on"] else {}
+    same = isinstance(seen, dict) and seen.get("launched_at") == record.get("at")
+    return {k: seen[k] for k in _USE_KEYS if k in seen} if same else {}
+
+
+def _number(value) -> Optional[float]:
+    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+
+def _of_this_change(seen: dict, switch: dict, now_on: str) -> bool:
+    """Whether what a session kept (`seen`) is about the folder's present change (`switch`): the same
+    generation and account, and the same epoch id. A history written anew can repeat a generation, an
+    account and, with a clock set back or held, a time; never the id. A kept state or a record with no
+    id matches nothing."""
+    return (switch.get("account") == now_on and (seen.get("gen"), seen.get("to")) == (switch.get("gen"), now_on)
+            and _epoch(switch) is not None and seen.get("epoch") == _epoch(switch))
+
+
+def _confirmed_for(seen: dict, switch: dict, now_on: str) -> Optional[float]:
+    """When the session was confirmed on the folder's present change: what it kept is of this change
+    (_of_this_change), and, a second condition of its own, the confirmation is not older than the
+    change. Else None."""
+    at, since = _number(seen.get("confirmed")), _number(switch.get("since"))
+    return at if _of_this_change(seen, switch, now_on) and at is not None and since is not None and at >= since else None
+
+
+def _adoption(seen: dict) -> dict:
+    """What a session kept when it was adopted (_adopted): {} when it was not, or it cannot be read."""
+    kept = seen.get("adopted") if isinstance(seen, dict) else None
+    whole = isinstance(kept, dict) and _number(kept.get("at")) is not None and all(
+        isinstance(kept.get(k), str) and kept[k] for k in _LAUNCH_IDS)
+    return kept if whole else {}
+
+
+def _adopted(record: dict, seen: dict) -> dict:
+    """The launch record a session is judged by. One written before launches kept the ids of the switch
+    record they found is adopted once by the session itself (observe_session_use): it is judged as if
+    it had found the history, lineage and entry there at that moment, and as if its folder's sign-in
+    had changed then. Nothing before that moment is taken as known, and adoption confirms nothing."""
+    kept = _adoption(seen)
+    if not kept or any(isinstance(record.get(k), str) for k in _LAUNCH_IDS):
+        return record
+    return {**record, **{k: kept[k] for k in _LAUNCH_IDS}, "adopted_at": _number(kept["at"])}
+
+
+def _adoptable(record: dict, seen: dict, switch: dict, history: Optional[dict]) -> bool:
+    """Whether a session may be adopted now: its launch kept no id, it was not adopted before, and
+    neither the switch record's history nor its folder's entry was lost and written anew."""
+    return (not any(isinstance(record.get(k), str) for k in _LAUNCH_IDS) and "adopted" not in seen
+            and isinstance(history, dict) and isinstance(history.get("id"), str) and not history.get("lost")
+            and not history.get("unread") and not switch.get("lost") and not switch.get("unread")
+            and _epoch(switch) is not None and _lineage(switch) is not None)
+
+
+def _changed_under(record: dict, launched: str, now_on: str, switch: Optional[dict],
+                   history: Optional[dict] = None) -> Optional[float]:
+    """When the sign-in of a running session's folder last changed under it, None when it has not:
+    the folder still reads as the launch account and no change was recorded after the launch. A change
+    first recorded after the launch counts even when the launch already read the new account: whether
+    another account was read between is not known. One not yet in `switch` is dated by nothing: infinity.
+
+    A dated change is one the session can be confirmed after, and that is only so within one intact
+    history of the switch record (`history`, _history_seen), told by identity and never by a clock: the
+    launch must have found this very history (`history_epoch`). A launch that found another one, or
+    one whose record has since vanished, or a history that began with a record written anew and that
+    the launch did not find, is a change of no known time, whatever the accounts say. A launch that
+    kept no id knows nothing of before. It is unchanged only at first sight, while its folder has no
+    entry at all; once there is one it is unknown until the session adopts it (_adopted), and from then
+    changed no earlier than its adoption, also when the folder reads as the launch account. The folder's own entries carry a lineage in
+    the same way (_lineage): an entry written anew for this folder alone ends it, and a later ordinary
+    change does not bring it back."""
+    since = _changed_as_launched(record, launched, now_on, switch, history)
+    if any(isinstance(record.get(k), str) for k in _LAUNCH_IDS[:2]) and "adopted_at" not in record:
+        return since
+    # A launch that kept no id knows nothing of before: once its folder has an entry it is never unchanged.
+    adopted = _number(record.get("adopted_at"))
+    if adopted is None:
+        return float("inf") if switch else since
+    return max(adopted, since or 0.0)
+
+
+def _changed_as_launched(record: dict, launched: str, now_on: str, switch: Optional[dict],
+                         history: Optional[dict] = None) -> Optional[float]:
+    """_changed_under for a launch record taken at its word."""
+    switch = switch if isinstance(switch, dict) else {}
+    at, since = _number(record.get("at")) or 0.0, _number(switch.get("since"))
+    if switch and (switch.get("unread") or switch.get("account") != now_on):
+        return float("inf")
+    kept = record.get("history_epoch")
+    if history is None:
+        if isinstance(kept, str):
+            return float("inf")  # the record it was launched under is gone
+        same = True  # none then, none now: a first sight
+    elif history.get("unread"):
+        return float("inf")
+    else:
+        same = isinstance(history.get("id"), str) and kept == history["id"]
+        if not same and (isinstance(kept, str) or history.get("lost")):
+            return float("inf")
+    if not switch and isinstance(record.get("switch_lineage"), str):
+        return float("inf")  # the entry it was launched under is not there: unknown until it is written anew
+    if switch:
+        # The same for the folder's own entries: one written anew starts a lineage the launch did not find.
+        line = record.get("switch_lineage")
+        if _lineage(switch) is not None and isinstance(line, str) and line != _lineage(switch):
+            return float("inf")
+        same = same and _lineage(switch) is not None and line == _lineage(switch)
+    found = _epoch(switch) is not None and record.get("switch_epoch") == _epoch(switch)
+    if switch.get("lost"):
+        return None if found and launched == now_on else float("inf")
+    # By identity where the launch kept one: another record than the one it found is a change since.
+    another = isinstance(record.get("switch_epoch"), str) and not found
+    later = bool(switch) and int(switch.get("gen") or 0) >= 1 and since is not None and (since > at or another)
+    if launched == now_on and not later:
+        return None
+    return max(at, since) if since is not None and same else float("inf")
 
 
 def _signin_use(workspace: Path, seat: Optional[str]) -> tuple:
-    """(on, now_on, HELD|PENDING|LIKELY|None) for the core (or worker `seat`): the account it makes
-    its requests on, the one its folder is signed in to, and how they differ (None: they do not, or
-    unread). `on` is the launch account until a reading proved a move (observe_session_use)."""
+    """(was on, now_on, HELD|PENDING|LIKELY|None) for the core (or worker `seat`): the account it was
+    on before its folder's sign-in changed under it, the one the folder is signed in to, and how far
+    the session is from being confirmed there (None: it is, or nothing changed). With no launch on
+    record the last two are None. Raises Unread when the launch record or the folder's sign-in is
+    there and cannot be read."""
     record = _launch_record(workspace, seat)
+    if record.get("unread"):
+        raise Unread("launch record")
     launched, folder = _record_account(record), _record_folder(record, seat)
-    now_on = account_fingerprint(folder) if launched and folder else None
+    if not launched or not folder:
+        return launched, None, None
+    now_on = _folder_account(folder)
     if not now_on:
         return launched, None, None
     if stored_signin(folder):
         return launched, now_on, HELD if now_on != launched else None
+    switch = _switch_seen(workspace, folder) or {}
     seen = _seen_use(workspace, seat, record)
-    on = seen.get("on") or launched
-    if on == now_on:
-        return on, now_on, None
-    likely = seen.get("to") == now_on and int(seen.get("grown") or 0) >= 2
-    return on, now_on, LIKELY if likely else PENDING
+    if _changed_under(_adopted(record, seen), launched, now_on, switch, _history_seen(workspace)) is None:
+        return now_on, now_on, None
+    current = _of_this_change(seen, switch, now_on)
+    if _confirmed_for(seen, switch, now_on) is not None:
+        return now_on, now_on, None
+    was = (switch.get("from") if switch.get("account") == now_on else switch.get("account")) or launched
+    return was, now_on, LIKELY if current and int(seen.get("grown") or 0) >= 2 else PENDING
 
 
 def _still_open(left, now: float) -> dict:
@@ -1597,101 +1842,167 @@ def _other_windows(left: dict, resets: dict) -> Optional[bool]:
     return any(apart) if apart else None
 
 
+def _recorded_windows(workspace: Path, account: str, now: float) -> dict:
+    """{window: resets_at} the quota record keeps for `account`'s own entry, only those still open;
+    {} when there is no record or no such entry. Raises (Unread, OSError, ValueError) when the record
+    is there and cannot be read: a contradiction that cannot be checked is not the absence of one."""
+    try:
+        data = json.loads(status_read_path("quota-state.json", Path(workspace)).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    if not isinstance(data, dict):
+        raise Unread("quota record")
+    held = data.get("accounts")
+    entry = held.get(account) if isinstance(held, dict) else None
+    if not isinstance(entry, dict):
+        return {}
+    return _still_open({name: qa.parse_when(entry.get(f"resets_at_{short}")) for name, short in _RECORD_WINDOWS}, now)
+
+
+def reading_bound(transcript, bound: float) -> Optional[bool]:
+    """Whether what a session shows now can be tied to a request that started at or after `bound`: the
+    last served reply in its transcript names the newest request the transcript records as started, and
+    that one started then. False when the newest is unanswered or an older one answered last. None when
+    the transcript records no request start, or cannot be read: nothing ties a reading to its request."""
+    try:
+        path = Path(str(transcript))
+        lines = _transcript_tail(path, path.stat().st_size, TRANSCRIPT_TAIL_BYTES)
+    except (OSError, ValueError, TypeError):
+        return None
+    starts, newest, answered = {}, None, None
+    for line in lines:
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(entry, dict) or entry.get("isSidechain"):
+            continue
+        if entry.get("type") == "api-request":
+            at = qa.parse_when(entry.get("timestamp"))
+            if at is not None and isinstance(entry.get("id"), str):
+                starts[entry["id"]], newest = at, entry["id"]
+        elif entry.get("type") == "assistant" and _served_turn(entry):
+            answered = entry.get("requestRef")
+    if newest is None:
+        return None
+    return answered == newest and starts[newest] >= bound
+
+
+def _left_out(workspace: Path, seen: dict, now_on: str, resets: dict, now: float) -> Optional[set]:
+    """Which windows of a reading are not known to be the folder's account's, each decided by its own
+    evidence and never by another window's. A window that account has on record must end at the same
+    time: one that does not makes the whole reading another account's (None). A window it has none on
+    record for is left out while it still ends when this session's did before the change: it may be
+    the account left's. Agreement in one window says nothing for another, and no percentage is looked at."""
+    known, before = _recorded_windows(workspace, now_on, now), _still_open(seen.get("before"), now)
+    out = set()
+    for name, reset in resets.items():
+        if name in known:
+            if abs(reset - known[name]) > RESET_SLACK_S:
+                return None
+        elif name in before and abs(reset - before[name]) <= RESET_SLACK_S:
+            out.add(name)
+    return out
+
+
+def _contradicted(workspace: Path, seen: dict, now_on: str, resets: dict, now: float) -> bool:
+    """Whether nothing of a reading can be filed under the folder's account (_left_out): a window ends
+    at another time than that account's own, or every window it shows is left out. Only ever blocks."""
+    out = _left_out(workspace, seen, now_on, resets, now)
+    return out is None or (bool(resets) and out == set(resets))
+
+
 def observe_session_use(workspace: Path, status, env=None, now: Optional[float] = None) -> None:
     """Called with each status line input of the session `env` describes, whose folder holds no stored
-    sign-in file. While it is on its folder's account the usage windows' resets it reports are kept as
-    that account's. Each switch of the folder's sign-in (observe_switch) starts over from them (from
-    the first reading after it when none is kept): only a reading whose still-open window resets
-    differ proves the session is on the folder's account. Finished requests alone (the request total
-    grew twice) only make it LIKELY. A switch back to the account the session is on proves nothing of
-    the move it undoes: a reading of other windows than its own then puts the session on the account
-    the folder was signed in to between (`back_from`). A move proved by matching the record keeps the
-    matching windows (`proved`): a reading of others is the account left's. Such a match never counts
-    while the reading also shows the windows this session reported before the switch. Never raises."""
+    sign-in file. Such a session is on whatever account its folder is signed in to. After that sign-in
+    changes under it (observe_switch) nothing it reports counts until it is confirmed there: the folder
+    has read the same for MOVE_SETTLE_S, its transcript ties what it shows to a request that started
+    after that (reading_bound), and the reading is not contradicted (_contradicted).
+    Finished requests alone confirm nothing, and neither does any window a reading shows. A transcript
+    that records no request starts leaves the session unconfirmed. Every change starts over. Never raises."""
     try:
         known, seat = session_seat(env)
-        record = _launch_record(workspace, seat) if known else {}
+        if not known:
+            folder = (os.environ if env is None else env).get("CLAUDE_CONFIG_DIR")
+            observe_switch(workspace, folder, None, now)  # so a change is on record for readers with no seat
+            return
+        record = _launch_record(workspace, seat)
         launched, folder = _record_account(record), _record_folder(record, seat)
-        if not launched or not folder or stored_signin(folder):
+        if not launched or not folder:
+            # No launch to judge by: the change is still put on record, for the check made without one.
+            observe_switch(workspace, (os.environ if env is None else env).get("CLAUDE_CONFIG_DIR"), None, now)
+            return
+        if stored_signin(folder):
             return
         now = time.time() if now is None else now
         switch = observe_session_switch(workspace, seat, now)
         if not switch:
             return
         spent, resets = requests_from_statusline(status), resets_from_statusline(status)
-        seen = _seen_use(workspace, seat, record)
+        seen, history = _seen_use(workspace, seat, record), _history_seen(workspace)
+        adopting = _adoptable(record, seen, switch, history)
+        if adopting:
+            seen = {**seen, "adopted": {"history_epoch": history["id"], "switch_lineage": _lineage(switch),
+                                        "switch_epoch": _epoch(switch), "at": now}}
+        since = _changed_under(_adopted(record, seen), launched, switch["account"], switch, history)
         new, kept = dict(seen), seen.get("requests_ms")
-        if (seen.get("gen"), seen.get("to")) != (switch["gen"], switch["account"]):
-            # The account being left: still the one an unproved switch was leaving, else its own readings.
-            unproved = bool(seen) and seen["on"] != seen.get("to")
-            was = _still_open(seen.get("left") if unproved else seen.get("own"), now)
-            new, kept = {"launched_at": record.get("at"), "on": seen.get("on") or launched, "gen": switch["gen"],
-                         "to": switch["account"], "requests_ms": spent, "grown": 0, "left": was,
-                         "own": seen.get("own") or {}}, spent
-            if new["on"] == new["to"]:
-                # Back on its own account, no account is left; the move this undoes may still have happened.
-                new.update(left={}, own=was)
-                if unproved and isinstance(seen.get("to"), str) and seen["to"]:
-                    new["back_from"] = seen["to"]
-                if isinstance(seen.get("moved_at"), (int, float)):
-                    new["moved_at"] = seen["moved_at"]
-        left = _still_open(new.get("left"), now)
-        if new["on"] == new["to"]:
-            if new.get("back_from") and _other_windows(_still_open(new.get("own"), now), resets):
-                # Not its own windows: it took the sign-in the folder has since left, and is still on it.
-                new.update(on=new.pop("back_from"), moved_at=now, left=resets, own=resets)
-            elif resets and _other_windows(left, resets) is not False \
-                    and not _other_windows(_still_open(new.get("proved"), now), resets):
-                new["own"] = resets
+        if since is None:
+            new = {"launched_at": record.get("at"), "filed": resets or seen.get("filed") or {}}
         else:
+            stale = _number(seen.get("confirmed")) is not None and _confirmed_for(seen, switch, switch["account"]) is None
+            if not _of_this_change(seen, switch, switch["account"]) or stale:
+                # What it showed while on an account is that account's; a change that was never confirmed keeps it.
+                before = seen.get("filed") if "gen" not in seen or seen.get("confirmed") is not None else seen.get("before")
+                if switch.get("from") in (None, switch["account"]) and "gen" in seen:
+                    before = {}  # a history written anew: what it showed may be this same account's
+                if adopting and launched != switch["account"]:
+                    before = _recorded_windows(workspace, launched, now)  # what its launch account's entry shows
+                new, kept = {"launched_at": record.get("at"), "gen": switch["gen"], "to": switch["account"],
+                             "epoch": switch.get("epoch"), "requests_ms": spent, "grown": 0,
+                             "before": _still_open(before, now)}, None
+            grew = spent is not None and kept is not None and spent > kept
             if spent is not None and spent != kept:
                 # A smaller total is a new conversation's: counted from there, never as a request.
-                new.update(requests_ms=spent, grown=int(new.get("grown") or 0) + (kept is not None and spent > kept))
-            if not left:
-                new.update(left=resets, assumed=True)
-            elif _other_windows(left, resets):
-                new.update(on=new["to"], moved_at=now, left=left, own=resets)
-            # Windows the session itself showed before the switch are the account left's: they prove nothing.
-            late = now - float(switch.get("since") or 0) <= MOVE_SETTLE_S
-            unsure = _other_windows(left, resets) is False and (late or not new.get("assumed")) \
-                or _other_windows(_recorded_windows(workspace, new["on"], now), resets) is False
-            if new["on"] != new["to"] and int(new.get("grown") or 0) >= 2 and "seven_day" in resets and not unsure \
-                    and _other_windows(_recorded_windows(workspace, new["to"], now), resets) is False:
-                # LIKELY, and showing the week the folder's account is recorded with: it is on it.
-                kept = {k: v for k, v in left.items() if k not in resets}
-                new.update(on=new["to"], moved_at=now, left=kept, own=resets, proved=resets)
-        if new != seen:
+                new.update(requests_ms=spent, grown=int(new.get("grown") or 0) + grew)
+            clear = not _contradicted(workspace, new, switch["account"], resets, now)
+            out = (_left_out(workspace, new, switch["account"], resets, now) or set()) if clear else set()
+            resets = {k: v for k, v in resets.items() if k not in out}
+            if _number(new.get("confirmed")) is not None:
+                if clear and resets:
+                    new["filed"] = resets
+            elif now - since >= MOVE_SETTLE_S and clear and reading_bound(_transcript(status), since + MOVE_SETTLE_S):
+                new.update(confirmed=now, filed=resets)
+        if "adopted" in seen:
+            new["adopted"] = seen["adopted"]
+        if new != seen or adopting:
             write_status(_seat_file(SIGNIN_USE_FILE, seat), new, workspace=Path(workspace))
     except (OSError, ValueError, TypeError):
         pass
 
 
-def _recorded_windows(workspace: Path, account: str, now: float) -> dict:
-    """{window: resets_at} the quota record keeps for `account`'s own entry, only those still open;
-    {} without its 7-day one: two accounts' 5-hour windows can end together, so it alone names neither."""
-    try:
-        data = json.loads(status_read_path("quota-state.json", Path(workspace)).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
-    held = data.get("accounts") if isinstance(data, dict) else None
-    entry = held.get(account) if isinstance(held, dict) else None
-    if not isinstance(entry, dict):
-        return {}
-    kept = {name: qa.parse_when(entry.get(f"resets_at_{short}")) for name, short in _RECORD_WINDOWS}
-    kept = _still_open(kept, now)
-    return kept if "seven_day" in kept else {}
+def _transcript(status):
+    return status.get("transcript_path") if isinstance(status, dict) else None
 
 
-_RECORD_WINDOWS = (("five_hour", "5h"), ("seven_day", "7d"))
+def _confirmed_use(workspace: Path, seat: Optional[str]) -> tuple:
+    """(kept state, folder's account, when its sign-in last changed) for a session confirmed on the
+    account its folder changed to under it; ({}, None, None) for any other, and unread."""
+    record = _launch_record(workspace, seat)
+    launched, folder = _record_account(record), _record_folder(record, seat)
+    now_on = account_fingerprint(folder) if launched and folder and not record.get("unread") else None
+    if not now_on or stored_signin(folder):
+        return {}, None, None
+    switch = _switch_seen(workspace, folder) or {}
+    seen = _seen_use(workspace, seat, record)
+    if _confirmed_for(seen, switch, now_on) is None:
+        return {}, None, None
+    return seen, now_on, _changed_under(_adopted(record, seen), launched, now_on, switch, _history_seen(workspace))
 
 
 def moved_at(workspace: Path, seat: Optional[str] = None) -> Optional[float]:
-    """When a reading proved the core (or worker `seat`) moved to the account its folder is signed in
-    to, during this launch; None when it never moved in place, is not there now, or unread."""
-    seen = _seen_use(workspace, seat, _launch_record(workspace, seat))
-    at = seen.get("moved_at")
-    proved = seen.get("on") == seen.get("to") and isinstance(at, (int, float)) and not isinstance(at, bool)
-    return float(at) if proved else None
+    """When the core (or worker `seat`) was confirmed on the account its folder's sign-in changed to
+    under it, during this launch; None when nothing changed under it, it is not confirmed, or unread."""
+    return _number(_confirmed_use(workspace, seat)[0].get("confirmed"))
 
 
 def session_moved_at(workspace: Path, env=None) -> Optional[float]:
@@ -1700,56 +2011,120 @@ def session_moved_at(workspace: Path, env=None) -> Optional[float]:
     return moved_at(workspace, seat) if known else None
 
 
-def _just_moved(workspace: Path, env, now: float) -> dict:
-    """What is kept for the session `env` describes when its move was proved within MOVE_SETTLE_S, else {}."""
-    known, seat = session_seat(env)
-    seen = _seen_use(workspace, seat, _launch_record(workspace, seat)) if known else {}
-    at = seen.get("moved_at")
-    settled = seen.get("on") != seen.get("to") or not isinstance(at, (int, float)) or not 0 <= now - at <= MOVE_SETTLE_S
-    return {} if settled else seen
+def _untracked_since(workspace: Path, env) -> tuple:
+    """(folder's account, when its sign-in last changed) for a session that is neither the core nor a
+    pool worker; the time is None when no change of that folder is on record, infinity when unread."""
+    folder = (os.environ if env is None else env).get("CLAUDE_CONFIG_DIR")
+    switch = _switch_seen(workspace, folder) or {}
+    now_on = _folder_account(folder) if folder else None
+    if switch.get("unread") or (switch and switch.get("account") != now_on):
+        return now_on, float("inf")
+    return now_on, (float(switch.get("since") or 0) if int(switch.get("gen") or 0) >= 1 else None)
 
 
-def just_moved(workspace: Path, env=None, now: Optional[float] = None) -> bool:
-    """Whether the session `env` describes was proved on its folder's new account within MOVE_SETTLE_S:
-    a failure it reports now may answer a request sent on the account it left. Never raises."""
+def _judged(workspace: Path, known: bool, seat: Optional[str], env) -> tuple:
+    """(folder's account, when its sign-in last changed for this session, what the session kept) for the
+    checks below; the time is None when nothing changed. A session with a launch on record is judged
+    by it; one with no seat, or with a seat and no launch on record, by its folder's recorded changes.
+    Raises Unread when a launch record, or the sign-in of a folder, is there and cannot be read."""
+    record = _launch_record(workspace, seat) if known else {}
+    if record.get("unread"):
+        raise Unread("launch record")
+    launched, folder = _record_account(record), _record_folder(record, seat)
+    if not known or not launched or not folder:
+        return (*_untracked_since(workspace, env), {})
+    now_on = _folder_account(folder)
+    if not now_on or stored_signin(folder):
+        return now_on, None, {}
+    seen = _seen_use(workspace, seat, record)
+    since = _changed_under(_adopted(record, seen), launched, now_on, _switch_seen(workspace, folder),
+                           _history_seen(workspace))
+    return now_on, since, seen
+
+
+def limit_attributable(workspace: Path, seat: Optional[str] = None) -> bool:
+    """Whether a usage limit the core (or worker `seat`) shows can be counted against one account:
+    only when its folder's sign-in has not changed under it since it was launched. After a change it
+    cannot, until the session is launched again: a failure names no request, so it may be the account
+    left's. The session is held and its owner told; no account is marked limited or moved away from.
+    What cannot be read is not attributable."""
     try:
-        return bool(_just_moved(workspace, env, time.time() if now is None else now))
+        return _judged(workspace, True, seat, None)[1] is None
     except (OSError, ValueError, TypeError):
         return False
 
 
-def reading_of_account_left(workspace: Path, status, env=None, now: Optional[float] = None) -> bool:
-    """Whether `status` still shows the usage windows of the account the session `env` describes
-    moved off within MOVE_SETTLE_S: the late answer to a request sent before the move. Never raises."""
+HOLD = ("hold",)
+
+
+def filing_decision(workspace: Path, status=None, env=None, now: Optional[float] = None) -> tuple:
+    """The one decision on what a session reports, made once and compared again at the write:
+    HOLD (file nothing), or ("file", the account it is bound to (its launch account under a stored
+    sign-in, else its folder's; None only when no account is known), what it was made against, the
+    windows to leave out). With `status` it decides a
+    reading (reading_bound, _left_out); without, a usage limit (hold once anything changed). "Reject"
+    and "leave nothing out" are never the same answer, and what cannot be read is HOLD. What it was
+    made against is the launch, the folder's account, its entry in the switch record (generation, id,
+    lineage), the record's history and the session's own confirmation: any of them changing between
+    the decision and the write makes the two decisions differ."""
     try:
         now = time.time() if now is None else now
-        moved, resets = _just_moved(workspace, env, now), resets_from_statusline(status)
-        if _other_windows(_still_open(moved.get("left"), now), resets) is False:
-            return True
-        # A move proved by matching windows may know none of the account left: other windows are its.
-        return _other_windows(_still_open(moved.get("proved"), now), resets) is True
+        known, seat = session_seat(env)
+        now_on, since, seen = _judged(workspace, known, seat, env)
+        record = _launch_record(workspace, seat) if known else {}
+        folder = _record_folder(record, seat) if known and _record_account(record) else None
+        folder = folder or (os.environ if env is None else env).get("CLAUDE_CONFIG_DIR")
+        entry = _switch_seen(workspace, folder) or {}
+        against = (record.get("at"), _record_account(record), now_on, entry.get("gen"), _epoch(entry),
+                   _lineage(entry), (_history_seen(workspace) or {}).get("id"), seen.get("epoch"),
+                   seen.get("confirmed"), _adoption(seen).get("at"))
+        if since is None:  # a stored sign-in keeps the session on its launch account
+            held = bool(folder) and bool(_record_account(record)) and stored_signin(folder)
+            return ("file", _record_account(record) if held else now_on, against, ())
+        if status is None or not now_on:
+            return HOLD
+        if reading_bound(_transcript(status), since + MOVE_SETTLE_S) is not True:
+            return HOLD
+        resets = resets_from_statusline(status)
+        out = _left_out(workspace, seen, now_on, resets, now)
+        if out is None or (resets and out == set(resets)):
+            return HOLD
+        return ("file", now_on, against, tuple(sorted(out)))
     except (OSError, ValueError, TypeError):
-        return False
+        return HOLD
 
 
 def account_in_use(workspace: Path, seat: Optional[str] = None) -> Optional[str]:
     """The account the running core (or worker `seat`) makes its requests on: the one it was launched
-    with (running_account) until a reading proved it moved to its folder's. Digests only."""
+    with while its folder holds a stored sign-in file, else the one its folder is signed in to. None
+    when its launch record or its folder's sign-in cannot be read. Digests only."""
     launched = running_account(workspace, seat)
-    return _signin_use(workspace, seat)[0] or launched
+    try:
+        was, now_on, how = _signin_use(workspace, seat)
+    except Unread:
+        return None
+    return (was if how == HELD else now_on) or launched
 
 
 def limit_account(workspace: Path, seat: Optional[str] = None) -> Optional[str]:
     """The account a usage limit the core (or worker `seat`) shows now counts against: its folder's
-    once the session is on it or LIKELY there, else the one it still makes its requests on. Digests only."""
-    on, now_on, how = _signin_use(workspace, seat)
-    return now_on if now_on and how in (None, LIKELY) else on
+    once the session is confirmed or LIKELY there, or was launched on it; else the one it was on. None
+    when its launch record or its folder's sign-in cannot be read. Digests only."""
+    try:
+        on, now_on, how = _signin_use(workspace, seat)
+    except Unread:
+        return None
+    return now_on if now_on and (how in (None, LIKELY) or now_on == on or now_on == running_account(workspace, seat)) else on
 
 
-def between_accounts(workspace: Path, seat: Optional[str] = None) -> bool:
-    """Whether the core (or worker `seat`) is PENDING or LIKELY: no reading has yet proved which account
-    its requests are on, so neither account's numbers are its own for certain."""
-    return _signin_use(workspace, seat)[2] in (PENDING, LIKELY)
+def between_accounts(workspace: Path, seat: Optional[str] = None) -> Optional[bool]:
+    """Whether the core (or worker `seat`) is PENDING or LIKELY: its folder's sign-in changed under it
+    and the session is not confirmed there yet, so no account's numbers are its own for certain.
+    None when that cannot be read: neither yes nor no."""
+    try:
+        return _signin_use(workspace, seat)[2] in (PENDING, LIKELY)
+    except Unread:
+        return None
 
 
 def windows_apart(one, other, now: float) -> bool:
@@ -1759,9 +2134,9 @@ def windows_apart(one, other, now: float) -> bool:
 
 
 def session_account_change(workspace: Path, env=None) -> Optional[tuple]:
-    """(on, now_on, HELD|PENDING|LIKELY) when the session `env` describes (session_seat) makes its
-    requests on one account and its folder is signed in to another; None once a reading proved it
-    moved there, and for anything unread. Digests only."""
+    """(was on, now_on, HELD|PENDING|LIKELY) when the session `env` describes (session_seat) is held on
+    another account than its folder's, or is not yet confirmed on the one its folder changed to; None
+    once it is, and for anything unread. Digests only."""
     known, seat = session_seat(env)
     if not known:
         return None

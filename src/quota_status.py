@@ -9,7 +9,7 @@ and a proxy record to its `acct_` label). With `worker`, a pool worker on the co
 gets the core's block; one on its own folder the record of the account its current run was launched
 on (`core_limit_hold.seat_launch`): the top level when it is that login's, else its entry under
 `accounts`; an unknown account has no block. While the core is between two accounts (its folder
-signed in to another one and no reading has proved which its requests are on) there is no block.
+sign-in changed under it and the session is not confirmed there yet) there is no block.
 The block carries only the 5-hour and 7-day used percentages and reset times, the limit state, when a limit resumes, and when the
 record was last checked; with `scoped`, also each fresh model-scoped weekly lane of the usage report (`scoped_lanes`). Never the account digest, the `accounts` map, headers, the rejection
 ledger, the model or anything else in the record.
@@ -189,7 +189,7 @@ def read(workspace: Path, runtime: Optional[str] = None, now: Optional[float] = 
         return None
     between, since = _core_move(workspace)
     raw = _quota_record(workspace)
-    if raw is None or between:  # between accounts neither one's numbers are the core's: not known yet
+    if raw is None or between is not False:  # between accounts, or unread: no account's numbers are the core's
         return None
     # record_for_account applies trusted_record to a status line record; a proxy record needs its label.
     return project(qa.record_for_account(raw, _core_account(workspace), workspace), now, scoped, since)
@@ -208,7 +208,7 @@ def unknown(workspace: Path, runtime: Optional[str] = None, worker: Optional[str
             return None
         import core_recovery_state
         runtime = core_recovery_state.recorded_runtime(Path(workspace))
-    if runtime == "codex" or not _core_move(workspace)[0]:
+    if runtime == "codex" or _core_move(workspace)[0] is not True:
         return None
     if worker is not None and worker_account(workspace, worker, own_folder) != before:
         return None
@@ -309,12 +309,12 @@ def worker_account(workspace: Path, worker: str,
 
 
 def _core_move(workspace: Path) -> tuple:
-    """(is between accounts, when it moved in place to its folder's) for the core; (False, None) unread."""
+    """(is between accounts, when it was confirmed on its folder's new one) for the core; (None, None) unread."""
     try:
         import core_limit_hold
         return core_limit_hold.between_accounts(Path(workspace)), core_limit_hold.moved_at(Path(workspace))
-    except Exception:  # noqa: BLE001 -- unread is served as before
-        return False, None
+    except Exception:  # noqa: BLE001 -- unread: neither a block nor a reason
+        return None, None
 
 
 def _core_account(workspace: Path) -> Optional[str]:
