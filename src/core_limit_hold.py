@@ -1284,7 +1284,7 @@ def observe_switch(workspace: Path, folder, launched: Optional[str] = None,
                 seen = {"account": account, "gen": int(seen.get("gen") or 0) + 1, "since": now,
                         "from": seen.get("account"), "from_seen": seen.get("seen") or seen.get("since")}
             elif now - float(seen.get("seen") or seen.get("since") or 0) >= SIGHTING_EVERY_S:
-                seen = {**seen, "seen": now}  # when this account was last read here, kept coarsely
+                _stamp_sighting(workspace, data, fk, now)
             if data.get(fk) != seen:
                 data[fk] = seen
                 write_status(SWITCH_FILE, data, workspace=Path(workspace))
@@ -1292,6 +1292,15 @@ def observe_switch(workspace: Path, folder, launched: Optional[str] = None,
     except (OSError, ValueError, TypeError):
         return None
     return {**seen, **base, "key": f"{fk}:{seen['gen']}"}
+
+
+def _stamp_sighting(workspace: Path, data: dict, fk: str, now: float) -> None:
+    """Keep, coarsely, when the folder's unchanged sign-in was last read (`seen`), in the stored record
+    only. Called under the switch record's lock; a stamp that cannot be written changes nothing."""
+    try:
+        write_status(SWITCH_FILE, {**data, fk: {**data[fk], "seen": now}}, workspace=Path(workspace))
+    except (OSError, ValueError):
+        pass
 
 
 def last_signin_change(workspace: Path, folder) -> Optional[dict]:

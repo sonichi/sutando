@@ -304,6 +304,15 @@ class TheRule(Sessions):
         self.assertEqual(clh.limit_account(self.ws), self.new)
         self.assertTrue(self.line(CORE, "new", T0 + 41))
 
+    def test_a_sighting_that_cannot_be_stamped_costs_nothing(self):
+        self.launch(CORE)
+        first = clh.observe_session_switch(self.ws, None, T0)
+        with mock.patch.object(clh, "write_status", side_effect=OSError):
+            self.assertEqual(clh.observe_session_switch(self.ws, None, T0 + 60), first)
+        self.assertEqual(clh.observe_session_switch(self.ws, None, T0 + 120), first, "the stamp is not returned")
+        kept = json.loads((self.ws / "state" / clh.SWITCH_FILE).read_text())[clh._folder_key(self.folder)]
+        self.assertEqual(kept["seen"], T0 + 120)
+
     def test_a_change_no_one_has_recorded_yet_files_nothing(self):
         self.launch(CORE)
         self.assertTrue(self.line(CORE, "old", T0 - 60))
