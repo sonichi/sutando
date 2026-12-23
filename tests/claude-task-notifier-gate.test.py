@@ -44,15 +44,7 @@ class EventDispatchTests(FakeTmuxHarness):
         # of content; the shared module's READY walk rejects whitespace-only.
         self.write_task("task-c.txt")
         (self.results_dir / "task-c.txt").write_text("")
-        import threading
-        def _finish():
-            for _ in range(50):
-                if "ENTER" in self.sendkeys_log_text():
-                    self.write_result("task-c.txt")
-                    return
-                time.sleep(0.1)
-        t = threading.Thread(target=_finish)
-        t.start()
+        t = self.finish_on("task-c.txt", lambda log: "ENTER" in log)
         result = self.run_event("task-c.txt")
         t.join(timeout=5)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -61,15 +53,7 @@ class EventDispatchTests(FakeTmuxHarness):
 
     def test_pending_task_is_typed_and_submitted(self):
         self.write_task("task-b.txt")
-        import threading
-        def _finish():
-            for _ in range(50):
-                if "ENTER" in self.sendkeys_log_text():
-                    self.write_result("task-b.txt")
-                    return
-                time.sleep(0.1)
-        t = threading.Thread(target=_finish)
-        t.start()
+        t = self.finish_on("task-b.txt", lambda log: "ENTER" in log)
         result = self.run_event("task-b.txt")
         t.join(timeout=5)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -85,15 +69,7 @@ class EventDispatchTests(FakeTmuxHarness):
         self.write_task("task-stale.txt")
         self.write_status("running", ts=time.time() - 200)
         self.pane_file.write_text(IDLE_FOOTER + "\n")
-        import threading
-        def _finish():
-            for _ in range(50):
-                if "ENTER" in self.sendkeys_log_text():
-                    self.write_result("task-stale.txt")
-                    return
-                time.sleep(0.1)
-        t = threading.Thread(target=_finish)
-        t.start()
+        t = self.finish_on("task-stale.txt", lambda log: "ENTER" in log)
         result = self.run_event("task-stale.txt")
         t.join(timeout=5)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -105,15 +81,7 @@ class EventDispatchTests(FakeTmuxHarness):
         self.write_task("task-fresh.txt")
         self.write_status("running", ts=time.time())
         self.pane_file.write_text(IDLE_FOOTER + "\n")
-        import threading
-        def _finish():
-            for _ in range(50):
-                if "ENTER" in self.sendkeys_log_text():
-                    self.write_result("task-fresh.txt")
-                    return
-                time.sleep(0.1)
-        t = threading.Thread(target=_finish)
-        t.start()
+        t = self.finish_on("task-fresh.txt", lambda log: "ENTER" in log)
         result = self.run_event("task-fresh.txt")
         t.join(timeout=5)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -149,7 +117,7 @@ class EventDispatchTests(FakeTmuxHarness):
         self.write_task("task-gate.txt")
         self.write_status("running", ts=time.time() - 200)
         self.pane_file.write_text(TRUST_GATE_PANE + "\n")
-        result = self.run_event("task-gate.txt", timeout=8)
+        result = self.run_event("task-gate.txt")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.sendkeys_log_text(), "",
                           "a folder-trust gate must never be typed over")
@@ -160,7 +128,7 @@ class EventDispatchTests(FakeTmuxHarness):
         self.write_task("task-gate2.txt")
         self.write_status("idle")
         self.pane_file.write_text(TRUST_GATE_PANE + "\n")
-        result = self.run_event("task-gate2.txt", timeout=8)
+        result = self.run_event("task-gate2.txt")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.sendkeys_log_text(), "",
                           "a folder-trust gate must never be typed over, even under a fresh idle status")
@@ -172,15 +140,7 @@ class EventDispatchTests(FakeTmuxHarness):
         self.write_task("task-i.txt")
         self.swallow_flag.write_text("1")
 
-        import threading
-        def _finish():
-            for _ in range(50):
-                if "ENTER" in self.sendkeys_log_text():
-                    self.write_result("task-i.txt")
-                    return
-                time.sleep(0.1)
-        t = threading.Thread(target=_finish)
-        t.start()
+        t = self.finish_on("task-i.txt", lambda log: "ENTER" in log)
         result = self.run_event("task-i.txt")
         t.join(timeout=5)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -197,15 +157,7 @@ class EventDispatchTests(FakeTmuxHarness):
         self.swallow_flag.write_text("1")
         self.concurrent_draft_flag.write_text("1")
 
-        import threading
-        def _finish():
-            for _ in range(50):
-                if "ENTER" in self.sendkeys_log_text():
-                    self.write_result("task-k.txt")
-                    return
-                time.sleep(0.1)
-        t = threading.Thread(target=_finish)
-        t.start()
+        t = self.finish_on("task-k.txt", lambda log: "ENTER" in log)
         result = self.run_event("task-k.txt")
         t.join(timeout=5)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -224,7 +176,7 @@ class EventDispatchTests(FakeTmuxHarness):
         # even though the pane is otherwise idle-ready (no gate signature).
         self.pane_file.write_text(DRAFT_FOOTER + "\n")
         self.write_task("task-m.txt")
-        result = self.run_event("task-m.txt", timeout=8)
+        result = self.run_event("task-m.txt")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn("TYPE", self.sendkeys_log_text(),
                           "an unsent owner draft in the composer must never be typed over")
@@ -235,7 +187,7 @@ class EventDispatchTests(FakeTmuxHarness):
         # Parked on an API error: the one state a running turn is not. Hold.
         self.write_task("task-abn.txt")
         self.pane_file.write_text("API Error: 529 Overloaded\n" + IDLE_FOOTER + "\n")
-        result = self.run_event("task-abn.txt", timeout=8)
+        result = self.run_event("task-abn.txt")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.sendkeys_log_text(), "",
                          "an abnormal pane must not be typed into")
@@ -245,7 +197,7 @@ class EventDispatchTests(FakeTmuxHarness):
         # The retry family, under the CLI's own result prefix: nothing is being served.
         self.write_task("task-retry.txt")
         self.pane_file.write_text("  ⎿  Connection error. Retrying in 2 seconds…\n" + IDLE_FOOTER + "\n")
-        result = self.run_event("task-retry.txt", timeout=8)
+        result = self.run_event("task-retry.txt")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.sendkeys_log_text(), "",
                          "a retrying pane must not be typed into")
@@ -254,15 +206,7 @@ class EventDispatchTests(FakeTmuxHarness):
         # The banner families are line-anchored; a transcript discussing errors is not one.
         self.write_task("task-prose.txt")
         self.pane_file.write_text("⏺ I once saw a Connection error. Retrying was the fix.\n" + IDLE_FOOTER + "\n")
-        import threading
-        def _finish():
-            for _ in range(50):
-                if "ENTER" in self.sendkeys_log_text():
-                    self.write_result("task-prose.txt")
-                    return
-                time.sleep(0.1)
-        t = threading.Thread(target=_finish)
-        t.start()
+        t = self.finish_on("task-prose.txt", lambda log: "ENTER" in log)
         result = self.run_event("task-prose.txt")
         t.join(timeout=5)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -272,7 +216,7 @@ class EventDispatchTests(FakeTmuxHarness):
         # `⎿` is also the ordinary tool-result prefix; a whole-line grammar tells the banner from it.
         self.write_task("task-prose2.txt")
         self.pane_file.write_text("  ⎿  Connection error. Retrying was the fix.\n" + IDLE_FOOTER + "\n")
-        t = self._finish_on("task-prose2.txt", lambda log: "ENTER" in log)
+        t = self.finish_on("task-prose2.txt", lambda log: "ENTER" in log)
         result = self.run_event("task-prose2.txt")
         t.join(timeout=5)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -283,7 +227,7 @@ class EventDispatchTests(FakeTmuxHarness):
                            ("task-p5.txt", "  ⎿  Connection error. The fix was retrying")):
             self.write_task(name)
             self.pane_file.write_text(line + "\n" + IDLE_FOOTER + "\n")
-            t = self._finish_on(name, lambda log, n=name: f"TYPE Sutando task ready: {n}" in log and "ENTER" in log)
+            t = self.finish_on(name, lambda log, n=name: f"TYPE Sutando task ready: {n}" in log and "ENTER" in log)
             result = self.run_event(name)
             t.join(timeout=5)
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -292,37 +236,18 @@ class EventDispatchTests(FakeTmuxHarness):
     def test_a_wrapped_sentence_starting_with_a_retry_word_does_not_hold(self):
         self.write_task("task-prose3.txt")
         self.pane_file.write_text("⏺ I verified the docs that say\n  Connection error handling is covered by tests.\n" + IDLE_FOOTER + "\n")
-        t = self._finish_on("task-prose3.txt", lambda log: "ENTER" in log)
+        t = self.finish_on("task-prose3.txt", lambda log: "ENTER" in log)
         result = self.run_event("task-prose3.txt")
         t.join(timeout=5)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("TYPE Sutando task ready: task-prose3.txt", self.sendkeys_log_text())
-
-    def _finish_on(self, name, predicate):
-        import threading
-        def _run():
-            for _ in range(100):
-                if predicate(self.sendkeys_log_text()):
-                    self.write_result(name)
-                    return
-                time.sleep(0.1)
-        t = threading.Thread(target=_run); t.start()
-        return t
 
     def test_the_queued_messages_composer_is_not_a_draft(self):
         # A line already queued behind the turn leaves this hint in the composer;
         # the next task must still go in, on top of the queue.
         self.write_task("task-q.txt")
         self.pane_file.write_text("❯ Press up to edit queued messages\n" + BUSY_STATUS + "\n")
-        import threading
-        def _finish():
-            for _ in range(50):
-                if "ENTER" in self.sendkeys_log_text():
-                    self.write_result("task-q.txt")
-                    return
-                time.sleep(0.1)
-        t = threading.Thread(target=_finish)
-        t.start()
+        t = self.finish_on("task-q.txt", lambda log: "ENTER" in log)
         result = self.run_event("task-q.txt")
         t.join(timeout=5)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -334,16 +259,8 @@ class EventDispatchTests(FakeTmuxHarness):
         self.write_task("task-h2.txt")
         self.swallow_enter_flag.write_text("1")
         self.busy_after_enter_flag.write_text("1")
-        import threading
-        def _finish():
-            for _ in range(80):
-                if self.sendkeys_log_text().count("ENTER") >= 2:
-                    self.write_result("task-h2.txt")
-                    return
-                time.sleep(0.1)
-        t = threading.Thread(target=_finish)
-        t.start()
-        result = self.run_event("task-h2.txt", timeout=15)
+        t = self.finish_on("task-h2.txt", lambda log: log.count("ENTER") >= 2)
+        result = self.run_event("task-h2.txt")
         t.join(timeout=5)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertGreaterEqual(self.sendkeys_log_text().count("ENTER"), 2,
@@ -354,15 +271,7 @@ class EventDispatchTests(FakeTmuxHarness):
         # the pane alone shows whether a task can be typed.
         self.status_file.unlink()
         self.write_task("task-g.txt")
-        import threading
-        def _finish():
-            for _ in range(50):
-                if "ENTER" in self.sendkeys_log_text():
-                    self.write_result("task-g.txt")
-                    return
-                time.sleep(0.1)
-        t = threading.Thread(target=_finish)
-        t.start()
+        t = self.finish_on("task-g.txt", lambda log: "ENTER" in log)
         result = self.run_event("task-g.txt")
         t.join(timeout=5)
         self.assertEqual(result.returncode, 0, result.stderr)
