@@ -106,6 +106,21 @@ class TestSelection(Base):
         self.record(THREE)
         self.assertEqual(self.instance("!opaqueid"), "s-space")
 
+    def test_the_one_lane_that_serves_a_room_naming_no_domain(self):
+        def serving(rows):
+            self.record(rows)
+            return [i for i in ("", "s-space", "dev-s-space", "old_name") if C.serves_bare_room(i, "!opaqueid", self.ws)]
+        only = [row("dev.s.space", "dev-s-space", DEV_S_SPACE)]
+        worker = row("s.space", "s-space", S_SPACE, worker="a" * 32)
+        self.assertEqual(serving(THREE), ["s-space"])
+        self.assertEqual(serving(only), ["dev-s-space"], "the only connection, primary or not")
+        self.assertEqual(serving(only + [worker]), ["dev-s-space"], "a pool worker's own row is not the core's")
+        self.assertEqual(serving([dict(only[0], launch_keys=["AG2_REMOTE_TOKEN_OLD_NAME"])]), ["dev-s-space", "old_name"])
+        self.assertEqual(serving([dict(r, primary=False) for r in THREE]), [""], "no primary: the unsuffixed bridge")
+        self.assertEqual(serving([]), [""])
+        C.record_path(self.ws).write_text("{not json")
+        self.assertEqual([i for i in ("", "s-space") if C.serves_bare_room(i, "!opaqueid", self.ws)], [""])
+
     def test_a_domainless_room_is_the_primary_whatever_a_lane_once_handled(self):
         self.record(THREE)
         state = C.record_path(self.ws).parent

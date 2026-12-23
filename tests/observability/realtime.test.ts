@@ -58,7 +58,7 @@ describe('mapRealtime — voice', () => {
 			{ kind: 'voice.session', sessionId: 's1', durationMs: 30_000, model: 'm', bucketStartMs: 1_700_000_000_000 },
 			CTX,
 		);
-		assert.equal(usage[0].usage_id, 'voice.seconds:s1:b1700000000');
+		assert.equal(usage[0].usage_id, 'voice.seconds:s1:b1700000000000');
 	});
 
 	it('zero-length session → dropped', () => {

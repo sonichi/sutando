@@ -15,7 +15,9 @@ import io
 import json
 import os
 import re
+import select
 import shlex
+import subprocess
 import sys
 import tempfile
 import time
@@ -32,10 +34,13 @@ isolate_os_environ()
 PKG_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PKG_ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from ag2_sparrow import mcp_auth, mcp_name_shim as shim, mcp_stdio, task_io  # noqa: E402
+from ag2_sparrow import holder_lock, mcp_auth, mcp_name_shim as shim, mcp_stdio, task_io  # noqa: E402
 from ag2_sparrow.adapters.codex import codex_connector as cc  # noqa: E402
 
-from test_codex_connector import FakeRpc, gateway_mid_task, result, run_connector, write_task, write_text  # noqa: E402
+from test_codex_connector import (  # noqa: E402
+    FakeRpc, gateway_mid_task, metrics, result, run_connector, write_task, write_text,
+)
+from test_mcp_name_shim import FAKE_SERVER  # noqa: E402
 
 SECRET = "relay-secret-do-not-leak"
 AGENT = "@cx:s.space"
@@ -94,7 +99,7 @@ class World:
         with mock.patch.object(mcp_stdio, "stdio_entry", entry), mock.patch.object(cc.Connector, "run_turn", spy), \
                 mock.patch("ag2_sparrow.connect_bridge.credential_env", lambda tf, aid: ({"AG2_DEVICE_ENV": tf}, "")), \
                 contextlib.redirect_stderr(io.StringIO()) as err:
-            self.assertEqual(run_connector(self.work, once, flags), 0)
+            self.assertEqual(run_connector(self.work, once, flags), 0, err.getvalue())
         return err.getvalue()
 
     def state(self):
@@ -239,6 +244,67 @@ class RoomToolsTest(World, unittest.TestCase):
         self.assertEqual(cfg, self.expected_server(cfg))
         self.assertEqual(self.owner_thread(), "own-0001")
         self.assertEqual(len(self.runs), 2, "one exchange per thread opened on a server, none per turn on a live one")
+
+    @unittest.skipUnless(os.name == "posix", "requires stdio pipe readiness and a shell launcher")
+    def test_owner_dm_retries_on_a_fresh_mcp_launch_after_app_server_exit(self):
+        self.save_owner("own-0001")
+        tid = "task-chat-recovery"
+        write_task(self.work, tid, "List my rooms", **DM)
+        root = Path(self.tmp.name)
+        trace, calls = root / "attempts.jsonl", root / "proxy.jsonl"
+        app_server = Path(__file__).with_name("fixtures") / "codex_mcp_recovery_app_server.py"
+        codex = root / "codex fixture"
+        codex.write_text("#!/bin/sh\nexec " + shlex.join(
+            [sys.executable, str(app_server), str(trace), shim.LAUNCH_ENV]
+        ) + "\n", encoding="utf-8")
+        codex.chmod(0o700)
+        proxy = root / "proxy fixture.py"
+        proxy.write_text(FAKE_SERVER, encoding="utf-8")
+        app_servers = []
+
+        def clean_up_server(rpc):
+            rpc.p.kill()
+            rpc.p.wait(timeout=5)
+            rpc.p.stdin.close()
+            rpc.p.stdout.close()
+            rpc.err.close()
+
+        class TrackedRpc(cc.Rpc):
+            def __init__(rpc, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                app_servers.append(rpc.p)
+                self.addCleanup(clean_up_server, rpc)
+
+        with mock.patch.object(cc, "Rpc", TrackedRpc), mock.patch.object(
+            holder_lock, "_home", return_value=str(root),
+        ), mock.patch.object(holder_lock, "start_time", return_value="2026-12-15T00:00:00Z"):
+            err = self.serve(
+                1, "--server", "stdio", "--codex", str(codex),
+                proxy=shlex.join([sys.executable, str(proxy), json.dumps(["room.list"]), str(calls)]),
+            )
+
+        fixture_errors = (self.work / "state" / "app-server-stdio.stderr").read_text()
+        body = result(self.work, tid)
+        self.assertEqual(body.strip(), "MCP returned room.list", fixture_errors)
+        first, retry = [json.loads(line) for line in trace.read_text().splitlines()]
+        self.assertNotEqual(first[0], retry[0], "the replacement is a new app-server process")
+        self.assertEqual([p.pid for p in app_servers], [first[0], retry[0]])
+        for process in app_servers:
+            self.assertIsNotNone(process.returncode, f"connector did not reap app-server {process.pid}")
+        self.assertEqual((first[1], retry[1], self.owner_thread()), ("own-0001",) * 3)
+        self.assertNotEqual(first[2], retry[2], "a resumed thread needs a fresh MCP launch")
+        self.assertEqual([grant["launch"] for grant in self.grants], [first[2], retry[2]])
+        self.assertEqual(len(self.prompts), 2)
+        self.assertTrue(all("List my rooms" in prompt for prompt in self.prompts))
+        self.assertEqual(
+            [(call["method"], call["params"].get("name")) for call in map(json.loads, calls.read_text().splitlines())],
+            [("tools/list", None), ("tools/list", None), ("tools/call", "room.list")],
+        )
+        self.assertEqual([(m["task"], m["status"]) for m in metrics(self.work)], [(tid, "completed")])
+        self.assertEqual([p.name for p in (self.work / "results").iterdir()], [tid + ".txt"])
+        self.assertFalse((self.work / "state" / mcp_stdio.GRANT_NAME).exists())
+        self.assertFalse((self.work / "state" / cc.SHARED_THREAD).exists())
+        self.assert_no_secret(body, err, fixture_errors, trace.read_text(), calls.read_text())
 
     def test_a_resume_refused_with_the_tools_keeps_the_same_conversation_without_them(self):
         self.save_owner("nomcp-0001")      # the stub refuses this resume only when the config adds mcp_servers
@@ -520,6 +586,154 @@ class ShimTurnGrantTest(World, unittest.TestCase):
             for data in ("[]", '"x"', "7", "null"):
                 Path(path).write_text(data)
                 self.assertFalse(shim.Grant(path, "launch-a").allows("room.list"), data)
+
+    def test_a_grant_requires_a_finite_non_boolean_expiry(self):
+        path = Path(self.tmp.name, "grant.json")
+        for expires in (float("inf"), float("-inf"), float("nan"), True, False, None,
+                        "200", [], {}, 10 ** 400):
+            with self.subTest(expires=str(expires)[:30]):
+                path.write_text(json.dumps({"launch": "launch-a", "tools": ["room.list"], "expires": expires}))
+                self.assertFalse(shim.Grant(path, "launch-a").allows("room.list", now=0))
+
+    def test_a_finite_production_grant_keeps_its_launch_tool_and_expiry_rules(self):
+        state = self.tmp.name
+        path = Path(state, mcp_stdio.GRANT_NAME)
+        for ttl in (60, 1.5, 10 ** 12):
+            with self.subTest(ttl=ttl):
+                mcp_stdio.write_grant(state, "launch-a", "owner", {"room.list"}, ttl, now=lambda: 100)
+                self.assertTrue(shim.Grant(path, "launch-a").allows("room.list", now=100))
+                self.assertFalse(shim.Grant(path, "launch-b").allows("room.list", now=100))
+                self.assertFalse(shim.Grant(path, "launch-a").allows("room.inspect", now=100))
+                self.assertFalse(shim.Grant(path, "launch-a").allows("room.list", now=100 + ttl))
+
+    def test_grants_are_bounded_by_utf8_bytes_and_invalid_json_denies(self):
+        path = Path(self.tmp.name, "grant.json")
+        grant = json.dumps({"launch": "launch-a", "tools": ["room.list"], "expires": 200}).encode()
+        for size in (65535, 65536, 65537):
+            with self.subTest(bytes=size):
+                path.write_bytes(grant + b" " * (size - len(grant)))
+                self.assertEqual(shim.Grant(path, "launch-a").allows("room.list", now=100), size <= 65536)
+        multibyte = json.dumps({"launch": "launch-a", "tools": ["room.list"], "expires": 200,
+                               "padding": "\u00e9" * 33000}, ensure_ascii=False).encode()
+        self.assertLess(len(multibyte.decode()), 65536)
+        for raw in (multibyte, b"\xff", b"[" * 10000 + b"]" * 10000, b"{not json"):
+            with self.subTest(prefix=raw[:20]):
+                path.write_bytes(raw)
+                self.assertFalse(shim.Grant(path, "launch-a").allows("room.list", now=100))
+
+    def test_a_grant_read_stops_at_the_byte_budget_even_for_a_large_file(self):
+        path = Path(self.tmp.name, "grant.json")
+        path.write_bytes(b" " * 200000)
+        fdopen, reads = os.fdopen, []
+        test = self
+
+        class ReadBudget:
+            def __init__(self, fd, *args, **kwargs):
+                self.file = fdopen(fd, *args, **kwargs)
+
+            def __enter__(self):
+                self.file.__enter__()
+                return self
+
+            def __exit__(self, *args):
+                return self.file.__exit__(*args)
+
+            def fileno(self):
+                return self.file.fileno()
+
+            def read(self, count=-1):
+                test.assertGreater(count, 0, "never issue an unbounded read")
+                test.assertLessEqual(count, 65537, "the budget plus one byte to detect overflow")
+                reads.append(count)
+                return self.file.read(count)
+
+        with mock.patch.object(shim.os, "fdopen", ReadBudget):
+            self.assertFalse(shim.Grant(path, "launch-a").allows("room.list", now=100))
+        self.assertTrue(reads, "the production reader was exercised")
+
+    def test_nonregular_paths_and_failed_file_inspection_deny(self):
+        path = Path(self.tmp.name, "grant.json")
+        path.mkdir()
+        self.assertFalse(shim.Grant(path, "launch-a").allows("room.list", now=100))
+        path.rmdir()
+        mcp_stdio.write_grant(self.tmp.name, "launch-a", "owner", {"room.list"}, 60)
+        actual = Path(self.tmp.name, mcp_stdio.GRANT_NAME)
+        with mock.patch.object(shim.os, "fstat", side_effect=OSError("cannot inspect")):
+            self.assertFalse(shim.Grant(actual, "launch-a").allows("room.list"))
+        if hasattr(os, "O_NOFOLLOW"):
+            path.symlink_to(actual)
+            self.assertFalse(shim.Grant(path, "launch-a").allows("room.list"), "symlinks remain refused")
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "requires a FIFO")
+    def test_a_fifo_grant_without_a_writer_is_refused_promptly(self):
+        path = Path(self.tmp.name, "grant.json")
+        os.mkfifo(path)
+        script = "from ag2_sparrow.mcp_name_shim import Grant; import sys; print(Grant(sys.argv[1], 'launch-a').allows('room.list'))"
+        done = subprocess.run([sys.executable, "-c", script, str(path)], cwd=str(PKG_ROOT),
+                              capture_output=True, text=True, timeout=2)
+        self.assertEqual((done.returncode, done.stdout.strip()), (0, "False"), done.stderr)
+        writer = os.open(path, os.O_RDWR | os.O_NONBLOCK)
+        try:
+            os.write(writer, json.dumps({"launch": "launch-a", "tools": ["room.list"],
+                                        "expires": time.time() + 60}).encode())
+            done = subprocess.run([sys.executable, "-c", script, str(path)], cwd=str(PKG_ROOT),
+                                  capture_output=True, text=True, timeout=2)
+            self.assertEqual((done.returncode, done.stdout.strip()), (0, "False"), "a valid body does not make a FIFO a grant")
+            self.assertFalse(shim.Grant(path, "launch-a").allows("room.list"))
+        finally:
+            os.close(writer)
+
+    @unittest.skipUnless(os.name == "posix", "requires pipe readiness selection")
+    def test_bad_grants_never_reach_the_child_and_each_recovers_on_the_same_connection(self):
+        from test_mcp_name_shim import Session
+        state = self.tmp.name
+        path = Path(state, mcp_stdio.GRANT_NAME)
+        env = dict(mcp_stdio.grant_env(state, "launch-a"), **{shim.TOOLS_ENV: "room.list"})
+        sess = Session(names=["room.list"], grant=env)
+
+        def cleanup():
+            if sess.p.poll() is None:
+                sess.p.stdin.close()
+                try:
+                    sess.p.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    sess.p.kill()
+                    sess.p.wait(timeout=2)
+            sess.p.stdout.close()
+            sess.dir.cleanup()
+
+        self.addCleanup(cleanup)
+
+        def ask(n):
+            sess.p.stdin.write(json.dumps({"jsonrpc": "2.0", "id": n, "method": "tools/call",
+                                          "params": {"name": "room.list"}}) + "\n")
+            sess.p.stdin.flush()
+            self.assertTrue(select.select([sess.p.stdout], [], [], 2)[0], "the shim must answer promptly")
+            return json.loads(sess.p.stdout.readline())
+
+        cases = {"infinite expiry": json.dumps({"launch": "launch-a", "tools": ["room.list"], "expires": float("inf")}).encode(),
+                 "oversized": b" " * 65537, "non-UTF-8": b"\xff",
+                 "deep JSON": b"[" * 10000 + b"]" * 10000, "directory": None, "FIFO": None}
+        for n, (why, raw) in enumerate(cases.items()):
+            with self.subTest(state=why):
+                if path.exists():
+                    path.unlink()
+                if why == "directory":
+                    path.mkdir()
+                elif why == "FIFO":
+                    os.mkfifo(path)
+                else:
+                    path.write_bytes(raw)
+                self.assertEqual(ask(2 * n)["error"]["code"], shim.NOT_GRANTED)
+                self.assertEqual(len(sess.received()), n, "refused calls never reach the child")
+                if path.is_dir():
+                    path.rmdir()
+                else:
+                    path.unlink()
+                mcp_stdio.write_grant(state, "launch-a", "owner", {"room.list"}, 60)
+                self.assertEqual(ask(2 * n + 1)["result"]["content"][0]["text"], "room.list")
+        self.assertEqual(sess.close(), 0)
+        self.assertEqual(sess.got, [("tools/call", "room.list")] * len(cases))
 
     def test_grant_env_set_but_empty_allows_nothing_and_unset_keeps_the_per_launch_grant(self):
         self.assertFalse(shim.grant_of({shim.GRANT_ENV: ""}).allows("room.list"))

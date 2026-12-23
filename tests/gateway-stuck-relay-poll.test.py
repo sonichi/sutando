@@ -134,7 +134,8 @@ class _Bridge:
     """The real `main()` against the stub; `passes` loop iterations, then the
     singleton check ends it like a lost lock would."""
 
-    _NOOP = ("_recover_orphan_proactive", "_maybe_start_event_channel",
+    # Only the poll loop may consume the simulated lock passes in run().
+    _NOOP = ("_start_lock_heartbeat", "_recover_orphan_proactive", "_maybe_start_event_channel",
              "_push_pool_advertisement", "_retry_withheld_reviews", "refresh_routing")
 
     def __init__(self, gw, relay, root: Path, time_scale=None, owner="launchd"):
@@ -160,7 +161,6 @@ class _Bridge:
         self._req_ok = dict(getattr(gw, "_LAST_REQ_OK", {}))
         gw._OUTBOUND_STOP.clear()
         gw._OUTBOUND_WAKE.clear()
-        # An earlier case's lock-heartbeat thread can set it; this case starts holding the lock.
         gw._LOCK_LOST.clear()
         gw.TOKEN, gw.URL = "secret", self.relay.url
         # The exit is armed only where something relaunches the bridge (the launchd plist).

@@ -42,6 +42,7 @@ sys.path.insert(0, str(REPO / "src"))
 
 FAILS: list[str] = []
 ROOM = "!PrxhizfLysTYrYDcnw:ag2.space"
+BARE = "!" + "Ab3_-" * 8 + "xyz"
 
 
 def check(cond: bool, msg: str) -> None:
@@ -85,6 +86,7 @@ def main() -> int:
         ("1022910063620390932", "discord"),
         (ROOM, "ag2space"),
         ("#general:ag2.space", "ag2space"),
+        (BARE, "ag2space"), (BARE + "x", None), (BARE[:-1], None), (BARE[1:], None), ("#" + BARE[1:], None),
         ("C0123ABCD", "slack"),
         ("G01ABCDEF", "slack"),
         ("D01ABCDEF", "slack"),
@@ -111,7 +113,7 @@ def main() -> int:
 
     # 3) The two policies agree on every recognised target and differ only on the
     #    unrecognised one. That difference is the deliberate part.
-    for target in (ROOM, "C0123ABCD", "1530802402603700415"):
+    for target in (ROOM, BARE, "C0123ABCD", "1530802402603700415"):
         body = f"[channel: {target}]\nx"
         kind = target_channel_kind(target)
         for channel in ("discord", "slack", "telegram", "ag2space"):

@@ -52,6 +52,9 @@ _RUNTIME_API_DIR = Path(__file__).resolve().parent.with_name("runtime-api")
 sys.path.insert(0, str(_RUNTIME_API_DIR))
 from rundir import socket_path as _socket_path  # noqa: E402
 
+sys.path.append(str(_RUNTIME_API_DIR.parent))
+from terminal_session import TerminalSession, shell_line  # noqa: E402
+
 
 class ServerUnreachable(OSError):
     """No daemon behind the local socket (missing, or refusing connections)."""
@@ -151,11 +154,15 @@ def _raw_tmux() -> int:  # pragma: no cover — live tmux firehose; needs an int
     import subprocess
     sock = os.environ.get("SUTANDO_TMUX_SOCKET") or "/tmp/sutando-tmux.sock"
     session = os.environ.get("SUTANDO_TMUX_SESSION") or "sutando-core"
+    try:
+        argv = TerminalSession(sock, session).attach_argv(read_only=True)
+    except ValueError as e:
+        print(f"SUTANDO_TMUX_SESSION: {e}", file=sys.stderr)
+        return 2
     print("⚠ RAW tmux view (read-only) — shows EVERYTHING the core prints, "
           "including secrets / tokens / private task content. Ctrl-b then d to "
           "detach.", flush=True)
-    return subprocess.call(["tmux", "-S", sock, "attach-session",
-                            "-t", session, "-r"])
+    return subprocess.call(argv)
 
 
 def _watch_wss(activity: bool = False) -> int:  # pragma: no cover — LAN-WSS transport; needs aiohttp + a remote Server (S1 slice)
@@ -930,7 +937,7 @@ def main(argv=None) -> int:
                 print(json.dumps(out, ensure_ascii=False), file=sys.stderr)
                 return 1
             if args.print:
-                print(" ".join(out["argv"]))
+                print(shell_line(out["argv"]))
                 return 0
             import os as _os
             _os.execvp(out["argv"][0], out["argv"])  # hand the tty to tmux

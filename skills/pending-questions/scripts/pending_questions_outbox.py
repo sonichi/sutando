@@ -35,6 +35,8 @@ from workspace_default import status_path
 
 OUTBOX_DIR = "pending-questions-outbox"
 CLOSED_DIR = "closed"
+ROOM_ASKS_DIR = "room-asks"
+ROOM_ANSWERS_DIR = "room-answers"
 ROOM_INTRODUCED = "pending-questions-db-introduced"
 STORE_HISTORY = "pending-questions-store-history"
 ASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$")
@@ -149,6 +151,78 @@ class Outbox:
 
     def delete_close(self, ask_id: str) -> None:
         self._closed.delete(safe_ask_id(ask_id))
+
+
+class RoomAsks:
+    """Questions handed to the asking agent to post as room questions, kept until the ask is closed
+    or falls back to text. Record: {"question": {...}, "room", "operation_id", "link", "saved_at",
+    "owner", "task_id", "prompt", "options", "question_id", "linked_operation", "created_by"};
+    `question_id` is None until linked, and then `linked_operation` is the operation the server
+    says posted it. The file stem is the ask id. Not a held question: nothing counts it."""
+
+    def __init__(self, workspace):
+        self.dir = status_path(OUTBOX_DIR, Path(workspace)) / ROOM_ASKS_DIR
+        self._recs = RecordDir(self.dir, _held_ident)
+
+    def save(self, question: dict, room: str, operation_id: str, link: Optional[str] = None,
+             now: Optional[float] = None, owner: Optional[str] = None, task_id: Optional[str] = None,
+             prompt: Optional[str] = None, options=None) -> Path:
+        ask_id = safe_ask_id((question or {}).get("ask_id"))
+        return self._recs.write(ask_id, {
+            "question": dict(question), "room": room, "operation_id": operation_id, "link": link,
+            "owner": owner, "task_id": task_id, "prompt": prompt, "options": list(options or []),
+            "question_id": None, "linked_operation": None, "created_by": None,
+            "saved_at": _iso(datetime.now(timezone.utc).timestamp() if now is None else now)})
+
+    def get(self, ask_id: str) -> Optional[dict]:
+        p = self._recs.path(safe_ask_id(ask_id))
+        return self._recs.read_file(p) if p.is_file() and self._recs.contains(p) else None
+
+    def link(self, ask_id: str, question_id: str, operation: Optional[str] = None,
+             created_by: Optional[str] = None) -> dict:
+        """Name the posted question, the operation that posted it and its creator on the record;
+        LookupError without one."""
+        rec = self.get(ask_id)
+        if rec is None:
+            raise LookupError(f"no room question {ask_id} is held here")
+        rec.update(question_id=question_id, linked_operation=operation, created_by=created_by)
+        self._recs.write(safe_ask_id(ask_id), rec)
+        return rec
+
+    def checked(self, ask_id: str, now: float) -> None:
+        """Stamp the last look-up of an unlinked request, so the next waits its turn."""
+        rec = self.get(ask_id)
+        if rec is not None:
+            rec["checked_at"] = _iso(now)
+            self._recs.write(safe_ask_id(ask_id), rec)
+
+    def entries(self) -> list:
+        """(ask id, record) per readable record, by ask id."""
+        return [(name, rec) for name, rec, _ in self._recs.entries()]
+
+    def delete(self, ask_id: str) -> None:
+        self._recs.delete(safe_ask_id(ask_id))
+
+
+class RoomAnswers:
+    """Answers the platform's own record confirmed, kept until the row they close is closed.
+    Record: {"ask_id", "receipt": {...}, "saved_at"}; the file stem is the ask id."""
+
+    def __init__(self, workspace):
+        self.dir = status_path(OUTBOX_DIR, Path(workspace)) / ROOM_ANSWERS_DIR
+        self._recs = RecordDir(self.dir, lambda d: d.get("ask_id"))
+
+    def save(self, ask_id: str, receipt: dict, now: Optional[float] = None) -> Path:
+        ask_id = safe_ask_id(ask_id)
+        return self._recs.write(ask_id, {
+            "ask_id": ask_id, "receipt": dict(receipt),
+            "saved_at": _iso(datetime.now(timezone.utc).timestamp() if now is None else now)})
+
+    def entries(self) -> list:
+        return [(name, rec) for name, rec, _ in self._recs.entries()]
+
+    def delete(self, ask_id: str) -> None:
+        self._recs.delete(safe_ask_id(ask_id))
 
 
 def waiting_item(ask_id: str, title: str, body: str, asked_at: Optional[float], in_room: bool,

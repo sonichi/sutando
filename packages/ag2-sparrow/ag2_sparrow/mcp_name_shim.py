@@ -24,8 +24,10 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import os
 import re
+import stat
 import subprocess
 import sys
 import threading
@@ -39,6 +41,7 @@ LOG_ENV = "AG2_MCP_LOG"
 STATUS_ENV, TURN_ENV = "AG2_MCP_SHIM_STATUS", "AG2_MCP_SHIM_TURN"
 TOOLS_ENV = "AG2_MCP_SHIM_TOOLS"
 GRANT_ENV, LAUNCH_ENV = "AG2_MCP_SHIM_GRANT", "AG2_MCP_SHIM_LAUNCH"
+MAX_GRANT_BYTES = 64 * 1024
 GATE_ENV = "AG2_MCP_SHIM_GATE"
 GATE_TIMEOUT_S = 10.0
 GATE_UNCHECKED = "the turn's sender could not be checked, so no room tool is called"
@@ -66,17 +69,27 @@ class Grant:
         if not self.path or not self.launch:
             return False
         try:
-            fd = os.open(self.path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-            with os.fdopen(fd, encoding="utf-8") as f:
-                g = json.load(f)
-        except (OSError, ValueError):
+            fd = os.open(self.path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+            with os.fdopen(fd, "rb") as f:
+                if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                    return False
+                raw = f.read(MAX_GRANT_BYTES + 1)
+            if len(raw) > MAX_GRANT_BYTES:
+                return False
+            g = json.loads(raw.decode("utf-8"))
+        except (OSError, ValueError, RecursionError):
             return False
         if not isinstance(g, dict):
             return False
         expires = g.get("expires")
-        return (g.get("launch") == self.launch and isinstance(expires, (int, float))
-                and expires > (time.time() if now is None else now)
-                and isinstance(g.get("tools"), list) and server_name in g["tools"])
+        if type(expires) not in (int, float):
+            return False
+        try:
+            return (g.get("launch") == self.launch and math.isfinite(expires)
+                    and expires > (time.time() if now is None else now)
+                    and isinstance(g.get("tools"), list) and server_name in g["tools"])
+        except OverflowError:
+            return False
 
 
 def grant_of(environ=None):

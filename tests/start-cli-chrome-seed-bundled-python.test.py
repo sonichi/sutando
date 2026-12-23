@@ -45,6 +45,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 SCRIPT = REPO / "src" / "agent" / "claude" / "cli" / "session-launch.sh"
+SEED = SCRIPT.parent / "seed_claude_config.py"
 
 # The CLT-shim stub: what bare `python3` does on a genuinely fresh Mac.
 CLT_STUB = (
@@ -82,7 +83,7 @@ def _resolver_and_guard_snippet() -> str:
 
     # This one stays source-tied on purpose: it is about session-launch.sh's OWN
     # invocation, not the cascade.
-    assert '"$PY" - <<' in txt or "\"$PY\" -" in txt, \
+    assert f'_seed=("$PY" "$(dirname "${{BASH_SOURCE[0]}}")/{SEED.name}"' in txt, \
         "the Chrome seed no longer invokes the resolved \"$PY\""
     # And that no bare `python3 ` invocation remains in the seed/daemon launches
     # (comments are fine).
@@ -94,11 +95,8 @@ def _resolver_and_guard_snippet() -> str:
 
 
 def _seed_program() -> str:
-    """Extract the embedded seed program verbatim (source-tied)."""
-    txt = SCRIPT.read_text()
-    m = re.search(r"<<'PY'.*?\n(.*?)\nPY\b", txt, re.S)
-    assert m, "seed PY heredoc not found — did the seed block move?"
-    prog = m.group(1)
+    """The seed file session-launch.sh runs, verbatim."""
+    prog = SEED.read_text()
     assert "hasCompletedClaudeInChromeOnboarding" in prog, \
         "extracted seed program no longer references hasCompletedClaudeInChromeOnboarding"
     return prog
@@ -122,7 +120,7 @@ else
   PY="python3"
 fi
 if "$PY" -c 'import sys' > /dev/null 2>&1; then
-  _ccd="{ccd}" _cwd="" _accept_bypass="" "$PY" '{prog_file}' || echo "seed-skipped"
+  "$PY" '{prog_file}' --config-dir '{ccd}' || echo "seed-skipped"
 else
   echo "guard-skipped"
 fi

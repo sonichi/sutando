@@ -3,7 +3,8 @@
 
 - The menu's buttons are the skill manifest's MODEL_SWITCH_CHOICES, in its order and under its titles;
   a button carries a slug that maps back to the exact id ("sonnet[1m]"), nothing is built in, and the
-  model in use is read only from <workspace>/state/model-switch.json ("the default model" with no record).
+  model in use is the one the core's session reports, else its configured one, over a switch record
+  that names another ("the default model" when nothing says).
 - `reply` starts a switch only for the owner's tap on a card this agent posted: the detached line runs
   switch-model.sh and then `settle` with its exit code, and the answer is the "switching" card.
 - `settle` always posts an outcome with the menu's card id: "Switched to X ✓" on exit 0, else
@@ -32,12 +33,17 @@ import contextlib
 import importlib.util
 import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
+
+# The core's config dir is a scratch one: no test reads a host's settings.
+_CFG = tempfile.TemporaryDirectory()
+os.environ["CLAUDE_CONFIG_DIR"] = _CFG.name
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "skills" / "model-switch" / "scripts" / "model_card.py"
@@ -1162,6 +1168,89 @@ class Resolvers(unittest.TestCase):
         self.assertEqual((rc, json.loads(out.getvalue())), (0, {"status": "posted", "event_id": "$card1"}))
         self.assertEqual((fake.calls[0][3], entry["lane"], entry["room"]), (DM, "s_dspace", DM))
         pool.core_actions.assert_called_once_with(Path(tmp), "s_dspace")
+
+
+class InUse(Base):
+    """The card names the model the core runs, not the last switch it recorded."""
+    CHOICES = SHIPPED
+
+    def setUp(self):
+        super().setUp()
+        self.settings = Path(_CFG.name) / "settings.json"
+        self.addCleanup(lambda: self.settings.unlink() if self.settings.exists() else None)
+
+    def configured(self, model):
+        self.settings.write_text(json.dumps({"model": model}))
+
+    def reported(self, model_id, shown=""):
+        (self.ws / "state").mkdir(exist_ok=True)
+        mc.core_session_model.record_statusline(self.ws, {"model": {"id": model_id, "display_name": shown}},
+                                                env={"SUTANDO_CORE_SESSION": "1"})
+
+    def test_a_switch_record_older_than_a_settings_change_is_not_the_model_in_use(self):
+        self.using("opus")
+        self.configured("haiku")
+        got = mc.current_model(self.ws)
+        self.assertEqual((got["model"], got["name"], got["source"], got["ts"]), ("haiku", "Haiku", "settings", None))
+        _, card = mc.menu_card(got["model"], mc.choices())
+        self.assertEqual(card["text"], "I'm using Haiku. Pick a model to switch to.")
+        self.assertEqual([b["label"] for b in card["buttons"] if b["style"] == "primary"], ["Haiku"])
+
+    def test_the_sessions_own_report_names_the_model_whatever_was_recorded(self):
+        self.using("opus")
+        self.configured("haiku")
+        self.reported("claude-fable-5-2[1m]")
+        got = mc.current_model(self.ws)
+        self.assertEqual((got["model"], got["name"], got["source"]), ("fable[1m]", "Fable (1M context)", "session"))
+        self.reported("claude-sonnet-5", shown="Sonnet 5 (1M context)")
+        self.assertEqual(mc.current_model(self.ws)["model"], "sonnet[1m]")
+
+    def test_a_record_the_core_still_runs_keeps_its_exact_pick(self):
+        self.using("sonnet[1m]")
+        self.configured("sonnet[1m]")
+        self.reported("claude-sonnet-5[1m]")
+        self.assertEqual(mc.current_model(self.ws), {"model": "sonnet[1m]", "name": "Sonnet (1M context)",
+                                                     "source": "model-switch.json", "ts": "2026-11-22T00:00:00Z"})
+        self.using("default")
+        self.settings.write_text("{}")
+        self.assertEqual(mc.current_model(self.ws)["model"], "default", "the default resolved to a model")
+        self.configured("opus")
+        self.reported("claude-opus-5-5")
+        self.assertEqual(mc.current_model(self.ws)["model"], "opus", "a default pick since replaced")
+
+    def test_a_model_the_list_lacks_is_named_as_it_runs_and_marks_no_button(self):
+        self.using("opus")
+        self.reported("claude-sonnet-5")
+        got = mc.current_model(self.ws)
+        self.assertEqual((got["model"], got["name"]), ("claude-sonnet-5", "claude-sonnet-5"))
+        _, card = mc.menu_card(got["model"], mc.choices())
+        self.assertEqual({b["style"] for b in card["buttons"]}, {"secondary"})
+
+    def test_a_recorded_1m_pick_is_not_named_while_the_session_runs_the_standard_context(self):
+        self.choose(SHIPPED + ";sonnet=Sonnet")
+        self.using("sonnet[1m]")
+        self.configured("sonnet[1m]")
+        self.reported("claude-sonnet-5", shown="Sonnet 5")
+        got = mc.current_model(self.ws)
+        self.assertEqual((got["model"], got["name"], got["source"]), ("sonnet", "Sonnet", "session"))
+        _, card = mc.menu_card(got["model"], mc.choices())
+        self.assertEqual([b["label"] for b in card["buttons"] if b["style"] == "primary"], ["Sonnet"])
+        self.reported("claude-sonnet-5", shown="Sonnet 5 (1M context)")
+        self.assertEqual(mc.current_model(self.ws)["model"], "sonnet[1m]", "matching context keeps the pick")
+
+    def test_a_listed_full_id_is_never_taken_for_another_version_of_its_family(self):
+        self.choose("claude-sonnet-4-5=Sonnet 4.5;claude-sonnet-5=Sonnet 5;opus=Opus")
+        self.using("opus")
+        self.reported("claude-sonnet-6")
+        got = mc.current_model(self.ws)
+        self.assertEqual((got["model"], got["name"], got["source"]), ("claude-sonnet-6", "claude-sonnet-6", "session"))
+        _, card = mc.menu_card(got["model"], mc.choices())
+        self.assertEqual({b["style"] for b in card["buttons"]}, {"secondary"}, "an older Sonnet is not in use")
+        self.reported("claude-sonnet-5")
+        got = mc.current_model(self.ws)
+        self.assertEqual((got["model"], got["name"]), ("claude-sonnet-5", "Sonnet 5"), "the exact id is")
+        self.using("claude-sonnet-4-5")
+        self.assertEqual(mc.current_model(self.ws)["model"], "claude-sonnet-5", "nor is a recorded older id")
 
 
 class Source(unittest.TestCase):

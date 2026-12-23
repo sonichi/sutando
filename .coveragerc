@@ -60,6 +60,7 @@ omit =
     packages/ag2-sparrow/ag2_sparrow/cli_wedge_patterns.py
     packages/ag2-sparrow/ag2_sparrow/tmux_probe.py
     packages/ag2-sparrow/ag2_sparrow/tmux_pane_keys.py
+    packages/ag2-sparrow/ag2_sparrow/pane_key_policy.py
     packages/ag2-sparrow/ag2_sparrow/claude_model_switch.py
     packages/ag2-sparrow/ag2_sparrow/pane_composer.py
     packages/ag2-sparrow/ag2_sparrow/hitl/__init__.py
@@ -72,10 +73,31 @@ omit =
     packages/ag2-sparrow/ag2_sparrow/agent_card.py
     packages/ag2-sparrow/ag2_sparrow/issued_cards.py
     packages/ag2-sparrow/ag2_sparrow/local_record.py
+    packages/ag2-sparrow/ag2_sparrow/detached_login.py
+    packages/ag2-sparrow/ag2_sparrow/claude_signin_handoff.py
     */node_modules/*
     */.venv/*
     */venv/*
     workspace/*
+
+[paths]
+# Each source root maps to itself. Without this, combining guesses `*/scripts` -> `scripts` from the first
+# file it sees, and a skill's scripts/x.py is recorded as the shim of the same name in scripts/.
+hooks =
+    hooks
+    hooks/
+packages =
+    packages
+    packages/
+src =
+    src
+    src/
+scripts =
+    scripts
+    scripts/
+skills =
+    skills
+    skills/
 
 [report]
 # Pragmas for genuinely unreachable / interactive-only branches.

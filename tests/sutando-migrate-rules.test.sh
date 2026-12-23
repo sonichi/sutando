@@ -28,7 +28,7 @@ assert_class() {
         echo "  FAIL: $rel — expected class=$expected got $cls"
         return 1
     fi
-    if [ -n "$dest_pattern" ] && ! echo "$dest" | grep -q "$dest_pattern"; then
+    if [ -n "$dest_pattern" ] && ! grep -q <<<"$dest" "$dest_pattern"; then
         echo "  FAIL: $rel — expected dest match /$dest_pattern/ got $dest"
         return 1
     fi
@@ -122,7 +122,7 @@ assert_class "state/auth/cloud-auth.json" "structural" || fail=1
 # This is the new correct behavior: user content is preserved under
 # legacy/<src-tag>/quarantine/, not silently skipped.
 out="$(bash "$MIGRATE" explain "totally-novel-root-file.xyz" 2>/dev/null)"
-if ! echo "$out" | grep -q "class:  quarantine-unknown"; then
+if ! grep -q <<<"$out" "class:  quarantine-unknown"; then
     echo "  FAIL: novel root file should match quarantine-unknown catchall (got: $(echo "$out" | grep '^class:'))"
     fail=1
 else

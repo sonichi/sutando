@@ -159,7 +159,7 @@ class RefuseUndeliverable(unittest.TestCase):
 
     def test_non_cron_skip_marker_publishes_live(self):
         self._task("task-chat-skip", "id: task-chat-skip\nsource: chat\ntask: do it\n")
-        proc, target = self._publish("task-chat-skip", "[no-send] nothing to say\n")
+        proc, target = self._publish("task-chat-skip", "[no-send] nothing to say\ncommitment: none\n")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(target.read_text(encoding="utf-8"), "[no-send] nothing to say\n")
         self.assertFalse((self.ws / "results" / "archive").exists())
@@ -191,7 +191,7 @@ class RefuseUndeliverable(unittest.TestCase):
 
     def test_non_cron_task_without_channel_publishes(self):
         self._task("task-chat-5", "id: task-chat-5\nsource: chat\ntask: do it\n")
-        proc, target = self._publish("task-chat-5", "done\n")
+        proc, target = self._publish("task-chat-5", "done\ncommitment: none\n")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertTrue(target.exists())
 

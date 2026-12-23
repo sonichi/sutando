@@ -1,0 +1,16 @@
+{
+  "about": "card_seal v1 test vector (sonichi/sutando#6907). Test keys only; the plaintext is a placeholder, not a real code. ag2-space/cinny-webclient#5161 and ag2-space/fluffy must assert this same vector.",
+  "alg": "p256-hkdf-aesgcm-v1",
+  "info": "space.ag2.card.seal.v1",
+  "hkdf_salt": "client public key (raw, 65 bytes) then agent public key (raw, 65 bytes)",
+  "agent_private_scalar_hex": "a867ff425d293aea301cffe09b97fbc1f136e4a684ea2f8a8619576ed55677d7",
+  "agent_public_key": "BAXVkjzu32OvtI6yJCYHNCeUef_KNODPr4IEXRHum8akUkiVEcgiuZ_ky107ckiSFENOi8w9P79w86l8mZb-nPw",
+  "client_private_scalar_hex": "20bc06bd74f6423d41768eb76e1d70394d31fa91881f454ae7c0642b2d1c9b36",
+  "client_public_key": "BDeRx7he90_-AXIu7Zvs0B_ioIbGVcasq-4_6H8v9mPYXzDU6I4LOD9NzDiP6bNM0EqRuVNLpwJeh_JHhoMowgc",
+  "iv_b64url": "AAECAwQFBgcICQoL",
+  "card_id": "account-switch-status",
+  "action": "Submit code",
+  "aad": "account-switch-status\nSubmit code",
+  "plaintext": "00000000#00000000",
+  "value": "s1.BDeRx7he90_-AXIu7Zvs0B_ioIbGVcasq-4_6H8v9mPYXzDU6I4LOD9NzDiP6bNM0EqRuVNLpwJeh_JHhoMowgc.AAECAwQFBgcICQoL.vNyPAQNpz5YI1SS1dvCbO-qaxZruMt0pZtt0Gc6_-POu"
+}
