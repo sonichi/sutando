@@ -567,16 +567,27 @@ def _binds(hold: dict, launch_model: Optional[str], launch_account: Optional[str
     return _same_family(hold.get("model"), launch_model) and _same_account(hold.get("account"), launch_account)
 
 
+_RESOLVE_CCD = 'source "$1/src/claude_config_dir.sh" && resolve_claude_config_dir "$1" core-limit-hold'
+
+
 def _launch_config_dir() -> Optional[str]:
-    """The config dir the launcher runs the core in: its export when set, else the resolver it
-    exports from, so a caller the launcher did not start (the watchdog) reads the same seat."""
-    if os.environ.get("CLAUDE_CONFIG_DIR"):
-        return os.environ["CLAUDE_CONFIG_DIR"]
-    try:
-        from sutando_config import resolve_claude_sutando_config_dir
-        return str(resolve_claude_sutando_config_dir())
-    except Exception:
+    """The config dir the launcher runs the core in, from the launcher's own resolver
+    (src/claude_config_dir.sh): the configured seat over a caller's CLAUDE_CONFIG_DIR, so the
+    watchdog reads the seat it launches. None where the launcher would refuse to start."""
+    import subprocess
+    from sutando_config import _find_repo_root
+    repo = _find_repo_root()
+    if repo is None:
         return None
+    try:
+        run = subprocess.run(["bash", "-c", _RESOLVE_CCD, "core-limit-hold", str(repo)],
+                             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    # Command substitution drops trailing newlines only; a seat name may end in spaces.
+    seat = run.stdout.rstrip("\n")
+    # rc 2 is the resolver's "helper absent, the caller's CLAUDE_CONFIG_DIR used" success.
+    return seat if run.returncode in (0, 2) and seat else None
 
 
 def launch_config_dir() -> Optional[str]:
