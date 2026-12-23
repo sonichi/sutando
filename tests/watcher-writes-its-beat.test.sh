@@ -17,6 +17,9 @@ export WORKSPACE_DIR="$SB/ws"
 mkdir -p "$WORKSPACE_DIR/tasks" "$WORKSPACE_DIR/state"
 BEAT="$WORKSPACE_DIR/state/watchers/core.alive"
 
+# GNU first: its `stat -f` succeeds with the file system's status, which changes by itself.
+mtime() { stat -c %Y "$1" 2>/dev/null || stat -f %m "$1" 2>/dev/null || echo 0; }
+
 # The beat writer is identified as a CHILD of the watcher, by pid. Matching its
 # argv compares two spellings of one temp path and silently matches nothing.
 beat_child_of() { for c in $(pgrep -P "$1" 2>/dev/null); do ps -o command= -p "$c" 2>/dev/null | grep -q 'pool_beat.py' && { echo "$c"; return; }; done; }
@@ -44,7 +47,7 @@ check "watcher still alive (beat did not come from a crash path)" 'kill -0 "$WAT
 BEAT_PID="$(beat_child_of "$WATCHER_PID")"
 check "the beat writer is a live child of the watcher (pid=${BEAT_PID:-none})" '[ -n "$BEAT_PID" ] && kill -0 "$BEAT_PID" 2>/dev/null'
 
-_before="$(stat -f %m "$BEAT" 2>/dev/null || echo 0)"
+_before="$(mtime "$BEAT")"
 kill -TERM "-$WATCHER_PID" 2>/dev/null
 for _ in $(seq 1 40); do kill -0 "$WATCHER_PID" 2>/dev/null || break; sleep 0.25; done
 check "watcher exited" '! kill -0 "$WATCHER_PID" 2>/dev/null'
@@ -52,7 +55,7 @@ check "watcher exited" '! kill -0 "$WATCHER_PID" 2>/dev/null'
 # The beat FILE remains (that is what makes a post-restart recency read possible);
 # what must stop is its refreshing.
 sleep 2
-_after="$(stat -f %m "$BEAT" 2>/dev/null || echo 0)"
+_after="$(mtime "$BEAT")"
 check "beat stopped advancing once the watcher exited" '[ "$_before" = "$_after" ]'
 check "beat file itself is left behind for the recency read" '[ -f "$BEAT" ]'
 
