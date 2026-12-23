@@ -227,12 +227,12 @@ adapter's `clicks` (`scripts/pending_questions_clicks.py`):
   session's click is not claimed, handed out or closed; the CLI names it as "waiting for …, not yours"
   (on stderr with `--json`). So that no answer is stranded, the core's pass also takes:
   a card with no recorded asker and no `by_worker` (sent before askers were recorded), and a card
-  whose worker is retired or no longer in the roster. A worker that is only stopped keeps its
-  answers, as it keeps its tasks. An unreadable roster proves no worker gone; a missing one counts
-  only once the answer has waited out a lease and the worker has no live watcher. A click that has
-  waited past the lease on another session is named, with that session, by the health check, whose
-  probe ages every session's lease so that session's next pass is re-offered at once. Retiring a
-  worker withdraws its unanswered cards only.
+  whose worker a valid roster shows as retired or no longer has. A worker that is only stopped
+  keeps its answers, as it keeps its tasks. A missing or unreadable roster proves no worker gone.
+  A click that has waited past the lease on another session is named, with that session, by the
+  health check, with or without a roster; that alert never changes who may act on the click. The
+  check's probe ages every session's lease so that session's next pass is re-offered at once.
+  Retiring a worker withdraws its unanswered cards only.
 - **The tap wakes the asker.** The gateway addresses the `hitl_click` task to the recorded asker
   (`requested_worker`), so the ordinary task router delivers it to that worker, or to the core when
   the worker is retired or unknown, or there is no pool. The task carries no click token.

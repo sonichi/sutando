@@ -295,18 +295,28 @@ class AnswerGoesToItsAsker(_Room):
                 self.assertEqual(self.m.get(card).status, STATUS_RESOLVED)
                 self.assertFalse((self.m.store.root / f"{card}.json").exists(), "archived: no lane will post it")
 
-    def test_a_missing_roster_releases_the_answer_only_after_a_lease_and_with_no_live_watcher(self):
+    def overdue(self, card):
+        req = self.m.get(card)
+        req.updated_at -= 10 * cards.HANDED_LEASE_SEC
+        self.m.store.save(req)
+
+    def test_a_missing_roster_keeps_the_answer_and_a_valid_one_without_the_worker_releases_it(self):
+        ask_id, _ = self.ask_and_answer(self.W1, "Ship it?")
+        (self.ws / "state" / "roster.json").unlink()
+        self.assertEqual(self.chosen(None), [])
+        self.roster({self.W2: "live"})
+        self.assertEqual(self.chosen(None), [ask_id])
+
+    def test_an_overdue_answer_with_the_roster_missing_is_alerted_and_stays_its_askers(self):
         ask_id, card = self.ask_and_answer(self.W1, "Ship it?")
         (self.ws / "state" / "roster.json").unlink()
-        self.assertEqual(self.chosen(None), [], "a pool still starting is no proof")
-        req = self.m.get(card)
-        req.updated_at -= cards.HANDED_LEASE_SEC
-        self.m.store.save(req)
-        sentinel = self.ws / "state" / f"watch-tasks-stream-{self.W1}.pid"
-        sentinel.write_text(f"{os.getpid()}\n")
-        self.assertEqual(self.chosen(None), [], "its watcher is alive")
-        sentinel.unlink()
-        self.assertEqual(self.chosen(None), [ask_id])
+        self.overdue(card)
+        for _ in range(2):  # the alert itself changes nothing
+            detail = HC.check_decision_card_clicks(self.ws)["detail"]
+            self.assertIn(f"{ask_id} for {self.W1}", detail)
+            self.assertNotIn("owe a pass", detail)
+            self.assertEqual((self.chosen(None), self.chosen(self.W2)), ([], []))
+        self.assertEqual(self.chosen(self.W1), [ask_id])
 
     def test_a_worker_retired_after_the_handoff_leaves_the_reoffer_to_the_core(self):
         ask_id, card = self.ask_and_answer(self.W1, "Ship it?")
@@ -327,9 +337,7 @@ class AnswerGoesToItsAsker(_Room):
     def test_the_health_check_names_a_session_that_leaves_its_answer_waiting(self):
         ask_id, card = self.ask_and_answer(self.W1, "Ship it?")
         self.assertIsNone(HC.check_decision_card_clicks(self.ws), "just answered: its session has time")
-        req = self.m.get(card)
-        req.updated_at -= cards.HANDED_LEASE_SEC
-        self.m.store.save(req)
+        self.overdue(card)
         detail = HC.check_decision_card_clicks(self.ws)["detail"]
         self.assertIn(f"{ask_id} for {self.W1}", detail)
         self.assertNotIn("owe a pass", detail)
