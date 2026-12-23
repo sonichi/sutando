@@ -351,15 +351,15 @@ jobs:
           timeout -k 5 120 "$RUNNER_TEMP/claude-cli/node_modules/.bin/claude" plugin test task-watch-mod
 
   shell-standalone-tests:
-    name: shell tests (lanes ${{ matrix.shard }}/3)
+    name: shell tests (lanes ${{ matrix.shard }}/2)
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
-    # Three runners, each a cost-balanced third of the lanes, run as a parallel pool.
+    # Two runners, each a cost-balanced half of the lanes, run as a parallel pool.
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3]
+        shard: [1, 2]
     timeout-minutes: 15
     steps:
       - name: Checkout
@@ -394,26 +394,52 @@ jobs:
         env:
           SHARD: ${{ matrix.shard }}
         run: |
-          bash scripts/run-shell-suites.sh lanes 3 "$SHARD"
+          bash scripts/run-shell-suites.sh lanes 2 "$SHARD"
 
   shell-tail-tests:
-    name: shell tests (process-table suites)
+    name: shell tests (process-table ${{ matrix.shard }}/2)
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
     # Suites that read the host's process table: each runs in its own PID namespace, so they can
-    # share a runner without seeing one another's processes.
+    # share a runner without seeing one another's processes. Two runners, three suites at a time on each.
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     timeout-minutes: 10
     steps:
       - name: Checkout
         uses: actions/checkout@v4
       - name: Install Python test deps
         run: python3 -m pip install 'detect-secrets>=1.5.0' 'discord.py>=2.3' 'cryptography>=42'
+      # Without fswatch the real watcher exits at start, and the suite that checks its beat checks nothing.
+      - name: Restore fswatch packages
+        id: fswatch-debs
+        uses: actions/cache@v4
+        with:
+          path: ~/fswatch-debs
+          key: fswatch-debs-ubuntu-24.04-v1
+
+      # A miss downloads the .debs once; a hit installs them without `apt-get update`.
+      - name: Install fswatch
+        env:
+          HIT: ${{ steps.fswatch-debs.outputs.cache-hit }}
+        run: |
+          set -euo pipefail
+          if [ "$HIT" != true ]; then
+            mkdir -p ~/fswatch-debs/partial
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq --download-only -o Dir::Cache::archives="$HOME/fswatch-debs" fswatch
+            sudo chown -R "$(id -u):$(id -g)" ~/fswatch-debs
+          fi
+          sudo dpkg -i ~/fswatch-debs/*.deb || { sudo apt-get update -qq && sudo apt-get install -y -qq fswatch; }
+          command -v fswatch
       # Ubuntu 24.04 refuses unprivileged user namespaces by default, and the PID namespace needs one.
       - name: Allow user namespaces
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Run shell standalone tests (process-table suites)
-        run: bash scripts/run-shell-suites.sh tail
+        run: bash scripts/run-shell-suites.sh tail 2 ${{ matrix.shard }}
 
   # The gate the ag2-sparrow tag publish runs, on the same 3.11, as two cost-balanced legs. On a PR it runs
   # only when `changes` says the diff reaches it; required-tests reads that skip as a pass.

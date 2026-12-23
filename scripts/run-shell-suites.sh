@@ -66,7 +66,8 @@ fi
 PIDNS=(unshare --user --map-current-user --pid --fork --kill-child --mount-proc bash -c '"$@"; exit "$?"' pidns)
 if [ "$PART" = tail ] && [ "$("${PIDNS[@]}" sh -c 'echo "$PPID"' 2>/dev/null)" = 1 ]; then
   echo "tail: $(wc -l < "$RECDIR/serial" | tr -d ' ') suite(s), each in its own PID namespace"
-  bash scripts/parallel-suite-lane.sh "$((WORKERS * 3 / 2))" "$RECDIR/serial" "$RECDIR/serial-rec" \
+  # Fewer than the cores: most of these start real launchers, and several hold them to a time.
+  bash scripts/parallel-suite-lane.sh "$((WORKERS > 1 ? WORKERS - 1 : 1))" "$RECDIR/serial" "$RECDIR/serial-rec" \
     "${PIDNS[@]}" timeout -k 5 300 bash
   TAIL_DONE=1
 fi
