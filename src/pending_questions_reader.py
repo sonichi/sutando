@@ -306,7 +306,8 @@ def due_clicks(workspace, adapter=None) -> tuple:
 
 
 def held_clicks(workspace, adapter=None) -> tuple:
-    """([{ask_id, asker, overdue}] clicks waiting on another session, None), or (None, why). Read-only."""
+    """([{ask_id, asker, overdue, handed, handed_at}] clicks waiting on another session, None), or
+    (None, why). Read-only."""
     mod, why = _adapter(adapter)
     if mod is None or not hasattr(mod, "held_clicks"):
         return None, f"no store: {why}" if mod is None else f"adapter {why} lists no other session's clicks"
@@ -478,6 +479,12 @@ def click_line(c: dict) -> str:
 
 def held_line(h: dict) -> str:
     who = "the core session" if h["asker"] == "core" else f"worker {h['asker']}"
+    if h.get("handed"):
+        at = h.get("handed_at")
+        when = time.strftime(", at %Y-%m-%d %H:%M UTC", time.gmtime(at)) if isinstance(at, (int, float)) else ""
+        return (f"- [{h['ask_id']}] answered, handed to {who}, which sent the card{when} — not yours, do not act "
+                "on it; that session has not confirmed acting on it"
+                + (" (overdue: tell it to check the outcome, then acknowledge)" if h["overdue"] else ""))
     return (f"- [{h['ask_id']}] answered, waiting for {who}, which sent the card — not yours, do not act on it; "
             "that session runs `clicks` to take it" + (" (overdue: tell it)" if h["overdue"] else ""))
 
