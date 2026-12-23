@@ -289,20 +289,18 @@ class EventDispatchTests(FakeTmuxHarness):
                       (self.logs_dir / "claude-task-notifier.log").read_text())
 
     def test_never_staged_returns_fast_instead_of_waiting_the_full_timeout(self):
-        # Enter never sent -> give up immediately, never wait out
-        # COMPLETION_TIMEOUT (8s here) for a result that can't ever appear.
+        # Enter never sent -> give up, never wait for a result that can't ever appear. With a
+        # completion timeout of 0 that wait logs its timeout on its first pass, on any machine.
         self.write_task("task-n.txt")
         self.swallow_always_flag.write_text("1")
-        started = time.time()
-        result = self.run_event("task-n.txt", timeout=15)
-        elapsed = time.time() - started
+        result = self.run_event("task-n.txt", env_extra={"SUTANDO_NOTIFIER_COMPLETION_TIMEOUT": "0"})
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn("ENTER", self.sendkeys_log_text(),
                           "Enter must never fire when staging never succeeded")
-        # Below the 8s COMPLETION_TIMEOUT with room for the bounded, locked key sends.
-        self.assertLess(elapsed, 6,
-                         f"took {elapsed:.1f}s -- a never-submitted prompt must not wait out "
-                         "the completion timeout")
+        log = (self.logs_dir / "claude-task-notifier.log").read_text()
+        self.assertIn("task-n.txt never verifiably staged", log)
+        self.assertNotIn("timed out waiting for result", log,
+                         "a never-submitted prompt must not start the completion wait")
 
     def test_unconfirmed_submit_is_re_pressed(self):
         # A swallowed C-m leaves the prompt staged in the composer, so
