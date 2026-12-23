@@ -87,8 +87,16 @@ class Served(unittest.TestCase):
         return str(folder)
 
     def line(self, of):
+        """One render, after a request the session started a second before it was answered."""
+        from datetime import datetime, timezone
         self.clock += 10
-        status = _reading(of, self.clock)
+        stamp = lambda at: datetime.fromtimestamp(at, tz=timezone.utc).isoformat()  # noqa: E731
+        transcript = Path(self._tmp.name) / "transcript.jsonl"
+        with open(transcript, "a") as fh:
+            fh.write(json.dumps({"type": "api-request", "id": f"r{self.clock}", "timestamp": stamp(self.clock - 1)}) + "\n")
+            fh.write(json.dumps({"type": "assistant", "requestRef": f"r{self.clock}", "timestamp": stamp(self.clock),
+                                 "message": {"model": "claude-opus-5-5", "content": []}}) + "\n")
+        status = {**_reading(of, self.clock), "transcript_path": str(transcript)}
         with mock.patch.dict(os.environ, CORE_ENV):
             clh.observe_session_use(self.ws, status, now=self.clock)
             return qr.record_statusline(self.ws, status, now=self.clock, config_dir=self.folder,
@@ -131,8 +139,7 @@ class Served(unittest.TestCase):
         self.assertEqual(qs.read(self.ws, now=self.clock)["seven_day"]["used_pct"], 99.0)
         self.between()
         self.clock += int(clh.MOVE_SETTLE_S)                 # the folder has read the same for the settle period
-        self.assertFalse(self.line("second"))
-        self.assertTrue(self.line("second"), "and a request has finished since: the session is confirmed")
+        self.assertTrue(self.line("second"), "and a request started after it was answered: confirmed")
         self.assertIsNone(qs.unknown(self.ws))
         block = qs.read(self.ws, now=self.clock)
         self.assertEqual((block["v"], block["seven_day"]["used_pct"], block["limit_state"]), (1, 43.0, "allowed"))

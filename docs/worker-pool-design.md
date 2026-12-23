@@ -551,8 +551,8 @@ has moved the worker's status line names the account it launched on and "restart
 <new>" (or "previous account · restart to switch"), never the folder's new account. With
 none, it reads "next request uses <new>" until two requests have finished since the change,
 then names the new account; its usage is filed under the new account only once the folder's
-sign-in has read the same for 15 minutes and the session has finished a request after
-that. The adoption relies on Claude Code's
+sign-in has read the same for 15 minutes and the session's transcript records a served
+reply to a request started after that. The adoption relies on Claude Code's
 behaviour read from 2.1.332 and its stopped-continue wording; a later CLI that words it
 otherwise reads as an idle prompt, which is sent nothing and picks up the sign-in on its
 next task.

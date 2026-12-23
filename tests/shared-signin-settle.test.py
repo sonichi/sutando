@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """A session that shares its Claude folder's sign-in is on whatever account that folder is signed in to.
-After the sign-in changes under it, nothing it reports is filed or served until the folder has read the
-same for the settle period and the session has finished a request after that. No account is concluded
-from the usage windows a reading shows, so nothing kept per session can be wrong about the account.
+After the sign-in changes under it, nothing it reports is filed or served until it is confirmed there:
+the folder has read the same for the settle period, and the session's transcript records a served reply
+to a request that started after that. The settle period only withholds; a finished request proves no
+account, and neither does a window. A reading whose windows contradict the folder's account is withheld.
 
 Covers src/core_limit_hold.py (the rule), src/quota_record.py (what is filed), src/quota_status.py (what
 is served) and the usage report fetcher's cadence. Two accounts share one email and differ in organisation.
@@ -85,15 +86,16 @@ def _report(of, fable):
 
 class Sessions(unittest.TestCase):
     STORED = False  # no stored sign-in file: every session here shares the folder's sign-in
+    STARTS = True   # the CLI's transcript records when each request started
 
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
-        root = Path(self._tmp.name)
-        self.ws = root / "ws"
+        self.root = Path(self._tmp.name)
+        self.ws = self.root / "ws"
         (self.ws / "state").mkdir(parents=True)
-        self.folder = self.label(OLD, root / "core")
-        self.elsewhere = self.label(NEW, root / "elsewhere")
+        self.folder = self.label(OLD, self.root / "core")
+        self.elsewhere = self.label(NEW, self.root / "elsewhere")
         if self.STORED:
             (Path(self.folder) / clh.STORED_SIGNIN).touch()
         for patch in (mock.patch.object(ca, "core_config_dir", return_value=self.folder),
@@ -101,7 +103,7 @@ class Sessions(unittest.TestCase):
             patch.start()
             self.addCleanup(patch.stop)
         self.old, self.new = ca.account_digest(OLD), ca.account_digest(NEW)
-        self.spent: dict = {}
+        self.spent, self.asked = {}, 0
 
     def label(self, acct, folder=None):
         """Sign the folder in to `acct`: what its identity reads as from now on."""
@@ -116,15 +118,36 @@ class Sessions(unittest.TestCase):
             clh.record_launch_account(self.ws, on or self.old, now=at, seat=seat,
                                       config_dir=self.folder if seat else None)
 
-    def line(self, env, of, at, request=True, five=True, cost=True):
+    def transcript(self, env):
+        return self.root / f"transcript-{env.get('SUTANDO_TMUX_SESSION') or env.get('NAME') or 'core'}.jsonl"
+
+    def asks(self, env, at, answered=None, error=False):
+        """The session starts a request at `at`; it is answered at `answered`, or fails there with `error`."""
+        self.asked += 1
+        rows = [{"type": "api-request", "id": f"req-{self.asked}", "timestamp": _iso(at)}] if self.STARTS else []
+        if answered is not None:
+            model = "<synthetic>" if error else "claude-opus-5-5"
+            rows.append({"type": "assistant", "requestRef": f"req-{self.asked}", "timestamp": _iso(answered),
+                         "isApiErrorMessage": error, "message": {"model": model, "content": []}})
+        with open(self.transcript(env), "a") as fh:
+            fh.writelines(json.dumps(r) + "\n" for r in rows)
+
+    def line(self, env, of, at, request=True, five=True, cost=True, started=None):
         """One status line render of a session at `at`, as the hook runs it: True when its reading was
-        filed. `request` says a request finished since its last render (its request total grew)."""
-        key = env.get("SUTANDO_TMUX_SESSION") or "core"
+        filed. `request`: a request it started at `started` (default: a second ago) was just answered."""
+        key = env.get("SUTANDO_TMUX_SESSION") or env.get("NAME") or "core"
+        if request:
+            self.asks(env, at - 1 if started is None else started, answered=at)
         self.spent[key] = self.spent.get(key, 1000) + (500 if request else 0)
-        status = _reading(of, self.spent[key] if cost else None, five)
+        status = {**_reading(of, self.spent[key] if cost else None, five), "transcript_path": str(self.transcript(env))}
         with mock.patch.dict(os.environ, env):
             clh.observe_session_use(self.ws, status, now=at)
             return qr.record_statusline(self.ws, status, now=at, config_dir=self.folder, core_dir=self.folder)
+
+    def limit(self, env, at):
+        with mock.patch.dict(os.environ, env):
+            return qr.record_rate_limit(self.ws, now=at, config_dir=self.folder, core_dir=self.folder,
+                                        transcript=str(self.transcript(env)))
 
     def rec(self):
         return json.loads((self.ws / "state" / "quota-state.json").read_text())
@@ -144,21 +167,26 @@ class Sessions(unittest.TestCase):
             if entry is not None:
                 self.assertEqual((entry["utilization_7d"], entry["resets_at_7d"]),
                                  (USED[of][1] / 100, qr.iso(RESETS[of][1])), f"the {of} account's entry")
+                self.assertEqual(entry["limit_state"], "allowed", f"the {of} account's entry")
         top = "old" if rec["account"] == self.old else "new"
         self.assertEqual((rec["utilization_7d"], rec["identity"]["organization"]),
                          (USED[top][1] / 100, (OLD if top == "old" else NEW)["organizationName"]))
 
-    def settled(self, env, at):
-        """Past the settle period: the first render keeps the request total, the next finished request files."""
-        first = self.line(env, "new", at)
-        return first, self.line(env, "new", at + 30)
+    def moved(self, *envs, at=T0):
+        """Sessions on the old account; the folder then signs in to the new one, which the first one reads."""
+        envs = envs or (CORE,)
+        self.launch(*envs)
+        for env in envs:
+            self.assertTrue(self.line(env, "old", at - 60))
+        self.label(NEW)
+        self.assertFalse(self.line(envs[0], "new", at))
 
 
 class TheMoveAsItHappened(Sessions):
     """Three active sessions and an idle one share a folder. It moves to the new account at t0, reads as
     the old one again from +1 s to +179 s, and the sessions are on the new account from their next request."""
 
-    def test_nothing_is_misfiled_and_each_session_files_after_its_next_finished_request(self):
+    def test_nothing_is_misfiled_and_each_session_files_after_a_request_started_once_it_settled(self):
         self.launch(CORE, W1, W2, IDLE)
         for env in (CORE, W1, W2, IDLE):
             self.assertTrue(self.line(env, "old", T0 - 60))
@@ -167,7 +195,7 @@ class TheMoveAsItHappened(Sessions):
         clh.observe_session_switch(self.ws, None, T0)                # the move at t0, seen by a session monitor
         self.label(OLD)
 
-        late = self.line(W2, "old", T0 + 1)                          # the folder reads as old again from +1 s
+        late = self.line(W2, "old", T0 + 1, started=T0 - 5)          # the folder reads as old again from +1 s
         filed = [self.line(CORE, "new", T0 + 4), self.line(W1, "new", T0 + 17), self.line(W2, "new", T0 + 66),
                  self.line(W1, "new", T0 + 173)]
         self.assertEqual([late] + filed, [False] * 5, "the late reply, and the reading once filed under old")
@@ -183,23 +211,22 @@ class TheMoveAsItHappened(Sessions):
             self.assertEqual([self.line(env, "new", at) for env in (CORE, W1, W2)], [False] * 3)
         self.assertEqual(list(self.rec()["accounts"]), [self.old], "nothing filed until the label held steady")
         self.assertIsNone(self.served(steady - 1))
-        self.assertEqual(qs.unknown(self.ws), REASON)
-        self.assertEqual(self.settled(W1, steady), (False, True), "a worker first: under the new account")
+        self.assertTrue(self.line(W1, "new", steady + 5), "a worker first: a request started after the period")
         self.unmixed()
-        self.assertEqual(self.rec()["accounts"][self.new]["utilization_7d"], 0.2)
-        self.assertIsNone(self.served(steady + 31), "the core itself is not confirmed yet")
-        self.assertEqual(self.settled(CORE, steady + 40), (False, True))
-        self.assertEqual(self.settled(W2, steady + 50), (False, True))
+        self.assertEqual(self.rec()["account"], self.old, "the core is not confirmed: the top level stays")
+        self.assertIsNone(self.served(steady + 6))
+        self.assertEqual(qs.unknown(self.ws), REASON)
+        self.assertTrue(self.line(CORE, "new", steady + 40))
+        self.assertTrue(self.line(W2, "new", steady + 50))
         self.unmixed()
         rec = self.rec()
         self.assertEqual((rec["account"], rec["identity"]["organization"]), (self.new, "Own Org"))
         self.assertEqual(self.served(steady + 90)["seven_day"], {"used_pct": 20.0, "resets_at": RESETS["new"][1]})
         self.assertIsNone(qs.unknown(self.ws))
         self.assertFalse(self.line(IDLE, "old", T0 + 1100, request=False), "still idle, still its old numbers")
-        self.unmixed()
         self.assertTrue(self.line(IDLE, "new", T0 + 1162), "its first request since the move files, no restart")
         self.unmixed()
-        self.assertEqual(rec["accounts"][self.old]["utilization_7d"], 0.99, "the account left keeps its own")
+        self.assertEqual(self.rec()["accounts"][self.old]["utilization_7d"], 0.99, "the account left keeps its own")
         now = {p.name: p.read_text() for p in (self.ws / "state").glob("core-launch-account*.json")}
         self.assertEqual(now, launched, "no session was restarted")
         for env in (CORE, W1, W2, IDLE):
@@ -220,7 +247,7 @@ class TheMoveAsItHappened(Sessions):
         self.assertEqual(list(self.rec()["accounts"]), [self.old])
         self.assertEqual(self.change()[2], clh.LIKELY)
 
-    def test_a_state_file_left_stuck_by_an_earlier_version_recovers_on_the_next_requests(self):
+    def stuck(self):
         """On disk: the folder long on the new account, the session still recorded on the old one with the
         new account's windows kept as the old one's, and an entry under the old key with the new week."""
         self.launch(CORE)
@@ -237,81 +264,208 @@ class TheMoveAsItHappened(Sessions):
         mixed["identity"] = ca.account_identity(OLD)
         (state / "quota-state.json").write_text(json.dumps({**mixed, "account": self.old,
                                                              "accounts": {self.old: mixed}}))
-        later = moved + 12 * 3600
+        return moved + 12 * 3600
+
+    def test_a_state_file_left_stuck_by_an_earlier_version_recovers_on_its_next_request(self):
+        later = self.stuck()
         self.assertEqual(self.change(), (self.old, self.new, clh.LIKELY))
         self.assertIsNone(self.served(later))
-        self.assertEqual(self.settled(CORE, later), (False, True))
+        self.assertTrue(self.line(CORE, "new", later))
         rec = self.rec()
         self.assertEqual((rec["account"], rec["utilization_7d"], rec["identity"]["organization"]),
                          (self.new, 0.2, "Own Org"))
         self.assertIsNone(self.change())
-        self.assertEqual(self.served(later + 31)["seven_day"]["used_pct"], 20.0)
-        kept = json.loads((state / clh.SIGNIN_USE_FILE).read_text())
-        self.assertFalse({"on", "left", "own"} & set(kept), "nothing is kept about which account a reading showed")
+        self.assertEqual(self.served(later + 1)["seven_day"]["used_pct"], 20.0)
+        kept = json.loads((self.ws / "state" / clh.SIGNIN_USE_FILE).read_text())
+        self.assertFalse({"on", "left", "own"} & set(kept), "nothing an earlier version concluded is kept")
+
+
+class NoRequestStarts(Sessions):
+    """A transcript that records no request starts: nothing ties a reading to when it was asked."""
+
+    STARTS = False
+
+    def test_such_a_session_stays_unconfirmed_and_is_told_why(self):
+        self.moved()
+        for at in (SETTLE + 5, SETTLE + 60, 3 * SETTLE):
+            self.assertFalse(self.line(CORE, "new", T0 + at))
+        self.assertEqual(self.change()[2], clh.LIKELY)
+        self.assertEqual(list(self.rec()["accounts"]), [self.old])
+        self.assertIsNone(self.served(T0 + 3 * SETTLE))
+        self.assertEqual(qs.unknown(self.ws), REASON)
+        self.assertFalse(self.limit(CORE, T0 + 3 * SETTLE + 5))
+
+    def test_one_nothing_changed_under_files_as_before(self):
+        self.launch(CORE)
+        self.assertTrue(self.line(CORE, "old", T0 - 60))
+        self.assertTrue(self.limit(CORE, T0 - 50))
+
+
+class NotProofOfAnAccount(Sessions):
+    """What a finished request, a settled label and a window do not prove."""
+
+    def test_a_request_started_on_the_old_account_that_finishes_after_the_period_is_not_filed(self):
+        self.moved()
+        self.asks(CORE, T0 - 30)                                     # in flight across the move
+        self.assertFalse(self.line(CORE, "new", T0 + SETTLE + 5, request=False), "the total is kept here")
+        self.asks(CORE, T0 - 30, answered=T0 + SETTLE + 60)          # and answered only now
+        self.spent["core"] += 500
+        self.assertFalse(self.line(CORE, "old", T0 + SETTLE + 61, request=False), "the old account's answer")
+        self.assertEqual(self.change()[2], clh.PENDING)
+        self.unmixed()
+        self.assertEqual(list(self.rec()["accounts"]), [self.old])
+        self.assertIsNone(self.served(T0 + SETTLE + 62))
+        self.assertTrue(self.line(CORE, "new", T0 + SETTLE + 90), "a request started after the period does")
+
+    def test_a_late_limit_error_of_the_old_account_after_the_period_marks_no_account(self):
+        self.moved()
+        self.asks(CORE, T0 - 30, answered=T0 + SETTLE + 60)          # the old account's reply, late
+        self.spent["core"] += 500
+        self.assertFalse(self.line(CORE, "old", T0 + SETTLE + 61, request=False))
+        self.asks(CORE, T0 - 20, answered=T0 + SETTLE + 70, error=True)
+        self.assertFalse(self.limit(CORE, T0 + SETTLE + 70), "the session is not confirmed")
+        self.assertTrue(self.line(CORE, "new", T0 + SETTLE + 90))
+        self.unmixed()
+        self.asks(CORE, T0 + SETTLE + 100, answered=T0 + SETTLE + 101, error=True)
+        self.assertTrue(self.limit(CORE, T0 + SETTLE + 101), "a request started after the period: its own limit")
+        self.assertEqual((self.rec()["account"], self.rec()["limit_state"]), (self.new, "rejected"))
+        self.assertEqual(self.rec()["accounts"][self.old]["limit_state"], "allowed")
+
+    def test_with_two_sessions_one_late_old_answer_touches_neither_entry(self):
+        self.moved(CORE, W1)
+        self.assertTrue(self.line(W1, "new", T0 + SETTLE + 5))
+        self.asks(CORE, T0 - 30, answered=T0 + SETTLE + 60)
+        self.spent["core"] += 500
+        self.assertFalse(self.line(CORE, "old", T0 + SETTLE + 61, request=False))
+        self.asks(CORE, T0 - 20, answered=T0 + SETTLE + 70, error=True)
+        self.assertFalse(self.limit(CORE, T0 + SETTLE + 70))
+        self.unmixed()
+        rec = self.rec()
+        self.assertEqual((rec["account"], rec["accounts"][self.new]["utilization_7d"]), (self.old, 0.2))
+        self.assertIsNone(self.served(T0 + SETTLE + 71), "the core is still unconfirmed")
+
+    def test_a_flip_back_after_the_other_account_was_read_since_the_launch_is_a_change(self):
+        """The other account is read twice around a launch on this one, then this one again."""
+        self.launch(W1)
+        self.assertTrue(self.line(W1, "old", T0 - 60))
+        self.label(NEW)
+        clh.observe_session_switch(self.ws, None, T0)
+        self.label(OLD)
+        self.launch(CORE, at=T0 + 10)                                # launched while it read as old
+        self.label(NEW)
+        with mock.patch.object(clh, "write_status", side_effect=OSError):
+            clh.observe_session_switch(self.ws, None, T0 + 15)       # read after the launch; nothing could be kept
+        self.label(OLD)
+        self.assertFalse(self.line(CORE, "new", T0 + 20), "it may have taken the other sign-in")
+        self.assertIsNotNone(self.change())
+        self.assertEqual(list(self.rec()["accounts"]), [self.old])
+        self.unmixed()
+
+    def test_a_reading_that_still_shows_the_windows_from_before_the_change_confirms_nothing(self):
+        """A request started after the period is answered, but the numbers on screen are the old ones."""
+        self.moved()
+        for at in (5, 60, 600):
+            self.assertFalse(self.line(CORE, "old", T0 + SETTLE + at), "served, yet still the old windows")
+        self.assertIsNotNone(self.change())
+        self.assertEqual(list(self.rec()["accounts"]), [self.old])
+        self.assertIsNone(self.served(T0 + SETTLE + 601))
+        self.assertTrue(self.line(CORE, "new", T0 + SETTLE + 700))
+
+    def test_a_total_that_grows_with_no_request_started_after_the_period_confirms_nothing(self):
+        """A failed request, or a resumed conversation with a larger total."""
+        self.moved()
+        self.assertFalse(self.line(CORE, "old", T0 + SETTLE + 5, request=False))
+        self.asks(CORE, T0 + SETTLE + 10, answered=T0 + SETTLE + 11, error=True)
+        for at in (12, 60):
+            self.spent["core"] += 5000
+            self.assertFalse(self.line(CORE, "old", T0 + SETTLE + at, request=False))
+        self.assertIsNone(self.served(T0 + SETTLE + 61))
+        self.assertEqual(list(self.rec()["accounts"]), [self.old])
+
+    def test_a_confirmed_sessions_reading_that_contradicts_the_folders_account_is_not_filed(self):
+        self.moved()
+        self.assertTrue(self.line(CORE, "new", T0 + SETTLE + 5))
+        self.assertFalse(self.line(CORE, "old", T0 + SETTLE + 20, request=False), "the old windows again")
+        third = {"old": (RESETS["old"][0] + 7200, RESETS["old"][1] + 7200)}
+        with mock.patch.dict(RESETS, third):
+            self.assertFalse(self.line(CORE, "old", T0 + SETTLE + 30), "not the windows on record for it")
+        self.unmixed()
+        self.assertTrue(self.line(CORE, "new", T0 + SETTLE + 40))
+
+
+class ASessionThatIsNeitherTheCoreNorAWorker(Sessions):
+    """A Claude Code window opened by hand in the same folder: no seat, so it is never confirmed."""
+
+    OTHER = {"SUTANDO_CORE_SESSION": "", "NAME": "byhand"}
+
+    def test_it_files_nothing_and_no_limit_while_the_folders_sign_in_is_unsettled(self):
+        self.moved()
+        self.assertFalse(self.line(self.OTHER, "old", T0 + 5, request=False), "its old numbers, re-rendered")
+        self.assertFalse(self.limit(self.OTHER, T0 + 6), "a late limit error from it")
+        self.unmixed()
+        rec = self.rec()
+        self.assertEqual((rec["account"], rec["limit_state"], list(rec["accounts"])), (self.old, "allowed", [self.old]))
+
+    def test_after_the_period_its_old_numbers_are_still_not_filed_and_the_top_level_is_not_its(self):
+        self.moved(CORE, W1)
+        self.assertTrue(self.line(W1, "new", T0 + SETTLE + 5))
+        self.assertFalse(self.line(self.OTHER, "old", T0 + SETTLE + 10, request=False), "contradicts the record")
+        self.assertTrue(self.line(self.OTHER, "new", T0 + SETTLE + 20))
+        self.unmixed()
+        self.assertEqual(self.rec()["account"], self.old, "while the core is between, no one moves the top level")
+
+    def test_in_a_folder_whose_sign_in_never_changed_it_files_as_before(self):
+        self.assertTrue(self.line(self.OTHER, "old", T0))
+        self.assertTrue(self.limit(self.OTHER, T0 + 5))
+        self.assertEqual((self.rec()["account"], self.rec()["limit_state"]), (self.old, "rejected"))
 
 
 class TheRule(Sessions):
-    def moved(self, *envs):
-        self.launch(*(envs or (CORE,)))
-        for env in envs or (CORE,):
-            self.assertTrue(self.line(env, "old", T0 - 60))
-        self.label(NEW)
-        self.assertFalse(self.line((envs or (CORE,))[0], "new", T0))
-
     def test_the_period_is_one_constant_counted_from_the_labels_last_change(self):
         self.assertEqual(clh.MOVE_SETTLE_S, 15 * 60.0)
         self.moved()
-        self.assertEqual(self.settled(CORE, T0 + SETTLE - 40), (False, False))
-        self.assertEqual(self.settled(CORE, T0 + SETTLE), (False, True))
+        self.assertFalse(self.line(CORE, "new", T0 + SETTLE - 30))
+        self.assertFalse(self.line(CORE, "new", T0 + SETTLE + 1, started=T0 + SETTLE - 1), "started inside it")
+        self.assertTrue(self.line(CORE, "new", T0 + SETTLE + 5, started=T0 + SETTLE))
 
-    def test_only_a_request_finished_after_the_period_counts(self):
+    def test_a_re_render_with_no_new_request_confirms_nothing(self):
         self.moved()
-        self.assertFalse(self.line(CORE, "new", T0 + SETTLE - 1), "finished inside the period")
         for at in (5, 300, 3600):
-            self.assertFalse(self.line(CORE, "new", T0 + SETTLE + at, request=False), "re-rendered, no request")
+            self.assertFalse(self.line(CORE, "new", T0 + SETTLE + at, request=False))
         self.assertEqual(self.change(), (self.old, self.new, clh.PENDING))
         self.assertTrue(self.line(CORE, "new", T0 + SETTLE + 3700))
 
-    def test_a_render_with_no_request_total_confirms_nothing(self):
+    def test_a_render_with_no_request_total_is_confirmed_by_its_transcript_alone(self):
         self.moved()
-        for at in (10, 60, 600):
-            self.assertFalse(self.line(CORE, "new", T0 + SETTLE + at, cost=False))
-        self.assertEqual(self.change()[2], clh.PENDING)
+        self.assertTrue(self.line(CORE, "new", T0 + SETTLE + 10, cost=False))
 
-    def test_a_total_that_starts_over_is_counted_from_there(self):
-        self.moved()
-        self.assertFalse(self.line(CORE, "new", T0 + SETTLE + 5))
-        self.spent["core"] = 0                                       # a new conversation
-        self.assertFalse(self.line(CORE, "new", T0 + SETTLE + 10, request=False))
-        self.assertTrue(self.line(CORE, "new", T0 + SETTLE + 20))
-
-    def test_a_session_launched_after_the_change_has_nothing_to_wait_for(self):
+    def test_a_session_launched_after_the_change_was_recorded_has_nothing_to_wait_for(self):
         self.moved()
         self.launch(W1, at=T0 + 60, on=self.new)
         self.assertTrue(self.line(W1, "new", T0 + 61))
         self.unmixed()
-        self.assertEqual(self.rec()["account"], self.new, "the folder's account, with its own numbers")
-        self.assertIsNone(self.served(T0 + 62), "the core itself is not confirmed, so it is served nothing")
+        self.assertEqual(self.rec()["account"], self.old, "the core, between accounts, keeps the top level")
+        self.assertIsNone(self.served(T0 + 62))
         self.assertIsNone(self.change(W1))
 
-    def test_a_change_first_read_at_a_launch_did_not_happen_under_that_run(self):
+    def test_a_change_first_recorded_after_a_relaunch_still_waits_but_its_limit_is_the_folders(self):
         self.launch(CORE)
         self.assertTrue(self.line(CORE, "old", T0 - 60))
         self.label(NEW)                                              # nothing reads it before the relaunch
         self.launch(CORE, at=T0 + 30, on=self.new)
         clh.observe_session_switch(self.ws, None, T0 + 40)
-        self.assertIsNone(self.change())
-        self.assertEqual(clh.limit_account(self.ws), self.new)
-        self.assertTrue(self.line(CORE, "new", T0 + 41))
+        self.assertEqual(self.change()[2], clh.PENDING, "what was read between is not known")
+        self.assertEqual(clh.limit_account(self.ws), self.new, "a limit it shows cannot predate its launch")
+        self.assertFalse(self.line(CORE, "new", T0 + 41))
+        self.assertTrue(self.line(CORE, "new", T0 + 40 + SETTLE + 5))
 
-    def test_a_sighting_that_cannot_be_stamped_costs_nothing(self):
+    def test_a_flip_and_back_that_nothing_observed_is_not_seen(self):
+        """The rule's limit: a change is known only once a status line or a monitor has read it."""
         self.launch(CORE)
-        first = clh.observe_session_switch(self.ws, None, T0)
-        with mock.patch.object(clh, "write_status", side_effect=OSError):
-            self.assertEqual(clh.observe_session_switch(self.ws, None, T0 + 60), first)
-        self.assertEqual(clh.observe_session_switch(self.ws, None, T0 + 120), first, "the stamp is not returned")
-        kept = json.loads((self.ws / "state" / clh.SWITCH_FILE).read_text())[clh._folder_key(self.folder)]
-        self.assertEqual(kept["seen"], T0 + 120)
+        self.assertTrue(self.line(CORE, "old", T0 - 60))
+        self.label(NEW)
+        self.label(OLD)
+        self.assertIsNone(self.change())
 
     def test_a_change_no_one_has_recorded_yet_files_nothing(self):
         self.launch(CORE)
@@ -331,37 +485,29 @@ class TheRule(Sessions):
         self.line(CORE, "new", T0 + 30)
         self.line(CORE, "new", T0 + 60)
         self.assertEqual((self.change()[2], clh.limit_account(self.ws)), (clh.LIKELY, self.new))
-        self.settled(CORE, T0 + SETTLE)
+        self.assertTrue(self.line(CORE, "new", T0 + SETTLE + 30))
         self.assertEqual((clh.limit_account(self.ws), clh.between_accounts(self.ws)), (self.new, False))
         self.assertEqual(clh.moved_at(self.ws), T0 + SETTLE + 30)
 
     def test_a_usage_limit_is_filed_under_neither_account_until_the_session_is_confirmed(self):
         self.moved()
-        with mock.patch.dict(os.environ, CORE):
-            self.assertFalse(qr.record_rate_limit(self.ws, now=T0 + 5, config_dir=self.folder, core_dir=self.folder))
-            self.settled(CORE, T0 + SETTLE)
-            self.assertTrue(qr.record_rate_limit(self.ws, now=T0 + SETTLE + 60, config_dir=self.folder,
-                                                 core_dir=self.folder))
+        self.assertFalse(self.limit(CORE, T0 + 5))
+        self.assertTrue(self.line(CORE, "new", T0 + SETTLE + 5))
+        self.assertTrue(self.limit(CORE, T0 + SETTLE + 60))
         rec = self.rec()
         self.assertEqual((rec["account"], rec["limit_state"]), (self.new, "rejected"))
         self.assertEqual(rec["accounts"][self.old]["limit_state"], "allowed")
 
-    def test_a_worker_confirmed_before_the_core_files_the_folders_account_with_its_own_numbers(self):
+    def test_a_worker_confirmed_before_the_core_leaves_the_top_level_alone(self):
         self.moved(CORE, W1)
-        self.assertEqual(self.settled(W1, T0 + SETTLE), (False, True))
+        self.assertTrue(self.line(W1, "new", T0 + SETTLE + 5))
         self.unmixed()
         rec = self.rec()
-        self.assertEqual((rec["account"], rec["utilization_7d"]), (self.new, 0.2))
-        self.assertEqual(rec["accounts"][self.old]["utilization_7d"], 0.99)
-        self.assertIsNone(self.served(T0 + SETTLE + 31), "the core's own tab waits for the core")
-
-    def test_a_flip_and_back_that_nothing_observed_is_not_seen(self):
-        """The rule's limit: a change is known only once a status line or a monitor has read it."""
-        self.launch(CORE)
-        self.assertTrue(self.line(CORE, "old", T0 - 60))
-        self.label(NEW)
-        self.label(OLD)
-        self.assertIsNone(self.change())
+        self.assertEqual((rec["account"], rec["utilization_7d"]), (self.old, 0.99))
+        self.assertEqual(rec["accounts"][self.new]["utilization_7d"], 0.2)
+        self.assertIsNone(self.served(T0 + SETTLE + 6), "the core's own tab waits for the core")
+        self.assertTrue(self.line(CORE, "new", T0 + SETTLE + 10))
+        self.assertEqual(self.rec()["account"], self.new)
 
     def test_the_status_line_names_the_folders_account_once_confirmed(self):
         import statusline_config as cfg
@@ -371,8 +517,29 @@ class TheRule(Sessions):
         self.moved()
         with mock.patch.object(cfg, "workspace", return_value=self.ws), mock.patch.dict(os.environ, CORE):
             self.assertEqual(mod._account_label(), f"{EMAIL} · Team Org · next request uses {EMAIL} · Own Org")
-            self.settled(CORE, T0 + SETTLE)
+            self.assertTrue(self.line(CORE, "new", T0 + SETTLE + 5))
             self.assertEqual(mod._account_label(), f"{EMAIL} · Own Org")
+
+    def test_a_transcript_that_cannot_be_read_confirms_nothing(self):
+        self.moved()
+        self.assertIsNone(clh.request_started_since(None, T0))
+        self.assertIsNone(clh.request_started_since(str(self.root / "missing.jsonl"), T0))
+        self.transcript(CORE).write_text("not json\n[]\n" + json.dumps({"type": "api-request", "id": 7}) + "\n")
+        self.assertIsNone(clh.request_started_since(str(self.transcript(CORE)), T0))
+        self.assertFalse(self.line(CORE, "new", T0 + SETTLE + 5, request=False))
+
+    def test_unread_guards_file_as_before(self):
+        self.moved()
+        self.assertTrue(self.line(CORE, "new", T0 + SETTLE + 5))
+        for name in ("reading_contradicted", "limit_unbound", "folder_unsettled"):
+            with mock.patch.object(clh, name, side_effect=OSError):
+                self.assertTrue(self.line(CORE, "new", T0 + SETTLE + 20, request=False))
+                self.assertTrue(self.limit(CORE, T0 + SETTLE + 21))
+        with mock.patch.object(clh, "_confirmed_use", side_effect=OSError):
+            self.assertFalse(clh.reading_contradicted(self.ws, _reading("new", 1), CORE, now=T0))
+            self.assertFalse(clh.limit_unbound(self.ws, None, CORE))
+        with mock.patch.object(clh, "between_accounts", side_effect=OSError):
+            self.assertTrue(self.line(CORE, "new", T0 + SETTLE + 30, request=False))
 
 
 class Kept(Sessions):
@@ -390,7 +557,8 @@ class Kept(Sessions):
     def test_a_session_whose_folder_never_changed_files_as_before(self):
         self.launch(CORE)
         self.assertTrue(self.line(CORE, "old", T0 - 60))
-        self.assertFalse((self.ws / "state" / clh.SIGNIN_USE_FILE).exists(), "nothing is kept for it")
+        kept = json.loads((self.ws / "state" / clh.SIGNIN_USE_FILE).read_text())
+        self.assertEqual(set(kept), {"launched_at", "filed"}, "only the windows of what it filed")
         self.assertIsNone(self.change())
         self.assertEqual(clh.account_in_use(self.ws), self.old)
 
@@ -415,7 +583,6 @@ class Kept(Sessions):
         self.assertTrue(self.line(CORE, "old", T0 - 60))
         self.label(NEW)
         self.line(CORE, "new", T0, five=False)
-        self.line(CORE, "new", T0 + SETTLE, five=False)
         self.assertTrue(self.line(CORE, "new", T0 + SETTLE + 30, five=False))
         at = T0 + SETTLE + 31
         self.assertIn("usage_report", self.rec(), "kept, and within its own freshness bound")

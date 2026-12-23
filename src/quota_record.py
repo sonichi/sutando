@@ -14,8 +14,12 @@ latest entry is under `accounts`. Another login never changes the core's numbers
 An entry continues only the same identified login's; a login with no oauthAccount is advisory.
 A session whose folder holds a stored sign-in file stays on its launch account after the folder signs in
 to another, and files under the launch account. Any other session is on whatever account its folder is
-signed in to; after that sign-in changes under it, it files nothing until the folder has read the same for
-the settle period and the session has finished a request since (core_limit_hold.observe_session_use).
+signed in to; after that sign-in changes under it, it files nothing until it is confirmed there
+(core_limit_hold.observe_session_use: the folder has read the same for the settle period and the session's
+transcript records a served reply to a request started after it). The settle period only withholds; it
+proves no account. A reading whose windows contradict the folder's account is withheld even then, and so
+is a limit no request start can be tied to. A session that is neither the core nor a pool worker files
+nothing while its folder's sign-in is unsettled, and never changes the top level while the core is between.
 Each identified entry carries `identity` (email, organisation, a display label), so two organisations
 under one email read apart; an entry written before that has none until its login writes again.
 
@@ -431,7 +435,35 @@ def _who(workspace, config_dir: Optional[str], core_dir: Optional[str], change: 
         identity = identity_for(config_dir, key) if bound else None
     running = _core_running(workspace)  # its launch account, until it restarts or moves in place
     is_core = bound and (key == running if running else not launched and same_login(config_dir, core_dir))
-    return key, is_core, bound, identity
+    # While the core itself is between accounts no session's write is the core's: the top level stays.
+    return key, is_core and not _core_between(workspace), bound, identity
+
+
+def _core_between(workspace) -> bool:
+    try:
+        from core_limit_hold import between_accounts
+        return between_accounts(Path(workspace))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _withheld(workspace, config_dir: Optional[str], now: Optional[float], status: Any = None,
+              transcript: Any = None, limit: bool = False) -> bool:
+    """Whether what a session reports must not be filed under its folder's account: its reading's
+    windows contradict that account, its limit cannot be tied to a request started after the settle
+    period, or it is neither the core nor a pool worker and its folder's sign-in has not settled.
+    Each only withholds; none says which account it is. Unread is filed as before."""
+    try:
+        import core_limit_hold as clh
+        ws, at = Path(workspace), time.time() if now is None else now
+        folder = config_dir or os.environ.get("CLAUDE_CONFIG_DIR") or None
+        if not clh.session_seat()[0] and folder and clh.folder_unsettled(ws, folder, at):
+            return True
+        if limit:
+            return clh.limit_unbound(ws, transcript)
+        return clh.reading_contradicted(ws, status, now=at)
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def _account_change(workspace) -> Optional[tuple]:
@@ -476,6 +508,8 @@ def record_statusline(workspace, status: Any, now: Optional[float] = None,
     change = _account_change(workspace)
     if windows_from_statusline(status) is None or _between_accounts(change):
         return False
+    if _withheld(workspace, config_dir, now, status=status):
+        return False
     seen = observed_at(status, now)
     key, is_core, bound, identity = _who(workspace, config_dir, core_dir, change)
     return _update(workspace, lambda prev: route(
@@ -508,12 +542,14 @@ def record_usage_report(workspace, report: Any, stale_after_s: float, now: Optio
 
 
 def record_rate_limit(workspace, now: Optional[float] = None, detail: str = "",
-                      config_dir: Optional[str] = None, core_dir: Optional[str] = None) -> bool:
+                      config_dir: Optional[str] = None, core_dir: Optional[str] = None,
+                      transcript: Any = None) -> bool:
     """Record one StopFailure `rate_limit` under the session's account; True when written. Not written
-    while the session is between accounts: the request may be the old account's."""
+    while the session is between accounts, nor, after a change, unless its `transcript` records that
+    its last request started after the settle period: the request may be the old account's."""
     at = time.time() if now is None else now
     change = _account_change(workspace)
-    if _between_accounts(change):
+    if _between_accounts(change) or _withheld(workspace, config_dir, at, transcript=transcript, limit=True):
         return False
     key, is_core, bound, identity = _who(workspace, config_dir, core_dir, change)
     return _update(workspace, lambda prev: route(
