@@ -55,7 +55,7 @@ assert_contains() {
   local needle="$3"
   # `--` terminates flag parsing so needles starting with `--` (like
   # `--from=...`) aren't mistaken for grep options. macOS BSD grep needs it.
-  if printf '%s' "$haystack" | grep -qF -- "$needle"; then
+  if grep -qF -- "$needle" <<<"$haystack"; then
     assert_pass "$label"
   else
     assert_fail "$label" "expected to contain: $needle"
@@ -259,7 +259,7 @@ echo "Import-UX (--import / --migrate alias / weight-reduction excludes):"
 # (a) --import is the canonical flag — invocation should NOT print
 #     deprecation warning.
 out=$(bash "$SETUP" --import 2>&1 </dev/null) || true
-if printf '%s' "$out" | grep -qF -- "--migrate is deprecated"; then
+if grep -qF -- "--migrate is deprecated" <<<"$out"; then
   assert_fail "--import does NOT print deprecation warning" "found warning in output"
 else
   assert_pass "--import does NOT print deprecation warning"
@@ -280,7 +280,7 @@ assert_contains "--import echoes --import in status line" "$out" "sutando-shell-
 #     preview is truncated to 50 lines and may not show every filter).
 filters_block=$(sed -n "/RSYNC_FILTERS+=(/,/^    )/p" "$SETUP")
 for excl in "shell-snapshots/" "history.jsonl" "file-history/"; do
-  if printf '%s' "$filters_block" | grep -qF -- "--exclude='$excl'"; then
+  if grep -qF -- "--exclude='$excl'" <<<"$filters_block"; then
     assert_pass "exclude '$excl' present in RSYNC_FILTERS"
   else
     assert_fail "exclude '$excl' missing from RSYNC_FILTERS" "see src/agent/claude/cli/sutando-shell-setup.sh"
@@ -291,7 +291,7 @@ done
 #     exclude list (the (B) copy + warn shift). The pre-fix versions had
 #     these as excludes; reverting them is the core of this PR.
 for not_excl in "channels/*/*.env" "channels/*/access.json.bak"; do
-  if printf '%s' "$filters_block" | grep -qF -- "--exclude='$not_excl"; then
+  if grep -qF -- "--exclude='$not_excl" <<<"$filters_block"; then
     assert_fail "exclude '$not_excl' should be ABSENT (copy + warn policy)" "see filter block"
   else
     assert_pass "exclude '$not_excl' absent (copy + warn policy)"

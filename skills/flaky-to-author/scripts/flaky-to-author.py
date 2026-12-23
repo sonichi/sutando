@@ -11,8 +11,9 @@ Steps, all against the repo's default branch on GitHub:
      test()/it()/describe() call, `.each` table forms included, or a pytest parametrize id (its
      extent runs until that line's brackets close), or a top-level key of the object a
      `defineSurface('name', {...})` call registers (from the key to the end of its value), or a check
-     a shell suite reports (`check $? "title"`, `ok "title"` / `bad "title"`, `echo "FAIL: title"`):
-     the calls that report it and the lines just above them. A part the shell fills in reads as `…`,
+     a shell suite reports (`check $? "title"`, `ok "title"` / `bad "title"`, `echo "FAIL: title"`)
+     or a script-style Python suite does (`check("title", condition)`, by its own reporter):
+     the calls that report it and the lines just above them. A part filled in at run time reads as `…`,
      and NAME may be the title as the run printed it: `waits (6s)` finds `waits (…s)`.
   2. Name the author with GraphQL `blame` over those lines. The author is the GitHub login whose
      commits last touched the most of the scenario's lines. A tie goes to the login that wrote the
@@ -57,6 +58,7 @@ DUP_CHECK = REPO / "skills" / "proactive-loop" / "scripts" / "gh-duplicate-check
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from flaky_key import (CITE_HINT, canonical_run, cite_line, key_extent, key_matches, make_key,  # noqa: E402
                        read_key, runs_in, scenarios, written_name)
+from python_checks import python_check_extent  # noqa: E402
 from shell_scenarios import shell_extent  # noqa: E402
 
 NOTIFY = Path("skills") / "collaboration-intelligence" / "scripts" / "notify_reviewers.py"
@@ -226,6 +228,8 @@ def locate_with_declaration(text: str, scenario: str) -> "Optional[tuple[int, in
         first, last = key_extent(text, scenario, i)
     elif kind == "shell":
         first, last = shell_extent(text, scenario)
+    elif kind == "check":
+        first, last = python_check_extent(text, scenario)
     else:
         first, last = _python_extent(lines, i) if kind == "def" else _bracket_extent(lines, i)
     return first, last, i + 1

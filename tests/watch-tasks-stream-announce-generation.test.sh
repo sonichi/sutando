@@ -43,9 +43,9 @@ check $? "plain dispatch: exactly one generation line"
 
 # --- unset: nothing is added ---------------------------------------------------------------------
 out="$(run_watcher unset "" "")"
-printf '%s\n' "$out" | grep -q '^TASK_FILE: task-unset.txt$'
+grep -q '^TASK_FILE: task-unset.txt$' <<<"$out"
 check $? "switch unset: the task is announced"
-! printf '%s\n' "$out" | grep -q 'TASK_GENERATION'
+! grep -q 'TASK_GENERATION' <<<"$out"
 check $? "switch unset: no generation line"
 
 # --- a handler that declines (probe rc 3) ----------------------------------------------------
