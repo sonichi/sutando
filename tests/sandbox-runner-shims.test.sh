@@ -31,7 +31,7 @@ SH
 chmod +x "$STUB/gh" "$STUB/codex"
 PATH="$STUB:$PATH"
 cp "$ROOT/tests/_helpers/confined_stub.sh" "$STUB/"
-export OPENAI_API_KEY=test-only
+export CODEX_API_KEY=test-only
 
 # No skill metadata: the installer and the linter must not see a skill here.
 [ -e "$ROOT/skills/claude-codex/SKILL.md" ] || [ -e "$ROOT/skills/claude-codex/manifest.json" ] && meta=present || meta=none

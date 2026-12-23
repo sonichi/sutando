@@ -118,7 +118,7 @@ class Runner(unittest.TestCase):
     def review(self, *args, **env):
         r = subprocess.run(["bash", str(ROOT / "src/sandbox/review-pr.sh"), *args], capture_output=True, text=True,
                            stdin=subprocess.DEVNULL, timeout=60, env={
-                               **os.environ, "PATH": f"{self.dir}:{os.environ['PATH']}", "OPENAI_API_KEY": "test-only",
+                               **os.environ, "PATH": f"{self.dir}:{os.environ['PATH']}", "CODEX_API_KEY": "test-only",
                                "TMPDIR": str(self.dir / "tmp"), **env})
         log = self.dir / "gh.log"
         return r, log.read_text() if log.exists() else ""

@@ -33,7 +33,8 @@ PROFILE = "sparrow_restricted"
 # The only owner settings passed on: which model answers, and how it is reached.
 MODEL_KEYS = ("model", "model_provider", "model_providers", "model_reasoning_effort", "openai_base_url",
               "chatgpt_base_url", "forced_login_method", "forced_chatgpt_workspace_id")
-API_KEY_ENV = ("OPENAI_API_KEY", "CODEX_API_KEY")
+# The one key `codex exec` takes from the environment; measured, OPENAI_API_KEY is not used.
+API_KEY_ENV = ("CODEX_API_KEY",)
 # What codex itself keeps of the caller's environment, beside a variable its model settings name.
 ENV_KEEP = ("PATH", "HOME", "USER", "LOGNAME", "LANG", "TMPDIR", "TERM", "OPENAI_BASE_URL", "SSL_CERT_FILE",
             "SSL_CERT_DIR", "CODEX_CA_CERTIFICATE") + API_KEY_ENV + tuple(

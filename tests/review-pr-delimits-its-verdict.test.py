@@ -54,7 +54,7 @@ class ReviewPrDelimitsItsVerdict(unittest.TestCase):
         shutil.copy(Path(__file__).resolve().parent / "_helpers/confined_stub.sh", bin_dir)
         for f in ("gh", "codex"):
             (bin_dir / f).chmod(0o755)
-        env = {**isolated_child_env(), "PATH": f"{bin_dir}:{os.environ['PATH']}", "OPENAI_API_KEY": "test-only"}
+        env = {**isolated_child_env(), "PATH": f"{bin_dir}:{os.environ['PATH']}", "CODEX_API_KEY": "test-only"}
         r = subprocess.run(["bash", str(SCRIPT), "1"], capture_output=True, text=True,
                            timeout=180, env=env)
         return r

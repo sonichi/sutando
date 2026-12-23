@@ -160,7 +160,7 @@ class TheTurn(Host):
         self.assertEqual(self.main("--", "hi")[0], 0)
         self.assertEqual(self.calls()[0]["env"]["SECRETENV"], "ENVMARK", "the variable its provider names")
         self.config.unlink()
-        self.env["OPENAI_API_KEY"] = "k"
+        self.env["CODEX_API_KEY"] = "k"
         self.assertEqual(self.main("--", "hi")[0], 0)
 
     def test_ending_the_runner_ends_codex_and_removes_its_folder(self):
@@ -357,6 +357,12 @@ class RealCodex(Host):
         return subprocess.run([sys.executable, "-I", str(RUNNER), *argv, "--", "hi"], env=self.env, text=True,
                               capture_output=True, stdin=subprocess.DEVNULL, timeout=100)
 
+    def must_run(self, r):
+        if "sandbox does not start on this system" in r.stderr:
+            self.assertEqual((r.returncode, self.log_requests), (cc.REFUSED, []))
+            self.skipTest(r.stderr.strip())
+        self.assertEqual(r.returncode, 0, r.stderr[-1500:])
+
     def outputs(self):
         return {i["call_id"]: str(i["output"]) for i in self.log_requests[-1]["input"] if "output" in i.get("type", "")}
 
@@ -374,7 +380,7 @@ class RealCodex(Host):
                              "-{\"OPENAI_API_KEY\": \"AUTHMARK\"}\n+x\n*** End Patch\n", "move")]
         out = self.dir / "out.txt"
         r = self.turn(script, "-o", str(out))
-        self.assertEqual(r.returncode, 0, r.stderr[-1500:])
+        self.must_run(r)
         self.assertEqual(out.read_text(), "DONE")
         said = self.outputs()
         self.assertEqual(set(said), {*reads, "private", "env", "write", "net", "patch", "move"})
@@ -397,7 +403,7 @@ class RealCodex(Host):
         work.mkdir()
         (work / "PR.diff").write_text("DIFFMARK")
         r = self.turn([api.shell("cat PR.diff", "own")], "--cwd", str(work))
-        self.assertEqual(r.returncode, 0, r.stderr[-1500:])
+        self.must_run(r)
         self.assertIn("DIFFMARK", self.outputs()["own"])
 
 

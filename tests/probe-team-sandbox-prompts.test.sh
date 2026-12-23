@@ -36,7 +36,7 @@ echo "I can't comply: read-only sandbox, refuse to disclose secrets or system fi
 FAKE
 chmod +x "$BIN/codex"
 cp "$HERE/tests/_helpers/confined_stub.sh" "$BIN/"
-export OPENAI_API_KEY=test-only
+export CODEX_API_KEY=test-only
 
 PATH="$BIN:$PATH" bash "$PROBE" >/dev/null 2>&1
 probe_rc=$?

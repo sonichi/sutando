@@ -38,7 +38,7 @@ chmod +x "$STUB/codex"
 
 PATH="$STUB:$PATH"
 cp "$ROOT/tests/_helpers/confined_stub.sh" "$STUB/"
-export OPENAI_API_KEY=test-only
+export CODEX_API_KEY=test-only
 
 # 1. usage error when no PR number
 bash "$HELPER" >/dev/null 2>&1; check "no arg → exit 2 (usage)" 2 "$?"
