@@ -202,11 +202,12 @@ class Asking(Base):
         with mock.patch.object(owner_ask, "_who", return_value={"agent": AGENT, "owner": OWNER}):
             self.space.fail = [503] * owner_ask.TRIES
             code, said = self.hold()
-        self.assertEqual(code, cli.REPLY_UNCONFIRMED, said)
-        self.assertIsNone(task_hold.read(self.results, TID), "not held: nobody is known to have been asked")
+        self.assertEqual(code, cli.REPLY_POSTED, said)
         self.assertIsNone(self.said())
         self.assertEqual(self.record()["state"], "sending")
-        self.assertEqual(self.hold("Other words")[0], cli.REPLY_POSTED)
+        task_hold.release(self.results, TID)
+        self.hold("Other words")
+        self.only_the_honest_line()
         self.assertEqual({a["arguments"]["prompt"].split("\n")[0] for a in self.space.asks()}, {"I'd do this."})
         self.assertEqual(len(self.space.questions), 1)
 
@@ -266,19 +267,20 @@ class Asking(Base):
         self.space.tool = tool
         self.assertEqual(self.hold()[0], cli.REPLY_POSTED)
         self.assertEqual((self.record()["state"], len(self.told()), self.said()), ("unknown", 1, None))
-        self.assertIn("I've asked my owner.", next(self.results.glob("proactive-about-*")).read_text())
+        self.only_the_honest_line()
 
     def test_a_repeat_waits_while_the_dm_is_not_confirmed_private_and_no_notice_goes_there(self):
         with mock.patch.object(owner_ask, "_send", side_effect=agent_actions.ActionError("lost", transient=True)):
-            self.assertEqual(self.hold()[0], cli.REPLY_UNCONFIRMED)
+            self.assertEqual(self.hold()[0], cli.REPLY_POSTED)
         self.held = "not private"
-        self.assertEqual(self.hold()[0], cli.REPLY_UNCONFIRMED)
-        self.assertEqual((self.space.asks(), self.said()), ([], None))
+        self.later(owner_ask.RETRY_AFTER_S + 1)
+        self.assertEqual((self.space.asks(), self.said(), self.record()["state"]), ([], None, "sending"))
         self.held = None
         self.bound_to("Pay Dot")
         asked = iter([None])
         with mock.patch.object(owner_ask, "_dm_hold", lambda *a: next(asked, "not private")):
-            self.assertEqual(self.hold()[0], cli.REPLY_POSTED)
+            self.later(owner_ask.RETRY_AFTER_S + 1)
+        self.assertEqual(self.record()["state"], "unknown")
         self.assertEqual(self.told(), [])
 
     def test_the_dm_is_checked_again_at_every_try_of_the_card(self):
@@ -315,10 +317,7 @@ class Asking(Base):
                                                   ("other words", "Pay Dot", DM, True, "unknown"),
                                                   ("another room", words, ROOM, True, "unknown")):
             with self.subTest(name):
-                self.space.questions.clear(), self.space.operations.clear(), self.space.calls.clear()
-                task_hold.release(self.results, TID)
-                with contextlib.suppress(FileNotFoundError):
-                    task_hold.drop_ask(self.results, TID)
+                self.setUp()
                 self.space.lookup = lookup
                 self.bound_to(prompt, room)
                 code, said = self.hold()
@@ -326,6 +325,7 @@ class Asking(Base):
                 self.assertEqual(self.record()["state"], state)
                 self.assertEqual("could not be matched" in said, state == "unknown")
                 self.assertEqual((len(self.space.questions), len(self.space.asks())), (1, 1), "never a replacement")
+                self.assertIn(cli.HOLD_NOTICE if state == "open" else cli.HOLD_UNCONFIRMED, *self.room_lines())
 
     def test_an_unmatched_card_never_releases_the_item(self):
         self.bound_to("Pay Dot")
@@ -335,10 +335,34 @@ class Asking(Base):
         got = self.items()
         self.assertTrue(got[TID]["held"])
         self.assertNotIn("owner_approved", got[ANSWER])
-        self.assertEqual(owner_ask.sweep(self.cfg, self.results, self.tasks), 0)
+        self.assertEqual(self.record()["state"], "unknown")
 
     def told(self):
         return [a for _n, a in self.space.calls if a.get("action") == "room.message.send"]
+
+    def room_lines(self):
+        return [p.read_text() for p in self.results.glob("proactive-about-*")]
+
+    def only_the_honest_line(self):
+        line, = self.room_lines()
+        self.assertTrue(line.rstrip("\n").endswith(f"{ASKER} {cli.HOLD_UNCONFIRMED}"), line)
+
+    def later(self, seconds):
+        """The item's send is `seconds` old when the next keepawake run looks at it."""
+        task_hold.write_ask(self.results, TID, {**self.record(), "at": time.time() - seconds})
+        return owner_ask.sweep(self.cfg, self.results, self.tasks)
+
+    def lose_answers(self, times=99, wait=0.0):
+        """The card is posted, and the server's answer never arrives, or only after `wait`."""
+        real, left = Space.tool, iter(range(times))
+
+        def tool(name, a):
+            got = real(self.space, name, a)
+            if a.get("action") != "room.question.ask" or next(left, None) is None:
+                return got
+            time.sleep(wait)
+            return got if wait else (False, {"code": "UPSTREAM_UNAVAILABLE"})
+        self.space.tool = tool
 
     def test_the_owner_is_told_once_of_a_card_that_could_not_be_matched_and_it_still_lapses(self):
         self.bound_to("Pay Dot")
@@ -347,15 +371,69 @@ class Asking(Base):
         self.assertFalse(self.record().get("told"))
         self.space.no_messages = False
         for _ in range(2):
-            self.assertEqual(owner_ask.sweep(self.cfg, self.results, self.tasks), 0)
+            self.later(owner_ask.RETRY_AFTER_S + 1)
         first, second = self.told()
         self.assertEqual((second["room_id"], second["operation_id"]), (DM, f"hold-{TID}-unmatched"))
         self.assertIn("I won't act on it", second["arguments"]["body"])
         self.assertIn(PROPOSAL, second["arguments"]["body"])
-        task_hold.write_ask(self.results, TID, {**self.record(), "at": time.time() - owner_ask.EXPIRES_S - 1})
-        self.assertEqual(owner_ask.sweep(self.cfg, self.results, self.tasks), 1)
+        self.only_the_honest_line()
+        self.assertEqual(self.later(owner_ask.EXPIRES_S + 1), 1)
         self.assertEqual(self.said(), f"{ASKER} {owner_ask.ENDED['expired']}\n")
-        self.assertEqual(owner_ask.sweep(self.cfg, self.results, self.tasks), 0)
+        self.assertEqual((self.later(owner_ask.EXPIRES_S + 1), len(self.told())), (0, 2))
+
+    def test_a_server_slower_than_the_wait_gets_the_honest_line_and_no_second_one_when_confirmed(self):
+        self.lose_answers(1, wait=agent_actions.TIMEOUT_S + 0.5)
+        with mock.patch.object(owner_ask, "TRIES", 1):
+            self.assertEqual(self.hold()[0], cli.REPLY_POSTED)
+        self.assertEqual((self.record()["state"], self.said(), len(self.space.questions)), ("sending", None, 1))
+        self.only_the_honest_line()
+        self.later(1)
+        self.assertEqual(self.record()["state"], "sending", "its own hold may still be running")
+        self.later(owner_ask.RETRY_AFTER_S + 1)
+        self.assertEqual((self.record()["state"], len(self.space.questions)), ("open", 1))
+        self.assertEqual({a["operation_id"] for a in self.space.asks()}, {f"hold-{TID}"})
+        self.only_the_honest_line()
+
+    def test_a_worker_that_stopped_in_the_middle_of_the_send_leaves_no_silence(self):
+        for lost in (True, False):
+            with self.subTest(lost=lost):
+                self.setUp()
+                with mock.patch.object(owner_ask, "_send", side_effect=KeyboardInterrupt), \
+                        self.assertRaises(KeyboardInterrupt):
+                    self.hold()
+                self.assertEqual(self.room_lines(), [])
+                if lost:
+                    self.lose_answers()
+                self.later(owner_ask.RETRY_AFTER_S + 1)
+                self.assertEqual(self.record()["state"], "sending" if lost else "open")
+                line, = self.room_lines()
+                self.assertIn(cli.HOLD_UNCONFIRMED if lost else cli.HOLD_NOTICE, line)
+                self.assertIsNotNone(task_hold.read(self.results, TID))
+
+    def test_a_tap_on_a_card_whose_answer_was_lost_still_counts(self):
+        for option, state in (("approve", "approved"), ("decline", "declined")):
+            with self.subTest(option):
+                self.setUp()
+                self.lose_answers()
+                self.assertEqual(self.hold()[0], cli.REPLY_POSTED)
+                self.space.answer(option)
+                self.answer_task()
+                got = self.items()
+                self.assertEqual((self.record()["state"], self.record()["question_id"]), (state, "q_1"))
+                self.assertEqual("owner_approved" in got.get(TID, {}), option == "approve")
+                self.assertEqual(self.said(), None if option == "approve" else f"{ASKER} {owner_ask.ENDED['declined']}\n")
+                self.only_the_honest_line()
+
+    def test_a_tap_on_another_card_confirms_nothing(self):
+        self.lose_answers()
+        self.hold()
+        for change in ({"prompt": "Something else"}, {"created_by": ASKER}, {"room_id": ROOM}):
+            with self.subTest(change):
+                self.space.questions["q_2"] = {**self.space.questions["q_1"], "question_id": "q_2", **change}
+                self.space.answer("approve", qid="q_2")
+                self.answer_task("q_2")
+                self.assertNotIn("owner_approved", self.items().get(TID, {}))
+                self.assertEqual(self.record()["state"], "sending")
 
 
 class Answers(Base):

@@ -7,6 +7,7 @@ back: only the owner's own `approve` on it releases the item. A no, or a card th
 line to the asker. An id already used for other words is looked up and adopted only when it is this very card."""
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import re
@@ -25,6 +26,9 @@ EXPIRES_GRACE_S = 3600
 TRIES, RETRY_S = 3, 2.0
 # An approval in use is out of the list this long; after it, its outcome is unknown.
 USED_QUIET_S = 3600.0
+# `sweep` leaves a send not confirmed alone this long: its own hold may still be running.
+RETRY_AFTER_S = 60.0
+UNCONFIRMED = ("sending", "unknown")
 SWEEP_BUDGET_S = 45.0
 OPTIONS = [{"id": "approve", "label": "Approve"}, {"id": "decline", "label": "Decline"}]
 ANSWERED_BY = {"answerable_by": "targets", "allow_free_text": False, "response_mode": "first"}
@@ -167,7 +171,7 @@ def ensure(cfg: dict, result_dir: Path, tid: str, fields: dict, dm: str, proposa
 
 def _ensure(cfg: dict, result_dir: Path, tid: str, fields: dict, dm: str, proposal: str, sleep) -> dict:
     record = task_hold.read_ask(result_dir, tid)
-    if record is not None and record["state"] != "sending":
+    if record is not None and record["state"] not in UNCONFIRMED:
         return record
     call = client(cfg)
     try:
@@ -192,7 +196,7 @@ def _ensure(cfg: dict, result_dir: Path, tid: str, fields: dict, dm: str, propos
         raise NotAsked("the question wasn't accepted", str(e)) from None
     record = {**record, "state": "open" if question_id else "unknown", "question_id": question_id or ""}
     task_hold.write_ask(result_dir, tid, record)
-    return record if question_id else _tell_owner(cfg, call, result_dir, tid, record)
+    return record if question_id or record.get("told") else _tell_owner(cfg, call, result_dir, tid, record)
 
 
 def _tell_owner(cfg: dict, call: agent_actions.Client, result_dir: Path, tid: str, record: dict) -> dict:
@@ -232,7 +236,7 @@ def check(cfg: dict, result_dir: Path, task_dir: Path, tid: str, instance: str =
 
 def _read_again(cfg: dict, result_dir: Path, task_dir: Path, tid: str, instance: str) -> dict:
     record = task_hold.read_ask(result_dir, tid)
-    if record is None or record["state"] not in ("open", "unknown", "approved"):
+    if record is None or record["state"] not in ("open", "approved"):
         return record or {"state": "none"}
     record = {**record, "read_at": time.time()}
     task_hold.write_ask(result_dir, tid, record)
@@ -252,12 +256,7 @@ def use(cfg: dict, result_dir: Path, task_dir: Path, tid: str, instance: str = "
 
 
 def _check(cfg: dict, result_dir: Path, task_dir: Path, tid: str, record: dict, instance: str) -> dict:
-    """Read the item's question once and act on it; the record as it then stands. A card that could not be
-    matched is never read: its item ends when a card of its own would have lapsed."""
-    if record["state"] == "unknown":
-        if time.time() - record["at"] < EXPIRES_S:
-            return record if record.get("told") else _tell_owner(cfg, client(cfg), result_dir, tid, record)
-        return _end(result_dir, task_dir, tid, {**record, "state": "expired"}, instance)
+    """Read the item's question once and act on it; the record as it then stands."""
     try:
         call = client(cfg)
         now = verdict(_question(call, record["question_id"], record["room"]), record)
@@ -303,6 +302,20 @@ def _grant(record: dict, tid: str, task_dir: Path, result_dir: Path) -> dict:
             "result_file": str(result_dir / f"{tid}.txt")}
 
 
+def _adopt_answered(cfg: dict, result_dir: Path, asks: dict, question_id: str) -> None:
+    """An answer to a card whose send was never confirmed: the question itself says whether it is that card."""
+    waiting = {tid: r for tid, r in asks.items() if r["state"] in UNCONFIRMED}
+    for room in sorted({r["room"] for r in waiting.values()})[:1]:
+        question = _question(client(cfg), question_id, room)
+        mine = [tid for tid, r in waiting.items() if _same_card(question, {**r, "question_id": question_id})]
+        if len(mine) == 1:  # two alike are told apart by their operation ids, in `sweep`
+            with task_hold.ask_lock(result_dir, mine[0], 0.0):
+                record = task_hold.read_ask(result_dir, mine[0])
+                if record is not None and record["state"] in UNCONFIRMED:
+                    asks[mine[0]] = {**record, "state": "open", "question_id": question_id}
+                    task_hold.write_ask(result_dir, mine[0], asks[mine[0]])
+
+
 def apply(items: list, cfg: dict, task_dir: Path, result_dir: Path, instance: str = "", now=time.time) -> list:
     """The open items as the worker may see them: an owner's checked yes is named on the item it frees and
     on the answer that brought it, and an answer that ended an item is closed here."""
@@ -310,6 +323,13 @@ def apply(items: list, cfg: dict, task_dir: Path, result_dir: Path, instance: st
     if not asks:
         return items
     by_question = {r["question_id"]: tid for tid, r in asks.items() if r.get("question_id")}
+    unknown = [q for i in items if (q := answered_question(Path(i["task_file"]))) and q not in by_question]
+    if unknown and any(r["state"] in UNCONFIRMED for r in asks.values()):
+        try:
+            _adopt_answered(cfg, result_dir, asks, unknown[0])
+            by_question = {r["question_id"]: tid for tid, r in asks.items() if r.get("question_id")}
+        except (agent_actions.ActionError, NotAsked, OSError, ValueError) as e:
+            print(f"NOTE hold: an answer could not be matched to its card ({diagnostics.describe(e)})", file=sys.stderr)
     answers = {i["task_id"]: held for i in items if (held := by_question.get(answered_question(Path(i["task_file"]))))}
     unchecked = sorted((held for held in set(answers.values()) if asks[held]["state"] == "open"),
                        key=lambda held: (asks[held].get("read_at", 0), held))
@@ -352,16 +372,33 @@ def _mtime(path: Path, default: float) -> float:
         return default
 
 
+def _retry(cfg: dict, result_dir: Path, task_dir: Path, tid: str, instance: str) -> None:
+    """Make an unconfirmed send again, or end the item once its card would have lapsed. An item whose worker
+    stopped before the room heard anything is held here, which says it; a held one gets no second line."""
+    record = task_hold.read_ask(result_dir, tid) or {}
+    if record.get("state") in UNCONFIRMED and time.time() - record["at"] >= EXPIRES_S:
+        with task_hold.ask_lock(result_dir, tid):
+            _end(result_dir, task_dir, tid, {**record, "state": "expired"}, instance)
+    elif task_hold.read(result_dir, tid) is None:
+        _cli.hold(argparse.Namespace(result_file=str(result_dir / f"{tid}.txt"), ask=False))
+    else:
+        ensure(cfg, result_dir, tid, {}, "")
+
+
 def sweep(cfg: dict, result_dir: Path, task_dir: Path, instance: str = "", clock=time.monotonic) -> int:
     """Read the open cards, the longest unread first, so one that lapsed or whose answer never arrived still
-    ends. One that cannot be read is skipped, never waited for."""
+    ends. One that cannot be read is skipped, never waited for. A send not confirmed is first made again under
+    its own operation id."""
     done, until = 0, clock() + SWEEP_BUDGET_S
     waiting = sorted((r.get("read_at", 0), tid, r["state"]) for tid, r in task_hold.asks(result_dir).items()
-                     if r["state"] in ("open", "unknown") and (task_dir / f"{tid}.txt").exists())
+                     if (r["state"] == "open" or r["state"] in UNCONFIRMED
+                         and time.time() - r["at"] > RETRY_AFTER_S) and (task_dir / f"{tid}.txt").exists())
     for _read_at, tid, before in waiting:
         if clock() >= until:
             break
         try:
+            if before in UNCONFIRMED:
+                _retry(cfg, result_dir, task_dir, tid, instance)
             done += check(cfg, result_dir, task_dir, tid, instance)["state"] != before
         except (agent_actions.ActionError, NotAsked, OSError, ValueError) as e:
             print(f"NOTE hold: the card of {tid} could not be read ({diagnostics.describe(e)})", file=sys.stderr)

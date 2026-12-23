@@ -414,8 +414,9 @@ words is looked up: that card counts only when its question, DM, owner and words
 otherwise the item is held, no replacement is sent, the owner is told once in their DM, and the
 item ends after 7 days like any other. (The server finds an earlier question by its operation
 id only when the ask named a task.) If the owner cannot be asked (no owner
-DM, no token, a refusal), `hold` tells the asker so and closes the item; if it is unknown
-whether the card was sent, it exits 3 and holds nothing. The answer is read back from
+DM, no token, a refusal), `hold` tells the asker so and closes the item; if nobody can say
+whether the card arrived, the room gets one line that says so instead of "I've asked my
+owner.", the item is held, and the keepawake run sends the same card again under the same id. The answer is read back from
 S.space, never from quoted text: only the owner's own `approve` on that card frees the item,
 which the wake then lists with `owner_approved` (the proposal and the `result_file` to answer).
 Right before acting, the agent runs `ag2-sparrow-hatch approved <result_file>`, which reads the

@@ -71,6 +71,8 @@ REPLY_PLACEHOLDER = "<REPLY_COMMAND>"
 # `reply` exit codes: posted, not posted, usage, sent to Sparrow but not yet confirmed.
 REPLY_POSTED, REPLY_NOT_POSTED, REPLY_UNCONFIRMED = 0, 1, 3
 HOLD_NOTICE = "I've asked my owner."
+HOLD_UNCONFIRMED = ("I tried to ask my owner, but I can't confirm that the question arrived. "
+                    "Please ask them directly too.")
 REPLY_WAIT_S, REPLY_WAIT_MAX_S, REPLY_MAX_BYTES = 30.0, 300.0, 64 * 1024
 NO_REPLY_REASON_MAX = 200
 SPARROW_COMMAND = "ag2-sparrow"
@@ -1590,8 +1592,8 @@ def hold(args) -> int:
     lines = [f"[channel: {room}]"]
     if fields.get("thread_root"):
         lines.append(f"[thread: {fields['thread_root']}]")
-    lines.append((f"{sender} " if valid_mxid(sender) else "") + _held_line(cfg, instance))
-    body = "\n".join(lines) + "\n"
+    prefix = "\n".join(lines) + "\n" + (f"{sender} " if valid_mxid(sender) else "")
+    body = prefix + _held_line(cfg, instance) + "\n"
     snap = _lane_snapshot(cfg, instance)
     lane = snap[1] if snap else ""
     if not lane:
@@ -1611,6 +1613,8 @@ def hold(args) -> int:
     refused = _ask_owner(cfg, result_dir, task_dir, tid, instance, fields, proposal)
     if refused is not None:
         return refused
+    if (task_hold.read_ask(result_dir, tid) or {}).get("state") in owner_ask.UNCONFIRMED:
+        body = prefix + HOLD_UNCONFIRMED + "\n"
     try:
         with delivery_destination.send_lock(result_dir):
             return _hold_under_lock(result_dir, tid, body,
@@ -1624,7 +1628,8 @@ def hold(args) -> int:
 
 def _ask_owner(cfg: dict, result_dir: Path, task_dir: Path, tid: str, instance: str, fields: dict,
                proposal: str) -> "int | None":
-    """None once the owner's card stands, else hold's exit code: the item is never held with nobody asked."""
+    """None once the owner's card was sent, confirmed or not (its record says which), else hold's exit code: the
+    item is never held with nobody asked."""
     from . import runtime_text
     from ...agent_actions import ActionError
     state = Path(cfg.get("STATE_DIR") or _dirs.state_dir())
@@ -1639,13 +1644,16 @@ def _ask_owner(cfg: dict, result_dir: Path, task_dir: Path, tid: str, instance: 
               "Do nothing more for it", file=sys.stderr)
         return REPLY_NOT_POSTED
     except (ActionError, OSError, ValueError) as e:
-        print(f"NOT confirmed: whether your owner was asked is unknown ({diagnostics.describe(e)}); no hold "
-              "recorded. Run hold again: it asks with the same card, never a second one", file=sys.stderr)
-        return REPLY_UNCONFIRMED
+        if not isinstance(e, ActionError) or task_hold.read_ask(result_dir, tid) is None:
+            print(f"NOT confirmed: your owner was not asked yet ({diagnostics.describe(e)}); no hold recorded. Run "
+                  "hold again", file=sys.stderr)
+            return REPLY_UNCONFIRMED
+        print(f"NOTE: whether your owner got the card is unknown ({diagnostics.describe(e)}). The room is told so, and "
+              "Sparrow sends the same card again, never a second one", file=sys.stderr)
+        return None
     if record["state"] == "unknown":
-        print(f"NOTE: a card hold did not send stands under {record['operation_id']}, and it could not be matched "
-              "to this proposal. The item is held and no other card is sent; your owner is told in their DM",
-              file=sys.stderr)
+        print(f"NOTE: a card may stand under {record['operation_id']} that could not be matched to this proposal. "
+              "The room is told so and no other card is sent; your owner is told in their DM", file=sys.stderr)
     return None
 
 
