@@ -26,8 +26,9 @@ PR_URL = re.compile(r"https?://[\w.-]+/([\w.-]+/[\w.-]+)/pull/(\d+)", re.I)
 MERGE_WORD = re.compile(r"\bmerg(?:e|es|ed|ing)\b", re.I)
 HEX = re.compile(r"\b[0-9a-f]{7,40}\b")
 WORD = re.compile(r"[a-z0-9]+")
-# A file: a token with a slash that is not a link, or a name of two or more characters and an extension.
-FILE = re.compile(r"^(?:[\w.~-]*/[\w./~-]*\w|[\w-]{2,}(?:\.[\w-]+)*\.[A-Za-z][A-Za-z0-9]{0,4})$")
+# A file in plain text ends in a name with a letter and an extension; in backticks any one token is.
+FILE = re.compile(r"^(?:[\w.~-]+/)*(?=[\w.-]*[A-Za-z])[\w-]{2,}(?:\.[\w-]+)*\.[A-Za-z][A-Za-z0-9]{0,4}$")
+TICKED = re.compile(r"`([^`\s]+)`")
 UNCHECKED = ("Not checked here, and still yours: whether the owner needs to be asked at all, that nobody "
              "has asked already, that the example can happen, and what could go wrong and how to undo it.")
 
@@ -89,11 +90,10 @@ def _changed_pattern(prefix: str):
 
 
 def names_a_file(lines) -> bool:
-    for token in " ".join(lines).split():
-        token = token.strip("`*'\"()[]<>,;:.!?")
-        if "://" not in token and FILE.match(token):
-            return True
-    return False
+    text = " ".join(lines)
+    if any("://" not in t for t in TICKED.findall(text)):
+        return True
+    return any(FILE.match(t.strip("*'\"()[]<>,;:.!?")) for t in text.split() if "://" not in t)
 
 
 def changed_problem(card: dict, prefix: str, least: int, files: bool) -> str:
@@ -177,7 +177,7 @@ def _merge_problems(card: dict, text: str, prs: list, has_default: bool) -> list
                    "and the checks pass, merge it yourself and send no card")
     if not prs:
         out.append("no link to the pull request: put its full link in --context")
-    elif not any(any(c.isdigit() for c in h) for h in HEX.findall(PR_URL.sub(" ", text))):
+    elif not any(re.search(r"\d", h) and re.search(r"[a-f]", h) for h in HEX.findall(PR_URL.sub(" ", text))):
         out.append("the link has no version: put the commit id after it, as in `<link> at 1a2b3c4`")
     if (card.get("acts_on_answer") or "").strip() != "self":
         out.append("it does not say that you merge it: pass --acts-on-answer self; if another agent "

@@ -148,7 +148,12 @@ class CardGate(unittest.TestCase):
         self.assertIn(want, self.refused(*self.merge(f"What was changed:{SAID}", GOOD_FOR, STATE)))
         late = self.merge(f"What was changed:{SAID}", "", "It touches scripts/sync_step.py.", STATE)
         self.assertIn(want, self.refused(*late))
+        for plain in ("- the walk and/or the loop moved, in 10.5s.", f"- see {LINK}/files for the walk.",
+                      "- the walk moved, e.g. out of the loop."):
+            with self.subTest(plain=plain):
+                self.assertIn(want, self.refused(*self.merge(f"What was changed:{SAID}", plain, "", STATE)))
         for named in ("- sync_step.py: the folder walk moved.", "- `src/sync`: the folder walk moved.",
+                      "- `Makefile`: a new target.", "- skills/sync/SKILL.md: the new step.",
                       "The walk moved out of the loop in scripts/sync_step.py."):
             with self.subTest(named=named):
                 self.assertEqual(self.ask(*self.merge(f"What was changed:{SAID}", named, "", STATE)), ("proceeded", ""))
@@ -224,8 +229,8 @@ class CardGate(unittest.TestCase):
         self.assertIn("a merge that reaches only the test site does not need the owner", err)
         err = self.refused(*self.merge(CHANGED, STATE, base=but("--users-get-it")))
         self.assertIn("- it does not say when users get the change: pass --users-get-it", err)
-        err = self.refused(*self.merge(CHANGED, f"All checks pass. {LINK}"))
-        self.assertIn("- the link has no version", err)
+        for no_version in (f"All checks pass. {LINK}", f"All checks pass. {LINK} on 20261223"):
+            self.assertIn("- the link has no version", self.refused(*self.merge(CHANGED, no_version)))
         err = self.refused(*self.merge(CHANGED, "All checks pass on 1a2b3c4d."))
         self.assertIn("- no link to the pull request", err)
         err = self.refused(*self.merge(CHANGED, STATE, base=but("--acts-on-answer")))
@@ -258,6 +263,7 @@ class CardGate(unittest.TestCase):
             base[base.index("--default") + 1] = said
             return self.ask(*self.merge(CHANGED, STATE, base=tuple(base)))
         for said in ("I merge this version, or a newer one only if the PR's own changes are the same, and tell you when it's done.",
+                     "I merge this version, or a newer one only if the PR's own changes are the same",
                      "I merge this version, or a newer one only if the PR\u2019s own changes are the same",
                      "i merge this  version, or a newer one only if the pull request's own changes are the same.",
                      f"Recommended. {SENTENCE}"):
