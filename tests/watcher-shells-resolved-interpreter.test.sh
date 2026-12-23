@@ -30,7 +30,7 @@ out="$(PATH="$TD:$PATH" SUTANDO_PY="$REAL_PY" bash -c '
   . "'"$REPO"'/src/watcher_sentinel.sh" >/dev/null 2>&1 || true
   sentinel_path_for "'"$TD"'/state" 2>&1')"
 rc=$?
-if [ "$rc" = "0" ] && [ -n "$out" ] && ! printf '%s' "$out" | grep -q "refusing"; then
+if [ "$rc" = "0" ] && [ -n "$out" ] && ! grep -q "refusing" <<<"$out"; then
   ok "watcher_sentinel resolves through SUTANDO_PY with a broken PATH python3"
 else
   bad "watcher_sentinel fell through to the PATH python3 (rc=$rc out=$out)"
@@ -41,7 +41,7 @@ fi
 out2="$(PATH="$TD:/usr/bin:/bin" SUTANDO_PY= bash -c '
   . "'"$REPO"'/src/watcher_sentinel.sh" >/dev/null 2>&1 || true
   sentinel_path_for "'"$TD"'/state" 2>&1'; echo "rc=$?")"
-if printf '%s' "$out2" | grep -q "rc=0"; then
+if grep -q "rc=0" <<<"$out2"; then
   bad "it returned success with no runnable interpreter"
 else
   ok "no runnable interpreter refuses instead of guessing a path"
