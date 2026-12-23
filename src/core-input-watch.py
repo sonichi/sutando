@@ -1686,6 +1686,17 @@ def _atomic_write(path, payload):
     os.replace(tmp, path)
 
 
+def _rest(seconds, tick):
+    """The wait between ticks; a worker seat's `tick` lock is free only here (core_monitor_reload.TickLock)."""
+    if tick is not None:
+        tick.drop()
+    try:
+        _sleep(seconds)
+    finally:
+        if tick is not None:
+            tick.take()
+
+
 def _sleep(seconds):
     """The loop's own wait. A test stubs this one, not time.sleep: libraries the loop calls sleep too."""
     time.sleep(seconds)
@@ -1732,7 +1743,7 @@ def main():
                          "it with `core_input_hold.py set`, which waits out a key being sent")
     ap.add_argument("--launch-stamp", default="",
                     help="the launcher's version of the code this monitor loads; read from this "
-                         "process's arguments by a later launch (core_monitor_reload.py), unused here")
+                         "process's arguments by a later launch (core_monitor_reload.py) or the pool's sweep, unused here")
     a = ap.parse_args()
     global _HOLD_FILE
     _HOLD_FILE = a.hold_file or None
@@ -1795,6 +1806,11 @@ def main():
             [_sys.executable, a.quota_card_script], workspace, a.session if a.seat else "",
             lambda *parts: print(*parts, file=_sys.stderr, flush=True)),
             lambda *parts: print(*parts, file=_sys.stderr, flush=True))
+    tick = None
+    if a.seat and not a.once:
+        import core_monitor_reload
+        tick = core_monitor_reload.TickLock(a.out)
+        tick.take()
     while True:
         # Before the capture, so this tick reads the pane a recovery action left.
         if a.chat_escalation:
@@ -1832,7 +1848,7 @@ def main():
             # The model picker on screen is the one read for the card's model list; it is no gate.
             if a.once:
                 return
-            _sleep(a.interval)  # pragma: no cover - daemon heartbeat (tests use --once)
+            _rest(a.interval, tick)  # pragma: no cover - daemon heartbeat (tests use --once)
             continue
         if a.chat_escalation and not a.seat:
             crash_loop_step(hitl, workspace, a.session, runtime, last_live_pane, time.time())
@@ -1983,7 +1999,7 @@ def main():
                     core_gate_notice.end_outage(workspace)
         if a.once:
             return
-        _sleep(a.interval)  # pragma: no cover - daemon heartbeat (tests use --once)
+        _rest(a.interval, tick)  # pragma: no cover - daemon heartbeat (tests use --once)
 
 
 if __name__ == "__main__":

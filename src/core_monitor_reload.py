@@ -121,6 +121,55 @@ def monitor_files(src: Path = SRC, entry: str = MONITOR) -> List[Path]:
     return sorted(seen)
 
 
+def code_version(src: Path = SRC) -> str:
+    """One hash of every repo file a monitor loads (`monitor_files`), names and contents; "" when one cannot
+    be read, so a checkout caught half-way through an update names no version."""
+    digest, src = hashlib.sha256(), Path(src).resolve()
+    files = monitor_files(src)
+    try:
+        for path in files:
+            digest.update(f"{path.relative_to(src)}\0".encode("utf-8") + hashlib.sha256(path.read_bytes()).digest())
+    except (OSError, ValueError):
+        return ""
+    return digest.hexdigest()[:32] if files else ""
+
+
+def tick_lock_path(out: str) -> Path:
+    """The lock a worker seat's monitor holds through each of its ticks, by its state file."""
+    return Path(os.path.dirname(os.path.abspath(out))) / "locks" / f"monitor-tick-{os.path.basename(out)}.lock"
+
+
+class TickLock:
+    """Held by a worker seat's monitor except while it sleeps between ticks, so whoever takes it knows no
+    answer or key press of that monitor is under way. A lock that cannot be had stops no tick."""
+
+    def __init__(self, out: str):
+        self._fd = None
+        try:
+            path = tick_lock_path(out)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            self._fd = os.open(str(path), os.O_CREAT | os.O_RDWR, 0o644)
+        except OSError:
+            pass
+
+    def __del__(self):
+        if self._fd is not None:
+            os.close(self._fd)
+
+    def _do(self, act: str) -> None:
+        if self._fd is None:
+            return
+        import file_lock
+        with contextlib.suppress(OSError):
+            getattr(file_lock, act)(self._fd)
+
+    def take(self) -> None:
+        self._do("lock_fd")
+
+    def drop(self) -> None:
+        self._do("unlock_fd")
+
+
 def _flag(argv: List[str], name: str) -> Optional[str]:
     """The value of `name` in argv, spelled `name value` or `name=value`; the last one wins."""
     found = None
