@@ -118,6 +118,7 @@ class CodexCoreLauncherTests(unittest.TestCase):
             "src/tmux_probe.py",
             "src/bounded-wait.sh",
             "src/line-lock.sh",
+            "src/stop-child.sh",
             "src/agent/codex/cli/codex-observer.mjs",
             "src/agent/start-cli.sh",
             "src/agent/restart-guard.sh",

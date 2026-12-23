@@ -317,7 +317,12 @@ case "$__holders" in
         0) kill -TERM "$__hpid" 2>/dev/null || true; __signaled=1 ;;
         2) __holder_live "$__hpid" && __abort_blind "$__hpid" ;;
       esac
-      for _ in $(seq 1 100); do __holder_live "$__hpid" || break; sleep 0.1; done
+      for __try in $(seq 1 100); do
+        __holder_live "$__hpid" || break
+        # Asked again every 2 s: bash can drop a trapped TERM (see src/stop-child.sh).
+        [ "$((__try % 20))" -ne 0 ] || { __still_holder "$__hpid" && kill -TERM "$__hpid" 2>/dev/null; } || true
+        sleep 0.1
+      done
       if __holder_live "$__hpid"; then
         __still_holder "$__hpid"; __sh=$?
         case "$__sh" in
@@ -346,7 +351,7 @@ case "$__holders" in
     done <<< "$__holders"
     ;;
 esac
-unset __my_kind __holders __hpid __hrole __hkids __k __kstart __hread __hsince __sh __signaled
+unset __try __my_kind __holders __hpid __hrole __hkids __k __kstart __hread __hsince __sh __signaled
 unset -f __holder_live __still_holder __abort_blind 2>/dev/null || true
 # Optional task handlers run synchronously, inline -- see run_handler_now().
 HANDLER_STATE_READY=""
@@ -1475,12 +1480,13 @@ if [ -n "$WATCHER_OWNER_PID" ]; then
       [ "${stat#Z}" = "$stat" ] && [ "$start" = "$WATCHER_OWNER_START" ] && continue
       # An empty answer about a pid that still exists is ps failing, not the owner gone.
       [ -z "$stat" ] && kill -0 "$WATCHER_OWNER_PID" 2>/dev/null && continue
+      # Sent again each pass until the watcher is gone (see src/stop-child.sh), and logged once.
+      kill -TERM "$WATCHER_PID" 2>/dev/null
+      [ -z "${msg:-}" ] || continue
       msg="watch-tasks-stream: the core that owns this watcher (pid $WATCHER_OWNER_PID) is gone; exiting"
       echo "$msg" >&2
       # Also on disk: stderr's only reader was that core, so the line would otherwise be lost.
       { mkdir -p "$WORKSPACE_DIR/logs" && printf '%s %s (watcher pid %s)\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$msg" "$WATCHER_PID" >> "$WORKSPACE_DIR/logs/watch-tasks-stream.log"; } 2>/dev/null
-      kill -TERM "$WATCHER_PID" 2>/dev/null
-      exit 0
     done
   ) 3<&- > /dev/null &
   OWNER_WATCH_PID=$!

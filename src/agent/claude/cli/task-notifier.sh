@@ -32,6 +32,7 @@ PARTIAL_DIR="$WORKSPACE_DIR/state/task-notifier-partial-paste"
 . "$REPO/scripts/python-binary.sh"
 # shellcheck source=../../../line-lock.sh
 . "$REPO/src/line-lock.sh"
+. "$REPO/src/stop-child.sh"
 NOTIFIER_PY="$(require_python "$REPO" "resolve task priority and pane state")" || exit 1
 DISPATCH_PY="$REPO/src/delivery/task_dispatch.py"
 PANE_GATE_PY="$REPO/src/delivery/pane_gate.py"
@@ -68,8 +69,7 @@ queue_dir=""
 
 stop_watcher() {
   [ -n "$watcher_pid" ] || return 0
-  kill -TERM "-$watcher_pid" 2>/dev/null || kill -TERM "$watcher_pid" 2>/dev/null || true
-  wait "$watcher_pid" 2>/dev/null || true
+  stop_child_group "$watcher_pid"
   watcher_pid=""
 }
 
@@ -98,6 +98,7 @@ standby_end_log() {
 trap 'exit 0' HUP INT TERM
 
 cleanup_notifier() {
+  trap '' HUP INT TERM  # the supervisor repeats its TERM until this process is gone
   # The watcher goes FIRST: the ending is logged from here, and a probe that ran
   # before the watcher was stopped would delay its kill past a caller's patience.
   stop_watcher

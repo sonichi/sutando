@@ -26,6 +26,7 @@ CLAIMS_DIR="$WORKSPACE_DIR/state/task-event-handler-claims"
 . "$REPO/scripts/python-binary.sh"
 # shellcheck source=../../../line-lock.sh
 . "$REPO/src/line-lock.sh"
+. "$REPO/src/stop-child.sh"
 NOTIFIER_PY="$(require_python "$REPO" "resolve pane state")" || exit 1
 # shellcheck source=../../../delivery/worker-stage.sh
 source "$REPO/src/delivery/worker-stage.sh"
@@ -73,14 +74,12 @@ queue_dir=""
 
 stop_watcher() {
   [ -n "$watcher_pid" ] || return 0
-  kill -TERM "-$watcher_pid" 2>/dev/null \
-    || kill -TERM "$watcher_pid" 2>/dev/null \
-    || true
-  wait "$watcher_pid" 2>/dev/null || true
+  stop_child_group "$watcher_pid"
   watcher_pid=""
 }
 
 cleanup_notifier() {
+  trap '' HUP INT TERM  # the supervisor repeats its TERM until this process is gone
   stop_watcher
   if [ "${RESPONSIVE:-0}" = 1 ] && [ -n "$queue_dir" ]; then reconcile_finished_pickups; fi
   clear_workstream_context
