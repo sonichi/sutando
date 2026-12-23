@@ -286,12 +286,25 @@ class MainLoopWiringTest(FakeTmuxHarness):
         deadline = time.time() + timeout
         while time.time() < deadline:
             out = subprocess.run(
-                ["ps", "-axo", "command"], capture_output=True, text=True
+                ["ps", "-axo", "pid,command"], capture_output=True, text=True
             ).stdout
-            if any("fswatch" in line and needle in line for line in out.splitlines()):
+            if any("fswatch" in line and needle in line and self._is_watching(line.split()[0])
+                   for line in out.splitlines()):
                 return True
             time.sleep(0.1)
         return False
+
+    @staticmethod
+    def _is_watching(pid):
+        # A running fswatch may not have subscribed yet, and a file written then raises no event.
+        # Linux lists its subscriptions here; elsewhere the process is all there is to go by.
+        fdinfo = Path("/proc") / pid / "fdinfo"
+        if not Path("/proc/self/fdinfo").is_dir():
+            return True
+        try:
+            return any("inotify wd:" in f.read_text() for f in fdinfo.iterdir())
+        except OSError:
+            return False
 
     def _wait_until(self, cond, timeout, msg):
         deadline = time.time() + timeout
@@ -430,6 +443,9 @@ class MainLoopWiringTest(FakeTmuxHarness):
         if shutil.which("fswatch") is None:
             self.skipTest("fswatch not installed on this host")
         self.pane_file.write_text(DRAFT_FOOTER + "\n")
+        # Written first, so the watcher's startup listing always announces it: a file that lands
+        # while fswatch is up but not watching yet raises no event for up to 30 s.
+        self.write_task("task-p.txt")
         # A real file, not PIPE: nothing here ever read proc.stderr, so a FAIL
         # had none of the notifier's own log_notifier lines to diagnose from (#4703).
         errf_path = self.root / "notifier.stderr"
@@ -447,26 +463,22 @@ class MainLoopWiringTest(FakeTmuxHarness):
 
         try:
             try:
-                self.assertTrue(
-                    self._wait_for_fswatch_attach(),
-                    with_stderr("fswatch never attached to the watched tasks dir"),
-                )
-                self.write_task("task-p.txt")
-                # Let the (failing) first wake pass, then clear the draft -- no
-                # new task file is EVER written from here on.
-                time.sleep(1.5)
+                # Each wait is for the event; its 60 s only stops a notifier that hangs.
+                log = self.logs_dir / "claude-task-notifier.log"
+                self._wait_until(
+                    lambda: log.exists() and "composer not empty for task-p.txt" in log.read_text(), 60,
+                    "the first wake never met the draft")
                 self.assertNotIn("TYPE", self.sendkeys_log_text(),
                                   with_stderr("a busy composer must not have been typed over"))
+                # Clear the draft -- no new task file is EVER written from here on.
                 self.pane_file.write_text(IDLE_FOOTER + "\n")
-                deadline = time.time() + 10
-                while time.time() < deadline:
-                    if "TYPE Sutando task ready: task-p.txt" in self.sendkeys_log_text():
-                        break
-                    time.sleep(0.2)
-                else:
-                    self.fail(with_stderr("the periodic self-poll never retried the queued task:\n"
-                                           + self.sendkeys_log_text()))
-                self._finish("task-p.txt", proc)
+                try:
+                    self._wait_until(
+                        lambda: "TYPE Sutando task ready: task-p.txt" in self.sendkeys_log_text(), 60,
+                        "the periodic self-poll never retried the queued task")
+                except AssertionError as e:
+                    self.fail(with_stderr(str(e)))
+                self._finish("task-p.txt", proc, timeout=60)
             finally:
                 if proc.poll() is None:
                     try:
