@@ -400,8 +400,9 @@ def _request(message) -> "tuple[str, str, dict] | None":
     return None
 
 
-async def tell_list(ws, terminals: Terminals) -> None:
-    """Send the list now and whenever it changes. Nothing is sent while no session of it runs."""
+async def tell_list(ws, terminals: Terminals, looked=None) -> None:
+    """Send the list now and whenever it changes. Nothing is sent while no session of it runs.
+    `looked` is awaited after each look, before the list of it is sent."""
     last = None
     while True:
         try:
@@ -409,6 +410,8 @@ async def tell_list(ws, terminals: Terminals) -> None:
         except Exception as e:  # noqa: BLE001 - the views do not need the list
             log(f"{terminals.label}: the list could not be made ({type(e).__name__})")
             now = None
+        if looked is not None:
+            await looked()
         if now and now != last:
             await ws.send(json.dumps({"type": "terminals", "list": now}))
             last = now
@@ -420,6 +423,19 @@ async def answer(ws, terminals: Terminals) -> None:
     views: "dict[str, asyncio.Task]" = {}
     # Each view's own keyboard, set once it is open: one per running session, never changed.
     keyboards: "dict[str, Typing]" = {}
+    showing: "dict[str, TerminalSession]" = {}
+
+    async def end_unlisted() -> None:
+        """End each view of a terminal that is no longer one of these, and with it its turn at the keyboard."""
+        for view, session in list(showing.items()):
+            task = views.get(view)
+            if task is None or terminals.shows(session):
+                continue
+            log(f"{session.name}: no longer shown; view ended")
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            with contextlib.suppress(Exception):  # a closed connection is the receive loop's to report
+                await ws.send(json.dumps({"type": "exit", "view": view}))
 
     async def run(view: str, asked) -> None:
         name = terminals.label
@@ -430,6 +446,7 @@ async def answer(ws, terminals: Terminals) -> None:
                 return
             session, ident = found
             name = session.name
+            showing[view] = session
             log(f"{name}: view opened")
             keyboards[view] = next((k for k in keyboards.values() if k.key == session.key), None) or Typing(ws, session)
             await show(ws, session, view, ident if terminals.listed else None)
@@ -439,11 +456,12 @@ async def answer(ws, terminals: Terminals) -> None:
                 await ws.send(json.dumps({"type": "exit", "view": view}))
         finally:
             views.pop(view, None)
+            showing.pop(view, None)
             keyboard = keyboards.pop(view, None)
             if keyboard is not None:
                 await keyboard.ended(view)
 
-    listing = asyncio.create_task(tell_list(ws, terminals)) if terminals.listed else None
+    listing = asyncio.create_task(tell_list(ws, terminals, end_unlisted)) if terminals.listed else None
 
     try:
         async for message in ws:

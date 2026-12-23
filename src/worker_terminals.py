@@ -2,8 +2,9 @@
 
 Read from records the pool keeps in the workspace: `state/roster.json` for who is a worker, its name and the
 order, and `state/workers/<id>/incarnations.json` for the session of the run that is open. A worker with an
-agent of its own is left out unless the caller asks for those too. No roster means no pool, and so no workers. A record that is there but cannot be read is not an empty one: the caller hands back
-what it was last told, and that stands. Whether a session still runs is the caller's to ask tmux.
+agent of its own is left out unless the caller asks for those too. No roster means no pool, and so no workers.
+A record that is there but cannot be read shows nobody it would have decided: no workers for the roster, that one
+worker for a record of its own. Whether a session still runs is the caller's to ask tmux.
 The caller passes the workspace; nothing here is written.
 """
 from __future__ import annotations
@@ -80,14 +81,14 @@ def _terminal(workspace: Path, worker_id: str, name: str, row: Mapping) -> Optio
     return WorkerTerminal(worker_id, name, socket, session)
 
 
-def read(workspace, before: Sequence[WorkerTerminal] = (), *, own_agents: bool = False) -> Reading:
-    """What the records say now. `before` is the last answer's terminals."""
+def read(workspace, *, own_agents: bool = False) -> Reading:
+    """What the records say now. A worker whose records cannot be read is not in it."""
     workspace = Path(workspace)
     try:
         rows = _load(workspace / "state" / "roster.json", "workers", dict) or {}
     except Unreadable as e:
-        return Reading(list(before), f"{e} cannot be read")
-    last, found, problem, left_out = {w.worker_id: w for w in before}, [], "", []
+        return Reading([], f"{e} cannot be read")
+    found, problem, left_out = [], "", []
     for worker_id, row in rows.items():
         if not roster_membership.is_member(row):
             continue
@@ -101,7 +102,7 @@ def read(workspace, before: Sequence[WorkerTerminal] = (), *, own_agents: bool =
                 continue
         except Unreadable as e:
             problem = f"{e} cannot be read"
-            one = last[worker_id]._replace(name=name) if worker_id in last else None
+            continue
         if one is not None:
             found.append(one)
     return Reading(found, problem, tuple(left_out))

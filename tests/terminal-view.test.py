@@ -821,13 +821,15 @@ class Following(unittest.IsolatedAsyncioTestCase):
 
     tmux, stop, run_one = Views.tmux, Views.stop, Several.run_one
     lists, ids = Several.lists, Several.ids
+    type, states, told = TypingViews.type, TypingViews.states, TypingViews.told
 
     async def asyncSetUp(self):
         self.dir = tempfile.mkdtemp(prefix="tv-", dir="/tmp")
         self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
         self.sock, self.ws = os.path.join(self.dir, "s"), Path(self.dir, "ws")
         self.addCleanup(self.tmux, "kill-server")
-        for name, value in (("typing_allowed", lambda: False), ("LIST_S", 0.1), ("SIZE_S", 0.2)):
+        self.typing = False
+        for name, value in (("typing_allowed", lambda: self.typing), ("LIST_S", 0.1), ("SIZE_S", 0.2)):
             patch = unittest.mock.patch.object(tv, name, value)
             patch.start()
             self.addCleanup(patch.stop)
@@ -929,24 +931,29 @@ class Following(unittest.IsolatedAsyncioTestCase):
         await self.named("Main", "Helper", "Helper")
         self.assertNotIn(old, [t["id"] for t in self.lists()[-1]], "nor when the same worker is back")
 
-    async def test_an_unreadable_roster_leaves_the_list_as_it_was(self):
+    async def test_an_unreadable_roster_shows_no_workers(self):
         self.add("one", "Helper")
         terminals = self.terminals()
         before = terminals.list()
         for broken in ('{"workers": {"one": {"st', "", "[]", "{}", '{"workers": []}', '{"workers": null}'):
             self.write("roster.json", broken)
-            self.assertEqual(terminals.list(), before, broken)
-        self.assertEqual(self.logged, ["roster.json cannot be read; what was last read of it stands"])
-        self.assertEqual(terminals.open(before[1]["id"])[1], before[1]["id"])
+            self.assertEqual(self.shown(terminals), ["Main"], broken)
+        self.assertEqual(self.logged, ["roster.json cannot be read; its workers are not shown"])
+        self.assertIsNone(terminals.open(before[1]["id"]))
+        self.assertEqual(terminals.open(before[0]["id"])[1], before[0]["id"], "the agent's own is not the pool's")
         self.add("two", "Second")
         self.assertEqual(self.shown(terminals), ["Main", "Helper", "Second"])
+        self.assertNotIn(before[1]["id"], [t["id"] for t in terminals.list()])
         self.write("roster.json", "{")
         terminals.list()
         self.assertEqual(len(self.logged), 2, "said again after it could be read")
         self.write("roster.json", {"workers": {}})
-        self.assertEqual(self.shown(terminals), ["Main"], "an empty pool is not an unreadable one")
+        self.assertEqual(self.shown(terminals), ["Main"])
+        with unittest.mock.patch.object(listing.worker_terminals, "read", side_effect=RuntimeError("a-secret")):
+            self.assertEqual(self.shown(terminals), ["Main"])
+        self.assertEqual(self.logged[2:], ["the pool's records could not be read (RuntimeError); its workers are not shown"])
 
-    async def test_one_workers_unreadable_run_stops_only_that_worker_from_changing(self):
+    async def test_one_workers_unreadable_run_leaves_only_that_worker_out(self):
         self.add("one", "Helper")
         terminals = self.terminals()
         self.assertEqual(self.shown(terminals), ["Main", "Helper"])
@@ -954,9 +961,72 @@ class Following(unittest.IsolatedAsyncioTestCase):
         self.add("two", "Second")
         self.write("workers/two/incarnations.json", "{")
         self.add("three", "Third")
-        self.assertEqual(self.shown(terminals), ["Main", "Helper", "Third"])
-        self.retire("one", kill=False)
         self.assertEqual(self.shown(terminals), ["Main", "Third"])
+        self.run_of("one")
+        self.assertEqual(self.shown(terminals), ["Main", "Helper", "Third"])
+
+    def lease(self, wid):
+        value = self.tmux("show-options", "-pqv", "-t", f"=sutando-worker-{wid}:", "@sutando_typist")
+        return value if value and int(value.split(":")[1]) > time.time() else ""
+
+    async def watching(self, **how):
+        """Views A of worker `one`, which holds its keyboard, and B of the agent's own session."""
+        self.typing = True
+        self.add("one", "Helper")
+        await self.connect(self.terminals(**how))
+        await self.named("Main", "Helper")
+        self.relay.ask("open", A, terminal=self.ids()["Helper"])
+        self.relay.ask("open", B, terminal=self.ids()["Main"])
+        await self.relay.until(lambda: self.relay.output.get(A) and self.relay.output.get(B))
+        self.type("take")
+        await self.told(A, ("on", None))
+        self.assertTrue(self.lease("one"))
+
+    async def gone(self):
+        """The worker's view ended and gave its keyboard back, though its session runs on; the agent's went on."""
+        async with self.relay.changed:
+            await asyncio.wait_for(self.relay.changed.wait_for(lambda: "exit" in self.relay.kinds()), 5)
+        self.assertEqual(self.states(), [("on", None), ("off", "ended")])
+        self.assertEqual(self.lease("one"), "")
+        self.assertIs(self.session("sutando-worker-one").status(), True)
+        sent = len(self.relay.output[A])
+        self.type("text", "typed-late")
+        self.tmux("send-keys", "-t", "=sutando-worker-one:", "drawn-late", "Enter")
+        self.tmux("send-keys", "-t", "=agent:", "still-here", "Enter")
+        await self.relay.until(lambda: b"still-here" in self.relay.output[B])
+        self.assertEqual(len(self.relay.output[A]), sent, "nothing more of it is sent")
+        self.assertNotIn("typed-late", self.session("sutando-worker-one").read())
+        self.assertEqual((self.relay.kinds(B), self.states()[-1]), (["ready", "size"], ("off", "ended")))
+
+    async def test_a_worker_that_leaves_the_pool_while_watched_ends_its_view_and_its_turn(self):
+        await self.watching()
+        self.retire("one", kill=False)
+        await self.gone()
+        await self.named("Main")
+
+    async def test_a_worker_that_gets_an_agent_of_its_own_while_watched_ends_its_view_and_its_turn(self):
+        await self.watching()
+        self.connections("one")
+        await self.gone()
+
+    async def test_an_unreadable_record_ends_the_view_of_a_worker_and_its_turn(self):
+        for path in ("roster.json", "workers/one/incarnations.json", "connections.json"):
+            with self.subTest(path=path):
+                await self.watching()
+                self.write(path, "{")
+                await self.gone()
+                await self.stop()
+                for name in ("agent", "sutando-worker-one"):
+                    self.session(name).stop()
+                self.connections()
+                self.run_one(self.session("agent"), "in-agent")
+
+    async def test_a_worker_asked_for_with_its_own_agent_is_watched_on_whatever_connections_says(self):
+        await self.watching(own_agents=True)
+        self.connections("one")
+        self.write("connections.json", "{")
+        await asyncio.sleep(0.6)
+        self.assertEqual(("exit" in self.relay.kinds(), self.states()), (False, [("on", None)]))
 
     async def test_without_a_pool_only_the_configured_sessions_are_listed(self):
         terminals = self.terminals()
@@ -976,7 +1046,7 @@ class Following(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.shown(every), ["Main", "Helper", "Own"])
         self.write("connections.json", "{")
         self.add("three", "New")
-        self.assertEqual(self.shown(terminals), ["Main", "Helper"], "whose agent a new one is cannot be told")
+        self.assertEqual(self.shown(terminals), ["Main"], "whose agent any of them is cannot be told")
         self.assertEqual(self.shown(every), ["Main", "Helper", "Own", "New"])
         # Named in the setting, it is shown as written there.
         by_hand = self.terminals((self.session("sutando-worker-two"), "By hand"), named=("agent", "sutando-worker-two"),
