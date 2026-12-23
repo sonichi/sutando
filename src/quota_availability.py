@@ -51,6 +51,71 @@ def points_at_credential_proxy(base_url: "str | None") -> bool:
     )
 
 
+STATUSLINE_SOURCE = "statusline"
+
+
+_CURRENT = object()
+
+
+def core_on_api_key() -> bool:
+    """Whether the core's config dir runs on an API key: no 5-hour or 7-day window speaks for it."""
+    try:
+        from claude_account import core_uses_api_key
+        return core_uses_api_key()
+    except Exception:  # noqa: BLE001 -- unreadable settings: the sign-in decides, as before
+        return False
+
+
+def core_current_account(workspace: Any = None) -> Optional[str]:
+    """The digest of the account the core runs on (core_limit_hold.account_in_use, from `workspace`),
+    else the one its config dir is signed in to now; None on an API key. Digests only."""
+    if core_on_api_key():
+        return None
+    if workspace is not None:
+        try:
+            from core_limit_hold import account_in_use
+            launched = account_in_use(Path(workspace))
+        except Exception:  # noqa: BLE001 -- unread is unknown, and then the folder decides
+            launched = None
+        if launched:  # its launch account, until it restarts or moves in place
+            return launched
+    from claude_account import core_account
+    return core_account()
+
+
+def from_statusline(record: Any, account: Any = _CURRENT, workspace: Any = None) -> bool:
+    """Whether the record was written by Claude Code's own status line (src/quota_record.py) for
+    the account the core runs on (`account`; default: `core_current_account(workspace)`).
+    Only then does it speak for the core whatever the seat's routing; otherwise it is advisory."""
+    if not isinstance(record, dict) or record.get("source") != STATUSLINE_SOURCE:
+        return False
+    if account is _CURRENT:
+        account = core_current_account(workspace)
+    return isinstance(account, str) and bool(account) and record.get("account") == account
+
+
+def trusted_record(record: Any, account: Any = _CURRENT, workspace: Any = None) -> Optional[dict]:
+    """The record a decision may use: a proxy record as before; a status line record only
+    when it is the core's current login's (`from_statusline`); else None. None for the core on an API key."""
+    if not isinstance(record, dict) or (account is _CURRENT and core_on_api_key()):
+        return None
+    if record.get("source") == STATUSLINE_SOURCE and not from_statusline(record, account, workspace):
+        return None
+    return record
+
+
+def _rejected_since_observed(record: dict) -> bool:
+    """A 429 at or after the record's own observation: only a later observation clears it."""
+    checked = _parse_when(record.get("last_checked"))
+    ledger = record.get("recent_rejections")
+    for rej in ledger if isinstance(ledger, list) else []:
+        if isinstance(rej, dict) and rej.get("status") == 429:
+            at = _parse_when(rej.get("ts"))
+            if checked is None or at is None or at >= checked:
+                return True
+    return False
+
+
 def quota_windows(headers: dict) -> dict:
     """Every window the proxy reported, keyed by window, as (utilization or None,
     that window's own status or None). A window is named by its `-utilization`
@@ -86,14 +151,115 @@ def limit_windows(headers: dict) -> dict:
     return {w: v for w, v in quota_windows(headers).items() if w != "overage"}
 
 
-def resolve_available(status: str, proxy_available: Any, headers: Optional[dict] = None) -> bool:
+OVERAGE_STATUS = "anthropic-ratelimit-unified-overage-status"
+OVERAGE_OK = ("allowed", "allowed_warning")
+
+
+def account_label(digest: Any) -> Optional[str]:
+    """The `acct_` label of an account digest, as the proxy stamps a reading's account; else None."""
+    from claude_signin_rules import account_label as label
+    return label(digest)
+
+
+_LABEL = re.compile(r"^acct_[0-9a-f]{6}$")
+UNNAMED = "unnamed"
+
+
+def account_tag(record: Any, key: Any = None) -> Optional[str]:
+    """The opaque `acct_` label of a record's account (`key` is its `accounts` key), else None."""
+    own = record.get("account") if isinstance(record, dict) else None
+    return next((t for t in (account_label(key), own if isinstance(own, str) and _LABEL.fullmatch(own) else None,
+                             account_label(own)) if t), None)
+
+
+def account_display(record: Any, key: Any = None) -> str:
+    """How a record's account reads to a person: its stored identity label beside the `acct_`
+    label. `unnamed` for a record with no identity; `key` is its `accounts` key when it has one."""
+    from claude_account import stored_identity
+    named = stored_identity(record)
+    tag = account_tag(record, key)
+    name = named["label"] if named else UNNAMED
+    return f"{name} ({tag})" if tag else name
+
+
+def account_rows(payload: Any, current: Any = None) -> list:
+    """Every account the record holds, the top-level one first, as (display, entry, is current).
+    Current is the row of the `current` login's digest only; a former login's row is never it."""
+    if not isinstance(payload, dict):
+        return []
+    top = payload.get("account")
+    held = payload.get("accounts") if isinstance(payload.get("accounts"), dict) else {}
+    mine = (current, account_label(current)) if isinstance(current, str) and current else ()
+    rows = [(account_display(payload, top if top in held else None), payload, top in mine)] if top or not held else []
+    rows += [(account_display(entry, key), entry, key in mine)
+             for key, entry in sorted(held.items()) if key != top and isinstance(entry, dict)]
+    return rows
+
+
+def record_for_account(payload: Any, digest: Any, workspace: Any = None) -> Optional[dict]:
+    """The proxy record when it may drive a decision for the core signed in as `digest`: labeled
+    with that account. With the account unknown, only an unlabeled record, as before labels existed.
+    None while the core runs on an API key."""
+    if not isinstance(payload, dict) or core_on_api_key():
+        return None
+    if payload.get("source") == STATUSLINE_SOURCE:  # bound to the core's login by its own rule
+        return trusted_record(payload, workspace=workspace)
+    label = account_label(digest)
+    return payload if payload.get("account") == label or (label is None and not payload.get("account")) else None
+
+
+def record_rejections(payload: Any) -> list:
+    """The ledger rejections sent with the record's own account; unlabeled matches only unlabeled.
+    The proxy's `boundRejections` implements the same rule."""
+    def acct(x: Any) -> Optional[str]:
+        value = x.get("account")
+        return value if isinstance(value, str) and value else None
+    payload = payload if isinstance(payload, dict) else {}
+    ledger = payload.get("recent_rejections")
+    if payload.get("source") == STATUSLINE_SOURCE:  # a status line entry holds one account's ledger
+        return [r for r in ledger if isinstance(r, dict)] if isinstance(ledger, list) else []
+    own = acct(payload)
+    return [r for r in ledger if isinstance(r, dict) and acct(r) == own] if isinstance(ledger, list) else []
+
+
+def classify_limit_state(record: Any) -> str:
+    """`allowed`, `overage` or `rejected` for a quota-state record. `overage`: a
+    limit is rejected but extra usage is allowed and no 429 has landed since the
+    headers were written. The proxy's `limitState` implements the same rule;
+    tests/fixtures/quota-limit-state.parity.json pins both."""
+    payload = record if isinstance(record, dict) else {}
+    headers = payload.get("headers")
+    headers = headers if isinstance(headers, dict) else {}
+    limited = headers.get("anthropic-ratelimit-unified-status") == "rejected" or any(
+        st == "rejected" for _u, st in limit_windows(headers).values())
+    if not limited:
+        return "allowed"
+    if headers.get(OVERAGE_STATUS) not in OVERAGE_OK:
+        return "rejected"
+    checked = _parse_when(payload.get("last_checked"))
+    for rej in record_rejections(payload):
+        if rej.get("status") != 429:
+            continue
+        at = _parse_when(rej.get("ts"))
+        # An unordered 429 (either stamp unreadable) is not known to be older.
+        if checked is None or at is None or at >= checked:
+            return "rejected"
+    return "overage"
+
+
+def resolve_available(status: str, proxy_available: Any, headers: Optional[dict] = None,
+                      limit_state: Optional[str] = None) -> bool:
     """Resolve the proxy's persisted availability signal without coercion.
 
     `headers`, when given, gates on EVERY reported window, not just the
     headline: the proxy's `available` flag only reflects the overall/5h
     windows, so a per-model or weekly window (e.g. `7d_oi`) can be rejected
     while the headline and `available` both still read allowed.
+    `limit_state` "overage" (from `classify_limit_state`) is available: the
+    provider is serving on extra usage.
     """
+    if limit_state == "overage":
+        return True
     if status == "rejected":
         return False
     if headers and any(st == "rejected" for _u, st in limit_windows(headers).values()):
@@ -108,19 +274,28 @@ def availability_decision(
     *,
     base_url: "str | None",
     stale: bool,
+    account: Any = _CURRENT,
 ) -> dict[str, Any]:
-    """Return the one authoritative routed/fresh/accepted quota decision."""
+    """Return the one authoritative routed/fresh/accepted quota decision. `account` is the core's
+    account a status line record must be (default: its config dir's)."""
     payload = quota if isinstance(quota, dict) else {}
+    statusline = payload.get("source") == STATUSLINE_SOURCE
+    verified = statusline and from_statusline(payload, account)
     headers = payload.get("headers")
     headers = headers if isinstance(headers, dict) else {}
     status = headers.get("anthropic-ratelimit-unified-status", "unknown")
-    routed = points_at_credential_proxy(base_url)
-    accepted = resolve_available(str(status), payload.get("available"), headers)
+    # A status line record speaks for its own login only, whatever the proxy URL says.
+    routed = verified if statusline else points_at_credential_proxy(base_url)
+    limit_state = classify_limit_state(payload)
+    accepted = resolve_available(str(status), payload.get("available"), headers, limit_state)
+    if verified and _rejected_since_observed(payload):
+        accepted = False
     available = accepted and routed and not stale
     return {
         "available": available,
         "routed": routed,
         "status": status,
+        "limit_state": limit_state,
         "unavailable_reason": (
             None if available
             else "not-routed" if not routed
@@ -161,7 +336,7 @@ class QuotaRecord:
         return self.age_s is not None and 0 <= self.age_s <= fresh_sec
 
 
-def _parse_when(value) -> Optional[float]:
+def parse_when(value) -> Optional[float]:
     """An ISO-8601 timestamp (the proxy writes `...Z`) as epoch seconds, else None."""
     if not isinstance(value, str) or not value:
         return None
@@ -180,6 +355,9 @@ def _parse_when(value) -> Optional[float]:
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
     return dt.timestamp()
+
+
+_parse_when = parse_when  # the name the authority's own callers used
 
 
 def read_quota_record(workspace, now: Optional[float] = None) -> Optional[QuotaRecord]:
@@ -344,13 +522,55 @@ def record_model(quota: Any) -> Optional[str]:
     return _norm_model(last.get("model")) if isinstance(last, dict) else None
 
 
+#: skills/model-switch's bare aliases, mapped to the proxy's full-id prefix.
+#: `default` names no family on purpose (fail-closed: unknown, not a guess).
+_FAMILY_PREFIX = {"opus": "claude-opus-", "sonnet": "claude-sonnet-",
+                   "haiku": "claude-haiku-", "fable": "claude-fable-"}
+
+
+def _model_family(value: Optional[str]) -> Optional[str]:
+    """The model family `value` belongs to (a menu alias or a full proxy id),
+    or None when it names no known family (e.g. `default`, or anything else)."""
+    if not value:
+        return None
+    if value in _FAMILY_PREFIX:
+        return value
+    for family, prefix in _FAMILY_PREFIX.items():
+        if value.startswith(prefix):
+            return family
+    return None
+
+
 def record_speaks_for_seat(quota: Any, env: SeatEnv, workspace) -> bool:
-    """True only when the seat's model and the record's are both known and equal.
-    A record refreshed on another model may say allowed while THIS seat's model
-    is limited, and the proxy's headers carry no per-model window to catch that
-    (measured: status, 5h, 7d, overage -- nothing per model), so unknown holds."""
-    mine, theirs = seat_model(env, workspace), record_model(quota)
-    return mine is not None and theirs is not None and mine == theirs
+    """True only when the seat's model and the record's are both known and name
+    the same model (see `models_match`). A record refreshed on another model
+    may say allowed while THIS seat's model is limited, and the proxy's headers
+    carry no per-model window to catch that (measured: status, 5h, 7d,
+    overage -- nothing per model), so unknown holds."""
+    return models_match(seat_model(env, workspace), record_model(quota))
+
+
+def models_match(mine: Optional[str], theirs: Optional[str]) -> bool:
+    """True when the seat's model `mine` and a proxy-reported model `theirs`
+    are both known and name the same model, EXACTLY (after dropping a context
+    tag like `[1m]`), or by family when `mine` is a bare alias.
+
+    A menu alias (`opus`, `sonnet[1m]`, ...) and the full id the proxy reports
+    (`claude-opus-5-5`, `claude-sonnet-5`, ...) name the same model but are
+    never string-equal, so the family match covers that pairing; `default`
+    carries no family and so can only match a record from a literal `default`.
+
+    The family match applies only when the SEAT is a bare alias, never between
+    two full ids: a seat pinned to `claude-opus-4-1` and a record refreshed on
+    `claude-opus-5-5` stays unknown, same as before this match existed, because
+    per-model windows may differ within one family and an alias is the only
+    name that cannot already identify its own exact pinned version."""
+    mine, theirs = _norm_model(mine), _norm_model(theirs)
+    if mine is None or theirs is None:
+        return False
+    if mine == theirs:
+        return True
+    return mine in _FAMILY_PREFIX and mine == _model_family(theirs)
 
 
 # ---- refreshing a stale record on purpose ---------------------------------

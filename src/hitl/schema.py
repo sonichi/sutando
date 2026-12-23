@@ -15,6 +15,35 @@ from typing import Any, Dict, List, Optional
 from .host import device_host
 
 WIRE_FIELD = "space.ag2.hitl"
+# Follow-up notice tag: which cards a reminder or recovery message is about.
+NOTICE_FIELD = "space.ag2.hitl_notice"
+# The subject fields a card may show. The rest of `subject` is the producer's own bookkeeping
+# (claims, tokens, leases, session keys) and never leaves the host.
+WIRE_SUBJECT_FIELDS = ("tool", "input", "options", "choices")
+# A recovery card also shows its tap's receipt outcome (hitl.recovery), so a client knows the answer.
+WIRE_RECEIPT_OUTCOMES = ("done", "refused", "stale", "failed")
+
+
+# Canonical JSON's integer range; a number outside it is refused like a float.
+WIRE_INT_MAX = 2 ** 53 - 1
+
+
+def wire_safe(value: Any) -> Any:
+    """`value` with only canonical-JSON numbers at any depth: an integral float within
+    +-WIRE_INT_MAX becomes an int, any other float or out-of-range int its repr string."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, float):
+        if value.is_integer() and -WIRE_INT_MAX <= value <= WIRE_INT_MAX:
+            return int(value)
+        return repr(value)
+    if isinstance(value, int):
+        return value if -WIRE_INT_MAX <= value <= WIRE_INT_MAX else repr(value)
+    if isinstance(value, dict):
+        return {k: wire_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [wire_safe(v) for v in value]
+    return value
 
 KINDS = frozenset(
     {"auth", "permission", "choice", "confirmation", "billing", "external_action",
@@ -97,6 +126,10 @@ class HumanRequirement:
     turn_on_action: bool = False
     created_at: float = field(default_factory=time.time)
     updated_at: float = field(default_factory=time.time)
+    # The room the card is for; when set, a reply from any other room is stale.
+    room: str = ""
+    # The revision the accepted tap answered: with `chosen_action`, which tap the card is on.
+    accepted_revision: Optional[int] = None
 
     def __post_init__(self) -> None:
         if self.kind not in KINDS:
@@ -128,6 +161,18 @@ class HumanRequirement:
         self.revision += 1
         self.updated_at = time.time()
 
+    def reopen(self) -> None:
+        """The same card asks again: pending, its choice cleared, as a new revision, so a tap
+        on any earlier revision is stale."""
+        if self.terminal:
+            raise StaleRequirementError(f"{self.id} is terminal ({self.status})")
+        self.status = STATUS_PENDING
+        self.chosen_action = None
+        self.accepted_revision = None
+        self.answer = None
+        self.revision += 1
+        self.updated_at = time.time()
+
     def wire_device(self) -> Optional[Dict[str, str]]:
         """The device as a reader sees it: the producer's dict plus `host` (this
         machine's label) when the producer left it out. Every card, one place.
@@ -143,6 +188,28 @@ class HumanRequirement:
             if host:
                 device["host"] = host
         return device
+
+    def wire_outcome(self) -> Optional[Dict[str, str]]:
+        """What came of the human's answer, for the card's result line (the client reads `running`,
+        `done`, `failed` and neutral `closed`): `running` once an answer was taken and is being applied;
+        `done` once the driver that sent it saw the runtime carry on (`subject.driven_settled`);
+        `failed` when a driver gave it up, with the driver's own words (`subject.driver_note`, never
+        `answer`, which holds what the human submitted); `closed` when a driver sent the answer
+        (`subject.driven_at`) and the card closed with no such evidence, which is never read as success.
+        None for a card nobody answered, and for a closed card no driver handled: its status says it."""
+        if not self.chosen_action or self.decided_by == "policy":
+            return None
+        subject = self.subject or {}
+        if self.status == STATUS_IN_PROGRESS:
+            return dict(state="running")
+        note = subject.get("driver_note")
+        if self.status == STATUS_EXPIRED and isinstance(note, str) and note.strip():
+            return dict(state="failed", text=" ".join(note.split())[:200])
+        if self.status == STATUS_RESOLVED and subject.get("driven_settled"):
+            return dict(state="done")
+        if self.terminal and subject.get("driven_at"):
+            return dict(state="closed")
+        return None
 
     def to_wire(self) -> Dict[str, Any]:
         wire: Dict[str, Any] = {
@@ -161,15 +228,28 @@ class HumanRequirement:
             wire["device"] = device
         if self.actions:
             wire["actions"] = [a.to_wire() for a in self.actions]
-        if self.subject:
-            wire["subject"] = dict(self.subject)
+        subject = {k: self.subject[k] for k in WIRE_SUBJECT_FIELDS if k in (self.subject or {})}
+        receipt = (self.subject or {}).get("receipt")
+        if isinstance(receipt, dict) and receipt.get("outcome") in WIRE_RECEIPT_OUTCOMES:
+            # A recovery tap's answer: its outcome and time only, the rest of the receipt stays on the host.
+            at = receipt.get("at")
+            subject["receipt"] = {"outcome": receipt["outcome"],
+                                  **({"at": at} if isinstance(at, int) and not isinstance(at, bool)
+                                     and 0 <= at <= WIRE_INT_MAX else {})}
+        if (self.subject or {}).get("superseded") is True:
+            subject["superseded"] = True  # closed for a fresh card: a done receipt here is not success
+        if subject:
+            wire["subject"] = subject
+        outcome = self.wire_outcome()
+        if outcome:
+            wire["outcome"] = outcome
         if self.expires_at is not None:
             wire["expires_at"] = self.expires_at
         if self.turn_on_action:
             wire["turn_on_action"] = True
         # `answer` is inbound-only (what the human typed back); a card never
         # renders it, so it is persisted but deliberately not on the wire.
-        return wire
+        return wire_safe(wire)
 
 
 class StaleRequirementError(Exception):
@@ -188,6 +268,9 @@ class ActionReply:
     # Optional payload for actions that carry more than a click: free text, a
     # list of selected labels. Stored on the requirement as `answer`.
     answer: Optional[Any] = None
+    # Where the reply came from and who sent it, as the transport attests them.
+    room: str = ""
+    sender: str = ""
 
     @classmethod
     def from_wire(cls, payload: Dict[str, Any]) -> "ActionReply":
@@ -198,6 +281,8 @@ class ActionReply:
                 action_id=str(payload["action_id"]),
                 guard=str(payload.get("guard", "")),
                 answer=payload.get("answer"),
+                room=str(payload.get("room") or ""),
+                sender=str(payload.get("sender") or ""),
             )
         except (KeyError, TypeError, ValueError) as e:
             raise MalformedActionError(f"bad action payload: {e}") from e
@@ -208,10 +293,11 @@ class MalformedActionError(Exception):
 
 
 def validate_action(req: HumanRequirement, reply: ActionReply) -> Action:
-    """The two-layer stale gate. Returns the matched Action or raises.
+    """The three-layer stale gate. Returns the matched Action or raises.
 
     expected_revision guards the HITL object the user saw; guard guards the
-    live runtime interaction beneath it. Either mismatch -> STALE: the driver
+    live runtime interaction beneath it; room, when the requirement names one,
+    guards where the click may come from. Any mismatch -> STALE: the driver
     must never deliver a keystroke/response for an interaction that moved.
     """
     if reply.hitl_id != req.id:
@@ -224,6 +310,8 @@ def validate_action(req: HumanRequirement, reply: ActionReply) -> Action:
         )
     if reply.guard != req.guard:
         raise StaleRequirementError(f"{req.id}: guard mismatch (interaction changed)")
+    if req.room and reply.room != req.room:
+        raise StaleRequirementError(f"{req.id}: reply from another room")
     for action in req.actions:
         if action.id == reply.action_id:
             return action

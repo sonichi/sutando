@@ -9,7 +9,9 @@ import path working; it decides nothing itself.
 
 This file shares its basename with the authority, and the skill's scripts put
 this directory first on `sys.path`, so a plain import here would find this
-shim. The authority is reused when it is already loaded, else loaded by path.
+shim. The authority is reused when it is already loaded, else loaded by path,
+and then replaces this module in `sys.modules`: `src/` modules a script imports
+resolve `import quota_availability` here, and use private names too.
 """
 from __future__ import annotations
 
@@ -37,13 +39,7 @@ def _load_authority():
 
 
 _authority = _load_authority()
-
-PROXY_PORT = _authority.PROXY_PORT
-PROXY_SCHEME = _authority.PROXY_SCHEME
-PROXY_HOSTS = _authority.PROXY_HOSTS
-points_at_credential_proxy = _authority.points_at_credential_proxy
-resolve_available = _authority.resolve_available
-availability_decision = _authority.availability_decision
-
-__all__ = ["PROXY_PORT", "PROXY_SCHEME", "PROXY_HOSTS", "points_at_credential_proxy",
-           "resolve_available", "availability_decision"]
+# Every name, private ones included; a plain import then gets the authority module itself,
+# so a monkeypatch through it reaches the authority's own functions.
+globals().update({k: v for k, v in vars(_authority).items() if not k.startswith("__")})
+sys.modules[__name__] = _authority

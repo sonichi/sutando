@@ -1,0 +1,308 @@
+#!/usr/bin/env python3
+"""Ask the owner a question he will actually see, and record it.
+
+Usage:
+  python3 scripts/ask-owner.py "Merge #123 despite the absent CLA check?" \
+      [--context "why it is blocked"] [--urgency live|durable] \
+      [--task-file <workspace>/tasks/task-<id>.txt] \
+      [--default "merge it" --reason "CI is green" --option "Hold=wait for the CLA"] \
+      [--priority High|Medium|Low] [--unless-open] [--store-adapter <path>] [--question-gate <path>]
+  python3 scripts/ask-owner.py --asked <ask-id> --question-id <question_id>
+  python3 scripts/ask-owner.py --not-asked <ask-id> --why "<the error>"
+
+The ask belongs to the store adapter an installed skill declares, resolved here across the
+installed roots (src/skill_roots.py; --store-adapter overrides): with --task-file it routes
+the question to that task's own conversation, records it as a row of the owner's room
+database, holds it in the workspace outbox while the room is unreachable, and reminds.
+With --default and/or --option, a question bound for AG2 Space is asked as a decision card
+(one button per choice) instead of text; the owner's click comes back as a `hitl_click: true`
+task, and `python3 src/pending_questions_reader.py clicks` hands it to the core. For an owner-tier
+task from the owner's own AG2 Space DM served with turn context, it is a room question instead,
+for any agent: the row is written, and the report gives the exact `room.question.ask` call for
+the asking agent to make through its own MCP tool, then `--asked` (or `--not-asked`, which asks
+it as text). Its answer is a new turn of that task, and `pending_questions_reader.py answered`
+closes the row.
+A question whose own text lists its choices ("1. … 2. …") without --option or --default is
+refused (exit 2, nothing sent): the owner would get text with nothing to press.
+An installed skill may declare an `owner_question_gate` (skills/MANIFEST.md); a question it
+refuses is not sent or recorded, its reason goes to stderr and the exit is 3, which callers that
+pass the code on see. A gate that is configured but cannot run (any declaration with its script
+missing, two usable declarers, a load failure, or it raises) holds the question: nothing is sent or recorded and
+the exit is 4, retryable once the gate is fixed. With no skill declaring a gate, nothing changes.
+Otherwise it exits 0 after a non-empty question: every failure is printed, never raised. With
+--unless-open, a question whose title matches one the store holds open is reported
+(`already open: [<id>]`) and not filed again, so a carried list can be filed without doubling rows.
+
+With no adapter this entry does only what core can: it queues the question to the
+owner's DM on the bridge he was last active on, listing any --default/--option choices as text
+(the proactive path; --task-file and the
+routing it implies need the skill) and keeps one generic local record of the ask under
+`<workspace>/state/ask-owner/`, which nothing lists, counts, closes or reminds — the
+report says so.
+"""
+import argparse
+import importlib.util
+import re
+import sys
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent  # lint-workspace-resolution: allow-repo-root
+sys.path.insert(0, str(REPO / "src"))
+import pending_questions_reader as reader  # noqa: E402
+from local_record import RecordDir, iso, new_name, write_text_whole
+from proactive_routing import proactive_filename, proactive_worker
+from result_publish import worker_published_path
+from result_markers import neutralize_markers
+from skill_roots import declared, declared_scripts, declared_values, skill_roots
+from util_paths import host_label
+
+RECORDS = "ask-owner"
+GATE = "owner_question_gate"
+# A line that starts a listed choice: "1." "2)" "A)" "(b)" "Option A:".
+_CHOICE = re.compile(r"^\s*(?:\(?(?:\d{1,2}|[A-Za-z])[.)]|option\s+\w+\s*[:.)-])\s+\S", re.I)
+
+
+class GateUnavailable(RuntimeError):
+    """The owner-question gate is configured but cannot run; the question waits until it can."""
+
+
+def resolve_gate(ws: Path, override=None):
+    """The question gate's script, or None when none is intentionally installed (no skill declares
+    `owner_question_gate`). Every declaration counts: one whose script is missing or outside its
+    skill, or more than one usable, raises GateUnavailable, even when another declaration works."""
+    if override:
+        if not Path(override).is_file():
+            raise GateUnavailable(f"--question-gate {override} is not a file")
+        return Path(override)
+    roots = skill_roots(ws)
+    usable = declared_scripts(GATE, roots)
+    broken = sorted({name for name, _ in declared_values(GATE, roots)} - {name for name, _ in usable})
+    if broken:
+        raise GateUnavailable(f"{', '.join(broken)} declares {GATE} but its script is missing or "
+                              "outside the skill (an incomplete install)")
+    if len(usable) > 1:
+        raise GateUnavailable(f"more than one skill declares {GATE}: "
+                              f"{', '.join(sorted(n for n, _ in usable))}; refusing to pick one")
+    return usable[0][1] if usable else None
+
+
+def gate_refusal(question: str, context, script) -> str:
+    """Why the gate at `script` refuses, or "" when it does not or there is none; a gate that fails
+    to load or raises is GateUnavailable, never an allow."""
+    if script is None:
+        return ""
+    try:
+        spec = importlib.util.spec_from_file_location("owner_question_gate", script)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return str(mod.refusal(question, context) or "")
+    except Exception as e:  # noqa: BLE001 — any failure of a configured gate holds the question
+        raise GateUnavailable(f"{script} failed ({type(e).__name__}: {e})") from e
+
+
+def listed_choices(question: str) -> int:
+    """How many lines of the question start a listed choice; --context is never counted, since
+    numbered reasons or evidence there offer no choice."""
+    return sum(1 for line in (question or "").splitlines() if _CHOICE.match(line))
+
+
+def _option(text: str):
+    label, sep, consequence = text.partition("=")
+    if not sep or not label.strip():
+        raise argparse.ArgumentTypeError("an option is 'Label=what it does'")
+    return label.strip(), consequence.strip()
+
+
+def _asker(name: str, ws: Path):
+    try:
+        import connections  # noqa: PLC0415 — heavy loader
+        return connections.proactive_author_agent(name, ws)
+    except Exception:  # noqa: BLE001 — a missing asker never blocks the ask
+        return None
+
+
+def _speaker(name, ws: Path) -> str:
+    try:
+        import connections  # noqa: PLC0415 — heavy loader
+        return connections.proactive_author_phrase(name, host_label(), ws)
+    except Exception:  # noqa: BLE001 — an unreadable name never blocks the ask
+        return f"a worker on {host_label()}" if proactive_worker(name or "") else f"the {host_label()} core"
+
+
+def text_choices(default, options) -> list:
+    """(label, what) per choice a card would offer: Approve first carrying a proposed default."""
+    opts = [(a.strip(), b.strip()) for a, b in options or () if a.strip()]
+    if (default or "").strip():
+        opts = [("Approve", default.strip())] + [o for o in opts if o[0].lower() != "approve"]
+    return opts
+
+
+def ask_without_store(question: str, context, ws: Path, why: str, default=None, reason=None,
+                      options=()) -> list:
+    """Core's part alone: the DM through the proactive path, then one generic local record.
+    Returns the report lines; nothing raises past here."""
+    from workspace_default import status_path  # noqa: PLC0415 — heavy loader
+    name = new_name("ask")
+    title = " ".join(neutralize_markers(question).split())[:120]
+    lines = [f"recorded: NO STORE — {why}; nothing lists, counts, closes or reminds this question"]
+    queued, send_error, asker, target = None, None, None, None
+    try:
+        target = worker_published_path(ws / "results" / proactive_filename(name, None), workspace=ws)
+    except Exception as e:  # noqa: BLE001 — reported below; the record still says it was asked
+        send_error = f"{type(e).__name__}: {e}"
+    speaker = neutralize_markers(_speaker(target.name if target else None, ws))
+    body = f"[dm-only]\nQuestion for you from {speaker} — it needs your word:\n\n" \
+           f"{neutralize_markers(question).strip()}\n"
+    if context and context.strip():
+        body += f"\n{neutralize_markers(context).strip()}\n"
+    choices = text_choices(default, options)
+    if choices:
+        if (reason or "").strip() and (default or "").strip():
+            body += f"\nWhy Approve: {neutralize_markers(reason).strip()}\n"
+        body += "\n" + "".join(f"- {neutralize_markers(label)}: {neutralize_markers(what)}\n" if what
+                               else f"- {neutralize_markers(label)}\n" for label, what in choices)
+        body += "\nReply here with the one you choose.\n"
+    else:
+        body += "\nReply here.\n"
+    if target is not None:
+        try:
+            asker = _asker(target.name, ws)
+            queued = write_text_whole(target, body)  # a drain claims it on sight
+            lines.append(f"sent: queued owner-dm (last-active bridge) via results/{queued.name} "
+                         "(a bridge drain delivers it; nothing re-raises it without the skill)")
+        except Exception as e:  # noqa: BLE001 — the record below still says it was asked
+            send_error = f"{type(e).__name__}: {e}"
+    if queued is None:
+        lines.append(f"sent: FAILED — {send_error} (ask by hand)")
+    try:
+        p = RecordDir(status_path(RECORDS, ws)).write(name, {
+            "id": name, "title": title, "body": body, "created": iso(),
+            "queued": queued.name if queued else None, "error": send_error, "asked_by": asker})
+        lines.append(f"record: {p}")
+    except Exception as e:  # noqa: BLE001
+        lines.append(f"record: FAILED — {type(e).__name__}: {e} (NOT recorded anywhere; ask by hand)")
+    return lines
+
+
+def _workspace(args) -> Path:
+    if args.workspace:
+        return Path(args.workspace)
+    from workspace_default import resolve_workspace  # noqa: PLC0415 — heavy loader
+    return resolve_workspace(migrate=False)
+
+
+def follow_up(ap, args) -> int:
+    """--asked / --not-asked: what became of a room question this command handed to its asker."""
+    if bool(args.asked) == bool(args.not_asked):
+        ap.error("give one of --asked or --not-asked")
+    if args.asked and not args.question_id:
+        ap.error("--asked needs --question-id")
+    ws = _workspace(args)
+    mod, why = reader._adapter(declared(reader.DECLARATION, ws, override=args.store_adapter))
+    hook = "room_question_linked" if args.asked else "room_question_failed"
+    if mod is None or not hasattr(mod, hook):
+        print(f"ask-owner: not recorded — {why if mod is None else f'adapter {why} has no {hook}'}", file=sys.stderr)
+        return 1
+    try:
+        out = (mod.room_question_linked(ws, args.asked, args.question_id) if args.asked
+               else mod.room_question_failed(ws, args.not_asked, args.why or ""))
+    except (LookupError, ValueError) as e:
+        print(f"ask-owner: {e}; nothing changed", file=sys.stderr)
+        return 1
+    if args.not_asked and out["verdict"] != "text":
+        print(f"ask-owner: [{args.not_asked}] not asked as text: {out['message']}",
+              file=sys.stdout if out["verdict"] == "linked" else sys.stderr)
+        return 0 if out["verdict"] == "linked" else 1
+    if args.asked:
+        print(f"linked: [{args.asked}] is room question {args.question_id} in {out['where']}; its answer comes "
+              "back as a new turn of the task: run `python3 src/pending_questions_reader.py answered "
+              "--task-file <that task>`")
+    else:
+        print("\n".join(mod.report_lines({"record": out.get("outbox") and f"outbox {out['outbox']}", **out})))
+    if out.get("db_error"):
+        print(f"room database: {out['db_error']}")
+    return 0
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description="Send a pending question to the owner and record it.")
+    ap.add_argument("question", nargs="?", default="")
+    ap.add_argument("--context", default=None, help="one or two lines of why; choices go in --option")
+    ap.add_argument("--urgency", choices=("live", "durable"), default="live",
+                    help="live also fires the macOS notification; durable sends and records only")
+    ap.add_argument("--task-file", default=None,
+                    help="the task being worked: its source/channel is where the question goes")
+    ap.add_argument("--default", "--default-action", dest="default", default=None,
+                    help="the action taken on Approve")
+    ap.add_argument("--reason", default=None, help="why that is the proposed default")
+    ap.add_argument("--option", action="append", type=_option, default=[],
+                    help="'Label=what it does', repeatable; Approve is always listed first")
+    ap.add_argument("--priority", choices=("High", "Medium", "Low"), default="Medium")
+    ap.add_argument("--unless-open", action="store_true",
+                    help="file nothing when an open question already has this title")
+    ap.add_argument("--store-adapter", default=None,
+                    help="a store adapter file; default: the one an installed skill declares")
+    ap.add_argument("--asked", metavar="ASK_ID", default=None,
+                    help="the room question this ask printed was posted; with --question-id")
+    ap.add_argument("--question-id", default=None, help="the question_id room.question.ask returned")
+    ap.add_argument("--not-asked", metavar="ASK_ID", default=None,
+                    help="the room question could not be posted; with --why; asks it as text instead")
+    ap.add_argument("--why", default=None, help="why the room question could not be posted")
+    ap.add_argument("--question-gate", default=None,
+                    help="a question-gate file; default: the one an installed skill declares")
+    ap.add_argument("--workspace", default=None, help=argparse.SUPPRESS)
+    args = ap.parse_args(argv)
+    if args.asked or args.not_asked:
+        return follow_up(ap, args)
+    if not args.question.strip():
+        print("ask-owner: the question is empty", file=sys.stderr)
+        return 2
+    if not args.default and not args.option and listed_choices(args.question) >= 2:
+        print("ask-owner: the question lists choices but gives none as --option, so the owner would get "
+              "text with nothing to press; pass each as --option 'Label=what it does' (and --default "
+              "for the one you propose). Nothing was sent.", file=sys.stderr)
+        return 2
+    ws = _workspace(args)
+    try:
+        refusal = gate_refusal(args.question, args.context, resolve_gate(ws, args.question_gate))
+    except GateUnavailable as e:
+        print(f"ask-owner: QUESTION GATE UNAVAILABLE: {e}. Nothing was sent or recorded; fix or "
+              "reinstall the skill that declares it, then ask again.", file=sys.stderr)
+        return 4
+    if refusal:
+        print(refusal, file=sys.stderr)
+        return 3
+    mod, why = reader._adapter(declared(reader.DECLARATION, ws, override=args.store_adapter))
+    if mod is None or not hasattr(mod, "ask_owner"):
+        why = why if mod is None else f"adapter {why} has no ask_owner"
+        print(f"ask-owner: NO STORE ({why}); the owner is asked, and nothing holds the question — "
+              "ask by hand if he does not answer", file=sys.stderr)
+        print("\n".join(ask_without_store(args.question, args.context, ws, why, args.default,
+                                           args.reason, args.option)))
+        return 0
+    dup = reader.open_duplicate(ws, args.question, mod) if args.unless_open else None
+    if dup is not None:
+        print(f"already open: [{dup.get('ask_id')}] {dup.get('title')} — not filed again")
+        return 0
+    kw = dict(context=args.context, urgency=args.urgency, task_file=args.task_file, workspace=ws,
+              default_action=args.default, reason=args.reason, options=args.option, priority=args.priority)
+    store, where = mod.room_store(ws)
+    if store is None:
+        print(f"room database: not used ({where}); the question is held in the outbox")
+    out = mod.ask_owner(args.question, store=store, **kw)
+    lines = mod.report_lines(out)
+    if out.get("outbox") and out.get("db_error"):
+        print(f"ask-owner: ROOM DATABASE WRITE FAILED ({out['db_error']}); the question is held in "
+              f"{out['outbox']} until the next reconcile", file=sys.stderr)
+    elif out.get("outbox"):
+        print(f"ask-owner: the row landed but its history was not committed ({out.get('history_error')}); "
+              f"the question stays held in {out['outbox']} until the next reconcile", file=sys.stderr)
+    elif out.get("record") is None:
+        print(f"ask-owner: NOT RECORDED ({out.get('db_error')}); the owner is asked but nothing holds the "
+              "question — ask by hand if he does not answer", file=sys.stderr)
+    print("\n".join(lines))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

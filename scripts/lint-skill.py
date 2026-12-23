@@ -37,6 +37,14 @@ def resolve_hook_command(skill_dir: Path, command: str) -> Path | None:
 _RESOLVE_HOOK = None
 
 
+def platform_taps_kept(family: object) -> bool:
+    """Whether src/agent_card would keep this `platform_card_taps` family: its check, not a copy."""
+    sys.path.insert(0, str(_repo_root() / "src"))
+    from agent_card import tap_families
+    prefix = family.get("card_id_prefix") if isinstance(family, dict) else None
+    return isinstance(prefix, str) and prefix in tap_families([("lint", [family])])
+
+
 def _repo_root() -> Path:
     """Repo root — NOT the workspace. Resolves via git (the sanctioned method,
     matching scripts/lint-workspace-resolution.sh) rather than a __file__
@@ -70,7 +78,17 @@ KNOWN_TOP = {
     "agent_compatibility", "dependencies", "permissions", "contract",
     "provenance", "enabled", "access_tier", "tools", "server", "startup", "config",
     "hooks", "documented_for_core", "core_description", "supervised_worker",
+    "pending_questions_store", "claude_plugin", "orphan_reaper", "audience", "on_launch",
+    "on_stop_requested", "on_session_config", "on_session_route", "playbook", "platform_card_taps",
+    "owner_question_gate", "result_gate", "result_gate_results",
 }
+AUDIENCES = {"user", "developer"}
+# Fields a runtime scan activates straight from <repo>/skills, past the installers'
+# audience check, so a developer-only skill may not declare them.
+RUNTIME_ACTIVATED = ("tools", "hooks", "claude_plugin", "supervised_worker",
+                     "pending_questions_store", "documented_for_core", "on_launch", "on_stop_requested",
+                     "on_session_config", "on_session_route", "platform_card_taps", "owner_question_gate",
+                     "result_gate")
 # Signals a skill actually touches the network (used for the permission cross-check).
 # No trailing \b: signals ending in a space/paren (`curl `, `fetch(`) are followed
 # by a non-word char, and a trailing \b there kills the match — so `curl -s …` and
@@ -105,6 +123,17 @@ def _lint_manifest(skill_dir: Path) -> tuple[list[str], list[str]]:
         if k not in KNOWN_TOP:
             warn(f"unknown manifest field '{k}'")
 
+    # playbook: opts the skill into AgentTrigger dispatch (src/agent_triggers.py).
+    if "playbook" in m and not isinstance(m["playbook"], bool):
+        err("playbook must be a boolean")
+
+    # platform_card_taps: a family the click check would drop leaves its taps refused.
+    if "platform_card_taps" in m:
+        fams = m["platform_card_taps"]
+        if not isinstance(fams, list) or not fams or not all(platform_taps_kept(f) for f in fams):
+            err("platform_card_taps must be a list of {card_id_prefix: '<id-prefix>:', taps: {action: words}} "
+                "families, each kept by src/agent_card.py tap_families")
+
     # supervised_worker: sparrowd reads this to decide what to keep running, and
     # it names no skill, so a malformed block is a silently unsupervised daemon.
     sw = m.get("supervised_worker")
@@ -133,6 +162,30 @@ def _lint_manifest(skill_dir: Path) -> tuple[list[str], list[str]]:
             elif interp["config"] not in (m.get("config") or {}):
                 warn(f"supervised_worker.interpreter.config '{interp['config']}' "
                      "is not declared in the config block")
+
+    # Script fields core discovers by name (src/skill_roots.py): each must be a relative script
+    # that resolves inside the skill, symlinks followed, the containment discovery applies.
+    for field, exts in (("pending_questions_store", (".py",)), ("orphan_reaper", (".py",)),
+                        ("on_launch", (".py", ".sh")), ("on_stop_requested", (".py", ".sh")),
+                        ("on_session_config", (".py", ".sh")), ("on_session_route", (".py", ".sh")),
+                        ("owner_question_gate", (".py",)), ("result_gate", (".py",))):
+        if field not in m:  # absent is fine; present means a script, so null is an error
+            continue
+        pqs = m[field]
+        if not isinstance(pqs, str) or not any(pqs.endswith(e) and pqs[:-len(e)] for e in exts):
+            err(f"{field} must be a relative path to a {' or '.join(exts)} script")
+        elif pqs.startswith("/") or ".." in Path(pqs).parts or any(c.isspace() for c in pqs):
+            err(f"{field} must stay inside the skill directory")
+        elif not (skill_dir / pqs).is_file():
+            err(f"{field} does not exist: {pqs}")
+        elif not (skill_dir / pqs).resolve().is_relative_to(skill_dir.resolve()):
+            err(f"{field} must resolve inside the skill directory; {pqs} resolves to "
+                f"{(skill_dir / pqs).resolve()}")
+
+    rgr = m.get("result_gate_results")
+    if "result_gate_results" in m and (
+            not isinstance(rgr, list) or not rgr or any(v not in ("task", "proactive") for v in rgr)):
+        err('result_gate_results must be a non-empty list of "task" and/or "proactive"')
 
     # required
     for req in ("name", "version", "owner", "stability"):
@@ -190,6 +243,15 @@ def _lint_manifest(skill_dir: Path) -> tuple[list[str], list[str]]:
         ui = prov.get("upstream_intent")
         if ui is not None and ui not in INTENTS:
             err(f"provenance.upstream_intent '{ui}' not in {sorted(INTENTS)}")
+
+    aud = m.get("audience")
+    if "audience" in m and aud not in AUDIENCES:
+        err(f"audience {aud!r} not in {sorted(AUDIENCES)} (installers treat it as developer-only)")
+    if "audience" in m and aud != "user":
+        for field in RUNTIME_ACTIVATED:
+            if m.get(field) not in (None, False):
+                err(f"developer-only skill declares '{field}', which runtime scans activate on "
+                    f"every install regardless of audience")
 
     # tools imply manifest-loaded
     if "tools" in m:

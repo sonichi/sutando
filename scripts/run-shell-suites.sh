@@ -1,10 +1,14 @@
 #!/usr/bin/env bash
-# Runs the discovered shell suites: `lanes` = the pool through parallel-suite-lane.sh,
-# `tail` = the process-table suites one at a time in the checkout, `all` = both.
-# One copy, so two CI jobs cannot drift on the allowlist or the classifier.
+# usage: run-shell-suites.sh all | lanes|tail [<shards> <shard>] — lanes = the parallel pool, tail = the process-table
+# suites, each in its own PID namespace (one at a time without one); <shards> <shard> runs one cost-balanced leg of either.
 set -euo pipefail
 PART="${1:-all}"
-case "$PART" in lanes|tail|all) ;; *) echo "usage: $0 [lanes|tail|all]" >&2; exit 2 ;; esac
+usage() { echo "usage: $0 all | lanes|tail [<shards> <shard>]" >&2; exit 2; }
+case "$PART" in lanes|tail|all) ;; *) usage ;; esac
+SHARDS="${2:-}"; SHARD="${3:-}"
+if [ -n "$SHARDS$SHARD" ]; then
+  [ "$PART" != all ] && [ -n "$SHARDS" ] && [ -n "$SHARD" ] || usage
+fi
 failed=0
 # Load the known-failures allowlist (suites that fail on ubuntu-latest
 # due to macOS-specific tooling or timing). Allowlisted suites still run
@@ -26,6 +30,18 @@ while IFS= read -r _f; do
   case "$_g" in 0) echo "$_f" >> "$RECDIR/serial" ;; 1) ;; *) exit "$_g" ;; esac
 done < "$RECDIR/all"
 comm -23 "$RECDIR/all" "$RECDIR/serial" > "$RECDIR/files"
+# One leg of the tail, balanced by measured cost and kept heaviest first for the pool.
+if [ -n "$SHARDS" ] && [ "$PART" = tail ]; then
+  bash scripts/shard-by-cost.sh "$SHARDS" "$SHARD" tests/shell-suite-costs.txt \
+    < "$RECDIR/serial" > "$RECDIR/serial.leg"
+  mv "$RECDIR/serial.leg" "$RECDIR/serial"
+fi
+# One leg of the lanes keeps the sharder's heaviest-first order, so the pool starts the long suites first.
+if [ -n "$SHARDS" ] && [ "$PART" = lanes ]; then
+  bash scripts/shard-by-cost.sh "$SHARDS" "$SHARD" tests/shell-suite-costs.txt \
+    < "$RECDIR/files" > "$RECDIR/files.leg"
+  mv "$RECDIR/files.leg" "$RECDIR/files"
+fi
 mkdir -p "$RECDIR/serial-rec"
 # Same scheduler as the Python suite: one SERIAL worker per worktree, so
 # no two suites ever share a cwd, and every suite's output + status land
@@ -44,13 +60,22 @@ if [ "$PART" != tail ]; then
   bash scripts/parallel-suite-lane.sh "$WORKERS" "$RECDIR/files" "$RECDIR" \
     timeout -k 5 300 bash
 fi
+# In a PID namespace of its own a suite sees only its own processes, so the tail runs as a pool too.
+# The `exit` keeps bash as PID 1, which reaps orphans: an unreaped one still answers `kill -0`.
+# shellcheck disable=SC2016  # $@ and $? are the inner shell's
+PIDNS=(unshare --user --map-current-user --pid --fork --kill-child --mount-proc bash -c '"$@"; exit "$?"' pidns)
+if [ "$PART" = tail ] && [ "$("${PIDNS[@]}" sh -c 'echo "$PPID"' 2>/dev/null)" = 1 ]; then
+  echo "tail: $(wc -l < "$RECDIR/serial" | tr -d ' ') suite(s), each in its own PID namespace"
+  bash scripts/parallel-suite-lane.sh "$((WORKERS * 3 / 2))" "$RECDIR/serial" "$RECDIR/serial-rec" \
+    "${PIDNS[@]}" timeout -k 5 300 bash
+  TAIL_DONE=1
+fi
 # Each part replays only what it ran; the other list is emptied, not skipped.
 [ "$PART" = tail ] && : > "$RECDIR/files"
-# The tail runs in the checkout itself, one suite at a time in sorted
-# order: the environment these suites had before lanes existed.
+# No PID namespace here: the tail runs in the checkout itself, one suite at a time.
 _s=0
 [ "$PART" = lanes ] && : > "$RECDIR/serial"
-while IFS= read -r f; do
+[ -n "${TAIL_DONE:-}" ] || while IFS= read -r f; do
   _s=$((_s + 1)); _t0=$SECONDS
   # </dev/null: a suite that reads stdin must not eat the rest of the list.
   if timeout -k 5 300 bash "$f" < /dev/null > "$RECDIR/serial-rec/$_s.out" 2>&1; then

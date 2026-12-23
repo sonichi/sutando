@@ -27,6 +27,7 @@ mkhost() {  # name wsid -> sets ${name}_REPO ${name}_WS, runs --init
 JSON
   echo "$n note" > "$w/notes/$n-note.md"
   env -i HOME="$HOME" PATH="$PATH" SUTANDO_REPO_DIR="$r" SUTANDO_WORKSPACE="$w" SUTANDO_TEST_MODE=1 \
+      SUTANDO_SYNC_LOCK_DIR="$TEST_ROOT/sync.lock.d" \
       GIT_AUTHOR_NAME="$GIT_AUTHOR_NAME" GIT_AUTHOR_EMAIL="$GIT_AUTHOR_EMAIL" \
       GIT_COMMITTER_NAME="$GIT_AUTHOR_NAME" GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL" \
       SUTANDO_HOST_OVERRIDE="$n" SUTANDO_WS_ID_OVERRIDE="$wsid" \
@@ -37,6 +38,7 @@ runsync() {  # name wsid args...
   local n="$1" wsid="$2"; shift 2
   local r="$TEST_ROOT/$n-repo" w="$TEST_ROOT/$n-ws"
   env -i HOME="$HOME" PATH="$PATH" SUTANDO_REPO_DIR="$r" SUTANDO_WORKSPACE="$w" SUTANDO_TEST_MODE=1 \
+      SUTANDO_SYNC_LOCK_DIR="$TEST_ROOT/sync.lock.d" \
       GIT_AUTHOR_NAME="$GIT_AUTHOR_NAME" GIT_AUTHOR_EMAIL="$GIT_AUTHOR_EMAIL" \
       GIT_COMMITTER_NAME="$GIT_AUTHOR_NAME" GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL" \
       SUTANDO_HOST_OVERRIDE="$n" SUTANDO_WS_ID_OVERRIDE="$wsid" SUTANDO_FORCE_SYNC="${FORCE:-0}" \
@@ -77,7 +79,8 @@ git -C "$hostB_WS" ls-files notes/bulk-1.md | grep -q . && ok "a local deletion 
 # the vault with every behavioural check above still green. Pin the order.
 fn="$(awk '/^_commit_local_pre_pull\(\) \{/,/^\}/' "$REPO/scripts/sync-workspace.sh")"
 ex_line="$(printf '%s\n' "$fn" | grep -n 'generate_exclude' | head -1 | cut -d: -f1)"
-add_line="$(printf '%s\n' "$fn" | grep -n 'git add ' | head -1 | cut -d: -f1)"
+# Staging goes through _stage_carrier, which wraps `git add`.
+add_line="$(printf '%s\n' "$fn" | grep -nE 'git add |_stage_carrier ' | head -1 | cut -d: -f1)"
 [ -n "$ex_line" ] && [ -n "$add_line" ] && [ "$ex_line" -lt "$add_line" ] \
   && ok "generate_exclude runs BEFORE git add inside _commit_local_pre_pull (order pinned)" \
   || bad "generate_exclude must precede git add in _commit_local_pre_pull (ex=$ex_line add=$add_line)"
