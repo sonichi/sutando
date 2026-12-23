@@ -2,10 +2,12 @@
 """A notice for the owner alone goes to the owner's DM through the proactive outbox, or nowhere.
 
 Speech in a room names that room and asks `owner_channel.py --channel <id>`. A notice for
-the owner names no room and is never placed from recent activity: it is queued `[dm-only]`
-under an owner-notice name, the gateway sends it only to the owner DM it reads at the send,
-and it counts as sent only when the outbox receipt names the DM this connection's routing
-record marks private.
+the owner names no room and is never placed from recent activity. It is queued `[dm-only]`
+under a name bound to this connection's agent and verified owner DM and destined to the one
+bridge that can check them; that bridge sends it only after reading, right before the send,
+that the room holds exactly that agent and its owner. It counts as sent only on an outbox
+receipt for the room it was bound to. A send whose outcome is unknown is held, never queued
+again; only a receipt that says nothing was delivered lets the next run queue it anew.
 
 CLI: `owner_notice.py --key <dedup key> --message <text> [--workspace <ws>]` prints
 `sent|pending|held <key> <reason>`; exit 0 only on `sent`. Run it again with the same key
@@ -20,7 +22,7 @@ import time
 from pathlib import Path
 from typing import Optional
 
-from outbox import list_items
+from outbox import dispatch_unsettled, list_items
 from owner_room_access import owner_dm, owner_routing
 from proactive_routing import PROACTIVE_OUTBOX_DIRNAME, owner_notice_filename
 from result_markers import neutralize_markers
@@ -30,12 +32,18 @@ from workspace_default import resolve_workspace, status_path, write_status
 LEDGER = "owner-notices.json"
 LEDGER_KEPT = 32
 SENT, PENDING, HELD = "sent", "pending", "held"
+# Park reasons that state the message never left; any other reason leaves the send in doubt.
+NOT_DELIVERED_REASONS = ("permanent-refusal",)
+NOT_DELIVERED_PREFIXES = ("withdrawn:",)
 
 
-def verified_owner_dm(workspace: Path) -> str:
-    """The owner DM of this connection's routing record, only when its members were checked."""
+def verified_connection(workspace: Path) -> "tuple[str, str, str]":
+    """(agent, owner, owner DM) of this connection's routing record, only when the room's members
+    were checked against that owner; ("", "", "") otherwise."""
     routing = owner_routing(Path(workspace))
-    return owner_dm(routing) if routing.get("private") is True else ""
+    agent, owner = (str(routing.get(k) or "").strip() for k in ("identity", "owner"))
+    room = owner_dm(routing)
+    return (agent, owner, room) if routing.get("private") is True and agent and owner and room else ("", "", "")
 
 
 def _results(workspace: Path) -> Path:
@@ -47,7 +55,7 @@ def _read_ledger(workspace: Path) -> dict:
         d = json.loads(status_path(LEDGER, Path(workspace)).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
-    return {k: v for k, v in d.items() if isinstance(v, str)} if isinstance(d, dict) else {}
+    return {k: v for k, v in d.items() if isinstance(v, dict)} if isinstance(d, dict) else {}
 
 
 def _write_ledger(workspace: Path, ledger: dict) -> None:
@@ -65,41 +73,69 @@ def _receipt(workspace: Path, stem: str) -> Optional[dict]:
     return None
 
 
-def _queue(workspace: Path, key: str, message: str, ledger: dict) -> None:
-    token = f"{hashlib.sha256(key.encode('utf-8')).hexdigest()[:16]}-{time.time_ns()}"
-    name = owner_notice_filename(token)
-    path = _results(workspace) / name
+def _never_left(receipt: dict) -> bool:
+    """Whether a set-aside item states that nothing was delivered and no send is in doubt."""
+    reason = str(receipt.get("reason") or "")
+    return not dispatch_unsettled(receipt) and (
+        reason in NOT_DELIVERED_REASONS or reason.startswith(NOT_DELIVERED_PREFIXES))
+
+
+def _publish(workspace: Path, key: str, entry: dict, ledger: dict) -> None:
+    """Write the entry's file under its own name; the ledger says so only once it is written."""
+    path = _results(workspace) / f"{entry['name']}.txt"
     path.parent.mkdir(parents=True, exist_ok=True)
-    ledger.pop(key, None)
-    ledger[key] = name[:-len(".txt")]
-    # Recorded first: a notice that is queued but unrecorded would be queued again.
+    publish_text(path, f"[dm-only]\n{entry['text']}\n")
+    entry["published"] = True
     _write_ledger(workspace, ledger)
-    publish_text(path, f"[dm-only]\n{neutralize_markers(message).strip()}\n")
+
+
+def _queue(workspace: Path, key: str, message: str, ledger: dict) -> "tuple[str, str]":
+    agent, owner, room = verified_connection(workspace)
+    if not room:
+        return HELD, "this connection has no verified owner and owner DM yet; nothing was queued"
+    token = f"{hashlib.sha256(key.encode('utf-8')).hexdigest()[:16]}-{time.time_ns()}"
+    entry = {"name": owner_notice_filename(token, agent, owner, room)[:-len(".txt")], "room": room,
+             "text": neutralize_markers(message).strip(), "published": False}
+    ledger.pop(key, None)
+    ledger[key] = entry
+    # Recorded first, with its text: a run that dies before the file is written resumes this name.
+    _write_ledger(workspace, ledger)
+    _publish(workspace, key, entry, ledger)
+    return PENDING, "queued for the owner DM"
 
 
 def notify(workspace: Path, key: str, message: str) -> "tuple[str, str]":
-    """(SENT | PENDING | HELD, why). Queues the notice once per key; SENT only on a receipt
-    for the verified owner DM, and then the key is forgotten so a later episode sends anew."""
+    """(SENT | PENDING | HELD, why). Queues the notice once per key, bound to the connection
+    and owner DM verified now. SENT only on a receipt for that room; then the key is forgotten,
+    so a later episode sends anew. An outcome that is not known is HELD and never queued again."""
     workspace = Path(workspace)
     ledger = _read_ledger(workspace)
-    stem = ledger.get(key)
-    if stem is None:
+    entry = ledger.get(key)
+    if entry is None:
         if not message.strip():
             return HELD, "no message to queue"
-        _queue(workspace, key, message, ledger)
-        return PENDING, "queued for the owner DM"
+        return _queue(workspace, key, message, ledger)
+    stem = str(entry.get("name") or "")
     receipt = _receipt(workspace, stem)
     if receipt is None:
         if any(_results(workspace).glob(f"{stem}.*")):
+            if entry.get("published") is not True:
+                entry["published"] = True
+                _write_ledger(workspace, ledger)
             return PENDING, "queued for the owner DM, not delivered yet"
-        return HELD, "it left the queue without a delivery receipt; not counted as sent"
+        if entry.get("published") is not True:
+            _publish(workspace, key, entry, ledger)
+            return PENDING, "queued for the owner DM (resumed under the same name)"
+        return HELD, "it left the queue without a delivery receipt; held, not queued again and not counted as sent"
     if receipt.get("status") == "PARKED":
-        ledger.pop(key, None)
-        _write_ledger(workspace, ledger)
-        return HELD, f"the outbox set it aside ({receipt.get('reason') or 'no reason'}); the next run queues it again"
-    dm = verified_owner_dm(workspace)
-    if not dm or receipt.get("destination") != dm:
-        return HELD, "its receipt does not name an owner DM this connection has verified; not counted as sent"
+        if _never_left(receipt):
+            ledger.pop(key, None)
+            _write_ledger(workspace, ledger)
+            return HELD, f"not delivered ({receipt.get('reason')}); the next run queues it again"
+        return HELD, (f"its send has no known outcome ({receipt.get('reason') or 'no reason'}); held, not queued "
+                      "again. Check the owner DM, then requeue or retire its outbox item")
+    if receipt.get("destination") != entry.get("room"):
+        return HELD, "its receipt does not name the owner DM it was queued for; not counted as sent"
     ledger.pop(key, None)
     _write_ledger(workspace, ledger)
     return SENT, "delivered to the owner DM"

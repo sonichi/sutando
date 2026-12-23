@@ -339,7 +339,8 @@ from . import claude_local_profile
 from . import deleted_binding
 from . import result_labels
 from .proactive_routing import (PROACTIVE_OUTBOX_DIRNAME, about_task, about_task_ts, is_bare_room, proactive_filename,
-                                is_owner_notice, proactive_item_id, read_attachment, resolve_attachment_path)
+                                is_owner_notice, owner_notice_bind, owner_notice_binding, proactive_item_id,
+                                read_attachment, resolve_attachment_path)
 from .team_guardrail import ag2space_tier_lines, owner_mention_lines
 from . import team_result_guard
 from ._gateway_timings import GatewayTimings
@@ -830,19 +831,39 @@ def _hitl_owner() -> str:
 _HITL_OWNER_UNKNOWN = "hitl: card click ignored, owner unknown"
 
 
-def _owner_dm_is_private(room: str, owner: str, timeout: float = 10) -> "bool | None":
-    """Whether only the agent and its owner are in `room`; None when the gateway cannot say."""
-    agent = _reenroll_identity()
-    if not (room and owner and agent):
-        return None
+_ROSTER_PARTIAL_KEYS = ("next", "next_batch", "next_token", "has_more", "truncated", "partial")
+
+
+def _room_roster(room: str, timeout: float = 10) -> "frozenset | None":
+    """Every member of `room`, from one complete and well-formed read; None for a failed read, an
+    answer that says it is partial, or any row that is not exactly one distinct user id."""
     try:
         answer = _req("POST", "/v1/room", {"op": "members", "room_id": room}, timeout=timeout)
-    except Exception:  # noqa: BLE001 - unreadable is undecided, never private
+    except Exception:  # noqa: BLE001 - unreadable is undecided, never a roster
         return None
     if not isinstance(answer, dict) or answer.get("error") or not isinstance(answer.get("members"), list):
         return None
-    members = {r.get("user_id") for r in answer["members"] if isinstance(r, dict)}
-    return bool(members) and members <= {agent, owner}
+    rows = answer["members"]
+    if any(answer.get(k) for k in _ROSTER_PARTIAL_KEYS) or answer.get("total", len(rows)) != len(rows):
+        return None
+    ids = [r.get("user_id") if isinstance(r, dict) else None for r in rows]
+    if any(not isinstance(u, str) or not u for u in ids) or len(set(ids)) != len(ids):
+        return None
+    return frozenset(ids)
+
+
+def _owner_dm_is_private(room: str, owner: str, timeout: float = 10) -> "bool | None":
+    """True only when a complete read of `room` lists exactly the agent and its owner; False when
+    it lists anyone else; None when it cannot say: unread, malformed, partial or a member missing."""
+    agent = _reenroll_identity()
+    if not (room and owner and agent) or agent == owner:
+        return None
+    roster = _room_roster(room, timeout)
+    if roster is None:
+        return None
+    if roster - {agent, owner}:
+        return False
+    return True if roster == {agent, owner} else None
 
 
 _REFUSED_REVIEW_ROOMS_KEPT = 8
@@ -2760,15 +2781,18 @@ def _routing_file() -> Path:
 
 
 def _routing_record(identity: str, gateway_url: str, owner_dm: str, *,
-                    private: bool = False) -> "dict | None":
+                    private: bool = False, owner: str = "") -> "dict | None":
     """The owner-routing record as persisted: the redacted URL and the keyed binding of the full
     one, never the full URL. None when no binding can be made, so nothing unbound is written.
-    `private` only for a room whose membership was checked; a migrated legacy record is not."""
+    `private` only for a room whose membership was checked; a migrated legacy record is not.
+    `owner` is the owner that check was made against, kept only beside a checked room."""
     binding = gateway_instance.binding_digest(identity, gateway_url, create=True)
     if not binding:
         return None
     record = {"identity": identity, "gateway": _redact_url(gateway_url), "binding": binding,
               "owner_dm": gateway_instance.owner_room(owner_dm, identity)}
+    if private and owner and record["owner_dm"]:
+        record["owner"] = owner
     return {**record, "private": True} if private else record
 
 
@@ -2806,12 +2830,14 @@ def _load_routing() -> None:
         _ROUTING["owner_dm"] = disk
     _ROUTING["persisted"] = on_disk
     _ROUTING["persisted_private"] = d.get("private") is True
+    _ROUTING["persisted_owner"] = str(d.get("owner") or "") if on_disk else ""
 
 
 def _uncommitted() -> bool:
     """The reading differs from the record, or names a room the record has not marked private."""
     return _ROUTING["owner_dm"] != _ROUTING["persisted"] or (
-        bool(_ROUTING["owner_dm"]) and not _ROUTING["persisted_private"])
+        bool(_ROUTING["owner_dm"]) and not _ROUTING["persisted_private"]) or (
+        bool(_ROUTING.get("checked_owner")) and _ROUTING["checked_owner"] != _ROUTING.get("persisted_owner", ""))
 
 
 def refresh_routing(force: bool = False) -> None:
@@ -2838,18 +2864,20 @@ def refresh_routing(force: bool = False) -> None:
             _log(f"owner_dm_room {candidate} has members besides the agent and its owner: not an owner DM")
         _ROUTING["owner_dm"], _ROUTING["shared"] = "", candidate
     elif private is True:
-        _ROUTING["owner_dm"] = candidate
+        _ROUTING["owner_dm"], _ROUTING["checked_owner"] = candidate, owner
         if _ROUTING.get("shared") == candidate:
             _ROUTING["shared"] = ""
     elif candidate != _ROUTING["owner_dm"]:  # undecided: a new room is not adopted, the checked one stands
         _ROUTING["next"] = now + ROUTING_RETRY_S
         return
     if _uncommitted():  # until durably published, a cleared reading too
-        record = _routing_record(_reenroll_identity(), URL, _ROUTING["owner_dm"], private=True)
+        record = _routing_record(_reenroll_identity(), URL, _ROUTING["owner_dm"], private=True,
+                                 owner=_ROUTING.get("checked_owner", ""))
         if record is None or not _durable_write(_routing_file(), json.dumps(record)):
             _ROUTING["next"] = now + ROUTING_RETRY_S  # in memory it holds; the write is retried soon
             return
         _ROUTING["persisted"], _ROUTING["persisted_private"] = _ROUTING["owner_dm"], True
+        _ROUTING["persisted_owner"] = record.get("owner", "")
     _ROUTING["next"] = now + (ROUTING_REFRESH_S if _ROUTING["owner_dm"] else ROUTING_RETRY_S)
 
 
@@ -9689,15 +9717,47 @@ def _task_thread_root(headers: dict, room: str) -> "str | None":
 OWNER_DM_SEND_CHECK_TIMEOUT_S = 5.0
 
 
-def _owner_dm_send_hold(room) -> "str | None":
-    """Why a send to the owner DM must wait, or None. The DM reading the drain resolved is as old
-    as the last refresh (ROUTING_REFRESH_S): someone who joined since must not get owner-private
-    posts, so the members are read again right before each send to that room. Fails closed: an
-    unknown owner or an unreadable member list holds too. A room that is not the DM reading is
-    not this check's (a refresh already moved it, and the drain holds a moved item itself)."""
-    if not room or room != _ROUTING["owner_dm"]:
+_OWNER_PRIVATE_KEY = "owner_private"
+
+
+def _owner_read_now(timeout: float) -> str:
+    """This connection's owner, read from the registry for this call; "" when it cannot be read."""
+    explicit = os.environ.get("SPARROW_HA_OWNER") or ""
+    if explicit:
+        return explicit
+    try:
+        return _registry_owner(timeout)[0]
+    except Exception:  # noqa: BLE001 - an owner that cannot be read is unknown
+        return ""
+
+
+def _owner_private_binding(name: str, room: str) -> "dict | None":
+    """The agent and owner an owner-private message is queued for, stored with its outbox item;
+    None when either is unknown, or when an owner notice was written for another agent or room."""
+    agent, owner = _reenroll_identity(), _hitl_owner()
+    if not (agent and owner and room):
         return None
-    private = _owner_dm_is_private(room, _hitl_owner(), timeout=OWNER_DM_SEND_CHECK_TIMEOUT_S)
+    if is_owner_notice(name) and (room != _ROUTING["owner_dm"]
+                                  or owner_notice_binding(name) != owner_notice_bind(agent, owner, room)):
+        return None
+    return {"agent": agent, "owner": owner}
+
+
+def _owner_dm_send_hold(room, bound=None) -> "str | None":
+    """Why an owner-private send must wait, or None: the one guard every such send passes right
+    before it leaves. The owner and the room's members are read again for this send, and it goes
+    only when they are exactly the agent and its owner. With `bound` (what its item stored when
+    queued) the agent and owner must also still be those; a changed owner holds, never re-routes.
+    An unbound room that is not the DM reading is not this check's."""
+    if not isinstance(bound, dict) and (not room or room != _ROUTING["owner_dm"]):
+        return None
+    agent, owner = _reenroll_identity(), _owner_read_now(OWNER_DM_SEND_CHECK_TIMEOUT_S)
+    if isinstance(bound, dict):
+        if not agent or bound.get("agent") != agent:
+            return f"a message queued for another connection's agent is not this connection's to send to {room}; held"
+        if not owner or bound.get("owner") != owner:
+            return f"the owner this message was queued for is not this connection's owner now; held, not posted to {room}"
+    private = _owner_dm_is_private(room, owner, timeout=OWNER_DM_SEND_CHECK_TIMEOUT_S)
     if private is True:
         return None
     if private is False:
@@ -9705,7 +9765,7 @@ def _owner_dm_send_hold(room) -> "str | None":
         # the next pass then holds the message unclaimed until a private owner DM is read again.
         _ROUTING["next"] = 0.0
         return f"owner DM {room} has members besides the agent and its owner; held, not posted"
-    return f"owner DM {room}: its members could not be read; held, not posted"
+    return f"owner DM {room}: its members could not be read as exactly the agent and its owner; held, not posted"
 
 
 def _proactive_dispatch_veto(item_id: str, payload: bytes) -> "str | None":
@@ -9717,7 +9777,8 @@ def _proactive_dispatch_veto(item_id: str, payload: bytes) -> "str | None":
         tid = env.get("task_id")
     except (UnicodeDecodeError, ValueError, AttributeError):
         return None
-    hold = _owner_dm_send_hold(env.get("room_id") if isinstance(env, dict) else None)
+    hold = (_owner_dm_send_hold(env.get("room_id"), env.get(_OWNER_PRIVATE_KEY))
+            if isinstance(env, dict) else None)
     if hold is not None:
         return Defer(hold)
     if not tid:
@@ -10062,13 +10123,15 @@ def _post_proactive() -> None:
         if _outbound_spent():
             _hand_back(claim, f)            # the budget ran out while it was prepared: queued, unsent
             break
-        if is_owner_notice(f.name) and not _owner_notice_dm_verified(dest_room):
-            _ROUTING["next"] = 0.0  # the next pass reads the owner DM again before anything is placed
-            _log_backoff(("owner-notice-held", f.name),
-                         f"owner notice {f.name} held: {dest_room} could not be read, right before the send, "
-                         "as a room of only this agent and its owner; nothing was sent")
-            _hand_back(claim, f)
-            continue
+        if (dest_room and dest_room == _ROUTING["owner_dm"]) or is_owner_notice(f.name):
+            bound = _owner_private_binding(f.name, dest_room)
+            if bound is None:
+                _log_backoff(("owner-private-unbound", f.name),
+                             f"proactive {f.name} held: it cannot be bound to this connection's agent, owner and "
+                             "owner DM right now; nothing was queued or sent")
+                _hand_back(claim, f)
+                continue
+            envelope[_OWNER_PRIVATE_KEY] = bound
         _send_proactive(claim, f, envelope, room_override is None, noticed, tier)
 
 
@@ -10081,18 +10144,6 @@ def _guard_proactive_for_room(name: str, text: str, body: str, room: str) -> "tu
         return body, False
     _log(f"[team-guard] withheld proactive {name} for {room}: {withheld}")
     return team_result_guard.TEAM_LEAK_RESULT, True
-
-
-OWNER_NOTICE_CHECK_TIMEOUT_S = 10
-
-
-def _owner_notice_dm_verified(room: str) -> bool:
-    """Whether `room`, read now, holds only this agent and the owner its registry row names."""
-    try:
-        owner = _registry_owner(OWNER_NOTICE_CHECK_TIMEOUT_S)[0]
-    except Exception:  # noqa: BLE001 - an owner that cannot be read is unknown, never verified
-        return False
-    return _owner_dm_is_private(room, owner) is True
 
 
 def _send_proactive(claim: Path, f: Path, envelope: dict, owner_dm: bool, noticed: set,

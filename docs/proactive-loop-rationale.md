@@ -748,10 +748,21 @@ same policy after validating the destination.
 ## Owner-private notices
 
 A notice for the owner alone (the idle-surface FYI) names no room.
-`src/owner_notice.py` queues it `[dm-only]` under an owner-notice name in the
-proactive outbox. The gateway places it only in the owner DM of its own
-connection and, right before the send, reads that room's members again: unless
-they are the agent and the owner its registry row names, nothing is sent and
-the notice waits for a later pass. The key is surfaced only when a later run
-finds the outbox receipt naming the DM the connection's routing record marks
-checked; `pending` and `held` commit nothing, because no message was sent.
+`src/owner_notice.py` queues it `[dm-only]` in the proactive outbox under a
+name bound to the connection's agent, its owner and the owner DM the routing
+record marks checked, and destined to the one bridge that can check them. With
+no checked owner DM nothing is queued.
+
+Every owner-private send passes one guard right before it leaves: the owner and
+the room's members are read again, and the send goes only when one complete,
+well-formed read lists exactly the agent and its owner. Anyone else, a missing
+member, a malformed row, a partial answer or a failed read holds it. The agent
+and owner a message was queued for are stored with its outbox item; if either
+differs at the send (another connection, or a relink to another owner) it is
+held, never sent to the new owner.
+
+The key is surfaced only when a later run finds the outbox receipt naming the
+room the notice was queued for. A send with no known outcome, and a notice that
+left the queue with no receipt, stay held and are never queued again; only a
+receipt that says nothing was delivered lets the next run queue it anew. A run
+that died before its file was written resumes under the same name.
