@@ -55,7 +55,7 @@ run `python3 scripts/coverage_unmeasured.py origin/main coverage.json`.
 
 Mechanically this is one suite run and two jobs in `ci.yml`, then a second
 workflow. `python-standalone-tests` runs the suite once under `coverage run`,
-as nineteen matrix legs: legs 1-16 balanced by measured cost (`scripts/shard-by-cost.sh` over `tests/python-suite-costs.txt`, regenerated with `scripts/gen-suite-costs.sh` from job logs), heaviest suite first, four at a time; legs 17-18 the load-sensitive suites, cost-balanced across the two and heaviest first, two at a time; leg 19 the ones tagged `serial`, alone. They
+as fifteen matrix legs: legs 1-12 balanced by measured cost (`scripts/shard-by-cost.sh` over `tests/python-suite-costs.txt`, regenerated with `scripts/gen-suite-costs.sh` from job logs), heaviest suite first, six at a time (three per two cores: suites wait more than they compute); legs 13-14 the load-sensitive suites, cost-balanced across the two and heaviest first, two at a time; leg 15 the ones tagged `serial`, alone, and then the real-tmux suites without coverage. They
 upload their combined data as `coverage-data-<shard>`; the `coverage-gate`
 job (`needs:` that job, `pull_request` only — where fork PRs get a read-only
 token) downloads every leg, combines the fragments into one `.coverage` +
@@ -148,10 +148,10 @@ Shell suites that read the host's process table (`run-shell-suites.sh tail`) eac
 their own, so they can share a runner without seeing one another; two runners take three at a time each.
 Where a namespace can't be made, the script runs them one at a time.
 
-### Load-sensitive suites (legs 17-19)
+### Load-sensitive suites (legs 13-15)
 
 `tests/python-load-sensitive-suites.txt` lists the suites CI keeps off the shared
-four-worker legs; `scripts/select-load-sensitive-suites.sh` is the only reader, and
+six-worker legs; `scripts/select-load-sensitive-suites.sh` is the only reader, and
 an entry that is not discovered or is listed twice fails the leg (exit 3). Selecting writes a
 receipt (mode, list hash, output hash), and every leg runs `select-load-sensitive-suites.sh verify`
 before its suites: no receipt, or a list changed after selection, fails the leg (exit 4).
