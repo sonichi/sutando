@@ -66,7 +66,7 @@ class _Ws(rdb._Ws):
 class TestAsk(_Ws):
     def test_ask_records_the_row_through_the_skill_adapter(self):
         rc, out, _ = self.cli("ask", "Merge #12?", "--default-action", "merge", "--option", "Hold=wait",
-                              "--urgency", "durable", "--workspace", str(self.ws))
+                              "--acts-on-answer", "self", "--urgency", "durable", "--workspace", str(self.ws))
         self.assertEqual(rc, 0, out)
         self.assertIn("recorded: Pending questions database", out)
         self.assertNotIn("row: https://", out, "unknown room servers have no app link")

@@ -724,7 +724,7 @@ class TestNoSkill(_Workspace):
         """No adapter, so no card: the text ask still names every choice and what it does."""
         r = self._run("Roll out v2?", "--context", "CI is green", "--default", "start rollout",
                       "--reason", "the canary held", "--option", "Hold=wait for review",
-                      "--option", "Ship=start the full rollout")
+                      "--option", "Ship=start the full rollout", "--acts-on-answer", "self")
         self.assertEqual(r.returncode, 0, r.stderr)
         [f] = self._proactive()
         body = f.read_text()
@@ -736,7 +736,8 @@ class TestNoSkill(_Workspace):
         self.assertEqual(rec["body"], body)
 
     def test_options_without_a_default_are_listed_as_given(self):
-        r = self._run("Which draft?", "--option", "A=the short one", "--option", "B=the long one")
+        r = self._run("Which draft?", "--option", "A=the short one", "--option", "B=the long one",
+                      "--acts-on-answer", "self")
         self.assertEqual(r.returncode, 0, r.stderr)
         [f] = self._proactive()
         body = f.read_text()
@@ -756,6 +757,44 @@ class TestNoSkill(_Workspace):
             r = self._run("q?")
         self.assertIn("record: FAILED — OSError: disk full (NOT recorded anywhere", r.stdout)
         self.assertEqual(len(local_record.RecordDir(self.ws / "state" / "ask-owner").entries()), 1, "no half-written record")
+
+
+class TestActsOnAnswer(_Workspace):
+    """A decision card names who acts on its answer; only the asking agent itself may send it."""
+    CARD = ("Merge #12?", "--default", "merge it", "--option", "Hold=wait")
+
+    def assert_nothing_written(self):
+        self.assertEqual(self._proactive(), [], "nothing queued to the owner")
+        self.assertEqual(self._records(), [], "no pending-question row or outbox entry")
+        self.assertEqual(list((self.ws / "state").rglob("*")), [], "no record of any kind")
+        self.assertFalse(self.calls.exists(), "no notification")
+
+    def test_a_card_the_asking_agent_acts_on_is_asked_as_before(self):
+        r = self._run(*self.CARD, "--acts-on-answer", "self")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        [(q, _)] = self._records()
+        self.assertEqual(q.question, "Merge #12?")
+        self.assertEqual(len(self._proactive()), 1)
+        self.assertIn("Question: Merge #12?", self.calls.read_text())
+
+    def test_a_card_another_agent_acts_on_is_refused_and_nothing_is_written(self):
+        r = self._run(*self.CARD, "--acts-on-answer", "agent-b")
+        self.assertEqual(r.returncode, 5, r.stderr)
+        self.assertEqual(r.stderr.strip().count("\n"), 0, "one line")
+        self.assertIn("agent-b must send this card itself, in its own conversation with the owner", r.stderr)
+        self.assert_nothing_written()
+
+    def test_a_card_that_does_not_say_who_acts_is_refused(self):
+        r = self._run(*self.CARD)
+        self.assertEqual(r.returncode, 2, r.stderr)
+        self.assertIn("--acts-on-answer", r.stderr)
+        self.assert_nothing_written()
+
+    def test_a_plain_question_needs_no_declaration(self):
+        r = self._run("Which draft did you mean?")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(len(self._records()), 1)
+        self.assertEqual(len(self._proactive()), 1)
 
 
 if __name__ == "__main__":
