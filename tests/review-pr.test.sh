@@ -15,6 +15,7 @@ trap 'rm -rf "$STUB"' EXIT
 # stub `gh`: `gh pr diff <N>` prints a fake diff for N!=999, empty for 999
 cat > "$STUB/gh" <<'SH'
 #!/usr/bin/env bash
+. "$(dirname "$0")/confined_stub.sh"
 if [ "$1" = "pr" ] && [ "$2" = "diff" ]; then
   [ "$3" = "999" ] && exit 0   # empty diff
   printf 'diff --git a/x b/x\n+added line\n'
@@ -27,6 +28,7 @@ chmod +x "$STUB/gh"
 # stub `codex`: find `-o <path>`, write a fake verdict there, exit 0
 cat > "$STUB/codex" <<'SH'
 #!/usr/bin/env bash
+. "$(dirname "$0")/confined_stub.sh"
 out=""
 while [ $# -gt 0 ]; do [ "$1" = "-o" ] && { out="$2"; shift 2; continue; }; shift; done
 [ -n "$out" ] && printf -- '- STUB VERDICT: no blocking issues\n' > "$out"
@@ -35,6 +37,8 @@ SH
 chmod +x "$STUB/codex"
 
 PATH="$STUB:$PATH"
+cp "$ROOT/tests/_helpers/confined_stub.sh" "$STUB/"
+export OPENAI_API_KEY=test-only
 
 # 1. usage error when no PR number
 bash "$HELPER" >/dev/null 2>&1; check "no arg → exit 2 (usage)" 2 "$?"

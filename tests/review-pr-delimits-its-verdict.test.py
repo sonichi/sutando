@@ -9,6 +9,7 @@ from _helpers.hermetic_env import isolate_os_environ, isolated_child_env
 isolate_os_environ()
 
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -41,18 +42,19 @@ VERDICT = "no blocking issues\nbut check the deferral path\n"
 class ReviewPrDelimitsItsVerdict(unittest.TestCase):
     def _run(self, diff="diff --git a/x b/x\n+real change\n", verdict=None):
         bin_dir = Path(tempfile.mkdtemp())
-        (bin_dir / "gh").write_text(f"#!/bin/bash\nprintf '%b' {diff!r}\n")
+        (bin_dir / "gh").write_text(f"#!/bin/bash\n. \"$(dirname \"$0\")/confined_stub.sh\"\nprintf '%b' {diff!r}\n")
         # codex writes the clean verdict to -o and streams a trace to stdout
         (bin_dir / "codex").write_text(
-            "#!/bin/bash\n"
+            "#!/bin/bash\n. \"$(dirname \"$0\")/confined_stub.sh\"\n"
             "out=''\n"
             'while [[ $# -gt 0 ]]; do [[ "$1" == "-o" ]] && { out="$2"; shift; }; shift; done\n'
             f"printf '%b' {TRACE!r}\n"
             f"[[ -n \"$out\" ]] && printf '%b' {(verdict or VERDICT)!r} > \"$out\"\n"
             "exit 0\n")
+        shutil.copy(Path(__file__).resolve().parent / "_helpers/confined_stub.sh", bin_dir)
         for f in ("gh", "codex"):
             (bin_dir / f).chmod(0o755)
-        env = {**isolated_child_env(), "PATH": f"{bin_dir}:{os.environ['PATH']}"}
+        env = {**isolated_child_env(), "PATH": f"{bin_dir}:{os.environ['PATH']}", "OPENAI_API_KEY": "test-only"}
         r = subprocess.run(["bash", str(SCRIPT), "1"], capture_output=True, text=True,
                            timeout=180, env=env)
         return r

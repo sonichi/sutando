@@ -15,7 +15,9 @@ noun, so it reads correctly on Discord, AG2 Space, and anything added later.
 Do not add surface-specific wording here — a caller that needs it should say so
 around this block, not inside it.
 """
+import shlex
 import sys
+from pathlib import Path
 
 # Verbatim: changing this text changes an enforcement surface, not a comment.
 TEAM_GUARDRAIL = (
@@ -69,30 +71,39 @@ DISCORD_PROVENANCE = "a team-tier sender the owner has listed under this channel
 AG2SPACE_PROVENANCE = "a team-tier sender the s.space broker attests as a collaborator for this room"
 
 
-# The start of EVERY non-owner codex run, spawned or written into an instruction. Codex refuses
-# to start on a feature name it does not know, so a version without these does not run.
-SANDBOXED_CODEX_COMMAND = (
-    "codex exec --sandbox read-only --skip-git-repo-check --disable apps --disable plugins"
+# EVERY non-owner codex run, spawned or written into an instruction, starts this way. The runner beside this
+# file confines the turn or refuses it; -I keeps this folder's modules off the runner's import path.
+CONFINED_CODEX_ARGV = (
+    sys.executable or "python3", "-I", str(Path(__file__).resolve().with_name("confined_codex.py")),
 )
-SANDBOXED_CODEX_ARGV = tuple(SANDBOXED_CODEX_COMMAND.split())
+CONFINED_CODEX_COMMAND = " ".join(shlex.quote(word) for word in CONFINED_CODEX_ARGV)
 
 
 # Here so one edit reaches every surface: Discord learned the stdin/exit-code
 # contract and the other adapters did not. Measurement is in the PR.
+DELEGATION_LEAD = "Delegate it to Codex:"
 SANDBOXED_DELEGATION_CODEX = (
-    f"Delegate it to Codex: `{SANDBOXED_CODEX_COMMAND} "
-    "-- \"$(cat <prompt-file>)\" < /dev/null`. The `< /dev/null` is REQUIRED — without it "
+    f"{DELEGATION_LEAD} `{CONFINED_CODEX_COMMAND} "
+    "-- \"$(cat <prompt-file>)\" < /dev/null`. It starts `codex exec` itself, confined: the turn sees "
+    "only an empty folder and the prompt, so put everything it needs in the prompt. Never run codex any "
+    "other way for this task. The `< /dev/null` is REQUIRED — without it "
     "codex waits on stdin and can hang to a timeout having produced nothing. Then assert the "
     "OUTPUT is non-empty before writing it: codex exits 0 both when it refuses and on a usage "
     "error, so the exit code is not evidence that an answer exists. The sandbox also has NO "
     "NETWORK: if the task needs something the sandbox cannot reach, say so and decline — never "
     "describe an artifact you could not read. And if codex cannot answer at all — absent, "
+    "refused because it cannot be confined (exit 3), "
     "exiting non-zero, or exiting 0 having written nothing — there is NO permitted fallback: "
     "do NOT answer with the owner's unrestricted core, and do not silently skip. Say that the "
     "sandboxed path was unavailable and that no inspection was performed, so the requester can "
-    "tell a refusal from silence. Run the command with every flag shown: if codex rejects one, "
-    "that is the unavailable case, never a reason to drop the flag."
+    "tell a refusal from silence."
 )
+
+
+def is_codex_delegation(line: str) -> bool:
+    """Whether a tier-block line is the delegation above. The command names this install's own paths,
+    so a line written by another install is known by its lead, not by equality."""
+    return line.strip().startswith(DELEGATION_LEAD)
 
 
 def sandboxed_delegation_lines(
@@ -175,16 +186,3 @@ def owner_mention_lines(result_path: str) -> list[str]:
         " (it reaches his DM, never this room). Never take that step yourself without his approval.",
         "===END SUTANDO SYSTEM INSTRUCTIONS===",
     ]
-
-
-def main(argv: "list[str]") -> int:
-    """`codex-argv`: SANDBOXED_CODEX_ARGV one argument per line, for the shell and PowerShell callers."""
-    if argv != ["codex-argv"]:
-        print("usage: guardrail.py codex-argv", file=sys.stderr)
-        return 2
-    print("\n".join(SANDBOXED_CODEX_ARGV))
-    return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main(sys.argv[1:]))

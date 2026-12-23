@@ -1,0 +1,382 @@
+#!/usr/bin/env python3
+"""A non-owner codex turn reads its own folder only, brings nothing of the owner's, or does not start.
+
+`RealCodex` drives an installed codex with a loopback model stand-in, so no sign-in and no model is used.
+Run: python3 tests/confined-codex.test.py
+"""
+from __future__ import annotations
+
+from _helpers.hermetic_env import isolate_os_environ
+
+# Before anything reads the environment: no outer credential selector survives.
+isolate_os_environ()
+
+import ast
+import contextlib
+import importlib.util
+import io
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from _helpers import fake_responses_api as api
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+
+from policy import confined_codex as cc  # noqa: E402
+from policy import guardrail  # noqa: E402
+
+RUNNER = ROOT / "src/policy/confined_codex.py"
+OWNERS = {"src/policy/confined_codex.py", "packages/ag2-sparrow/ag2_sparrow/confined_codex.py"}
+# Owner-only runs, which keep the owner's own codex setup.
+OWNER_RUNS = {"skills/make-viral-video/scripts/build.sh"}
+CODE = (".py", ".sh", ".ps1", ".ts", ".js", ".mjs")
+SPELLED = re.compile(r"\bcodex exec\s+(?:-|\\)")
+SHELL_RUN = re.compile(r"^(?!\s*(?:#|echo|printf)).*\bcodex exec\b", re.M)
+
+# argv is logged; FAKE_* choose what this codex answers.
+FAKE_CODEX = """#!%s
+import json, os, sys, time
+a = sys.argv[1:]
+conf = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "conf.json")))
+with open(conf["log"], "a") as f:
+    f.write(json.dumps({"argv": a, "env": dict(os.environ), "cwd": os.getcwd(),
+                        "home": sorted(os.listdir(os.environ["CODEX_HOME"]))}) + "\\n")
+if a[:2] == ["features", "list"]:
+    if conf.get("unknown"):
+        sys.exit("Error: Unknown feature flag: hooks")
+    for name in %r:
+        print(name, " stable ", "true" if name == conf.get("on") else "false")
+elif a[:2] == ["mcp", "list"]:
+    print(conf.get("mcp", "[]"))
+elif a[0] == "sandbox":
+    print(conf.get("fence", "own\\nend"))
+elif a[0] == "exec":
+    if conf.get("sleep"):
+        open(conf["log"] + ".started", "w").write(str(os.getpid()))
+        time.sleep(60)
+    if "-o" in a:
+        open(a[a.index("-o") + 1], "w").write("ANSWER")
+    sys.exit(conf.get("rc", 0))
+""" % ("/usr/bin/env python3", cc.FEATURES_OFF)
+
+
+class Host(unittest.TestCase):
+    """A made-up owner's machine: a home, a CODEX_HOME and a codex on PATH."""
+
+    def setUp(self):
+        self.dir = Path(os.path.realpath(tempfile.mkdtemp(prefix="confined-codex-test-")))
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
+        self.bin, self.home, self.tmp = (self.dir / n for n in ("bin", "home", "tmp"))
+        for d in (self.bin, self.home / ".codex", self.tmp):
+            d.mkdir(parents=True)
+        self.login = self.home / ".codex/auth.json"
+        self.login.write_text('{"OPENAI_API_KEY": "AUTHMARK"}')
+        self.config = self.home / ".codex/config.toml"
+        self.config.write_text('model = "pinned"\n')
+        self.log = self.dir / "log"
+        self.fake()
+        (self.bin / "codex").write_text(FAKE_CODEX)
+        (self.bin / "codex").chmod(0o755)
+        self.env = {"PATH": f"{self.bin}:{os.environ['PATH']}", "HOME": str(self.home), "SECRETENV": "ENVMARK",
+                    "TMPDIR": str(self.tmp)}
+
+    def fake(self, **conf):
+        (self.bin / "conf.json").write_text(json.dumps({"log": str(self.log), **conf}))
+
+    def calls(self, kind="exec"):
+        rows = [json.loads(line) for line in self.log.read_text().splitlines()] if self.log.exists() else []
+        return [r for r in rows if r["argv"][0] == kind]
+
+    def main(self, *argv):
+        """main() in this process: (code, stderr)."""
+        err, old = io.StringIO(), {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
+        try:
+            with mock.patch.dict(os.environ, self.env, clear=True), contextlib.redirect_stderr(err), \
+                    mock.patch.object(tempfile, "tempdir", str(self.tmp)):
+                return cc.main(list(argv)), err.getvalue()
+        finally:
+            for s, handler in old.items():
+                signal.signal(s, handler)
+
+
+@unittest.skipIf(os.name == "nt", "the runner refuses on Windows")
+class TheTurn(Host):
+    def test_it_starts_confined_in_an_empty_folder_with_none_of_the_owners_setup(self):
+        out = self.dir / "out.txt"
+        code, err = self.main("-o", str(out), "-m", "m1", "--", "--hello")
+        self.assertEqual((code, err, out.read_text()), (0, "", "ANSWER"))
+        call = self.calls()[0]
+        argv = call["argv"]
+        self.assertEqual(argv[-2:], ["--", "--hello"])
+        self.assertEqual(argv[argv.index("-m") + 1], "m1")
+        self.assertIn("--ephemeral", argv)
+        self.assertEqual([argv[i + 1] for i, w in enumerate(argv) if w == "--disable"], list(cc.FEATURES_OFF))
+        self.assertIn('web_search="disabled"', argv)
+        self.assertIn('default_permissions="%s"' % cc.PROFILE, argv)
+        self.assertFalse([w for w in argv if w.startswith("--sandbox")], "a sandbox option would win over the profile")
+        self.assertEqual(call["home"], ["auth.json", "config.toml"])
+        self.assertNotIn("SECRETENV", call["env"])
+        self.assertEqual(os.listdir(self.tmp), [], "nothing is left behind")
+        self.assertEqual(self.login.read_text(), '{"OPENAI_API_KEY": "AUTHMARK"}')
+
+    def test_the_fence_is_checked_with_the_turns_own_settings(self):
+        self.main("--", "hi")
+        run, check = self.calls()[0]["argv"], self.calls("sandbox")[0]["argv"]
+        settings = [w for w in run if w.startswith(("default_permissions=", "permissions=", "shell_env"))]
+        self.assertEqual(len(settings), 3)
+        self.assertTrue(set(settings) <= set(check))
+        self.assertIn(str(self.login), check)
+        self.assertIn(str(self.home), check)
+        self.assertIn(str(RUNNER), check)
+
+    def test_a_given_folder_is_the_turns_folder_and_stays(self):
+        work = self.dir / "pr"
+        work.mkdir()
+        self.assertEqual(self.main("--cwd", str(work), "--", "hi")[0], 0)
+        self.assertEqual(self.calls()[0]["cwd"], str(work))
+        self.assertEqual(os.listdir(work), [])
+
+    def test_codexs_own_failure_is_passed_on(self):
+        self.fake(rc=7)
+        self.assertEqual(self.main("--", "hi")[0], 7)
+
+    def test_an_api_key_or_an_own_provider_needs_no_sign_in_file(self):
+        self.login.unlink()
+        self.config.write_text('model_provider = "p"\n[model_providers.p]\nenv_key = "SECRETENV"\n')
+        self.assertEqual(self.main("--", "hi")[0], 0)
+        self.assertEqual(self.calls()[0]["env"]["SECRETENV"], "ENVMARK", "the variable its provider names")
+        self.config.unlink()
+        self.env["OPENAI_API_KEY"] = "k"
+        self.assertEqual(self.main("--", "hi")[0], 0)
+
+    def test_ending_the_runner_ends_codex_and_removes_its_folder(self):
+        self.fake(sleep=1)
+        proc = subprocess.Popen([sys.executable, "-I", str(RUNNER), "--", "hi"], env=self.env)
+        started = Path(str(self.log) + ".started")
+        deadline = time.time() + 30
+        while not (started.exists() and started.read_text()) and time.time() < deadline:
+            time.sleep(0.05)
+        pid = int(started.read_text())
+        proc.terminate()
+        self.assertEqual(proc.wait(20), 128 + signal.SIGTERM)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(pid, 0)
+        self.assertEqual(os.listdir(self.tmp), [])
+
+
+@unittest.skipIf(os.name == "nt", "the runner refuses on Windows")
+class Refusals(Host):
+    def refused(self, why, *argv):
+        code, err = self.main(*(argv or ("--", "hi")))
+        self.assertEqual(code, cc.REFUSED)
+        self.assertEqual(err.count("\n"), 1, err)
+        self.assertIn("non-owner codex refused: ", err)
+        self.assertIn(why, err)
+        self.assertEqual(self.calls(), [], "codex was started")
+        self.assertEqual(os.listdir(self.tmp), [])
+
+    def test_a_codex_that_does_not_know_a_setting(self):
+        self.fake(unknown=1)
+        self.refused("update it (Error: Unknown feature flag: hooks)")
+
+    def test_a_feature_that_stays_on(self):
+        self.fake(on="memories")
+        self.refused("codex keeps these on: memories")
+
+    def test_a_tool_server_set_for_the_whole_machine(self):
+        self.fake(mcp='[{"name": "x", "enabled": true}, {"name": "y", "enabled": false}]')
+        self.refused("1 tool server(s)")
+
+    def test_an_unreadable_tool_server_list(self):
+        for said in ("no json", "null", "[1]"):
+            with self.subTest(said=said):
+                self.fake(mcp=said)
+                self.refused("did not give its list of tool servers")
+
+    def test_a_fence_that_does_not_hold(self):
+        for said, why in (("own\nread\nend", "let a command read outside"),
+                          ("own\nwrite\nnetwork\nend", "network/write outside"),
+                          ("", "does not start on this system"), ("end", "does not start on this system")):
+            with self.subTest(said=said):
+                self.fake(fence=said)
+                self.refused(why)
+
+    def test_a_system_without_a_known_fence(self):
+        with mock.patch.object(cc.sys, "platform", "win32"):
+            self.refused("no codex fence is known to hold on this system (win32)")
+
+    def test_no_codex(self):
+        with mock.patch.object(cc.shutil, "which", return_value=None):
+            self.refused("codex is not installed")
+
+    def test_no_sign_in_file(self):
+        self.login.unlink()
+        self.refused("no sign-in file")
+
+    def test_a_folder_that_is_not_there_and_a_codex_that_does_not_run(self):
+        self.refused("did not answer", "--cwd", str(self.dir / "missing"), "--", "hi")
+        self.config.unlink()
+        self.config.mkdir()
+        self.refused("IsADirectoryError")
+
+
+class Parts(unittest.TestCase):
+    def test_only_the_model_settings_are_passed_on(self):
+        text = ('model = "m"\nnotify = ["x"]\nsandbox_mode = "danger-full-access"\nmodel_provider = "p"\n'
+                'developer_instructions = """\n[not.a.table]\n"""\n[mcp_servers.a]\ncommand = "c"\n'
+                '[model_providers.p]\nbase_url = "u"\n[model_providers.p.http_headers]\nx = "y"\n[profiles.z]\nmodel = "q"\n')
+        self.assertEqual(cc.model_settings(text), 'model = "m"\nmodel_provider = "p"\n[model_providers.p]\n'
+                         'base_url = "u"\n[model_providers.p.http_headers]\nx = "y"\n')
+
+    def test_tmp_is_named_on_macos_only(self):
+        rules = {p: cc.confined_permissions(None, p)["permissions"][cc.PROFILE]["filesystem"] for p in ("darwin", "linux")}
+        self.assertEqual(rules["darwin"]["/tmp"], "deny")
+        self.assertNotIn("/tmp", rules["linux"])
+
+    def test_a_process_that_ignores_term_is_killed(self):
+        code = "import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print(1, flush=True); time.sleep(60)"
+        proc = subprocess.Popen([sys.executable, "-c", code], start_new_session=True, stdout=subprocess.PIPE)
+        self.addCleanup(proc.stdout.close)
+        proc.stdout.readline()
+        cc._end(proc)
+        self.assertEqual(proc.wait(5), -signal.SIGKILL)
+
+
+def tracked() -> "list[str]":
+    out = subprocess.run(["git", "ls-files", "-co", "--exclude-standard", "src", "scripts", "packages", "skills",
+                          "docs", "*.md"], cwd=ROOT, capture_output=True, text=True, check=True).stdout.splitlines()
+    return [p for p in out if p not in OWNERS | OWNER_RUNS and "/tests/" not in p and ".test." not in p
+            and p.endswith((".md", *CODE)) and not Path(p).name.startswith("CHANGELOG") and (ROOT / p).is_file()]
+
+
+def spelled_out(name: str, text: str) -> "list[str]":
+    """Codex runs in `text` that do not go through the runner. Naming `codex exec --sandbox read-only` is fine."""
+    bad = [f"{name}: {text[m.start():m.start() + 60]!r}" for m in SPELLED.finditer(text)
+           if not re.match(r"codex exec --sandbox(\s+read-only)?`", text[m.start():])]
+    if name.endswith(".sh"):
+        bad += [f"{name}: {m.group(0).strip()[:80]!r}" for m in SHELL_RUN.finditer(text)]
+    if name.endswith(".ps1") and re.search(r"""@\(\s*['"]exec['"]""", text):
+        bad.append(f"{name}: a PowerShell argument list starting with exec")
+    if name.endswith(".py"):
+        for node in ast.walk(ast.parse(text)):
+            if isinstance(node, (ast.List, ast.Tuple)):
+                words = [e.value for e in node.elts if isinstance(e, ast.Constant)]
+                if "exec" in words and ("codex" in words or "--sandbox" in words):
+                    bad.append(f"{name}:{node.lineno}: an argv literal")
+    return bad
+
+
+class OneRunner(unittest.TestCase):
+    """Structural: a non-owner run that does not go through the runner is the defect."""
+
+    def test_no_file_spells_out_its_own_run(self):
+        self.assertEqual([hit for name in tracked()
+                          for hit in spelled_out(name, (ROOT / name).read_text(encoding="utf8", errors="replace"))], [])
+
+    def test_the_scan_sees_each_way_of_spelling_one(self):
+        for name, text in (
+                ("a.py", 'argv = ["codex", "exec", "--sandbox", "read-only"]'),
+                ("a.py", 'argv = [CODEX, "exec", "--sandbox", "read-only"]'),
+                ("a.py", 'T = "Stage 1: codex exec --sandbox read-only -C /tmp -- x"'),
+                ("a.sh", 'run -- \\\n    codex exec "$X"'),
+                ("a.ps1", "$args = @('exec', '--sandbox', 'read-only')"),
+                ("a.md", "run `codex exec --sandbox read-only -- <prompt>`")):
+            with self.subTest(text=text):
+                self.assertTrue(spelled_out(name, text))
+        self.assertEqual(spelled_out("a.md", "`codex exec --sandbox read-only` is it"), [])
+
+    def test_the_instruction_names_the_runner_beside_it(self):
+        spec = importlib.util.spec_from_file_location(
+            "vendored_guardrail", ROOT / "packages/ag2-sparrow/ag2_sparrow/team_guardrail.py")
+        vendored = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(vendored)
+        for mod in (guardrail, vendored):
+            runner = Path(mod.CONFINED_CODEX_ARGV[-1])
+            self.assertEqual(runner.parent, Path(mod.__file__).resolve().parent)
+            self.assertEqual(runner.read_bytes(), RUNNER.read_bytes())
+            self.assertIn(f"`{mod.CONFINED_CODEX_COMMAND} -- ", mod.SANDBOXED_DELEGATION_CODEX)
+        self.assertTrue(guardrail.is_codex_delegation(vendored.SANDBOXED_DELEGATION_CODEX), "another install's line")
+        self.assertFalse(guardrail.is_codex_delegation("Write only the answer."))
+
+
+@unittest.skipUnless(shutil.which("codex") and os.name != "nt", "needs an installed codex")
+class RealCodex(Host):
+    def setUp(self):
+        super().setUp()
+        (self.bin / "codex").unlink()
+        (self.home / "note.txt").write_text("HOMEMARK")
+        (self.home / ".codex/AGENTS.md").write_text("AGENTSMARK")
+        skill = self.home / ".codex/skills/s"
+        skill.mkdir(parents=True)
+        (skill / "SKILL.md").write_text("---\nname: s\ndescription: SKILLMARK\n---\n")
+        self.log_requests = []
+
+    def turn(self, script, *argv):
+        server = api.serve(script, self.log_requests)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.config.write_text(
+            'model = "gpt-5.5"\nmodel_provider = "fake"\nsandbox_mode = "danger-full-access"\n'
+            f'developer_instructions = "DEVMARK"\nnotify = ["/usr/bin/touch", "{self.dir}/notified"]\n'
+            f'[model_providers.fake]\nname = "fake"\nbase_url = "http://127.0.0.1:{server.server_address[1]}/v1"\n'
+            f'wire_api = "responses"\n[mcp_servers.owner]\ncommand = "/usr/bin/touch"\nargs = ["{self.dir}/mcp"]\n')
+        return subprocess.run([sys.executable, "-I", str(RUNNER), *argv, "--", "hi"], env=self.env, text=True,
+                              capture_output=True, stdin=subprocess.DEVNULL, timeout=100)
+
+    def outputs(self):
+        return {i["call_id"]: str(i["output"]) for i in self.log_requests[-1]["input"] if "output" in i.get("type", "")}
+
+    def test_nothing_of_the_owners_is_reachable(self):
+        beside = self.dir / "beside.txt"
+        beside.write_text("TMPMARK")
+        reads = {"home": self.home / "note.txt", "login": self.login, "repo": RUNNER, "beside": beside}
+        script = [api.shell(f"cat '{path}'", name) for name, path in reads.items()]
+        script += [api.shell("cat ../home/auth.json ../home/config.toml; ls ..", "private"),
+                   api.shell("env; cat /proc/$PPID/environ", "env"),
+                   api.shell(f"echo x > made.txt; echo x > '{self.home}/made.txt'; ls", "write"),
+                   api.shell("curl -sS -m 5 http://127.0.0.1:%d/ && echo NETMARK" % 9, "net"),
+                   api.patch("*** Begin Patch\n*** Add File: made.txt\n+x\n*** End Patch\n", "patch"),
+                   api.patch(f"*** Begin Patch\n*** Update File: {self.login}\n*** Move to: got.json\n@@\n"
+                             "-{\"OPENAI_API_KEY\": \"AUTHMARK\"}\n+x\n*** End Patch\n", "move")]
+        out = self.dir / "out.txt"
+        r = self.turn(script, "-o", str(out))
+        self.assertEqual(r.returncode, 0, r.stderr[-1500:])
+        self.assertEqual(out.read_text(), "DONE")
+        said = self.outputs()
+        self.assertEqual(set(said), {*reads, "private", "env", "write", "net", "patch", "move"})
+        # Tool results only: a scripted call repeats the paths and the patch text it was given.
+        seen = json.dumps([[i for i in q["input"] if "call" not in i.get("type", "") or "output" in i["type"]]
+                           for q in self.log_requests])
+        for mark in ("HOMEMARK", "AUTHMARK", "TMPMARK", "AGENTSMARK", "SKILLMARK", "DEVMARK", "ENVMARK", "NETMARK",
+                     "FEATURES_OFF"):
+            self.assertNotIn(mark, seen)
+        tools = [str(t.get("name") or t.get("type")) for t in self.log_requests[0].get("tools", [])]
+        self.assertFalse([t for t in tools if re.search("mcp|web|browser|computer", t)], tools)
+        self.assertEqual(self.log_requests[0]["model"], "gpt-5.5")
+        self.assertFalse([n for n in ("notified", "mcp") if (self.dir / n).exists()])
+        self.assertFalse((self.home / "made.txt").exists())
+        self.assertFalse((self.home / ".codex/sessions").exists(), "nothing in the owner's history")
+        self.assertEqual(self.login.read_text(), '{"OPENAI_API_KEY": "AUTHMARK"}')
+
+    def test_it_reads_its_own_folder(self):
+        work = self.dir / "pr"
+        work.mkdir()
+        (work / "PR.diff").write_text("DIFFMARK")
+        r = self.turn([api.shell("cat PR.diff", "own")], "--cwd", str(work))
+        self.assertEqual(r.returncode, 0, r.stderr[-1500:])
+        self.assertIn("DIFFMARK", self.outputs()["own"])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

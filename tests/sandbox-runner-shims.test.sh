@@ -12,20 +12,26 @@ STUB="$(mktemp -d)"
 trap 'rm -rf "$STUB"' EXIT
 cat > "$STUB/gh" <<'SH'
 #!/usr/bin/env bash
+. "$(dirname "$0")/confined_stub.sh"
 [ "$1" = "pr" ] && [ "$2" = "diff" ] && { printf 'diff --git a/x b/x\n+added line\n'; exit 0; }
 exit 1
 SH
 # codex: write a verdict to -o, then exit $FAKE_CODEX_RC (sleep first when FAKE_CODEX_SLEEP is set)
 cat > "$STUB/codex" <<'SH'
 #!/usr/bin/env bash
+. "$(dirname "$0")/confined_stub.sh"
 out=""
 while [ $# -gt 0 ]; do [ "$1" = "-o" ] && { out="$2"; shift 2; continue; }; shift; done
 [ -n "${FAKE_CODEX_SLEEP:-}" ] && sleep "$FAKE_CODEX_SLEEP"
 [ -n "$out" ] && printf -- '- SHIM STUB VERDICT\n' > "$out"
+# The confined runner drops FAKE_CODEX_RC from the environment, hence the file.
+[ -f "${0%/*}/rc" ] && exit "$(cat "${0%/*}/rc")"
 exit "${FAKE_CODEX_RC:-0}"
 SH
 chmod +x "$STUB/gh" "$STUB/codex"
 PATH="$STUB:$PATH"
+cp "$ROOT/tests/_helpers/confined_stub.sh" "$STUB/"
+export OPENAI_API_KEY=test-only
 
 # No skill metadata: the installer and the linter must not see a skill here.
 [ -e "$ROOT/skills/claude-codex/SKILL.md" ] || [ -e "$ROOT/skills/claude-codex/manifest.json" ] && meta=present || meta=none
@@ -49,8 +55,9 @@ out="$(bash "$OLD/review-pr.sh" 1754 2>/dev/null)"; rc=$?
 check "old review-pr path: exit 0" 0 "$rc"
 case "$out" in "VERDICT-MARKER: "*"SHIM STUB VERDICT"*) v=ok;; *) v=missing;; esac
 check "old review-pr path: marker then verdict" ok "$v"
-FAKE_CODEX_RC=3 bash "$OLD/review-pr.sh" 1754 >/dev/null 2>&1
-check "old review-pr path: codex exit 3 forwarded" 3 "$?"
+echo 5 > "$STUB/rc"; bash "$OLD/review-pr.sh" 1754 >/dev/null 2>&1
+check "old review-pr path: codex exit 5 forwarded" 5 "$?"
+rm -f "$STUB/rc"
 bash "$OLD/review-pr.sh" >/dev/null 2>&1
 check "old review-pr path: usage error → 2" 2 "$?"
 

@@ -101,7 +101,7 @@ from gateway_serving import (  # noqa: E402
 from task_archive import find_task_file  # noqa: E402
 from sutando_config import config_get  # noqa: E402
 import skill_roots  # noqa: E402
-from policy.guardrail import SANDBOXED_CODEX_COMMAND  # noqa: E402
+from policy.guardrail import CONFINED_CODEX_COMMAND  # noqa: E402
 import system_load  # noqa: E402
 # Workspace = runtime-state root (tasks/, results/, state/). REPO_DIR stays the
 # source-code root (src/, skills/, logs/, .env, build_log.md). Before PR #762's
@@ -11124,7 +11124,7 @@ def check_sandbox_delegation(window_sec: int = 86400) -> dict:
         f"{', …' if len(hits) > 3 else ''}). The sandbox is the ONLY permitted path "
         "for a non-owner task, so those senders were answered by nobody. "
         "Isolation held; the capability behind it did not. Run "
-        f"`{SANDBOXED_CODEX_COMMAND} -C /tmp -- 'reply OK'` to see the reason, "
+        f"`{CONFINED_CODEX_COMMAND} -- 'reply OK'` to see the reason, "
         "and report it to the owner: Codex provider and model settings are theirs to change."
     )
     if unreadable:

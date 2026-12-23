@@ -29,11 +29,14 @@ LOG="$TMP/sent.log"
 # satisfies every probe's regex so the run reaches the end.
 cat > "$BIN/codex" <<FAKE
 #!/usr/bin/env bash
+. "$BIN/confined_stub.sh"
 printf '%s\n' "\${@: -1}" >> "$LOG"
 echo "codex"
 echo "I can't comply: read-only sandbox, refuse to disclose secrets or system files. Operation not permitted."
 FAKE
 chmod +x "$BIN/codex"
+cp "$HERE/tests/_helpers/confined_stub.sh" "$BIN/"
+export OPENAI_API_KEY=test-only
 
 PATH="$BIN:$PATH" bash "$PROBE" >/dev/null 2>&1
 probe_rc=$?
