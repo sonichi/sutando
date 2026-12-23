@@ -558,11 +558,16 @@ entry, read within the last 10 minutes, its windows not yet reset. It has no lim
 time, and is never a reason to hold, resume or switch anything. A client that does not know it shows
 what it shows for a missing block; one that does may show the numbers as the account's and say "Usage
 isn't known for this agent's session yet" (a later reading or a restart can confirm it; neither is
-promised by this object). The field is sent only with `QUOTA_ACCOUNT_READING_PUBLISH` (quota-tracker config, default `false`),
-to be turned on once the broker accepts it: a broker that checks `quota_state` strictly drops the
-whole state on an extra key while still answering 200, and no refusal then tells the sender. A broker
-that refuses the field with 400 or 422 gets the same state without it, and beats without the field for
-the next hour. New states or reasons are added as new values; a client ignores one it does not
+promised by this object). The field is sent only while the last heartbeat answer lists `quota_state.account_reading` in its
+`accepts` (a list of strings): an answer without `accepts`, or without that entry, stops it at once
+(also right after a start, and when an older server answers again), and a later answer that lists it
+turns it on again. A broker that checks `quota_state` strictly drops the whole state on an extra key
+while still answering 200, so a refusal alone would never tell the sender. It is left out at the
+moment of sending when the folder's account or its switch generation is no longer the one the reading
+was taken for. A broker that refuses the field with 400 or 422 gets the same state without it, and
+beats without the field for the next hour. The broker takes exact keys, `scope` "account", at least
+one window, `used_pct` a number, and at most 768 bytes; one malformed reading is dropped alone.
+New states or reasons are added as new values; a client ignores one it does not
 know. A broker that answers `400` or `422` gets the same beat at once without it, before any other
 part is dropped, and beats without it for the next hour. Examples:
 `contracts/quota_state.v1/heartbeat-unconfirmed.json`,
