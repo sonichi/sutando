@@ -288,7 +288,10 @@ its author, not to the owner.
 (`src/skill_roots.py`; `--result-gate <path>` adds one, never replaces them) and runs them in turn
 before publishing a task's result (`task-*.txt`); no other result loads a gate. A refusal publishes nothing and exits 4. A declared gate that cannot run (its script
 missing or outside the skill, a load failure, or it raises) holds the body: nothing is published,
-exit 5. With none declared the CLI publishes as it always has. `skills/commitments` declares one: an
+exit 5. `"result_gate_results": ["task", "proactive"]` lists which results the gate wants; the default is
+`["task"]`. A proactive result (`proactive-*.txt`, published through the CLI) loads only the gates that
+list `proactive`, with the same refusal and hold outcomes; a script that publishes machine-written
+notices through the CLI passes `--machine-notice`, which skips them. With none declared the CLI publishes as it always has. `skills/commitments` declares one: an
 answer to an owner's message records whether it made a commitment.
 
 ## Orphan reaper (`orphan_reaper`)
@@ -350,6 +353,8 @@ owner could have typed, and the skill reading them checks its own state, as for 
 
 `"claude_plugin": "./plugin"` names a Claude Code plugin directory inside the skill. The Claude
 launchers (core and Claude pool workers) pass each enabled skill's directory as `--plugin-dir`.
+A path with a space goes in through a link under `~/.cache/sutando/claude-plugins`, so a plugin
+that finds its checkout from its own path must keep that path's ending, not compare the whole path.
 The path must resolve to a real directory inside the skill folder and the manifest must be
 `"enabled": true`; anything else is skipped with a note on stderr. Codex seats ignore it.
 

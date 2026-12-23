@@ -690,11 +690,18 @@ def _card_undeliverable(req, room: str) -> None:
          f"no serving lane of it reaches {room or 'the owner DM'}")
 
 
+def start_voice_room_checks() -> None:
+    """Answer the voice session's room questions, for the core's agent: every lane sees the one request
+    folder, and a worker's lane would answer for its own agent, which the room need not hold."""
+    if not _LANE_WORKER:
+        VOICE_ROOM_VERIFIER.start()
+
+
 CARD_CLAIM = _ag2space_card_claim
 STAND_DOWN_GATE = (_legacy_stand_down if not GATEWAY_INSTANCE  # noqa: F821
                    and not gateway_credential_sources.is_seat(os.environ) else None)  # noqa: F821
 
 if _RUN_MAIN:  # pragma: no cover — script-entry tail; the subprocess suite drives it
     __name__ = "__main__"
-    VOICE_ROOM_VERIFIER.start()
+    start_voice_room_checks()
     run()  # noqa: F821  (defined by the exec above)

@@ -67,6 +67,7 @@ NEEDED = (
     "src/pane_composer.py",
     "src/sutando_platform.py",
     "src/quota_availability.py",
+    "src/claude_signin_rules.py",
     "src/worker_auth_state.py",
     "src/agent/codex/cli/task-notifier.sh",
     "src/agent/codex/cli/task-notifier-supervisor.sh",

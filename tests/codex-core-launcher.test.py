@@ -157,6 +157,7 @@ class CodexCoreLauncherTests(unittest.TestCase):
             "src/worker_auth_state.py",
             # pane_gate consults the proxy's quota record through this authority.
             "src/quota_availability.py",
+            "src/claude_signin_rules.py",
             "src/delivery/readiness.py",
             "src/delivery/task_dispatch.py",
             "src/delivery/codex_pickup.py",
@@ -3050,7 +3051,7 @@ exit 0
         watcher.write_text(
             "#!/bin/bash\n"
             f"printf 'TASK_FILE: {payload}\\n'\n"
-            "sleep 3\n"
+            'i=0; while [ ! -s "$SUTANDO_RESULTS_DIR/task-owner.txt" ] && [ "$i" -lt 200 ]; do sleep 0.05; i=$((i+1)); done\n'
         )
         watcher.chmod(0o755)
         pane_buf = Path(self.tmp.name) / "pane-buffer"
@@ -3265,4 +3266,5 @@ class CoreWindowRestartTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    from _helpers import suite_parts
+    suite_parts.main(__file__)
