@@ -1,6 +1,6 @@
 #!/bin/bash
 # Graceful core-restart orchestrator. Flow, flags and rationale live in
-# notes/graceful-restart-design.md. Exit: 0 ok · 3 prep failed · 4 deferred ·
+# notes/graceful-restart-design.md. Exit: 0 ok · 3 not ready · 4 deferred ·
 # 5 dry-run (nothing killed or restarted).
 set -euo pipefail
 
@@ -113,8 +113,14 @@ take_lock() {
 }
 lock_rc=0
 guarded take_lock || lock_rc=$?
-[ "$lock_rc" = 75 ] && log "another restart is taking the lock (or no python3 to guard it) — deferring, NOT restarting"
-[ "$lock_rc" = 0 ] || exit 4
+case "$lock_rc" in
+  0) ;;
+  75) log "another restart is taking the lock — deferring, NOT restarting"; exit 4 ;;
+  # Exit 3, not 4: nobody else is restarting, and callers word 3 as "still running, not ready".
+  76) why="Python could not take the restart lock ($LOCKDIR) — NOT restarting; the core is untouched"
+      log "$why"; echo "$why" >&2; exit 3 ;;
+  *) exit 4 ;;
+esac
 # Release only OUR lock. Guarded by the rid so a reaper's lock is never removed.
 RESTART_DECIDED=0
 cleanup_lock() {

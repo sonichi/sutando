@@ -803,6 +803,30 @@ run21 "$WS21R" true "$TMP/bin21-touch:" > "$TMP/a21-norenew.out"; rc21=$?
 [ "$rc21" = 4 ] && [ ! -s "$RESTARTS21" ] && grep -q "could not renew" "$TMP/a21-norenew.out" \
   && say ok "a lock that cannot be renewed stops the restart (4)" || say FAIL "failed renewal: rc=$rc21, $(wc -l < "$RESTARTS21" | tr -d ' ') restarts"
 
+echo "22. the desktop bundle on a Mac without developer tools: the bundled Python is used"
+# engine/sutando beside engine/runtime/python, and a PATH python3 that is Apple's stub.
+ENG="$TMP/bundle dir/engine"; mkdir -p "$ENG/sutando" "$ENG/runtime/python/bin" "$TMP/bin22"
+ln -s "$REPO/src" "$REPO/scripts" "$REPO"/*.json "$ENG/sutando/"
+printf '#!/bin/bash\necho bundled >> "$USED22"\nexec "%s" "$@"\n' "$(python3 -c 'import sys; print(sys.executable)')" > "$ENG/runtime/python/bin/python3"
+printf '#!/bin/bash\necho STUB >> "$USED22"\nexit 1\n' > "$TMP/bin22/python3"
+chmod +x "$ENG/runtime/python/bin/python3" "$TMP/bin22/python3"
+run22() {  # $1 workspace name, $2 SUTANDO_PY
+  mkws "$TMP/$1"; export USED22="$TMP/used-$1" RESTARTS21="$TMP/restarts-$1"; : > "$USED22"; : > "$RESTARTS21"
+  env ${2:+SUTANDO_PY="$2"} PATH="$TMP/bin22:/usr/bin:/bin" GR_WS="$TMP/$1" GR_SYNC_CMD=true GR_POLL_S=1 \
+    GR_START_CLI="$TMP/launch21.sh" bash "$ENG/sutando/src/agent/graceful-restart.sh" 2>"$TMP/err-$1"
+}
+for case22 in "unset:" "stale:/gone/python3" "set:$ENG/runtime/python/bin/python3"; do
+  rc22=0; run22 "ws22-${case22%%:*}" "${case22#*:}" > "$TMP/out22" || rc22=$?
+  [ "$rc22" = 0 ] && [ "$(wc -l < "$RESTARTS21" | tr -d ' ')" = 1 ] && grep -q bundled "$USED22" && ! grep -q STUB "$USED22" \
+    && say ok "SUTANDO_PY ${case22%%:*}: restarted with the bundled Python, never the stub" \
+    || say FAIL "SUTANDO_PY ${case22%%:*}: rc=$rc22, used: $(sort -u "$USED22" | tr '\n' ' '): $(tail -1 "$TMP/out22")"
+done
+printf '#!/bin/bash\ncase "$*" in *fcntl*) exit 1 ;; esac\nexec "%s" "$@"\n' "$ENG/runtime/python/bin/python3" > "$TMP/bin22/nolock"
+chmod +x "$TMP/bin22/nolock"
+rc22=0; run22 ws22-nolock "$TMP/bin22/nolock" > "$TMP/out22" || rc22=$?
+[ "$rc22" = 3 ] && [ ! -s "$RESTARTS21" ] && grep -q "Python could not take" "$TMP/err-ws22-nolock" && ! grep -q "another restart" "$TMP/out22" \
+  && say ok "a Python that cannot lock: no restart, exit 3, and the reason is not 'another restart'" || say FAIL "no-lock Python: rc=$rc22: $(tail -1 "$TMP/out22")"
+
 if [ "$fails" = 0 ]; then
   echo "ALL PASS"
 else

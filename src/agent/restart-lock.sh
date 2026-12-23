@@ -4,13 +4,13 @@
 # Source it with REPO set.
 
 # Run "$2..." under the guard of lock directory $1 and return its status.
-# 75 = the guard was not obtained and nothing ran.
+# When nothing ran: 75 = another process holds the guard, 76 = no Python here can take it.
 restart_lock_guarded() {
   local guard="${1%.lock}.guard" rc=0 py; shift
   command -v resolve_python >/dev/null 2>&1 || . "$REPO/scripts/python-binary.sh"
   py="$(resolve_python "$REPO")"
-  [ -n "$py" ] || return 75
-  { exec 9>>"$guard"; } 2>/dev/null || return 75
+  [ -n "$py" ] || return 76
+  { exec 9>>"$guard"; } 2>/dev/null || return 76
   # GR_GUARD_WAIT_S: test override; the guarded steps take milliseconds.
   "$py" -c 'import fcntl, sys, time
 end = time.monotonic() + float(sys.argv[1])
@@ -18,11 +18,15 @@ while True:
     try:
         fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
         break
-    except OSError:
+    except BlockingIOError:
         if time.monotonic() >= end:
-            sys.exit(1)
-        time.sleep(0.05)' "${GR_GUARD_WAIT_S:-10}" || rc=75
-  [ "$rc" = 75 ] || "$@" || rc=$?
+            sys.exit(75)
+        time.sleep(0.05)' "${GR_GUARD_WAIT_S:-10}" || rc=$?
+  case "$rc" in
+    0) "$@" || rc=$? ;;
+    75) ;;
+    *) rc=76 ;;
+  esac
   exec 9>&-
   return "$rc"
 }
