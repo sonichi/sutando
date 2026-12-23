@@ -40,8 +40,6 @@ import usage_report as ur
 
 T0 = 1_795_176_000
 SETTLE = int(clh.MOVE_SETTLE_S)
-LONG = int(clh.LIMIT_SETTLE_S)
-SOON = T0 + SETTLE + 600   # inside the hour after a change at T0
 EMAIL = "person@example.com"
 OLD = {"accountUuid": "11111111-0000-0000-0000-000000000001", "emailAddress": EMAIL,
        "organizationUuid": "aaaaaaaa-0000-0000-0000-000000000001", "organizationName": "Team Org",
@@ -106,7 +104,7 @@ class Sessions(unittest.TestCase):
             patch.start()
             self.addCleanup(patch.stop)
         self.old, self.new = ca.account_digest(OLD), ca.account_digest(NEW)
-        self.spent, self.asked = {}, 0
+        self.spent, self.asked, self.tip = {}, 0, {}
 
     def label(self, acct, folder=None):
         """Sign the folder in to `acct`: what its identity reads as from now on."""
@@ -144,6 +142,25 @@ class Sessions(unittest.TestCase):
         with open(self.transcript(env), "a") as fh:
             fh.write(json.dumps(row) + "\n")
 
+    def chained(self, env, row):
+        """A conversation entry as the CLI writes it: its own id, and its parent's."""
+        key = str(self.transcript(env))
+        self.asked += 1
+        row = {**row, "uuid": f"entry-{self.asked}", "parentUuid": self.tip.get(key)}
+        self.tip[key] = row["uuid"]
+        self.write(env, row)
+        return row["uuid"]
+
+    def prompts(self, env, at):
+        """A turn begins at `at`."""
+        return self.chained(env, {"type": "user", "timestamp": _iso(at), "message": {"content": "carry on"}})
+
+    def fails(self, env, at, text="You've hit your weekly limit · resets 10pm (America/Los_Angeles)"):
+        """The turn under way ends at `at` on a usage limit."""
+        return self.chained(env, {"type": "assistant", "timestamp": _iso(at), "isApiErrorMessage": True,
+                                  "error": "rate_limit", "message": {"model": "<synthetic>",
+                                                                     "content": [{"type": "text", "text": text}]}})
+
     def line(self, env, of, at, request=True, five=True, cost=True, started=None):
         """One status line render of a session at `at`, as the hook runs it: True when its reading was
         filed. `request`: a request it started at `started` (default: a second ago) was just answered."""
@@ -158,7 +175,8 @@ class Sessions(unittest.TestCase):
 
     def limit(self, env, at):
         with mock.patch.dict(os.environ, env):
-            return qr.record_rate_limit(self.ws, now=at, config_dir=self.folder, core_dir=self.folder)
+            return qr.record_rate_limit(self.ws, now=at, config_dir=self.folder, core_dir=self.folder,
+                                        transcript=str(self.transcript(env)))
 
     def rec(self):
         return json.loads((self.ws / "state" / "quota-state.json").read_text())
@@ -442,10 +460,11 @@ class ReactingToALimit(Sessions):
 
     BANNER = "You've hit your weekly limit · resets 10pm (America/Los_Angeles)"
 
-    def hits_its_limit(self, env, at):
+    def hits_its_limit(self, env, at, turn=None):
+        """A turn begun at `turn` (default: two seconds before) ends at `at` on a usage limit."""
+        self.prompts(env, at - 2 if turn is None else turn)
         self.asks(env, at - 1)
-        self.write(env, {"type": "assistant", "timestamp": _iso(at), "isApiErrorMessage": True, "error": "rate_limit",
-                         "message": {"model": "<synthetic>", "content": [{"type": "text", "text": self.BANNER}]}})
+        self.fails(env, at, self.BANNER)
         return self.limit(env, at)
 
     def untouched(self):
@@ -463,12 +482,12 @@ class ReactingToALimit(Sessions):
     def test_a_confirmed_core_that_hits_a_limit_is_held_and_its_limit_is_the_folders_for_the_switch(self):
         self.moved()
         self.assertTrue(self.line(CORE, "new", T0 + SETTLE + 5))
-        self.assertFalse(self.hits_its_limit(CORE, T0 + SETTLE + 60), "written under neither account")
+        self.assertFalse(self.hits_its_limit(CORE, T0 + SETTLE + 60, turn=T0 - 30), "written under neither account")
         self.untouched()
         decision = self.held(T0 + SETTLE + 61)
         self.assertEqual((decision.launch, decision.hold["status"], decision.hold["kind"]), (False, "held", "usage-limit"))
         self.assertTrue(decision.hold["notice"] and "limit" in decision.line, "and the owner is told")
-        self.assertEqual(clh.limit_account(self.ws, None, now=SOON), self.new, "what the automatic switch moves away from")
+        self.assertEqual(clh.limit_account(self.ws), self.new, "what the automatic switch moves away from")
         self.untouched()
 
     def test_a_core_that_can_never_be_confirmed_is_held_too(self):
@@ -476,77 +495,118 @@ class ReactingToALimit(Sessions):
             self.moved()
             for at in (10, 20, 30):
                 self.assertFalse(self.line(CORE, "new", T0 + SETTLE + at))
-            self.assertFalse(self.hits_its_limit(CORE, T0 + SETTLE + 60))
+            self.assertFalse(self.hits_its_limit(CORE, T0 + SETTLE + 60, turn=T0 - 30))
         self.untouched()
         self.assertFalse(self.held(T0 + SETTLE + 61).launch)
-        self.assertEqual(clh.limit_account(self.ws, None, now=SOON), self.new, "two requests have finished since the change")
+        self.assertEqual(clh.limit_account(self.ws), self.new, "two requests have finished since the change")
 
     def test_a_worker_at_its_limit_screen_is_held_from_the_screen_alone(self):
         self.moved(CORE, W1)
         self.assertTrue(self.line(W1, "new", T0 + SETTLE + 5))
-        self.assertFalse(self.hits_its_limit(W1, T0 + SETTLE + 60))
+        self.assertFalse(self.hits_its_limit(W1, T0 + SETTLE + 60, turn=T0 - 30))
         for name in ("tasks", "results"):
             (self.ws / name).mkdir(exist_ok=True)
         seat = W1["SUTANDO_TMUX_SESSION"]
         hold = clh.hold_while_wedged(self.ws, self.BANNER, T0 + SETTLE + 61, seat=seat, seat_label="one")
         self.assertEqual((hold["status"], hold["kind"], hold["seat"]), ("held", "usage-limit", seat))
-        self.assertEqual(clh.limit_account(self.ws, seat, now=SOON), self.new)
+        self.assertEqual(clh.limit_account(self.ws, seat), self.new)
         self.untouched()
 
     def test_after_a_change_no_limit_is_attributable_and_before_one_it_is(self):
         self.launch(CORE)
         self.assertTrue(self.line(CORE, "old", T0 - 60))
-        self.assertTrue(clh.limit_attributable(self.ws, None, now=SOON), "nothing changed under it")
+        self.assertTrue(clh.limit_attributable(self.ws), "nothing changed under it")
         self.label(NEW)
         self.assertFalse(self.line(CORE, "new", T0))
-        self.assertFalse(clh.limit_attributable(self.ws, None, now=SOON), "unconfirmed")
+        self.assertFalse(clh.limit_attributable(self.ws), "unconfirmed")
         self.assertTrue(self.line(CORE, "new", T0 + SETTLE + 5))
-        self.assertFalse(clh.limit_attributable(self.ws, None, now=SOON), "confirmed, and still: a failure names no request")
+        self.assertFalse(clh.limit_attributable(self.ws), "confirmed, and still: no failure tied to a turn stands")
         self.launch(CORE, at=T0 + SETTLE + 100, on=self.new)
-        self.assertTrue(clh.limit_attributable(self.ws, None, now=SOON), "a run launched after the change")
+        self.assertTrue(clh.limit_attributable(self.ws), "a run launched after the change")
 
-    def test_an_hour_after_the_last_change_a_limit_is_the_folders_accounts_again(self):
-        """No request started before the change can still be alive: the limit is filed and the switch may act."""
-        self.assertEqual(clh.LIMIT_SETTLE_S, 60 * 60.0)
+    def test_a_turn_begun_after_the_change_settled_that_hits_a_limit_is_the_folders_accounts(self):
+        """Every request of that turn started under the folder's present sign-in: filed, and the switch may act."""
         self.moved()
-        self.assertFalse(self.hits_its_limit(CORE, T0 + LONG - 1), "a late failure of the account left, still possible")
-        self.assertFalse(clh.limit_attributable(self.ws, None, now=T0 + LONG - 1))
-        self.assertEqual(clh.limit_account(self.ws, None, now=T0 + LONG - 1), self.old)
-        self.assertFalse(self.held(T0 + LONG - 1).launch, "held all the same")
-        self.untouched()
-        self.assertTrue(clh.limit_attributable(self.ws, None, now=T0 + LONG + 1))
-        self.assertEqual(clh.limit_account(self.ws, None, now=T0 + LONG + 1), self.new, "what the switch moves away from")
-        self.assertTrue(self.hits_its_limit(CORE, T0 + LONG + 1), "filed, though the session was never confirmed")
+        self.assertTrue(self.hits_its_limit(CORE, T0 + SETTLE + 60, turn=T0 + SETTLE + 5), "though never confirmed")
+        self.assertTrue(clh.limit_attributable(self.ws))
+        self.assertEqual(clh.limit_account(self.ws), self.new, "what the automatic switch moves away from")
         rec = self.rec()
         self.assertEqual(rec["accounts"][self.new]["limit_state"], "rejected")
         self.assertEqual(rec["accounts"][self.old]["limit_state"], "allowed")
-        self.assertNotIn("utilization_7d", rec["accounts"][self.new], "a limit, and no reading")
+        self.assertFalse(self.held(T0 + SETTLE + 61).launch, "and the core is held")
 
-    def test_a_second_change_inside_the_hour_starts_it_over(self):
+    def test_the_same_old_failure_is_never_attributed_however_late_it_is_looked_at(self):
+        """A failure from a turn begun before the change stays on the screen and at the transcript's end."""
         self.moved()
-        self.label(OLD)
-        clh.observe_session_switch(self.ws, None, T0 + LONG - 600)
-        self.assertFalse(clh.limit_attributable(self.ws, None, now=T0 + LONG + 1))
-        self.assertFalse(self.hits_its_limit(CORE, T0 + LONG + 1))
+        self.assertFalse(self.hits_its_limit(CORE, T0 + 5, turn=T0 - 30))
+        self.assertFalse(self.held(T0 + 6).launch, "the core is held")
+        for later in (T0 + 6, T0 + SETTLE - 1, T0 + SETTLE + 1, T0 + 3600 + 1, T0 + 30 * 86400):
+            self.assertFalse(self.limit(CORE, later), later)
+            self.assertFalse(clh.limit_attributable(self.ws), later)
+            self.assertEqual(clh.limit_account(self.ws), self.old, later)
         self.untouched()
-        self.assertFalse(clh.limit_attributable(self.ws, None, now=T0 + 2 * LONG - 601))
-        self.assertTrue(clh.limit_attributable(self.ws, None, now=T0 + 2 * LONG - 600))
 
-    def test_a_change_whose_time_cannot_be_read_never_settles(self):
+    def test_a_failure_that_lands_late_in_a_turn_begun_before_the_change_is_withheld(self):
         self.moved()
-        (self.ws / "state" / clh.SWITCH_FILE).write_text("{not json")
-        for at in (T0 + LONG + 1, T0 + 100 * LONG):
-            self.assertFalse(clh.limit_attributable(self.ws, None, now=at))
-            self.assertFalse(self.hits_its_limit(CORE, at))
+        self.assertFalse(self.hits_its_limit(CORE, T0 + SETTLE + 600, turn=T0 - 30), "a long turn across the move")
+        self.assertFalse(clh.limit_attributable(self.ws))
+        self.assertFalse(self.hits_its_limit(CORE, T0 + SETTLE + 700, turn=T0 + SETTLE - 1), "begun inside the period")
+        self.assertFalse(clh.limit_attributable(self.ws))
+        self.untouched()
+
+    def test_a_failure_whose_chain_reaches_no_prompt_is_withheld(self):
+        self.moved()
+        at = T0 + SETTLE + 60
+        self.write(CORE, {"type": "assistant", "uuid": "orphan", "parentUuid": "not-in-the-file", "timestamp": _iso(at),
+                          "isApiErrorMessage": True, "error": "rate_limit", "message": {"model": "<synthetic>"}})
+        self.assertFalse(self.limit(CORE, at), "its parent is not in the transcript")
+        self.write(CORE, {"type": "assistant", "uuid": "rootless", "parentUuid": None, "timestamp": _iso(at),
+                          "isApiErrorMessage": True, "error": "rate_limit", "message": {"model": "<synthetic>"}})
+        self.assertFalse(self.limit(CORE, at), "it has no parent at all")
+        self.write(CORE, {"type": "assistant", "timestamp": _iso(at), "isApiErrorMessage": True,
+                          "error": "rate_limit", "message": {"model": "<synthetic>"}})
+        self.assertFalse(self.limit(CORE, at), "it has no id to follow")
+        self.tip[str(self.transcript(CORE))] = self.chained(CORE, {
+            "type": "user", "timestamp": _iso(at + 5), "isCompactSummary": True, "message": {"content": "summary"}})
+        self.fails(CORE, at + 6)
+        self.assertFalse(self.limit(CORE, at + 6), "it hangs off a compaction's summary, not a prompt")
+        self.assertFalse(clh.limit_attributable(self.ws))
+        self.assertIsNone(clh.limit_failure_turn(None))
+        self.assertIsNone(clh.limit_failure_turn(str(self.root / "missing.jsonl")))
+        self.untouched()
+
+    def test_a_limit_that_a_served_reply_followed_no_longer_stands(self):
+        self.moved()
+        self.assertTrue(self.hits_its_limit(CORE, T0 + SETTLE + 60, turn=T0 + SETTLE + 5))
+        self.asks(CORE, T0 + SETTLE + 70, answered=T0 + SETTLE + 71)
+        self.assertFalse(clh.limit_attributable(self.ws), "served since: no failure stands to act on")
+        self.assertFalse(self.limit(CORE, T0 + SETTLE + 72))
+
+    def test_after_the_folder_moves_again_the_failure_on_screen_starts_nothing_new(self):
+        self.moved()
+        self.assertTrue(self.hits_its_limit(CORE, T0 + SETTLE + 60, turn=T0 + SETTLE + 5))
+        self.assertTrue(clh.limit_attributable(self.ws))
+        self.label(OLD)                                              # the switch it started, or any other
+        clh.observe_session_switch(self.ws, None, T0 + SETTLE + 90)
+        for later in (T0 + SETTLE + 91, T0 + 3 * SETTLE, T0 + 30 * 86400):
+            self.assertFalse(clh.limit_attributable(self.ws), "the same failure, looked at again")
+            self.assertFalse(self.limit(CORE, later))
+
+    def test_a_change_whose_time_cannot_be_read_ties_no_limit(self):
+        self.moved()
+        self.assertTrue(self.hits_its_limit(CORE, T0 + SETTLE + 60, turn=T0 + SETTLE + 5))
+        for broken in ("{not json", json.dumps({clh._folder_key(self.folder): {"account": self.new, "gen": 1}})):
+            (self.ws / "state" / clh.SWITCH_FILE).write_text(broken)
+            self.assertFalse(clh.limit_attributable(self.ws))
+            self.assertFalse(self.limit(CORE, T0 + 30 * 86400))
         (self.ws / "state" / clh.SWITCH_FILE).unlink()               # a change with no record of when
-        self.assertFalse(clh.limit_attributable(self.ws, None, now=T0 + 100 * LONG))
-        self.untouched()
+        self.assertFalse(clh.limit_attributable(self.ws))
 
-    def test_a_session_with_no_seat_is_held_to_the_same_hour(self):
+    def test_a_session_with_no_seat_is_held_to_its_own_failures_turn_too(self):
         other = ASessionThatIsNeitherTheCoreNorAWorker.OTHER
         self.moved()
-        self.assertFalse(self.limit(other, T0 + LONG - 1))
-        self.assertTrue(self.limit(other, T0 + LONG + 1))
+        self.assertFalse(self.hits_its_limit(other, T0 + SETTLE + 60, turn=T0 - 30))
+        self.assertTrue(self.hits_its_limit(other, T0 + SETTLE + 90, turn=T0 + SETTLE + 80))
         self.assertEqual(self.rec()["accounts"][self.new]["limit_state"], "rejected")
         self.assertEqual(self.rec()["account"], self.old, "the core is between accounts: the top level stays")
 
@@ -554,7 +614,7 @@ class ReactingToALimit(Sessions):
         self.moved()
         self.assertFalse(self.hits_its_limit(CORE, T0 + 5))
         self.assertFalse(self.held(T0 + 6).launch, "the core is held whichever account it was")
-        self.assertEqual(clh.limit_account(self.ws, None, now=SOON), self.old, "its banner may predate the change: no switch")
+        self.assertEqual(clh.limit_account(self.ws), self.old, "its banner may predate the change: no switch")
         self.untouched()
 
 
@@ -605,7 +665,7 @@ class ASessionThatIsNeitherTheCoreNorAWorker(Sessions):
         self.assertTrue(self.line(W1, "new", T0 + SETTLE + 5))
         self.assertFalse(self.line(self.OTHER, "old", T0 + SETTLE + 10), "contradicts the record")
         self.assertTrue(self.line(self.OTHER, "new", T0 + SETTLE + 20))
-        self.assertFalse(self.limit(self.OTHER, T0 + SETTLE + 21), "a limit from it is filed nowhere")
+        self.assertFalse(self.limit(self.OTHER, T0 + SETTLE + 21), "a limit no failure entry stands for")
         self.unmixed()
         self.assertEqual(self.rec()["account"], self.old, "while the core is between, no one moves the top level")
 
@@ -650,7 +710,7 @@ class TheRule(Sessions):
         self.launch(CORE, at=T0 + 30, on=self.new)
         clh.observe_session_switch(self.ws, None, T0 + 40)
         self.assertEqual(self.change()[2], clh.PENDING, "what was read between is not known")
-        self.assertEqual(clh.limit_account(self.ws, None, now=SOON), self.new, "a limit it shows cannot predate its launch")
+        self.assertEqual(clh.limit_account(self.ws), self.new, "a limit it shows cannot predate its launch")
         self.assertFalse(self.line(CORE, "new", T0 + 41))
         self.assertTrue(self.line(CORE, "new", T0 + 40 + SETTLE + 5))
 
@@ -674,14 +734,14 @@ class TheRule(Sessions):
     def test_the_account_in_use_is_the_folders_and_a_limit_shown_meanwhile_is_the_account_lefts(self):
         self.moved()
         self.assertEqual(clh.account_in_use(self.ws), self.new)
-        self.assertEqual(clh.limit_account(self.ws, None, now=SOON), self.old, "its banner may predate the change")
+        self.assertEqual(clh.limit_account(self.ws), self.old, "its banner may predate the change")
         self.assertTrue(clh.between_accounts(self.ws))
         self.assertIsNone(clh.moved_at(self.ws))
         self.line(CORE, "new", T0 + 30)
         self.line(CORE, "new", T0 + 60)
-        self.assertEqual((self.change()[2], clh.limit_account(self.ws, None, now=SOON)), (clh.LIKELY, self.new))
+        self.assertEqual((self.change()[2], clh.limit_account(self.ws)), (clh.LIKELY, self.new))
         self.assertTrue(self.line(CORE, "new", T0 + SETTLE + 30))
-        self.assertEqual((clh.limit_account(self.ws, None, now=SOON), clh.between_accounts(self.ws)), (self.new, False))
+        self.assertEqual((clh.limit_account(self.ws), clh.between_accounts(self.ws)), (self.new, False))
         self.assertEqual(clh.moved_at(self.ws), T0 + SETTLE + 30)
 
     def test_a_worker_confirmed_before_the_core_leaves_the_top_level_alone(self):
@@ -750,6 +810,43 @@ class WhatCannotBeReadIsWithheld(Sessions):
         self.assertEqual(clh._switch_seen(self.ws, self.folder), {"unread": True})
         self.assertIsNone(clh._switch_seen(self.ws, None))
 
+    def test_a_malformed_entry_for_the_folder_in_a_readable_switch_record_is_not_no_change(self):
+        """Away and back: the folder moved to the other account and reads as the first again. The record's
+        outer JSON is valid; its entry for this folder is not whole."""
+        self.launch(CORE)
+        self.assertTrue(self.line(CORE, "old", T0 - 60))
+        self.label(NEW)
+        self.assertFalse(self.line(CORE, "new", T0))
+        self.label(OLD)
+        self.assertFalse(self.line(CORE, "new", T0 + 30))            # back on the launch account's label
+        record, fk = self.ws / "state" / clh.SWITCH_FILE, clh._folder_key(self.folder)
+        whole = json.loads(record.read_text())[fk]
+        self.assertEqual((whole["account"], whole["gen"]), (self.old, 2))
+        broken = [None, [], "x", 7, {}] + [{k: v for k, v in whole.items() if k != gone} for gone in ("gen", "since", "account")]
+        broken += [{**whole, "gen": bad} for bad in ("2", 2.5, True, -1, None)]
+        broken += [{**whole, "since": bad} for bad in ("then", None, True, float("nan"), float("inf"))]
+        broken += [{**whole, "account": bad} for bad in ("", None, 7, ["a"])]
+        other = ASessionThatIsNeitherTheCoreNorAWorker.OTHER
+        for entry in broken:
+            record.write_text(json.dumps({fk: entry, "another-folder": {"account": "x", "gen": 0, "since": 1.0}}))
+            self.assertEqual(clh._switch_seen(self.ws, self.folder), {"unread": True}, entry)
+            before = self.rec()
+            at = T0 + 30 * 86400
+            self.assertFalse(self.line(CORE, "new", at), entry)
+            self.assertFalse(self.line(CORE, "old", at + 1), entry)
+            self.assertFalse(self.limit(CORE, at + 2), entry)
+            self.assertFalse(self.line(other, "new", at + 3), entry)
+            self.assertFalse(self.limit(other, at + 4), entry)
+            self.assertFalse(clh.limit_attributable(self.ws), entry)
+            self.assertEqual(self.rec(), before)
+            self.assertIsNone(self.served(at + 5))
+        record.write_text(json.dumps({"another-folder": {"account": "x", "gen": 0, "since": 1.0}}))
+        self.assertIsNone(clh._switch_seen(self.ws, self.folder), "no entry for this folder: none was kept")
+        record.write_text(json.dumps({fk: whole}))
+        self.assertEqual(clh._switch_seen(self.ws, self.folder), whole)
+        self.assertFalse(self.line(CORE, "new", T0 + 60), "whole again, and the change is seen: still waiting")
+        self.assertIsNotNone(self.change())
+
     def launch_file(self, env=CORE):
         seat = env.get("SUTANDO_TMUX_SESSION")
         return self.ws / "state" / clh._seat_file(clh.LAUNCH_ACCOUNT_FILE, seat)
@@ -771,8 +868,8 @@ class WhatCannotBeReadIsWithheld(Sessions):
             self.assertEqual(clh._launch_record(self.ws), {"unread": True})
             self.nothing_filed_or_served(CORE, at + 20)
             self.assertIsNone(clh.account_in_use(self.ws))
-            self.assertIsNone(clh.limit_account(self.ws, None, now=SOON))
-            self.assertFalse(clh.limit_attributable(self.ws, None, now=SOON))
+            self.assertIsNone(clh.limit_account(self.ws))
+            self.assertFalse(clh.limit_attributable(self.ws))
         self.launch_file().write_text(good)
         self.assertTrue(self.line(CORE, "new", at + 60), "readable again: filed again")
 
@@ -792,18 +889,18 @@ class WhatCannotBeReadIsWithheld(Sessions):
         self.assertFalse(self.line(W1, "new", T0 + SETTLE + 21))
         self.assertFalse(self.limit(W1, T0 + SETTLE + 22))
         self.assertEqual(self.rec(), before)
-        self.assertFalse(clh.limit_attributable(self.ws, W1["SUTANDO_TMUX_SESSION"], now=SOON))
+        self.assertFalse(clh.limit_attributable(self.ws, W1["SUTANDO_TMUX_SESSION"]))
 
     def test_no_launch_record_at_all_is_judged_by_the_folders_recorded_changes(self):
         """An install from before launch records: allowed as before, until its folder is on record as changed."""
         self.assertTrue(self.line(CORE, "old", T0 - 60), "no launch, no change on record: filed as before")
         self.assertTrue(self.limit(CORE, T0 - 50))
-        self.assertTrue(clh.limit_attributable(self.ws, None, now=SOON))
+        self.assertTrue(clh.limit_attributable(self.ws))
         self.label(NEW)
         clh.observe_session_switch(self.ws, None, T0)
         self.assertFalse(self.line(CORE, "old", T0 + SETTLE + 60, started=T0 - 30), "then it is not 'no change'")
         self.assertFalse(self.limit(CORE, T0 + SETTLE + 61))
-        self.assertFalse(clh.limit_attributable(self.ws, None, now=SOON))
+        self.assertFalse(clh.limit_attributable(self.ws))
         self.assertEqual(list(self.rec()["accounts"]), [self.old])
         self.assertTrue(self.line(CORE, "new", T0 + SETTLE + 70), "a reading tied to a request started since")
 
@@ -869,7 +966,7 @@ class Kept(Sessions):
         self.launch(CORE)
         self.assertTrue(self.line(CORE, "old", T0 - 60))
         kept = json.loads((self.ws / "state" / clh.SIGNIN_USE_FILE).read_text())
-        self.assertEqual(set(kept), {"launched_at", "filed"}, "only the windows of what it filed")
+        self.assertEqual(set(kept), {"launched_at", "filed", "transcript"}, "what it filed, and where it writes")
         self.assertIsNone(self.change())
         self.assertEqual(clh.account_in_use(self.ws), self.old)
 
@@ -928,7 +1025,7 @@ class Held(Sessions):
         self.assertEqual((rec["account"], list(rec["accounts"]), rec["identity"]["organization"]),
                          (self.old, [self.old], "Team Org"))
         self.assertEqual(self.change(), (self.old, self.new, clh.HELD))
-        self.assertEqual((clh.account_in_use(self.ws), clh.limit_account(self.ws, None, now=SOON)), (self.old, self.old))
+        self.assertEqual((clh.account_in_use(self.ws), clh.limit_account(self.ws)), (self.old, self.old))
         self.assertFalse(clh.between_accounts(self.ws))
         self.assertIsNone(clh.moved_at(self.ws))
         self.assertEqual(self.served(T0 + SETTLE + 601)["seven_day"]["used_pct"], 99.0)
