@@ -317,6 +317,9 @@ def expected_account(script, workspace, seat_session, account=None, runner=subpr
 
 #: tmux_pane_keys' fenced-send exits that mean no key was sent.
 _FENCE_NOT_SENT = (1, 2, 75)
+#: How long an answer's key waits for another session's sender on this tmux server: after a switch the core
+#: and every worker ask at once, and each send holds the one guard for that server.
+_SENDER_WAIT_S, _SENDER_RETRY_S = 20.0, 0.2
 _PANE_IDENT = "#{pane_id} #{pane_pid} #{pane_current_command}"
 
 
@@ -343,17 +346,23 @@ def read_identified(socket, session, runner=subprocess.run):
 
 def send_fenced(socket, pane, predicate, key, answer=False):
     """`key` to the pane `pane` names, only while tmux finds `predicate` true in the same command:
-    "sent", "not-sent" or "unknown". Through the shared sender's fenced mode, never a bare key."""
+    "sent", "not-sent" or "unknown". Through the shared sender's fenced mode, never a bare key. While another
+    sender is busy no key was sent, so it is tried again, `predicate` checked anew by tmux each time."""
     import tmux_pane_keys
-    if _held(repr(key)):
-        return "not-sent"
-    try:
-        r = subprocess.run(tmux_pane_keys.fence_keys_argv(socket, pane.pane_id, predicate, key, account_answer=answer),
-                           capture_output=True, timeout=tmux_pane_keys.TIMEOUT_S)
-    except subprocess.TimeoutExpired:
-        return "unknown"
-    except OSError:
-        return "not-sent"
+    end = time.monotonic() + _SENDER_WAIT_S
+    while True:
+        if _held(repr(key)):
+            return "not-sent"
+        try:
+            r = subprocess.run(tmux_pane_keys.fence_keys_argv(socket, pane.pane_id, predicate, key, account_answer=answer),
+                               capture_output=True, timeout=tmux_pane_keys.TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            return "unknown"
+        except OSError:
+            return "not-sent"
+        if r.returncode != tmux_pane_keys.BUSY or time.monotonic() >= end:
+            break
+        time.sleep(_SENDER_RETRY_S)
     return "sent" if r.returncode == 0 else "not-sent" if r.returncode in _FENCE_NOT_SENT else "unknown"
 
 
@@ -370,10 +379,12 @@ def approve_account_pair(script, workspace, account, runner=subprocess.run):
     return r.returncode == 0
 
 
-def answer_account(socket, session, account):
-    """The verified answer (session_account_gate.answer) on this pane, for `account`."""
+def answer_account(socket, session, account, dont_ask=None):
+    """The verified answer (session_account_gate.answer) on this pane, for `account`; `dont_ask` False
+    copies the session this once where the screen also draws "don't ask again"."""
     return sag.answer(lambda: read_identified(socket, session),
-                      lambda pane, pred, key, ans: send_fenced(socket, pane, pred, key, ans), account)
+                      lambda pane, pred, key, ans: send_fenced(socket, pane, pred, key, ans), account,
+                      dont_ask=dont_ask)
 
 
 def account_dialog_step(memo, workspace, script, socket, session, seat, runtime, state, kind, prompt,
@@ -398,12 +409,13 @@ def account_dialog_step(memo, workspace, script, socket, session, seat, runtime,
         ref = f"folder:{switch['key']}" if switch else ""
     key = f"{ref}|{d.stage if d else ''}"
     card = {"info": info, "ref": ref, "email": d.email if d else "", "why": memo.get("why", ""),
-            "account": account.__dict__ if account else None, "shown": d.shown if d else ""}
+            "account": account.__dict__ if account else None, "shown": d.shown if d else "",
+            "dont_ask": bool(d and sag.picks_dont_ask(d))}
     if key in memo.get("tried", ()):
         return False, {**memo, "prompt": prompt, "card": card}, card
     if not enabled:
         why = "off"
-    elif d is not None and d.stage == sag.COPY:
+    elif d is not None and d.stage in sag.SECOND:
         why = LONE_SECOND
     elif d is None or account is None:
         why = "unreadable"
@@ -455,11 +467,17 @@ def account_card_copy(card):
     copies = f"this copies the session's history and the files it read to {dest}"
     if account.get("org"):
         copies += "; that organisation's admins may be able to read it"
+    again = (("picks that row on the screen and confirms it, and I remember the pair, so neither Claude Code nor I "
+              "will ask again") if card.get("dont_ask") else
+             ("copies the session and continues, and I remember the pair: Claude Code may still ask, and I "
+              "answer it for you"))
     body = (f"After an account switch, Claude Code is asking whether this session should continue on {dest}. "
-            f"It will not take any work until this is answered.\n\n{why}\n\nCopy and continue: {copies}. "
-            f"Always for these two accounts: the same, and from then on a session started on {start} is "
-            f"copied to {dest} without asking. Leave it: nothing is pressed. Escape on that screen would "
-            "close Claude Code, so it is never pressed.")
+            f"It will not take any work until this is answered.\n\n{why}\n\n"
+            f"Continue, and don't ask again: {again}. This covers every session on this computer, the core and "
+            f"its workers, that started on {start} and continues on {dest}; {copies}. "
+            "Continue this once: copies this session only, and you are asked again next time. "
+            "Leave it: nothing is pressed. "
+            "Escape on that screen would close Claude Code, so it is never pressed.")
     return "Confirm the account this session continues on", body
 
 
@@ -1238,7 +1256,8 @@ def escalate(manager, state, detail, kind, prompt, session, seat=None, queued=0,
             pair = (account or {}).get("account") or {}
             req.subject = {**(req.subject or {}), "account_email": (account or {}).get("email") or "",
                            "account_ref": (account or {}).get("ref") or "", "account_start": pair.get("start", ""),
-                           "account_org": pair.get("org", ""), "account_paired": bool(pair)}
+                           "account_org": pair.get("org", ""), "account_paired": bool(pair),
+                           "account_dont_ask": bool((account or {}).get("dont_ask"))}
         if controls and limit and not seat:
             line = recovery_actions.models_line(workspace, runtime, prompt)
             if line:
@@ -1346,7 +1365,7 @@ def recovery_step(manager, workspace, socket, session, runtime, seat, enabled=Tr
         target = recovery_actions.Target(workspace, socket, session, seat=seat or None,
                                          send_key=lambda k: send_keys(socket, session, k), brain=brain,
                                          retry_cmd=retry_cmd, read_pane=lambda: capture_styled(socket, session),
-                                         answer_account=lambda acct: answer_account(socket, session, acct),
+                                         answer_account=lambda acct, dont_ask: answer_account(socket, session, acct, dont_ask),
                                          approve_pair=lambda acct: approve_account_pair(script, workspace, acct))
         owed = []
         # A tap can run a script that types (a model switch): the hold is read as it is claimed.

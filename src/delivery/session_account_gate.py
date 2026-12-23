@@ -5,10 +5,12 @@ After the sign-in a session shares changes account, the session's next request s
 
     ACCOUNT  "This session belongs to another account" · "Logged in as <email>"
              rows: Exit Claude Code / Change login / Copy to <email> and continue
+                   (and, on newer builds, "Continue, and don't ask again for <start> → <email>")
     COPY     "Copy this session to <email>?" · rows: Continue / Go Back
+    CONTINUE_AS  "Continue this session as <email>" (after the "don't ask again" row) · rows: Continue / Go Back
 
 Escape on ACCOUNT exits the CLI. The shared key sender (tmux_pane_keys) refuses every confirm or cancel
-key while either title is drawn, checked by the tmux server in the same command as the key; this
+key while any of the three titles is drawn, checked by the tmux server in the same command as the key; this
 module and that sender share the titles (`pane_key_policy.ACCOUNT_SCREEN_TITLES`). `answer` is the one exception: it moves the
 selection to the row named by its text and presses Enter, each key fenced by the tmux server on the
 pane incarnation its capture read (pane id, process, foreground command), the screen's exact title
@@ -37,8 +39,10 @@ sys.path[:0] = [] if str(_SRC) in sys.path else [str(_SRC)]
 from pane_key_policy import ACCOUNT_SCREEN_SHOWN, ACCOUNT_SCREEN_TITLES  # noqa: E402
 
 KIND = "session-account"
-ACCOUNT, COPY = "account", "copy"
-# Either screen's title alone on its row: the pane_gate signature, and the sender's Escape refusal.
+ACCOUNT, COPY, CONTINUE_AS = "account", "copy", "continue-as"
+# The screens that ask the second question; each is answered only inside the flow that opened it.
+SECOND = (COPY, CONTINUE_AS)
+# Any screen's title alone on its row: the pane_gate signature, and the sender's Escape refusal.
 SIGNATURE = re.compile("|".join(f"(?:{t})" for t in ACCOUNT_SCREEN_TITLES), re.M)
 _SGR = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 _EDGES = " \t│┃║|╭╮╰╯─━"
@@ -47,14 +51,15 @@ _HINT = re.compile(r"Enter to confirm", re.I)
 _ACCOUNT_TITLE = re.compile(ACCOUNT_SCREEN_TITLES[0])
 # The account as the screen shows it: the address, then the organisation in parentheses when it has one.
 _COPY_TITLE = re.compile(r"^[^A-Za-z0-9]*Copy this session to ((\S+@[^\s?]+)(?: \([^)]*\))?)\?[^A-Za-z0-9]*$")
+_CONTINUE_TITLE = re.compile(r"^[^A-Za-z0-9]*Continue this session as ((\S+@[^\s?]+)(?: \([^)]*\))?)[^A-Za-z0-9]*$")
 _LOGGED_IN = re.compile(r"^Logged in as\s+((\S+@\S+)(?: \([^)]*\))?)$")
 _STARTED_AS = re.compile(r"^Started as\s+(\S.*)$")
 _EMAIL = re.compile(r"[^\s@]{1,64}@[^\s@]{1,190}")
 COPY_ROWS = ("Continue", "Go Back")
 CONTINUE = "Continue"
-# The first screen's optional fourth row skips this question for good. Recognised so the screen parses;
-# chosen only once the owner decides it should be (off: the session is copied, the question kept).
-CHOOSE_DONT_ASK_AGAIN = False
+# The first screen's optional fourth row skips this question for good. It is chosen only for a pair the
+# owner approved (the caller's check) that names no organisation (`picks_dont_ask`).
+CHOOSE_DONT_ASK_AGAIN = True
 
 ANSWERED, NOT_SHOWN, MISMATCH = "answered", "not-shown", "other-account"
 UNVERIFIED, UNCONFIRMED = "unverified", "unconfirmed"
@@ -117,10 +122,15 @@ def org_of(d: "Dialog") -> Optional[str]:
 
 
 def matches(d: "Dialog", account: Account) -> bool:
-    """The screen names exactly `account`: its address (without case), its organisation (exactly), and on
-    the first screen its start account (exactly)."""
+    """The screen names exactly `account`: its address (without case), its organisation (exactly: a screen
+    that draws none never matches an account that has one), and on the first screen its start account."""
     return (same_email(d.email, account.email) and org_of(d) == account.org
             and (d.stage != ACCOUNT or d.started == account.start))
+
+
+def same_account(d: "Dialog", first: "Dialog") -> bool:
+    """`d` names the account the first screen did, exactly as drawn, organisation included."""
+    return d.shown == first.shown
 
 
 def account_of(d: "Dialog") -> Optional[Account]:
@@ -155,17 +165,19 @@ def parse(text: Optional[str]) -> Optional[Dialog]:
     hint under them (exactly the screen's known rows), at most one selected. Anything else (a wrapped
     row, an unknown or extra row) is None, so a reworded or cut screen is never answered."""
     lines = [_SGR.sub("", ln).rstrip() for ln in (text or "").splitlines()]
-    titles = [i for i, ln in enumerate(lines) if _ACCOUNT_TITLE.search(ln) or _COPY_TITLE.search(ln)]
+    titles = [i for i, ln in enumerate(lines)
+              if _ACCOUNT_TITLE.search(ln) or _COPY_TITLE.search(ln) or _CONTINUE_TITLE.search(ln)]
     if not titles:
         return None
     top = titles[-1]
     hint = next((j for j in range(top + 1, len(lines)) if _HINT.search(lines[j])), None)
     if hint is None:
         return None
-    copy = _COPY_TITLE.search(lines[top])
+    copy = _COPY_TITLE.search(lines[top]) or _CONTINUE_TITLE.search(lines[top])
     account = started = started_line = ""
     if copy:
-        stage, shown_as, email, body = COPY, copy.group(1), copy.group(2), lines[top + 1:hint]
+        stage = CONTINUE_AS if _CONTINUE_TITLE.search(lines[top]) else COPY
+        shown_as, email, body = copy.group(1), copy.group(2), lines[top + 1:hint]
     else:
         found = [(k, _LOGGED_IN.match(_clean(lines[k]))) for k in range(top + 1, hint)]
         found = [(k, m) for k, m in found if m]
@@ -179,8 +191,8 @@ def parse(text: Optional[str]) -> Optional[Dialog]:
     if not _EMAIL.fullmatch(email):
         return None
     rows = [(i, *_row(ln)) for i, ln in enumerate(body) if _clean(ln)]
-    if stage == COPY:
-        # COPY's rows are the block under its body text.
+    if stage in SECOND:
+        # The second screens' rows are the block under their body text.
         rows = rows[-len(COPY_ROWS):]
         if sorted(r[2] for r in rows) != sorted(COPY_ROWS):
             return None
@@ -198,36 +210,56 @@ def shown(text: Optional[str]) -> bool:
     return bool(SIGNATURE.search(_SGR.sub("", text or "")))
 
 
-def target_label(d: Dialog) -> str:
-    """The row the answer chooses: COPY's Continue; on ACCOUNT the copy row, or "don't ask again" only
-    when CHOOSE_DONT_ASK_AGAIN is on and the screen draws it."""
-    if d.stage == COPY:
+def draws_dont_ask(d: Dialog) -> bool:
+    return bool(d.started) and dont_ask_label(d.started, d.shown) in d.rows
+
+
+def picks_dont_ask(d: Dialog) -> bool:
+    """Whether an answer may choose the "don't ask again" row: drawn, and the account has no organisation.
+    The screen it opens may not name one, where the copy screen does, so there it could not be confirmed."""
+    return draws_dont_ask(d) and org_of(d) == ""
+
+
+def target_label(d: Dialog, dont_ask: Optional[bool] = None) -> str:
+    """The row the answer chooses: a second screen's Continue; on ACCOUNT the copy row, or "don't ask
+    again" when `picks_dont_ask` and `dont_ask` (default CHOOSE_DONT_ASK_AGAIN) is on."""
+    if d.stage in SECOND:
         return CONTINUE
-    skip = dont_ask_label(d.started, d.shown) if d.started else None
-    return skip if CHOOSE_DONT_ASK_AGAIN and skip in d.rows else copy_label(d.shown)
+    want = CHOOSE_DONT_ASK_AGAIN if dont_ask is None else dont_ask
+    return dont_ask_label(d.started, d.shown) if want and picks_dont_ask(d) else copy_label(d.shown)
 
 
 def ends_dialog(d: Dialog, t: int) -> bool:
-    """Whether choosing row `t` closes the dialog (COPY's Continue, or "don't ask again"), not opening COPY."""
-    return d.stage == COPY or (bool(d.started) and d.rows[t] == dont_ask_label(d.started, d.shown))
+    """Whether choosing row `t` may close the dialog (a second screen's Continue, or "don't ask again" on a
+    build that asks nothing after it), rather than open the next screen."""
+    return d.stage in SECOND or asks_again(d, t)
 
 
-def target(d: Dialog) -> Optional[int]:
-    want = target_label(d)
+def asks_again(d: Dialog, t: int) -> bool:
+    return bool(d.started) and d.rows[t] == dont_ask_label(d.started, d.shown)
+
+
+def next_stage(d: Dialog, t: int) -> str:
+    """The screen choosing row `t` of the first screen opens."""
+    return CONTINUE_AS if asks_again(d, t) else COPY
+
+
+def target(d: Dialog, dont_ask: Optional[bool] = None) -> Optional[int]:
+    want = target_label(d, dont_ask)
     hits = [i for i, r in enumerate(d.rows) if r == want]
     return hits[0] if len(hits) == 1 else None
 
 
-def moves(d: Dialog) -> list:
+def moves(d: Dialog, dont_ask: Optional[bool] = None) -> list:
     """The arrow keys that take the selection from its row to the target row, from the rows read."""
-    t = target(d)
+    t = target(d, dont_ask)
     if t is None or d.caret is None:
         return []
     return ["Down" if t > d.caret else "Up"] * abs(t - d.caret)
 
 
 # Characters tmux's format parser or this ERE escaping cannot carry exactly: such a row is refused.
-_UNCARRIED = re.compile(r"[#{},\\\x00-\x1f\x7f]")
+_UNCARRIED = re.compile(r"[#{}\\\x00-\x1f\x7f]")
 _ERE_SPECIAL = re.compile(r"([.\[\]()*+?|^$])")
 _COMMAND = re.compile(r"[A-Za-z0-9._+-]{1,64}")
 
@@ -292,36 +324,38 @@ def look(read: Callable[[], Optional[Capture]]) -> Tuple[str, Optional[Dialog], 
 
 
 def answer(read: Callable[[], Optional[Capture]], send: Callable[[Pane, str, str, bool], str],
-           account: Account, *, sleep: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.monotonic,
-           settle_s: float = SETTLE_S, wait_s: float = WAIT_S) -> str:
-    """Copy the session to `account` and continue, through both screens: every screen read must name
-    exactly that account and organisation (`matches`), and the second the same account as drawn as the first. `read()` is (text, Pane) from one capture;
-    `send(pane, predicate, key, answer)` sends `key` to that pane only while the tmux server finds
-    `predicate` true ("sent", "not-sent", "unknown"). ANSWERED only once the COPY screen was answered and a
-    readable capture of the same pane incarnation then shows neither screen. Else NOT_SHOWN, MISMATCH,
-    UNVERIFIED (no Enter: the selection, or a fence, could not be had) or UNCONFIRMED (a capture could not
-    be read or parsed, the pane changed, or the screen did not move on as it must); no further key.
+           account: Account, *, dont_ask: Optional[bool] = None, sleep: Callable[[float], None] = time.sleep,
+           clock: Callable[[], float] = time.monotonic, settle_s: float = SETTLE_S, wait_s: float = WAIT_S) -> str:
+    """Continue the session on `account`, through both screens: every screen read must name exactly that
+    account and organisation (`matches`) and the same one as drawn as the first. The first screen's "don't
+    ask again" row is chosen as `picks_dont_ask` says unless `dont_ask` is False (the copy row). `read()`
+    is (text, Pane) from one capture; `send(pane, predicate, key, answer)` sends `key` to that pane only
+    while the tmux server finds `predicate` true ("sent", "not-sent", "unknown"). ANSWERED only once the
+    second screen was answered and a readable capture of the same pane incarnation then shows neither
+    screen. Else NOT_SHOWN, MISMATCH, UNVERIFIED (no Enter: the selection, or a fence, could not be had)
+    or UNCONFIRMED (a capture could not be read or parsed, the pane changed, or the screen did not move on
+    as it must); no further key.
 
     Only the uninterrupted flow is automated: this one call reads the first screen and verifies it against
     `account`, its first Enter is confirmed sent, and within `wait_s` every capture is the same pane
-    incarnation until the second screen it led to is drawn. The second screen names no start account, so
+    incarnation until the second screen it led to is drawn. The second screens name no start account, so
     one met on its own (read first, or after a first Enter not confirmed sent) gets no key: that
     confirmation is the owner's."""
     seen, d, origin = look(read)
     if seen != DIALOG:
         return NOT_SHOWN if seen == GONE else UNCONFIRMED
-    if d.stage == COPY:
+    if d.stage in SECOND:
         return UNVERIFIED
     first = None
     while True:
-        if not matches(d, account) or (first is not None and d.shown != first):
+        if not matches(d, account) or (first is not None and not same_account(d, first)):
             return MISMATCH
-        first = d.shown
-        t = target(d)
+        first = first or d
+        t = target(d, dont_ask)
         fence = screen_fence(origin, d)
         if t is None or d.caret is None or fence is None:
             return UNVERIFIED
-        for key in moves(d):
+        for key in moves(d, dont_ask):
             sent = send(origin, fence, key, False) if key in MOVE_KEYS else "not-sent"
             if sent != "sent":
                 return UNVERIFIED if sent == "not-sent" else UNCONFIRMED
@@ -351,7 +385,7 @@ def answer(read: Callable[[], Optional[Capture]], send: Callable[[Pane, str, str
                 break
             if clock() >= end:
                 return UNCONFIRMED
-        if not (d.stage == ACCOUNT and nxt.stage == COPY):
+        if not (d.stage == ACCOUNT and nxt.stage == next_stage(d, t)):
             return UNCONFIRMED
         d = nxt
 

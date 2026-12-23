@@ -192,7 +192,7 @@ def card_controls(workspace: Path, runtime: Optional[str], *, seat: Optional[str
     be typed under an open menu); a worker's menu is dismissed first (_switch_seat)."""
     from hitl import tui_gate
     if kind == sag.KIND:
-        return runtime_carries([recovery.CONTINUE_ACCOUNT, recovery.CONTINUE_ACCOUNT_ALWAYS,
+        return runtime_carries([recovery.CONTINUE_ACCOUNT_ALWAYS, recovery.CONTINUE_ACCOUNT,
                                 recovery.LEAVE_ACCOUNT], runtime)
     options, caret = tui_gate.parse_options(prompt)
     menu = limit and caret is not None and bool(tui_gate.safe_limit_options(options))
@@ -258,7 +258,7 @@ class Target:
     def __init__(self, workspace: Path, socket: str, session: str, seat: Optional[str] = None,
                  send_key: Optional[Callable[[object], bool]] = None, brain: Optional[str] = None,
                  retry_cmd: Optional[List[str]] = None, read_pane: Optional[Callable[[], Optional[str]]] = None,
-                 answer_account: Optional[Callable[[object], str]] = None,
+                 answer_account: Optional[Callable[[object, bool], str]] = None,
                  approve_pair: Optional[Callable[[object], bool]] = None):
         self.workspace, self.socket, self.session, self.seat = Path(workspace), socket, session, seat
         self.send_key = send_key or (lambda k: False)
@@ -508,13 +508,14 @@ ACCOUNT_LINES = {
 
 
 LEFT = "Left as it is: nothing was pressed. The session waits on this question until it is answered in its terminal."
-REMEMBERED = " From now on a session started on {start} is copied to {dest} without asking."
+REMEMBERED = " From now on a session started on {start} continues on {dest} without asking."
 NOT_REMEMBERED = " This pair could not be remembered, so the next session that asks will ask you again."
 
 
 def _continue_account(req, target: Target, now: float, always: bool = False):
-    """The card's copy buttons: the same verified answer the monitor gives, for exactly the pair and
-    organisation the card names; with `always`, the owner's consent for that pair is kept first."""
+    """The card's continue buttons: the same verified answer the monitor gives, for exactly the pair and
+    organisation the card names. With `always` the screen's "don't ask again" row is chosen where the gate
+    allows it, and the owner's consent for that pair is kept first; without it the session is copied this once."""
     subject = (req.subject or {}) if req is not None else {}
     email = str(subject.get("account_email") or "")
     if not email or not subject.get("account_paired") or target.answer_account is None:
@@ -526,11 +527,11 @@ def _continue_account(req, target: Target, now: float, always: bool = False):
     if always:
         saved = target.approve_pair is not None and target.approve_pair(account)
         kept = REMEMBERED.format(start=account.start, dest=dest) if saved else NOT_REMEMBERED
-    got = target.answer_account(account)
+    got = target.answer_account(account, always)
     sag.note(target.workspace, str(subject.get("account_ref") or ""), target.seat or sag.CORE,
              got, email, by="owner", now=now)
     if got == sag.ANSWERED:
-        return "done", None, f"Copied the session to {dest} and continued it.{kept}", {}
+        return "done", None, f"Continued the session on {dest}.{kept}", {}
     why = ACCOUNT_LINES.get(got, ACCOUNT_LINES[sag.UNCONFIRMED]) + kept
     return ("refused" if got in (sag.NOT_SHOWN, sag.MISMATCH) else "failed"), why, why, {}
 
