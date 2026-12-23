@@ -7,7 +7,9 @@
 - a later pass, by any process, never offers it again until `ack`; a claim left `claiming` by a
   pass that died is re-offered under the lock (no pid is probed);
 - crash and concurrency boundaries are exercised by real processes (os._exit) against the
-  production stores: the HITL store and the room database through the adapter's own serve.
+  production stores: the HITL store and the room database through the adapter's own serve;
+- an answer goes only to the session that sent its card; the core also takes a card with no recorded
+  sender and one whose worker is gone.
 Cards here are made by a test-only path; the ask side does not create them yet.
 """
 from _helpers.hermetic_env import hermetic_env, isolate_os_environ
@@ -19,6 +21,7 @@ import contextlib
 import importlib.util
 import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -37,6 +40,7 @@ import pending_questions_clicks as cards
 import pending_questions_lease as lease_mod
 import pending_questions_reader as reader
 import pending_questions_room_db as room_db
+import pending_questions_store as pq_store
 from hitl.manager import HitlManager, HitlStore
 from hitl.schema import (Action, ActionReply, HumanRequirement, STATUS_CANCELLED, STATUS_IN_PROGRESS,
                          STATUS_RESOLVED)
@@ -172,6 +176,181 @@ class HandedOnce(_Room):
         text = "".join(o for o, _ in outs)
         self.assertEqual(text.count(" chose option-1 'Hold'"), 1, text)
         self.assertEqual(self.m.get(self.card).status, STATUS_IN_PROGRESS, "claimed until ack, never cancelled")
+
+class AnswerGoesToItsAsker(_Room):
+    """Cards asked through the production ask path by the core and by pool workers in one workspace."""
+
+    W1, W2 = "worker-one", "worker-two"
+
+    def setUp(self):
+        super().setUp()
+        state = self.ws / "state"
+        (state / "last-owner-activity.json").write_text(json.dumps({"channel": "ag2space"}))
+        import connections  # noqa: PLC0415
+        connections.record_path(self.ws).write_text(
+            json.dumps({"schema_version": connections.SCHEMA_VERSION, "connections": []}))
+        self.roster({self.W1: "live", self.W2: "live"})
+        real = pq_store.ScriptDbClient._call
+
+        def call(client, req):  # the room child reads the default workspace, which holds no worker record
+            with mock.patch.dict("os.environ"):
+                os.environ.pop("SUTANDO_WORKER_ID", None)
+                return real(client, req)
+        patch = mock.patch.object(pq_store.ScriptDbClient, "_call", call)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def roster(self, workers):
+        (self.ws / "state" / "roster.json").write_text(
+            json.dumps({"workers": {w: {"state": s} for w, s in workers.items()}}))
+
+    def session(self, worker):
+        env = {"SUTANDO_WORKER_ID": worker, "SUTANDO_INSTANCE_ID": worker,
+               "SUTANDO_WORKER_ACT_AS_CORE": "1"} if worker else {}
+        return mock.patch.dict("os.environ", env)
+
+    def ask_and_answer(self, worker, question):
+        with self.session(worker):
+            out = room_db.ask_owner(question, urgency="durable", workspace=self.ws, host=RDBT.HOST,
+                                    store=self.store, default_action="do it", options=[("Hold", "wait")])
+        self.assertEqual(out.get("card_outcome"), "stored", out.get("card_error"))
+        click(self.m, out["card"], "approve")
+        return out["ask_id"], out["card"]
+
+    def cli(self, worker, *args):
+        out, err = io.StringIO(), io.StringIO()
+        with self.session(worker), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = reader.main(["clicks", *args, "--workspace", str(self.ws), "--store-adapter", ADAPTER])
+        return rc, out.getvalue(), err.getvalue()
+
+    def chosen(self, worker):
+        with self.session(worker):
+            got, why = reader.clicks(self.ws, ADAPTER)
+        self.assertIsNone(why)
+        return [c["ask_id"] for c in got if c["actionable"]]
+
+    def test_two_sessions_two_answers_each_gets_only_its_own(self):
+        for first, second in ((self.W1, self.W2), (None, self.W1), (self.W2, None)):
+            with self.subTest(first=first, second=second):
+                (a, card_a), (b, card_b) = (self.ask_and_answer(w, f"Ship {first} {second} {i}?")
+                                            for i, w in enumerate((first, second)))
+                self.assertEqual(self.chosen(first), [a])
+                self.assertNotIn("claim", self.m.get(card_b).subject, "not claimed, leased or offered")
+                self.assertNotEqual(self.store.status_of(b), "Answered", "its row is still the asker's to close")
+                self.assertEqual(self.chosen(second), [b])
+                self.assertEqual((self.chosen(first), self.chosen(second)), ([], []))
+                for ask_id, card in ((a, card_a), (b, card_b)):
+                    self.assertTrue(reader.ack(self.ws, ask_id, token_of(self.m, card), ADAPTER)[0])
+
+    def test_another_sessions_answer_is_named_but_not_handed_out_or_owed(self):
+        ask_id, card = self.ask_and_answer(self.W1, "Ship it?")
+        before = self.m.get(card).subject
+        rc, out, _ = self.cli(None)
+        self.assertEqual(rc, 0)
+        self.assertNotIn(" chose ", out)
+        self.assertIn(f"[{ask_id}] answered, waiting for worker {self.W1}", out)
+        rc, out, err = self.cli(None, "--json")
+        self.assertEqual((json.loads(out), ask_id in err), ([], True))
+        self.assertEqual(self.cli(None, "--due")[0], 1, "the core owes it no pass")
+        self.assertEqual(self.cli(self.W1, "--due")[0], 0, "its asker does")
+        self.assertEqual(self.m.get(card).subject, before)
+
+    def test_a_live_sessions_unacked_answer_is_reoffered_only_to_it(self):
+        ask_id, card = self.ask_and_answer(self.W1, "Ship it?")
+        self.assertEqual(self.chosen(self.W1), [ask_id])
+        t = lease_of(self.m, card)["observed_at"]
+        for step in (1, 2):  # the core's health probe ages the lease; the answer stays the worker's
+            now = t + step * cards.LEASE_MAX_STEP_SEC
+            self.assertEqual(room_db.held_clicks(self.ws, self.m, now, caller="core"), [], "inside its lease")
+            self.assertEqual(room_db.due_clicks(self.ws, self.m, now, caller="core"), [])
+        self.assertEqual(room_db.held_clicks(self.ws, self.m, now, caller="core"),
+                         [{"ask_id": ask_id, "asker": self.W1, "overdue": True}])
+        self.assertEqual(room_db.clicks(self.ws, self.m, now, caller="core"), [])
+        [c] = room_db.clicks(self.ws, self.m, now, caller=self.W1)
+        self.assertEqual((c["ask_id"], c["reoffered"]), (ask_id, True))
+
+    def test_a_card_with_no_recorded_asker_goes_to_the_core_once(self):
+        click(self.m, self.card, "option-1")  # setUp's card carries no asker, as every older card
+        self.assertEqual(self.chosen(self.W1), [])
+        self.assertIn("waiting for the core session", self.cli(self.W1)[1])
+        self.assertEqual(self.chosen(None), [self.ask_id])
+        self.assertEqual(self.chosen(None), [])
+
+    def test_an_older_card_naming_its_worker_goes_to_that_worker(self):
+        cards.stamp_subject(self.m, self.card, by_worker=self.W1)
+        click(self.m, self.card, "option-1")
+        self.assertEqual(self.chosen(None), [])
+        self.assertEqual(self.chosen(self.W1), [self.ask_id])
+
+    def test_a_gone_workers_answer_goes_to_the_core_once(self):
+        for label, workers in (("retired", {self.W1: "retired"}), ("removed", {})):
+            with self.subTest(label):
+                self.roster({self.W1: "live", self.W2: "live"})
+                ask_id, card = self.ask_and_answer(self.W1, f"Ship it, {label}?")
+                self.roster(workers)
+                self.assertEqual(self.chosen(self.W2), [], "another worker never takes it")
+                self.assertEqual(self.chosen(None), [ask_id])
+                self.assertEqual(self.chosen(None), [])
+                self.assertTrue(reader.ack(self.ws, ask_id, token_of(self.m, card), ADAPTER)[0])
+                self.assertEqual(self.m.get(card).status, STATUS_RESOLVED)
+                self.assertFalse((self.m.store.root / f"{card}.json").exists(), "archived: no lane will post it")
+
+    def overdue(self, card):
+        req = self.m.get(card)
+        req.updated_at -= 10 * cards.HANDED_LEASE_SEC
+        self.m.store.save(req)
+
+    def test_a_missing_roster_keeps_the_answer_and_a_valid_one_without_the_worker_releases_it(self):
+        ask_id, _ = self.ask_and_answer(self.W1, "Ship it?")
+        (self.ws / "state" / "roster.json").unlink()
+        self.assertEqual(self.chosen(None), [])
+        self.roster({self.W2: "live"})
+        self.assertEqual(self.chosen(None), [ask_id])
+
+    def test_an_overdue_answer_with_the_roster_missing_is_alerted_and_stays_its_askers(self):
+        ask_id, card = self.ask_and_answer(self.W1, "Ship it?")
+        (self.ws / "state" / "roster.json").unlink()
+        self.overdue(card)
+        for _ in range(2):  # the alert itself changes nothing
+            detail = HC.check_decision_card_clicks(self.ws)["detail"]
+            self.assertIn(f"{ask_id} for {self.W1}", detail)
+            self.assertNotIn("owe a pass", detail)
+            self.assertEqual((self.chosen(None), self.chosen(self.W2)), ([], []))
+        self.assertEqual(self.chosen(self.W1), [ask_id])
+
+    def test_a_worker_retired_after_the_handoff_leaves_the_reoffer_to_the_core(self):
+        ask_id, card = self.ask_and_answer(self.W1, "Ship it?")
+        self.assertEqual(self.chosen(self.W1), [ask_id])
+        self.roster({self.W1: "retired"})
+        self.assertEqual(self.chosen(None), [], "inside the lease it is not offered again")
+        set_lease(self.m, card, observed_at=time.time(), elapsed=cards.HANDED_LEASE_SEC)
+        self.assertEqual(self.chosen(None), [ask_id])
+
+    def test_an_unreadable_roster_proves_no_worker_gone(self):
+        ask_id, _ = self.ask_and_answer(self.W1, "Ship it?")
+        for text in ("{", "[]", '{"workers": null}'):
+            with self.subTest(text):
+                (self.ws / "state" / "roster.json").write_text(text)
+                self.assertEqual(self.chosen(None), [])
+        self.assertEqual(self.chosen(self.W1), [ask_id])
+
+    def test_the_health_check_names_a_session_that_leaves_its_answer_waiting(self):
+        ask_id, card = self.ask_and_answer(self.W1, "Ship it?")
+        self.assertIsNone(HC.check_decision_card_clicks(self.ws), "just answered: its session has time")
+        self.overdue(card)
+        detail = HC.check_decision_card_clicks(self.ws)["detail"]
+        self.assertIn(f"{ask_id} for {self.W1}", detail)
+        self.assertNotIn("owe a pass", detail)
+
+    def test_the_reader_reports_a_store_that_lists_no_other_sessions_clicks(self):
+        with mock.patch.object(reader, "_adapter", return_value=(None, "no adapter")):
+            self.assertEqual(reader.held_clicks(self.ws), (None, "no store: no adapter"))
+        with mock.patch.object(reader, "_adapter", return_value=(object(), "p")):
+            self.assertIn("lists no other session's clicks", reader.held_clicks(self.ws)[1])
+        boom = mock.Mock(held_clicks=mock.Mock(side_effect=OSError("x")))
+        with mock.patch.object(reader, "_adapter", return_value=(boom, "p")):
+            self.assertIn("adapter failed", reader.held_clicks(self.ws)[1])
+
 
 class CrashBoundaries(_Room):
     def die_in_close(self, after_close: bool):

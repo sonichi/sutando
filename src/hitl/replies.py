@@ -77,27 +77,33 @@ def is_room_question_reply(event: Dict[str, Any]) -> bool:
     )
 
 
+def typed_words(req: HumanRequirement, reply: ActionReply) -> str:
+    """What the owner typed with a tap, else "": the button's own id or label is not words."""
+    words = reply.answer.strip() if isinstance(reply.answer, str) else ""
+    pressed = {t.casefold() for a in req.actions if a.id == reply.action_id for t in (a.id, a.label)}
+    return "" if words.casefold() in pressed else words
+
+
 def owed_words(req: Optional[HumanRequirement], reply: ActionReply) -> str:
     """What the owner typed with a tap when nothing else reads it, else "". A card about a session is
     finished by that session's monitor, which reads the button only; a `turn_on_action` card or a
     hook's own card has a reader of its own."""
     if req is None or not (req.subject or {}).get("session") or req.turn_on_action:
         return ""
-    words = reply.answer.strip() if isinstance(reply.answer, str) else ""
-    pressed = {t.casefold() for a in req.actions if a.id == reply.action_id for t in (a.id, a.label)}
-    return "" if words.casefold() in pressed else words
+    return typed_words(req, reply)
 
 
 def words_message(req: HumanRequirement, action_id: str, words: str, applied: bool) -> str:
-    """The owner's words as the message an agent reads, naming the session, card and button."""
-    subject = req.subject
+    """The owner's words as the message an agent reads, naming the card, the button and the session it is about."""
+    subject = req.subject or {}
     seat = subject.get("seat") or (subject.get("worker_id") and (req.device or {}).get("name"))
     label = next((a.label for a in req.actions if a.id == action_id), "")
     button = f'the "{label}" button' if label else "a button"
     ran = ("That button's own action is handled apart, and the card shows its result; do not repeat it." if applied else
-           "The card had changed by then, so that button did nothing.")
-    return (f'{words} [The owner typed this with {button} on the card "{req.title}" ({req.id}) about '
-            f"{seat or 'the core'}, tmux session {subject['session']}. {ran} "
+           "The card had changed by then, so that button did nothing." if subject.get("session") else
+           "The card had already been answered, closed or changed, so this tap did nothing more.")
+    about = f" about {seat or 'the core'}, tmux session {subject['session']}" if subject.get("session") else ""
+    return (f'{words} [The owner typed this with {button} on the card "{req.title}" ({req.id}){about}. {ran} '
             "Act on the words above as the owner's message, and answer them.]")
 
 
@@ -123,6 +129,12 @@ def write_driver_action(workspace: Path, req: HumanRequirement, action: Action) 
     return final
 
 
+def asker_of(req: HumanRequirement) -> str:
+    """The session that sent the card, when its producer recorded one."""
+    asker = (req.subject or {}).get("asker")
+    return asker if isinstance(asker, str) else ""
+
+
 class HitlReplyHandler:
     """Turns the owner's card clicks into Manager actions. Claims ONLY events
     carrying the reply field; unrelated room traffic flows on untouched."""
@@ -145,6 +157,11 @@ class HitlReplyHandler:
         # True after an applied click whose requirement asks for an agent turn
         # (turn_on_action): the caller keeps the click on the task path.
         self.last_turn = False
+        # The session that sent the card, when its producer recorded one (`subject.asker`):
+        # whom that turn is for.
+        self.last_asker = ""
+        # What the owner typed with that click, for `turn_text`.
+        self.last_typed = ""
         # The message owed to an agent for words typed with a tap (owed_words); the caller keeps
         # the tap on the task path with it, whether or not the button still applied.
         self.last_words = ""
@@ -166,6 +183,8 @@ class HitlReplyHandler:
         self.last_outcome = "ignored"
         self.last_reason = ""
         self.last_turn = False
+        self.last_asker = ""
+        self.last_typed = ""
         self.last_words = ""
         # AUTHORIZATION — the whole point: only the owner resolves.
         if not self._owner or actor != self._owner:
@@ -215,12 +234,17 @@ class HitlReplyHandler:
                 self.last_reason = str(e)
                 if words:
                     self.last_words = words_message(card, reply.action_id, words, applied=False)
+                elif (card is not None and card.turn_on_action and typed_words(card, reply)
+                      and card.room in ("", reply.room)):
+                    # No turn follows a refused tap, so its words go on alone, to the card's sender.
+                    self.last_words = words_message(card, reply.action_id, typed_words(card, reply), applied=False)
+                    self.last_asker = asker_of(card)
                 self._stamp_stale(reply.hitl_id)
                 return claimed
             # The click was applied but the turn it asked for was never written (a death in
             # between): the redelivery is the same click, so the turn is still owed, not stale.
             self.last_outcome = "applied"
-            self.last_turn = True
+            self._owe_turn(card, reply)
             self._log(f"hitl: {reply.hitl_id} -> {redo.id} redelivered; the turn is still owed")
             return claimed
         self.last_outcome = "applied"
@@ -229,7 +253,7 @@ class HitlReplyHandler:
         note = ""
         req = self._manager.get(reply.hitl_id)
         if req is not None and getattr(req, "turn_on_action", False):
-            self.last_turn = True
+            self._owe_turn(req, reply)
             note = "; a turn follows"
         # A recovery id the card maps to a dialog option is a keystroke the monitor drives.
         keyed = ((req.subject or {}).get("option_for_action") or {}) if req is not None else {}
@@ -242,6 +266,20 @@ class HitlReplyHandler:
             note = f"; recovery action {path.name}"
         self._log(f"hitl: {reply.hitl_id} -> {action.id} by {actor} (in_progress{note})")
         return claimed
+
+    def _owe_turn(self, req: HumanRequirement, reply: ActionReply) -> None:
+        self.last_turn = True
+        self.last_asker = asker_of(req)
+        self.last_typed = typed_words(req, reply)
+        self._turn_card = req
+
+    def turn_text(self, text: str) -> str:
+        """The body of the turn a click causes: the task's own text, with the words typed with the tap
+        added after it unless it already carries them (a client may send them only as `answer`)."""
+        words, said = self.last_typed, _reply_text(text)
+        if not words or said.strip() == words or match_action(self._turn_card, said)[1] == words:
+            return text
+        return f"{text}: {words}" if text.strip() else words
 
     def _resume_hand_off(self, card: HumanRequirement, reply: ActionReply, actor: str, event: Dict[str, Any]) -> None:
         """A stop between accepting a tap and handing its button over leaves the card in progress with no

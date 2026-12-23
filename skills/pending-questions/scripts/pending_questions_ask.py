@@ -60,7 +60,7 @@ from proactive_routing import BRIDGE_CHANNELS, proactive_filename, should_claim_
 from result_markers import neutralize_markers
 from undelivered_quarantine import quarantine_dir
 from util_paths import host_label
-from pending_questions_clicks import CARD_RUNTIME
+from pending_questions_clicks import CARD_RUNTIME, session_asker
 import pending_questions_lease as lease_mod
 
 # The only bridge that projects HITL cards (to the owner's DM).
@@ -574,13 +574,16 @@ def note_has_lane(worker: str, room: str, ws: Path) -> bool:
 def build_card(ask_id: str, question: str, context: Optional[str], host: str,
                default_action: Optional[str], reason: Optional[str], options,
                link: Optional[str] = None, intro: Optional[str] = None, room: str = "",
-               who: str = "", by_worker: str = ""):
+               who: str = "", by_worker: str = "", asker: str = ""):
     """The question's card, built but not stored, with its id already allocated. `by_worker` names the
-    pool worker whose own agent asks it; only that worker's lane posts it."""
+    pool worker whose own agent asks it; only that worker's lane posts it. `asker` is the session that
+    sends it (`session_asker`), the one `clicks` hands the answer to."""
     from hitl.cards import choice_request, new_id  # noqa: PLC0415
     subject = {"ask_id": ask_id, "choices": card_consequences(default_action, options)}
     if by_worker:
         subject["by_worker"] = by_worker
+    if asker:
+        subject["asker"] = asker
     return choice_request(
         card_message(question, context, default_action, reason, options, link, intro),
         card_actions(default_action, options), ask_id, subject,
@@ -653,7 +656,7 @@ def queue_question(question: str, context: Optional[str] = None, task_file: Opti
             if by_worker:
                 out["question"]["asked_by"] = agent
             card = build_card(ask_id, question, context, host, default_action, reason, options, link, intro,
-                              card_room(dest), who=who, by_worker=by_worker)
+                              card_room(dest), who=who, by_worker=by_worker, asker=session_asker())
         except Exception as e:  # noqa: BLE001 — asked as text below
             out["card_error"] = f"{type(e).__name__}: {e}"
     if card is not None:

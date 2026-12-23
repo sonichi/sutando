@@ -127,6 +127,24 @@ class Drain(unittest.TestCase):
         self.lane("alpha")._post_proactive()
         self.assertEqual(self.posts, [(BARE, "hello")])
 
+    def test_a_pool_workers_note_goes_from_its_own_lane_not_the_primary(self):
+        worker = "a" * 32
+        rows = [row("alpha", primary=True, owner_mxid=OWNER), row("beta", worker=worker, owner_mxid=OWNER)]
+        f = self.queue(name=f"proactive-1800000001.by-{worker}.txt")
+        self.lane("alpha", rows)._post_proactive()
+        self.assertEqual((self.posts, f.exists()), ([], True))
+        self.lane("beta")._post_proactive()
+        self.assertEqual(self.posts, [(BARE, "hello")])
+
+    def test_only_the_lane_that_serves_it_may_post_and_a_producer_cannot_tell_which(self):
+        destination, body = self.lane()._delivery_destination, f"[channel: {BARE}]\nhi"
+        self.assertEqual(destination.route(body), ("send", BARE, "hi"))
+        self.assertEqual(destination.route(f"[channel: {BARE}x]\nhi"), ("foreign", None, ""))
+        for own in ("alpha-fixture.net", ""):
+            self.assertIsNone(destination.drain_room(body, own))
+            for serves in (True, False):
+                self.assertIs(destination.deliverable_here(BARE, own, lambda room: serves), serves)
+
     def test_a_host_that_cannot_say_which_connection_serves_it_leaves_it(self):
         f, mod = self.queue(), self.lane()
 

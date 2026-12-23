@@ -222,6 +222,23 @@ turn, forwards it to the core as a task headed `hitl_click: true`. The core then
 `python3 src/pending_questions_reader.py clicks` (`pq.py clicks` is the same), which reaches this
 adapter's `clicks` (`scripts/pending_questions_clicks.py`):
 
+- **Only the asker gets the answer.** A card records the session that sent it (`subject.asker`: a
+  pool worker's id, else `core`), and a pass handles only its caller's own cards. Another
+  session's click is not claimed, handed out or closed; the CLI names it as "waiting for …, not yours"
+  (on stderr with `--json`). So that no answer is stranded, the core's pass also takes:
+  a card with no recorded asker and no `by_worker` (sent before askers were recorded), and a card
+  whose worker a valid roster shows as retired or no longer has. A worker that is only stopped
+  keeps its answers, as it keeps its tasks. A missing or unreadable roster proves no worker gone.
+  A click that has waited past the lease on another session is named, with that session, by the
+  health check, with or without a roster; that alert never changes who may act on the click. The
+  check's probe ages every session's lease so that session's next pass is re-offered at once.
+  Retiring a worker withdraws its unanswered cards only.
+- **The tap wakes the asker.** The gateway addresses the `hitl_click` task to the recorded asker
+  (`requested_worker`), so the ordinary task router delivers it to that worker, or to the core when
+  the worker is retired or unknown, or there is no pool. The task carries no click token.
+  Words the owner typed with the tap follow the button's label in that task's text: read them with
+  the choice. Typed on a card already answered or closed, they arrive as an ordinary message that
+  says the tap did nothing more.
 - Each pass runs under one exclusive lock beside the HITL store
   (`state/hitl/pending-questions-clicks.lock`); its holder is the only live claimant, so no pid
   is probed. A claim still marked `claiming` was left by a pass that died; it is retried with the
