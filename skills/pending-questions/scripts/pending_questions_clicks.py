@@ -265,9 +265,10 @@ def due_clicks(workspace: Path, manager=None, now: Optional[float] = None,
 
 def held_clicks(workspace: Path, manager=None, now: Optional[float] = None,
                 caller: Optional[str] = None) -> list:
-    """[{ask_id, asker, overdue}] for clicks waiting on a session other than `caller`: not handed out
-    yet, or handed out and its lease ran out unacked. `overdue`: that, or tapped HANDED_LEASE_SEC ago
-    and still not handed out. Read-only: no claim, no lease credit."""
+    """[{ask_id, asker, overdue, handed, handed_at}] for clicks waiting on a session other than `caller`:
+    not handed out yet, or handed out (`handed`, last at `handed_at`) and its lease ran out unacked.
+    `overdue`: that, or tapped HANDED_LEASE_SEC ago and still not handed out. Read-only: no claim, no
+    lease credit."""
     manager = manager or manager_for(workspace)
     caller = caller or session_asker()
     now = time.time() if now is None else now
@@ -279,7 +280,8 @@ def held_clicks(workspace: Path, manager=None, now: Optional[float] = None,
         overdue = (lease_mod.expired(c["claim"].get("lease"), HANDED_LEASE_SEC) if handed
                    else now - c["tapped_at"] >= HANDED_LEASE_SEC)
         if overdue or not handed:
-            out.append({"ask_id": c["ask_id"], "asker": c["asker"], "overdue": overdue})
+            out.append({"ask_id": c["ask_id"], "asker": c["asker"], "overdue": overdue, "handed": handed,
+                        "handed_at": c["claim"].get("handed_at") if handed else None})
     return out
 
 

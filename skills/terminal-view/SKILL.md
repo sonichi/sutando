@@ -1,6 +1,6 @@
 ---
 name: terminal-view
-description: Background worker that lets an agent's owner watch that agent's terminal from the web, a phone or another computer. Read-only, one tmux session per agent, dialled out through the agent's own relay. Off by default (TERMINAL_VIEW_ENABLED). Not slash-invoked.
+description: Background worker that lets an agent's owner watch that agent's terminal from the web, a phone or another computer. Watch-only unless typing is switched on too (TERMINAL_VIEW_TYPING); one tmux session per agent, dialled out through the agent's own relay. Off by default (TERMINAL_VIEW_ENABLED). Not slash-invoked.
 ---
 
 # terminal-view
@@ -11,14 +11,46 @@ attaches a read-only tmux client and sends what it draws.
 
 ## What it does and does not do
 
-- **Watch only.** Nothing received from the relay is ever written to a terminal. The only requests
-  it acts on are "open a view" and "close a view".
+- **Watch only, unless you allow typing.** With `TERMINAL_VIEW_TYPING` off, nothing received from the
+  relay is ever written to a terminal.
+- **Typing is one person's turn at a time.** With it on, the agent's owner can take the keyboard from a
+  view. They can send printable text and named keys (Enter, Escape, Tab, arrows, Ctrl with a letter
+  except D, S and Z). Line breaks, other control characters, invisible formatting characters and tmux's own
+  shortcuts are refused. The newest view to take the keyboard has it.
+- **Automated typing waits meanwhile.** Every guarded automated send to that pane reports "busy" until the
+  turn ends. A turn never starts inside an automated line: it waits up to 5 seconds for that line's Enter,
+  then is refused.
+- **What ends a turn.** The person gives it back, closes the view or loses the connection; 5 minutes pass
+  without a key, or 30 minutes in all; the setting is turned off (within 10 seconds); the session shows
+  another pane, or its panes are synchronized; the program they took control of ends. If this worker dies
+  or the computer sleeps, the turn lapses 30 seconds after it was last renewed.
+- **Text left unsent is never sent for you.** When a turn ends in the middle of a line, automated typing
+  still waits, so nothing is added to that line and no automated Enter submits it. Once the text has not
+  changed for 2 minutes, the next automated message cuts it from the line first and logs that it did, never
+  what it was. Ctrl+Y brings it back in Claude Code and Codex (the last line, if there were several).
+  After every turn an automated message waits until the line has read empty for 3 seconds (this worker looks
+  by itself, sending nothing), because the last
+  keys may not be drawn yet. A program that has read them but takes longer than that to draw is not caught.
+  Where no input box can be read (text taller than the window, a dialog, a plain shell), nothing automated is
+  typed until a box shows again or the program is started again in a new pane. So a dialog open when your turn
+  ends is not answered automatically: take the keyboard again and answer it, or restart the agent. Text that withstands three tries to cut it keeps automated typing waiting the same
+  way. Health-check reports such a pane, never the text.
+- **Stopping the agent does not wait.** A stop from the launcher ends the session at once and leaves out
+  the usual `/exit`, so an unsent draft is dropped, never submitted.
+- **"The program" is the pane's own process, or what its wrapper shell runs.** That inner program is
+  checked just before each key, not in the same step as the key, so one key can still land in the moment
+  it ends. Control taken at a shell prompt covers whatever that shell runs next. A program that opens
+  another inside itself, such as an editor, receives keys as at the terminal.
+- **Typing is as strong as sitting at the terminal.** Whoever owns the agent's account can run anything
+  the program in that session can run. What they type passes through the relay like the screen does, and
+  the relay can read it, so keep passwords out of it.
 - **Only the sessions you name.** `TERMINAL_VIEW_SESSIONS` maps a tmux session to the credential of
   the agent it belongs to. The relay shows that session to that agent's owner and nobody else.
 - **It never changes the window's size.** The client takes the window's own size and follows it.
 - **At most 4 views per session.**
-- **The screen is sent as it is.** A terminal can show private content, and it passes through the
-  relay's servers unencrypted beyond TLS on each hop. Name only sessions you accept that for.
+- **The screen is sent as it is.** A terminal can show private content. It is encrypted between each
+  device and the relay, but not end to end: the relay can read it, and so can anyone who can read traffic
+  inside the relay's own network. Name only sessions you accept that for.
 
 ## Turning it on
 
@@ -30,6 +62,7 @@ Set these where the host keeps its environment (CLI > env > host `.env` > manife
 | `TERMINAL_VIEW_ENABLED` | `1` |
 | `TERMINAL_VIEW_SOCKET` | the tmux server's socket path |
 | `TERMINAL_VIEW_SESSIONS` | JSON, `{"<tmux session>": "<path of that agent's token file>"}` |
+| `TERMINAL_VIEW_TYPING` | `1` to let the owner type as well as watch; off by default |
 
 In a host `.env`, put the JSON in single quotes: `TERMINAL_VIEW_SESSIONS='{"my-session": "/path/token"}'`.
 
@@ -42,4 +75,5 @@ Every setting but the interpreter is re-read every 30 seconds, so turning it off
 ## Files
 
 - `scripts/terminal_view.py`: the worker. `src/terminal_session.py` owns every tmux command it runs.
-- `tests/terminal-view.test.py`: a real throwaway tmux server and an in-memory relay connection.
+- `src/pane_typist.py`: a person's turn at the keyboard. `src/tmux_pane_keys.py` makes automated sends wait for it.
+- `tests/terminal-view.test.py`, `tests/pane-typist.test.py`: a real throwaway tmux server and an in-memory relay connection.

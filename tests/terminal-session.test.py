@@ -91,6 +91,11 @@ class Unobserved(unittest.TestCase):
         self.assertIsNone(t.status())
         self.assertEqual((t.start(["true"]), t.stop()), (ts.UNKNOWN, ts.UNKNOWN))
 
+    def test_a_server_still_exiting_is_asked_again(self):
+        answers = iter([(0, ""), (0, ""), (1, "server exited unexpectedly"), (1, "no server running on /s")])
+        t = ts.TerminalSession("/s", "core", runner=lambda argv, **kw: runner(*next(answers))(argv, **kw))
+        self.assertEqual(t.stop(), ts.STOPPED)
+
     def test_losing_a_start_race_reads_as_exists(self):
         t = ts.TerminalSession("/s", "core", runner=runner(1, "duplicate session: core"))
         self.assertEqual(t.start(["true"]), ts.EXISTS)

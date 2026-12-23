@@ -9,6 +9,8 @@ The status line recorder calls `maybe_spawn`: a cheap due check, then a detached
 a turn never waits. The fetch runs from an empty temporary folder with a minimal environment and the
 session's own CLAUDE_CONFIG_DIR, takes the account's lock, and backs off on failure. A session running on
 another account than its folder's sign-in fetches nothing: the report would be the folder's account.
+A session that moved in place to its folder's account fetches once at that move, whatever the interval:
+the report kept for that account was read before it.
 
 Config (skills/MANIFEST.md precedence, CLI > env > host .env > manifest `config`):
 - QUOTA_USAGE_REPORT_ENABLED: fetch the report (default on).
@@ -83,6 +85,20 @@ def due(state: dict, now: float) -> bool:
     return not isinstance(nxt, (int, float)) or isinstance(nxt, bool) or now >= nxt
 
 
+def owed(workspace: Path, state: dict) -> Optional[float]:
+    """When this session moved in place to its folder's account, if no fetch was started for that move
+    yet: the kept report was read before it, so one is owed now whatever the interval. Else None."""
+    import quota_record
+    moved, seen = quota_record.moved_at(workspace), state.get("moved_at")
+    seen = seen if isinstance(seen, (int, float)) and not isinstance(seen, bool) else None
+    return moved if moved is not None and (seen is None or moved > seen) else None
+
+
+def _mark(state: dict, moved: Optional[float]) -> dict:
+    kept = moved if moved is not None else state.get("moved_at")
+    return {"moved_at": kept} if kept is not None else {}
+
+
 def backoff(every: int, failures: int) -> int:
     return min(MAX_BACKOFF_S, every * 2 ** max(0, failures - 1))
 
@@ -146,21 +162,23 @@ def run_once(workspace: Path, config_dir: str, binary: Optional[str], now: Optio
             return "busy"
         try:
             state = _read_state(path)
-            if not force and not due(state, at):
+            moved = owed(workspace, state)
+            if not force and not due(state, at) and moved is None:
                 return "not_due"
             failures = int(state.get("failures") or 0)
             if quota_record.session_off_its_folder(workspace):
                 _write_state(path, {**state, "next_at": at + every})
                 return "off_folder"
-            _write_state(path, {**state, "next_at": at + FETCH_TIMEOUT_S})  # in flight: renders spawn no more
+            mark = _mark(state, moved)  # one fetch per move, however it ends
+            _write_state(path, {**state, **mark, "next_at": at + FETCH_TIMEOUT_S})  # in flight: renders spawn no more
             report = fetcher(binary, config_dir) if binary else None
             if quota_record.lanes_from_usage_report(report) is None:
                 failures += 1
-                _write_state(path, {"next_at": at + backoff(every, failures), "failures": failures})
+                _write_state(path, {**mark, "next_at": at + backoff(every, failures), "failures": failures})
                 return "failed"
             wrote = quota_record.record_usage_report(workspace, report, every * STALE_FACTOR, now=at,
                                                      config_dir=config_dir, probed=probed)
-            _write_state(path, {"next_at": at + every, "failures": 0})
+            _write_state(path, {**mark, "next_at": at + every, "failures": 0})
             return "recorded" if wrote else "unchanged"
         finally:
             unlock_fd(fd)
@@ -176,7 +194,8 @@ def maybe_spawn(workspace: Path, config_dir: Optional[str], now: Optional[float]
     if not config_dir or not enabled(environ) or quota_record.session_off_its_folder(workspace):
         return False
     at = time.time() if now is None else now
-    if not due(_read_state(_state_path(workspace, account_key(config_dir))), at):
+    state = _read_state(_state_path(workspace, account_key(config_dir)))
+    if not due(state, at) and owed(workspace, state) is None:
         return False
     binary = claude_binary(environ)
     if not binary:
