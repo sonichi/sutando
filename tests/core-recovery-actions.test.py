@@ -413,6 +413,16 @@ class Executor(Base):
         self.assertEqual((line["action_id"], line["outcome"], line["sender"], line["session"]),
                          (sw(self.ws, "sonnet-5-1m-context"), "done", OWNER, CORE))
 
+    def test_a_tap_with_words_served_again_runs_its_button_once(self):
+        req = self.card(kind="turn-rejected", prompt=FABLE_REFUSED)
+        tap = {**self.payload(req, sw(self.ws, "haiku")), "answer": "and tell me when it is back"}
+        run = Run()
+        self.assertEqual(self.click(req, tap["action_id"], payload=tap), "applied")
+        self.assertEqual(len(self.run_pending(run)), 1)
+        self.assertEqual(self.click(req, tap["action_id"], payload=tap), "applied")
+        self.assertTrue(self.handler.last_words.startswith("and tell me when it is back"))
+        self.assertEqual((self.run_pending(run), len(run.calls)), ([], 1))
+
     IDLE = "  ⎿  You've reached your Fable limit.\n────\n❯ \n────\n"
     #: As a styled capture draws it: the caret row carries its own colours.
     MENU = LIMIT_MENU.replace("❯ 1. Stop", "\x1b[38;5;153m❯ 1. Stop")
