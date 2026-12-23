@@ -6,7 +6,8 @@
 # · 8 pane no longer waits on a usage limit (--require-limit), or on it or a sign-in stop (--require-stopped)
 # · 9 line typed, Enter withheld: after the write the composer no longer holds exactly it, or the pane
 #   no longer waits on the limit (or the sign-in stop) with it (--require-limit/--require-stopped, claude)
-# · 75 another sender busy · 124 send timed out and revoked (both: before the line was typed)
+# · 75 another sender busy, or a person's remote turn left text unsent there: retry; once it has not changed
+#   for LEFT_S (src/tmux_pane_keys.py) it is cut and the line sent · 124 send timed out and revoked (both: before the line was typed)
 # · 125 send may have applied (fenced), or any failure after the line was typed (Enter not taken).
 set -u -o pipefail
 SESSION="${1:?session}"; LINE="${2:?line}"; shift 2; RUNTIME=claude
@@ -27,9 +28,12 @@ PY="$(bash "$REPO/scripts/sutando-config.sh" python-bin)"
 [ -x "$PY" ] || { echo "tmux-send-line: python interpreter not found ($PY) — cannot inspect the prompt, not sending" >&2; exit 7; }
 # One sender at a time per socket+session: inspection and both send-keys run
 # under a lock, so two callers cannot interleave payloads before either Enter.
-LOCK="${TMPDIR:-/tmp}/tmux-send-line.$(printf '%s' "$SOCK:$SESSION" | "$PY" -c 'import sys,hashlib;print(hashlib.sha1(sys.stdin.read().encode()).hexdigest()[:12])').lock"
-exec 9>"$LOCK"
-"$PY" -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX)' || { echo "tmux-send-line: could not take the send lock" >&2; exit 7; }
+# A person taking the keyboard waits for the same lock (src/pane_typist.py).
+source "$REPO/src/line-lock.sh"
+hold_line "$PY" "$SOCK" "$SESSION" 600; RC=$?
+[ -z "$LINE_NOTE" ] || echo "tmux-send-line: $LINE_NOTE" >&2
+[ "$RC" != 75 ] || { echo "tmux-send-line: a person's turn at the prompt left text unsent, or cannot be read yet — not sent, retry later" >&2; exit 75; }
+[ "$RC" = 0 ] || { echo "tmux-send-line: could not take the send lock" >&2; exit 7; }
 # The text pending at the current prompt is read by src/delivery/pane_gate.py, which
 # needs attributes on EITHER runtime: Codex draws a dim placeholder, Claude a grey
 # ghost suggestion, and pane_gate.py's own prompt_line() strips whichever applies.

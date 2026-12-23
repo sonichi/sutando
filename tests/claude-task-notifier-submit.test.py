@@ -26,6 +26,8 @@ _spec = importlib.util.spec_from_file_location(
     "claude_task_notifier_harness", Path(__file__).resolve().parent / "claude-task-notifier.test.py")
 _h = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_h)
+sys.path.insert(0, str(_h.REPO / "src"))
+import tmux_pane_keys  # noqa: E402
 # Only the harness and its constants: the TestCase classes with tests stay
 # collected from their own file.
 FakeTmuxHarness = _h.FakeTmuxHarness
@@ -352,6 +354,45 @@ class EventDispatchTests(FakeTmuxHarness):
                           "a prompt that left the composer is confirmed on the first attempt")
         self.assertIn("Sutando task ready: task-h.txt", self.pane_file.read_text(),
                        "the submitted text staying in scrollback is the exact case this pins")
+
+    def test_the_line_is_owned_from_its_first_byte_to_its_enter(self):
+        # A person takes the keyboard under this lock, so their Enter can never submit this prompt.
+        lock, seen = tmux_pane_keys.line_lock_path(self.root / "fake.sock", "sutando-core-test"), self.root / "owned.log"
+        fake = self.bin / "tmux"
+        fake.write_text(fake.read_text().replace("#!/bin/bash\n", f"""#!/bin/bash
+case "$*" in *send-keys*) "{sys.executable}" -c 'import fcntl, sys
+f = open(sys.argv[1], "a")
+try: fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB); print("free")
+except BlockingIOError: print("owned")' "{lock}" >> "{seen}";; esac
+""", 1))
+        self.write_task("task-own.txt")
+        result = self.run_event("task-own.txt", timeout=30, env_extra={"SUTANDO_NOTIFIER_COMPLETION_TIMEOUT": "1"})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("ENTER", self.sendkeys_log_text())
+        self.assertEqual(set(seen.read_text().split()), {"owned"})
+        with lock.open("ab") as line:
+            self.assertTrue(tmux_pane_keys.wait_line(line.fileno(), 0), "given back while the task runs")
+
+    def test_a_line_someone_else_owns_leaves_the_task_queued(self):
+        self.write_task("task-held.txt")
+        with tmux_pane_keys.line_lock_path(self.root / "fake.sock", "sutando-core-test").open("ab") as line:
+            self.assertTrue(tmux_pane_keys.wait_line(line.fileno(), 0))
+            result = self.run_event("task-held.txt", timeout=30, env_extra={"SUTANDO_NOTIFIER_LINE_WAIT": "0.2"})
+        self.assertEqual((result.returncode, self.sendkeys_log_text()), (0, ""), result.stderr)
+        self.assertIn("a person is taking it; not typing task-held.txt", result.stderr)
+
+    def test_text_a_person_left_is_settled_even_while_the_pane_does_not_read_as_healthy(self):
+        # Shell mode shows no idle footer, so waiting for a healthy pane first would hold the task for ever.
+        asked = self.root / "asked.log"
+        fake = self.bin / "tmux"
+        fake.write_text(fake.read_text().replace("#!/bin/bash\n", f"""#!/bin/bash
+case "$*" in *@sutando_typist*) echo x >> "{asked}";; esac
+""", 1))
+        self.pane_file.write_text("─" * 40 + "\n! ls\n" + "─" * 40 + "\n  ! for shell mode\n")
+        self.write_task("task-left.txt")
+        self.run_event("task-left.txt", timeout=30, env_extra={"SUTANDO_NOTIFIER_CORE_READY_TIMEOUT": "1"})
+        self.assertTrue(asked.exists())
+        self.assertEqual(self.sendkeys_log_text(), "")
 
     def test_a_novel_prompt_under_an_old_idle_footer_is_not_typed_into(self):
         # An unforeseen confirmation shares the window with a stale idle footer and

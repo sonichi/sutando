@@ -811,7 +811,8 @@ echo "$*" >> '{log}'
             fake.chmod(0o755)
             r = run("--tmux", str(fake), "-S", str(Path(d) / "s"), "-t", "=c:0", "--", "Enter")
             self.assertEqual(r.returncode, 3)
-            [call] = log.read_text().splitlines()
+            read, call = log.read_text().splitlines()
+            self.assertIn(" display-message ", read, "asks whether a person is typing")
             self.assertRegex(call, rf"^-u -S {re.escape(str(Path(d) / 's'))} if-shell PATH=.*; export PATH; mv '([^']+/ticket)' '\1\.claimed' && "
                                    r'case "\$\(LC_ALL=C TZ=UTC ps -o lstart=,stat= -p \d+ 2>/dev/null\)" in ')
             # Enter is withheld while the account screen is drawn: the mode check carries that too.
@@ -865,11 +866,12 @@ esac
         with tempfile.TemporaryDirectory() as d:
             fake = Path(d) / "tmux"
             log = Path(d) / "log"
-            fake.write_text(f'#!/bin/bash\necho "$4" >> {log}\n[ "$4" = if-shell ] && sh -c "$5" && echo SENT\n')
+            fake.write_text(f'#!/bin/bash\ncase "$*" in *display-message*) echo display-message >> {log}; exit;; esac\necho "$4" >> {log}\n'
+                            '[ "$4" = if-shell ] && sh -c "$5" && echo SENT\n')
             fake.chmod(0o755)
             r = run("--tmux", str(fake), "-S", str(Path(d) / "s"), "-t", "=c:0", "--", "Enter")
             self.assertEqual((r.returncode, r.stdout.strip()), (0, "SENT"), r.stderr)
-            self.assertEqual(log.read_text().split(), ["if-shell"])
+            self.assertEqual(log.read_text().split(), ["display-message", "if-shell"], "one read, then one call that sends")
 
     def test_python_argv(self):
         self.assertEqual(tmux_pane_keys.argv("/s", "=c:0", "Escape", tmux="/bin/tmux"),
@@ -889,7 +891,9 @@ class OneSender(unittest.TestCase):
         hits = []
         for root in ("src", "skills", "scripts", "packages/ag2-sparrow/ag2_sparrow"):
             for path in (REPO / root).rglob("*"):
-                if (path.suffix not in (".sh", ".py", ".ts", ".mjs", ".js") or path.name == HELPER.name
+                # pane_typist.py is a person's own typing: it holds the lease this sender yields to, under the same mutex.
+                # tmux_pane_keys.py is this sender's own guard: it cuts text a person left, holding that mutex.
+                if (path.suffix not in (".sh", ".py", ".ts", ".mjs", ".js") or path.name in (HELPER.name, "pane_typist.py", "tmux_pane_keys.py")
                         or "node_modules" in path.parts):
                     continue
                 for n, line in enumerate(path.read_text(errors="replace").splitlines(), 1):

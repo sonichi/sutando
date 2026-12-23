@@ -2,11 +2,11 @@
   "name": "terminal-view",
   "enabled": false,
   "access_tier": "owner",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "owner": "github:sonichi/sutando",
   "license": "MIT",
   "stability": "experimental",
-  "description": "Shows an agent's terminal, read-only, to its owner on the web, a phone or another computer. Dials out to the agent's own relay and streams the tmux sessions named in TERMINAL_VIEW_SESSIONS. Off unless TERMINAL_VIEW_ENABLED is true; manifest present to DECLARE config per this convention.",
+  "description": "Shows an agent's terminal to its owner on the web, a phone or another computer; typing into it is a separate setting. Dials out to the agent's own relay and streams the tmux sessions named in TERMINAL_VIEW_SESSIONS. Off unless TERMINAL_VIEW_ENABLED is true, and watch-only unless TERMINAL_VIEW_TYPING is true too; manifest present to DECLARE config per this convention.",
   "provenance": {
     "source_repo": "https://github.com/sonichi/sutando"
   },
@@ -14,6 +14,7 @@
     "TERMINAL_VIEW_ENABLED": "0",
     "TERMINAL_VIEW_SOCKET": "",
     "TERMINAL_VIEW_SESSIONS": "",
+    "TERMINAL_VIEW_TYPING": "0",
     "TERMINAL_VIEW_PYTHON": ""
   },
   "supervised_worker": {

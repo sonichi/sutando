@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""terminal-view: shows an agent's terminal, read-only, to its owner on another device.
+"""terminal-view: shows an agent's terminal to its owner on another device, who may also type into it.
 
 One outbound connection per configured session, to the relay of the agent it belongs to. The relay
-asks for a view; a read-only tmux client is attached on a private pty and its output is sent. Nothing
-the relay sends reaches a terminal: the only requests acted on are open and close.
+asks for a view; a read-only tmux client is attached on a private pty and its output is sent. While
+TERMINAL_VIEW_TYPING is off nothing the relay sends reaches a terminal. While it is on, one view at a
+time may take the keyboard, and only runs of printable text and the keys `pane_typist` names get in.
 
 sparrowd runs it as the manifest's supervised_worker. While TERMINAL_VIEW_ENABLED is off it connects
 to nothing and keeps waiting, so the supervisor never restarts it in a loop.
@@ -35,6 +36,7 @@ import skill_config
 import tmux_probe
 from bounded_file_read import read_private
 from gateway_credential_sources import gateway_url_problem, raw_token_line
+from pane_typist import RENEW_S
 from terminal_session import TerminalSession
 
 MANIFEST = SKILL_DIR / "manifest.json"
@@ -46,6 +48,9 @@ BATCH, SETTLE_S, PACE_S = 4 * 1024, 0.005, 0.05
 CONFIG_S, SIZE_S, CREDENTIAL_S = 30.0, 2.0, 5.0
 RETRY_MIN_S, RETRY_MAX_S, REFUSED_S = 1.0, 60.0, 300.0
 SETTLED_S = 60.0
+IDLE_S = 300.0
+# After a turn: how often to look whether its input line is clear, for the first LOOK_FAST_S and then.
+LOOK_S, LOOK_SLOW_S, LOOK_FAST_S = 3.5, 30.0, 60.0
 # Replaced by another connection, credential refused, or no such feature there: asking again soon won't help.
 REFUSED = (4409, 4401, 4404, 401, 403, 404)
 LOCAL = ("localhost", "127.0.0.1", "::1")
@@ -72,6 +77,10 @@ def desired() -> "dict[tuple[str, str], str]":
         log("TERMINAL_VIEW_SOCKET or TERMINAL_VIEW_SESSIONS is not usable; showing nothing")
         return {}
     return {(socket, name): os.path.expanduser(path) for name, path in named.items()}
+
+
+def typing_allowed() -> bool:
+    return skill_config.enabled("TERMINAL_VIEW_TYPING", MANIFEST)
 
 
 def credential(path: str) -> "tuple[str, str]":
@@ -179,7 +188,8 @@ async def show(ws, session: TerminalSession, view: str) -> None:
                                       stderr=slave, start_new_session=True, env=_client_env())
         finally:
             os.close(slave)
-        await tell("ready")
+        # Said only when it is so: a viewer offers the keyboard on this word alone.
+        await tell("ready", **({"typing": True} if await asyncio.to_thread(typing_allowed) else {}))
         await tell("size", cols=size[0], rows=size[1])
 
         async def follow_size(size) -> None:
@@ -215,14 +225,128 @@ async def show(ws, session: TerminalSession, view: str) -> None:
             await asyncio.to_thread(client.wait)
 
 
-def _request(message) -> "tuple[str, str] | None":
-    """(open|close, view id) from a relay frame, or None to ignore it."""
+LOOKS: "dict[TerminalSession, asyncio.Task]" = {}
+
+
+async def look(typist, *, sleep=asyncio.sleep, clock=time.monotonic) -> None:
+    """Watch a pane that was given back until no finished turn holds automated typing there. Sends no key."""
+    began = clock()
+    while True:
+        await sleep(LOOK_S if clock() - began < LOOK_FAST_S else LOOK_SLOW_S)
+        if await asyncio.to_thread(typist.look):
+            return
+
+
+async def stop_looking(session: TerminalSession) -> None:
+    task = LOOKS.pop(session, None)
+    if task is not None:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+class Typing:
+    """Whose turn it is at the keyboard among one connection's views. What is typed is never logged."""
+
+    def __init__(self, ws, session: TerminalSession):
+        self._ws, self._session, self._turn = ws, session, asyncio.Lock()
+        self._view, self._typist, self._renewing, self._used = "", None, None, 0.0
+
+    async def ask(self, view: str, do: str, value) -> None:
+        async with self._turn:
+            if do == "take":
+                await self._take(view)
+            elif view != self._view:
+                return  # keys still on their way after the turn ended
+            elif do == "release":
+                await self._off("released")
+            else:
+                await self._type(do, value)
+
+    async def ended(self, view: str) -> None:
+        async with self._turn:
+            if view == self._view:
+                await self._off("ended")
+
+    async def _take(self, view: str) -> None:
+        if not await asyncio.to_thread(typing_allowed):
+            await self._tell(view, "off", why="disabled")
+            return
+        typist = self._session.typist()
+        if not await asyncio.to_thread(typist.take):
+            await self._tell(view, "off", why="failed")
+            return
+        if self._view:
+            await self._off("taken", tell=view != self._view)
+        self._view, self._typist, self._used = view, typist, time.monotonic()
+        self._renewing = asyncio.create_task(self._renew(typist))
+        log(f"{self._session.name}: typing on")
+        await self._tell(view, "on", idle_s=int(IDLE_S))
+
+    async def _type(self, do: str, value) -> None:
+        self._used = time.monotonic()
+        try:
+            typed = await asyncio.to_thread(self._typist.text if do == "text" else self._typist.key, value)
+        except ValueError:
+            await self._tell(self._view, "on", why="refused", idle_s=int(IDLE_S))
+            return
+        except Exception as e:  # noqa: BLE001 - the viewer must hear that the turn is over
+            log(f"{self._session.name}: typing failed ({type(e).__name__})")
+            typed = False
+        if not typed:
+            await self._off("lost")
+
+    async def _renew(self, typist) -> None:
+        while True:
+            await asyncio.sleep(RENEW_S)
+            async with self._turn:
+                if typist is not self._typist:
+                    return
+                try:
+                    if not await asyncio.to_thread(typing_allowed):
+                        why = "disabled"
+                    elif time.monotonic() - self._used >= IDLE_S:
+                        why = "idle"
+                    elif not await asyncio.to_thread(typist.renew):
+                        why = "lost"
+                    else:
+                        continue
+                except Exception as e:  # noqa: BLE001 - this task's failure would leave the viewer in control of nothing
+                    log(f"{self._session.name}: renewing failed ({type(e).__name__})")
+                    why = "lost"
+                self._renewing = None  # this task: _off must not cancel it
+                await self._off(why)
+                return
+
+    async def _off(self, why: str, *, tell: bool = True) -> None:
+        view, typist, renewing = self._view, self._typist, self._renewing
+        self._view, self._typist, self._renewing = "", None, None
+        if renewing is not None:
+            renewing.cancel()
+        try:
+            await asyncio.to_thread(typist.release)
+        except Exception as e:  # noqa: BLE001 - the lease lapses by itself; the viewer must still hear "off"
+            log(f"{self._session.name}: giving the pane back failed ({type(e).__name__})")
+        # Kept apart from this connection: a lost link ends the turn, not the watch on what it left.
+        await stop_looking(self._session)
+        LOOKS[self._session] = asyncio.create_task(look(typist))
+        log(f"{self._session.name}: typing off ({why})")
+        if tell:
+            await self._tell(view, "off", why=why)
+
+    async def _tell(self, view: str, state: str, **more) -> None:
+        with contextlib.suppress(Exception):  # a closed connection is the receive loop's to report
+            await self._ws.send(json.dumps({"type": "typing", "view": view, "state": state, **more}))
+
+
+def _request(message) -> "tuple[str, str, dict] | None":
+    """(open|close|typing, view id, the frame) from a relay frame, or None to ignore it."""
     try:
         frame = json.loads(message) if isinstance(message, str) else {}
         kind, view = frame["type"], frame["view"]
-        if kind in ("open", "close") and len(bytes.fromhex(view)) == 16:
-            return kind, bytes.fromhex(view).hex()
-    except (ValueError, TypeError, KeyError):
+        if len(bytes.fromhex(view)) == 16 and (kind in ("open", "close") or (
+                kind == "typing" and frame["do"] in ("take", "release", "text", "key"))):
+            return kind, bytes.fromhex(view).hex(), frame
+    except (ValueError, TypeError, KeyError, RecursionError):
         pass
     return None
 
@@ -230,6 +354,7 @@ def _request(message) -> "tuple[str, str] | None":
 async def answer(ws, session: TerminalSession) -> None:
     """Serve one connection's requests until it closes; its views end with it."""
     views: "dict[str, asyncio.Task]" = {}
+    typing = Typing(ws, session)
 
     async def run(view: str) -> None:
         try:
@@ -240,14 +365,19 @@ async def answer(ws, session: TerminalSession) -> None:
                 await ws.send(json.dumps({"type": "exit", "view": view}))
         finally:
             views.pop(view, None)
+            await typing.ended(view)
 
     try:
         async for message in ws:
             request = _request(message)
             if request is None:
                 continue
-            kind, view = request
-            if kind == "close":
+            kind, view, frame = request
+            if kind == "typing":
+                if view in views:
+                    # Awaited here, so keys land in the order they were pressed.
+                    await typing.ask(view, frame["do"], frame.get("v"))
+            elif kind == "close":
                 if view in views:
                     views[view].cancel()
             elif view not in views:
@@ -276,6 +406,13 @@ async def until_changed(token_file: str, used: "tuple[str, str]") -> None:
 
 async def keep(session: TerminalSession, token_file: str, *, connect=dial, sleep=asyncio.sleep) -> None:
     """Stay connected for one session, until cancelled."""
+    try:
+        await _connections(session, token_file, connect, sleep)
+    finally:
+        await stop_looking(session)
+
+
+async def _connections(session: TerminalSession, token_file: str, connect, sleep) -> None:
     failures, last = 0, None
     while True:
         code, why, began = None, "closed", time.monotonic()
