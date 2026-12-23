@@ -31,6 +31,7 @@ isolate_os_environ()
 
 import base64
 import contextlib
+import functools
 import hashlib
 import importlib.util
 import io
@@ -1793,10 +1794,11 @@ class SelfRunClaude(SelfRunBase):
         sg._write_index(self.ws, {**accounts, key: dict(accounts[key], account=account, label=sg.label_of(account))})
 
     def test_only_what_the_words_said_is_approved_and_a_name_learned_since_is_asked_again(self):
-        new_org = lambda: self.rename("alice@example.com", "Acme")  # noqa: E731
-        old_org = lambda: self.sign_in(dict(ACCT_B, organizationName="Beta"), OAUTH_B)  # noqa: E731
-        other_start = lambda: self.sign_in(dict(ACCT_B, accountUuid="uuid-c", emailAddress="carol@example.net"),  # noqa: E731
-                                           dict(OAUTH_B, accessToken=SECRET_C, refreshToken=SECRET_C + "-r"))
+        carol = dict(ACCT_B, accountUuid="uuid-c", emailAddress="carol@example.net")
+        carols = dict(OAUTH_B, accessToken=SECRET_C, refreshToken=SECRET_C + "-r")
+        new_org = functools.partial(self.rename, "alice@example.com", "Acme")
+        old_org = functools.partial(self.sign_in, dict(ACCT_B, organizationName="Beta"), OAUTH_B)
+        other_start = functools.partial(self.sign_in, carol, carols)
         for name, before, change, says, pairs in (
                 ("the new account's organisation", lambda: self.rename("alice@example.com", ""), new_org,
                  "its organization's admins may be able to read it", [self.PAIR]),

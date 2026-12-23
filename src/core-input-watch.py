@@ -317,6 +317,9 @@ def expected_account(script, workspace, seat_session, account=None, runner=subpr
 
 #: tmux_pane_keys' fenced-send exits that mean no key was sent.
 _FENCE_NOT_SENT = (1, 2, 75)
+#: How long an answer's key waits for another session's sender on this tmux server: after a switch the core
+#: and every worker ask at once, and each send holds the one guard for that server.
+_SENDER_WAIT_S, _SENDER_RETRY_S = 20.0, 0.2
 _PANE_IDENT = "#{pane_id} #{pane_pid} #{pane_current_command}"
 
 
@@ -343,17 +346,23 @@ def read_identified(socket, session, runner=subprocess.run):
 
 def send_fenced(socket, pane, predicate, key, answer=False):
     """`key` to the pane `pane` names, only while tmux finds `predicate` true in the same command:
-    "sent", "not-sent" or "unknown". Through the shared sender's fenced mode, never a bare key."""
+    "sent", "not-sent" or "unknown". Through the shared sender's fenced mode, never a bare key. While another
+    sender is busy no key was sent, so it is tried again, `predicate` checked anew by tmux each time."""
     import tmux_pane_keys
-    if _held(repr(key)):
-        return "not-sent"
-    try:
-        r = subprocess.run(tmux_pane_keys.fence_keys_argv(socket, pane.pane_id, predicate, key, account_answer=answer),
-                           capture_output=True, timeout=tmux_pane_keys.TIMEOUT_S)
-    except subprocess.TimeoutExpired:
-        return "unknown"
-    except OSError:
-        return "not-sent"
+    end = time.monotonic() + _SENDER_WAIT_S
+    while True:
+        if _held(repr(key)):
+            return "not-sent"
+        try:
+            r = subprocess.run(tmux_pane_keys.fence_keys_argv(socket, pane.pane_id, predicate, key, account_answer=answer),
+                               capture_output=True, timeout=tmux_pane_keys.TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            return "unknown"
+        except OSError:
+            return "not-sent"
+        if r.returncode != tmux_pane_keys.BUSY or time.monotonic() >= end:
+            break
+        time.sleep(_SENDER_RETRY_S)
     return "sent" if r.returncode == 0 else "not-sent" if r.returncode in _FENCE_NOT_SENT else "unknown"
 
 

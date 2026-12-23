@@ -1322,6 +1322,16 @@ class MonitorHook(unittest.TestCase):
         self.assertEqual(calls[-1], tmux_pane_keys.fence_keys_argv("/tmp/none.sock", "%3", "Q", "Down"))
         with mock.patch.object(M, "_held", lambda what: True):
             self.assertEqual(M.send_fenced("/tmp/none.sock", PANE, "P", "Enter", True), "not-sent")
+        # Another session's sender is busy: no key went, so the same fenced send is tried again, for a bounded time.
+        busy = lambda *codes: mock.patch.object(M.subprocess, "run", side_effect=[mock.Mock(returncode=c) for c in codes])  # noqa: E731
+        with mock.patch.object(M, "_SENDER_RETRY_S", 0):
+            for codes, want in (((75, 75, 0), "sent"), ((75, 1), "not-sent"), ((75, 125), "unknown")):
+                with busy(*codes) as run:
+                    self.assertEqual(M.send_fenced("/tmp/none.sock", PANE, "P", "Enter", True), want, codes)
+                self.assertEqual(run.call_count, len(codes))
+                self.assertEqual(len({tuple(c.args[0]) for c in run.call_args_list}), 1, "the same fence each time")
+            with mock.patch.object(M, "_SENDER_WAIT_S", 0), busy(75) as run:
+                self.assertEqual(M.send_fenced("/tmp/none.sock", PANE, "P", "Enter", True), "not-sent")
         for exc, want in ((subprocess.TimeoutExpired("x", 1), "unknown"), (OSError("no"), "not-sent")):
             with mock.patch.object(M.subprocess, "run", side_effect=exc):
                 self.assertEqual(M.send_fenced("/tmp/none.sock", PANE, "P", "Enter", True), want)
