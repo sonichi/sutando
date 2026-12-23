@@ -649,7 +649,8 @@ def record_launch_account(workspace: Path, account: Optional[str], now: Optional
     try:
         # Which record of its folder's sign-in this launch found: what shows, by identity, that it came after it.
         folder = (str(config_dir) if config_dir else None) if seat else _launch_config_dir()
-        record["switch_epoch"] = _epoch(_switch_seen(Path(workspace), folder))
+        found = _switch_seen(Path(workspace), folder)
+        record["switch_epoch"], record["switch_lineage"] = _epoch(found), _lineage(found)
         record["history_epoch"] = (_history_seen(Path(workspace)) or {}).get("id")
         write_status(_seat_file(LAUNCH_ACCOUNT_FILE, seat), record, workspace=Path(workspace))
     except (OSError, ValueError):
@@ -1327,18 +1328,23 @@ def observe_switch(workspace: Path, folder, launched: Optional[str] = None,
                 data[HISTORY_EPOCH] = uuid.uuid4().hex
             seen = data.get(fk)
             if fk not in data and HISTORY_LOST in data:
-                seen = {"account": account, "gen": 1, "since": now, "from": None, "lost": True}
+                seen = {"account": account, "gen": 1, "since": now, "from": None, "lost": True,
+                        "lineage": uuid.uuid4().hex}
             elif fk not in data:
-                seen = {"account": account, "gen": 1 if launched and launched != account else 0, "since": now}
+                seen = {"account": account, "gen": 1 if launched and launched != account else 0, "since": now,
+                        "lineage": uuid.uuid4().hex}
             elif not _whole_switch(seen):
                 # What it said cannot be read, so whether the sign-in changed is not known: it counts as changed now.
                 kept = seen if isinstance(seen, dict) else {}
                 gen, was = kept.get("gen"), kept.get("account")
                 seen = {"account": account, "since": now, "from": was if isinstance(was, str) else None, "lost": True,
-                        "gen": (gen if isinstance(gen, int) and not isinstance(gen, bool) and gen >= 0 else 0) + 1}
+                        "gen": (gen if isinstance(gen, int) and not isinstance(gen, bool) and gen >= 0 else 0) + 1,
+                        "lineage": uuid.uuid4().hex}  # what it said is lost for this folder: another lineage
             elif seen.get("account") != account:
                 seen = {"account": account, "gen": int(seen.get("gen") or 0) + 1, "since": now,
-                        "from": seen.get("account")}
+                        "from": seen.get("account"), "lineage": _lineage(seen) or uuid.uuid4().hex}
+            if not _lineage(seen):
+                seen = {**seen, "lineage": uuid.uuid4().hex}
             if data.get(fk) != seen or not _epoch(seen) or fresh:
                 # Every record written for a change, or anew, gets an id no clock gives: nothing kept for another matches.
                 seen = {**seen, "epoch": uuid.uuid4().hex} if data.get(fk) != seen or not _epoch(seen) else seen
@@ -1392,6 +1398,14 @@ def _history_seen(workspace: Path) -> Optional[dict]:
         return {"unread": True}
     value = data.get(HISTORY_EPOCH)
     return {"id": value if isinstance(value, str) and value else None, "lost": HISTORY_LOST in data}
+
+
+def _lineage(seen) -> Optional[str]:
+    """The id of a folder's unbroken run of entries in the switch record: it stays through every
+    ordinary change of that folder's sign-in, and an entry written anew for the folder (it was not
+    whole, or the record's history was lost) starts another. None for an entry from before they had one."""
+    value = seen.get("lineage") if isinstance(seen, dict) else None
+    return value if isinstance(value, str) and value else None
 
 
 def _epoch(seen) -> Optional[str]:
@@ -1712,7 +1726,9 @@ def _changed_under(record: dict, launched: str, now_on: str, switch: Optional[di
     one whose record has since vanished, or a history that began with a record written anew and that
     the launch did not find, is a change of no known time, whatever the accounts say. A launch that
     found none, in a history that did not begin with a loss, is taken as unchanged while nothing shows
-    a change, and after one cannot be confirmed either."""
+    a change, and after one cannot be confirmed either. The folder's own entries carry a lineage in
+    the same way (_lineage): an entry written anew for this folder alone ends it, and a later ordinary
+    change does not bring it back."""
     switch = switch if isinstance(switch, dict) else {}
     at, since = _number(record.get("at")) or 0.0, _number(switch.get("since"))
     if switch and (switch.get("unread") or switch.get("account") != now_on):
@@ -1728,6 +1744,12 @@ def _changed_under(record: dict, launched: str, now_on: str, switch: Optional[di
         same = isinstance(history.get("id"), str) and kept == history["id"]
         if not same and (isinstance(kept, str) or history.get("lost")):
             return float("inf")
+    if switch:
+        # The same for the folder's own entries: one written anew starts a lineage the launch did not find.
+        line = record.get("switch_lineage")
+        if _lineage(switch) is not None and isinstance(line, str) and line != _lineage(switch):
+            return float("inf")
+        same = same and _lineage(switch) is not None and line == _lineage(switch)
     found = _epoch(switch) is not None and record.get("switch_epoch") == _epoch(switch)
     if switch.get("lost"):
         return None if found and launched == now_on else float("inf")
@@ -1883,12 +1905,15 @@ def limit_failure_turn(transcript) -> Optional[tuple]:
 
 
 def _contradicted(workspace: Path, seen: dict, now_on: str, resets: dict, now: float) -> bool:
-    """Whether a reading's windows say it is not the folder's account's: they are still the ones this
-    session showed before the change, or they end at other times than the record keeps for the
-    folder's account. Either only ever blocks; neither says which account the reading is."""
-    if _other_windows(_still_open(seen.get("before"), now), resets) is False:
-        return True
-    return _other_windows(_recorded_windows(workspace, now_on, now), resets) is True
+    """Whether a reading's windows say it is not the folder's account's. With that account's own open
+    windows on record, a reading that ends at other times is not its. With none on record to compare,
+    a reading that still shows the windows this session showed before the change is not known to be
+    its. Either only ever blocks; neither says which account the reading is, and no percentage is
+    looked at: two accounts can show the same one."""
+    known = _other_windows(_recorded_windows(workspace, now_on, now), resets)
+    if known is not None:
+        return known
+    return _other_windows(_still_open(seen.get("before"), now), resets) is False
 
 
 def observe_session_use(workspace: Path, status, env=None, now: Optional[float] = None) -> None:
