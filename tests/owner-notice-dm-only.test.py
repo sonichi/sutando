@@ -39,7 +39,9 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import time
+import urllib.error
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
@@ -61,6 +63,7 @@ SHARED = "!shared:example.org"
 AGENT_A, OWNER_A, DM_A = "@agent-a:example.org", "@owner-a:example.org", "!dm-a:example.org"
 AGENT_B, OWNER_B, DM_B = "@agent-b:example.org", "@owner-b:example.org", "!dm-b:example.org"
 GUEST = "@guest:example.org"
+DM_A2 = "!dm-a2:example.org"
 FYI = "FYI, not a block: 2 items are held for you."
 PREFIX = "proactive-owner-notice-"
 FAILS: list[str] = []
@@ -81,6 +84,7 @@ class Gateway:
         self.members = {DM_A: [AGENT_A, OWNER_A], DM_B: [AGENT_B, OWNER_B],
                         SHARED: [AGENT_A, OWNER_A, AGENT_B, OWNER_B, GUEST]}
         self.raw: dict = {}
+        self.upgraded: dict = {}
         self.registry_down = False
         self.posts: list[dict] = []
 
@@ -98,6 +102,11 @@ class Gateway:
                 return raw
             return {"members": [{"user_id": m} for m in self.members.get(payload["room_id"], [])]}
         if path == "/v1/room" and op == "message":
+            if payload["room_id"] in self.upgraded:
+                body = json.dumps({"error": "room upgraded", "reason": "room_upgraded",
+                                   "replacement_room": self.upgraded[payload["room_id"]],
+                                   "sender_joined_replacement": True}).encode()
+                raise urllib.error.HTTPError("http://gw.example/v1/room", 400, "Bad Request", {}, io.BytesIO(body))
             self.posts.append(payload)
             return {"ok": True, "event_id": f"$evt{len(self.posts)}"}
         raise AssertionError((method, path, payload))
@@ -136,10 +145,10 @@ def reread(mod) -> None:
     mod.refresh_routing(force=True)
 
 
-def notify(ws: Path, key: str, message: str = FYI) -> str:
+def notify(ws: Path, key: str, message: str = FYI, episode: str = "") -> str:
     """The producer's answer for `key`; on a tree without the producer, the file it would write."""
     if owner_notice is not None:
-        return owner_notice.notify(ws, key, message)[0]
+        return owner_notice.notify(ws, key, message, episode)[0]
     name = f"{PREFIX}{key}.txt"
     if not (ws / "results" / name).exists() and not list((ws / "results" / "archive").rglob(f"{PREFIX}{key}-*")):
         (ws / "results" / name).write_text(f"[dm-only]\n{message}\n", encoding="utf-8")
@@ -162,8 +171,11 @@ def surface(state: Path, commit: bool = False) -> str:
     spec = importlib.util.spec_from_file_location("idle_surface_hash", _HASH)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    return run(mod.main, ["--state", str(state), "--items", '[["41","owner"],["42","owner"]]',
-                          *(["--commit"] if commit else [])])[1]
+    argv = ["--state", str(state), "--items", '[["41","owner"],["42","owner"]]', *(["--commit"] if commit else [])]
+    try:
+        return run(mod.main, [*argv, "--episode"])[1]
+    except SystemExit:  # a tree whose script names no episode
+        return run(mod.main, argv)[1] + " none"
 
 
 def rows(*ids) -> dict:
@@ -264,17 +276,20 @@ def main() -> int:
     print("e) a valid owner DM: sent once, surfaced after the receipt")
     gw = Gateway(); ws, mod = connection(gw, AGENT_A)
     idle = ws / "state" / "idle-streak.json"
-    verdict, key = surface(idle).split()
+    verdict, key, episode = (surface(idle).split() + [""])[:3]
     check(verdict == "post", "e) a changed held set asks for a post (positive control)")
-    check(notify(ws, key) == "pending" and surface(idle).startswith("post"),
+    check(notify(ws, key, FYI, episode) == "pending" and surface(idle).startswith("post"),
           "e) queued is not surfaced: nothing is recorded before the send")
     mod._post_proactive()
-    sent = notify(ws, key)
+    sent = notify(ws, key, FYI, episode)
     if sent == "sent":
         surface(idle, commit=True)
+        owner_notice.acknowledge(ws, key, episode)
     mod._post_proactive()
     check(gw.rooms() == [DM_A] and gw.posts[0]["body"] == FYI, f"e) posted once, to the owner DM: {gw.rooms()}")
     check(sent == "sent" and surface(idle).startswith("quiet"), f"e) surfaced after the receipt, then quiet ({sent})")
+    check(episode == "e1" and surface(idle).split()[2] == "e1" and surface(ws / "state" / "other.json").split()[2] == "e1",
+          f"e) the dedup script names the surfacing: the next change is a new episode ({episode})")
 
     print("f) two connections with different owners, and a relink")
     gw = Gateway()
@@ -335,14 +350,57 @@ def main() -> int:
     check(mod._ROUTING["owner_dm"] == DM_A and gw.posts == [] and plain.exists(),
           f"f) any owner-private message stored for one agent is held when another identity drains it: {gw.rooms()}")
 
+    print("h) a stored binding outlives a configured owner and a room upgrade")
+    gw = Gateway(); ws, mod = connection(gw, AGENT_A)
+    notify(ws, "h1")
+    os.environ["SPARROW_HA_OWNER"] = OWNER_A
+    gw.rows[AGENT_A] = {"owner": OWNER_B, "owner_dm_room": DM_A}
+    gw.members[DM_A] = [AGENT_A, OWNER_B]
+    try:
+        mod._post_proactive(); mod._post_proactive()
+    finally:
+        del os.environ["SPARROW_HA_OWNER"]
+    check(gw.posts == [] and len(queued(ws)) == 1,
+          f"h) a configured owner the registry no longer names authorizes nothing after a relink: {gw.rooms()}")
+
+    def upgraded_then(owner_now: str):
+        gw = Gateway(); ws, mod = connection(gw, AGENT_A)
+        mod.OWNER_DM_UPGRADED_NOTIFY = lambda *_a: None
+        plain = ws / "results" / "proactive-plain-2.txt"
+        plain.write_text("[dm-only]\nfor the first owner\n", encoding="utf-8")
+        gw.upgraded[DM_A] = DM_A2
+        mod._post_proactive()
+        root = ws / "results" / proactive_routing.PROACTIVE_OUTBOX_DIRNAME
+        parked = [(r.get("reason"), json.loads(r["payload"]).get("owner_private")) for r in outbox.list_items(root)]
+        gw.rows[AGENT_A] = {"owner": owner_now, "owner_dm_room": DM_A2}
+        gw.members[DM_A2] = [AGENT_A, owner_now]
+        reread(mod)
+        mod._post_proactive(); mod._post_proactive()
+        stored = [json.loads(r["payload"]) for r in outbox.list_items(root)]
+        return gw, parked, stored, plain
+    gw, parked, stored, plain = upgraded_then(OWNER_A)
+    check(parked == [("room-upgraded", {"agent": AGENT_A, "owner": OWNER_A})],
+          f"h) a send refused for an upgraded room is set aside with its binding: {parked}")
+    check(gw.rooms() == [DM_A2] and stored[0]["owner_private"] == {"agent": AGENT_A, "owner": OWNER_A},
+          f"h) it is sent to the room that replaced the DM, still bound as first queued: {gw.rooms()}")
+    gw, parked, stored, plain = upgraded_then(OWNER_B)
+    check(gw.posts == [] and plain.exists() and stored[0]["owner_private"] == {"agent": AGENT_A, "owner": OWNER_A},
+          f"h) with another owner in the replacement room it keeps its first binding and is not sent: {gw.rooms()}")
+    holds = json.loads((ws_of(plain) / "state" / "owner-private-holds.json").read_text())
+    check("proactive-plain-2.txt" in holds and "owner" in holds["proactive-plain-2.txt"]["reason"],
+          f"h) and the hold is recorded with its reason for the health surface: {holds}")
+
     if owner_notice is None:
         print("g) skipped: this tree has no owner-private notice path")
         check(False, "g) an owner-private notice path exists (owner_notice)")
         return finish()
-    print("g) receipts")
+    print("g) the ledger keeps one identity per key and episode")
     gw = Gateway(); ws, mod = connection(gw, AGENT_A)
     root = ws / "results" / proactive_routing.PROACTIVE_OUTBOX_DIRNAME
     ledger = ws / "state" / "owner-notices.json"
+
+    def entry(key, episode=""):
+        return json.loads(ledger.read_text()).get(owner_notice.entry_id(key, episode))
     check(owner_notice.notify(ws, "g0", "  ")[0] == "held" and queued(ws) == [], "g) an empty notice is not queued")
 
     owner_notice.notify(ws, "g1", FYI)
@@ -354,18 +412,19 @@ def main() -> int:
     check(states == ["held"] * 3 and queued(ws) == [] and gw.rooms() == [DM_A],
           f"g) a lost receipt is held on every pass: no second post, nothing queued again: {states} {gw.rooms()}")
     rc, out = run(owner_notice.main, ["--key", "g1", "--workspace", str(ws)])
-    check(rc == 3 and "g1" in json.loads(ledger.read_text()), f"g) and it stays on the ledger, reported each run ({out})")
+    check(rc == 3 and entry("g1")["state"] == "queued" and "receipt" in entry("g1")["held"],
+          f"g) and it stays on the ledger with its reason, reported each run ({out})")
 
     owner_notice.notify(ws, "g2", FYI)
-    stem = json.loads(ledger.read_text())["g2"]["name"]
+    stem = entry("g2")["name"]
     (ws / "results" / f"{stem}.txt").unlink()
     outbox.park_item(root, f"{stem}~0000000000000000", "outcome-unknown")
     states = [owner_notice.notify(ws, "g2", FYI)[0] for _ in range(3)]
-    check(states == ["held"] * 3 and queued(ws) == [], f"g) an unknown outcome is held and never queued again: {states}")
+    check(states == ["held"] * 3 and queued(ws) == [] and entry("g2")["name"] == stem,
+          f"g) an unknown outcome is held under its one name and never queued again: {states}")
     outbox.park_item(root, f"{stem}~0000000000000000", "permanent-refusal")
     held, again = owner_notice.notify(ws, "g2", FYI)[0], owner_notice.notify(ws, "g2", FYI)[0]
-    check((held, again) == ("held", "pending") and len(queued(ws)) == 1
-          and json.loads(ledger.read_text())["g2"]["name"] != stem,
+    check((held, again) == ("held", "pending") and len(queued(ws)) == 1 and entry("g2")["name"] != stem,
           f"g) a receipt that says nothing was delivered lets the next run queue it anew: {held}, {again}")
     mod._post_proactive()
     check(gw.rooms() == [DM_A, DM_A] and owner_notice.notify(ws, "g2", FYI)[0] == "sent", "g) and that one is delivered once")
@@ -380,31 +439,113 @@ def main() -> int:
         owner_notice.notify(ws, "g3", FYI)
         check(False, "g) the interrupted run must not report a state")
     except OSError:
-        check(queued(ws) == [] and json.loads(ledger.read_text())["g3"]["published"] is False,
+        check(queued(ws) == [] and entry("g3")["published"] is False,
               "g) a run that dies before its file is written leaves the name on the ledger, unpublished")
     finally:
         owner_notice.publish_text = real_publish
-    name = json.loads(ledger.read_text())["g3"]["name"]
+    name = entry("g3")["name"]
     resumed = owner_notice.notify(ws, "g3", "a different text")[0]
     check(resumed == "pending" and queued(ws) == [f"{name}.txt"], f"g) the next run resumes the same name: {queued(ws)}")
     mod._post_proactive(); mod._post_proactive()
     check(gw.posts[-1]["body"] == FYI and len(gw.posts) == 3 and owner_notice.notify(ws, "g3", FYI)[0] == "sent",
           f"g) with the text it was first given, delivered once: {len(gw.posts)}")
 
+    print("g) a crash between the publish and the claim")
     owner_notice.notify(ws, "g4", FYI)
     record = json.loads(ledger.read_text())
-    record["g4"]["published"] = False
+    record[owner_notice.entry_id("g4", "")]["published"] = False
     ledger.write_text(json.dumps(record))
-    check(owner_notice.notify(ws, "g4", FYI)[0] == "pending" and json.loads(ledger.read_text())["g4"]["published"] is True,
-          "g) a file found waiting marks its entry published instead of writing it twice")
+    name = entry("g4")["name"]
+    check(owner_notice.notify(ws, "g4", FYI)[0] == "pending" and entry("g4")["published"] is True
+          and queued(ws) == [f"{name}.txt"], "g) the file found waiting keeps its name: nothing is written twice")
+    record[owner_notice.entry_id("g4", "")]["published"] = False
+    ledger.write_text(json.dumps(record))
     mod._post_proactive()
+    check(owner_notice.notify(ws, "g4", FYI)[0] == "sent" and len(gw.posts) == 4,
+          "g) claimed and delivered before the ledger said published: sent, under the same name, once")
     for item in outbox._items_dir(root).glob("*.json"):
         d = json.loads(item.read_text())
-        if d.get("item_id", "").startswith(record["g4"]["name"]):
-            item.write_text(json.dumps({**d, "destination": DM_B}))
-    check(owner_notice.notify(ws, "g4", FYI)[0] == "held", "g) a receipt for a room it was not queued for is held")
-    ledger.write_text("{not json")
-    check(owner_notice._read_ledger(ws) == {}, "g) an unreadable ledger reads as empty")
+        if d.get("item_id", "").startswith(name):
+            item.unlink()
+    record = json.loads(ledger.read_text())
+    record[owner_notice.entry_id("g4", "")].update(published=False, state="queued", text=FYI)
+    ledger.write_text(json.dumps(record))
+    check(owner_notice.notify(ws, "g4", FYI)[0] == "held" and queued(ws) == [],
+          "g) unpublished on the ledger but with an archived copy and no receipt: held, never written again")
+
+    print("g) delivered, then the caller dies before it records the key")
+    owner_notice.notify(ws, "g5", FYI, "e1")
+    mod._post_proactive()
+    first = owner_notice.notify(ws, "g5", FYI, "e1")
+    later = [owner_notice.notify(ws, "g5", FYI, "e1") for _ in range(2)]
+    mod._post_proactive()
+    check(first[0] == "sent" and [x[0] for x in later] == ["sent", "sent"] and queued(ws) == [] and len(gw.posts) == 5,
+          f"g) every later run for that episode answers sent and queues nothing: {later[0][1]}")
+    rc, out = run(owner_notice.main, ["--key", "g5", "--episode", "e1", "--ack", "--workspace", str(ws)])
+    check(rc == 0 and out.startswith("acked g5") and entry("g5", "e1")["state"] == "acked"
+          and owner_notice.notify(ws, "g5", FYI, "e1") == ("sent", "already sent and acknowledged") and queued(ws) == [],
+          f"g) acknowledged, the same episode still answers sent and queues nothing ({out})")
+    rc, out = run(owner_notice.main, ["--key", "g5", "--episode", "e9", "--ack", "--workspace", str(ws)])
+    check(rc == 3, f"g) an episode that was never delivered cannot be acknowledged ({out})")
+    check(owner_notice.notify(ws, "g5", FYI, "e2")[0] == "pending" and len(queued(ws)) == 1,
+          "g) a new episode key queues once")
+    mod._post_proactive()
+    check(len(gw.posts) == 6 and owner_notice.notify(ws, "g5", FYI, "e2")[0] == "sent", "g) and is delivered once")
+
+    print("g) more unresolved notices than the bound, and acknowledged ones past it")
+    gw = Gateway(); ws, mod = connection(gw, AGENT_A)
+    ledger = ws / "state" / "owner-notices.json"
+    root = ws / "results" / proactive_routing.PROACTIVE_OUTBOX_DIRNAME
+    n = owner_notice.ACKED_KEPT + 8
+    for i in range(n):
+        owner_notice.notify(ws, f"p{i}", FYI)
+    names = {k: e["name"] for k, e in json.loads(ledger.read_text()).items()}
+    for i in range(0, n, 2):
+        stem = names[owner_notice.entry_id(f"p{i}", "")]
+        (ws / "results" / f"{stem}.txt").unlink()
+        outbox.park_item(root, f"{stem}~0000000000000000", "outcome-unknown")
+    states = [owner_notice.notify(ws, f"p{i}", FYI)[0] for i in range(n)]
+    check(len(names) == n and {k: e["name"] for k, e in json.loads(ledger.read_text()).items()} == names
+          and states == ["held", "pending"] * (n // 2) and len(queued(ws)) == n // 2,
+          f"g) {n} pending and unknown notices all keep their entries and names: {len(json.loads(ledger.read_text()))}")
+    gw2 = Gateway(); ws2, mod2 = connection(gw2, AGENT_A)
+    for i in range(n):
+        owner_notice.notify(ws2, f"q{i}", f"notice {i}")
+        mod2._post_proactive()
+        owner_notice.notify(ws2, f"q{i}", "")
+        owner_notice.acknowledge(ws2, f"q{i}")
+    owner_notice.notify(ws2, "still-open", FYI)
+    kept = json.loads((ws2 / "state" / "owner-notices.json").read_text())
+    check(len(gw2.posts) == n and sum(e["state"] == "acked" for e in kept.values()) == owner_notice.ACKED_KEPT
+          and owner_notice.entry_id("still-open", "") in kept,
+          f"g) only acknowledged entries age out, the newest {owner_notice.ACKED_KEPT} kept: {len(kept)}")
+
+    print("g) a ledger that cannot be read, and two runs at once")
+    for label, text in (("corrupt", "{not json"), ("of the wrong shape", '["a"]'),
+                        ("with a damaged entry", json.dumps({owner_notice.entry_id("x", ""): {"name": ""}}))):
+        gw = Gateway(); ws, mod = connection(gw, AGENT_A)
+        (ws / "state" / "owner-notices.json").write_text(text)
+        rc, out = run(owner_notice.main, ["--key", "c1", "--message", FYI, "--workspace", str(ws)])
+        ack = owner_notice.acknowledge(ws, "c1")
+        check(rc == 3 and out.startswith("held c1") and queued(ws) == [] and not ack[0]
+              and (ws / "state" / "owner-notices.json").read_text() == text,
+              f"g) a ledger {label} queues nothing, says so and is left as found")
+    gw = Gateway(); ws, mod = connection(gw, AGENT_A)
+    gate, answers = threading.Barrier(8), []
+
+    def one_run():
+        gate.wait()
+        answers.append(owner_notice.notify(ws, "same", FYI)[0])
+    runs = [threading.Thread(target=one_run) for _ in range(8)]
+    for r in runs:
+        r.start()
+    for r in runs:
+        r.join()
+    mod._post_proactive()
+    check(sorted(answers) == ["pending"] * 8 and gw.rooms() == [DM_A] and len(json.loads(
+        (ws / "state" / "owner-notices.json").read_text())) == 1,
+          f"g) eight runs at once for one key queue one notice under one name: {gw.rooms()}")
+
     name = proactive_routing.owner_notice_filename("a1", AGENT_A, OWNER_A, DM_A)
     check(proactive_routing.is_owner_notice(name) and not proactive_routing.is_owner_notice("proactive-1.txt")
           and proactive_routing.owner_notice_binding(name) == proactive_routing.owner_notice_bind(AGENT_A, OWNER_A, DM_A)
@@ -412,16 +553,16 @@ def main() -> int:
           and proactive_routing.proactive_destination(name) == "ag2space",
           "g) the name grammar reads what it writes, and names its one bridge")
     check(mod._owner_dm_is_private(DM_A, AGENT_A) is None, "g) an owner that is the agent itself verifies nothing")
-    os.environ["SPARROW_HA_OWNER"] = OWNER_B
-    explicit = mod._owner_read_now(1)
-    del os.environ["SPARROW_HA_OWNER"]
-    check(explicit == OWNER_B, "g) an explicitly configured owner is the owner read at the send")
     try:
         proactive_routing.owner_notice_filename("../x", AGENT_A, OWNER_A, DM_A)
         check(False, "g) a token that is not a name part must raise")
     except ValueError:
         check(True, "g) a token that is not a name part raises")
     return finish()
+
+
+def ws_of(result_file: Path) -> Path:
+    return result_file.parent.parent
 
 
 def finish() -> int:

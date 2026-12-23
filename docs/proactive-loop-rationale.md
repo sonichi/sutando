@@ -753,16 +753,37 @@ name bound to the connection's agent, its owner and the owner DM the routing
 record marks checked, and destined to the one bridge that can check them. With
 no checked owner DM nothing is queued.
 
-Every owner-private send passes one guard right before it leaves: the owner and
-the room's members are read again, and the send goes only when one complete,
-well-formed read lists exactly the agent and its owner. Anyone else, a missing
-member, a malformed row, a partial answer or a failed read holds it. The agent
-and owner a message was queued for are stored with its outbox item; if either
-differs at the send (another connection, or a relink to another owner) it is
-held, never sent to the new owner.
+Every owner-private send passes one guard right before it leaves: the owner is
+read from the registry and the room's members are read again, and the send goes
+only when one complete, well-formed read lists exactly the agent and its owner.
+Anyone else, a missing member, a malformed row or a failed read holds it. A
+configured owner is not an answer at the send. The agent and owner a message was
+first queued for are stored with its outbox item and kept through a room
+upgrade and recovery; if either differs at the send (another connection, or a
+relink to another owner) it is held, never sent to the new owner. A card, its
+edits and its notices carry the same record, written before the card's first
+send and checked at each send; a card with no record is held.
 
-The key is surfaced only when a later run finds the outbox receipt naming the
-room the notice was queued for. A send with no known outcome, and a notice that
-left the queue with no receipt, stay held and are never queued again; only a
-receipt that says nothing was delivered lets the next run queue it anew. A run
-that died before its file was written resumes under the same name.
+The notice ledger keeps one entry, and one name, per key and episode. The key
+is surfaced only when a later run finds the outbox receipt naming the room the
+notice was queued for, and the entry then answers `sent` on every run until the
+caller, having committed its own marker, acknowledges it with `--ack`. A new
+notice for the same key is a new `--episode`, which `idle-surface-hash.py
+--episode` names. An entry that is not acknowledged is never dropped. A send
+with no known outcome, and a notice that left the queue with no receipt, stay
+held and are never queued again; only a receipt that says nothing was delivered
+lets the next run queue it anew. A run that died before its file was written
+resumes under the same name. A ledger that cannot be read queues nothing.
+
+A held item is reported by the `stale-proactive-backlog` health check with its
+reason. To recover one by hand:
+
+1. Read the reason there (or in the bridge log) and look in the owner DM to see
+   whether the message arrived.
+2. If the cause can be put right (someone else in the owner DM, a registry row
+   or member list that could not be read), put it right: the next pass sends
+   the held item by itself. An item the outbox set aside is sent again only
+   with the `outbox_cli.py requeue` command the bridge log printed for it.
+3. If it arrived, or must not be sent (the connection now has another owner),
+   remove its file from `results/` and, for a notice, its entry from
+   `state/owner-notices.json`; a held card is cleared by resolving the card.

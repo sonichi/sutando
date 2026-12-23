@@ -92,11 +92,11 @@ caps this file and refuses date stamps in it).
    The held set is edited only through
    `python3 skills/proactive-loop/scripts/idle-held.py --state "$WORKSPACE/state/idle-streak.json" --remove <id> --reason "<why>" --add <id>:<gate> --note <owner/repo#n>`
    (no whole-list interface; a removal needs a reason); audit notes with `--audit-notes "$PWD"` and
-   retire merged items. Pipe `idle-held.py … | idle-surface-hash.py --state …` for `post|quiet <hash>`.
-   On `post`: `python3 src/owner_notice.py --key <hash> --message "<FYI>"` queues ONE FYI for the
-   owner's DM, never a room. Only on `sent` (rerun next pass) repeat the pipe with `--write` on
-   `idle-held.py` AND `--commit` on `idle-surface-hash.py`: both, or edits are lost. No held
-   list from recall. A room post first asks `src/owner_channel.py --channel <room>`.
+   retire merged items. Pipe `idle-held.py … | idle-surface-hash.py --state … --episode` for `post|quiet <hash> <ep>`.
+   On `post`: `python3 src/owner_notice.py --key <hash> --episode <ep> --message "<FYI>"` queues ONE
+   FYI for the owner's DM, never a room. Only on `sent` (rerun next pass) repeat the pipe with
+   `--write` AND `--commit` (both, or edits are lost), then rerun it with `--ack`. No held list
+   from recall. A room post first asks `src/owner_channel.py --channel <room>`.
    `quiet` + owner active in the last ~30 min → still drop a one-line activity signal.
 6.7. **Failure closure.** Every reported failure ends with the mechanism that prevents its recurrence,
    linked, or the sentence "no mechanism exists, because X". A filed lesson is not a third option.

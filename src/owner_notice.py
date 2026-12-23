@@ -3,15 +3,20 @@
 
 Speech in a room names that room and asks `owner_channel.py --channel <id>`. A notice for
 the owner names no room and is never placed from recent activity. It is queued `[dm-only]`
-under a name bound to this connection's agent and verified owner DM and destined to the one
-bridge that can check them; that bridge sends it only after reading, right before the send,
-that the room holds exactly that agent and its owner. It counts as sent only on an outbox
-receipt for the room it was bound to. A send whose outcome is unknown is held, never queued
-again; only a receipt that says nothing was delivered lets the next run queue it anew.
+under a name bound to this connection's agent, its owner and its verified owner DM, and
+destined to the one bridge that can check them; that bridge sends it only after reading,
+right before the send, that the room holds exactly that agent and its owner.
 
-CLI: `owner_notice.py --key <dedup key> --message <text> [--workspace <ws>]` prints
-`sent|pending|held <key> <reason>`; exit 0 only on `sent`. Run it again with the same key
-on a later pass; record the key as surfaced only after `sent`.
+One ledger entry per key and episode keeps the notice's one identity from the first run to
+the caller's acknowledgement. It counts as sent only on an outbox receipt for the room it
+was bound to, and stays `sent` until `--ack`. An entry that is not acknowledged is never
+dropped, and nothing is ever queued for a key and episode the ledger already holds: a
+missing receipt is not read as unsent. A ledger that cannot be read queues nothing.
+
+CLI: `owner_notice.py --key <dedup key> --episode <id> --message <text> [--workspace <ws>]`
+prints `sent|pending|held <key> <reason>`; exit 0 only on `sent`. Run it again with the
+same key and episode on a later pass. After `sent`, record the key as surfaced, then run it
+with `--ack`. A new notice for the same key is a new `--episode`.
 """
 from __future__ import annotations
 
@@ -22,6 +27,7 @@ import time
 from pathlib import Path
 from typing import Optional
 
+from file_lock import locked_file
 from outbox import dispatch_unsettled, list_items
 from owner_room_access import owner_dm, owner_routing
 from proactive_routing import PROACTIVE_OUTBOX_DIRNAME, owner_notice_filename
@@ -30,11 +36,16 @@ from result_publish import publish_text
 from workspace_default import resolve_workspace, status_path, write_status
 
 LEDGER = "owner-notices.json"
-LEDGER_KEPT = 32
+ACKED_KEPT = 32
 SENT, PENDING, HELD = "sent", "pending", "held"
+QUEUED, DELIVERED, ACKED = "queued", "delivered", "acked"
 # Park reasons that state the message never left; any other reason leaves the send in doubt.
 NOT_DELIVERED_REASONS = ("permanent-refusal",)
 NOT_DELIVERED_PREFIXES = ("withdrawn:",)
+
+
+class LedgerUnreadable(Exception):
+    """The ledger exists but is not the record this module writes."""
 
 
 def verified_connection(workspace: Path) -> "tuple[str, str, str]":
@@ -50,16 +61,31 @@ def _results(workspace: Path) -> Path:
     return Path(workspace) / "results"
 
 
-def _read_ledger(workspace: Path) -> dict:
+def entry_id(key: str, episode: str) -> str:
+    return json.dumps([key, episode])
+
+
+def read_ledger(workspace: Path) -> dict:
+    """Every entry by entry_id; {} only when no ledger was ever written. LedgerUnreadable for
+    anything else that is not a whole, well-formed ledger: its entries cannot be presumed absent."""
     try:
         d = json.loads(status_path(LEDGER, Path(workspace)).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except FileNotFoundError:
         return {}
-    return {k: v for k, v in d.items() if isinstance(v, dict)} if isinstance(d, dict) else {}
+    except (OSError, ValueError) as exc:
+        raise LedgerUnreadable(str(exc)) from exc
+    if not isinstance(d, dict) or not all(
+            isinstance(e, dict) and isinstance(e.get("name"), str) and e["name"]
+            and e.get("state") in (QUEUED, DELIVERED, ACKED) for e in d.values()):
+        raise LedgerUnreadable("not a ledger of named entries")
+    return d
 
 
 def _write_ledger(workspace: Path, ledger: dict) -> None:
-    write_status(LEDGER, dict(list(ledger.items())[-LEDGER_KEPT:]), Path(workspace))
+    """Every unacknowledged entry, and only the newest ACKED_KEPT acknowledged ones."""
+    acked = [k for k, e in ledger.items() if e.get("state") == ACKED]
+    dropped = set(acked[:-ACKED_KEPT]) if len(acked) > ACKED_KEPT else set()
+    write_status(LEDGER, {k: e for k, e in ledger.items() if k not in dropped}, Path(workspace))
 
 
 def _receipt(workspace: Path, stem: str) -> Optional[dict]:
@@ -80,7 +106,7 @@ def _never_left(receipt: dict) -> bool:
         reason in NOT_DELIVERED_REASONS or reason.startswith(NOT_DELIVERED_PREFIXES))
 
 
-def _publish(workspace: Path, key: str, entry: dict, ledger: dict) -> None:
+def _publish(workspace: Path, entry: dict, ledger: dict) -> None:
     """Write the entry's file under its own name; the ledger says so only once it is written."""
     path = _results(workspace) / f"{entry['name']}.txt"
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -89,33 +115,39 @@ def _publish(workspace: Path, key: str, entry: dict, ledger: dict) -> None:
     _write_ledger(workspace, ledger)
 
 
-def _queue(workspace: Path, key: str, message: str, ledger: dict) -> "tuple[str, str]":
+def _queue(workspace: Path, eid: str, key: str, message: str, ledger: dict) -> "tuple[str, str]":
     agent, owner, room = verified_connection(workspace)
     if not room:
         return HELD, "this connection has no verified owner and owner DM yet; nothing was queued"
-    token = f"{hashlib.sha256(key.encode('utf-8')).hexdigest()[:16]}-{time.time_ns()}"
+    token = f"{hashlib.sha256(eid.encode('utf-8')).hexdigest()[:16]}-{time.time_ns()}"
     entry = {"name": owner_notice_filename(token, agent, owner, room)[:-len(".txt")], "room": room,
-             "text": neutralize_markers(message).strip(), "published": False}
-    ledger.pop(key, None)
-    ledger[key] = entry
+             "text": neutralize_markers(message).strip(), "published": False, "state": QUEUED,
+             "key": key, "since": int(time.time())}
+    ledger[eid] = entry
     # Recorded first, with its text: a run that dies before the file is written resumes this name.
     _write_ledger(workspace, ledger)
-    _publish(workspace, key, entry, ledger)
+    _publish(workspace, entry, ledger)
     return PENDING, "queued for the owner DM"
 
 
-def notify(workspace: Path, key: str, message: str) -> "tuple[str, str]":
-    """(SENT | PENDING | HELD, why). Queues the notice once per key, bound to the connection
-    and owner DM verified now. SENT only on a receipt for that room; then the key is forgotten,
-    so a later episode sends anew. An outcome that is not known is HELD and never queued again."""
-    workspace = Path(workspace)
-    ledger = _read_ledger(workspace)
-    entry = ledger.get(key)
+def _hold(workspace: Path, entry: dict, ledger: dict, why: str) -> "tuple[str, str]":
+    """HELD, with the reason kept on the entry for whoever reads the ledger."""
+    if entry.get("held") != why:
+        entry["held"] = why
+        _write_ledger(workspace, ledger)
+    return HELD, why
+
+
+def _settle(workspace: Path, eid: str, key: str, message: str, ledger: dict) -> "tuple[str, str]":
+    entry = ledger.get(eid)
     if entry is None:
         if not message.strip():
             return HELD, "no message to queue"
-        return _queue(workspace, key, message, ledger)
-    stem = str(entry.get("name") or "")
+        return _queue(workspace, eid, key, message, ledger)
+    if entry["state"] in (DELIVERED, ACKED):
+        return SENT, ("already sent and acknowledged" if entry["state"] == ACKED
+                      else "delivered to the owner DM; acknowledge it with --ack once it is recorded")
+    stem = entry["name"]
     receipt = _receipt(workspace, stem)
     if receipt is None:
         if any(_results(workspace).glob(f"{stem}.*")):
@@ -123,22 +155,70 @@ def notify(workspace: Path, key: str, message: str) -> "tuple[str, str]":
                 entry["published"] = True
                 _write_ledger(workspace, ledger)
             return PENDING, "queued for the owner DM, not delivered yet"
-        if entry.get("published") is not True:
-            _publish(workspace, key, entry, ledger)
+        if entry.get("published") is not True and not any(_results(workspace).rglob(f"*{stem}*")):
+            _publish(workspace, entry, ledger)
             return PENDING, "queued for the owner DM (resumed under the same name)"
-        return HELD, "it left the queue without a delivery receipt; held, not queued again and not counted as sent"
+        return _hold(workspace, entry, ledger,
+                     "it left the queue without a delivery receipt; held, not queued again and not counted as sent")
     if receipt.get("status") == "PARKED":
         if _never_left(receipt):
-            ledger.pop(key, None)
+            del ledger[eid]
             _write_ledger(workspace, ledger)
             return HELD, f"not delivered ({receipt.get('reason')}); the next run queues it again"
-        return HELD, (f"its send has no known outcome ({receipt.get('reason') or 'no reason'}); held, not queued "
-                      "again. Check the owner DM, then requeue or retire its outbox item")
+        return _hold(workspace, entry, ledger,
+                     f"its send has no known outcome ({receipt.get('reason') or 'no reason'}); held, not queued again")
     if receipt.get("destination") != entry.get("room"):
-        return HELD, "its receipt does not name the owner DM it was queued for; not counted as sent"
-    ledger.pop(key, None)
+        return _hold(workspace, entry, ledger,
+                     "its receipt does not name the owner DM it was queued for; not counted as sent")
+    entry.update(state=DELIVERED)
+    entry.pop("text", None)
+    entry.pop("held", None)
     _write_ledger(workspace, ledger)
-    return SENT, "delivered to the owner DM"
+    return SENT, "delivered to the owner DM; acknowledge it with --ack once it is recorded"
+
+
+def _locked(workspace: Path):
+    return locked_file(status_path(f"{LEDGER}.lock", Path(workspace)))
+
+
+def notify(workspace: Path, key: str, message: str, episode: str = "") -> "tuple[str, str]":
+    """(SENT | PENDING | HELD, why) for one key and episode, under the ledger's lock. The notice
+    is queued at most once, bound to the connection, owner and owner DM verified then, and keeps
+    that one name whatever a later run finds. SENT on a receipt for that room, and on every run
+    after it; an outcome that is not known is HELD."""
+    workspace = Path(workspace)
+    with _locked(workspace):
+        try:
+            ledger = read_ledger(workspace)
+        except LedgerUnreadable as exc:
+            return HELD, (f"the notice ledger cannot be read ({exc}); nothing was queued. Check the owner DM, "
+                          f"then repair or move aside state/{LEDGER}")
+        return _settle(workspace, entry_id(key, episode), key, message, ledger)
+
+
+def acknowledge(workspace: Path, key: str, episode: str = "") -> "tuple[bool, str]":
+    """The caller has recorded this delivered notice: its entry may now age out. False, and
+    nothing changed, unless the entry is delivered or already acknowledged."""
+    workspace = Path(workspace)
+    with _locked(workspace):
+        try:
+            ledger = read_ledger(workspace)
+        except LedgerUnreadable as exc:
+            return False, f"the notice ledger cannot be read ({exc})"
+        entry = ledger.get(entry_id(key, episode))
+        if entry is None or entry["state"] not in (DELIVERED, ACKED):
+            return False, "there is no delivered notice for this key and episode to acknowledge"
+        if entry["state"] == DELIVERED:
+            # Moved to the end: the bound drops the acknowledgements made longest ago.
+            ledger[entry_id(key, episode)] = {**ledger.pop(entry_id(key, episode)), "state": ACKED}
+            _write_ledger(workspace, ledger)
+        return True, "acknowledged"
+
+
+def held_entries(workspace: Path) -> "list[tuple[str, str, int]]":
+    """(key, reason, since) of every held notice, for a health surface; raises LedgerUnreadable."""
+    return [(str(e.get("key") or ""), str(e["held"]), int(e.get("since") or 0))
+            for e in read_ledger(Path(workspace)).values() if e.get("state") == QUEUED and e.get("held")]
 
 
 def main(argv=None) -> int:
@@ -146,10 +226,16 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--workspace", default="", help="default: the resolved workspace")
     ap.add_argument("--key", required=True, help="what this notice is deduplicated by")
+    ap.add_argument("--episode", default="", help="which notice for this key; a new one is a new episode")
     ap.add_argument("--message", default="", help="the notice text; needed the first time a key is seen")
+    ap.add_argument("--ack", action="store_true", help="the caller has recorded this sent notice")
     a = ap.parse_args(argv)
     workspace = Path(a.workspace) if a.workspace else resolve_workspace()
-    state, why = notify(workspace, a.key, a.message)
+    if a.ack:
+        ok, why = acknowledge(workspace, a.key, a.episode)
+        print(f"{'acked' if ok else 'held'} {a.key} {why}")
+        return 0 if ok else 3
+    state, why = notify(workspace, a.key, a.message, a.episode)
     print(f"{state} {a.key} {why}")
     if state == HELD:
         print(f"owner_notice: {a.key} held: {why}", file=sys.stderr)

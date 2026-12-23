@@ -431,11 +431,73 @@ class OwnerDmCheckedAtSend(unittest.TestCase):
         self.assertEqual(B._project_hitl(log=lambda *a: None), 1)
         self.assertEqual([p["extra_content"][hs.WIRE_FIELD]["id"] for _, _, p in self.calls], [req.id])
 
-    def test_one_members_read_per_pass_whatever_the_cards(self):
+    def test_the_members_are_read_for_each_send(self):
         for guard in ("g1", "g2", "g3"):
             self._requirement(guard=guard)
         self.assertEqual(B._project_hitl(log=lambda *a: None), 3)
-        self.assertEqual(self.reads, ["!room:example.invalid"])
+        self.assertEqual(self.reads, ["!room:example.invalid"] * 3)
+
+    def test_a_member_who_joins_between_two_cards_of_one_pass_gets_the_second_of_neither(self):
+        first, second = self._requirement(guard="g1"), self._requirement(guard="g2")
+        inner = B._req
+
+        def join_after_the_first_post(method, path, payload=None, timeout=None):
+            answer = inner(method, path, payload, timeout)
+            if (payload or {}).get("op") == "message":
+                self.roster = [B._reenroll_identity(), B._hitl_owner(), "@intruder:example.invalid"]
+            return answer
+        B._req = join_after_the_first_post
+        self.assertEqual(B._project_hitl(log=lambda *a: None), 1)
+        self.assertEqual(len(self.calls), 1, "the second card is checked again and held")
+        held = {first.id, second.id} - {self.calls[0][2]["extra_content"][hs.WIRE_FIELD]["id"]}
+        self.assertTrue(all(self.manager.needs_projection(i) for i in held), "held: nothing recorded")
+
+    def test_a_card_for_the_old_owner_dm_is_held_after_a_relink(self):
+        req = self._requirement()
+        self.roster = "unreadable"
+        self.assertEqual(B._project_hitl(log=lambda *a: None), 0)
+        stored = B._read_private_json(B._hitl_bindings_file())[req.id]
+        self.assertEqual((stored["room"], stored["private"], stored["agent"]),
+                         ("!room:example.invalid", True, "@lane-agent:example.invalid"))
+        # Relinked: another owner in the registry row, in the same room and in a new owner DM.
+        new_owner, inner = "@new-owner:example.invalid", B._req
+
+        def relinked(method, path, payload=None, timeout=None):
+            if method == "GET" and path == "/v1/agents":
+                return {"agents": [{"id": B._reenroll_identity(), "owner": new_owner, "owner_dm_room": "!new:example.invalid"}]}
+            return inner(method, path, payload, timeout)
+        B._req = relinked
+        for dm in ("!room:example.invalid", "!new:example.invalid"):
+            B._ROUTING.update(owner_dm=dm)
+            self.roster = [B._reenroll_identity(), new_owner]
+            B._hitl_backoff_reset()
+            self.assertEqual(B._project_hitl(log=lambda *a: None), 0)
+        self.assertEqual(self.calls, [], "neither the old DM nor the new owner's gets the card")
+        self.assertEqual(B._read_private_json(B._hitl_bindings_file())[req.id], stored, "its record is not rewritten")
+        holds = B._read_private_json(B._private_holds_file())
+        self.assertIn(f"hitl:{req.id}", holds, "the hold is recorded with a reason for the health surface")
+
+    def test_a_card_posted_before_records_existed_is_held(self):
+        req = self._requirement()
+        self.assertEqual(B._project_hitl(log=lambda *a: None), 1)
+        B._hitl_bindings_file().unlink()
+        self.assertEqual(B._hitl_send_hold({"room_id": "!room:example.invalid",
+                                            "extra_content": {hs.WIRE_FIELD: {"id": req.id}}}),
+                         "a card post to !room:example.invalid has no stored owner and room record; held, not posted")
+        B._bind_hitl_cards(self.manager, "default", "!room:example.invalid")
+        self.assertEqual(B._read_private_json(B._hitl_bindings_file()) or {}, {}, "an already posted card gets no late record")
+
+    def test_a_room_card_is_not_owner_private_but_its_owner_dm_fallback_is(self):
+        B._bind_hitl_cards(self.manager, "default", "!room:example.invalid")
+        req = self.manager.create(hs.HumanRequirement(
+            kind="choice", runtime="claude", message="in a room", guard="g9", room="!shared:example.invalid",
+            actions=[hs.Action(id="ok", kind="answer", label="OK")]))
+        B._bind_hitl_cards(self.manager, "default", "!room:example.invalid")
+        wire = {"extra_content": {hs.NOTICE_FIELD: {"ids": [req.id]}}}
+        self.assertIsNone(B._hitl_send_hold({"room_id": "!shared:example.invalid", **wire}))
+        self.assertEqual(self.reads, [], "its own room is room speech: no owner DM read")
+        self.roster = [B._reenroll_identity(), "@someone-else:example.invalid"]
+        self.assertIsNotNone(B._hitl_send_hold({"room_id": "!room:example.invalid", **wire}))
 
 
 if __name__ == "__main__":

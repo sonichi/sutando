@@ -2221,22 +2221,111 @@ def _project_claude_local(mods, room: str, log=print):
                 store.save(req, store.projection(req.id))
     if not projector.pending_ids(manager):
         return projector.ProjectionPass([], [], [])
+    _bind_hitl_cards(manager, "claude-local", room)
     return projector.project_pass(manager, _hitl_sender(), room, describe=_http_error_body)
 
 
-def _hitl_sender():
-    """One projection pass's sender. A card, edit or notice for the owner DM is held while
-    _owner_dm_send_hold says so: it gets no answer, so the projector records nothing, charges
-    nothing and retries it. The members are read once per pass, right before its first send there."""
-    holds: dict = {}
+def _private_holds_file() -> Path:
+    return _STATE / f"owner-private-holds{_INST_SUFFIX}.json"
 
+
+_PRIVATE_HOLDS_KEPT = 200
+
+
+def _note_private_hold(what: str, reason: str) -> None:
+    """Record that `what` is held and why, with when it first was, for the health surface."""
+    holds = _read_private_json(_private_holds_file()) or {}
+    prior = holds.get(what) if isinstance(holds.get(what), dict) else {}
+    if prior.get("reason") == reason:
+        return
+    holds.pop(what, None)
+    holds[what] = {"reason": reason, "since": prior.get("since") or int(time.time())}
+    try:
+        _atomic_private_json(_private_holds_file(), dict(list(holds.items())[-_PRIVATE_HOLDS_KEPT:]))
+    except OSError as e:
+        _log_backoff(("private-holds", type(e).__name__), f"held-item record not written ({diagnostics.describe(e)})")
+
+
+def _clear_private_hold(what: str) -> None:
+    holds = _read_private_json(_private_holds_file()) or {}
+    if holds.pop(what, None) is None:
+        return
+    try:
+        _atomic_private_json(_private_holds_file(), holds)
+    except OSError as e:
+        _log_backoff(("private-holds", type(e).__name__), f"held-item record not written ({diagnostics.describe(e)})")
+
+
+def _hitl_bindings_file() -> Path:
+    return _STATE / f"hitl-owner-bindings{_INST_SUFFIX}.json"
+
+
+def _bind_hitl_cards(manager, drive: str, owner_dm: str) -> None:
+    """Record, once per card and before its first send, the room it goes to, whether that is the
+    owner DM, and the agent and owner it is for. A card already posted with no record gets none:
+    what it was is not known. Records of cards the store no longer holds are dropped."""
+    stored = _read_private_json(_hitl_bindings_file()) or {}
+    agent, owner = _reenroll_identity(), _hitl_owner()
+    live, changed = set(), False
+    for req in manager.store.all():
+        live.add(req.id)
+        if req.id in stored or manager.projection_target(req.id) or not (agent and owner):
+            continue
+        room = req.room or owner_dm
+        stored[req.id] = {"drive": drive, "room": room, "private": room == owner_dm, "agent": agent, "owner": owner}
+        changed = True
+    for req_id in [i for i, b in stored.items()
+                   if not isinstance(b, dict) or (b.get("drive") == drive and i not in live)]:
+        del stored[req_id]
+        changed = True
+    if changed:
+        _atomic_private_json(_hitl_bindings_file(), stored)
+
+
+def _hitl_payload_ids(payload: dict) -> list:
+    """The cards one room post is for: a card's or an edit's own id, a notice's every id."""
+    extra = payload.get("extra_content") if isinstance(payload.get("extra_content"), dict) else {}
+    card, notice = extra.get(_HITL_WIRE_FIELD), extra.get(_HITL_NOTICE_FIELD)
+    ids = [card.get("id")] if isinstance(card, dict) else []
+    ids += list(notice.get("ids") or []) if isinstance(notice, dict) else []
+    return [i for i in ids if isinstance(i, str) and i]
+
+
+_HITL_WIRE_FIELD = "space.ag2.hitl"
+_HITL_NOTICE_FIELD = "space.ag2.hitl_notice"
+
+
+def _hitl_send_hold(payload: dict) -> "str | None":
+    """Why this card, edit or notice must wait, or None. Asked for each send: every card it is
+    for must have its stored record; one for the owner DM, or one now going anywhere but its own
+    room, passes the owner-private guard against the agent and owner stored for it."""
+    room, ids = payload.get("room_id"), _hitl_payload_ids(payload)
+    stored = _read_private_json(_hitl_bindings_file()) or {}
+    bound = [stored.get(i) for i in ids]
+    if not ids or not all(isinstance(b, dict) for b in bound):
+        return f"a card post to {room} has no stored owner and room record; held, not posted"
+    for b in bound:
+        if b.get("private") and room != b.get("room"):
+            return f"a card queued for the owner DM {b.get('room')} is not re-routed to {room}; held"
+        if b.get("private") or room != b.get("room"):
+            hold = _owner_dm_send_hold(room, {"agent": b.get("agent"), "owner": b.get("owner")})
+            if hold is not None:
+                return hold
+    return None
+
+
+def _hitl_sender():
+    """The projection sender. Each card, edit or notice asks _hitl_send_hold right before it is
+    posted; a held one gets no answer, so the projector records nothing, charges nothing and
+    retries it on a later pass."""
     def send(payload: dict):
-        room = payload.get("room_id")
-        if room not in holds:
-            holds[room] = _owner_dm_send_hold(room)
-        if holds[room] is not None:
-            _log_backoff(("hitl-owner-dm-held", holds[room]), f"hitl: {holds[room]}")
+        what = "hitl:" + ",".join(_hitl_payload_ids(payload) or ["unknown"])
+        hold = _hitl_send_hold(payload)
+        if hold is not None:
+            _note_private_hold(what, hold)
+            _log_backoff(("hitl-owner-dm-held", hold), f"hitl: {hold}")
             return {}
+        _clear_private_hold(what)
         return _req("POST", "/v1/room", payload, timeout=_ROOM_POST_TIMEOUT_S)
     return send
 
@@ -2307,6 +2396,7 @@ def _project_hitl(log=print) -> int:
             if drive == "claude-local":
                 got = _project_claude_local(mods, room, log)
             elif pending_ids(manager):
+                _bind_hitl_cards(manager, "default", room)
                 got = project_pass(manager, _hitl_sender(), room, describe=_http_error_body)
             else:
                 continue
@@ -9662,6 +9752,15 @@ def _payload_room(payload) -> "str | None":
         return None
 
 
+def _payload_binding(payload) -> "dict | None":
+    """The agent and owner an outbox payload was queued for; None when it stores none."""
+    try:
+        bound = json.loads(payload or "{}").get(_OWNER_PRIVATE_KEY)
+    except (ValueError, AttributeError):
+        return None
+    return bound if isinstance(bound, dict) else None
+
+
 def _proactive_item_id(stem: str, body: str, attachments=()) -> str:
     return proactive_item_id(stem, body, attachments, admit=is_path_sendable, max_bytes=MAX_MEDIA_BYTES)
 
@@ -9722,10 +9821,8 @@ _OWNER_PRIVATE_KEY = "owner_private"
 
 
 def _owner_read_now(timeout: float) -> str:
-    """This connection's owner, read from the registry for this call; "" when it cannot be read."""
-    explicit = os.environ.get("SPARROW_HA_OWNER") or ""
-    if explicit:
-        return explicit
+    """This connection's owner, read from the registry for this call; "" when it cannot be read.
+    A configured owner is never an answer here: only the registry knows a relink."""
     try:
         return _registry_owner(timeout)[0]
     except Exception:  # noqa: BLE001 - an owner that cannot be read is unknown
@@ -10127,6 +10224,7 @@ def _post_proactive() -> None:
         if (dest_room and dest_room == _ROUTING["owner_dm"]) or is_owner_notice(f.name):
             bound = _owner_private_binding(f.name, dest_room)
             if bound is None:
+                _note_private_hold(f.name, "it cannot be bound to this connection's agent, owner and owner DM")
                 _log_backoff(("owner-private-unbound", f.name),
                              f"proactive {f.name} held: it cannot be bound to this connection's agent, owner and "
                              "owner DM right now; nothing was queued or sent")
@@ -10153,6 +10251,10 @@ def _send_proactive(claim: Path, f: Path, envelope: dict, owner_dm: bool, notice
     outcome, then move the file as that outcome says. An uncertain send is parked, not resent."""
     core = _delivery_core("proactive")
     item_id = _proactive_item_id(f.stem, envelope["body"], envelope.get("attachments") or ())
+    first_bound = _payload_binding((read_item(core.backend.root, item_id) or {}).get("payload"))
+    if first_bound is not None:
+        # Whatever is resolved now, the item stays bound to the agent and owner it was first queued for.
+        envelope = {**envelope, _OWNER_PRIVATE_KEY: first_bound}
     payload = json.dumps(envelope, sort_keys=True).encode("utf-8")
     seen = _PROACTIVE_SEND.__dict__.setdefault("seen", {})
     seen.clear()
@@ -10195,6 +10297,7 @@ def _send_proactive(claim: Path, f: Path, envelope: dict, owner_dm: bool, notice
     item = read_item(core.backend.root, item_id) or {}
     status, room = item.get("status"), stored_room or envelope["room_id"]
     if status == "DELIVERED":
+        _clear_private_hold(f.name)
         dest_dir = _archive_dir()
         dest_dir.mkdir(parents=True, exist_ok=True)
         try:
@@ -10269,6 +10372,7 @@ def _send_proactive(claim: Path, f: Path, envelope: dict, owner_dm: bool, notice
     if result.status is DrainStatus.ATTEMPTED:
         _log(f"proactive send for {f.name} was not delivered ({result.detail}) — will retry")
     elif result.status is DrainStatus.DEFERRED:
+        _note_private_hold(f.name, result.detail)
         _log_backoff(("proactive-deferred", f.name), f"proactive {f.name} deferred ({result.detail}) — not sent yet")
     if "auth" in seen:
         raise seen["auth"]

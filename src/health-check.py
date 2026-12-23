@@ -9555,7 +9555,8 @@ def check_stale_proactive_backlog(threshold_age_sec: int = 3600,
             continue
         bucket.append((path.name, int(age)))
     partial = f" ({unreadable} entr{'y' if unreadable == 1 else 'ies'} unreadable)" if unreadable else ""
-    if not stale and not abandoned:
+    reasons, held = _owner_private_holds(now, threshold_age_sec)
+    if not stale and not abandoned and not held:
         status = "warn" if unreadable else "ok"
         # Name the window, not an absolute absence: a body younger than the
         # threshold is skipped above and is still undelivered.
@@ -9567,8 +9568,9 @@ def check_stale_proactive_backlog(threshold_age_sec: int = 3600,
     if stale:
         stale.sort(key=lambda item: -item[1])
         oldest_name, oldest_age = stale[0]
+        why = f", held: {reasons[oldest_name]}" if oldest_name in reasons else ""
         parts.append(f"{len(stale)} proactive body(ies) nobody has delivered; "
-                     f"oldest {oldest_name} ({_age_hm(oldest_age)}); "
+                     f"oldest {oldest_name} ({_age_hm(oldest_age)}{why}); "
                      f"deliver or remove them — nothing clears these on its own")
     if abandoned:
         abandoned.sort(key=lambda item: -item[1])
@@ -9576,7 +9578,39 @@ def check_stale_proactive_backlog(threshold_age_sec: int = 3600,
         parts.append(f"{len(abandoned)} claimed body(ies) abandoned mid-send; "
                      f"oldest {oldest_name} ({_age_hm(oldest_age)}); "
                      f"restart a consumer to run its startup .sending sweep")
+    if held:
+        held.sort(key=lambda item: -item[1])
+        what, age, why = held[0]
+        parts.append(f"{len(held)} owner-private item(s) held unsent; oldest {what} ({_age_hm(age)}): {why}")
     return {"name": name, "status": "warn", "detail": "; ".join(parts) + partial}
+
+
+def _owner_private_holds(now: float, threshold_age_sec: int) -> tuple:
+    """({held proactive file: reason}, [(card or notice, age, reason)] held past the threshold),
+    from the gateway's hold record and the owner-notice ledger. A proactive file is reported by
+    its own age above, so only its reason is taken here."""
+    reasons, held = {}, []
+    state = WORKSPACE_DIR / "state"
+    for path in sorted(state.glob("owner-private-holds*.json")):
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        for what, entry in (record.items() if isinstance(record, dict) else ()):
+            if not isinstance(entry, dict):
+                continue
+            if str(what).startswith("proactive-"):
+                reasons[what] = str(entry.get("reason") or "")
+            elif now - float(entry.get("since") or now) >= threshold_age_sec:
+                held.append((str(what), int(now - float(entry["since"])), str(entry.get("reason") or "")))
+    import owner_notice  # noqa: PLC0415
+    try:
+        for key, why, since in owner_notice.held_entries(WORKSPACE_DIR):
+            if now - since >= threshold_age_sec:
+                held.append((f"owner notice {key}", int(now - since), why))
+    except owner_notice.LedgerUnreadable as exc:
+        held.append(("the owner-notice ledger", 0, f"it cannot be read ({exc}); no notice is queued until it is repaired"))
+    return reasons, held
 
 
 def _is_watcher_argv(argv: str, pid: "int | None" = None) -> "bool | None":
