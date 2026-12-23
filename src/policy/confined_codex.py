@@ -23,6 +23,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 
 REFUSED = 3
 EXEC_COMMAND = "codex exec --skip-git-repo-check --ephemeral"
@@ -32,6 +33,9 @@ FEATURES_OFF = ("apps", "plugins", "hooks", "memories", "browser_use", "browser_
                 "in_app_browser")
 WEB_SEARCH = "disabled"
 PROFILE = "sparrow_restricted"
+# What this runner names its temp folders, and how old one is when no run can still be using it.
+OURS = "confined-codex-"
+LEFTOVER_S = 24 * 3600
 # The only owner settings passed on: which model answers, and how it is reached.
 MODEL_KEYS = ("model", "model_provider", "model_providers", "model_reasoning_effort", "openai_base_url",
               "chatgpt_base_url", "forced_login_method", "forced_chatgpt_workspace_id")
@@ -83,17 +87,18 @@ def native_folders(script):
                   if name.startswith(os.path.basename(package) + "-") and os.path.isdir(os.path.join(root, name, "vendor")))
 
 
-def confined_permissions(codex, platform=None):
+def confined_permissions(codex, platform=None, only_file=False):
     """The config that confines a turn's reads to its own working directory: the platform's minimal
     runtime set, the project root, and the folders Codex needs to start itself. On macOS /tmp is
-    named, since the minimal set leaves it readable."""
+    named, since the minimal set leaves it readable. `only_file`: `codex` is the program itself, links
+    resolved, and no folder it merely lies in is named."""
     rules = {":minimal": "read", ":project_roots": {".": "read"}}
     if (platform or sys.platform) == "darwin":
         rules.update({folder: "deny" for folder in ("/tmp", os.path.realpath("/tmp"))})
     # Only an executable that is found: an unresolved name would resolve against the caller's own cwd.
     exe = shutil.which(codex) if codex else None
-    for folder in link_folders(exe) + native_folders(os.path.realpath(exe)) if exe else ():
-        rules[folder] = "read"
+    for path in ([exe] if only_file else link_folders(exe)) + native_folders(os.path.realpath(exe)) if exe else ():
+        rules[path] = "read"
     return {"default_permissions": PROFILE, "permissions": {PROFILE: {"filesystem": rules}}}
 
 
@@ -154,7 +159,7 @@ def turn_env(settings, home):
 def settings_args(codex):
     """The options every codex command of the turn gets, the fence check included."""
     args = [word for name in FEATURES_OFF for word in ("--disable", name)]
-    perms = confined_permissions(codex)
+    perms = confined_permissions(codex, only_file=True)
     env = {"inherit": "none", "set": {"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LANG": "C.UTF-8"}}
     for key, value in (("default_permissions", perms["default_permissions"]),
                        ("permissions", perms["permissions"]), ("web_search", WEB_SEARCH),
@@ -220,6 +225,20 @@ def sample_file(folder):
         return None
 
 
+def sweep(now=None):
+    """Remove this user's own OURS folders that a killed run left behind."""
+    for parent in {tempfile.gettempdir(), "/tmp"}:
+        try:
+            with os.scandir(parent) as entries:
+                old = [e.path for e in entries if e.name.startswith(OURS) and e.is_dir(follow_symlinks=False)
+                       and e.stat(follow_symlinks=False).st_uid == os.getuid()
+                       and (now or time.time()) - e.stat(follow_symlinks=False).st_mtime > LEFTOVER_S]
+        except OSError:
+            continue
+        for path in old:
+            shutil.rmtree(path, ignore_errors=True)
+
+
 def untouched(folder):
     """Whether a folder of the check still holds its one file, as written."""
     try:
@@ -237,7 +256,7 @@ def check_fence(codex, args, env, cwd, outside):
     made = []
     try:
         for parent in (cwd, tempfile.gettempdir(), "/tmp"):
-            made.append(os.path.realpath(tempfile.mkdtemp(prefix=".fence-", dir=parent)))
+            made.append(os.path.realpath(tempfile.mkdtemp(prefix=OURS, dir=parent)))
             with open(os.path.join(made[-1], CANARY), "x") as f:
                 f.write(CANARY)
         with socket.socket() as listener:
@@ -274,11 +293,12 @@ def run(prompt, out=None, model=None, cwd=None):
     codex = shutil.which(CODEX)
     if not codex:
         raise Refused("codex is not installed")
-    codex = os.path.abspath(codex)
+    codex = os.path.realpath(codex)
     for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sig, lambda signum, _frame: sys.exit(128 + signum))
     real = os.path.abspath(os.environ.get("CODEX_HOME") or os.path.join(os.path.expanduser("~"), ".codex"))
-    base = os.path.realpath(tempfile.mkdtemp(prefix="confined-codex-"))
+    sweep()
+    base = os.path.realpath(tempfile.mkdtemp(prefix=OURS))
     try:
         home, work = os.path.join(base, "home"), os.path.realpath(cwd) if cwd else os.path.join(base, "work")
         os.mkdir(home, 0o700)

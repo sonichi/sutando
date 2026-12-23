@@ -60,7 +60,7 @@ ROOT="$(cd "$HERE/../.." && pwd)"
 PY="$(resolve_python "$ROOT")"
 
 # mktemp's own answer first: `cd ""` stays where it is, and that folder would then be the one removed.
-FILES="$(mktemp -d -t review-pr-files.XXXXXX)" && [[ -d "$FILES" ]] || { echo "review-pr: no temp folder" >&2; exit 2; }
+FILES="$(mktemp -d -t confined-codex-pr.XXXXXX)" && [[ -d "$FILES" ]] || { echo "review-pr: no temp folder" >&2; exit 2; }
 trap 'rm -rf -- "$FILES"' EXIT
 # The one place that talks to GitHub: this checkout's repo and host, one head commit for diff and files.
 SUBJECT="$("$PY" -I "$HERE/review_pr_files.py" --checkout "$ROOT" --pr "$PR" --repo "$REPO" "$FILES")" || exit 2

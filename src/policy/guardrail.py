@@ -71,11 +71,22 @@ DISCORD_PROVENANCE = "a team-tier sender the owner has listed under this channel
 AG2SPACE_PROVENANCE = "a team-tier sender the s.space broker attests as a collaborator for this room"
 
 
-# EVERY non-owner codex run, spawned or written into an instruction, starts this way. The runner beside this
-# file confines the turn or refuses it; -I keeps this folder's modules off the runner's import path.
-CONFINED_CODEX_ARGV = (
-    sys.executable or "python3", "-I", str(Path(__file__).resolve().with_name("confined_codex.py")),
-)
+def confined_codex_argv(here=__file__, package=__package__, frozen=getattr(sys, "frozen", False)):
+    """How the runner beside this module is started, however this copy is installed. -I keeps this
+    folder's modules off the runner's import path."""
+    python, here = sys.executable or "python3", Path(here).resolve()
+    if frozen:
+        return (python, "confined-codex")       # the one-file binary: its entry script knows this word
+    archive = next((p for p in here.parents if p.is_file()), None)
+    if archive is None:
+        return (python, "-I", str(here.with_name("confined_codex.py")))
+    return (python, "-I", "-c", "import runpy, sys; sys.path.insert(0, %r); runpy.run_module(%r, run_name='__main__')"
+            % (str(archive), "%s.confined_codex" % package))
+
+
+# EVERY non-owner codex run, spawned or written into an instruction, starts this way. The runner confines the
+# turn or refuses it.
+CONFINED_CODEX_ARGV = confined_codex_argv()
 CONFINED_CODEX_COMMAND = " ".join(shlex.quote(word) for word in CONFINED_CODEX_ARGV)
 
 

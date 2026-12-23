@@ -10,4 +10,5 @@ case "${0##*/} $1 ${2:-}" in
   "gh pr view")
     a="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
     printf '{"url": "https://%s/pull/%s", "headRefOid": "%s", "baseRefOid": "%s", "files": [], "changedFiles": 0}\n' "$4" "$5" "$a" "$a"; exit 0;;
+  "gh api graphql") [ -f "$(dirname "$0")/pr.json" ] || { echo '{}'; exit 0; };;
 esac

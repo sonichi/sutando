@@ -59,7 +59,7 @@ bash src/sandbox/codex-bounded.sh --stall 90 --max 240 -- <command...> < /dev/nu
 **`src/sandbox/review-pr.sh <N>`** is the read-only Codex review of a GitHub PR that the team
 tier runs for a PR-review request (owner-ping only on failure). It copies the PR's diff and changed files, all
 read at one head commit, into a temp folder (`review_pr_files.py`: no checkout, never mutates git state; it
-stops if the head moves meanwhile; the verdict names head, base and how many files were left out), and runs codex confined to that folder under `codex-bounded.sh`. With
+stops if the head moves meanwhile, or when reading takes more than 90 s; the verdict names head, base and how many files were left out), and runs codex confined to that folder under `codex-bounded.sh`. With
 `--non-owner`, which the team instructions pass, only a PR of this checkout's own repo is reviewed. A bare number resolves
 against the repo this checkout belongs to, wherever it is started; qualify it (`owner/repo#N` or `--repo owner/repo`) otherwise.
 

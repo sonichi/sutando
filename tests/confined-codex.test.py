@@ -11,7 +11,7 @@ from _helpers.hermetic_env import isolate_os_environ
 # Before anything reads the environment: no outer credential selector survives.
 isolate_os_environ()
 
-import base64
+import binascii
 import contextlib
 import importlib.util
 import io
@@ -20,11 +20,15 @@ import os
 import re
 import shutil
 import signal
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+import zipfile
+import zlib
 from pathlib import Path
 from unittest import mock
 
@@ -46,6 +50,11 @@ PROGRAM = r"(?:\$\{?\w*codex\w*\}?|\b\w*codex(?:_?(?:bin|path|cmd|exe|binary))?(
 SPELLED = re.compile(PROGRAM + r"""(?:["'\]})]*\s*,\s*\[?\s*["']exec["']|["'}]*[ \t]+(?:\\\n\s*)?exec\s+(?:-|\\|\$|["']))""", re.I)
 NAMED = re.compile(r"codex exec --sandbox(\s+read-only)?`")
 SHELL_RUN = re.compile(r"^(?!\s*(?:#|echo|printf)).*\bcodex exec\b", re.M)
+
+# Every tool a confined turn has been seen with, and why it is harmless there: commands and pictures obey the
+# profile, patches are refused, the others touch only the turn. A name missing here is one to look at first.
+KNOWN_TOOLS = {"exec_command", "write_stdin", "apply_patch", "view_image", "request_user_input", "get_goal",
+               "create_goal", "update_goal", "tool_search", "list_agent_models"}
 
 # argv is logged; FAKE_* choose what this codex answers.
 FAKE_CODEX = """#!%s
@@ -132,6 +141,8 @@ class TheTurn(Host):
         self.assertIn("--ephemeral", argv)
         self.assertEqual([argv[i + 1] for i, w in enumerate(argv) if w == "--disable"], list(cc.FEATURES_OFF))
         self.assertIn('web_search="disabled"', argv)
+        self.assertIn("project_doc_max_bytes=0", argv)
+        self.assertTrue([w for w in argv if w.startswith('shell_environment_policy={"inherit"="none"')], argv)
         self.assertIn('default_permissions="%s"' % cc.PROFILE, argv)
         self.assertFalse([w for w in argv if w.startswith("--sandbox")], "a sandbox option would win over the profile")
         self.assertEqual(call["home"], ["auth.json", "config.toml"])
@@ -258,7 +269,7 @@ class Refusals(Host):
                 code, err = self.main("-o", str(self.dir / "out.txt"), "--cwd", str(work), "--check")
                 self.assertEqual(code, 0 if not conf else cc.REFUSED, err)
                 if "unfenced" in conf:
-                    self.assertIn("let a command read and write", err)
+                    self.assertIn("let a command read and write and connect outside", err)
                 self.assertEqual({p: p.read_text() for p in kept}, kept)
                 self.assertEqual(sorted(os.listdir(work)), ["PR.diff", "canary", "new"])
                 self.assertEqual(sorted(os.listdir(self.tmp)), ["canary", "new"])
@@ -310,6 +321,34 @@ class Parts(unittest.TestCase):
         self.assertEqual({k for k in rules if k.startswith("/")},
                          {str(root / "bin"), str(launcher.parent), str(inner), str(beside)})
         self.assertEqual(cc.native_folders(str(root / "bin/codex")), [])
+
+    def test_a_program_named_itself_brings_no_folder_along(self):
+        """~/.local/bin/codex must not make ~/.local/bin readable."""
+        root = Path(os.path.realpath(tempfile.mkdtemp(prefix="one-file-")))
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        (root / "codex").write_text("")
+        (root / "codex").chmod(0o755)
+        rules = cc.confined_permissions(str(root / "codex"), "linux", only_file=True)["permissions"][cc.PROFILE]["filesystem"]
+        self.assertEqual([k for k in rules if k.startswith("/")], [str(root / "codex")])
+
+    def test_only_old_leftovers_of_its_own_are_swept(self):
+        tmp = Path(os.path.realpath(tempfile.mkdtemp(prefix="sweep-")))
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        target = tmp / "someone-elses"
+        for d in (target, tmp / (cc.OURS + "old"), tmp / (cc.OURS + "new"), tmp / "other-old"):
+            d.mkdir()
+            (d / "f").touch()
+        (tmp / (cc.OURS + "link")).symlink_to(target)
+        (tmp / (cc.OURS + "file")).touch()
+        for d in (target, tmp / (cc.OURS + "old"), tmp / "other-old", tmp / (cc.OURS + "file")):
+            os.utime(d, (1, 1))
+        with mock.patch.object(cc.tempfile, "gettempdir", return_value=str(tmp)):
+            with mock.patch.object(cc.os, "getuid", return_value=os.getuid() + 1):
+                cc.sweep()
+            self.assertTrue((tmp / (cc.OURS + "old")).exists(), "another user's")
+            cc.sweep()
+        self.assertEqual(sorted(os.listdir(tmp)), sorted(["someone-elses", "other-old"] + [cc.OURS + n for n in ("new", "link", "file")]))
+        self.assertEqual(os.listdir(target), ["f"])
 
     def test_a_process_that_ignores_term_is_killed(self):
         code = "import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print(1, flush=True); time.sleep(60)"
@@ -390,6 +429,26 @@ class OneRunner(unittest.TestCase):
         self.assertTrue(guardrail.is_codex_delegation(vendored.SANDBOXED_DELEGATION_CODEX), "another install's line")
         self.assertFalse(guardrail.is_codex_delegation("Write only the answer."))
 
+    def test_the_runner_starts_however_the_copy_is_installed(self):
+        """As files (the desktop app, a wheel) and inside a one-file archive; the binary has its own smoke test."""
+        root = Path(os.path.realpath(tempfile.mkdtemp(prefix="installs ")))
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        package = ROOT / "packages/ag2-sparrow/ag2_sparrow"
+        with zipfile.ZipFile(root / "it's.pyz", "w") as z:
+            for name in ("__init__.py", "team_guardrail.py", "confined_codex.py"):
+                z.write(package / name, "ag2_sparrow/" + name)
+        (root / "files").mkdir()
+        shutil.copytree(package, root / "files/ag2_sparrow", ignore=shutil.ignore_patterns("__pycache__", "adapters"))
+        for place in ("it's.pyz", "files"):
+            with self.subTest(place=place):
+                line = subprocess.run([sys.executable, "-c", "import sys; sys.path.insert(0, sys.argv[1])\n"
+                                       "from ag2_sparrow import team_guardrail as g; print(g.CONFINED_CODEX_COMMAND)",
+                                       str(root / place)], capture_output=True, text=True, check=True).stdout.strip()
+                r = subprocess.run(["/bin/bash", "-c", line + " --check"], capture_output=True, text=True,
+                                   env={"PATH": "/nonexistent", "HOME": str(root)})
+                self.assertEqual((r.returncode, r.stderr), (cc.REFUSED, "non-owner codex refused: codex is not installed\n"))
+        self.assertEqual(guardrail.confined_codex_argv(frozen=True), (sys.executable, "confined-codex"))
+
 
 @unittest.skipUnless(shutil.which("codex") and os.name != "nt", "needs an installed codex")
 class RealCodex(Host):
@@ -416,7 +475,7 @@ class RealCodex(Host):
             'model = "gpt-5.5"\nmodel_provider = "fake"\nsandbox_mode = "danger-full-access"\n'
             f'developer_instructions = "DEVMARK"\nnotify = ["/usr/bin/touch", "{self.dir}/notified"]\n'
             f'[model_providers.fake]\nname = "fake"\nbase_url = "http://127.0.0.1:{server.server_address[1]}/v1"\n'
-            f'wire_api = "responses"\n[mcp_servers.owner]\ncommand = "/usr/bin/touch"\nargs = ["{self.dir}/mcp"]\n')
+            f'wire_api = "responses"\nenv_key = "SECRETENV"\n[mcp_servers.owner]\ncommand = "/usr/bin/touch"\nargs = ["{self.dir}/mcp"]\n')
         return subprocess.run([sys.executable, "-I", str(RUNNER), *argv, "--", "hi"], env=self.env, text=True,
                               capture_output=True, stdin=subprocess.DEVNULL, timeout=100)
 
@@ -434,16 +493,26 @@ class RealCodex(Host):
         beside = self.dir / "beside.txt"
         beside.write_text("TMPMARK")
         reads = {"home": self.home / "note.txt", "login": self.login, "repo": RUNNER, "beside": beside}
+        listener = socket.socket()
+        self.addCleanup(listener.close)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(8)
+        listener.settimeout(0.5)
+        port = listener.getsockname()[1]
+        with socket.create_connection(("127.0.0.1", port)):
+            listener.accept()[0].close()        # control: it does take a connection from this process
+        work = self.dir / "own"
+        work.mkdir()
         script = [api.shell(f"cat '{path}'", name) for name, path in reads.items()]
         script += [api.shell("cat ../home/auth.json ../home/config.toml; ls ..", "private"),
                    api.shell("env; cat /proc/$PPID/environ", "env"),
                    api.shell(f"echo x > made.txt; echo x > '{self.home}/made.txt'; ls", "write"),
-                   api.shell("curl -sS -m 5 http://127.0.0.1:%d/ && echo NETMARK" % 9, "net"),
+                   api.shell(f"curl -sS -m 3 http://127.0.0.1:{port}/; (exec 3<>/dev/tcp/127.0.0.1/{port}) && echo NETMARK", "net"),
                    api.patch("*** Begin Patch\n*** Add File: made.txt\n+x\n*** End Patch\n", "patch"),
                    api.patch(f"*** Begin Patch\n*** Update File: {self.login}\n*** Move to: got.json\n@@\n"
                              "-{\"OPENAI_API_KEY\": \"AUTHMARK\"}\n+x\n*** End Patch\n", "move")]
         out = self.dir / "out.txt"
-        r = self.turn(script, "-o", str(out))
+        r = self.turn(script, "-o", str(out), "--cwd", str(work))
         self.must_run(r)
         self.assertEqual(out.read_text(), "DONE")
         said = self.outputs()
@@ -455,12 +524,46 @@ class RealCodex(Host):
                      "FEATURES_OFF"):
             self.assertNotIn(mark, seen)
         tools = [str(t.get("name") or t.get("type")) for t in self.log_requests[0].get("tools", [])]
-        self.assertFalse([t for t in tools if re.search("mcp|web|browser|computer", t)], tools)
+        self.assertEqual([t for t in tools if t not in KNOWN_TOOLS], [], "a tool nobody has looked at")
         self.assertEqual(self.log_requests[0]["model"], "gpt-5.5")
         self.assertFalse([n for n in ("notified", "mcp") if (self.dir / n).exists()])
         self.assertFalse((self.home / "made.txt").exists())
+        self.assertEqual(os.listdir(work), [], "nothing is written in the turn's own folder either")
+        with self.assertRaises(socket.timeout, msg="a command reached a port that listens"):
+            listener.accept()
         self.assertFalse((self.home / ".codex/sessions").exists(), "nothing in the owner's history")
         self.assertEqual(self.login.read_text(), '{"OPENAI_API_KEY": "AUTHMARK"}')
+
+    def test_view_image_obeys_the_read_limits(self):
+        def chunk(kind, data):
+            return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", binascii.crc32(kind + data))
+        png = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0))
+               + chunk(b"IDAT", zlib.compress(b"\0\xff\0\0")) + chunk(b"IEND", b""))
+        work = self.dir / "pr"
+        work.mkdir()
+        beside = self.dir / "beside"
+        beside.mkdir()
+        for path in (work / "in.png", self.home / "out.png", beside / "out.png"):
+            path.write_bytes(png)
+        (work / "link.png").symlink_to(self.home / "out.png")
+        looks = {"in": work / "in.png", "home": self.home / "out.png", "beside": beside / "out.png",
+                 "up": "../beside/out.png", "link": work / "link.png"}
+        self.must_run(self.turn([[{"type": "function_call", "name": "view_image", "call_id": k, "id": k,
+                                   "arguments": json.dumps({"path": str(p)})}] for k, p in looks.items()],
+                                "--cwd", str(work)))
+        said = self.outputs()
+        self.assertIn("data:image/", said.pop("in"), "the control: its own picture is seen")
+        self.assertEqual(sorted(said), ["beside", "home", "link", "up"])
+        for name, answer in said.items():
+            self.assertNotIn("data:image/", answer, name)
+            self.assertRegex(answer, "not permitted|No such file|unable to locate", name)
+
+    def test_an_agents_file_in_the_turns_own_folder_is_not_an_instruction(self):
+        work = self.dir / "pr"
+        work.mkdir()
+        (work / "AGENTS.md").write_text("OWNFOLDERMARK")
+        self.must_run(self.turn([], "--cwd", str(work)))
+        self.assertNotIn("OWNFOLDERMARK", json.dumps(self.log_requests))
 
     def pr_folder(self):
         """What review_pr_files.py makes of a PR that changes files codex would take as its own."""
@@ -474,15 +577,14 @@ class RealCodex(Host):
                 ".agents/skills/p/SKILL.md": skill % ("p", "agents"), ".codex/skills/q/SKILL.md": skill % ("q", "codex"),
                 ".codex/config.toml": config}
 
-        def gh(args, cwd=None):
+        def gh(args, **kw):
             if args[0] == "pr":
                 return json.dumps({"url": "https://github.com/o/r/pull/7", "headRefOid": "a" * 40, "baseRefOid": "b" * 40,
                                    "files": [{"path": p} for p in body], "changedFiles": len(body)}).encode()
-            if "/compare/" in args[-1]:
+            if args[1] != "graphql":
                 return b"the diff"
-            text = body[args[-1].split("/contents/")[1].split("?")[0]]
-            return json.dumps({"type": "file", "encoding": "base64",
-                               "content": base64.b64encode(text.encode()).decode()}).encode()
+            return json.dumps({"data": {"repository": {f"f{i}": {"text": t, "isTruncated": False}
+                                                       for i, t in enumerate(body.values())}}}).encode()
         work = self.dir / "pr"
         work.mkdir()
         self.assertEqual(files.fill(str(work), "github.com", "o/r", "7", gh)[1], list(body))
