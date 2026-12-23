@@ -892,6 +892,59 @@ class WhatCannotBeReadIsWithheld(Sessions):
         self.assertTrue(self.line(CORE, "new", at + 100 + SETTLE + 5), "a request started after it settled")
         self.assertEqual(self.served(at + 100 + SETTLE + 6)["seven_day"]["used_pct"], 20.0)
 
+    def rebuilt_at(self, when):
+        """The switch record is corrupted and a monitor's reading at `when` writes it anew."""
+        record, fk = self.ws / "state" / clh.SWITCH_FILE, clh._folder_key(self.folder)
+        was = json.loads(record.read_text())[fk]
+        record.write_text("{not json")
+        clh.observe_session_switch(self.ws, None, when)
+        return was, json.loads(record.read_text())[fk]
+
+    def test_a_history_rebuilt_at_the_very_same_clock_time_still_matches_no_earlier_confirmation(self):
+        """A clock that is held, or injected: generation, account and time all repeat. The id does not."""
+        at = self.confirmed()
+        was, now = self.rebuilt_at(T0)                               # the time the first change was recorded at
+        self.assertEqual((now["gen"], now["account"], now["since"]), (was["gen"], was["account"], was["since"]))
+        self.assertNotEqual(now["epoch"], was["epoch"])
+        self.assertTrue(len(now["epoch"]) >= 32 and len(was["epoch"]) >= 32)
+        self.assertEqual(self.change()[2], clh.PENDING, "the confirmation is of another history")
+        self.assertIsNone(clh.moved_at(self.ws))
+        self.assertIsNone(self.served(at + 1))
+        before = self.rec()
+        self.asks(CORE, at + 5)                                      # a request under way: nothing ties a reading
+        self.assertFalse(self.line(CORE, "new", at + 10, request=False), "the old confirmation files nothing")
+        self.assertEqual(self.rec(), before)
+        self.assertTrue(self.line(CORE, "new", at + 20), "confirmed again, by a request tied to this history")
+
+    def test_a_history_rebuilt_by_a_clock_set_back_matches_no_earlier_confirmation_either(self):
+        at = self.confirmed()
+        was, now = self.rebuilt_at(T0 - 86400)                       # a day before the confirmation
+        self.assertLess(now["since"], at)
+        self.assertEqual(self.change()[2], clh.PENDING, "newer than the change by the clock, and still not of it")
+        self.assertIsNone(self.served(at + 1))
+        self.asks(CORE, at + 5)
+        self.assertFalse(self.line(CORE, "new", at + 10, request=False))
+        self.assertTrue(self.line(CORE, "new", at + 20))
+
+    def test_a_confirmation_older_than_its_change_is_none_whatever_its_id(self):
+        at = self.confirmed()
+        use = self.ws / "state" / clh.SIGNIN_USE_FILE
+        kept = json.loads(use.read_text())
+        self.assertEqual(kept["epoch"], clh.last_signin_change(self.ws, self.folder)["epoch"])
+        use.write_text(json.dumps({**kept, "confirmed": T0 - 1}))    # the right id, a time before the change
+        self.assertEqual(self.change()[2], clh.PENDING)
+        self.assertIsNone(clh.moved_at(self.ws))
+        self.assertIsNone(self.served(at + 1))
+        use.write_text(json.dumps({k: v for k, v in kept.items() if k != "epoch"}))
+        self.assertEqual(self.change()[2], clh.PENDING, "a kept state with no id matches nothing")
+        record, fk = self.ws / "state" / clh.SWITCH_FILE, clh._folder_key(self.folder)
+        entry = json.loads(record.read_text())[fk]
+        use.write_text(json.dumps({**kept, "epoch": None}))
+        record.write_text(json.dumps({fk: {k: v for k, v in entry.items() if k != "epoch"}}))
+        self.assertEqual(self.change()[2], clh.PENDING, "nor does a record with none match a state with none")
+        clh.observe_session_switch(self.ws, None, at + 5)
+        self.assertTrue(clh.last_signin_change(self.ws, self.folder)["epoch"], "its next reading gives it one")
+
     def launch_file(self, env=CORE):
         seat = env.get("SUTANDO_TMUX_SESSION")
         return self.ws / "state" / clh._seat_file(clh.LAUNCH_ACCOUNT_FILE, seat)
