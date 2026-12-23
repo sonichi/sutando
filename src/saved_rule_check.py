@@ -52,6 +52,7 @@ sys.path.insert(0, str(REPO / "src"))
 
 from claude_hooks_settings import active_hook, effective_setting  # noqa: E402
 from util_paths import claude_home_path, claude_project_slug, memory_dir, personal_path  # noqa: E402
+
 from workspace_default import resolve_workspace  # noqa: E402
 
 PERSONAL_FILE = "PERSONAL_CLAUDE.md"
