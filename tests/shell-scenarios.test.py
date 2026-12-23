@@ -83,6 +83,9 @@ class Titles(unittest.TestCase):
         self.assertEqual(titles(body, "#!/bin/sh\n"), ["waits for the port"])
         for broken in ('echo "never closed\n', "x=$(never closed\n", "y='never closed\n"):
             self.assertEqual(titles(body + broken), [], broken)
+            self.assertTrue(sh.unreadable("#!/bin/bash\n" + body + broken), broken)
+        for fine in ("#!/bin/bash\n" + body, "#!/bin/bash\n", "def test_a():\n    x = 'don\\'t'\n", "it's prose", ""):
+            self.assertFalse(sh.unreadable(fine), "read, or not a shell suite")
 
 
 class Extent(unittest.TestCase):
@@ -154,6 +157,7 @@ class RealSuites(unittest.TestCase):
         silent = [p.name for p in suites if not sh.shell_scenarios(p.read_text(errors="replace"))]
         self.assertGreater(len(suites), 100)
         self.assertLess(len(silent), len(suites) * 0.15, silent)
+        self.assertEqual([p.name for p in suites if sh.unreadable(p.read_text(errors="replace"))], [])
 
     def test_every_check_a_suite_prints_is_one_it_names(self):
         for name in ("host-label-scutil-bash", "gitignore-editor-swap-files", "migration-safety-helpers", "gather-remote"):

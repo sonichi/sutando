@@ -331,14 +331,26 @@ def _line(text: str, pos: int) -> int:
 
 
 @functools.lru_cache(maxsize=8)
+def _parsed(text: str) -> "Optional[tuple[list, list]]":
+    """`_commands(text)`, or None for a shell suite that can't be read; no commands for any other file."""
+    if not _SHEBANG.match(text):
+        return [], []
+    try:
+        return _commands(text)
+    except (Unreadable, IndexError, RecursionError):
+        return None
+
+
+def unreadable(text: str) -> bool:
+    """Whether this is a shell suite whose checks can't be read: it may have some, unlike a file that
+    lists none, so a caller that needs them all must not take the empty list for an answer."""
+    return _parsed(text or "") is None
+
+
+@functools.lru_cache(maxsize=8)
 def _checks(text: str) -> tuple:
     """((title, start, end, "pass"/"fail"/"both"), ...) for each check the suite reports, in file order."""
-    if not _SHEBANG.match(text):
-        return ()
-    try:
-        commands, functions = _commands(text)
-    except (Unreadable, IndexError, RecursionError):
-        return ()
+    commands, functions = _parsed(text) or ([], [])
     reporters, out = _reporters(commands, functions), []
     for command in commands:
         words = _call(command)

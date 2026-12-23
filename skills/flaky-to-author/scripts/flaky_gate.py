@@ -16,7 +16,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from flaky_key import CITE_HINT, all_runs, key_matches, parse_cites, read_key, scenario_titles  # noqa: E402
-from shell_scenarios import named_in  # noqa: E402
+from shell_scenarios import named_in, unreadable  # noqa: E402
 
 _FLAKY = re.compile(r"(?<![\w./-])flak(?:y|ey|e|es|ed|iness)(?![\w-]|[./]\w)", re.I)
 # What names a test outside a cite line: a test file path, or a Python test function.
@@ -87,9 +87,13 @@ def uncited_siblings(text: str, cites: list) -> list:
     for repo, file in dict.fromkeys((c["repo"], c["file"]) for c in cites):
         cited = {c["scenario"] for c in cites if (c["repo"], c["file"]) == (repo, file)}
         try:
-            titles = scenario_titles(gh_text(f"repos/{repo}/contents/{file}"))
+            source = gh_text(f"repos/{repo}/contents/{file}")
+            titles = scenario_titles(source)
         except Exception as e:  # noqa: BLE001 — an unread file refuses, it never passes
             out.append(f"{file} could not be read ({type(e).__name__})")
+            continue
+        if unreadable(source):
+            out.append(f"{file} could not be read as a shell script, so its other checks are unknown")
             continue
         named = [t for t in titles if t not in cited and _names_title(prose, t)]
         if named:

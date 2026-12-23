@@ -260,6 +260,14 @@ class Gate(unittest.TestCase):
             self.assertEqual(rc, 3, cite)
             self.assertIn(why, err)
 
+    def test_a_cited_shell_file_that_cannot_be_read_as_shell_refuses(self):
+        ask = f"Merge despite the flaky test below?\n{self.SHELL_CITE}"
+        for broken in ('echo "never closed\n', "x=$(never closed\n", "y='never closed\n"):
+            rc, err, _ = run([ask], issues={I12: tracker(key=self.SHELL_KEY)},
+                             files={"repos/o/r/contents/tests/route.test.sh": self.SHELL + broken})
+            self.assertEqual(rc, 3, broken)
+            self.assertIn("tests/route.test.sh could not be read as a shell script", err)
+
     def test_another_shell_check_of_a_cited_file_needs_its_own_tracker(self):
         rc, err, _ = self.shell(f"The flaky keeps the caller's URL check failed too. Merge?\n{self.SHELL_CITE}")
         self.assertEqual(rc, 3)
