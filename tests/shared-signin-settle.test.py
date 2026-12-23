@@ -367,8 +367,8 @@ class NotProofOfAnAccount(Sessions):
     def test_an_older_request_that_answers_last_ties_no_reading_to_the_newest(self):
         self.moved()
         early = self.asks(CORE, T0 - 30)                             # in flight across the move
-        self.asks(CORE, T0 + SETTLE + 5)                             # a later one starts
-        self.answer(CORE, early, T0 + SETTLE + 10)                   # and the old one answers after it
+        self.asks(CORE, T0 + SETTLE + 5)
+        self.answer(CORE, early, T0 + SETTLE + 10)                   # answers after a later one started
         self.assertFalse(self.line(CORE, "new", T0 + SETTLE + 11, request=False))
         self.assertIsNotNone(self.change())
 
@@ -432,6 +432,71 @@ class NotProofOfAnAccount(Sessions):
             self.assertFalse(self.line(CORE, "old", T0 + SETTLE + 30), "not the windows on record for it")
         self.unmixed()
         self.assertTrue(self.line(CORE, "new", T0 + SETTLE + 40))
+
+
+class ReactingToALimit(Sessions):
+    """Which account a limit belongs to, and that a session just hit one, are two things. After a
+    change the first is not known, so nothing is written under either account; the host still reacts."""
+
+    BANNER = "You've hit your weekly limit · resets 10pm (America/Los_Angeles)"
+
+    def hits_its_limit(self, env, at):
+        self.asks(env, at - 1)
+        self.write(env, {"type": "assistant", "timestamp": _iso(at), "isApiErrorMessage": True, "error": "rate_limit",
+                         "message": {"model": "<synthetic>", "content": [{"type": "text", "text": self.BANNER}]}})
+        return self.limit(env, at)
+
+    def untouched(self):
+        self.unmixed()
+        self.assertEqual({k: v["limit_state"] for k, v in self.rec()["accounts"].items()},
+                         {k: "allowed" for k in self.rec()["accounts"]}, "no account is marked limited")
+        self.assertFalse(any(v.get("recent_rejections") for v in self.rec()["accounts"].values()))
+
+    def held(self, at):
+        """The launch gate's own decision, from the core's transcript alone, as its launcher asks it."""
+        for name in ("tasks", "results"):
+            (self.ws / name).mkdir(exist_ok=True)
+        return clh.decide(self.ws, at, projects_dir=self.root, launch_account=clh.launch_identity(self.ws)[1])
+
+    def test_a_confirmed_core_that_hits_a_limit_is_held_and_its_limit_is_the_folders_for_the_switch(self):
+        self.moved()
+        self.assertTrue(self.line(CORE, "new", T0 + SETTLE + 5))
+        self.assertFalse(self.hits_its_limit(CORE, T0 + SETTLE + 60), "written under neither account")
+        self.untouched()
+        decision = self.held(T0 + SETTLE + 61)
+        self.assertEqual((decision.launch, decision.hold["status"], decision.hold["kind"]), (False, "held", "usage-limit"))
+        self.assertTrue(decision.hold["notice"] and "limit" in decision.line, "and the owner is told")
+        self.assertEqual(clh.limit_account(self.ws), self.new, "what the automatic switch moves away from")
+        self.untouched()
+
+    def test_a_core_that_can_never_be_confirmed_is_held_too(self):
+        with mock.patch.object(type(self), "STARTS", False):
+            self.moved()
+            for at in (10, 20, 30):
+                self.assertFalse(self.line(CORE, "new", T0 + SETTLE + at))
+            self.assertFalse(self.hits_its_limit(CORE, T0 + SETTLE + 60))
+        self.untouched()
+        self.assertFalse(self.held(T0 + SETTLE + 61).launch)
+        self.assertEqual(clh.limit_account(self.ws), self.new, "two requests have finished since the change")
+
+    def test_a_worker_at_its_limit_screen_is_held_from_the_screen_alone(self):
+        self.moved(CORE, W1)
+        self.assertTrue(self.line(W1, "new", T0 + SETTLE + 5))
+        self.assertFalse(self.hits_its_limit(W1, T0 + SETTLE + 60))
+        for name in ("tasks", "results"):
+            (self.ws / name).mkdir(exist_ok=True)
+        seat = W1["SUTANDO_TMUX_SESSION"]
+        hold = clh.hold_while_wedged(self.ws, self.BANNER, T0 + SETTLE + 61, seat=seat, seat_label="one")
+        self.assertEqual((hold["status"], hold["kind"], hold["seat"]), ("held", "usage-limit", seat))
+        self.assertEqual(clh.limit_account(self.ws, seat), self.new)
+        self.untouched()
+
+    def test_a_limit_shown_before_two_requests_finished_is_still_held_and_counted_against_the_account_left(self):
+        self.moved()
+        self.assertFalse(self.hits_its_limit(CORE, T0 + 5))
+        self.assertFalse(self.held(T0 + 6).launch, "the core is held whichever account it was")
+        self.assertEqual(clh.limit_account(self.ws), self.old, "its banner may predate the change: no switch")
+        self.untouched()
 
 
 class ASessionThatIsNeitherTheCoreNorAWorker(Sessions):
