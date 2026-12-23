@@ -1113,7 +1113,9 @@ class VerifyUninstall(Base):
         mac = self.runner()
         self.assertEqual(self.install_with(mac, True)[0], 0)
         plist = cm.plist_path(L)
-        with mock.patch.object(cm, "is_macos", return_value=True):
+        now = [0.0]                                    # the settle window runs on a fake clock: sleeps advance it
+        with mock.patch.object(cm, "is_macos", return_value=True), mock.patch.object(cm, "_settle_clock", lambda: now[0]), \
+                mock.patch.object(cm, "_settle_sleep", lambda s: now.__setitem__(0, now[0] + s)):
             with mock.patch.object(sm, "_run", side_effect=self.runner({("launchctl", "bootout"): 3, ("launchctl", "print"): 0})):
                 self.assertEqual(self.main("uninstall")[0], 1)
             self.assertTrue(plist.exists())

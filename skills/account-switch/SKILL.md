@@ -27,6 +27,27 @@ that sends the owner's "retry now" (the Claude core's limit hold acts on it; a C
 `--owner-dm` and leaving out `--room` go to the same DM; with `--signed-out`, `--lead` replaces the
 "isn't signed in anymore" line.
 
+Each switch this skill makes on a self-run Claude core (a tap or the automatic one) is kept in
+`state/claude-signin-moves.json` (`scripts/signin_moves.py`: folder, account key, time, tap or auto;
+identifiers only). A session's monitor reads it through `account_card.py session-account [--seat <tmux
+session>] --start <a> --dest <b> --org <org>` when that session's Claude Code asks "This session belongs to
+another account". It copies the session only when the account is the one this skill last moved the folder
+to, within 7 days, the folder still holds it, and the owner has approved that exact pair (start account,
+destination address, destination organisation as the screen draws it). The owner approves a pair
+before a switch: when the pair a "Use" pick will draw (the account the folder is on, then the new one) is not
+approved yet, the pick posts one question that says the open sessions, workers included, continue on the new
+account, that this copies their history and files there, that it can't be undone, and that it covers later
+switches between the two, automatic ones too. Only its "Switch" button (within 5 minutes, once, while the folder
+is still on that account) switches and approves; "Keep the account in use" does neither. It approves exactly the pairs its words were
+built from; when they are no longer what the switch would draw (an account's organisation name was learned since),
+nothing is switched or approved and the question is asked again with the new words. When the question can't
+be shown, or a switch is made without it (Settings, `claude_signins.py switch`), the switch approves nothing and
+each session's screen asks. An automatic switch approves nothing and uses a pair already approved. Otherwise the owner gets one card:
+"Continue, and don't ask again" (keeps the pair, `--approve`, and copies the session; the screen's own row of that
+name is chosen only when the account has no organisation, because the screen after it may not name one),
+"Continue this once" or "Leave it".
+Never run it yourself.
+
 Never start a sign-in yourself, and never ask for, accept or repeat a sign-in code, link code,
 token or API key in chat. If the owner pastes one, do not use it; tell them to paste it into the add card's
 encrypted box (a self-run Claude core, or a Codex core for an API key) or in Settings, in the app's own box. An API

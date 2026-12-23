@@ -726,11 +726,22 @@ WORKER_CONFIRM_ID = "worker-account-switch-confirm"
 WORKER_VERB_RE = re.compile(r"switch-(ask|confirm|cancel)\.([0-9a-f]{16})")
 CONFIRM_TTL_S = 300
 CONFIRM_WORDS, KEEP_WORDS = "Switch the core and every worker", "Keep the account in use"
+# What a switch the owner confirms also approves (signin_moves.approve_move): read before the tap that does it.
+CONTINUES = ("Your open sessions here, workers included, will continue on {to}. That copies their history and the "
+             "files they read to that account{admins}. This can't be undone. It also applies each time this computer "
+             "switches from {was} to {to}, automatic switches included.")
+ADMINS = ", and its organization's admins may be able to read it"
+# The core's card asks this only for a switch whose words the owner has not approved yet.
+CORE_CONFIRM_ID, CORE = "core-account-switch-confirm", "core"
+SWITCH_WORDS = "Switch"
+CORE_ASK = "Switch to {label}? {continues}Nothing has changed yet. Tap \"Switch\" within 5 minutes, or keep the account in use."
+CORE_ASK_FALLBACK = "Switching to {label} needs your confirmation on the card. Nothing has changed."
 WORKER_ASK = ("This switches the core and every worker that shares its sign-in to {label}. Nothing has changed yet. "
               "Tap \"Switch the core and every worker\" within 5 minutes to switch, or keep the account in use.")
 WORKER_ASK_FALLBACK = "Switching the core and every worker to {label} needs your confirmation on the card. Nothing has changed."
 WORKER_ASKED = "I already asked you to confirm that tap. Nothing changed."
 WORKER_KEPT = "Cancelled. Nothing changed: the core and its workers stay on the account in use."
+CORE_KEPT = "Cancelled. Nothing changed: you stay on the account in use."
 WORKER_NOT_OPEN = ("That confirmation is no longer open: it was used, cancelled, replaced by a newer card or older "
                    "than 5 minutes. I didn't switch. Nothing changed.")
 WORKER_NOT_ASKED = "I couldn't show the confirmation, so I didn't switch. Nothing changed."
@@ -751,10 +762,11 @@ def worker_of_room(ws: Path, room: str) -> Optional[str]:
 
 
 def workers_tap(headers: dict, command) -> bool:
-    """Whether a tap is on a worker's card: by the card its click names, or by a verb only a worker's card carries."""
+    """Whether a tap is on a worker's card: by the card its click names, or by a verb only a worker's card and
+    the core's own confirmation carry."""
     card = (ac.card_click(headers) or {}).get("card_id")
     return card in (WORKER_CARD_ID, WORKER_CONFIRM_ID) or (
-        command is not None and command.kind == KIND and bool(WORKER_VERB_RE.fullmatch(command.verb)))
+        card != CORE_CONFIRM_ID and command is not None and command.kind == KIND and bool(WORKER_VERB_RE.fullmatch(command.verb)))
 
 
 def _worker_row(ws: Path, lane: Optional[str]) -> dict:
@@ -809,13 +821,33 @@ def worker_card(ws: Path, cur: dict, others: list, lead: str = "", names: Option
     return body, dict(card, **{CONTROLS: {"runtime": cur["runtime"]}})
 
 
-def confirm_card(label: str, nonce: str, expires_at: float) -> tuple:
-    """(body, card) asking the owner to confirm a switch of the shared sign-in to `label`, as the worker."""
-    words = WORKER_ASK.format(label=label)
-    return ac.build(WORKER_CONFIRM_ID, "pending", title="Switch account", avatar_=ac.avatar(initial="A"),
-                    status="Confirm", text=words, body=WORKER_ASK_FALLBACK.format(label=label),
-                    expires_at_ms=int(expires_at * 1000),
-                    buttons=[ac.button(CONFIRM_WORDS, "reply", style="primary", reply=CONFIRM_WORDS,
+def consent(ws: Path, cdir: Optional[Path], key: str) -> tuple:
+    """(the words a switch to the saved sign-in `key` must show first, {"left": the key of the account it
+    leaves, "pairs": the pairs those words are built from, the only ones the answer approves}), or ("", {}) when
+    it approves nothing new: its pairs are approved already, or cannot be told (an API key in use)."""
+    if api_keys.in_use(cdir):
+        return "", {}
+    pairs, left = signins.pairs_drawn(ws, cdir, key), signins.current_key(cdir)
+    if not left or not pairs or all(signins.signin_moves.approved(ws, *pair) for pair in pairs):
+        return "", {}
+    was, to = signins.label_for(ws, left, signins.oauth_account(str(cdir))), signins._index(ws)[key]["label"]
+    return CONTINUES.format(to=to, was=was, admins=ADMINS if pairs[0][2] else ""), {"left": left, "pairs": pairs}
+
+
+def confirm_card(label: str, nonce: str, expires_at: float, continues: str = "", lead: str = "") -> tuple:
+    """(body, card) asking the owner to confirm a switch of the shared sign-in to `label`, as the worker or the
+    core, with what it approves (`continues`) in the card's own text, after `lead`."""
+    if WORKER:
+        card_id = WORKER_CONFIRM_ID
+        words, body, go = " ".join(w for w in (WORKER_ASK.format(label=label), continues) if w), WORKER_ASK_FALLBACK, CONFIRM_WORDS
+    else:
+        card_id = CORE_CONFIRM_ID
+        words = CORE_ASK.format(label=label, continues=f"{continues} " if continues else "")
+        body, go = CORE_ASK_FALLBACK, SWITCH_WORDS
+    return ac.build(card_id, "pending", title="Switch account", avatar_=ac.avatar(initial="A"),
+                    status="Confirm", text=f"{lead} {words}" if lead else words,
+                    body=body.format(label=label), expires_at_ms=int(expires_at * 1000),
+                    buttons=[ac.button(go, "reply", style="primary", reply=go,
                                        command=ac.reply(KIND, TARGET, f"switch-confirm.{nonce}")),
                              ac.button(KEEP_WORDS, "reply", style="secondary", reply=KEEP_WORDS,
                                        command=ac.reply(KIND, TARGET, f"switch-cancel.{nonce}"))])
@@ -865,79 +897,104 @@ def void_confirm(ws: Path, worker: str, nonce: str = "") -> None:
     _confirms(ws, change)
 
 
-def take_confirm(ws: Path, want: dict, now: float) -> str:
-    """The saved sign-in confirmation `want["nonce"]` was issued for, "" unless it is its worker's open one,
-    in time, and issued for this very room, owner and card. A nonce that is presented is closed either way."""
+def take_confirm(ws: Path, want: dict, now: float) -> tuple:
+    """(the saved sign-in confirmation `want["nonce"]` was issued for, what its words said, as `consent` gave it),
+    ("", {}) unless it is its asker's open one, in time, and issued for this very room, owner and card. A nonce
+    that is presented is closed either way."""
     def change(asks):
         rec = asks.get(want["worker"])
         if not isinstance(rec, dict) or not want["nonce"] or rec.get("nonce") != want["nonce"]:
-            return ""
+            return "", {}
         del asks[want["worker"]]
         at = rec.get("ts")
         fits = all(v and rec.get(k) == v for k, v in want.items()) and isinstance(at, (int, float)) \
             and 0 <= now - at < CONFIRM_TTL_S
-        return str(rec.get("key") or "") if fits else ""
+        read = rec.get("read") if isinstance(rec.get("read"), dict) else {}
+        return (str(rec.get("key") or ""), read) if fits else ("", {})
     return _confirms(ws, change)
 
 
-def worker_tap(ws: Path, headers: dict, command, *, core=None, execute=None, now=time.time) -> tuple:
-    """(exit code, "") for a tap on a worker's card answered here, or (None, key) for the owner's taken
-    confirmation of a switch to the saved sign-in `key`. A "Use" only asks: it never switches."""
+def ask_confirm(ws: Path, headers: dict, key: str, label: str, t: float, *, core=None, execute=None,
+                lead: str = "") -> dict:
+    """Post the confirmation of a switch to the saved sign-in `key` and keep it open: {"event_id", "say"}, or
+    {"why"} when it was not shown, with nothing left open."""
+    who, nonce = WORKER or CORE, secrets.token_hex(8)
     room, event = str(headers.get("channel_id") or ""), str(headers.get("reply_to_event") or "")
-    tap, sender, t = str(headers.get("source_message_id") or ""), str(headers.get("user_id") or ""), now()
-    answer = WORKER_VERB_RE.fullmatch(command.verb)
-    if command.kind != KIND or command.target != TARGET or not answer or not worker_switches(ws):
-        return _emit({"status": "refused", "say": GONE}, 2), ""
-    kind, verb = answer.groups()
     try:
-        _confirms(ws, lambda asks: None)
-        nonce = verb if kind != "ask" else ""
-        key = nonce and take_confirm(ws, {"nonce": nonce, "worker": WORKER, "room": room, "owner": sender,
-                                          "event": event}, t)
+        continues, read = consent(ws, claude_core_dir(), key)
+        stage_confirm(ws, {"nonce": nonce, "worker": who, "room": room, "owner": str(headers.get("user_id") or ""),
+                           "key": key, "card": event, "ts": t, **({"read": read} if read else {})})
+        body, card = confirm_card(label[:ac.LIMITS["label"]], nonce, t + CONFIRM_TTL_S, continues, lead)
+        posted = _post(ws, room, body, card, f"account-card:confirm:{nonce}", reply_to=event, core=core,
+                       execute=execute)
+        if posted.get("event_id") and not posted.get("why"):
+            remember_keys(ws, posted["event_id"], [key], t)
+            if bind_confirm(ws, who, nonce, posted["event_id"]):
+                return {"event_id": posted["event_id"], "say": card["text"]}
+        why = posted.get("why", "")
+    except (OSError, ac.CardError) as e:
+        why = type(e).__name__
+    try:
+        void_confirm(ws, who, nonce)
+    except OSError:
+        pass    # unbound, so it can never be taken
+    return {"why": why}
+
+
+def confirm_tap(ws: Path, headers: dict, kind: str, nonce: str, *, core=None, execute=None, now=time.time) -> tuple:
+    """(exit code, "", {}) for a tap on a confirmation answered here, or (None, key, read) for the owner's taken
+    one: the saved sign-in to switch to, and what its words said (`consent`; {} when it showed none)."""
+    room, event, t = str(headers.get("channel_id") or ""), str(headers.get("reply_to_event") or ""), now()
+    try:
+        key, read = take_confirm(ws, {"nonce": nonce, "worker": WORKER or CORE, "room": room,
+                                      "owner": str(headers.get("user_id") or ""), "event": event}, t)
     except OSError:
         audit(ws, headers, "-", "refused:ledger_unreadable", t)
-        return _emit({"status": "refused", "say": WORKER_UNREAD}, 2), ""
+        return _emit({"status": "refused", "say": WORKER_UNREAD}, 2), "", {}
+    if not key or offered_keys(ws, event) != [key]:
+        audit(ws, headers, "-", "refused:confirmation", t)
+        return _emit({"status": "refused", "say": WORKER_NOT_OPEN}, 2), "", {}
+    if kind == "cancel":
+        audit(ws, headers, key, "cancelled", t)
+        kept = WORKER_KEPT if WORKER else CORE_KEPT
+        body, card = ac.build(WORKER_CONFIRM_ID if WORKER else CORE_CONFIRM_ID, "expired", title="Switch account",
+                              avatar_=ac.avatar(initial="A"), status="Cancelled", text=kept, body=kept)
+        posted = _post(ws, room, body, card, f"account-card:confirm-outcome:{nonce}", reply_to=event,
+                       core=core, execute=execute)
+        return _emit({"status": "say", "say": kept, **_where(posted)}), "", {}
+    return None, key, read
+
+
+def worker_tap(ws: Path, headers: dict, command, *, core=None, execute=None, now=time.time) -> tuple:
+    """`confirm_tap`'s answer for a tap on a worker's card. A "Use" only asks: it never switches."""
+    event, tap, t = str(headers.get("reply_to_event") or ""), str(headers.get("source_message_id") or ""), now()
+    answer = WORKER_VERB_RE.fullmatch(command.verb)
+    if command.kind != KIND or command.target != TARGET or not answer or not worker_switches(ws):
+        return _emit({"status": "refused", "say": GONE}, 2), "", {}
+    kind, verb = answer.groups()
     if kind != "ask":
-        if not key or offered_keys(ws, event) != [key]:
-            audit(ws, headers, "-", "refused:confirmation", t)
-            return _emit({"status": "refused", "say": WORKER_NOT_OPEN}, 2), ""
-        if kind == "cancel":
-            audit(ws, headers, key, "cancelled", t)
-            body, card = ac.build(WORKER_CONFIRM_ID, "expired", title="Switch account", avatar_=ac.avatar(initial="A"),
-                                  status="Cancelled", text=WORKER_KEPT, body=WORKER_KEPT)
-            posted = _post(ws, room, body, card, f"account-card:confirm-outcome:{nonce}", reply_to=event,
-                           core=core, execute=execute)
-            return _emit({"status": "say", "say": WORKER_KEPT, **_where(posted)}), ""
-        return None, key
+        return confirm_tap(ws, headers, kind, verb, core=core, execute=execute, now=now)
+    try:
+        _confirms(ws, lambda asks: None)
+    except OSError:
+        audit(ws, headers, "-", "refused:ledger_unreadable", t)
+        return _emit({"status": "refused", "say": WORKER_UNREAD}, 2), "", {}
     names = saved_names(ws)
     if verb not in offered_keys(ws, event) or verb not in names:
         audit(ws, headers, verb, "refused:gone", t)
-        return _emit({"status": "refused", "say": GONE}, 2), ""
-    nonce = secrets.token_hex(8)
+        return _emit({"status": "refused", "say": GONE}, 2), "", {}
     try:
         if tap and not take_tap(ws, tap, t):
-            return _emit({"status": "say", "say": WORKER_ASKED}), ""
-        stage_confirm(ws, {"nonce": nonce, "worker": WORKER, "room": room, "owner": sender, "key": verb,
-                           "card": event, "ts": t})
-        body, card = confirm_card(names[verb][:ac.LIMITS["label"]], nonce, t + CONFIRM_TTL_S)
-        posted = _post(ws, room, body, card, f"account-card:confirm:{nonce}", reply_to=event, core=core,
-                       execute=execute)
-        shown = bool(posted.get("event_id")) and not posted.get("why")
-        if shown:
-            remember_keys(ws, posted["event_id"], [verb], t)
-            shown = bind_confirm(ws, WORKER, nonce, posted["event_id"])
-    except (OSError, ac.CardError) as e:
-        shown, posted = False, {"why": type(e).__name__}
-    if not shown:
-        try:
-            void_confirm(ws, WORKER, nonce)
-        except OSError:
-            pass    # unbound, so it can never be taken
+            return _emit({"status": "say", "say": WORKER_ASKED}), "", {}
+        asked = ask_confirm(ws, headers, verb, names[verb], t, core=core, execute=execute)
+    except OSError as e:
+        asked = {"why": type(e).__name__}
+    if not asked.get("event_id"):
         release_tap(ws, tap)
         audit(ws, headers, verb, "failed", t)
-        return _emit({"status": "failed", "say": WORKER_NOT_ASKED, "why": posted.get("why", "")}, 1), ""
+        return _emit({"status": "failed", "say": WORKER_NOT_ASKED, "why": asked.get("why", "")}, 1), "", {}
     audit(ws, headers, verb, "asked", t)
-    return _emit({"status": "asked", "say": WORKER_ASK.format(label=names[verb]), "event_id": posted["event_id"]}), ""
+    return _emit({"status": "asked", **asked}), "", {}
 
 
 def _core(ws: Path) -> dict:
@@ -1088,11 +1145,12 @@ def post_menu(ws: Path, args, *, core=None, execute=None, now=time.time, run=sub
             return {"status": "failed", "why": f"{type(e).__name__}: {e}"}, 1
         if not room:
             return {"status": "failed", "why": "the owner's DM is not known"}, 1
-    if WORKER:
+    if WORKER or runtime() != "codex":
         try:
-            void_confirm(ws, WORKER)    # a newer card: the confirmation an earlier one asked for is closed
+            void_confirm(ws, WORKER or CORE)    # a newer card: the confirmation an earlier one asked for is closed
         except OSError as e:
-            return {"status": "failed", "why": f"an open confirmation could not be closed ({type(e).__name__})"}, 1
+            if WORKER:    # the core's needs the same ledger to be taken, so it cannot act either
+                return {"status": "failed", "why": f"an open confirmation could not be closed ({type(e).__name__})"}, 1
     in_use, listed_others, _ = listed(cur, others, args.signed_out)
     shown = [s["key"] for s in listed_others]
     tag = hashlib.sha256(",".join(shown).encode()).hexdigest()[:12]
@@ -1299,11 +1357,11 @@ def cmd_reply(ws: Path, args, *, core=None, execute=None, popen=subprocess.Popen
     verb = verdict.command.verb
     if WORKER:
         # A worker's card acts only on the taken confirmation of a switch to a saved sign-in of the shared folder.
-        done, verb = worker_tap(ws, headers, verdict.command, core=core or None, execute=execute, now=now)
+        done, verb, read = worker_tap(ws, headers, verdict.command, core=core or None, execute=execute, now=now)
         if done is not None:
             return done
         return local_pick(ws, headers, verb, claude_core_dir(), now(), core=core, execute=execute, now=now,
-                          popen=popen, run=run)
+                          popen=popen, run=run, read=read)
     if verdict.command.kind == RUNTIME_KIND:
         # A pick in the "Runs on" row: the core runtime card's own command, acted on by that card's handler.
         return runtime_card().cmd_reply(ws, args, core=core or None, execute=execute, popen=popen, now=now,
@@ -1333,6 +1391,12 @@ def cmd_reply(ws: Path, args, *, core=None, execute=None, popen=subprocess.Popen
     t = now()
     key = verb if KEY_RE.fullmatch(verb) else "-"
     if runtime() != "codex":
+        asked = WORKER_VERB_RE.fullmatch(verb)
+        if asked and asked.group(1) != "ask":
+            done, verb, read = confirm_tap(ws, headers, *asked.groups(), core=core or None, execute=execute, now=now)
+            return done if done is not None else local_pick(
+                ws, headers, verb, claude_core_dir(), t, core=core, execute=execute, now=now, popen=popen, run=run,
+                read=read)
         return local_pick(ws, headers, verb, claude_core_dir(), t, core=core, execute=execute, now=now, popen=popen,
                           run=run)
     if verb.startswith(FORGET + api_keys.PREFIX):
@@ -1393,9 +1457,11 @@ def cmd_reply(ws: Path, args, *, core=None, execute=None, popen=subprocess.Popen
 # ── a self-run Claude core's pick, switched here through the Keychain ──────────────────────────────
 
 def local_pick(ws: Path, headers: dict, verb: str, cdir: Optional[Path], t: float, *, core=None, execute=None,
-               now=time.time, popen=subprocess.Popen, run=subprocess.run) -> int:
-    """A "Use", "Forget" or "Replace saved sign-in" tap on a Claude core no desktop switches: done here
-    at once, no restart, and its outcome posted under the card."""
+               now=time.time, popen=subprocess.Popen, run=subprocess.run, read: Optional[dict] = None) -> int:
+    """A "Use", "Forget" or "Replace saved sign-in" tap on a Claude core no desktop switches: done here,
+    no restart, and its outcome posted under the card. A "Use" that would continue sessions on an account not
+    approved yet asks first (`consent`). `read`: what the words the owner confirmed said; only that is approved,
+    and when it no longer holds nothing is switched and he is asked again. Without it nothing is approved."""
     room, event = str(headers.get("channel_id") or ""), str(headers.get("reply_to_event") or "")
     act = next((a for a in (FORGET, REPLACE) if verb.startswith(a)), "")
     key = verb[len(act):]
@@ -1440,7 +1506,20 @@ def local_pick(ws: Path, headers: dict, verb: str, cdir: Optional[Path], t: floa
     elif not pool_adopts() and not (leaving and signins.current_key(cdir) == key):
         ok, words, outcome, state, status = False, POOL_RESTARTS, "refused:pool_restarts", "error", "Not switched"
     else:
-        ok, words = signins.switch(ws, cdir, key)
+        read = read or {}
+        if not read and not WORKER and consent(ws, cdir, key)[1]:
+            asked = ask_confirm(ws, headers, key, names[key], t, core=core or None, execute=execute)
+            if asked.get("event_id"):
+                audit(ws, headers, audit_key, "asked", t)
+                return _emit({"status": "asked", **asked})
+        # The words were not shown: the switch goes on and approves nothing, so each session's screen asks.
+        ok, words = signins.switch(ws, cdir, key, expect=str(read.get("left") or ""), approve=read.get("pairs") or ())
+        if read and ok is False and signins.said_reworded(words):
+            lead = signins.REWORDED.format(label=names[key])
+            asked = ask_confirm(ws, headers, key, names[key], t, core=core or None, execute=execute, lead=lead)
+            audit(ws, headers, audit_key, "asked_again" if asked.get("event_id") else "refused:reworded", t)
+            return _emit({"status": "asked", **asked}) if asked.get("event_id") else \
+                _emit({"status": "refused", "say": f"{lead} Ask me for the account card again."}, 2)
         moved = False
         if leaving and ok is not False:
             ok, words, moved = leave_key(cdir, names[key], ok, words)
@@ -1842,6 +1921,22 @@ def cmd_auto_switch(ws: Path, args, *, popen=subprocess.Popen, clock=time.time) 
                                   moves=lambda: start_moves(ws, popen)))
 
 
+def cmd_session_account(ws: Path, args, *, clock=time.time) -> int:
+    """For a session's "belongs to another account" screen: the account this skill last moved its
+    sign-in folder to (signin_moves.expected), while that folder still holds it, and whether the owner
+    approved copying a session between the screen's pair. With --approve, keep that pair. One JSON line."""
+    import core_limit_hold as clh
+    import signin_moves
+    pair = (args.start, args.dest, args.org)
+    if args.approve:
+        ok = None not in pair and signin_moves.approve_pair(ws, *pair, now=clock())
+        return _emit({"status": "approved" if ok else "not-approved"}, 0 if ok else 1)
+    got = signin_moves.expected(ws, clh.launch_folder(ws, args.seat or None), clock())
+    if None not in pair:
+        got["approved"] = signin_moves.approved(ws, *pair)
+    return _emit(got)
+
+
 # ── the detached switch ───────────────────────────────────────────────────────────────────────────
 
 def restart_core(run=subprocess.run) -> int:
@@ -2098,6 +2193,12 @@ def main(argv=None, *, core=None, execute=None, popen=subprocess.Popen, run=subp
     au.add_argument("--seat", default="", help="the worker session that shows the limit (default: the core)")
     au.add_argument("--reset-at", type=float, default=None)
     au.add_argument("--reset", default="")
+    sa = sub.add_parser("session-account", help="the account a session's monitor may continue it on")
+    sa.add_argument("--seat", default="", help="the worker session asking (default: the core)")
+    sa.add_argument("--start", default=None, help="the screen's \"Started as\" text")
+    sa.add_argument("--dest", default=None, help="the account address the screen copies to")
+    sa.add_argument("--org", default=None, help="that account's organisation as the screen draws it; '' for none")
+    sa.add_argument("--approve", action="store_true", help="the owner's \"Always\": keep this pair")
     args = p.parse_args(argv)
     if args.workspace:
         ws = Path(args.workspace)
@@ -2118,6 +2219,8 @@ def main(argv=None, *, core=None, execute=None, popen=subprocess.Popen, run=subp
         return cmd_add_watch(ws, args, core=core, execute=execute, sleep=sleep, clock=clock)
     if args.cmd == "auto-switch":
         return cmd_auto_switch(ws, args, popen=popen, clock=clock)
+    if args.cmd == "session-account":
+        return cmd_session_account(ws, args, clock=clock)
     rt = runtime()
     cur = current(rt, run=run, codex_read=codex_read)
     store = ws if rt == "codex" else None
@@ -2136,5 +2239,44 @@ def main(argv=None, *, core=None, execute=None, popen=subprocess.Popen, run=subp
                   "saved": [{"key": s["key"], "label": names[s["key"]], "current": s["current"]} for s in every]})
 
 
+# Set on the one re-run below, so a second interpreter without `cryptography` never loops.
+SEAL_REEXEC_ENV = "SUTANDO_ACCOUNT_CARD_SEAL_REEXEC"
+
+
+def seal_python(environ=None, executable: Optional[str] = None, have_seal=None) -> Optional[str]:
+    """The interpreter to run this script again with, when this one cannot seal a sign-in code (no
+    `cryptography`, not even the desktop app's copy beside it) and the engine's can: SUTANDO_PY if it
+    can run, else the Python bundled beside the engine (scripts/python-binary.sh's order). A core runs
+    its card scripts with `python3` from its PATH, which can be one with no `cryptography` (Homebrew's
+    comes before the engine's), and Add account then refused with NO_SEAL. None: stay here (and on
+    Windows, where os.execv does not replace the process)."""
+    environ = os.environ if environ is None else environ
+    executable = sys.executable if executable is None else executable
+    if environ.get(SEAL_REEXEC_ENV) or os.name == "nt":
+        return None
+    if have_seal is None:
+        from ag2_sparrow import card_seal
+
+        def have_seal():
+            try:
+                card_seal._bundled_crypto()
+                return True
+            except Exception:  # noqa: BLE001 - a broken copy means "cannot seal", never a crash of the card
+                return False
+    if have_seal():
+        return None
+    here = os.path.realpath(executable) if executable else ""
+    for candidate in (environ.get("SUTANDO_PY", ""), str(_REPO.parent / "runtime" / "python" / "bin" / "python3")):
+        if candidate and os.path.isfile(candidate) and os.access(candidate, os.X_OK) \
+                and os.path.realpath(candidate) != here:
+            return candidate
+    return None
+
+
 if __name__ == "__main__":
+    # Only a tap (`reply`) seals or opens a code; every other command starts without the probe.
+    _py = seal_python() if "reply" in sys.argv[1:] else None
+    if _py:
+        os.environ[SEAL_REEXEC_ENV] = "1"
+        os.execv(_py, [_py, str(Path(__file__).resolve()), *sys.argv[1:]])
     sys.exit(main())

@@ -8,20 +8,26 @@ Contract: atomic replace by an owner-only (0600) file; an observation older than
 `recent_rejections` and `credential_state*` carry across; no usable `rate_limits`,
 no write; the lock is waited on briefly, then the observation is skipped.
 
-A status line reading is dated by the session's last API reply (the newest served assistant turn in its
-transcript, or its subagents'), never by the transcript's last change: the status line re-renders the
-last numbers it holds. No reply found, no write. Only the core and pool workers (`session_seat`) whose launch
-record names their account write, and only under the account they make their requests on; another
-session's, or an untracked one's, cannot be told apart from its folder's current sign-in. Within an entry's
-still-open window a lower reading, or one whose reset differs, is refused; a reading of a window that
-has ended is refused. Each status line decision is one line of `logs/quota-statusline-history.jsonl`.
+A status line reading is dated by the session's last API reply (the newest served turn in the tail of its
+transcript or of its subagents'), never by the transcript's last change: the status line re-renders the
+last numbers it holds. A transcript with no reply in reach dates nothing, and nothing is written; a session
+with no transcript is dated now. An entry dated by a reply says so (`dated_by`), and a lower percentage is
+refused against it while that same window is still open: usage only grows within a window.
 
 Per account: each write is keyed by the writing session's login (`claude_account`). The
 top level is the core's account only, so readers see the core's numbers; every account's
 latest entry is under `accounts`. Another login never changes the core's numbers or status.
 An entry continues only the same identified login's; a login with no oauthAccount is advisory.
-A session still on its launch account after its folder signs in to another files under the launch account;
-one that uses the new sign-in from its next request files nothing until a reading shows the new account's windows.
+A session whose folder holds a stored sign-in file stays on its launch account after the folder signs in
+to another, and files under the launch account. Any other session is on whatever account its folder is
+signed in to; after that sign-in changes under it, it files nothing until it is confirmed there
+(core_limit_hold.observe_session_use: the folder has read the same for the settle period and the session's
+transcript records a served reply to a request started after it). The settle period only withholds; it
+proves no account. After a change every reading is filed only when the transcript ties it to a request
+started after the period and its windows do not contradict the folder's account; a limit is not filed at
+all, since a failure names no request. A session that is neither the core nor a pool worker is held to the
+same from the first change of its folder on record. What cannot be read is withheld: no account is a default.
+No session's write changes the top level while the core is between accounts.
 Each identified entry carries `identity` (email, organisation, a display label), so two organisations
 under one email read apart; an entry written before that has none until its login writes again.
 
@@ -29,6 +35,8 @@ Usage report: `record_usage_report` files the plan rows of Claude Code's `/usage
 an experimental type), fetched by a fresh CLI on the session's folder, under that folder's sign-in, as the
 entry's `usage_report` block, which a status line write carries across; never while the session runs on
 another account than its folder. Unknown row kinds are ignored; a report with no row list writes nothing.
+A report and a 7-day window that are both open and end at different times are two accounts': such a
+report is not filed beside that window, and a status line write does not carry one across.
 """
 from __future__ import annotations
 
@@ -46,12 +54,8 @@ from typing import Any, Optional
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 SOURCE = "statusline"
-TRANSCRIPT_TAIL_BYTES = 256 * 1024
-MAX_SUBAGENT_TRANSCRIPTS = 4
-RESET_SLACK_S = 60.0
-HISTORY_FILE = "quota-statusline-history.jsonl"
 DATED_BY, DATED_BY_REPLY = "dated_by", "reply"
-MAX_HISTORY_BYTES = 512 * 1024
+MAX_SUBAGENT_TRANSCRIPTS = 4
 QUOTA_FILE = "quota-state.json"
 MAX_RECENT_REJECTIONS = 20  # the proxy's MAX_RECENT_REJECTIONS
 P = "anthropic-ratelimit-unified-"
@@ -126,6 +130,21 @@ def _carry(prev: dict, state: dict) -> None:
         state[USAGE_REPORT] = prev[USAGE_REPORT]
 
 
+def report_of_another_account(report: Any, reset_7d: Any, now: float) -> bool:
+    """Whether a usage report's all-model week and a status line's 7-day window (`reset_7d`, epoch or
+    ISO) are both still open and end at different times: they were read on two accounts. Unread is False."""
+    week = report.get("weekly_all") if isinstance(report, dict) else None
+    mine = _parse_iso(week.get("resets_at")) if isinstance(week, dict) else None
+    theirs = _number(reset_7d) if _number(reset_7d) is not None else _parse_iso(reset_7d)
+    if mine is None or theirs is None:
+        return False
+    try:
+        from core_limit_hold import windows_apart
+        return windows_apart({"seven_day": mine}, {"seven_day": theirs}, now)
+    except Exception:  # noqa: BLE001
+        return False
+
+
 USAGE_REPORT = "usage_report"
 MAX_SCOPED_LANES = 4
 
@@ -174,6 +193,8 @@ def record_from_usage_report(prev: Any, lanes: dict, observed_at: float, stale_a
     before = _parse_iso(held.get("read_at"))
     if before is not None and observed_at < before:
         return None
+    if report_of_another_account(lanes, prev.get("resets_at_7d"), observed_at):
+        return None
     state = {**prev, USAGE_REPORT: {**lanes, "read_at": iso(observed_at),
                                     "stale_after_s": int(stale_after_s)}}
     state.setdefault("source", SOURCE)
@@ -219,39 +240,31 @@ def _rejection_holds(prev: dict, windows: dict, observed: float, bound: bool) ->
     return not (moved and all(u < 100 for u, _r in windows.values()))
 
 
-def statusline_refusal(prev: Any, windows: dict, observed: float) -> Optional[str]:
-    """Why a reading taken at `observed` cannot replace the entry `prev`, else None. Usage only grows
-    within a window, and one account's window has one reset: against an entry this writer dated by a
-    tracked session's reply (`dated_by`), a lower or re-dated open window is a stale or misfiled
-    reading, and is refused, never merged. An entry without that provenance is not held to it."""
-    prev = prev if isinstance(prev, dict) else {}
-    checked = _parse_iso(prev.get("last_checked"))
-    if checked is not None and observed < checked:
-        return "older than the record"
+def lower_in_open_window(prev: dict, windows: dict, observed: float) -> bool:
+    """Whether a reading shows less used than the entry `prev`, dated by a reply, holds for the same
+    window (resets within RESET_SLACK_S) while it is still open. A window with another reset is another
+    window and says nothing here, one the provider reset early included."""
+    from core_limit_hold import RESET_SLACK_S
     if prev.get(DATED_BY) != DATED_BY_REPLY:
-        return None
+        return False
     for short, (used, reset) in windows.items():
-        held_reset = _parse_iso(prev.get(f"resets_at_{short}"))
-        held_used = _number(prev.get(f"utilization_{short}"))
-        if held_reset is None or held_used is None:
-            continue
-        if held_reset > observed:
-            if abs(reset - held_reset) > RESET_SLACK_S:
-                return f"{short} reset differs from the open window"
-            if float(_fraction(used)) < held_used:
-                return f"{short} lower within its window"
-        elif reset <= held_reset + RESET_SLACK_S:
-            return f"{short} window has ended"
-    return None
+        held, ends = _number(prev.get(f"utilization_{short}")), _parse_iso(prev.get(f"resets_at_{short}"))
+        if held is not None and ends is not None and ends > observed and abs(reset - ends) <= RESET_SLACK_S \
+                and float(_fraction(used)) < held:
+            return True
+    return False
 
 
-def record_from_statusline(prev: Any, status: Any, observed_at: float,
-                           now: Optional[float] = None, bound: bool = True) -> Optional[dict]:
-    """The record one status line observation writes, or None for no write (no usable
-    `rate_limits`, or a reading statusline_refusal refuses)."""
+def record_from_statusline(prev: Any, status: Any, observed_at: float, now: Optional[float] = None,
+                           bound: bool = True, by_reply: bool = False) -> Optional[dict]:
+    """The record one status line observation writes, or None for no write (no usable `rate_limits`,
+    older than the record on disk, or lower_in_open_window). `by_reply`: `observed_at` is a reply's time."""
     prev = prev if isinstance(prev, dict) else {}
     windows = windows_from_statusline(status)
-    if windows is None or statusline_refusal(prev, windows, observed_at) is not None:
+    if windows is None:
+        return None
+    checked = _parse_iso(prev.get("last_checked"))
+    if checked is not None and observed_at < checked or lower_in_open_window(prev, windows, observed_at):
         return None
     held = _rejection_holds(prev, windows, observed_at, bound)
     at = iso(observed_at)
@@ -270,12 +283,15 @@ def record_from_statusline(prev: Any, status: Any, observed_at: float,
     for short, (used, reset) in windows.items():
         state[f"utilization_{short}"] = float(_fraction(used))
         state[f"resets_at_{short}"] = iso(reset)
+    if report_of_another_account(state.get(USAGE_REPORT), state.get("resets_at_7d"), observed_at):
+        del state[USAGE_REPORT]
     state["limit_state"] = "rejected" if held else "allowed"
-    state[DATED_BY] = DATED_BY_REPLY
     if held:
         for k in ("exhausted_since", "rejected_by", "rejected_until", "rejected_numbers"):
             if k in prev:
                 state[k] = prev[k]
+    if by_reply:
+        state[DATED_BY] = DATED_BY_REPLY
     state["source"] = SOURCE
     return state
 
@@ -314,45 +330,53 @@ def record_with_rate_limit(prev: Any, at: float, detail: str = "") -> dict:
 
 def _last_reply(path: Path) -> Optional[float]:
     """When transcript `path` last recorded a provider-served turn, from a bounded read of its tail."""
-    from core_limit_hold import served_turn
-    try:
-        with open(path, "rb") as fh:
-            fh.seek(max(0, os.fstat(fh.fileno()).st_size - TRANSCRIPT_TAIL_BYTES))
-            lines = fh.read().decode("utf-8", "replace").splitlines()
-    except OSError:
-        return None
-    for line in reversed(lines):
+    from core_limit_hold import TRANSCRIPT_TAIL_BYTES, _served_turn, _transcript_tail
+    for line in reversed(_transcript_tail(path, path.stat().st_size, TRANSCRIPT_TAIL_BYTES)):
         try:
             entry = json.loads(line)
         except ValueError:
             continue
-        if isinstance(entry, dict) and served_turn(entry) is not None:
+        if isinstance(entry, dict) and _served_turn(entry):
             at = _parse_iso(entry.get("timestamp"))
             if at is not None:
                 return at
     return None
 
 
-def observed_at(status: Any, now: Optional[float] = None) -> Optional[float]:
-    """When the numbers were last current: the session's newest API reply, in its transcript or its
-    subagents' (one process, one set of numbers); None when none is found. Not the transcript's last
-    change, which hooks, queued messages and titles move with no reply."""
+def replied_at(transcript: Path) -> Optional[float]:
+    """The session's newest API reply, in its transcript or its subagents' (one process holds one set
+    of numbers); None when none is in reach. Raises FileNotFoundError when there is no transcript."""
+    found = [_last_reply(transcript)]
+    try:
+        subs = sorted((transcript.with_suffix("") / "subagents").glob("agent-*.jsonl"),
+                      key=lambda p: p.stat().st_mtime, reverse=True)[:MAX_SUBAGENT_TRANSCRIPTS]
+        for sub in subs:
+            found.append(_last_reply(sub))
+    except OSError:
+        pass
+    return max((at for at in found if at is not None), default=None)
+
+
+def _observed(status: Any, now: Optional[float] = None) -> tuple:
+    """(when the numbers were last current, whether a reply dates them); (None, False) when the
+    session's transcript is there and names no reply, or cannot be read. With no transcript, now."""
     now = time.time() if now is None else now
     path = status.get("transcript_path") if isinstance(status, dict) else None
     if not isinstance(path, str) or not path:
-        return None
-    main = Path(path)
-    best = _last_reply(main)
+        return now, False
     try:
-        subs = sorted((main.with_suffix("") / "subagents").glob("agent-*.jsonl"),
-                      key=lambda p: p.stat().st_mtime, reverse=True)[:MAX_SUBAGENT_TRANSCRIPTS]
+        at = replied_at(Path(path))
+    except FileNotFoundError:
+        return now, False
     except OSError:
-        subs = []
-    for sub in subs:
-        at = _last_reply(sub)
-        if at is not None and (best is None or at > best):
-            best = at
-    return None if best is None else min(now, best)
+        return None, False
+    return (None, False) if at is None else (min(now, at), True)
+
+
+def observed_at(status: Any, now: Optional[float] = None) -> Optional[float]:
+    """When the numbers were last current (_observed): the session's last API reply. Not the
+    transcript's last change, which queued messages, hooks and titles move with no reply."""
+    return _observed(status, now)[0]
 
 
 def quota_path(workspace=None) -> Path:
@@ -461,11 +485,9 @@ def route(prev: Any, key: str, is_core: bool, build, bound: bool = True,
     return out
 
 
-def _who(workspace, config_dir: Optional[str], core_dir: Optional[str], change: Optional[tuple],
-         core_on: Optional[str] = None) -> tuple:
+def _who(workspace, config_dir: Optional[str], core_dir: Optional[str], change: Optional[tuple]) -> tuple:
     """(key, is the core's account, is an identified account, its readable identity) for the
-    writing session, whose folder's account `change` (_account_change) was read once. `core_on` is
-    the core's account in use when the writer is the core, from its own launch snapshot."""
+    writing session, whose folder's account `change` (_account_change) was read once."""
     from claude_account import account_key, core_config_dir, identity_for, is_identified, same_login
     config_dir = config_dir or os.environ.get("CLAUDE_CONFIG_DIR") or None
     core_dir = core_dir if core_dir is not None else core_config_dir()
@@ -476,71 +498,69 @@ def _who(workspace, config_dir: Optional[str], core_dir: Optional[str], change: 
     else:
         bound = is_identified(key)
         identity = identity_for(config_dir, key) if bound else None
-    running = core_on or _core_running(workspace)  # its launch account, until it restarts or moves in place
+    running = _core_running(workspace)  # its launch account, until it restarts or moves in place
     is_core = bound and (key == running if running else not launched and same_login(config_dir, core_dir))
-    return key, is_core, bound, identity
+    # While the core itself is between accounts no session's write is the core's: the top level stays.
+    return key, is_core and not _core_between(workspace), bound, identity
 
 
-def _seat(env=None) -> Optional[str]:
-    """"core" or the pool worker's seat for the session `env` describes; None for any other session,
-    whose account cannot be told apart from its folder's current sign-in, or when unread."""
+def _core_between(workspace) -> bool:
     try:
-        from core_limit_hold import session_seat
-        known, seat = session_seat(env)
-    except Exception:  # noqa: BLE001
-        return None
-    return (seat or "core") if known else None
+        from core_limit_hold import between_accounts
+        return between_accounts(Path(workspace)) is not False
+    except Exception:  # noqa: BLE001 — unread: no write is taken for the core's
+        return True
 
 
-def _tracked(workspace, env=None) -> tuple:
-    """(seat, the account the session makes its requests on, the launch record both come from) for the core
-    or a pool worker whose own launch record (core_limit_hold.own_launch_record, read once) names its account.
-    The account is None when that record is missing, null, corrupt, unread or another launch's: untracked
-    is not "unchanged", and writes nothing. Every later check on the write path uses the same record."""
-    seat = _seat(env)
-    if seat is None:
-        return None, None, None
+def _decision(workspace, status: Any = None, now: Optional[float] = None) -> tuple:
+    """core_limit_hold.filing_decision for this session; its HOLD when that cannot be read."""
     try:
-        from core_limit_hold import account_in_use, own_launch_record
-        snap = own_launch_record(Path(workspace), env)
-        if snap is None:
-            return seat, None, None
-        return seat, account_in_use(Path(workspace), None if seat == "core" else seat, record=snap), snap
+        from core_limit_hold import filing_decision
+        return filing_decision(Path(workspace), status, now=now)
     except Exception:  # noqa: BLE001
-        return seat, None, None
+        return ("hold",)
 
 
-def _account_change(workspace, env=None, record: Optional[dict] = None) -> Optional[tuple]:
+def _filed_as_decided(workspace, decision: tuple, key: str, status: Any, now: Optional[float], build):
+    """`build` for the write under the record's lock, only if the decision made before it still stands:
+    made again there it is the same, and the key the write goes under is the account it was bound to.
+    Anything else files nothing."""
+    def checked(prev):
+        if decision[0] != "file" or (decision[1] is not None and key != decision[1]):
+            return None
+        return build(prev) if _decision(workspace, status, now) == decision else None
+    return checked
+
+
+UNREAD = ("", "", "unread")
+
+
+def _account_change(workspace) -> Optional[tuple]:
     """(on, now_on, held, pending or likely) when this session's folder is signed in to another account
-    than the one the session is known to use; else None, unread included. Digests only."""
+    than the one the session is known to use; None when it is not. UNREAD when that cannot be read:
+    nothing is filed then. Digests only."""
     try:
         from core_limit_hold import session_account_change
-        return session_account_change(Path(workspace), env, record)
-    except Exception:  # noqa: BLE001 — unread is today's routing, never a guess
-        return None
+        return session_account_change(Path(workspace))
+    except Exception:  # noqa: BLE001
+        return UNREAD
 
 
 def _between_accounts(change: Optional[tuple]) -> bool:
-    """Whether this session takes its folder's new sign-in from its next request and no reading has
-    proved it there yet: what it reports cannot be filed under either account for certain."""
+    """Whether this session's folder changed its sign-in under it and the session is not confirmed
+    there yet: what it reports cannot be filed under either account for certain."""
     from core_limit_hold import HELD
     return bool(change) and change[2] != HELD
 
 
-def _of_account_left(workspace, status: Any, now: Optional[float], env=None, record: Optional[dict] = None) -> bool:
+def moved_at(workspace) -> Optional[float]:
+    """When this session was confirmed on the account its folder changed to under it (this launch), else
+    None: a usage report read before then was not read for the session as it runs now."""
     try:
-        from core_limit_hold import reading_of_account_left
-        return reading_of_account_left(Path(workspace), status, env=env, now=now, record=record)
+        from core_limit_hold import session_moved_at
+        return session_moved_at(Path(workspace))
     except Exception:  # noqa: BLE001
-        return False
-
-
-def _just_moved(workspace, now: float, env=None, record: Optional[dict] = None) -> bool:
-    try:
-        from core_limit_hold import just_moved
-        return just_moved(Path(workspace), env=env, now=now, record=record)
-    except Exception:  # noqa: BLE001
-        return False
+        return None
 
 
 def _core_running(workspace) -> Optional[str]:
@@ -551,92 +571,28 @@ def _core_running(workspace) -> Optional[str]:
         return None
 
 
-def history_path(workspace) -> Path:
-    return Path(workspace) / "logs" / HISTORY_FILE
-
-
-def _pair(win: Any) -> Optional[list]:
-    return [win[0], int(win[1])] if win else None
-
-
-def _held_windows(entry: Any) -> dict:
-    entry = entry if isinstance(entry, dict) else {}
-    out = {}
-    for _key, short in WINDOWS:
-        used, reset = _number(entry.get(f"utilization_{short}")), _parse_iso(entry.get(f"resets_at_{short}"))
-        if used is not None and reset is not None:
-            out[short] = [round(used * 100.0, 4), int(reset)]
-    return out
-
-
-def append_history(workspace, line: dict) -> None:
-    """Append one decision line to the capped history (one rotation, `.1`). Never raises, never waits:
-    a held lock skips the line."""
-    try:
-        from file_lock import try_lock_fd, unlock_fd
-        path = history_path(workspace)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(str(path.with_name(path.name + ".lock")), os.O_CREAT | os.O_RDWR, 0o600)
-        try:
-            if not try_lock_fd(fd):
-                return
-            try:
-                if path.exists() and path.stat().st_size >= MAX_HISTORY_BYTES:
-                    os.replace(path, path.with_name(path.name + ".1"))
-                out = os.open(str(path), os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o600)
-                with os.fdopen(out, "a", encoding="utf-8") as fh:
-                    fh.write(json.dumps(line, sort_keys=True) + "\n")
-            finally:
-                unlock_fd(fd)
-        finally:
-            os.close(fd)
-    except Exception:  # noqa: BLE001
-        pass
-
-
 def record_statusline(workspace, status: Any, now: Optional[float] = None,
-                      config_dir: Optional[str] = None, core_dir: Optional[str] = None, env=None) -> bool:
-    """Record one status line observation under the session's account; True when written. Each
-    observation with `rate_limits` adds one history line with the decision and its reason.
-    `config_dir` defaults to the session's CLAUDE_CONFIG_DIR, `core_dir` to the core's, `env` to os.environ."""
-    windows = windows_from_statusline(status)
-    if windows is None:
+                      config_dir: Optional[str] = None, core_dir: Optional[str] = None) -> bool:
+    """Record one status line observation under the session's account; True when written.
+    `config_dir` defaults to the session's CLAUDE_CONFIG_DIR, `core_dir` to the core's."""
+    change = _account_change(workspace)
+    if windows_from_statusline(status) is None or _between_accounts(change):
         return False
-    at = time.time() if now is None else now
-    seat, in_use, snap = _tracked(workspace, env)
-    line = {"at": iso(at), "seat": seat, "model": _model(status) or None,
-            "offered": {s: _pair(windows.get(s)) for _k, s in WINDOWS if s in windows}}
-
-    def done(reason: Optional[str], written: bool = False) -> bool:
-        append_history(workspace, {**line, "decision": "written" if written else "refused", "reason": reason})
-        return written
-
-    if seat is None:
-        return done("not the core or a pool worker")
-    if in_use is None:
-        return done("account not tracked")
-    change = _account_change(workspace, env, snap)
-    if _between_accounts(change):
-        return done("between accounts")
-    if _of_account_left(workspace, status, now, env, snap):  # a late answer to a request sent before the move
-        return done("a reading of the account left")
-    seen = observed_at(status, at)
+    decision = _decision(workspace, status, now)
+    if decision[0] != "file":
+        return False
+    kept = {k: v for k, v in status["rate_limits"].items() if k not in decision[3]}
+    filed = {**status, "rate_limits": kept}
+    if windows_from_statusline(filed) is None:
+        return False
+    seen, by_reply = _observed(status, now)
     if seen is None:
-        return done("no reply time")
-    key, is_core, bound, identity = _who(workspace, config_dir, core_dir, change,
-                                         in_use if seat == "core" else None)
-    line.update(account=key[-4:], replied_at=iso(seen))
-    if key != in_use:
-        return done("not the account in use")
-    why: dict = {}
-
-    def build(entry):
-        line["before"] = _held_windows(entry)
-        why["reason"] = statusline_refusal(entry, windows, seen)
-        return None if why["reason"] else record_from_statusline(entry, status, seen, now, bound=bound)
-
-    written = _update(workspace, lambda prev: route(prev, key, is_core, build, bound, identity), LOCK_WAIT_S)
-    return done(why.get("reason") or (None if written else "record busy"), written)
+        return False
+    key, is_core, bound, identity = _who(workspace, config_dir, core_dir, change)
+    return _update(workspace, _filed_as_decided(workspace, decision, key, status, now, lambda prev: route(
+        prev, key, is_core,
+        lambda e: record_from_statusline(e, filed, seen, now, bound=bound, by_reply=by_reply),
+        bound, identity)), LOCK_WAIT_S)
 
 
 def session_off_its_folder(workspace) -> bool:
@@ -658,25 +614,24 @@ def record_usage_report(workspace, report: Any, stale_after_s: float, now: Optio
     key, is_core, bound, identity = _who(workspace, config_dir, core_dir, None)
     if not bound or (probed is not None and key != probed):  # the key it is filed under is the one probed
         return False
-    return _update(workspace, lambda prev: route(
+    # Checked again under the lock: a sign-in change between the check above and the write files nothing.
+    return _update(workspace, lambda prev: None if session_off_its_folder(workspace) or _who(
+        workspace, config_dir, core_dir, None)[0] != key else route(
         prev, key, is_core, lambda e: record_from_usage_report(e, lanes, at, stale_after_s),
         bound, identity), LOCK_WAIT_S)
 
 
 def record_rate_limit(workspace, now: Optional[float] = None, detail: str = "",
-                      config_dir: Optional[str] = None, core_dir: Optional[str] = None, env=None) -> bool:
-    """Record one StopFailure `rate_limit` under the session's account; True when written. Not written by
-    a session that is not the core or a pool worker, while the session is between accounts, nor just
-    after its move: the request may be the old account's."""
+                      config_dir: Optional[str] = None, core_dir: Optional[str] = None) -> bool:
+    """Record one StopFailure `rate_limit` under the session's account; True when written. Not written
+    once the session's folder has changed its sign-in under it (core_limit_hold.filing_decision), until
+    the session is launched again: a failure names no request, so it may be the old account's."""
     at = time.time() if now is None else now
-    seat, in_use, snap = _tracked(workspace, env)
-    if seat is None or in_use is None:
+    change = _account_change(workspace)
+    decision = _decision(workspace, None, at)
+    if change is UNREAD or decision[0] != "file":
         return False
-    change = _account_change(workspace, env, snap)
-    if _between_accounts(change) or _just_moved(workspace, at, env, snap):
-        return False
-    key, is_core, bound, identity = _who(workspace, config_dir, core_dir, change, in_use if seat == "core" else None)
-    if key != in_use:
-        return False
-    return _update(workspace, lambda prev: route(
-        prev, key, is_core, lambda e: record_with_rate_limit(e, at, detail), bound, identity), 2.0)
+    held = change if change and not _between_accounts(change) else None
+    key, is_core, bound, identity = _who(workspace, config_dir, core_dir, held)
+    return _update(workspace, _filed_as_decided(workspace, decision, key, None, at, lambda prev: route(
+        prev, key, is_core, lambda e: record_with_rate_limit(e, at, detail), bound, identity)), 2.0)

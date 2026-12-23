@@ -10,7 +10,6 @@ from __future__ import annotations
 from _helpers.hermetic_env import isolate_os_environ
 
 isolate_os_environ()
-from _helpers.quota_writer import as_core_session
 
 import importlib.util
 import io
@@ -72,7 +71,6 @@ class Tmp(unittest.TestCase):
         self.core_patch = mock.patch.object(claude_account, "core_config_dir", return_value=str(self.core))
         self.core_patch.start()
         self.addCleanup(self.core_patch.stop)
-        as_core_session(self, qr)
 
 
 class Writer(Tmp):
@@ -99,9 +97,9 @@ class Writer(Tmp):
         out = qr.record_from_statusline(prev, _status(model=None), T0 + 1)
         self.assertEqual(out["last_request"]["model"], "claude-x")
 
-    def test_a_missing_transcript_dates_nothing(self):
+    def test_a_missing_transcript_falls_back_to_now(self):
         st = dict(_status(), transcript_path=str(self.d / "gone.jsonl"))
-        self.assertIsNone(qr.observed_at(st, now=T0))
+        self.assertEqual(qr.observed_at(st, now=T0), T0)
 
     def test_a_failed_write_leaves_no_temp_file(self):
         target = self.ws / "state" / "x.json"

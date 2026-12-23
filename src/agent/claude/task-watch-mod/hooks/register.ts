@@ -35,7 +35,7 @@ export const HOLD_NOTICE_MS = 300_000
 const HOLD_RECHECK_MS = 60_000
 // $1 python, $2 result_publish.py, $3 the result file, $4 its body (read on stdin). Always exits 0 and prints
 // `rc=<publisher's exit>`, so a missing line means the run itself failed and its outcome is unknown.
-const PUBLISH_SH = 'printf \'%s\\n\' "$4" | "$1" "$2" "$3"; echo "rc=$?"'
+const PUBLISH_SH = 'printf \'%s\\n\' "$4" | "$1" "$2" "$3" --machine-notice; echo "rc=$?"'
 // result_publish.py's exit when the file was renamed into place but its directory sync failed: it is visible.
 const PUBLISHED_UNCONFIRMED = 3
 // result_publish.py exits that wrote nothing: failed, refused, a result gate's refusal, a gate that cannot run.

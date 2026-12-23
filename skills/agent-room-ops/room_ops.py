@@ -26,6 +26,7 @@ graceful-degrade); this file is the unified CLI that dispatches to them.
                                (--task-file TASK | --no-task) [--operation-id ID] [--agent mxid]  # Commons Actions,
                                # plus the named room Actions in action.NAMED
     python3 room_ops.py action operation <room> <operation-id>      # what became of an execute (read-only)
+    python3 room_ops.py skills list|publish|contribute|install|resume|confirm <room> ...
     python3 room_ops.py capabilities                                 # supported commands + say flags
 
 Every subcommand prints a structured JSON result and **exits 0** for any
@@ -321,6 +322,10 @@ def _run(argv):
                    help="execute: reuse the id of an earlier attempt to retry it without acting twice")
     p.add_argument("--agent", dest="agent_mxid", default=os.environ.get("AGENT_MXID"))
 
+    p = sub.add_parser("skills", help="publish and install skills through MCP room Actions",
+                       usage="room_ops skills {list,publish,contribute,install,resume,confirm} <room> ...")
+    p.add_argument("skill_args", nargs=argparse.REMAINDER)
+
     sub.add_parser("capabilities", help="print, as JSON, the subcommands and `say` flags this "
                                         "copy supports, so a caller can pick a capable copy")
 
@@ -381,13 +386,13 @@ def _run(argv):
             res = {"ok": False, "complete_available_history": False, "reason": "Invalid history window or membership data"}
     elif a.cmd == "say":
         if (a.message is None) == (a.body_file is None):
-            print(json.dumps({"ok": False, "reason": "say requires exactly one positional message or --body-file"}))
+            print(json.dumps({"ok": False, "state": "not_sent", "reason": "say requires exactly one positional message or --body-file"}))
             return 2
         if a.body_file is not None:
             try:
                 a.message = Path(a.body_file).read_text(encoding="utf-8")
             except (OSError, UnicodeError):
-                print(json.dumps({"ok": False, "reason": "Cannot read UTF-8 message file"}))
+                print(json.dumps({"ok": False, "state": "not_sent", "reason": "Cannot read UTF-8 message file"}))
                 return 2
         _kw = {"reply_to": a.reply_to}
         if a.worker:
@@ -401,13 +406,18 @@ def _run(argv):
                 refusal = _say.extra_content_problem(_extra)
             if refusal:
                 # A malformed payload is the caller's bug, never a transient no-op: exit 1.
-                print(json.dumps(_say._result(False, room_id=a.room_id, reason=refusal), indent=2))
+                print(json.dumps(_say._result(False, room_id=a.room_id, state="not_sent", reason=refusal), indent=2))
                 return 1
             _kw["extra_content"] = _extra
         if a.thread_root:
             _kw["thread_root"] = a.thread_root
         res = _say.say(a.message, a.room_id, a.agent_mxid, **_kw)
         _record_say(res)
+    elif a.cmd == "skills":
+        import room_skills
+        res = room_skills.run(a.skill_args)
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0 if res.get("ok") else 1
     elif a.cmd == "action":
         try:
             raw = Path(a.args_file).read_text(encoding="utf-8") if a.args_file else (a.args_json or "{}")

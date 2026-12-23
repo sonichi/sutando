@@ -38,9 +38,8 @@ from ag2_sparrow import remote_gateway_bridge as rgb  # noqa: E402
 CONTRACT = json.loads((REPO / "contracts" / "quota_status.v1" / "heartbeat.json").read_text())
 LIMITED = json.loads((REPO / "contracts" / "quota_status.v1" / "heartbeat-limited.json").read_text())
 NOW = 1795176000.0
-TOP_KEYS = {"v", "five_hour", "seven_day", "limit_state", "resumes_at", "last_checked", "weekly_all"}
+TOP_KEYS = {"v", "five_hour", "seven_day", "limit_state", "resumes_at", "last_checked"}
 WINDOW_KEYS = {"used_pct", "resets_at"}
-WEEKLY_ALL_KEYS = WINDOW_KEYS | {"source", "as_of"}
 
 
 def record(**kw):
@@ -70,7 +69,6 @@ class Projection(unittest.TestCase):
         self.assertLessEqual(set(block), TOP_KEYS)
         for name in ("five_hour", "seven_day"):
             self.assertEqual(set(block[name]), WINDOW_KEYS)
-        self.assertEqual(set(block["weekly_all"]), WEEKLY_ALL_KEYS)
         text = json.dumps(block)
         for leak in ("acct", "secret", "claude-opus", "detail", "stopfailure", "headers"):
             self.assertNotIn(leak, text)
@@ -102,9 +100,7 @@ class Projection(unittest.TestCase):
                            "anthropic-ratelimit-unified-7d-reset": "1795600000"},
                "last_checked": "2026-11-20T12:00:00.000Z"}
         self.assertEqual(qs.project(rec, NOW), {"v": 1, "seven_day": {"used_pct": 25.0, "resets_at": 1795600000},
-                                                "limit_state": "allowed", "last_checked": 1795176000,
-                                                "weekly_all": {"used_pct": 25.0, "resets_at": 1795600000,
-                                                               "source": "proxy", "as_of": 1795176000}})
+                                                "limit_state": "allowed", "last_checked": 1795176000})
 
     def test_a_limit_with_no_stamp_resumes_at_the_fullest_window_reset(self):
         rec = record(rejected_until=None)
@@ -569,8 +565,7 @@ class Heartbeat(unittest.TestCase):
                 raise urllib.error.HTTPError("u", 422, "bad", {}, io.BytesIO(b""))
             return {}
         body = self.beat(core_row(), force=True, req=refuse)
-        self.assertEqual(len(self.sent), 3, "with its optional lanes, without them, without the block")
-        self.assertNotIn("weekly_all", self.sent[1]["health"]["quota"])
+        self.assertEqual(len(self.sent), 2)
         self.assertNotIn("quota", body["health"])
         self.assertNotIn(rgb.QUOTA_STATUS_CAPABILITY, body["capabilities"])
         self.assertGreater(rgb._quota_status_refused_until, time.time())
@@ -580,15 +575,7 @@ class Heartbeat(unittest.TestCase):
 
     def _scoped(self):
         self.block = {**self.block, "weekly_scoped": [{"model": "Opus", "used_pct": 61.0, "resets_at": 1796547600}]}
-        return {k: v for k, v in self.block.items() if k not in ("weekly_scoped", "weekly_all")}
-
-    def test_a_broker_refusing_the_weekly_all_lane_gets_the_base_block(self):
-        base = self._scoped()
-        self.assertIn("weekly_all", self.block)
-        body = self.beat(core_row(), force=True, req=self._refuse("weekly_all"))
-        self.assertEqual((len(self.sent), body["health"]["quota"]), (2, base))
-        self.assertIn(rgb.QUOTA_STATUS_CAPABILITY, body["capabilities"])
-        self.assertEqual(rgb._quota_status_refused_until, 0.0)
+        return {k: v for k, v in self.block.items() if k != "weekly_scoped"}
 
     @staticmethod
     def _refuse(key):
@@ -712,7 +699,7 @@ class Cli(unittest.TestCase):
             out = io.StringIO()
             with mock.patch.object(qs, "resolve_workspace", return_value=tmp), \
                     mock.patch("claude_account.core_account", return_value="acct-core"), \
-                    mock.patch.object(qs.time, "time", return_value=NOW), mock.patch("sys.stdout", out):
+                    mock.patch("sys.stdout", out):
                 self.assertEqual(qs.main(["show"]), 0)
         shown = json.loads(out.getvalue())
         self.assertEqual(shown["limit_state"], "allowed")

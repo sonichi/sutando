@@ -26,7 +26,7 @@ fi
 
 # Non-comment lines only — the header comment legitimately explains WHY this
 # script exists relative to the reaper; what must never appear is a CALL.
-if grep -v '^\s*#' "$REPO/scripts/restart-gateway-lanes.sh" | grep -q 'reap_stale_task_watcher'; then
+if grep -q 'reap_stale_task_watcher' <<<"$(grep -v '^\s*#' "$REPO/scripts/restart-gateway-lanes.sh")"; then
   bad "restart-gateway-lanes.sh never calls the watcher reaper" \
     "a call was found — this script must stay watcher-blind"
 else

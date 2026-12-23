@@ -2,7 +2,7 @@
 """Regenerate the package modules from the canonical sutando src/ (single source).
 
 Everything in MAP below is bundled verbatim from sonichi/sutando `src/`, which is
-canonical for those modules — currently 54 of them, including outbox.py and its
+canonical for those modules — currently 57 of them, including outbox.py and its
 transport seam outbox_adapter.py. Only the modules NOT in MAP are package-canonical
 and intentionally diverge from src (remote_gateway_bridge, _dirs, send_allowlist:
 dir-interface, no workspace-resolution).
@@ -94,6 +94,7 @@ MAP = {
     # the tmux tri-state probe and the guarded pane-key send with its two shell scripts
     "src/tmux_probe.py": "tmux_probe.py",
     "src/tmux_pane_keys.py": "tmux_pane_keys.py",
+    "src/pane_key_policy.py": "pane_key_policy.py",
     # what typing /model into Claude Code relies on, shared with the core's model-switch skill
     "src/claude_model_switch.py": "claude_model_switch.py",
     # the one reader of a CLI's input box (the core's pane gate re-exports it); claude_model_switch imports it
@@ -119,6 +120,8 @@ MAP = {
     # core's account card
     "src/detached_login.py": "detached_login.py",
     "src/claude_signin_handoff.py": "claude_signin_handoff.py",
+    # what a Claude sign-in may show on a runtime profile; the claude-local reader builds its block with it
+    "src/claude_signin_rules.py": "claude_signin_rules.py",
 }
 PKG_DIR = Path(__file__).resolve().parent.parent / "ag2_sparrow"
 REPO_ROOT = Path(__file__).resolve().parents[3]

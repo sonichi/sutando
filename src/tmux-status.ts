@@ -33,6 +33,7 @@ const LINES_BACK = 30;
 
 let _cache: { ts: number; result: TmuxParseResult } | null = null;
 let _refreshInFlight = false;
+let _refreshScheduled: ReturnType<typeof setImmediate> | null = null;
 let _lastLogAt = 0; // throttled logging
 
 function logOnce(msg: string): void {
@@ -64,7 +65,25 @@ export function resolveSock(): string {
 	return process.env.SUTANDO_TMUX_SOCKET || process.env.SUTANDO_TMUX_SOCK || DEFAULT_SOCK;
 }
 
+function _cancelScheduledRefresh(): void {
+	if (_refreshScheduled === null) return;
+	clearImmediate(_refreshScheduled);
+	_refreshScheduled = null;
+}
+
+function _scheduleRefresh(): void {
+	if (_refreshInFlight || _refreshScheduled !== null) return;
+	// execFile is async after launch, but starting the child is synchronous.
+	// Keep even that work off the synchronous status reader's call stack.
+	_refreshScheduled = setImmediate(() => {
+		_refreshScheduled = null;
+		if (process.env.SUTANDO_TMUX_SCRAPE !== '0') void _refreshCache();
+	});
+}
+
 async function _refreshCache(): Promise<void> {
+	// An explicit async read can take over a refresh queued by the sync reader.
+	_cancelScheduledRefresh();
 	if (_refreshInFlight) return;
 	_refreshInFlight = true;
 	const session = process.env.SUTANDO_TMUX_SESSION || DEFAULT_SESSION;
@@ -151,10 +170,7 @@ export function readTmuxStatus(): TmuxParseResult {
 
 	const now = Date.now();
 	if (!_cache || now - _cache.ts >= CACHE_TTL_MS) {
-		// Fire and forget — the await-less call lets the sync caller return
-		// immediately with the previous cache value (or idle fallback on
-		// cold start). Errors are caught inside _refreshCache.
-		void _refreshCache();
+		_scheduleRefresh();
 	}
 	return _cache ? _cache.result : { state: 'idle', label: '' };
 }
@@ -175,6 +191,7 @@ export async function readTmuxStatusAsync(): Promise<TmuxParseResult> {
 
 /** Test-only: reset the capture cache between tests. */
 export function _resetTmuxCacheForTests(): void {
+	_cancelScheduledRefresh();
 	_cache = null;
 	_refreshInFlight = false;
 	_lastLogAt = 0;

@@ -21,8 +21,7 @@
       "five_hour": {"used_pct": 42.0, "resets_at": 1795190400},
       "seven_day": {"used_pct": 7.0, "resets_at": 1795600000},
       "limit_state": "allowed",
-      "last_checked": 1795176000,
-      "weekly_all": {"used_pct": 7.0, "resets_at": 1795600000, "source": "statusline", "as_of": 1795176000}
+      "last_checked": 1795176000
     }
   }
 }

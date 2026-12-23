@@ -10,7 +10,11 @@ Steps, all against the repo's default branch on GitHub:
      `class` (its body runs to the next line indented no deeper), or a quoted title of a
      test()/it()/describe() call, `.each` table forms included, or a pytest parametrize id (its
      extent runs until that line's brackets close), or a top-level key of the object a
-     `defineSurface('name', {...})` call registers (from the key to the end of its value).
+     `defineSurface('name', {...})` call registers (from the key to the end of its value), or a check
+     a shell suite reports (`check $? "title"`, `ok "title"` / `bad "title"`, `echo "FAIL: title"`)
+     or a script-style Python suite does (`check("title", condition)`, by its own reporter):
+     the calls that report it and the lines just above them. A part filled in at run time reads as `…`,
+     and NAME may be the title as the run printed it: `waits (6s)` finds `waits (…s)`.
   2. Name the author with GraphQL `blame` over those lines. The author is the GitHub login whose
      commits last touched the most of the scenario's lines. A tie goes to the login that wrote the
      scenario's declaration line (not a preceding decorator). Lines from commits with no linked GitHub account, or
@@ -53,9 +57,14 @@ REPO = Path(__file__).resolve().parents[3]  # lint-workspace-resolution: allow-r
 DUP_CHECK = REPO / "skills" / "proactive-loop" / "scripts" / "gh-duplicate-check.py"
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from flaky_key import (CITE_HINT, canonical_run, cite_line, key_extent, key_matches, make_key,  # noqa: E402
-                       read_key, runs_in, scenarios)
+                       read_key, runs_in, scenarios, written_name)
+from python_checks import python_check_extent  # noqa: E402
+from shell_scenarios import shell_extent  # noqa: E402
 
 NOTIFY = Path("skills") / "collaboration-intelligence" / "scripts" / "notify_reviewers.py"
+_spec = importlib.util.spec_from_file_location("pr_opener", REPO / NOTIFY.parent / "pr_opener.py")
+OPENER = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(OPENER)
 
 EXIT_GITHUB, EXIT_NO_AUTHOR, EXIT_NO_AGENT, EXIT_DUPLICATE, EXIT_NOT_TRACKER = 1, 3, 4, 5, 6
 _REPO_SLUG = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?/[A-Za-z0-9._-]+$")
@@ -217,6 +226,10 @@ def locate_with_declaration(text: str, scenario: str) -> "Optional[tuple[int, in
                                 "hide where it ends")
     if kind == "key":
         first, last = key_extent(text, scenario, i)
+    elif kind == "shell":
+        first, last = shell_extent(text, scenario)
+    elif kind == "check":
+        first, last = python_check_extent(text, scenario)
     else:
         first, last = _python_extent(lines, i) if kind == "def" else _bracket_extent(lines, i)
     return first, last, i + 1
@@ -357,38 +370,7 @@ def commit_stand(gh: Callable, repo: str, oid: str) -> str:
         message = _json(gh, ["api", f"repos/{repo}/commits/{oid}"])["commit"]["message"]
     except (GhError, KeyError, TypeError):
         return ""
-    return stand_from_message(message)
-
-
-def stand_from_message(message) -> str:
-    """Read ordinary trailers or agreeing Stand lines in a GitHub squash body."""
-    if not isinstance(message, str):
-        return ""
-    message = message.rstrip().replace("\r\n", "\n")
-    parts = re.split(r"\n[ \t]*\n", message)
-    if len(parts) < 2:
-        return ""
-    footer = [re.fullmatch(r"([A-Za-z0-9-]+):[ \t]*(.*)", line)
-              for line in parts[-1].splitlines()]
-    if not all(footer):
-        return ""
-    # GitHub puts squashed messages before a dashed separator, then its footer;
-    # only that shape admits body Stand lines, not prose in an ordinary commit.
-    squash = len(parts) >= 3 and re.fullmatch(r"-{8,}", parts[-2])
-    if squash and any(m[1].casefold() == "co-authored-by" for m in footer):
-        values = re.findall(r"^Stand:[ \t]*([^\n]*)$", "\n\n".join(parts[:-2]),
-                            re.MULTILINE | re.IGNORECASE)
-        values += [m[2] for m in footer if m[1].casefold() == "stand"]
-    else:
-        values = [m[2] for m in footer if m[1].casefold() == "stand"]
-    stands = set()
-    for value in values:
-        value = value.strip()
-        # The configured trailer is often "Display Label (@agent:server)".
-        # Use only the exact ID, never the untrusted display label.
-        wrapped = re.fullmatch(r".+ \((@[^\s():]+:[^\s()]+)\)", value)
-        stands.add((wrapped[1] if wrapped else value).casefold())
-    return next(iter(stands)) if len(stands) == 1 and "" not in stands else ""
+    return OPENER.stand_from_message(message)
 
 
 def shared_default() -> str:
@@ -409,18 +391,10 @@ def shared_agent(roster: dict, author: str, nr, gh: Callable, repo: str, oid: st
     if (not any(nr.declared(row.get("identity_caveat")) for row in rows)
             or any(row.get("allowlisted") is False or nr.stated_reason(row) for row in rows)):
         return "", "", ""
-    people = {nr.declared(row.get("human")).casefold() for row in rows} - {""}
-    stand = commit_stand(gh, repo, oid).casefold()
+    people = OPENER.people_of(rows, nr)
+    stand = commit_stand(gh, repo, oid)
     if stand:
-        matches = []
-        for key, row in roster.items():
-            human = nr.declared(row.get("human")).casefold()
-            login = nr.roster_login(row)[0].casefold()
-            if not ((human and human in people) or (login == author and not (human and people))):
-                continue
-            fields = (key, row.get("stand"), row.get("stand_label"))
-            if stand in {nr.declared(value).casefold() for value in fields}:
-                matches.append(key)
+        matches = OPENER.match_agent(roster, author, people, stand, nr)
         if len(matches) == 1:
             targets, _ = nr.resolve(matches, roster)
             if targets:
@@ -471,7 +445,12 @@ def main(argv=None, gh: Callable = run_gh, dup_check: Callable = run_dup_check,
         branch = default_branch(gh, a.repo)
         ref = head_sha(gh, a.repo, branch)
         try:
-            span = locate_with_declaration(file_text(gh, a.repo, path, ref), a.scenario)
+            text = file_text(gh, a.repo, path, ref)
+            written = written_name(text, a.scenario)
+            if written != a.scenario:
+                print(f"{a.scenario!r} is the check the file titles {written!r}; that is its name from here on")
+                a.scenario = written
+            span = locate_with_declaration(text, a.scenario)
         except AmbiguousScenario as amb:
             print(f"flaky-to-author: {len(amb.lines)} scenarios in {path} on {branch} are titled "
                   f"{a.scenario!r} (lines {', '.join(map(str, amb.lines))}); no author can be named. "

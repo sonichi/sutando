@@ -10,7 +10,6 @@ from __future__ import annotations
 from _helpers.hermetic_env import isolate_os_environ
 
 isolate_os_environ()
-from _helpers.quota_writer import as_core_session
 
 import importlib.util
 import io
@@ -40,11 +39,6 @@ P = "anthropic-ratelimit-unified-"
 T0 = FX["now_epoch"]
 
 
-def _reply(at, model="claude-opus-5-5"):
-    """A transcript line of a provider-served turn at `at`."""
-    return {"type": "assistant", "timestamp": qr.iso(at), "message": {"role": "assistant", "model": model}}
-
-
 def _load(name, path):
     spec = importlib.util.spec_from_file_location(name, path)
     mod = importlib.util.module_from_spec(spec)
@@ -52,10 +46,10 @@ def _load(name, path):
     return mod
 
 
-def _status(five=42, seven=7, model="claude-opus-5-5", five_reset=T0 + 4 * 3600):
+def _status(five=42, seven=7, model="claude-opus-5-5"):
     rl = {}
     if five is not None:
-        rl["five_hour"] = {"used_percentage": five, "resets_at": five_reset}
+        rl["five_hour"] = {"used_percentage": five, "resets_at": T0 + 4 * 3600}
     if seven is not None:
         rl["seven_day"] = {"used_percentage": seven, "resets_at": T0 + 5 * 86400}
     return {"model": {"id": model, "display_name": "Opus"}, "rate_limits": rl}
@@ -78,7 +72,6 @@ class Base(unittest.TestCase):
         patch = mock.patch.object(claude_account, "core_config_dir", return_value=self.core)
         patch.start()
         self.addCleanup(patch.stop)
-        as_core_session(self, qr)
 
     @staticmethod
     def _login(d, uuid):
@@ -103,7 +96,6 @@ class Parity(unittest.TestCase):
     def test_statusline_record_matches_the_proxy_shape(self):
         out = qr.record_from_statusline(FX["prev"], FX["statusline"], T0, now=T0)
         self.assertEqual(out.pop("source"), "statusline")
-        self.assertEqual(out.pop("dated_by"), "reply")  # statusline-only, like `source`
         self.assertEqual(out, FX["proxy_record"])
 
 
@@ -135,8 +127,9 @@ class Writer(Base):
     def test_older_observation_does_not_overwrite_newer(self):
         self.sl(_status(five=50), now=T0)
         transcript = Path(self._tmp.name) / "t.jsonl"
-        transcript.write_text(json.dumps(_reply(T0 - 600)) + "\n")
-        old = dict(_status(five=60), transcript_path=str(transcript))
+        transcript.write_text("")
+        os.utime(transcript, (T0 - 600, T0 - 600))
+        old = dict(_status(five=10), transcript_path=str(transcript))
         self.assertFalse(self.sl(old, now=T0 + 60))
         self.assertEqual(self.rec()["utilization_5h"], 0.5)
 
@@ -161,7 +154,7 @@ class Writer(Base):
         # Unchanged numbers are no evidence, even after the reset; a later reply that moved is.
         self.sl(_status(five=98), now=T0 + 4 * 3600 + 1)
         self.assertEqual(self.rec()["limit_state"], "rejected")
-        self.sl(_status(five=2, five_reset=T0 + 9 * 3600), now=T0 + 4 * 3600 + 2)
+        self.sl(_status(five=2), now=T0 + 4 * 3600 + 2)
         rec = self.rec()
         self.assertEqual(qa.classify_limit_state(rec), "allowed")
         self.assertTrue(rec["available"])
@@ -171,9 +164,9 @@ class Writer(Base):
     def test_a_reply_under_the_limit_clears_before_the_reset(self):
         self.sl(_status(five=98), now=T0)
         self.rl(now=T0 + 10)
-        self.sl(_status(five=98), now=T0 + 20)
+        self.sl(_status(five=100), now=T0 + 20)
         self.assertEqual(self.rec()["limit_state"], "rejected")
-        self.sl(_status(five=99), now=T0 + 30)
+        self.sl(_status(five=3), now=T0 + 30)
         self.assertEqual(self.rec()["limit_state"], "allowed")
 
     def test_rejection_ledger_is_bounded(self):
@@ -186,17 +179,18 @@ class Writer(Base):
         self.sl(_status(five=40), now=T0)
         self.rl(now=T0 + 100)
         transcript = Path(self._tmp.name) / "t.jsonl"
-        transcript.write_text(json.dumps(_reply(T0 + 50)) + "\n")
-        self.sl(dict(_status(five=41), transcript_path=str(transcript)), now=T0 + 200)
+        transcript.write_text("")
+        os.utime(transcript, (T0 + 50, T0 + 50))
+        self.sl(dict(_status(five=3), transcript_path=str(transcript)), now=T0 + 200)
         rec = qa.read_quota_record(self.ws, now=T0 + 210).payload
         self.assertEqual(rec["limit_state"], "rejected")
         self.assertFalse(qa.availability_decision(rec, base_url=None, stale=False)["available"])
-        self.sl(_status(five=41), now=T0 + 300)
+        self.sl(_status(five=3), now=T0 + 300)
         self.assertEqual(self.rec()["limit_state"], "allowed")
 
     def test_an_unbound_record_is_advisory_and_never_clears(self):
         held = qr.record_with_rate_limit(qr.record_from_statusline({}, _status(five=40), T0), T0 + 10)
-        out = qr.record_from_statusline(held, _status(five=41), T0 + 20, bound=False)
+        out = qr.record_from_statusline(held, _status(five=3), T0 + 20, bound=False)
         self.assertEqual(out["limit_state"], "rejected")
         allowed = qr.record_from_statusline({}, _status(), T0)
         self.assertFalse(qa.from_statusline(allowed))

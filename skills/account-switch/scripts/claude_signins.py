@@ -58,6 +58,7 @@ from claude_account import LABEL_SEPARATOR as SEP, _identity_text as one_line  #
 sys.path[:0] = [] if str(Path(__file__).resolve().parent) in sys.path else [str(Path(__file__).resolve().parent)]
 import forgotten_signins  # noqa: E402
 import signin_labels  # noqa: E402
+import signin_moves  # noqa: E402
 
 SAVED_SERVICE = "Sutando saved Claude sign-in"
 INDEX = ("state", "claude-signins.json")
@@ -89,6 +90,7 @@ IN_USE_UNSAVED = ("You're already on {label}. The sign-in in use isn't saved yet
                   "to keep it as {label}'s.")
 MOVED = ("The sign-in in use changed while I was checking, so I didn't switch to {label}. Nothing changed. "
          "Tap it again.")
+REWORDED = "What I know about these accounts changed since I asked, so I didn't switch to {label}. Nothing changed."
 UNCHECKED = ("I couldn't check that {label}'s saved sign-in still works ({why}), so I kept the account in use. "
              "Try again in a moment, or tap \"Add account\" to sign {label} in again.")
 
@@ -412,20 +414,32 @@ def _put_identity(cdir: Path, acct: dict) -> None:
     write_text_whole(path, json.dumps(data, indent=2, ensure_ascii=False))
 
 
-def switch(ws: Path, cdir: Path, key: str, expect: str = "") -> tuple:
+def pairs_drawn(ws: Path, cdir: Optional[Path], key: str) -> list:
+    """The pairs a switch of `cdir` to the saved sign-in `key` would draw now (signin_moves.move_pairs)."""
+    before = _identity(oauth_account(str(cdir))) if cdir else None
+    return signin_moves.move_pairs(before, (_index(ws).get(key) or {}).get("account"))
+
+
+def switch(ws: Path, cdir: Path, key: str, expect: str = "", by: str = signin_moves.TAP, approve=()) -> tuple:
     """(ok, words); ok None when the folder is on `key` already. The current sign-in is saved first when
     it can be (_settle); then the saved one goes into the folder's item, verified by reading back, and its
-    identity into `.claude.json`. With `expect`, a folder no longer on that account is left alone (MOVED)."""
+    identity into `.claude.json`. With `expect`, a folder no longer on that account is left alone (MOVED).
+    A switch made is kept in signin_moves (`by`: tap or auto). `approve`: the pairs the owner read
+    about and confirmed (signin_moves.approve_move); never for an automatic one. A switch that would draw other
+    pairs than those is not made (REWORDED)."""
     try:
         with _locked(ws):
             if expect and current_key(cdir) != expect:
                 return False, MOVED.format(label=(_index(ws).get(key) or {}).get("label") or "that account")
-            return _switch(ws, cdir, key)
+            approve = [tuple(p) for p in approve] if by == signin_moves.TAP else []
+            if approve and approve != pairs_drawn(ws, cdir, key):
+                return False, REWORDED.format(label=(_index(ws).get(key) or {}).get("label") or "that account")
+            return _switch(ws, cdir, key, by, approve)
     except OSError as e:
         return False, f"Couldn't switch: {type(e).__name__}. Nothing changed."
 
 
-def _switch(ws: Path, cdir: Path, key: str) -> tuple:
+def _switch(ws: Path, cdir: Path, key: str, by: str = signin_moves.TAP, approve=()) -> tuple:
     entry = _index(ws).get(key)
     if entry is None:
         return False, "That account is no longer saved here. Nothing changed."
@@ -493,6 +507,8 @@ def _switch(ws: Path, cdir: Path, key: str) -> tuple:
     except (OSError, ValueError) as e:
         return _reconcile(cdir, service, account, before, want, entry["account"], was_acct, label, left,
                           f"Couldn't switch to {label}: the folder's settings could not be updated ({type(e).__name__}).")
+    if signin_moves.record(ws, cdir, key, by) and approve:
+        signin_moves.approve_move(ws, approve, was_acct, entry["account"])
     try:
         accounts = _index(ws)
         _write_index(ws, {**accounts, key: dict(accounts.get(key, entry), at=int(time.time()))})
@@ -505,6 +521,11 @@ def left_unchanged(ok, words: str) -> bool:
     """Whether a `switch` answer says the folder is as it was: already there, or refused in words that
     say nothing changed. A failed switch that could not confirm its own undo is not."""
     return ok is None or (ok is False and ("Nothing changed." in words or "so I kept the account in use" in words))
+
+
+def said_reworded(words: str) -> bool:
+    """Whether a confirmed `switch` was not made because what the owner read no longer holds."""
+    return any(words.startswith(w.split("{")[0]) for w in (REWORDED, MOVED))
 
 
 def said_moved(words: str) -> bool:
