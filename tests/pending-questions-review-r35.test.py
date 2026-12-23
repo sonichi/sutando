@@ -480,7 +480,7 @@ class ManifestContract(unittest.TestCase):
         self.assertIn("recorded locally as Answered", r.stdout)
         self.assertEqual(sorted(pqs.Outbox(ws).closes()), [held["ask_id"]])
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=120, env=ENV)
-        self.assertEqual(r.returncode, 2)
+        self.assertEqual(r.returncode, 64, "a usage error, never the status 2")
         self.assertIn("resolve needs an ask id", r.stderr)
 
 

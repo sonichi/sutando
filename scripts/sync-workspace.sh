@@ -301,6 +301,7 @@ die() {
 # (sutando-workspace.test.sh Test 23, Codex P1.3 reproducer). Not for
 # production use.
 _host() {
+    if [ -n "${_HOST_ONCE:-}" ]; then printf '%s\n' "$_HOST_ONCE"; return; fi
     # The configured label FIRST, through the one helper that reads
     # sutando.config*.json — a pin placed where the config lives is invisible to
     # a reader that only consults the process environment, and this one names
@@ -352,6 +353,9 @@ _host() {
         hostname | sed 's/\..*//'
     fi
 }
+# The label cannot change during one run, and each lookup starts a shell and a Python.
+_HOST_ONCE=""
+_HOST_ONCE="$(_host)" || _HOST_ONCE=""
 
 # Workspace identity (used for `host/<host>/<wsId>` branch name).
 # Persisted at <workspace>/.sutando-vault/ws-id — 6-char lowercase hex,
@@ -1064,7 +1068,7 @@ _alert_owner() {
     _ts=$(( $(date +%s) * 1000 + ALERT_SEQ ))
     while [ -e "$WORKSPACE_DIR/results/proactive-$_ts.txt" ]; do _ts=$((_ts + 1)); done
     printf '%s\n' "$1" | python3 "$REPO_DIR/src/result_publish.py" \
-        "$WORKSPACE_DIR/results/proactive-$_ts.txt" >/dev/null 2>&1 || _rc=$?
+        "$WORKSPACE_DIR/results/proactive-$_ts.txt" --machine-notice >/dev/null 2>&1 || _rc=$?
     [ "$_rc" -eq 0 ] || log "_alert_owner: could not queue the owner alert"
     bash "$REPO_DIR/src/macos-notify.sh" "$1" "Sutando sync" >/dev/null 2>&1 || true
     return "$_rc"

@@ -69,6 +69,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`claude_setup_token.sh`** — Sourced.
 - **`claude_signed_in.py`** — Detect a Claude config dir that is not signed in on its own, and tell the owner how to sign it in.
 - **`claude_signin_handoff.py`** — Claude Code's own sign-in, left waiting for the code a person types somewhere else (a phone).
+- **`claude_signin_rules.py`** — The rules for what a Claude sign-in may show on a runtime profile: the account digest and its `acct_` label, one line of identity text, the plan name, and the email and organisation.
 - **`cli_wedge.py`** — CLI progress detector for the core's tmux pane — advisory only.
 - **`cli_wedge_patterns.py`** — The abnormal-banner table of the CLI progress detector: text on a pane that says the CLI is parked (a login prompt, a provider limit, a compaction, an error it sits on), as data.
 - **`client-frame-hub.ts`** — Client-frame hub: optional voice plugins register handlers; the host offers them every client JSON frame it does not own.
@@ -333,6 +334,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`team_result_guard.py`** — Alias of `policy.egress.result` (phase-1a restructure); one transition window.
 - **`telegram-bridge.py`** — Telegram bridge for Sutando — polls bot messages, writes to tasks/, sends replies from results/.
 - **`telemetry.py`** — Anonymous, opt-out product telemetry for Sutando (PostHog).
+- **`terminal_session.py`** — One interface to the terminal an agent runs in: start, send, read, status, attach, stop.
 - **`tmp-paths.ts`** — Shared cross-platform temp-file paths used by both writers and readers.
 - **`tmux-pane-keys.sh`** — tmux-pane-keys.sh [--tmux BIN] --python PY -S SOCKET -t TARGET [--timeout SECS] [--expected-pid PID] -- <send-keys args...> tmux-pane-keys.sh [--tmux BIN] --python PY -S SOCKET -t PANE [--timeout SECS] --fence PREDICATE ACTION Leaves pane mode and sends in one tmux step, bounded; or runs ACTION only while the format PREDICATE holds for PANE, else orphans the ticket (exit 1, nothing sent).
 - **`tmux-probe-cli.py`** — Tiny CLI over tmux_probe.has_session(), for callers (start-cli.sh's relay loop) that cannot import Python but must not duplicate its ABSENT_SIGNATURES.

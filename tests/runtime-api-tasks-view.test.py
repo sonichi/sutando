@@ -27,7 +27,6 @@ import subprocess
 import sys
 import tempfile
 import threading
-import types
 import unittest
 import unittest.mock
 from pathlib import Path
@@ -1319,16 +1318,15 @@ class ResultOrderingTests(unittest.TestCase):
             with self.subTest(order=[p.name for p in order]), \
                     unittest.mock.patch.object(Path, "glob", return_value=order):
                 self.assertEqual(self.view._result_files(),
-                                 [(p, self.SECOND) for p in order])
+                                 [(p, ns) for p in order])
 
     def test_full_stat_precision_and_single_cached_stat(self):
         real_stat = Path.stat
-        metadata = {
-            path: types.SimpleNamespace(
-                st_mode=path.stat().st_mode, st_mtime=self.SECOND + 0.5,
-                st_mtime_ns=self.SECOND * 1_000_000_000 + 500_000_000 + i)
-            for i, path in enumerate(self.ascending)
-        }
+        mtimes = {}
+        for i, path in enumerate(self.ascending):
+            stamp = self.SECOND * 10**9 + i * 100_000_000
+            os.utime(path, ns=(stamp, stamp))
+            mtimes[path] = stamp
         directory = self.results / "task-rtapi-directory.txt"
         directory.mkdir()
         for read in (self.view._result_files, self.view.list_results,
@@ -1339,8 +1337,6 @@ class ResultOrderingTests(unittest.TestCase):
                 def counted_stat(path, *args, **kwargs):
                     if path in calls:
                         calls[path] += 1
-                    if path in metadata:
-                        return metadata[path]
                     return real_stat(path, *args, **kwargs)
 
                 with unittest.mock.patch.object(Path, "stat", counted_stat), \
@@ -1349,8 +1345,8 @@ class ResultOrderingTests(unittest.TestCase):
                     got = read()
                 self.assertEqual(calls, dict.fromkeys(calls, 1))
                 if read == self.view._result_files:
-                    self.assertEqual(got, [(p, self.SECOND)
-                                          for p in reversed(self.ascending)])
+                    self.assertEqual(got, [(path, mtimes[path])
+                                           for path in reversed(self.ascending)])
                 elif read == self.view.list_results:
                     self.assertEqual(got["results"], [
                         {"taskId": p.stem, "ts": self.SECOND,
@@ -1395,17 +1391,61 @@ class ArchivalRaceTests(unittest.TestCase):
             self.assertEqual(self.view._result_files(), [])
             self.assertEqual(self.view.list_results()["results"], [])
 
+    def read_after_replacement(self, read, placeholder_ns, replacement_ns, sibling_ns):
+        self.f.write_text("")
+        sibling = self.results / "task-rtapi-sibling.txt"
+        sibling.write_text("sibling")
+        staged = self.results / ".staged"
+        staged.write_text("replacement")
+        for path, stamp in ((self.f, placeholder_ns), (sibling, sibling_ns),
+                            (staged, replacement_ns)):
+            os.utime(path, ns=(stamp, stamp))
+        enumerate_results = self.view._result_files
+
+        def enumerate_then_publish():
+            files = enumerate_results()
+            staged.replace(self.f)
+            return files
+
+        with unittest.mock.patch.object(self.view, "_result_files",
+                                        side_effect=enumerate_then_publish):
+            return read()
+
+    def test_listing_does_not_pair_replacement_with_placeholder_timestamp(self):
+        second = 1_700_000_000
+        base = second * 10**9
+        sibling = {"taskId": "task-rtapi-sibling", "ts": second, "preview": "sibling"}
+        listed = self.read_after_replacement(
+            self.view.list_results, base + 10**9, base + 2 * 10**9, base)
+        self.assertEqual(listed, {"results": [sibling]})
+        self.assertEqual(self.view.list_results(), {"results": [
+            {"taskId": self.f.stem, "ts": second + 2, "preview": "replacement"},
+            sibling,
+        ]})
+
+    def test_latest_does_not_inherit_replaced_files_subsecond_position(self):
+        base = 1_700_000_000 * 10**9
+        sibling = {"taskId": "task-rtapi-sibling", "result": "sibling", "latest": True}
+        result = self.read_after_replacement(
+            self.view.get_result, base + 900_000_000, base + 100_000_000,
+            base + 500_000_000)
+        self.assertEqual(result, sibling)
+        self.assertEqual(self.view.get_result(), sibling)
+        self.assertEqual(self.view.get_result(self.f.stem), {
+            "taskId": self.f.stem, "result": "replacement",
+        })
+
     def test_archived_after_the_ready_read_still_returns_the_answer(self):
         import tasks_view as tv_mod
-        real_read = tv_mod.read_ready_result
+        real_read = tv_mod.read_ready_result_with_identity
         os.utime(self.f, ns=(1_800_000_000_900_000_000,) * 2)
 
         def read_then_archive(f):
-            body = real_read(f)
+            ready = real_read(f)
             Path(f).unlink()            # archived between read and report
-            return body
+            return ready
 
-        with unittest.mock.patch.object(tv_mod, "read_ready_result",
+        with unittest.mock.patch.object(tv_mod, "read_ready_result_with_identity",
                                         read_then_archive):
             got = self.view.list_results()["results"]
         self.assertEqual([e["taskId"] for e in got], ["task-rtapi-race"])

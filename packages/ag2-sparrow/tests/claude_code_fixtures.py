@@ -297,6 +297,10 @@ def hold(root, name="first-launcher", script=STAND_IN, install=""):
     return p
 
 
+# The tree's pane waits for its launcher's `go`, sent once the launcher recorded the server: one killed before that
+# leaves nothing that could take the root later.
+PANE_GATE = "import sys\nif not sys.stdin.readline(): sys.exit(0)\n"
+
 # claude-local's tree: a daemonized server (no descendant of the launcher) whose pane takes the root, recorded by
 # the launcher with itself in the supervisor record; argv as REAL_LAUNCHER's, and its stop ends the server too.
 TMUX_TREE = ("import os, signal, subprocess, sys, time; sys.path.insert(0, %r)\n"
@@ -304,10 +308,13 @@ TMUX_TREE = ("import os, signal, subprocess, sys, time; sys.path.insert(0, %r)\n
              "root, acted = sys.argv[1], sys.argv[3]\n"
              "server_code = ('import os, subprocess, sys\\n'\n"
              "    'p = subprocess.Popen([sys.executable, \"-c\", sys.argv[1]] + sys.argv[2:], stdin=subprocess.PIPE)\\n'\n"
-             "    'print(os.getpid(), p.pid, flush=True); sys.exit(p.wait())')\n"
+             "    'print(os.getpid(), p.pid, flush=True); go = sys.stdin.readline().encode()\\n'\n"
+             "    'if go: p.stdin.write(go); p.stdin.flush()\\n'\n"
+             "    'else: p.stdin.close()\\n'\n"
+             "    'sys.exit(p.wait())')\n"
              "daemon = 'import subprocess, sys; subprocess.Popen(sys.argv[1:], start_new_session=True)'\n"
              "f = subprocess.Popen([sys.executable, '-c', daemon, sys.executable, '-c', server_code, %r] + sys.argv[1:4],\n"
-             "                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True)\n"
+             "                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)\n"
              "server, pane = map(int, f.stdout.readline().split()); f.wait()\n"
              "def stop(signum=None, frame=None):\n"
              "    if signum == signal.SIGURG and os.path.exists(acted + '.stop-fails'):\n"
@@ -326,6 +333,7 @@ TMUX_TREE = ("import os, signal, subprocess, sys, time; sys.path.insert(0, %r)\n
              "records.save_supervisor(root, dict(records.load_supervisor(root), launcher=task_io.process_identity(),\n"
              "    generation={'server_pid': server, 'server_start': start, 'pane_pid': pane, 'pane_id': '%%0',\n"
              "                'session_id': '$0', 'session_created': '0', 'start_command': 'hold', 'nonce': '0' * 32}))\n"
+             "f.stdin.write('go\\n'); f.stdin.flush()\n"
              "sys.stdin.read(); stop()")
 
 
@@ -340,7 +348,7 @@ def launched(root, adapter, install="", real=False, pause="", acted="", shim=Fal
     """The manager's start, not waited for: its launcher waits in admission until the operation that
     started it releases the agent lock."""
     if real:
-        code = TMUX_TREE % (str(PKG), REAL_LAUNCHER % (str(PKG),)) if tmux else REAL_LAUNCHER % (str(PKG),)
+        code = TMUX_TREE % (str(PKG), PANE_GATE + REAL_LAUNCHER % (str(PKG),)) if tmux else REAL_LAUNCHER % (str(PKG),)
         argv = [sys.executable, "-c", SHIM, code] if shim else [sys.executable, "-c", code]
         argv += [str(root), pause, acted or os.devnull]
     else:

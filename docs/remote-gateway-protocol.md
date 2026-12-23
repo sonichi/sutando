@@ -186,6 +186,10 @@ system event.
 An onboarding trigger may carry an `"onboarding"` object (`run_id`, and `step` on a
 `onboarding.step` task); it is passed as one compact JSON `onboarding:` header above the
 body only when `run_id` is a non-empty string, else dropped whole.
+An `agent_setup.linked` trigger may carry an `"agent_setup"` object (`agent_id`, `vendor`,
+`room_id`, `question_id`: the agent that was linked and the setup question it answers); it is
+passed the same way, as one compact JSON `agent_setup:` header above the body, only when
+`agent_id` is a non-empty string, else dropped whole.
 
 **`replaces_event_id` (an edited message).** When a sender edits a message whose
 task this agent already took, the broker serves the edit as a second task: its
@@ -497,7 +501,10 @@ none; the key is absent when neither is known; the broker serves it only to the
 agent's owner). Schema and literal bodies are in `contracts/runtime_profile.v1/`. It carries no usage and no
 limit state: `health.quota` (`quota_status.v1`) is the heartbeat's one source of both.
 `src/runtime_profile.py` builds it from the seat's model, the runtime's own model list and the
-CLI's signed-in account; the adapter injects its reader, so a standalone Sparrow sends none. A
+CLI's signed-in account; the core's start script injects that reader. A standalone Sparrow bridge serving a
+claude-local agent reads the agent's own instead (`packages/ag2-sparrow/ag2_sparrow/claude_local_profile.py`): its
+session's model, and the plan and `identity` of its Claude folder, or the model alone when the session runs through
+the credential proxy or on an API key; a bridge serving any other adapter sends none. A
 pool worker's own lane sends its worker's block for the worker's own agent (`read_worker`): the
 model and folder its current run was launched on (the seat's launch record, which the pool writes
 at each start), no switch options, and the plan and `identity` of that folder while it is still
@@ -1229,7 +1236,8 @@ not promise downstream Matrix delivery.
 - **A room named by the voice client is a claim, not a destination.** The
   desktop's in-room voice session announces its room with a `session.context`
   frame (handled by the optional `skills/ag2space-voice/` plugin, which writes the
-  request), but only the gateway can prove membership. The bridge answers
+  request), but only the gateway can prove membership. The core's bridge (never a
+  pool worker's, whose agent is another one) answers
   `state/voice-room-checks/<key>.request.json` with `<key>.verdict.json`
   (`src/voice_room_membership.py`): `verified` only when `/v1/room`
   `{"op": "members"}` lists BOTH the agent and the owner from `GET /v1/agents`;

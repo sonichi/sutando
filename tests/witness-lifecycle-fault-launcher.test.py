@@ -242,7 +242,7 @@ class Launcher(unittest.TestCase):
         ran = []
         fake = types.SimpleNamespace(_IMPL=impl, RUNTIME_IDENTITY={"build_sha": "abc", "module_sha256": "d"},
                                      _req=lambda *a, **k: {}, _ATTEMPTS=gw._ATTEMPTS,
-                                     VOICE_ROOM_VERIFIER=types.SimpleNamespace(start=lambda: ran.append("verifier")),
+                                     start_voice_room_checks=lambda: ran.append("verifier"),
                                      run=lambda: ran.append("run"))
         sentinel = Path(tempfile.mkdtemp()) / "held"
         argv = ["--fault", "stall", "--kind", "result", "--task", "task-x", "--lease", "*", "--generation", "2",
