@@ -1682,6 +1682,34 @@ def _atomic_write(path, payload):
     os.replace(tmp, path)
 
 
+def _hold_tick(tick, seconds):
+    """Take the seat's `tick` lock (core_monitor_reload.TickLock). When it cannot be had, the state file says
+    so before this monitor acts again, after one more wait: the pool's sweep may just have read the old word."""
+    if tick.take() or tick.told:
+        return
+    try:
+        with open(tick.out, encoding="utf-8") as fh:
+            reading = json.load(fh)
+    except (OSError, ValueError):
+        reading = {}
+    _atomic_write(tick.out, {**(reading if isinstance(reading, dict) else {}), "tick_lock": tick.reading()})
+    tick.told = True
+    print("the tick lock could not be taken; running without it", file=_sys.stderr, flush=True)
+    _sleep(seconds)
+
+
+def _rest(seconds, tick):
+    """The wait between ticks; a worker seat's `tick` lock is free only here."""
+    if tick is None:
+        _sleep(seconds)
+        return
+    tick.drop()
+    try:
+        _sleep(seconds)
+    finally:
+        _hold_tick(tick, seconds)
+
+
 def _sleep(seconds):
     """The loop's own wait. A test stubs this one, not time.sleep: libraries the loop calls sleep too."""
     time.sleep(seconds)
@@ -1728,7 +1756,7 @@ def main():
                          "it with `core_input_hold.py set`, which waits out a key being sent")
     ap.add_argument("--launch-stamp", default="",
                     help="the launcher's version of the code this monitor loads; read from this "
-                         "process's arguments by a later launch (core_monitor_reload.py), unused here")
+                         "process's arguments by a later launch (core_monitor_reload.py) or the pool's sweep, unused here")
     a = ap.parse_args()
     global _HOLD_FILE
     _HOLD_FILE = a.hold_file or None
@@ -1791,6 +1819,11 @@ def main():
             [_sys.executable, a.quota_card_script], workspace, a.session if a.seat else "",
             lambda *parts: print(*parts, file=_sys.stderr, flush=True)),
             lambda *parts: print(*parts, file=_sys.stderr, flush=True))
+    tick = None
+    if a.seat and not a.once:
+        import core_monitor_reload
+        tick = core_monitor_reload.TickLock(a.out)
+        _hold_tick(tick, a.interval)
     while True:
         # Before the capture, so this tick reads the pane a recovery action left.
         if a.chat_escalation:
@@ -1828,7 +1861,7 @@ def main():
             # The model picker on screen is the one read for the card's model list; it is no gate.
             if a.once:
                 return
-            _sleep(a.interval)  # pragma: no cover - daemon heartbeat (tests use --once)
+            _rest(a.interval, tick)  # pragma: no cover - daemon heartbeat (tests use --once)
             continue
         if a.chat_escalation and not a.seat:
             crash_loop_step(hitl, workspace, a.session, runtime, last_live_pane, time.time())
@@ -1929,6 +1962,8 @@ def main():
                        "prompt": prompt, "kind": kind, "session": a.session}
             if a.seat:
                 payload["seat"] = a.seat
+            if tick is not None:
+                payload["tick_lock"] = tick.reading()
             if last_answered:
                 payload["auto_answered"] = last_answered
             _atomic_write(a.out, payload)
@@ -1979,7 +2014,7 @@ def main():
                     core_gate_notice.end_outage(workspace)
         if a.once:
             return
-        _sleep(a.interval)  # pragma: no cover - daemon heartbeat (tests use --once)
+        _rest(a.interval, tick)  # pragma: no cover - daemon heartbeat (tests use --once)
 
 
 if __name__ == "__main__":
