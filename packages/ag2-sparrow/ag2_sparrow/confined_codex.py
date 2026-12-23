@@ -68,6 +68,18 @@ def link_folders(path, limit=40):
     return out if end in out else out + [end]
 
 
+def native_folders(script):
+    """For npm's launcher script, the folders of the native program it starts: the platform package
+    beside it or inside it. Empty for any other `script`."""
+    if not script.endswith(".js"):
+        return []
+    package = os.path.dirname(os.path.dirname(script))
+    return sorted(os.path.join(root, name, "vendor") for root in
+                  (os.path.dirname(package), os.path.join(package, "node_modules", os.path.basename(os.path.dirname(package))))
+                  if os.path.isdir(root) for name in os.listdir(root)
+                  if name.startswith(os.path.basename(package) + "-") and os.path.isdir(os.path.join(root, name, "vendor")))
+
+
 def confined_permissions(codex, platform=None):
     """The config that confines a turn's reads to its own working directory: the platform's minimal
     runtime set, the project root, and the folders Codex needs to start itself. On macOS /tmp is
@@ -77,7 +89,7 @@ def confined_permissions(codex, platform=None):
         rules.update({folder: "deny" for folder in ("/tmp", os.path.realpath("/tmp"))})
     # Only an executable that is found: an unresolved name would resolve against the caller's own cwd.
     exe = shutil.which(codex) if codex else None
-    for folder in link_folders(exe) if exe else ():
+    for folder in link_folders(exe) + native_folders(os.path.realpath(exe)) if exe else ():
         rules[folder] = "read"
     return {"default_permissions": PROFILE, "permissions": {PROFILE: {"filesystem": rules}}}
 
@@ -213,7 +225,8 @@ def check_fence(codex, args, env, cwd, outside):
     if said != ["own", "end"]:
         could = sorted(set(said) & {"read", "write", "network"})
         raise Refused("the sandbox let a command %s outside its folder" % "/".join(could) if could
-                      else "the sandbox does not start on this system")
+                      else "codex's sandbox does not start on this system (%s)"
+                      % (proc.stderr.strip().splitlines() or ["no reason given"])[0][:160])
 
 
 def _end(proc):

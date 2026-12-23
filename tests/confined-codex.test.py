@@ -207,7 +207,7 @@ class Refusals(Host):
     def test_a_fence_that_does_not_hold(self):
         for said, why in (("own\nread\nend", "let a command read outside"),
                           ("own\nwrite\nnetwork\nend", "network/write outside"),
-                          ("", "does not start on this system"), ("end", "does not start on this system")):
+                          ("", "does not start on this system (no reason given)"), ("end", "does not start on this system")):
             with self.subTest(said=said):
                 self.fake(fence=said)
                 self.refused(why)
@@ -243,6 +243,22 @@ class Parts(unittest.TestCase):
         rules = {p: cc.confined_permissions(None, p)["permissions"][cc.PROFILE]["filesystem"] for p in ("darwin", "linux")}
         self.assertEqual(rules["darwin"]["/tmp"], "deny")
         self.assertNotIn("/tmp", rules["linux"])
+
+    def test_npms_native_program_is_readable_and_nothing_beside_it(self):
+        root = Path(os.path.realpath(tempfile.mkdtemp(prefix="npm-layout-")))
+        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
+        scope = root / "lib/node_modules/@openai"
+        launcher = scope / "codex/bin/codex.js"
+        inner, beside = (d / "codex-linux-x64/vendor" for d in (scope / "codex/node_modules/@openai", scope))
+        for d in (launcher.parent, inner, beside, scope / "codex-empty", scope / "other/vendor", root / "bin"):
+            d.mkdir(parents=True)
+        launcher.write_text("")
+        launcher.chmod(0o755)
+        (root / "bin/codex").symlink_to(launcher)
+        rules = cc.confined_permissions(str(root / "bin/codex"), "linux")["permissions"][cc.PROFILE]["filesystem"]
+        self.assertEqual({k for k in rules if k.startswith("/")},
+                         {str(root / "bin"), str(launcher.parent), str(inner), str(beside)})
+        self.assertEqual(cc.native_folders(str(root / "bin/codex")), [])
 
     def test_a_process_that_ignores_term_is_killed(self):
         code = "import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print(1, flush=True); time.sleep(60)"

@@ -35,7 +35,7 @@ owner's tool servers, connected apps, plugins, hooks, memories, skills, instruct
 Before codex starts, the runner has codex report that those features and tool servers are off, and runs one
 sandboxed command that tries to read, write and connect outside the folder. When a check fails it prints one
 line, `non-owner codex refused: <why>`, exits `3`, and nothing is answered. It refuses on: a codex older than
-0.156 (update it), Windows, a system where codex's sandbox cannot start, and a sign-in kept in the system
+0.156 (update it), Windows, a system where codex's sandbox cannot start (Ubuntu 24.04 with its default limit on user namespaces is one), and a sign-in kept in the system
 keychain instead of `auth.json`. Never run codex another way to get an answer.
 
 The team and guest instructions the bridge injects run two scripts the bridge owns. They are
