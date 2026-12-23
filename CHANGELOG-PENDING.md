@@ -232,3 +232,4 @@ Format: `- Brief description of what changed. ([#NNN])`
 ## Security
 
 <!-- security fixes go here -->
+- Non-owner Codex runs (guest and team delegation on every channel, the Discord moderation judge, the PR review runner, the Windows dispatcher) start without the owner's connected apps and plugins. All of them use one command, `SANDBOXED_CODEX_ARGV` in `src/policy/guardrail.py`. A Codex version that does not know one of the flags is refused with an error and the sender gets the existing "Sandbox unavailable" answer.

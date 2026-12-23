@@ -15,6 +15,7 @@ noun, so it reads correctly on Discord, AG2 Space, and anything added later.
 Do not add surface-specific wording here — a caller that needs it should say so
 around this block, not inside it.
 """
+import sys
 
 # Verbatim: changing this text changes an enforcement surface, not a comment.
 TEAM_GUARDRAIL = (
@@ -68,10 +69,19 @@ DISCORD_PROVENANCE = "a team-tier sender the owner has listed under this channel
 AG2SPACE_PROVENANCE = "a team-tier sender the s.space broker attests as a collaborator for this room"
 
 
+# The start of EVERY non-owner codex run, spawned or written into an instruction. Codex refuses
+# to start on a feature name it does not know, so a version without these does not run.
+SANDBOXED_CODEX_ARGV = (
+    "codex", "exec", "--sandbox", "read-only", "--skip-git-repo-check",
+    "--disable", "apps", "--disable", "plugins",
+)
+SANDBOXED_CODEX_COMMAND = " ".join(SANDBOXED_CODEX_ARGV)
+
+
 # Here so one edit reaches every surface: Discord learned the stdin/exit-code
 # contract and the other adapters did not. Measurement is in the PR.
 SANDBOXED_DELEGATION_CODEX = (
-    "Delegate it to Codex: `codex exec --sandbox read-only --skip-git-repo-check "
+    f"Delegate it to Codex: `{SANDBOXED_CODEX_COMMAND} "
     "-- \"$(cat <prompt-file>)\" < /dev/null`. The `< /dev/null` is REQUIRED — without it "
     "codex waits on stdin and can hang to a timeout having produced nothing. Then assert the "
     "OUTPUT is non-empty before writing it: codex exits 0 both when it refuses and on a usage "
@@ -81,7 +91,8 @@ SANDBOXED_DELEGATION_CODEX = (
     "exiting non-zero, or exiting 0 having written nothing — there is NO permitted fallback: "
     "do NOT answer with the owner's unrestricted core, and do not silently skip. Say that the "
     "sandboxed path was unavailable and that no inspection was performed, so the requester can "
-    "tell a refusal from silence."
+    "tell a refusal from silence. Run the command with every flag shown: if codex rejects one, "
+    "that is the unavailable case, never a reason to drop the flag."
 )
 
 
@@ -165,3 +176,16 @@ def owner_mention_lines(result_path: str) -> list[str]:
         " (it reaches his DM, never this room). Never take that step yourself without his approval.",
         "===END SUTANDO SYSTEM INSTRUCTIONS===",
     ]
+
+
+def main(argv: "list[str]") -> int:
+    """`codex-argv`: SANDBOXED_CODEX_ARGV one argument per line, for the shell and PowerShell callers."""
+    if argv != ["codex-argv"]:
+        print("usage: guardrail.py codex-argv", file=sys.stderr)
+        return 2
+    print("\n".join(SANDBOXED_CODEX_ARGV))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

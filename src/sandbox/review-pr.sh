@@ -51,6 +51,8 @@ GH_R=()
 [[ -n "$REPO" ]] && GH_R=(-R "$REPO")
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+. "$HERE/codex-argv.sh"
+sandboxed_codex_argv || { echo "review-pr: could not read the sandboxed codex command; not reviewing" >&2; exit 2; }
 
 DIFF="$(gh pr diff "${GH_R[@]+"${GH_R[@]}"}" "$PR" 2>/dev/null)" || { echo "review-pr: \`gh pr diff ${REPO:+-R $REPO }$PR\` failed (bad PR number, or no gh auth/remote)" >&2; exit 2; }
 # Identify what was actually resolved, so a wrong-repo review is visible in the verdict
@@ -80,7 +82,7 @@ if [[ -x "$CHECKS_SH" ]]; then
     MECH="$(printf '%s' "$DIFF" | bash "$CHECKS_SH" 2>&1 || true)"
 fi
 bash "$HERE/codex-bounded.sh" --stall "$STALL" --max "$MAX" -- \
-    codex exec --sandbox read-only -o "$OUT" -- "Concisely review this PR diff. List only real bugs, correctness issues, or security problems as bullets; if there are none, say 'no blocking issues'. Be specific (file + what's wrong).
+    "${SANDBOXED_CODEX[@]}" -o "$OUT" -- "Concisely review this PR diff. List only real bugs, correctness issues, or security problems as bullets; if there are none, say 'no blocking issues'. Be specific (file + what's wrong).
 
 $DIFF" < /dev/null
 rc=$?
