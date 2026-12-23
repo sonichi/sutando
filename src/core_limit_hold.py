@@ -632,6 +632,8 @@ def record_launch_account(workspace: Path, account: Optional[str], now: Optional
             record["model"] = model.strip()
     try:
         write_status(_seat_file(LAUNCH_ACCOUNT_FILE, seat), record, workspace=Path(workspace))
+        # A sign-in change first read at this launch is dated by it: it did not happen under this run.
+        observe_switch(Path(workspace), config_dir if seat else _launch_config_dir(), account, record["at"])
     except (OSError, ValueError):
         pass
 

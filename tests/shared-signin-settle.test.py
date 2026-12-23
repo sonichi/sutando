@@ -294,6 +294,16 @@ class TheRule(Sessions):
         self.assertIsNone(self.served(T0 + 62), "the core itself is not confirmed, so it is served nothing")
         self.assertIsNone(self.change(W1))
 
+    def test_a_change_first_read_at_a_launch_did_not_happen_under_that_run(self):
+        self.launch(CORE)
+        self.assertTrue(self.line(CORE, "old", T0 - 60))
+        self.label(NEW)                                              # nothing reads it before the relaunch
+        self.launch(CORE, at=T0 + 30, on=self.new)
+        clh.observe_session_switch(self.ws, None, T0 + 40)
+        self.assertIsNone(self.change())
+        self.assertEqual(clh.limit_account(self.ws), self.new)
+        self.assertTrue(self.line(CORE, "new", T0 + 41))
+
     def test_a_change_no_one_has_recorded_yet_files_nothing(self):
         self.launch(CORE)
         self.assertTrue(self.line(CORE, "old", T0 - 60))
