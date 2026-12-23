@@ -2006,8 +2006,9 @@ HOLD = ("hold",)
 
 def filing_decision(workspace: Path, status=None, env=None, now: Optional[float] = None) -> tuple:
     """The one decision on what a session reports, made once and compared again at the write:
-    HOLD (file nothing), or ("file", the folder's account it is bound to or None when nothing changed
-    under the session, what it was made against, the windows to leave out). With `status` it decides a
+    HOLD (file nothing), or ("file", the account it is bound to (its launch account under a stored
+    sign-in, else its folder's; None only when no account is known), what it was made against, the
+    windows to leave out). With `status` it decides a
     reading (reading_bound, _left_out); without, a usage limit (hold once anything changed). "Reject"
     and "leave nothing out" are never the same answer, and what cannot be read is HOLD. What it was
     made against is the launch, the folder's account, its entry in the switch record (generation, id,
@@ -2024,8 +2025,9 @@ def filing_decision(workspace: Path, status=None, env=None, now: Optional[float]
         against = (record.get("at"), _record_account(record), now_on, entry.get("gen"), _epoch(entry),
                    _lineage(entry), (_history_seen(workspace) or {}).get("id"), seen.get("epoch"),
                    seen.get("confirmed"))
-        if since is None:
-            return ("file", None, against, ())
+        if since is None:  # a stored sign-in keeps the session on its launch account
+            held = bool(folder) and bool(_record_account(record)) and stored_signin(folder)
+            return ("file", _record_account(record) if held else now_on, against, ())
         if status is None or not now_on:
             return HOLD
         if reading_bound(_transcript(status), since + MOVE_SETTLE_S) is not True:
