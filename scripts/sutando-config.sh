@@ -120,12 +120,15 @@ print('true' if resolve_macos_notifications() else 'false', end='')
 
   launch-route)
     # powershell | posix: the launchers this host starts with (launch.windows_route).
+    # The checkout path goes in as an argument, spelled the way a native Windows Python opens it.
+    launch_root="$REPO_ROOT"
+    if command -v cygpath >/dev/null 2>&1; then launch_root="$(cygpath -m "$REPO_ROOT")"; fi
     py -c "
 import sys
-sys.path.insert(0, '$REPO_ROOT')
+sys.path.insert(0, sys.argv[1])
 from src.sutando_config import resolve_launch_route
 print(resolve_launch_route(), end='')
-"
+" "$launch_root"
     ;;
 
   vault-url)

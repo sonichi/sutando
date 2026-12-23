@@ -63,7 +63,30 @@ try {
             if ($out -notmatch 'bash src/startup\.sh') { throw "Guard did not name the other launcher: $out" }
         }
     }
-    Write-Host "Windows launch route: 3 readers agreed on $($cases.Count) configs and the startup guard held."
+
+    # The same readers from a checkout whose path holds an apostrophe, asked from a folder outside it.
+    $copy = Join-Path $temp "it's here"
+    foreach ($rel in 'scripts/sutando-config.sh', 'scripts/python-binary.sh', 'src/sutando_config.py',
+                     'src/workspace_default.ps1', 'sutando.config.json') {
+        New-Item -ItemType Directory -Force -Path (Split-Path (Join-Path $copy $rel) -Parent) | Out-Null
+        Copy-Item -LiteralPath (Join-Path $repo $rel) -Destination (Join-Path $copy $rel)
+    }
+    $askPwsh = ". '$((Join-Path $copy 'src/workspace_default.ps1') -replace "'", "''")'; Resolve-SutandoLaunchRoute"
+    Push-Location $temp
+    try {
+        foreach ($case in $cases[0], $cases[2]) {
+            Set-Content -LiteralPath $config -Encoding utf8 -Value $case.Body
+            $fromPwsh = (& pwsh -NoProfile -Command $askPwsh)
+            $fromBash = (& $gitBash (Join-Path $copy 'scripts/sutando-config.sh') launch-route 2>$null)
+            if ($LASTEXITCODE -ne 0) { throw "bash reader failed in a checkout with an apostrophe for $($case.Body)" }
+            if ("$fromPwsh".Trim() -ne $case.Route -or "$fromBash".Trim() -ne $case.Route) {
+                throw "In a checkout with an apostrophe pwsh gave '$fromPwsh' and bash '$fromBash' for $($case.Body); expected $($case.Route)"
+            }
+        }
+    } finally {
+        Pop-Location
+    }
+    Write-Host "Windows launch route: 3 readers agreed on $($cases.Count) configs, pwsh and bash also from a checkout path with an apostrophe, and the startup guard held."
 } finally {
     $env:SUTANDO_TEST_MODE = $saved.Mode
     $env:SUTANDO_WORKSPACE = $saved.Workspace

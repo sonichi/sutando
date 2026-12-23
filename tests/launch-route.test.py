@@ -163,6 +163,30 @@ class ShellReader(unittest.TestCase):
                        for name in WINDOWS_NAMES}
                 self.assertEqual(got, dict.fromkeys(WINDOWS_NAMES, want), route)
 
+    def _run_copy(self, name, route):
+        """The reader in a checkout copied under `name`, asked from a working folder outside it."""
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as ws:
+            root = Path(tmp) / name
+            for rel in ("scripts/sutando-config.sh", "scripts/python-binary.sh", "src/sutando_config.py",
+                        "sutando.config.json"):
+                (root / rel).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(REPO / rel, root / rel)
+            env = _workspace_env(ws, route)
+            env["SUTANDO_PY"] = sys.executable
+            return subprocess.run([_bash(), (root / "scripts" / "sutando-config.sh").as_posix(), "launch-route"],
+                                  cwd=ws, env=env, capture_output=True, text=True, timeout=120)
+
+    def test_the_reader_answers_from_a_working_folder_outside_the_checkout(self):
+        for route, want in ((None, "powershell" if WINDOWS else "posix"), ("posix", "posix")):
+            r = self._run_copy("checkout", route)
+            self.assertEqual((r.returncode, r.stdout), (0, want), r.stderr)
+
+    def test_a_checkout_path_with_an_apostrophe_or_a_space_is_read_as_data(self):
+        for name in ("it's here", 'a "quoted" one' if not WINDOWS else "a $HOME one"):
+            for route, want in ((None, "powershell" if WINDOWS else "posix"), ("posix", "posix")):
+                r = self._run_copy(name, route)
+                self.assertEqual((r.returncode, r.stdout), (0, want), f"{name}: {r.stderr}")
+
     def test_usage_lists_the_subcommand(self):
         text = (REPO / "scripts" / "sutando-config.sh").read_text(encoding="utf-8")
         self.assertIn("|launch-route|", text)
