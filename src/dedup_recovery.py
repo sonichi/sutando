@@ -54,6 +54,7 @@ except ImportError:  # pragma: no cover - flat src/ import path
 
 __all__ = [
     "plan_dedup_recovery",
+    "resolve_holder_id",
     "classify_holder_delivery",
     "report_disposition",
     "REPORT_TEMPLATE",
@@ -153,7 +154,7 @@ def plan_dedup_recovery(
     # nothing" and carry these bytes into the re-ask. Reject; never echo them.
     if holder and not valid_archive_lookup_id(holder):
         return "report", MALFORMED_TEMPLATE
-    holder = _local_holder(Path(tasks_dir), task_id, holder)
+    holder = resolve_holder_id(Path(tasks_dir), task_id, holder)
     orig_text = _read(find_task_file(Path(tasks_dir), task_id)
                       or find_archived_task(Path(tasks_dir), task_id))
     holder_text = _read(find_result(Path(results_dir), holder)) if holder else None
@@ -228,7 +229,7 @@ def _find_task(tasks_dir: Path, task_id: str) -> "Path | None":
     return find_task_file(tasks_dir, task_id) or find_archived_task(tasks_dir, task_id)
 
 
-def _local_holder(tasks_dir: Path, task_id: str, holder: str) -> str:
+def resolve_holder_id(tasks_dir: Path, task_id: str, holder: str) -> str:
     """The holder under the name its task is stored by. A named gateway instance prefixes the
     ids it stores, and a marker may name the holder by the unprefixed id its task file shows."""
     local = instance_local_id(task_id, holder) if holder else None
