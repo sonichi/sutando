@@ -1385,9 +1385,7 @@ function whenSessionActive(s: VoiceSession): Promise<void> {
 					return false;
 				}
 			}, () => {
-				// OS notification — visible even if no browser tab is open. Routed
-				// through the cross-platform platform.notify helper (osascript on
-				// macOS, PowerShell balloon-tip on Windows, notify-send on Linux).
+				// OS notification: seen even when no browser tab is open.
 				const safe = formatVoiceOfflineNotification(c.userMessage, new Date());
 				platformNotify(safe, 'Sutando — voice offline');
 			});

@@ -1080,7 +1080,7 @@ class _Loop(unittest.TestCase):
         return sorted(p.name for p in d.iterdir() if not p.name.startswith(".")) if d.is_dir() else []
 
     def archived(self, tid: str) -> "list[str]":
-        return [p.read_text() for p in (self.results / "archive").glob(f"{glob.escape(tid)}-*.txt")]
+        return [p.read_text() for p in (self.results / "archive").glob(f"*/{glob.escape(tid)}-*.txt")]
 
     def posted(self, broker_id: str = ASK_A) -> "list[dict]":
         return [p for p, _bearer in self.relay.posted if p.get("id") == broker_id]

@@ -153,12 +153,12 @@ def limit_windows(headers: dict) -> dict:
 
 OVERAGE_STATUS = "anthropic-ratelimit-unified-overage-status"
 OVERAGE_OK = ("allowed", "allowed_warning")
-_DIGEST = re.compile(r"^[0-9a-f]{6,64}$")
 
 
 def account_label(digest: Any) -> Optional[str]:
     """The `acct_` label of an account digest, as the proxy stamps a reading's account; else None."""
-    return f"acct_{digest[:6]}" if isinstance(digest, str) and _DIGEST.fullmatch(digest) else None
+    from claude_signin_rules import account_label as label
+    return label(digest)
 
 
 _LABEL = re.compile(r"^acct_[0-9a-f]{6}$")

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# usage: select-load-sensitive-suites.sh only|serial|without <list> <receipt-dir> < discovered | verify <mode> <list> <receipt-dir> <selected> <to-run>
-# only = listed, serial = listed `serial`, without = the rest. Bad entry: exit 3; verify exits 4 unless <to-run> is what was selected.
+# usage: select-load-sensitive-suites.sh only|serial|without <list> <receipt-dir> [<legs> <leg> <costs>] < discovered | verify <mode> <list> <receipt-dir> <selected> <to-run>
+# only = listed, serial = listed `serial`, without = the rest; `only` with <legs> <leg> <costs> emits one cost-balanced leg of the listed. Bad entry: exit 3; verify exits 4 unless <to-run> is what was selected.
 set -euo pipefail
 MODE="${1:-}"
 usage() { echo "usage: $0 only|serial|without <list> <receipt-dir> < discovered | verify only|serial|without <list> <receipt-dir> <selected> <to-run>" >&2; exit 2; }
@@ -23,7 +23,7 @@ if [ "$MODE" = verify ]; then
   exit 0
 fi
 
-LIST="${2:-}"; RDIR="${3:-}"
+LIST="${2:-}"; RDIR="${3:-}"; LEGS="${4:-1}"; LEG="${5:-1}"; COSTS="${6:-}"
 case "$MODE" in only|serial|without) [ -n "$LIST" ] && [ -d "$RDIR" ] ;; *) false ;; esac || usage
 ALL="$(mktemp)"; WANT="$(mktemp)"; SER="$(mktemp)"; OUT="$(mktemp)"; trap 'rm -f "$ALL" "$WANT" "$SER" "$OUT"' EXIT
 cat > "$ALL"
@@ -37,6 +37,9 @@ stale="$(grep -vxF -f "$ALL" "$WANT" || true)"
 [ -z "$stale" ] || { printf 'listed in %s but not discovered:\n%s\n' "$LIST" "$stale" >&2; exit 3; }
 if [ "$MODE" = only ]; then
   { grep -xF -f "$WANT" "$ALL" || true; } | { grep -vxF -f "$SER" || true; } > "$OUT"
+  if [ "$LEGS" -gt 1 ]; then
+    bash "$(dirname "${BASH_SOURCE[0]}")/shard-by-cost.sh" "$LEGS" "$LEG" "$COSTS" < "$OUT" > "$OUT.leg" && mv "$OUT.leg" "$OUT"
+  fi
   # An empty leg must fail, not run nothing and pass.
   [ -s "$OUT" ] || { echo "load leg: the selector emitted no load-sensitive suites; the list must name at least one suite without \`serial\`, or the load leg must be removed" >&2; exit 3; }
 elif [ "$MODE" = serial ]; then

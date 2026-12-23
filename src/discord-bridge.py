@@ -162,8 +162,9 @@ def _is_discord_channel_id(value: str) -> bool:
 from result_markers import parse_markers, has_skip_action  # noqa: E402
 import mention_gate  # noqa: E402  — owner @-mention ingestion gate (skills/mention-gate)
 from policy.guardrail import engage_rulebook, DISCORD_PROVENANCE  # noqa: E402
-from policy.egress.result import (attachment_notice_name, guard_proactive_for_destination,  # noqa: E402
-                                  guard_result_for_tier, resolve_route_tier)
+from policy.egress.result import (attachment_notice_name, collaborator_attachments_allowed,  # noqa: E402
+                                  guard_proactive_for_destination, guard_result_for_tier,
+                                  resolve_route_tier)
 
 from delivery.readiness import read_ready_result  # noqa: E402
 from result_publish import publish_text  # noqa: E402
@@ -3116,10 +3117,7 @@ def channel_allows_collaborator_attachments(access_data, channel_id) -> bool:
     """Per-channel owner opt-in: a COLLABORATOR's result may carry [file:]/
     [attach:] markers here. Path authorization stays with the transport
     allowlist; [channel:] redirects stay blocked regardless. Default off."""
-    cfg = (access_data.get("groups") or {}).get(str(channel_id))
-    if isinstance(cfg, dict):
-        return cfg.get("collaboratorAttachments") is True
-    return False
+    return collaborator_attachments_allowed(access_data, channel_id)
 
 
 def resolve_is_collaborator(access_data, sender_id, serving_channel_id):

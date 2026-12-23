@@ -124,6 +124,12 @@ isolation. The owner can disable only the secret-detection half per room and age
 the gateway honors that setting only for an exact Team + Collaborator attestation,
 while missing, malformed, duplicated, or body-authored controls keep scanning on.
 Redirect, attachment, and suppression markers remain guarded in either setting.
+Attachments have their own owner opt-in, per room and per host: with the scan off,
+a room listed as `"groups": {"<room id>": {"collaboratorAttachments": true}}` in the
+s.space channel's `access.json` (the key Discord uses for its channels) admits a
+collaborator's attachment, whose path is still checked against the send allowlist
+at upload; task-media tasks keep their folder limit. Turning the scan off does not
+admit attachments by itself, so a room that turned it off earlier keeps that meaning.
 Team can read owner-accessible credentials, mutate the host, and cause
 external side effects before the output scan. Grant it only to rooms whose Team
 members are trusted with that environment. Future s.space monitoring can add

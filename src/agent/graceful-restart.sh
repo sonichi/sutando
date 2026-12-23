@@ -49,8 +49,9 @@ retire_prep_task() {
   local res="$WS/results/task-restart-prep-$RID.txt"
   if [ -f "$res" ]; then
     log "drain result: $(head -c 300 "$res" | tr '\n' ' ')"
-    mkdir -p "$WS/results/archive"
-    mv "$res" "$WS/results/archive/" 2>/dev/null || log "drain result NOT archived (mv failed): $res"
+    local month="$WS/results/archive/$(date +%Y-%m)"   # local calendar, as task_archive.archive_month
+    mkdir -p "$month"
+    mv "$res" "$month/" 2>/dev/null || log "drain result NOT archived (mv failed): $res"
   fi
   [ -f "$PREP_TASK" ] || return 0
   mkdir -p "$WS/tasks/archive"

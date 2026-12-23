@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Result ordering through the real daemon, Unix socket and CLI.
+"""Result ordering and reconnect recovery through the real daemon and CLI.
 
 Run: python3 tests/runtime-cli-result-ordering.test.py
 State and sockets follow TMPDIR; publications are synthetic local results.
@@ -142,6 +142,20 @@ class ResultOrderingCliTests(unittest.TestCase):
             raise
         return sock
 
+    def subscribe_results(self):
+        sock = self.connect()
+        self.addCleanup(sock.close)
+        sock.sendall(b'{"jsonrpc":"2.0","id":"sub",'
+                     b'"method":"task.subscribe","params":{}}\n')
+        stream = JsonLines(sock)
+        ack = stream.next()
+        self.assertEqual(ack, {
+            "jsonrpc": "2.0", "id": "sub",
+            "result": {"subscribed": True, "streams": ["results"]},
+        })
+        self.record("subscription-ack", response=ack)
+        return stream
+
     def start_daemon(self):
         self.daemon = self.launch(SERVER)
         deadline = time.monotonic() + 8
@@ -217,6 +231,46 @@ class ResultOrderingCliTests(unittest.TestCase):
             with self.assertRaises(TimeoutError):
                 stream.next(timeout=0.6)
 
+    def assert_result_frame(self, stream, task_id, body, second):
+        self.assertEqual(stream.next(), {
+            "jsonrpc": "2.0", "method": "task.result",
+            "params": {"taskId": task_id, "result": body, "ts": second},
+        })
+
+    def test_reconnect_reads_missed_result_and_tails_new_completions(self):
+        second = 1_700_000_000  # Stable mtimes keep this test outside the writer settle window.
+        before = "task-rtapi-before"
+        missed = "task-rtapi-missed"
+        pending = "task-rtapi-pending"
+        fresh = "task-rtapi-fresh"
+        self.start_daemon()
+        old_stream = self.subscribe_results()
+        self.publish(before, "answer before interruption", second * 10**9)
+        self.assert_result_frame(old_stream, before, "answer before interruption", second)
+
+        self.daemon.kill()
+        self.assertEqual(self.daemon.wait(timeout=5), -signal.SIGKILL)
+        with self.assertRaises(EOFError):
+            old_stream.next()
+        self.publish(missed, "answer during interruption", (second + 1) * 10**9)
+        self.publish(pending, "", (second + 2) * 10**9)
+
+        self.start_daemon()
+        stream = self.subscribe_results()
+        self.assertEqual(self.cli("results"), {"results": [
+            {"taskId": missed, "preview": "answer during interruption", "ts": second + 1},
+            {"taskId": before, "preview": "answer before interruption", "ts": second},
+        ]})
+        self.assertEqual(self.cli("get-result", missed), {
+            "taskId": missed, "result": "answer during interruption",
+        })
+
+        self.publish(pending, "answer completed after reconnect", (second + 3) * 10**9)
+        self.assert_result_frame(stream, pending, "answer completed after reconnect", second + 3)
+        self.publish(fresh, "new answer", (second + 4) * 10**9)
+        self.assert_result_frame(stream, fresh, "new answer", second + 4)
+        self.assert_quiet(stream)
+
     def test_latest_list_and_stream_use_precise_modification_order(self):
         base_ns = SECOND * 1_000_000_000
         self.publish("task-rtapi-backlog", "existing answer", base_ns - 10_000_000_000)
@@ -225,15 +279,7 @@ class ResultOrderingCliTests(unittest.TestCase):
         watcher = self.launch(CLI, "task", "watch", stream=True)
         watch = JsonLines(watcher.stdout)
         self.assertEqual(watch.next(), {"watching": True, "activity": False})
-        sock = self.connect()
-        self.addCleanup(sock.close)
-        sock.sendall(b'{"jsonrpc":"2.0","id":"sub",'
-                     b'"method":"task.subscribe","params":{}}\n')
-        raw = JsonLines(sock)
-        ack = raw.next()
-        self.assertEqual(ack["id"], "sub")
-        self.assertTrue(ack["result"]["subscribed"])
-        self.record("subscription-ack", response=ack)
+        raw = self.subscribe_results()
         self.publish("task-rtapi-warmup", "subscription ready", base_ns - 1_000_000_000)
         self.assert_delivery([raw.next()], [watch.next()],
                              ["task-rtapi-warmup"], ["subscription ready"], [SECOND - 1])

@@ -126,6 +126,7 @@ ALLOW: dict[str, "tuple[str, ...] | None"] = {
     ),
     "packages/ag2-sparrow/ag2_sparrow/connect_bridge.py": (
         "code in s.space once",
+        "s.space answered a token for",
     ),
     "packages/ag2-sparrow/ag2_sparrow/connect_common.py": (
         "removed in s.space;",
@@ -137,6 +138,10 @@ ALLOW: dict[str, "tuple[str, ...] | None"] = {
         "new one in s.space\"",
         "s.space refused the code",
         "s.space's answer",
+        "s.space did not start the approval",
+        "the approval link s.space returned",
+        "s.space refused the approval",
+        "code from s.space instead",
     ),
     "skills/tutorial/scripts/getting_started.py": ("A short tour of s.space",),
     "skills/tutorial/scripts/tour_page.py": ("A short tour of s.space",),
