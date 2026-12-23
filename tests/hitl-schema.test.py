@@ -369,6 +369,18 @@ class ManagerTests(unittest.TestCase):
         self.assertEqual(self.mgr.store.load(req.id).status, "pending", "a refused replace leaves the old record")
         self.assertEqual([p.name for p in root.iterdir() if p.name.startswith(".tmp-")], [], "and no temp file")
 
+    def test_an_action_is_returned_only_after_its_acceptance_is_saved(self):
+        """apply_action hands the driver nothing when the save is refused, on either replace path."""
+        from hitl import manager
+        for dir_fsync, replace in ((True, "hitl.manager.os.replace"), (False, "hitl.manager._replace_write_through")):
+            req = self.mgr.create(make_req(guard=f"g-{dir_fsync}"))
+            with mock.patch.object(manager, "_DIR_FSYNC", dir_fsync), \
+                    mock.patch(replace, side_effect=OSError(5, "not written")):
+                with self.assertRaises(OSError):
+                    self.mgr.apply_action(reply_for(req))
+            stored = self.mgr.get(req.id)
+            self.assertEqual((stored.status, stored.chosen_action), ("pending", None), replace)
+
     def test_the_write_through_replace_asks_windows_for_both_flags_and_raises_on_refusal(self):
         from hitl import manager
         import ctypes
