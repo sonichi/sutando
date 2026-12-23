@@ -1,6 +1,6 @@
 ---
 name: owner-ask-gate
-description: "Two gates on how the owner is asked. Result gate, off until OWNER_ASK_GATE=on: a result for the owner's DM must carry one `owner-ask:` line (none, card <id>, link, none-possible <reason>), so the owner is asked by a card or one link, never to type, forward or switch apps. Card gate, on: ask-owner.py refuses a card whose form breaks the asking rules (too long, or a pull-request card without what was changed, a recommendation, the merge wording or when users get it) and prints what to change. Both run inside the sender; nothing to invoke."
+description: "Two gates on how the owner is asked, each off until a computer turns it on. Result gate (OWNER_ASK_GATE=on): a result for the owner's DM must carry one `owner-ask:` line (none, card <id>, link, none-possible <reason>), so the owner is asked by a card or one link, never to type, forward or switch apps. Card gate (OWNER_CARD_GATE=on): ask-owner.py lints the shape of a card that links a pull request (what was changed and in which files, a recommendation, the merge wording, each version, when users get it) and prints what to change. Both run inside the sender; nothing to invoke."
 user-invocable: false
 ---
 
@@ -54,10 +54,38 @@ kinds). Install with `bash skills/install.sh`; the engine finds the declaration 
 ## The card gate
 
 The result gate above checks that a reply says whether it asks the owner for anything. This one
-checks the card itself. The skill also declares an `owner_question_gate` (skills/MANIFEST.md):
-`scripts/ask-owner.py` calls `scripts/owner_card_gate.py` before it sends or records a question. A
-card that breaks a rule is refused, exit 3, nothing sent or recorded, with one line per broken rule
-that says what to change, and the title of the rules page. There is no override: fix the card.
+looks at the card itself. The skill also declares an `owner_question_gate` (skills/MANIFEST.md):
+`scripts/ask-owner.py` calls `scripts/owner_card_gate.py` before it sends or records a question.
+
+**It is off by default.** The rules below are one workspace's way of asking, not every install's
+policy. A computer turns it on with `OWNER_CARD_GATE=on` in the checkout's `.env` or the
+environment (CLI > env > `.env` > this manifest, as for every skill config key), and sets
+`OWNER_CARD_RULES_PAGE` to the title of its own rules page there. While it is off nothing is
+refused, warned about or printed.
+
+**It is a lint on a card's shape, not a security or authority check.** It reads the text the owner
+would see and what the sender declared. It cannot tell whether the changes, the versions or the
+approvals are real, who has authority to merge, or whether a card should exist at all; a sender that
+declares `--kind other` skips the merge rules on its own word. Nothing here grants or removes
+permission to act: a card that is refused, or not needed, leaves every other gate as it was.
+
+With it on, a card that breaks a rule marked "refused" is not sent or recorded (exit 3), with one
+line per broken rule that says what to change, and the title of the rules page. There is no
+override: fix the card.
+
+| Rule | Applies to | The check | Outcome |
+|---|---|---|---|
+| Short enough to answer in one read | a card that links a pull request, or a merge ask | at most `OWNER_CARD_MAX_WORDS` words in the question, context, reason and choices; a merge card with `--work-together` gets `OWNER_CARD_WORDS_PER_FURTHER_PR` more for each further pull request | refused |
+| The same | any other question | the same count | sent, with a one-line warning on stderr |
+| No more buttons than can be shown | every ask | at most `OWNER_CARD_MAX_BUTTONS` choices, Approve included | refused |
+| The recommendation comes first, with the reason | a card that links a pull request, or a merge ask | `--default` and `--reason` are given; Approve is always shown first | refused |
+| It says what was changed, and in which files | a card that links a pull request | the first line of `--context` starts with `OWNER_CARD_CHANGED_PREFIX` (bold or plain, any case, a list marker allowed) and says something; that line and the lines under it, up to the first blank line, name at least one file | refused |
+| One decision per card | a merge ask | one pull request linked, unless `--work-together '<why, and the order>'` | refused |
+| Approve covers this version, or a newer one with the same changes | a merge ask | `--default` starts with `OWNER_CARD_MERGE_APPROVE`; then nothing, ", and …", or a further sentence. Case, spacing, the closing full stop, apostrophe style and "pull request's" for "PR's" do not matter | refused |
+| It says when users get the change | a merge ask | `--users-get-it` is given | refused |
+| A test-site-only merge does not need the owner's card | a merge ask | `--users-get-it` exactly `OWNER_CARD_TEST_SITE_ONLY`. When the owner is needed anyway, say why in the same value (`test site only; it changes who can sign in`) and the card goes | refused |
+| Each link, with its version | a merge ask | every linked pull request has a commit id right after one of its links (`<link> at 1a2b3c4`, `<link>@1a2b3c4`, `<link>/commits/1a2b3c4`): 7 to 40 hex characters with a digit and a letter | refused |
+| The agent that will act sends the card | a merge ask | `--acts-on-answer self` | refused |
 
 A card that passes starts its context like this, then a blank line, then the state and the risk:
 
@@ -67,42 +95,32 @@ What was changed: the benchmark script, which times and grades answers.
 - Docs and tests for it.
 ```
 
-It reads the text the owner would see and what the sender declared, and it matches fixed forms only
-(a link, a line's opening words, a required sentence), never the meaning of prose.
-
-| Rule | Applies to | The check |
-|---|---|---|
-| Short enough to answer in one read | every ask | words in the question, context, reason and choices, at most `OWNER_CARD_MAX_WORDS`, plus `OWNER_CARD_WORDS_PER_FURTHER_PR` for each further pull request on a card that gives `--work-together` |
-| Two or three buttons | every ask | at most `OWNER_CARD_MAX_BUTTONS` choices, Approve included |
-| The recommendation comes first, with the reason | a card that links a pull request, or `--kind merge` | `--default` and `--reason` are given; Approve is always shown first |
-| It says what was changed | a card that links a pull request | the first line of `--context` starts with `OWNER_CARD_CHANGED_PREFIX` (bold or plain, any case, a list marker allowed), has at least `OWNER_CARD_CHANGED_MIN_WORDS` words and is not only the question's words |
-| It names the main files changed | a card that links a pull request | that line and the lines under it, up to the first blank line, name at least one file: in plain text a name or path that ends in an extension (`scripts/foo.py`, `foo.py`), in backticks any single token (`Makefile`, `src/sync`); "and/or" and a link are not files (`OWNER_CARD_CHANGED_FILES`, `on`) |
-| One decision per card | a card that links pull requests | one pull request, unless `--work-together '<why, and the order>'` |
-| Approve covers this version, or a newer one with the same changes | a merge ask | `--default` contains `OWNER_CARD_MERGE_APPROVE`; more words may follow it in place of the full stop, and case, spacing, apostrophe style and "pull request's" for "PR's" do not matter |
-| It says when users get the change | a merge ask | `--users-get-it` is given |
-| A test-site merge does not need the owner | a merge ask | `--users-get-it` equal to `OWNER_CARD_TEST_SITE_ONLY` is refused |
-| The link, with the version | a merge ask | a pull-request link, and a commit id: 7 to 40 hex characters with at least one digit and one letter, so a date is not one |
-| The agent that will act sends the card | a merge ask | `--acts-on-answer self` |
+A file is, in plain text, a name or path that ends in an extension (`scripts/foo.py`, `foo.py`);
+in backticks, any single token (`Makefile`, `src/sync`). "and/or" and a link are not files.
 
 A merge ask is what `--kind merge` says. Without `--kind`, a card is read as a merge ask only when
-it links a pull request and its question (not its context) says merge, merges, merged or merging; a
-card that asks to approve a pull request, or that mentions a merge only in its context, is not one.
-`--kind other` says a card is not a merge ask, for a question such as undoing a merge.
+it links a pull request and its question (not its context) says merge, merges, merged or merging.
+That fallback reads English only; in another language pass `--kind merge`, and set
+`OWNER_CARD_CHANGED_PREFIX` and `OWNER_CARD_MERGE_APPROVE` to the workspace's own wording. A card
+that asks to approve a pull request, or that links pull requests for context, is not a merge ask
+and may link several. On a merge card every linked pull request counts as one to be merged.
+
+Words are counted in any script: each run of letters or digits between spaces is a word, and a
+script written without spaces (Chinese, Japanese kana, Thai, Lao, Khmer, Myanmar) counts two
+characters as one word.
 
 `--users-get-it` and `--work-together` are shown to the owner as the last lines of the context, and
 count toward the length.
 
 Not checked, because code cannot judge them: whether the owner needs to be asked at all, whether
-someone has already asked, whether the pull request is approved and green, whether the example can
-happen, what could go wrong and how to undo it, whether the what-was-changed lines are true, clear
-or name the right files, one line per file,
-whether a merge really reaches only the test site, a pull request named by number without a link,
-and a card with a single button. A question sent some other way than `ask-owner.py` is not seen.
+someone has already asked, whether the pull request is approved and green, whether the commit id is
+that pull request's current one, whether the example can happen, what could go wrong and how to undo
+it, whether the what-was-changed lines are true, clear or name the right files, whether a merge
+really reaches only the test site, a pull request named by number without a link, which of a merge
+card's links are for context only, and a card with a single button. A question sent some other way
+than `ask-owner.py` is not seen.
 
-Config: `OWNER_CARD_GATE` (`on`; `off` disables), `OWNER_CARD_RULES_PAGE` (the title the refusal
-names; set it to your own page's title), `OWNER_CARD_RECOMMENDATION_SCOPE` (`pull-request`; `all`
-asks every card with choices for a recommendation), and the limits and wording named in the table.
-A limit that is not a number holds every question (exit 4) until it is fixed.
+A limit that is not a number holds every question (exit 4) until it is fixed, while the gate is on.
 
 ## Limits
 

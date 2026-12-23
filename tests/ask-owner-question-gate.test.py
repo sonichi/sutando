@@ -5,7 +5,7 @@
   asked exactly as before, with nothing about a gate on stderr.
 - Skill present (the shipped skills/flaky-to-author, found by the manifest field): the same question
   is refused, exit 3, its reason on stderr naming the skill's command, and nothing is recorded.
-- `--question-gate <path>` overrides the scan.
+- `--question-gate <path>` adds one more gate to the declared ones; it replaces none.
 - A gate that is configured but cannot run holds the question with exit 4 and nothing recorded: any
   declared gate whose script is missing (an incomplete install), even beside a working one, a gate
   that fails to load, one that raises. With no gate intentionally, an unrelated question still goes
@@ -89,13 +89,19 @@ class QuestionGate(unittest.TestCase):
             rc, err = ask_owner_main(self, ["Merge #123 despite the absent CLA check?"])
         self.assertEqual((rc, err), ("proceeded", ""))
 
-    def test_an_override_gate_is_used(self):
+    def test_an_override_gate_is_added_and_replaces_none(self):
         ok = self.ws / "allow.py"
         ok.write_text("def refusal(question, context):\n    return ''\n")
-        self.assertEqual(self.ask("--question-gate", str(ok)), ("proceeded", ""))
         no = self.ws / "deny.py"
         no.write_text("def refusal(question, context):\n    return 'not today'\n")
-        self.assertEqual(self.ask("--question-gate", str(no)), (3, "not today\n"))
+        rc, err = self.ask("--question-gate", str(ok))
+        self.assertEqual(rc, 3, "the declared gate still refuses")
+        self.assertIn("flaky-to-author.py --repo", err)
+        with self.without_shipped_skills():
+            self.assertEqual(self.ask("--question-gate", str(ok)), ("proceeded", ""))
+            self.assertEqual(self.ask("--question-gate", str(no)), (3, "not today\n"))
+            self.owner_skill("declared", gate="def refusal(question, context):\n    return 'declared says no'\n")
+            self.assertEqual(self.ask("--question-gate", str(no)), (3, "declared says no\nnot today\n"))
 
     def test_an_incomplete_install_holds_the_question(self):
         with self.without_shipped_skills():

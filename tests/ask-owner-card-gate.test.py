@@ -1,24 +1,27 @@
 #!/usr/bin/env python3
-"""ask-owner refuses, at send time, a card whose form breaks the asking rules (skills/owner-ask-gate).
+"""The owner-card gate (skills/owner-ask-gate): a lint on a card's shape, off until a computer turns it on.
 
-Through scripts/ask-owner.py with the shipped skills, a temp workspace, no network:
+Through scripts/ask-owner.py with the shipped skills, a temp workspace, no network.
+Off (the default): nothing is refused and nothing is printed, whatever the card.
+On (OWNER_CARD_GATE=on):
 - a 253-word merge card whose Approve says only "Merge it" is refused (exit 3, nothing recorded) for
   its length and for the button, and not for a missing recommendation: it had one, first;
 - a short merge card with the full Approve sentence and when users get it, which says only what the
   change is good for, is refused for the missing what-was-changed line;
 - a compliant short merge card goes on, and the owner's context gains the when-users-get-it line;
-- the what-was-changed line is accepted bold or plain, any case, behind a list marker; one that comes
-  late, is too short or repeats the question is refused, and so is a block that names no file before
-  its first blank line (a link is not a file);
-- the reference card, with its file lines, recommendation, state and Approve sentence, fits the limit;
-- a question that is not a merge ask and is under the limit goes on unchanged;
-- two pull requests on one card are refused unless --work-together says why;
-- a merge that reaches only the test site, one with no version, and one another agent drives are refused;
+- the what-was-changed line is accepted bold or plain, any case, behind a list marker, and as short
+  as one clause that names its file; one that comes late or says nothing is refused, and so is a
+  block that names no file before its first blank line ("and/or" and a link are not files);
+- an ordinary question is never refused for length: over the target it is sent with a warning; more
+  than three buttons is refused;
+- words are counted in any script, and a card in another language with its own configured wording goes on;
+- a card that is not a merge ask may link several pull requests; a merge card may not, unless
+  --work-together says why, and then each pull request carries its own version and adds 30 words;
+- the Approve text must start with the required sentence; ", and …" or a further sentence may follow;
+- a test-site-only merge is refused without reading as permission to merge, and goes on when
+  --users-get-it says why the owner is still needed;
 - --kind other switches the merge rules off for a card whose question merely says merge;
-- a card that may carry several pull requests gets 30 more words for each further one, and the
-  refusal names the limit that applied;
-- the Approve sentence is matched when more words follow it in place of its full stop;
-- limits come from the manifest config, and the switch turns the gate off.
+- an owner card runs the whole way to the queued message, and a refused one leaves nothing.
 """
 import contextlib
 import importlib.util
@@ -35,6 +38,7 @@ REPO = Path(__file__).resolve().parent.parent
 _spec = importlib.util.spec_from_file_location("ask_owner_card_gate_cli", REPO / "scripts" / "ask-owner.py")
 ask_owner = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(ask_owner)
+skill_roots = sys.modules["skill_roots"]
 _gspec = importlib.util.spec_from_file_location(
     "owner_card_gate_t", REPO / "skills" / "owner-ask-gate" / "scripts" / "owner_card_gate.py")
 gate = importlib.util.module_from_spec(_gspec)
@@ -76,14 +80,26 @@ LONG = (QUESTION, "--context", LONG_CONTEXT, "--default", "Merge it", "--reason"
 
 
 class Proceeded(Exception):
-    """Raised at the store lookup that follows the gates, carrying nothing: the card went on."""
+    """Raised at the store lookup that follows the gates: the card went on."""
 
 
-class CardGate(unittest.TestCase):
+def but(flag, *value, base=MERGE):
+    """`base` without `flag` and its value, then `flag` with `value` when one is given."""
+    args = list(base)
+    at = args.index(flag)
+    return tuple(args[:at] + args[at + 2:]) + ((flag, *value) if value else ())
+
+
+class _Gate(unittest.TestCase):
+    SWITCH = "on"
+
     def setUp(self):
         self.ws = Path(tempfile.mkdtemp(prefix="ask-owner-card-"))
         self.addCleanup(shutil.rmtree, self.ws, ignore_errors=True)
-        clean = {k: v for k, v in os.environ.items() if not k.startswith("OWNER_CARD_")}
+        clean = {k: v for k, v in os.environ.items()
+                 if not k.startswith("OWNER_CARD_") and k != "SUTANDO_WORKER_ID"}
+        if self.SWITCH:
+            clean["OWNER_CARD_GATE"] = self.SWITCH
         patch = mock.patch.dict(os.environ, clean, clear=True)
         patch.start()
         self.addCleanup(patch.stop)
@@ -107,25 +123,44 @@ class CardGate(unittest.TestCase):
         self.assertEqual(list(self.ws.rglob("*")), [], "nothing recorded or queued")
         return err
 
+    def goes_on(self, *argv):
+        self.assertEqual(self.ask(*argv), ("proceeded", ""))
+
     def merge(self, *context_lines, extra=(), base=MERGE):
         return (QUESTION, "--context", "\n".join(context_lines), *base, *extra)
 
-    def test_the_shipped_skill_declares_the_gate(self):
+
+class OffByDefault(_Gate):
+    SWITCH = ""
+
+    def test_the_shipped_skill_declares_the_gate_and_ships_it_off(self):
         self.assertIn(REPO / "skills" / "owner-ask-gate" / "scripts" / "owner_card_gate.py",
                       ask_owner.resolve_gates(self.ws))
+        import json
+        self.assertEqual(json.loads(gate.MANIFEST.read_text())["config"]["OWNER_CARD_GATE"], "off")
 
+    def test_off_nothing_is_refused_or_printed(self):
+        self.goes_on(*LONG)
+        self.goes_on("Log in now?", "--context", "word " * 400)
+        self.goes_on("Which plan?", "--option", "A=one", "--option", "B=two", "--option", "C=three",
+                     "--option", "D=four", "--acts-on-answer", "self")
+        os.environ["OWNER_CARD_MAX_WORDS"] = "many"
+        self.goes_on("Log in now?")
+
+
+class CardGate(_Gate):
     def test_the_long_merge_card_is_refused_for_length_and_button_not_recommendation(self):
         card = {"question": LONG[0], "context": LONG_CONTEXT, "default": "Merge it",
                 "reason": LONG[6], "options": [("Not now", "nothing is merged and I wait")],
                 "users_get_it": "next release"}
-        self.assertEqual(len(gate.card_text(card).split()), 253)
+        self.assertEqual(gate.word_count(gate.card_text(card)), 253)
         err = self.refused(*LONG)
         self.assertIn("- too long: 253 words", err)
-        self.assertIn("the limit is 200 words", err)
-        self.assertIn(f'- Approve says "Merge it": for a merge, --default must say "{SENTENCE}"', err)
+        self.assertIn("the limit is 200 words:", err)
+        self.assertIn(f'- Approve says "Merge it": for a merge, --default must start with "{SENTENCE}"', err)
         self.assertNotIn("recommendation", err)
         self.assertIn('the page "How to ask the owner: the short version"', err)
-        self.assertIn("Not checked here", err)
+        self.assertIn("This checks the card's shape only", err)
 
     def test_a_short_merge_card_that_only_says_what_it_is_good_for_is_refused(self):
         err = self.refused(*self.merge(GOOD_FOR, STATE))
@@ -133,14 +168,22 @@ class CardGate(unittest.TestCase):
         self.assertEqual(err.count("\n- "), 1, err)
 
     def test_a_compliant_short_merge_card_goes_on(self):
-        self.assertEqual(self.ask(*self.merge(CHANGED, GOOD_FOR, STATE)), ("proceeded", ""))
+        self.goes_on(*self.merge(CHANGED, GOOD_FOR, STATE))
         self.assertEqual(ask_owner.shown_context(*self.shown.args).splitlines()[-1], "Users get it: next release")
 
     def test_the_changed_line_is_accepted_bold_plain_and_behind_a_marker(self):
         for lead in ("**What was changed:**", "**What was changed**:", "what was changed:",
                      "- What was changed:", "  * **WHAT WAS CHANGED:**"):
             with self.subTest(lead=lead):
-                self.assertEqual(self.ask(*self.merge(f"{lead}{SAID}\n{FILES}", GOOD_FOR, STATE)), ("proceeded", ""))
+                self.goes_on(*self.merge(f"{lead}{SAID}\n{FILES}", GOOD_FOR, STATE))
+
+    def test_a_concise_change_line_that_names_its_file_goes_on(self):
+        self.goes_on(*self.merge("What was changed: Reject expired tokens in `oauth_grants.py`", "", STATE))
+        self.goes_on(*self.merge("What was changed: reject expired tokens in src/oauth_grants.py.", "", STATE))
+
+    def test_a_changed_line_that_is_late_or_empty_is_refused(self):
+        self.assertIn("comes after other details: make it the first line", self.refused(*self.merge(GOOD_FOR, CHANGED, STATE)))
+        self.assertIn("line says nothing", self.refused(*self.merge("What was changed:", FILES, STATE)))
 
     def test_a_changed_block_that_names_no_file_is_refused(self):
         want = ("- no file is named under `What was changed:`: name the main files changed, one line each, "
@@ -156,9 +199,7 @@ class CardGate(unittest.TestCase):
                       "- `Makefile`: a new target.", "- skills/sync/SKILL.md: the new step.",
                       "The walk moved out of the loop in scripts/sync_step.py."):
             with self.subTest(named=named):
-                self.assertEqual(self.ask(*self.merge(f"What was changed:{SAID}", named, "", STATE)), ("proceeded", ""))
-        os.environ["OWNER_CARD_CHANGED_FILES"] = "off"
-        self.assertEqual(self.ask(*self.merge(f"What was changed:{SAID}", GOOD_FOR, STATE)), ("proceeded", ""))
+                self.goes_on(*self.merge(f"What was changed:{SAID}", named, "", STATE))
 
     def test_the_reference_card_fits_the_limit(self):
         context = ("What was changed: the benchmark script, which times and grades our agents' answers.\n"
@@ -167,140 +208,213 @@ class CardGate(unittest.TestCase):
                    "Worst case: a limit set too low fails a correct answer; removing it from that case undoes "
                    f"it.\n{STATE}")
         ask = ("Merge the benchmark change that lets a test case set a time limit?", "--context", context, *MERGE)
-        self.assertEqual(self.ask(*ask), ("proceeded", ""))
+        self.goes_on(*ask)
         card = {"question": ask[0], "context": context, "default": SENTENCE, "reason": MERGE[5],
                 "options": [tuple(NOT_NOW.split("=", 1))], "users_get_it": "next release"}
-        self.assertLess(len(gate.card_text(card).split()), 140)
-
-    def test_a_changed_line_that_is_late_short_or_the_question_again_is_refused(self):
-        self.assertIn("comes after other details: make it the first line", self.refused(*self.merge(GOOD_FOR, CHANGED, STATE)))
-        self.assertIn("has 3 words, and needs at least 8",
-                      self.refused(*self.merge("What was changed: the sync script", FILES, STATE)))
-        again = "What was changed: the change that makes workspace syncing faster, merge the change that makes syncing faster"
-        self.assertIn("only repeats the question", self.refused(*self.merge(again, FILES, STATE)))
+        self.assertLess(gate.word_count(gate.card_text(card)), 140)
 
     def test_the_backstop_reads_a_linked_merge_question_as_a_merge_ask(self):
-        base = tuple(a for a in MERGE if a not in ("--kind", "merge"))
-        self.assertEqual(self.ask(*self.merge(CHANGED, STATE, base=base)), ("proceeded", ""))
-        err = self.refused(QUESTION, "--context", f"{CHANGED}\n{STATE}", "--default", "Merge it",
-                           "--reason", "it saves time", "--option", NOT_NOW, "--users-get-it", "next release",
-                           "--acts-on-answer", "self")
+        self.goes_on(*self.merge(CHANGED, STATE, base=but("--kind")))
+        err = self.refused(*self.merge(CHANGED, STATE, base=but("--default", "Merge it", base=but("--kind"))))
         self.assertIn('Approve says "Merge it"', err)
 
-    def test_a_question_that_is_not_a_merge_ask_goes_on_unchanged(self):
-        self.assertEqual(self.ask("Send the draft to the client?", "--context", "They asked for it by Friday.",
-                                  "--default", "send it", "--option", "Not now=nothing is sent",
-                                  "--acts-on-answer", "self"), ("proceeded", ""))
+    def test_an_ordinary_question_is_never_refused_for_length(self):
+        self.goes_on("Send the draft to the client?", "--context", "They asked for it by Friday.",
+                     "--default", "send it", "--option", "Not now=nothing is sent", "--acts-on-answer", "self")
         self.assertEqual(ask_owner.shown_context(*self.shown.args), "They asked for it by Friday.")
-        self.assertEqual(self.ask("Which draft?", "--option", "A=the short one", "--option", "B=the long one",
-                                  "--acts-on-answer", "self"), ("proceeded", ""))
-        self.assertEqual(self.ask("Merge #12?", "--default", "merge it", "--option", "Hold=wait",
-                                  "--acts-on-answer", "self"), ("proceeded", ""))
-        self.assertEqual(self.ask("Startup stopped: log in now?"), ("proceeded", ""))
+        self.goes_on("Which draft?", "--option", "A=the short one", "--option", "B=the long one",
+                     "--acts-on-answer", "self")
+        self.goes_on("Merge #12?", "--default", "merge it", "--option", "Hold=wait", "--acts-on-answer", "self")
+        rc, err = self.ask("Log in now?", "--context", "word " * 200)
+        self.assertEqual(rc, "proceeded")
+        self.assertTrue(err.startswith('ask-owner: warning, sent anyway (the page "How to ask the owner: the '
+                                       'short version"): too long: 203 words ('), err)
+        self.assertIn("and the limit is 200 words: leave out history", err)
+        self.assertEqual(err.count("\n"), 1, "one line")
 
-    def test_an_approval_ask_that_links_a_pull_request_is_not_a_merge_ask(self):
+    def test_more_buttons_than_can_be_shown_is_refused(self):
+        err = self.refused("Which plan?", "--default", "plan one", "--option", "Two=plan two", "--option",
+                           "Three=plan three", "--option", "Four=plan four", "--acts-on-answer", "self")
+        self.assertIn("- 4 buttons, and the most is 3", err)
+
+    def test_words_are_counted_in_any_script(self):
+        self.assertEqual(gate.word_count("Объединить изменение, которое ускоряет синхронизацию?"), 5)
+        self.assertEqual(gate.word_count("¿Fusionar el cambio — que acelera la sincronización?"), 7)
+        self.assertEqual(gate.word_count("合并让同步更快的改动"), 5)
+        self.assertEqual(gate.word_count("同期を速くする変更 scripts/sync_step.py を入れますか"), 9)
+        self.assertEqual(gate.word_count("รวมการเปลี่ยนแปลงนี้"), 10)
+        rc, err = self.ask("现在登录吗？", "--context", "字" * 500)
+        self.assertEqual(rc, "proceeded")
+        self.assertIn("too long: 253 words", err)
+
+    def test_a_card_in_another_language_goes_on_with_its_own_wording(self):
+        os.environ["OWNER_CARD_CHANGED_PREFIX"] = "改了什么："
+        os.environ["OWNER_CARD_MERGE_APPROVE"] = "我合并这个版本，或者只有在改动相同的情况下合并更新的版本。"
+        context = f"改了什么：同步步骤现在每个文件夹只读一次。\n- `scripts/sync_step.py`：遍历移出了循环。\n\n负责人已批准，检查全部通过。{LINK} at 1a2b3c4d"
+        ask = ("合并让同步更快的改动？", "--context", context, "--kind", "merge", "--default",
+               os.environ["OWNER_CARD_MERGE_APPROVE"], "--reason", "每次同步都省时间", "--option",
+               "暂不=不合并", "--users-get-it", "下个版本", "--acts-on-answer", "self")
+        self.goes_on(*ask)
+        self.assertIn("- no line says what was changed", self.refused(*ask[:2], context.split("\n\n")[1], *ask[3:]))
+
+    def test_a_card_that_is_not_a_merge_ask_may_link_several_pull_requests(self):
         ask = ("May I approve the fix for workspace syncing?", "--context",
-               f"{CHANGED}\nThis is approval only; nothing is merged.\n{STATE}", "--default",
+               f"{CHANGED}\nThis is approval only; nothing is merged. It builds on {OTHER}.\n{STATE}", "--default",
                "I approve this version", "--reason", "it is the only thing missing", "--option",
                "Not now=I do not approve it", "--acts-on-answer", "self")
-        self.assertEqual(self.ask(*ask), ("proceeded", ""))
+        self.goes_on(*ask)
+        self.goes_on("Which of the two fixes should we keep?", "--context",
+                     f"What was changed: both edit `scripts/sync_step.py`.\n\n{LINK} and {OTHER}", "--default",
+                     "keep the first", "--reason", "it is smaller", "--option", "Second=keep the second",
+                     "--acts-on-answer", "self")
         err = self.refused(*ask[:3], "--option", "Yes=I approve it", "--option", "Not now=I do not")
         self.assertIn("- no recommendation: give the action you recommend as --default", err)
-        err = self.refused(*[a for a in ask if a not in ("--reason", "it is the only thing missing")])
+        err = self.refused(*but("--reason", base=ask))
         self.assertIn("- the recommendation has no reason: add --reason", err)
 
-    def test_two_pull_requests_on_one_card_need_a_reason_to_share_it(self):
-        lines = (CHANGED, f"A code owner approved both, and all checks pass. {LINK} at 1a2b3c4d and {OTHER} at 5e6f7a8b")
-        err = self.refused(*self.merge(*lines))
-        self.assertIn("- 2 pull requests on one card (example-org/example-repo#101, example-org/example-repo#102)", err)
+    def test_a_merge_card_with_several_pull_requests_needs_a_reason_and_each_version(self):
+        both = f"A code owner approved both, and all checks pass. {LINK} at 1a2b3c4d and {OTHER} at 5e6f7a8b"
+        err = self.refused(*self.merge(CHANGED, both))
+        self.assertIn("- 2 pull requests on one merge card (example-org/example-repo#101, example-org/example-repo#102)", err)
         self.assertIn("--work-together", err)
         together = ("--work-together", "the second reads the list the first writes; merge 101 first")
-        self.assertEqual(self.ask(*self.merge(*lines, extra=together)), ("proceeded", ""))
+        self.goes_on(*self.merge(CHANGED, both, extra=together))
         self.assertIn("These work together: the second reads", ask_owner.shown_context(*self.shown.args))
-        same = self.merge(CHANGED, STATE, f"The discussion is at {LINK}#discussion_r1.")
-        self.assertEqual(self.ask(*same), ("proceeded", ""))
-
-    def test_merge_asks_the_owner_is_not_needed_for_or_cannot_answer_in_one_tap(self):
-        def but(flag, *value):
-            base = list(MERGE)
-            at = base.index(flag)
-            return tuple(base[:at] + base[at + 2:]) + ((flag, *value) if value else ())
-        err = self.refused(*self.merge(CHANGED, STATE, base=but("--users-get-it", "Test site only")))
-        self.assertIn("a merge that reaches only the test site does not need the owner", err)
-        err = self.refused(*self.merge(CHANGED, STATE, base=but("--users-get-it")))
-        self.assertIn("- it does not say when users get the change: pass --users-get-it", err)
-        for no_version in (f"All checks pass. {LINK}", f"All checks pass. {LINK} on 20261223"):
-            self.assertIn("- the link has no version", self.refused(*self.merge(CHANGED, no_version)))
-        err = self.refused(*self.merge(CHANGED, "All checks pass on 1a2b3c4d."))
-        self.assertIn("- no link to the pull request", err)
-        err = self.refused(*self.merge(CHANGED, STATE, base=but("--acts-on-answer")))
-        self.assertIn("- it does not say that you merge it: pass --acts-on-answer self", err)
+        one = f"All checks pass. {LINK} at 1a2b3c4d and {OTHER}"
+        err = self.refused(*self.merge(CHANGED, one, extra=together))
+        self.assertIn("- the link to example-org/example-repo#102 has no version", err)
+        self.assertNotIn("#101 has no version", err)
+        far = f"All checks pass on 5e6f7a8b. {LINK} at 1a2b3c4d and {OTHER}"
+        self.assertIn("#102 has no version", self.refused(*self.merge(CHANGED, far, extra=together)))
+        self.goes_on(*self.merge(CHANGED, STATE, f"The discussion is at {LINK}#discussion_r1."))
+        for form in (f"{LINK}@1a2b3c4d", f"{LINK}/commits/1a2b3c4d", f"{LINK} at `1a2b3c4d`", f"{LINK} 1a2b3c4d"):
+            with self.subTest(form=form):
+                self.goes_on(*self.merge(CHANGED, f"All checks pass. {form}"))
 
     def test_each_further_pull_request_allows_more_words_only_with_work_together(self):
         def card(pad, *links, extra=()):
             state = " and ".join(f"{u} at 1a2b3c4d" for u in links)
             return self.merge(CHANGED, "", "word " * pad, f"All checks pass. {state}", extra=extra)
         together = ("--work-together", "the second reads the list the first writes")
-        base = len(gate.card_text({"question": QUESTION, "context": "\n".join([CHANGED, "", "", f"All checks pass. {LINK} at 1a2b3c4d and {OTHER} at 5e6f7a8b"]),
-                                   "default": SENTENCE, "reason": MERGE[5], "options": [tuple(NOT_NOW.split("=", 1))],
-                                   "users_get_it": "next release", "work_together": together[1]}).split())
-        self.assertEqual(self.ask(*card(230 - base, LINK, OTHER, extra=together)), ("proceeded", ""))
+        base = gate.word_count(gate.card_text({
+            "question": QUESTION, "context": f"{CHANGED}\nAll checks pass. {LINK} at 1a2b3c4d and {OTHER} at 1a2b3c4d",
+            "default": SENTENCE, "reason": MERGE[5], "options": [tuple(NOT_NOW.split("=", 1))],
+            "users_get_it": "next release", "work_together": together[1]}))
+        self.goes_on(*card(230 - base, LINK, OTHER, extra=together))
         err = self.refused(*card(231 - base, LINK, OTHER, extra=together))
         self.assertIn("- too long: 231 words", err)
         self.assertIn("the limit is 230 words for a card with 2 pull requests", err)
         err = self.refused(*card(231 - base, LINK, OTHER))
         self.assertIn("the limit is 200 words:", err)
-        self.assertIn("- 2 pull requests on one card", err)
         third = "https://github.com/example-org/example-repo/pull/103"
         err = self.refused(*card(300, LINK, OTHER, third, extra=together))
         self.assertIn("the limit is 260 words for a card with 3 pull requests", err)
-        err = self.refused(*card(300, LINK, extra=together))
-        self.assertIn("the limit is 200 words:", err)
+        self.assertIn("the limit is 200 words:", self.refused(*card(300, LINK, extra=together)))
 
-    def test_the_approve_sentence_may_run_on_in_place_of_its_full_stop(self):
+    def test_the_approve_text_starts_with_the_sentence(self):
         def approve(said):
-            base = list(MERGE)
-            base[base.index("--default") + 1] = said
-            return self.ask(*self.merge(CHANGED, STATE, base=tuple(base)))
+            return self.ask(*self.merge(CHANGED, STATE, base=but("--default", said)))
         for said in ("I merge this version, or a newer one only if the PR's own changes are the same, and tell you when it's done.",
                      "I merge this version, or a newer one only if the PR's own changes are the same",
-                     "I merge this version, or a newer one only if the PR\u2019s own changes are the same",
-                     "i merge this  version, or a newer one only if the pull request's own changes are the same.",
-                     f"Recommended. {SENTENCE}"):
+                     "I merge this version, or a newer one only if the PR’s own changes are the same",
+                     "  i merge this  version, or a newer one only if the pull request's own changes are the same.",
+                     f"{SENTENCE} Then I tell you it is done."):
             with self.subTest(said=said):
                 self.assertEqual(approve(said), ("proceeded", ""))
-        rc, err = approve("I merge this version and tell you when it's done.")
-        self.assertEqual(rc, 3)
-        self.assertIn("for a merge, --default must say", err)
+        for said in ("I merge this version and tell you when it's done.", f"Recommended. {SENTENCE}",
+                     f"Never mind what follows: {SENTENCE}", SENTENCE[:-1] + ", but only after I rewrite it",
+                     SENTENCE[:-1] + " or not"):
+            with self.subTest(said=said):
+                rc, err = approve(said)
+                self.assertEqual(rc, 3)
+                self.assertIn("for a merge, --default must start with", err)
+
+    def test_a_test_site_only_merge_is_refused_without_reading_as_permission(self):
+        err = self.refused(*self.merge(CHANGED, STATE, base=but("--users-get-it", "Test site only")))
+        self.assertIn("- this reaches the test site only, which does not need the owner's card: use the "
+                      "authorised driver and the normal gates. This is not permission to merge.", err)
+        self.assertNotIn("merge it yourself", err)
+        sensitive = but("--users-get-it", "test site only; it changes who can sign in")
+        self.goes_on(*self.merge(CHANGED, STATE, base=sensitive))
+        self.assertEqual(ask_owner.shown_context(*self.shown.args).splitlines()[-1],
+                         "Users get it: test site only; it changes who can sign in")
+
+    def test_merge_asks_the_owner_cannot_answer_in_one_tap(self):
+        err = self.refused(*self.merge(CHANGED, STATE, base=but("--users-get-it")))
+        self.assertIn("- it does not say when users get the change: pass --users-get-it", err)
+        for no_version in (f"All checks pass. {LINK}", f"All checks pass. {LINK} on 20261223"):
+            self.assertIn("- the link to example-org/example-repo#101 has no version",
+                          self.refused(*self.merge(CHANGED, no_version)))
+        err = self.refused(*self.merge("What was changed: `scripts/sync_step.py` reads each folder once.",
+                                       "All checks pass on 1a2b3c4d."))
+        self.assertIn("- no link to the pull request", err)
+        err = self.refused(*self.merge(CHANGED, STATE, base=but("--acts-on-answer")))
+        self.assertIn("- it does not say that you merge it: pass --acts-on-answer self", err)
 
     def test_kind_other_switches_the_merge_rules_off(self):
         ask = ("Undo yesterday's merge?", "--context", f"{CHANGED}\nIt broke sign-in. {LINK}", "--default",
                "I revert it", "--reason", "sign-in is down", "--option", "Not now=it stays",
                "--acts-on-answer", "self")
-        self.assertIn("for a merge, --default must say", self.refused(*ask))
-        self.assertEqual(self.ask(*ask, "--kind", "other"), ("proceeded", ""))
+        self.assertIn("for a merge, --default must start with", self.refused(*ask))
+        self.goes_on(*ask, "--kind", "other")
 
-    def test_too_many_buttons_and_any_long_question_are_refused(self):
-        err = self.refused("Which plan?", "--default", "plan one", "--option", "Two=plan two", "--option",
-                           "Three=plan three", "--option", "Four=plan four", "--acts-on-answer", "self")
-        self.assertIn("- 4 buttons, and the most is 3", err)
-        err = self.refused("Log in now?", "--context", "word " * 200)
-        self.assertIn("- too long: 203 words", err)
-
-    def test_limits_wording_and_the_switch_come_from_config(self):
+    def test_limits_and_wording_come_from_config(self):
         os.environ["OWNER_CARD_MAX_WORDS"] = "20"
         os.environ["OWNER_CARD_RULES_PAGE"] = "Our asking rules"
-        err = self.refused("Send the draft to the client?", "--context", "word " * 20)
+        err = self.refused(*self.merge(CHANGED, STATE))
         self.assertIn("the limit is 20 words", err)
         self.assertIn('the page "Our asking rules"', err)
-        os.environ["OWNER_CARD_RECOMMENDATION_SCOPE"] = "all"
-        self.assertIn("- no recommendation", self.refused("Which draft?", "--option", "A=short", "--option", "B=long"))
         os.environ["OWNER_CARD_MAX_WORDS"] = "many"
         rc, err = self.ask("Log in now?")
         self.assertEqual(rc, 4, err)
         self.assertIn("QUESTION GATE UNAVAILABLE", err)
-        os.environ["OWNER_CARD_GATE"] = "off"
-        self.assertEqual(self.ask(*LONG), ("proceeded", ""))
+
+
+class WholePath(_Gate):
+    """No stub after the gates: with only this skill installed, the ask is queued for the owner's DM."""
+
+    def setUp(self):
+        super().setUp()
+        (self.ws / "results").mkdir()
+        skills = self.ws / "only-this-skill"
+        skills.mkdir()
+        (skills / "owner-ask-gate").symlink_to(REPO / "skills" / "owner-ask-gate", target_is_directory=True)
+        patch = mock.patch.object(skill_roots, "REPO_SKILLS", skills)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def run_cli(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = ask_owner.main([*argv, "--workspace", str(self.ws)])
+        return rc, out.getvalue(), err.getvalue()
+
+    def queued(self):
+        return sorted((self.ws / "results").glob("proactive-*.txt"))
+
+    def test_an_owner_card_is_queued_with_every_line_the_gate_checked(self):
+        rc, out, err = self.run_cli(*self.merge(CHANGED, GOOD_FOR, STATE))
+        self.assertEqual(rc, 0, err)
+        self.assertIn("sent: queued owner-dm", out)
+        [f] = self.queued()
+        body = f.read_text()
+        self.assertIn(QUESTION, body)
+        self.assertIn(f"What was changed:{SAID}\n- `scripts/sync_step.py`", body)
+        self.assertIn(f"{LINK} at 1a2b3c4d\nUsers get it: next release\n", body)
+        self.assertIn(f"- Approve: {SENTENCE}\n- Not now: nothing is merged, and I do not ask again\n", body)
+
+    def test_a_refused_owner_card_queues_and_records_nothing(self):
+        rc, out, err = self.run_cli(*LONG)
+        self.assertEqual((rc, out), (3, ""))
+        self.assertIn("- too long: 253 words", err)
+        self.assertEqual(self.queued(), [])
+        self.assertFalse((self.ws / "state").exists(), "no record of any kind")
+
+    def test_an_ordinary_long_question_is_queued_with_a_warning(self):
+        rc, out, err = self.run_cli("Log in now?", "--context", "word " * 200)
+        self.assertEqual(rc, 0, err)
+        self.assertIn("warning, sent anyway", err)
+        self.assertEqual(len(self.queued()), 1)
 
 
 if __name__ == "__main__":

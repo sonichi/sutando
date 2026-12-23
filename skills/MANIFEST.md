@@ -272,7 +272,7 @@ skill. The contract:
 `"owner_question_gate": "scripts/<gate>.py"` declares a script whose `refusal(question, context)`
 returns why an owner question must not be sent, or `""`. `scripts/ask-owner.py`, an edge, resolves
 every declaration with `skill_roots.declared_scripts("owner_question_gate", roots)` (both installed
-roots; containment is as for `pending_questions_store`; `--question-gate <path>` replaces the scan),
+roots; containment is as for `pending_questions_store`; `--question-gate <path>` adds one more gate after them and replaces none),
 runs them all in skill-name order after its own input checks, and when any refuses prints each
 reason, sends and records nothing, and exits 3. With none declared it asks as it always has. A gate
 whose `refusal` takes a third argument, `refusal(question, context, card)`, also gets the card as a
@@ -281,8 +281,8 @@ dict: `default`, `reason`, `options` (a list of `(label, what)`), `kind`, `users
 counts: if any declared gate cannot run (its script missing or outside the skill, a load failure, or
 it raises), ask-owner holds the question even when another declaration works: it names the problem,
 sends and records nothing, and exits 4. `skills/flaky-to-author` declares one: a flaky test goes to
-its author, not to the owner. `skills/owner-ask-gate` declares one: a card whose form breaks the
-asking rules is refused with what to change.
+its author, not to the owner. `skills/owner-ask-gate` declares one, off until a
+computer turns it on: a lint on the shape of a pull-request card.
 
 ## Result gate (`result_gate`)
 

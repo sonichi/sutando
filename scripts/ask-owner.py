@@ -36,7 +36,7 @@ question any of them refuses is not sent or recorded, each reason goes to stderr
 which callers that pass the code on see. A gate that is configured but cannot run (any declaration
 with its script missing, a load failure, or it raises) holds the question: nothing is sent or
 recorded and the exit is 4, retryable once the gate is fixed. With no skill declaring a gate, nothing
-changes. A gate whose `refusal` takes a third argument also gets the whole card: the choices, the
+changes. --question-gate adds one more gate; it never replaces a declared one. A gate whose `refusal` takes a third argument also gets the whole card: the choices, the
 reason, and what --kind, --users-get-it, --work-together and --acts-on-answer say. --kind merge marks
 a card that asks to merge a pull request; --users-get-it says when users get the change and
 --work-together why several pull requests share the card, and both are shown to the owner as lines
@@ -80,20 +80,18 @@ class GateUnavailable(RuntimeError):
 
 
 def resolve_gates(ws: Path, override=None) -> list:
-    """Every question gate's script, in skill order; [] when no skill declares `owner_question_gate`.
-    Every declaration counts: one whose script is missing or outside its skill raises
-    GateUnavailable, even when another declaration works."""
-    if override:
-        if not Path(override).is_file():
-            raise GateUnavailable(f"--question-gate {override} is not a file")
-        return [Path(override)]
+    """Every question gate's script, in skill order, then `override` when given: it adds a gate and
+    never replaces one. [] when there is none. Every declaration counts: one whose script is missing
+    or outside its skill raises GateUnavailable, even when another declaration works."""
+    if override and not Path(override).is_file():
+        raise GateUnavailable(f"--question-gate {override} is not a file")
     roots = skill_roots(ws)
     usable = declared_scripts(GATE, roots)
     broken = sorted({name for name, _ in declared_values(GATE, roots)} - {name for name, _ in usable})
     if broken:
         raise GateUnavailable(f"{', '.join(broken)} declares {GATE} but its script is missing or "
                               "outside the skill (an incomplete install)")
-    return [script for _, script in sorted(usable)]
+    return [script for _, script in sorted(usable)] + ([Path(override)] if override else [])
 
 
 def _takes_card(fn) -> bool:
@@ -289,7 +287,7 @@ def main(argv=None) -> int:
                     help="the room question could not be posted; with --why; asks it as text instead")
     ap.add_argument("--why", default=None, help="why the room question could not be posted")
     ap.add_argument("--question-gate", default=None,
-                    help="a question-gate file; default: every one an installed skill declares")
+                    help="one more question-gate file, run after every one an installed skill declares")
     ap.add_argument("--workspace", default=None, help=argparse.SUPPRESS)
     args = ap.parse_args(argv)
     if args.asked or args.not_asked:
