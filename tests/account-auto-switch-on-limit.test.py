@@ -383,6 +383,25 @@ class Policy(Base):
         self.assertEqual(self.run_limit()["status"], ls.UNATTRIBUTED, "what was read between is not known")
         self.assertEqual((self.switches, ls.limited(self.ws, T0)), ([], {}))
 
+    def test_a_switch_record_corrupted_after_an_away_and_back_cannot_repair_itself_into_no_change(self):
+        """The folder went A, B, A under the core. The record is corrupted, a monitor's reading rewrites it,
+        and a late failure of B arrives."""
+        self.save("A", "B", "C")
+        clh.observe_session_switch(self.ws, None, T0 - 7200)
+        self.sign_in("B")
+        clh.observe_session_switch(self.ws, None, T0 - 3600)
+        self.sign_in("A")
+        clh.observe_session_switch(self.ws, None, T0 - 1800)
+        record = self.ws / "state" / clh.SWITCH_FILE
+        for broken in ("{not json", "[]", "null"):
+            record.write_text(broken)
+            clh.observe_session_switch(self.ws, None, T0 - 60)  # the monitor's repair
+            out = self.run_limit(reset_at=T0 + 3600)
+            self.assertEqual((out["status"], self.switches, self.moves), (ls.UNATTRIBUTED, [], []), broken)
+            self.assertEqual(ls.limited(self.ws, T0), {}, "neither account is marked limited")
+            self.assertEqual(self.on(), key("A"))
+            self.assertFalse(clh.limit_attributable(self.ws))
+
     def test_the_order_is_most_recently_used_unless_the_owner_set_one(self):
         self.save("A", "B", "C", "D", at={"B": T0 - 300, "C": T0 - 100, "D": T0 - 200})
         rows = signins.saved(self.ws, self.cfg, key("A"))

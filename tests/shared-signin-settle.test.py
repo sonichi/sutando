@@ -895,6 +895,34 @@ class WhatCannotBeReadIsWithheld(Sessions):
         self.assertFalse(self.line(CORE, "new", T0 + 60), "whole again, and the change is seen: still waiting")
         self.assertIsNotNone(self.change())
 
+    def test_a_switch_record_lost_and_written_anew_is_a_change_never_a_first_sight(self):
+        """Away and back, then the whole record is corrupted on disk and a monitor's next reading rewrites it."""
+        self.launch(CORE)
+        self.assertTrue(self.line(CORE, "old", T0 - 60))
+        self.label(NEW)
+        self.assertFalse(self.line(CORE, "new", T0))
+        self.label(OLD)                                              # back on the launch account's label
+        record, fk = self.ws / "state" / clh.SWITCH_FILE, clh._folder_key(self.folder)
+        for n, broken in enumerate(("{not json", "[]", "7", "null", "")):
+            at = T0 + 100 + 10 * n
+            record.write_text(broken)
+            clh.observe_session_switch(self.ws, None, at)            # the monitor's reading writes it anew
+            kept = json.loads(record.read_text())
+            self.assertEqual(kept[clh.HISTORY_LOST], at, broken)
+            self.assertEqual((kept[fk]["account"], kept[fk]["since"]), (self.old, at))
+            self.assertGreaterEqual(kept[fk]["gen"], 1, "never a clean history")
+            before = self.rec()
+            self.assertFalse(self.line(CORE, "new", at + 1), "a late reading of the other account")
+            self.assertFalse(self.limit(CORE, at + 2), "and a late failure of it")
+            self.assertFalse(clh.limit_attributable(self.ws))
+            self.assertEqual(self.rec(), before)
+            self.assertIsNone(self.served(at + 3))
+        other = self.label(OLD, self.root / "another")
+        self.assertEqual(clh._switch_seen(self.ws, other), {"unread": True}, "another folder, not read since the loss")
+        self.assertGreaterEqual(clh.observe_switch(self.ws, other, self.old, T0 + 200)["gen"], 1)
+        record.unlink()
+        self.assertEqual(clh.observe_switch(self.ws, other, self.old, T0 + 300)["gen"], 0, "no record at all: a first sight")
+
     def launch_file(self, env=CORE):
         seat = env.get("SUTANDO_TMUX_SESSION")
         return self.ws / "state" / clh._seat_file(clh.LAUNCH_ACCOUNT_FILE, seat)
