@@ -89,10 +89,11 @@ class Terminals:
 
     def __init__(self, sessions: "list[tuple[TerminalSession, str | None]]", pool: "Pool | None" = None):
         self._sessions, self._pool = sessions[:MAX_TERMINALS], pool
+        # A look that read the pool earlier must not undo a later one.
+        self._looking = threading.Lock()
         self.listed = any(name for _, name in self._sessions)
         self.label = ", ".join(session.name for session, _ in self._sessions) + (" and the pool" if pool else "")
         self.addresses = {session.key[:2] for session, _ in self._sessions}
-        self._looking = threading.Lock()  # a look that read the pool earlier must not undo a later one
         self._known: "dict[str, tuple[TerminalSession, str]]" = {}  # by tmux name: (the running one, its id)
         self._seen: "dict[str, tuple[str, tuple[str, str]]]" = {}   # by id: (last screen, what it said)
 
