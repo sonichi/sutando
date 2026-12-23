@@ -1270,6 +1270,11 @@ def _state_lock(workspace: Path, name: str):
         yield
 
 
+# In the switch record: when a record that was there and could not be read was written anew. A folder
+# with no entry after that is not a first sight; its next reading counts as a change.
+HISTORY_LOST = "history_lost_at"
+
+
 def _folder_key(folder) -> str:
     import hashlib
     return hashlib.sha256(os.path.realpath(str(folder)).encode()).hexdigest()[:16]
@@ -1295,11 +1300,17 @@ def observe_switch(workspace: Path, folder, launched: Optional[str] = None,
                 return None
             try:
                 data = json.loads(status_read_path(SWITCH_FILE, Path(workspace)).read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                data = {}
-            data = data if isinstance(data, dict) else {}
+            except FileNotFoundError:
+                data = {}  # none was ever written: a first sight
+            except ValueError:
+                data = None
+            if not isinstance(data, dict):
+                # There, and not a record: every folder's history is lost, which is not the same as none.
+                data = {HISTORY_LOST: now}
             seen = data.get(fk)
-            if fk not in data:
+            if fk not in data and HISTORY_LOST in data:
+                seen = {"account": account, "gen": 1, "since": now, "from": None}  # a change, of unknown count
+            elif fk not in data:
                 seen = {"account": account, "gen": 1 if launched and launched != account else 0, "since": now}
             elif not _whole_switch(seen):
                 # What it said cannot be read, so whether the sign-in changed is not known: it counts as changed now.
@@ -1342,7 +1353,8 @@ def _switch_seen(workspace: Path, folder) -> Optional[dict]:
         return {"unread": True}
     fk = _folder_key(folder)
     if fk not in data:
-        return None
+        # After the record's history was lost, a folder with no entry yet is unknown, not unchanged.
+        return {"unread": True} if HISTORY_LOST in data else None
     return data[fk] if _whole_switch(data[fk]) else {"unread": True}
 
 
