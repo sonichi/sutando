@@ -260,9 +260,8 @@ esac
 release_orchestrator_lock() {
   [ -n "${GR_RID:-}" ] || return 0
   local ws; ws="$(bash "$REPO/scripts/sutando-config.sh" workspace 2>/dev/null)" || return 0
-  local lock="$ws/state/locks/graceful-restart.lock"
-  [ "$(cat "$lock/rid" 2>/dev/null)" = "$GR_RID" ] && rm -rf "$lock"
-  return 0
+  . "$REPO/src/agent/restart-lock.sh"
+  release_restart_lock "$ws/state/locks/graceful-restart.lock" "$GR_RID"
 }
 log_restart_attempt() {
   sutando_restart_attempt_log "$REPO" "${FORCE_RESTART:+force-restart}${FORCE_RESTART:-restart}" "$1"

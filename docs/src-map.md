@@ -408,6 +408,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`graceful-restart.sh`** — Graceful core-restart orchestrator.
 - **`launch-path.sh`** — Launch-PATH policy shared by the runtime launchers and health-check's restart env: the engine-owned directories a core launch needs that a launchd job's PATH lacks.
 - **`restart-guard.sh`** — Shared policy for both runtime launchers: a `--restart` issued from inside the core session kill-sessions the very agent running the command.
+- **`restart-lock.sh`** — The graceful-restart lock's guard: every read-then-change of that lock, by the orchestrator or a launcher, runs whole under one kernel lock, which the kernel frees if the process dies.
 - **`restart-prep.sh`** — Graceful-restart Phase-1 prep; see notes/graceful-restart-design.md.
 - **`start-cli.sh`** — Canonical persistent-core launcher.
 - **`stop-core.sh`** — src/agent/stop-core.sh — stop ONLY the core CLI tmux session (sonichi#2401).

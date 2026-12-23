@@ -84,30 +84,8 @@ mtime_of() {  # epoch mtime, or EMPTY if no variant yields a numeric answer
   printf ''
 }
 
-# Taking, reaping, renewing and releasing each read the lock and then change it, so
-# each runs whole under a kernel lock, which the kernel frees if this run dies.
-LOCK_GUARD="$WS/state/locks/graceful-restart.guard"
-GUARD_WAIT_S="${GR_GUARD_WAIT_S:-10}"           # test override; the guarded steps take milliseconds
-. "$REPO/scripts/python-binary.sh"
-GUARD_PY="$(resolve_python "$REPO")"
-guarded() {  # runs "$@" under the guard and returns its status; 75 = guard not obtained, "$@" not run
-  local rc=0
-  [ -n "$GUARD_PY" ] || return 75
-  exec 9>>"$LOCK_GUARD"
-  "$GUARD_PY" -c 'import fcntl, sys, time
-end = time.monotonic() + float(sys.argv[1])
-while True:
-    try:
-        fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        break
-    except OSError:
-        if time.monotonic() >= end:
-            sys.exit(1)
-        time.sleep(0.05)' "$GUARD_WAIT_S" || rc=75
-  [ "$rc" = 75 ] || "$@" || rc=$?
-  exec 9>&-
-  return "$rc"
-}
+. "$REPO/src/agent/restart-lock.sh"
+guarded() { restart_lock_guarded "$LOCKDIR" "$@"; }
 
 take_lock() {
   if ! mkdir "$LOCKDIR" 2>/dev/null; then
@@ -139,7 +117,6 @@ guarded take_lock || lock_rc=$?
 [ "$lock_rc" = 0 ] || exit 4
 # Release only OUR lock. Guarded by the rid so a reaper's lock is never removed.
 RESTART_DECIDED=0
-release_lock() { ! own_lock || rm -rf "$LOCKDIR"; }
 cleanup_lock() {
   retire_prep_task
   # Production ends in `exec` so this never runs and retention is structural.
@@ -148,7 +125,7 @@ cleanup_lock() {
      { [ "$DRY_RUN" != 1 ] || [ "${GR_RETAIN_LOCK_ON_DECISION:-0}" = 1 ]; }; then
     return 0
   fi
-  guarded release_lock || true
+  release_restart_lock "$LOCKDIR" "$RID"
   # Always succeed, or this status overrides the caller's exit code via the trap.
   return 0
 }

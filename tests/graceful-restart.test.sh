@@ -341,7 +341,13 @@ if ! wait_for 'grep -q "quiet gate" "$TMP/ws10_A.out"'; then
   say FAIL "case 10 SETUP: A never reached the gate — scenario not exercised (not a concurrency bug)"
 else
   rid_A="$(cat "$LOCK10/rid" 2>/dev/null)"
-  kill -STOP "$A" 2>/dev/null
+  # Never stop A inside its guarded renewal: B could not take the lock at all then.
+  for _ in $(seq 1 100); do
+    kill -STOP "$A" 2>/dev/null
+    python3 -c 'import fcntl, sys; fcntl.flock(open(sys.argv[1], "a"), fcntl.LOCK_EX | fcntl.LOCK_NB)' \
+      "${LOCK10%.lock}.guard" 2>/dev/null && break
+    kill -CONT "$A" 2>/dev/null; sleep 0.1
+  done
   touch -t 202001010000 "$LOCK10"
   GR_WS="$WS10" GR_SYNC_CMD="true" GR_POLL_S=1 GR_LOCK_STALE_S=300 bash "$GR" --dry-run >"$TMP/ws10_B.out" 2>&1 &
   B=$!
@@ -764,6 +770,20 @@ touch -t 202001010000 "$WS21K/state/locks/graceful-restart.lock"
 run21 "$WS21K" true "" > "$TMP/killed21.out"; rc21=$?
 [ "$rc21" = 0 ] && [ "$(wc -l < "$RESTARTS21" | tr -d ' ')" = 1 ] \
   && say ok "after a run is killed inside the guarded step, the next one can restart" || say FAIL "after a kill: rc=$rc21: $(tail -1 "$TMP/killed21.out")"
+
+# A launcher held up halfway through releasing its lock: nobody may take that lock meanwhile.
+WS21L="$TMP/ws21-launcher"; mkws "$WS21L"; LOCK21L="$WS21L/state/locks/graceful-restart.lock"; mkdir -p "$LOCK21L"
+echo launched-run > "$LOCK21L/rid"; touch -t 202001010000 "$LOCK21L"
+export PARK21="$TMP/park21-launcher" RESTARTS21="$TMP/restarts21-launcher"; mkdir -p "$PARK21"; : > "$RESTARTS21"
+PATH="$TMP/bin21:$PATH" bash -c 'REPO="$1"; . "$REPO/src/agent/restart-lock.sh"; release_restart_lock "$2" launched-run' _ "$REPO" "$LOCK21L" & l21=$!
+wait_for '[ -e "$PARK21/held" ]' || say FAIL "launcher SETUP: the release never began"
+rb21=0; GUARD21=1 run21 "$WS21L" true "" >/dev/null || rb21=$?
+[ "$rb21" = 4 ] && [ ! -s "$RESTARTS21" ] && say ok "launcher release: a run arriving meanwhile deferred (4)" || say FAIL "launcher release: peer rc=$rb21"
+touch "$PARK21/go"; wait "$l21"; rb21=0; run21 "$WS21L" true "" >/dev/null || rb21=$?
+[ "$rb21" = 0 ] && say ok "launcher release: the next run restarts" || say FAIL "launcher release: next run rc=$rb21"
+( . "$REPO/src/agent/restart-lock.sh"; release_restart_lock "$LOCK21L" launched-run )
+[ "$(cat "$LOCK21L/rid" 2>/dev/null)" = "$(cat "$RESTARTS21")" ] \
+  && say ok "launcher release: another run's lock is left alone" || say FAIL "launcher release: another run's lock was removed"
 
 # The other side: a run held up just as long whose lock nobody took still restarts.
 WS21="$TMP/ws21-kept"; mkws "$WS21"
