@@ -141,10 +141,11 @@ def tick_lock_path(out: str) -> Path:
 
 class TickLock:
     """Held by a worker seat's monitor except while it sleeps between ticks, so whoever takes it knows no
-    answer or key press of that monitor is under way. A lock that cannot be had stops no tick."""
+    answer or key press of that monitor is under way. `held` is False from the first time it cannot be taken,
+    for good: that monitor ticks without it and its reading says so (`reading`)."""
 
     def __init__(self, out: str):
-        self._fd = None
+        self._fd, self.held, self.told, self.out = None, True, False, out
         try:
             path = tick_lock_path(out)
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -156,18 +157,27 @@ class TickLock:
         if self._fd is not None:
             os.close(self._fd)
 
-    def _do(self, act: str) -> None:
-        if self._fd is None:
-            return
-        import file_lock
-        with contextlib.suppress(OSError):
-            getattr(file_lock, act)(self._fd)
+    def reading(self) -> dict:
+        """What the monitor's state file says of its lock (`tick_lock`), bound to this process."""
+        return {"pid": os.getpid(), "held": self.held}
 
-    def take(self) -> None:
-        self._do("lock_fd")
+    def take(self) -> bool:
+        """Whether the lock was taken; once False, always False."""
+        import file_lock
+        try:
+            if self.held and self._fd is not None:
+                file_lock.lock_fd(self._fd)
+                return True
+        except OSError:
+            pass
+        self.held = False
+        return False
 
     def drop(self) -> None:
-        self._do("unlock_fd")
+        import file_lock
+        if self._fd is not None:
+            with contextlib.suppress(OSError):
+                file_lock.unlock_fd(self._fd)
 
 
 def _flag(argv: List[str], name: str) -> Optional[str]:

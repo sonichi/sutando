@@ -415,7 +415,10 @@ launcher run (a start, a restart or an attach). A pool worker's monitor has no l
 does it (`pool_remedy.replace_input_watch`): it compares the stamp in the monitor's start command with
 `core_monitor_reload.code_version`, a hash of the same files, and replaces at most one per sweep. It holds the
 lock the monitor keeps through each tick (`state/locks/monitor-tick-<state file>.lock`), so it never ends one in
-the middle of an answer, and it ends only the monitor and its own `-input` session. A new monitor that writes no
+the middle of an answer. That counts only when the monitor's own reading says that process takes the lock
+(`tick_lock`: its pid, and `held`); one that could not take it says `held: false` before it acts again, and, like
+an older one that says nothing, is replaced only while no prompt is on the worker's screen or in its reading. The
+sweep ends only the monitor and its own `-input` session. A new monitor that writes no
 reading is reported in the sweep's output (`input_watches`), and no other is moved to that code until it does.
 
 ## Blocked-dialog hooks (on by default)

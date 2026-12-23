@@ -42,14 +42,14 @@ wi, ps = rem.wi, rem.ps
 ciw = _load("core_input_watch", REPO / "src" / "core-input-watch.py")
 W1, W2 = "1" * 32, "2" * 32
 IDLE = {"session_alive": True, "pane": ps.PANE_IDLE}
-MONITOR = f"""import os, sys, time
+MONITOR = f"""import json, os, sys, time
 sys.path.insert(0, {str(REPO / "src")!r})
 import core_monitor_reload as mr
 import helper_mod
 out = next(a for a in sys.argv if a.startswith("--out="))[6:]
-lock = mr.TickLock(out); lock.take()
+lock = mr.TickLock(out); lock.held = not helper_mod.NO_LOCK; lock.take()
 if not helper_mod.SILENT:
-    open(out, "w").write('{{"state": "idle-ready"}}')
+    open(out, "w").write(json.dumps({{"state": "idle-ready", "tick_lock": lock.reading()}}))
 while True:
     lock.drop(); time.sleep(0.2); lock.take()
 """
@@ -83,8 +83,13 @@ class Replace(unittest.TestCase):
     def name(self, w):
         return wi.tmux_session_name(w)
 
-    def code(self, text, silent=False):
-        (self.repo / "src" / "helper_mod.py").write_text(f"{text}\nSILENT = {silent}\n")
+    def code(self, text, silent=False, no_lock=False):
+        (self.repo / "src" / "helper_mod.py").write_text(f"{text}\nSILENT = {silent}\nNO_LOCK = {no_lock}\n")
+
+    def reads(self, w, held=True, **reading):
+        """The monitor's state file as it would write it."""
+        lock = {} if held is None else {"tick_lock": {"pid": self.pids(w)[0], "held": held}}
+        self.out(w).write_text(json.dumps({**reading, **lock}))
 
     def out(self, w):
         return rem._watch_out(self.ws, self.name(w))
@@ -130,16 +135,16 @@ class Replace(unittest.TestCase):
         with mr.locked(mr.tick_lock_path(str(self.out(W1))), 5) as mine:
             self.assertTrue(mine)
             self.assertEqual(self.sweep()[W1]["outdated"], "it is in the middle of a tick")
-        self.out(W1).write_text(json.dumps({"state": "running", "auto_answered": {"key": "Enter"}}))
+        self.reads(W1, state="running", auto_answered={"key": "Enter"})
         self.assertEqual(self.sweep()[W1]["outdated"], "it has just answered a prompt")
-        self.out(W1).write_text("{}")
+        self.reads(W1)
         with mock.patch("tmux_pane_keys.fence_status", return_value="busy"):
             self.assertEqual(self.sweep()[W1]["outdated"], "a key is being sent")
         self.out(W1).write_text("not json")
         self.assertEqual(self.sweep()[W1]["outdated"], "its last reading could not be read")
         self.assertEqual(self.pids(W1), before[W1])
         # A prompt only the owner can answer does not keep old code watching it.
-        self.out(W1).write_text(json.dumps({"state": "blocked-human"}))
+        self.reads(W1, state="blocked-human")
         self.obs[W1]["pane"] = ps.PANE_GATE
         self.assertTrue(self.sweep()[W1]["replaced"])
 
@@ -148,12 +153,30 @@ class Replace(unittest.TestCase):
             before = self.started()
         self.obs.pop(W2)
         for state, pane in (("blocked-human", ps.PANE_IDLE), ("idle-ready", ps.PANE_GATE), ("idle-ready", None)):
-            self.out(W1).write_text(json.dumps({"state": state}))
+            self.reads(W1, held=None, state=state)
             self.obs[W1]["pane"] = pane
             self.assertEqual(self.sweep()[W1]["outdated"], "a prompt is on the worker's screen", (state, pane))
         self.assertEqual(self.pids(W1), before[W1])
         self.obs[W1]["pane"] = ps.PANE_WORKING
         self.assertTrue(self.sweep()[W1]["replaced"])
+
+    def test_a_stamp_is_no_proof_of_the_lock_one_that_could_not_take_it_waits_for_an_empty_screen(self):
+        self.code("v = 1", no_lock=True)
+        before = self.started()
+        self.obs.pop(W2)
+        self.assertFalse(json.loads(self.out(W1).read_text())["tick_lock"]["held"])
+        self.code("v = 2")
+        self.obs[W1]["pane"] = ps.PANE_GATE
+        self.assertEqual(self.sweep()[W1]["outdated"], "a prompt is on the worker's screen", "though its lock is free")
+        # Another process's word for the lock, or none, is not this monitor's.
+        for lock in ({"pid": 1, "held": True}, True, None):
+            self.out(W1).write_text(json.dumps({"state": "idle-ready", "tick_lock": lock}))
+            self.assertEqual(self.sweep()[W1]["outdated"], "a prompt is on the worker's screen", lock)
+        self.assertEqual(self.pids(W1), before[W1])
+        self.reads(W1, held=False, state="idle-ready")
+        self.obs[W1]["pane"] = ps.PANE_IDLE
+        with mock.patch.object(mr.os, "open", side_effect=OSError("no lock file")):  # the sweep cannot have it either
+            self.assertTrue(self.sweep()[W1]["replaced"])
 
     def test_a_new_monitor_that_gives_no_reading_is_reported_and_the_others_are_kept(self):
         before = self.started()
@@ -256,11 +279,28 @@ class TickLock(unittest.TestCase):
         is_free()
         self.assertTrue(free[-1], "a monitor that ended leaves it free")
 
-    def test_a_lock_that_cannot_be_had_stops_no_tick(self):
+    def test_a_monitor_without_its_lock_says_so_before_it_acts_again(self):
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        out = d / "s.json"
+        said = lambda: json.loads(out.read_text()).get("tick_lock")  # noqa: E731
         with mock.patch.object(mr.os, "open", side_effect=OSError):
-            tick = mr.TickLock(str(Path(tempfile.mkdtemp()) / "s.json"))
-        tick.take()
-        tick.drop()
+            never = mr.TickLock(str(out))
+        slept = []
+        with mock.patch.object(ciw, "_sleep", lambda s: slept.append(out.exists() and said())):
+            ciw._hold_tick(never, 3)                             # no lock file at start, and no reading yet
+            self.assertEqual(slept, [{"pid": os.getpid(), "held": False}], "said, then one more wait")
+            ciw._rest(3, never)
+            self.assertEqual(len(slept), 2, "said once")
+            out.write_text(json.dumps({"state": "idle-ready", "tick_lock": {"pid": os.getpid(), "held": True}}))
+            tick = mr.TickLock(str(out))
+            ciw._hold_tick(tick, 3)
+            self.assertEqual((tick.held, len(slept)), (True, 2))
+            with mock.patch("file_lock.lock_fd", side_effect=OSError):
+                ciw._rest(3, tick)                               # lost later on
+        self.assertEqual(json.loads(out.read_text()),
+                         {"state": "idle-ready", "tick_lock": {"pid": os.getpid(), "held": False}})
+        self.assertFalse(tick.take(), "never claimed again")
 
 
 if __name__ == "__main__":

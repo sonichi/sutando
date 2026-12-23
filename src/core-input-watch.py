@@ -1686,15 +1686,32 @@ def _atomic_write(path, payload):
     os.replace(tmp, path)
 
 
+def _hold_tick(tick, seconds):
+    """Take the seat's `tick` lock (core_monitor_reload.TickLock). When it cannot be had, the state file says
+    so before this monitor acts again, after one more wait: the pool's sweep may just have read the old word."""
+    if tick.take() or tick.told:
+        return
+    try:
+        with open(tick.out, encoding="utf-8") as fh:
+            reading = json.load(fh)
+    except (OSError, ValueError):
+        reading = {}
+    _atomic_write(tick.out, {**(reading if isinstance(reading, dict) else {}), "tick_lock": tick.reading()})
+    tick.told = True
+    print("the tick lock could not be taken; running without it", file=_sys.stderr, flush=True)
+    _sleep(seconds)
+
+
 def _rest(seconds, tick):
-    """The wait between ticks; a worker seat's `tick` lock is free only here (core_monitor_reload.TickLock)."""
-    if tick is not None:
-        tick.drop()
+    """The wait between ticks; a worker seat's `tick` lock is free only here."""
+    if tick is None:
+        _sleep(seconds)
+        return
+    tick.drop()
     try:
         _sleep(seconds)
     finally:
-        if tick is not None:
-            tick.take()
+        _hold_tick(tick, seconds)
 
 
 def _sleep(seconds):
@@ -1810,7 +1827,7 @@ def main():
     if a.seat and not a.once:
         import core_monitor_reload
         tick = core_monitor_reload.TickLock(a.out)
-        tick.take()
+        _hold_tick(tick, a.interval)
     while True:
         # Before the capture, so this tick reads the pane a recovery action left.
         if a.chat_escalation:
@@ -1949,6 +1966,8 @@ def main():
                        "prompt": prompt, "kind": kind, "session": a.session}
             if a.seat:
                 payload["seat"] = a.seat
+            if tick is not None:
+                payload["tick_lock"] = tick.reading()
             if last_answered:
                 payload["auto_answered"] = last_answered
             _atomic_write(a.out, payload)

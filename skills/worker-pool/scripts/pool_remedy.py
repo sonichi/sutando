@@ -422,9 +422,10 @@ def ensure_input_watch(workspace, repo, worker_id, *, runner=None, version=None)
     return {"worker_id": worker_id, "outcome": WATCHING, "started": True}
 
 
-def _answering(workspace, name, socket, stamped: bool, pane) -> str:
-    """Why this seat's monitor may be in the middle of an answer, "" when it is not. One with no stamp holds
-    no tick lock, so any gate on the pane or in its last reading counts for it."""
+def _answering(workspace, name, socket, pids, mine: bool, pane) -> str:
+    """Why this seat's monitor (`pids`) may be in the middle of an answer, "" when it is not. `mine`: the sweep
+    has its tick lock, which proves it idle only when that very process says it takes that lock. For any other
+    monitor (an older one, or one that could not take it) a gate on the pane or in its reading counts too."""
     import tmux_pane_keys
     mr = _monitor_code()
     try:
@@ -435,11 +436,15 @@ def _answering(workspace, name, socket, stamped: bool, pane) -> str:
         last = None
     if not isinstance(last, dict):
         return "its last reading could not be read"
+    lock = last.get("tick_lock")
+    lock = lock if isinstance(lock, dict) and lock.get("pid") in pids else {}
+    if not mine and lock.get("held") is not False:
+        return "it is in the middle of a tick"
     if last.get("auto_answered"):
         return "it has just answered a prompt"
     if tmux_pane_keys.fence_status(str(socket)) == "busy":
         return "a key is being sent"
-    if not stamped and (last.get("state") in mr.GATE_STATES
+    if lock.get("held") is not True and (last.get("state") in mr.GATE_STATES
                         or pane not in (ps.PANE_IDLE, ps.PANE_BACKGROUND, ps.PANE_WORKING)):
         return "a prompt is on the worker's screen"
     return ""
@@ -510,12 +515,12 @@ def replace_input_watch(workspace, repo, worker_id, version, pane, *, runner=Non
         if stamp and stamp.group(1) == version:
             return None
         with mr.locked(mr.tick_lock_path(str(_watch_out(workspace, name))), WATCH_TICK_WAIT_S, sleep) as mine:
-            why = _answering(workspace, name, socket, bool(stamp), pane) if mine else "it is in the middle of a tick"
-            if why:
-                return {**base, "outdated": why}
             pids = _watch_pids(socket, name, run)
             if not pids:
                 return {**base, "outdated": "its process was not found"}
+            why = _answering(workspace, name, socket, pids, mine, pane)
+            if why:
+                return {**base, "outdated": why}
             for pid in pids:
                 if not mr.stop(pid, lambda p: _is_seat_monitor(mr._argv(p), name)):
                     return {**base, "outdated": "it did not stop"}
