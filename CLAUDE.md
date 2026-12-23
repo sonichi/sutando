@@ -323,7 +323,7 @@ is usable at once through station_find/station_call unless the script printed RE
 
 ## Learn from demonstration
 
-When the user says "learn this" / "remember my preference" / demonstrates a pattern: extract the durable fact, classify (preference → user_profile.md; correction → feedback_*.md memory; workflow → notes/ with [workflow, learned]), update MEMORY.md (state a lasting rule in its line), read it back (`src/saved_rule_check.py`), confirm naming the file. Never keep a rule only in a handoff note. "Standing rule" only on `loaded-every-session`; on `not-saved` say so and why. See [`docs/learn-from-demonstration.md`](docs/learn-from-demonstration.md).
+When the user says "learn this" / "remember my preference" / demonstrates a pattern: extract the durable fact, classify (preference → user_profile.md; correction → feedback_*.md memory; workflow → notes/ with [workflow, learned]), update MEMORY.md (state a lasting rule in its line), run `src/saved_rule_check.py`, confirm naming the file. Never keep a rule only in a handoff note. "Standing rule" only on `loaded-every-session`; on `not-saved` say so and why. See [`docs/learn-from-demonstration.md`](docs/learn-from-demonstration.md).
 
 ## Session Continuity
 
