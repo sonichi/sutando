@@ -624,6 +624,8 @@ class Retrying(unittest.IsolatedAsyncioTestCase):
 
     async def test_a_failed_connection_is_retried_and_logged_once(self):
         waits, out = [], io.StringIO()
+        # On a slow machine asyncio's debug mode writes its own warning to the same stderr.
+        asyncio.get_running_loop().slow_callback_duration = 60
 
         def connect(url, secret):
             raise OSError("s3cret in the message")
