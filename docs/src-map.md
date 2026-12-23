@@ -208,6 +208,8 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`overlay-manager-ui.ts`** — Overlay Manager view for the Sutando web UI.
 - **`owner_activity.py`** — Atomic publication of the owner's most recent messaging activity.
 - **`owner_channel.py`** — May the core speak in this channel?
+- **`owner_notice.py`** — A notice for the owner alone goes to the owner's DM through the proactive outbox, or nowhere.
+- **`owner_private_holds.py`** — Every owner-private message, card and notice that is held unsent, and why.
 - **`owner_room_access.py`** — How a room-database adapter reaches the owner's room: capability lookup, owner DM, agent identity and credentials.
 - **`pane_composer.py`** — The one reader of a CLI's input box (its composer) from a captured tmux pane: the prompt row, the text typed in it, and whether the box's frame is on screen.
 - **`pane_key_policy.py`** — Which pane keys may confirm or cancel a dialog, and Claude Code's account screen that must never get one.
