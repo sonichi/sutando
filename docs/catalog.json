@@ -96,7 +96,7 @@
    ],
    "status": "active",
    "canonical_for": "verbatim parking for relocated CLAUDE.md detail: marker-migration history, vault python bootstrap, liveness payload schema, PR checklists, chat-path task/result recipes, workspace resolution, vault recipes, per-channel pull namespace, session continuity and transcript resume limits, voice session context",
-   "last_verified": "2026-12-01"
+   "last_verified": "2026-12-23"
   },
   "docs/codex-core.md": {
    "title": "Codex CLI as the Sutando core",
@@ -226,7 +226,7 @@
    ],
    "status": "active",
    "canonical_for": "the extract/classify/index/confirm procedure for owner-taught preferences and workflows",
-   "last_verified": "2026-08-17"
+   "last_verified": "2026-12-23"
   },
   "docs/migration-transition-window.md": {
    "title": "Migration transition window (moved from CLAUDE.md)",
@@ -412,7 +412,7 @@
    ],
    "status": "canonical",
    "canonical_for": "workspace operational contract",
-   "last_verified": "2026-10-02"
+   "last_verified": "2026-12-23"
   },
   "docs/workspace-design.md": {
    "title": "Workspace design",

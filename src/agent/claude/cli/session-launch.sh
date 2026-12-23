@@ -534,8 +534,8 @@ repair_claude_hook_paths() {
     || echo "session-launch: hook path repair failed (rc=$?) — a moved install's hooks may still fail" >&2
 }
 
-# Registers the post-compaction SessionStart hooks: PERSONAL_CLAUDE.md re-inject
-# and the task-watcher re-arm hint. Idempotent.
+# Registers the SessionStart hooks: PERSONAL_CLAUDE.md inject (startup, resume,
+# compact) and the task-watcher re-arm hint (compact, resume). Idempotent.
 install_claude_personal_hook() {
   bash "$REPO/scripts/install-personal-claude-hook.sh" || echo "session-launch: personal-claude hook install failed (rc=$?) — hook may be absent" >&2
   bash "$REPO/scripts/install-watcher-rearm-hook.sh" || echo "session-launch: watcher re-arm hook install failed (rc=$?) — hook may be absent" >&2

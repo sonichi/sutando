@@ -270,6 +270,28 @@ with tempfile.TemporaryDirectory() as tmp:
     check(changed == [old_cmd] and odd["hooks"]["SessionStart"] == ["not-a-dict", entry(new_cmd)],
           "a copy BEFORE the correct entry is rewritten once, a non-dict entry kept", json.dumps(odd))
 
+    # A hook an earlier release registered under a narrower matcher moves to the new one.
+    wide = "startup|resume|compact"
+    shared = {"hooks": {"SessionStart": [
+        {"matcher": "compact", "hooks": [{"type": "command", "command": "echo not-sutando"},
+                                         {"type": "command", "command": old_cmd, "timeout": 9}]}]}}
+    path = tmp / "adopt" / ".claude" / "settings.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps(shared))
+    status, _ = chs.install(path, event="SessionStart", command=new_cmd, matcher=wide, replaces_matcher="compact")
+    got = json.loads(path.read_text())["hooks"]["SessionStart"]
+    check(status == "re-pointed" and got == [
+        entry("echo not-sutando"), {"matcher": wide, "hooks": [{"type": "command", "command": new_cmd, "timeout": 9}]}],
+        "an older tree's copy under the old matcher moves to the new matcher; its neighbour stays", json.dumps(got))
+    doubled = {"hooks": {"SessionStart": [entry(new_cmd), entry(new_cmd, matcher=wide)]}}
+    check(chs.adopt_matcher(doubled, "SessionStart", new_cmd, "compact", wide) == 1
+          and doubled["hooks"]["SessionStart"] == [entry(new_cmd, matcher=wide)],
+          "an old registration beside the new one is dropped, not kept", json.dumps(doubled))
+    path.write_text(json.dumps({"hooks": {"SessionStart": [entry(new_cmd)]}}))
+    status, _ = chs.install(path, event="SessionStart", command=new_cmd, matcher=wide)
+    check(status == "installed" and len(json.loads(path.read_text())["hooks"]["SessionStart"]) == 2,
+          "without replaces_matcher another matcher's entry is still not ours", status)
+
     # A copy under another matcher is not ours: re-pointing it would drop or change a trigger.
     def run_rows(rows, requested):
         path = tmp / f"matcher-{len(list(tmp.glob('matcher-*')))}" / ".claude" / "settings.json"

@@ -272,6 +272,8 @@ Payload schema + locality/socket field semantics: [Core liveness payload schema]
 
 On each context compaction, `src/session-handoff.sh` saves a snapshot to `<workspace>/session-state.md` (system status, recent commits, open PRs, quota, tasks). Read this file at session start to understand what the previous session was doing. It lives under the workspace (per the workspace contract), not the repo root.
 
+The file is rebuilt at every handoff, never appended to. A relay note is in it for one handoff only, so anything in it that must last is saved as [`learn-from-demonstration.md`](learn-from-demonstration.md) defines.
+
 The recent-conversation section comes from `src/context_resume.py`. Its `--turns`
 limit counts cleaned, nonempty user/assistant turns (including tool summaries),
 and its `--chars` limit counts the complete markdown payload, including role

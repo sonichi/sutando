@@ -1,5 +1,5 @@
 """
-Tests for the PERSONAL_CLAUDE.md compaction re-inject hook:
+Tests for the PERSONAL_CLAUDE.md inject hook (session start, resume, compaction):
   - src/personal-claude-compact-hint.sh (hint output)
   - scripts/install-personal-claude-hook.sh (settings.json wiring)
 
@@ -10,8 +10,11 @@ Covers:
   - Per-host hosts/<host>/PERSONAL_CLAUDE.md wins over workspace root
   - Missing file → no output, exit 0 (silent no-op)
   - COMPACT-CORE-END marker → only the core is injected + pointer to the tail
-  - Installer: fresh install registers under matcher "compact"
+  - Installer: fresh install registers under matcher "startup|resume|compact"
   - Installer: idempotent (no duplicate on re-run)
+  - Installer: an earlier compact-only registration is moved in place, not duplicated
+  - Each of startup/resume/compact: the above-marker rule is injected and the
+    below-marker one is not in a core session; nothing in a non-core session
 """
 
 import json
@@ -72,7 +75,7 @@ with tempfile.TemporaryDirectory() as ws:
             r.returncode == 0
             and payload["hookSpecificOutput"]["hookEventName"] == "SessionStart"
             and "always test before shipping" in ctx
-            and "re-injected after context compaction" in ctx
+            and "injected at session start, on resume and after context compaction" in ctx
         ):
             ok("workspace-root PERSONAL_CLAUDE.md injected as additionalContext")
         else:
@@ -120,7 +123,7 @@ with tempfile.TemporaryDirectory() as ws:
     except (json.JSONDecodeError, KeyError) as e:
         fail("marker split", f"bad output {r.stdout[:200]!r} ({e})")
 
-# ── Test 5: installer fresh install registers matcher "compact" ───────────────
+# ── Test 5: installer fresh install registers the three sources ───────────────
 with tempfile.TemporaryDirectory() as tmp:
     env = dict(os.environ)
     env["SUTANDO_CLAUDE_WORKING_DIR"] = tmp
@@ -140,8 +143,8 @@ with tempfile.TemporaryDirectory() as tmp:
             ),
             None,
         )
-        if r.returncode == 0 and entry is not None and entry.get("matcher") == "compact":
-            ok('installer registers hook under matcher "compact"')
+        if r.returncode == 0 and entry is not None and entry.get("matcher") == "startup|resume|compact":
+            ok('installer registers hook under matcher "startup|resume|compact"')
         else:
             fail("installer fresh", f"rc={r.returncode} entry={entry!r} err={r.stderr[:200]!r}")
     except (OSError, json.JSONDecodeError, KeyError) as e:
@@ -163,6 +166,69 @@ with tempfile.TemporaryDirectory() as tmp:
         ok("installer idempotent — single entry after re-run")
     else:
         fail("installer idempotent", f"rc={r2.returncode} n={len(cmds)} out={r2.stdout[:120]!r}")
+
+
+# ── Test 6b: an earlier compact-only registration is upgraded in place ────────
+with tempfile.TemporaryDirectory() as tmp:
+    env = dict(os.environ)
+    env["SUTANDO_CLAUDE_WORKING_DIR"] = tmp
+    os.makedirs(os.path.join(tmp, ".claude"))
+    settings_path = os.path.join(tmp, ".claude", "settings.json")
+    old_entry = {"matcher": "compact", "hooks": [{"type": "command", "command": f'bash "{HINT}"', "timeout": 30}]}
+    other = {"matcher": "compact", "hooks": [{"type": "command", "command": "echo not-sutando"}]}
+    with open(settings_path, "w") as f:
+        json.dump({"hooks": {"SessionStart": [other, old_entry]}}, f)
+    r = subprocess.run(["bash", INSTALLER], capture_output=True, text=True, env=env, timeout=30)
+    with open(settings_path) as f:
+        got = json.load(f)["hooks"]["SessionStart"]
+    want = [other, dict(old_entry, matcher="startup|resume|compact")]
+    if r.returncode == 0 and got == want and "matcher updated" in r.stdout:
+        ok("compact-only registration is moved to the three-source matcher in place, once")
+    else:
+        fail("installer upgrade", f"rc={r.returncode} got={got!r} out={r.stdout[:160]!r} err={r.stderr[:160]!r}")
+    r2 = subprocess.run(["bash", INSTALLER], capture_output=True, text=True, env=env, timeout=30)
+    with open(settings_path) as f:
+        again = json.load(f)["hooks"]["SessionStart"]
+    if r2.returncode == 0 and again == want and "already installed" in r2.stdout:
+        ok("upgraded registration is stable on re-run")
+    else:
+        fail("installer upgrade re-run", f"rc={r2.returncode} got={again!r} out={r2.stdout[:160]!r}")
+
+# ── Test 6c: the same part is injected for startup, resume and compact ────────
+with tempfile.TemporaryDirectory() as ws:
+    with open(os.path.join(ws, "PERSONAL_CLAUDE.md"), "w") as f:
+        f.write("RULE-ABOVE-MARKER\n\n<!-- COMPACT-CORE-END -->\n\nRULE-BELOW-MARKER\n")
+    outputs = {}
+    for source in ("startup", "resume", "compact"):
+        payload = json.dumps({"hook_event_name": "SessionStart", "source": source})
+        for core in (True, False):
+            env = dict(os.environ)
+            env["SUTANDO_TEST_MODE"] = "1"
+            env["SUTANDO_WORKSPACE"] = ws
+            env.pop("SUTANDO_CORE_SESSION", None)
+            if core:
+                env["SUTANDO_CORE_SESSION"] = "1"
+            r = subprocess.run(["bash", HINT], capture_output=True, text=True, env=env, timeout=30, input=payload)
+            if not core:
+                if r.returncode == 0 and r.stdout.strip() == "":
+                    ok(f"{source}: a session not marked as the core gets nothing")
+                else:
+                    fail(f"{source} non-core", f"rc={r.returncode} out={r.stdout[:120]!r}")
+                continue
+            try:
+                ctx = json.loads(r.stdout)["hookSpecificOutput"]["additionalContext"]
+            except (json.JSONDecodeError, KeyError) as e:
+                fail(f"{source} core", f"bad output {r.stdout[:200]!r} ({e})")
+                continue
+            outputs[source] = ctx
+            if "RULE-ABOVE-MARKER" in ctx and "RULE-BELOW-MARKER" not in ctx:
+                ok(f"{source}: above-marker rule injected, below-marker rule not")
+            else:
+                fail(f"{source} core", f"ctx={ctx[:200]!r}")
+    if len(outputs) == 3 and len(set(outputs.values())) == 1:
+        ok("startup, resume and compact inject the same text")
+    else:
+        fail("same text for all sources", f"{len(outputs)} outputs, {len(set(outputs.values()))} distinct")
 
 
 # ── Test 7: hook is cwd-independent (hooks run from the session cwd) ──────────

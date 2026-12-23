@@ -34,7 +34,7 @@ file therefore hand the hook to whichever launched last.
 
     python3 src/claude_hooks_settings.py install --settings <path> \\
         --event SessionStart --command 'bash "<repo>/src/x.sh"' \\
-        [--matcher compact] [--prepend] [--label "x hook"]
+        [--matcher compact] [--replaces-matcher <old matcher>] [--prepend] [--label "x hook"]
     python3 src/claude_hooks_settings.py repair-paths --repo <repo> --settings <path> [...]
 """
 
@@ -202,6 +202,43 @@ def repoint_other_checkouts(settings: dict, event: str, command: str, matcher: s
     return changed
 
 
+def adopt_matcher(settings: dict, event: str, command: str, old: str, new: str) -> int:
+    """Move ``command`` (or its copy on another checkout's path) from matcher ``old`` to ``new``, in place.
+
+    An entry holding only that hook has its matcher rewritten where it stands; one that also holds
+    other hooks keeps them under ``old`` and the hook moves to a new entry after it. When the hook
+    is already registered under ``new`` the old registration is dropped. Returns the hooks moved.
+    """
+    def _ours(hook) -> bool:
+        current = hook.get("command", "") if isinstance(hook, dict) else ""
+        return isinstance(current, str) and (current == command or is_other_checkout_copy(current, command))
+
+    entries = settings.get("hooks", {}).get(event, []) or []
+    have_new = any(isinstance(e, dict) and e.get("matcher", "") == new
+                   and any(_ours(h) for h in e.get("hooks", []) or []) for e in entries)
+    moved = 0
+    out = []
+    for entry in entries:
+        if not isinstance(entry, dict) or entry.get("matcher", "") != old:
+            out.append(entry)
+            continue
+        hooks = entry.get("hooks", []) or []
+        mine = [h for h in hooks if _ours(h)]
+        rest = [h for h in hooks if not _ours(h)]
+        if not mine:
+            out.append(entry)
+            continue
+        moved += len(mine)
+        if rest:
+            out.append(dict(entry, hooks=rest))
+        if not have_new:
+            out.append({"matcher": new, "hooks": mine[:1]} if rest else dict(entry, matcher=new, hooks=mine[:1]))
+            have_new = True
+    if moved:
+        settings.setdefault("hooks", {})[event] = out
+    return moved
+
+
 def install(
     settings_path: Path,
     *,
@@ -209,15 +246,21 @@ def install(
     command: str,
     matcher: str = "",
     prepend: bool = False,
+    replaces_matcher: Optional[str] = None,
 ) -> tuple[str, list[str]]:
     """Prune dead same-family entries, re-point copies from another checkout, then add ``command`` under ``matcher`` once.
 
+    ``replaces_matcher`` names the matcher an earlier release registered this hook under: that
+    registration is moved to ``matcher`` instead of being kept beside the new one.
     Returns (status, removed); status is "re-pointed" when an existing copy was rewritten.
     """
     settings = load(settings_path)
     # <project>/.claude/settings.json → the project is two levels up.
     project_dir = settings_path.resolve().parent.parent
     removed = prune_dead(settings, event, family_of(command), project_dir=project_dir)
+    adopted = 0
+    if replaces_matcher is not None and replaces_matcher != matcher:
+        adopted = adopt_matcher(settings, event, command, replaces_matcher, matcher)
     repointed = repoint_other_checkouts(settings, event, command, matcher)
     entries = settings.setdefault("hooks", {}).setdefault(event, [])
     present = any(
@@ -227,6 +270,8 @@ def install(
     )
     if repointed:
         status = "re-pointed"
+    elif adopted:
+        status = "matcher updated"
     elif present:
         status = "already installed"
     else:
@@ -236,7 +281,7 @@ def install(
         else:
             entries.append(new_entry)
         status = "installed"
-    if status == "installed" or removed or repointed or not settings_path.is_file():
+    if status == "installed" or removed or repointed or adopted or not settings_path.is_file():
         save(settings_path, settings)
     return status, removed
 
@@ -370,6 +415,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     p.add_argument("--command", required=True)
     p.add_argument("--matcher", default="")
     p.add_argument("--prepend", action="store_true")
+    p.add_argument("--replaces-matcher", default=None)
     p.add_argument("--label", default=None)
     r = sub.add_parser("repair-paths")
     r.add_argument("--repo", required=True)
@@ -381,7 +427,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     try:
         status, removed = install(
             Path(args.settings), event=args.event, command=args.command,
-            matcher=args.matcher, prepend=args.prepend,
+            matcher=args.matcher, prepend=args.prepend, replaces_matcher=args.replaces_matcher,
         )
     except (OSError, ValueError) as exc:
         print(f"  ✗ {label}: {exc}", file=sys.stderr)
