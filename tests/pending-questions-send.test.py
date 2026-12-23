@@ -724,7 +724,7 @@ class TestNoSkill(_Workspace):
         """No adapter, so no card: the text ask still names every choice and what it does."""
         r = self._run("Roll out v2?", "--context", "CI is green", "--default", "start rollout",
                       "--reason", "the canary held", "--option", "Hold=wait for review",
-                      "--option", "Ship=start the full rollout", "--acts-on-answer", "self")
+                      "--option", "Ship=start the full rollout")
         self.assertEqual(r.returncode, 0, r.stderr)
         [f] = self._proactive()
         body = f.read_text()
@@ -736,8 +736,7 @@ class TestNoSkill(_Workspace):
         self.assertEqual(rec["body"], body)
 
     def test_options_without_a_default_are_listed_as_given(self):
-        r = self._run("Which draft?", "--option", "A=the short one", "--option", "B=the long one",
-                      "--acts-on-answer", "self")
+        r = self._run("Which draft?", "--option", "A=the short one", "--option", "B=the long one")
         self.assertEqual(r.returncode, 0, r.stderr)
         [f] = self._proactive()
         body = f.read_text()
@@ -762,6 +761,7 @@ class TestNoSkill(_Workspace):
 class TestActsOnAnswer(_Workspace):
     """A decision card names who acts on its answer; only the asking agent itself may send it."""
     CARD = ("Merge #12?", "--default", "merge it", "--option", "Hold=wait")
+    REMINDER = "if another agent will act on the answer, stop: that agent must ask"
 
     def assert_nothing_written(self):
         self.assertEqual(self._proactive(), [], "nothing queued to the owner")
@@ -769,13 +769,29 @@ class TestActsOnAnswer(_Workspace):
         self.assertEqual(list((self.ws / "state").rglob("*")), [], "no record of any kind")
         self.assertFalse(self.calls.exists(), "no notification")
 
-    def test_a_card_the_asking_agent_acts_on_is_asked_as_before(self):
-        r = self._run(*self.CARD, "--acts-on-answer", "self")
+    def assert_asked(self, r):
         self.assertEqual(r.returncode, 0, r.stderr)
         [(q, _)] = self._records()
         self.assertEqual(q.question, "Merge #12?")
-        self.assertEqual(len(self._proactive()), 1)
+        [f] = self._proactive()
         self.assertIn("Question: Merge #12?", self.calls.read_text())
+        return f
+
+    def test_a_card_the_asking_agent_acts_on_is_asked_as_before(self):
+        r = self._run(*self.CARD, "--acts-on-answer", "self")
+        self.assert_asked(r)
+        self.assertNotIn(self.REMINDER, r.stderr)
+
+    def test_a_card_without_the_flag_is_asked_as_before_with_a_reminder_on_stderr_only(self):
+        r = self._run(*self.CARD)
+        f = self.assert_asked(r)
+        self.assertEqual(len([ln for ln in r.stderr.splitlines() if self.REMINDER in ln]), 1)
+        self.assertNotIn(self.REMINDER, r.stdout)
+        self.assertNotIn("another agent", f.read_text(), "not in the card")
+        stored = [x for x in (self.ws / "state").rglob("*") if x.is_file()]
+        self.assertTrue(stored)
+        for x in stored:
+            self.assertNotIn("another agent", x.read_text(errors="replace"), f"not in the record {x.name}")
 
     def test_a_card_another_agent_acts_on_is_refused_and_nothing_is_written(self):
         r = self._run(*self.CARD, "--acts-on-answer", "agent-b")
@@ -784,15 +800,15 @@ class TestActsOnAnswer(_Workspace):
         self.assertIn("agent-b must send this card itself, in its own conversation with the owner", r.stderr)
         self.assert_nothing_written()
 
-    def test_a_card_that_does_not_say_who_acts_is_refused(self):
-        r = self._run(*self.CARD)
-        self.assertEqual(r.returncode, 2, r.stderr)
-        self.assertIn("--acts-on-answer", r.stderr)
+    def test_a_plain_question_that_names_another_agent_is_refused(self):
+        r = self._run("Approve pull requests without asking?", "--acts-on-answer", "agent-b")
+        self.assertEqual(r.returncode, 5, r.stderr)
         self.assert_nothing_written()
 
-    def test_a_plain_question_needs_no_declaration(self):
+    def test_a_plain_question_needs_no_declaration_and_gets_no_reminder(self):
         r = self._run("Which draft did you mean?")
         self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn(self.REMINDER, r.stderr)
         self.assertEqual(len(self._records()), 1)
         self.assertEqual(len(self._proactive()), 1)
 

@@ -153,11 +153,12 @@ more than ten choices) is a decision card, as below.
 
 ## Decision cards (the ask)
 
-A question with `--default-action` and/or `--option` must carry `--acts-on-answer`: `self` when
+A question with `--default-action` and/or `--option` should carry `--acts-on-answer`: `self` when
 the asking agent acts on the answer, else the id of the agent that does. Naming another agent is
 refused (exit 5, nothing sent or recorded): that agent cannot verify an answer given in the
 asker's conversation, so it sends the card itself, in its own conversation with the owner.
-Without the flag the card is refused with exit 2.
+The flag is optional today, and is meant to become required once every recipe carries it: a card
+without it is sent as before, with a one-line reminder on stderr for the asking agent.
 
 A question asked with `--default-action` and/or `--option` whose destination is s.space (its
 task's bridge, else the bridge the owner was last active on) is asked as a decision card, built by
