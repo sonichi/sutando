@@ -145,8 +145,8 @@ each discovered suite exactly once (`scripts/check-suites-ran-once.sh`). The she
 way, without running the suites, by `tests/shell-ci-legs-partition.test.py`.
 
 Shell suites that read the host's process table (`run-shell-suites.sh tail`) each run in a PID namespace of
-their own, so they share one runner without seeing one another. Where a namespace can't be made, the script
-runs them one at a time.
+their own, so they can share a runner without seeing one another; two runners take three at a time each.
+Where a namespace can't be made, the script runs them one at a time.
 
 ### Load-sensitive suites (legs 17-19)
 
