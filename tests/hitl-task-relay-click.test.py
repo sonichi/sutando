@@ -509,6 +509,127 @@ class TaskRelayClickTests(unittest.TestCase):
         stale = dict(other); stale["hitl_action"] = dict(other["hitl_action"], action_id="skip")
         self.assertTrue(str(rgb._handle_hitl_action(stale)).startswith("rejected:"))
 
+    def _asked_by(self, asker, answer=None):
+        subject = {"ask_id": "a"} if asker is None else {"ask_id": "a", "asker": asker}
+        req = self.mgr.create(HumanRequirement(
+            kind="choice", runtime="pending-questions", message="ship it?", guard=f"ask-{os.urandom(5).hex()}",
+            device={"id": f"pq-{os.urandom(2).hex()}"}, subject=subject, turn_on_action=True,
+            actions=[Action(id="approve", kind="confirmation", label="Approve")]))
+        return self._task(task="Approve", source_message_id=f"$tap-{os.urandom(4).hex()}", hitl_action={
+            "hitl_id": req.id, "expected_revision": req.revision, "action_id": "approve", "guard": req.guard,
+            **({} if answer is None else {"answer": answer})})
+
+    def test_a_click_is_addressed_to_the_session_that_sent_the_card(self):
+        t = self._asked_by("w1")
+        for pass_ in ("applied", "redelivered"):
+            t.pop("requested_worker", None)
+            with self.subTest(pass_):
+                self.assertIs(rgb._handle_hitl_action(t), False)
+                self.assertEqual(t.get("requested_worker"), "w1")
+        for asker in (None, 7):
+            t = self._asked_by(asker)
+            self.assertIs(rgb._handle_hitl_action(t), False)
+            self.assertNotIn("requested_worker", t, "no recorded sender: routed as before")
+
+    def _router(self, roster):
+        """The worker pool's router, reading `roster` (None: no roster file)."""
+        scripts = str(REPO / "skills" / "worker-pool" / "scripts")
+        if scripts not in sys.path:
+            sys.path.insert(0, scripts)
+        import pool_route_handler as prh
+        path = TMP / "state" / "roster.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.unlink(missing_ok=True)
+        if roster is not None:
+            path.write_text(json.dumps(roster))
+        self.addCleanup(path.unlink, missing_ok=True)
+        return prh
+
+    ROSTER = {"workers": {"w1": {"state": "live"}, "w2": {"state": "live"}, "w3": {"state": "retired"}},
+              "bindings": {"!dm:ag2.space": "w2"}}
+
+    def _served(self, tap, prh):
+        """One relay task through the bridge's own intake: (its one task file's text, router's decision)."""
+        self.assertTrue(rgb._take_served_task(tap, set(), []), "queued as a task")
+        [path] = (TMP / "tasks").glob(f"*{tap['id']}*.txt")
+        return path.read_text(), prh.classify(TMP, prh.read_task(str(path)))[:2]
+
+    TYPED = "but only after noon"
+
+    def test_a_tap_with_words_is_one_task_with_the_click_the_words_and_the_asker(self):
+        prh = self._router(self.ROSTER)
+        for how, tap in (("sent apart", self._asked_by("w1", self.TYPED)),
+                         ("already in the text", {**self._asked_by("w1", self.TYPED),
+                                                  "task": f"Approve: {self.TYPED}"})):
+            with self.subTest(how):
+                served = json.loads(json.dumps(tap))
+                text, routed = self._served(tap, prh)
+                headers, body = text.split("\ntask: ", 1)
+                self.assertEqual(body.split("\n", 1)[0].count(self.TYPED), 1, body)
+                self.assertTrue(body.startswith(f"Approve: {self.TYPED}"), body)
+                self.assertIn("hitl_click: true", headers)
+                self.assertIn("requested_worker: w1", headers)
+                self.assertEqual(routed, (0, ["w1"]))
+                rgb._take_served_task(served, set(), [])
+                self.assertEqual([f.read_text() for f in (TMP / "tasks").glob(f"*{tap['id']}*.txt")], [text],
+                                 "served again: still the one task")
+
+    def test_a_tap_without_words_is_one_task_for_its_asker_with_the_text_unchanged(self):
+        prh = self._router(self.ROSTER)
+        for answer in (None, "", "  ", ["Approve"], "approve"):
+            with self.subTest(answer=answer):
+                text, routed = self._served(self._asked_by("w1", answer), prh)
+                headers, body = text.split("\ntask: ", 1)
+                self.assertEqual(body.split("\n", 1)[0], "Approve")
+                self.assertIn("hitl_click: true", headers)
+                self.assertEqual(routed, (0, ["w1"]))
+
+    def test_words_on_a_card_whose_worker_is_gone_reach_the_core(self):
+        for label, asker, roster in (("retired", "w3", self.ROSTER), ("unknown", "w9", self.ROSTER),
+                                     ("no roster", "w1", None)):
+            with self.subTest(label):
+                prh = self._router(roster)
+                text, (code, _targets) = self._served(self._asked_by(asker, self.TYPED), prh)
+                self.assertEqual(code, prh.DECLINE, "left to the core")
+                self.assertIn(f"task: Approve: {self.TYPED}", text)
+                self.assertIn("hitl_click: true", text.split("\ntask: ", 1)[0])
+
+    def test_words_on_a_card_withdrawn_with_its_worker_still_reach_the_core(self):
+        prh = self._router(self.ROSTER)
+        tap = self._asked_by("w3", self.TYPED)
+        self.mgr.cancel(tap["hitl_action"]["hitl_id"])
+        self.mgr.store.archive(tap["hitl_action"]["hitl_id"])
+        text, (code, _targets) = self._served(tap, prh)
+        headers, body = text.split("\ntask: ", 1)
+        self.assertEqual(code, prh.DECLINE)
+        self.assertTrue(body.startswith(self.TYPED), body)
+        self.assertIn("this tap did nothing more", body)
+        self.assertNotIn("hitl_click", headers, "a message to act on, not a recorded click")
+
+    def test_a_refused_tap_gives_its_words_to_no_other_room_and_no_one_but_the_owner(self):
+        for kw, outcome in (({"channel_id": "!elsewhere:ag2.space"}, "rejected:"),
+                            ({"access_tier": "team"}, "refused:"),
+                            ({"user_id": "@someone-else:ag2.space"}, "ignored")):
+            with self.subTest(**kw):
+                tap = self._asked_by("w1", self.TYPED)
+                req = self.mgr.get(tap["hitl_action"]["hitl_id"])
+                req.room = "!dm:ag2.space"
+                self.mgr.store.save(req)
+                tap.update(kw)
+                self.assertTrue(str(rgb._handle_hitl_action(tap)).startswith(outcome))
+                self.assertEqual((tap["task"], "requested_worker" in tap), ("Approve", False))
+
+    def test_the_task_router_delivers_the_click_to_its_asker_or_the_core(self):
+        prh = self._router(self.ROSTER)
+        for asker, expected in (("w1", (0, ["w1"])), ("core", (prh.DECLINE, ["core"])),
+                                ("w3", (prh.DECLINE, ["w3"])), (None, (0, ["w2"]))):
+            with self.subTest(asker=asker):
+                t = self._asked_by(asker)
+                self.assertIs(rgb._handle_hitl_action(t), False)
+                tid, _durable = rgb._write_task(t)
+                routed = prh.read_task(str(TMP / "tasks" / f"{tid}.txt"))
+                self.assertEqual(prh.classify(TMP, routed)[:2], expected)
+
     # -- words typed with a tap on a session's card --------------------------------
 
     SEAT_SESSION = "sutando-worker-ab12cd34"
