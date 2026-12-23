@@ -218,6 +218,16 @@ hand-off runs only when its revision is the one the card accepted. A hand-off of
 (one made before the card last asked again, or one that is not the tap the card is running) is
 never run and never changes the card or its receipt; it adds one `stale` audit line.
 
+**Words typed with a tap.** The monitor reads the button only, so words the owner types with a tap
+on a card about a session (`<label>: <words>`, or the client's `answer`) go on to the core as his
+message, after the same owner, tier and room checks, naming the card, the button and the session
+(`hitl.replies.owed_words`, `last_words`). The button runs as usual. On the core's own card the
+message waits in the task queue the core reads when it is back, like any message sent meanwhile. The
+card keeps the ids of the taps whose words it took (`words_from`), so a tap served again neither
+presses the button nor asks a second time; only a hand-off the bridge stopped before writing is
+written again, and the monitor runs one tap once. If the card had changed, the words still arrive and say
+that the button did nothing.
+
 A receipt names its own tap: beside `action_id` it carries the optional field `tap_revision`, the
 card revision the tap answered, written in the receipt's one atomic file (left out when the
 hand-off named no revision). The receipt an earlier tap left therefore never makes a newer tap look

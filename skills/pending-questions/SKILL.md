@@ -236,6 +236,9 @@ adapter's `clicks` (`scripts/pending_questions_clicks.py`):
 - **The tap wakes the asker.** The gateway addresses the `hitl_click` task to the recorded asker
   (`requested_worker`), so the ordinary task router delivers it to that worker, or to the core when
   the worker is retired or unknown, or there is no pool. The task carries no click token.
+  Words the owner typed with the tap follow the button's label in that task's text: read them with
+  the choice. Typed on a card already answered or closed, they arrive as an ordinary message that
+  says the tap did nothing more.
 - Each pass runs under one exclusive lock beside the HITL store
   (`state/hitl/pending-questions-clicks.lock`); its holder is the only live claimant, so no pid
   is probed. A claim still marked `claiming` was left by a pass that died; it is retried with the
