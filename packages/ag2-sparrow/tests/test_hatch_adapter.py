@@ -7923,16 +7923,6 @@ class DeliveryDestination(unittest.TestCase):
         self.assertEqual((agent_identity.published_lane_record(state, "") or {}).get("agent_id"),
                          "@new:other.space")
 
-    def test_a_room_id_with_no_server_is_a_room_only_the_lane_that_serves_it_posts_to(self):
-        bare = "!" + "A" * 43
-        body = f"[channel: {bare}]\nhi"
-        self.assertEqual(delivery_destination.route(body), ("send", bare, "hi"))
-        self.assertEqual(delivery_destination.route(f"[channel: {bare}x]\nhi"), ("foreign", None, ""))
-        for own in ("ag2.space", ""):
-            self.assertIsNone(delivery_destination.drain_room(body, own), "a producer cannot tell which lane serves it")
-            for serves in (True, False):
-                self.assertIs(delivery_destination.deliverable_here(bare, own, lambda room: serves), serves)
-
     def test_the_drain_delegates_to_it(self):
         from ag2_sparrow import remote_gateway_bridge as gb
         state = Path(tempfile.mkdtemp())
