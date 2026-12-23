@@ -472,6 +472,42 @@ class Executor(Base):
                     self.assertEqual((self.keys, run.calls, receipt["outcome"], owed), ([], [], "refused", []))
                     self.mgr.resolve(req.id)
 
+    def test_the_escape_and_the_checks_before_it_read_one_screen(self):
+        """A screen that was readable and then was not (or shows a turn) never draws an Escape."""
+        for later in ("", self.IDLE):
+            with self.subTest(later=later):
+                req, receipt, run, owed = self.switch_seat([self.IDLE, later])
+                self.assertEqual((self.keys, len(run.calls), receipt["outcome"]), ([], 1, "done"))
+                self.mgr.resolve(req.id)
+
+    def test_a_worker_working_again_is_switched_but_told_nothing(self):
+        turn = "● Reading.\n✳ Working… (3s · esc to interrupt)\n────────────\n❯ \n────────────\n"
+        done = "● All done.\n✻ Worked for 2m 14s · done 11:20 PM\n────────────\n❯ \n────────────\n"
+        for shown in (turn, done, FABLE_REFUSED + "\n" + turn):
+            with self.subTest(shown=shown):
+                req, receipt, run, owed = self.switch_seat([shown])
+                self.assertEqual((self.keys, len(run.calls), receipt["outcome"], owed), ([], 1, "done", []))
+                self.mgr.resolve(req.id)
+
+    def test_an_unread_screen_presses_nothing_and_its_card_can_be_tapped_again(self):
+        req, receipt, run, owed = self.switch_seat([""], menu=True)
+        self.assertEqual((self.keys, run.calls, receipt["outcome"], owed), ([], [], "refused", []))
+        self.assertEqual(self.mgr.get(req.id).status, "pending")
+
+    def test_a_screen_unread_after_the_escape_only_delays_the_switch(self):
+        req, receipt, run, _owed = self.switch_seat([self.MENU, "", "", self.IDLE], menu=True)
+        self.assertEqual((self.keys, len(run.calls), receipt["outcome"]), (["Escape"], 1, "done"))
+        self.mgr.resolve(req.id)
+        self.keys.clear()
+        _req, receipt, run, _owed = self.switch_seat([self.MENU, ""], menu=True)
+        self.assertEqual((self.keys, run.calls, receipt["outcome"]), (["Escape"], [], "failed"))
+
+    def test_an_unread_screen_after_the_switch_draws_no_second_escape(self):
+        waiting = ("────────────\n❯ \n────────────\n"
+                   "  Usage limit reached · Continuing automatically at 8:40pm · esc to cancel\n")
+        _req, receipt, _run, owed = self.switch_seat([waiting, ""])
+        self.assertEqual((self.keys, receipt["outcome"], owed), ([], "done", [RA.CONTINUE]))
+
     def test_a_seat_switch_that_is_not_accepted_says_so_and_sends_no_continue(self):
         kept, unsure = "it stays on its current model", "could not confirm"
         cases = [(Run(rc=rc), kept) for rc in (2, 3, 4, 5, 14)]

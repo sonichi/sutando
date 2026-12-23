@@ -277,6 +277,11 @@ class Target:
             text = self.read_pane()
         except Exception:  # noqa: BLE001 - unread is never "not shown"
             text = None
+        return self.refusal_on(text)
+
+    @staticmethod
+    def refusal_on(text: Optional[str]) -> Optional[str]:
+        """escape_refusal's answer for one capture the caller already has."""
         if not text or not text.strip():
             return SCREEN_UNREAD
         return ACCOUNT_SCREEN if sag.shown(text) else None
@@ -437,11 +442,10 @@ def _pane_text(target: Target) -> str:
         return ""
 
 
-def _limit_menu_up(target: Target) -> bool:
-    """Whether the CLI's own usage-limit menu is the live dialog on the pane; an unread pane counts as up."""
+def _limit_menu(text: str) -> bool:
+    """Whether the CLI's own usage-limit menu is the live dialog on this capture."""
     import pane_composer
-    text = _pane_text(target)
-    return target.read_pane is not None and (not text.strip() or pane_composer.limit_menu(_SGR.sub("", text)))
+    return pane_composer.limit_menu(_SGR.sub("", text))
 
 
 def _switch_seat(arg: str, req, target: Target, runner: Runner, env: Dict, follow_ups: List[tuple]):
@@ -452,14 +456,20 @@ def _switch_seat(arg: str, req, target: Target, runner: Runner, env: Dict, follo
                                                                         seat=target.session):
         why = "That model is not one this worker can switch to now; nothing was changed."
         return "refused", why, why, {}
-    why = target.escape_refusal()
+    # One capture answers both: a second one could be unread, or show a turn Escape would stop.
+    shown = _pane_text(target)
+    why = target.refusal_on(shown) if target.read_pane else None
     if why:
         return "refused", why, why, {}
-    if _limit_menu_up(target):
-        # The menu takes no /model; Escape only dismisses it.
+    from delivery import pane_gate
+    menu, plain = _limit_menu(shown), _SGR.sub("", shown)
+    stopped = menu or (not pane_gate.turn_running(shown) and bool(
+        pane_gate.limit_standing(plain, runtime) or _NAMED_CAP.search(plain)))
+    if menu:
+        # The menu takes no /model; Escape only dismisses it. Unread after it is "not closed yet".
         closed = target.send_key("Escape")
         deadline = time.monotonic() + MENU_CLOSE_S
-        while closed and _limit_menu_up(target):
+        while closed and (not (shown := _pane_text(target)).strip() or _limit_menu(shown)):
             if time.monotonic() >= deadline:
                 closed = False
             else:
@@ -477,11 +487,11 @@ def _switch_seat(arg: str, req, target: Target, runner: Runner, env: Dict, follo
     if rc != 0:
         why = f"I could not confirm that this worker switched to {name}. Check its terminal before you try again."
         return "failed", why, why, {}
-    from delivery import pane_gate
     after = _pane_text(target)
     if _AUTO_WAIT.search(_SGR.sub("", after)) and pane_gate.limit_holds(after, pane_gate.CLAUDE):
         target.send_key("Escape")  # its wait for the old model's reset; `continue` needs an idle composer
-    follow_ups.append(CONTINUE)
+    if stopped:  # a worker already working again is owed no turn
+        follow_ups.append(CONTINUE)
     return ("done", None, f"Switched this worker to {name}; checking that it is working again.",
             {"state": "running", "model": entry["arg"]})
 
