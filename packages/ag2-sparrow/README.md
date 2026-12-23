@@ -414,8 +414,14 @@ DM, no token, a refusal), `hold` tells the asker so and closes the item; if it i
 whether the card was sent, it exits 3 and holds nothing. The answer is read back from
 S.space, never from quoted text: only the owner's own `approve` on that card frees the item,
 which the wake then lists with `owner_approved` (the proposal and the `result_file` to answer).
-A no, or a card that lapsed (read on the keepawake run, so within about 15 minutes), ends the
-item with one line to the asker. Once the card stands, `hold` queues one
+Right before acting, the agent runs `ag2-sparrow-hatch approved <result_file>`, which reads the
+card once more and gives one go: exit 0 to the one caller that may act, 1 when the approval was
+used, withdrawn or never given, 3 when it could not be read. A no, or a card that was changed,
+withdrawn or lapsed (read on the keepawake run, so within about 15 minutes; one that cannot be
+read is skipped, and ends after its 7 days), ends the item with one line to the asker. One lock
+per task covers reading, sending and changing its card record, so two workers send one card and
+get one go. Before the card or the notice is sent, the bridge's own check must say that the DM
+holds only the agent and its owner now. Once the card stands, `hold` queues one
 line to the item's room (in its thread when it has one), then records a hold marker
 (`RESULT_DIR/.task-holds/<task id>.json`). The line is the served `runtime_text.held_line` from the
 setup cache `wake-context` reads, when that cache is usable and the line is one plain

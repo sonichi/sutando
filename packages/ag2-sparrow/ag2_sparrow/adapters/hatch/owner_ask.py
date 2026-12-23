@@ -21,8 +21,11 @@ from .task_fields import task_fields, valid_mxid
 ASK_TEXT_MAX = 1200
 MESSAGE_MAX = 400
 EXPIRES_S = 7 * 24 * 3600
+EXPIRES_GRACE_S = 3600
 TRIES, RETRY_S = 3, 2.0
-CHECKS_PER_RUN = 5
+# An approval in use is out of the list this long; after it, its outcome is unknown.
+USED_QUIET_S = 3600.0
+SWEEP_BUDGET_S = 45.0
 OPTIONS = [{"id": "approve", "label": "Approve"}, {"id": "decline", "label": "Decline"}]
 NO_PROPOSAL = "I was asked for something that needs your OK, and I have no recommendation."
 # How long an answer that cannot be checked is kept from the worker before it is listed as it came.
@@ -31,7 +34,8 @@ _ANSWER_BLOCK = "[AG2 Space answer to your room question"
 _QUESTION_ID = re.compile(r'"question_id":\s?"([A-Za-z0-9_-]{1,128})"')
 ENDED = {"declined": "My owner said no to this.",
          "expired": "My owner didn't answer within 7 days, so I haven't done this. Ask again if you still need it.",
-         "cancelled": "The question to my owner was closed without an answer, so I haven't done this."}
+         "cancelled": "The question to my owner was closed without an answer, so I haven't done this.",
+         "changed": "The question to my owner is no longer the one I asked, so I haven't done this."}
 
 
 class NotAsked(Exception):
@@ -88,8 +92,20 @@ def _question(call: agent_actions.Client, question_id: str, room: str) -> dict:
 
 
 def _same_card(question: dict, record: dict) -> bool:
+    options = [{k: o.get(k) for k in ("id", "label")} for o in question.get("options") or [] if isinstance(o, dict)]
     return (question.get("room_id") == record["room"] and question.get("prompt") == record["prompt"]
-            and question.get("target_members") == [record["owner"]])
+            and options == OPTIONS and question.get("target_members") == [record["owner"]])
+
+
+def _dm_is_private(cfg: dict, room: str, owner: str) -> "bool | None":
+    """The bridge's own answer to whether `room` holds only the agent and its owner now; None: it can't say."""
+    os.environ["AG2_DEVICE_ENV"] = str(_cli.device_env_path())
+    for key, name in (("STATE_DIR", "AGENT_CONNECT_STATE_DIR"), ("GATEWAY_INSTANCE", "GATEWAY_INSTANCE"),
+                      ("AGENT_MXID", "AGENT_MXID")):
+        if cfg.get(key):
+            os.environ[name] = cfg[key]
+    from ... import remote_gateway_bridge
+    return remote_gateway_bridge._owner_dm_is_private(room, owner)
 
 
 def _find(value, key: str):
@@ -109,7 +125,8 @@ def _earlier(call: agent_actions.Client, record: dict) -> "str | None":
 
 
 def _send(call: agent_actions.Client, record: dict, sleep) -> "str | None":
-    """The card's question id; None when a card stands under this id that is not known to be this one."""
+    """The card's question id; None when a card may stand under this id that is not known to be this one."""
+    lost = record.get("tried", False)
     for left in range(TRIES - 1, -1, -1):
         try:
             got = call.execute("room.question.ask", _arguments(record), record["room"], record["operation_id"])
@@ -119,6 +136,9 @@ def _send(call: agent_actions.Client, record: dict, sleep) -> "str | None":
         except agent_actions.ActionError as e:
             if e.code in ("CONFLICT", "conflict", "http_409"):
                 return _earlier(call, record)
+            if not e.transient and lost:
+                return None  # an earlier try may have landed, so a refusal now proves nothing about it
+            lost = lost or e.transient
             if not (e.transient and left):
                 raise
         sleep(RETRY_S)
@@ -128,6 +148,11 @@ def _send(call: agent_actions.Client, record: dict, sleep) -> "str | None":
 def ensure(cfg: dict, result_dir: Path, tid: str, fields: dict, dm: str, proposal: str = "",
            sleep=time.sleep) -> dict:
     """The item's card record, sending the card when none stands. NotAsked when no card could be sent."""
+    with task_hold.ask_lock(result_dir, tid):
+        return _ensure(cfg, result_dir, tid, fields, dm, proposal, sleep)
+
+
+def _ensure(cfg: dict, result_dir: Path, tid: str, fields: dict, dm: str, proposal: str, sleep) -> dict:
     record = task_hold.read_ask(result_dir, tid)
     if record is not None and record["state"] != "sending":
         return record
@@ -138,23 +163,39 @@ def ensure(cfg: dict, result_dir: Path, tid: str, fields: dict, dm: str, proposa
                 raise NotAsked("I have no direct chat with them", "Sparrow has read no owner DM")
             record = {"state": "sending", "operation_id": f"hold-{tid}", "room": dm, "owner": _owner(call, cfg),
                       "prompt": prompt_for(fields, proposal), "at": time.time()}
-            task_hold.write_ask(result_dir, tid, record)
+        else:
+            record = {**record, "tried": True}  # its writer may have sent it before it stopped
+        for left in range(TRIES - 1, -1, -1):
+            private = _dm_is_private(cfg, record["room"], record["owner"])
+            if private is not None or not left:
+                break
+            sleep(RETRY_S)
+        if private is not True and not record.get("tried"):
+            raise NotAsked("I can't confirm that our direct chat is private" if private is None
+                           else "someone else is in our direct chat", "the owner DM is not confirmed private")
+        if private is not True:
+            raise agent_actions.ActionError("the owner DM is not confirmed private", transient=True)
+        task_hold.write_ask(result_dir, tid, record)
         question_id = _send(call, record, sleep)
     except agent_actions.ActionError as e:
-        if e.transient:
-            raise  # whether it was sent is unknown: the record stays, and a repeat asks the same
+        if e.transient:  # whether it was sent is unknown: a repeat asks the same
+            if record is not None:
+                task_hold.write_ask(result_dir, tid, {**record, "tried": True})
+            raise
         task_hold.drop_ask(result_dir, tid)
         raise NotAsked("the question wasn't accepted", str(e)) from None
     record = {**record, "state": "open" if question_id else "unknown", "question_id": question_id or ""}
     task_hold.write_ask(result_dir, tid, record)
-    return record if question_id else _tell_owner(call, result_dir, tid, record)
+    return record if question_id else _tell_owner(cfg, call, result_dir, tid, record)
 
 
-def _tell_owner(call: agent_actions.Client, result_dir: Path, tid: str, record: dict) -> dict:
+def _tell_owner(cfg: dict, call: agent_actions.Client, result_dir: Path, tid: str, record: dict) -> dict:
     """Say in the owner's DM, once, that a card there is not one this can act on. A failure is left to `sweep`."""
     body = (f"There is already a question card from me for this request, and I can't confirm that it asks exactly "
             f"this. I won't act on it. If you want me to do this, tell me here:\n\n{record['prompt']}")
     try:
+        if _dm_is_private(cfg, record["room"], record["owner"]) is not True:
+            raise agent_actions.ActionError("the owner DM is not confirmed private", transient=True)
         call.execute("room.message.send", {"body": body}, record["room"], f"{record['operation_id']}-unmatched")
     except agent_actions.ActionError as e:
         print(f"NOTE hold: your owner was not told about {tid} yet ({e})", file=sys.stderr)
@@ -165,30 +206,62 @@ def _tell_owner(call: agent_actions.Client, result_dir: Path, tid: str, record: 
 
 
 def verdict(question: dict, record: dict) -> str:
-    """pending, approved, declined, expired or cancelled, as the owner's own answer on this card says;
-    "mismatch" when the question read is not the card that was sent."""
+    """pending, approved, declined, expired or cancelled, as the owner's own standing answer on this card
+    says; changed when the question read is not the card that was sent."""
     if not _same_card(question, record):
-        return "mismatch"
-    for answer in question.get("accepted_answers") or []:
+        return "changed"
+    status = question.get("status")
+    for answer in (question.get("accepted_answers") or []) if status == "answered" else []:
         if isinstance(answer, dict) and answer.get("respondent") == record["owner"]:
             chosen = {"approve": "approved", "decline": "declined"}.get(answer.get("option_id"))
             if chosen:
                 return chosen
-    status = question.get("status")
     return status if status in ("expired", "cancelled") else "pending"
 
 
-def check(cfg: dict, result_dir: Path, task_dir: Path, tid: str, record: dict, instance: str = "") -> dict:
+def check(cfg: dict, result_dir: Path, task_dir: Path, tid: str, instance: str = "", wait_s: float = 0.0) -> dict:
+    """`_check` on the record as it stands under its lock, noting the try first so a card that cannot be read
+    goes behind the others."""
+    with task_hold.ask_lock(result_dir, tid, wait_s):
+        record = task_hold.read_ask(result_dir, tid)
+        if record is None or record["state"] not in ("open", "unknown", "approved"):
+            return record or {"state": "none"}
+        record = {**record, "read_at": time.time()}
+        task_hold.write_ask(result_dir, tid, record)
+        return _check(cfg, result_dir, task_dir, tid, record, instance)
+
+
+def use(cfg: dict, result_dir: Path, task_dir: Path, tid: str, instance: str = "") -> dict:
+    """Read the card once more and spend its approval: `state` is "used", with `spent` True for the one caller
+    that may act. Any other state gives no go."""
+    record = check(cfg, result_dir, task_dir, tid, instance, task_hold.ASK_LOCK_WAIT_S)
+    if record["state"] != "approved":
+        return record
+    with task_hold.ask_lock(result_dir, tid):
+        record = task_hold.read_ask(result_dir, tid)
+        if record is None or record["state"] != "approved":
+            return record or {"state": "none"}
+        record = {**record, "state": "used", "used_at": time.time()}
+        task_hold.write_ask(result_dir, tid, record)
+    return {**record, "spent": True}
+
+
+def _check(cfg: dict, result_dir: Path, task_dir: Path, tid: str, record: dict, instance: str) -> dict:
     """Read the item's question once and act on it; the record as it then stands. A card that could not be
     matched is never read: its item ends when a card of its own would have lapsed."""
     if record["state"] == "unknown":
         if time.time() - record["at"] < EXPIRES_S:
-            return record if record.get("told") else _tell_owner(client(cfg), result_dir, tid, record)
+            return record if record.get("told") else _tell_owner(cfg, client(cfg), result_dir, tid, record)
         return _end(result_dir, task_dir, tid, {**record, "state": "expired"}, instance)
-    now = verdict(_question(client(cfg), record["question_id"], record["room"]), record)
-    if now in ("pending", "mismatch"):
-        if now == "mismatch":
-            print(f"NOTE hold: the card of {tid} is not the one that was sent; {tid} stays held", file=sys.stderr)
+    try:
+        now = verdict(_question(client(cfg), record["question_id"], record["room"]), record)
+    except (agent_actions.ActionError, NotAsked):
+        if record["state"] != "open" or time.time() - record["at"] < EXPIRES_S + EXPIRES_GRACE_S:
+            raise
+        now = "expired"  # never readable, and past its own end: nobody waits on it for good
+    if now == "pending" and record["state"] == "approved":
+        now = "cancelled"  # the yes was taken back
+    if now == "pending":
         return record
     record = {**record, "state": now, "answered_at": time.time()}
     if now == "approved":
@@ -230,10 +303,11 @@ def apply(items: list, cfg: dict, task_dir: Path, result_dir: Path, instance: st
         return items
     by_question = {r["question_id"]: tid for tid, r in asks.items() if r.get("question_id")}
     answers = {i["task_id"]: held for i in items if (held := by_question.get(answered_question(Path(i["task_file"]))))}
-    unchecked = [held for held in dict.fromkeys(answers.values()) if asks[held]["state"] == "open"]
+    unchecked = sorted((held for held in set(answers.values()) if asks[held]["state"] == "open"),
+                       key=lambda held: (asks[held].get("read_at", 0), held))
     for held in unchecked[:1]:  # one a pass, before listing: the hook gives this step a few seconds
         try:
-            asks[held] = check(cfg, result_dir, task_dir, held, asks[held], instance)
+            asks[held] = check(cfg, result_dir, task_dir, held, instance)
             unchecked.remove(held)
         except (agent_actions.ActionError, NotAsked, OSError, ValueError) as e:
             print(f"NOTE hold: the answer for {held} could not be checked ({diagnostics.describe(e)})",
@@ -247,7 +321,7 @@ def apply(items: list, cfg: dict, task_dir: Path, result_dir: Path, instance: st
         if held != tid:
             if held in unchecked and now() - _mtime(Path(item["task_file"]), now()) < UNCHECKED_MAX_S:
                 continue
-            if state in ENDED or (state == "approved" and done):
+            if state in ENDED or (state in ("approved", "used") and done):
                 _cli.answer_now(result_dir, task_dir, tid, instance, "[no-send]\n")
                 continue
         elif done:
@@ -255,6 +329,10 @@ def apply(items: list, cfg: dict, task_dir: Path, result_dir: Path, instance: st
         if state == "approved":
             item = {**item, "owner_approved": _grant(asks[held], held, task_dir, result_dir)}
             item.pop("held", None)
+        elif state == "used":
+            if now() - asks[held].get("used_at", 0) < USED_QUIET_S:
+                continue
+            item = {**item, "owner_approval_used": _grant(asks[held], held, task_dir, result_dir)}
         out.append(item)
     return out
 
@@ -266,18 +344,17 @@ def _mtime(path: Path, default: float) -> float:
         return default
 
 
-def sweep(cfg: dict, result_dir: Path, task_dir: Path, instance: str = "") -> int:
-    """Read the open cards, oldest first, so one that lapsed or whose answer never arrived still ends."""
-    done = 0
-    waiting = sorted(((r["at"], tid, r) for tid, r in task_hold.asks(result_dir).items()
-                      if r["state"] in ("open", "unknown")),
-                     key=lambda x: x[:2])
-    for _at, tid, record in waiting[:CHECKS_PER_RUN]:
-        if not (task_dir / f"{tid}.txt").exists():
-            continue
+def sweep(cfg: dict, result_dir: Path, task_dir: Path, instance: str = "", clock=time.monotonic) -> int:
+    """Read the open cards, the longest unread first, so one that lapsed or whose answer never arrived still
+    ends. One that cannot be read is skipped, never waited for."""
+    done, until = 0, clock() + SWEEP_BUDGET_S
+    waiting = sorted((r.get("read_at", 0), tid, r["state"]) for tid, r in task_hold.asks(result_dir).items()
+                     if r["state"] in ("open", "unknown") and (task_dir / f"{tid}.txt").exists())
+    for _read_at, tid, before in waiting:
+        if clock() >= until:
+            break
         try:
-            done += check(cfg, result_dir, task_dir, tid, record, instance)["state"] != record["state"]
+            done += check(cfg, result_dir, task_dir, tid, instance)["state"] != before
         except (agent_actions.ActionError, NotAsked, OSError, ValueError) as e:
             print(f"NOTE hold: the card of {tid} could not be read ({diagnostics.describe(e)})", file=sys.stderr)
-            break
     return done

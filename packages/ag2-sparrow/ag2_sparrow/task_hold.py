@@ -376,14 +376,15 @@ def prune(result_dir: Path, task_dir: Path) -> None:
         return
     try:
         for name in os.listdir(dfd):
-            tid = next((name[:-len(x)] for x in (".json", ".notice", ".ask") if name.endswith(x)), "")
+            tid = next((name[:-len(x)] for x in (".json", ".notice", ".ask", ".asklock") if name.endswith(x)), "")
             if valid_tid(tid) and not (Path(task_dir) / f"{tid}.txt").exists():
                 _unlink_owned(dfd, name, None)
     finally:
         os.close(dfd)
 
 
-ASK_STATES = ("sending", "open", "unknown", "approved", "declined", "expired", "cancelled")
+ASK_STATES = ("sending", "open", "unknown", "approved", "used", "declined", "expired", "cancelled", "changed")
+ASK_LOCK_WAIT_S = 30.0
 _ASK_MAX_BYTES = 32 * 1024
 
 
@@ -417,6 +418,30 @@ def read_ask(result_dir: Path, tid: str) -> "dict | None":
     if fields is None:
         raise ValueError(f"the owner-card record of {tid} is unusable ({why or 'not one hold wrote'})")
     return fields
+
+
+@contextlib.contextmanager
+def ask_lock(result_dir: Path, tid: str, wait_s: float = ASK_LOCK_WAIT_S):
+    """One writer of the task's card record at a time, from its read to its last change, the call to the
+    server included. TimeoutError when another one holds it past `wait_s`."""
+    dfd = _held_dir(result_dir, create=True)
+    try:
+        fd = os.open(f"{_name(tid)[:-len('.json')]}.asklock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600, dir_fd=dfd)
+    finally:
+        os.close(dfd)
+    try:
+        deadline = time.monotonic() + wait_s
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"the owner card of {tid} is in use") from None
+                time.sleep(0.05)
+        yield
+    finally:
+        os.close(fd)
 
 
 def write_ask(result_dir: Path, tid: str, record: dict) -> None:

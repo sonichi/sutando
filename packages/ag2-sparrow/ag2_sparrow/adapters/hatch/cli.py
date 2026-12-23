@@ -1649,6 +1649,28 @@ def _ask_owner(cfg: dict, result_dir: Path, task_dir: Path, tid: str, instance: 
     return None
 
 
+def approved(args) -> int:
+    """Spend the owner's approval of an item, read once more: 0 for the one caller that may act on it now."""
+    from ...agent_actions import ActionError
+    cfg = _installed_config()
+    found = _wake_item(cfg, Path(args.result_file).expanduser())
+    if found is None:
+        return 2
+    result_dir, task_dir, tid, _item, instance = found
+    try:
+        record = owner_ask.use(cfg, result_dir, task_dir, tid, instance)
+    except (ActionError, owner_ask.NotAsked, OSError, ValueError) as e:
+        print(f"NOT confirmed: the approval could not be read ({diagnostics.describe(e)}); do nothing, run it "
+              "again later", file=sys.stderr)
+        return REPLY_UNCONFIRMED
+    if not record.get("spent"):
+        print(f"NOT approved: {tid} is {record['state']}; do nothing for it"
+              + (" again" if record["state"] == "used" else ""), file=sys.stderr)
+        return REPLY_NOT_POSTED
+    print(f"approved: do exactly this now, once, and nothing else:\n{record['prompt']}")
+    return REPLY_POSTED
+
+
 def answer_now(result_dir: Path, task_dir: Path, tid: str, instance: str, body: str) -> bool:
     """End an open item with `body` through reply's own commit; False when it already has an answer."""
     item = item_id(tid, instance)
@@ -2116,6 +2138,11 @@ def main(argv=None) -> int:
     h.add_argument("--ask", action="store_true", help="read the card's words on stdin: your recommendation, then "
                    f"exactly what you would do or post (at most {owner_ask.ASK_TEXT_MAX} characters)")
     h.set_defaults(func=hold)
+    ok = add("approved", help=f"right before acting on an item with owner_approved: read the owner's answer once "
+                              f"more and use it up (exit {REPLY_POSTED} go, {REPLY_NOT_POSTED} no go, "
+                              f"{REPLY_UNCONFIRMED} could not be read)")
+    ok.add_argument("result_file", help="the result_file owner_approved names")
+    ok.set_defaults(func=approved)
     w = add("wake-context", help="print the prompt and worker note a woken worker "
                        "follows (the backend's served copy when valid, else the built-in one)")
     w.set_defaults(func=wake_context)

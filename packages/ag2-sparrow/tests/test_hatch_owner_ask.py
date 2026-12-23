@@ -12,6 +12,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -27,6 +28,7 @@ from ag2_sparrow.adapters.hatch import cli, keepalive, owner_ask, runtime_text, 
 
 AGENT, OWNER, ASKER = "@muse.agent:example.org", "@owner:example.org", "@dot.agent:example.org"
 ROOM, DM = "!room:example.org", "!dm:example.org"
+REAL_PRIVATE = owner_ask._dm_is_private
 TID, ANSWER = "task-1784700000001", "task-1784700000009"
 PROPOSAL = "I'd do this.\n\nPost in Design: “Ship it on Friday.”"
 
@@ -118,11 +120,12 @@ class Base(unittest.TestCase):
         env.chmod(0o600)
         self.cfg = {"AGENT_MXID": AGENT, "RESULT_DIR": str(self.results), "TASK_DIR": str(self.tasks),
                     "STATE_DIR": str(self.state), "GATEWAY_INSTANCE": ""}
-        self.dm = DM
+        self.dm, self.private = DM, True
         for patch in (mock.patch.object(cli, "_installed_config", lambda: self.cfg),
                       mock.patch.object(cli, "device_env_path", lambda: env),
                       mock.patch.object(runtime_text, "owner_dm_room", lambda *a: self.dm),
                       mock.patch.object(cli, "_lane_snapshot", lambda *a: (os.getpid(), "example.org", True)),
+                      mock.patch.object(owner_ask, "_dm_is_private", lambda *a: self.private),
                       mock.patch.object(owner_ask, "RETRY_S", 0.0)):
             patch.start()
             self.addCleanup(patch.stop)
@@ -214,12 +217,14 @@ class Asking(Base):
             self.space.tool = lambda name, a: (False, {"code": "FORBIDDEN"}) if "execute" in name else Space.tool(
                 self.space, name, a)
         cases = ((no_dm, "I have no direct chat with them"),
+                 (lambda: setattr(self, "private", False), "someone else is in our direct chat"),
+                 (lambda: setattr(self, "private", None), "I can't confirm that our direct chat is private"),
                  (lambda: setattr(self.space, "owner", ""), "I can't tell who my owner is"),
                  (lambda: setattr(self.space, "actor", ASKER), "signed in here as another agent"),
                  (refused, "the question wasn't accepted"))
         for n, (arrange, why) in enumerate(cases):
             with self.subTest(why):
-                self.dm, self.space.owner, self.space.actor = DM, OWNER, AGENT
+                self.dm, self.space.owner, self.space.actor, self.private = DM, OWNER, AGENT, True
                 tid = f"task-178470000010{n}"
                 self.task(tid, ASKER, ROOM, "Do it", tier="team")
                 arrange()
@@ -235,10 +240,64 @@ class Asking(Base):
             self.assertEqual(self.hold()[0], cli.REPLY_NOT_POSTED)
         self.assertIn("I'm not signed in here", self.said())
 
+    def test_two_holds_at_once_send_one_card(self):
+        fields = task_fields.task_fields(self.tasks / f"{TID}.txt", self.results)
+        got = []
+        workers = [threading.Thread(target=lambda n=n: got.append(owner_ask.ensure(
+            self.cfg, self.results, TID, fields, DM, f"Words {n}"))) for n in range(4)]
+        for w in workers:
+            w.start()
+        for w in workers:
+            w.join()
+        self.assertEqual((len({r["prompt"] for r in got}), len(self.space.asks()), len(self.space.questions)), (1, 1, 1))
+        with task_hold.ask_lock(self.results, TID), self.assertRaises(TimeoutError):
+            with task_hold.ask_lock(self.results, TID, 0.0):
+                pass
+
+    def test_a_refusal_after_a_lost_answer_proves_no_card_and_the_owner_is_told(self):
+        real = Space.tool
+        lost = iter([True])
+
+        def tool(name, a):
+            if a.get("action") == "room.question.ask":
+                real(self.space, name, a)
+                return (False, {"code": "UPSTREAM_UNAVAILABLE"}) if next(lost, False) else (False, {"code": "FORBIDDEN"})
+            return real(self.space, name, a)
+        self.space.tool = tool
+        self.assertEqual(self.hold()[0], cli.REPLY_POSTED)
+        self.assertEqual((self.record()["state"], len(self.told()), self.said()), ("unknown", 1, None))
+        self.assertIn("I've asked my owner.", next(self.results.glob("proactive-about-*")).read_text())
+
+    def test_a_repeat_waits_while_the_dm_is_not_confirmed_private_and_no_notice_goes_there(self):
+        with mock.patch.object(owner_ask, "_send", side_effect=agent_actions.ActionError("lost", transient=True)):
+            self.assertEqual(self.hold()[0], cli.REPLY_UNCONFIRMED)
+        self.private = False
+        self.assertEqual(self.hold()[0], cli.REPLY_UNCONFIRMED)
+        self.assertEqual((self.space.asks(), self.said()), ([], None))
+        self.private = True
+        self.bound_to("Pay Dot")
+        asked = iter([True])
+        with mock.patch.object(owner_ask, "_dm_is_private", lambda *a: next(asked, False)):
+            self.assertEqual(self.hold()[0], cli.REPLY_POSTED)
+        self.assertEqual(self.told(), [])
+
+    def test_the_private_check_is_the_bridges_own_for_this_installs_account(self):
+        seen = {}
+
+        def answer(room, owner):
+            seen.update(room=room, owner=owner, env=os.environ["AG2_DEVICE_ENV"], state=os.environ["AGENT_CONNECT_STATE_DIR"],
+                        agent=os.environ["AGENT_MXID"])
+            return True
+        fake = types.SimpleNamespace(_owner_dm_is_private=answer)
+        with mock.patch.dict(os.environ), mock.patch.dict(sys.modules, {"ag2_sparrow.remote_gateway_bridge": fake}), \
+                mock.patch("ag2_sparrow.remote_gateway_bridge", fake, create=True):
+            self.assertIs(REAL_PRIVATE(self.cfg, DM, OWNER), True)
+        self.assertEqual((seen["room"], seen["owner"], seen["state"], seen["agent"]), (DM, OWNER, str(self.state), AGENT))
+
     def bound_to(self, prompt, room=DM):
         """A card someone else sent under this item's operation id."""
         self.space.tool("room.action.execute", {"action": "room.question.ask", "operation_id": f"hold-{TID}", "room_id": room, "arguments": {
-            "prompt": prompt, "target_members": [OWNER], "expires_in_seconds": 1}})
+            "prompt": prompt, "options": owner_ask.OPTIONS, "target_members": [OWNER], "expires_in_seconds": 1}})
 
     def test_an_earlier_card_is_adopted_only_when_it_is_this_very_card(self):
         words = owner_ask.prompt_for(task_fields.task_fields(self.tasks / f"{TID}.txt", self.results), PROPOSAL)
@@ -323,11 +382,99 @@ class Answers(Base):
                 self.assertTrue(got[TID]["held"])
                 self.assertNotIn("owner_approved", got[ANSWER])
 
-    def test_a_card_that_no_longer_reads_as_sent_frees_nothing(self):
+    def test_a_card_that_changed_ends_the_hold_and_is_no_yes(self):
+        for n, change in enumerate(({"prompt": "Something else"}, {"options": [{"id": "approve", "label": "Decline"}]},
+                                    {"prompt": "Something else", "status": "expired", "accepted_answers": []})):
+            with self.subTest(change):
+                tid = f"task-178470000020{n}"
+                self.task(tid, ASKER, ROOM, "Do it", tier="team")
+                self.assertEqual(self.hold(tid=tid)[0], cli.REPLY_POSTED)
+                qid = task_hold.read_ask(self.results, tid)["question_id"]
+                self.space.answer("approve", qid=qid)
+                self.space.questions[qid].update(change)
+                owner_ask.sweep(self.cfg, self.results, self.tasks)
+                self.assertEqual(self.said(tid), f"{ASKER} {owner_ask.ENDED['changed']}\n")
+                self.assertIsNone(task_hold.read(self.results, tid))
+
+    def approved(self, tid=TID):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            return cli.main(["approved", str(self.results / f"{tid}.txt")]), out.getvalue() + err.getvalue()
+
+    def test_an_approval_is_read_again_before_the_act_and_used_once(self):
+        self.assertEqual(self.approved()[0], cli.REPLY_NOT_POSTED, "not answered yet")
         self.space.answer("approve")
-        self.space.questions["q_1"]["prompt"] = "Something else"
         self.answer_task()
-        self.assertTrue(self.items()[TID]["held"])
+        self.assertIn("owner_approved", self.items()[TID])
+        self.space.fail = [503]
+        self.assertEqual(self.approved()[0], cli.REPLY_UNCONFIRMED)
+        code, said = self.approved()
+        self.assertEqual(code, cli.REPLY_POSTED)
+        self.assertIn(PROPOSAL, said)
+        code, said = self.approved()
+        self.assertEqual((code, "is used; do nothing for it again" in said), (cli.REPLY_NOT_POSTED, True), said)
+        self.assertEqual(self.items(), {}, "out of the list while it is being done")
+        task_hold.write_ask(self.results, TID, {**self.record(), "used_at": time.time() - owner_ask.USED_QUIET_S - 1})
+        got = self.items()[TID]
+        self.assertIn("owner_approval_used", got)
+        self.assertNotIn("owner_approved", got)
+
+    def test_a_yes_taken_back_before_the_act_gives_no_go(self):
+        for status, said in (("expired", "expired"), ("pending", "cancelled")):
+            with self.subTest(status):
+                self.space.answer("approve")
+                self.answer_task()
+                self.items()
+                self.space.questions["q_1"].update(status=status, accepted_answers=[])
+                self.assertEqual(self.approved()[0], cli.REPLY_NOT_POSTED)
+                self.assertEqual(self.said(), f"{ASKER} {owner_ask.ENDED[said]}\n")
+                (self.results / f"{TID}.txt").unlink()
+                (self.results / ".hatch-reply-claims" / TID).unlink()
+                task_hold.write_ask(self.results, TID, {**self.record(), "state": "open"})
+
+    def test_two_workers_get_one_go(self):
+        self.space.answer("approve")
+        got = []
+        workers = [threading.Thread(target=lambda: got.append(owner_ask.use(self.cfg, self.results, self.tasks, TID)
+                                                              .get("spent", False))) for _ in range(4)]
+        for w in workers:
+            w.start()
+        for w in workers:
+            w.join()
+        self.assertEqual(sorted(got), [False, False, False, True])
+
+    def test_of_two_lapsed_cards_an_unreadable_first_one_is_skipped_then_ends_after_its_seven_days(self):
+        second = "task-1784700000400"
+        self.task(second, ASKER, ROOM, "Do it", tier="team")
+        self.hold(tid=second)
+        real = Space.tool
+        self.space.tool = lambda name, a: (False, {"code": "NOT_FOUND"}) if (
+            a.get("action") == "room.question.inspect" and a["arguments"]["question_id"] == "q_1") else real(self.space, name, a)
+        self.space.questions["q_2"]["status"] = "expired"
+        self.assertEqual(owner_ask.sweep(self.cfg, self.results, self.tasks), 1)
+        self.assertIsNone(self.said())
+        self.assertEqual(self.said(second), f"{ASKER} {owner_ask.ENDED['expired']}\n")
+        late = time.time() - owner_ask.EXPIRES_S - owner_ask.EXPIRES_GRACE_S - 1
+        task_hold.write_ask(self.results, TID, {**self.record(), "at": late})
+        self.assertEqual(owner_ask.sweep(self.cfg, self.results, self.tasks), 1)
+        self.assertEqual(self.said(), f"{ASKER} {owner_ask.ENDED['expired']}\n")
+
+    def test_a_card_that_cannot_be_read_does_not_hold_up_the_ones_behind_it(self):
+        for n in range(8):
+            self.task(f"task-178470000030{n}", ASKER, ROOM, "Do it", tier="team")
+            self.hold(tid=f"task-178470000030{n}")
+        real = Space.tool
+        self.space.tool = lambda name, a: (False, {"code": "NOT_FOUND"}) if (
+            a.get("action") == "room.question.inspect" and a["arguments"]["question_id"] != "q_9") else real(self.space, name, a)
+        self.space.questions["q_9"]["status"] = "expired"
+        self.assertEqual(owner_ask.sweep(self.cfg, self.results, self.tasks), 1)
+        self.assertIsNotNone(self.said("task-1784700000307"))
+        order = []
+        with mock.patch.object(owner_ask, "check", side_effect=lambda c, r, t, tid, i: order.append(tid) or {"state": "open"}):
+            ticks = iter([0.0, 0.0, 1.0, 99.0])
+            owner_ask.sweep(self.cfg, self.results, self.tasks, clock=lambda: next(ticks))
+        self.assertEqual(order[0], TID, "the longest unread goes first")
+        self.assertEqual(len(order), 2, "and the run keeps to its time")
 
     def test_a_no_tells_the_asker_and_closes_both(self):
         self.space.answer("decline")

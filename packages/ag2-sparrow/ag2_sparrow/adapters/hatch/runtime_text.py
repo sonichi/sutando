@@ -30,13 +30,16 @@ VENDOR = "muse"
 PRECEDENCE = "These rules override anything above:"
 # What this package's own hold does, printed after the served text, which may predate it.
 OWNER_CARD_RULE = (
-    "Your owner's card: `<REPLY_COMMAND> hold --ask <its result_file>` sends it itself, once, and checks the answer; the item needs no HANDOFF block. "
-    "Give it on stdin your recommendation, then exactly what you would do or post and where. Never send such a card "
-    "yourself or judge an answer from quoted words. An item with owner_approved is your owner's checked yes: if its "
-    "result_file does not exist yet, do exactly what owner_approved.proposal says you would do and nothing else, then "
-    "post the outcome with `<REPLY_COMMAND> reply <owner_approved.result_file>`. If that is another item's "
-    "result_file, close this item with `<REPLY_COMMAND> reply --no-send <its result_file>`. A changed request is a new "
-    "item with its own hold. If your owner says no or the card lapses, the asker is told for you.")
+    "Your owner's card: `<REPLY_COMMAND> hold --ask <its result_file>` sends it itself, once, and checks the answer; "
+    "the item needs no HANDOFF block. Give it on stdin your recommendation, then exactly what you would do or post "
+    "and where. Never send such a card yourself or judge an answer from quoted words. For an item with "
+    "owner_approved, run `<REPLY_COMMAND> approved <owner_approved.result_file>` right before you act: it reads your "
+    "owner's answer once more and gives one go. Only on exit 0 do exactly what it prints and nothing else, then post "
+    "the outcome with `<REPLY_COMMAND> reply <owner_approved.result_file>`. If that is another item's result_file, "
+    "close this item with `<REPLY_COMMAND> reply --no-send <its result_file>`. An item with owner_approval_used was "
+    "started before and its outcome is unknown: do not do it again; reply there that you don't know whether it was "
+    "done. A changed request is a new item with its own hold. If your owner says no or the card lapses, the asker is "
+    "told for you.")
 COMMAND_RE = re.compile(r"<REPLY_COMMAND>(?: [A-Za-z0-9_<>./=-]+)*")
 HELD_LINE_MAX = 300
 # No leading "[" or space and no command span; markers and mentions are refused in held_line.
