@@ -12,7 +12,9 @@ the gateway bridge. So the plugin drops `<key>.request.json` into
 `state/voice-room-checks/`, the verifier thread answers with
 `<key>.verdict.json` (one gateway read per room per TTL), and the proactive
 claim gate re-asks the same verifier before a voice result may post into a
-room. Anything the gateway cannot confirm reads as NOT verified.
+room. Anything the gateway cannot confirm reads as NOT verified. The core may
+have a connection to each of several servers: `serves` says which rooms this
+one answers for, and a question about any other room is left for theirs.
 """
 
 from __future__ import annotations
@@ -86,7 +88,8 @@ class RoomMembershipVerifier:
                  agent_mxid: Callable[[], str], owner_mxid: Callable[[], str],
                  log: Callable[[str], None] = print, ttl_s: float = VERDICT_TTL_S,
                  clock: Callable[[], float] = time.time,
-                 cache_max: int = CACHE_MAX_ENTRIES) -> None:
+                 cache_max: int = CACHE_MAX_ENTRIES,
+                 serves: Callable[[str], bool] = lambda room_id: True) -> None:
         self.check_dir = Path(check_dir)
         self._members = members
         self._agent_mxid = agent_mxid
@@ -95,6 +98,7 @@ class RoomMembershipVerifier:
         self._ttl_s = ttl_s
         self._clock = clock
         self._cache_max = max(1, cache_max)
+        self._serves = serves
         # Keyed on everything the verdict depends on: a re-enrolled agent or a
         # re-bound owner must never be answered from the previous identity's read.
         self._cache: Dict[Tuple[str, str, str], dict] = {}
@@ -175,6 +179,9 @@ class RoomMembershipVerifier:
                 # An unreadable request is dropped: nothing sound can answer it.
                 req.unlink(missing_ok=True)
                 continue
+            if not self._serves(room_id):
+                self._drop_if_stale(req)
+                continue
             out = self.verdict(room_id)
             try:
                 write_verdict(self.check_dir / (key + VERDICT_SUFFIX), out)
@@ -185,6 +192,14 @@ class RoomMembershipVerifier:
             answered += 1
             self._log(f"voice-room: {room_id} {'verified' if out['verified'] else 'REFUSED'} ({out['reason']})")
         return answered
+
+    def _drop_if_stale(self, req: Path) -> None:
+        """A question no connection serves goes after one TTL: its asker gave up seconds after asking."""
+        try:
+            if self._clock() - req.stat().st_mtime >= self._ttl_s:
+                req.unlink()
+        except FileNotFoundError:
+            pass  # the connection that serves it has answered
 
     @staticmethod
     def _request_room(req: Path) -> Optional[str]:

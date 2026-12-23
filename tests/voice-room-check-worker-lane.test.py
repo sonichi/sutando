@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A voice client's room question is answered for the core's agent, never a pool worker's.
+"""A voice client's room question is answered for the core's agent, by its bridge for the room's server.
 
 The real entry points on one scratch workspace, against one mock relay that knows each bearer's agent:
 the worker's declared bridge (`sparrow_agent_bridge.main`) and the core's (`remote-gateway-bridge.py`).
@@ -7,6 +7,7 @@ The room holds the core's agent and its owner, not the worker's agent.
 
 - The worker's bridge runs alone: the request stays on disk, unanswered.
 - The core's bridge joins it: the verdict says the core's agent and the owner are joined.
+- With the core connected to two servers, the bridge of the other server leaves the question alone.
 
 Run: python3 tests/voice-room-check-worker-lane.test.py
 """
@@ -42,6 +43,8 @@ W = "7c700e11" + "0" * 24
 CORE_AGENT, WORKER_AGENT = "@core:alpha-fixture.net", "@worker:alpha-fixture.net"
 OWNER, ROOM = "@owner:alpha-fixture.net", "!docked:alpha-fixture.net"
 CORE_SECRET, WORKER_SECRET = "core-secret", "worker-secret"
+BETA_AGENT, BETA_OWNER, BETA_ROOM = "@core:beta-fixture.net", "@owner:beta-fixture.net", "!docked:beta-fixture.net"
+BETA_SECRET = "beta-secret"
 
 # The declared bridge as sparrowd runs it, with the vault handed in.
 WORKER_CHILD = """
@@ -61,7 +64,8 @@ class Relay(BaseHTTPRequestHandler):
         pass
 
     def _agent(self):
-        return WORKER_AGENT if WORKER_SECRET in (self.headers.get("Authorization") or "") else CORE_AGENT
+        bearer = self.headers.get("Authorization") or ""
+        return next((a for s, a in ((WORKER_SECRET, WORKER_AGENT), (BETA_SECRET, BETA_AGENT)) if s in bearer), CORE_AGENT)
 
     def _json(self, obj):
         body = json.dumps(obj).encode()
@@ -75,7 +79,8 @@ class Relay(BaseHTTPRequestHandler):
         if self.path.startswith("/v1/whoami"):
             return self._json({"agent_mxid": self._agent()})
         if self.path.startswith("/v1/agents"):
-            return self._json({"agents": [{"id": a, "owner": OWNER} for a in (CORE_AGENT, WORKER_AGENT)]})
+            return self._json({"agents": [{"id": a, "owner": o} for a, o in (
+                (CORE_AGENT, OWNER), (WORKER_AGENT, OWNER), (BETA_AGENT, BETA_OWNER))]})
         if self.path.startswith("/v1/tasks"):
             Relay.polled.add(self._agent())
             time.sleep(0.5)
@@ -85,7 +90,11 @@ class Relay(BaseHTTPRequestHandler):
     def do_POST(self):
         raw = self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}"
         if self.path == "/v1/room" and json.loads(raw).get("op") == "members":
-            return self._json({"members": [{"user_id": CORE_AGENT}, {"user_id": OWNER}]})
+            beta = self._agent() == BETA_AGENT
+            if json.loads(raw).get("room_id") != (BETA_ROOM if beta else ROOM):
+                return self._json({"error": "members read failed (HTTP 403)"})
+            return self._json({"members": [{"user_id": u} for u in (
+                (BETA_AGENT, BETA_OWNER) if beta else (CORE_AGENT, OWNER))]})
         return self._json({"ok": True})
 
     do_PUT = do_POST
@@ -167,6 +176,32 @@ class WhoAnswersARoomQuestion(H.Base):
                                REMOTE_TASK_URL=self.url, REMOTE_TASK_TOKEN=CORE_SECRET)
         self.wait("the core's bridge answers", verdict.exists, core)
         got = json.loads(verdict.read_text())
+        self.assertEqual((got["verified"], got["reason"]), (True, "agent and owner joined"))
+
+    def run_connection(self, row, secret):
+        env = C.launch_env(row, {row["token_ref"]: f"{self.url}|{secret}"}, vault=self.vault)
+        return self.run_bridge(row["instance"], [str(ROOT / "src" / "remote-gateway-bridge.py")], **env)
+
+    def test_only_the_connection_to_the_rooms_server_answers(self):
+        self.add(H.TOKEN_A, fetch=H.agents(CORE_AGENT))
+        self.add(H.TOKEN_B, fetch=H.agents(BETA_AGENT))
+        alpha, beta = C.launch_plan({}, workspace=self.ws)
+        self.checks.mkdir(parents=True)
+
+        def ask(key, room):
+            (self.checks / f"{key}{REQUEST_SUFFIX}").write_text(json.dumps({"room_id": room}))
+            return self.checks / f"{key}{VERDICT_SUFFIX}"
+        theirs, mine = ask("a-beta", BETA_ROOM), ask("b-alpha", ROOM)
+
+        proc = self.run_connection(alpha, CORE_SECRET)
+        self.wait("alpha's connection answers for its own room", mine.exists, proc)  # after passing a-beta by
+        self.assertTrue(json.loads(mine.read_text())["verified"])
+        self.assertFalse(theirs.exists(), "alpha's connection answered for beta's room: "
+                         + (theirs.read_text() if theirs.exists() else ""))
+
+        proc = self.run_connection(beta, BETA_SECRET)
+        self.wait("beta's connection answers for its room", theirs.exists, proc)
+        got = json.loads(theirs.read_text())
         self.assertEqual((got["verified"], got["reason"]), (True, "agent and owner joined"))
 
 
