@@ -1099,8 +1099,10 @@ class OneDecision(Sessions):
     it was made against has changed meanwhile, nothing is filed."""
 
     def confirmed(self):
-        self.assertTrue(qr.record_statusline(self.ws, _reading("new", 0), now=T0 - 600, config_dir=self.elsewhere,
-                                             core_dir=self.folder), "the destination's own entry")
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": self.elsewhere}):
+            self.assertTrue(qr.record_statusline(self.ws, _reading("new", 0), now=T0 - 600,
+                                                 config_dir=self.elsewhere, core_dir=self.folder),
+                            "the destination's own entry")
         self.moved()
         self.assertTrue(self.line(CORE, "new", T0 + SETTLE + 5))
         return T0 + SETTLE + 5
@@ -1148,6 +1150,36 @@ class OneDecision(Sessions):
         with self.meanwhile(lambda: self.label(OLD)):
             self.assertFalse(self.line(CORE, "new", at + 10))
         self.assertEqual(self.rec(), before, "under neither account")
+
+    def test_an_account_that_is_another_only_while_the_key_is_chosen_files_nothing(self):
+        self.launch(CORE)
+        self.assertTrue(self.line(CORE, "old", T0 + 5))
+        before, real = self.rec(), qr._who
+
+        def another_meanwhile(*a, **kw):                             # the label alone: no switch is seen
+            self.label(NEW)
+            try:
+                return real(*a, **kw)
+            finally:
+                self.label(OLD)
+        with mock.patch.dict(os.environ, CORE):
+            first = clh.filing_decision(self.ws, None)
+        with mock.patch.object(qr, "_who", side_effect=another_meanwhile):
+            self.assertFalse(self.line(CORE, "old", T0 + 10), "the same decision twice, another key between")
+        with mock.patch.dict(os.environ, CORE):
+            self.assertEqual(clh.filing_decision(self.ws, None), first, "and the decision made again is the same")
+        self.assertEqual(self.rec(), before, "under neither account")
+        self.assertEqual(first[:2], ("file", self.old), "nothing changed, and still bound to its account")
+        self.assertTrue(self.line(CORE, "old", T0 + 15), "its own account's reading is filed as ever")
+
+    def test_a_stored_sign_in_is_bound_to_its_launch_account_not_its_folders_new_one(self):
+        self.launch(CORE)
+        (Path(self.folder) / clh.STORED_SIGNIN).touch()
+        self.label(NEW)
+        with mock.patch.dict(os.environ, CORE):
+            self.assertEqual(clh.filing_decision(self.ws, None)[:2], ("file", self.old))
+        self.assertTrue(self.line(CORE, "old", T0 + 5))
+        self.assertEqual(set(self.rec()["accounts"]), {self.old})
 
     def test_a_lineage_or_a_history_that_changes_between_the_decision_and_the_write_files_nothing(self):
         at = self.confirmed()
@@ -1514,8 +1546,9 @@ class Kept(Sessions):
     def test_another_login_never_changes_the_cores_numbers(self):
         self.launch(CORE)
         self.assertTrue(self.line(CORE, "old", T0 - 60))
-        self.assertTrue(qr.record_statusline(self.ws, _reading("new", 0), now=T0, config_dir=self.elsewhere,
-                                             core_dir=self.folder))
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": self.elsewhere}):
+            self.assertTrue(qr.record_statusline(self.ws, _reading("new", 0), now=T0, config_dir=self.elsewhere,
+                                                 core_dir=self.folder))
         rec = self.rec()
         self.assertEqual((rec["account"], rec["utilization_7d"]), (self.old, 0.99))
         self.assertEqual(rec["accounts"][self.new]["utilization_7d"], 0.2)

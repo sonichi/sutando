@@ -105,8 +105,9 @@ class Served(unittest.TestCase):
 
     def between(self):
         """Another session proved the second account and filed its numbers; this one has not."""
-        self.assertTrue(qr.record_statusline(self.ws, _reading("second", 0), now=self.clock,
-                                             config_dir=self.elsewhere, core_dir=self.folder))
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": self.elsewhere}):
+            self.assertTrue(qr.record_statusline(self.ws, _reading("second", 0), now=self.clock,
+                                                 config_dir=self.elsewhere, core_dir=self.folder))
         self.sign_in(self.folder, SECOND)
         self.assertFalse(self.line("first"))
 
