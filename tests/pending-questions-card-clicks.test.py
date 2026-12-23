@@ -264,10 +264,33 @@ class AnswerGoesToItsAsker(_Room):
             self.assertEqual(room_db.held_clicks(self.ws, self.m, now, caller="core"), [], "inside its lease")
             self.assertEqual(room_db.due_clicks(self.ws, self.m, now, caller="core"), [])
         self.assertEqual(room_db.held_clicks(self.ws, self.m, now, caller="core"),
-                         [{"ask_id": ask_id, "asker": self.W1, "overdue": True}])
+                         [{"ask_id": ask_id, "asker": self.W1, "overdue": True, "handed": True,
+                           "handed_at": self.m.get(card).subject["claim"]["handed_at"]}])
         self.assertEqual(room_db.clicks(self.ws, self.m, now, caller="core"), [])
         [c] = room_db.clicks(self.ws, self.m, now, caller=self.W1)
         self.assertEqual((c["ask_id"], c["reoffered"]), (ask_id, True))
+
+    def test_a_taken_but_unacked_answer_reads_differently_from_one_never_taken(self):
+        ask_id, card = self.ask_and_answer(self.W1, "Ship it?")
+        late = self.m.get(card).updated_at + cards.HANDED_LEASE_SEC
+        [never] = room_db.held_clicks(self.ws, self.m, late, caller="core")
+        self.assertEqual(reader.held_line(never),
+                         f"- [{ask_id}] answered, waiting for worker {self.W1}, which sent the card — not yours, "
+                         "do not act on it; that session runs `clicks` to take it (overdue: tell it)")
+        self.assertEqual(self.chosen(self.W1), [ask_id])
+        stamp_handed_at = 1766400000.0
+        cards.stamp_claim(self.m, card, {**self.m.get(card).subject["claim"], "handed_at": stamp_handed_at,
+                                         "lease": lease_mod.new(stamp_handed_at)})
+        now = stamp_handed_at
+        for _ in range(3):
+            now += cards.LEASE_MAX_STEP_SEC
+            room_db.due_clicks(self.ws, self.m, now, caller="core")
+        [taken] = room_db.held_clicks(self.ws, self.m, now, caller="core")
+        self.assertEqual(reader.held_line(taken),
+                         f"- [{ask_id}] answered, and worker {self.W1}, which sent the card, has taken the answer — "
+                         "not yours, do not act on it; only its `ack` is missing since 2025-12-22 10:40 UTC "
+                         "(overdue: tell it to acknowledge)")
+        self.assertNotIn("since", reader.held_line({**taken, "handed_at": None}))
 
     def test_a_card_with_no_recorded_asker_goes_to_the_core_once(self):
         click(self.m, self.card, "option-1")  # setUp's card carries no asker, as every older card
