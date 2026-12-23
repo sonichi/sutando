@@ -15,6 +15,10 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from _helpers.hermetic_env import hermetic_env, isolate_os_environ
+
+isolate_os_environ()
+
 REPO = Path(__file__).resolve().parent.parent
 SCRIPT = REPO / "src" / "saved_rule_check.py"
 sys.path.insert(0, str(REPO / "src"))
@@ -31,7 +35,8 @@ MARKER = "<!-- COMPACT-CORE-END -->"
 class SavedRuleCheck(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
-        root = Path(self._tmp.name).resolve()
+        root = self.root = Path(self._tmp.name).resolve()
+        (root / "home").mkdir()
         self.ws = root / "ws"
         self.home = root / "claude-home"
         self.other = root / "other-working-folder"
@@ -45,10 +50,11 @@ class SavedRuleCheck(unittest.TestCase):
         self._tmp.cleanup()
 
     def env(self, core=True, **extra):
-        env = {k: v for k, v in os.environ.items()
-               if k not in ("SUTANDO_MEMORY_DIR", "SUTANDO_PRIVATE_DIR", "SUTANDO_CORE_SESSION", "CLAUDE_HOME",
-                            "SUTANDO_CLAUDE_WORKING_DIR")}
-        env.update(SUTANDO_TEST_MODE="1", SUTANDO_WORKSPACE=str(self.ws), CLAUDE_CONFIG_DIR=str(self.home))
+        env = hermetic_env(home=self.root / "home", SUTANDO_TEST_MODE="1", SUTANDO_WORKSPACE=str(self.ws),
+                           CLAUDE_CONFIG_DIR=str(self.home))
+        for name in ("SUTANDO_MEMORY_DIR", "SUTANDO_PRIVATE_DIR", "SUTANDO_CORE_SESSION", "CLAUDE_HOME",
+                     "SUTANDO_CLAUDE_WORKING_DIR"):
+            env.pop(name, None)
         if core:
             env["SUTANDO_CORE_SESSION"] = "1"
         env.update(extra)
