@@ -269,7 +269,7 @@ class Parts(unittest.TestCase):
 
     def test_a_process_that_ignores_term_is_killed(self):
         code = "import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print(1, flush=True); time.sleep(60)"
-        proc = subprocess.Popen([sys.executable, "-c", code], start_new_session=True, stdout=subprocess.PIPE)
+        proc = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE)
         self.addCleanup(proc.stdout.close)
         proc.stdout.readline()
         cc._end(proc)
@@ -364,7 +364,8 @@ class RealCodex(Host):
         self.assertEqual(r.returncode, 0, r.stderr[-1500:])
 
     def outputs(self):
-        return {i["call_id"]: str(i["output"]) for i in self.log_requests[-1]["input"] if "output" in i.get("type", "")}
+        return {i["call_id"]: str(i.get("output", i.get("tools"))) for i in self.log_requests[-1]["input"]
+                if "output" in i.get("type", "")}
 
     def test_nothing_of_the_owners_is_reachable(self):
         beside = self.dir / "beside.txt"

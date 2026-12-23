@@ -244,15 +244,13 @@ def check_fence(codex, args, env, cwd, outside):
 
 
 def _end(proc):
-    for sig in (signal.SIGTERM, signal.SIGKILL):
+    """End codex if it still runs. TERM first: npm's launcher passes it to the program it started."""
+    if proc.poll() is None:
+        proc.terminate()
         try:
-            os.killpg(proc.pid, sig)
-        except (OSError, ProcessLookupError):
-            return
-        try:
-            proc.wait(2)
+            proc.wait(5)
         except subprocess.TimeoutExpired:
-            continue
+            proc.kill()
 
 
 def run(prompt, out=None, model=None, cwd=None):
@@ -280,8 +278,7 @@ def run(prompt, out=None, model=None, cwd=None):
             os.path.expanduser("~"), real, login, home, os.path.join(home, "config.toml"), os.path.abspath(__file__),
             os.path.dirname(out) if out else None])
         argv = [codex] + EXEC_COMMAND.split()[1:] + args + (["-o", out] if out else []) + (["-m", model] if model else [])
-        proc = subprocess.Popen(argv + ["--", prompt], env=env, cwd=work, stdin=subprocess.DEVNULL,
-                                start_new_session=True)
+        proc = subprocess.Popen(argv + ["--", prompt], env=env, cwd=work, stdin=subprocess.DEVNULL)
         try:
             code = proc.wait()
         finally:

@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # Sourced by the `codex` and `gh` stand-ins of tests that go through src/policy/confined_codex.py:
 # answers what the runner and the PR file copy ask before the turn, and leaves the rest to the stand-in.
 case "${0##*/} $1 ${2:-}" in
