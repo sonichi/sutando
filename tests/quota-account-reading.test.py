@@ -106,6 +106,11 @@ class Reading(base.Served):
         self.sign_in(self.folder, base.FIRST)
         self.assertNotIn("account_reading", qs.unknown(self.ws, now=self.clock + 1) or {})
 
+    def test_a_read_dated_ahead_of_now_is_not_shown(self):
+        self.between()
+        self.assertIsNotNone(self.reading(self.clock + 1))
+        self.assertIsNone(self.reading(self.clock - 30), "its own date is after now: not shown")
+
     def test_a_stale_read_is_not_shown(self):
         self.between()
         self.assertIsNotNone(self.reading(self.clock + 1))
@@ -311,6 +316,11 @@ class Bridge(unittest.TestCase):
             with mock.patch.object(rgb, "_QUOTA_READING_CHECK", lambda b: asked.append(b) or True):
                 rgb._without_stale_reading({"health": {"quota_state": sent}})
             self.assertEqual(asked, [("d", 3, 1.0)])
+
+    def test_checked_at_is_never_sent_ahead_of_the_senders_clock(self):
+        ahead = {**self.READING, "checked_at": int(time.time()) + 3600}
+        got = self.served({**base.STATE, "account_reading": ahead})
+        self.assertLessEqual(got["account_reading"]["checked_at"], int(time.time()))
 
     def test_the_name_is_one_constant(self):
         src = (HERE.parent / "packages" / "ag2-sparrow" / "ag2_sparrow" / "remote_gateway_bridge.py").read_text()

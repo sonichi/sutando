@@ -265,7 +265,7 @@ def _reading_with_basis(workspace: Path, now: Optional[float] = None) -> tuple:
         at = time.time() if now is None else now
         record = record_for_seat(raw, basis[0])
         checked = _epoch(record.get("last_checked")) if record else None
-        if checked is None or not at - ACCOUNT_READING_MAX_AGE_S <= checked <= at + 60:
+        if checked is None or not at - ACCOUNT_READING_MAX_AGE_S <= checked <= at:  # never dated ahead of now
             return None, None
         out = {"scope": ACCOUNT_SCOPE, "checked_at": checked}
         for name, short in WINDOWS:

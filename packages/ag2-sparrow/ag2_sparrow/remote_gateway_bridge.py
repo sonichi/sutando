@@ -5274,7 +5274,7 @@ def _quota_account_reading(got) -> "dict | None":
         return None
     if not set(got) <= {"scope", "checked_at", *_QUOTA_READING_WINDOWS}:
         return None  # the broker takes exact keys
-    out = {"scope": "account", "checked_at": int(got["checked_at"])}
+    out = {"scope": "account", "checked_at": min(int(got["checked_at"]), int(time.time()))}  # never ahead of now
     for name in _QUOTA_READING_WINDOWS:
         win = got.get(name)
         if win is None:
