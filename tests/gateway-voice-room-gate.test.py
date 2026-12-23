@@ -111,6 +111,14 @@ class LoaderVoiceRoomTests(_LoaderFixture):
                          (Path(self.ws) / "state" / self.mod.CHECK_DIR_NAME).resolve())
         self.assertIs(self.mod.PROACTIVE_CLAIM_GATE, self.mod._ag2space_proactive_claim_gate)
 
+    def test_only_the_cores_lane_starts_answering_room_questions(self):
+        for worker, starts in (("", 1), ("a" * 32, 0)):
+            with self.subTest(worker=worker or "none, the core's lane"), \
+                    mock.patch.object(self.mod, "_LANE_WORKER", worker), \
+                    mock.patch.object(self.mod.VOICE_ROOM_VERIFIER, "start") as start:
+                self.mod.start_voice_room_checks()
+                self.assertEqual(start.call_count, starts)
+
     def test_gateway_room_members_reads_the_members_op(self):
         self.assertEqual(self.mod._gateway_room_members(OK_ROOM), [AGENT, OWNER])
         self.assertIsNone(self.mod._gateway_room_members(FORGED_ROOM))
