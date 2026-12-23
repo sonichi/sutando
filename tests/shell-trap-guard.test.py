@@ -521,22 +521,26 @@ class Unreadable(unittest.TestCase):
             with self.subTest(cmd=cmd):
                 self.assertEqual(self.fired(cmd), set())
 
-    def test_double_parentheses_that_open_commands_are_refused(self):
-        for cmd in ("pkill -f x; F=/t/log; (( sleep 2; echo; sleep 9 ) | BROWSER=true gh auth refresh > $F 2>&1 &); sleep 1",
-                    "(( a | b ) &)"):
-            with self.subTest(cmd=cmd):
-                self.assertEqual(self.fired(cmd), {"subshell_parens"})
-        for cmd in ("(( i = 1 ))", "echo $(( 1 + 2 ))", "if (( x > 3 )); then :; fi", "( ( sleep 2; echo ) | cat )",
-                    "echo '(( a; b ))'", "x=$(( (1+2) * 3 ))"):
+    def test_double_parentheses_are_left_alone(self):
+        for cmd in ("for (( i=0; i<3; i++ )); do echo $i; done", "if (( a > 0 || b > 0 )); then echo yes; fi",
+                    "(( i = 1 ))", "echo $(( 1 + 2 ))", "( ( sleep 2; echo ) | cat )",
+                    "pkill -f x; (( sleep 2; echo; sleep 9 ) | gh auth refresh > $F 2>&1 &); sleep 1"):
             with self.subTest(cmd=cmd):
                 self.assertEqual(self.fired(cmd), set())
 
+    def test_the_older_rules_advice_is_a_form_the_new_rules_accept(self):
+        advice = stg.MSG["for_unquoted_var"] % ("files", "files", "files")
+        self.assertNotIn("${(", advice)
+        self.assertIn("while IFS= read -r", advice)
+        self.assertEqual(self.fired('while IFS= read -r x; do echo "$x"; done <<< "$files"'), set())
+        self.assertEqual(self.fired("for f in ${=files}; do echo $f; done"), set())
+
     def test_the_hook_refuses_with_one_line_and_never_allows(self):
-        for cmd in ("rm -rf $S/x", "echo ${(f)x}", "(( a; b ) &)"):
+        for cmd in ("rm -rf $S/x", "echo ${(f)x}"):
             code, out, err = stg.decide(json.dumps({"tool_name": "Bash", "tool_input": {"command": cmd}}))
             self.assertEqual((code, out), (2, ""))
             self.assertEqual(len(err.strip().splitlines()), 1)
-            self.assertIn("bash file.sh" if "${" in cmd or "((" in cmd else "literal", err)
+            self.assertIn("bash file.sh" if "${" in cmd else "literal", err)
         code, out, err = stg.decide(json.dumps({"tool_name": "Bash", "tool_input": {"command": "rm -rf /tmp/literal"}}))
         self.assertEqual((code, out, err), (0, "", ""), "silent means the normal check goes on; nothing is approved")
 
@@ -551,7 +555,7 @@ class Unreadable(unittest.TestCase):
             self.assertEqual(stg.decide(json.dumps({"tool_name": "Bash", "tool_input": {"command": "rm -rf $S"}}))[0], 0)
 
     def test_an_unreadable_or_odd_command_goes_on_to_the_normal_check(self):
-        for cmd in ("echo 'unterminated ${(f)x}", "", "   ", "rm", "rm -rf", "${(f)", "(("):
+        for cmd in ("echo 'unterminated ${(f)x}", "", "   ", "rm", "rm -rf", "${(f)"):
             with self.subTest(cmd=cmd):
                 code = stg.decide(json.dumps({"tool_name": "Bash", "tool_input": {"command": cmd}}))[0]
                 self.assertIn(code, (0, 2))

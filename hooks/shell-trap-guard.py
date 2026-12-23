@@ -9,7 +9,7 @@ Blocks (exit 2, the fix on stderr), each only where the host tool is the BSD one
   base64_file  GNU `base64 <file>`, with /usr/bin/base64 on macOS
   zsh_expansion     `${(f)x}`-style flagged zsh expansions, which Claude Code's own safety check cannot read
   rm_recursive_var  `rm -r` on an unquoted variable operand, same reason
-  subshell_parens   `((` opening commands, which reads as arithmetic (these three: SHELL_TRAP_GUARD_UNREADABLE=0 turns them off)
+                    (these two: SHELL_TRAP_GUARD_UNREADABLE=0 turns them off)
 Warns (exit 0, JSON ``additionalContext``; the call still runs):
   pgrep_self        `pgrep -f pat` with no self-exclusion in its own pipeline
                     (`[p]at`, `$$`, or `| grep -v`): it also matches the invoking shell
@@ -57,7 +57,7 @@ except Exception:
     _shell_scan = None  # decide() then allows everything
 
 BLOCK, WARN = "blocked", "warned"
-UNREADABLE_RULES = ("zsh_expansion", "rm_recursive_var", "subshell_parens")
+UNREADABLE_RULES = ("zsh_expansion", "rm_recursive_var")
 ALL_RULES = ("timeout", "sed_inplace", "base64_file", "pgrep_self", "for_unquoted_var") + UNREADABLE_RULES
 LOG_CMD_CHARS = 2000
 SHELL_PATH_TTL = 600
@@ -101,10 +101,8 @@ MSG = {
                      "a script file and run it with `bash file.sh`.",
     "rm_recursive_var": "`rm -r` on an unquoted variable path cannot be checked and stops at a permission prompt: write the "
                         "literal full path of what to remove, in its own command.",
-    "subshell_parens": "`((` followed by commands reads as arithmetic and stops at a permission prompt: write `( (` with a "
-                       "space, or put the commands in a script file and run it with `bash file.sh`.",
     "for_unquoted_var": "`for x in $%s` does not word-split in zsh, so the loop runs once over the whole "
-                        "output; use `for x in ${=%s}`, `${(f)%s}` for lines, or `while read -r x`.",
+                        "output; use `for x in ${=%s}`, or `while IFS= read -r x; do ...; done <<< \"$%s\"` for lines.",
 }
 
 
@@ -462,25 +460,6 @@ def check_rm_recursive_var(words, seg_words):
     return None
 
 
-def check_subshell_parens(body):
-    """`((` + space opening commands (`;`, `|` or `&` before the closing `))`), outside quotes and not `$((`."""
-    masked = []
-    quote = ""
-    for i, ch in enumerate(body):
-        if ch in ("'", '"') and quote in ("", ch) and (i == 0 or body[i - 1] != "\\"):
-            quote = "" if quote else ch
-            masked.append(" ")
-        else:
-            masked.append(" " if quote else ch)
-    text = "".join(masked)
-    for m in re.finditer(r"(?<![$(])\(\(\s", text):
-        end = text.find("))", m.end())
-        inner = text[m.end():end if end != -1 else len(text)]
-        if re.search(r"[;|&]", inner):
-            return MSG["subshell_parens"]
-    return None
-
-
 SEGMENT_RULES = (("timeout", check_timeout), ("sed_inplace", check_sed), ("base64_file", check_base64))
 RAW_SEGMENT_RULES = (("rm_recursive_var", check_rm_recursive_var),)
 
@@ -517,10 +496,6 @@ def analyze(cmd, rules=None, argv=()):
         msg = check_zsh_expansion(body)
         if msg:
             hits.append(("zsh_expansion", BLOCK, msg))
-    if "subshell_parens" in rules:
-        msg = check_subshell_parens(body)
-        if msg:
-            hits.append(("subshell_parens", BLOCK, msg))
     if "for_unquoted_var" in rules:
         msg = check_for_unquoted(pipes, body)
         if msg:
