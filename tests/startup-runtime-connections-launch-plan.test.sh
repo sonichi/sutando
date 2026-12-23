@@ -144,7 +144,7 @@ grep -q "^connections launch dev .* --env-only$" "$OUT/calls" && ok "the environ
 
 echo "== the old per-env-var launch loop is gone =="
 envloop="$(awk '/for _gw_var in /{f=1} f{print} f&&/^[[:space:]]*done[[:space:]]*$/{exit}' "$REPO_UNDER_TEST/src/startup-runtime.sh")"
-printf '%s' "$envloop" | grep -q 'remote-gateway-bridge.py' \
+grep -q 'remote-gateway-bridge.py' <<<"$envloop" \
   && bad "startup-runtime.sh still launches bridges from env vars itself" || ok "the env-var loop only names skipped instances"
 grep -q 'GATEWAY_INSTANCE="\$_gw_inst"' "$REPO_UNDER_TEST/src/startup-runtime.sh" \
   && bad "startup-runtime.sh still composes the bridge env" || ok "the bridge env shape lives in src/connections.py"

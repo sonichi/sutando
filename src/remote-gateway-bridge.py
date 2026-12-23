@@ -187,6 +187,28 @@ def _sutando_quota_status_reader():
 _SUTANDO_QUOTA_STATUS_READER = _sutando_quota_status_reader()
 
 
+def _sutando_quota_state_reader():
+    """A reader of why the lane has no quota block (quota_status.unknown), or None; off with the block."""
+    try:
+        import skill_config
+        if not skill_config.enabled("QUOTA_STATUS_PUBLISH", _QUOTA_TRACKER_MANIFEST):
+            return None
+        import core_recovery_state
+        import quota_status
+        if not _OWN_DIRS:
+            return lambda: quota_status.unknown(WS, runtime=core_recovery_state.recorded_runtime(WS))
+        import connections
+        worker = connections.lane_worker((os.environ.get("GATEWAY_INSTANCE") or "").strip(), WS)
+        if not worker:
+            return None
+        return lambda: quota_status.unknown(WS, worker=worker, own_folder=_sutando_worker_has_own_folder)
+    except Exception:  # noqa: BLE001 -- the block's own reader already logged a broken module
+        return None
+
+
+_SUTANDO_QUOTA_STATE_READER = _sutando_quota_state_reader()
+
+
 def _sutando_runtime_profile():
     """The core's runtime_profile.v1 block through its one owner (src/runtime_profile.py)."""
     import runtime_profile

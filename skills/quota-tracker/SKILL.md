@@ -130,7 +130,9 @@ Times are epoch seconds. `limit_state` is `allowed`, `overage` or `rejected`. `r
 
 - With `QUOTA_SCOPED_WEEKLY_PUBLISH` on (default `true`; read at the gateway's start), the block also carries `weekly_scoped`: each fresh model-scoped weekly lane, most used first, as `{"model": "<the report's display name>", "used_pct": 41.0, "resets_at": 1796547600}`. It is left out when there is none. A lane added, removed or moved by 1 point counts as a change. Example: `contracts/quota_status.v1/heartbeat-scoped.json`.
 
-`python3 src/quota_status.py show` prints the block as it would be sent now (`show --scoped` with the lanes).
+- When no block is sent because the core is between two accounts (its Claude folder signed in to another account and no reading has yet proved which one its requests are on), the beat carries `health.quota_state` instead, with capability `quota_state.v1`: `{"v": 1, "state": "unconfirmed", "reason": "account_changed"}`. Never beside a block, never with a number or an account. A worker on the core's Claude folder sends the core's. A broker that refuses it (400/422) gets the same beat at once without it, and beats without it for an hour. Example: `contracts/quota_state.v1/heartbeat-unconfirmed.json`.
+
+`python3 src/quota_status.py show` prints the block as it would be sent now (`show --scoped` with the lanes), or that object when it is why there is none.
 
 ## Quick Check
 

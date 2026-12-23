@@ -429,6 +429,49 @@ class Titles(unittest.TestCase):
             self.assertEqual(fk.scenarios(src), [("__proto__", 1, "unsure-key"), ("b", 2, "key")], key)
 
 
+class PythonChecks(unittest.TestCase):
+    """A script-style Python suite's checks, titled by the reporter the file itself defines."""
+
+    def titles(self, reporter, body):
+        return [(t, line) for t, line, kind in fk.scenarios(reporter + body) if kind == "check"]
+
+    def test_the_title_is_the_argument_the_reporter_prints_after_its_verdict(self):
+        for reporter, call in (
+                ("def check(name, cond, detail=''):\n    print(('  ok  ' if cond else '  FAIL ') + name)\n", "check('keeps it', x)"),
+                ("def check(cond, label):\n    print(f\"{'PASS' if cond else 'FAIL'}: {label}\")\n", "check(x, 'keeps it')"),
+                ("def check(cond, label):\n    print('ok ', label) if cond else print('FAIL', label)\n", "check(x, label='keeps it')"),
+                ("def ok(name, cond):\n    print(f\"  {'✓' if cond else '✗'} {name}\")\n", "ok('keeps it', x)")):
+            with self.subTest(reporter=reporter):
+                self.assertEqual(self.titles(reporter, call + "\n"), [("keeps it", reporter.count("\n"))])
+
+    REPORTER = "def check(name, cond):\n    print(('ok ' if cond else 'FAIL ') + name)\n"
+
+    def test_a_part_filled_in_at_run_time_is_shown_as_a_gap(self):
+        src = self.REPORTER + "check(f'stops within {n}s of it', x)\ncheck('part ' + 'one of ' + kind, x)\n"
+        self.assertEqual([t for t, _ in self.titles(src, "")], ["stops within …s of it", "part one of …"])
+        self.assertEqual(fk.written_name(src, "stops within 15s of it"), "stops within …s of it")
+
+    def test_a_pass_and_a_fail_reporter_make_one_check(self):
+        two = "def good(m):\n    print('ok', m)\ndef bad(m):\n    print('FAIL', m)\n"
+        self.assertEqual(self.titles(two, "good('keeps it') if x else bad('keeps it')\n"), [("keeps it", 4)])
+
+    def test_a_title_checked_in_two_places_is_listed_twice_so_nobody_is_named_for_it(self):
+        self.assertEqual(self.titles(self.REPORTER, "check('keeps it', x)\ncheck('keeps it', y)\n"),
+                         [("keeps it", 2), ("keeps it", 3)])
+
+    def test_nothing_is_guessed(self):
+        for what, src in {
+                "a reporter from another file": "from harness import check\ncheck('keeps it', x)\n",
+                "a function that prints no verdict": "def check(name, c):\n    print('running ' + name)\ncheck('keeps it', x)\n",
+                "a verdict after the name": "def check(name, c):\n    print(name + ' ok')\ncheck('keeps it', x)\n",
+                "a title held in a variable": self.REPORTER + "check(title, x)\n",
+                "two parameters printed as the title": "def check(a, b):\n    print('ok', a)\n    print('FAIL', b)\ncheck('keeps it', 'other one')\n",
+                "a file that does not parse": self.REPORTER + "check('keeps it', x\n",
+                "a JS file": "const check = (n) => console.log('ok ' + n);\ncheck('keeps it');\n"}.items():
+            with self.subTest(what=what):
+                self.assertEqual(self.titles(src, ""), [])
+
+
 class Cost(unittest.TestCase):
     """The lexer reads only a file with a defineSurface call, in time near-linear in its length."""
 
