@@ -42,7 +42,7 @@ from ag2_sparrow import task_io, team_result_guard as egress
 
 CONTRACT = os.environ.get("SUTANDO_TEST_WATCH_MODE_CONTRACT")
 CASES = json.loads(Path(CONTRACT or REPO / "tests" / "fixtures" / "watch-mode-contract.json").read_text())["cases"]
-CONTRACT_SHA256 = "a3e1c12dba2ab414d23f18b589113322a66f09adb55558061f470541a64c7eee"
+CONTRACT_SHA256 = "fb0d1f686a276008aaf4e00199a1da67408db428f962fa52227069bdc02081c8"
 OWNER_DM = "!ownerdm:hs.example"
 ANSWER = "Here is what I found."
 
@@ -104,6 +104,10 @@ class SharedFile(unittest.TestCase):
         """The platform's test pins the same digest. Change both files and both digests together."""
         raw = (REPO / "tests" / "fixtures" / "watch-mode-contract.json").read_bytes()
         self.assertEqual(hashlib.sha256(raw).hexdigest(), CONTRACT_SHA256)
+
+    def test_every_poll_says_the_word_the_platform_waits_for(self):
+        raw = (REPO / "tests" / "fixtures" / "watch-mode-contract.json").read_text()
+        self.assertIn(f"&capabilities={json.loads(raw)['observe_capability']}", rgb._POLL_PROOF)
 
 
 class Contract(_Gateway):

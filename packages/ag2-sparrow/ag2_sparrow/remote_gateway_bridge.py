@@ -12,7 +12,7 @@ exposes a tiny HTTP protocol; this client pulls *your* tasks down into the local
 Full spec: docs/remote-gateway-protocol.md
 
   Protocol (versioned, Bearer-auth):
-  GET  {REMOTE_TASK_URL}/v1/tasks?wait=<sec>&capabilities=voice-outcome-v1
+  GET  {REMOTE_TASK_URL}/v1/tasks?wait=<sec>&capabilities=voice-outcome-v1&capabilities=watch-observe-v1
        → 200 {"tasks": [ {<task fields...>}, ... ]}   (long-poll; [] on timeout)
   POST {REMOTE_TASK_URL}/v1/tasks/<task-id>/ack
        → body {"id": "<task-id>"}  → 200 on accepted
@@ -503,7 +503,10 @@ ACK_FIRST_MANIFEST_FILE = _STATE / f"remote-task-ack-first-manifest{_INST_SUFFIX
 # Declared in the heartbeat and carried on every poll and result; it stands for `dm_only`,
 # `consolidated_into` and acknowledging an `ack_first` task before publishing it.
 VOICE_OUTCOME_CONTRACT = "voice-outcome-v1"
-_POLL_PROOF = f"&capabilities={VOICE_OUTCOME_CONTRACT}"
+# The word that a message marked `watch_mode: observe` is read and never answered here. The
+# platform sends such messages only to a poll that names it.
+OBSERVE_CAPABILITY = "watch-observe-v1"
+_POLL_PROOF = f"&capabilities={VOICE_OUTCOME_CONTRACT}&capabilities={OBSERVE_CAPABILITY}"
 # The only source the broker serves with `ack_first`.
 _VOICE_ASK_SOURCE = "matrixrtc-voice"
 # The lane's `ask_sutando` correlation ids, under which a relay ask is served.
@@ -5040,7 +5043,7 @@ def _post_heartbeat(inflight: set[str], force: bool = False) -> bool:
             "inflight": len(inflight),
             "package_version": _PACKAGE_VERSION,
             "capabilities": ["task-ack", "heartbeat", "result-skip-markers",
-                             "core-status", "team-collaborator", VOICE_OUTCOME_CONTRACT],
+                             "core-status", "team-collaborator", VOICE_OUTCOME_CONTRACT, OBSERVE_CAPABILITY],
         }
         # Only include when present so a status-less node never clobbers the
         # broker's last-known core-status (the broker only records on presence).

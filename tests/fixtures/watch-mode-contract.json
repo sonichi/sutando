@@ -1,5 +1,6 @@
 {
   "about": "What the platform puts on a room message's task (`watch_mode`) and whether the engine may answer it in the room. The platform and the engine each test their own half against this same file.",
+  "observe_capability": "watch-observe-v1",
   "cases": [
     {
       "name": "another person addresses it, watching for the owner",
