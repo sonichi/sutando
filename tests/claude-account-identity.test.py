@@ -525,13 +525,13 @@ class LaunchAccount(_Launched):
         self.clh.record_launch_account(self.ws, self.a)
         self.assertEqual(self.record({}, T0 + 240, 58)["accounts"][self.b]["utilization_5h"], 0.58, "not a session")
         with mock.patch.object(self.clh, "session_account_change", side_effect=OSError):
-            rec = self.record(self.CORE_ENV, T0 + 300, 59)
-        self.assertEqual(rec["accounts"][self.b]["utilization_5h"], 0.59)
+            rec = self.record(self.CORE_ENV, T0 + 300, 59, wrote=False)
+        self.assertEqual(rec["accounts"][self.b]["utilization_5h"], 0.58, "unread: filed under no account")
         self.assertNotIn(self.a, rec["accounts"])
         with mock.patch.object(self.clh, "session_account_change", side_effect=OSError), \
                 mock.patch.object(self.clh, "running_account", side_effect=OSError):
-            rec = self.record(self.CORE_ENV, T0 + 360, 61)
-        self.assertEqual((rec["account"], rec["accounts"][self.b]["utilization_5h"]), (self.b, 0.61), "core unread")
+            rec = self.record(self.CORE_ENV, T0 + 360, 61, wrote=False)
+        self.assertEqual(rec["accounts"][self.b]["utilization_5h"], 0.58, "core unread: the folder is no default")
 
     def test_a_launch_replacing_the_record_mid_check_never_files_under_two_runs_pairing(self):
         self.clh.record_launch_account(self.ws, self.a)

@@ -312,6 +312,7 @@ class Policy(Base):
         self.save("A", "B", "C")
         clh.observe_session_switch(self.ws, None, T0 - 60)
         self.sign_in("B")                              # the owner's own switch, a minute ago
+        clh.observe_session_switch(self.ws, None, T0 - 45)   # on record before the core was launched again
         self.moved_to("B", T0 - 30)
         claim = clh.claim_account_continue(self.ws, T0 - 20, stopped_line=True)
         self.assertTrue(claim)
@@ -320,6 +321,31 @@ class Policy(Base):
         self.assertEqual((out["status"], out["why"], self.switches), (ls.BUSY, "continue-open", []))
         self.assertEqual(clh.confirm_account_continue(self.ws, True, T0 + 1), "resumed")
         self.assertEqual(self.run_limit(now=T0 + 2)["status"], ls.SWITCHED)
+
+    def test_a_limit_after_the_sign_in_changed_under_the_session_marks_no_account_and_moves_nothing(self):
+        self.save("A", "B", "C")
+        clh.observe_session_switch(self.ws, None, T0 - 3600)
+        self.sign_in("B")                              # the folder moves; the core is not launched again
+        clh.observe_session_switch(self.ws, None, T0 - 1800)
+        import json as _json
+        use = self.ws / "state" / clh.SIGNIN_USE_FILE  # two requests finished since: the limit reads as B's
+        use.write_text(_json.dumps({"launched_at": clh._launch_record(self.ws)["at"], "gen": 1, "to": key("B"),
+                                    "requests_ms": 9.0, "grown": 2}))
+        self.assertEqual(clh.limit_account(self.ws), key("B"))
+        out = self.run_limit(reset_at=T0 + 3600)       # a late failure of A cannot be told from one of B
+        self.assertEqual((out["status"], self.switches, self.moves), (ls.UNATTRIBUTED, [], []))
+        self.assertEqual(ls.limited(self.ws, T0), {}, "neither account is marked limited")
+        self.assertEqual(self.on(), key("B"), "and the folder stays where it is")
+        self.assertNotIn(out["status"], cqn.AUTO_HANDLED, "so the monitor's own limit card tells the owner")
+
+    def test_a_limit_first_recorded_after_a_relaunch_is_unattributed_too(self):
+        self.save("A", "B")
+        clh.observe_session_switch(self.ws, None, T0 - 60)
+        self.sign_in("B")
+        self.moved_to("B", T0 - 30)                    # launched again before anything read the change
+        clh.observe_session_switch(self.ws, None, T0 - 20)
+        self.assertEqual(self.run_limit()["status"], ls.UNATTRIBUTED, "what was read between is not known")
+        self.assertEqual((self.switches, ls.limited(self.ws, T0)), ([], {}))
 
     def test_the_order_is_most_recently_used_unless_the_owner_set_one(self):
         self.save("A", "B", "C", "D", at={"B": T0 - 300, "C": T0 - 100, "D": T0 - 200})

@@ -491,6 +491,18 @@ class ReactingToALimit(Sessions):
         self.assertEqual(clh.limit_account(self.ws, seat), self.new)
         self.untouched()
 
+    def test_after_a_change_no_limit_is_attributable_and_before_one_it_is(self):
+        self.launch(CORE)
+        self.assertTrue(self.line(CORE, "old", T0 - 60))
+        self.assertTrue(clh.limit_attributable(self.ws), "nothing changed under it")
+        self.label(NEW)
+        self.assertFalse(self.line(CORE, "new", T0))
+        self.assertFalse(clh.limit_attributable(self.ws), "unconfirmed")
+        self.assertTrue(self.line(CORE, "new", T0 + SETTLE + 5))
+        self.assertFalse(clh.limit_attributable(self.ws), "confirmed, and still: a failure names no request")
+        self.launch(CORE, at=T0 + SETTLE + 100, on=self.new)
+        self.assertTrue(clh.limit_attributable(self.ws), "a run launched after the change")
+
     def test_a_limit_shown_before_two_requests_finished_is_still_held_and_counted_against_the_account_left(self):
         self.moved()
         self.assertFalse(self.hits_its_limit(CORE, T0 + 5))
@@ -689,6 +701,97 @@ class WhatCannotBeReadIsWithheld(Sessions):
         (self.ws / "state" / clh.SWITCH_FILE).write_text("[]")
         self.assertEqual(clh.last_signin_change(self.ws, self.folder), {"unread": True})
         self.assertIsNone(clh.last_signin_change(self.ws, None))
+
+    def launch_file(self, env=CORE):
+        seat = env.get("SUTANDO_TMUX_SESSION")
+        return self.ws / "state" / clh._seat_file(clh.LAUNCH_ACCOUNT_FILE, seat)
+
+    def nothing_filed_or_served(self, env, at):
+        before = self.rec()
+        self.assertFalse(self.line(env, "old", at, started=T0 - 30), "a late reading of the account left")
+        self.assertFalse(self.line(env, "new", at + 1), "and one of the folder's account")
+        self.assertFalse(self.limit(env, at + 2), "and a limit")
+        self.assertEqual(self.rec(), before)
+        self.assertIsNone(self.served(at + 3), "no block")
+        self.assertIsNone(qs.unknown(self.ws), "and no reason it cannot vouch for")
+
+    def test_a_corrupt_launch_record_on_disk_is_not_no_launch(self):
+        at = self.confirmed()
+        good = self.launch_file().read_text()
+        for broken in ("{not json", "[]", ""):
+            self.launch_file().write_text(broken)
+            self.assertEqual(clh._launch_record(self.ws), {"unread": True})
+            self.nothing_filed_or_served(CORE, at + 20)
+            self.assertIsNone(clh.account_in_use(self.ws))
+            self.assertIsNone(clh.limit_account(self.ws))
+            self.assertFalse(clh.limit_attributable(self.ws))
+        self.launch_file().write_text(good)
+        self.assertTrue(self.line(CORE, "new", at + 60), "readable again: filed again")
+
+    def test_a_launch_record_that_cannot_be_opened_is_not_no_launch(self):
+        at = self.confirmed()
+        self.launch_file().unlink()
+        self.launch_file().mkdir()                                   # there, and not a file that can be read
+        self.assertEqual(clh._launch_record(self.ws), {"unread": True})
+        self.nothing_filed_or_served(CORE, at + 20)
+
+    def test_a_workers_corrupt_launch_record_withholds_its_readings_too(self):
+        self.moved(CORE, W1)
+        self.assertTrue(self.line(W1, "new", T0 + SETTLE + 5))
+        self.launch_file(W1).write_text("{not json")
+        before = self.rec()
+        self.assertFalse(self.line(W1, "old", T0 + SETTLE + 20, started=T0 - 30))
+        self.assertFalse(self.line(W1, "new", T0 + SETTLE + 21))
+        self.assertFalse(self.limit(W1, T0 + SETTLE + 22))
+        self.assertEqual(self.rec(), before)
+        self.assertFalse(clh.limit_attributable(self.ws, W1["SUTANDO_TMUX_SESSION"]))
+
+    def test_no_launch_record_at_all_is_judged_by_the_folders_recorded_changes(self):
+        """An install from before launch records: allowed as before, until its folder is on record as changed."""
+        self.assertTrue(self.line(CORE, "old", T0 - 60), "no launch, no change on record: filed as before")
+        self.assertTrue(self.limit(CORE, T0 - 50))
+        self.assertTrue(clh.limit_attributable(self.ws))
+        self.label(NEW)
+        clh.observe_session_switch(self.ws, None, T0)
+        self.assertFalse(self.line(CORE, "old", T0 + SETTLE + 60, started=T0 - 30), "then it is not 'no change'")
+        self.assertFalse(self.limit(CORE, T0 + SETTLE + 61))
+        self.assertFalse(clh.limit_attributable(self.ws))
+        self.assertEqual(list(self.rec()["accounts"]), [self.old])
+        self.assertTrue(self.line(CORE, "new", T0 + SETTLE + 70), "a reading tied to a request started since")
+
+    def test_a_folder_sign_in_that_cannot_be_read_after_a_switch_is_not_no_change(self):
+        at = self.confirmed()
+        signin = Path(self.folder) / ".claude.json"
+        for broken in ("{not json", json.dumps({"oauthAccount": None}), json.dumps([])):
+            signin.write_text(broken)
+            before = self.rec()
+            self.assertFalse(self.line(CORE, "old", at + 20, started=T0 - 30))
+            self.assertFalse(self.line(CORE, "new", at + 21))
+            self.assertFalse(self.limit(CORE, at + 22))
+            self.assertEqual(self.rec(), before)
+            self.assertIsNone(self.served(at + 23))
+            other = ASessionThatIsNeitherTheCoreNorAWorker.OTHER
+            self.assertFalse(self.line(other, "new", at + 24))
+            self.assertFalse(self.limit(other, at + 25))
+        self.label(NEW)
+        self.assertTrue(self.line(CORE, "new", at + 60))
+
+    def test_a_session_state_that_cannot_be_read_is_nothing_kept_and_must_be_earned_again(self):
+        at = self.confirmed()
+        use = self.ws / "state" / clh.SIGNIN_USE_FILE
+        use.write_text("{not json")
+        self.assertEqual(self.change()[2], clh.PENDING, "not confirmed: nothing is filed or served on its word")
+        self.assertIsNone(self.served(at + 1))
+        self.asks(CORE, at + 10)                                     # a request under way: nothing ties a reading
+        self.assertFalse(self.line(CORE, "new", at + 11, request=False))
+        self.assertTrue(self.line(CORE, "new", at + 20), "confirmed again by a request it can be tied to")
+
+    def test_a_quota_record_that_cannot_be_read_withholds(self):
+        at = self.confirmed()
+        record = self.ws / "state" / "quota-state.json"
+        record.write_text("[]")
+        self.assertFalse(self.line(CORE, "new", at + 40), "a contradiction that cannot be checked")
+        self.assertEqual(record.read_text(), "[]", "and the record is not replaced by a guess")
 
     def test_a_usage_report_is_not_filed_and_no_block_is_served_when_the_sessions_state_cannot_be_read(self):
         at = self.confirmed()

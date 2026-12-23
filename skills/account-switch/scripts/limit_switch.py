@@ -25,7 +25,9 @@ session monitor that sees the limit runs the account card's `auto-switch`, which
 
 `run` returns {"status": ...}: `switched` (the owner was told in one line; no card), `already` (the
 folder left that account; no card), `busy` (ask again shortly), and `off`, `unsupported`, `unread`,
-`recent`, `none`, `moved` (the sign-in in use changed under the switch: no other account is
+`recent`, `none`, `unattributed` (the session's folder changed its sign-in under it, so the limit
+cannot be counted against one account: nothing is marked limited and no account is moved away from),
+`moved` (the sign-in in use changed under the switch: no other account is
 tried), `unconfirmed` (a switch failed without confirming it changed nothing: no other
 account is tried), `all-limited` (the caller's own limit card follows, led by `note` when given).
 Account names appear only in the owner's line and in `note`, which leads the owner's card.
@@ -60,7 +62,7 @@ OFF_WORDS = ("0", "false", "no", "off")
 
 OFF, UNSUPPORTED, UNREAD, BUSY, ALREADY = "off", "unsupported", "unread", "busy", "already"
 RECENT, NONE, ALL_LIMITED, SWITCHED = "recent", "none", "all-limited", "switched"
-UNCONFIRMED, MOVED = "unconfirmed", "moved"
+UNCONFIRMED, MOVED, UNATTRIBUTED = "unconfirmed", "moved", "unattributed"
 SWITCH_BUSY = "busy"
 
 
@@ -226,6 +228,9 @@ def run(ws: Path, cdir: Optional[Path], *, seat: Optional[str] = None, reset_at:
             return {"status": BUSY, "why": "continue-open"}
         if on != current:
             return {"status": ALREADY, "from": on, "to": current}
+        if not clh.limit_attributable(ws, seat):
+            # Its folder's sign-in changed under it: which account this limit is, is not known.
+            return {"status": UNATTRIBUTED}
         led = _ledger(ws)
         led["limited"][current] = float(reset_at) if reset_at and float(reset_at) > now else now + UNKNOWN_RESET_S
         held = {k: v for k, v in led["limited"].items() if v > now}

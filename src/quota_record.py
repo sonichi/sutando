@@ -444,7 +444,7 @@ def _who(workspace, config_dir: Optional[str], core_dir: Optional[str], change: 
 def _core_between(workspace) -> bool:
     try:
         from core_limit_hold import between_accounts
-        return between_accounts(Path(workspace))
+        return between_accounts(Path(workspace)) is not False
     except Exception:  # noqa: BLE001 — unread: no write is taken for the core's
         return True
 

@@ -637,12 +637,29 @@ def record_launch_account(workspace: Path, account: Optional[str], now: Optional
 
 
 def _launch_record(workspace: Path, seat: Optional[str] = None) -> dict:
+    """The launch record: {} when none was ever written (an install from before them), and
+    {"unread": True} when one is there and cannot be read. The two are never the same answer."""
     try:
         data = json.loads(status_read_path(_seat_file(LAUNCH_ACCOUNT_FILE, seat),
                                            Path(workspace)).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except FileNotFoundError:
         return {}
-    return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {"unread": True}
+    return data if isinstance(data, dict) else {"unread": True}
+
+
+class Unread(ValueError):
+    """A record a session's account is judged by is there and cannot be read: nothing is concluded."""
+
+
+def _folder_account(folder) -> Optional[str]:
+    """The account `folder` is signed in to; None when it holds no sign-in file at all. Raises Unread
+    when that file is there and names no account (corrupt, unreadable, or signed out)."""
+    account = account_fingerprint(str(folder))
+    if account or not os.path.lexists(os.path.join(str(folder), ".claude.json")):
+        return account
+    raise Unread("folder sign-in")
 
 
 def _record_account(record: dict) -> Optional[str]:
@@ -1595,10 +1612,16 @@ def _changed_under(record: dict, launched: str, now_on: str, switch: Optional[di
 def _signin_use(workspace: Path, seat: Optional[str]) -> tuple:
     """(was on, now_on, HELD|PENDING|LIKELY|None) for the core (or worker `seat`): the account it was
     on before its folder's sign-in changed under it, the one the folder is signed in to, and how far
-    the session is from being confirmed there (None: it is, nothing changed, or unread)."""
+    the session is from being confirmed there (None: it is, or nothing changed). With no launch on
+    record the last two are None. Raises Unread when the launch record or the folder's sign-in is
+    there and cannot be read."""
     record = _launch_record(workspace, seat)
+    if record.get("unread"):
+        raise Unread("launch record")
     launched, folder = _record_account(record), _record_folder(record, seat)
-    now_on = account_fingerprint(folder) if launched and folder else None
+    if not launched or not folder:
+        return launched, None, None
+    now_on = _folder_account(folder)
     if not now_on:
         return launched, None, None
     if stored_signin(folder):
@@ -1628,12 +1651,16 @@ def _other_windows(left: dict, resets: dict) -> Optional[bool]:
 
 
 def _recorded_windows(workspace: Path, account: str, now: float) -> dict:
-    """{window: resets_at} the quota record keeps for `account`'s own entry, only those still open."""
+    """{window: resets_at} the quota record keeps for `account`'s own entry, only those still open;
+    {} when there is no record or no such entry. Raises (Unread, OSError, ValueError) when the record
+    is there and cannot be read: a contradiction that cannot be checked is not the absence of one."""
     try:
         data = json.loads(status_read_path("quota-state.json", Path(workspace)).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except FileNotFoundError:
         return {}
-    held = data.get("accounts") if isinstance(data, dict) else None
+    if not isinstance(data, dict):
+        raise Unread("quota record")
+    held = data.get("accounts")
     entry = held.get(account) if isinstance(held, dict) else None
     if not isinstance(entry, dict):
         return {}
@@ -1696,7 +1723,11 @@ def observe_session_use(workspace: Path, status, env=None, now: Optional[float] 
             return
         record = _launch_record(workspace, seat)
         launched, folder = _record_account(record), _record_folder(record, seat)
-        if not launched or not folder or stored_signin(folder):
+        if not launched or not folder:
+            # No launch to judge by: the change is still put on record, for the check made without one.
+            observe_switch(workspace, (os.environ if env is None else env).get("CLAUDE_CONFIG_DIR"), None, now)
+            return
+        if stored_signin(folder):
             return
         now = time.time() if now is None else now
         switch = observe_session_switch(workspace, seat, now)
@@ -1739,7 +1770,7 @@ def _confirmed_use(workspace: Path, seat: Optional[str]) -> tuple:
     account its folder changed to under it; ({}, None, None) for any other, and unread."""
     record = _launch_record(workspace, seat)
     launched, folder = _record_account(record), _record_folder(record, seat)
-    now_on = account_fingerprint(folder) if launched and folder else None
+    now_on = account_fingerprint(folder) if launched and folder and not record.get("unread") else None
     if not now_on or stored_signin(folder):
         return {}, None, None
     switch = last_signin_change(workspace, folder) or {}
@@ -1767,78 +1798,103 @@ def _untracked_since(workspace: Path, env) -> tuple:
     pool worker; the time is None when no change of that folder is on record, infinity when unread."""
     folder = (os.environ if env is None else env).get("CLAUDE_CONFIG_DIR")
     switch = last_signin_change(workspace, folder) or {}
-    now_on = account_fingerprint(str(folder)) if folder else None
+    now_on = _folder_account(folder) if folder else None
     if switch.get("unread") or (switch and switch.get("account") != now_on):
         return now_on, float("inf")
     return now_on, (float(switch.get("since") or 0) if int(switch.get("gen") or 0) >= 1 else None)
 
 
+def _judged(workspace: Path, known: bool, seat: Optional[str], env) -> tuple:
+    """(folder's account, when its sign-in last changed for this session, what the session kept) for the
+    checks below; the time is None when nothing changed. A session with a launch on record is judged
+    by it; one with no seat, or with a seat and no launch on record, by its folder's recorded changes.
+    Raises Unread when a launch record, or the sign-in of a folder, is there and cannot be read."""
+    record = _launch_record(workspace, seat) if known else {}
+    if record.get("unread"):
+        raise Unread("launch record")
+    launched, folder = _record_account(record), _record_folder(record, seat)
+    if not known or not launched or not folder:
+        return (*_untracked_since(workspace, env), {})
+    now_on = _folder_account(folder)
+    if not now_on or stored_signin(folder):
+        return now_on, None, {}
+    since = _changed_under(record, launched, now_on, last_signin_change(workspace, folder))
+    return now_on, since, _seen_use(workspace, seat, record)
+
+
+def _judged_by(workspace: Path, env) -> tuple:
+    known, seat = session_seat(env)
+    return _judged(workspace, known, seat, env)
+
+
+def limit_attributable(workspace: Path, seat: Optional[str] = None) -> bool:
+    """Whether a usage limit the core (or worker `seat`) shows can be counted against one account:
+    nothing changed its folder's sign-in under it, so every request it made was on the account it
+    still reads as. After a change it cannot: the session is held and its owner told, and no account
+    is marked limited or moved away from. What cannot be read is not attributable."""
+    try:
+        return _judged(workspace, True, seat, None)[1] is None
+    except (OSError, ValueError, TypeError):
+        return False
+
+
 def reading_withheld(workspace: Path, status, env=None, now: Optional[float] = None) -> bool:
     """Whether a reading must not be filed under its folder's account. After that folder's sign-in
-    changed (under a core or worker session; at any time on record, for any other session), a reading
-    is filed only when its transcript ties it to a request started after the settle period
-    (reading_bound) and its windows do not contradict the account (_contradicted). What cannot be
-    checked is withheld. False for a session nothing changed under."""
+    changed (_judged_by), a reading is filed only when its transcript ties it to a request started
+    after the settle period (reading_bound) and its windows do not contradict the account
+    (_contradicted). What cannot be read is withheld. False for a session nothing changed under."""
     try:
         now = time.time() if now is None else now
-        resets = resets_from_statusline(status)
-        known, seat = session_seat(env)
-        if known:
-            record = _launch_record(workspace, seat)
-            launched, folder = _record_account(record), _record_folder(record, seat)
-            if not launched or not folder or stored_signin(folder):
-                return False
-            now_on = account_fingerprint(folder)
-            since = _changed_under(record, launched, now_on, last_signin_change(workspace, folder)) if now_on else None
-            seen = _seen_use(workspace, seat, record)
-        else:
-            (now_on, since), seen = _untracked_since(workspace, env), {}
+        now_on, since, seen = _judged_by(workspace, env)
         if since is None:
             return False
         if not now_on or reading_bound(_transcript(status), since + MOVE_SETTLE_S) is not True:
             return True
-        return _contradicted(workspace, seen, now_on, resets, now)
+        return _contradicted(workspace, seen, now_on, resets_from_statusline(status), now)
     except (OSError, ValueError, TypeError):
         return True
 
 
 def limit_withheld(workspace: Path, env=None) -> bool:
     """Whether a usage limit a session reports must not be filed under its folder's account: that
-    folder's sign-in changed (under a core or worker session; at any time on record, for any other).
-    A failure names no request, so nothing ties it to one started after the change. Unread is withheld."""
+    folder's sign-in changed (_judged_by). A failure names no request, so nothing ties it to one
+    started after the change. What cannot be read is withheld."""
     try:
-        known, seat = session_seat(env)
-        if not known:
-            return _untracked_since(workspace, env)[1] is not None
-        record = _launch_record(workspace, seat)
-        launched, folder = _record_account(record), _record_folder(record, seat)
-        if not launched or not folder or stored_signin(folder):
-            return False
-        now_on = account_fingerprint(folder)
-        return not now_on or _changed_under(record, launched, now_on, last_signin_change(workspace, folder)) is not None
+        return _judged_by(workspace, env)[1] is not None
     except (OSError, ValueError, TypeError):
         return True
 
 
 def account_in_use(workspace: Path, seat: Optional[str] = None) -> Optional[str]:
     """The account the running core (or worker `seat`) makes its requests on: the one it was launched
-    with while its folder holds a stored sign-in file, else the one its folder is signed in to. Digests only."""
-    launched = running_account(workspace, seat)
-    was, now_on, how = _signin_use(workspace, seat)
-    return (was if how == HELD else now_on) or launched
+    with while its folder holds a stored sign-in file, else the one its folder is signed in to. None
+    when its launch record or its folder's sign-in cannot be read. Digests only."""
+    try:
+        was, now_on, how = _signin_use(workspace, seat)
+    except Unread:
+        return None
+    return (was if how == HELD else now_on) or was
 
 
 def limit_account(workspace: Path, seat: Optional[str] = None) -> Optional[str]:
     """The account a usage limit the core (or worker `seat`) shows now counts against: its folder's
-    once the session is confirmed or LIKELY there, or was launched on it; else the one it was on. Digests only."""
-    on, now_on, how = _signin_use(workspace, seat)
-    return now_on if now_on and (how in (None, LIKELY) or now_on == running_account(workspace, seat)) else on
+    once the session is confirmed or LIKELY there, or was launched on it; else the one it was on.
+    None when its launch record or its folder's sign-in cannot be read. Digests only."""
+    try:
+        on, now_on, how = _signin_use(workspace, seat)
+    except Unread:
+        return None
+    return now_on if now_on and (how in (None, LIKELY) or now_on == on or now_on == running_account(workspace, seat)) else on
 
 
-def between_accounts(workspace: Path, seat: Optional[str] = None) -> bool:
+def between_accounts(workspace: Path, seat: Optional[str] = None) -> Optional[bool]:
     """Whether the core (or worker `seat`) is PENDING or LIKELY: its folder's sign-in changed under it
-    and the session is not confirmed there yet, so no account's numbers are its own for certain."""
-    return _signin_use(workspace, seat)[2] in (PENDING, LIKELY)
+    and the session is not confirmed there yet, so no account's numbers are its own for certain.
+    None when that cannot be read: neither yes nor no."""
+    try:
+        return _signin_use(workspace, seat)[2] in (PENDING, LIKELY)
+    except Unread:
+        return None
 
 
 def windows_apart(one, other, now: float) -> bool:
