@@ -69,6 +69,8 @@ _ARCHIVE_PUBLISHED: Dict[str, tuple] = {}
 # writer (older than ARCHIVE_STATUS_STALE_S) from a steady state.
 ARCHIVE_STATUS_REFRESH_S = 300
 ARCHIVE_STATUS_STALE_S = 600
+# Windows cannot open a directory, so a save there ends at the replace.
+_DIR_FSYNC = os.name != "nt"
 # Ledger fields of a refused projection; a projection that lands clears them.
 REFUSAL_KEYS = ("refused_revision", "refusals", "retry_at", "refused_error", "failed_revision")
 
@@ -209,6 +211,8 @@ class HitlStore:
             if os.path.exists(tmp):
                 os.unlink(tmp)
         # The replace is visible before it is durable; the directory fsync makes it so, or says it could not.
+        if not _DIR_FSYNC:
+            return
         dfd = os.open(str(self.root), os.O_RDONLY)
         try:
             os.fsync(dfd)

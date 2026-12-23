@@ -327,6 +327,7 @@ class ManagerTests(unittest.TestCase):
             self.mgr.apply_action(reply_for(stale, expected_revision=9), patch=lambda r: r.subject.update(never="written"))
         self.assertNotIn("never", self.mgr.get(stale.id).subject, "a refused action runs no patch")
 
+    @unittest.skipIf(sys.platform == "win32", "a directory cannot be opened for fsync on Windows")
     def test_save_fsyncs_the_store_directory_after_the_replace_and_raises_when_it_fails(self):
         """The record is durable, or the caller hears that it may not be."""
         req = make_req()
@@ -344,6 +345,18 @@ class ManagerTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 self.mgr.store.save(req)
         self.assertIsNotNone(self.mgr.store.load(req.id), "the replace stood; only its durability is in doubt")
+
+    def test_save_ends_at_the_replace_where_a_directory_cannot_be_opened(self):
+        """Windows: the record is saved and readable, with the file synced and no directory handle asked for."""
+        from hitl import manager
+        import os as _os
+        req = make_req()
+        real_fsync, synced = _os.fsync, []
+        with mock.patch.object(manager, "_DIR_FSYNC", False), \
+                mock.patch.object(_os, "fsync", lambda fd: (synced.append(_is_dir_fd(fd)), real_fsync(fd))[1]):
+            self.mgr.store.save(req)
+        self.assertEqual(synced, [False], "one fsync, of the record file")
+        self.assertIsNotNone(self.mgr.store.load(req.id))
 
     def test_apply_action_stale_leaves_state_untouched(self):
         req = self.mgr.create(make_req())
