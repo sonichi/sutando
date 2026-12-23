@@ -654,13 +654,20 @@ jobs:
           # diff-coverage job combines the legs and measures this run.
           python3 -m coverage combine --quiet
           mv .coverage ".coverage.shard${SHARD:-1}"
+          # The suites that left a result here; the coverage gate checks the legs' lists add up to discovery.
+          _idx=0
+          while IFS= read -r f; do
+            _idx=$((_idx + 1)); [ ! -f "$RECDIR/$_idx.rc" ] || echo "$f"
+          done < "$RECDIR/files" > "suites-run.shard${SHARD:-1}.txt"
 
       # `.coverage` is a dotfile, which upload-artifact v4 skips by default.
       - name: Upload coverage data
         uses: actions/upload-artifact@v4
         with:
           name: coverage-data-${{ matrix.shard }}
-          path: .coverage.shard${{ matrix.shard }}
+          path: |
+            .coverage.shard${{ matrix.shard }}
+            suites-run.shard${{ matrix.shard }}.txt
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 3
@@ -695,6 +702,10 @@ jobs:
         with:
           pattern: coverage-data-*
           merge-multiple: true
+
+      # Discovery is the reference, so a suite a leg split loses, or runs twice, fails here.
+      - name: Every discovered Python suite ran exactly once
+        run: bash scripts/check-suites-ran-once.sh suites-run.shard*.txt
 
       - name: Run coverage gate
         env:

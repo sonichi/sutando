@@ -250,6 +250,8 @@ echo
 
 echo "coverage-gate: enforcing ${FAIL_UNDER}% on lines changed vs $BASE"
 gate_rc=0
+# Git quotes a non-ASCII name by default, and diff-cover before 12 then matches it to no measured file.
+GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.quotePath GIT_CONFIG_VALUE_0=false \
 diff-cover coverage.xml --compare-branch="$BASE" --fail-under="$FAIL_UNDER" \
     --markdown-report diff-cover.md || gate_rc=$?
 
