@@ -1650,9 +1650,11 @@ def observe_session_use(workspace: Path, status, env=None, now: Optional[float] 
                 new["left"] = resets
             elif _other_windows(left, resets):
                 new.update(on=new["to"], moved_at=now, left=left, own=resets)
-            if new["on"] != new["to"] and int(new.get("grown") or 0) >= 2 \
+            # Windows that are also the account left's prove nothing while its late answers can still arrive.
+            settled = _other_windows(left, resets) is not False or now - float(switch.get("since") or 0) > MOVE_SETTLE_S
+            if new["on"] != new["to"] and int(new.get("grown") or 0) >= 2 and "seven_day" in resets and settled \
                     and _other_windows(_recorded_windows(workspace, new["to"], now), resets) is False:
-                # LIKELY, and showing the windows the folder's account is recorded with: it is on it.
+                # LIKELY, and showing the week the folder's account is recorded with: it is on it.
                 kept = {k: v for k, v in left.items() if k not in resets}
                 new.update(on=new["to"], moved_at=now, left=kept, own=resets, proved=resets)
         if new != seen:
@@ -1662,7 +1664,8 @@ def observe_session_use(workspace: Path, status, env=None, now: Optional[float] 
 
 
 def _recorded_windows(workspace: Path, account: str, now: float) -> dict:
-    """{window: resets_at} the quota record keeps for `account`'s own entry, only those still open."""
+    """{window: resets_at} the quota record keeps for `account`'s own entry, only those still open;
+    {} without its 7-day one: two accounts' 5-hour windows can end together, so it alone names neither."""
     try:
         data = json.loads(status_read_path("quota-state.json", Path(workspace)).read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -1672,7 +1675,8 @@ def _recorded_windows(workspace: Path, account: str, now: float) -> dict:
     if not isinstance(entry, dict):
         return {}
     kept = {name: qa.parse_when(entry.get(f"resets_at_{short}")) for name, short in _RECORD_WINDOWS}
-    return _still_open(kept, now)
+    kept = _still_open(kept, now)
+    return kept if "seven_day" in kept else {}
 
 
 _RECORD_WINDOWS = (("five_hour", "5h"), ("seven_day", "7d"))

@@ -55,9 +55,9 @@ def _iso(epoch):
     return datetime.fromtimestamp(epoch, tz=timezone.utc).isoformat()
 
 
-def _reading(of, spent, five=True):
+def _reading(of, spent, five=True, seven=True):
     (r5, r7), (u5, u7) = RESETS[of], USED[of]
-    limits = {"seven_day": {"used_percentage": u7, "resets_at": r7}}
+    limits = {"seven_day": {"used_percentage": u7, "resets_at": r7}} if seven else {}
     if five:
         limits["five_hour"] = {"used_percentage": u5, "resets_at": r5}
     return {"model": {"id": "claude-opus-5-5", "display_name": "Opus"},
@@ -104,10 +104,10 @@ class Moves(unittest.TestCase):
         clh.record_launch_account(self.ws, self.team, now=T0 - 10, seat=seat,
                                   config_dir=self.folder if seat else None)
 
-    def line(self, of, env=CORE_ENV, five=True):
+    def line(self, of, env=CORE_ENV, five=True, seven=True):
         """One status line render of the session `env` describes, as the hook runs it: True when filed."""
         self.clock += 10
-        status = _reading(of, self.clock, five)
+        status = _reading(of, self.clock, five, seven)
         with mock.patch.dict(os.environ, env):
             clh.observe_session_use(self.ws, status, now=self.clock)
             return qr.record_statusline(self.ws, status, now=self.clock, config_dir=self.folder,
@@ -221,12 +221,12 @@ class Adoption(Moves):
                                              core_dir=self.folder), "the other account's own earlier reading")
         self.launch()
         self.sign_in(self.folder, OWN)                       # every line since already shows the new account
-        self.assertFalse(self.line("own"))
-        self.assertFalse(self.line("own"))
+        self.assertEqual([self.line("own") for _ in range(4)], [False] * 4)
         with mock.patch.dict(os.environ, CORE_ENV):
-            self.assertEqual(clh.session_account_change(self.ws), (self.team, self.own, clh.PENDING))
+            self.assertEqual(clh.session_account_change(self.ws), (self.team, self.own, clh.LIKELY))
         self.assertIsNone(self.served())
-        self.assertTrue(self.line("own"), "two requests finished, on windows the record knows as that account's")
+        self.clock += int(clh.MOVE_SETTLE_S)                 # no answer of the account left is due any more
+        self.assertTrue(self.line("own"), "requests finished, on the week the record knows as that account's")
         with mock.patch.dict(os.environ, CORE_ENV):
             self.assertIsNone(clh.session_account_change(self.ws))
         self.assertEqual(clh.account_in_use(self.ws), self.own)
@@ -240,7 +240,9 @@ class Adoption(Moves):
                                              core_dir=self.folder))
         self.launch()
         self.sign_in(self.folder, OWN)
-        self.assertEqual([self.line("own") for _ in range(3)], [False, False, True])
+        self.assertEqual([self.line("own") for _ in range(3)], [False] * 3, "the account left's may still arrive")
+        self.clock += int(clh.MOVE_SETTLE_S)
+        self.assertTrue(self.line("own"))
         self.assertEqual(clh.account_in_use(self.ws), self.own)
 
     def test_a_late_reading_after_a_move_proved_by_a_match_is_not_filed_under_the_new_account(self):
@@ -272,10 +274,49 @@ class Adoption(Moves):
             del only_five["rate_limits"]["seven_day"]
             clh.observe_session_use(self.ws, only_five, now=self.clock)
         self.sign_in(self.folder, OWN)
-        self.assertEqual([self.line("own", five=False) for _ in range(3)], [False, False, True])
+        self.assertEqual([self.line("own", five=False) for _ in range(3)], [False, False, True],
+                         "no window shared with the account left: nothing to wait for")
         use = json.loads((self.ws / "state" / clh.SIGNIN_USE_FILE).read_text())
         self.assertEqual(use["left"], {"five_hour": RESETS["team"][0]})
         self.assertFalse(self.line("team"))
+
+    def test_a_five_hour_window_alone_never_proves_a_move(self):
+        """Both accounts' 5-hour windows end together; the session stays on the first account."""
+        together = {"own": (RESETS["team"][0], RESETS["own"][1])}
+        with mock.patch.dict(RESETS, together):
+            self.assertTrue(qr.record_statusline(self.ws, _reading("own", 0), now=T0, config_dir=self.elsewhere,
+                                                 core_dir=self.folder))
+            self.launch()
+            self.sign_in(self.folder, OWN)
+            self.assertEqual([self.line("team", seven=False) for _ in range(5)], [False] * 5)
+        self.assertEqual(clh.account_in_use(self.ws), self.team)
+        with mock.patch.dict(os.environ, CORE_ENV):
+            self.assertEqual(clh.session_account_change(self.ws), (self.team, self.own, clh.LIKELY))
+        self.assertEqual(self.rec()["accounts"][self.own]["utilization_5h"], 0.05, "the new account keeps its own")
+
+    def test_a_week_both_accounts_share_proves_nothing_while_a_late_answer_can_arrive(self):
+        """Both accounts' weeks end together and no 5-hour window is read; the session stays on the first."""
+        together = {"own": (RESETS["own"][0], RESETS["team"][1])}
+        with mock.patch.dict(RESETS, together):
+            self.assertTrue(qr.record_statusline(self.ws, _reading("own", 0), now=T0, config_dir=self.elsewhere,
+                                                 core_dir=self.folder))
+            self.launch()
+            self.assertTrue(self.line("team", five=False))
+            self.sign_in(self.folder, OWN)
+            self.assertEqual([self.line("team", five=False) for _ in range(5)], [False] * 5)
+        self.assertEqual(clh.account_in_use(self.ws), self.team)
+        with mock.patch.dict(os.environ, CORE_ENV):
+            self.assertEqual(clh.session_account_change(self.ws), (self.team, self.own, clh.LIKELY))
+        self.assertEqual(self.rec()["accounts"][self.own]["utilization_7d"], 0.2, "the new account keeps its own")
+        self.assertEqual((self.rec()["account"], self.rec()["utilization_7d"]), (self.team, 0.99))
+
+    def test_a_record_that_keeps_no_week_for_the_new_account_proves_nothing(self):
+        self.assertTrue(qr.record_statusline(self.ws, _reading("own", 0, seven=False), now=T0,
+                                             config_dir=self.elsewhere, core_dir=self.folder))
+        self.launch()
+        self.sign_in(self.folder, OWN)
+        self.assertEqual([self.line("own") for _ in range(4)], [False] * 4)
+        self.assertEqual(clh.account_in_use(self.ws), self.team)
 
     def test_finished_requests_on_the_old_windows_stay_likely(self):
         self.assertTrue(qr.record_statusline(self.ws, _reading("own", 0), now=T0, config_dir=self.elsewhere,
