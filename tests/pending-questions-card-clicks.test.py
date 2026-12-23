@@ -21,6 +21,7 @@ import contextlib
 import importlib.util
 import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -39,6 +40,7 @@ import pending_questions_clicks as cards
 import pending_questions_lease as lease_mod
 import pending_questions_reader as reader
 import pending_questions_room_db as room_db
+import pending_questions_store as pq_store
 from hitl.manager import HitlManager, HitlStore
 from hitl.schema import (Action, ActionReply, HumanRequirement, STATUS_CANCELLED, STATUS_IN_PROGRESS,
                          STATUS_RESOLVED)
@@ -188,6 +190,15 @@ class AnswerGoesToItsAsker(_Room):
         connections.record_path(self.ws).write_text(
             json.dumps({"schema_version": connections.SCHEMA_VERSION, "connections": []}))
         self.roster({self.W1: "live", self.W2: "live"})
+        real = pq_store.ScriptDbClient._call
+
+        def call(client, req):  # the room child reads the default workspace, which holds no worker record
+            with mock.patch.dict("os.environ"):
+                os.environ.pop("SUTANDO_WORKER_ID", None)
+                return real(client, req)
+        patch = mock.patch.object(pq_store.ScriptDbClient, "_call", call)
+        patch.start()
+        self.addCleanup(patch.stop)
 
     def roster(self, workers):
         (self.ws / "state" / "roster.json").write_text(
