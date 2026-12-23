@@ -263,7 +263,8 @@ class Drain(unittest.TestCase):
         self.assertIn("moving or copying the file back does not", line)
         root = f"--root {shlex.quote(str(mod._proactive_outbox_root()))}"
         argv = re.sub(r'--root (?:"[^"]*"\S*|\S+)', lambda _m: root, line.split("does not): python3 ")[1])
-        done = subprocess.run([sys.executable, *shlex.split(argv)], cwd=REPO, env=dict(os.environ), capture_output=True, text=True)
+        done = subprocess.run([sys.executable, *shlex.split(argv)], cwd=REPO, capture_output=True, text=True,
+                              env=hermetic_env(SUTANDO_TEST_MODE="1", SUTANDO_WORKSPACE=str(self.ws), HOME=str(self.ws)))
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         self.assertTrue(f.exists(), "the command puts the file back")
         mod._post_proactive()
