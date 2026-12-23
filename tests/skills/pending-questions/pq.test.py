@@ -321,6 +321,20 @@ class TestSharedRoom(rdb._Ws):
         shutil.rmtree(canonical.parent)
         self.assertEqual(adapter.skill_scripts(self.ws), self.ws / "skills" / "room-collab" / "scripts")
 
+    def test_a_canonical_skill_with_only_the_current_module_names_is_found(self):
+        rdb._install_fake_capability(self.ws)
+        shutil.rmtree(self.ws / "skills" / "room-collab")
+        canonical = self.ws / "skills" / "room-commons" / "scripts"
+        canonical.mkdir(parents=True)
+        (canonical / "room_commons.py").write_text("")
+        (canonical / "room_commons_client.py").write_text("")
+        self.assertEqual(adapter.skill_scripts(self.ws), canonical)
+
+    def test_the_serve_command_names_the_workspace_for_the_clients_venv(self):
+        store, _ = self.store_room({})
+        argv = store.client.argv
+        self.assertEqual(argv[argv.index("--workspace") + 1], str(self.ws.resolve()))
+
     def test_the_manifest_declares_the_key_empty(self):
         cfg = json.loads((SKILL / "manifest.json").read_text())
         self.assertEqual(cfg["config"], {"PENDING_QUESTIONS_ROOM": "", "PENDING_QUESTIONS_COLLAB_URL": ""})
