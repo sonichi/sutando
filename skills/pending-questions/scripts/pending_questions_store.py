@@ -250,6 +250,10 @@ class ScriptDbClient:
                 self._wanted = False
                 self._end_session()
 
+    def writes_open(self) -> bool:
+        """False once two thirds of the operation's time is used: what was written still has to be confirmed."""
+        return self._deadline is None or self._deadline - time.monotonic() > self.timeout / 3
+
     def end_session(self):
         """Close the connection the writes went over; the next request opens a new one."""
         self._end_session()
@@ -482,6 +486,9 @@ class RoomDbStore:
         self._keys[ask_id] = rid
         return True
 
+    def writes_open(self) -> bool:
+        return getattr(self.client, "writes_open", lambda: True)()
+
     def fresh_rows(self) -> list:
         """Every row, read over a new connection: the connection that wrote holds its own copy of
         what it wrote, which proves nothing about the server."""
@@ -621,6 +628,9 @@ class Outbox(HeldRecords):
         flushed, errors, filed = [], [], []
         for e in self.entries():
             q = e["question"]
+            if not store.writes_open():
+                errors.append(f"stopped filing to leave time to confirm; {q.ask_id} and later wait for the next run")
+                break
             try:
                 store.insert(q, e["sent"] or f"**Sent:** record not kept; held in the outbox since {e['saved_at']}")
                 filed.append(e)
@@ -659,6 +669,9 @@ class Outbox(HeldRecords):
         closed, errors, written = [], [], []
         held = {e["ask_id"] for e in self.entries()}
         for ask_id, rec in self.closes().items():
+            if not store.writes_open():
+                errors.append(f"stopped closing to leave time to confirm; {ask_id} and later wait for the next run")
+                break
             try:
                 try:
                     store.close(ask_id, rec["status"])

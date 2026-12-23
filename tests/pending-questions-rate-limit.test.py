@@ -372,6 +372,56 @@ class FakeRoom(unittest.TestCase):
         cells = json.loads(self.state.read_text())["database"].get("cells", {})
         return sorted(cells[k.rsplit("|", 1)[0] + "|ask_id"]["v"] for k, v in cells.items() if k.endswith("|closed") and v)
 
+    def run_with_a_simulated_second_per_write(self, steps, per_write=1.0):
+        """`steps` runs of one operation each; a guarded write or a filed row costs `per_write` seconds."""
+        clock = [1000.0]
+        real_call = store_mod.ScriptDbClient._call
+
+        def call(client, req):
+            if req["op"] in ("guarded", "add_row"):
+                clock[0] += per_write
+            return real_call(client, req)
+        out = []
+        with unittest.mock.patch.object(store_mod.time, "monotonic", lambda: clock[0]), \
+                unittest.mock.patch.object(store_mod.ScriptDbClient, "_call", call):
+            for step in steps:
+                with self.store.operation():
+                    out.append(step())
+        return out
+
+    def test_a_hundred_closes_at_a_second_each_all_finish_over_a_few_runs(self):
+        ids, held = self.seed(100)
+        runs = []
+        for _ in range(4):
+            (closed, errors), = self.run_with_a_simulated_second_per_write(
+                [lambda: store_mod.Outbox(self.ws).replay_closes(self.store)])
+            runs.append((len(closed), len(held.closes())))
+            if not held.closes():
+                break
+        self.assertTrue(all(c > 0 for c, _ in runs), runs)
+        self.assertLessEqual(len(runs), 3, runs)
+        self.assertEqual(held.closes(), {})
+        self.assertEqual(self.server_closed(), sorted(ids))
+
+    def test_a_run_never_spends_more_than_two_thirds_of_its_time_writing(self):
+        ids, held = self.seed(100)
+        (closed, errors), = self.run_with_a_simulated_second_per_write(
+            [lambda: store_mod.Outbox(self.ws).replay_closes(self.store)])
+        self.assertTrue(30 <= len(closed) <= 61, len(closed))
+        self.assertEqual(len(closed) + len(held.closes()), 100)
+        self.assertTrue(any("wait for the next run" in e for e in errors))
+
+    def test_new_questions_at_a_second_each_all_get_filed_over_a_few_runs(self):
+        held = store_mod.Outbox(self.ws)
+        for n in range(100):
+            held.save(store_mod.Question.from_dict(self.question(n)), "sent")
+        runs = 0
+        while held.entries() and runs < 4:
+            runs += 1
+            (flushed, errors), = self.run_with_a_simulated_second_per_write([lambda: held.flush(self.store)])
+            self.assertTrue(flushed, "every run makes progress")
+        self.assertEqual((held.entries(), runs <= 3), ([], True))
+
     def test_a_server_that_ignores_the_writes_gets_no_record_deleted(self):
         ids, held = self.seed()
         unittest.mock.patch.dict("os.environ", {"FAKE_ACCEPT_PUTS": "0"}).start()
