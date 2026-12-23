@@ -831,19 +831,39 @@ def _hitl_owner() -> str:
 _HITL_OWNER_UNKNOWN = "hitl: card click ignored, owner unknown"
 
 
-def _owner_dm_is_private(room: str, owner: str) -> "bool | None":
-    """Whether only the agent and its owner are in `room`; None when the gateway cannot say."""
-    agent = _reenroll_identity()
-    if not (room and owner and agent):
-        return None
+_ROSTER_PARTIAL_KEYS = ("next", "next_batch", "next_token", "has_more", "truncated", "partial")
+
+
+def _room_roster(room: str, timeout: float = 10) -> "frozenset | None":
+    """Every member of `room`, from one complete and well-formed read; None for a failed read, an
+    answer that says it is partial, or any row that is not exactly one distinct user id."""
     try:
-        answer = _req("POST", "/v1/room", {"op": "members", "room_id": room}, timeout=10)
-    except Exception:  # noqa: BLE001 - unreadable is undecided, never private
+        answer = _req("POST", "/v1/room", {"op": "members", "room_id": room}, timeout=timeout)
+    except Exception:  # noqa: BLE001 - unreadable is undecided, never a roster
         return None
     if not isinstance(answer, dict) or answer.get("error") or not isinstance(answer.get("members"), list):
         return None
-    members = {r.get("user_id") for r in answer["members"] if isinstance(r, dict)}
-    return bool(members) and members <= {agent, owner}
+    rows = answer["members"]
+    if any(answer.get(k) for k in _ROSTER_PARTIAL_KEYS) or answer.get("total", len(rows)) != len(rows):
+        return None
+    ids = [r.get("user_id") if isinstance(r, dict) else None for r in rows]
+    if any(not isinstance(u, str) or not u for u in ids) or len(set(ids)) != len(ids):
+        return None
+    return frozenset(ids)
+
+
+def _owner_dm_is_private(room: str, owner: str, timeout: float = 10) -> "bool | None":
+    """True only when a complete read of `room` lists exactly the agent and its owner; False when
+    it lists anyone else; None when it cannot say: unread, malformed, partial or a member missing."""
+    agent = _reenroll_identity()
+    if not (room and owner and agent) or agent == owner:
+        return None
+    roster = _room_roster(room, timeout)
+    if roster is None:
+        return None
+    if roster - {agent, owner}:
+        return False
+    return True if roster == {agent, owner} else None
 
 
 _REFUSED_REVIEW_ROOMS_KEPT = 8
@@ -9669,6 +9689,44 @@ def _task_thread_root(headers: dict, room: str) -> "str | None":
         return root if _EVENT_ID_RE.fullmatch(root) else None
     source = headers.get("source_message_id") or ""
     return source if _EVENT_ID_RE.fullmatch(source) else None
+
+
+#: The send-time membership read runs under the send lock, so it is bounded tighter than a refresh's.
+OWNER_DM_SEND_CHECK_TIMEOUT_S = 5.0
+
+
+def _owner_read_now(timeout: float) -> str:
+    """This connection's owner, read from the registry for this call; "" when it cannot be read.
+    A configured owner is never an answer here: only the registry knows a relink."""
+    try:
+        return _registry_owner(timeout)[0]
+    except Exception:  # noqa: BLE001 - an owner that cannot be read is unknown
+        return ""
+
+
+def _owner_dm_send_hold(room, bound=None) -> "str | None":
+    """Why an owner-private send must wait, or None: the one guard every such send passes right
+    before it leaves. The owner and the room's members are read again for this send, and it goes
+    only when they are exactly the agent and its owner. With `bound` (what its item stored when
+    queued) the agent and owner must also still be those; a changed owner holds, never re-routes.
+    An unbound room that is not the DM reading is not this check's."""
+    if not isinstance(bound, dict) and (not room or room != _ROUTING["owner_dm"]):
+        return None
+    agent, owner = _reenroll_identity(), _owner_read_now(OWNER_DM_SEND_CHECK_TIMEOUT_S)
+    if isinstance(bound, dict):
+        if not agent or bound.get("agent") != agent:
+            return f"a message queued for another connection's agent is not this connection's to send to {room}; held"
+        if not owner or bound.get("owner") != owner:
+            return f"the owner this message was queued for is not this connection's owner now; held, not posted to {room}"
+    private = _owner_dm_is_private(room, owner, timeout=OWNER_DM_SEND_CHECK_TIMEOUT_S)
+    if private is True:
+        return None
+    if private is False:
+        # The refresh is due now, not run here under the send lock: it clears the reading, and
+        # the next pass then holds the message unclaimed until a private owner DM is read again.
+        _ROUTING["next"] = 0.0
+        return f"owner DM {room} has members besides the agent and its owner; held, not posted"
+    return f"owner DM {room}: its members could not be read as exactly the agent and its owner; held, not posted"
 
 
 def _proactive_dispatch_veto(item_id: str, payload: bytes) -> "str | None":
