@@ -5,7 +5,7 @@ written asking rules, with one line per broken rule saying what to change.
 Declared as this skill's `owner_question_gate` (skills/MANIFEST.md); `scripts/ask-owner.py` calls
 `refusal(question, context, card)` before it sends or records anything. It checks form only, on the
 text the owner would read and on what the sender declared: length, the number of buttons, and, for a
-card that links a pull request, the recommendation, the line saying what was changed, and one pull
+card that links a pull request, the recommendation, the lines saying what was changed and in which files, and one pull
 request per card; for a merge ask also the Approve wording, when users get the change, the link
 with its version, and who acts. It never judges whether a card is true or worth asking. Limits and
 wording are this skill's manifest `config`, so they can follow the rules page.
@@ -26,6 +26,8 @@ PR_URL = re.compile(r"https?://[\w.-]+/([\w.-]+/[\w.-]+)/pull/(\d+)", re.I)
 MERGE_WORD = re.compile(r"\bmerg(?:e|es|ed|ing)\b", re.I)
 HEX = re.compile(r"\b[0-9a-f]{7,40}\b")
 WORD = re.compile(r"[a-z0-9]+")
+# A file: a token with a slash that is not a link, or a name of two or more characters and an extension.
+FILE = re.compile(r"^(?:[\w.~-]*/[\w./~-]*\w|[\w-]{2,}(?:\.[\w-]+)*\.[A-Za-z][A-Za-z0-9]{0,4})$")
 UNCHECKED = ("Not checked here, and still yours: whether the owner needs to be asked at all, that nobody "
              "has asked already, that the example can happen, and what could go wrong and how to undo it.")
 
@@ -81,11 +83,21 @@ def _changed_pattern(prefix: str):
     return re.compile(rf"^\s*(?:[-*•]\s+)?\**\s*{name}\s*\**\s*:\s*\**\s*(.*)$", re.I)
 
 
-def changed_problem(card: dict, prefix: str, least: int) -> str:
-    """Why the context's what-was-changed line fails, or "": it exists, leads, and says something."""
+def names_a_file(lines) -> bool:
+    for token in " ".join(lines).split():
+        token = token.strip("`*'\"()[]<>,;:.!?")
+        if "://" not in token and FILE.match(token):
+            return True
+    return False
+
+
+def changed_problem(card: dict, prefix: str, least: int, files: bool) -> str:
+    """Why the context's what-was-changed block fails, or "": it leads, says something, names a file."""
     label = prefix.replace("*", "").strip()
     pattern = _changed_pattern(prefix)
-    lines = [x for x in (card.get("context") or "").splitlines() if x.strip()]
+    every = [x.strip() for x in (card.get("context") or "").strip().splitlines()]
+    block = every[:every.index("")] if "" in every else every
+    lines = [x for x in every if x]
     found = [(i, m.group(1)) for i, m in ((i, pattern.match(x)) for i, x in enumerate(lines)) if m]
     if not found:
         return (f"no line says what was changed: start --context with a line `{label} …` that says in "
@@ -100,6 +112,9 @@ def changed_problem(card: dict, prefix: str, least: int) -> str:
     if set(said) <= set(_words(card.get("question"))):
         return (f"the `{label}` line only repeats the question: say what was added, edited or removed, "
                 "and in which part")
+    if files and not names_a_file(block):
+        return (f"no file is named under `{label}`: name the main files changed, one line each, with "
+                "what was edited in each (tests and docs may share a line), before any blank line")
     return ""
 
 
@@ -126,7 +141,8 @@ def problems(card: dict) -> list:
         elif not (card.get("reason") or "").strip():
             out.append("the recommendation has no reason: add --reason, one clause saying why you recommend it")
     if prs:
-        why = changed_problem(card, _config("OWNER_CARD_CHANGED_PREFIX"), _number("OWNER_CARD_CHANGED_MIN_WORDS"))
+        why = changed_problem(card, _config("OWNER_CARD_CHANGED_PREFIX"), _number("OWNER_CARD_CHANGED_MIN_WORDS"),
+                              _config("OWNER_CARD_CHANGED_FILES").casefold() != "off")
         if why:
             out.append(why)
     if len(prs) > 1 and not (card.get("work_together") or "").strip():

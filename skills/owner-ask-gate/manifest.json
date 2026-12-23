@@ -13,11 +13,12 @@
     "OWNER_ASK_ACCEPTED": "none card link none-possible",
     "OWNER_CARD_GATE": "on",
     "OWNER_CARD_RULES_PAGE": "How to ask the owner: the short version",
-    "OWNER_CARD_MAX_WORDS": "160",
+    "OWNER_CARD_MAX_WORDS": "200",
     "OWNER_CARD_MAX_BUTTONS": "3",
     "OWNER_CARD_RECOMMENDATION_SCOPE": "pull-request",
     "OWNER_CARD_CHANGED_PREFIX": "What was changed:",
     "OWNER_CARD_CHANGED_MIN_WORDS": "8",
+    "OWNER_CARD_CHANGED_FILES": "on",
     "OWNER_CARD_MERGE_APPROVE": "I merge this version, or a newer one only if the PR's own changes are the same.",
     "OWNER_CARD_TEST_SITE_ONLY": "test site only"
   },

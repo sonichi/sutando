@@ -59,6 +59,14 @@ checks the card itself. The skill also declares an `owner_question_gate` (skills
 card that breaks a rule is refused, exit 3, nothing sent or recorded, with one line per broken rule
 that says what to change, and the title of the rules page. There is no override: fix the card.
 
+A card that passes starts its context like this, then a blank line, then the state and the risk:
+
+```
+What was changed: the benchmark script, which times and grades answers.
+- `scripts/example_bench.py`: a test case can now set a time limit. A slower answer fails.
+- Docs and tests for it.
+```
+
 It reads the text the owner would see and what the sender declared, and it matches fixed forms only
 (a link, a line's opening words, a required sentence), never the meaning of prose.
 
@@ -68,6 +76,7 @@ It reads the text the owner would see and what the sender declared, and it match
 | Two or three buttons | every ask | at most `OWNER_CARD_MAX_BUTTONS` choices, Approve included |
 | The recommendation comes first, with the reason | a card that links a pull request, or `--kind merge` | `--default` and `--reason` are given; Approve is always shown first |
 | It says what was changed | a card that links a pull request | the first line of `--context` starts with `OWNER_CARD_CHANGED_PREFIX` (bold or plain, any case, a list marker allowed), has at least `OWNER_CARD_CHANGED_MIN_WORDS` words and is not only the question's words |
+| It names the main files changed | a card that links a pull request | that line and the lines under it, up to the first blank line, name at least one file: a path with a slash, or a name with an extension; a link is not a file (`OWNER_CARD_CHANGED_FILES`, `on`) |
 | One decision per card | a card that links pull requests | one pull request, unless `--work-together '<why, and the order>'` |
 | Approve covers this version, or a newer one with the same changes | a merge ask | `--default` contains `OWNER_CARD_MERGE_APPROVE` |
 | It says when users get the change | a merge ask | `--users-get-it` is given |
@@ -85,7 +94,8 @@ count toward the length.
 
 Not checked, because code cannot judge them: whether the owner needs to be asked at all, whether
 someone has already asked, whether the pull request is approved and green, whether the example can
-happen, what could go wrong and how to undo it, whether the what-was-changed line is true or clear,
+happen, what could go wrong and how to undo it, whether the what-was-changed lines are true, clear
+or name the right files, one line per file,
 whether a merge really reaches only the test site, a pull request named by number without a link,
 and a card with a single button. A question sent some other way than `ask-owner.py` is not seen.
 

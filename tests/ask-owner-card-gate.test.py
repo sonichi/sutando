@@ -8,7 +8,9 @@ Through scripts/ask-owner.py with the shipped skills, a temp workspace, no netwo
   change is good for, is refused for the missing what-was-changed line;
 - a compliant short merge card goes on, and the owner's context gains the when-users-get-it line;
 - the what-was-changed line is accepted bold or plain, any case, behind a list marker; one that comes
-  late, is too short or repeats the question is refused;
+  late, is too short or repeats the question is refused, and so is a block that names no file before
+  its first blank line (a link is not a file);
+- the reference card, with its file lines, recommendation, state and Approve sentence, fits the limit;
 - a question that is not a merge ask and is under the limit goes on unchanged;
 - two pull requests on one card are refused unless --work-together says why;
 - a merge that reaches only the test site, one with no version, and one another agent drives are refused;
@@ -38,8 +40,9 @@ _gspec.loader.exec_module(gate)
 LINK = "https://github.com/example-org/example-repo/pull/101"
 OTHER = "https://github.com/example-org/example-repo/pull/102"
 SENTENCE = "I merge this version, or a newer one only if the PR's own changes are the same."
-CHANGED = ("What was changed: the sync step now reads each folder once and keeps the list in memory, "
-           "in the workspace sync script.")
+SAID = " the sync step, which copies a workspace between computers, now reads each folder once."
+FILES = "- `scripts/sync_step.py`: the folder walk moved out of the loop.\n- Docs and tests for it.\n"
+CHANGED = f"What was changed:{SAID}\n{FILES}"
 GOOD_FOR = "Syncing a workspace takes about a third less time, which helps reach the five-minute target."
 STATE = f"A code owner approved this version, and all checks pass. {LINK} at 1a2b3c4d"
 QUESTION = "Merge the change that makes workspace syncing faster?"
@@ -115,7 +118,7 @@ class CardGate(unittest.TestCase):
         self.assertEqual(len(gate.card_text(card).split()), 253)
         err = self.refused(*LONG)
         self.assertIn("- too long: 253 words", err)
-        self.assertIn("the limit is 160 words", err)
+        self.assertIn("the limit is 200 words", err)
         self.assertIn(f'- Approve says "Merge it": for a merge, --default must say "{SENTENCE}"', err)
         self.assertNotIn("recommendation", err)
         self.assertIn('the page "How to ask the owner: the short version"', err)
@@ -131,18 +134,42 @@ class CardGate(unittest.TestCase):
         self.assertEqual(ask_owner.shown_context(*self.shown.args).splitlines()[-1], "Users get it: next release")
 
     def test_the_changed_line_is_accepted_bold_plain_and_behind_a_marker(self):
-        said = CHANGED.split(":", 1)[1]
-        for line in (f"**What was changed:**{said}", f"**What was changed**:{said}", f"what was changed:{said}",
-                     f"- What was changed:{said}", f"  * **WHAT WAS CHANGED:**{said}"):
-            with self.subTest(line=line):
-                self.assertEqual(self.ask(*self.merge(line, GOOD_FOR, STATE)), ("proceeded", ""))
+        for lead in ("**What was changed:**", "**What was changed**:", "what was changed:",
+                     "- What was changed:", "  * **WHAT WAS CHANGED:**"):
+            with self.subTest(lead=lead):
+                self.assertEqual(self.ask(*self.merge(f"{lead}{SAID}\n{FILES}", GOOD_FOR, STATE)), ("proceeded", ""))
+
+    def test_a_changed_block_that_names_no_file_is_refused(self):
+        want = ("- no file is named under `What was changed:`: name the main files changed, one line each, "
+                "with what was edited in each")
+        self.assertIn(want, self.refused(*self.merge(f"What was changed:{SAID}", GOOD_FOR, STATE)))
+        late = self.merge(f"What was changed:{SAID}", "", "It touches scripts/sync_step.py.", STATE)
+        self.assertIn(want, self.refused(*late))
+        for named in ("- sync_step.py: the folder walk moved.", "- `src/sync`: the folder walk moved.",
+                      "The walk moved out of the loop in scripts/sync_step.py."):
+            with self.subTest(named=named):
+                self.assertEqual(self.ask(*self.merge(f"What was changed:{SAID}", named, "", STATE)), ("proceeded", ""))
+        os.environ["OWNER_CARD_CHANGED_FILES"] = "off"
+        self.assertEqual(self.ask(*self.merge(f"What was changed:{SAID}", GOOD_FOR, STATE)), ("proceeded", ""))
+
+    def test_the_reference_card_fits_the_limit(self):
+        context = ("What was changed: the benchmark script, which times and grades our agents' answers.\n"
+                   "- `scripts/example_bench.py`: a test case can now set a time limit. A slower answer fails.\n"
+                   "- Docs and tests for it.\n\nCases without a limit are graded as before.\n"
+                   "Worst case: a limit set too low fails a correct answer; removing it from that case undoes "
+                   f"it.\n{STATE}")
+        ask = ("Merge the benchmark change that lets a test case set a time limit?", "--context", context, *MERGE)
+        self.assertEqual(self.ask(*ask), ("proceeded", ""))
+        card = {"question": ask[0], "context": context, "default": SENTENCE, "reason": MERGE[5],
+                "options": [tuple(NOT_NOW.split("=", 1))], "users_get_it": "next release"}
+        self.assertLess(len(gate.card_text(card).split()), 140)
 
     def test_a_changed_line_that_is_late_short_or_the_question_again_is_refused(self):
         self.assertIn("comes after other details: make it the first line", self.refused(*self.merge(GOOD_FOR, CHANGED, STATE)))
         self.assertIn("has 3 words, and needs at least 8",
-                      self.refused(*self.merge("What was changed: the sync script", STATE)))
+                      self.refused(*self.merge("What was changed: the sync script", FILES, STATE)))
         again = "What was changed: the change that makes workspace syncing faster, merge the change that makes syncing faster"
-        self.assertIn("only repeats the question", self.refused(*self.merge(again, STATE)))
+        self.assertIn("only repeats the question", self.refused(*self.merge(again, FILES, STATE)))
 
     def test_the_backstop_reads_a_linked_merge_question_as_a_merge_ask(self):
         base = tuple(a for a in MERGE if a not in ("--kind", "merge"))
@@ -212,8 +239,8 @@ class CardGate(unittest.TestCase):
         err = self.refused("Which plan?", "--default", "plan one", "--option", "Two=plan two", "--option",
                            "Three=plan three", "--option", "Four=plan four", "--acts-on-answer", "self")
         self.assertIn("- 4 buttons, and the most is 3", err)
-        err = self.refused("Log in now?", "--context", "word " * 170)
-        self.assertIn("- too long: 173 words", err)
+        err = self.refused("Log in now?", "--context", "word " * 200)
+        self.assertIn("- too long: 203 words", err)
 
     def test_limits_wording_and_the_switch_come_from_config(self):
         os.environ["OWNER_CARD_MAX_WORDS"] = "20"
