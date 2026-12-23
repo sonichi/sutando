@@ -17,8 +17,9 @@ the question to that task's own conversation, records it as a row of the owner's
 database, holds it in the workspace outbox while the room is unreachable, and reminds.
 With --default and/or --option, a question bound for AG2 Space is asked as a decision card
 (one button per choice) instead of text; the owner's click comes back as a `hitl_click: true`
-task, and `python3 src/pending_questions_reader.py clicks` hands it to the core. For an owner-tier
-task from the owner's own AG2 Space DM served with turn context, it is a room question instead,
+task, and `python3 src/pending_questions_reader.py clicks` hands it to the session that
+asked. For an owner-tier task from the owner's own AG2 Space DM served with turn context, it is a
+room question instead,
 for any agent: the row is written, and the report gives the exact `room.question.ask` call for
 the asking agent to make through its own MCP tool, then `--asked` (or `--not-asked`, which asks
 it as text). Its answer is a new turn of that task, and `pending_questions_reader.py answered`
