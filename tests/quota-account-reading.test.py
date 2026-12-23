@@ -226,6 +226,20 @@ class Reading(base.Served):
         with mock.patch.object(qs, "_folder_basis", moved):
             self.assertIsNone(qs.account_reading(self.ws, now=self.clock + 1))
 
+    def test_the_account_number_is_shown_only_in_the_states_where_the_sessions_own_is_not_known(self):
+        self.between()
+        for state, shown in ((clh.PENDING, True), (clh.LIKELY, True), (clh.HELD, False), (None, False)):
+            with self.subTest(state=state), mock.patch.object(clh, "_signin_use", return_value=("x", SECOND_DIGEST, state)):
+                self.assertEqual(qs.account_reading(self.ws, now=self.clock + 1) is not None, shown)
+
+    def test_a_state_that_is_not_known_until_the_sessions_own_proof_never_shows_the_other_accounts_number(self):
+        self.between()
+        first = ca.account_digest(base.FIRST)
+        for now_on, want in ((SECOND_DIGEST, 43.0), (first, None)):
+            with self.subTest(folder_account=now_on[:4]), mock.patch.object(clh, "_signin_use", return_value=("x", now_on, clh.PENDING)):
+                got = qs.account_reading(self.ws, now=self.clock + 1)
+                self.assertEqual(None if got is None else got["seven_day"]["used_pct"], want)
+
     def test_a_worker_on_the_cores_folder_gets_the_cores_reading_and_a_codex_one_none(self):
         self.between()
         self.worker(self.folder)

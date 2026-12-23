@@ -119,18 +119,7 @@ Otherwise:
 
 1. `ts=$(date +%s)`.
 
-2. **Extract preview body for each orphan, stripping any in-band system-instructions block.** Non-owner-tier task files have a `===SUTANDO SYSTEM INSTRUCTIONS===` block injected at the FRONT by the bridge (`src/discord-bridge.py`). Previewing the first 100 chars without stripping would leak the boilerplate, not the user's actual ask. For each `<id>`:
-
-   ```python
-   body = read("tasks/<id>.txt")
-   if "===SUTANDO SYSTEM INSTRUCTIONS===" in body:
-       after_first = body.split("===SUTANDO SYSTEM INSTRUCTIONS===", 1)[1]
-       if "===" in after_first:
-           body = after_first.split("===", 1)[1]
-   preview = body.strip()[:100]
-   ```
-
-   The system-instructions block is only **stripped for the preview** — the archived task file body remains intact (see step 5), so re-queueing via `mv tasks/archive/<id>.txt tasks/` preserves sandboxing for non-owner tiers.
+2. **Take each orphan's preview from its `preview` field in the classifier's row.** It is the first 100 characters of the request itself (the `task:` value), parsed by `ltp.parse_task_headers` and `ltp.sender_words` — never the top of the file, which is header lines, and never the bridge-injected `===SUTANDO SYSTEM INSTRUCTIONS===` block that follows a non-owner request. It is the first line of the request only, with any `[file: ...]`, `[no-send]` or `[channel: ...]` marker already made inert and a quoted s.space reply stripped; paste it as is, never re-expand it. A row with no `preview` (unreadable file) shows none. The archived task file stays intact (see step 5), so re-queueing via `mv tasks/archive/<id>.txt tasks/` preserves sandboxing for non-owner tiers.
 
 3. Resolve a **readable channel label** for each orphan, then group.
 
@@ -152,7 +141,7 @@ Otherwise:
 
 4. Apply step 3c bomb-guard (see below) to decide whether to truncate the preview list.
 
-5. Write `<workspace>/results/proactive-orphan-recovery-${ts}.txt`:
+5. Write `<workspace>/results/proactive-orphan-recovery-${ts}.txt` (its first line is `[dm-only]`, so the report stays in the owner's DM):
 
    ```
    Orphan recovery — N stale tasks from a prior session (oldest <Nm>, newest <Nm>, no completion markers).
