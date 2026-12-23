@@ -293,12 +293,29 @@ class CardButtons(Base):
     def test_live_seat_fable_refusal_card(self):
         req = self.card(kind="turn-rejected", prompt=FABLE_REFUSED, seat=SEAT)
         ids = [a.id for a in req.actions]
-        self.assertEqual(ids, ["retry_now", "refresh_options", "open_terminal"],
-                         "a seat shares the core's config dir: no model switch, no core action, no purchase")
+        self.assertEqual(ids, [sw(self.ws, "opus-5-5"), sw(self.ws, "sonnet-5-1m-context"), sw(self.ws, "haiku"),
+                               "retry_now", "refresh_options", "open_terminal"],
+                         "the models but the capped one; no core action, no purchase")
         self.assertIn(SEAT, req.title)
+        self.assertIn("tap a model below", req.message)
+        self.assertNotIn(recovery.SEAT_MODEL_SWITCH, req.message, "the card's own buttons are the way")
+
+    def test_a_seat_card_offers_all_but_the_model_that_worker_runs(self):
+        with mock.patch.object(core_limit_hold, "worker_model_in_use",
+                               lambda ws, worker: ({"b35461a4": "claude-haiku-4-5"}.get(worker), "launch", None)):
+            ids = [a.id for a in self.card(seat=SEAT).actions]
+        self.assertNotIn(sw(self.ws, "haiku"), ids)
+        self.assertIn(sw(self.ws, "opus-5-5"), ids, "the core's own model is another matter")
+
+    def test_a_seat_that_cannot_be_switched_in_place_points_to_its_profile(self):
+        self.assertEqual(RA.switch_offer(self.ws, "claude", seat="someone-elses-session"), [])
+        self.assertEqual(RA.switch_offer(self.ws, "codex", seat=SEAT_SESSION), [])
+        (self.ws / "state" / "runtime-models.claude.json").unlink()
+        req = self.card(kind="turn-rejected", prompt=FABLE_REFUSED, seat=SEAT)
+        self.assertFalse([a for a in req.actions if a.id.startswith("switch_model:")])
         self.assertIn(recovery.SEAT_MODEL_SWITCH, req.message, "the card says what the notice says")
 
-    def test_live_seat_rate_limit_menu_card_offers_only_the_wait_choices(self):
+    def test_live_seat_rate_limit_menu_card_offers_the_wait_choices_and_the_models(self):
         req = self.card(kind="selection", prompt=LIMIT_MENU, seat=SEAT)
         labels = {a.id: a.label for a in req.actions}
         # The menu's own choices in the runtime's own wording, minus the purchase.
@@ -307,7 +324,9 @@ class CardButtons(Base):
         self.assertNotIn("opt3", labels, "Add funds is never a one-tap keystroke")
         self.assertEqual(req.subject["option_for_action"], {"opt1": 0, "opt2": 1})
         self.assertNotIn("buy_credits", labels)
-        self.assertFalse([i for i in labels if i.startswith("switch_model:")], "no /model under an open menu")
+        self.assertIn(sw(self.ws, "haiku"), labels)
+        core = self.card(kind="selection", prompt=LIMIT_MENU)
+        self.assertFalse([a for a in core.actions if a.id.startswith("switch_model:")], "the core's menu is not dismissed")
 
     def test_owner_facing_text_names_no_command_and_no_purchase(self):
         cards = [self.card(), self.card(kind="turn-rejected", prompt=FABLE_REFUSED, seat=SEAT),
@@ -394,21 +413,81 @@ class Executor(Base):
         self.assertEqual((line["action_id"], line["outcome"], line["sender"], line["session"]),
                          (sw(self.ws, "sonnet-5-1m-context"), "done", OWNER, CORE))
 
-    def test_a_seat_switch_is_never_run(self):
-        # /model in a seat saves the default in the config dir it shares with the core and every seat.
+    IDLE = "  ⎿  You've reached your Fable limit.\n────\n❯ \n────\n"
+    #: As a styled capture draws it: the caret row carries its own colours.
+    MENU = LIMIT_MENU.replace("❯ 1. Stop", "\x1b[38;5;153m❯ 1. Stop")
+
+    def switch_seat(self, panes, run=None, keys_land=True, menu=False):
+        """Tap Haiku on the seat's card; `panes` are the captures the monitor reads, the last one repeated."""
+        req = self.card(kind="selection", prompt=LIMIT_MENU, seat=SEAT) if menu else \
+            self.card(kind="turn-rejected", prompt=FABLE_REFUSED, seat=SEAT)
+        self.assertEqual(self.click(req, sw(self.ws, "haiku")), "applied")
+        run, owed, shown = run or Run(), [], list(panes)
+        target = RA.Target(self.ws, SOCK, SEAT_SESSION, seat=SEAT,
+                           send_key=lambda k: self.keys.append(k) or keys_land,
+                           read_pane=lambda: shown.pop(0) if len(shown) > 1 else shown[0])
+        with mock.patch.object(RA, "MENU_CLOSE_S", 0.02), mock.patch.object(RA, "MENU_POLL_S", 0.005):
+            [receipt] = RA.run_pending(self.mgr, target, runner=run, follow_ups=owed)
+        return req, receipt, run, owed
+
+    def test_a_seat_switch_runs_in_place_and_leaves_the_core_alone(self):
+        req, receipt, run, owed = self.switch_seat([self.IDLE])
+        [(argv, _kw)] = run.calls
+        self.assertEqual(argv, ["bash", str(REPO / "scripts" / "switch-model.sh"), "claude-haiku-4-5", "--confirm",
+                                "--socket", SOCK, "--session", SEAT_SESSION, "--target", "worker", "--shared-folder"])
+        self.assertEqual((receipt["outcome"], owed, self.keys), ("done", [RA.CONTINUE], []),
+                         "no menu, no Escape; the refused turn goes on")
+        self.assertIn("Switched this worker to Haiku 4.5", self.mgr.get(req.id).message)
+
+    def test_a_wait_for_the_old_models_reset_is_ended_only_after_the_switch(self):
+        waiting = ("────────────\n❯ \n────────────\n"
+                   "  Usage limit reached · Continuing automatically at 8:40pm · esc to cancel\n")
+        for run, keys in ((Run(), ["Escape"]), (Run(rc=5), [])):
+            with self.subTest(rc=run.rc):
+                self.keys.clear()
+                req, _receipt, _run, _owed = self.switch_seat([waiting], run=run)
+                self.assertEqual(self.keys, keys, "a switch that did not take leaves the worker waiting")
+                self.mgr.resolve(req.id)
+
+    def test_a_seats_limit_menu_is_dismissed_before_the_switch(self):
+        _req, receipt, run, owed = self.switch_seat([self.MENU, self.MENU, self.MENU, self.IDLE], menu=True)
+        self.assertEqual((self.keys, len(run.calls), receipt["outcome"], owed),
+                         (["Escape"], 1, "done", [RA.CONTINUE]))
+
+    def test_no_switch_is_typed_under_a_menu_that_stays(self):
+        for lands in (True, False):
+            with self.subTest(key_lands=lands):
+                self.keys.clear()
+                req, receipt, run, owed = self.switch_seat([self.MENU], menu=True, keys_land=lands)
+                self.assertEqual((self.keys, run.calls, receipt["outcome"], owed), (["Escape"], [], "failed", []))
+                self.assertEqual(self.mgr.get(req.id).status, "pending", "the same card can be tapped again")
+                self.mgr.resolve(req.id)
+
+    def test_a_seat_switch_presses_nothing_on_an_unread_or_account_screen(self):
+        account = "This session belongs to another account"
+        with mock.patch.object(RA.sag, "shown", lambda text: account in text):
+            for pane in ("", account):
+                with self.subTest(pane=pane):
+                    req, receipt, run, owed = self.switch_seat([pane])
+                    self.assertEqual((self.keys, run.calls, receipt["outcome"], owed), ([], [], "refused", []))
+                    self.mgr.resolve(req.id)
+
+    def test_a_seat_switch_that_is_not_accepted_says_so_and_sends_no_continue(self):
+        for run, said in ((Run(rc=15), "it stays on its current model"),
+                          (Run(rc=RA.SWITCH_UNCONFIRMED_RC), "could not confirm"), (Hang(), "could not confirm")):
+            with self.subTest(said=said):
+                req, receipt, _run, owed = self.switch_seat([self.IDLE], run=run)
+                self.assertEqual((receipt["outcome"], owed), ("failed", []))
+                self.assertIn(said, receipt["reason"])
+                self.mgr.resolve(req.id)
+
+    def test_a_seat_switch_runs_only_a_row_still_offered(self):
         req = self.card(kind="turn-rejected", prompt=FABLE_REFUSED, seat=SEAT)
-        with self.mgr.store.locked():
-            cur = self.mgr.get(req.id)
-            cur.actions = [tui_gate.recovery_action(sw(self.ws, "haiku"))] + cur.actions
-            self.mgr.store.save(cur)
-        listed = sw(self.ws, "haiku")
-        self.assertIsNotNone(runtime_models.entry(self.ws, "claude", listed[13:]), "a key of the recorded list")
-        self.assertIn(listed[13:], RA.switch_offer(self.ws, "claude"), "the core would run this very key")
-        self.click(self.mgr.get(req.id), listed)
-        run, owed = Run(), []
-        [receipt] = self.run_pending(run, seat=SEAT, owed=owed)
-        self.assertEqual((receipt["outcome"], run.calls, owed), ("refused", [], []))
-        self.assertIn(recovery.SEAT_MODEL_SWITCH, receipt["reason"], "refused by the seat guard, not the list")
+        self.click(req, sw(self.ws, "haiku"))
+        (self.ws / "state" / "runtime-models.claude.json").unlink()
+        run = Run()
+        [receipt] = self.run_pending(run, seat=SEAT)
+        self.assertEqual((receipt["outcome"], run.calls), ("refused", []))
 
     def test_seat_retry_resends_the_refused_turn(self):
         req = self.card(kind="turn-rejected", prompt=FABLE_REFUSED, seat=SEAT)
