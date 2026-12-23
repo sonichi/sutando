@@ -108,6 +108,7 @@ if str(REPO / "src") not in sys.path:
 
 import core_limit_hold  # noqa: E402
 import local_task_protocol as ltp  # noqa: E402
+from result_markers import neutralize_markers  # noqa: E402
 
 # The worker-pool skill is optional: without it there is no router, so nobody can
 # hold a task. Any stat failure but ENOENT propagates — unreadable is not absent.
@@ -251,8 +252,11 @@ def channel_label(headers: dict) -> str:
 
 
 def request_preview(text: str, limit: int = 100) -> str:
-    """The start of what the sender asked: the `task:` value, without any bridge block after it."""
-    return ltp.sender_words(ltp.parse_task_headers(text))[:limit]
+    """The first line of what the person asked (the `task:` value, past any quoted reply and bridge
+    block), with file/skip/redirect markers made inert before the cut."""
+    words = ltp.split_reply_context(ltp.sender_words(ltp.parse_task_headers(text)))[1]
+    first = next((ln.strip() for ln in words.splitlines() if ln.strip()), "")
+    return neutralize_markers(first)[:limit]
 
 
 def classify_task(path: Path, workspace: Path, now: float, held: frozenset | None = None) -> dict:
