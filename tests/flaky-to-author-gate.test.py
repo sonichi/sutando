@@ -13,7 +13,8 @@ pinned in tests/ask-owner-question-gate.test.py.
   tracker in background context cannot clear a question about another flake, and a question about
   several flakes needs a tracker for each. The cited file's own scenario list (read from GitHub)
   decides which other scenarios the prose may not name: a second JS/TS title in the same file
-  needs its own cite line, quoted or not; a title under 4 characters counts only when quoted.
+  needs its own cite line, quoted or not; a title under 4 characters counts only when quoted, and
+  one of up to three plain words only when the prose marks it as a test.
 - A refusal names the flaky-to-author.py command; a question with no flaky mention passes.
 GitHub is a fake; no network.
 """
@@ -300,6 +301,40 @@ class Gate(unittest.TestCase):
                                     key=(*self.SHELL_KEY[:2], "keeps the caller's URL"))
             self.assertEqual(rc, 3, printed)
             self.assertIn("which no flaky line covers", err)
+
+    def ordinary(self, prose):
+        path, cited = "tests/restart.test.sh", "a live holder past the limit was NOT reaped"
+        source = self.SHELL + "".join(f'check $? "{t}"\n' for t in (
+            cited, "restarted", "did not restart", "the lock names the run that restarted"))
+        return run([f"{prose}\nflaky: o/r#12 {path}::{cited}"], issues={I12: tracker(key=("o/r", path, cited))},
+                   files={f"repos/o/r/contents/{path}": source})[:2]
+
+    def test_an_ordinary_title_in_plain_prose_is_not_a_test(self):
+        for prose in ("Merge this? It stops your agent from being restarted twice at once. It also fixes a flaky test.",
+                      "Merge? The old core did not restart, so the flaky test below was right. Restarted cores are fine.",
+                      "The fix for the flaky tests/restart.test.sh is ready. An agent restarted by hand is unaffected.",
+                      "The flaky test's own agent's restarted; it's fine."):
+            with self.subTest(prose=prose):
+                rc, err = self.ordinary(prose)
+                self.assertEqual(rc, "proceeded", err)
+
+    def test_an_ordinary_title_marked_as_a_test_needs_its_own_tracker(self):
+        for prose in ("Flaky too: `restarted` in tests/restart.test.sh. Merge?", "The flaky `restarted` one too?",
+                      'Is "Restarted" flaky as well?', "Flaky: \u201crestarted\u201d too. Merge?",
+                      "Another flake: restarted in tests/restart.test.sh. Merge?",
+                      "Another flake: tests/restart.test.sh, restarted. Merge?",
+                      "Another flake: tests/restart.test.sh::restarted. Merge?",
+                      "The restarted check flaked. Merge?", "A flake in the check named restarted. Merge?",
+                      "One flake; did not restart also failed. Merge?", "The flaky restarted, too. Merge?"):
+            with self.subTest(prose=prose):
+                rc, err = self.ordinary(prose)
+                self.assertEqual(rc, 3)
+                self.assertIn("in tests/restart.test.sh, which no flaky line covers", err)
+
+    def test_a_long_title_in_plain_prose_still_needs_its_own_tracker(self):
+        rc, err = self.ordinary("One flake more, and the lock names the run that restarted. Merge?")
+        self.assertEqual(rc, 3)
+        self.assertIn("names the lock names the run that restarted in tests/restart.test.sh", err)
 
     def test_a_define_surface_sibling_after_a_regex_needs_its_own_tracker(self):
         for regex in ("if (x) /[}]/.test(y);", "return /* hi */ /[}]/.test(x);",
