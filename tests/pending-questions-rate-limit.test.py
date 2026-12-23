@@ -17,6 +17,7 @@ import textwrap
 import threading
 import time
 import unittest
+import unittest.mock
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
@@ -155,6 +156,235 @@ class Session(unittest.TestCase):
         for _ in range(3):
             client.rows(schema)
         self.assertEqual(starts.read_text(), "xxxx")
+
+
+SCRIPTED = textwrap.dedent('''
+    import json, sys, time
+    mode = sys.argv[1]
+    if mode == "exit":
+        sys.exit(0)
+    line = sys.stdin.readline()
+    if mode == "silent-exit":
+        sys.exit(0)
+    if mode == "hang":
+        time.sleep(30)
+    print(json.dumps({"ok": False, "error": "RuntimeError: " + sys.argv[2]}), flush=True)
+    sys.stdin.read()
+''')
+
+
+class SessionFaults(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="pq-fault-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.script = self.tmp / "s.py"
+        self.script.write_text(SCRIPTED)
+
+    def client(self, mode, text="x", timeout=30, **kw):
+        argv = [sys.executable, str(self.script), mode, text]
+        return store_mod.ScriptDbClient(argv, timeout, session_argv=argv, **kw)
+
+    def rows(self, client):
+        with client.operation():
+            return client.rows({"id": "d"})
+
+    def test_a_session_that_exits_at_once_is_a_store_error(self):
+        with self.assertRaisesRegex(store_mod.StoreError, "session lost|ended without a reply"):
+            self.rows(self.client("exit"))
+
+    def test_a_session_that_exits_without_a_reply_is_a_store_error(self):
+        with self.assertRaisesRegex(store_mod.StoreError, "ended without a reply"):
+            self.rows(self.client("silent-exit"))
+
+    def test_a_session_that_never_replies_times_out_and_is_killed(self):
+        c = self.client("hang", timeout=0.5)
+        with self.assertRaisesRegex(store_mod.StoreError, "no reply within"):
+            self.rows(c)
+        self.assertIsNone(c._proc)
+
+    def test_a_session_that_cannot_start_falls_back_to_one_process_per_request(self):
+        c = store_mod.ScriptDbClient([sys.executable, "-c", "import json;print(json.dumps({'ok':True,'result':[]}))"], 30,
+                                     session_argv=[str(self.tmp / "no-such-binary")])
+        self.assertEqual(self.rows(c), [])
+
+    def test_ending_a_session_that_will_not_close_kills_it(self):
+        class Proc:
+            killed = waited = False
+            class stdin:
+                @staticmethod
+                def close():
+                    raise OSError("closed")
+            def kill(self):
+                self.killed = True
+            def wait(self, *a):
+                self.waited = True
+        c = self.client("exit")
+        c._proc = Proc()
+        proc = c._proc
+        c._end_session()
+        self.assertTrue(proc.killed and proc.waited)
+        self.assertIsNone(c._proc)
+        c._end_session()
+
+    def test_a_refusal_without_a_backoff_file_still_stops_with_a_rate_limit(self):
+        with self.assertRaises(store_mod.RateLimited):
+            self.rows(self.client("reply", "HTTP 429 Too Many Requests"))
+
+    def test_an_unwritable_backoff_record_does_not_hide_the_refusal(self):
+        (self.tmp / "file").write_text("x")
+        c = self.client("reply", "HTTP 429 Too Many Requests", backoff_path=self.tmp / "file" / "b.json")
+        with self.assertRaises(store_mod.RateLimited):
+            self.rows(c)
+
+    def test_a_row_text_naming_429_is_not_a_refusal(self):
+        for text in ("LookupError: no row 'ask-429'", "GuardFailed: task-429-x: left as is", "no row 'ask-1429'",
+                     "ValueError: 4290 rows"):
+            with self.subTest(text=text):
+                backoff = self.tmp / "b.json"
+                c = self.client("reply", text, backoff_path=backoff)
+                with self.assertRaises(store_mod.StoreError) as ctx:
+                    self.rows(c)
+                self.assertNotIsInstance(ctx.exception, store_mod.RateLimited)
+                self.assertFalse(backoff.exists())
+
+    def test_every_form_of_refusal_is_one(self):
+        for text in ("HTTP 429 Too Many Requests", "status 429", "status code: 429", "429 Too Many Requests",
+                     "too many requests"):
+            with self.subTest(text=text), self.assertRaises(store_mod.RateLimited):
+                self.rows(self.client("reply", text, backoff_path=self.tmp / "b.json"))
+
+    def test_a_success_after_the_wait_clears_the_record(self):
+        c = store_mod.ScriptDbClient([sys.executable, "-c", "import json;print(json.dumps({'ok':True,'result':[]}))"], 30,
+                                     backoff_path=self.tmp / "b.json")
+        (self.tmp / "b.json").write_text(json.dumps({"until": time.time() - 5, "n": 2}))
+        self.assertEqual(c.rows({"id": "d"}), [])
+        self.assertFalse((self.tmp / "b.json").exists())
+
+
+FAKE_DOC_CLIENT = textwrap.dedent('''
+    import json, os
+    from contextlib import asynccontextmanager
+
+    STATE = os.environ["FAKE_STATE"]
+
+    class Doc:
+        def __init__(self):
+            d = json.load(open(STATE)) if os.path.exists(STATE) else {"database": {}, "bodies": {}, "settles": 0}
+            self.database, self.bodies, self.settles = d["database"], d["bodies"], d["settles"]
+
+        def row_body(self, db, row):
+            return self.bodies.get(db + "|" + row, "")
+
+        async def put_database(self, writes):
+            for m, w in writes.items():
+                self.database.setdefault(m, {}).update(w)
+
+        async def put_row_body(self, db, row, body):
+            self.bodies[db + "|" + row] = body
+
+        async def settle(self, sec):
+            self.settles += 1
+            json.dump({"database": self.database, "bodies": self.bodies, "settles": self.settles}, open(STATE, "w"))
+            if self.settles == int(os.environ.get("FAKE_DIE_AT", "0")):
+                os._exit(3)
+
+    @asynccontextmanager
+    async def open_room_collab(url, room, token, kind="doc"):
+        yield Doc()
+''')
+
+
+class FakeRoom(unittest.TestCase):
+    """A room database kept in a file, served by the real adapter; one fake open per process."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="pq-room-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.scripts = self.tmp / "scripts"
+        self.scripts.mkdir()
+        (self.scripts / "room_collab.py").write_text(CAP)
+        (self.scripts / "room_collab_client.py").write_text(FAKE_DOC_CLIENT)
+        self.ws = self.tmp / "ws"
+        self.ws.mkdir()
+        self.state = self.tmp / "state.json"
+        self.env = {"FAKE_STATE": str(self.state)}
+        patch = unittest.mock.patch.dict("os.environ", self.env)
+        patch.start()
+        self.addCleanup(patch.stop)
+        argv = [sys.executable, str(ADAPTER), "serve", "--room", "!r:test.invalid", "--user-id", "@a:test.invalid",
+                "--skill-scripts", str(self.scripts), "--collab-url", "http://127.0.0.1:1/"]
+        self.backoff = self.tmp / "backoff.json"
+        self.client = store_mod.ScriptDbClient(argv, 60, session_argv=argv + ["--session"], backoff_path=self.backoff)
+        self.store = store_mod.RoomDbStore(self.client, host="h", lock=self.tmp / "db.lock")
+
+    def question(self, n):
+        return {"ask_id": f"ask-{n}", "question": f"q {n}", "context": None, "asked_at": 1.0, "default_action": None,
+                "reason": None, "options": [], "priority": "Medium", "asked_by": None}
+
+    def test_a_session_that_dies_halfway_through_the_closes_loses_none(self):
+        ids = [f"ask-{n}" for n in range(10)]
+        with self.store.operation():
+            for i in ids:
+                self.store.insert_raw(i, "q", "body")
+        held = outbox_mod.Outbox(self.ws)
+        for i in ids:
+            held.close(i, "Answered")
+        settles = json.loads(self.state.read_text())["settles"]
+        unittest.mock.patch.dict("os.environ", {"FAKE_DIE_AT": str(settles + 9)}).start()
+        with self.store.operation():
+            closed, errors = store_mod.Outbox(self.ws).replay_closes(self.store)
+        left = set(held.closes())
+        self.assertTrue(errors, "the death is reported")
+        self.assertEqual(set(closed) | left, set(ids))
+        self.assertTrue(left, "the close that was in flight keeps its record")
+        unittest.mock.patch.dict("os.environ", {"FAKE_DIE_AT": "0"}).start()
+        with self.store.operation():
+            again, errors = store_mod.Outbox(self.ws).replay_closes(self.store)
+        self.assertEqual((set(again) | set(closed), held.closes(), errors), (set(ids), {}, []))
+
+    def test_a_question_asked_during_the_wait_is_filed_after_it(self):
+        self.backoff.write_text(json.dumps({"until": time.time() + 600, "n": 1}))
+        held = store_mod.Outbox(self.ws)
+        held.save(store_mod.Question.from_dict(self.question(1)), "sent")
+        with self.store.operation():
+            out = store_mod.reconcile_pending(self.store, self.ws, "h")
+        self.assertEqual(out["flushed"], [])
+        self.assertTrue(out["errors"])
+        self.assertEqual([e["ask_id"] for e in held.entries()], ["ask-1"], "still held, not lost")
+        self.assertFalse(self.state.exists(), "no connection was made during the wait")
+        self.backoff.write_text(json.dumps({"until": time.time() - 1, "n": 1}))
+        with self.store.operation():
+            out = store_mod.reconcile_pending(self.store, self.ws, "h")
+        self.assertEqual(out["flushed"], ["ask-1"])
+        self.assertEqual(held.entries(), [])
+        self.assertFalse(self.backoff.exists())
+
+    def test_the_session_serves_bad_lines_and_a_failed_open_in_process(self):
+        import io
+        import contextlib
+        adapter = importlib.import_module("pending_questions_room_db")
+        rows = json.dumps({"op": "rows", "schema": {"id": "pendingq", "name": "P", "props": [], "views": []}})
+        for k in [m for m in sys.modules if m in ("room_collab", "room_collab_client")]:
+            del sys.modules[k]
+        self.addCleanup(lambda: [sys.modules.pop(k, None) for k in ("room_collab", "room_collab_client")])
+        out = io.StringIO()
+        argv = ["serve", "--session", "--room", "!r:test.invalid", "--user-id", "@a:test.invalid",
+                "--skill-scripts", str(self.scripts), "--collab-url", "http://127.0.0.1:1/"]
+        with unittest.mock.patch("sys.stdin", io.StringIO(rows + "\nnot json\n")), contextlib.redirect_stdout(out):
+            self.assertEqual(adapter.main(argv), 0)
+        replies = [json.loads(x) for x in out.getvalue().splitlines()]
+        self.assertEqual(replies[0], {"ok": True, "result": []})
+        self.assertFalse(replies[1]["ok"])
+        (self.scripts / "room_collab_client.py").write_text(CLIENT)
+        for k in ("room_collab", "room_collab_client"):
+            sys.modules.pop(k, None)
+        out = io.StringIO()
+        with unittest.mock.patch("sys.stdin", io.StringIO(rows + "\n" + rows + "\n")), contextlib.redirect_stdout(out):
+            adapter.main(argv)
+        replies = [json.loads(x) for x in out.getvalue().splitlines()]
+        self.assertEqual(len(replies), 2)
+        self.assertTrue(all(not r["ok"] for r in replies))
+        self.assertEqual(replies[0], replies[1])
 
 
 if __name__ == "__main__":

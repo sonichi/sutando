@@ -214,7 +214,7 @@ class DbClient(Protocol):
     def guarded(self, schema: dict, row: str, cells: dict, expect: dict) -> dict: ...
 
 
-RATE_LIMITED_RE = re.compile(r"\b429\b|too many requests", re.I)
+RATE_LIMITED_RE = re.compile(r"\b(?:http|status(?: code)?|code)\W{0,3}429\b|\b429 too many|too many requests", re.I)
 RETRY_AFTER_RE = re.compile(r"retry-after\W{0,4}(\d+)", re.I)
 BACKOFF_BASE_S, BACKOFF_MAX_S = 300.0, 3600.0
 
@@ -310,6 +310,7 @@ class ScriptDbClient:
                 line = proc.stdout.readline()
             except (OSError, StoreError) as e:
                 proc.kill()
+                proc.wait()
                 self._proc = None
                 raise (e if isinstance(e, StoreError) else StoreError(f"room database: session lost ({e})")) from None
             if not line:
