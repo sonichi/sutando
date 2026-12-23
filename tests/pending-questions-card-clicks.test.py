@@ -1011,6 +1011,21 @@ class StatusForAnyAgent(_Room):
         self.assertIn("this read claims nothing", out)
         self.assertEqual(self.m.get(self.card).subject["claim"]["token"], c["token"], "status takes no claim")
 
+    def test_a_row_closed_for_a_tap_whose_card_is_elsewhere_is_not_verified(self):
+        elsewhere = tempfile.TemporaryDirectory()
+        self.addCleanup(elsewhere.cleanup)
+        here, self.m = self.m, cards.manager_for(Path(elsewhere.name))
+        key = self.store.row_key(self.ask_id)
+        self.assertEqual(self.direct(self.ask_id)[0], 3, "an open row with no card here has no tap")
+        click(here, self.card, "approve")
+        room_db.clicks(self.ws, manager=here)
+        for ident in (self.ask_id, key):
+            rc, out = self.direct(ident)
+            self.assertEqual(rc, 2, f"{ident}: {out}")
+            self.assertIn("the card is not on this computer", out)
+        self._owner_sets({"recovery": None})
+        self.assertEqual(self.direct(self.ask_id)[0], 3, "a close with no click token is not a tap")
+
     def test_an_unreadable_row_with_no_card_to_settle_it_is_not_verified(self):
         digest = room_db.row_id("ask needs hashing")
         self.assertTrue(digest.startswith("qh-"), digest)

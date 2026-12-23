@@ -737,6 +737,8 @@ def _tap_verdict(ask_id: str, card: Optional[dict], req, cells: Optional[dict], 
     from hitl.schema import STATUS_CANCELLED, STATUS_IN_PROGRESS, STATUS_RESOLVED  # noqa: PLC0415
     if card is None and row_error:
         return "not_verified", f"no card found and the row cannot be read ({row_error})"
+    if card is None and (cells or {}).get("closed") and click_token(cells):
+        return "not_verified", "its row was closed for a tap; the card is not on this computer"
     if card is None or not card["chosen_action"]:
         return "open", "no tap on its card"
     if card["status"] == STATUS_CANCELLED:
