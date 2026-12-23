@@ -5,7 +5,8 @@ Usage:
   python3 scripts/ask-owner.py "Merge #123 despite the absent CLA check?" \
       [--context "why it is blocked"] [--urgency live|durable] \
       [--task-file <workspace>/tasks/task-<id>.txt] \
-      [--default "merge it" --reason "CI is green" --option "Hold=wait for the CLA"] \
+      [--default "merge it" --reason "CI is green" --option "Hold=wait for the CLA" \
+       --acts-on-answer self] \
       [--priority High|Medium|Low] [--unless-open] [--store-adapter <path>] [--question-gate <path>]
   python3 scripts/ask-owner.py --asked <ask-id> --question-id <question_id>
   python3 scripts/ask-owner.py --not-asked <ask-id> --why "<the error>"
@@ -24,6 +25,10 @@ it as text). Its answer is a new turn of that task, and `pending_questions_reade
 closes the row.
 A question whose own text lists its choices ("1. … 2. …") without --option or --default is
 refused (exit 2, nothing sent): the owner would get text with nothing to press.
+--acts-on-answer says who acts on the answer: self, or the id of the agent that will. Naming another
+agent is refused with exit 5 and nothing is sent or recorded: that agent cannot verify an answer
+given in this conversation, so it must send the card itself, in its own conversation with the owner.
+It is optional for now: a card without it is sent as before, with a one-line reminder on stderr.
 An installed skill may declare an `owner_question_gate` (skills/MANIFEST.md); a question it
 refuses is not sent or recorded, its reason goes to stderr and the exit is 3, which callers that
 pass the code on see. A gate that is configured but cannot run (any declaration with its script
@@ -237,6 +242,8 @@ def main(argv=None) -> int:
     ap.add_argument("--reason", default=None, help="why that is the proposed default")
     ap.add_argument("--option", action="append", type=_option, default=[],
                     help="'Label=what it does', repeatable; Approve is always listed first")
+    ap.add_argument("--acts-on-answer", metavar="self|AGENT_ID", default=None,
+                    help="who acts on the answer: self, or another agent's id (refused, exit 5)")
     ap.add_argument("--priority", choices=("High", "Medium", "Low"), default="Medium")
     ap.add_argument("--unless-open", action="store_true",
                     help="file nothing when an open question already has this title")
@@ -262,6 +269,14 @@ def main(argv=None) -> int:
               "text with nothing to press; pass each as --option 'Label=what it does' (and --default "
               "for the one you propose). Nothing was sent.", file=sys.stderr)
         return 2
+    acts = (args.acts_on_answer or "").strip()
+    if acts and acts != "self":
+        print(f"ask-owner: {acts} acts on the answer, so {acts} must send this card itself, in its own "
+              "conversation with the owner. Nothing was sent or recorded.", file=sys.stderr)
+        return 5
+    if (args.default or args.option) and not acts:
+        print("ask-owner: this card is for something you will do yourself; if another agent will act on the "
+              "answer, stop: that agent must ask (say which with --acts-on-answer self|<agent id>).", file=sys.stderr)
     ws = _workspace(args)
     try:
         refusal = gate_refusal(args.question, args.context, resolve_gate(ws, args.question_gate))
