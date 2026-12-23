@@ -413,21 +413,22 @@ def _put_identity(cdir: Path, acct: dict) -> None:
     write_text_whole(path, json.dumps(data, indent=2, ensure_ascii=False))
 
 
-def switch(ws: Path, cdir: Path, key: str, expect: str = "", by: str = signin_moves.TAP) -> tuple:
+def switch(ws: Path, cdir: Path, key: str, expect: str = "", by: str = signin_moves.TAP, approve: bool = False) -> tuple:
     """(ok, words); ok None when the folder is on `key` already. The current sign-in is saved first when
     it can be (_settle); then the saved one goes into the folder's item, verified by reading back, and its
     identity into `.claude.json`. With `expect`, a folder no longer on that account is left alone (MOVED).
-    A switch made is kept in signin_moves (`by`: tap or auto)."""
+    A switch made is kept in signin_moves (`by`: tap or auto). `approve`: the owner read that it continues
+    sessions on the new account and confirmed it (signin_moves.approve_move); never for an automatic one."""
     try:
         with _locked(ws):
             if expect and current_key(cdir) != expect:
                 return False, MOVED.format(label=(_index(ws).get(key) or {}).get("label") or "that account")
-            return _switch(ws, cdir, key, by)
+            return _switch(ws, cdir, key, by, approve and by == signin_moves.TAP)
     except OSError as e:
         return False, f"Couldn't switch: {type(e).__name__}. Nothing changed."
 
 
-def _switch(ws: Path, cdir: Path, key: str, by: str = signin_moves.TAP) -> tuple:
+def _switch(ws: Path, cdir: Path, key: str, by: str = signin_moves.TAP, approve: bool = False) -> tuple:
     entry = _index(ws).get(key)
     if entry is None:
         return False, "That account is no longer saved here. Nothing changed."
@@ -495,7 +496,7 @@ def _switch(ws: Path, cdir: Path, key: str, by: str = signin_moves.TAP) -> tuple
     except (OSError, ValueError) as e:
         return _reconcile(cdir, service, account, before, want, entry["account"], was_acct, label, left,
                           f"Couldn't switch to {label}: the folder's settings could not be updated ({type(e).__name__}).")
-    if signin_moves.record(ws, cdir, key, by) and by == signin_moves.TAP:
+    if signin_moves.record(ws, cdir, key, by) and approve:
         signin_moves.approve_move(ws, was_acct, entry["account"])
     try:
         accounts = _index(ws)

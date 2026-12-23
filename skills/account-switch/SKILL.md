@@ -33,9 +33,14 @@ identifiers only). A session's monitor reads it through `account_card.py session
 session>] --start <a> --dest <b> --org <org>` when that session's Claude Code asks "This session belongs to
 another account". It copies the session only when the account is the one this skill last moved the folder
 to, within 7 days, the folder still holds it, and the owner has approved that exact pair (start account,
-destination address, destination organisation as the screen draws it). A switch the owner confirms on this
-card approves the pair it will draw (the account the folder was on, then the new one), for the core and every
-worker that signs in from that folder; an automatic switch approves nothing. Otherwise the owner gets one card:
+destination address, destination organisation as the screen draws it). The owner approves a pair
+before a switch: when the pair a "Use" pick will draw (the account the folder is on, then the new one) is not
+approved yet, the pick posts one question that says the open sessions, workers included, continue on the new
+account, that this copies their history and files there, that it can't be undone, and that it covers later
+switches between the two, automatic ones too. Only its "Switch" button (within 5 minutes, once, while the folder
+is still on that account) switches and approves; "Keep the account in use" does neither. When the question can't
+be shown, or a switch is made without it (Settings, `claude_signins.py switch`), the switch approves nothing and
+each session's screen asks. An automatic switch approves nothing and uses a pair already approved. Otherwise the owner gets one card:
 "Continue, and don't ask again" (keeps the pair, `--approve`, and copies the session; the screen's own row of that
 name is chosen only when the account has no organisation, because the screen after it may not name one),
 "Continue this once" or "Leave it".

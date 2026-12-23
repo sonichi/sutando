@@ -1555,6 +1555,14 @@ class SelfRunBase(Base):
         self.addCleanup(who.stop)
         self.sign_in(ACCT_A, OAUTH_A)
 
+    def tap(self, label, *, confirm=True, **kw):
+        """A tap; the question a switch asks first is answered "Switch" unless `confirm` is False."""
+        rc, out = super().tap(label, **kw)
+        if not confirm or out.get("status") != "asked":
+            return rc, out
+        return super().tap(acc.SWITCH_WORDS, event=out["event_id"], card_id=acc.CORE_CONFIRM_ID,
+                           source_message_id=f"$confirm{len(self.fake.calls)}")
+
     def no_network(self, body):
         raise AssertionError("an unexpired saved sign-in was checked over the network")
 
@@ -1670,8 +1678,8 @@ class SelfRunClaude(SelfRunBase):
         self.assertEqual((self.launch.calls, self.restarts), ([], []))
         # One fresh card tells the outcome and names the account now in use, offering the way back.
         card = self.fake.cards()[-1]
-        self.assertEqual(len(self.fake.calls), 3)
-        self.assertEqual((card["id"], self.fake.calls[-1][1]["reply_to"]), (acc.CARD_ID, "$card2"))
+        self.assertEqual(len(self.fake.calls), 4)  # two cards, the question, the outcome
+        self.assertEqual((card["id"], self.fake.calls[-1][1]["reply_to"]), (acc.CARD_ID, "$card3"))
         # The outcome is the card's one line; its Account row names the account now in use.
         self.assertEqual((card["text"], card["groups"][0]["rows"][0]["subtitle"]), (out["say"], "alice@example.com · Acme"))
         self.assertEqual([(i["label"], i.get("disabled", False)) for i in account_menu(card)[:2]],
@@ -1710,25 +1718,96 @@ class SelfRunClaude(SelfRunBase):
         self.sign_in(ACCT_B, OAUTH_B)  # signed in elsewhere since: the record no longer holds
         self.assertEqual(self.session_account(), {"status": "none", "why": "moved"})
 
-    def test_a_tapped_switch_approves_the_pairs_its_sessions_will_draw_and_an_automatic_one_none(self):
-        moves = acc.signins.signin_moves
+    PAIR = ("bob@work.io", "alice@example.com", "Acme")
+    USE = "Use alice@example.com · Acme"
+
+    def approved(self, *pair):
+        return acc.signins.signin_moves.approved(self.ws, *(pair or self.PAIR))
+
+    def ask(self):
+        """The question a "Use" posts: (its card, its event)."""
+        self.post()
+        rc, out = self.tap(self.USE, confirm=False, event=f"$card{len(self.fake.calls)}",
+                           source_message_id=f"$ask{len(self.fake.calls)}")
+        self.assertEqual((rc, out["status"]), (0, "asked"), out)
+        return self.fake.cards()[-1], out["event_id"]
+
+    def answer(self, words, event, tap="$yes", **kw):
+        return self.tap(words, confirm=False, event=event, card_id=acc.CORE_CONFIRM_ID, source_message_id=tap, **kw)
+
+    def test_the_owner_reads_what_a_switch_shares_before_the_tap_that_approves_it(self):
         self.both_saved()
-        alice = next(k for k, v in acc.signins._index(self.ws).items() if v["account"]["emailAddress"] == "alice@example.com")
-        ok, _ = acc.signins.switch(self.ws, self.cdir, alice, by=moves.AUTO)
-        self.assertTrue(ok)
-        self.assertEqual(moves.pairs(self.ws), [], "an automatic switch is not the owner's word")
+        card, event = self.ask()
+        self.assertEqual((self.identity()["emailAddress"], self.approved()), ("bob@work.io", False), "nothing yet")
+        self.assertEqual(card["text"], (
+            "Switch to alice@example.com · Acme? Your open sessions here, workers included, will continue on "
+            "alice@example.com · Acme. That copies their history and the files they read to that account, and its "
+            "organization's admins may be able to read it. This can't be undone. It also applies each time this "
+            "computer switches from bob@work.io to alice@example.com · Acme, automatic switches included. Nothing has "
+            "changed yet. Tap \"Switch\" within 5 minutes, or keep the account in use."))
+        self.assertEqual([b["label"] for b in card["buttons"]], [acc.SWITCH_WORDS, acc.KEEP_WORDS])
+        rc, out = self.answer(acc.SWITCH_WORDS, event)
+        self.assertEqual((rc, out["status"], self.identity()["emailAddress"]), (0, "done", "alice@example.com"))
+        pairs = acc.signins.signin_moves.pairs(self.ws)
+        self.assertEqual([(p["start"], p["dest"], p["org"]) for p in pairs], [self.PAIR], "exactly the pair it named")
+        self.assertEqual(self.answer(acc.SWITCH_WORDS, event, "$again")[1]["say"], acc.WORKER_NOT_OPEN, "good once")
+
+    def test_an_approved_switch_is_not_asked_again_and_an_account_with_no_organisation_names_no_admins(self):
+        self.both_saved()
+        _, event = self.ask()
+        self.answer(acc.SWITCH_WORDS, event)
         self.post()
-        self.tap("Use bob@work.io", event=f"$card{len(self.fake.calls)}", source_message_id="$t2")
-        self.assertEqual(sorted((p["start"], p["dest"], p["org"]) for p in moves.pairs(self.ws)),
-                         [("alice@example.com", "bob@work.io", ""), ("alice@example.com (Acme)", "bob@work.io", "")])
+        rc, out = self.tap("Use bob@work.io", confirm=False, event=f"$card{len(self.fake.calls)}", source_message_id="$b")
+        self.assertEqual(out["status"], "asked", "the way back is another pair")
+        self.assertNotIn("admins", self.fake.cards()[-1]["text"])
+        self.answer(acc.SWITCH_WORDS, out["event_id"], "$b2")
+        self.assertEqual(self.identity()["emailAddress"], "bob@work.io")
         self.post()
-        self.tap("Use alice@example.com · Acme", event=f"$card{len(self.fake.calls)}", source_message_id="$t3")
-        for start, dest, org, want in (("bob@work.io", "alice@example.com", "Acme", True),
-                                       ("bob@work.io", "alice@example.com", "", False),
-                                       ("bob@work.io", "alice@example.com", "Other", False),
-                                       ("someone@example.net", "alice@example.com", "Acme", False),
-                                       ("bob@work.io", "carol@example.net", "Acme", False)):
-            self.assertEqual(moves.approved(self.ws, start, dest, org), want, (start, dest, org))
+        rc, out = self.tap(self.USE, confirm=False, event=f"$card{len(self.fake.calls)}", source_message_id="$c")
+        self.assertEqual((out["status"], self.identity()["emailAddress"]), ("done", "alice@example.com"))
+
+    def test_keeping_the_account_switches_nothing_and_approves_nothing(self):
+        self.both_saved()
+        _, event = self.ask()
+        rc, out = self.answer(acc.KEEP_WORDS, event)
+        self.assertEqual((rc, out["say"]), (0, acc.CORE_KEPT))
+        self.assertEqual((self.identity()["emailAddress"], self.approved()), ("bob@work.io", False))
+        self.assertNotEqual(self.answer(acc.SWITCH_WORDS, event, "$late")[1]["status"], "done")
+
+    def test_a_question_that_could_not_be_shown_still_switches_and_approves_nothing(self):
+        self.both_saved()
+        real = acc._post
+        post = lambda ws, room, body, card, *a, **k: (  # noqa: E731
+            {"status": "failed", "why": "not shown"} if card["id"] == acc.CORE_CONFIRM_ID else real(ws, room, body, card, *a, **k))
+        with mock.patch.object(acc, "_post", post):
+            rc, out = self.tap(self.USE, confirm=False, event="$card2")
+        self.assertEqual((rc, out["status"], self.identity()["emailAddress"]), (0, "done", "alice@example.com"))
+        self.assertEqual((self.approved(), acc.signins.signin_moves.pairs(self.ws)), (False, []))
+
+    def test_a_confirmation_for_another_start_account_is_not_acted_on(self):
+        self.both_saved()
+        _, event = self.ask()
+        self.sign_in(dict(ACCT_B, accountUuid="uuid-carol", emailAddress="carol@example.net"), OAUTH_B)
+        rc, out = self.answer(acc.SWITCH_WORDS, event)
+        self.assertNotEqual(out["status"], "done", out)
+        self.assertEqual((self.identity()["emailAddress"], acc.signins.signin_moves.pairs(self.ws)), ("carol@example.net", []))
+
+    def test_only_the_confirmed_switch_approves_never_an_automatic_one_or_a_caller_that_showed_no_words(self):
+        self.both_saved()
+        moves, sg = acc.signins.signin_moves, acc.signins
+        alice = next(k for k, v in sg._index(self.ws).items() if v["account"]["emailAddress"] == "alice@example.com")
+        for kw in ({"by": moves.AUTO, "approve": True}, {"by": moves.AUTO}, {}):
+            self.sign_in(ACCT_B, OAUTH_B)
+            self.assertTrue(sg.switch(self.ws, self.cdir, alice, **kw)[0], kw)
+            self.assertEqual(moves.pairs(self.ws), [], kw)
+        # An automatic switch uses a pair the owner approved before.
+        self.assertTrue(moves.approve_pair(self.ws, *self.PAIR))
+        got = self.session_account("--start", self.PAIR[0], "--dest", self.PAIR[1], "--org", self.PAIR[2])
+        self.assertEqual((got["status"], got["approved"]), ("expected", True))
+        for start, dest, org in (("bob@work.io", "alice@example.com", ""), ("bob@work.io", "alice@example.com", "Other"),
+                                 ("someone@example.net", "alice@example.com", "Acme"),
+                                 ("bob@work.io", "carol@example.net", "Acme")):
+            self.assertFalse(self.approved(start, dest, org), (start, dest, org))
 
     def test_a_tapped_switchs_approval_covers_a_worker_on_the_cores_folder_and_no_other_folder(self):
         import core_limit_hold as clh
@@ -2953,7 +3032,8 @@ class WorkerSwitchConfirmation(WorkerBase):
         self.assertEqual(len(self.fake.calls), before + 1)
         card = self.fake.cards()[-1]
         self.assertEqual((card["id"], card["state"], self.fake.calls[-1][3]), (acc.WORKER_CONFIRM_ID, "pending", WDM))
-        for part in ("the core and every worker", "alice@example.com · Acme", "Nothing has changed yet"):
+        for part in ("the core and every worker", "alice@example.com · Acme", "Nothing has changed yet",
+                     "That copies their history and the files they read to that account", "This can't be undone"):
             self.assertIn(part, card["text"])
         asked = self.open_asks()[WID]
         self.assertEqual([(b["reply"], b["command"]) for b in card["buttons"]],
@@ -2985,6 +3065,8 @@ class WorkerSwitchConfirmation(WorkerBase):
         rc, out = self.answer(acc.CONFIRM_WORDS, event)
         self.assertEqual((rc, out["status"]), (0, "done"), out)
         self.assertEqual(self.on(), "alice@example.com")
+        self.assertTrue(acc.signins.signin_moves.approved(self.ws, "bob@work.io", "alice@example.com", "Acme"),
+                        "the words were on the card he confirmed")
         self.assertEqual(self.fake.calls[-1][3], WDM, "its outcome is told in the worker's DM")
         self.assertEqual(self.fake.cards()[-1]["id"], acc.WORKER_CARD_ID)
         self.assertEqual(self.open_asks(), {})
@@ -3012,7 +3094,7 @@ class WorkerSwitchConfirmation(WorkerBase):
         want = {"nonce": "ab" * 8, "worker": WID, "room": WDM, "owner": OWNER, "event": "$e"}
         for age, key in ((acc.CONFIRM_TTL_S - 1, "k"), (acc.CONFIRM_TTL_S, ""), (-1, "")):
             acc.stage_confirm(self.ws, dict(want, key="k", ts=1000.0))
-            self.assertEqual(acc.take_confirm(self.ws, want, 1000.0 + age), key, age)
+            self.assertEqual(acc.take_confirm(self.ws, want, 1000.0 + age), (key, ""), age)
 
     def test_a_nonce_issued_in_another_workers_dm_is_refused(self):
         _, event, nonce = self.ask()
@@ -3033,7 +3115,7 @@ class WorkerSwitchConfirmation(WorkerBase):
                 _, event, nonce = self.ask()
                 rec = self.open_asks()[WID]
                 want = {k: rec[k] for k in ("nonce", "worker", "room", "owner", "event")}
-                self.assertEqual(acc.take_confirm(self.ws, dict(want, **{field: other}), rec["ts"]), "")
+                self.assertEqual(acc.take_confirm(self.ws, dict(want, **{field: other}), rec["ts"]), ("", ""))
                 rc, out = self.answer(acc.CONFIRM_WORDS, event)            # a nonce presented wrongly is closed
                 self.assertEqual((out["status"], self.on()), ("refused", "bob@work.io"))
 
@@ -3202,7 +3284,7 @@ class WorkerUnresolved(WorkerBase):
         _, event, _ = self.ask()
         before = len(self.fake.calls)
         for verb in (acc.ADD, acc.KEY_ADD):
-            with self.subTest(verb), mock.patch.object(acc, "worker_tap", lambda *a, **k: (None, verb)), \
+            with self.subTest(verb), mock.patch.object(acc, "worker_tap", lambda *a, **k: (None, verb, "")), \
                     mock.patch.object(acc, "add_reply", side_effect=AssertionError("the core's add ran")), \
                     mock.patch.object(acc, "key_reply", side_effect=AssertionError("the core's key box ran")):
                 self.assertEqual(self.answer(acc.CONFIRM_WORDS, event), (2, {"status": "refused", "say": acc.GONE}))

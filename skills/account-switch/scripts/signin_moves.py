@@ -5,7 +5,7 @@ the account pairs the owner let a session be copied between.
 Writers, each under the file's one lock and replacing it whole: `record`, called by the one switch
 (`claude_signins._switch`) once the folder holds the new account; `void`; and `approve_pair`, called for the
 owner's "Continue, and don't ask again" on a session-account card and, through `approve_move`, by a switch
-the owner confirmed on the account card (never an automatic one). One reader, `expected`, for a
+the owner confirmed on a card that said so (`account_card.consent`; never an automatic one). One reader, `expected`, for a
 session's monitor (through `account_card.py session-account`).
 
     <workspace>/state/claude-signin-moves.json
