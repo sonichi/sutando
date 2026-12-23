@@ -228,7 +228,7 @@ class StaleProactiveBacklogTest(unittest.TestCase):
         verdict = hc.check_stale_proactive_backlog()
         self.assertEqual(verdict["status"], "warn")
         self.assertIn("1 owner-private item(s) held unsent; oldest hitl:card-1", verdict["detail"])
-        self.assertIn("a card posted before owner records existed: held until it is resolved", verdict["detail"])
+        self.assertIn("no stored owner and room record", verdict["detail"])
 
     def test_the_list_command_names_each_held_item_and_exits_non_zero(self) -> None:
         import contextlib
@@ -256,7 +256,7 @@ class StaleProactiveBacklogTest(unittest.TestCase):
             rc = owner_private_holds.main(["--workspace", str(self.ws)])
         self.assertIn("and 2 more held now, not listed", out.getvalue())
         self.assertIn("(and 2 more held now, not listed)", hc.check_stale_proactive_backlog()["detail"])
-        self.assertTrue(lines[0].startswith("hitl:card-1\t2h00m\ta card posted before owner records existed"), lines)
+        self.assertTrue(lines[0].startswith("hitl:card-1\t2h00m\tno stored owner and room record"), lines)
 
     def test_a_held_owner_notice_and_an_unreadable_ledger_are_reported(self) -> None:
         (self.ws / "state").mkdir(exist_ok=True)

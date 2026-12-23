@@ -39,18 +39,12 @@ def registry_reply(gb, method, path, payload, owner_dm: str):
 def known_owner(gb, agent: str = AGENT):
     """An agent identity (`agent` unless the test set one) and an owner read fresh from the registry."""
     saved = (os.environ.get("AGENT_MXID"), dict(gb._HITL_OWNER))
-    routed = {k: gb._ROUTING.get(k) for k in ("checked_owner", "owner_since")}
     if not gb._reenroll_identity():
         os.environ["AGENT_MXID"] = agent
     gb._HITL_OWNER.update(mxid="", at=0.0, bad_at=None)
-    # The connection has long had this owner: a card raised in the test was raised for them.
-    gb._ROUTING.update(checked_owner=owner_of(gb._reenroll_identity()), owner_since=1.0)
-    if gb._ROUTING["owner_dm"]:
-        gb._stamp_owner_verified()  # what a refresh leaves for whoever raises a card
     try:
         yield
     finally:
-        gb._ROUTING.update(routed)
         if saved[0] is None:
             os.environ.pop("AGENT_MXID", None)
         else:

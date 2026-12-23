@@ -81,8 +81,7 @@ class Base(unittest.TestCase):
         shutil.rmtree(rgb._STATE / "hitl", ignore_errors=True)
         self.store_root = card.store_root(rgb._STATE)
         self.store_root.mkdir(parents=True)
-        rgb._ROUTING.update(owner_dm=DM, persisted=DM, loaded=True, next=1e18, checked_owner=OWNER, owner_since=1.0)
-        rgb._stamp_owner_verified()  # what a refresh leaves for whoever raises a card
+        rgb._ROUTING.update(owner_dm=DM, persisted=DM, loaded=True, next=1e18)
         self.default = HitlStore(card.default_root(rgb._STATE))
         self.default_req = HitlManager(self.default).create(HumanRequirement(
             kind="permission", runtime="claude", message="m", guard="g-%s" % os.urandom(3).hex(),

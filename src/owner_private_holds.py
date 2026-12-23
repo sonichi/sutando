@@ -20,8 +20,6 @@ from pathlib import Path
 from workspace_default import resolve_workspace, status_path
 
 HOLD_EXPIRES_S = 3600
-CARD_PREFIX = "hitl:"
-LEGACY_CARD_MARK = "no stored owner and room record"
 OVERFLOW_KEY = "+overflow"
 
 
@@ -42,8 +40,7 @@ def omitted(workspace: Path, now: "float | None" = None) -> int:
 
 
 def held(workspace: Path, now: "float | None" = None) -> "list[tuple[str, int, str]]":
-    """(what, seconds held, reason), oldest first. A card that predates its record is named as
-    one: it stays held until the card is resolved."""
+    """(what, seconds held, reason), oldest first."""
     import owner_notice  # noqa: PLC0415
     now = time.time() if now is None else now
     out = []
@@ -55,10 +52,7 @@ def held(workspace: Path, now: "float | None" = None) -> "list[tuple[str, int, s
         for what, entry in (record.items() if isinstance(record, dict) else ()):
             if not isinstance(entry, dict) or now - float(entry.get("seen") or entry.get("since") or 0) > HOLD_EXPIRES_S:
                 continue
-            reason = str(entry.get("reason") or "")
-            if str(what).startswith(CARD_PREFIX) and LEGACY_CARD_MARK in reason:
-                reason = f"a card posted before owner records existed: held until it is resolved ({reason})"
-            out.append((str(what), int(now - float(entry.get("since") or now)), reason))
+            out.append((str(what), int(now - float(entry.get("since") or now)), str(entry.get("reason") or "")))
     try:
         out += [(f"owner notice {key}", int(now - since), why)
                 for key, why, since in owner_notice.held_entries(Path(workspace))]

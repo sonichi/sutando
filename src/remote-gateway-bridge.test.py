@@ -1937,9 +1937,6 @@ def main() -> int:
     check(STATE["room_posts"][-1]["room_id"] == "!dm:example.org",
           "proactive delivery goes to the gateway's owner_dm_room, not the pinned room")
     _rec = json.loads(rtc._routing_file().read_text())
-    _owner_since = _rec.pop("owner_since", None)
-    check(isinstance(_owner_since, float) and 0 < _owner_since <= time.time(),
-          "the record keeps when this owner was first read")
     check(_rec == {"identity": "@agent-t:example.org", "gateway": rtc._redact_url(rtc.URL),
                    "binding": rtc.gateway_instance.binding_digest("@agent-t:example.org", rtc.URL),
                    "owner_dm": "!dm:example.org", "owner": "@owner:example.org", "private": True}

@@ -145,32 +145,6 @@ def store_roots(workspace: Optional[Path] = None) -> List[Path]:
     return [default, *siblings]
 
 
-RECIPIENTS_KEY = "recipients"
-VERIFIED_OWNER_GLOB = "owner-verified*.json"
-VERIFIED_OWNER_MAX_AGE_S = 600.0
-
-
-def creation_recipients(root: Path, now: Optional[float] = None) -> List[Dict]:
-    """Each connection's agent, owner, owner DM and owner epoch as its gateway verified them
-    within VERIFIED_OWNER_MAX_AGE_S, read from the state directory this store sits under: whom
-    a card raised now is for. [] when no verification is that fresh; such a card names nobody."""
-    now = time.time() if now is None else now
-    out: List[Dict] = []
-    for path in sorted(Path(root).parent.parent.glob(VERIFIED_OWNER_GLOB)):
-        try:
-            d = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        if not isinstance(d, dict) or not all(isinstance(d.get(k), str) and d[k] for k in ("agent", "owner", "room")):
-            continue
-        at, since = d.get("at"), d.get("since")
-        if not all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in (at, since)):
-            continue
-        if 0 <= now - at <= VERIFIED_OWNER_MAX_AGE_S:
-            out.append({"agent": d["agent"], "owner": d["owner"], "room": d["room"], "since": since})
-    return out
-
-
 def default_store(workspace: Optional[Path] = None) -> Path:
     """Where every hitl component on a host keeps requirements: the hook driver
     writes here, the supervisor projects from here. One store, one card. With no
@@ -190,7 +164,6 @@ class HitlStore:
         self._lock_fd: Optional[int] = None
         self._lock_depth = 0
         self.last_skipped: tuple = ()
-        self._raised_for: Dict[str, List[Dict]] = {}
 
     @staticmethod
     def valid_id(req_id: str) -> bool:
@@ -219,21 +192,12 @@ class HitlStore:
                 os.close(self._lock_fd)
                 self._lock_fd = None
 
-    def raised_for(self, req_id: str, recipients: List[Dict]) -> None:
-        """Whom a card about to be saved for the first time is for. The save that creates its
-        record stores it; a record that already exists keeps what its first save stored."""
-        self._raised_for[req_id] = list(recipients)
-
     def save(self, req: HumanRequirement, projection: Optional[Dict] = None) -> None:
-        raw = self._load_raw(req.id)
-        recipients = self._raised_for.pop(req.id, None)
         payload = {
             "requirement": _req_to_dict(req),
             "projection": projection
-            or raw.get("projection", {"revision": 0, "event_id": None}),
+            or self._load_raw(req.id).get("projection", {"revision": 0, "event_id": None}),
         }
-        if RECIPIENTS_KEY in raw or recipients is not None:
-            payload[RECIPIENTS_KEY] = raw[RECIPIENTS_KEY] if RECIPIENTS_KEY in raw else recipients
         fd, tmp = tempfile.mkstemp(dir=str(self.root), prefix=".tmp-")
         try:
             with os.fdopen(fd, "w") as f:
@@ -311,12 +275,6 @@ class HitlStore:
         raw = self._load_raw(req_id)
         return raw.get("projection") or {"revision": 0, "event_id": None}
 
-    def recipients(self, req_id: str) -> Optional[List[Dict]]:
-        """Who the card was raised for, as stored when it was created; None for a record that
-        stores none (one written before this was kept)."""
-        got = self._load_raw(req_id).get(RECIPIENTS_KEY)
-        return [r for r in got if isinstance(r, dict)] if isinstance(got, list) else None
-
     def all(self) -> List[HumanRequirement]:
         out, skipped = [], []
         for p in sorted(self.root.glob("hitl_*.json")):
@@ -368,7 +326,6 @@ class HitlManager:
                 req.chosen_action = choice
                 req.decided_by = POLICY_DECIDER
                 req.transition(STATUS_IN_PROGRESS)
-            self.store.raised_for(req.id, creation_recipients(self.store.root))
             self.store.save(req)
         if req.decided_by != POLICY_DECIDER and req.status not in TERMINAL_STATUSES:
             _activity(req.blocked_task_ids, "WAITING", req.kind)  # policy-answered: nobody is waiting

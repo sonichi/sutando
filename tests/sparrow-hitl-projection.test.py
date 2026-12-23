@@ -252,7 +252,6 @@ class OneRefusedCard(unittest.TestCase):
         B._ROUTING.update(owner_dm="!room:example.invalid", loaded=True, next=B.time.time() + 3600)
         self.manager = hm.HitlManager(hm.HitlStore(hm.default_store(self.ws)))
         self.addCleanup(B._hitl_modules()[1]._NO_ACCEPT_SINCE.clear)
-        owner_known(self)  # before the cards are raised: each stores whom it is for
         ids = sorted(self.manager.create(hs.HumanRequirement(
             kind="choice", runtime="claude", message=f"card {g}", guard=g,
             actions=[hs.Action(id="ok", kind="answer", label="OK")])).id for g in ("g1", "g2"))
@@ -260,6 +259,7 @@ class OneRefusedCard(unittest.TestCase):
         B._req = lambda method, path, payload=None, timeout=None: (
             registry_reply(B, method, path, payload, B._ROUTING["owner_dm"])
             or self._send(method, path, payload, timeout))
+        owner_known(self)
         B._hitl_backoff_reset()
 
     def tearDown(self):
@@ -428,6 +428,7 @@ class OwnerDmCheckedAtSend(unittest.TestCase):
         self.assertEqual(B._project_hitl(log=lambda *a: None), 0)
         self.assertEqual(self.calls, [], "fail closed")
         B._hitl_backoff_reset()
+        B._hold_backoff_reset()  # a later pass, once the held card is due to be checked again
         self.roster = None
         self.assertEqual(B._project_hitl(log=lambda *a: None), 1)
         self.assertEqual([p["extra_content"][hs.WIRE_FIELD]["id"] for _, _, p in self.calls], [req.id])
@@ -453,101 +454,84 @@ class OwnerDmCheckedAtSend(unittest.TestCase):
         held = {first.id, second.id} - {self.calls[0][2]["extra_content"][hs.WIRE_FIELD]["id"]}
         self.assertTrue(all(self.manager.needs_projection(i) for i in held), "held: nothing recorded")
 
-    def test_a_card_stores_whom_it_was_raised_for_and_no_later_save_rewrites_it(self):
-        req = self._requirement()
-        stored = self.manager.store.recipients(req.id)
-        self.assertEqual(stored, [{"agent": "@lane-agent:example.invalid", "owner": "@lane-owner:example.invalid",
-                                   "room": "!room:example.invalid", "since": 1.0}])
-        B._ROUTING.update(checked_owner="@new-owner:example.invalid", owner_since=5.0)
-        B._stamp_owner_verified()
-        self.manager.store.raised_for(req.id, [{"agent": "x"}])
-        self.manager.store.save(req, self.manager.store.projection(req.id))
-        self.assertEqual(self.manager.store.recipients(req.id), stored)
+    def test_a_card_for_a_room_that_is_not_the_current_owner_dm_is_held_and_listed(self):
+        req = self.manager.create(hs.HumanRequirement(
+            kind="choice", runtime="claude", message="for the owner", guard="old-dm", room="!old-dm:example.invalid",
+            actions=[hs.Action(id="ok", kind="answer", label="OK")]))
+        current = self._requirement(guard="now")
+        self.assertEqual(B._project_hitl(log=lambda *a: None), 1)
+        self.assertEqual([p["room_id"] for _, _, p in self.calls], ["!room:example.invalid"],
+                         "the card for the current owner DM is sent; the other is not sent unchecked")
+        self.assertEqual(self.calls[0][2]["extra_content"][hs.WIRE_FIELD]["id"], current.id)
+        self.assertTrue(self.manager.needs_projection(req.id), "held: nothing recorded")
+        import owner_private_holds
+        listed = owner_private_holds.held(self.ws)
+        self.assertEqual([(what, why) for what, _, why in listed],
+                         [(f"hitl:{req.id}", "a card for !old-dm:example.invalid, which is not this connection's "
+                                             "current owner DM; held, not posted")])
+        self.assertNotIn("!old-dm:example.invalid", self.reads, "no read is spent on a room that is not the owner DM")
 
-    def test_a_card_for_the_old_owner_dm_is_held_after_a_relink(self):
+    def _relink(self, new_owner="@new-owner:example.invalid", new_dm="!new-dm:example.invalid"):
+        """The registry names another owner, and the connection reads that owner's own two-member DM."""
+        inner, agent = B._req, B._reenroll_identity()
+
+        def relinked(method, path, payload=None, timeout=None):
+            if method == "GET" and path == "/v1/agents":
+                return {"agents": [{"id": agent, "owner": new_owner, "owner_dm_room": new_dm}]}
+            if (payload or {}).get("op") == "members" and payload.get("room_id") == new_dm:
+                self.reads.append(new_dm)
+                return {"members": [{"user_id": agent}, {"user_id": new_owner}]}
+            return inner(method, path, payload, timeout)
+        B._req = relinked
+        B._HITL_OWNER.update(mxid="", at=0.0, bad_at=None)
+        B._ROUTING.update(owner_dm=new_dm)
+        return new_dm
+
+    def test_after_an_owner_switch_a_card_with_a_stored_room_is_held_never_rerouted(self):
+        req = self.manager.create(hs.HumanRequirement(
+            kind="choice", runtime="claude", message="for the first owner", guard="stored",
+            room="!room:example.invalid", actions=[hs.Action(id="ok", kind="answer", label="OK")]))
+        new_dm = self._relink()
+        for _ in range(2):
+            B._hitl_backoff_reset()
+            B._hold_backoff_reset()
+            self.assertEqual(B._project_hitl(log=lambda *a: None), 0)
+        self.assertEqual(self.calls, [], "not posted in its stored room, and not re-routed to the current owner DM")
+        self.assertTrue(self.manager.needs_projection(req.id))
+        self.assertIn(f"hitl:{req.id}", B._read_private_json(B._private_holds_file()))
+        self.assertNotIn(new_dm, [p.get("room_id") for _, _, p in self.calls])
+
+    def test_known_limit_a_bare_card_raised_before_an_owner_switch_goes_to_the_current_owners_exact_dm(self):
+        """A card that names no room stores nobody it was raised for (tracked as a follow-up): after
+        a relink it goes, past the exact two-member check, to the current owner's DM. Never a shared room."""
         req = self._requirement()
-        stored = self.manager.store.recipients(req.id)
-        # Relinked: another owner in the registry row, in the same room and in a new owner DM.
+        new_dm = self._relink()
+        self.assertEqual(B._project_hitl(log=lambda *a: None), 1)
+        self.assertEqual([(p["room_id"], p["extra_content"][hs.WIRE_FIELD]["id"]) for _, _, p in self.calls],
+                         [(new_dm, req.id)])
+        self.assertEqual(self.reads, [new_dm], "sent only after that room read as exactly the agent and its owner")
+
+    def test_a_card_is_sent_to_the_new_owner_dm_reading_only_past_the_guard(self):
+        req = self._requirement()
         new_owner, inner = "@new-owner:example.invalid", B._req
 
         def relinked(method, path, payload=None, timeout=None):
             if method == "GET" and path == "/v1/agents":
-                return {"agents": [{"id": B._reenroll_identity(), "owner": new_owner, "owner_dm_room": "!new:example.invalid"}]}
+                return {"agents": [{"id": B._reenroll_identity(), "owner": new_owner, "owner_dm_room": "!room:example.invalid"}]}
             return inner(method, path, payload, timeout)
         B._req = relinked
-        for dm, since in (("!room:example.invalid", 1.0), ("!new:example.invalid", 9.0)):
-            B._ROUTING.update(owner_dm=dm, checked_owner=new_owner, owner_since=since)
-            self.roster = [B._reenroll_identity(), new_owner]
-            B._hitl_backoff_reset()
-            self.assertEqual(B._project_hitl(log=lambda *a: None), 0)
-        self.assertEqual(self.calls, [], "neither the old DM nor the new owner's gets the card")
-        self.assertEqual(self.manager.store.recipients(req.id), stored, "its record is not rewritten")
-        holds = B._read_private_json(B._private_holds_file())
-        self.assertIn(f"hitl:{req.id}", holds, "the hold is recorded with a reason for the health surface")
-
-    def test_a_relink_away_and_back_holds_a_card_raised_before_it(self):
-        req = self._requirement()
-        B._ROUTING.update(owner_since=7.0)  # the same owner again, read anew after another was
         self.assertEqual(B._project_hitl(log=lambda *a: None), 0)
-        self.assertEqual(self.calls, [], "the same owner name in a later spell is not proof it was theirs")
-        self.assertIn("earlier spell", B._read_private_json(B._private_holds_file())[f"hitl:{req.id}"]["reason"])
+        self.assertEqual(self.calls, [], "the registry names another owner than the room's members: held")
+        self.assertTrue(self.manager.needs_projection(req.id))
 
-    def _raised_without_a_record(self, guard="old"):
-        """A card as an earlier version, or a creator with no fresh verification, leaves it."""
-        B._owner_verified_file().unlink()
-        req = self._requirement(guard=guard)
-        B._stamp_owner_verified()
-        self.assertEqual(self.manager.store.recipients(req.id), [], "nobody is named on it")
-        return req
-
-    def test_a_stale_or_malformed_verification_names_nobody(self):
-        root = self.manager.store.root
-        self.assertEqual(len(hm.creation_recipients(root)), 1)
-        self.assertEqual(hm.creation_recipients(root, now=B.time.time() + hm.VERIFIED_OWNER_MAX_AGE_S + 5), [])
-        for text in ("{not json", "[]", '{"agent": "a", "owner": "o", "room": ""}',
-                     '{"agent": "a", "owner": "o", "room": "r", "at": "now", "since": 1}'):
-            B._owner_verified_file().write_text(text)
-            self.assertEqual(hm.creation_recipients(root), [], text)
-
-    def test_an_old_card_never_posted_is_held_after_the_upgrade(self):
-        req = self._raised_without_a_record()
-        for _ in range(2):
-            B._hitl_backoff_reset()
-            self.assertEqual(B._project_hitl(log=lambda *a: None), 0)
-        self.assertEqual(self.calls, [], "a card that names nobody is not sent to today's owner")
-        self.assertTrue(self.manager.needs_projection(req.id), "it stays pending, uncharged")
-        self.assertIn("no stored owner and room record", B._read_private_json(B._private_holds_file())[f"hitl:{req.id}"]["reason"])
-        new = self._requirement(guard="after")
-        B._hitl_backoff_reset()
-        self.assertEqual(B._project_hitl(log=lambda *a: None), 1)
-        self.assertEqual([p["extra_content"][hs.WIRE_FIELD]["id"] for _, _, p in self.calls], [new.id],
-                         "a card raised since, under its own id, is sent")
-
-    def test_an_old_card_whose_send_had_no_known_outcome_is_held_after_the_upgrade(self):
+    def test_a_held_card_waits_between_checks(self):
         req = self._requirement()
-        inner = B._req
-
-        def lost_answer(method, path, payload=None, timeout=None):
-            if (payload or {}).get("op") == "message":
-                self.calls.append((method, path, payload))
-                raise TimeoutError("the answer never came back")
-            return inner(method, path, payload, timeout)
-        B._req = lost_answer
-        with self.assertRaises(TimeoutError):
-            B._project_hitl(log=lambda *a: None)
-        self.assertEqual(len(self.calls), 1)
-        self.assertIsNone(self.manager.projection_target(req.id), "no outcome was recorded for it")
-        B._req = inner
-        # As an earlier version left it: the record on disk names nobody.
-        path = self.manager.store.root / f"{req.id}.json"
-        raw = json.loads(path.read_text())
-        del raw["recipients"]
-        path.write_text(json.dumps(raw))
-        for _ in range(2):
-            B._hitl_backoff_reset()
-            self.assertEqual(B._project_hitl(log=lambda *a: None), 0)
-        self.assertEqual(len(self.calls), 1, "it is not sent again to whoever the owner is now")
-        self.assertIsNone(self.manager.store.recipients(req.id), "and nothing writes a record onto it later")
+        wire = {"room_id": "!room:example.invalid", "extra_content": {hs.WIRE_FIELD: {"id": req.id}}}
+        self.roster, send = "unreadable", B._hitl_sender()
+        self.assertEqual((send(wire), len(self.reads)), ({}, 1))
+        self.assertEqual((send(wire), len(self.reads)), ({}, 1), "found held a moment ago: no second read yet")
+        B._hold_backoff_reset()
+        self.assertEqual((send(wire), len(self.reads)), ({}, 2))
 
     def test_a_held_item_beyond_the_record_is_counted_once_and_not_after_it_resolves(self):
         import owner_private_holds
@@ -564,33 +548,6 @@ class OwnerDmCheckedAtSend(unittest.TestCase):
         later = B.time.time() + owner_private_holds.HOLD_EXPIRES_S + 5
         self.assertEqual((owner_private_holds.held(self.ws, later), owner_private_holds.omitted(self.ws, later)), ([], 0),
                          "a hold nothing renews is neither listed nor counted")
-
-    def test_a_room_card_is_not_owner_private_but_its_owner_dm_fallback_is(self):
-        req = self.manager.create(hs.HumanRequirement(
-            kind="choice", runtime="claude", message="in a room", guard="g9", room="!shared:example.invalid",
-            actions=[hs.Action(id="ok", kind="answer", label="OK")]))
-        wire = {"extra_content": {hs.NOTICE_FIELD: {"ids": [req.id]}}}
-        store = self.manager.store
-        self.assertIsNone(B._hitl_send_hold({"room_id": "!shared:example.invalid", **wire}, store))
-        self.assertEqual(self.reads, [], "its own room is room speech: no owner DM read")
-        self.roster = [B._reenroll_identity(), "@someone-else:example.invalid"]
-        self.assertIsNotNone(B._hitl_send_hold({"room_id": "!room:example.invalid", **wire}, store))
-        self.assertIsNotNone(B._hitl_send_hold({"room_id": "!room:example.invalid"}, store), "a post naming no card is held")
-
-    def test_a_card_for_the_owner_dm_is_not_rerouted_and_a_held_one_waits_between_checks(self):
-        req = self._requirement()
-        wire = {"extra_content": {hs.WIRE_FIELD: {"id": req.id}}}
-        self.assertIn("not re-routed", B._hitl_send_hold({"room_id": "!elsewhere:example.invalid", **wire},
-                                                         self.manager.store))
-        self.roster, send = "unreadable", B._hitl_sender(self.manager.store)
-        self.assertEqual((send({"room_id": "!room:example.invalid", **wire}), len(self.reads)), ({}, 1))
-        self.assertEqual((send({"room_id": "!room:example.invalid", **wire}), len(self.reads)), ({}, 1),
-                         "found held a moment ago: no second read yet")
-
-        class Unreadable:
-            def recipients(self, req_id):
-                raise OSError("store unreadable")
-        self.assertIsNone(B._card_recipient(Unreadable(), req.id))
 
 
 if __name__ == "__main__":

@@ -434,6 +434,19 @@ def main() -> int:
         mod._post_proactive()
     check(gw.reads.count("members") == 1 and gw.posts[1:] == [],
           f"i) after a restart it is checked once and then waits again: {gw.reads.count('members')}")
+    gw.reads.clear()
+    for _ in range(2):  # two whole outbound passes, no card waiting: results, proactive, cards, acks
+        clock[0] += 0.1
+        mod._outbound_cycle(set(), {})
+    whole = (gw.reads.count("/v1/agents"), gw.reads.count("members"))
+    check(whole == (0, 0) and gw.posts[1:] == [],
+          f"i) whole outbound passes with no card waiting leave a held message's wait alone: {whole} reads")
+    clock[0] += getattr(mod, "HOLD_RECHECK_MAX_S", 0.0) + 1
+    gw.reads.clear()
+    for _ in range(2):
+        clock[0] += 0.1
+        mod._outbound_cycle(set(), {})
+    check(gw.reads.count("members") == 1, f"i) and once its wait is over, one check for two passes: {gw.reads.count('members')}")
     gw.raw.pop(DM_A)
     gw.rows[AGENT_A]["owner_dm_room"] = DM_A2
     gw.members[DM_A2] = [AGENT_A, OWNER_A]
