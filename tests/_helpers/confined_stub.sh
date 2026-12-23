@@ -9,5 +9,5 @@ case "${0##*/} $1 ${2:-}" in
   "gh repo view") echo '{"url": "https://github.com/o/r"}'; exit 0;;
   "gh pr view")
     a="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-    printf '{"url": "https://%s/pull/%s", "headRefOid": "%s", "baseRefOid": "%s", "files": []}\n' "$4" "$5" "$a" "$a"; exit 0;;
+    printf '{"url": "https://%s/pull/%s", "headRefOid": "%s", "baseRefOid": "%s", "files": [], "changedFiles": 0}\n' "$4" "$5" "$a" "$a"; exit 0;;
 esac

@@ -477,7 +477,7 @@ class RealCodex(Host):
         def gh(args, cwd=None):
             if args[0] == "pr":
                 return json.dumps({"url": "https://github.com/o/r/pull/7", "headRefOid": "a" * 40, "baseRefOid": "b" * 40,
-                                   "files": [{"path": p} for p in body]}).encode()
+                                   "files": [{"path": p} for p in body], "changedFiles": len(body)}).encode()
             if "/compare/" in args[-1]:
                 return b"the diff"
             text = body[args[-1].split("/contents/")[1].split("?")[0]]
@@ -485,7 +485,7 @@ class RealCodex(Host):
                                "content": base64.b64encode(text.encode()).decode()}).encode()
         work = self.dir / "pr"
         work.mkdir()
-        self.assertEqual(files.fill(str(work), "github.com", "o/r", "7", gh)[2], list(body))
+        self.assertEqual(files.fill(str(work), "github.com", "o/r", "7", gh)[1], list(body))
         return work
 
     def test_a_prs_own_agents_files_are_data_not_instructions(self):

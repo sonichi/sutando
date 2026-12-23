@@ -63,8 +63,7 @@ PY="$(resolve_python "$ROOT")"
 FILES="$(mktemp -d -t review-pr-files.XXXXXX)" && [[ -d "$FILES" ]] || { echo "review-pr: no temp folder" >&2; exit 2; }
 trap 'rm -rf -- "$FILES"' EXIT
 # The one place that talks to GitHub: this checkout's repo and host, one head commit for diff and files.
-READ="$("$PY" -I "$HERE/review_pr_files.py" --checkout "$ROOT" --pr "$PR" --repo "$REPO" "$FILES")" || exit 2
-SUBJECT="${READ/$'\n'/ at }"
+SUBJECT="$("$PY" -I "$HERE/review_pr_files.py" --checkout "$ROOT" --pr "$PR" --repo "$REPO" "$FILES")" || exit 2
 DIFF="$(cat "$FILES/PR.diff")"
 
 OUT="$(mktemp -t review-pr.XXXXXX)" && [[ -f "$OUT" ]] || { echo "review-pr: no temp file" >&2; exit 2; }
@@ -95,7 +94,7 @@ rc=$?
 # codex's trace shares this stdout and --stall watches it, so it cannot be
 # silenced; the marker is what separates that trace from the review output.
 printf '%s\n' "$VERDICT_MARKER"
-# What was read, not what was asked for: the PR and the exact commit the verdict is about.
+# What was read, not what was asked for: the PR, the exact commits and how many files were left out.
 [[ -n "$SUBJECT" ]] && printf 'Reviewed: %s\n\n' "$SUBJECT"
 [[ -n "$MECH" ]] && printf 'Mechanical checks (review-checks.sh):\n%s\n\n' "$MECH"
 if [[ $rc -eq 0 && -s "$OUT" ]]; then

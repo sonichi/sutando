@@ -48,7 +48,7 @@ def fake_gh(items, calls=None, heads=(HEAD, HEAD), diff=b"the diff", **meta):
             return b'{"url": "https://ghe.example/own/checkout"}'
         if args[0] == "pr":
             return json.dumps({"url": "https://github.com/o/r/pull/7", "headRefOid": looks.pop(0), "baseRefOid": BASE,
-                               "files": [{"path": p} for p in items], **meta}).encode()
+                               "files": [{"path": p} for p in items], "changedFiles": len(items), **meta}).encode()
         path = args[-1]
         if "/compare/" in path:
             return diff
@@ -69,7 +69,11 @@ class Fill(unittest.TestCase):
         items = {"a b.py": text("one"), "d/e.py": text("two"), "link": {"type": "symlink", "target": "/etc"},
                  "sub": {"type": "submodule"}, "gone.py": None, "bad.py": b"not json", "../up.py": text("x"),
                  "/abs.py": text("x"), "PR.diff": text("its own"), "big.bin": {"type": "file", "encoding": "none", "content": ""}}
-        self.assertEqual(self.fill(fake_gh(items)), ("https://github.com/o/r/pull/7", HEAD, ["a b.py", "d/e.py", "PR.diff"]))
+        read, written = self.fill(fake_gh(items))
+        self.assertEqual(written, ["a b.py", "d/e.py", "PR.diff"])
+        self.assertEqual(read.splitlines(), [
+            f"https://github.com/o/r/pull/7 at {HEAD}", f"Base: {BASE}",
+            "Changed files copied for the review: 3 of 10 (7 left out; the diff still shows them)"])
         self.assertEqual(sorted(str(p.relative_to(self.root)) for p in self.root.rglob("*") if p.is_file()),
                          ["PR.diff", "files/PR.diff", "files/a b.py", "files/d/e.py"])
         self.assertEqual((self.root / "PR.diff").read_bytes(), b"the diff")
@@ -108,7 +112,10 @@ class Fill(unittest.TestCase):
 
     def test_the_size_limit_stops_the_copy(self):
         with mock.patch.object(files, "MAX_TOTAL_BYTES", 5):
-            self.assertEqual(self.fill(fake_gh({"a": text("123"), "b": text("456")}))[2], ["a"])
+            self.assertEqual(self.fill(fake_gh({"a": text("123"), "b": text("456")}))[1], ["a"])
+
+    def test_files_gh_does_not_list_count_as_left_out(self):
+        self.assertIn("1 of 140 (139 left out", self.fill(fake_gh({"a": text("1")}, changedFiles=140))[0])
 
     def main(self, *argv):
         out, err = io.StringIO(), io.StringIO()
@@ -117,8 +124,8 @@ class Fill(unittest.TestCase):
 
     def test_main(self):
         with mock.patch.object(files, "target", return_value=("github.com", "o/r")):
-            with mock.patch.object(files, "fill", return_value=("URL", HEAD, [])):
-                self.assertEqual(self.main("--pr", "7"), (0, f"URL\n{HEAD}\n", ""))
+            with mock.patch.object(files, "fill", return_value=("what was read", [])):
+                self.assertEqual(self.main("--pr", "7"), (0, "what was read\n", ""))
             with mock.patch.object(files, "fill", side_effect=files.Unreadable("why")):
                 self.assertEqual(self.main("--pr", "7"), (1, "", "review-pr: why\n"))
         self.assertEqual(self.main("--pr=-Ro/x")[0], 2)
@@ -155,7 +162,7 @@ class Runner(unittest.TestCase):
                 ("gh", head + '[ "$1 $2" = "pr view" ] && echo x >> "$D/looks"\n'
                  '[ -f "$D/moves" ] && [ "$(wc -l < "$D/looks" 2>/dev/null)" -gt 1 ] && [ "$1 $2" = "pr view" ] && '
                  'echo "{\\"url\\": \\"https://$4/pull/$5\\", \\"headRefOid\\": \\"%s\\", \\"baseRefOid\\": \\"%s\\", '
-                 '\\"files\\": []}" && exit 0\n' % (MOVED, BASE) + 'echo "$* | ${GH_REPO:-}${GH_HOST:-}${GIT_DIR:-} | $PWD" >> "$D/gh.log"\n' + stub + "echo 'diff --git a/x b/x'\n"),
+                 '\\"files\\": [], \\"changedFiles\\": 0}" && exit 0\n' % (MOVED, BASE) + 'echo "$* | ${GH_REPO:-}${GH_HOST:-}${GIT_DIR:-} | $PWD" >> "$D/gh.log"\n' + stub + "echo 'diff --git a/x b/x'\n"),
                 ("codex", head + stub + 'ls > "$D/saw"; pwd > "$D/cwd"\n'
                  'while [ $# -gt 0 ]; do [ "$1" = "-o" ] && echo VERDICT > "$2"; shift; done\n')):
             (self.dir / name).write_text(body)
@@ -190,7 +197,8 @@ class Runner(unittest.TestCase):
         for args, env, _ in rows[1:]:
             self.assertEqual(env, "")
             self.assertRegex(args, r"^(pr view -R github\.com/o/r 7 |api --hostname github\.com .*repos/o/r/)")
-        self.assertIn(f"Reviewed: https://github.com/o/r/pull/7 at {HEAD}\n", r.stdout)
+        self.assertIn(f"Reviewed: https://github.com/o/r/pull/7 at {HEAD}\n"
+                      f"Base: {HEAD}\nChanged files copied for the review: 0 of 0 (0 left out", r.stdout)
 
     def test_a_head_that_moves_meanwhile_stops_before_codex(self):
         (self.dir / "moves").touch()

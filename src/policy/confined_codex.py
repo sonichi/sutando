@@ -8,7 +8,8 @@ The turn starts in an empty folder (or DIR) under a permissions profile that all
 Codex needs to run: no other read, no write, no network. It gets a private CODEX_HOME holding a link to the
 sign-in and the model settings only, so no tool server, hook, memory, skill, instruction or history of the
 owner's. The fence is tried with a real sandboxed command first; when it does not hold, codex is not
-started. Exit: codex's own code, or REFUSED (3) with one line on stderr naming the reason.
+started. A skill placed directly in the folder codex starts in (.agents/skills, .codex/skills) would still
+load as an instruction: with --cwd, put what the turn only reads one folder down. Exit: codex's own code, or REFUSED (3) with one line on stderr naming the reason.
 
 `src/policy/` is canonical; the ag2-sparrow package carries a copy. Stdlib only.
 """

@@ -5,7 +5,8 @@
 
 The repo and its GitHub host are those of the checkout ROOT, whatever the caller's folder or environment say;
 --repo names another repo on that host. Everything is read at one head commit: DIR, which must exist and be
-empty, gets PR.diff and, under files/, each changed regular file as of it, and the PR's URL and that commit are printed.
+empty, gets PR.diff and, under files/, each changed regular file as of it, and what was read is printed: the PR's URL, that
+commit, its base commit, and how many changed files were left out.
 When the PR's head has moved by the end, nothing is reviewed: exit 1 with one line on stderr, as for a PR
 that cannot be read. A symlink, a submodule, a removed file, a path that would leave DIR and what does not
 fit the limits are left out; the diff always has them.
@@ -73,23 +74,25 @@ def write_new(path, data):
 
 
 def pull(host, slug, pr, gh=gh):
-    """The PR's url, head and base commits and changed paths, checked to be the PR that was asked for."""
+    """The PR's url, head and base commits, changed paths and their count, checked to be the PR asked for.
+    gh may list fewer paths than there are, so the count is GitHub's own."""
     try:
         meta = json.loads(gh(["pr", "view", "-R", "%s/%s" % (host, slug), pr, "--json",
-                              "url,headRefOid,baseRefOid,files"]) or b"")
+                              "url,headRefOid,baseRefOid,files,changedFiles"]) or b"")
         url, paths = meta["url"], [f["path"] for f in meta["files"]]
+        count = int(meta["changedFiles"])
         shas = [meta[k] for k in ("headRefOid", "baseRefOid")]
     except (ValueError, KeyError, TypeError):
         raise Unreadable("cannot read PR #%s of %s" % (pr, slug))
     if url.lower() != ("https://%s/%s/pull/%s" % (host, slug, pr)).lower() or not all(
             re.fullmatch(r"[0-9a-f]{40,64}", sha) for sha in shas):
         raise Unreadable("GitHub answered for another PR than #%s of %s" % (pr, slug))
-    return url, shas[0], shas[1], paths
+    return url, shas[0], shas[1], paths, count
 
 
 def fill(root, host, slug, pr, gh=gh):
-    """Write the diff and the changed files of one head commit into `root`; (url, head, paths written)."""
-    url, head, base, paths = pull(host, slug, pr, gh)
+    """Write the diff and the changed files of one head commit into `root`; (what was read as text, paths written)."""
+    url, head, base, paths, count = pull(host, slug, pr, gh)
     api = ["api", "--hostname", host]
     diff = gh(api + ["-H", "Accept: application/vnd.github.diff", "repos/%s/compare/%s...%s" % (slug, base, head)])
     if not diff or not diff.strip():
@@ -118,7 +121,8 @@ def fill(root, host, slug, pr, gh=gh):
         written.append(path)
     if pull(host, slug, pr, gh)[1] != head:
         raise Unreadable("#%s got new commits while it was read; ask again" % pr)
-    return url, head, written
+    return ("%s at %s\nBase: %s\nChanged files copied for the review: %d of %d (%d left out; the diff still shows them)"
+            % (url, head, base, len(written), count, count - len(written))), written
 
 
 def main(argv=None):
@@ -132,11 +136,11 @@ def main(argv=None):
         print("review-pr: needs a PR number and an empty folder", file=sys.stderr)
         return 2
     try:
-        url, head, _ = fill(a.root, *target(a.checkout, a.repo), a.pr)
+        read, _ = fill(a.root, *target(a.checkout, a.repo), a.pr)
     except Unreadable as e:
         print("review-pr: %s" % e, file=sys.stderr)
         return 1
-    print("%s\n%s" % (url, head))
+    print(read)
     return 0
 
 
