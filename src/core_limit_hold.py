@@ -1651,7 +1651,8 @@ SIGNIN_USE_FILE = "session-signin-use.json"
 MOVE_SETTLE_S = 15 * 60.0
 # Two readings of one window may give its reset this far apart; another account's is hours away.
 RESET_SLACK_S = 60.0
-_USE_KEYS = ("launched_at", "gen", "to", "epoch", "requests_ms", "grown", "confirmed", "filed", "before")
+_USE_KEYS = ("launched_at", "gen", "to", "epoch", "requests_ms", "grown", "confirmed", "filed", "before", "adopted")
+_LAUNCH_IDS = ("history_epoch", "switch_lineage", "switch_epoch")
 _RECORD_WINDOWS = (("five_hour", "5h"), ("seven_day", "7d"))
 
 
@@ -1708,6 +1709,34 @@ def _confirmed_for(seen: dict, switch: dict, now_on: str) -> Optional[float]:
     return at if _of_this_change(seen, switch, now_on) and at is not None and since is not None and at >= since else None
 
 
+def _adoption(seen: dict) -> dict:
+    """What a session kept when it was adopted (_adopted): {} when it was not, or it cannot be read."""
+    kept = seen.get("adopted") if isinstance(seen, dict) else None
+    whole = isinstance(kept, dict) and _number(kept.get("at")) is not None and all(
+        isinstance(kept.get(k), str) and kept[k] for k in _LAUNCH_IDS)
+    return kept if whole else {}
+
+
+def _adopted(record: dict, seen: dict) -> dict:
+    """The launch record a session is judged by. One written before launches kept the ids of the switch
+    record they found is adopted once by the session itself (observe_session_use): it is judged as if
+    it had found the history, lineage and entry there at that moment, and as if its folder's sign-in
+    had changed then. Nothing before that moment is taken as known, and adoption confirms nothing."""
+    kept = _adoption(seen)
+    if not kept or any(isinstance(record.get(k), str) for k in _LAUNCH_IDS):
+        return record
+    return {**record, **{k: kept[k] for k in _LAUNCH_IDS}, "adopted_at": _number(kept["at"])}
+
+
+def _adoptable(record: dict, seen: dict, switch: dict, history: Optional[dict]) -> bool:
+    """Whether a session may be adopted now: its launch kept no id, it was not adopted before, and
+    neither the switch record's history nor its folder's entry was lost and written anew."""
+    return (not any(isinstance(record.get(k), str) for k in _LAUNCH_IDS) and "adopted" not in seen
+            and isinstance(history, dict) and isinstance(history.get("id"), str) and not history.get("lost")
+            and not history.get("unread") and not switch.get("lost") and not switch.get("unread")
+            and _epoch(switch) is not None and _lineage(switch) is not None)
+
+
 def _changed_under(record: dict, launched: str, now_on: str, switch: Optional[dict],
                    history: Optional[dict] = None) -> Optional[float]:
     """When the sign-in of a running session's folder last changed under it, None when it has not:
@@ -1721,7 +1750,8 @@ def _changed_under(record: dict, launched: str, now_on: str, switch: Optional[di
     one whose record has since vanished, or a history that began with a record written anew and that
     the launch did not find, is a change of no known time, whatever the accounts say. A launch that
     found none, in a history that did not begin with a loss, is taken as unchanged while nothing shows
-    a change, and after one cannot be confirmed either. The folder's own entries carry a lineage in
+    a change, and after one can be confirmed only once the session has adopted that history (_adopted),
+    and then no earlier than its adoption. The folder's own entries carry a lineage in
     the same way (_lineage): an entry written anew for this folder alone ends it, and a later ordinary
     change does not bring it back."""
     switch = switch if isinstance(switch, dict) else {}
@@ -1755,7 +1785,7 @@ def _changed_under(record: dict, launched: str, now_on: str, switch: Optional[di
     later = bool(switch) and int(switch.get("gen") or 0) >= 1 and since is not None and (since > at or another)
     if launched == now_on and not later:
         return None
-    return max(at, since) if since is not None and same else float("inf")
+    return max(at, since, _number(record.get("adopted_at")) or 0.0) if since is not None and same else float("inf")
 
 
 def _signin_use(workspace: Path, seat: Optional[str]) -> tuple:
@@ -1776,9 +1806,9 @@ def _signin_use(workspace: Path, seat: Optional[str]) -> tuple:
     if stored_signin(folder):
         return launched, now_on, HELD if now_on != launched else None
     switch = _switch_seen(workspace, folder) or {}
-    if _changed_under(record, launched, now_on, switch, _history_seen(workspace)) is None:
-        return now_on, now_on, None
     seen = _seen_use(workspace, seat, record)
+    if _changed_under(_adopted(record, seen), launched, now_on, switch, _history_seen(workspace)) is None:
+        return now_on, now_on, None
     current = _of_this_change(seen, switch, now_on)
     if _confirmed_for(seen, switch, now_on) is not None:
         return now_on, now_on, None
@@ -1895,9 +1925,13 @@ def observe_session_use(workspace: Path, status, env=None, now: Optional[float] 
         switch = observe_session_switch(workspace, seat, now)
         if not switch:
             return
-        since = _changed_under(record, launched, switch["account"], switch, _history_seen(workspace))
         spent, resets = requests_from_statusline(status), resets_from_statusline(status)
-        seen = _seen_use(workspace, seat, record)
+        seen, history = _seen_use(workspace, seat, record), _history_seen(workspace)
+        adopting = _adoptable(record, seen, switch, history)
+        if adopting:
+            seen = {**seen, "adopted": {"history_epoch": history["id"], "switch_lineage": _lineage(switch),
+                                        "switch_epoch": _epoch(switch), "at": now}}
+        since = _changed_under(_adopted(record, seen), launched, switch["account"], switch, history)
         new, kept = dict(seen), seen.get("requests_ms")
         if since is None:
             new = {"launched_at": record.get("at"), "filed": resets or seen.get("filed") or {}}
@@ -1908,6 +1942,8 @@ def observe_session_use(workspace: Path, status, env=None, now: Optional[float] 
                 before = seen.get("filed") if "gen" not in seen or seen.get("confirmed") is not None else seen.get("before")
                 if switch.get("from") in (None, switch["account"]) and "gen" in seen:
                     before = {}  # a history written anew: what it showed may be this same account's
+                if adopting and launched != switch["account"]:
+                    before = _recorded_windows(workspace, launched, now)  # what its launch account's entry shows
                 new, kept = {"launched_at": record.get("at"), "gen": switch["gen"], "to": switch["account"],
                              "epoch": switch.get("epoch"), "requests_ms": spent, "grown": 0,
                              "before": _still_open(before, now)}, None
@@ -1923,7 +1959,9 @@ def observe_session_use(workspace: Path, status, env=None, now: Optional[float] 
                     new["filed"] = resets
             elif now - since >= MOVE_SETTLE_S and clear and reading_bound(_transcript(status), since + MOVE_SETTLE_S):
                 new.update(confirmed=now, filed=resets)
-        if new != seen:
+        if "adopted" in seen:
+            new["adopted"] = seen["adopted"]
+        if new != seen or adopting:
             write_status(_seat_file(SIGNIN_USE_FILE, seat), new, workspace=Path(workspace))
     except (OSError, ValueError, TypeError):
         pass
@@ -1945,7 +1983,7 @@ def _confirmed_use(workspace: Path, seat: Optional[str]) -> tuple:
     seen = _seen_use(workspace, seat, record)
     if _confirmed_for(seen, switch, now_on) is None:
         return {}, None, None
-    return seen, now_on, _changed_under(record, launched, now_on, switch, _history_seen(workspace))
+    return seen, now_on, _changed_under(_adopted(record, seen), launched, now_on, switch, _history_seen(workspace))
 
 
 def moved_at(workspace: Path, seat: Optional[str] = None) -> Optional[float]:
@@ -1985,8 +2023,10 @@ def _judged(workspace: Path, known: bool, seat: Optional[str], env) -> tuple:
     now_on = _folder_account(folder)
     if not now_on or stored_signin(folder):
         return now_on, None, {}
-    since = _changed_under(record, launched, now_on, _switch_seen(workspace, folder), _history_seen(workspace))
-    return now_on, since, _seen_use(workspace, seat, record)
+    seen = _seen_use(workspace, seat, record)
+    since = _changed_under(_adopted(record, seen), launched, now_on, _switch_seen(workspace, folder),
+                           _history_seen(workspace))
+    return now_on, since, seen
 
 
 def limit_attributable(workspace: Path, seat: Optional[str] = None) -> bool:
@@ -2024,7 +2064,7 @@ def filing_decision(workspace: Path, status=None, env=None, now: Optional[float]
         entry = _switch_seen(workspace, folder) or {}
         against = (record.get("at"), _record_account(record), now_on, entry.get("gen"), _epoch(entry),
                    _lineage(entry), (_history_seen(workspace) or {}).get("id"), seen.get("epoch"),
-                   seen.get("confirmed"))
+                   seen.get("confirmed"), _adoption(seen).get("at"))
         if since is None:  # a stored sign-in keeps the session on its launch account
             held = bool(folder) and bool(_record_account(record)) and stored_signin(folder)
             return ("file", _record_account(record) if held else now_on, against, ())

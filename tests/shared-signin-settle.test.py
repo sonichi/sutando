@@ -298,18 +298,24 @@ class TheMoveAsItHappened(Sessions):
                                                              "accounts": {self.old: mixed}}))
         return moved + 12 * 3600
 
-    def test_a_session_left_stuck_by_an_earlier_version_files_nothing_wrong_and_recovers_when_launched_again(self):
-        """Its launch found no history id, so it cannot be confirmed in the one the record now has."""
+    def test_a_session_left_stuck_by_an_earlier_version_files_nothing_wrong_and_recovers_with_no_relaunch(self):
+        """Its launch found no history id: it is adopted, and confirmed by a request of its own after the
+        wait. The week the mixed entry holds cannot be told from the account left's, and stays out."""
         later = self.stuck()
         self.assertEqual(self.change(), (self.old, self.new, clh.PENDING), "what it kept names no change of now")
         self.assertIsNone(self.served(later))
         before = self.rec()
         self.assertFalse(self.line(CORE, "new", later))
-        self.assertFalse(self.line(CORE, "new", later + 10 * SETTLE))
+        self.assertFalse(self.line(CORE, "new", later + SETTLE + 5, request=False))
         self.assertEqual(self.rec(), before, "the mixed entry is left as it is, and never served")
-        self.assertIsNone(self.served(later + 10 * SETTLE + 1))
+        self.assertIsNone(self.served(later + SETTLE + 6))
         self.assertEqual(qs.unknown(self.ws), REASON)
-        self.launch(CORE, at=later + 11 * SETTLE, on=self.new)       # one restart
+        self.assertTrue(self.line(CORE, "new", later + SETTLE + 60))
+        rec = self.rec()
+        self.assertEqual((rec["account"], rec["resets_at_5h"]), (self.new, qr.iso(RESETS["new"][0])))
+        self.assertNotIn("resets_at_7d", rec["accounts"][self.new], "left out: it is what the old entry shows")
+        self.assertIsNone(self.change())
+        self.launch(CORE, at=later + 11 * SETTLE, on=self.new)       # a launch files the week too
         self.assertTrue(self.line(CORE, "new", later + 11 * SETTLE + 5))
         rec = self.rec()
         self.assertEqual((rec["account"], rec["utilization_7d"], rec["identity"]["organization"]),
@@ -870,8 +876,8 @@ class OneIntactHistory(_Histories):
         self.assertIsNone(self.change())
         self.assertTrue(self.line(CORE, "old", T0 + 60 * SETTLE + 5), "launched again: its own account, filed")
 
-    def test_a_session_launched_before_any_record_existed_is_unchanged_until_a_change_and_then_waits_for_a_launch(self):
-        """A genuine first sight: no record then, none recorded by the launch."""
+    def test_a_session_launched_before_any_record_existed_is_adopted_and_waits_out_a_change_as_any_other(self):
+        """No record then, none recorded by the launch: adopted at its first reading (AdoptedWithoutARelaunch)."""
         self.launch(CORE, read_first=False)
         self.assertIsNone(clh._launch_record(self.ws)["history_epoch"])
         self.assertTrue(self.line(CORE, "old", T0 - 60), "nothing shows a change")
@@ -879,10 +885,10 @@ class OneIntactHistory(_Histories):
         self.label(NEW)
         clh.observe_session_switch(self.ws, None, T0)
         self.assertIsNotNone(self.change())
-        self.assertFalse(self.line(CORE, "new", T0 + SETTLE + 5), "its launch found no history to be confirmed in")
-        self.assertFalse(self.line(CORE, "new", T0 + 10 * SETTLE))
-        self.launch(CORE, at=T0 + 11 * SETTLE, on=self.new)
-        self.assertTrue(self.line(CORE, "new", T0 + 11 * SETTLE + 5))
+        self.assertFalse(self.line(CORE, "new", T0 + SETTLE - 5))
+        self.assertFalse(self.line(CORE, "new", T0 + SETTLE + 5, started=T0 + 5), "a request from before the wait ended")
+        self.assertTrue(self.line(CORE, "new", T0 + SETTLE + 60), "in the history it was adopted into")
+        self.assertFalse(self.limit(CORE, T0 + SETTLE + 70), "a limit is still held until its next launch")
 
     def test_a_history_that_cannot_be_read_is_not_an_intact_one(self):
         self.launch(CORE)
@@ -1079,18 +1085,218 @@ class TwoAccountsWithTheSameWindows(Sessions):
         self.assertIsNotNone(self.change())
         self.assertEqual(self.rec()["accounts"][self.new]["utilization_7d"], 0.2)
 
-    def test_a_session_launched_before_records_kept_a_history_id_waits_for_its_next_launch(self):
+    def test_a_session_launched_before_records_kept_a_history_id_is_confirmed_by_its_own_request_only(self):
         self.elsewhere_files()
         self.launch(CORE, read_first=False)
         self.assertTrue(self.line(CORE, "old", T0 - 60))
         self.label(NEW)
-        for at in (0, SETTLE + 5, 10 * SETTLE):
-            self.assertFalse(self.line(CORE, "new", T0 + at))
+        for at, started in ((0, None), (SETTLE - 5, None), (SETTLE + 5, T0 + 5), (10 * SETTLE, T0 + SETTLE - 1)):
+            self.assertFalse(self.line(CORE, "new", T0 + at, started=started))
         self.assertIsNone(self.served(T0 + 10 * SETTLE + 1))
         self.assertEqual(qs.unknown(self.ws), REASON)
         self.assertEqual(self.rec()["accounts"][self.new]["utilization_7d"], 0.2, "the account's own entry stands")
-        self.launch(CORE, at=T0 + 11 * SETTLE, on=self.new)
-        self.assertTrue(self.line(CORE, "new", T0 + 11 * SETTLE + 5))
+        self.assertTrue(self.line(CORE, "new", T0 + 10 * SETTLE + 60))
+
+
+class AdoptedWithoutARelaunch(Sessions):
+    """A session launched before launches kept the ids of the switch record they found. It is adopted
+    once, by itself, at its first reading: from that moment it is judged as if its folder's sign-in had
+    changed then. Nothing before that moment is taken as known, and adoption confirms nothing."""
+
+    def before_the_upgrade(self, on=NEW, record=True, up=T0 + 12 * 3600):
+        """A launch with no ids, the folder since signed in to `on`, and what an earlier version kept."""
+        self.launch(CORE, read_first=False)
+        self.label(on)
+        state = self.ws / "state"
+        if record:
+            (state / clh.SWITCH_FILE).write_text(json.dumps({clh._folder_key(self.folder): {
+                "account": ca.account_digest(on), "gen": 40, "since": T0}}))
+        (state / clh.SIGNIN_USE_FILE).write_text(json.dumps({
+            "launched_at": T0 - 3600, "gen": 40, "to": self.new, "on": self.old, "grown": 54, "requests_ms": 900.0,
+            "left": {"seven_day": RESETS["new"][1]}, "own": {"seven_day": RESETS["new"][1]}}))
+        return up
+
+    def files_from(self, account, of, at=T0 - 600):
+        """`account`'s own entry, filed by a session of another folder signed in to it."""
+        other = self.label(account, self.root / f"other-{of}")
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": other}):
+            self.assertTrue(qr.record_statusline(self.ws, _reading(of, 0), now=at, config_dir=other,
+                                                 core_dir=self.folder))
+
+    def kept(self):
+        return json.loads((self.ws / "state" / clh.SIGNIN_USE_FILE).read_text())
+
+    def launch_file(self):
+        return (self.ws / "state" / clh.LAUNCH_ACCOUNT_FILE).read_bytes()
+
+    def test_it_is_confirmed_by_a_request_of_its_own_started_after_the_wait_with_no_relaunch(self):
+        self.files_from(NEW, "new")
+        up = self.before_the_upgrade()
+        launch = self.launch_file()
+        self.assertFalse(self.line(CORE, "new", up), "adopted, and that alone files nothing")
+        kept = self.kept()
+        self.assertEqual(kept["adopted"]["at"], up)
+        self.assertFalse({"confirmed", "filed", "on", "left", "own"} & set(kept), "nothing of before is kept")
+        self.assertEqual(self.change(), (self.old, self.new, clh.PENDING))
+        self.assertIsNone(self.served(up + 1))
+        self.assertEqual(qs.unknown(self.ws), REASON)
+        self.assertFalse(self.line(CORE, "new", up + SETTLE - 5), "the wait runs from the adoption, not the old change")
+        self.assertTrue(self.line(CORE, "new", up + SETTLE + 5))
+        self.assertIsNone(self.change())
+        self.assertEqual(self.served(up + SETTLE + 6)["seven_day"]["used_pct"], 20.0)
+        self.assertEqual(self.launch_file(), launch, "the launch record is never written by an adoption")
+        self.unmixed()
+
+    def test_a_request_that_started_before_the_wait_was_over_confirms_nothing(self):
+        self.files_from(NEW, "new")
+        up = self.before_the_upgrade()
+        self.assertFalse(self.line(CORE, "new", up))
+        for started in (up - 30, up + 10, up + SETTLE - 1):
+            self.assertFalse(self.line(CORE, "new", up + SETTLE + 60, started=started), "asked too early")
+        self.assertFalse(self.line(CORE, "new", up + 3 * SETTLE, request=False), "and no request at all")
+        self.assertTrue(self.line(CORE, "new", up + 3 * SETTLE + 5))
+
+    def test_adoption_alone_never_confirms_however_long_it_stands(self):
+        self.files_from(NEW, "new")
+        up = self.before_the_upgrade()
+        before = self.rec()
+        for later in (0, SETTLE + 5, 10 * SETTLE, 100 * SETTLE):
+            self.assertFalse(self.line(CORE, "new", up + later, request=False))
+            self.assertNotIn("confirmed", self.kept())
+        self.assertEqual(self.rec(), before)
+        self.assertEqual(self.kept()["adopted"]["at"], up, "adopted once")
+
+    def test_adopted_while_a_switch_is_in_progress_it_holds_until_the_folder_has_settled(self):
+        self.files_from(NEW, "new")
+        up = self.before_the_upgrade()
+        self.label(OLD)                                              # the folder reads as the account left
+        self.assertFalse(self.line(CORE, "old", up))
+        self.label(NEW)
+        self.assertFalse(self.line(CORE, "new", up + 100))
+        self.assertFalse(self.line(CORE, "new", up + SETTLE + 5), "the wait starts over at the last change")
+        self.assertTrue(self.line(CORE, "new", up + 100 + SETTLE + 5))
+        self.unmixed()
+
+    def test_another_account_and_back_within_the_wait_starts_the_wait_over(self):
+        self.files_from(NEW, "new")
+        up = self.before_the_upgrade()
+        self.assertFalse(self.line(CORE, "new", up))
+        self.label(OLD)
+        self.assertFalse(self.line(CORE, "old", up + 300))
+        self.label(NEW)
+        self.assertFalse(self.line(CORE, "new", up + 600))
+        self.assertFalse(self.line(CORE, "new", up + SETTLE + 5))
+        self.assertFalse(self.line(CORE, "new", up + 600 + SETTLE - 5))
+        self.assertTrue(self.line(CORE, "new", up + 600 + SETTLE + 5))
+        self.unmixed()
+
+    def test_a_relaunch_ends_the_adoption_also_when_the_old_sessions_state_is_written_after_it(self):
+        self.files_from(NEW, "new")
+        up = self.before_the_upgrade()
+        self.assertFalse(self.line(CORE, "new", up))
+        old_state = (self.ws / "state" / clh.SIGNIN_USE_FILE).read_bytes()
+        self.launch(CORE, at=up + 10, on=self.new)
+        launch = self.launch_file()
+        (self.ws / "state" / clh.SIGNIN_USE_FILE).write_bytes(old_state)   # the session before, a moment late
+        self.assertIsNone(self.change(), "what was kept for another launch counts for nothing")
+        self.assertTrue(self.line(CORE, "new", up + 15))
+        self.assertNotIn("adopted", self.kept())
+        self.assertEqual(self.launch_file(), launch)
+        self.assertTrue(clh.limit_attributable(self.ws))
+
+    def never_adopted(self, record_text):
+        self.files_from(NEW, "new")
+        up = self.before_the_upgrade()
+        (self.ws / "state" / clh.SWITCH_FILE).write_text(record_text)
+        for later in (0, SETTLE + 5, 10 * SETTLE):
+            self.assertFalse(self.line(CORE, "new", up + later))
+        self.assertNotIn("adopted", self.kept())
+        self.assertEqual(qs.unknown(self.ws), REASON)
+        self.launch(CORE, at=up + 11 * SETTLE, on=self.new)
+        self.assertTrue(self.line(CORE, "new", up + 11 * SETTLE + 5))
+
+    def test_a_lost_history_is_never_adopted(self):
+        self.never_adopted("not json")
+
+    def test_a_rebuilt_entry_is_never_adopted(self):
+        self.never_adopted(json.dumps({clh._folder_key(self.folder): {"account": 7}}))
+
+    def test_an_entry_that_changes_between_the_decision_and_the_write_files_nothing(self):
+        self.files_from(NEW, "new")
+        up = self.before_the_upgrade()
+        self.assertFalse(self.line(CORE, "new", up))
+        record, real, before = self.ws / "state" / clh.SWITCH_FILE, qr._who, self.rec()
+
+        def another_entry(*a, **kw):                                 # after the decision, before the write
+            data = json.loads(record.read_text())
+            data[clh._folder_key(self.folder)]["epoch"] = "another"
+            record.write_text(json.dumps(data))
+            return real(*a, **kw)
+        with mock.patch.object(qr, "_who", side_effect=another_entry):
+            self.assertFalse(self.line(CORE, "new", up + SETTLE + 60), "not the entry it was adopted and confirmed in")
+        self.assertEqual(self.rec(), before)
+
+    def test_a_record_that_is_gone_and_written_anew_is_no_known_past_and_gives_nothing_by_itself(self):
+        self.files_from(NEW, "new")
+        up = self.before_the_upgrade(record=False)                   # no record at all: gone, or never there
+        before = self.rec()
+        self.assertFalse(self.line(CORE, "new", up))
+        kept, entry = self.kept(), json.loads((self.ws / "state" / clh.SWITCH_FILE).read_text())
+        self.assertEqual(kept["adopted"]["history_epoch"], entry[clh.HISTORY_EPOCH], "a new observation, from now")
+        self.assertFalse({"confirmed", "filed"} & set(kept))
+        self.assertEqual(kept.get("before"), {}, "the destination has its own entry: nothing is inherited")
+        self.assertFalse(self.line(CORE, "new", up + SETTLE + 5, started=up + 5))
+        self.assertEqual(self.rec(), before)
+        self.assertTrue(self.line(CORE, "new", up + SETTLE + 60))
+        (self.ws / "state" / clh.SWITCH_FILE).unlink()               # and gone again, after the adoption
+        for later in (2, 3, 10):
+            self.assertFalse(self.line(CORE, "new", up + later * SETTLE), "adopted once: never into another history")
+        self.assertEqual(self.kept()["adopted"]["at"], up)
+
+    def test_an_adoption_that_cannot_be_read_holds(self):
+        self.files_from(NEW, "new")
+        up = self.before_the_upgrade()
+        self.assertFalse(self.line(CORE, "new", up))
+        state = self.ws / "state" / clh.SIGNIN_USE_FILE
+        state.write_text(json.dumps({**self.kept(), "adopted": {"at": up}}))
+        for later in (SETTLE + 5, 10 * SETTLE):
+            self.assertFalse(self.line(CORE, "new", up + later))
+        self.assertEqual(self.kept()["adopted"], {"at": up}, "not adopted a second time")
+
+    def test_a_limit_after_an_adoption_is_held_and_filed_nowhere_until_the_next_launch(self):
+        self.files_from(NEW, "new")
+        up = self.before_the_upgrade()
+        self.assertFalse(self.line(CORE, "new", up))
+        self.assertTrue(self.line(CORE, "new", up + SETTLE + 5))
+        before = self.rec()
+        self.assertFalse(self.limit(CORE, up + SETTLE + 10))
+        self.assertFalse(clh.limit_attributable(self.ws))
+        self.assertEqual(self.rec(), before)
+        self.launch(CORE, at=up + 2 * SETTLE, on=self.new)
+        self.assertTrue(clh.limit_attributable(self.ws))
+        self.assertTrue(self.limit(CORE, up + 2 * SETTLE + 5))
+
+
+class AdoptedWithTheSameWindows(AdoptedWithoutARelaunch):
+    """The two accounts' windows end at the same times, and the destination has no entry of its own."""
+
+    def setUp(self):
+        super().setUp()
+        same = mock.patch.dict(RESETS, {"new": RESETS["old"]})
+        same.start()
+        self.addCleanup(same.stop)
+
+    def test_the_launch_accounts_entry_only_ever_leaves_a_window_out(self):
+        self.files_from(OLD, "old")
+        up = self.before_the_upgrade(up=T0 + 600)
+        self.assertFalse(self.line(CORE, "new", up))
+        self.assertEqual(self.kept()["before"], {"five_hour": RESETS["old"][0], "seven_day": RESETS["old"][1]})
+        for later in (SETTLE + 5, 3 * SETTLE):
+            self.assertFalse(self.line(CORE, "new", up + later), "no window can be told from the account left's")
+        self.assertNotIn(self.new, self.rec()["accounts"], "and it is proof of nothing")
+        self.assertNotIn("filed", self.kept())
+        self.files_from(NEW, "new", at=up + 3 * SETTLE + 1)          # the destination's own entry arrives
+        self.assertTrue(self.line(CORE, "new", up + 3 * SETTLE + 10))
 
 
 class OneDecision(Sessions):
