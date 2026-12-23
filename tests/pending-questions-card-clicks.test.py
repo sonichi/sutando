@@ -1026,6 +1026,24 @@ class StatusForAnyAgent(_Room):
         self._owner_sets({"recovery": None})
         self.assertEqual(self.direct(self.ask_id)[0], 3, "a close with no click token is not a tap")
 
+    def test_a_card_here_never_speaks_for_another_computers_row(self):
+        click(self.m, self.card, "approve")
+        self.run_clicks()
+        own = self.store.row_key(self.ask_id)
+        self.assertEqual(self.direct(own)[0], 0, "this computer's own row")
+        other = f"{own.split('~')[0]}~{'0' * 12}"
+        self.assertEqual(self.direct(other)[0], 1, "no such row")
+        for cells in ({}, {"status": "resolved"}, {"closed": "Answered@elsewhere", "recovery": "click:t@elsewhere"}):
+            with self.subTest(cells=cells):
+                self.store.client.add_row(room_db.DB_SCHEMA, other, {
+                    "name": "Same ask", "ask_id": self.ask_id, "host": "elsewhere", "status": "open", **cells}, "b")
+                rc, out = self.direct(other)
+                self.assertEqual(rc, 2, out)
+                self.assertIn("belongs to another computer", out)
+                self.assertNotIn("chose approve", out)
+        with mock.patch.object(room_db, "room_store", return_value=(None, "room unreachable")):
+            self.assertEqual(self.direct(other)[0], 2)
+
     def test_an_unreadable_row_with_no_card_to_settle_it_is_not_verified(self):
         digest = room_db.row_id("ask needs hashing")
         self.assertTrue(digest.startswith("qh-"), digest)
@@ -1144,7 +1162,7 @@ class StatusForAnyAgent(_Room):
                                     store=other)["ask_id"]
             key = other.row_key(ask)
         rc, out = self.status(key)
-        self.assertEqual(rc, 3, out)
+        self.assertEqual(rc, 2, out)  # its card is on that computer
         self.assertIn(f"row {key}: owner Status Open", out)
         rc, out = self.status(ask)
         self.assertIn("row: none found", out, "a bare ask id reads this host's row")
