@@ -312,6 +312,22 @@ class Adoption(Moves):
         self.assertEqual(self.rec()["accounts"][self.own]["utilization_7d"], 0.2, "the new account keeps its own")
         self.assertEqual((self.rec()["account"], self.rec()["utilization_7d"]), (self.team, 0.99))
 
+    def test_a_week_the_record_keeps_for_both_accounts_never_proves_a_move(self):
+        """No reading of this session before the switch, but the record knows both accounts' weeks end together."""
+        together = {"own": (RESETS["own"][0], RESETS["team"][1])}
+        with mock.patch.dict(RESETS, together):
+            self.assertTrue(qr.record_statusline(self.ws, _reading("own", 0), now=T0, config_dir=self.elsewhere,
+                                                 core_dir=self.folder))
+            self.assertTrue(qr.record_statusline(self.ws, _reading("team", 0), now=T0, config_dir=self.folder,
+                                                 core_dir=self.folder))
+            self.launch()
+            self.sign_in(self.folder, OWN)
+            self.assertEqual([self.line("team", five=False) for _ in range(3)], [False] * 3)
+            self.clock += int(clh.MOVE_SETTLE_S) + 60
+            self.assertEqual([self.line("team", five=False) for _ in range(3)], [False] * 3)
+        self.assertEqual(clh.account_in_use(self.ws), self.team)
+        self.assertEqual(self.rec()["accounts"][self.own]["utilization_7d"], 0.2)
+
     def test_a_record_that_keeps_no_week_for_the_new_account_proves_nothing(self):
         self.assertTrue(qr.record_statusline(self.ws, _reading("own", 0, seven=False), now=T0,
                                              config_dir=self.elsewhere, core_dir=self.folder))

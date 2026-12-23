@@ -1653,7 +1653,8 @@ def observe_session_use(workspace: Path, status, env=None, now: Optional[float] 
                 new.update(on=new["to"], moved_at=now, left=left, own=resets)
             # Windows the session itself showed before the switch are the account left's: they prove nothing.
             late = now - float(switch.get("since") or 0) <= MOVE_SETTLE_S
-            unsure = _other_windows(left, resets) is False and (late or not new.get("assumed"))
+            unsure = _other_windows(left, resets) is False and (late or not new.get("assumed")) \
+                or _other_windows(_recorded_windows(workspace, new["on"], now), resets) is False
             if new["on"] != new["to"] and int(new.get("grown") or 0) >= 2 and "seven_day" in resets and not unsure \
                     and _other_windows(_recorded_windows(workspace, new["to"], now), resets) is False:
                 # LIKELY, and showing the week the folder's account is recorded with: it is on it.
