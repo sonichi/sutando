@@ -365,8 +365,9 @@ def input_watch_command(workspace, repo, worker_id, socket, seat) -> list:
     # The watcher ends with its seat; the next tick starts one for a new session.
     loop = (f"{watch} & w=$!; while {alive} 2>/dev/null && kill -0 $w 2>/dev/null; "
             f"do sleep 30; done; kill $w 2>/dev/null")
+    # The shared server hands every session the core's mark; this one is a worker's.
     return [tmux, "-S", str(socket), "new-session", "-d", "-s", name + INPUT_WATCH_SUFFIX,
-            "bash", "-c", loop]
+            "-e", "SUTANDO_CORE_SESSION=", "bash", "-c", loop]
 
 
 def ensure_input_watch(workspace, repo, worker_id, *, runner=None) -> dict:

@@ -93,18 +93,18 @@ def _app_login_env(source: str) -> Path | None:
     root = (os.environ.get("SUTANDO_APP_SUPPORT") or "").strip()
     if not root:
         return None
-    path = Path(root) / "channels" / DEVICE_ENV_SOURCE / ".env"
-    if not path.is_file() or not Path(os.path.realpath(path)).is_relative_to(os.path.realpath(root)):
-        return None
     # A bridge the core starts inherits its mark, so a named instance and a seat are refused apart.
+    # Who asks is settled before the file is touched; the path returned is the one checked.
     try:
         from core_session_model import is_core_session
         from gateway_credential_sources import is_seat
         if not is_core_session(os.environ) or os.environ.get("GATEWAY_INSTANCE") or is_seat(os.environ):
             return None
-    except Exception:  # noqa: BLE001 - who this is cannot be told: fail closed
+        path = Path(os.path.realpath(Path(root) / "channels" / DEVICE_ENV_SOURCE / ".env"))
+        inside = path.is_relative_to(Path(os.path.realpath(root)) / "channels")
+        return path if inside and path.is_file() else None
+    except Exception:  # noqa: BLE001 - who this is or what the file is cannot be told: fail closed
         return None
-    return path
 
 
 def candidates(channel_dir: Path) -> list[Path]:

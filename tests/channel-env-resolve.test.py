@@ -437,7 +437,7 @@ class TestAppLoginFile(_Base):
         (root / "channels" / "active-gateway-lane").write_text("s_dspace\n")
         os.environ["SUTANDO_APP_SUPPORT"] = str(root)
         os.environ["SUTANDO_CORE_SESSION"] = "1"
-        return self._tmpdir() / "channels", app_env
+        return self._tmpdir() / "channels", Path(os.path.realpath(app_env))
 
     def test_a_lane_only_app_file_is_found_without_the_pointer(self):
         channels, app_env = self._app(self.LANE)
@@ -529,7 +529,43 @@ class TestAppLoginFile(_Base):
         kept = app_env.with_name("kept.env")
         app_env.rename(kept)
         app_env.symlink_to(kept)
-        self.assertEqual(m.resolve_channel_env(channels, "ag2space"), app_env)
+        self.assertEqual(m.resolve_channel_env(channels, "ag2space"), kept, "the file checked")
+
+    def test_a_link_elsewhere_in_the_app_support_dir_gets_nothing(self):
+        for link_the_folder in (False, True):
+            with self.subTest(link_the_folder=link_the_folder):
+                channels, app_env = self._app(self.PRIMARY)
+                moved = app_env.parent if link_the_folder else app_env
+                target = app_env.parents[2] / "workspace" / moved.name
+                target.parent.mkdir()
+                moved.rename(target)
+                moved.symlink_to(target)
+                self._assert_nothing(channels)
+
+    def test_a_channels_folder_linked_out_gets_nothing(self):
+        channels, app_env = self._app(self.PRIMARY)
+        tree = app_env.parents[1]
+        outside = self._tmpdir() / "channels"
+        tree.rename(outside)
+        tree.symlink_to(outside)
+        self._assert_nothing(channels)
+
+    def test_a_file_error_gives_nothing(self):
+        channels, app_env = self._app(self.PRIMARY)
+        real = Path.is_file
+
+        def refused(path):
+            if path == app_env:
+                raise PermissionError(13, "Permission denied")
+            return real(path)
+        with unittest.mock.patch.object(Path, "is_file", refused):
+            self._assert_nothing(channels)
+
+    def test_a_worker_never_touches_the_app_file(self):
+        channels, app_env = self._app(self.PRIMARY)
+        os.environ["SUTANDO_WORKER_ID"] = "a" * 32
+        with unittest.mock.patch.object(m.os.path, "realpath", side_effect=AssertionError("read")):
+            self.assertIsNone(m._app_login_env("ag2space"))
 
     def test_an_unanswerable_guard_gives_nothing(self):
         channels, _ = self._app(self.PRIMARY)
@@ -672,7 +708,7 @@ class TestShellWrapper(_Base):
         app = str(dev.parent.parent.parent)
         r = self._run(self._tmpdir(), SUTANDO_APP_SUPPORT=app, SUTANDO_CORE_SESSION="1")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertEqual(r.stdout.strip(), str(dev))
+        self.assertEqual(r.stdout.strip(), os.path.realpath(dev))
         unmarked = self._run(self._tmpdir(), SUTANDO_APP_SUPPORT=app)
         self.assertNotEqual(unmarked.returncode, 0)
         self.assertEqual(unmarked.stdout.strip(), "")
