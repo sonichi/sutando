@@ -11,8 +11,10 @@ no write; the lock is waited on briefly, then the observation is skipped.
 A status line reading is dated by the session's last API reply (the newest served turn in the tail of its
 transcript or of its subagents'), never by the transcript's last change: the status line re-renders the
 last numbers it holds. A transcript with no reply in reach dates nothing, and nothing is written; a session
-with no transcript is dated now. An entry dated by a reply says so (`dated_by`), and a lower percentage is
-refused against it while that same window is still open: usage only grows within a window.
+with no transcript is dated now. An entry holding a window a reply dated says so (`dated_by`), and
+`reply_dated` keeps each such window's last reply-dated figure, its reset and that reply's time. A lower
+percentage is refused against it while that same window is still open: usage only grows within a window.
+Only that window is refused: it keeps its stored figure, and a newer one read beside it is recorded.
 
 Per account: each write is keyed by the writing session's login (`claude_account`). The
 top level is the core's account only, so readers see the core's numbers; every account's
@@ -54,7 +56,7 @@ from typing import Any, Optional
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 SOURCE = "statusline"
-DATED_BY, DATED_BY_REPLY = "dated_by", "reply"
+DATED_BY, DATED_BY_REPLY, REPLY_DATED = "dated_by", "reply", "reply_dated"
 MAX_SUBAGENT_TRANSCRIPTS = 4
 QUOTA_FILE = "quota-state.json"
 MAX_RECENT_REJECTIONS = 20  # the proxy's MAX_RECENT_REJECTIONS
@@ -240,33 +242,75 @@ def _rejection_holds(prev: dict, windows: dict, observed: float, bound: bool) ->
     return not (moved and all(u < 100 for u, _r in windows.values()))
 
 
-def lower_in_open_window(prev: dict, windows: dict, observed: float) -> bool:
-    """Whether a reading shows less used than the entry `prev`, dated by a reply, holds for the same
-    window (resets within RESET_SLACK_S) while it is still open. A window with another reset is another
+def _stored_windows(rec: dict) -> dict:
+    """{"5h": (used 0-100, resets_at epoch), ...} for each window an entry holds whole."""
+    found = {s: (_number(rec.get(f"utilization_{s}")), _parse_iso(rec.get(f"resets_at_{s}"))) for _k, s in WINDOWS}
+    return {s: (used * 100.0, reset) for s, (used, reset) in found.items() if used is not None and reset is not None}
+
+
+def _reply_dated(rec: dict, observed: float) -> dict:
+    """{window: its `reply_dated` item} for those the entry holds, still open at `observed`; {} for one that
+    records none (one written before the field: how its windows were dated is unknown)."""
+    items = rec.get(REPLY_DATED) if rec.get(DATED_BY) == DATED_BY_REPLY else None
+    stored = _stored_windows(rec)
+    return {s: i for s, i in items.items() if s in stored and isinstance(i, dict)
+            and _number(i.get("utilization")) is not None
+            and (_parse_iso(i.get("resets_at")) or 0) > observed} if isinstance(items, dict) else {}
+
+
+def lower_in_open_window(prev: dict, windows: dict, observed: float) -> set:
+    """The windows a reading shows less used than the last figure a reply dated for the same window
+    (resets within RESET_SLACK_S) while it is still open. A window with another reset is another
     window and says nothing here, one the provider reset early included."""
     from core_limit_hold import RESET_SLACK_S
-    if prev.get(DATED_BY) != DATED_BY_REPLY:
-        return False
-    for short, (used, reset) in windows.items():
-        held, ends = _number(prev.get(f"utilization_{short}")), _parse_iso(prev.get(f"resets_at_{short}"))
-        if held is not None and ends is not None and ends > observed and abs(reset - ends) <= RESET_SLACK_S \
-                and float(_fraction(used)) < held:
-            return True
-    return False
+    dated = _reply_dated(prev, observed)
+    return {s for s, (used, reset) in windows.items() if s in dated
+            and abs(reset - _parse_iso(dated[s]["resets_at"])) <= RESET_SLACK_S
+            and float(_fraction(used)) < dated[s]["utilization"]}
+
+
+def _newer_windows(prev: dict, windows: dict, observed: float) -> dict:
+    """The `windows` that are news whatever was read beside them: open, and ending later than the
+    stored one or more used than it. Anything else may be as old as the refused window."""
+    from core_limit_hold import RESET_SLACK_S
+    stored, out = _stored_windows(prev), {}
+    for s, (used, reset) in windows.items():
+        held, ends = stored.get(s, (None, None))
+        if reset > observed and (held is None or reset > ends + RESET_SLACK_S or (
+                abs(reset - ends) <= RESET_SLACK_S and float(_fraction(used)) > float(_fraction(held)))):
+            out[s] = (used, reset)
+    return out
+
+
+def _rejection_may_be_of(prev: dict, kept: dict) -> bool:
+    """Whether a standing rejection may be of one of the `kept` windows: it ends when one does, or
+    names no end."""
+    from core_limit_hold import RESET_SLACK_S
+    until = _number(prev.get("rejected_until"))
+    return bool(kept) and rejected_at(prev) is not None and (
+        until is None or any(abs(until - reset) <= RESET_SLACK_S for _u, reset in kept.values()))
 
 
 def record_from_statusline(prev: Any, status: Any, observed_at: float, now: Optional[float] = None,
                            bound: bool = True, by_reply: bool = False) -> Optional[dict]:
     """The record one status line observation writes, or None for no write (no usable `rate_limits`,
-    older than the record on disk, or lower_in_open_window). `by_reply`: `observed_at` is a reply's time."""
+    older than the record on disk, or a window refused by lower_in_open_window with no newer one beside it).
+    `by_reply`: `observed_at` is a reply's time."""
     prev = prev if isinstance(prev, dict) else {}
     windows = windows_from_statusline(status)
     if windows is None:
         return None
     checked = _parse_iso(prev.get("last_checked"))
-    if checked is not None and observed_at < checked or lower_in_open_window(prev, windows, observed_at):
+    if checked is not None and observed_at < checked:
         return None
-    held = _rejection_holds(prev, windows, observed_at, bound)
+    refused, read, kept = lower_in_open_window(prev, windows, observed_at), windows, {}
+    if refused:
+        read = _newer_windows(prev, {s: w for s, w in windows.items() if s not in refused}, observed_at)
+        kept = {s: w for s, w in _stored_windows(prev).items() if s in refused}
+        if not read:
+            return None
+        windows = {**kept, **read}
+    held = _rejection_holds(prev, windows, observed_at, bound) or _rejection_may_be_of(prev, kept)
     at = iso(observed_at)
     state: dict = {
         "available": not held,
@@ -290,8 +334,12 @@ def record_from_statusline(prev: Any, status: Any, observed_at: float, now: Opti
         for k in ("exhausted_since", "rejected_by", "rejected_until", "rejected_numbers"):
             if k in prev:
                 state[k] = prev[k]
+    dated = {s: i for s, i in _reply_dated(prev, observed_at).items() if s in windows}
     if by_reply:
-        state[DATED_BY] = DATED_BY_REPLY
+        dated.update({s: {"utilization": state[f"utilization_{s}"], "resets_at": state[f"resets_at_{s}"], "at": at}
+                      for s in read})
+    if dated:
+        state[DATED_BY], state[REPLY_DATED] = DATED_BY_REPLY, dated
     state["source"] = SOURCE
     return state
 

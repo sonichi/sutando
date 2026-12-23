@@ -6,8 +6,9 @@ hook, a title), so a reading hours or days old was dated as new and replaced the
 Pinned here, through the production writer:
 - a reading is dated by the session's last API reply, in its transcript or its subagents'; a transcript
   with none in reach files nothing;
-- against an entry dated by a reply, a lower percentage is refused while that same window is open, and a
-  window with another reset is another window.
+- against a window dated by a reply, a lower percentage is refused while that same window is open, and a
+  window with another reset is another window; a reading no reply dates between the two changes nothing;
+- one refused window keeps its figure, and a newer one beside it is recorded.
 
 Run: python3 tests/quota-statusline-reply-time.test.py
 """
@@ -30,7 +31,9 @@ sys.path.insert(0, str(ROOT / "src"))
 
 import claude_account as ca
 import core_limit_hold as clh
+import quota_availability as qa
 import quota_record as qr
+import quota_status as qs
 
 FX = json.loads((ROOT / "tests" / "fixtures" / "account-identity.parity.json").read_text())
 ACCOUNT = next(c for c in FX["cases"] if c["name"] == "org A")["oauth_account"]
@@ -223,6 +226,122 @@ class LowerInAnOpenWindow(Base):
         self.assertTrue(qr.record_usage_report(self.ws, report, 1800, now=T + 70, config_dir=str(self.folder),
                                                core_dir=str(self.folder)))
         self.assertFalse(self.replied(61, T + 120))
+
+
+class NoTranscriptBetween(Base):
+    def test_a_reading_with_no_transcript_does_not_disarm_the_rule(self):
+        for between in (98, 99):
+            with self.subTest(between=between):
+                (self.ws / "state" / "quota-state.json").unlink(missing_ok=True)
+                self.assertTrue(self.replied(98, T))
+                self.assertTrue(self.write(status(between), now=T + 60))
+                self.assertFalse(self.write(status(61), now=T + 120), "still held to the reply-dated 98")
+                self.assertFalse(self.replied(61, T + 180))
+                rec = self.rec()
+                self.assertEqual((rec["utilization_7d"], rec["last_checked"]), (between / 100, qr.iso(T + 60)))
+
+    def test_a_higher_figure_no_reply_dates_does_not_refuse_a_reply_dated_one(self):
+        self.assertTrue(self.replied(98, T))
+        self.assertTrue(self.write(status(100), now=T + 60))
+        self.assertTrue(self.replied(99, T + 120))
+        self.assertEqual(self.rec()["utilization_7d"], 0.99)
+
+    def test_a_window_no_reply_ever_dated_is_not_held_to_it_beside_one_a_reply_did(self):
+        self.assertTrue(self.replied(98, T))
+        self.assertTrue(self.write(status(98, five=40, r5=T + 5 * 3600), now=T + 60))
+        self.assertTrue(self.write(status(98, five=30, r5=T + 5 * 3600), now=T + 120))
+        self.assertFalse(self.write(status(97, five=30, r5=T + 5 * 3600), now=T + 180))
+
+    def test_an_entry_whose_windows_name_no_date_reads_as_unknown(self):
+        path = self.ws / "state" / "quota-state.json"
+        for held in (None, "7d", {"7d": 0.98}, {"7d": {"utilization": "x"}}, {"7d": {"utilization": 0.98}}):
+            with self.subTest(held=held):
+                path.unlink(missing_ok=True)
+                self.assertTrue(self.replied(98, T))
+                rec = self.rec()
+                for entry in (rec, rec["accounts"][self.account]):
+                    del entry["reply_dated"]
+                    if held is not None:
+                        entry["reply_dated"] = held
+                path.write_text(json.dumps(rec))
+                self.assertTrue(self.replied(61, T + 60))
+
+
+class OneDisputedWindow(Base):
+    NEW5 = R5 + 5 * 3600
+
+    def decision(self):
+        return qa.availability_decision(self.rec(), base_url=None, stale=False, account=self.account)
+
+    def limited(self, at):
+        self.assertTrue(qr.record_rate_limit(self.ws, now=at, config_dir=str(self.folder), core_dir=str(self.folder)))
+
+    def test_a_new_five_hour_window_is_recorded_beside_a_refused_week(self):
+        self.assertTrue(self.replied(98, T))
+        self.assertTrue(self.replied(61, R5 + 60, five=1, r5=self.NEW5))
+        rec = self.rec()
+        for entry in (rec, rec["accounts"][self.account]):
+            self.assertEqual((entry["utilization_5h"], entry["resets_at_5h"]), (0.01, qr.iso(self.NEW5)))
+            self.assertEqual((entry["utilization_7d"], entry["resets_at_7d"]), (0.98, qr.iso(R7)))
+            self.assertEqual(entry["headers"][f"{qr.P}7d-utilization"], "0.98")
+            self.assertEqual({w: at["at"] for w, at in entry["reply_dated"].items()},
+                             {"5h": qr.iso(R5 + 60), "7d": qr.iso(T)}, "each window keeps its own date")
+        self.assertEqual(qs.project(rec, now=R5 + 60)["seven_day"]["used_pct"], 98.0)
+        self.assertFalse(self.replied(61, R5 + 120, five=0, r5=self.NEW5), "both are held from then on")
+        self.assertTrue(self.replied(61, R5 + 180, five=2, r5=self.NEW5), "more used in it is news too")
+        self.assertEqual((self.rec()["utilization_5h"], self.rec()["utilization_7d"]), (0.02, 0.98))
+
+    def test_a_new_week_is_recorded_beside_a_refused_five_hour_window(self):
+        self.assertTrue(self.replied(98, T))
+        self.assertTrue(self.replied(2, T + 60, five=4, r7=T + 7 * 86400))
+        self.assertEqual((self.rec()["utilization_5h"], self.rec()["utilization_7d"]), (0.1, 0.02))
+
+    def test_a_refused_week_does_not_lift_a_rejection_it_may_carry(self):
+        self.assertTrue(self.replied(98, T))
+        self.limited(T + 5)
+        self.assertFalse(self.decision()["available"])
+        self.assertTrue(self.replied(61, R5 + 60, five=1, r5=self.NEW5))
+        rec = self.rec()
+        self.assertEqual((rec["utilization_5h"], rec["utilization_7d"]), (0.01, 0.98))
+        self.assertEqual((rec["available"], rec["limit_state"], rec["rejected_until"]), (False, "rejected", R7))
+        self.assertFalse(self.decision()["available"])
+        self.assertTrue(self.replied(98, R5 + 120, five=1, r5=self.NEW5))
+        self.assertTrue(self.decision()["available"], "a week that is not refused decides it")
+
+    def test_a_rejection_of_the_ended_five_hour_window_is_lifted_beside_a_refused_week(self):
+        self.assertTrue(self.replied(98, T, five=100))
+        self.limited(T + 5)
+        self.assertEqual(self.rec()["rejected_until"], R5)
+        self.assertTrue(self.replied(61, R5 + 60, five=1, r5=self.NEW5))
+        self.assertEqual((self.rec()["limit_state"], self.rec()["utilization_7d"]), ("allowed", 0.98))
+
+    def test_a_rejection_that_names_no_end_is_held_only_beside_a_refused_window(self):
+        self.limited(T - 5)
+        self.assertNotIn("rejected_until", self.rec())
+        path = self.ws / "state" / "quota-state.json"
+        self.assertTrue(self.replied(98, T))
+        self.assertTrue(self.decision()["available"], "nothing was refused")
+        self.limited(T + 5)
+        rec = self.rec()
+        for entry in (rec, rec["accounts"][self.account]):
+            del entry["rejected_until"]
+        path.write_text(json.dumps(rec))
+        self.assertTrue(self.replied(61, R5 + 60, five=1, r5=self.NEW5))
+        self.assertEqual(self.rec()["limit_state"], "rejected")
+
+    def test_a_full_week_kept_from_a_refused_reading_holds_any_rejection(self):
+        self.assertTrue(self.replied(100, T, five=100, r5=R7 + 60))
+        self.limited(T + 5)
+        self.assertEqual(self.rec()["rejected_until"], R7 + 60)
+        self.assertTrue(self.replied(61, T + 60, five=1, r5=R7 + 3600))
+        self.assertEqual((self.rec()["limit_state"], self.rec()["utilization_7d"]), ("rejected", 1.0))
+
+    def test_an_older_five_hour_window_beside_a_refused_week_is_not_news(self):
+        self.assertTrue(self.replied(98, T))
+        for name, r5 in {"ended": T - 60, "ends sooner": R5 - 3600}.items():
+            with self.subTest(name):
+                self.assertFalse(self.replied(61, T + 60, five=80, r5=r5))
+        self.assertEqual((self.rec()["utilization_5h"], self.rec()["last_checked"]), (0.1, qr.iso(T)))
 
 
 if __name__ == "__main__":
