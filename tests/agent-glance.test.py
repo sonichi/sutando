@@ -285,6 +285,62 @@ class Questions(unittest.TestCase):
         self.assertEqual(self.ruled(picks, post({**same, "Which region?": "US"}), tool="AskUserQuestion", given=ASK)[0],
                          "not_applied")
 
+    def test_each_level_of_evidence_is_exactly_one_state(self):
+        named = {"hook_event_name": "PostToolBatch", "tool_calls": [{"tool_use_id": "t1"}]}
+        other = {"hook_event_name": "PostToolBatch", "tool_calls": [{"tool_use_id": "t0"}]}
+        stale = {"hook_event_name": "PostToolUse", "tool_use_id": "t0", "tool_response": {"stdout": "done"}}
+        denied = {"hook_event_name": "Interrupt", "source": "system", "reason": "permission_denied"}
+        ended = {"hook_event_name": "Stop", "last_assistant_message": "Done."}
+        for picks, events, handed, state in (
+                ([["allow"]], [], False, "sent"),
+                ([["allow"]], [], True, "sent"),
+                ([["allow"]], [other], True, "sent"),
+                ([["allow"]], [stale, ended], True, "sent"),
+                ([["allow"]], [ended], True, "sent"),
+                ([["deny"]], [ended], True, "sent"),
+                ([["deny"]], [other], True, "sent"),
+                ([["allow"]], [named], True, "applied"),
+                ([["deny"]], [denied], True, "applied"),
+                ([["deny"]], [named], True, "not_applied"),
+                ([["allow"]], [denied], True, "not_applied"),
+                ([["allow"]], [named], False, "not_applied"),
+                ([["deny"]], [denied], False, "not_applied")):
+            rec, q = asked()
+            self.assertEqual(gs.answer(rec, q["id"], picks, 2), "sent")
+            if handed:
+                gs.take(rec, q["id"])
+            for e in events:
+                gs.apply(rec, e, 3)
+            said = view(rec)["answer"]["state"]
+            self.assertEqual(said, state, (picks, [e["hook_event_name"] for e in events], handed))
+            self.assertIn(said, gs.SAID)
+        self.assertNotIn("received", gs.SAID["sent"] + gs.SAID["applied"])
+        self.assertIn("not confirmed", gs.SAID["sent"])
+
+    def test_a_choice_is_confirmed_only_by_its_own_answers(self):
+        picks, same = [["1"], ["2", "1"]], {"Which region?": "EU", "Which checks?": "Lint, Tests"}
+        post = {"hook_event_name": "PostToolUse", "tool_use_id": "t1"}
+        batch = {"hook_event_name": "PostToolBatch", "tool_calls": [{"tool_use_id": "t1", "tool_response": "answered"}]}
+        for event, state in (({**post, "tool_response": {"answers": same}}, "applied"),
+                             ({**post, "tool_response": {}}, "sent"),
+                             (post, "sent"),
+                             ({**post, "tool_use_id": "t0", "tool_response": {"answers": same}}, "sent"),
+                             (batch, "sent")):
+            rec, q = asked("AskUserQuestion", ASK)
+            gs.answer(rec, q["id"], picks, 2)
+            gs.take(rec, q["id"])
+            gs.apply(rec, event, 3)
+            gs.apply(rec, {"hook_event_name": "Stop"}, 4)
+            self.assertEqual((rec["answer"]["state"], rec["questions"]), (state, []), event)
+
+    def test_a_denial_that_names_no_call_confirms_nothing_while_two_wait(self):
+        rec, one = asked()
+        rec, two = asked(rec=rec, call="t2", given={"command": "ls"})
+        gs.answer(rec, one["id"], [["deny"]], 4)
+        gs.take(rec, one["id"])
+        gs.apply(rec, {"hook_event_name": "Interrupt", "source": "user", "reason": "permission_denied"}, 5)
+        self.assertEqual((rec["answer"]["state"], rec["questions"]), ("sent", []))
+
     def test_a_subagents_question_outlives_the_main_turn(self):
         rec, _ = asked(agent_id="sub", agent_type="Explore")
         gs.apply(rec, {"hook_event_name": "Stop", "last_assistant_message": "Waiting."}, 4)
@@ -580,6 +636,42 @@ class Install(unittest.TestCase):
         self.path.write_text("{broken")
         self.assertEqual(install_hooks.main(["--config-dir", str(self.path.parent)]), 0)
         self.assertEqual(self.path.read_text(), "{broken")
+
+    def test_a_hook_added_while_ours_is_written_is_kept(self):
+        theirs = {"hooks": [{"type": "command", "command": "theirs"}]}
+        real, raced = install_hooks.entry, []
+
+        def entry(name):  # runs after the settings were read and before they are written
+            if not raced:
+                raced.append(self.path.write_text(json.dumps({"model": "y", "hooks": {"PreCompact": [theirs]}})))
+            return real(name)
+        self.path.write_text(json.dumps({"model": "x"}))
+        with mock.patch.object(install_hooks, "entry", entry):
+            self.assertEqual(install_hooks.install(str(self.path.parent), True), "installed")
+        now = json.loads(self.path.read_text())
+        self.assertEqual((now["model"], now["hooks"]["PreCompact"]), ("y", [theirs]))
+        self.assertEqual(set(install_hooks.EVENTS) - set(now["hooks"]), set())
+        self.assertEqual(list(self.path.parent.glob(".settings.json.*")), [])
+
+    def test_a_file_that_never_stops_changing_is_left_to_its_writer(self):
+        real, writes = install_hooks.entry, []
+
+        def entry(name):
+            writes.append(self.path.write_text(json.dumps({"n": len(writes)})))
+            return real(name)
+        self.path.write_text("{}")
+        with mock.patch.object(install_hooks, "entry", entry), self.assertRaises(OSError):
+            install_hooks.install(str(self.path.parent), True)
+        self.assertEqual(list(json.loads(self.path.read_text())), ["n"])
+        self.path.write_text("[]")
+        with self.assertRaises(ValueError):
+            install_hooks.install(str(self.path.parent), True)
+
+    def test_the_file_keeps_its_mode(self):
+        self.path.write_text("{}")
+        self.path.chmod(0o640)
+        install_hooks.install(str(self.path.parent), True)
+        self.assertEqual(stat.S_IMODE(self.path.stat().st_mode), 0o640)
 
     def test_off_by_default(self):
         config = json.loads((SKILL / "manifest.json").read_text())["config"]

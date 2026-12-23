@@ -28,7 +28,7 @@ One per running agent, the same for any kind of agent. A newer `seq` replaces th
 | `headline` | `text`; `by`: `agent`, or `you` until the agent has spoken (then the text is the owner's request); `clipped` when cut at the end |
 | `lines` | The last lines of the terminal, up to 12, plain text. Only the agent's own empty input box is left out |
 | `question` | The oldest open question, or `null`. `waiting` counts all of them |
-| `answer` | The last answer given from outside: `question`, `labels`, `at`, `state` (`sent`, `applied`, `not_applied`) |
+| `answer` | The last answer given from outside: `question`, `labels`, `at`, `state`: `sent` (not confirmed), `applied` or `not_applied`, as [the answer](#the-answer) proves them |
 
 A question has an `id` (random, used once), `asked`, `from` (a subagent's type, else `null`), `answerable`, `why_not`, and:
 
@@ -94,12 +94,23 @@ Older releases send no event when a turn is interrupted, so "working" could be f
 2. **Claude Code's `PermissionRequest` hook is still running, waiting for this.** It returns the decision through the
    documented interface. The terminal shows its own dialog all the while, and whoever answers first wins. **Not for a subagent:**
    there Claude Code hides the dialog until the hook returns, so its question is shown here and answered in the terminal.
-3. The next hook event says what happened, and the event's `answer.state` moves from `sent` to `applied` or `not_applied`.
-   After "Yes" to a long command that is when the command ends; until then the new raw lines show it running.
+3. `answer.state` is `sent` until one of the agent's own hook events proves more, and it says only what was seen:
+
+   | What was seen | `answer.state` |
+   |---|---|
+   | The answer is recorded; the hook has not taken it, or took it and no event yet speaks of this question | `sent` |
+   | The hook took it, then an event **naming this question's own tool call** shows the result: for "Yes", the call ran; for a choice, `PostToolUse` carries exactly these answers | `applied` |
+   | The hook took "No", then `Interrupt` with `permission_denied` came while this was the main agent's only open question | `applied` |
+   | The question closed before the hook took the answer, or one of the events above shows the opposite (the call ran after "No", other answers, a denial after "Yes") | `not_applied` |
+
+   An event that does not name the call (another batch, a turn that ended, a choice's result without its answers) closes
+   the question and proves nothing, so the state stays `sent` for good. `sent` never means the agent acted on it.
+   After "Yes" to a long command the proof comes when the command ends; until then the new raw lines show it running.
 
 | Result | What the owner sees |
 |---|---|
-| `sent` / `applied` | "Sent. The agent has not shown it yet." / "The agent received your answer." |
+| `sent` | "Sent. The agent has not confirmed it." |
+| `applied` | "Confirmed: the agent's own report shows your answer took effect." |
 | `not_applied` | "Your answer was not used: the question was settled in the terminal first." |
 | `gone` | "That question is already closed, so nothing was sent." The current event replaces the question |
 | `answered` | "That question already has another answer, so nothing was sent." |
