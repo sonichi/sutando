@@ -1739,6 +1739,8 @@ def _changed_under(record: dict, launched: str, now_on: str, switch: Optional[di
         same = isinstance(history.get("id"), str) and kept == history["id"]
         if not same and (isinstance(kept, str) or history.get("lost")):
             return float("inf")
+    if not switch and isinstance(record.get("switch_lineage"), str):
+        return float("inf")  # the entry it was launched under is not there: unknown until it is written anew
     if switch:
         # The same for the folder's own entries: one written anew starts a lineage the launch did not find.
         line = record.get("switch_lineage")
@@ -1843,16 +1845,28 @@ def reading_bound(transcript, bound: float) -> Optional[bool]:
     return answered == newest and starts[newest] >= bound
 
 
+def _left_out(workspace: Path, seen: dict, now_on: str, resets: dict, now: float) -> Optional[set]:
+    """Which windows of a reading are not known to be the folder's account's, each decided by its own
+    evidence and never by another window's. A window that account has on record must end at the same
+    time: one that does not makes the whole reading another account's (None). A window it has none on
+    record for is left out while it still ends when this session's did before the change: it may be
+    the account left's. Agreement in one window says nothing for another, and no percentage is looked at."""
+    known, before = _recorded_windows(workspace, now_on, now), _still_open(seen.get("before"), now)
+    out = set()
+    for name, reset in resets.items():
+        if name in known:
+            if abs(reset - known[name]) > RESET_SLACK_S:
+                return None
+        elif name in before and abs(reset - before[name]) <= RESET_SLACK_S:
+            out.add(name)
+    return out
+
+
 def _contradicted(workspace: Path, seen: dict, now_on: str, resets: dict, now: float) -> bool:
-    """Whether a reading's windows say it is not the folder's account's. With that account's own open
-    windows on record, a reading that ends at other times is not its. With none on record to compare,
-    a reading that still shows the windows this session showed before the change is not known to be
-    its. Either only ever blocks; neither says which account the reading is, and no percentage is
-    looked at: two accounts can show the same one."""
-    known = _other_windows(_recorded_windows(workspace, now_on, now), resets)
-    if known is not None:
-        return known
-    return _other_windows(_still_open(seen.get("before"), now), resets) is False
+    """Whether nothing of a reading can be filed under the folder's account (_left_out): a window ends
+    at another time than that account's own, or every window it shows is left out. Only ever blocks."""
+    out = _left_out(workspace, seen, now_on, resets, now)
+    return out is None or (bool(resets) and out == set(resets))
 
 
 def observe_session_use(workspace: Path, status, env=None, now: Optional[float] = None) -> None:
@@ -1902,6 +1916,8 @@ def observe_session_use(workspace: Path, status, env=None, now: Optional[float] 
                 # A smaller total is a new conversation's: counted from there, never as a request.
                 new.update(requests_ms=spent, grown=int(new.get("grown") or 0) + grew)
             clear = not _contradicted(workspace, new, switch["account"], resets, now)
+            out = (_left_out(workspace, new, switch["account"], resets, now) or set()) if clear else set()
+            resets = {k: v for k, v in resets.items() if k not in out}
             if _number(new.get("confirmed")) is not None:
                 if clear and resets:
                     new["filed"] = resets
@@ -1973,11 +1989,6 @@ def _judged(workspace: Path, known: bool, seat: Optional[str], env) -> tuple:
     return now_on, since, _seen_use(workspace, seat, record)
 
 
-def _judged_by(workspace: Path, env) -> tuple:
-    known, seat = session_seat(env)
-    return _judged(workspace, known, seat, env)
-
-
 def limit_attributable(workspace: Path, seat: Optional[str] = None) -> bool:
     """Whether a usage limit the core (or worker `seat`) shows can be counted against one account:
     only when its folder's sign-in has not changed under it since it was launched. After a change it
@@ -1990,31 +2001,42 @@ def limit_attributable(workspace: Path, seat: Optional[str] = None) -> bool:
         return False
 
 
-def reading_withheld(workspace: Path, status, env=None, now: Optional[float] = None) -> bool:
-    """Whether a reading must not be filed under its folder's account. After that folder's sign-in
-    changed (_judged_by), a reading is filed only when its transcript ties it to a request started
-    after the settle period (reading_bound) and its windows do not contradict the account
-    (_contradicted). What cannot be read is withheld. False for a session nothing changed under."""
+HOLD = ("hold",)
+
+
+def filing_decision(workspace: Path, status=None, env=None, now: Optional[float] = None) -> tuple:
+    """The one decision on what a session reports, made once and compared again at the write:
+    HOLD (file nothing), or ("file", the folder's account it is bound to or None when nothing changed
+    under the session, what it was made against, the windows to leave out). With `status` it decides a
+    reading (reading_bound, _left_out); without, a usage limit (hold once anything changed). "Reject"
+    and "leave nothing out" are never the same answer, and what cannot be read is HOLD. What it was
+    made against is the launch, the folder's account, its entry in the switch record (generation, id,
+    lineage), the record's history and the session's own confirmation: any of them changing between
+    the decision and the write makes the two decisions differ."""
     try:
         now = time.time() if now is None else now
-        now_on, since, seen = _judged_by(workspace, env)
+        known, seat = session_seat(env)
+        now_on, since, seen = _judged(workspace, known, seat, env)
+        record = _launch_record(workspace, seat) if known else {}
+        folder = _record_folder(record, seat) if known and _record_account(record) else None
+        folder = folder or (os.environ if env is None else env).get("CLAUDE_CONFIG_DIR")
+        entry = _switch_seen(workspace, folder) or {}
+        against = (record.get("at"), _record_account(record), now_on, entry.get("gen"), _epoch(entry),
+                   _lineage(entry), (_history_seen(workspace) or {}).get("id"), seen.get("epoch"),
+                   seen.get("confirmed"))
         if since is None:
-            return False
-        if not now_on or reading_bound(_transcript(status), since + MOVE_SETTLE_S) is not True:
-            return True
-        return _contradicted(workspace, seen, now_on, resets_from_statusline(status), now)
+            return ("file", None, against, ())
+        if status is None or not now_on:
+            return HOLD
+        if reading_bound(_transcript(status), since + MOVE_SETTLE_S) is not True:
+            return HOLD
+        resets = resets_from_statusline(status)
+        out = _left_out(workspace, seen, now_on, resets, now)
+        if out is None or (resets and out == set(resets)):
+            return HOLD
+        return ("file", now_on, against, tuple(sorted(out)))
     except (OSError, ValueError, TypeError):
-        return True
-
-
-def limit_withheld(workspace: Path, env=None) -> bool:
-    """Whether a usage limit a session reports must not be filed under its folder's account: that
-    folder's sign-in changed under it (_judged). A failure names no request, so nothing ties it to one
-    started after the change; it is filed again once the session is launched again. Unread is withheld."""
-    try:
-        return _judged_by(workspace, env)[1] is not None
-    except (OSError, ValueError, TypeError):
-        return True
+        return HOLD
 
 
 def account_in_use(workspace: Path, seat: Optional[str] = None) -> Optional[str]:

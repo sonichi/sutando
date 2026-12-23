@@ -541,9 +541,10 @@ class LaunchAccount(_Launched):
         def read_while_relaunched(folder):
             self.clh.record_launch_account(self.ws, self.b)
             return real(folder)
-        with mock.patch.object(self.clh, "account_fingerprint", side_effect=read_while_relaunched):
-            rec = self.record(self.CORE_ENV)
-        self.assertEqual(list(rec["accounts"]), [self.a], "the launch read before the relaunch")
+        with mock.patch.object(self.clh, "account_fingerprint", side_effect=read_while_relaunched), \
+                mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": self.core, **self.CORE_ENV}):
+            self.assertFalse(self.sl(self.core, now=T0 + 60, five=55), "relaunched between the check and the write")
+        self.assertFalse(self.path.exists(), "so nothing is filed, under either run's account")
 
     def test_the_record_label_is_read_only_for_the_digest_asked(self):
         self.sl(self.core)

@@ -940,6 +940,29 @@ class OneFoldersLineage(_Histories):
         self.assertFalse(self.line(CORE, "new", T0 + 41 * SETTLE))
         self.assertTrue(self.line(CORE, "new", T0 + 42 * SETTLE + 5), "and is confirmed after a later change")
 
+    def test_a_missing_entry_is_unknown_for_a_launch_that_kept_a_lineage_also_before_it_is_written_anew(self):
+        """The folder's entry is gone from a record that is otherwise whole; the folder reads as the
+        launch account. A reader that comes before the record's writer must not answer 'unchanged'."""
+        self.launch(CORE)
+        self.assertTrue(self.line(CORE, "old", T0 - 60))
+        record, fk = self.record(), clh._folder_key(self.folder)
+        data = json.loads(record.read_text())
+        record.write_text(json.dumps({k: v for k, v in data.items() if k != fk}))
+        self.assertIsNone(clh._switch_seen(self.ws, self.folder))
+        self.assertIsNotNone(self.change(), "no entry, and the launch had found one")
+        self.assertFalse(clh.limit_attributable(self.ws))
+        with mock.patch.dict(os.environ, CORE):                      # a reading filed before any writer ran
+            self.assertFalse(qr.record_statusline(self.ws, _reading("old", 5), now=T0, config_dir=self.folder,
+                                                  core_dir=self.folder))
+            self.assertFalse(qr.record_rate_limit(self.ws, now=T0 + 1, config_dir=self.folder, core_dir=self.folder))
+        self.assertIsNone(self.served(T0 + 2))
+        self.assertEqual(json.loads(record.read_text()).get(fk), None, "nothing wrote it meanwhile")
+        self.withheld(CORE, T0 + 10)                                 # written anew by its next render: another lineage
+        self.assertNotEqual(json.loads(record.read_text())[fk]["lineage"], data[fk]["lineage"])
+        self.launch(CORE, at=T0 + 40 * SETTLE)
+        self.assertIsNone(self.change())
+        self.assertTrue(self.line(CORE, "old", T0 + 40 * SETTLE + 5))
+
     def test_another_folders_sessions_are_not_touched_by_it(self):
         """The narrower cost: only the folder whose entry was written anew waits for a launch."""
         other = self.label(OLD, self.root / "another")
@@ -1016,12 +1039,45 @@ class TwoAccountsWithTheSameWindows(Sessions):
         """No session has filed the destination's windows: a reading that looks like the account left's
         cannot be told from it, so it is not the first to be filed."""
         self.moved()
-        for at in (5, 600, 10 * SETTLE):
+        for at in (5, 600, 3000):                                    # while both windows it showed are still open
             self.assertFalse(self.line(CORE, "new", T0 + SETTLE + at))
         self.assertIsNotNone(self.change())
-        self.assertIsNone(self.served(T0 + 11 * SETTLE))
-        self.elsewhere_files(at=T0 + 11 * SETTLE)                    # once the destination's own entry exists
-        self.assertTrue(self.line(CORE, "new", T0 + 11 * SETTLE + 30))
+        self.assertIsNone(self.served(T0 + SETTLE + 3001))
+        self.elsewhere_files(at=T0 + SETTLE + 3100)                  # once the destination's own entry exists
+        self.assertTrue(self.line(CORE, "new", T0 + SETTLE + 3130))
+
+    def test_a_week_on_record_for_the_destination_says_nothing_for_its_five_hour_window(self):
+        """The destination has only its week on record, and it ends when the source's does. The session
+        still shows the five-hour window it showed on the source."""
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": self.elsewhere}):
+            self.assertTrue(qr.record_statusline(self.ws, _reading("new", 0, five=False), now=T0 - 600,
+                                                 config_dir=self.elsewhere, core_dir=self.folder))
+        self.assertNotIn("resets_at_5h", self.rec()["accounts"][self.new])
+        self.moved()
+        self.assertTrue(self.line(CORE, "new", T0 + SETTLE + 5), "its week is the destination's own: filed")
+        entry = self.rec()["accounts"][self.new]
+        self.assertEqual(entry["utilization_7d"], 0.2, "the week it read, tied to its own request")
+        self.assertNotIn("utilization_5h", entry, "the short window is not filed as the destination's")
+        self.assertNotIn("resets_at_5h", entry)
+        self.assertNotIn("five_hour", self.served(T0 + SETTLE + 6))
+        kept = json.loads((self.ws / "state" / clh.SIGNIN_USE_FILE).read_text())
+        self.assertEqual(set(kept["filed"]), {"seven_day"}, "nor kept as its own")
+        with mock.patch.dict(os.environ, CORE):
+            status = {**_reading("new", 9), "transcript_path": str(self.transcript(CORE))}
+            decided = clh.filing_decision(self.ws, status, now=T0 + SETTLE + 7)
+            self.assertEqual((decided[0], decided[1], decided[3]), ("file", self.new, ("five_hour",)))
+        later = RESETS["old"][0] + 60                                # once that five-hour window has ended
+        with mock.patch.dict(RESETS, {"new": (later + 5 * 3600, RESETS["old"][1])}):
+            self.assertTrue(self.line(CORE, "new", later))
+        self.assertEqual(self.rec()["accounts"][self.new]["utilization_5h"], 0.05, "a new one is its own")
+
+    def test_a_five_hour_window_that_differs_from_the_destinations_own_withholds_the_whole_reading(self):
+        self.elsewhere_files()                                       # both windows on record, both tied
+        self.moved()
+        with mock.patch.dict(RESETS, {"old": (RESETS["old"][0] + 1800, RESETS["old"][1])}):
+            self.assertFalse(self.line(CORE, "old", T0 + SETTLE + 5), "a window that is not the destination's")
+        self.assertIsNotNone(self.change())
+        self.assertEqual(self.rec()["accounts"][self.new]["utilization_7d"], 0.2)
 
     def test_a_session_launched_before_records_kept_a_history_id_waits_for_its_next_launch(self):
         self.elsewhere_files()
@@ -1037,6 +1093,116 @@ class TwoAccountsWithTheSameWindows(Sessions):
         self.assertTrue(self.line(CORE, "new", T0 + 11 * SETTLE + 5))
 
 
+class OneDecision(Sessions):
+    """What a session reports is decided once, against the account, the switch record's entry and
+    history, and its own confirmation. The decision is made again under the record's lock; if anything
+    it was made against has changed meanwhile, nothing is filed."""
+
+    def confirmed(self):
+        self.assertTrue(qr.record_statusline(self.ws, _reading("new", 0), now=T0 - 600, config_dir=self.elsewhere,
+                                             core_dir=self.folder), "the destination's own entry")
+        self.moved()
+        self.assertTrue(self.line(CORE, "new", T0 + SETTLE + 5))
+        return T0 + SETTLE + 5
+
+    def meanwhile(self, change):
+        """Run `change` after the decision is made and before the write is."""
+        real = qr._who
+
+        def then(*a, **kw):
+            change()
+            return real(*a, **kw)
+        return mock.patch.object(qr, "_who", side_effect=then)
+
+    def entry(self):
+        record = self.ws / "state" / clh.SWITCH_FILE
+        return record, clh._folder_key(self.folder), json.loads(record.read_text())
+
+    def test_rejecting_a_reading_is_never_the_same_answer_as_leaving_nothing_out(self):
+        at = self.confirmed()
+        with mock.patch.dict(os.environ, CORE):
+            good = {**_reading("new", 9), "transcript_path": str(self.transcript(CORE))}
+            self.assertEqual(clh.filing_decision(self.ws, good, now=at + 1)[::3], ("file", ()))
+            with mock.patch.dict(RESETS, {"new": (RESETS["new"][0], RESETS["new"][1] + 7200)}):
+                other = {**_reading("new", 9), "transcript_path": str(self.transcript(CORE))}
+            self.assertEqual(clh.filing_decision(self.ws, other, now=at + 1), clh.HOLD)
+            self.assertEqual(clh.filing_decision(self.ws, None, now=at + 1), clh.HOLD, "a limit, after a change")
+            self.assertFalse(qr.record_statusline(self.ws, other, now=at + 1, config_dir=self.folder,
+                                                  core_dir=self.folder))
+
+    def test_a_reset_on_record_that_changes_between_the_decision_and_the_write_files_nothing(self):
+        at = self.confirmed()
+        path = self.ws / "state" / "quota-state.json"
+
+        def another_week():                                          # another writer moves the destination's week
+            rec = json.loads(path.read_text())
+            rec["accounts"][self.new]["resets_at_7d"] = qr.iso(RESETS["new"][1] + 7200)
+            path.write_text(json.dumps(rec))
+        with self.meanwhile(another_week):
+            self.assertFalse(self.line(CORE, "new", at + 10), "decided against a record that is no longer so")
+        self.assertEqual(self.rec()["accounts"][self.new]["last_checked"], qr.iso(at), "nothing was written")
+
+    def test_an_account_that_changes_between_the_decision_and_the_write_files_nothing(self):
+        at = self.confirmed()
+        before = self.rec()
+        with self.meanwhile(lambda: self.label(OLD)):
+            self.assertFalse(self.line(CORE, "new", at + 10))
+        self.assertEqual(self.rec(), before, "under neither account")
+
+    def test_a_lineage_or_a_history_that_changes_between_the_decision_and_the_write_files_nothing(self):
+        at = self.confirmed()
+        for n, key in enumerate(("lineage", "epoch", "gen", clh.HISTORY_EPOCH)):
+            record, fk, data = self.entry()
+            before = self.rec()
+
+            def rewritten(key=key, record=record, fk=fk, data=data):
+                if key == clh.HISTORY_EPOCH:
+                    record.write_text(json.dumps({**data, key: "another-history"}))
+                else:
+                    record.write_text(json.dumps({**data, fk: {**data[fk], key: 99 if key == "gen" else "another"}}))
+            with self.meanwhile(rewritten):
+                self.assertFalse(self.line(CORE, "new", at + 10 + n), key)
+            self.assertEqual(self.rec(), before, key)
+            record.write_text(json.dumps(data))                      # as it was: files again
+            self.assertTrue(self.line(CORE, "new", at + 20 + n), key)
+
+    def test_a_relaunch_between_the_decision_and_the_write_files_nothing(self):
+        at = self.confirmed()
+        before = self.rec()
+        with self.meanwhile(lambda: self.launch(CORE, at=at + 9, on=self.new)):
+            self.assertFalse(self.line(CORE, "new", at + 10))
+        self.assertEqual(self.rec(), before)
+        self.assertTrue(self.line(CORE, "new", at + 20), "the new run files its own")
+
+    def test_a_limit_is_held_when_a_change_lands_between_its_decision_and_its_write(self):
+        self.launch(CORE)
+        self.assertTrue(self.line(CORE, "old", T0 - 60))
+        before = self.rec()
+
+        def moves():
+            self.label(NEW)
+            clh.observe_session_switch(self.ws, None, T0)
+        with self.meanwhile(moves):
+            self.assertFalse(self.limit(CORE, T0 + 1), "attributable when decided, not when written")
+        self.assertEqual(self.rec(), before)
+
+    def test_a_usage_report_is_held_when_the_sign_in_changes_between_its_check_and_its_write(self):
+        self.launch(CORE)
+        self.assertTrue(self.line(CORE, "old", T0 - 60))
+        before = self.rec()
+        import file_lock
+        real = file_lock.try_lock_fd
+
+        def locked_after_a_move(fd):
+            self.label(NEW)
+            return real(fd)
+        with mock.patch.object(file_lock, "try_lock_fd", side_effect=locked_after_a_move), \
+                mock.patch.dict(os.environ, CORE):
+            self.assertFalse(qr.record_usage_report(self.ws, _report("old", 100), 1800, now=T0 - 50,
+                                                    config_dir=self.folder, core_dir=self.folder))
+        self.assertEqual(self.rec(), before)
+
+
 class WhatCannotBeReadIsWithheld(Sessions):
     """No account is a default: where the evidence is missing or unreadable, nothing is filed or served."""
 
@@ -1047,12 +1213,13 @@ class WhatCannotBeReadIsWithheld(Sessions):
 
     def test_a_guard_that_fails_withholds(self):
         at = self.confirmed()
-        for name in ("reading_withheld", "session_account_change", "reading_bound", "_changed_under", "_seen_use"):
+        for name in ("filing_decision", "session_account_change", "reading_bound", "_changed_under", "_seen_use",
+                     "_left_out", "_judged"):
             with mock.patch.object(clh, name, side_effect=OSError):
                 self.assertFalse(self.line(CORE, "new", at + 20), name)
         self.launch(W1, at=at + 10, on=self.new)                     # a run nothing changed under
         self.assertTrue(self.line(W1, "new", at + 15))
-        for name in ("limit_withheld", "session_account_change", "_changed_under"):
+        for name in ("filing_decision", "session_account_change", "_changed_under", "_judged"):
             with mock.patch.object(clh, name, side_effect=OSError):
                 self.assertFalse(self.limit(W1, at + 21), name)
         self.assertTrue(self.limit(W1, at + 25), "and files again once it can be read")
