@@ -94,7 +94,7 @@ def words_message(req: HumanRequirement, action_id: str, words: str, applied: bo
     seat = subject.get("seat") or (subject.get("worker_id") and (req.device or {}).get("name"))
     label = next((a.label for a in req.actions if a.id == action_id), "")
     button = f'the "{label}" button' if label else "a button"
-    ran = ("That button's own action is already taken; do not repeat it." if applied else
+    ran = ("That button's own action is handled apart, and the card shows its result; do not repeat it." if applied else
            "The card had changed by then, so that button did nothing.")
     return (f'{words} [The owner typed this with {button} on the card "{req.title}" ({req.id}) about '
             f"{seat or 'the core'}, tmux session {subject['session']}. {ran} "
@@ -197,6 +197,7 @@ class HitlReplyHandler:
         if words and eid and eid in (card.subject.get(WORDS_FROM) or []):
             self.last_outcome = "applied"
             self.last_words = words_message(card, reply.action_id, words, applied=True)
+            self._resume_hand_off(card, reply, actor, event)
             self._log(f"hitl: {reply.hitl_id} redelivered; its words are still owed")
             return claimed
 
@@ -239,6 +240,16 @@ class HitlReplyHandler:
             note = f"; recovery action {path.name}"
         self._log(f"hitl: {reply.hitl_id} -> {action.id} by {actor} (in_progress{note})")
         return claimed
+
+    def _resume_hand_off(self, card: HumanRequirement, reply: ActionReply, actor: str, event: Dict[str, Any]) -> None:
+        """A stop between accepting a tap and handing its button over leaves the card in progress with no
+        hand-off: write it again. The monitor runs one tap once, so one already taken changes nothing."""
+        if (self._workspace is None or card.status != STATUS_IN_PROGRESS or card.chosen_action != reply.action_id
+                or card.accepted_revision is None or not recovery.is_recovery(reply.action_id)
+                or reply.action_id in (card.subject.get("option_for_action") or {})):
+            return
+        recovery.write_action(self._workspace, dataclasses.replace(reply, expected_revision=card.accepted_revision),
+                              actor, reply.room, tapped_at=recovery.event_time(event) or card.updated_at)
 
     def _audit_not_owner(self, event: Dict[str, Any], actor: str) -> None:
         """The owner's recovery audit gets the refusal, for a card this store holds tapped in the room

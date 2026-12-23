@@ -224,7 +224,8 @@ message, after the same owner, tier and room checks, naming the card, the button
 (`hitl.replies.owed_words`, `last_words`). The button runs as usual. On the core's own card the
 message waits in the task queue the core reads when it is back, like any message sent meanwhile. The
 card keeps the ids of the taps whose words it took (`words_from`), so a tap served again neither
-presses the button nor asks a second time. If the card had changed, the words still arrive and say
+presses the button nor asks a second time; only a hand-off the bridge stopped before writing is
+written again, and the monitor runs one tap once. If the card had changed, the words still arrive and say
 that the button did nothing.
 
 A receipt names its own tap: beside `action_id` it carries the optional field `tap_revision`, the

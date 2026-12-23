@@ -575,6 +575,13 @@ class TaskRelayClickTests(unittest.TestCase):
         self.assertFalse(self._handed_off(req), "the button is not pressed a second time")
         self.assertEqual(self.mgr.get(req.id).status, "pending")
 
+    def test_words_arrive_even_when_the_button_could_not_be_handed_over(self):
+        from ag2_sparrow.hitl import recovery
+        tap = self._tap(self._session_card())
+        with mock.patch.object(recovery, "write_action", side_effect=OSError("disk full")):
+            self.assertIs(rgb._handle_hitl_action(tap), False)
+        self.assertTrue(tap["task"].startswith(self.WORDS), tap["task"])
+
     def test_words_on_the_cores_own_card_wait_in_its_queue(self):
         req = self._session_card(seat=None)
         tap = self._tap(req)
