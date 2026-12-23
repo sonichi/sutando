@@ -21,18 +21,17 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # Classifies the PR's diff once so the test jobs can skip their suites when no
-  # suite can see the change. Every required check still reports: the jobs run,
-  # only their heavy steps are skipped, so the aggregator and the coverage gate
-  # turn green instead of hanging as "expected". `code=false` needs every changed
-  # file to be a doc (docs/** or *.md) that no test or script names, because a
-  # suite may pin a doc's wording (worker-pool-design-retractions does).
+  # Classifies the PR's diff once so a test job no changed file can reach is skipped whole:
+  # scripts/classify-ci-diff.sh owns the rules. Every required check still reports, because the
+  # aggregator below reads a skip as a pass only when this job succeeded and said so.
   changes:
     name: classify the diff
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
       code: ${{ steps.classify.outputs.code }}
+      shell: ${{ steps.classify.outputs.shell }}
+      product: ${{ steps.classify.outputs.product }}
       sparrow: ${{ steps.sparrow.outputs.sparrow }}
     steps:
       - name: Checkout
@@ -49,35 +48,13 @@ jobs:
           EVENT: ${{ github.event_name }}
         run: |
           set -euo pipefail
-          code=true
+          base=""
           if [ "$EVENT" = "pull_request" ] && [ -n "$BASE_REF" ]; then
             git fetch -q origin "$BASE_REF"
-            # --name-status --no-renames: a rename is a delete plus an add, and a
-            # deleted or renamed doc may be linked from anywhere, so it is code.
-            entries="$(git diff --name-status --no-renames "origin/$BASE_REF...HEAD")"
-            if [ -n "$entries" ]; then
-              code=false
-              while IFS=$'\t' read -r status f; do
-                [ -n "$f" ] || continue
-                case "$status" in A|M) ;; *) code=true; break ;; esac
-                case "$f" in
-                  docs/*|*.md) ;;
-                  *) code=true; break ;;
-                esac
-                # A doc named by code, a script, a skill, a test or a workflow is
-                # code for CI's purposes. grep rc 1 is the only "not named"; a hit
-                # (0) or an error (2) both run the suites.
-                rc=0
-                grep -rlqF --exclude-dir=node_modules -- "$(basename "$f")" src scripts skills tests packages .github 2>/dev/null || rc=$?
-                if [ "$rc" -ne 1 ]; then
-                  code=true; break
-                fi
-              done <<< "$entries"
-            fi
-            echo "changed entries: $(printf '%s\n' "$entries" | grep -c . || true)"
+            base="origin/$BASE_REF"
           fi
-          echo "code=$code" >> "$GITHUB_OUTPUT"
-          echo "code=$code"
+          verdict="$(bash scripts/classify-ci-diff.sh "$base")"
+          printf '%s\n' "$verdict" | tee -a "$GITHUB_OUTPUT"
 
       # The ag2-sparrow publish gate runs on a push, or when a changed path reaches it: gate_reach.py owns
       # that answer (synced src/ files plus gate_inputs.txt, which a test keeps covering what suites load).
@@ -231,14 +208,18 @@ jobs:
           timeout -k 5 120 python3 skills/agent-room-ops/test_room_ops.py
           timeout -k 5 120 python3 skills/make-viral-video/scripts/test_source_tag.py
 
+      # The one shell suite that reads the Python suites, so it runs here even when the shell jobs are skipped.
+      - name: Run the shell suite that reads every Python suite
+        run: timeout -k 5 120 bash tests/startup-runtime-repo-root-wiring.test.sh
+
   # The suites that used to run after the typecheck in the job above, now beside
   # it: node and the Mod harness each on their own runner.
   node-tests:
     name: node tests (ts + esm)
     needs: changes
-    # Job-level, not per step: a docs-only diff skips the whole runner, and the
-    # aggregator below treats that skip as a pass only when `changes` said so.
-    if: needs.changes.outputs.code == 'true'
+    # Job-level, not per step: a diff that cannot reach these suites skips the whole runner, and
+    # the aggregator below treats that skip as a pass only when `changes` said so.
+    if: needs.changes.outputs.product == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -308,7 +289,7 @@ jobs:
   mod-harness-tests:
     name: claude-local Mod harness
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.product == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -353,7 +334,7 @@ jobs:
   shell-standalone-tests:
     name: shell tests (lanes ${{ matrix.shard }}/2)
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.shell == 'true'
     runs-on: ubuntu-24.04
     # Two runners, each a cost-balanced half of the lanes, run as a parallel pool.
     strategy:
@@ -399,7 +380,7 @@ jobs:
   shell-tail-tests:
     name: shell tests (process-table ${{ matrix.shard }}/2)
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.shell == 'true'
     runs-on: ubuntu-24.04
     # Suites that read the host's process table: each runs in its own PID namespace, so they can
     # share a runner without seeing one another's processes. Two runners, three suites at a time on each.
@@ -482,7 +463,7 @@ jobs:
   real-tmux-tests:
     name: key sender on a real tmux
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.product == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -773,9 +754,11 @@ jobs:
       # as satisfied. Failing here makes the outcome explicit either way.
       - name: Require every test job to have succeeded
         env:
-          # A skip is a pass only when `changes` itself succeeded and said the
-          # diff is docs; a `changes` failure leaves code empty, which is not that.
+          # A skip is a pass only when `changes` itself succeeded and said the diff cannot reach that
+          # job; a `changes` failure leaves these outputs empty, which is not that.
           DOCS_ONLY: ${{ needs.changes.result == 'success' && needs.changes.outputs.code == 'false' }}
+          NO_SHELL: ${{ needs.changes.result == 'success' && needs.changes.outputs.shell == 'false' }}
+          NO_PRODUCT: ${{ needs.changes.result == 'success' && needs.changes.outputs.product == 'false' }}
           # The same rule for the publish gate alone: skipped is a pass only when `changes`
           # succeeded and said the diff does not reach the gate.
           NO_SPARROW: ${{ needs.changes.result == 'success' && needs.changes.outputs.sparrow == 'false' }}
@@ -791,13 +774,14 @@ jobs:
             case "$2" in
               success)   echo "  $1: success" ;;
               cancelled) echo "::warning::$1 was CANCELLED (job cap or superseded run) — capacity, not a test failure"; rc=1 ;;
-              skipped)   if [ "$DOCS_ONLY" = "true" ] && [ "$1" != "changes" ]; then
-                           echo "  $1: skipped (docs-only diff, nothing to run)"
-                         elif [ "$NO_SPARROW" = "true" ] && [ "$1" = "sparrow-publish-gate" ]; then
-                           echo "  $1: skipped (diff reaches no ag2-sparrow gate input)"
-                         else
-                           echo "::error::$1 was SKIPPED — a dependency failed, so nothing ran"; rc=1
-                         fi ;;
+              skipped)   case "$1:$DOCS_ONLY:$NO_SHELL:$NO_PRODUCT:$NO_SPARROW" in
+                           python-standalone-tests:true:*|\
+                           shell-standalone-tests:*:true:*:*|shell-tail-tests:*:true:*:*|\
+                           node-tests:*:*:true:*|mod-harness-tests:*:*:true:*|real-tmux-tests:*:*:true:*|\
+                           sparrow-publish-gate:true:*|sparrow-publish-gate:*:*:*:true)
+                             echo "  $1: skipped (no changed file reaches it)" ;;
+                           *) echo "::error::$1 was SKIPPED — a dependency failed, so nothing ran"; rc=1 ;;
+                         esac ;;
               *)         echo "::error::$1 FAILED ($2)"; rc=1 ;;
             esac
           }
