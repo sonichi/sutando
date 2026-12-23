@@ -287,6 +287,11 @@ with tempfile.TemporaryDirectory() as tmp:
     check(chs.adopt_matcher(doubled, "SessionStart", new_cmd, "compact", wide) == 1
           and doubled["hooks"]["SessionStart"] == [entry(new_cmd, matcher=wide)],
           "an old registration beside the new one is dropped, not kept", json.dumps(doubled))
+    path.write_text(json.dumps({"hooks": {"SessionStart": [entry("echo not-sutando"), entry(new_cmd)]}}))
+    status, _ = chs.install(path, event="SessionStart", command=new_cmd, matcher=wide, replaces_matcher="compact")
+    check(status == "matcher updated" and json.loads(path.read_text())["hooks"]["SessionStart"]
+          == [entry("echo not-sutando"), entry(new_cmd, matcher=wide)],
+          "this checkout's own old registration reports matcher updated; a foreign old-matcher entry stays", status)
     path.write_text(json.dumps({"hooks": {"SessionStart": [entry(new_cmd)]}}))
     status, _ = chs.install(path, event="SessionStart", command=new_cmd, matcher=wide)
     check(status == "installed" and len(json.loads(path.read_text())["hooks"]["SessionStart"]) == 2,

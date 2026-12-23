@@ -4,18 +4,25 @@
 Every case writes the rule the way a save would, then asks the checker. The verdict is
 about the file's content and place, never about what an agent said it did.
 """
-import json
+import contextlib
+import importlib.util
+import io
 import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO = Path(__file__).resolve().parent.parent
 SCRIPT = REPO / "src" / "saved_rule_check.py"
 sys.path.insert(0, str(REPO / "src"))
 from util_paths import _host_label, claude_project_slug  # noqa: E402
+
+_spec = importlib.util.spec_from_file_location("saved_rule_check", SCRIPT)
+src = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(src)
 
 RULE = "Either reviewer may approve a release. CODE-RULE"
 MARKER = "<!-- COMPACT-CORE-END -->"
@@ -37,22 +44,56 @@ class SavedRuleCheck(unittest.TestCase):
     def tearDown(self):
         self._tmp.cleanup()
 
-    def run_check(self, file, text=RULE, *, cwd=None, core=True, **env_extra):
+    def env(self, core=True, **extra):
         env = {k: v for k, v in os.environ.items()
                if k not in ("SUTANDO_MEMORY_DIR", "SUTANDO_PRIVATE_DIR", "SUTANDO_CORE_SESSION", "CLAUDE_HOME",
                             "SUTANDO_CLAUDE_WORKING_DIR")}
         env.update(SUTANDO_TEST_MODE="1", SUTANDO_WORKSPACE=str(self.ws), CLAUDE_CONFIG_DIR=str(self.home))
         if core:
             env["SUTANDO_CORE_SESSION"] = "1"
-        env.update(env_extra)
-        argv = [sys.executable, str(SCRIPT), "--file", str(file), "--text", text]
-        if cwd:
-            argv += ["--cwd", str(cwd)]
-        run = subprocess.run(argv, capture_output=True, text=True, env=env, timeout=120, cwd=str(self.other))
-        lines = run.stdout.splitlines()
+        env.update(extra)
+        return env
+
+    def run_check(self, file, text=RULE, *, cwd=None, core=True, **env_extra):
+        argv = ["--file", str(file), "--text", text] + (["--cwd", str(cwd)] if cwd else [])
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, self.env(core, **env_extra), clear=True), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            code = src.main(argv)
+        lines = out.getvalue().splitlines()
         verdict = lines[0].split(":", 1)[0] if lines else ""
         say = lines[1] if len(lines) > 1 else ""
-        return run.returncode, verdict, say, run.stdout + run.stderr
+        return code, verdict, say, out.getvalue()
+
+    def test_the_command_line_prints_the_verdict_and_the_sentence(self):
+        self.index.write_text(f"- {RULE}\n")
+        run = subprocess.run([sys.executable, str(SCRIPT), "--file", str(self.index), "--text", RULE],
+                             capture_output=True, text=True, env=self.env(), timeout=120, cwd=str(self.other))
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(run.stdout.splitlines()[1], f"say: saved to {self.index}, and it is loaded every session")
+        missing = subprocess.run([sys.executable, str(SCRIPT), "--file", str(self.mem / "none.md"), "--text", RULE],
+                                 capture_output=True, text=True, env=self.env(), timeout=120, cwd=str(self.other))
+        self.assertEqual(missing.returncode, 1, missing.stdout)
+        self.assertTrue(missing.stdout.startswith("not-saved: "), missing.stdout)
+
+    def test_an_answer_that_cannot_be_measured_is_not_a_verdict(self):
+        self.index.write_text(f"- {RULE}\n")
+        with mock.patch.object(src, "_health_check", return_value=None):
+            got = self.run_check(self.index)
+        self.assertEqual((got[0], got[1], got[2]), (2, "cannot-answer", ""), got[3])
+        broken = Path(self._tmp.name) / "broken"
+        (broken / "src").mkdir(parents=True)
+        for body in ("raise SystemExit(3)\n", "1 / 0\n", "x = 1\n"):
+            (broken / "src" / "health-check.py").write_text(body)
+            with mock.patch.object(src, "REPO", broken):
+                self.assertIsNone(src._health_check(), body)
+        topic = self.mem / "feedback_no_index.md"
+        topic.write_text(f"{RULE}\n")
+        self.index.unlink()
+        self.assert_verdict(self.run_check(topic), 0, "read-on-demand", "it is read on demand")
+        with mock.patch.object(src.subprocess, "run", side_effect=OSError("no bash")):
+            self.assertIsNone(src.core_working_dir())
+            self.assertEqual(src.injected_personal_text(), "")
 
     def assert_verdict(self, got, code, verdict, say_part):
         self.assertEqual((got[0], got[1]), (code, verdict), got[3])

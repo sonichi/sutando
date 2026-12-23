@@ -53,14 +53,10 @@ HINT_SCRIPT = REPO / "src" / "personal-claude-compact-hint.sh"
 def _health_check():
     """health-check.py's index measurement, or None when it cannot be imported."""
     spec = importlib.util.spec_from_file_location("_hc_saved_rule", REPO / "src" / "health-check.py")
-    if spec is None or spec.loader is None:
-        return None
     mod = importlib.util.module_from_spec(spec)
     try:
         spec.loader.exec_module(mod)
-    except SystemExit:
-        pass
-    except Exception:
+    except (Exception, SystemExit):
         return None
     need = ("_index_effective_text", "_index_loaded_prefix")
     return mod if all(hasattr(mod, n) for n in need) else None
