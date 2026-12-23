@@ -60,6 +60,12 @@ if args == ["--version"]:
     print("Coverage.py fixture")
 elif args[0] == "report":
     print("91" if "--format=total" in args else "TOTAL 10 1 91%")
+elif args[0] == "xml":
+    if json.loads(Path("fixture-controls.json").read_text()).get("xml") == "no-data":
+        print("No data to report.")
+        sys.exit(1)
+    print("fixture coverage XML generation failed", file=sys.stderr)
+    sys.exit(29)
 elif args[0] == "json":
     controls = json.loads(Path("fixture-controls.json").read_text())
     if controls["json_rc"]:
@@ -78,10 +84,13 @@ else:
 
 FAKE_DIFF_COVER = r'''
 import json
+import subprocess
 import sys
 from pathlib import Path
 
 args = sys.argv[1:]
+diff = subprocess.run(["git", "diff", "base...HEAD"], capture_output=True, check=True).stdout.decode()
+Path("diff-seen.txt").write_text(diff, encoding="utf-8")
 Path("diff-cover-args.json").write_text(json.dumps(args))
 output = args[args.index("--markdown-report") + 1]
 Path(output).write_text("### fixture diff coverage\n\nControlled diff-cover report.\n")
@@ -152,9 +161,9 @@ class FullGateUnmeasuredPaths(unittest.TestCase):
             check=True, capture_output=True, text=True, timeout=30,
         )
 
-    def _run_gate(self, *, json_rc=0, diff_cover_rc=0):
+    def _run_gate(self, *, json_rc=0, diff_cover_rc=0, xml="fail"):
         (self.repo / "fixture-controls.json").write_text(json.dumps({
-            "json_rc": json_rc, "diff_cover_rc": diff_cover_rc,
+            "json_rc": json_rc, "diff_cover_rc": diff_cover_rc, "xml": xml,
         }))
         return subprocess.run(
             ["bash", "scripts/coverage-gate.sh"], cwd=self.repo, env=self.env,
@@ -191,6 +200,40 @@ class FullGateUnmeasuredPaths(unittest.TestCase):
         output, summary = self._assert_summary(self._run_gate(), 0)
         self._assert_unmeasured_paths(output, summary)
         self.assertEqual((self.repo / "coverage.xml").read_text(), XML)
+
+    def _includes(self):
+        """Per report command, the changed files it was limited to, or None when it was not."""
+        return {args[0]: next((set(a[10:].split(",")) for a in args if a.startswith("--include=")), None)
+                for args in self._calls("coverage-calls.jsonl") if args[0] in ("xml", "json", "report")}
+
+    def test_only_the_whole_tree_report_reads_unchanged_files(self):
+        (self.repo / "coverage.xml").unlink()
+        self._assert_summary(self._run_gate(xml="no-data"), 0)
+        self.assertEqual(self._includes(), {"xml": set(CHANGED), "json": set(CHANGED), "report": None})
+        self.assertNotIn("<class", (self.repo / "coverage.xml").read_text())
+
+    def test_a_non_ascii_name_reaches_diff_cover_and_the_unmeasured_list_as_written(self):
+        name = "outside/caf\u00e9.py"
+        (self.repo / name).write_text("value = 1\n")
+        self._git("add", "outside")
+        self._git("commit", "-qm", "accented filename fixture")
+        output, summary = self._assert_summary(self._run_gate(), 0)
+        self.assertIn(f"+++ b/{name}", (self.repo / "diff-seen.txt").read_text(encoding="utf-8"))
+        self.assertIn(name, self._includes()["json"])
+        self.assertIn(f"`{name}`", summary)
+
+    def test_a_name_with_glob_characters_gets_the_full_reports(self):
+        (self.repo / "outside" / "[ab].py").write_text("value = 1\n")
+        self._git("add", "outside")
+        self._git("commit", "-qm", "glob filename fixture")
+        self._assert_summary(self._run_gate(), 0)
+        self.assertIsNone(self._includes()["json"])
+
+    def test_an_xml_failure_that_is_not_missing_data_fails_the_gate(self):
+        (self.repo / "coverage.xml").unlink()
+        result = self._run_gate(xml="fail")
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse((self.repo / "diff-cover-args.json").exists(), "diff-cover judged a missing XML")
 
     def test_json_is_regenerated_instead_of_reading_a_stale_report(self):
         (self.repo / "coverage.json").write_text(json.dumps({

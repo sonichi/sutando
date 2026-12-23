@@ -297,18 +297,19 @@ class AccountScreenOnRealTmux(unittest.TestCase):
         self.assertEqual(r.returncode, tmux_pane_keys.WITHHELD, r.stderr)
         self.assertEqual(self.received("changed"), b"")
 
-    def test_the_four_row_form_is_withheld_from_and_answered_only_on_its_copy_row(self):
+    def test_the_four_row_form_is_withheld_from_and_answered_only_on_the_row_its_fence_binds(self):
         self.start(self.four_rows(2), "copy")
         self.start(self.four_rows(0), "exit")
         for key in ("Escape", "escape", "^[", "Enter", "^M", "C-m"):
             self.assertEqual(run("-S", self.sock, "-t", "=copy:0", "--", key).returncode, tmux_pane_keys.WITHHELD, key)
         sag, pane, d = self.identified("copy")
         self.assertIsNotNone(d, self.capture("copy"))
-        self.assertEqual((len(d.rows), d.caret, sag.target(d), d.shown),
-                         (4, 2, 2, "b.c@example.com (Example Org)"))
+        self.assertEqual((len(d.rows), d.caret, sag.target(d), sag.target(d, False), d.shown),
+                         (4, 2, 2, 2, "b.c@example.com (Example Org)"))
         bound = sag.enter_fence(pane, d, 2)
         _, other, d_exit = self.identified("exit")
-        self.assertEqual((d_exit.caret, sag.moves(d_exit)), (0, ["Down", "Down"]))
+        self.assertEqual((d_exit.caret, sag.moves(d_exit), sag.moves(d_exit, False)),
+                         (0, ["Down", "Down"], ["Down", "Down"]))
         # The Enter bound to the copy row, sent to a pane whose selection is still on Exit, is withheld.
         moved = sag.enter_fence(other, d, 2)
         r = subprocess.run(tmux_pane_keys.fence_keys_argv(self.sock, other.pane_id, moved, "Enter",
@@ -320,6 +321,47 @@ class AccountScreenOnRealTmux(unittest.TestCase):
                            capture_output=True, text=True, timeout=30)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual((self.received("copy"), self.received("exit")), (b"\r", b"\x1b[B"))
+
+    @staticmethod
+    def continue_rows(caret=0, email="b.c@example.com"):
+        rows = ["Continue", "Go Back"]
+        return ([f"  Continue this session as {email}", "",
+                 "  You won't be asked again about sessions started as a@example.com (Example Org) while you're",
+                 f"  logged in as {email}.", ""]
+                + [("  ❯ " if i == caret else "    ") + r for i, r in enumerate(rows)]
+                + ["", "  Enter to confirm · Esc to cancel"])
+
+    def test_the_fourth_rows_comma_is_carried_by_the_real_server_and_bound_to_the_row_as_drawn(self):
+        self.start(self.four_rows(3), "fourth")
+        self.start([r.replace("Continue, and", "Continue and") for r in self.four_rows(3)], "reworded")
+        sag, pane, d = self.identified("fourth")
+        self.assertEqual((d.caret, sag.draws_dont_ask(d)), (3, True))
+        fence = sag.enter_fence(pane, d, 3)
+        self.assertIsNotNone(fence)
+        _, other, _ = self.identified("reworded")
+        r = subprocess.run(tmux_pane_keys.fence_keys_argv(self.sock, other.pane_id, sag.enter_fence(other, d, 3), "Enter",
+                                                          account_answer=True), capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, tmux_pane_keys.WITHHELD, "the row as drawn there is another one")
+        r = subprocess.run(tmux_pane_keys.fence_keys_argv(self.sock, pane.pane_id, fence, "Enter", account_answer=True),
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual((self.received("fourth"), self.received("reworded")), (b"\r", b""))
+
+    def test_the_continue_as_screen_withholds_every_confirm_and_cancel_key_and_answers_only_on_its_fence(self):
+        self.start(self.continue_rows(0), "yes")
+        self.start(self.continue_rows(0, email="z@example.net"), "other")
+        for key in ("Escape", "escape", "^[", "Enter", "^M", "C-m"):
+            self.assertEqual(run("-S", self.sock, "-t", "=yes:0", "--", key).returncode, tmux_pane_keys.WITHHELD, key)
+        sag, pane, d = self.identified("yes")
+        self.assertEqual((d.stage, d.email, d.caret), (sag.CONTINUE_AS, "b.c@example.com", 0))
+        _, other, _ = self.identified("other")
+        r = subprocess.run(tmux_pane_keys.fence_keys_argv(self.sock, other.pane_id, sag.enter_fence(other, d, 0), "Enter",
+                                                          account_answer=True), capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, tmux_pane_keys.WITHHELD, r.stderr)
+        r = subprocess.run(tmux_pane_keys.fence_keys_argv(self.sock, pane.pane_id, sag.enter_fence(pane, d, 0), "Enter",
+                                                          account_answer=True), capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual((self.received("yes"), self.received("other")), (b"\r", b""))
 
     def test_no_spelling_of_a_confirm_or_cancel_key_reaches_the_title(self):
         self.start(self.ROWS)
@@ -811,7 +853,8 @@ echo "$*" >> '{log}'
             fake.chmod(0o755)
             r = run("--tmux", str(fake), "-S", str(Path(d) / "s"), "-t", "=c:0", "--", "Enter")
             self.assertEqual(r.returncode, 3)
-            [call] = log.read_text().splitlines()
+            read, call = log.read_text().splitlines()
+            self.assertIn(" display-message ", read, "asks whether a person is typing")
             self.assertRegex(call, rf"^-u -S {re.escape(str(Path(d) / 's'))} if-shell PATH=.*; export PATH; mv '([^']+/ticket)' '\1\.claimed' && "
                                    r'case "\$\(LC_ALL=C TZ=UTC ps -o lstart=,stat= -p \d+ 2>/dev/null\)" in ')
             # Enter is withheld while the account screen is drawn: the mode check carries that too.
@@ -865,11 +908,12 @@ esac
         with tempfile.TemporaryDirectory() as d:
             fake = Path(d) / "tmux"
             log = Path(d) / "log"
-            fake.write_text(f'#!/bin/bash\necho "$4" >> {log}\n[ "$4" = if-shell ] && sh -c "$5" && echo SENT\n')
+            fake.write_text(f'#!/bin/bash\ncase "$*" in *display-message*) echo display-message >> {log}; exit;; esac\necho "$4" >> {log}\n'
+                            '[ "$4" = if-shell ] && sh -c "$5" && echo SENT\n')
             fake.chmod(0o755)
             r = run("--tmux", str(fake), "-S", str(Path(d) / "s"), "-t", "=c:0", "--", "Enter")
             self.assertEqual((r.returncode, r.stdout.strip()), (0, "SENT"), r.stderr)
-            self.assertEqual(log.read_text().split(), ["if-shell"])
+            self.assertEqual(log.read_text().split(), ["display-message", "if-shell"], "one read, then one call that sends")
 
     def test_python_argv(self):
         self.assertEqual(tmux_pane_keys.argv("/s", "=c:0", "Escape", tmux="/bin/tmux"),
@@ -889,7 +933,9 @@ class OneSender(unittest.TestCase):
         hits = []
         for root in ("src", "skills", "scripts", "packages/ag2-sparrow/ag2_sparrow"):
             for path in (REPO / root).rglob("*"):
-                if (path.suffix not in (".sh", ".py", ".ts", ".mjs", ".js") or path.name == HELPER.name
+                # pane_typist.py is a person's own typing: it holds the lease this sender yields to, under the same mutex.
+                # tmux_pane_keys.py is this sender's own guard: it cuts text a person left, holding that mutex.
+                if (path.suffix not in (".sh", ".py", ".ts", ".mjs", ".js") or path.name in (HELPER.name, "pane_typist.py", "tmux_pane_keys.py")
                         or "node_modules" in path.parts):
                     continue
                 for n, line in enumerate(path.read_text(errors="replace").splitlines(), 1):

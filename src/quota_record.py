@@ -14,6 +14,8 @@ latest entry is under `accounts`. Another login never changes the core's numbers
 An entry continues only the same identified login's; a login with no oauthAccount is advisory.
 A session still on its launch account after its folder signs in to another files under the launch account;
 one that uses the new sign-in from its next request files nothing until a reading shows the new account's windows.
+A folder that signs back in to the account a session was on proves nothing of where that session's
+requests go: a reading of other windows than its own is filed under neither account (core_limit_hold).
 Each identified entry carries `identity` (email, organisation, a display label), so two organisations
 under one email read apart; an entry written before that has none until its login writes again.
 
@@ -21,6 +23,8 @@ Usage report: `record_usage_report` files the plan rows of Claude Code's `/usage
 an experimental type), fetched by a fresh CLI on the session's folder, under that folder's sign-in, as the
 entry's `usage_report` block, which a status line write carries across; never while the session runs on
 another account than its folder. Unknown row kinds are ignored; a report with no row list writes nothing.
+A report and a 7-day window that are both open and end at different times are two accounts': such a
+report is not filed beside that window, and a status line write does not carry one across.
 """
 from __future__ import annotations
 
@@ -112,6 +116,21 @@ def _carry(prev: dict, state: dict) -> None:
         state[USAGE_REPORT] = prev[USAGE_REPORT]
 
 
+def report_of_another_account(report: Any, reset_7d: Any, now: float) -> bool:
+    """Whether a usage report's all-model week and a status line's 7-day window (`reset_7d`, epoch or
+    ISO) are both still open and end at different times: they were read on two accounts. Unread is False."""
+    week = report.get("weekly_all") if isinstance(report, dict) else None
+    mine = _parse_iso(week.get("resets_at")) if isinstance(week, dict) else None
+    theirs = _number(reset_7d) if _number(reset_7d) is not None else _parse_iso(reset_7d)
+    if mine is None or theirs is None:
+        return False
+    try:
+        from core_limit_hold import windows_apart
+        return windows_apart({"seven_day": mine}, {"seven_day": theirs}, now)
+    except Exception:  # noqa: BLE001
+        return False
+
+
 USAGE_REPORT = "usage_report"
 MAX_SCOPED_LANES = 4
 
@@ -159,6 +178,8 @@ def record_from_usage_report(prev: Any, lanes: dict, observed_at: float, stale_a
     held = prev.get(USAGE_REPORT) if isinstance(prev.get(USAGE_REPORT), dict) else {}
     before = _parse_iso(held.get("read_at"))
     if before is not None and observed_at < before:
+        return None
+    if report_of_another_account(lanes, prev.get("resets_at_7d"), observed_at):
         return None
     state = {**prev, USAGE_REPORT: {**lanes, "read_at": iso(observed_at),
                                     "stale_after_s": int(stale_after_s)}}
@@ -233,6 +254,8 @@ def record_from_statusline(prev: Any, status: Any, observed_at: float,
     for short, (used, reset) in windows.items():
         state[f"utilization_{short}"] = float(_fraction(used))
         state[f"resets_at_{short}"] = iso(reset)
+    if report_of_another_account(state.get(USAGE_REPORT), state.get("resets_at_7d"), observed_at):
+        del state[USAGE_REPORT]
     state["limit_state"] = "rejected" if held else "allowed"
     if held:
         for k in ("exhausted_since", "rejected_by", "rejected_until", "rejected_numbers"):
@@ -442,6 +465,16 @@ def _just_moved(workspace, now: float) -> bool:
         return just_moved(Path(workspace), now=now)
     except Exception:  # noqa: BLE001
         return False
+
+
+def moved_at(workspace) -> Optional[float]:
+    """When a reading proved this session moved in place to its folder's account (this launch), else
+    None: a usage report read before then was not read for the session as it runs now."""
+    try:
+        from core_limit_hold import session_moved_at
+        return session_moved_at(Path(workspace))
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def _core_running(workspace) -> Optional[str]:

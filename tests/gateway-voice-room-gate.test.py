@@ -111,6 +111,26 @@ class LoaderVoiceRoomTests(_LoaderFixture):
                          (Path(self.ws) / "state" / self.mod.CHECK_DIR_NAME).resolve())
         self.assertIs(self.mod.PROACTIVE_CLAIM_GATE, self.mod._ag2space_proactive_claim_gate)
 
+    def test_only_the_cores_lane_starts_answering_room_questions(self):
+        for worker, starts in (("", 1), ("a" * 32, 0)):
+            with self.subTest(worker=worker or "none, the core's lane"), \
+                    mock.patch.object(self.mod, "_LANE_WORKER", worker), \
+                    mock.patch.object(self.mod.VOICE_ROOM_VERIFIER, "start") as start:
+                self.mod.start_voice_room_checks()
+                self.assertEqual(start.call_count, starts)
+
+    def test_a_lane_answers_only_for_rooms_on_its_own_server(self):
+        checks = self.mod.VOICE_ROOM_VERIFIER.check_dir
+        checks.mkdir(parents=True)
+        for agent, room, answered in ((AGENT, OK_ROOM, 1), (AGENT, "!ok:other.example", 0), ("", OK_ROOM, 0)):
+            with self.subTest(agent=agent, room=room), \
+                    mock.patch.object(self.mod, "_reenroll_identity", lambda: agent):
+                request = checks / "k.request.json"
+                request.write_text(json.dumps({"room_id": room}), encoding="utf-8")
+                self.assertEqual(self.mod.VOICE_ROOM_VERIFIER.service_once(), answered)
+                self.assertEqual(request.exists(), not answered)
+        self.assertEqual(sum("own agent is unknown" in line for line in self.logs), 1)
+
     def test_gateway_room_members_reads_the_members_op(self):
         self.assertEqual(self.mod._gateway_room_members(OK_ROOM), [AGENT, OWNER])
         self.assertIsNone(self.mod._gateway_room_members(FORGED_ROOM))

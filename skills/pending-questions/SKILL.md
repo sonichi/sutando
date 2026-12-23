@@ -21,7 +21,7 @@ tier above both.
 python3 skills/pending-questions/scripts/pq.py ask "<question>" [--context "<why / options>"] \
     [--task-file <workspace>/tasks/<task>.txt] [--urgency live|durable] \
     [--default-action "<what Approve does>" --reason "<why>"] [--option "Hold=wait"] \
-    [--priority High|Medium|Low]
+    [--acts-on-answer self] [--priority High|Medium|Low]
 python3 skills/pending-questions/scripts/pq.py list [--json]
 python3 skills/pending-questions/scripts/pq.py reconcile
 python3 skills/pending-questions/scripts/pq.py resolve <ask-id> [--answered]
@@ -153,6 +153,13 @@ more than ten choices) is a decision card, as below.
 
 ## Decision cards (the ask)
 
+A question with `--default-action` and/or `--option` should carry `--acts-on-answer`: `self` when
+the asking agent acts on the answer, else the id of the agent that does. Naming another agent is
+refused (exit 5, nothing sent or recorded): that agent cannot verify an answer given in the
+asker's conversation, so it sends the card itself, in its own conversation with the owner.
+The flag is optional today, and is meant to become required once every recipe carries it: a card
+without it is sent as before, with a one-line reminder on stderr for the asking agent.
+
 A question asked with `--default-action` and/or `--option` whose destination is s.space (its
 task's bridge, else the bridge the owner was last active on) is asked as a decision card, built by
 `src/hitl/cards.py` (the one builder every card producer uses): one button per choice — with a
@@ -215,6 +222,23 @@ turn, forwards it to the core as a task headed `hitl_click: true`. The core then
 `python3 src/pending_questions_reader.py clicks` (`pq.py clicks` is the same), which reaches this
 adapter's `clicks` (`scripts/pending_questions_clicks.py`):
 
+- **Only the asker gets the answer.** A card records the session that sent it (`subject.asker`: a
+  pool worker's id, else `core`), and a pass handles only its caller's own cards. Another
+  session's click is not claimed, handed out or closed; the CLI names it as "waiting for …, not yours"
+  (on stderr with `--json`). So that no answer is stranded, the core's pass also takes:
+  a card with no recorded asker and no `by_worker` (sent before askers were recorded), and a card
+  whose worker a valid roster shows as retired or no longer has. A worker that is only stopped
+  keeps its answers, as it keeps its tasks. A missing or unreadable roster proves no worker gone.
+  A click that has waited past the lease on another session is named, with that session, by the
+  health check, with or without a roster; that alert never changes who may act on the click. The
+  check's probe ages every session's lease so that session's next pass is re-offered at once.
+  Retiring a worker withdraws its unanswered cards only.
+- **The tap wakes the asker.** The gateway addresses the `hitl_click` task to the recorded asker
+  (`requested_worker`), so the ordinary task router delivers it to that worker, or to the core when
+  the worker is retired or unknown, or there is no pool. The task carries no click token.
+  Words the owner typed with the tap follow the button's label in that task's text: read them with
+  the choice. Typed on a card already answered or closed, they arrive as an ordinary message that
+  says the tap did nothing more.
 - Each pass runs under one exclusive lock beside the HITL store
   (`state/hitl/pending-questions-clicks.lock`); its holder is the only live claimant, so no pid
   is probed. A claim still marked `claiming` was left by a pass that died; it is retried with the
@@ -240,6 +264,18 @@ adapter's `clicks` (`scripts/pending_questions_clicks.py`):
   a new lease, so a consumer that died after the handoff does not strand the choice. After that
   single re-offer an unacked claim is listed as "NEEDS ATTENTION — handed out twice, never
   acknowledged" and never offered again; `clicks --due` (and so the health check) surfaces it.
+- To confirm an owner's tap on a card another agent filed: `python3 src/pending_questions_reader.py
+  status <ask-id> [--json]` (also `q-<ask-id>` or `q-<ask-id>~<host hash>`, another host's row).
+  Read-only: the row's owner Status, Closed mark and whether a click token is there (never the
+  token), and the card from the shared HITL store, archive included: its status, chosen action and
+  label, and when. It judges the tap as `clicks` does: exit 0 only once a `clicks` pass handed the
+  choice over or the row carries that claim's close; 2 not verified (row unreadable, no `clicks`
+  pass yet, or the row was closed for a tap whose card is on another computer); 4 refused (ruled stale, Status set by the owner first, or the row's ask id is another
+  question's); 3 no tap; 1 nothing found; 64 a usage error, so a caller retrying on 2 never retries a
+  malformed call. Whenever the row cannot be read and no card settles it, the exit is 2. A card record that will not load is skipped and named.
+  `status` claims nothing: only the consumer holding the `clicks` token acts on the choice and
+  `ack`s it within the lease; anyone else re-checks current state before acting.
+  `verify` takes room question ids only and says so when given an ask or row id.
 - **The lease** (`scripts/pending_questions_lease.py`) counts elapsed time, not wall-clock
   deadlines. Invariant: it expires exactly when the time credited to it reaches its window
   (`HANDED_LEASE_SEC`, 600 s); each pass credits `clamp(now - observed_at, 0, max_step)` and then
