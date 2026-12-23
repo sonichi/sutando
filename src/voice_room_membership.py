@@ -27,6 +27,8 @@ import time
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
+from proactive_routing import is_bare_room
+
 CHECK_DIR_NAME = "voice-room-checks"
 REQUEST_SUFFIX = ".request.json"
 VERDICT_SUFFIX = ".verdict.json"
@@ -48,7 +50,7 @@ def membership_verdict(room_id: str, members: Optional[List[str]],
     now = time.time() if now is None else now
     out = {"room_id": room_id, "verified": False, "agent_joined": False,
            "owner_joined": False, "reason": "", "checked_at": now, "ttl_s": VERDICT_TTL_S}
-    if not _MATRIX_ROOM_RE.match(room_id or ""):
+    if not (_MATRIX_ROOM_RE.match(room_id or "") or is_bare_room(room_id)):
         out["reason"] = "not a matrix room id"
         return out
     if not agent:

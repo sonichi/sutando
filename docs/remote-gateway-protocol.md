@@ -1037,6 +1037,13 @@ stays claimed; a restart's orphan recovery may then return it to its live name, 
 DELIVERED item is archived without a resend. Every handback to a live name uses a
 no-replace rename, so a newer file a producer wrote there is never overwritten.
 
+A `[channel: ]` room id may name no server: room version 12 ids are `!` and 43 characters of
+`[A-Za-z0-9_-]`, nothing looser. Such a file is posted by the only connection or, with several,
+by the primary (`connections.serves_bare_room`, the rule room tools act by); a room only a
+secondary connection can read refuses the post, which parks as any room refusal does. One not
+yet tried 24 hours after it was written is not posted: it moves to `results/undelivered/` with
+a log line, and copying it back under its own name sends it.
+
 The file is still claimed by rename (`.sending.<pid>`, recovered by `_recover_orphan_proactive`
 when its owner dies): that is what keeps the other bridges polling `results/proactive-*.txt`
 off it. It does not decide delivery; the outbox item's claim and dispatch mark do, so a file

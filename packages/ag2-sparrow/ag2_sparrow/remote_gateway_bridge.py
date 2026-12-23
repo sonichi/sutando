@@ -338,7 +338,7 @@ from . import undelivered_quarantine
 from . import claude_local_profile
 from . import deleted_binding
 from . import result_labels
-from .proactive_routing import (PROACTIVE_OUTBOX_DIRNAME, about_task, about_task_ts, proactive_filename,
+from .proactive_routing import (PROACTIVE_OUTBOX_DIRNAME, about_task, about_task_ts, is_bare_room, proactive_filename,
                                 proactive_item_id, read_attachment, resolve_attachment_path)
 from .team_guardrail import ag2space_tier_lines, owner_mention_lines
 from . import team_result_guard
@@ -2647,6 +2647,9 @@ PROACTIVE_ROOM_KEEP: Callable[[], bool] | None = None
 # Host-injected () -> bool: whether this bridge owns unaddressed nudges and the owner's cards.
 # None (standalone default): only the bridge launched without GATEWAY_INSTANCE does.
 OWNS_UNADDRESSED: Callable[[], bool] | None = None
+# Host-injected (room) -> bool: whether this lane serves a room id that names no server.
+# None (standalone default): the bridge that owns unaddressed nudges does.
+SERVES_BARE_ROOM: Callable[[str], bool] | None = None
 # Host-injected (path) -> bool: an owner-directed file this lane delivers although it owns no
 # unaddressed ones (a worker's lane, its worker's files). None: only `owns_unaddressed` decides.
 PROACTIVE_OWN_FILE: Callable[..., bool] | None = None
@@ -9528,8 +9531,37 @@ def _own_homeserver() -> str:
     return _delivery_destination.homeserver_of(_lane_identity())
 
 
+def _serves_bare_room(room: str) -> bool:
+    if SERVES_BARE_ROOM is None:
+        return owns_unaddressed()
+    try:
+        return bool(SERVES_BARE_ROOM(room))
+    except Exception as e:  # noqa: BLE001 - an unanswerable host leaves the file for a later pass
+        _log_backoff(("serves-bare-room", type(e).__name__),
+                     f"could not tell which connection serves a room id with no server ({diagnostics.describe(e)})")
+        return False
+
+
 def _room_is_deliverable_here(room: str) -> bool:
-    return _delivery_destination.deliverable_here(room, _own_homeserver())
+    return _delivery_destination.deliverable_here(room, _own_homeserver(), _serves_bare_room)
+
+
+# A first send to a room id with no server is not made once its file is this old: bridges that did
+# not know these ids left such files queued, and a late burst of them helps nobody.
+BARE_ROOM_FIRST_SEND_MAX_AGE_S = 24 * 3600
+
+
+def _bare_room_expired(claim: Path, stem: str, room: "str | None") -> "float | None":
+    """The file's age when it is past its first send; None when it may go, one already tried included."""
+    if not is_bare_room(room):
+        return None
+    try:
+        age = time.time() - claim.stat().st_mtime
+        if age <= BARE_ROOM_FIRST_SEND_MAX_AGE_S or _delivery_destination.lane_items(RESULTS_DIR, stem):
+            return None
+    except (OSError, ValueError):
+        return None  # its state cannot be read: the outbox decides
+    return age
 
 
 _EVENT_ID_RE = re.compile(r"\$\S+")
@@ -9857,10 +9889,10 @@ def _post_proactive() -> None:
                          "cannot tell which rooms it serves (no lane record, relay whoami gave none)")
             continue
         if route == "send" and peek_room is not None and not _room_is_deliverable_here(peek_room):
+            where = (f"on {peek_room.split(':', 1)[1]}, this lane is {_own_homeserver() or '?'}"
+                     if ":" in peek_room else "an id that names no server, which another connection serves")
             _log_backoff(("proactive-other-lane", f.name),
-                         f"proactive {f.name} left for another lane: its room is on "
-                         f"{peek_room.split(':', 1)[1] if ':' in peek_room else '?'}, "
-                         f"this lane is {_own_homeserver() or '?'}")
+                         f"proactive {f.name} left for another lane: its room is {where}")
             continue  # another homeserver's lane owns it; a claim here can only park it
         # No target of its own AND no default: skip BEFORE claiming. Claiming it
         # would spin (claim -> no destination -> hand back) on every pass.
@@ -9932,6 +9964,13 @@ def _post_proactive() -> None:
             # archive silently, deliver nothing. Nothing was delivered, so on
             _log(f"proactive {f.name} carries a skip marker — archiving, no send")
             _retire_proactive(claim, f, _archive_dir())
+            continue
+        age = _bare_room_expired(claim, f.stem, room_override)
+        if age is not None:
+            if _retire_proactive(claim, f, UNDELIVERABLE_RESULTS_DIR):
+                _log(f"proactive {f.name} NOT sent to {room_override}: it was written {age / 3600:.0f}h ago, over the "
+                     f"{BARE_ROOM_FIRST_SEND_MAX_AGE_S // 3600}h limit for a first send to a room id with no server; "
+                     f"moved to {UNDELIVERABLE_RESULTS_DIR.name}/. To send it, copy it back as {f.name}")
             continue
         attaches = _proactive_attachments(claimed_text)
         body = routed_body.strip() or ("(file attached)" if attaches else "")
