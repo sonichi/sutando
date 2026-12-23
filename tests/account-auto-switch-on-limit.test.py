@@ -323,11 +323,12 @@ class Policy(Base):
         self.assertEqual(self.run_limit(now=T0 + 2)["status"], ls.SWITCHED)
 
     def session_after_a_move(self, to, gen=1):
-        """The core, not launched again, with two requests finished since its folder moved to `to`."""
+        """The core, not launched again, confirmed on `to` since its folder moved there."""
         import json as _json
+        since = clh.last_signin_change(self.ws, self.cfg)["since"]
         (self.ws / "state" / clh.SIGNIN_USE_FILE).write_text(_json.dumps({
-            "launched_at": clh._launch_record(self.ws)["at"], "gen": gen, "to": key(to), "requests_ms": 9.0,
-            "grown": 2, "confirmed": T0 - 600}))
+            "launched_at": clh._launch_record(self.ws)["at"], "gen": gen, "to": key(to), "since": since,
+            "requests_ms": 9.0, "grown": 2, "confirmed": T0 - 600}))
 
     def test_a_limit_after_the_folder_moved_under_the_session_marks_no_account_and_moves_nothing_however_late(self):
         self.save("A", "B", "C")

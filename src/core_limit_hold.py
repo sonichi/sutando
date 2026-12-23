@@ -1599,7 +1599,7 @@ SIGNIN_USE_FILE = "session-signin-use.json"
 MOVE_SETTLE_S = 15 * 60.0
 # Two readings of one window may give its reset this far apart; another account's is hours away.
 RESET_SLACK_S = 60.0
-_USE_KEYS = ("launched_at", "gen", "to", "requests_ms", "grown", "confirmed", "filed", "before")
+_USE_KEYS = ("launched_at", "gen", "to", "since", "requests_ms", "grown", "confirmed", "filed", "before")
 _RECORD_WINDOWS = (("five_hour", "5h"), ("seven_day", "7d"))
 
 
@@ -1639,6 +1639,14 @@ def _number(value) -> Optional[float]:
     return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
 
 
+def _of_this_change(seen: dict, switch: dict, now_on: str) -> bool:
+    """Whether what a session kept (`seen`) is about the folder's present change (`switch`): the same
+    generation and account, and the same time of change. A history written anew can repeat a
+    generation and an account; it never repeats the time, so nothing kept for an earlier one matches."""
+    return (switch.get("account") == now_on and (seen.get("gen"), seen.get("to")) == (switch.get("gen"), now_on)
+            and _number(seen.get("since")) is not None and seen.get("since") == switch.get("since"))
+
+
 def _changed_under(record: dict, launched: str, now_on: str, switch: Optional[dict]) -> Optional[float]:
     """When the sign-in of a running session's folder last changed under it, None when it has not:
     the folder still reads as the launch account and no change was recorded after the launch. A change
@@ -1675,7 +1683,7 @@ def _signin_use(workspace: Path, seat: Optional[str]) -> tuple:
     if _changed_under(record, launched, now_on, switch) is None:
         return now_on, now_on, None
     seen = _seen_use(workspace, seat, record)
-    current = switch.get("account") == now_on and (seen.get("gen"), seen.get("to")) == (switch.get("gen"), now_on)
+    current = _of_this_change(seen, switch, now_on)
     if current and _number(seen.get("confirmed")) is not None:
         return now_on, now_on, None
     was = (switch.get("from") if switch.get("account") == now_on else switch.get("account")) or launched
@@ -1783,11 +1791,14 @@ def observe_session_use(workspace: Path, status, env=None, now: Optional[float] 
         if since is None:
             new = {"launched_at": record.get("at"), "filed": resets or seen.get("filed") or {}}
         else:
-            if (seen.get("gen"), seen.get("to")) != (switch["gen"], switch["account"]):
+            if not _of_this_change(seen, switch, switch["account"]):
                 # What it showed while on an account is that account's; a change that was never confirmed keeps it.
                 before = seen.get("filed") if "gen" not in seen or seen.get("confirmed") is not None else seen.get("before")
+                if switch.get("from") in (None, switch["account"]) and "gen" in seen:
+                    before = {}  # a history written anew: what it showed may be this same account's
                 new, kept = {"launched_at": record.get("at"), "gen": switch["gen"], "to": switch["account"],
-                             "requests_ms": spent, "grown": 0, "before": _still_open(before, now)}, None
+                             "since": switch.get("since"), "requests_ms": spent, "grown": 0,
+                             "before": _still_open(before, now)}, None
             grew = spent is not None and kept is not None and spent > kept
             if spent is not None and spent != kept:
                 # A smaller total is a new conversation's: counted from there, never as a request.
@@ -1818,7 +1829,7 @@ def _confirmed_use(workspace: Path, seat: Optional[str]) -> tuple:
         return {}, None, None
     switch = _switch_seen(workspace, folder) or {}
     seen = _seen_use(workspace, seat, record)
-    current = switch.get("account") == now_on and (seen.get("gen"), seen.get("to")) == (switch.get("gen"), now_on)
+    current = _of_this_change(seen, switch, now_on)
     if not current or _number(seen.get("confirmed")) is None:
         return {}, None, None
     return seen, now_on, _changed_under(record, launched, now_on, switch)
