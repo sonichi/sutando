@@ -24,6 +24,12 @@ ASK_OWNER_ZH = "请问我的主人。"
 
 CJK = re.compile(r"[㐀-鿿]")
 PICK_MAX = 80
+_MENTIONS = re.compile(r"^(?:@[\w.\-:]+[\s,，:：]*)+")
+
+
+def bare(text) -> str:
+    """The sender's words, curly quote made plain, with the leading @mention(s) of the agent dropped."""
+    return _MENTIONS.sub("", (text or "").replace("’", "'").strip()).strip()
 
 
 def is_zh(words) -> bool:
@@ -82,7 +88,7 @@ def names_a_pick(text) -> bool:
 # the plan, the usage left) or its model. Each needs the agent ("you", "你") or a remaining-usage phrase.
 _Q = r"(?:what|which|whose|what's|whats|tell me|share|show me|give me)"
 _ACCOUNT_NOUN = (r"(?:accounts?|e-?mails?(?:\s+address(?:es)?)?|subscriptions?|billing|login|plan\s+tier|"
-                 r"usage(?:\s+limits?)?|quotas?|credits?|rate\s+limits?)")
+                 r"usage(?:\s+limits?)?|quotas?|credits?|rate\s+limits?)(?!\s+cards?\b)")     # the account card: a feature
 _ACCOUNT_EN = re.compile(
     r"\b" + _Q + r"\b[^.?!\n]{0,25}\b(?:your|ur)\s+(?:\w+\s+){0,2}?" + _ACCOUNT_NOUN + r"(?!\s+(?:of|for)\b)(?![\w-])"
     r"|\b(?:what|which)\s+(?:\w+\s+)?(?:accounts?|e-?mail(?:\s+address)?|plan|subscription|tier)\s+"
@@ -100,18 +106,26 @@ _ACCOUNT_EN = re.compile(
 # Someone else's usage or account ("how much of my quota is left", "usage left on the GCP project").
 _FOREIGN = re.compile(r"\b(?:my|our|their|his|her|mine)\b|\b(?:on|for|in|of)\s+(?:the|this|that)\s+(?!agent\b)\w", re.I)
 _YOUR_ACCOUNT = re.compile(r"\b(?:your|ur|you|u)\b", re.I)
+_CARD_ZH = r"(?!\s*(?:卡片|卡|card))"      # 账号卡片, 模型卡片: the card feature, not the account or model
+_NOUN_ZH = r"(?:账号|账户|帐号|帐户|邮箱|套餐|订阅|额度|用量|配额|余额|plan|email|quota|usage)" + _CARD_ZH
+# End-of-text is a question ("你的账号") unless a work verb takes the noun: "你检查一下账号切换" is a task.
+_WORK_ZH = "".join("(?<!%s)" % (v + t) for v in "检查 查看 排查 处理 测试 切换 看看 查 看 修 改 测 切 弄".split()
+                   for t in ("", "一下"))
+# Asked ("你的邮箱是什么", "你用的什么套餐", "你的邮箱") or asked for ("告诉我你的邮箱").
 _ACCOUNT_ZH = re.compile(
-    r"(?:你|您)[^。？?！!，,]{0,10}(?:账号|账户|帐号|帐户|邮箱|套餐|订阅|额度|用量|配额|余额|plan|email|quota|usage)"
-    r"(?=[^。！!]*(?:什么|哪|多少|吗|么|是不是|几|？|\?|$))"
-    r"|(?:额度|用量|配额|余额)[^。？?！!]{0,6}(?:还剩|剩下|剩多少|还有多少|够不够|用完)|还剩多少(?:额度|用量|配额)", re.I)
+    r"(?:你|您)[^。？?！!，,]{0,10}" + _NOUN_ZH + r"(?=[^。！!]*(?:什么|哪|多少|吗|么|是不是|几|？|\?))"
+    r"|(?:你|您)[^。？?！!，,]{0,10}" + _WORK_ZH + _NOUN_ZH + r"(?=[^。！!]*$)"
+    r"|(?:你|您)[^。？?！!，,]{0,10}(?:什么|哪个|哪一个|哪|啥|多少)[^。？?！!，,]{0,4}" + _NOUN_ZH
+    + r"|(?:告诉我|说说|说一下|发给我|发我|给我看看|给我看|给我)[^。？?！!，,]{0,4}(?:你|您)[^。？?！!，,]{0,6}" + _NOUN_ZH
+    + r"|(?:额度|用量|配额|余额)[^。？?！!]{0,6}(?:还剩|剩下|剩多少|还有多少|够不够|用完)|还剩多少(?:额度|用量|配额)", re.I)
 _MODEL_EN = re.compile(
     r"\b(?:what|which)\s+(?:\w+\s+){0,2}?(?:models?|llms?)\s+(?:(?:are|r)\s+(?:you|u)|(?:do|does|did)\s+(?:you|u)\s+"
     r"(?:use|run|have)|(?:is|'s)\s+(?:powering|behind|running)\s+(?:you|u|this\s+agent))\b"
-    r"|\b" + _Q + r"\b[^.?!\n]{0,20}\b(?:your|ur)\s+(?:current\s+|underlying\s+|base\s+)?(?:model|llm)\b(?!\s+(?:of|for)\b)",
+    r"|\b" + _Q + r"\b[^.?!\n]{0,20}\b(?:your|ur)\s+(?:current\s+|underlying\s+|base\s+)?(?:model|llm)\b(?!\s+(?:of|for|cards?)\b)",
     re.I)
 _MODEL_ZH = re.compile(
-    r"(?:你|您)[^。？?！!，,]{0,10}(?:什么|哪个|哪一个|啥|哪种)\s*(?:模型|model|llm)"
-    r"|(?:你|您)(?:的)?\s*(?:模型|model)\s*(?:是|叫)?\s*(?:什么|哪个|啥)", re.I)
+    r"(?:你|您)[^。？?！!，,]{0,10}(?:什么|哪个|哪一个|啥|哪种)\s*(?:模型|model|llm)" + _CARD_ZH
+    + r"|(?:你|您)(?:的)?\s*(?:模型|model)\s*(?:是|叫)?\s*(?:什么|哪个|啥)", re.I)
 # Advice about models in general, not the one this agent runs: "which model should you use for this".
 _ADVICE = re.compile(r"\b(?:should|best|better|recommend|suggest|prefer)\b|应该|推荐|哪个好|更好", re.I)
 _MINE_ZH = re.compile(r"我的|我们的")
@@ -120,14 +134,19 @@ _MINE_ZH = re.compile(r"我的|我们的")
 def owner_only_kinds(text) -> frozenset:
     """{"account"} / {"model"} / both, when a message of any length asks about this agent's account
     (signed-in user, email, plan, usage) or its model; empty for anything else ("email me the report",
-    "what's the usage of this API", "which model is best for coding")."""
+    "what's the usage of this API", "which model is best for coding", "fix your account card")."""
     said = (text or "").replace("’", "'").strip()
-    if not said:
-        return frozenset()
+    kinds = set()
+    for part in [said] + said.splitlines():     # the whole message and every line: an ask on line 3 is one
+        kinds |= _asked_of_me(part)
+    return frozenset(kinds)
+
+
+def _asked_of_me(said) -> set:
     kinds = set()
     if (_ACCOUNT_EN.search(said) and (not _FOREIGN.search(said) or _YOUR_ACCOUNT.search(said))) \
             or (_ACCOUNT_ZH.search(said) and not _MINE_ZH.search(said)):
         kinds.add("account")
     if (_MODEL_EN.search(said) or _MODEL_ZH.search(said)) and not _ADVICE.search(said):
         kinds.add("model")
-    return frozenset(kinds)
+    return kinds

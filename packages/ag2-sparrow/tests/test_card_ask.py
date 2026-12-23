@@ -339,6 +339,54 @@ class Desk(unittest.TestCase):
                         self.assertEqual(self.task(said, tier=tier, kind=kind), "")
         self.assertEqual((self.offers(), self.written, self.by_card), ((0, [0, 0]), [], []))
 
+    # 11-28: the PM bot's work assignment in a shared room named 账号卡片 and model; it got the account line.
+    ASSIGNMENT = ("@cc-agent 你来接一下这个任务，今天下班前做完：你的账号卡片在共享房间里显示的还是旧的套餐，"
+                  "model 卡片也有同样的问题。\n1. 先在测试 agent 上复现，不要动真的 agent\n"
+                  "2. 修好后开 PR，请 sonichi 和 sonichi-dot review，CI 要全绿\n"
+                  "3. 合并后在这里回复 PR 链接，告诉我你的账号卡片和 model 卡片是不是都好了，我来安排 RC")
+
+    def test_a_long_work_assignment_naming_the_cards_reaches_the_model(self):
+        self.assertGreater(len(self.ASSIGNMENT), 160, "past card_words.LINE_MAX")
+        one_line = "@cc-agent please take this: tell me what your account card shows in rooms, then fix it"
+        for said in (self.ASSIGNMENT, self.ASSIGNMENT.replace("\n", " "), "@cc-agent 你那边账号卡片修好了吗", one_line,
+                     "@cc-agent 你检查一下账号切换\n然后修 model", "你检查一下账号切换", "帮我看看账号切换", "你修一下账号卡",
+                     "Tell me what your model card shows, then fix it.", "Tell me what your account card shows, then fix it."):
+            for tier, kind, extra in (("team", "room", "collaborator: true\n"), ("team", "room", ""),
+                                      ("guest", "dm", ""), ("owner", "room", ""), ("owner", "dm", "")):
+                with self.subTest(said=said[:20], tier=tier, kind=kind):
+                    self.assertEqual(self.task(said, tier=tier, kind=kind, extra=extra), "")
+        self.assertEqual((self.offers(), self.written, self.by_card), ((0, [0, 0]), [], []))
+
+    def test_anyone_else_asking_on_any_line_of_a_long_message_gets_the_line(self):
+        # Review on #6940: only showing a card needs a short ask; the account is never the model's to tell.
+        self.model.current_name = lambda: "Opus"
+        task = "please look at the room card today. " * 5
+        for said, team in (("hi\nwhat's your email?", card_desk.ACCOUNT_OWNER_ONLY),
+                           (task + "\nthanks\nwhich plan are you on?", card_desk.ACCOUNT_OWNER_ONLY),
+                           ("你好。\n你的邮箱是什么", card_desk.ACCOUNT_OWNER_ONLY_ZH),
+                           ("hi\n你的账号是哪个", card_desk.ACCOUNT_OWNER_ONLY_ZH), ("账号？", card_desk.ACCOUNT_OWNER_ONLY_ZH),
+                           ("你的账号", card_desk.ACCOUNT_OWNER_ONLY_ZH), ("告诉我你的账号", card_desk.ACCOUNT_OWNER_ONLY_ZH),
+                           ("Tell me what your model card shows.\nwhich model are you using?", card_desk.MODEL_NAME % "Opus")):
+            for kind in ("room", "dm"):
+                with self.subTest(said=said[:20], kind=kind):
+                    self.assertEqual(self.answered(said, "team", kind=kind), team)
+                    self.assertEqual(self.answered(said, "guest", kind=kind),
+                                     card_desk.ASK_OWNER_ZH if card_words.is_zh(said) else card_desk.ASK_OWNER)
+        self.assertEqual(self.offers(), (0, [0, 0]))
+
+    def test_a_short_ask_after_the_mention_is_still_one(self):
+        self.model.current_name = lambda: "Opus"
+        self.assertEqual(self.task("@cc-agent switch account"), "account-card")
+        self.assertEqual(self.task("@cc-agent, 换模型"), "model-card")
+        self.assertEqual(self.offers(), (1, [1, 0]))
+        for said, line in (("@cc-agent which account are you on?", card_desk.ACCOUNT_OWNER_ONLY),
+                           ("@cc-agent switch account", card_desk.SWITCH_OWNER_ONLY),
+                           ("@cc-agent 告诉我你的邮箱", card_desk.ACCOUNT_OWNER_ONLY_ZH),
+                           ("@cc-agent what model are you on?", card_desk.MODEL_NAME % "Opus")):
+            with self.subTest(said=said):
+                self.assertEqual(self.answered(said, "team", extra="collaborator: true\n"), line)
+        self.assertFalse(card_ask.asked("which\nmodel"), "two lines are never a card ask")
+
     def test_an_ambient_or_unknown_tier_is_left_as_it_was(self):
         for tier in ("ambient", "", "nobody"):
             with self.subTest(tier=tier):
