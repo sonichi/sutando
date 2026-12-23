@@ -1149,9 +1149,11 @@ def _name_seat(req, session, seat):
     req.device = {"id": session, "name": seat}
     req.subject = {**(req.subject or {}), "seat": seat}
     if (req.subject or {}).get("recovery"):
-        from hitl.recovery import SEAT_MODEL_SWITCH
+        from hitl.recovery import SEAT_MODEL_SWITCH, SWITCH_MODEL
         from hitl.tui_gate import RETRY_LINE, RETRY_SEAT_LINE
-        req.message = f"{req.message.replace(RETRY_LINE, RETRY_SEAT_LINE)} {SEAT_MODEL_SWITCH}"
+        req.message = req.message.replace(RETRY_LINE, RETRY_SEAT_LINE)
+        if not any(a.id.startswith(SWITCH_MODEL + ":") for a in req.actions):
+            req.message = f"{req.message} {SEAT_MODEL_SWITCH}"
     req.actions = [Action(id=a.id, kind=a.kind, label=f"Open terminal ({session})")
                    if a.kind == "open_terminal" else a for a in req.actions]
     return req
@@ -1159,17 +1161,11 @@ def _name_seat(req, session, seat):
 
 #: A limit episode's automatic-switch memo outlives a pane that stopped showing the limit this long.
 AUTO_SWITCH_KEEP_S = 120.0
-#: A pool worker's tmux session is this prefix and its worker id.
-WORKER_SESSION = "sutando-worker-"
-
 
 def session_model(workspace, seat=None):
     """The model the core (`seat` None) or the worker in tmux session `seat` runs, or None."""
-    if seat:
-        worker = seat[len(WORKER_SESSION):] if seat.startswith(WORKER_SESSION) else ""
-        return core_limit_hold.worker_model_in_use(workspace, worker)[0] if worker else None
     import recovery_actions
-    return recovery_actions.current_model(workspace)
+    return recovery_actions.session_model(workspace, seat)
 
 
 def auto_switch_step(memo, workspace, socket, session, runtime, seat, state, kind, prompt, now,
@@ -1234,7 +1230,7 @@ def escalate(manager, state, detail, kind, prompt, session, seat=None, queued=0,
         controls = None
         if workspace is not None:
             import recovery_actions
-            controls = recovery_actions.card_controls(workspace, runtime, seat=bool(seat), kind=kind,
+            controls = recovery_actions.card_controls(workspace, runtime, seat=session if seat else None, kind=kind,
                                                       prompt=prompt, limit=limit)
         req = tui_gate.requirement_for(state, kind, prompt, session, detail,
                                        escalation_message(state, detail, kind, prompt, session, runtime,

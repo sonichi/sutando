@@ -401,14 +401,18 @@ def refused_click(ask_id: str, current: dict, row_token, token: Optional[str], w
     return cards.STALE, f"{REFUSED_PREFIX} — {why}"
 
 
-def clicks(workspace: Path, manager=None, now=None) -> list:
-    """The owner's decision-card clicks, each handed over as an actionable choice once, and again
-    only after an unacked lease (pending_questions_clicks); the row closes through this adapter."""
-    return cards.clicks(Path(workspace), _close_for_click, manager, now)
+def clicks(workspace: Path, manager=None, now=None, caller=None) -> list:
+    """The owner's clicks on the calling session's own decision cards, each handed over as an actionable
+    choice once, and again only after an unacked lease (pending_questions_clicks); the row closes through this adapter."""
+    return cards.clicks(Path(workspace), _close_for_click, manager, now, caller)
 
 
-def due_clicks(workspace: Path, manager=None, now=None) -> list:
-    return cards.due_clicks(Path(workspace), manager, now)
+def due_clicks(workspace: Path, manager=None, now=None, caller=None) -> list:
+    return cards.due_clicks(Path(workspace), manager, now, caller)
+
+
+def held_clicks(workspace: Path, manager=None, now=None, caller=None) -> list:
+    return cards.held_clicks(Path(workspace), manager, now, caller)
 
 
 def ack_click(workspace: Path, ask_id: str, token: str, manager=None) -> tuple:
