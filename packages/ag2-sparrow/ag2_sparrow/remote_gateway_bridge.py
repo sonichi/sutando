@@ -9963,6 +9963,8 @@ def _proactive_dispatch_veto(item_id: str, payload: bytes) -> "str | None":
     hold = (_owner_dm_send_hold(env.get("room_id"), env.get(_OWNER_PRIVATE_KEY))
             if isinstance(env, dict) else None)
     if hold is not None:
+        # Told to the drain apart from any other deferral: only this one waits between checks.
+        _PROACTIVE_SEND.__dict__.setdefault("seen", {})["owner_private_hold"] = hold
         return Defer(hold)
     if not tid:
         return None
@@ -10462,9 +10464,11 @@ def _send_proactive(claim: Path, f: Path, envelope: dict, owner_dm: bool, notice
     _hand_back(claim, f)  # still owed: the outbox's retry schedule decides when it is tried again
     if result.status is DrainStatus.ATTEMPTED:
         _log(f"proactive send for {f.name} was not delivered ({result.detail}) — will retry")
-    elif result.status is DrainStatus.DEFERRED:
+    elif result.status is DrainStatus.DEFERRED and seen.get("owner_private_hold"):
         _hold_checked(f.name, True)
         _note_private_hold(f.name, result.detail)
+        _log_backoff(("proactive-deferred", f.name), f"proactive {f.name} deferred ({result.detail}) — not sent yet")
+    elif result.status is DrainStatus.DEFERRED:
         _log_backoff(("proactive-deferred", f.name), f"proactive {f.name} deferred ({result.detail}) — not sent yet")
     if "auth" in seen:
         raise seen["auth"]
