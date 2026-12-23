@@ -365,7 +365,7 @@ from .result_ready import (identity_of, read_ready_result, read_ready_result_wit
 from . import result_disposal as disposal
 from .result_publish import (is_staged_for as _is_staged_for, publish_staged as _publish_staged_whole,
                              stage_text as _stage_text)
-from .dedup_recovery import plan_dedup_recovery, classify_holder_delivery
+from .dedup_recovery import plan_dedup_recovery, classify_holder_delivery, resolve_holder_id
 from . import pool_record
 from . import task_attempts
 from . import task_step_publisher
@@ -9080,7 +9080,7 @@ def _fold_target(tid: str, wire: str, holder: "str | None") -> "str | None":
     relay = _relay_result(tid, wire)
     if not relay:
         return None if relay is None else ""
-    delivery = _delivery_tid((holder or "").strip())
+    delivery = _delivery_tid(resolve_holder_id(TASKS_DIR, tid, (holder or "").strip()))
     if delivery is None:
         _log(f"delivery deferred for {tid} — alias ledger unreadable")
         return None
