@@ -6,7 +6,7 @@
   "owner": "github:sonichi/sutando",
   "license": "MIT",
   "stability": "experimental",
-  "description": "Shows an agent's terminal to its owner on the web, a phone or another computer; typing into it is a separate setting. Dials out to the agent's own relay and streams the tmux sessions named in TERMINAL_VIEW_SESSIONS. Off unless TERMINAL_VIEW_ENABLED is true, and watch-only unless TERMINAL_VIEW_TYPING is true too; manifest present to DECLARE config per this convention.",
+  "description": "Shows an agent's terminal to its owner on the web, a phone or another computer; typing into it is a separate setting. Dials out to the agent's own relay and streams the tmux sessions named in TERMINAL_VIEW_SESSIONS, and the worker pool's if that asks for them. Off unless TERMINAL_VIEW_ENABLED is true, and watch-only unless TERMINAL_VIEW_TYPING is true too; manifest present to DECLARE config per this convention.",
   "provenance": {
     "source_repo": "https://github.com/sonichi/sutando"
   },

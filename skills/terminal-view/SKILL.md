@@ -44,8 +44,8 @@ attaches a read-only tmux client and sends what it draws.
 - **Typing is as strong as sitting at the terminal.** Whoever owns the agent's account can run anything
   the program in that session can run. What they type passes through the relay like the screen does, and
   the relay can read it, so keep passwords out of it.
-- **Only the sessions you name.** `TERMINAL_VIEW_SESSIONS` maps a tmux session to the credential of
-  the agent it belongs to. The relay shows that session to that agent's owner and nobody else.
+- **Only the sessions you name**, or the worker pool's too if you ask for that (below). `TERMINAL_VIEW_SESSIONS`
+  maps a tmux session to the credential of the agent it belongs to. The relay shows that session to that agent's owner and nobody else.
 - **Several terminals can share one connection.** Name them, and the owner sees a list and picks one. The relay
   is told a random id, the name you gave, whether each is working, idle or waiting for the owner, and for the
   last a fixed phrase such as "Waiting for a permission". Never a session name, a path or text from the screen.
@@ -68,7 +68,7 @@ Set these where the host keeps its environment (CLI > env > host `.env` > manife
 | `TERMINAL_VIEW_PYTHON` | a Python 3.11+ that has `websockets` 14 or newer; unset, the worker is not started |
 | `TERMINAL_VIEW_ENABLED` | `1` |
 | `TERMINAL_VIEW_SOCKET` | the tmux server's socket path |
-| `TERMINAL_VIEW_SESSIONS` | JSON, `{"<tmux session>": "<path of that agent's token file>"}`; for a list, `{"<tmux session>": {"token": "<path>", "name": "<shown name>"}}` |
+| `TERMINAL_VIEW_SESSIONS` | JSON, `{"<tmux session>": "<path of that agent's token file>"}`; for a list, `{"<tmux session>": {"token": "<path>", "name": "<shown name>"}}`; `"workers"` follows the pool |
 | `TERMINAL_VIEW_TYPING` | `1` to let the owner type as well as watch; off by default |
 
 In a host `.env`, put the JSON in single quotes: `TERMINAL_VIEW_SESSIONS='{"my-session": "/path/token"}'`.
@@ -87,7 +87,7 @@ Add `"workers"` to the agent's own entry and its list follows the pool by itself
 
 - Left out, nothing is followed. Every worker that is created from then on is shown too, so decide it for the pool, not
   for today's workers. Put it on the agent whose pool this is.
-- `true` shows the workers that act as this agent. `"all"` also shows those with an agent of their own, which workers
+- `true` shows the workers with no agent of their own. `"all"` also shows those with an agent of their own, which workers
   get by default when they are created. The pool lets a worker have only an agent of the owner this computer already
   serves, so it is the same person who watches, but through this agent's connection. With `true` the log says how
   many are left out.

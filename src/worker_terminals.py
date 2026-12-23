@@ -24,9 +24,10 @@ class WorkerTerminal(NamedTuple):
 
 
 class Reading(NamedTuple):
-    terminals: "list[WorkerTerminal]"  # in the roster's order
-    problem: str = ""                  # what could not be read
-    own_agent: "tuple[str, ...]" = ()  # sessions left out because the worker has an agent of its own
+    """`problem` names what could not be read; `own_agent` the sessions left out for having an agent of their own."""
+    terminals: "list[WorkerTerminal]"
+    problem: str = ""
+    own_agent: "tuple[str, ...]" = ()
 
 
 class Unreadable(Exception):
