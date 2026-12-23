@@ -146,7 +146,10 @@ own_lock() {
 # Renew BEFORE checking: a lock that is ours and fresh cannot be reaped for another
 # LOCK_STALE_S. `-c`, or a lock that is gone would come back as a plain file.
 hold_lock_or_defer() {
-  touch -c "$LOCKDIR" 2>/dev/null || true
+  if ! touch -c "$LOCKDIR" 2>/dev/null; then
+    log "could not renew the restart lock $1, so another run may take it — deferring, NOT restarting"
+    exit 4
+  fi
   own_lock && return 0
   log "lost the restart lease $1 (holder is now $(cat "$LOCKDIR/rid" 2>/dev/null || echo 'gone')) — deferring, NOT restarting"
   exit 4

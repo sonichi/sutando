@@ -749,6 +749,15 @@ run21 "$WS21" "touch -t 202001010000 '$WS21/state/locks/graceful-restart.lock'" 
 [ -n "$(find "$WS21/state/locks/graceful-restart.lock" -maxdepth 0 -mmin -5)" ] \
   && say ok "the lock is renewed before the hand-off, so the launcher starts with a fresh one" || say FAIL "the lock was handed over stale"
 
+# A lock that still names us but cannot be renewed may expire during the restart.
+mkdir -p "$TMP/bin21-touch"
+printf '#!/bin/bash\n[ "$1" = -c ] && exit 1\nexec "%s" "$@"\n' "$(command -v touch)" > "$TMP/bin21-touch/touch"
+chmod +x "$TMP/bin21-touch/touch"
+WS21R="$TMP/ws21-norenew"; mkws "$WS21R"; : > "$RESTARTS21"
+run21 "$WS21R" true "$TMP/bin21-touch:" > "$TMP/a21-norenew.out"; rc21=$?
+[ "$rc21" = 4 ] && [ ! -s "$RESTARTS21" ] && grep -q "could not renew" "$TMP/a21-norenew.out" \
+  && say ok "a lock that cannot be renewed stops the restart (4)" || say FAIL "failed renewal: rc=$rc21, $(wc -l < "$RESTARTS21" | tr -d ' ') restarts"
+
 if [ "$fails" = 0 ]; then
   echo "ALL PASS"
 else
