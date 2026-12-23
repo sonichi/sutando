@@ -15,7 +15,7 @@ import tempfile
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-SCRIPT = ROOT / "skills" / "claude-codex" / "scripts" / "review-pr.sh"
+SCRIPT = ROOT / "src" / "sandbox" / "review-pr.sh"
 
 # A `gh` stand-in that records argv and emits an empty diff, so the script exits
 # early at its own empty-diff guard and never reaches codex.

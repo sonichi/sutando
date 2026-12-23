@@ -640,7 +640,9 @@ class Issued(unittest.TestCase):
         with mock.patch("connections.read_rows", lambda ws=None: rows):
             self.assertEqual(ac.lane_owner(self.ws)(""), OWNER)
             self.assertEqual(ac.lane_owner(self.ws, "@fallback:s.space")(""), OWNER)
-            self.assertEqual(ac.lane_owner(self.ws, "@fallback:s.space")("s-space-1"), "", "a worker row owns no card")
+            # A worker's own card (its model card) is recorded on its exact lane, and only that lane is its.
+            self.assertEqual(ac.lane_owner(self.ws, "@fallback:s.space")("s-space-1"), "@other:s.space")
+            self.assertEqual(ac.lane_owner(self.ws, "@fallback:s.space")("s-space-2"), "", "no row, no owner")
         with mock.patch.dict(sys.modules, {"connections": None}):
             self.assertEqual(ac.lane_owner(self.ws, "@fallback:s.space")(""), "@fallback:s.space")
             self.assertEqual(ac.lane_owner(self.ws, "@fallback:s.space")("s_dspace"), "")

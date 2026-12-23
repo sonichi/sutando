@@ -220,7 +220,7 @@ the same native backend; no window-title guessing or simulated keystrokes are us
 
 **Returns a `macOSOnly` error on Windows (the voice agent stays up; Gemini tells the user):**
 - `press_key`, `type_text`, `volume`, `brightness`, `fullscreen`, `slide_control`, `toggle_tasks`
-- `scroll`, `switch_tab`, `close_tab`, `open_url`, `click`, `point_at` (browser AppleEvents)
+- `scroll`, `switch_tab`, `close_tab`, `open_url`, `click`, `click_control`, `point_at` (browser AppleEvents; `click_control` uses the accessibility API and presses nothing)
 - `join_gmeet`, `call_contact` (Chrome AppleScript)
 - `screen_record`, `play_video`, `pause_video`, `resume_video`, `replay_video`, `close_video`, `scroll_and_describe` (QuickTime + Chrome)
 - Sutando.app menu-bar shortcuts (Swift/Cocoa), Twilio + ngrok auto-launch from startup
@@ -274,7 +274,7 @@ Fresh Windows installs use `npm ci --ignore-scripts` and require the shipped run
 
 The Windows port works around this with `src/task-dispatcher.ps1`, a standalone process auto-launched by `src/startup.ps1`. It uses `FileSystemWatcher` to watch `tasks/`, claims new files via atomic rename, and runs each one through `claude --print` as a one-shot subprocess. Each queued chat task starts as soon as the dispatcher is available; inference and delivery time depend on the model and connection. The long-running core still handles autonomous proactive-loop work + cron jobs; the dispatcher only intercepts user-driven chat tasks.
 
-**Task context and authorization:** owner turns and authenticated Discord collaborator turns resume a session per channel. Collaborators require both a verified task envelope and a current access entry. Other non-owner turns use `codex exec --sandbox read-only`; when Codex is unavailable, they are refused. Owner and collaborator turns in the same channel share conversational context.
+**Task context and authorization:** owner turns and authenticated Discord collaborator turns resume a session per channel. Collaborators require both a verified task envelope and a current access entry. Other non-owner turns use `codex exec --sandbox read-only`, started without the owner's connected apps and plugins; when Codex is unavailable, they are refused. Owner and collaborator turns in the same channel share conversational context.
 
 The dispatcher holds an exclusive lifetime lock and publishes results atomically. After a crash or forced restart, abandoned claims are archived with an interruption result instead of being retried: actions may already have run. Check their outcome before resubmitting. Restart stops the dispatcher process tree, including its in-flight CLI child.
 

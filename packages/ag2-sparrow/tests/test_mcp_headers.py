@@ -20,12 +20,15 @@ import json
 import os
 import shlex
 import pathlib
+import socket
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import types
 import unittest
+import urllib.request
 from unittest import mock
 from contextlib import redirect_stderr, redirect_stdout
 
@@ -371,6 +374,42 @@ class EdgeTest(unittest.TestCase):
         self.assertEqual((rc, out), (1, ""))
         self.assertIn("/v1/mcp/discovery", err)
         self.assertNotIn(SECRET, err)
+
+
+class TimeoutTest(unittest.TestCase):
+    """A caller with less time left than HTTP_TIMEOUT_S holds discovery and the mint to it."""
+
+    def test_discovery_and_the_mint_hand_the_opener_the_timeout_they_are_given(self):
+        closed = socket.socket()
+        closed.bind(("127.0.0.1", 0))
+        refused = f"http://127.0.0.1:{closed.getsockname()[1]}"
+        closed.close()  # connections are refused at once
+        build, given = urllib.request.build_opener, []
+
+        def recording(*handlers):
+            opener = build(*handlers)
+            real_open = opener.open
+            opener.open = lambda req, data=None, timeout=None: given.append(timeout) or real_open(req, data, timeout)
+            return opener
+        for call, timeout in ((lambda: mcp_auth.discover(refused, SECRET, timeout=0.2), 0.2),
+                              (lambda: mcp_auth.mint(f"{refused}{mcp_auth.MINT_PATH}", SECRET, timeout=0.2), 0.2),
+                              (lambda: mcp_auth.mint(f"{refused}{mcp_auth.MINT_PATH}", SECRET), mcp_auth.HTTP_TIMEOUT_S)):
+            given.clear()
+            with mock.patch.object(urllib.request, "build_opener", recording), \
+                    self.assertRaises(mcp_auth.McpAuthError) as caught:
+                call()
+            self.assertEqual(given, [timeout])
+            self.assertNotIn(SECRET, str(caught.exception))
+
+    def test_a_relay_that_never_answers_is_left_at_that_timeout(self):
+        silent = socket.socket()
+        self.addCleanup(silent.close)
+        silent.bind(("127.0.0.1", 0))
+        silent.listen(4)  # the connection is accepted into the backlog and never answered
+        start = time.monotonic()
+        with self.assertRaises(mcp_auth.McpAuthError):
+            mcp_auth.discover(f"http://127.0.0.1:{silent.getsockname()[1]}", SECRET, timeout=0.2)
+        self.assertLess(time.monotonic() - start, mcp_auth.HTTP_TIMEOUT_S)
 
 
 class RedirectTest(unittest.TestCase):

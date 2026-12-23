@@ -21,7 +21,7 @@ tier above both.
 python3 skills/pending-questions/scripts/pq.py ask "<question>" [--context "<why / options>"] \
     [--task-file <workspace>/tasks/<task>.txt] [--urgency live|durable] \
     [--default-action "<what Approve does>" --reason "<why>"] [--option "Hold=wait"] \
-    [--priority High|Medium|Low]
+    [--acts-on-answer self] [--priority High|Medium|Low]
 python3 skills/pending-questions/scripts/pq.py list [--json]
 python3 skills/pending-questions/scripts/pq.py reconcile
 python3 skills/pending-questions/scripts/pq.py resolve <ask-id> [--answered]
@@ -89,7 +89,76 @@ count (`python3 src/pending_questions_reader.py summary`).
   completes that single ask: every pass, flagless included, sends the pointer for a decision
   card the gateway never posted (see The reminder, below).
 
+## Room questions (the ask, on an owner DM task)
+
+A question with `--default-action` and/or `--option` whose task is owner-tier, from the owner's own
+s.space DM, and served with turn context (its file carries the relay's rule naming its `task_id`)
+is a room question, for the core and every pool worker alike:
+
+- **Order.** The question is held and its row written as for any ask, with the delivery record
+  `**Sent:** room question requested (pq-<ask id>) for ag2space <room> at <time>`. The report
+  prints the exact `room.action.execute` call (`room.question.ask` on that task and generation, in
+  that DM, Approve first then the options, targeted at the owner, answerable by targets, placed on
+  the asking message). The asking agent makes it through its own MCP tool, so its turn journal
+  records the task waiting and the answer wakes that same task, whichever agent it is.
+- **Link.** `ask-owner.py --asked <ask id> --question-id <id>` links that id only once the
+  platform shows that the ask's own operation posted that question, created by the agent the
+  operation is bound to, with the ask's room, target, prompt and choices; then it re-holds the
+  question naming the id (`**Sent:** room question <id> for …`) and reconciles, so the row carries
+  it. Any other id is refused and nothing changes. `--not-asked <ask id> --why <error>` runs the
+  same look-up first: text goes out in the same DM (`card_to_text`) only when the platform holds no
+  such question; a question that did post is linked instead; an outcome that cannot be told leaves
+  the ask held and exits 1, so the owner is never asked the same thing twice. Both commands and the
+  reconcile pass share one check (`_posted_question`). An operation record is read in a fixed
+  order, and its question id only after the rest: its own reference (operation id or client
+  operation id) is the one asked for, its status is `succeeded`, and it names this action, room and
+  bound agent. A pending, running or failed operation is held; only the server holding no such
+  operation, or its record saying it was never dispatched, counts as not posted. A server record that lacks a field the
+  check needs (the operation's action, room or bound actor; the question's room, prompt, choices,
+  targets, status or creator) is an outcome that cannot be told: no link, no close, no text. The ask's own record (the room, the owner
+  it was asked of, the task, the exact prompt and choices, the operation id, and once linked the
+  question id, the operation that posted it and its creator) is kept under
+  `state/pending-questions-outbox/room-asks/` until the ask is closed.
+- **Answer.** On the woken task, `src/pending_questions_reader.py answered --task-file <task>` takes
+  the task id, room and owner from the task's attested headers, finds the asks that task made, and
+  reads each question with `room.question.inspect`. A row is closed Answered only when that record
+  says the question is answered, by the owner it was asked of, who is its only target member, in
+  the room and with the prompt and choices that were asked, created by the agent recorded at the
+  link, and the link names the operation that posted it. The line the relay appends to the task is room
+  text: it is printed, marked as such, and decides nothing. A pending, expired or cancelled
+  question, or a record that cannot be read, leaves the row open.
+- **Interrupted orderings.** An answer that arrives before `--asked` is linked first, from the
+  stored operation id (`operation.inspect`, and each `room.question.ask` this host's Action journal
+  ties to the task), then closed; the woken task's own pass never turns an ask into text. A
+  confirmed answer is written to
+  `state/pending-questions-outbox/room-answers/` before the row is touched and removed only once the
+  row is closed or a local close record stands in for it; every reconcile pass applies what is held.
+- **Reminder and fallback.** A request never linked is looked up 30 minutes after it was recorded,
+  then at most once every 30 minutes, on each reconcile pass: a posted question is linked; text is
+  the fallback only when the platform holds no such operation and the journal shows no ask of that
+  task that may have posted. When that cannot be told, the request stays the ask with no text
+  beside it for 24 hours (the platform's default expiry), then it is due again, never silent.
+- **Verify (read-only).** `python3 src/pending_questions_reader.py verify --question-id <id>
+  [--room <room>] [--expect-option <option id>] [--json]` prints the question's receipt from
+  `room.question.inspect`: question id, room, status, who created it, when it expires, its target
+  members, the respondent, the selected option id and label, and when it was accepted. It exits 0
+  only when the question is answered, the respondent is one of its target members and, with
+  `--expect-option`, that option was the one selected. It reads no table cell and changes nothing.
+  The record does not carry an immutable subject (the action, repository, change, commit or acting
+  agent the answer approves), a revoked or superseded state, or a receipt scoped to the owner and
+  the acting agent: an agent that needs those must not infer them from a receipt.
+
+Any other question with choices bound for s.space (no task, another conversation, no turn context,
+more than ten choices) is a decision card, as below.
+
 ## Decision cards (the ask)
+
+A question with `--default-action` and/or `--option` should carry `--acts-on-answer`: `self` when
+the asking agent acts on the answer, else the id of the agent that does. Naming another agent is
+refused (exit 5, nothing sent or recorded): that agent cannot verify an answer given in the
+asker's conversation, so it sends the card itself, in its own conversation with the owner.
+The flag is optional today, and is meant to become required once every recipe carries it: a card
+without it is sent as before, with a one-line reminder on stderr for the asking agent.
 
 A question asked with `--default-action` and/or `--option` whose destination is s.space (its
 task's bridge, else the bridge the owner was last active on) is asked as a decision card, built by
@@ -153,6 +222,23 @@ turn, forwards it to the core as a task headed `hitl_click: true`. The core then
 `python3 src/pending_questions_reader.py clicks` (`pq.py clicks` is the same), which reaches this
 adapter's `clicks` (`scripts/pending_questions_clicks.py`):
 
+- **Only the asker gets the answer.** A card records the session that sent it (`subject.asker`: a
+  pool worker's id, else `core`), and a pass handles only its caller's own cards. Another
+  session's click is not claimed, handed out or closed; the CLI names it as "waiting for …, not yours"
+  (on stderr with `--json`). So that no answer is stranded, the core's pass also takes:
+  a card with no recorded asker and no `by_worker` (sent before askers were recorded), and a card
+  whose worker a valid roster shows as retired or no longer has. A worker that is only stopped
+  keeps its answers, as it keeps its tasks. A missing or unreadable roster proves no worker gone.
+  A click that has waited past the lease on another session is named, with that session, by the
+  health check, with or without a roster; that alert never changes who may act on the click. The
+  check's probe ages every session's lease so that session's next pass is re-offered at once.
+  Retiring a worker withdraws its unanswered cards only.
+- **The tap wakes the asker.** The gateway addresses the `hitl_click` task to the recorded asker
+  (`requested_worker`), so the ordinary task router delivers it to that worker, or to the core when
+  the worker is retired or unknown, or there is no pool. The task carries no click token.
+  Words the owner typed with the tap follow the button's label in that task's text: read them with
+  the choice. Typed on a card already answered or closed, they arrive as an ordinary message that
+  says the tap did nothing more.
 - Each pass runs under one exclusive lock beside the HITL store
   (`state/hitl/pending-questions-clicks.lock`); its holder is the only live claimant, so no pid
   is probed. A claim still marked `claiming` was left by a pass that died; it is retried with the
@@ -178,6 +264,18 @@ adapter's `clicks` (`scripts/pending_questions_clicks.py`):
   a new lease, so a consumer that died after the handoff does not strand the choice. After that
   single re-offer an unacked claim is listed as "NEEDS ATTENTION — handed out twice, never
   acknowledged" and never offered again; `clicks --due` (and so the health check) surfaces it.
+- To confirm an owner's tap on a card another agent filed: `python3 src/pending_questions_reader.py
+  status <ask-id> [--json]` (also `q-<ask-id>` or `q-<ask-id>~<host hash>`, another host's row).
+  Read-only: the row's owner Status, Closed mark and whether a click token is there (never the
+  token), and the card from the shared HITL store, archive included: its status, chosen action and
+  label, and when. It judges the tap as `clicks` does: exit 0 only once a `clicks` pass handed the
+  choice over or the row carries that claim's close; 2 not verified (row unreadable, no `clicks`
+  pass yet, or the row was closed for a tap whose card is on another computer); 4 refused (ruled stale, Status set by the owner first, or the row's ask id is another
+  question's); 3 no tap; 1 nothing found; 64 a usage error, so a caller retrying on 2 never retries a
+  malformed call. Whenever the row cannot be read and no card settles it, the exit is 2. A card record that will not load is skipped and named.
+  `status` claims nothing: only the consumer holding the `clicks` token acts on the choice and
+  `ack`s it within the lease; anyone else re-checks current state before acting.
+  `verify` takes room question ids only and says so when given an ask or row id.
 - **The lease** (`scripts/pending_questions_lease.py`) counts elapsed time, not wall-clock
   deadlines. Invariant: it expires exactly when the time credited to it reaches its window
   (`HANDED_LEASE_SEC`, 600 s); each pass credits `clamp(now - observed_at, 0, max_step)` and then

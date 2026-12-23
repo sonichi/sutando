@@ -142,6 +142,8 @@ ALLOWLIST = {
     # holder_lock's only "state/" token is a legacy pidfile under a caller-given
     # work root; the module is vendored where src/ (the resolver) is not importable.
     "src/holder_lock.py",
+    # room_action_cli's "state" is the room-ops reply's outcome field; it reads no file.
+    "src/room_action_cli.py",
     # cloud_auth never resolves the workspace — read_cloud_auth(ws) takes the
     # dir from its caller (report-feedback / marketplace resolve it).
     "src/cloud_auth.py",
@@ -222,6 +224,9 @@ ALLOWLIST = {
     # The flagged tokens are the state/prompt field names of the core-supervisor.json
     # schema (the hash key + docstring), not a workspace-path composition.
     "src/core-supervisor-relay.py",
+    # core_monitor_reload.py reads the signal file named by --out and never resolves
+    # the workspace itself; the flagged token is that file's `state` field name.
+    "src/core_monitor_reload.py",
     # agent_endpoint.py never resolves the workspace itself — the workspace
     # arrives in the AgentRuntime descriptor (emitted by the canonical loader
     # via `sutando-config.sh runtime`) and is injected by tests. The flagged

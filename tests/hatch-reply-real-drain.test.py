@@ -145,7 +145,7 @@ class ReplyThroughTheRealDrain(unittest.TestCase):
         return self.results / f'{self.tid}.meta.json'
 
     def archived_sides(self):
-        return sorted((self.results / 'archive').glob(f'{self.tid}-*.meta.json'))
+        return sorted((self.results / 'archive').glob(f'*/{self.tid}-*.meta.json'))
 
     def test_reply_carries_its_title_and_outcome_and_archives_them(self):
         self.start()
@@ -267,7 +267,7 @@ class ReplyThroughTheRealDrain(unittest.TestCase):
         self.assertTrue(young.exists())
         self.assertTrue(live.exists())
         self.assertFalse(old.exists())
-        self.assertEqual(len(list((self.results / 'archive').glob('task-old-*.meta.json'))), 1)
+        self.assertEqual(len(list((self.results / 'archive').glob('*/task-old-*.meta.json'))), 1)
 
     def test_no_reply_is_not_settled_when_the_gateway_refused_it(self):
         self.start(refuse=True)

@@ -13,6 +13,7 @@ import shlex
 import sys
 import tempfile
 import time
+import urllib.error
 
 sys.path.append(str(pathlib.Path(__file__).resolve().parents[3] / "tests"))
 from _helpers.hermetic_env import isolate_os_environ  # noqa: E402
@@ -51,8 +52,13 @@ def _load(base, on_task=None):
     else:
         os.environ["REMOTE_TASK_ON_TASK"] = on_task
     sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
-    mod = importlib.import_module("ag2_sparrow.remote_gateway_bridge")
-    return importlib.reload(mod)
+    mod = importlib.reload(importlib.import_module("ag2_sparrow.remote_gateway_bridge"))
+
+    def unreachable(*_a, **_k):
+        raise urllib.error.URLError("no gateway in this test")
+    # Without this each write looks gw.example up for real, inside the time a case is held to.
+    mod._req = unreachable
+    return mod
 
 
 def _task(tid="task-1784700000000"):

@@ -30,7 +30,11 @@ top of that. Remove the directory and the engine boots, types and tests unchange
   `state/voice-room-checks/<key>.request.json` with a verified `<key>.verdict.json`
   (owner and agent both joined). A different room releases the bound one *before* the
   wait; a newer frame supersedes a pending one; a refusal, a throw or silence leaves the
-  session on the owner DM.
+  session on the owner DM. Only the bridge connected to the room's own server answers,
+  so a room on a server this install is not connected to gets silence: after 6 s the
+  session stays on the owner DM, even if a connected agent is a member of that room.
+  A room id that names no server is answered for by the only connection, else the primary.
+  An id that is no room id at all is acked `refused` with that reason, not as a DM.
 - **Origin handed to the core**: channel `ag2space`, target = the room id, header keys
   `channel_kind: room` + `source_room_id`, the `room_context:` body line, the
   `[dm-only]` delivery note, and a `verify` that re-asks the gateway bridge when the

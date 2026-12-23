@@ -80,13 +80,15 @@ KNOWN_TOP = {
     "hooks", "documented_for_core", "core_description", "supervised_worker",
     "pending_questions_store", "claude_plugin", "orphan_reaper", "audience", "on_launch",
     "on_stop_requested", "on_session_config", "on_session_route", "playbook", "platform_card_taps",
+    "owner_question_gate", "result_gate", "result_gate_results",
 }
 AUDIENCES = {"user", "developer"}
 # Fields a runtime scan activates straight from <repo>/skills, past the installers'
 # audience check, so a developer-only skill may not declare them.
 RUNTIME_ACTIVATED = ("tools", "hooks", "claude_plugin", "supervised_worker",
                      "pending_questions_store", "documented_for_core", "on_launch", "on_stop_requested",
-                     "on_session_config", "on_session_route", "platform_card_taps")
+                     "on_session_config", "on_session_route", "platform_card_taps", "owner_question_gate",
+                     "result_gate")
 # Signals a skill actually touches the network (used for the permission cross-check).
 # No trailing \b: signals ending in a space/paren (`curl `, `fetch(`) are followed
 # by a non-word char, and a trailing \b there kills the match — so `curl -s …` and
@@ -165,7 +167,8 @@ def _lint_manifest(skill_dir: Path) -> tuple[list[str], list[str]]:
     # that resolves inside the skill, symlinks followed, the containment discovery applies.
     for field, exts in (("pending_questions_store", (".py",)), ("orphan_reaper", (".py",)),
                         ("on_launch", (".py", ".sh")), ("on_stop_requested", (".py", ".sh")),
-                        ("on_session_config", (".py", ".sh")), ("on_session_route", (".py", ".sh"))):
+                        ("on_session_config", (".py", ".sh")), ("on_session_route", (".py", ".sh")),
+                        ("owner_question_gate", (".py",)), ("result_gate", (".py",))):
         if field not in m:  # absent is fine; present means a script, so null is an error
             continue
         pqs = m[field]
@@ -178,6 +181,11 @@ def _lint_manifest(skill_dir: Path) -> tuple[list[str], list[str]]:
         elif not (skill_dir / pqs).resolve().is_relative_to(skill_dir.resolve()):
             err(f"{field} must resolve inside the skill directory; {pqs} resolves to "
                 f"{(skill_dir / pqs).resolve()}")
+
+    rgr = m.get("result_gate_results")
+    if "result_gate_results" in m and (
+            not isinstance(rgr, list) or not rgr or any(v not in ("task", "proactive") for v in rgr)):
+        err('result_gate_results must be a non-empty list of "task" and/or "proactive"')
 
     # required
     for req in ("name", "version", "owner", "stability"):

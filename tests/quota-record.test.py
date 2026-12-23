@@ -57,6 +57,9 @@ def _status(five=42, seven=7, model="claude-opus-5-5"):
 
 class Base(unittest.TestCase):
     def setUp(self):
+        off = mock.patch.dict(os.environ, {"QUOTA_USAGE_REPORT_ENABLED": "false"})  # no real `claude` spawned
+        off.start()
+        self.addCleanup(off.stop)
         self._tmp = tempfile.TemporaryDirectory()
         self.ws = Path(self._tmp.name) / "ws"
         (self.ws / "state").mkdir(parents=True)

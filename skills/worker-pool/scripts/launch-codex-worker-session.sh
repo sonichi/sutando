@@ -69,6 +69,7 @@ fi
 . "$REPO/skills/worker-pool/scripts/worker-mcp-credential.sh"
 MCP_WORKER_CREDENTIAL="$(worker_mcp_credential "$REPO" "$WORKER_PY" "${SUTANDO_WORKER_ID:-$SUTANDO_INSTANCE_ID}" "$SUTANDO_WORKSPACE_DIR")"
 ENV_ARGS+=(-e "AG2_MCP_WORKER_CREDENTIAL=$MCP_WORKER_CREDENTIAL")
+ENV_ARGS+=(-e "SUTANDO_WORKER_ACT_AS_CORE=$(worker_act_as_core "$REPO" "$WORKER_PY")")
 
 if [ "${1:-}" = "--print-env" ]; then
   printf '%s\n' "${ENV_ARGS[@]}"
@@ -85,7 +86,9 @@ for dependency in codex tmux fswatch; do
   fi
 done
 if ! codex login status >/dev/null 2>&1; then
-  echo "launch-codex-worker-session: Codex is not authenticated" >&2
+  # The home codex itself read, which may differ from a signed-in ~/.codex.
+  checked_home="${CODEX_HOME:-$HOME/.codex}"
+  echo "launch-codex-worker-session: Codex is not authenticated in $checked_home (Sutando's Codex home). Sign in with: CODEX_HOME=\"$checked_home\" codex login" >&2
   exit 1
 fi
 if tmux -S "$SOCKET" has-session -t "=$SESSION" 2>/dev/null; then

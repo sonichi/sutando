@@ -14,9 +14,17 @@ Save it as `sutando.config.local.json`, then run:
 
 > **Never run `--restart` from inside the sutando-core session** — it kills the core's
 > window, which is the agent running the command. Run it from a terminal outside the core,
-> or have the owner type `restart core` in a **Discord** DM — that is the only adapter wired
-> to it (`src/discord-bridge.py:3032`; slack and telegram do not import
-> `core_restart_intent`), and it needs Sutando.app running to consume the intent.
+> or have the owner type `restart core` (or `stop core`) in a **Discord** DM or in their
+> **s.space** DM with one of their own agents (the core's, or a pool worker's). Those are the two
+> adapters wired to it: `src/discord-bridge.py`, and the gateway bridge through the
+> `OWNER_DM_COMMAND` hook that `src/remote-gateway-bridge.py` installs; slack and telegram do not
+> import `core_restart_intent`. It needs Sutando.app running to consume the intent. In s.space only
+> the owner's own new top-level message in that DM counts, sent within the last 5 minutes: a
+> room, a reply, an edit or a late redelivery stays an ordinary message. Each message is claimed
+> by its own id (`<workspace>/state/core-restart-claims/`, kept 10 minutes) before the intent is
+> written, so a message the bridge handles twice acts at most once and is answered once. If the
+> bridge was interrupted between the claim and the intent, the answer says the request was
+> interrupted and the owner sends the command again as a new message.
 >
 > The intent *policy* itself lives in two places, not one: `src/core_restart_intent.py` and a
 > hand-written Swift mirror in `src/Sutando/main.swift` (`:427`, `:2661` — "mirror
@@ -46,6 +54,12 @@ With `core.runtime: codex`, `skills/install.sh` links every repo skill and every
 directory. Codex's bundled `.system/` skills and any entry already there with the
 same name are left alone. Codex reads skills at session start, so restart the core
 after installing.
+
+For skills shared through s.space, the [room skills adapter](../skills/agent-room-ops/SKILL.md#share-or-install-a-room-skill)
+writes the approved version directly into the configured Codex skills directory.
+It verifies each file and the package digest and preserves bundled links and local edits.
+A running session can read the returned SKILL.md immediately. The next session
+discovers the skill on startup. The adapter never restarts the core automatically.
 
 The tracked `type=codex` config entry sets `CODEX_HOME=~/.codex`, deliberately
 reusing the user's authenticated Codex installation rather than copying login
@@ -376,6 +390,36 @@ startup reconciliation paths run as before. The flag is Codex-only, takes no val
 and is not persisted: pass it again on each invocation, including `--restart`.
 Authentication, helper checks, the notifier and core startup remain active.
 The flag does not isolate the Codex home or change helper ownership by itself.
+
+## The core monitor follows the code on disk
+
+The core supervisor's monitor (`src/core-input-watch.py`) runs outside the core's session and
+outlives a core restart. Both runtime launchers start it through `src/agent/core-monitor.sh`,
+which stamps it (`--launch-stamp`) with a version of every file under `src/` it loads in its
+own process (`python3 src/core_monitor_reload.py files` lists them), the interpreter and its
+arguments. A later launcher run that finds the monitor on another stamp stops that one process
+and starts a new one. Reading what runs, stopping and starting happen under one lock per
+socket and session (`<workspace>/state/locks/core-monitor-<key>.lock`, an flock the kernel
+releases when its holder exits), so two launcher runs at once leave one monitor; a run that
+cannot have the lock in 20 seconds starts nothing and says so. A process check that cannot answer
+(`pgrep` failing with anything but "no match", an unreadable command line) is never read as
+"nothing runs": nothing is stopped or started, and one line says why. It is left running, with one line saying why, when it is not this
+socket's and session's core monitor, when it is the process that started the launch, or while
+it holds something open: a gate on the core's pane, an answer it has just typed, a limit hold
+or an account continue. The next launcher run after that replaces it. A worker seat's monitor
+is not covered: it runs in the seat's own companion session and ends with the seat. An
+externally managed monitor (below) is the host's to restart.
+
+Nothing re-checks the core's monitor while the core keeps running: it follows new code only at the next
+launcher run (a start, a restart or an attach). A pool worker's monitor has no launcher, so the pool's sweep
+does it (`pool_remedy.replace_input_watch`): it compares the stamp in the monitor's start command with
+`core_monitor_reload.code_version`, a hash of the same files, and replaces at most one per sweep. It holds the
+lock the monitor keeps through each tick (`state/locks/monitor-tick-<state file>.lock`), so it never ends one in
+the middle of an answer. That counts only when the monitor's own reading says that process takes the lock
+(`tick_lock`: its pid, and `held`); one that could not take it says `held: false` before it acts again, and, like
+an older one that says nothing, is replaced only while no prompt is on the worker's screen or in its reading. The
+sweep ends only the monitor and its own `-input` session. A new monitor that writes no
+reading is reported in the sweep's output (`input_watches`), and no other is moved to that code until it does.
 
 ## Blocked-dialog hooks (on by default)
 

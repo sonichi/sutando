@@ -9,7 +9,9 @@ of their own are never touched.
 
 With no stored sign-in file, nothing is restarted. A worker parked at its usage limit has its automatic
 continue stopped by the change, so it is sent one "continue" through the pool's guarded sender, once per
-worker and account; an idle or busy worker uses the new account from its next request.
+worker and account; one on Claude Code's usage-limit menu, which takes no typed line, has the menu closed
+with Escape first (only within a fresh switch: the switch is the owner's answer to that limit). An idle or
+busy worker uses the new account from its next request.
 
 With that file in the folder, sessions keep the old sign-in, so the pass falls back to restarting: a
 worker on the old account moves (the pool's own `retry --account-move safe`, the same conversation
@@ -60,6 +62,8 @@ WAIT_REMIND_S = 30 * 60.0
 CARD_GIVE_UP_S = 24 * 3600.0
 FOLLOW_FOR_S, FOLLOW_EVERY_S = 45 * 60.0, 60.0
 LABEL_MAX = 40
+# How long the pane gets to redraw after the Escape that closes the limit menu.
+MENU_SETTLE_S = 1.0
 
 ON_NEW, MOVING, OLD, UNKNOWN, NOT_RUNNING, FAILED = "on-new", "moving", "old", "unknown", "not-running", "failed"
 # Adoption: a session picks the new sign-in up by itself (ADOPTING), or was sent continue (CONTINUED).
@@ -73,25 +77,23 @@ FALLBACK_WHY = ("A stored sign-in file stops sessions picking up the new account
                 "they restart instead.")
 BUSY, BACKGROUND, DIALOG, UNREAD = "busy", "background", "dialog", "unread"
 WAITING = (BUSY, BACKGROUND, DIALOG, UNREAD)
-# Claude Code's footer counts of work it runs beside the turn ("· 3 shells, 2 monitors", "← 2 agents").
-_BACKGROUND = re.compile(r"\b(\d+)\s+(background tasks?|local agents?|agents?|shells?|monitors?)\b")
+_BACKGROUND = sup.BACKGROUND_COUNT
 
 
 def background_work(plain: str, own_watcher: bool = False) -> str:
     """What the pane's footer says runs in the background ("2 shells, 1 agent"), "" for nothing.
     Only the lines below the last prompt row are read, so the conversation above never counts.
     `own_watcher`: one monitor is the seat's own task watcher, which a restart starts again."""
-    lines = plain.splitlines()
-    last = max((i for i, ln in enumerate(lines) if ln.lstrip().startswith("❯")), default=-1)
+    rows = wc.footer(plain)
     found = []
-    for n, what in _BACKGROUND.findall("\n".join(lines[last + 1:])):
+    for n, what in _BACKGROUND.findall(rows):
         n = int(n)
         if own_watcher and what.startswith("monitor"):
             n, own_watcher = n - 1, False
             what = "monitor" if n == 1 else "monitors"
         if n > 0:
             found.append(f"{n} {what}")
-    if not found and wc.BACKGROUND_AGENT_ROW.search(plain):
+    if not found and wc.BACKGROUND_AGENT_ROW.search(rows):
         found = ["an agent"]
     return ", ".join(found)
 
@@ -171,21 +173,146 @@ def continued_for(workspace, wid: str) -> dict:
     return data if isinstance(data, dict) else {}
 
 
+# The fenced key sender's exits that mean no key was sent (sent: 0; any other exit may have sent it).
+ESCAPE_NOT_SENT = (1, 2, 75)
+ESCAPED, ESCAPE_UNKNOWN = "escaped", "escape-unknown"
+_SCREEN = "#{pane_id} #{pane_pid} #{cursor_x} #{cursor_y} #{history_size}"
+_MENU_ROW = re.compile(r"^\s*(?:❯\s*)?\d+\.\s")
+_MENU_CARET = re.compile(r"^\s*❯\s*\d+\.\s")
+# tmux's search for the CLI's turn-in-flight line (cli_wedge.WORKING) anywhere on the screen.
+_WORKING_ROW = "#{C/ri:esc to interrupt}"
+# A line of rule characters alone: the top edge of the CLI's dialog panel, above which is transcript.
+_PANEL_RULE = re.compile(r"^[\s▔─]+$")
+# The panel's last line, its key hint: what is drawn under it (an input box, a status line) is not the menu's.
+_KEY_HINT = re.compile(r"\besc to \w+", re.I)
+
+
+def _row_search(row: str) -> str:
+    """tmux's `#{C/r:…}` for one whole screen row reading exactly `row`: letters, digits and spaces
+    literal, any other character as `.` (a run of non-ASCII as `[^ ]+`), so no format syntax is needed."""
+    body = re.sub(r"[^\x00-\x7f]+", "\x00", row.rstrip())
+    body = "".join(c if c.isalnum() or c == " " else "[^ ]+" if c == "\x00" else "." for c in body)
+    return "#{C/r:^%s *$}" % body
+
+
+def _menu_span(lines: list):
+    """(first, last) index of the live menu's rows in `lines`, None when there is no such menu."""
+    end = max((i for i, ln in enumerate(lines) if _MENU_ROW.match(ln)), default=None)
+    if end is None:
+        return None
+    start = end
+    while start > 0 and _MENU_ROW.match(lines[start - 1]):
+        start -= 1
+    rows = lines[start:end + 1]
+    return (start, end) if len(rows) > 1 and any(_MENU_CARET.match(r) for r in rows) else None
+
+
+def menu_rows(text: str) -> list:
+    """The live menu's own rows on a capture: its last run of numbered rows, the caret on one;
+    [] when there is no such run of two or more."""
+    lines = sup.plain_text(text or "").splitlines()
+    span = _menu_span(lines)
+    return lines[span[0]:span[1] + 1] if span else []
+
+
+def menu_context(text: str) -> list:
+    """The menu panel's own lines around the live menu: up to a blank line or the panel's top rule (left
+    out), its heading; down to its key hint, a blank line or a rule. [] when there is no live menu."""
+    lines = sup.plain_text(text or "").splitlines()
+    span = _menu_span(lines)
+    if not span:
+        return []
+    first, last = span
+    while first > 0 and lines[first - 1].strip() and not _PANEL_RULE.match(lines[first - 1]):
+        first -= 1
+    while last + 1 < len(lines) and lines[last + 1].strip() and not _PANEL_RULE.match(lines[last + 1]):
+        last += 1
+        if _KEY_HINT.search(lines[last]):
+            break
+    return lines[first:span[0]] + lines[span[1] + 1:last + 1]
+
+
+def _screen(socket, session: str, runner, searches=()) -> list:
+    """The pane's id, process, cursor and history size, then the screen line each of `searches` (tmux
+    `#{C…}` terms) first matches (0: none), as tmux reads them; [] when unread."""
+    try:
+        done = runner(["tmux", "-S", str(socket), "display-message", "-p", "-t", f"={session}:0",
+                       " ".join([_SCREEN, *searches])], capture_output=True, text=True, timeout=10)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return []
+    parts = (done.stdout or "").split() if done.returncode == 0 else []
+    return parts if len(parts) == 5 + len(searches) and parts[0].startswith("%") and \
+        all(x.isdigit() for x in parts[1:]) else []
+
+
+def _undrawn(rows: list, around: list, seen: list) -> str:
+    """Why the fence cannot be built from the lines tmux found (`seen`), "" when it can; names no screen text."""
+    if not rows:
+        return "the menu was gone when it was read again"
+    if not around:
+        return "no heading or key hint is drawn against the menu"
+    if not seen:
+        return "tmux could not read the pane"
+    missing = [i for i, at in enumerate(seen[5:-1]) if at == "0"]
+    if missing:
+        n = len(rows)
+        what = f"choice {missing[0] + 1}" if missing[0] < n else f"line {missing[0] - n + 1} around the menu"
+        return f"{what} is not drawn as one screen row"
+    return "a running turn's line is on the screen" if seen[-1] != "0" else ""
+
+
+def send_menu_escape(socket, session: str, runner=subprocess.run) -> tuple:
+    """One Escape (cancel: no option chosen) to a pane read on the usage-limit menu just before the send.
+    It goes through the fenced key sender, and the tmux server sends it only while each row of that menu,
+    its heading and its key hint are still drawn on their lines, no turn-in-flight line is drawn, and the
+    pane's process, cursor and history size are as read, checked in the same server command as the key.
+    ("sent", ""), ("not-sent", why) (no key left this computer) or ("unknown", "")."""
+    import tmux_pane_keys
+    text = capture(socket, session, runner)
+    rows = menu_rows(text) if stopped_at_limit(text) == "menu" else []
+    around = menu_context(text) if rows else []
+    searches = [*map(_row_search, rows + around), _WORKING_ROW]
+    seen = _screen(socket, session, runner, searches) if around else []
+    # Every row read (choices, heading, key hint) must be drawn now: an absent one is never a condition.
+    why = _undrawn(rows, around, seen)
+    if why:
+        return "not-sent", why
+    pane = seen[0]
+    terms = ["#{==:#{%s},%s}" % pair for pair in zip(("pane_pid", "cursor_x", "cursor_y", "history_size"), seen[1:5])]
+    terms += ["#{==:%s,%s}" % pair for pair in zip(searches, seen[5:])]
+    fence = terms[-1]
+    for term in reversed(terms[:-1]):
+        fence = "#{&&:%s,%s}" % (term, fence)
+    try:
+        done = runner(tmux_pane_keys.fence_keys_argv(socket, pane, fence, "Escape"), capture_output=True,
+                      text=True, timeout=tmux_pane_keys.TIMEOUT_S)
+    except (OSError, ValueError):
+        return "not-sent", "the key sender could not be run"
+    except subprocess.TimeoutExpired:
+        return "unknown", ""
+    if done.returncode in ESCAPE_NOT_SENT:
+        return "not-sent", f"the key sender withheld it (exit {done.returncode})"
+    return ("sent" if done.returncode == 0 else "unknown"), ""
+
+
 def continue_parked(workspace, repo, wid: str, key: str, *, runner=subprocess.run, now=None,
-                    fresh: bool = True) -> dict:
+                    fresh: bool = True, sleep=time.sleep) -> dict:
     """Type "continue" into worker `wid`'s pane, stopped at its usage limit, at most once for switch `key`
     (core_limit_hold.observe_switch), through the pool's guarded sender (refused on a typed draft; on the
     wait banner, also once the pane no longer waits on the limit). A banner alone counts only while the
-    switch is `fresh`; the CLI's stopped-continue line always; never into the limit menu ("menu").
+    switch is `fresh`; the CLI's stopped-continue line always. The limit menu takes no typed line: while
+    the switch is `fresh` it gets at most one Escape for the switch (send_menu_escape), and continue
+    follows only once the pane shows the limit at its prompt; else it is left ("menu").
     {"result": sent|unknown|already|menu|not-stopped|refused}: "unknown" (keys may have reached the pane)
-    keeps its claim and is never typed again."""
+    keeps its claim and is never typed again; "menu" says `why` when the Escape was tried and not sent."""
     import core_limit_hold as clh
     if not key:
         return {"result": "refused", "why": "the account could not be read"}
     name = clh._seat_file(CONTINUE_FILE, wi.tmux_session_name(wid))
     with _seat_lock(workspace, name):
         record = continued_for(workspace, wid)
-        if record.get("key") == key:
+        escaped = record.get("key") == key and record.get("state") in (ESCAPED, ESCAPE_UNKNOWN)
+        if record.get("key") == key and not escaped:
             return {"result": "already", "state": record.get("state") or "sent"}
         if rem.suspension(workspace) or sup.is_paused(workspace, wid):
             return {"result": "refused", "why": "the pool is suspended or the worker is stopped"}
@@ -193,9 +320,11 @@ def continue_parked(workspace, repo, wid: str, key: str, *, runner=subprocess.ru
         if not socket:
             return {"result": "refused", "why": "it has no open run"}
         how = stopped_at_limit(capture(socket, session, runner))
-        if not how or (how == "limit" and not fresh):
+        if escaped and how not in ("limit", "login"):  # its one Escape is spent: never another key here
+            return {"result": "menu"} if how == "menu" else {"result": "already", "state": record["state"]}
+        if not escaped and (not how or (how == "limit" and not fresh)):
             return {"result": "not-stopped"}
-        if how == "menu":
+        if how == "menu" and not fresh:
             return {"result": "menu"}
         before = continued_for(workspace, wid)
         try:  # claimed before the send, so a record that cannot be kept never lets it go twice
@@ -203,6 +332,24 @@ def continue_parked(workspace, repo, wid: str, key: str, *, runner=subprocess.ru
                              workspace=Path(workspace))
         except (OSError, ValueError):
             return {"result": "refused", "why": "its record could not be written"}
+        if how == "menu":
+            sent, why = send_menu_escape(socket, session, runner)
+            if sent == "not-sent":  # no key left this computer: the claim goes back
+                try:
+                    clh.write_status(name, before, workspace=Path(workspace))
+                except (OSError, ValueError):
+                    pass
+                return {"result": "menu", "why": why}
+            before = {**continued_for(workspace, wid), "state": ESCAPED if sent == "sent" else ESCAPE_UNKNOWN}
+            try:  # the Escape is spent whatever the screen shows next: a slow redraw is not a lost key
+                clh.write_status(name, before, workspace=Path(workspace))
+            except (OSError, ValueError):
+                pass
+            sleep(MENU_SETTLE_S)
+            how = stopped_at_limit(capture(socket, session, runner))
+            if how not in ("limit", "login"):
+                return {"result": "menu"} if how == "menu" else \
+                    {"result": "unknown", "why": "the usage-limit menu closed but its limit did not show"}
         gate = sup.pane_gate
         try:
             sent = gate.deliver(CONTINUE_LINE, session, "claude", socket_path=str(socket), refuse_if_pending=True,
@@ -219,7 +366,7 @@ def continue_parked(workspace, repo, wid: str, key: str, *, runner=subprocess.ru
             except (OSError, ValueError):
                 pass
             return {"result": verdict, **({"why": why} if verdict == "unknown" else {})}
-        try:
+        try:  # refused: back to the record before this pass (a spent Escape stays spent)
             clh.write_status(name, before, workspace=Path(workspace))
         except (OSError, ValueError):
             pass
@@ -258,7 +405,7 @@ def unsafe(text: str, *, workspace=None, socket=None, session=None, watcher=None
         kind = sup.classify_pane_text(text, "claude", workspace=workspace, socket=socket, session=session)
         if kind == ps.PANE_WORKING or sup.cw.frame_working(plain):
             return BUSY, ""
-        if kind != ps.PANE_IDLE:
+        if kind not in (ps.PANE_IDLE, ps.PANE_BACKGROUND):
             return DIALOG, ""
     own = watcher() if watcher is not None and _monitors(plain) else False
     bg = background_work(plain, own_watcher=own is True)
@@ -404,12 +551,13 @@ def render(state: dict) -> tuple:
         if mode != ADOPT and offers_move_now(w):
             actions.append({"id": MOVE + wid, "label": f"Move {w['label']} now"[:LABEL_MAX + 9],
                             "kind": "confirmation"})
+    now_on = f"now on {state['to_label']}" if state.get("to_label") else "now on another account"
     if mode == ADOPT:
-        head = ("The sign-in folder these sessions share is now on another account. Each session picks it "
+        head = (f"The sign-in folder these sessions share is {now_on}. Each session picks it "
                 "up by itself from its next request, with nothing restarted; one stopped at its usage limit "
                 "is sent \"continue\" once.")
     else:
-        head = ("The sign-in folder these sessions share is now on another account. " + FALLBACK_WHY + " A "
+        head = (f"The sign-in folder these sessions share is {now_on}. " + FALLBACK_WHY + " A "
                 "worker restarts by itself once its turn and background work have ended.")
     actions.append({"id": CHECK, "label": "Check again", "kind": "confirmation"})
     return head + "\n\n" + "\n".join(rows), actions
@@ -425,6 +573,11 @@ def offers_move_now(w: dict) -> bool:
 def settled(state: dict) -> bool:
     return state.get("core") != OLD and all(w["status"] in (ON_NEW, NOT_RUNNING, UNKNOWN)
                                         for w in state["workers"].values())
+
+
+def needs_owner(state: dict) -> bool:
+    """Whether a session that adopts the new sign-in by itself is stuck where only the owner can help."""
+    return any(w["status"] in (STOPPED, UNCONFIRMED, MENU) for w in state["workers"].values())
 
 
 def _card(manager, to: str, switch=None):
@@ -525,6 +678,14 @@ def _remind(workspace, waiting: list) -> bool:
         return False
 
 
+def _label(to: str) -> str:
+    """"email · organisation" of the account `to` names, read while the folder still holds it; else ""."""
+    import core_limit_hold as clh
+    from claude_account import LABEL_SEPARATOR, identity_for
+    who = identity_for(str(clh.launch_config_dir() or ""), to) or {}
+    return LABEL_SEPARATOR.join(p for p in (who.get("email", ""), who.get("organization", "")) if p)
+
+
 def _adopted(workspace) -> str:
     """The switch whose adoption card already closed, "" when none."""
     import core_limit_hold as clh
@@ -559,8 +720,9 @@ def _adopt_pass(workspace, repo, manager, to: str, now: float, runner) -> dict:
     seen = look(workspace, to, runner)
     fresh = clh.switch_due(switch, now)
     subj = dict(card.subject) if card is not None else {"source": SOURCE, "to": to, "switch": key, "started": now}
+    subj.setdefault("to_label", _label(to))
     continued = dict(subj.get("continued") or {})
-    sent = []
+    sent, held = [], {}  # held: why each seat still on the menu got no Escape, for the pass's log
     for wid, w in seen["workers"].items():
         # On the new account only on evidence: a launch on it since the switch.
         if w["status"] == NOT_RUNNING or (w["status"] == ON_NEW and float(w.get("launched_at") or 0) >= since):
@@ -574,7 +736,8 @@ def _adopt_pass(workspace, repo, manager, to: str, now: float, runner) -> dict:
             if result in ("sent", "unknown", "already"):
                 continued[wid] = _settled_state(out.get("state") or result)
             elif result == "menu":
-                w["status"] = MENU
+                w.update(status=MENU, detail=str(out.get("why") or ""))
+                held[wid] = w["detail"] or "its one Escape is spent, or the switch is no longer recent"
                 continue
             elif result == "refused":
                 w.update(status=STOPPED, detail=str(out.get("why") or ""))
@@ -593,13 +756,15 @@ def _adopt_pass(workspace, repo, manager, to: str, now: float, runner) -> dict:
         # A closed card is not raised again for its switch; a session that stops later is still sent one.
         if settled(state) or _adopted(workspace) == key:
             return {"result": "settled", "to": to, "continued": sent}
+        # Sessions that pick the sign-in up by themselves ask nothing of the owner: no card for them.
+        if not needs_owner(state):
+            return {"result": "adopting", "to": to, "continued": sent, "rows": message.split("\n\n", 1)[-1]}
         req = choice_request(message, actions, f"{SOURCE}:{key}", state, runtime="claude",
                              title="Moving sessions to the new account", turn_on_action=False)
         card = manager.create(req)
-        return {"result": "carded", "to": to, "continued": sent, "hitl_id": card.id}
+        return {"result": "carded", "to": to, "continued": sent, "hitl_id": card.id, **({"menu": held} if held else {})}
     pressed = card.status == STATUS_IN_PROGRESS
-    done = (all(w["status"] not in (STOPPED, UNCONFIRMED, MENU) for w in state["workers"].values())
-            or now - float(subj.get("started") or now) >= CARD_GIVE_UP_S)
+    done = not needs_owner(state) or now - float(subj.get("started") or now) >= CARD_GIVE_UP_S
     changed = message != card.message or [a.id for a in card.actions] != [a["id"] for a in actions]
     if pressed or changed or state != card.subject:
         _set(manager, card, message, actions, state, reopen=pressed or (changed and not done))
@@ -609,7 +774,8 @@ def _adopt_pass(workspace, repo, manager, to: str, now: float, runner) -> dict:
             clh.write_status(ADOPTED_FILE, {"key": key, "at": now}, workspace=Path(workspace))
         except (OSError, ValueError):
             pass
-    return {"result": "closed" if done else "updated", "to": to, "continued": sent, "hitl_id": card.id}
+    return {"result": "closed" if done else "updated", "to": to, "continued": sent, "hitl_id": card.id,
+            **({"menu": held} if held else {})}
 
 
 def run_pass(workspace, repo, *, runner=subprocess.run, popen=subprocess.Popen, now=None, manager=None) -> dict:
@@ -636,6 +802,7 @@ def run_pass(workspace, repo, *, runner=subprocess.run, popen=subprocess.Popen, 
     if card is None and settled(seen):
         return {"result": "settled", "to": to}
     subj = dict(card.subject) if card is not None else {"source": SOURCE, "to": to, "started": now}
+    subj.setdefault("to_label", _label(to))
     tries, asked, since, notes = (dict(subj.get(k) or {}) for k in ("tries", "asked", "since", "notes"))
     pressed = card.chosen_action if card is not None and card.status == STATUS_IN_PROGRESS else None
     moved = []

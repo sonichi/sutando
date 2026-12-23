@@ -627,8 +627,9 @@ class Click:
 
 
 def lane_owner(workspace, default: str = "") -> Callable[[str], str]:
-    """lane -> its owner's mxid, from this machine's core connections: the row whose `instance` is the lane,
-    else the one whose bridge runs under it as a launch-key alias. A card with no lane was posted on the
+    """lane -> its owner's mxid, from this machine's connections: the core row whose `instance` is the lane,
+    else the one whose bridge runs under it as a launch-key alias, else a pool worker's row by its exact
+    `instance`. A card with no lane was posted on the
     legacy connection (the core row whose `instance` is ""), so it is that row's owner; `default` when
     this machine has no such row or that row names no owner."""
     def owner(lane: str) -> str:
@@ -636,9 +637,12 @@ def lane_owner(workspace, default: str = "") -> Callable[[str], str]:
             import connections
         except ImportError:  # a copy without the core's connection record (ag2-sparrow's bundle)
             return "" if lane else default
-        rows = [r for r in connections.read_rows(workspace) if not r.get("worker")]
+        every = connections.read_rows(workspace)
+        rows = [r for r in every if not r.get("worker")]
         row = next((r for r in rows if r.get("instance") == lane), None) \
             or next((r for r in rows if lane and lane in connections.alias_instances(r)), None)
+        # A pool worker's own lane (its own model card) is its owner's, by its exact instance only.
+        row = row or next((r for r in every if r.get("worker") and lane and r.get("instance") == lane), None)
         return str((row or {}).get("owner_mxid") or "") or ("" if lane else default)
     return owner
 

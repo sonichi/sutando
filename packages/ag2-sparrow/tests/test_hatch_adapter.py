@@ -1355,7 +1355,10 @@ class Cli(Base):
                    PATH=f"{self.bin}:{os.environ['PATH']}")
         self.assertEqual(run_main(hatch_cli.main, ["install", "--mxid", AGENT], env).returncode, 0)
         cfg = self.home / ".config" / "ag2-sparrow-hatch" / "config"
-        self.assertEqual(hatch_cli.read_config(cfg)["GATEWAY_INSTANCE"], "blue")
+        named = self.home / ".config" / "ag2-sparrow-hatch.blue" / "config"
+        self.assertEqual(hatch_cli.read_config(named)["GATEWAY_INSTANCE"], "blue",
+                         "GATEWAY_INSTANCE in the environment names the install")
+        self.assertFalse(cfg.exists())
         r = self.cli("install", "--mxid", AGENT, "--gateway-instance", "green")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(hatch_cli.read_config(cfg)["GATEWAY_INSTANCE"], "green")
@@ -7928,7 +7931,7 @@ class DeliveryDestination(unittest.TestCase):
                 mock.patch.object(gb, "_STATE", state), \
                 mock.patch.object(gb, "_reenroll_identity", return_value="@a:ag2.space"):
             self.assertFalse(gb._room_is_deliverable_here("!r:ag2.space"))
-        d.assert_called_once_with("!r:ag2.space", "ag2.space")
+        d.assert_called_once_with("!r:ag2.space", "ag2.space", gb._serves_bare_room)
         with mock.patch.object(delivery_destination, "route", return_value=("x", None, "")) as r:
             self.assertEqual(gb._proactive_route("b"), ("x", None, ""))
         r.assert_called_once_with("b", skip_after_channel=gb.DELIVERY_SKIP_AFTER_CHANNEL)
