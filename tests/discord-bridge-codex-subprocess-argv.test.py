@@ -71,6 +71,10 @@ async def _run():
     check("argv includes --skip-git-repo-check", "--skip-git-repo-check" in argv1, str(argv1))
     check("argv starts with codex exec --sandbox read-only",
           argv1[:4] == ["codex", "exec", "--sandbox", "read-only"], str(argv1[:4]))
+    check("argv starts with the shared non-owner command",
+          tuple(argv1[:len(mod.SANDBOXED_CODEX_ARGV)]) == mod.SANDBOXED_CODEX_ARGV, str(argv1))
+    check("apps and plugins are disabled",
+          " ".join(argv1).count("--disable apps --disable plugins") == 1, str(argv1))
     check("no -m when model is None", "-m" not in argv1)
     # model set path
     await mod._run_codex_subprocess("hello", "gpt-x", 5)
