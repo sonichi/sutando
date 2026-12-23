@@ -108,8 +108,8 @@ Older releases send no event when a turn is interrupted, so "working" could be f
 | `gone` | "That question is already closed, so nothing was sent." The current event replaces the question |
 | `answered` | "That question already has another answer, so nothing was sent." |
 | `terminal`, `invalid` | It can only be answered in the terminal / it was not one of the choices. Nothing was sent |
-| `away`, `failed` | The relay's own: the computer is not connected / it could not check who is asking. Nothing was sent |
-| `no_answer` | The relay's own: it was sent and the computer said nothing within 10 s. It may still count; look at the next event |
+| `away`, `failed` | The relay's own: the computer is not connected / it could not check who is asking, or could not pass the answer on in time. Nothing was sent, and nothing will be later |
+| `no_answer` | The relay's own: it was passed on and no result came back; this can take up to 15 s. It may still count; look at the next event |
 
 **Yes in the terminal sends no event** until that command ends. So while a question waits, the computer asks the shared pane
 gate about once a second whether a turn is running with no dialog on screen. Two such looks in a row close the question.
@@ -141,9 +141,10 @@ No new connection: the terminal view already dials out, over TLS, to the relay t
   forgets all of them with the connection, then on each change, at most one a second per agent (`lines` count as a change and
   do not raise `seq`);
 - relay to computer: `{"type":"glance_answer","request","question","picks"}`;
-- computer to relay: `{"type":"glance_result","request","result"}`, within 10 s.
+- computer to relay: `{"type":"glance_result","request","result"}`, within 10 s (the computer's own limit).
 
-`type` comes first, text is not escaped to ASCII, and a glance frame is at most 32,768 characters. `terminal` is the agent's
+`type` comes first, text is not escaped to ASCII, and a glance frame is at most 32,768 characters: a longer one is
+refused, and one over 262,144 ends the connection with 1009. `terminal` is the agent's
 entry in the terminal list; it is left out when there is no list. It and `agent` are random ids: a tmux pane id, a session
 name or a path is never one. An event replaces the last one with the same `agent` or the same `terminal`, so **one
 terminal shows one agent**: the one in the pane in front, else the one that reported last.

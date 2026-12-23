@@ -24,7 +24,7 @@ from terminal_session import TerminalSession, panes
 
 SKILL = Path(__file__).resolve().parents[2] / "agent-glance"
 EVERY_S, OFF_S = 1.0, 30.0
-# An answer is begun only while the relay is sure to hear of it in its 10 s; glance.answer may look for LOOK_S first.
+# An answer is begun only while its result can still leave within our own 10 s; glance.answer may look for LOOK_S first.
 ANSWER_S, LOOK_S = 9.0, 4.5
 ANSWERING = 8
 KINDS = {"claude": "claude-code", "codex": "codex"}
