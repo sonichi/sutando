@@ -4,12 +4,22 @@
   "owner": "github:sonichi/sutando",
   "license": "MIT",
   "stability": "experimental",
-  "description": "A result for the owner's DM must declare how it asks for anything: a question card, one link, nothing, or why no card or link is possible. A result with no declaration is refused, so the owner is not left to type, forward or go to another app when a tap would do.",
+  "description": "A result for the owner's DM must declare how it asks for anything: a question card, one link, nothing, or why no card or link is possible. A result with no declaration is refused, so the owner is not left to type, forward or go to another app when a tap would do. And a question card for the owner is refused at send time when its form breaks the asking rules: too long, or a pull-request card without what was changed, a recommendation, the merge wording or when users get it.",
   "result_gate": "scripts/owner_ask_gate.py",
   "result_gate_results": ["task", "proactive"],
+  "owner_question_gate": "scripts/owner_card_gate.py",
   "config": {
     "OWNER_ASK_GATE": "off",
-    "OWNER_ASK_ACCEPTED": "none card link none-possible"
+    "OWNER_ASK_ACCEPTED": "none card link none-possible",
+    "OWNER_CARD_GATE": "on",
+    "OWNER_CARD_RULES_PAGE": "How to ask the owner: the short version",
+    "OWNER_CARD_MAX_WORDS": "160",
+    "OWNER_CARD_MAX_BUTTONS": "3",
+    "OWNER_CARD_RECOMMENDATION_SCOPE": "pull-request",
+    "OWNER_CARD_CHANGED_PREFIX": "What was changed:",
+    "OWNER_CARD_CHANGED_MIN_WORDS": "8",
+    "OWNER_CARD_MERGE_APPROVE": "I merge this version, or a newer one only if the PR's own changes are the same.",
+    "OWNER_CARD_TEST_SITE_ONLY": "test site only"
   },
   "provenance": {
     "source_repo": "https://github.com/sonichi/sutando"

@@ -1,6 +1,6 @@
 ---
 name: owner-ask-gate
-description: "Result gate, off until OWNER_ASK_GATE=on: a result for the owner's DM must carry one `owner-ask:` line (none, card <id>, link, none-possible <reason>), so the owner is asked by a card or one link, never to type, forward or switch apps. Runs inside result_publish.py; nothing to invoke."
+description: "Two gates on how the owner is asked. Result gate, off until OWNER_ASK_GATE=on: a result for the owner's DM must carry one `owner-ask:` line (none, card <id>, link, none-possible <reason>), so the owner is asked by a card or one link, never to type, forward or switch apps. Card gate, on: ask-owner.py refuses a card whose form breaks the asking rules (too long, or a pull-request card without what was changed, a recommendation, the merge wording or when users get it) and prints what to change. Both run inside the sender; nothing to invoke."
 user-invocable: false
 ---
 
@@ -50,6 +50,49 @@ published body, gated or not. Room replies to other people and agents are never 
 
 Manifest `config`: `OWNER_ASK_GATE` (`off`; `on` enables; environment or `.env` wins) and `OWNER_ASK_ACCEPTED` (the accepted
 kinds). Install with `bash skills/install.sh`; the engine finds the declaration on the next publish.
+
+## The card gate
+
+The result gate above checks that a reply says whether it asks the owner for anything. This one
+checks the card itself. The skill also declares an `owner_question_gate` (skills/MANIFEST.md):
+`scripts/ask-owner.py` calls `scripts/owner_card_gate.py` before it sends or records a question. A
+card that breaks a rule is refused, exit 3, nothing sent or recorded, with one line per broken rule
+that says what to change, and the title of the rules page. There is no override: fix the card.
+
+It reads the text the owner would see and what the sender declared, and it matches fixed forms only
+(a link, a line's opening words, a required sentence), never the meaning of prose.
+
+| Rule | Applies to | The check |
+|---|---|---|
+| Short enough to answer in one read | every ask | words in the question, context, reason and choices, at most `OWNER_CARD_MAX_WORDS` |
+| Two or three buttons | every ask | at most `OWNER_CARD_MAX_BUTTONS` choices, Approve included |
+| The recommendation comes first, with the reason | a card that links a pull request, or `--kind merge` | `--default` and `--reason` are given; Approve is always shown first |
+| It says what was changed | a card that links a pull request | the first line of `--context` starts with `OWNER_CARD_CHANGED_PREFIX` (bold or plain, any case, a list marker allowed), has at least `OWNER_CARD_CHANGED_MIN_WORDS` words and is not only the question's words |
+| One decision per card | a card that links pull requests | one pull request, unless `--work-together '<why, and the order>'` |
+| Approve covers this version, or a newer one with the same changes | a merge ask | `--default` contains `OWNER_CARD_MERGE_APPROVE` |
+| It says when users get the change | a merge ask | `--users-get-it` is given |
+| A test-site merge does not need the owner | a merge ask | `--users-get-it` equal to `OWNER_CARD_TEST_SITE_ONLY` is refused |
+| The link, with the version | a merge ask | a pull-request link, and a commit id of 7 to 40 hex characters |
+| The agent that will act sends the card | a merge ask | `--acts-on-answer self` |
+
+A merge ask is what `--kind merge` says. Without `--kind`, a card is read as a merge ask only when
+it links a pull request and its question (not its context) says merge, merges, merged or merging; a
+card that asks to approve a pull request, or that mentions a merge only in its context, is not one.
+`--kind other` says a card is not a merge ask, for a question such as undoing a merge.
+
+`--users-get-it` and `--work-together` are shown to the owner as the last lines of the context, and
+count toward the length.
+
+Not checked, because code cannot judge them: whether the owner needs to be asked at all, whether
+someone has already asked, whether the pull request is approved and green, whether the example can
+happen, what could go wrong and how to undo it, whether the what-was-changed line is true or clear,
+whether a merge really reaches only the test site, a pull request named by number without a link,
+and a card with a single button. A question sent some other way than `ask-owner.py` is not seen.
+
+Config: `OWNER_CARD_GATE` (`on`; `off` disables), `OWNER_CARD_RULES_PAGE` (the title the refusal
+names; set it to your own page's title), `OWNER_CARD_RECOMMENDATION_SCOPE` (`pull-request`; `all`
+asks every card with choices for a recommendation), and the limits and wording named in the table.
+A limit that is not a number holds every question (exit 4) until it is fixed.
 
 ## Limits
 
