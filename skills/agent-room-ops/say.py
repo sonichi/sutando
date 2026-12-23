@@ -116,38 +116,38 @@ def say(message: str, room_id: str, agent_mxid: str | None = None, gate=None,
     A wrapper-shaped or nested payload is refused here (extra_content_problem):
     the gateway would drop it silently and the post would land as plain prose.
 
-    Returns {ok, room_id, event_id, reason}. Refuses before any network call when
-    the room is missing, the body is empty, or the client gate denies the room.
+    Returns {ok, room_id, event_id, reason, state}. Refuses before any network call, with state
+    `not_sent`, when the room is missing, the body is empty, or the client gate denies the room.
     """
     if not room_id:
-        return _result(False, room_id=room_id, reason="room_id required")
+        return _result(False, room_id=room_id, state=_receipt.NOT_SENT, reason="room_id required")
     # An empty body is a no-op post that still lands as a room event; refusing is
     # cheaper than asking a reader to interpret a blank line.
     if not message or not message.strip():
-        return _result(False, room_id=room_id, reason="message required")
+        return _result(False, room_id=room_id, state=_receipt.NOT_SENT, reason="message required")
 
     if extra_content is not None:
         problem = extra_content_problem(extra_content)
         if problem:
-            return _result(False, room_id=room_id, reason=problem)
+            return _result(False, room_id=room_id, state=_receipt.NOT_SENT, reason=problem)
 
     # Before the gate and the network: a bad event id is the caller's typo, and
     # posting it unrelated would cite the wrong message silently.
     try:
         rel = relation_fields(reply_to=reply_to, thread_root=thread_root)
     except RelationError as e:
-        return _result(False, room_id=room_id, reason=str(e))
+        return _result(False, room_id=room_id, state=_receipt.NOT_SENT, reason=str(e))
 
     if agent_mxid is None:
         agent_mxid = os.environ.get("AGENT_MXID")
 
     gate = load_gate() if gate is None else gate
     if not gate_allows(agent_mxid, room_id, gate):
-        return _result(False, room_id=room_id, reason=f"client gate denied for {agent_mxid}")
+        return _result(False, room_id=room_id, state=_receipt.NOT_SENT, reason=f"client gate denied for {agent_mxid}")
 
     base, headers = gateway(room_id)
     if not base:
-        return _result(False, room_id=room_id, reason="no gateway configured")
+        return _result(False, room_id=room_id, state=_receipt.NOT_SENT, reason="no gateway configured")
 
     try:
         # No `mentions` key: `say` must not ping. A body carrying an mxid the

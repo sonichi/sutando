@@ -2,6 +2,7 @@
 pending ticket record, revocation, uncertainty fence and explicit recovery.
 Stdlib only; vendored byte-identical into ag2-sparrow beside its shell script."""
 from pathlib import Path
+import contextlib
 import json
 import os
 import re
@@ -25,6 +26,14 @@ NONCE_RE = re.compile(r"^[0-9a-f]{32}$")
 SESSION_ID_RE = re.compile(r"^\$\d+$")
 TITLE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
+try:  # the package's layout, then src/ (or this file run as a script)
+    from .pane_key_policy import ACCOUNT_SCREEN_SHOWN, ACCOUNT_SCREEN_TITLES, action_needs_guard, send_needs_guard
+except ImportError:
+    from pane_key_policy import ACCOUNT_SCREEN_SHOWN, ACCOUNT_SCREEN_TITLES, action_needs_guard, send_needs_guard  # noqa: F401
+ACCOUNT_ANSWER = "--account-answer"
+SCREEN_ENV = "TMUX_PANE_KEYS_SCREEN_GUARD"
+REQUIRE_ENV = "TMUX_PANE_KEYS_SCREEN_REQUIRED"
+
 
 def argv(socket, target, *keys, tmux="tmux", expected_pid=None):
     """The guarded send; the script takes this interpreter explicitly, never a repo helper."""
@@ -40,11 +49,28 @@ def fence_argv(socket, target_pane, predicate_format, action_cmd, tmux="tmux"):
             "-t", target_pane, "--fence", predicate_format, action_cmd]
 
 
-def fence_keys_argv(socket, target_pane, predicate_format, *keys, tmux="tmux"):
+def fence_keys_argv(socket, target_pane, predicate_format, *keys, tmux="tmux", account_answer=False):
     """The guarded fenced send: the script sends `keys` to target_pane only while predicate_format
-    holds for it, in one server command; a false predicate sends nothing."""
+    holds for it, in one server command; a false predicate sends nothing. `account_answer`: this is
+    the verified answer to the account screen, whose own predicate requires that screen drawn."""
+    flag = [ACCOUNT_ANSWER] if account_answer else []
     return ["bash", str(SCRIPT), "--tmux", str(tmux), "--python", sys.executable, "-S", str(socket),
-            "-t", target_pane, "--fence-keys", predicate_format, "--", *keys]
+            "-t", target_pane, *flag, "--fence-keys", predicate_format, "--", *keys]
+
+
+def screen_guard(args):
+    """(condition the send must fail on, condition it must meet) for the sender: the account screen drawn,
+    for a send that could confirm or cancel (pane_key_policy) or a fenced action that may type; for the
+    account answer, that screen required. None for an account answer that is not exactly one fenced
+    Enter: refused."""
+    args = list(args)
+    head = args[:args.index("--")] if "--" in args else args
+    keys = args[args.index("--") + 1:] if "--" in args else []
+    if ACCOUNT_ANSWER in head:
+        return ("", ACCOUNT_SCREEN_SHOWN) if "--fence-keys" in head[:-1] and keys == ["Enter"] else None
+    if "--fence" in head[:-2]:
+        return (ACCOUNT_SCREEN_SHOWN if action_needs_guard(head[head.index("--fence") + 2]) else ""), ""
+    return (ACCOUNT_SCREEN_SHOWN if send_needs_guard(keys) else ""), ""
 
 
 def tmux_quote(value):
@@ -155,14 +181,17 @@ def finish_guard(socket, completed=False, sweep=False):
     return 0
 
 
-def _lock_fd(fd):
+def _file_lock_fd():
     try:
         from .file_lock import lock_fd    # the vendored package layout
     except ImportError:
         from file_lock import lock_fd     # the repo's src/ on sys.path
+    return lock_fd
 
+
+def _lock_fd(fd):
     try:
-        lock_fd(fd, blocking=False)
+        _file_lock_fd()(fd, blocking=False)
     except BlockingIOError:
         return BUSY
     return 0
@@ -222,7 +251,69 @@ def replace_unreadable_guard(socket):
         guard.unlink()
 
 
+# Names a hold file: while it exists, or its lock is another's, no key leaves this sender.
+HOLD_ENV = "SUTANDO_CORE_INPUT_HOLD"
+
+
+def hold_held(hold):
+    return bool(hold) and os.path.exists(hold)
+
+
+@contextlib.contextmanager
+def hold_lock(hold, wait=False):
+    """Yield True holding the exclusive lock on `<hold>.lock`, False when it cannot be had:
+    another holds it (wait=False) or it cannot be opened. Not re-entrant; never raises."""
+    path = f"{hold}.lock"
+    try:
+        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    except OSError as exc:
+        print(f"hold lock unavailable ({path}): {exc}", file=sys.stderr, flush=True)
+        yield False
+        return
+    try:
+        try:
+            _file_lock_fd()(fd, blocking=wait)
+        except OSError:
+            yield False
+            return
+        yield True
+    finally:
+        os.close(fd)
+
+
+@contextlib.contextmanager
+def hold_gate(hold=None):
+    """True when a key may be sent now. With a hold named (HOLD_ENV by default) the lock is
+    held for the block and the hold read inside it, so a launcher's `set` waits the send out."""
+    hold = hold if hold is not None else os.environ.get(HOLD_ENV)
+    if not hold:
+        yield True
+        return
+    with hold_lock(hold) as mine:
+        yield bool(mine) and not hold_held(hold)
+
+
+def _sends_keys(args):
+    """False for `--fence PREDICATE ACTION`: an action is its caller's, not a key into the pane."""
+    head = args[:args.index("--")] if "--" in args else args
+    return "--fence" not in head
+
+
 def run_guarded(socket, args):
+    """One guarded send; with a hold in force (hold_gate) nothing is sent and it is WITHHELD."""
+    with hold_gate() if _sends_keys(list(args)) else contextlib.nullcontext(True) as may:
+        if not may:
+            print(f"tmux-pane-keys: input held ({os.environ.get(HOLD_ENV)}); nothing sent", file=sys.stderr)
+            return WITHHELD
+        return _run_guarded(socket, args)
+
+
+def _run_guarded(socket, args):
+    guard = screen_guard(args)
+    if guard is None:
+        print("tmux-pane-keys: an account answer is one fenced Enter; nothing sent", file=sys.stderr)
+        return 2
     with prepare_guard(socket).open("ab") as mutex:
         rc = acquire_guard(socket, mutex.fileno())
         if rc:
@@ -238,7 +329,8 @@ def run_guarded(socket, args):
             begin_guard(socket, work / "ticket")
             with (work / "stdout").open("wb") as out, (work / "stderr").open("wb") as err:
                 result = subprocess.run(["bash", str(SCRIPT), "--guarded", str(work), *args],
-                                        stdout=out, stderr=err, close_fds=True)
+                                        stdout=out, stderr=err, close_fds=True,
+                                        env={**os.environ, SCREEN_ENV: guard[0], REQUIRE_ENV: guard[1]})
             rc = result.returncode
             claimed = (work / "ticket.claimed").exists()
             if rc == 0 and not claimed:

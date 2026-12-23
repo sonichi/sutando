@@ -63,6 +63,12 @@ GATEWAY_DERIVED_PATHS = ("MEDIA_DIR", "TASKS_DIR", "RESULTS_DIR", "ARCHIVE_RESUL
                          "TOKEN_FILE")
 
 
+def _store_only(script):
+    """declared_script patched for the store field alone; other fields (the question gate) scan as shipped."""
+    real = skill_roots.declared_script
+    return lambda field, roots: script if field == "pending_questions_store" else real(field, roots)
+
+
 def assert_gateway_isolated(rgb, scratch):
     """Raise AssertionError unless every path the gateway module derived AT IMPORT lies
     inside `scratch` and its token/URL are the fakes. Read from the module object, so
@@ -114,7 +120,6 @@ import pending_questions_reader as reader
 import skill_roots
 from proactive_routing import proactive_destination
 from result_markers import parse_markers
-
 HOST = "test-host"
 
 
@@ -140,7 +145,7 @@ class _Workspace(unittest.TestCase):
         self._osascript(0)
         os.environ["SUTANDO_HOST_LABEL"] = HOST
         self.addCleanup(os.environ.pop, "SUTANDO_HOST_LABEL", None)
-        patcher = mock.patch.object(skill_roots, "declared_script", return_value=ADAPTER)
+        patcher = mock.patch.object(skill_roots, "declared_script", side_effect=_store_only(ADAPTER))
         patcher.start()
         self.addCleanup(patcher.stop)
         # The macOS cases below are the owner's opt-in (notifications.macos); default is off.
@@ -693,7 +698,7 @@ class TestNoSkill(_Workspace):
 
     def setUp(self):
         super().setUp()
-        mock.patch.object(skill_roots, "declared_script", return_value=None).start()
+        mock.patch.object(skill_roots, "declared_script", side_effect=_store_only(None)).start()
 
     def test_the_question_is_queued_to_the_dm_and_one_generic_record_is_kept(self):
         r = self._run("which draft?", "--context", "A or B", "--task-file", self._task(
@@ -714,6 +719,29 @@ class TestNoSkill(_Workspace):
         self.assertFalse(self.calls.exists())
         self.assertEqual(self._records(), [], "no outbox entry: the outbox is the skill's")
         self.assertTrue(reader.gather(self.ws, skill_roots.declared(reader.DECLARATION, roots=self.ws / "no-skills"))["unavailable"])
+
+    def test_explicit_options_are_listed_in_the_text_ask(self):
+        """No adapter, so no card: the text ask still names every choice and what it does."""
+        r = self._run("Roll out v2?", "--context", "CI is green", "--default", "start rollout",
+                      "--reason", "the canary held", "--option", "Hold=wait for review",
+                      "--option", "Ship=start the full rollout")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        [f] = self._proactive()
+        body = f.read_text()
+        self.assertIn("Roll out v2?\n\nCI is green\n", body)
+        self.assertIn("Why Approve: the canary held\n", body)
+        self.assertIn("- Approve: start rollout\n- Hold: wait for review\n- Ship: start the full rollout\n", body)
+        self.assertIn("Reply here with the one you choose.", body)
+        [(_, rec, _)] = local_record.RecordDir(self.ws / "state" / "ask-owner").entries()
+        self.assertEqual(rec["body"], body)
+
+    def test_options_without_a_default_are_listed_as_given(self):
+        r = self._run("Which draft?", "--option", "A=the short one", "--option", "B=the long one")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        [f] = self._proactive()
+        body = f.read_text()
+        self.assertIn("- A: the short one\n- B: the long one\n", body)
+        self.assertNotIn("Approve", body)
 
     def test_a_failed_send_is_in_the_record_and_a_failed_record_is_named(self):
         (self.ws / "results").rmdir()

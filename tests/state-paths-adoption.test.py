@@ -142,18 +142,31 @@ ALLOWLIST = {
     # holder_lock's only "state/" token is a legacy pidfile under a caller-given
     # work root; the module is vendored where src/ (the resolver) is not importable.
     "src/holder_lock.py",
+    # room_action_cli's "state" is the room-ops reply's outcome field; it reads no file.
+    "src/room_action_cli.py",
     # cloud_auth never resolves the workspace — read_cloud_auth(ws) takes the
     # dir from its caller (report-feedback / marketplace resolve it).
     "src/cloud_auth.py",
     # core_lineage never resolves the workspace — lineage_dir(workspace, host)
     # takes the root from the heartbeat, which owns the resolution.
     "src/core_lineage.py",
+    # roster_membership's "state" is a roster row's field name, not a path; it reads no file.
+    "src/roster_membership.py",
+    # the seat's host declaration: "results" and "state" are its JSON keys, and every
+    # directory is the absolute path the launcher wrote there; it resolves no workspace.
+    "src/agent/codex/app-server/supervised_host.py",
+    # task_lookup never resolves the workspace: it takes it from its caller and the
+    # folders from connections.task_home ("tasks"/"results" are that dict's keys).
+    "src/task_lookup.py",
     # station_stamp never resolves the workspace — read_station_stamp(ws) takes the
     # dir from its caller (marketplace / connect-apps resolve it).
     "src/station_stamp.py",
     # owner_channel never resolves the workspace — bound_worker(workspace, …) and
     # its `--workspace` CLI both take the root from the caller (the loop step).
     "src/owner_channel.py",
+    # task-watch Mod never resolves the workspace itself: it takes the root from
+    # `sutando-config.sh workspace` (the canonical resolver) and composes its notice path off it.
+    "src/agent/claude/task-watch-mod/hooks/register.ts",
     # runtime-api views + registry never resolve the workspace — server.py
     # (the composition root) imports the canonical resolver and injects dirs.
     "src/runtime-api/instance_registry.py",
@@ -167,6 +180,11 @@ ALLOWLIST = {
     # issued_cards never resolves the workspace: its ledger path is composed FROM the
     # caller's workspace, task_archive.py's caller-supplies-the-path rationale.
     "src/issued_cards.py",
+    # card_tap_outcome, likewise: its records sit under the workspace its caller passes.
+    "src/card_tap_outcome.py",
+    # task_dispatch never resolves the workspace: worker_committed(workspace, …) reads the
+    # attribution record under the root its caller (the watcher) resolved.
+    "src/delivery/task_dispatch.py",
     # runtime-cli talks to the daemon over the socket only — it renders the
     # daemon's "state" fields and owns no workspace paths.
     "src/runtime-cli/sutando-runtime.py",
@@ -206,6 +224,9 @@ ALLOWLIST = {
     # The flagged tokens are the state/prompt field names of the core-supervisor.json
     # schema (the hash key + docstring), not a workspace-path composition.
     "src/core-supervisor-relay.py",
+    # core_monitor_reload.py reads the signal file named by --out and never resolves
+    # the workspace itself; the flagged token is that file's `state` field name.
+    "src/core_monitor_reload.py",
     # agent_endpoint.py never resolves the workspace itself — the workspace
     # arrives in the AgentRuntime descriptor (emitted by the canonical loader
     # via `sutando-config.sh runtime`) and is injected by tests. The flagged

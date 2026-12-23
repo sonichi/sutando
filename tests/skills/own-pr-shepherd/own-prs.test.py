@@ -230,9 +230,9 @@ class Record(unittest.TestCase):
     def test_the_mark_is_the_last_non_merge_commit_except_for_base_classes(self):
         p = merged_base()
         self.assertEqual(op.content_commit(p)["oid"], "c1")
-        for cls in ("needs_reviewer", "changes_addressed", "approved", "ci_red"):
+        for cls in ("needs_reviewer", "changes_addressed", "approved"):
             self.assertEqual(op.acted_sha(p, cls), "c1", cls)
-        for cls in ("conflicting", "behind"):
+        for cls in ("conflicting", "behind", "ci_red"):
             self.assertEqual(op.acted_sha(p, cls), HEAD, "the base moving again needs another merge")
         only_merges = pr(recent=[commit(HEAD, merge=True)])
         self.assertEqual(op.content_commit(only_merges)["oid"], HEAD, "falls back to the head")
@@ -282,6 +282,18 @@ class Record(unittest.TestCase):
             self.assertFalse(op.asked_since_content(asks, "o/r#2", "needs_reviewer", p))
             self.assertEqual(op.load_asks(Path(d) / "missing"), {})
             self.assertEqual(op.load_asks(None), {})
+
+    def test_a_ledger_row_in_another_case_still_covers_the_pr(self):
+        """GitHub resolves owner/repo case-insensitively; older rows keep whatever spelling they had."""
+        with tempfile.TemporaryDirectory() as d:
+            ledger = Path(d) / "review-asks.jsonl"
+            ledger.write_text(json.dumps({"repo": "O/R", "pr": 1, "reviewer": "r",
+                                          "ts": "2026-11-14T11:00:00Z"}) + "\n")
+            asks = op.load_asks(ledger)
+            p = pr(committed="2026-11-14T10:00:00Z")
+            self.assertTrue(op.asked_since_content(asks, "o/r#1", "needs_reviewer", p))
+            self.assertTrue(op.asked_since_content(asks, "O/R#1", "needs_reviewer", p))
+            self.assertFalse(op.asked_since_content(asks, "o/rr#1", "needs_reviewer", p), "control")
 
     def test_an_ask_before_a_base_merge_still_covers_it(self):
         asks = {"o/r#1": "2026-11-14T11:00:00Z"}
@@ -476,6 +488,17 @@ class ListCli(unittest.TestCase):
         op.record(self.state, "o/r#1", "behind", HEAD)
         _rc, out = self.run_list(self.search([merged_base(1, requests=1, mss="BEHIND")]))
         self.assertIn("acted=yes", out)
+
+    def test_ci_red_after_a_base_merge_is_due_again(self):
+        red = {"__typename": "CheckRun", "name": "lint", "conclusion": "FAILURE"}
+        # The failure was triaged on the owner's commit c1; a base merge then brings in a new one.
+        op.record(self.state, "o/r#1", "ci_red", "c1")
+        _rc, out = self.run_list(self.search([merged_base(1, requests=1, rollup="FAILURE", contexts=[red])]))
+        self.assertIn("class=ci_red next=triage-ci acted=no", out, "a base merge can bring a new failure")
+        self.assertIn("due=1", out.splitlines()[-1])
+        op.record(self.state, "o/r#1", "ci_red", HEAD)
+        _rc, out = self.run_list(self.search([merged_base(1, requests=1, rollup="FAILURE", contexts=[red])]))
+        self.assertIn("acted=yes", out, "triaged once per head")
 
     def test_the_shared_ledger_marks_an_ask_as_acted(self):
         ledger = Path(self.tmp.name) / "review-asks.jsonl"

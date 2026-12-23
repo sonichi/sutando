@@ -61,6 +61,7 @@ EXIT_CHILD_HELD = 1     # a child's own 75 is reported as this, so 75 means only
 TERM_GRACE_S = 15.0
 RUN_TIMEOUT_S = 30
 CONFIRM_TIMEOUT_S = 30.0
+STOP_SETTLE_MARGIN_S = 5.0  # past the job's own ExitTimeOut before a booted-out job still loaded is unconfirmed
 OP_WAIT_S = 30.0
 ACQUIRE_RETRY_S = 1.0
 REAP_BOUND_S = 10.0
@@ -888,14 +889,14 @@ def unit_load_state(shape: Shape) -> str:
 
 
 def launchd_service(shape: Shape) -> str:
-    """The single service target `gui/<uid>/<label>`: what `bootout --wait` and `print` take."""
+    """The single service target `gui/<uid>/<label>`: what `bootout` and `print` take."""
     return f"{_launchd_target()}/{shape.agent_label}"
 
 
-def agent_loaded(shape: Shape) -> str:
+def agent_loaded(shape: Shape, timeout: float = RUN_TIMEOUT_S) -> str:
     """active | absent | unknown, from `launchctl print`'s exit and its documented not-found error only;
     a registered launchd job is a running one (KeepAlive)."""
-    r = _sm._run(["launchctl", "print", launchd_service(shape)])
+    r = _sm._run(["launchctl", "print", launchd_service(shape)], timeout)
     if r is None:
         return "unknown"
     if r.returncode == 0:
@@ -933,7 +934,7 @@ def manager_detail(shape: Shape) -> str:
 def stop_command(shape: Shape) -> str:
     """What stops the job by hand, verbatim for a refusal."""
     if is_macos():
-        return f"launchctl bootout --wait {launchd_service(shape)}"
+        return f"launchctl bootout {launchd_service(shape)}"
     return f"systemctl --user stop {shape.service_name}"
 
 
@@ -974,19 +975,28 @@ def start_supervisor(shape: Shape, restart: bool = True, seen: "dict | None" = N
     return ""
 
 
+_settle_clock, _settle_sleep = time.monotonic, time.sleep
+
+
 def stop_supervisor(shape: Shape) -> str:
-    """Stop the job through the manager (launchd: a bounded `bootout --wait` on the service target;
-    systemd: stop + disable) and require its own word for it: '' once launchd reports it absent or
-    systemd reports it inactive and disabled, else why not."""
+    """Stop the job through the manager (launchd: a bounded `bootout` on the service target, then a
+    bounded wait for it to leave; systemd: stop + disable) and require its own word for it: '' once
+    launchd reports it absent or systemd reports it inactive and disabled, else why not."""
     if is_macos():
-        r = _sm._run(["launchctl", "bootout", "--wait", launchd_service(shape)], shape.manager_timeout_s)
+        # `bootout --wait` is refused as a target by older launchctl (macOS 15), so wait by probing.
+        r = _sm._run(["launchctl", "bootout", launchd_service(shape)], shape.manager_timeout_s)
         if r is None:
             return f"the stop command for {job_name(shape)} could not run"
-        state = manager_state(shape)
-        if state == "absent":
-            return ""
-        return (f"{job_name(shape)} is still active after the stop ({_why(r)})" if state == "active" else
-                f"{job_name(shape)}'s state after the stop is unknown ({_why(r)})")
+        # launchd gives the job ExitTimeOut to leave; each probe gets only what remains of that window.
+        wait = shape.stop_timeout_s + STOP_SETTLE_MARGIN_S
+        deadline, state = _settle_clock() + wait, "unknown"
+        while (left := deadline - _settle_clock()) > 0:
+            state = agent_loaded(shape, min(left, RUN_TIMEOUT_S))
+            if state == "absent":
+                return ""
+            _settle_sleep(max(0.0, min(POLL_S, deadline - _settle_clock())))
+        return (f"{job_name(shape)} is still loaded {wait:g} s after the stop (bootout: {_why(r)})" if state == "active"
+                else f"{job_name(shape)}'s state {wait:g} s after the stop is unknown (bootout: {_why(r)})")
     r = _sm._systemctl(("--user", "stop"), unit=shape.service_name, timeout=shape.manager_timeout_s)
     if r is None:
         return f"the stop command for {job_name(shape)} could not run"
@@ -1631,12 +1641,20 @@ def _managed_here(shape: Shape, root: str) -> str:
         cfg, problem = _repairable(shape, root, problem)
     managed = (cfg or ({} if problem else recovered_config(shape))).get("ROOT", "")
     rec = lock_holder(root)
-    ours = rec.get("live") is True and rec.get("adapter") == shape.name and rec.get("install_id") == install_id()
+    same = rec.get("install_id") == install_id() or _REPLACING.get(threading.get_ident(), False)
+    ours = rec.get("live") is True and rec.get("adapter") == shape.name and same
     if problem or managed != root or not ours:
         who = ("a holder with no live record" if rec.get("live") is not True else f"{rec.get('adapter')} pid "
                f"{rec.get('pid')}" + ("" if rec.get("install_id") == install_id() else " of another install"))
         return (f"{root} is held by {who} while {job_name(shape)} is active for "
                 f"{managed or 'no recorded work root'}; stop that session, then run install again")
+    if rec.get("install_id") != install_id():
+        # Taken over only when stopping the job is what frees the root: a holder the manager does not run (a
+        # session started by hand, one left by a recovery) would outlive the stop.
+        launcher, job, runs = _run_by_job(shape, root, rec)
+        if not runs:
+            return (f"{root} is held by {rec.get('adapter')} pid {launcher} of another install, which is not the "
+                    f"process {job_name(shape)} runs as ({job or 'none'}); nothing was stopped")
     return ""
 
 
@@ -1789,6 +1807,24 @@ _PENDING: dict = {}
 _MUTATED: dict = {}
 
 
+_REPLACING: dict = {}
+
+
+def replace_option(p):
+    """--replace-install on an install: for an app that updated and now runs another copy of this package."""
+    p.add_argument("--replace-install", action="store_true",
+                   help="take this agent's job over from another install of ag2-sparrow on this computer (an "
+                        "updated app's new environment): the session that install started is stopped through the "
+                        "manager and started again from this one. Without it such a session is refused")
+    return p
+
+
+def take_over(args) -> None:
+    """This install invocation's word on --replace-install, read where the root's holder is judged
+    (_managed_here): the holder must still be this adapter's live session on the job's own recorded root."""
+    _REPLACING[threading.get_ident()] = bool(getattr(args, "replace_install", False))
+
+
 def begin_operation() -> None:
     """A new install invocation on this thread: no session or bridge of it has been touched yet."""
     _MUTATED[threading.get_ident()] = False
@@ -1920,15 +1956,23 @@ def _then(shape: Shape, root: str, steps) -> int:
     return 0
 
 
-def _holder_problem(shape: Shape, root: str, rec, p: dict) -> str:
-    if rec is None:
-        return (f"the managed launcher did not acquire {root} within {CONFIRM_TIMEOUT_S:.0f} s ({holder_line(root)}); "
-                f"its refusal is in {launcher_log(shape)}")
+def _run_by_job(shape: Shape, root: str, rec: dict) -> "tuple[object, object, bool]":
+    """(the holder's launcher pid, the pid the manager runs the job as, whether that job is what holds the
+    root): the launcher itself, its parent, or the launcher whose run spawned the holder."""
     launcher = rec.get("owner_pid", rec.get("pid"))
     job = manager_pid(shape)
     spawner = _spawning_launcher(shape, root, rec) if job is not None and job not in (launcher, _parent_pid(launcher)) \
         else None
-    if job is None or job not in (launcher, _parent_pid(launcher), spawner, _parent_pid(spawner) if spawner else None):
+    return launcher, job, job is not None and job in (launcher, _parent_pid(launcher), spawner,
+                                                      _parent_pid(spawner) if spawner else None)
+
+
+def _holder_problem(shape: Shape, root: str, rec, p: dict) -> str:
+    if rec is None:
+        return (f"the managed launcher did not acquire {root} within {CONFIRM_TIMEOUT_S:.0f} s ({holder_line(root)}); "
+                f"its refusal is in {launcher_log(shape)}")
+    launcher, job, runs = _run_by_job(shape, root, rec)
+    if not runs:
         return (f"the launcher holding {root} (pid {launcher}) is not the process {job_name(shape)} runs as "
                 f"({job or 'none'}); it was not started by this operation")
     if p["root_id"] is not None and dir_identity(root) != p["root_id"]:
@@ -2534,11 +2578,12 @@ def _request_json(url: str, body, opener, bearer: str = "", timeout: float = RED
     """(status, body) of a POST of `body`, or a GET when it is None, with `bearer` as its Authorization;
     a request with a bearer never follows a redirect (its 3xx is the status returned)."""
     with gateway_instance.gateway_call(url):
-        headers = {"Accept": "application/json"}
+        # The edge refuses urllib's default User-Agent (403), bearer or not.
+        headers = {"Accept": "application/json", "User-Agent": "sutando-gateway-client/1.0"}
         if body is not None:
             headers["Content-Type"] = "application/json"
         if bearer:
-            headers.update({"Authorization": f"Bearer {bearer}", "User-Agent": "sutando-gateway-client/1.0"})
+            headers["Authorization"] = f"Bearer {bearer}"
         req = urllib.request.Request(url, data=None if body is None else json.dumps(body).encode("utf-8"),
                                      method="GET" if body is None else "POST", headers=headers)
         try:
@@ -2635,6 +2680,315 @@ def redeem_code(base: str, code: str, opener=None, sleep=None) -> "tuple[dict | 
         diagnostics.register_gateway_url(fields["relay_url"])
         return {k: v.strip() for k, v in fields.items()}, ""
     return None, "unreachable"  # pragma: no cover - the loop always returns
+
+
+# ── connect --device: the owner approves a new token in a browser; it goes straight to the seat ──
+
+ROTATE_START_PATH = "/connect/rotate-start"
+ROTATE_CODE_PREFIX = "rot."
+DEVICE_TTL_S, DEVICE_TTL_MAX_S = 900, 3600
+DEVICE_INTERVAL_MIN_S, DEVICE_INTERVAL_MAX_S = 3, 60
+DEVICE_SLOW_DOWN_S = 5
+# An approval that lands just before expiry is still collected for this long after it.
+DEVICE_GRACE_S = 60
+DEVICE_DENIED = ("access_denied", "denied", "declined", "not_owner")
+
+
+def _bounded(value, default: int, low: int, high: int) -> int:
+    if isinstance(value, bool):
+        return default
+    try:
+        return min(high, max(low, int(value)))
+    except (TypeError, ValueError):
+        return default
+
+
+def _reason(answer: dict) -> str:
+    """The server's refusal word, scrubbed of every registered secret and bounded: it is shown to the owner."""
+    word = next((answer[k] for k in ("code", "error", "state") if isinstance(answer.get(k), str)), "")
+    return diagnostics.scrub(" ".join(word.split()))[:120]
+
+
+def device_start(base: str, agent_id: str, opener=None, clock=None) -> "tuple[dict | None, str]":
+    """({device_code, verify_url, interval, expires_at}, '') for a new token of `agent_id`, or (None, why).
+    The device code is registered as a secret first; the link must be https on `base`'s host (or under it)
+    and must not carry the device code, which alone collects the bearer."""
+    clock = clock or time.time
+    try:
+        status, raw = _post_json(base.rstrip("/") + ROTATE_START_PATH, {"agent_id": agent_id}, opener)
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        return None, f"could not reach {base} ({diagnostics.describe(e)}); nothing was changed, try again"
+    answer = _answer(raw)
+    code = answer.get("device_code")
+    if isinstance(code, str) and code:
+        diagnostics.register_secret(code)
+    if status in (401, 404, 405):
+        return None, (f"{base} does not offer a browser-approved token (HTTP {status}); nothing was changed: "
+                      "connect with a code from s.space instead (--code)")
+    if status != 200:
+        reason = _reason(answer)
+        return None, f"s.space did not start the approval (HTTP {status}{', ' + reason if reason else ''})"
+    url = answer.get("verify_url")
+    if not (isinstance(code, str) and code.startswith(ROTATE_CODE_PREFIX) and len(code) > len(ROTATE_CODE_PREFIX)
+            and answer.get("intent") == "rotate" and answer.get("agent_id") == agent_id and isinstance(url, str)):
+        return None, f"s.space's answer is not a token rotation for {agent_id}; nothing was changed"
+    try:
+        url = urllib.parse.urljoin(base.rstrip("/") + "/", url)
+        parts = urllib.parse.urlsplit(url)
+        host = (parts.hostname or "").lower()
+    except ValueError:
+        parts, host = None, ""
+    if (parts is None or not (parts.scheme == "https" or parts.scheme == "http" and host in LOOPBACK_HOSTS)
+            or "@" in parts.netloc or any(c.isspace() or ord(c) < 0x20 or ord(c) == 0x7F for c in url)
+            or not _relay_host_ok(host, urllib.parse.urlsplit(base).hostname or "") or code in url):
+        return None, "the approval link s.space returned is not a safe link on its own host; nothing was changed"
+    ttl = _bounded(answer.get("expires_in"), DEVICE_TTL_S, 60, DEVICE_TTL_MAX_S)
+    return {"device_code": code, "verify_url": url, "expires_at": clock() + ttl,
+            "interval": _bounded(answer.get("interval"), DEVICE_INTERVAL_MIN_S, DEVICE_INTERVAL_MIN_S,
+                                 DEVICE_INTERVAL_MAX_S)}, ""
+
+
+def device_collect(base: str, pending: dict, opener=None, sleep=None, clock=None, deadline=None,
+                   classify: bool = False):
+    """Poll until the owner approves: ({relay_url, bearer, agent_id}, '') with the bearer and relay URL
+    registered as secrets, or (None, why); a why never holds the code. Polling stops at `deadline` (default:
+    the link's expiry and its grace). `classify` adds the outcome: ok, declined, gone, refused, expired (the
+    server still said pending at the deadline) or transient (it could not be asked at the deadline)."""
+    sleep, clock = sleep or time.sleep, clock or time.time
+    deadline = pending["expires_at"] + DEVICE_GRACE_S if deadline is None else deadline
+    url = base.rstrip("/") + REDEEM_PATH
+    interval = wait = pending["interval"]
+    until = time.strftime("%H:%M", time.localtime(pending["expires_at"]))
+
+    def done(got, why, outcome):
+        return (got, why, outcome) if classify else (got, why)
+    while True:
+        sleep(wait)
+        try:
+            status, raw = _post_json(url, {"device_code": pending["device_code"]}, opener)
+        except (urllib.error.URLError, OSError, ValueError):
+            status, raw = 0, b""
+        answer = _answer(raw)
+        reason = _reason(answer)
+        if reason == "slow_down":
+            interval = min(DEVICE_INTERVAL_MAX_S, interval + DEVICE_SLOW_DOWN_S)
+        wait = _retry_after(answer, interval) if status in (202, 429) else interval
+        if status == 200:
+            fields = {k: answer.get(k) for k in ("relay_url", "bearer", "agent_id")}
+            for value in (fields["bearer"], fields["relay_url"]):
+                if isinstance(value, str) and value:
+                    diagnostics.register_secret(value)
+            if not all(isinstance(v, str) and v.strip() for v in fields.values()):
+                return done(None, "s.space's answer had no relay_url, bearer or agent_id; run connect --device again",
+                            "refused")
+            diagnostics.register_gateway_url(fields["relay_url"])
+            return done({k: v.strip() for k, v in fields.items()}, "", "ok")
+        if reason in DEVICE_DENIED:
+            return done(None, "the approval was declined in the browser; nothing was written and the old token "
+                        "still works", "declined")
+        if status in (404, 410):
+            return done(None, (f"the approval link expired at {until} or was declined; nothing was written: run "
+                               "connect --device again for a new link"), "gone")
+        waiting = status == 202 or reason in ("authorization_pending", "slow_down")
+        if not waiting and 400 <= status < 500 and status != 429:
+            return done(None, f"s.space refused the approval (HTTP {status}{', ' + reason if reason else ''}); "
+                        "nothing was written", "refused")
+        if clock() > deadline:
+            if waiting:
+                return done(None, (f"the approval link expired at {until} without an approval; nothing was "
+                                   "written: run connect --device again for a new link"), "expired")
+            return done(None, f"could not reach {base} ({f'HTTP {status}' if status else 'no answer'})", "transient")
+
+
+def _say(text: str) -> None:
+    """stdout, flushed: a runner reading a pipe must see the link while connect still waits."""
+    print(text, flush=True)
+
+
+# The approval in progress, kept in the seat so a run that stops after the approval can collect it again.
+DEVICE_PENDING = ".device-pending"
+# Server holds: an approved rotation for this long after approval, a collected one redelivered for this long.
+DEVICE_HOLD_S, DEVICE_REDELIVER_S = 900, 300
+
+
+def pending_resumable(rec: dict, now: float) -> bool:
+    """Whether the server still answers this approval: a collected one inside its redelivery window, an
+    uncollected one until the approved row's hold after the link's own expiry."""
+    if rec.get("collected_at"):
+        return now < rec["collected_at"] + DEVICE_REDELIVER_S
+    return now < rec["expires_at"] + DEVICE_HOLD_S
+
+
+def _pending_record(raw: "bytes | None", base: str, agent_id: str) -> "dict | None":
+    try:
+        rec = json.loads((raw or b"").decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(rec, dict) or rec.get("base") != base or rec.get("agent_id") != agent_id:
+        return None
+    code = rec.get("device_code")
+    if not (isinstance(code, str) and code.startswith(ROTATE_CODE_PREFIX) and isinstance(rec.get("verify_url"), str)
+            and all(isinstance(rec.get(k), (int, float)) and not isinstance(rec.get(k), bool)
+                    for k in ("expires_at", "interval"))):
+        return None
+    diagnostics.register_secret(code)
+    return rec
+
+
+def _seat_chan_fd(seat, create: bool) -> "tuple[list[int], str]":
+    """The seat's directories opened (created 0700 when `create`), else ([], why); no link followed."""
+    if create:
+        os.makedirs(os.path.dirname(os.fspath(seat)), 0o700, exist_ok=True)
+        return _open_seat_dirs(seat), ""
+    fds = []
+    parent = os.open(os.path.dirname(_seat_dirs(seat)[0]), _DIR_OPEN)
+    try:
+        for path in _seat_dirs(seat):
+            fds.append(os.open(os.path.basename(path), _DIR_OPEN, dir_fd=fds[-1] if fds else parent))
+    except OSError:
+        for fd in fds:
+            os.close(fd)
+        raise
+    finally:
+        os.close(parent)
+    return fds, ""
+
+
+def read_pending(seat, base: str, agent_id: str) -> "tuple[dict | None, bool]":
+    """(the approval kept in `seat` for this base and agent, whether a file was there at all)."""
+    try:
+        fds, _ = _seat_chan_fd(seat, create=False)
+    except OSError:
+        return None, False
+    try:
+        with seat_lock(fds[0]):
+            raw = _read_at(fds[-1], DEVICE_PENDING)
+    except OSError:
+        return None, True
+    finally:
+        for fd in fds:
+            os.close(fd)
+    return (_pending_record(raw, base, agent_id), raw is not None)
+
+
+def write_pending(seat, rec: "dict | None") -> str:
+    """`rec` as the seat's pending approval (0600, temp + fsync + rename), None removes it; '' or why."""
+    try:
+        fds, _ = _seat_chan_fd(seat, create=rec is not None)
+    except FileNotFoundError:
+        return ""
+    except OSError as e:
+        return f"the seat {seat} could not be opened ({e.strerror or e})"
+    try:
+        with seat_lock(fds[0]):
+            _put_at(fds[-1], DEVICE_PENDING, None if rec is None else json.dumps(rec).encode("utf-8"))
+            os.fsync(fds[-1])
+        return ""
+    except OSError as e:
+        return f"the seat {seat} could not be written ({e.strerror or e})"
+    finally:
+        for fd in fds:
+            os.close(fd)
+
+
+def seat_writable_problem(seat) -> str:
+    """'' when the seat's channel dir exists writable or its nearest existing ancestor lets it be made."""
+    path = _seat_dirs(seat)[-1]
+    while not os.path.lexists(path):
+        parent = os.path.dirname(path)
+        if parent == path:
+            break
+        path = parent
+    if not os.path.isdir(path) or os.path.islink(path) or not os.access(path, os.W_OK | os.X_OK):
+        return f"{path} is not a directory this user can write, so the agent's seat could not be written"
+    for name in (".env", _sources.SEAT_TOKEN_NAME):
+        f = os.path.join(_seat_dirs(seat)[-1], name)
+        if os.path.lexists(f) and (os.path.islink(f) or not os.path.isfile(f)):
+            return f"{f} is not a regular file, so the agent's seat could not be written"
+    return ""
+
+
+# How long a resume past the link's own expiry keeps asking before it reports the server unreachable.
+DEVICE_RESUME_TRY_S = 60
+
+
+def recovery_deadline(rec: dict) -> float:
+    """When the server stops answering this approval (pending_resumable's bound)."""
+    if rec.get("collected_at"):
+        return rec["collected_at"] + DEVICE_REDELIVER_S
+    return rec["expires_at"] + DEVICE_HOLD_S
+
+
+def _minutes_left(deadline: float, now: float) -> str:
+    n = max(1, int((deadline - now) // 60))
+    return f"{n} minute{'' if n == 1 else 's'}"
+
+
+def device_connect(base: str, agent_id: str, say=None, opener=None, sleep=None, clock=None,
+                   seat=None) -> "tuple[dict | None, str]":
+    """device_start, the approval link shown through `say` (stdout, flushed), then device_collect. Only the
+    link and one instruction are ever shown; the device code and the bearer stay in this process and, with
+    `seat`, in its 0600 pending file, written before the first poll and resumed by a later run while the
+    server still answers it. The file is cleared only on a confirmed end (declined, gone, refused, expired
+    unapproved) or past its recovery deadline; the caller clears it once the seat is written."""
+    say, clock = say or _say, clock or time.time
+    rec, found = read_pending(seat, base, agent_id) if seat is not None else (None, False)
+    if rec is not None and pending_resumable(rec, clock()):
+        pending = {k: rec[k] for k in ("device_code", "verify_url", "expires_at", "interval")}
+        if rec.get("collected_at"):
+            say(f"collecting the token already approved for {agent_id}")
+        else:
+            until = time.strftime("%H:%M", time.localtime(rec["expires_at"]))
+            say(f"resuming the approval for {agent_id} started earlier (the link works until {until}):\n"
+                f"  {rec['verify_url']}\nwaiting for the approval")
+        now = clock()
+        deadline = (rec["expires_at"] + DEVICE_GRACE_S if not rec.get("collected_at")
+                    and now <= rec["expires_at"] + DEVICE_GRACE_S
+                    else min(recovery_deadline(rec), now + DEVICE_RESUME_TRY_S))
+        got, why, outcome = device_collect(base, pending, opener=opener, sleep=sleep, clock=clock, deadline=deadline,
+                                           classify=True)
+        if outcome != "gone":
+            return _settled(seat, rec, got, why, outcome, clock)
+        write_pending(seat, None)
+        say("an earlier approval for this agent can no longer be collected; if it was approved, the old token "
+            "was retired with it. Starting a new approval")
+    elif found:
+        write_pending(seat, None)
+        say("an earlier approval for this agent can no longer be collected; if it was approved, the old "
+            "token was retired with it. Starting a new approval")
+    pending, problem = device_start(base, agent_id, opener=opener, clock=clock)
+    if problem:
+        return None, problem
+    rec = dict(pending, base=base, agent_id=agent_id)
+    problem = write_pending(seat, rec) if seat is not None else ""
+    if problem:
+        return None, f"{problem}; no approval link was shown, so the old token still works"
+    until = time.strftime("%H:%M", time.localtime(pending["expires_at"]))
+    say(f"approve a new token for {agent_id} in your browser (works until {until}):\n"
+        f"  {pending['verify_url']}\n"
+        "waiting for the approval; the old token stops working once you approve")
+    got, why, outcome = device_collect(base, pending, opener=opener, sleep=sleep, clock=clock, classify=True)
+    return _settled(seat, rec, got, why, outcome, clock)
+
+
+def _settled(seat, rec: dict, got, why: str, outcome: str, clock) -> "tuple[dict | None, str]":
+    """The pending file after one collection: marked collected, kept on a transient failure inside the
+    recovery deadline, else cleared."""
+    if seat is None:
+        return got, why
+    if got is not None:
+        write_pending(seat, dict(rec, collected_at=clock()))
+        return got, ""
+    now = clock()
+    if outcome == "transient":
+        if now < recovery_deadline(rec):
+            return None, (f"{why}; run connect --device again within {_minutes_left(recovery_deadline(rec), now)} "
+                          "to collect the approved token (the approval is kept in the agent's seat)")
+        write_pending(seat, None)
+        return None, (f"{why}, and the window to collect an approved token has closed; if it was approved, the old "
+                      "token was retired with it: run connect --device again for a new approval")
+    write_pending(seat, None)
+    return None, why
 
 
 def instance_of(env_text: str) -> str:

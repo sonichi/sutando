@@ -28,7 +28,10 @@
   .note { padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--card); margin-bottom: 10px; font-size: 14px; }
   .note.bad { border-color: var(--bad); color: var(--bad); }
   .note.warn { border-color: var(--warn); color: var(--warn); }
-  .add { display: grid; gap: 8px; margin-bottom: 14px; }
+  /* A grid track is as wide as its widest content by default: a select with a long option, or
+     a long unbroken value, would push the page wider than a phone. */
+  .add { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; margin-bottom: 14px; }
+  .add > * { min-width: 0; max-width: 100%; }
   input, select, textarea, button {
     font: inherit; color: inherit; min-height: 44px; border-radius: 10px;
     border: 1px solid var(--line); background: var(--card); padding: 0 12px;
@@ -39,16 +42,18 @@
   button[disabled] { opacity: .55; cursor: not-allowed; }
   .items { display: grid; gap: 10px; list-style: none; margin: 0; padding: 0; }
   .item { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 12px; min-width: 0; }
-  .top { display: flex; gap: 8px; align-items: baseline; justify-content: space-between; min-width: 0; }
+  .top { flex-wrap: wrap; display: flex; gap: 8px; align-items: baseline; justify-content: space-between; min-width: 0; }
   .name { font-weight: 600; overflow-wrap: anywhere; min-width: 0; }
-  .chip { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; padding: 3px 9px; border-radius: 999px;
-    border: 1px solid var(--line); background: var(--card); color: var(--ink); white-space: nowrap; }
+  .chip { max-width: 100%; min-width: 0; overflow-wrap: anywhere; display: inline-flex; align-items: center; gap: 6px; font-size: 12px; padding: 3px 9px; border-radius: 999px;
+    border: 1px solid var(--line); background: var(--card); color: var(--ink); white-space: normal; }
   .chip::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--dot, var(--todo)); }
   .chip.todo { --dot: var(--todo); } .chip.doing { --dot: var(--doing); } .chip.done { --dot: var(--done); }
   /* Outcome is agent-written text: a long URL, hash or token must wrap, not widen the page. */
   .meta { color: var(--dim); font-size: 13px; margin-top: 6px; overflow-wrap: anywhere; min-width: 0; }
   .meta.over { color: var(--bad); }
   .row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+  /* A status button carries an option's name: it wraps inside the card, whatever its length. */
+  .row > * { min-width: 0; max-width: 100%; overflow-wrap: anywhere; white-space: normal; }
   .mine { font-size: 12px; color: var(--dim); overflow-wrap: anywhere; }
   .counts { display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 12px; color: var(--dim); font-size: 13px; }
   .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
@@ -100,10 +105,18 @@
 
   const save = async (call) => {
     const until = Date.now() + 120000;
+    let opt, left = 3, maybe = false;                // opt: the retry token, once the host sends one
     for (;;) {
-      const r = await call();
-      if (r.ok || !/waiting for the viewer|rate limit|too many/i.test(r.reason || '') || Date.now() > until) return r;
-      hint('Allow this page to edit data in this room, and it will save.');
+      const r = await (opt ? call(opt) : call());
+      if (r.ok) return r;
+      if (r.unknown) {
+        // It may have been saved: the same call again with the token is applied once.
+        maybe = true;
+        if (!r.retry || !left--) return r;             // no token, or 3 retries used: the caller watches for the row
+        opt = { retry: r.retry };
+      } else if (!/waiting for the viewer|rate limit|too many/i.test(r.reason || '') || Date.now() > until) {
+        return maybe ? Object.assign({}, r, { unknown: true }) : r;
+      } else hint('Allow this page to edit data in this room, and it will save.');
       await new Promise((ok) => setTimeout(ok, 1500));
     }
   };
@@ -123,6 +136,10 @@
   // Pending writes are tracked here, NOT on the elements: a watch update redraws them, and a
   // redraw must not re-enable a control whose write is still in flight.
   let busy = false, snapshot = null;
+  // A create that answered "unknown" and whose row never showed up: creating stays off, since
+  // a second one could add the row twice. watch: render hands it each snapshot onChange brings.
+  let unsure = false, watch = null;
+  const UNSURE = "We couldn't confirm the item was saved. Reload to check.";
 
   // Resolved into locals and returned, so an older overlapping render cannot overwrite a newer
   // one. personId rejects until the viewer allows the page: show "?" rather than "not yours".
@@ -156,7 +173,8 @@
     sel.value = statusOpts.some((o) => o.name === want)
       ? want
       : (statusOpts[0] ? statusOpts[0].name : '');
-    $('add').disabled = !titleProp || busy;
+    $('add').disabled = !titleProp || busy || unsure;
+    if (unsure) show('bad', UNSURE);
     if (!titleProp) show('bad', 'This database has no title column, so items cannot be named.');
     if (!consentKnown) show('warn', 'Allow the page to see who is who, and "yours" will fill in.');
 
@@ -224,7 +242,7 @@
           // try/finally: a rejected write must still clear busy, or every control stays dead.
           let r = { ok: false, reason: '' };
           try {
-            r = await save(() => db.write(id, row.id, 'Status', o.name));
+            r = await save((...opt) => db.write(id, row.id, 'Status', o.name, ...opt));
           } catch (e) {
             r = { ok: false, reason: e.message || 'The change was refused.' };
           } finally {
@@ -244,6 +262,7 @@
   const render = async (snap) => {
     const gen = ++generation;                          // a newer render supersedes this one
     snapshot = snap;
+    if (watch) watch(snap);
     if (!snap) { clearNotes(); $('list').textContent = ''; $('sub').textContent = ''; show('bad', 'The Tracker database was removed from this room.'); $('add').disabled = true; return; }
     const who = await whose(snap);
     if (gen !== generation) return;                    // superseded while resolving ownership
@@ -255,8 +274,39 @@
   db.onChange(id, render);                 // subscribe, then read: no edit is missed between them
   try { await render(await db.read(id)); } catch (e) { $('sub').textContent = ''; show('bad', e.message); }
 
+  // After an "unknown" answer the row may have been saved. db.read answers from this viewer's
+  // copy, which a saved row can reach late: wait for onChange to bring it. null after 20 s.
+  // The watch stays on after that: a row that comes later is on screen, so it is confirmed.
+  function arrived(before, same, late) {
+    return new Promise((done) => {
+      let waiting = true;
+      const end = (row) => {
+        clearTimeout(timer);
+        watch = null;
+        if (waiting) return done(row);
+        if (!row) return;
+        unsure = false;
+        if (late) late(row);
+        if (snapshot) render(snapshot);
+      };
+      const timer = setTimeout(() => { waiting = false; unsure = true; done(null); }, 20000);
+      const look = async (snap) => {
+        if (!snap) return end(null);
+        for (const row of snap.rows) {
+          if (before.has(row.id) || !same(row)) continue;
+          try {
+            const who = await art.personId(row.cells['Created by']);
+            if (who && art.me && who === art.me.id) return end(row);
+          } catch (e) { return; }
+        }
+      };
+      watch = look;
+      db.read(id).then(look, () => {});
+    });
+  }
+
   $('add').onclick = async () => {
-    if (busy) return;                                  // one item in flight at a time
+    if (busy || unsure) return;                        // one item in flight at a time
     const text = $('title').value.trim();
     if (!text || !titleProp) return;
     const due = $('due').value;
@@ -264,23 +314,31 @@
     values[titleProp] = text;
     values.Status = $('status').value || (statusOpts[0] && statusOpts[0].name) || 'Requested';
     if (due) values.Due = due;
+    const before = new Set(snapshot ? snapshot.rows.map((row) => row.id) : []);
     busy = true;
     $('add').disabled = true;
     let r = { ok: false, reason: '' };
     try {
-      r = await save(() => db.createRow(id, values));
+      r = await save((...opt) => db.createRow(id, values, ...opt));
+      // Maybe saved: nothing is offered while the page waits for the row to show up.
+      if (!r.ok && r.unknown) {
+        const came = await arrived(before, (x) => x.cells[titleProp] === text,
+          () => { if ($('title').value.trim() === text) $('title').value = ''; });
+        if (came) r = { ok: true, rowId: came.id };
+      }
+      // Cleared before Add comes back, and only the fields the reader has not typed into
+      // since: a retry can last two minutes.
+      if (r.ok && $('title').value.trim() === text) $('title').value = '';
+      if (r.ok && $('due').value === due) $('due').value = '';
     } catch (e) {
       r = { ok: false, reason: e.message || 'The item was not saved.' };
     } finally {
       busy = false;
-      // Re-draw so the live controls carry the finished state, then clear only the fields the
-      // reader has not typed into since: a retry can last two minutes. No snapshot means the
-      // database is gone, so Add stays disabled.
+      // Re-draw so the live controls carry the finished state. No snapshot means the database
+      // is gone, so Add stays disabled.
       if (snapshot) await render(snapshot);
     }
-    if (!r.ok) { show('bad', r.reason || 'The item was not saved.'); return; }
-    if ($('title').value.trim() === text) $('title').value = '';
-    if ($('due').value === due) $('due').value = '';
+    if (!r.ok && !unsure) show('bad', r.reason || 'The item was not saved.');
   };
   $('title').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('add').click(); });
 })();

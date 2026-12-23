@@ -7,10 +7,10 @@ in a fixture that has every discovered path, the real selector, sharder, cost ta
 list, and a stub lane runner that records the file list and worker count it is handed.
 Whatever the workflow does to pick a leg's files — selector, sharder, or anything that
 replaces them — is what gets measured. It must hold that every discovered suite runs in
-exactly one leg except the quarantined ones (tests/python-quarantine.txt), which run in none, the listed load-sensitive suites in the second-to-last leg (heaviest first, two
-workers) except those tagged `serial`, which run alone in the last, and the shared legs none of them; and a list with a stale or duplicate entry must stop every
-leg with the selector's exit 3, so a leg that reads the list without the selector fails. A quarantine entry
-that is stale or carries no issue url stops every leg the same way.
+exactly one leg, the listed load-sensitive suites in the load legs (heaviest first, two workers)
+except those tagged `serial`, which run alone in the last, and the shared legs none of them; and a
+list with a stale or duplicate entry must stop every leg with the selector's exit 3, so a leg that
+reads the list without the selector fails.
 
 Run: python3 tests/python-ci-legs-partition.test.py
 """
@@ -27,9 +27,8 @@ REPO = Path(__file__).resolve().parent.parent
 CI = REPO / ".github" / "workflows" / "ci.yml"
 LIST = "tests/python-load-sensitive-suites.txt"
 COSTS = "tests/python-suite-costs.txt"
-QUARANTINE = "tests/python-quarantine.txt"
 COPIED = ["scripts/discover-python-tests.sh", "scripts/select-load-sensitive-suites.sh",
-          "scripts/select-quarantined-suites.sh", "scripts/shard-by-cost.sh", LIST, COSTS, QUARANTINE]
+          "scripts/shard-by-cost.sh", LIST, COSTS]
 
 LANE_STUB = """#!/usr/bin/env bash
 # Records what the step hands the lane runner, and a passing record per file.
@@ -77,17 +76,21 @@ def matrix_legs() -> int:
     return len(m.group(1).split(","))
 
 
-# The leg layout ci.yml encodes: cost-sharded legs, then the load-sensitive pair as the last two.
+# The leg layout ci.yml encodes: cost-sharded legs, then the load-sensitive legs, then the serial leg last.
 SERIAL_LEG = matrix_legs()
-LOAD_LEG = SERIAL_LEG - 1
-SHARED_LEGS = range(1, LOAD_LEG)
+_job = CI.read_text().split("\n  python-standalone-tests:\n", 1)[1]
+N_SHARED = int(re.search(r"^ {10}SHARED_LEGS=(\d+)$", _job, re.M).group(1))
+N_LOAD = int(re.search(r"^ {10}LOAD_LEGS=(\d+)$", _job, re.M).group(1))
+assert N_SHARED + N_LOAD + 1 == SERIAL_LEG, "ci.yml's SHARED_LEGS + LOAD_LEGS + 1 must equal the matrix size"
+LOAD_LEG = N_SHARED + 1
+LOAD_RANGE = range(LOAD_LEG, SERIAL_LEG)
+SHARED_LEGS = range(1, N_SHARED + 1)
 ALL_LEGS = range(1, SERIAL_LEG + 1)
 
 
-def run_legs(fx: Path, list_text: str, nproc: int = 8, shards=ALL_LEGS, quarantine_text=None):
+def run_legs(fx: Path, list_text: str, nproc: int = 8, shards=ALL_LEGS):
     body = step_body()
     (fx / LIST).write_text(list_text)
-    (fx / QUARANTINE).write_text((REPO / QUARANTINE).read_text() if quarantine_text is None else quarantine_text)
     getconf = fx.parent / "bin" / "getconf"
     getconf.write_text(f"#!/usr/bin/env bash\necho {nproc}\n")
     getconf.chmod(0o755)
@@ -110,9 +113,7 @@ def main() -> int:
     listed = [r[0] for r in rows]
     serial = [r[0] for r in rows if r[1:] == ["serial"]]
     paired = [f for f in listed if f not in serial]
-    quarantined = [ln.split()[0] for ln in (REPO / QUARANTINE).read_text().splitlines()
-                   if ln.strip() and not ln.startswith("#")]
-    gated = [f for f in disc if f not in quarantined]
+    gated = disc
     cost = {}
     for ln in (REPO / COSTS).read_text().splitlines():
         if ln and not ln.startswith("#"):
@@ -139,30 +140,32 @@ def main() -> int:
     missing = sorted(set(gated) - set(every))
     if missing:
         fails.append(f"{len(missing)} discovered suite(s) run in no leg, e.g. {missing[:3]}")
-    leaked = sorted(set(quarantined) & set(every))
-    if leaked:
-        fails.append(f"quarantined suite(s) still run in a gating leg: {leaked[:3]}")
     shared = sorted(set(listed) & {f for s in SHARED_LEGS for f in legs[s][1]})
     if shared:
         fails.append(f"load-sensitive suite(s) in legs 1-{SHARED_LEGS[-1]}: {shared[:3]}")
-    leg6, leg7 = legs[LOAD_LEG][1], legs[SERIAL_LEG][1]
+    leg6 = [f for s in LOAD_RANGE for f in legs[s][1]]
+    leg7 = legs[SERIAL_LEG][1]
     if not serial:
         fails.append(f"the list tags no suite `serial`, so leg {SERIAL_LEG} has nothing to run")
     if sorted(leg6) != sorted(paired):
-        fails.append(f"leg {LOAD_LEG} runs {len(leg6)} suites, not exactly the {len(paired)} listed without `serial`")
+        fails.append(f"legs {LOAD_LEG}-{SERIAL_LEG - 1} run {len(leg6)} suites, not exactly the {len(paired)} listed without `serial`")
+    for s_ in LOAD_RANGE:
+        if not legs[s_][1]:
+            fails.append(f"load leg {s_} runs no suite")
+        elif [cost.get(f, 1) for f in legs[s_][1]] != sorted((cost.get(f, 1) for f in legs[s_][1]), reverse=True):
+            fails.append(f"leg {s_} is not ordered heaviest first")
     if sorted(leg7) != sorted(serial):
         fails.append(f"leg {SERIAL_LEG} runs {leg7}, not exactly the `serial` suites {serial}")
-    if [cost.get(f, 1) for f in leg6] != sorted((cost.get(f, 1) for f in leg6), reverse=True):
-        fails.append(f"leg {LOAD_LEG} is not ordered heaviest first")
-    # The step's rule: shared legs take the host's core count, the load leg two, the serial leg one. Checked
+    # The step's rule: shared legs take the host's core count, load legs two, the serial leg one. Checked
     # on a 2-core and an 8-core host so a valid 2-core value is never read as hardcoding.
     for nproc in (2, 8):
         got = legs if nproc == 8 else run_legs(fx, real, nproc)
         shared = {s: got[s][2] for s in SHARED_LEGS}
         if set(shared.values()) != {str(nproc)}:
             fails.append(f"on a {nproc}-core host legs 1-{SHARED_LEGS[-1]} run with {sorted(set(shared.values()))} workers, not {nproc}")
-        if got[LOAD_LEG][2] != "2":
-            fails.append(f"on a {nproc}-core host leg {LOAD_LEG} runs with {got[LOAD_LEG][2]} workers, not 2")
+        for s_ in LOAD_RANGE:
+            if got[s_][2] != "2":
+                fails.append(f"on a {nproc}-core host leg {s_} runs with {got[s_][2]} workers, not 2")
         if got[SERIAL_LEG][2] != "1":
             fails.append(f"on a {nproc}-core host leg {SERIAL_LEG} runs with {got[SERIAL_LEG][2]} workers, not 1")
 
@@ -179,17 +182,6 @@ def main() -> int:
                 fails.append(f"{what}: leg {shard} exited {rc}, not the selector's 3"
                              f"{' and ran ' + str(len(files)) + ' suites' if files else ''}")
 
-    # The quarantine list is read the same way: a stale entry or one with no issue url stops every leg.
-    qreal = (REPO / QUARANTINE).read_text()
-    qdrifted = {
-        "stale quarantine entry": qreal + "tests/no-such-suite.test.py https://github.com/sonichi/sutando/issues/1\n",
-        "quarantine entry without an issue url": qreal + disc[0] + "\n",
-    }
-    for what, text in qdrifted.items():
-        for shard, (rc, files, _w, err, _r) in run_legs(fx, real, quarantine_text=text).items():
-            if rc != 3:
-                fails.append(f"{what}: leg {shard} exited {rc}, not the selector's 3")
-
     # No `serial` tag left: the serial leg must stop with a reason, not run nothing.
     untagged = real.replace(f"{serial[0]} serial", serial[0]) if serial else real
     rc, files, _w, err, _r = run_legs(fx, untagged, 8, (SERIAL_LEG,))[SERIAL_LEG]
@@ -201,11 +193,10 @@ def main() -> int:
         print("  FAIL", f)
     if fails:
         return 1
-    print(f"PASS: ci.yml's {len(legs)} legs run all {len(gated)} gated suites exactly once and none of the "
-          f"{len(quarantined)} quarantined "
-          f"({'/'.join(str(len(legs[s][1])) for s in legs)}); {len(paired)} listed in leg {LOAD_LEG} (heaviest first, two "
+    print(f"PASS: ci.yml's {len(legs)} legs run all {len(gated)} discovered suites exactly once "
+          f"({'/'.join(str(len(legs[s][1])) for s in legs)}); {len(paired)} listed across legs {LOAD_LEG}-{SERIAL_LEG - 1} (heaviest first, two "
           f"workers), {len(serial)} `serial` alone in leg {SERIAL_LEG}, on 2- and 8-core hosts; a stale, duplicate or "
-          f"badly tagged list entry, or a stale or issue-less quarantine entry, stops every leg with exit 3; an untagged list stops leg {SERIAL_LEG} with its reason")
+          f"badly tagged list entry stops every leg with exit 3; an untagged list stops leg {SERIAL_LEG} with its reason")
     return 0
 
 

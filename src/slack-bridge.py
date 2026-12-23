@@ -99,7 +99,8 @@ from delivery.readiness import read_ready_result  # noqa: E402
 from dedup_recovery import fresh_reask_id, plan_dedup_recovery, report_disposition  # noqa: E402
 from message_chunking import chunk_message  # noqa: E402  (Result Router S3 — shared fence-aware chunker)
 from policy.egress.unfurl import should_unfurl  # noqa: E402
-from policy.egress.result import guard_result_for_tier, resolve_route_tier  # noqa: E402
+from policy.egress.result import (attachment_notice_name, guard_proactive_for_destination,  # noqa: E402
+                                  guard_result_for_tier, redirect_destination, resolve_route_tier)
 import local_task_protocol  # noqa: E402
 from task_body_guard import confine_user_content  # noqa: E402
 from util_paths import channel_access_path, claude_home_path, write_private_text  # noqa: E402
@@ -114,6 +115,7 @@ if _PKG_ROOT not in sys.path:
 from ingress_identity import provider_task_id, already_admitted  # noqa: E402
 from single_instance import acquire as _single_instance_acquire  # noqa: E402
 from channel_auth_exit import exit_auth_rejected  # noqa: E402
+from channel_unhealthy_exit import UnhealthyStreak, exit_after_s, exit_unhealthy, take_supervised  # noqa: E402
 from vault_intercept import intercept_vault_commands, redact_vault_commands  # noqa: E402
 from chat_secret_filter import filter_chat_secrets, secret_handling_instruction  # noqa: E402
 from slack_owner import resolve_proactive_owner_id  # noqa: E402
@@ -601,6 +603,22 @@ def _guard_reply(task_id: str, target, reply_text: str) -> str:
     return safe
 
 
+def _slack_destination_tier(channel: str) -> str:
+    """The audience tier of a proactive redirect target: a DM is its peer's tierMap tier,
+    anything else (or an unreadable DM) is "other", the bridge's fail-closed default."""
+    if not channel.startswith("D"):
+        return "other"
+    try:
+        info = app.client.conversations_info(channel=channel)["channel"]
+        peer = info.get("user") if info.get("is_im") else None
+    except Exception as e:
+        print(f"  [team-guard] could not read DM {channel} ({e}); guarding as other", flush=True)
+        return "other"
+    if not peer:
+        return "other"
+    return resolve_access_tier(peer, load_tier_map(), _ensure_tier_map_seeded())
+
+
 def _pop_pending_reply(task_id: str):
     with pending_replies_lock:
         target = pending_replies.pop(task_id, None)
@@ -729,6 +747,7 @@ def _socket_connected() -> bool:
 _CHURN_WINDOW_S = 300
 _CHURN_MAX_SESSIONS = 3
 _session_changes: deque = deque()  # timestamps of observed session-id changes
+_session_lock = threading.Lock()  # sampled by the health thread, read by result_watcher too
 _last_session_id = None
 _churn_logged = False
 
@@ -736,7 +755,7 @@ _churn_logged = False
 def _note_session_sample(now=None):
     """Sample the live socket's session id; record a change timestamp.
 
-    Called from the result_watcher loop (~1s cadence), so sampling is far
+    Called from the socket_health_watchdog loop (~1s cadence), so sampling is far
     faster than the ~9s session lifetime seen in the wedge repro. A None id
     (between sessions, or handler not wired yet) is skipped rather than
     counted — only id -> different-id transitions are churn. The first
@@ -754,7 +773,8 @@ def _note_session_sample(now=None):
     if now is None:
         now = time.time()
     if _last_session_id is not None and sid != _last_session_id:
-        _session_changes.append(now)
+        with _session_lock:
+            _session_changes.append(now)
     _last_session_id = sid
 
 
@@ -763,9 +783,10 @@ def _reconnect_churning(now=None) -> bool:
     global _churn_logged
     if now is None:
         now = time.time()
-    while _session_changes and now - _session_changes[0] > _CHURN_WINDOW_S:
-        _session_changes.popleft()
-    churning = len(_session_changes) >= _CHURN_MAX_SESSIONS
+    with _session_lock:
+        while _session_changes and now - _session_changes[0] > _CHURN_WINDOW_S:
+            _session_changes.popleft()
+        churning = len(_session_changes) >= _CHURN_MAX_SESSIONS
     if churning and not _churn_logged:
         print(
             f"[Slack] reconnect churn: {len(_session_changes)} new socket "
@@ -1674,7 +1695,7 @@ def _send_reply(channel: str, thread_ts: str | None, text: str, task_id: str | N
             try:
                 app.client.chat_postMessage(
                     channel=channel,
-                    text=f"(file access denied: {fpath})",
+                    text=f"(file access denied: {attachment_notice_name(fpath, access_tier)})",
                     **({"thread_ts": thread_ts} if thread_ts else {}),
                 )
                 _parts_visible += 1
@@ -1689,7 +1710,7 @@ def _send_reply(channel: str, thread_ts: str | None, text: str, task_id: str | N
             try:
                 app.client.chat_postMessage(
                     channel=channel,
-                    text=f"(file not found: {fpath})",
+                    text=f"(file not found: {attachment_notice_name(fpath, access_tier)})",
                     **({"thread_ts": thread_ts} if thread_ts else {}),
                 )
                 _parts_visible += 1
@@ -1932,9 +1953,19 @@ def result_watcher():
                         try:
                             resp = app.client.conversations_open(users=owner_id)
                             dm_channel = resp["channel"]["id"]
-                            if _send_reply(dm_channel, None, text, access_tier="owner"):
+                            dest = redirect_destination(text) or dm_channel
+                            tier = "owner" if dest == dm_channel else _slack_destination_tier(dest)
+                            safe, withheld = guard_proactive_for_destination(text, dest, dm_channel, tier, REPO)
+                            if withheld:
+                                print(f"  [team-guard] withheld proactive {delivery_id} for {dest} (tier={tier}): {withheld}", flush=True)
+                                sent = _send_reply(dest, None, safe, access_tier=tier)
+                            else:
+                                sent = _send_reply(dm_channel, None, text, access_tier=tier)
+                            if sent:
                                 mark_proactive_delivered(STATE_DIR, delivery_id)
-                                print(f"  [proactive] sent to {owner_id}: {text[:80]}", flush=True)
+                                # Log where _send_reply posted: a [channel:] body never reaches the owner's DM.
+                                print(f"  [proactive] sent to {owner_id if dest == dm_channel else dest}: "
+                                      f"{parse_markers(safe).body[:80]}", flush=True)
                                 claim.unlink(missing_ok=True)
                             else:
                                 # Slack refused WITHOUT raising, which is the ordinary
@@ -1949,7 +1980,6 @@ def result_watcher():
 
             # Written ONLY while the socket is up and not churning: this thread is independent
             # of the WSS loop, so an unconditional write would stay fresh through a wedge.
-            _note_session_sample()
             now = time.time()
             if now - last_heartbeat >= 60 and _socket_healthy():
                 try:
@@ -1962,6 +1992,29 @@ def result_watcher():
         except Exception as e:
             print(f"[Slack] result_watcher error: {e}", flush=True)
             time.sleep(5)
+
+
+def socket_health_watchdog(tick: float = 1.0, armed: bool = False):
+    """Own thread: samples the socket and exits once it stays unhealthy past the window.
+
+    Kept off result_watcher, whose Slack sends can block: a stalled send must not hold
+    the exit past its deadline. Alive but deaf never exits, and the wrapper restarts on exit.
+    Disarmed (sampling only) unless the wrapper supervises this process.
+    """
+    streak = UnhealthyStreak(exit_after_s("slack") if armed else 0)
+    if not armed:
+        print("[Slack] unhealthy-exit disarmed: not launched by channel-bridge-wrapper.sh, "
+              "so nothing would restart it", flush=True)
+    while True:
+        try:
+            _note_session_sample()
+            now = time.time()
+            if streak.observe(_socket_healthy(), now):
+                exit_unhealthy("slack", streak.unhealthy_for(now),
+                               "Socket Mode disconnected or churning")
+        except Exception as e:
+            print(f"[Slack] socket_health_watchdog error: {e}", flush=True)
+        time.sleep(tick)
 
 
 def _no_events_hint_thread():
@@ -2030,6 +2083,8 @@ def main():  # pragma: no cover
         print("", flush=True)
 
     threading.Thread(target=result_watcher, name="slack-result-watcher", daemon=True).start()
+    threading.Thread(target=socket_health_watchdog, name="slack-socket-health", daemon=True,
+                     kwargs={"armed": take_supervised()}).start()
     threading.Thread(target=_no_events_hint_thread, name="slack-no-events-hint", daemon=True).start()
     handler = SocketModeHandler(app, APP_TOKEN)
     global _socket_handler

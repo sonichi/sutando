@@ -91,15 +91,12 @@ if [ -n "${COVERAGE_GATE_PRECOMPUTED:-}" ]; then
 if [ ! -f .coverage ] && ls .coverage.* >/dev/null 2>&1; then
     python3 -m coverage combine --quiet
 fi
-if [ -f .coverage ] && [ ! -f coverage.xml ]; then
-    python3 -m coverage xml --quiet
-fi
-if [ ! -f .coverage ] || [ ! -f coverage.xml ]; then
-    echo "coverage-gate: COVERAGE_GATE_PRECOMPUTED is set but neither .coverage / coverage.xml nor any .coverage.* fragment is present." >&2
+if [ ! -f .coverage ]; then
+    echo "coverage-gate: COVERAGE_GATE_PRECOMPUTED is set but neither .coverage nor any .coverage.* fragment is present." >&2
     echo "  The instrumented suite run must produce and hand over its data." >&2
     exit 2
 fi
-echo "coverage-gate: using precomputed coverage data (.coverage, coverage.xml)."
+echo "coverage-gate: using precomputed coverage data (.coverage)."
 rm -f diff-cover.md
 else
 echo "coverage-gate: running Python suite under instrumentation..."
@@ -213,13 +210,40 @@ if [ "$failed" -ne 0 ]; then
 fi
 
 python3 -m coverage combine --quiet
-python3 -m coverage xml --quiet
 fi
+
+# diff-cover and the unmeasured check only read the changed files, so the XML and JSON hold just those;
+# the whole tree is parsed once, for the informational report. A glob character in a name needs the full ones.
+changed="$({ git -c core.quotePath=false diff --name-only --diff-filter=d "$BASE...HEAD" -- '*.py'
+             git -c core.quotePath=false diff --name-only --diff-filter=d --merge-base "$BASE" -- '*.py'; } | sort -u)"
+only=()
+case "${changed:=no-python-file-changed}" in *[][*?,\"]*) ;; *) only=(--include="${changed//$'\n'/,}") ;; esac
+# report_changed <empty-report> <coverage args...>: "No data" means no changed file was measured, which is
+# an empty report, not a failure; every other error is one.
+report_changed() {
+    local empty="$1" out rc=0; shift
+    out="$(python3 -m coverage "$@" ${only[@]+"${only[@]}"} 2>&1)" || rc=$?
+    [ -z "$out" ] || printf '%s\n' "$out" >&2
+    [ "$rc" -ne 0 ] || return 0
+    case "$out" in *"No data to report"*) printf '%s\n' "$empty" > "coverage.$1" ;; *) return "$rc" ;; esac
+}
+if [ ! -f coverage.xml ]; then
+    report_changed '<?xml version="1.0" ?><coverage><sources/><packages/></coverage>' xml --quiet & xml_pid=$!
+else
+    xml_pid=""
+fi
+report_changed '{"files": {}}' json --quiet -o coverage.json & json_pid=$!
+python3 -m coverage report --skip-covered --sort=cover > coverage-report.txt || true
+if [ -n "$xml_pid" ]; then wait "$xml_pid"; fi
+json_rc=0
+wait "$json_pid" || json_rc=$?
 
 echo
 echo "── whole-tree coverage (informational) ─────────────────────────"
-python3 -m coverage report --skip-covered --sort=cover | tail -15
-total="$(python3 -m coverage report --format=total 2>/dev/null || echo '?')"
+tail -15 coverage-report.txt
+total="$(awk '/^TOTAL/ { t = $NF } END { sub(/%$/, "", t); print t }' coverage-report.txt)"
+[ -n "$total" ] || { echo "coverage-gate: no TOTAL line in the coverage report" >&2; exit 1; }
+rm -f coverage-report.txt
 echo "TOTAL: ${total}%"
 echo "─────────────────────────────────────────────────────────────────"
 echo
@@ -238,26 +262,30 @@ else
     verdict="❌ **Diff coverage BELOW the ${FAIL_UNDER}% bar** — uncovered changed lines listed below. Whole-tree (informational): **${total}%**."
 fi
 
-# diff-cover reports only on files IN coverage.xml, so a changed file outside
-# `[run] source` is neither covered nor uncovered — the gate passes without
-# having looked at it. Report, never fail: this names the silence, it does not
-# move the bar.
+# JSON retains each file's source root; XML class filenames can alias paths.
+# This diagnostic is advisory and must not change diff-cover's verdict.
 report="diff-cover.md"
-if unmeasured="$(python3 scripts/coverage_unmeasured.py "$BASE" coverage.xml)" \
+if [ "$json_rc" -ne 0 ]; then
+    echo "coverage-gate: unmeasured-file diagnostic unavailable (JSON report failed)." >&2
+elif unmeasured="$(python3 scripts/coverage_unmeasured.py "$BASE" coverage.json)" \
    && [ -n "$unmeasured" ]; then
     echo
-    echo "coverage-gate: NOT MEASURED — changed, but absent from coverage.xml:"
-    printf '  %s\n' $unmeasured
+    echo "coverage-gate: NOT MEASURED — changed, but absent from coverage.json:"
+    while IFS= read -r path; do
+        printf '  %s\n' "$path"
+    done <<< "$unmeasured"
     echo "coverage-gate: their changed lines are outside the bar, not inside and clean."
     {
         cat diff-cover.md
         echo
         echo "### ⚠️ Not measured"
         echo
-        echo "Changed, but absent from \`coverage.xml\` — outside \`[run] source\` in"
-        echo "\`.coveragerc\`, so **diff-cover never examined these lines**:"
+        echo "Changed, but absent from \`coverage.json\` — coverage did not include"
+        echo "these files in its report, so **their changed lines were not examined**:"
         echo
-        printf -- '-   `%s`\n' $unmeasured
+        while IFS= read -r path; do
+            printf -- '-   `%s`\n' "$path"
+        done <<< "$unmeasured"
     } > coverage-gate-report.md
     report="coverage-gate-report.md"
 fi
