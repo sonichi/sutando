@@ -77,6 +77,7 @@ class Served(unittest.TestCase):
             patch.start()
             self.addCleanup(patch.stop)
         self.clock = T0
+        clh.observe_switch(self.ws, self.folder, None, T0 - 11)       # the folder's sign-in was read before
         clh.record_launch_account(self.ws, ca.account_digest(FIRST), now=T0 - 10)
         self.assertTrue(self.line("first"))
 

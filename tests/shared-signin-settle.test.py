@@ -113,9 +113,13 @@ class Sessions(unittest.TestCase):
         (folder / ".claude.json").write_text(json.dumps({"oauthAccount": acct}))
         return str(folder)
 
-    def launch(self, *envs, at=T0 - 3600, on=None):
+    def launch(self, *envs, at=T0 - 3600, on=None, read_first=True):
+        """A session is launched. As on a host in use, the folder's sign-in has been read before
+        (`read_first`): the switch record exists, and the launch finds its history."""
         for env in envs:
             seat = env.get("SUTANDO_TMUX_SESSION")
+            if read_first:
+                clh.observe_switch(self.ws, self.folder, None, at - 1)
             clh.record_launch_account(self.ws, on or self.old, now=at, seat=seat,
                                       config_dir=self.folder if seat else None)
 
@@ -278,7 +282,7 @@ class TheMoveAsItHappened(Sessions):
     def stuck(self):
         """On disk: the folder long on the new account, the session still recorded on the old one with the
         new account's windows kept as the old one's, and an entry under the old key with the new week."""
-        self.launch(CORE)
+        self.launch(CORE, read_first=False)                          # launched before records kept a history id
         self.label(NEW)
         state = self.ws / "state"
         moved = T0 + 179
@@ -294,16 +298,24 @@ class TheMoveAsItHappened(Sessions):
                                                              "accounts": {self.old: mixed}}))
         return moved + 12 * 3600
 
-    def test_a_state_file_left_stuck_by_an_earlier_version_recovers_on_its_next_request(self):
+    def test_a_session_left_stuck_by_an_earlier_version_files_nothing_wrong_and_recovers_when_launched_again(self):
+        """Its launch found no history id, so it cannot be confirmed in the one the record now has."""
         later = self.stuck()
         self.assertEqual(self.change(), (self.old, self.new, clh.PENDING), "what it kept names no change of now")
         self.assertIsNone(self.served(later))
-        self.assertTrue(self.line(CORE, "new", later))
+        before = self.rec()
+        self.assertFalse(self.line(CORE, "new", later))
+        self.assertFalse(self.line(CORE, "new", later + 10 * SETTLE))
+        self.assertEqual(self.rec(), before, "the mixed entry is left as it is, and never served")
+        self.assertIsNone(self.served(later + 10 * SETTLE + 1))
+        self.assertEqual(qs.unknown(self.ws), REASON)
+        self.launch(CORE, at=later + 11 * SETTLE, on=self.new)       # one restart
+        self.assertTrue(self.line(CORE, "new", later + 11 * SETTLE + 5))
         rec = self.rec()
         self.assertEqual((rec["account"], rec["utilization_7d"], rec["identity"]["organization"]),
                          (self.new, 0.2, "Own Org"))
         self.assertIsNone(self.change())
-        self.assertEqual(self.served(later + 1)["seven_day"]["used_pct"], 20.0)
+        self.assertEqual(self.served(later + 11 * SETTLE + 6)["seven_day"]["used_pct"], 20.0)
         kept = json.loads((self.ws / "state" / clh.SIGNIN_USE_FILE).read_text())
         self.assertFalse({"on", "left", "own"} & set(kept), "nothing an earlier version concluded is kept")
 
@@ -411,7 +423,7 @@ class NotProofOfAnAccount(Sessions):
         self.label(NEW)
         clh.observe_session_switch(self.ws, None, T0)
         self.label(OLD)
-        self.launch(CORE, at=T0 + 10)                                # launched while it read as old
+        self.launch(CORE, at=T0 + 10, read_first=False)              # launched while it read as old
         self.label(NEW)
         with mock.patch.object(clh, "write_status", side_effect=OSError):
             clh.observe_session_switch(self.ws, None, T0 + 15)       # read after the launch; nothing could be kept
@@ -663,7 +675,7 @@ class TheRule(Sessions):
         self.launch(CORE)
         self.assertTrue(self.line(CORE, "old", T0 - 60))
         self.label(NEW)                                              # nothing reads it before the relaunch
-        self.launch(CORE, at=T0 + 30, on=self.new)
+        self.launch(CORE, at=T0 + 30, on=self.new, read_first=False)
         clh.observe_session_switch(self.ws, None, T0 + 40)
         self.assertEqual(self.change()[2], clh.PENDING, "what was read between is not known")
         self.assertEqual(clh.limit_account(self.ws), self.new, "a limit it shows cannot predate its launch")
@@ -769,6 +781,114 @@ class ABoundedRead(Sessions):
         self.assertGreater(path.stat().st_size, stood)
         self.assertEqual(real(path, stood, 10 ** 9), real(path, stood, stood), "never past the size it was given")
         self.assertTrue(clh.reading_bound(str(path), T0 + SETTLE), "read again, the reply is there")
+
+
+class OneIntactHistory(Sessions):
+    """A session can be confirmed after a change only within the history of the switch record that its
+    launch found. The history is told by its id, which stays through ordinary changes and is new for a
+    record written anew or one that replaces a record that vanished."""
+
+    def record(self):
+        return self.ws / "state" / clh.SWITCH_FILE
+
+    def history(self):
+        return json.loads(self.record().read_text())[clh.HISTORY_EPOCH]
+
+    def withheld(self, env, at, want=None):
+        before = self.rec()
+        self.assertIsNotNone(self.change(env), at)
+        self.assertFalse(self.line(env, "new", at), "a reading of the folder's account, tied to a new request")
+        self.assertFalse(self.line(env, "old", at + 1, started=T0 - 30), "a late one of the account left")
+        self.assertFalse(self.line(env, "new", at + 10 * SETTLE), "one long after any settle period")
+        self.assertFalse(self.limit(env, at + 10 * SETTLE + 1))
+        self.assertFalse(clh.limit_attributable(self.ws, env.get("SUTANDO_TMUX_SESSION")))
+        self.assertEqual(self.rec(), before)
+        self.assertIsNone(self.served(at + 10 * SETTLE + 2))
+
+    def test_the_history_id_stays_through_ordinary_changes_and_a_launch_keeps_it(self):
+        self.launch(CORE)
+        first = self.history()
+        self.assertTrue(isinstance(first, str) and len(first) >= 32)
+        self.assertEqual(clh._launch_record(self.ws)["history_epoch"], first)
+        for n, acct in enumerate((NEW, OLD, NEW)):
+            self.label(acct)
+            clh.observe_session_switch(self.ws, None, T0 + 10 * n)
+            self.assertEqual(self.history(), first)
+        self.assertNotIn(clh.HISTORY_LOST, json.loads(self.record().read_text()))
+
+    def test_after_a_rebuild_an_ordinary_change_does_not_make_the_old_session_confirmable(self):
+        """Corrupt, rebuilt while on the first account, then an ordinary change to the second: the rebuilt
+        record is replaced by an ordinary one, and the history it began is still not the launch's."""
+        self.launch(CORE)
+        self.assertTrue(self.line(CORE, "old", T0 - 60))
+        launched_in = self.history()
+        self.record().write_text("{not json")
+        clh.observe_session_switch(self.ws, None, T0)                # rebuilt, still on the first account
+        self.assertNotEqual(self.history(), launched_in)
+        self.label(NEW)
+        clh.observe_session_switch(self.ws, None, T0 + 60)           # an ordinary change
+        entry = json.loads(self.record().read_text())[clh._folder_key(self.folder)]
+        self.assertNotIn("lost", entry, "the folder's entry is an ordinary one again")
+        self.withheld(CORE, T0 + 60 + SETTLE + 5)
+        self.label(OLD)                                              # and away and back
+        clh.observe_session_switch(self.ws, None, T0 + 20 * SETTLE)
+        self.withheld(CORE, T0 + 21 * SETTLE + 5)
+
+    def test_a_launch_after_the_rebuild_is_confirmed_after_a_later_change_as_any_other(self):
+        self.launch(CORE)
+        self.assertTrue(self.line(CORE, "old", T0 - 60))
+        self.record().write_text("{not json")
+        clh.observe_session_switch(self.ws, None, T0)
+        self.launch(CORE, at=T0 + 100)                               # launched again, in the new history
+        self.assertEqual(clh._launch_record(self.ws)["history_epoch"], self.history())
+        self.assertTrue(self.line(CORE, "old", T0 + 110), "nothing changed under it")
+        self.label(NEW)
+        self.assertFalse(self.line(CORE, "new", T0 + 200))
+        self.assertFalse(self.line(CORE, "new", T0 + 200 + SETTLE - 30))
+        self.assertTrue(self.line(CORE, "new", T0 + 200 + SETTLE + 5), "confirmed by a request started once it settled")
+        self.assertEqual(self.served(T0 + 200 + SETTLE + 6)["seven_day"]["used_pct"], 20.0)
+
+    def test_a_switch_record_that_vanishes_after_a_launch_that_knew_it_is_a_lost_history(self):
+        self.launch(CORE, W1)
+        self.assertTrue(self.line(CORE, "old", T0 - 60))
+        self.label(NEW)
+        self.assertFalse(self.line(CORE, "new", T0))
+        self.label(OLD)                                              # away and back, under both sessions
+        self.assertFalse(self.line(CORE, "new", T0 + 30))
+        launched_in = self.history()
+        self.record().unlink()
+        self.assertIsNone(clh._history_seen(self.ws))
+        self.assertIsNotNone(self.change(), "gone: not a first sight for a launch that knew it")
+        self.assertFalse(clh.limit_attributable(self.ws))
+        self.withheld(CORE, T0 + 2 * SETTLE)                         # its first render writes a new record
+        self.assertNotEqual(self.history(), launched_in)
+        self.withheld(W1, T0 + 30 * SETTLE)
+        self.launch(CORE, at=T0 + 60 * SETTLE)
+        self.assertIsNone(self.change())
+        self.assertTrue(self.line(CORE, "old", T0 + 60 * SETTLE + 5), "launched again: its own account, filed")
+
+    def test_a_session_launched_before_any_record_existed_is_unchanged_until_a_change_and_then_waits_for_a_launch(self):
+        """A genuine first sight: no record then, none recorded by the launch."""
+        self.launch(CORE, read_first=False)
+        self.assertIsNone(clh._launch_record(self.ws)["history_epoch"])
+        self.assertTrue(self.line(CORE, "old", T0 - 60), "nothing shows a change")
+        self.assertTrue(self.limit(CORE, T0 - 50))
+        self.label(NEW)
+        clh.observe_session_switch(self.ws, None, T0)
+        self.assertIsNotNone(self.change())
+        self.assertFalse(self.line(CORE, "new", T0 + SETTLE + 5), "its launch found no history to be confirmed in")
+        self.assertFalse(self.line(CORE, "new", T0 + 10 * SETTLE))
+        self.launch(CORE, at=T0 + 11 * SETTLE, on=self.new)
+        self.assertTrue(self.line(CORE, "new", T0 + 11 * SETTLE + 5))
+
+    def test_a_history_that_cannot_be_read_is_not_an_intact_one(self):
+        self.launch(CORE)
+        self.assertTrue(self.line(CORE, "old", T0 - 60))
+        for broken in ("{not json", "[]"):
+            self.record().write_text(broken)
+            self.assertEqual(clh._history_seen(self.ws), {"unread": True})
+            self.assertIsNotNone(self.change())
+            self.assertFalse(clh.limit_attributable(self.ws))
 
 
 class WhatCannotBeReadIsWithheld(Sessions):
