@@ -25,6 +25,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _helpers.hermetic_env import isolate_os_environ  # noqa: E402
+from _helpers.launch_seat import seat_env  # noqa: E402
 
 isolate_os_environ()
 
@@ -70,7 +71,7 @@ class CoreContinue(unittest.TestCase):
             (self.ws / d).mkdir(parents=True)
         self.cfg = Path(td.name) / "claude"
         self.cfg.mkdir()
-        env = mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.cfg)})
+        env = mock.patch.dict(os.environ, seat_env(self.cfg, self.ws))
         env.start()
         self.addCleanup(env.stop)
         self.sign_in("A")

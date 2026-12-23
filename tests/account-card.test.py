@@ -26,6 +26,7 @@ Run: python3 tests/account-card.test.py
 from __future__ import annotations
 
 from _helpers.hermetic_env import isolate_os_environ
+from _helpers.launch_seat import seat_env
 
 isolate_os_environ()
 
@@ -1688,7 +1689,7 @@ class SelfRunClaude(SelfRunBase):
 
     def session_account(self, *extra, rc=0):
         buf = io.StringIO()
-        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.cdir)}), contextlib.redirect_stdout(buf):
+        with mock.patch.dict(os.environ, seat_env(self.cdir, self.ws)), contextlib.redirect_stdout(buf):
             self.assertEqual(acc.main(["--workspace", str(self.ws), "session-account", *extra]), rc)
         return json.loads(buf.getvalue())
 

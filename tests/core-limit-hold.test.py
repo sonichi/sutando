@@ -856,7 +856,7 @@ class AccountChange(unittest.TestCase):
         self.td = tempfile.TemporaryDirectory()
         self.ws = Path(self.td.name)
         (self.ws / "state").mkdir()
-        self.cfg = self.ws / "claude-config"
+        self.cfg = self.ws / ".claude-sutando"  # the seat the launcher resolves for this workspace
         self.cfg.mkdir()
         self.now = time.time()
         (self.ws / "state" / "quota-state.json").write_text(json.dumps(self.a_record(self.now)))
@@ -872,6 +872,9 @@ class AccountChange(unittest.TestCase):
     def tearDown(self):
         self.td.cleanup()
 
+    def env(self) -> dict:
+        return {"SUTANDO_TEST_MODE": "1", "SUTANDO_WORKSPACE": str(self.ws), "CLAUDE_CONFIG_DIR": str(self.cfg)}
+
     def sign_in(self, uuid: str, email: str) -> None:
         (self.cfg / ".claude.json").write_text(json.dumps(
             {"oauthAccount": {"accountUuid": uuid, "organizationUuid": "org-" + uuid, "emailAddress": email}}))
@@ -882,7 +885,7 @@ class AccountChange(unittest.TestCase):
         import os
         from unittest import mock
         with mock.patch.object(clh, "resolve_workspace", return_value=self.ws), \
-                mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.cfg)}), \
+                mock.patch.dict(os.environ, self.env()), \
                 contextlib.redirect_stdout(io.StringIO()):
             return clh.main(["gate", "--cwd", str(self.ws)])
 
@@ -901,7 +904,7 @@ class AccountChange(unittest.TestCase):
         import os
         from unittest import mock
         self.sign_in("acct-a", "a@example.com")
-        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.cfg)}):
+        with mock.patch.dict(os.environ, self.env()):
             clh.hold_while_wedged(self.ws, "You've hit your usage limit · resets 3pm", self.now)
             self.assertEqual(clh.read_hold(self.ws)["status"], "held")
             self.assertIsNone(clh.release_on_account_change(self.ws, self.now + 1), "the same account stays held")
@@ -916,7 +919,7 @@ class AccountChange(unittest.TestCase):
         from unittest import mock
         self.sign_in("acct-a", "a@example.com")
         real = clh.launch_identity
-        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.cfg)}):
+        with mock.patch.dict(os.environ, self.env()):
             clh.hold_while_wedged(self.ws, "You've hit your usage limit · resets 3pm", self.now)
             self.sign_in("acct-b", "b@example.com")
             b = real(self.ws)[1]
@@ -939,12 +942,12 @@ class AccountChange(unittest.TestCase):
         import os
         from unittest import mock
         self.sign_in("acct-a", "a@example.com")
-        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.cfg)}):
+        with mock.patch.dict(os.environ, self.env()):
             a = clh.launch_identity(self.ws)[1]
         clh.record_launch_account(self.ws, a, self.now)   # the core was launched on A
         self.assertEqual(clh.running_account(self.ws), a)
         self.sign_in("acct-b", "b@example.com")       # the config names B; the core still runs A
-        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.cfg)}):
+        with mock.patch.dict(os.environ, self.env()):
             clh.hold_while_wedged(self.ws, "You've hit your weekly limit · resets Nov 28 at 1pm (UTC)", self.now)
             hold = clh.read_hold(self.ws)
             self.assertEqual((hold["status"], hold["account"]), ("held", a), "A's limit, recorded under A")
@@ -964,7 +967,7 @@ class AccountChange(unittest.TestCase):
         from unittest import mock
         self.sign_in("acct-a", "a@example.com")
         self.assertIsNone(clh.running_account(self.ws))
-        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.cfg)}):
+        with mock.patch.dict(os.environ, self.env()):
             clh.hold_while_wedged(self.ws, "You've hit your usage limit · resets 3pm", self.now)
             self.assertEqual(clh.read_hold(self.ws)["account"], clh.launch_identity(self.ws)[1])
 
@@ -1394,16 +1397,78 @@ class ModelSwitchWayOut(unittest.TestCase):
             self.pick("opus")
             self.assertIsNone(hc._core_limit_hold(self.now + 1), "a seat switched away is revived")
 
+    def seat_config(self, value: str, *, legacy: bool = False) -> None:
+        cfg = {"core_config_dirs": [{"id": "claude", "type": "claude", "env_name": "CLAUDE_CONFIG_DIR",
+                                     "synced": True, "value": value}]}
+        if legacy:
+            cfg["claude_sutando_config_dir"] = {"subdir": ".legacy"}
+        (self.ws / "sutando.config.local.json").write_text(json.dumps(cfg))
+
+    def fake_repo(self, helper: "str | None") -> Path:
+        """A checkout holding the launcher's resolver, with `helper` as scripts/sutando-config.sh."""
+        repo = self.ws / "repo"
+        (repo / "src").mkdir(parents=True)
+        (repo / "src" / "claude_config_dir.sh").write_text((REPO / "src" / "claude_config_dir.sh").read_text())
+        if helper is not None:
+            (repo / "scripts").mkdir()
+            (repo / "scripts" / "sutando-config.sh").write_text(helper)
+        return repo
+
     def test_an_unresolvable_seat_falls_back_to_the_model_switch_record(self):
+        """The launcher refuses to start on an invalid seat config; the gate reads no seat."""
+        import os
+        from unittest import mock
+        self.pick("sonnet")
+        self.seat_config("${WORKSPACE_DIR}/seat", legacy=True)
+        env = {"SUTANDO_TEST_MODE": "1", "SUTANDO_WORKSPACE": str(self.ws), "CLAUDE_CONFIG_DIR": str(self.ws)}
+        with mock.patch.dict(os.environ, env):
+            self.assertIsNone(clh._launch_config_dir())
+            self.assertIsNone(clh.launch_config_dir())
+            self.assertEqual(clh.launch_identity(self.ws), ("sonnet", None))
+
+    def test_the_configured_seat_wins_over_a_callers_config_dir(self):
+        """The launcher takes the configured seat (B) over CLAUDE_CONFIG_DIR (A); so must the watchdog."""
+        import os
+        from unittest import mock
+        seat_a, seat_b = self.ws / "seat-a", self.ws / "seat-b"
+        self.seat_config("${WORKSPACE_DIR}/seat-b")
+        env = {"SUTANDO_TEST_MODE": "1", "SUTANDO_WORKSPACE": str(self.ws), "CLAUDE_CONFIG_DIR": str(seat_a)}
+        with mock.patch.dict(os.environ, env):
+            shell = subprocess.run(
+                ["bash", "-c", 'source "$1/src/claude_config_dir.sh"; resolve_claude_config_dir "$1" t',
+                 "t", str(REPO)], capture_output=True, text=True, timeout=60)
+            self.assertEqual(Path(shell.stdout.strip()).resolve(), seat_b.resolve(), shell.stderr)
+            self.assertEqual(Path(clh._launch_config_dir() or "").resolve(), seat_b.resolve())
+            self.assertEqual(Path(clh.launch_config_dir() or "").resolve(), seat_b.resolve())
+
+    def test_with_the_helper_missing_the_callers_config_dir_is_the_seat(self):
         import os
         from unittest import mock
         import sutando_config
-        self.pick("sonnet")
-        with mock.patch.object(sutando_config, "resolve_claude_sutando_config_dir",
-                               side_effect=ValueError("both config fields set")), \
-                mock.patch.dict(os.environ, {}):
-            os.environ.pop("CLAUDE_CONFIG_DIR", None)
-            self.assertEqual(clh.launch_identity(self.ws), ("sonnet", None))
+        repo = self.fake_repo(None)
+        with mock.patch.object(sutando_config, "_find_repo_root", return_value=repo), \
+                mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.ws / "seat-a")}):
+            self.assertEqual(clh._launch_config_dir(), str(self.ws / "seat-a"))
+            os.environ.pop("CLAUDE_CONFIG_DIR")
+            self.assertIsNone(clh._launch_config_dir(), "the launcher refuses with neither")
+
+    def test_a_failing_helper_reads_as_no_seat(self):
+        import os
+        from unittest import mock
+        import sutando_config
+        repo = self.fake_repo("echo broken >&2; exit 1\n")
+        with mock.patch.object(sutando_config, "_find_repo_root", return_value=repo), \
+                mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.ws / "seat-a")}):
+            self.assertIsNone(clh._launch_config_dir())
+
+    def test_no_launcher_resolver_reads_as_no_seat(self):
+        """No checkout to find the resolver in, or no bash to run it: the gate reads no seat."""
+        from unittest import mock
+        import sutando_config
+        with mock.patch.object(sutando_config, "_find_repo_root", return_value=None):
+            self.assertIsNone(clh._launch_config_dir())
+        with mock.patch("subprocess.run", side_effect=FileNotFoundError("bash")):
+            self.assertIsNone(clh._launch_config_dir())
 
     def test_health_check_revives_a_core_switched_away_from_the_hold(self):
         from unittest import mock

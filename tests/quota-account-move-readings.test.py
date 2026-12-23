@@ -11,6 +11,7 @@ Run: python3 tests/quota-account-move-readings.test.py
 from __future__ import annotations
 
 from _helpers.hermetic_env import isolate_os_environ
+from _helpers.launch_seat import seat_env
 
 isolate_os_environ()
 
@@ -87,7 +88,7 @@ class Moves(unittest.TestCase):
         if self.STORED:
             (Path(self.folder) / clh.STORED_SIGNIN).touch()
         for patch in (mock.patch.object(ca, "core_config_dir", return_value=self.folder),
-                      mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": self.folder})):
+                      mock.patch.dict(os.environ, seat_env(self.folder, self.ws))):
             patch.start()
             self.addCleanup(patch.stop)
         self.team, self.own = ca.account_digest(TEAM), ca.account_digest(OWN)

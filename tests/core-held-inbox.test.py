@@ -395,7 +395,9 @@ class HandOver(HeldInbox):
 
     def test_main_ends_when_the_loop_stands_down(self):
         from unittest import mock
+        # No hold binds; read without the launch seat's subprocess, whose wait polls the patched sleep.
         with mock.patch.object(chi.HeldInbox, "step", return_value="stood-down"), mock.patch.object(chi, "_log"), \
+                mock.patch.object(chi.HeldInbox, "binding", return_value=None), \
                 mock.patch.object(chi.time, "sleep") as sleep:
             self.assertEqual(chi.main(["--workspace", str(self.ws)]), 0)
         sleep.assert_not_called()

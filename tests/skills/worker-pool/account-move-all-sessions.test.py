@@ -25,6 +25,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "tests"))
 from _helpers.hermetic_env import isolate_os_environ
+from _helpers.launch_seat import seat_env
 
 isolate_os_environ(SUTANDO_SUPPRESS_CCD_FALLBACK_BANNER="1")
 
@@ -111,7 +112,7 @@ class Pool(unittest.TestCase):
             (self.ws / d).mkdir(parents=True)
         self.cfg = Path(self.td.name) / "claude"
         self.cfg.mkdir()
-        env = patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.cfg)})
+        env = patch.dict(os.environ, seat_env(self.cfg, self.ws))
         env.start()
         self.addCleanup(env.stop)
         core = patch.object(pam, "core_runs_claude", return_value=True)
