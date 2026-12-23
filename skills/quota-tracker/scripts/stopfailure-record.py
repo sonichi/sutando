@@ -19,7 +19,8 @@ def main() -> None:
         import statusline_config as cfg
         import quota_record
         detail = event.get("error_details")
-        quota_record.record_rate_limit(cfg.workspace(), detail=detail if isinstance(detail, str) else "")
+        quota_record.record_rate_limit(cfg.workspace(), detail=detail if isinstance(detail, str) else "",
+                                       transcript=event.get("transcript_path"))
     except Exception:  # noqa: BLE001 — a hook must never fail the session
         pass
 

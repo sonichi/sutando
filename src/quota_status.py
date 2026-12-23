@@ -9,7 +9,7 @@ and a proxy record to its `acct_` label). With `worker`, a pool worker on the co
 gets the core's block; one on its own folder the record of the account its current run was launched
 on (`core_limit_hold.seat_launch`): the top level when it is that login's, else its entry under
 `accounts`; an unknown account has no block. While the core is between two accounts (its folder
-signed in to another one and no reading has proved which its requests are on) there is no block.
+sign-in changed under it and the session is not confirmed there yet) there is no block.
 The block carries only the 5-hour and 7-day used percentages and reset times, the limit state, when a limit resumes, and when the
 record was last checked; with `scoped`, also each fresh model-scoped weekly lane of the usage report (`scoped_lanes`). Never the account digest, the `accounts` map, headers, the rejection
 ledger, the model or anything else in the record.
@@ -18,7 +18,12 @@ ledger, the model or anything else in the record.
 change check beats early only when a percentage moved by at least one point or the limit state
 flipped; otherwise the held block is refreshed at most every five minutes.
 
-    quota_status.py show     the block as it would be sent now (read-only)
+    quota_status.py show     the block as it would be sent now, else why there is none (read-only);
+                             that reason is a `quota_state.v1` object, never a quota block
+
+`unknown()` says why no block is served, when that is known, as the `quota_state.v1` object the bridge
+sends as `health.quota_state` in place of the block: `{"v": 1, "state": "unconfirmed", "reason":
+"account_changed"}`. It never carries a number or a name.
 
 The literal wire example is `contracts/quota_status.v1/heartbeat.json`.
 """
@@ -42,6 +47,8 @@ CAPABILITY = "quota_status.v1"
 VERSION = 1
 LIMIT_STATES = ("allowed", "overage", "rejected")
 WINDOWS = (("five_hour", "5h"), ("seven_day", "7d"))
+STATE_CAPABILITY = "quota_state.v1"
+UNCONFIRMED = {"v": VERSION, "state": "unconfirmed", "reason": "account_changed"}
 MIN_POINTS = 1.0
 MAX_HOLD_S = 300.0
 
@@ -182,10 +189,30 @@ def read(workspace: Path, runtime: Optional[str] = None, now: Optional[float] = 
         return None
     between, since = _core_move(workspace)
     raw = _quota_record(workspace)
-    if raw is None or between:  # between accounts neither one's numbers are the core's: not known yet
+    if raw is None or between is not False:  # between accounts, or unread: no account's numbers are the core's
         return None
     # record_for_account applies trusted_record to a status line record; a proxy record needs its label.
     return project(qa.record_for_account(raw, _core_account(workspace), workspace), now, scoped, since)
+
+
+def unknown(workspace: Path, runtime: Optional[str] = None, worker: Optional[str] = None,
+            own_folder: Optional[Callable[[str], Optional[bool]]] = None) -> Optional[dict]:
+    """Why `read` serves no block, as the `quota_state.v1` object, when the reason is known: the core
+    (or a pool worker on the core's Claude folder) is between two accounts. Else None. No number, no name.
+    A worker's run is read before and after, as `read_worker` does: a run replaced meanwhile gets no reason."""
+    before = None
+    if worker is not None:
+        before = worker_account(workspace, worker, own_folder)
+        run, _account, worker_runtime, shared = before
+        if run is None or worker_runtime == "codex" or not shared:
+            return None
+        import core_recovery_state
+        runtime = core_recovery_state.recorded_runtime(Path(workspace))
+    if runtime == "codex" or _core_move(workspace)[0] is not True:
+        return None
+    if worker is not None and worker_account(workspace, worker, own_folder) != before:
+        return None
+    return dict(UNCONFIRMED)
 
 
 def read_worker(workspace: Path, worker: str, own_folder: Optional[Callable[[str], Optional[bool]]] = None,
@@ -282,12 +309,12 @@ def worker_account(workspace: Path, worker: str,
 
 
 def _core_move(workspace: Path) -> tuple:
-    """(is between accounts, when it moved in place to its folder's) for the core; (False, None) unread."""
+    """(is between accounts, when it was confirmed on its folder's new one) for the core; (None, None) unread."""
     try:
         import core_limit_hold
         return core_limit_hold.between_accounts(Path(workspace)), core_limit_hold.moved_at(Path(workspace))
-    except Exception:  # noqa: BLE001 -- unread is served as before
-        return False, None
+    except Exception:  # noqa: BLE001 -- unread: neither a block nor a reason
+        return None, None
 
 
 def _core_account(workspace: Path) -> Optional[str]:
@@ -356,7 +383,11 @@ def main(argv=None) -> int:
     if args not in (["show"], ["show", "--scoped"]):
         print("usage: quota_status.py show [--scoped]", file=sys.stderr)
         return 2
-    print(json.dumps(read(Path(resolve_workspace(migrate=False)), scoped="--scoped" in args), indent=2))
+    import core_recovery_state
+    workspace = Path(resolve_workspace(migrate=False))
+    runtime = core_recovery_state.recorded_runtime(workspace)  # as the gateway adapter reads it
+    block = read(workspace, runtime=runtime, scoped="--scoped" in args)
+    print(json.dumps(block or unknown(workspace, runtime=runtime), indent=2))
     return 0
 
 

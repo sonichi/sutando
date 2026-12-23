@@ -12,10 +12,16 @@ Per account: each write is keyed by the writing session's login (`claude_account
 top level is the core's account only, so readers see the core's numbers; every account's
 latest entry is under `accounts`. Another login never changes the core's numbers or status.
 An entry continues only the same identified login's; a login with no oauthAccount is advisory.
-A session still on its launch account after its folder signs in to another files under the launch account;
-one that uses the new sign-in from its next request files nothing until a reading shows the new account's windows.
-A folder that signs back in to the account a session was on proves nothing of where that session's
-requests go: a reading of other windows than its own is filed under neither account (core_limit_hold).
+A session whose folder holds a stored sign-in file stays on its launch account after the folder signs in
+to another, and files under the launch account. Any other session is on whatever account its folder is
+signed in to; after that sign-in changes under it, it files nothing until it is confirmed there
+(core_limit_hold.observe_session_use: the folder has read the same for the settle period and the session's
+transcript records a served reply to a request started after it). The settle period only withholds; it
+proves no account. After a change every reading is filed only when the transcript ties it to a request
+started after the period and its windows do not contradict the folder's account; a limit is not filed at
+all, since a failure names no request. A session that is neither the core nor a pool worker is held to the
+same from the first change of its folder on record. What cannot be read is withheld: no account is a default.
+No session's write changes the top level while the core is between accounts.
 Each identified entry carries `identity` (email, organisation, a display label), so two organisations
 under one email read apart; an entry written before that has none until its login writes again.
 
@@ -431,44 +437,68 @@ def _who(workspace, config_dir: Optional[str], core_dir: Optional[str], change: 
         identity = identity_for(config_dir, key) if bound else None
     running = _core_running(workspace)  # its launch account, until it restarts or moves in place
     is_core = bound and (key == running if running else not launched and same_login(config_dir, core_dir))
-    return key, is_core, bound, identity
+    # While the core itself is between accounts no session's write is the core's: the top level stays.
+    return key, is_core and not _core_between(workspace), bound, identity
+
+
+def _core_between(workspace) -> bool:
+    try:
+        from core_limit_hold import between_accounts
+        return between_accounts(Path(workspace)) is not False
+    except Exception:  # noqa: BLE001 — unread: no write is taken for the core's
+        return True
+
+
+def _withheld(workspace, now: Optional[float], status: Any = None, limit: bool = False,
+              transcript: Any = None) -> bool:
+    """Whether what a session reports must not be filed under its folder's account
+    (core_limit_hold.reading_withheld, limit_withheld). These only withhold; none says which account
+    it is. What cannot be read is withheld too: no account is a default."""
+    try:
+        import core_limit_hold as clh
+        ws = Path(workspace)
+        return clh.limit_withheld(ws, transcript=transcript) if limit else clh.reading_withheld(ws, status, now=now)
+    except Exception:  # noqa: BLE001
+        return True
+
+
+def _without_windows(workspace, status: Any, now: Optional[float]) -> Any:
+    """`status` without the usage windows that are not known to be the folder's account's
+    (core_limit_hold.windows_left_out); None when that cannot be read or none is left: nothing is filed."""
+    try:
+        from core_limit_hold import windows_left_out
+        out = windows_left_out(Path(workspace), status, now=now)
+    except Exception:  # noqa: BLE001
+        return None
+    if not out:
+        return status
+    kept = {k: v for k, v in status["rate_limits"].items() if k not in out}
+    return {**status, "rate_limits": kept} if windows_from_statusline({"rate_limits": kept}) else None
+
+
+UNREAD = ("", "", "unread")
 
 
 def _account_change(workspace) -> Optional[tuple]:
     """(on, now_on, held, pending or likely) when this session's folder is signed in to another account
-    than the one the session is known to use; else None, unread included. Digests only."""
+    than the one the session is known to use; None when it is not. UNREAD when that cannot be read:
+    nothing is filed then. Digests only."""
     try:
         from core_limit_hold import session_account_change
         return session_account_change(Path(workspace))
-    except Exception:  # noqa: BLE001 — unread is today's routing, never a guess
-        return None
+    except Exception:  # noqa: BLE001
+        return UNREAD
 
 
 def _between_accounts(change: Optional[tuple]) -> bool:
-    """Whether this session takes its folder's new sign-in from its next request and no reading has
-    proved it there yet: what it reports cannot be filed under either account for certain."""
+    """Whether this session's folder changed its sign-in under it and the session is not confirmed
+    there yet: what it reports cannot be filed under either account for certain."""
     from core_limit_hold import HELD
     return bool(change) and change[2] != HELD
 
 
-def _of_account_left(workspace, status: Any, now: Optional[float]) -> bool:
-    try:
-        from core_limit_hold import reading_of_account_left
-        return reading_of_account_left(Path(workspace), status, now=now)
-    except Exception:  # noqa: BLE001
-        return False
-
-
-def _just_moved(workspace, now: float) -> bool:
-    try:
-        from core_limit_hold import just_moved
-        return just_moved(Path(workspace), now=now)
-    except Exception:  # noqa: BLE001
-        return False
-
-
 def moved_at(workspace) -> Optional[float]:
-    """When a reading proved this session moved in place to its folder's account (this launch), else
+    """When this session was confirmed on the account its folder changed to under it (this launch), else
     None: a usage report read before then was not read for the session as it runs now."""
     try:
         from core_limit_hold import session_moved_at
@@ -492,7 +522,10 @@ def record_statusline(workspace, status: Any, now: Optional[float] = None,
     change = _account_change(workspace)
     if windows_from_statusline(status) is None or _between_accounts(change):
         return False
-    if _of_account_left(workspace, status, now):  # a late answer to a request sent before the move
+    if _withheld(workspace, now, status=status):
+        return False
+    status = _without_windows(workspace, status, now)
+    if status is None:
         return False
     seen = observed_at(status, now)
     key, is_core, bound, identity = _who(workspace, config_dir, core_dir, change)
@@ -526,13 +559,17 @@ def record_usage_report(workspace, report: Any, stale_after_s: float, now: Optio
 
 
 def record_rate_limit(workspace, now: Optional[float] = None, detail: str = "",
-                      config_dir: Optional[str] = None, core_dir: Optional[str] = None) -> bool:
-    """Record one StopFailure `rate_limit` under the session's account; True when written. Not written
-    while the session is between accounts, nor just after its move: the request may be the old account's."""
+                      config_dir: Optional[str] = None, core_dir: Optional[str] = None,
+                      transcript: Any = None) -> bool:
+    """Record one StopFailure `rate_limit` under the session's account; True when written. After the
+    session's folder changed its sign-in under it, only a failure whose own turn (by the entry's parent
+    chain in `transcript`) began after the settle period is filed (core_limit_hold.limit_withheld):
+    any other may be the old account's, and is filed under no account."""
     at = time.time() if now is None else now
     change = _account_change(workspace)
-    if _between_accounts(change) or _just_moved(workspace, at):
+    if change is UNREAD or _withheld(workspace, at, limit=True, transcript=transcript):
         return False
-    key, is_core, bound, identity = _who(workspace, config_dir, core_dir, change)
+    held = change if change and not _between_accounts(change) else None
+    key, is_core, bound, identity = _who(workspace, config_dir, core_dir, held)
     return _update(workspace, lambda prev: route(
         prev, key, is_core, lambda e: record_with_rate_limit(e, at, detail), bound, identity), 2.0)

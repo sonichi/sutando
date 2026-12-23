@@ -312,6 +312,7 @@ class Policy(Base):
         self.save("A", "B", "C")
         clh.observe_session_switch(self.ws, None, T0 - 60)
         self.sign_in("B")                              # the owner's own switch, a minute ago
+        clh.observe_session_switch(self.ws, None, T0 - 45)   # on record before the core was launched again
         self.moved_to("B", T0 - 30)
         claim = clh.claim_account_continue(self.ws, T0 - 20, stopped_line=True)
         self.assertTrue(claim)
@@ -320,6 +321,88 @@ class Policy(Base):
         self.assertEqual((out["status"], out["why"], self.switches), (ls.BUSY, "continue-open", []))
         self.assertEqual(clh.confirm_account_continue(self.ws, True, T0 + 1), "resumed")
         self.assertEqual(self.run_limit(now=T0 + 2)["status"], ls.SWITCHED)
+
+    def session_after_a_move(self, to, moved_at, gen=1):
+        """The core, not launched again, with two requests finished since its folder moved to `to`."""
+        import json as _json
+        self.transcript = self.ws / "transcript.jsonl"
+        epoch = clh.last_signin_change(self.ws, self.cfg)["epoch"]
+        (self.ws / "state" / clh.SIGNIN_USE_FILE).write_text(_json.dumps({
+            "launched_at": clh._launch_record(self.ws)["at"], "gen": gen, "to": key(to), "epoch": epoch,
+            "requests_ms": 9.0, "grown": 2, "transcript": str(self.transcript)}))
+        self.entries = 0
+
+    def turn_ends_on_a_limit(self, began, failed):
+        """A turn begun at `began` ends at `failed` on a usage limit, as the CLI writes both entries."""
+        import json as _json
+        from datetime import datetime, timezone
+        stamp = lambda at: datetime.fromtimestamp(at, tz=timezone.utc).isoformat()  # noqa: E731
+        self.entries += 2
+        prompt, failure = f"e{self.entries - 1}", f"e{self.entries}"
+        with open(self.transcript, "a") as fh:
+            fh.write(_json.dumps({"type": "user", "uuid": prompt, "parentUuid": None, "timestamp": stamp(began),
+                                  "message": {"content": "carry on"}}) + "\n")
+            fh.write(_json.dumps({"type": "assistant", "uuid": failure, "parentUuid": prompt, "timestamp": stamp(failed),
+                                  "isApiErrorMessage": True, "error": "rate_limit",
+                                  "message": {"model": "<synthetic>", "content": []}}) + "\n")
+
+    def test_a_limit_from_a_turn_begun_before_the_move_marks_no_account_and_moves_nothing_however_late(self):
+        self.save("A", "B", "C")
+        clh.observe_session_switch(self.ws, None, T0 - 7200)
+        self.sign_in("B")                              # the folder moves; the core is not launched again
+        clh.observe_session_switch(self.ws, None, T0 - 3600)
+        self.session_after_a_move("B", T0 - 3600)
+        self.turn_ends_on_a_limit(began=T0 - 3700, failed=T0 - 3500)   # the old account's, answered after the move
+        self.assertEqual(clh.limit_account(self.ws), key("B"), "two requests finished since: it reads as B's")
+        for now in (T0 - 3400, T0, T0 + 86400):        # the same failure, looked at again and again
+            out = self.run_limit(now=now, reset_at=now + 3600)
+            self.assertEqual((out["status"], self.switches, self.moves), (ls.UNATTRIBUTED, [], []), now)
+            self.assertEqual(ls.limited(self.ws, now), {}, "neither account is marked limited")
+            self.assertEqual(self.on(), key("B"), "and the folder stays where it is")
+            self.assertNotIn(out["status"], cqn.AUTO_HANDLED, "so the monitor's own limit card tells the owner")
+
+    def test_a_limit_from_a_turn_begun_after_the_move_settled_marks_the_folders_account_and_switches(self):
+        self.save("A", "B", "C")
+        clh.observe_session_switch(self.ws, None, T0 - 7200)
+        self.moved_to("A", T0 - 7000)                  # launched in the record's present history
+        self.sign_in("B")
+        clh.observe_session_switch(self.ws, None, T0 - 3600)
+        self.session_after_a_move("B", T0 - 3600)
+        settled = T0 - 3600 + clh.MOVE_SETTLE_S
+        self.turn_ends_on_a_limit(began=settled - 1, failed=settled + 30)
+        self.assertEqual(self.run_limit(reset_at=T0 + 3600)["status"], ls.UNATTRIBUTED, "begun inside the period")
+        self.turn_ends_on_a_limit(began=settled + 60, failed=settled + 90)
+        out = self.run_limit(reset_at=T0 + 3600)
+        self.assertEqual((out["status"], out["from"], self.switches), (ls.SWITCHED, key("B"), [out["to"]]))
+        self.assertIn(key("B"), ls.limited(self.ws, T0 + 1), "B's own limit")
+
+    def test_a_limit_with_no_failure_to_tie_it_to_or_first_recorded_after_a_relaunch_is_unattributed(self):
+        self.save("A", "B")
+        clh.observe_session_switch(self.ws, None, T0 - 60)
+        self.sign_in("B")
+        self.moved_to("B", T0 - 30)                    # launched again before anything read the change
+        clh.observe_session_switch(self.ws, None, T0 - 20)
+        self.assertEqual(self.run_limit()["status"], ls.UNATTRIBUTED, "what was read between is not known")
+        self.assertEqual((self.switches, ls.limited(self.ws, T0)), ([], {}))
+
+    def test_a_switch_record_corrupted_after_an_away_and_back_cannot_repair_itself_into_no_change(self):
+        """The folder went A, B, A under the core. The record is corrupted, a monitor's reading rewrites it,
+        and a late failure of B arrives."""
+        self.save("A", "B", "C")
+        clh.observe_session_switch(self.ws, None, T0 - 7200)
+        self.sign_in("B")
+        clh.observe_session_switch(self.ws, None, T0 - 3600)
+        self.sign_in("A")
+        clh.observe_session_switch(self.ws, None, T0 - 1800)
+        record = self.ws / "state" / clh.SWITCH_FILE
+        for broken in ("{not json", "[]", "null"):
+            record.write_text(broken)
+            clh.observe_session_switch(self.ws, None, T0 - 60)  # the monitor's repair
+            out = self.run_limit(reset_at=T0 + 3600)
+            self.assertEqual((out["status"], self.switches, self.moves), (ls.UNATTRIBUTED, [], []), broken)
+            self.assertEqual(ls.limited(self.ws, T0), {}, "neither account is marked limited")
+            self.assertEqual(self.on(), key("A"))
+            self.assertFalse(clh.limit_attributable(self.ws))
 
     def test_the_order_is_most_recently_used_unless_the_owner_set_one(self):
         self.save("A", "B", "C", "D", at={"B": T0 - 300, "C": T0 - 100, "D": T0 - 200})
