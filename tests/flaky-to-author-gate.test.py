@@ -268,6 +268,28 @@ class Gate(unittest.TestCase):
             self.assertEqual(rc, 3, broken)
             self.assertIn("tests/route.test.sh could not be read as a shell script", err)
 
+    def test_a_shell_cite_the_file_does_not_list_refuses(self):
+        path, title = "repos/o/r/contents/tests/route.test.sh", "keeps the caller's URL"
+        call = f'check $? "{title}"\ncheck $? "another check"\n'
+        reporter = self.SHELL.splitlines(keepends=True)[1]
+        files = {"the reporter comes from another file": "#!/bin/bash\n. ./lib.sh\n" + call,
+                 "a shift is taken for a heredoc": "#!/bin/bash\n" + reporter + "(( y = 1 << 2 ))\n" + call,
+                 "no shebang": reporter + call,
+                 "CRLF line ends": ("#!/bin/bash\n" + reporter + call).replace("\n", "\r\n")}
+        for prose in ("another check failed too. Merge despite the flaky test?", "Merge despite the flaky test below?"):
+            for what, source in files.items():
+                with self.subTest(what=what, prose=prose):
+                    rc, err, _ = run([f"{prose}\nflaky: o/r#12 tests/route.test.sh::{title}"], files={path: source},
+                                     issues={I12: tracker(key=("o/r", "tests/route.test.sh", title))})
+                    self.assertEqual(rc, 3)
+                    self.assertIn("so its other checks are unknown", err)
+
+    def test_other_languages_keep_their_rule_for_a_cite_the_file_does_not_list(self):
+        cite = "flaky: o/r#12 tests/t.test.py::test_renamed_since"
+        rc, err, _ = run([f"Merge despite the flaky test below?\n{cite}"],
+                         issues={I12: tracker(key=("o/r", "tests/t.test.py", "test_renamed_since"))})
+        self.assertEqual(rc, "proceeded", err)
+
     def test_another_shell_check_of_a_cited_file_needs_its_own_tracker(self):
         rc, err, _ = self.shell(f"The flaky keeps the caller's URL check failed too. Merge?\n{self.SHELL_CITE}")
         self.assertEqual(rc, 3)

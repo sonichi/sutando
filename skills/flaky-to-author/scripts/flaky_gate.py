@@ -95,6 +95,12 @@ def uncited_siblings(text: str, cites: list) -> list:
         if unreadable(source):
             out.append(f"{file} could not be read as a shell script, so its other checks are unknown")
             continue
+        # A shell file can read fine and still list too little (its reporter lives elsewhere, a misread
+        # heredoc): when even the cited check isn't found, the list can't clear the others.
+        lost = sorted(cited - set(titles)) if file.lower().endswith(".sh") else []
+        if lost:
+            out.append(f"{file} lists no check {lost[0]!r}, so its other checks are unknown")
+            continue
         named = [t for t in titles if t not in cited and _names_title(prose, t)]
         if named:
             out.append(f"it names {', '.join(named[:3])} in {file}, which no flaky line covers")
