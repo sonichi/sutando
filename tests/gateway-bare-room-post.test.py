@@ -194,11 +194,75 @@ class Drain(unittest.TestCase):
         self.assertEqual(len(self.posts), 2)
         self.assertFalse(self.said("NOT sent"))
 
-    def test_an_outbox_that_cannot_be_read_leaves_the_decision_to_it(self):
-        mod, f = self.lane(), self.queue(age=2 * DAY)
-        with mock.patch.object(mod._delivery_destination, "lane_items", side_effect=ValueError("unreadable")):
-            self.assertIsNone(mod._bare_room_expired(f, f.stem, BARE))
-        self.assertGreater(mod._bare_room_expired(f, f.stem, BARE), DAY)
+    def expired(self, body="hello"):
+        """A file two days old, its lane, and the outbox item that lane would send it as."""
+        f, mod = self.queue(), self.lane()
+        f.write_text(f"[channel: {BARE}]\n{body}")
+        os.utime(f, (time.time() - 2 * DAY,) * 2)
+        payload = json.dumps({"room_id": BARE, "body": body}, sort_keys=True).encode()
+        return f, mod, mod._delivery_core("proactive").backend, mod._proactive_item_id(f.stem, body), payload
+
+    def parked(self, backend, item):
+        got = self.read(backend, item)
+        return got.get("status"), got.get("reason")
+
+    def read(self, backend, item):
+        from ag2_sparrow.outbox import read_item
+        return read_item(backend.root, item) or {}
+
+    def test_a_queued_record_with_no_attempt_is_not_a_try(self):
+        """A bridge that stopped after writing the item and before sending it."""
+        f, mod, backend, item, payload = self.expired()
+        backend.publish(item, payload)
+        mod._post_proactive()
+        self.assertEqual((self.posts, f.exists()), ([], False))
+        self.assertEqual(self.parked(backend, item), ("PARKED", "too-old"))
+        self.assertEqual(len(self.said("NOT sent")), 1)
+
+    def test_another_bodys_send_under_the_same_name_is_not_this_ones_try(self):
+        f, mod, backend, item, _ = self.expired()
+        other = mod._proactive_item_id(f.stem, "an earlier body")
+        backend.publish(other, b'{"room_id": "x", "body": "an earlier body"}')
+        backend.complete(backend.claim(other, "w"), mod.CoreDeliveryOutcome.NOT_DELIVERED)
+        self.assertEqual(self.read(backend, other)["attempts"], 1)
+        mod._post_proactive()
+        self.assertEqual(self.posts, [])
+        self.assertEqual(self.parked(backend, item), ("PARKED", "too-old"))
+
+    def test_a_send_that_was_interrupted_is_settled_as_uncertain_not_as_old(self):
+        f, mod, backend, item, payload = self.expired()
+        backend.publish(item, payload)
+        token = backend.claim(item, "w")
+        backend.mark_dispatching(token)
+        backend.release(token)
+        mod._post_proactive()
+        self.assertEqual(self.posts, [])
+        self.assertEqual(self.parked(backend, item), ("PARKED", "outcome-unknown"))
+
+    def test_an_item_a_claim_still_holds_waits_and_is_set_aside_later(self):
+        f, mod, backend, item, payload = self.expired()
+        backend.publish(item, payload)
+        token = backend.claim(item, "w")
+        mod._post_proactive()
+        self.assertEqual((self.posts, f.exists()), ([], True))
+        self.assertTrue(self.said("still claimed"))
+        backend.release(token)
+        mod._post_proactive()
+        self.assertEqual((self.posts, f.exists()), ([], False))
+
+    def test_a_person_can_still_send_one_that_was_set_aside(self):
+        from ag2_sparrow.outbox import requeue_item
+        f, mod, backend, item, _ = self.expired()
+        mod._post_proactive()
+        (kept,) = (self.ws / "results" / "undelivered").glob("proactive-1800000001*")
+        requeue_item(backend.root, item, operator="owner", reason="send it")
+        kept.rename(f)
+        mod._post_proactive()
+        self.assertEqual(self.posts, [(BARE, "hello")])
+
+    def test_a_file_that_vanished_is_not_judged_by_age(self):
+        mod = self.lane()
+        self.assertFalse(mod._bare_room_expired(self.ws / "gone", {"status": "READY"}))
 
     def test_a_voice_result_waits_until_the_agent_and_its_owner_are_in_the_room(self):
         name = "proactive-result-task-1800000001000-1800000001.to-ag2space.txt"

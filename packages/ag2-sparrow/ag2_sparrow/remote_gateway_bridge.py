@@ -9563,17 +9563,15 @@ def _room_is_deliverable_here(room: str) -> bool:
 BARE_ROOM_FIRST_SEND_MAX_AGE_S = 24 * 3600
 
 
-def _bare_room_expired(claim: Path, stem: str, room: "str | None") -> "float | None":
-    """The file's age when it is past its first send; None when it may go, one already tried included."""
-    if not is_bare_room(room):
-        return None
+def _bare_room_expired(claim: Path, item: dict) -> bool:
+    """Whether `item`, the file's own outbox item, is past its first send: old, and never tried. A
+    record alone is no try: it is written before the send, which may then never have started."""
+    tried = (item.get("status") not in ("READY", "QUEUED") or item.get("attempts") or item.get("resend_epoch")
+             or dispatch_unsettled(item))
     try:
-        age = time.time() - claim.stat().st_mtime
-        if age <= BARE_ROOM_FIRST_SEND_MAX_AGE_S or _delivery_destination.lane_items(RESULTS_DIR, stem):
-            return None
-    except (OSError, ValueError):
-        return None  # its state cannot be read: the outbox decides
-    return age
+        return not tried and time.time() - claim.stat().st_mtime > BARE_ROOM_FIRST_SEND_MAX_AGE_S
+    except OSError:
+        return False
 
 
 _EVENT_ID_RE = re.compile(r"\$\S+")
@@ -9610,6 +9608,7 @@ def _reap_hidden_delivered() -> None:
                          f"delivered proactive {h.name} still not archived ({diagnostics.describe(e)})")
 _ROOM_UPGRADED = "room-upgraded"
 _DESTINATION_CHANGED = "destination-changed"
+_TOO_OLD = "too-old"
 
 
 def _payload_room(payload) -> "str | None":
@@ -9977,13 +9976,6 @@ def _post_proactive() -> None:
             _log(f"proactive {f.name} carries a skip marker — archiving, no send")
             _retire_proactive(claim, f, _archive_dir())
             continue
-        age = _bare_room_expired(claim, f.stem, room_override)
-        if age is not None:
-            if _retire_proactive(claim, f, UNDELIVERABLE_RESULTS_DIR):
-                _log(f"proactive {f.name} NOT sent to {room_override}: it was written {age / 3600:.0f}h ago, over the "
-                     f"{BARE_ROOM_FIRST_SEND_MAX_AGE_S // 3600}h limit for a first send to a room id with no server; "
-                     f"moved to {UNDELIVERABLE_RESULTS_DIR.name}/. To send it, copy it back as {f.name}")
-            continue
         attaches = _proactive_attachments(claimed_text)
         body = routed_body.strip() or ("(file attached)" if attaches else "")
         if not body:
@@ -10072,6 +10064,12 @@ def _send_proactive(claim: Path, f: Path, envelope: dict, owner_dm: bool, notice
         else:
             _log(f"proactive {f.name} HELD: it was queued for {stored_room} and its destination now "
                  f"resolves to {envelope['room_id']}; it is not re-routed")
+    elif not owner_dm and is_bare_room(envelope["room_id"]) and _bare_room_expired(claim, stored) \
+            and not core.backend.park_unclaimed(item_id, _TOO_OLD, on_release=_log_dead_claim_released):
+        _hand_back(claim, f)  # a claim still holds it: a later pass sets it aside
+        _log_backoff(("proactive-expired-claimed", item_id),
+                     f"proactive {f.name} not sent: it is too old for a first send and its item is still claimed")
+        return
     # The send and its dispatch-time recheck run under the send lock a producer takes to commit
     # an answer, so a message about a task is sent before its answer is queued or never.
     try:
@@ -10142,6 +10140,10 @@ def _send_proactive(claim: Path, f: Path, envelope: dict, owner_dm: bool, notice
             _log(f"proactive {f.name} may have reached {room} but the send was not confirmed "
                  f"({result.detail or 'no outcome'}); {where}, not sent again. Check the room first; "
                  f"to send it again (it may post twice): {how}")
+        elif reason == _TOO_OLD:
+            _log(f"proactive {f.name} NOT sent to {room}: it was written over "
+                 f"{BARE_ROOM_FIRST_SEND_MAX_AGE_S // 3600}h ago and never tried, too late for a first send to a "
+                 f"room id with no server; {where}. To send it: {how}")
         elif reason == _DESTINATION_CHANGED:
             _log(f"proactive {f.name} held for {room}, its stored room ({where}); not re-routed. "
                  f"To send it to {room}: {how}")
