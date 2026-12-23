@@ -15,6 +15,7 @@ A runtime is DATA: any object with `glyph`, `alternate_glyphs`, `idle_ready` and
     composer_text                the whole box, dewrapped: '' empty, None no prompt row
     composer_frame_visible       the frame below the box is on screen
     composer_boxed               a rule sits right above the prompt row and one below it
+    box_text                     what is typed in either CLI's box, a shell-mode `!` included
     frame_plain                  a styled capture as composer_text reads one
 
 Imports nothing outside the standard library: the package bundles this file alone.
@@ -40,6 +41,11 @@ _GHOST = re.compile(
 
 # Claude Code's idle footer; pane_gate and core-input-watch.py read it from here.
 CLAUDE_IDLE = re.compile(r"⏵⏵\s*bypass permissions on|←\s*for agents\b", re.I)
+# Codex's composer glyph varies by CLI version; its model row is the idle footer.
+CODEX_IDLE = re.compile(
+    rf"{CLAUDE_IDLE.pattern}|^[ \t]*(?:gpt-[\w.-]+|codex[\w.-]*|o[1-9][\w.-]*)\b[^\n]*[·•]",
+    re.I | re.M,
+)
 
 
 @dataclass(frozen=True)
@@ -300,6 +306,30 @@ def composer_boxed(capture: Optional[str], adapter=CLAUDE_COMPOSER) -> bool:
     if start is None or start == 0 or not BORDER_LINE.match(lines[start - 1]):
         return False
     return any(BORDER_LINE.match(row) for row in lines[start + 1:])
+
+
+_CODEX_CHOICE = re.compile(r"[›»]\s*\d+\.\s")
+
+
+def box_text(capture: str) -> Optional[str]:
+    """What is typed in the input box of Claude Code or Codex, from a styled capture and without being told
+    which: '' when empty, None when neither box is on screen (a dialog, another program). In shell mode it
+    starts with the `!` that replaces the glyph, so an empty shell-mode box is not ''."""
+    raw = [ln for ln in capture.splitlines() if _SGR.sub("", ln).strip()]
+    plain = [_SGR.sub("", ln) for ln in raw]
+    rules = [i for i, ln in enumerate(plain) if ln.startswith("──")]
+    rows = raw[rules[-2] + 1:rules[-1]] if len(rules) > 1 else []
+    if not rows or _SGR.sub("", rows[0])[:1] not in ("❯", "!"):
+        # Codex: everything below its prompt row is indented, a footer last. A working one's footer varies,
+        # and without the model row a numbered prompt row is a dialog's.
+        start = max((i for i, ln in enumerate(plain) if not ln.startswith("  ")), default=len(plain))
+        if (start >= len(plain) - 1 or plain[start][0] not in "›»!"
+                or (_CODEX_CHOICE.match(plain[start]) and not CODEX_IDLE.search(plain[-1]))):
+            return None
+        rows = raw[start:-1]
+    glyph = _SGR.sub("", rows[0])[0]
+    rows[0] = rows[0].split(glyph, 1)[1]
+    return ("!" if glyph == "!" else "") + _SGR.sub("", _GHOST.sub("", "".join(rows))).strip()
 
 
 _NUMBERED_ROW = re.compile(r"^\s*(?:❯\s*)?\d+\.\s")

@@ -55,8 +55,8 @@ release_restart_lock_of_this_launch() {
          "$rid" "$runtime" "$published" "$(date +%s)" > "$result.tmp" 2>/dev/null \
          && mv -f "$result.tmp" "$result" 2>/dev/null ;;
   esac
-  rm -rf "$lock"
-  return 0
+  . "$REPO/src/agent/restart-lock.sh"
+  release_restart_lock "$lock" "$rid"
 }
 
 # The dispatcher sets SUTANDO_DESKTOP_RUNTIME_SELECT for an explicit switch on the desktop's

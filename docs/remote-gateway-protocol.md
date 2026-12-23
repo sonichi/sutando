@@ -671,8 +671,10 @@ report (`{"model", "used_pct", "resets_at"}`, most used first; absent when none 
   60 s per attachment upload). A reply that is still in flight after its turn (a deferred upload,
   an unreadable alias ledger, a held result, an unconfirmed post) holds its room's later replies
   until its outbox item is terminal (delivered or parked) or its task is settled; past
-  `ROOM_ORDER_MAX_WAIT_S` (120 s from the reply's write) it stops holding them, and a log line
-  says so. A result that posts nothing (`[no-send]`, `[REPLIED]`, `[deduped:]`) and one with no
+  `ROOM_ORDER_MAX_WAIT_S` (120 s from the reply's first send attempt, stamped once under the
+  outbox's `.first-attempts/` so a restart keeps it) it stops holding them, and a log line
+  says so. A room worker that fails mid-run logs once and hands its remaining replies back, so the
+  next pass offers them again in order. A result that posts nothing (`[no-send]`, `[REPLIED]`, `[deduped:]`) and one with no
   recorded room are delivered on a worker of their own. Right after an upgrade the map was
   written sorted, so the first pass may order the tasks already in flight by id.
 - Earlier ledgers (`relay-task-attempts.json`, `relay-task-attempts-v2.json`) are not read or
@@ -1037,6 +1039,13 @@ stays claimed; a restart's orphan recovery may then return it to its live name, 
 DELIVERED item is archived without a resend. Every handback to a live name uses a
 no-replace rename, so a newer file a producer wrote there is never overwritten.
 
+A `[channel: ]` room id may name no server: room version 12 ids are `!` and 43 characters of
+`[A-Za-z0-9_-]`, nothing looser. Such a file is posted by the only connection or, with several,
+by the primary (`connections.serves_bare_room`, the rule room tools act by); a room only a
+secondary connection can read refuses the post, which parks as any room refusal does. One whose
+send was never tried 24 hours after it was written parks `too-old` instead, with the logged
+requeue command; an outbox record with no attempt, dispatch mark or requeue on it is not a try.
+
 The file is still claimed by rename (`.sending.<pid>`, recovered by `_recover_orphan_proactive`
 when its owner dies): that is what keeps the other bridges polling `results/proactive-*.txt`
 off it. It does not decide delivery; the outbox item's claim and dispatch mark do, so a file
@@ -1236,18 +1245,31 @@ not promise downstream Matrix delivery.
 - **A room named by the voice client is a claim, not a destination.** The
   desktop's in-room voice session announces its room with a `session.context`
   frame (handled by the optional `skills/ag2space-voice/` plugin, which writes the
-  request), but only the gateway can prove membership. The bridge answers
+  request), but only the gateway can prove membership. The core's bridge for the
+  room's own server (never one connected to another server, nor a pool worker's,
+  whose agent is another one) answers
   `state/voice-room-checks/<key>.request.json` with `<key>.verdict.json`
   (`src/voice_room_membership.py`): `verified` only when `/v1/room`
   `{"op": "members"}` lists BOTH the agent and the owner from `GET /v1/agents`;
-  an unreadable room, a missing identity or no bridge at all is a refusal and
-  the session stays on the owner DM. The same verdict gates the claim of a
+  an unreadable room, a missing identity or no bridge for that server is a refusal and
+  the session stays on the owner DM. The room's server (the part of its id after
+  the first colon) decides, not membership: for a room on a server this install
+  has no connection to, no bridge answers, the voice client gives up after 6 s and
+  the session stays on the owner DM, even if a connected agent is a member of that
+  room. A room id that names no server (room version 12) is answered for by the
+  connection that posts to it: the only one, else the primary. Which one that is can
+  change, so the voice agent asks for such a room every time and reuses no saved verdict. The same verdict gates the claim of a
   voice result, and only this shape: a file named
   `results/proactive-result-*.to-ag2space.txt` whose body's `[channel: !room]`
   redirect names a Matrix room. An unverified room's file is left in place,
   logged once per hold, and re-checked on every scan; it is released when the
-  room verifies and is never posted or rerouted to the owner DM before that,
-  with no age limit. Nothing else is ever held by this check: an untagged
+  room verifies. After 10 minutes of refusals in a row it goes to the owner's DM
+  instead, under one line saying why: the bridge claims the file and rewrites it to
+  the `[dm-only]` shape, so from then on it names no room and is sent once, to the DM.
+  The time counts while the bridge runs and the machine is awake; a restart starts it
+  again. It stays held, for its room, while there is no usable owner DM, when the
+  result guard withholds its body from that room, or when an earlier send to the room
+  may have gone through (the last two are logged once). Nothing else is ever held by this check: an untagged
   `proactive-result-*.txt` (whatever its body opens with), a tagged file with
   no room line or a skip marker, and any other `proactive-*.txt` follow the
   ordinary claim rules. Verdicts are cached 60 s per room on both sides;

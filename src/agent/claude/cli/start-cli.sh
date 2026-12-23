@@ -260,9 +260,8 @@ esac
 release_orchestrator_lock() {
   [ -n "${GR_RID:-}" ] || return 0
   local ws; ws="$(bash "$REPO/scripts/sutando-config.sh" workspace 2>/dev/null)" || return 0
-  local lock="$ws/state/locks/graceful-restart.lock"
-  [ "$(cat "$lock/rid" 2>/dev/null)" = "$GR_RID" ] && rm -rf "$lock"
-  return 0
+  . "$REPO/src/agent/restart-lock.sh"
+  release_restart_lock "$ws/state/locks/graceful-restart.lock" "$GR_RID"
 }
 log_restart_attempt() {
   sutando_restart_attempt_log "$REPO" "${FORCE_RESTART:+force-restart}${FORCE_RESTART:-restart}" "$1"
@@ -620,6 +619,23 @@ if [ -n "$PY" ] && [ -f "$REPO/src/core_limit_hold.py" ]; then
   fi
 fi
 
+# The one check both starts below share. A quit at start goes to stderr, which the caller shows,
+# and to logs/restart-attempts.log, whether or not a restart was asked for.
+confirm_core() {
+  local rc=0
+  confirm_claude_or_retry_without_plugins "$1" || rc=1
+  [ -z "$CLAUDE_LAUNCH_NOTE" ] || echo "  ⚠ $CLAUDE_LAUNCH_NOTE" >&2
+  [ -z "$CLAUDE_LAUNCH_NOTE$CLAUDE_LAUNCH_FAILURE" ] \
+    || sutando_restart_attempt_log "$REPO" start "${CLAUDE_LAUNCH_NOTE:-FAILED: $CLAUDE_LAUNCH_FAILURE}"
+  return "$rc"
+}
+
+launch_core_session() {
+  # In one request with the launch, so even an instant exit leaves its pane to read.
+  create_claude_session ';' set-option -w -t "=$SESSION:" remain-on-exit on || return 1
+  confirm_core "$(tmux -S "$TMUX_SOCKET" display-message -p -t "=$SESSION:" '#{pane_id}' 2>/dev/null)"
+}
+
 if claude_named_tmux_session_exists; then
   # Session alive but the core claude is gone. The old behavior here was
   # kill-session — but the desktop runtime keeps SIBLING windows in this
@@ -636,16 +652,12 @@ if claude_named_tmux_session_exists; then
     tmux -S "$TMUX_SOCKET" kill-session -t "=$WATCHER_SESSION" 2>/dev/null || true
     exit 127
   fi
-  CORE_CMD=("${CLAUDE_BIN:-claude}" --name "$SESSION" ${SURFACE_ARGS[@]+"${SURFACE_ARGS[@]}"} --dangerously-skip-permissions --add-dir "$HOME" \
-    ${SETTINGS_ARGS[@]+"${SETTINGS_ARGS[@]}"} ${SESSION_ARGS[@]+"${SESSION_ARGS[@]}"} -- "$BOOT_PROMPT")
   # -P -F prints the index the window ACTUALLY landed on: when index 0 is
   # occupied (e.g. a sibling drifted there) the fallback creates the core at a
   # nonzero index, and selecting a hardcoded :0 would activate the WRONG window
   # (review-caught: attach/Console then shows the gateway, not the healed core).
-  resolve_claude_setup_token_env
-  CORE_CMD=(${SETUP_TOKEN_PREFIX[@]+"${SETUP_TOKEN_PREFIX[@]}"} "${CORE_CMD[@]}")
-  healed_idx="$(sutando_new_core_window "$TMUX_SOCKET" "$SESSION" ${ENV_ARGS[@]+"${ENV_ARGS[@]}"} \
-    ${CWD_ARGS[@]+"${CWD_ARGS[@]}"} "${CORE_CMD[@]}")" \
+  # A placeholder first: the pane must be set to outlive its command before claude runs in it.
+  healed_idx="$(sutando_new_core_window "$TMUX_SOCKET" "$SESSION" ${CWD_ARGS[@]+"${CWD_ARGS[@]}"} sleep 60)" \
     || healed_idx=""
   if [ -z "$healed_idx" ]; then
     # No window at all: a watcher left from the dead core would type into a sibling.
@@ -658,20 +670,27 @@ if claude_named_tmux_session_exists; then
   tmux -S "$TMUX_SOCKET" select-window -t "$SESSION:$healed_idx" 2>/dev/null || true
   ensure_core_monitor
   # new-window returning an index proves tmux ACCEPTED the command, not that the
-  # child lives; poll before opening intake, same bound as the fresh-start path.
-  for _ in $(seq 1 25); do
-    claude_named_session_running && break
-    sleep 0.2
-  done
-  if claude_named_session_running; then
+  # child lives; confirm before opening intake, same check as the fresh-start path.
+  CLAUDE_LAUNCH_FAILURE=""
+  healed=""
+  healed_pane="$(tmux -S "$TMUX_SOCKET" display-message -p -t "=$SESSION:$healed_idx" '#{pane_id}' 2>/dev/null)" || healed_pane=""
+  if [ -z "$healed_pane" ] || ! respawn_claude_pane "$healed_pane"; then
+    # The placeholder is all this window holds.
+    CLAUDE_LAUNCH_FAILURE="claude could not be started in it"
+    tmux -S "$TMUX_SOCKET" kill-window -t "=$SESSION:$healed_idx" 2>/dev/null || true
+  elif confirm_core "$healed_pane"; then
+    healed=1
+  fi
+  if [ -n "$healed" ]; then
     record_confirmed_core_runtime claude "$PY"
     clear_shutdown_sentinel
     CORE_WINDOW="$healed_idx"
     ensure_task_notifier
   else
-    echo "  ⚠ healed window did not come up within ~5s — sentinel NOT cleared, no core is serving." >&2
+    echo "  ⚠ healed window did not come up${CLAUDE_LAUNCH_FAILURE:+ ($CLAUDE_LAUNCH_FAILURE)} — sentinel NOT cleared, no core is serving." >&2
     # A surviving sibling window keeps the session alive; a watcher would type into it.
     tmux -S "$TMUX_SOCKET" kill-session -t "=$WATCHER_SESSION" 2>/dev/null || true
+    exit 1
   fi
   if [ -t 1 ]; then
     echo "Attaching to healed $SESSION (Ctrl-b d to detach)..."
@@ -757,8 +776,8 @@ apply_claude_tmux_defaults
 # (kill-then-create), not a bare rerun.
 if [ -t 1 ]; then
   ensure_core_monitor   # backgrounded child survives the exec below
-  if ! launch_claude_session; then
-    echo "  ⚠ $SESSION ${CLAUDE_LAUNCH_FAILURE:+not launched: $CLAUDE_LAUNCH_FAILURE}${CLAUDE_LAUNCH_FAILURE:-did not come up within ~5s of launch} — start FAILED." >&2
+  if ! launch_core_session; then
+    echo "  ⚠ $SESSION ${CLAUDE_LAUNCH_FAILURE:-did not come up within ~5s of launch} — start FAILED." >&2
     [ -n "$RESTART_REQUESTED" ] && log_restart_attempt "FAILED: ${CLAUDE_LAUNCH_FAILURE:-core did not come up within ~5s}"
     exit 1
   fi
@@ -774,8 +793,8 @@ else
   # failed launch (tmux server refusal, claude crash-on-start, a bad flag) still
   # exits 0 and Sutando.app reports "Core restarted" while nothing is serving —
   # the same false-success class as the --restart kill race above.
-  if ! launch_claude_session; then
-    echo "  ⚠ $SESSION ${CLAUDE_LAUNCH_FAILURE:+not launched: $CLAUDE_LAUNCH_FAILURE}${CLAUDE_LAUNCH_FAILURE:-did not come up within ~5s of launch} — start FAILED." >&2
+  if ! launch_core_session; then
+    echo "  ⚠ $SESSION ${CLAUDE_LAUNCH_FAILURE:-did not come up within ~5s of launch} — start FAILED." >&2
     [ -n "$RESTART_REQUESTED" ] && log_restart_attempt "FAILED: ${CLAUDE_LAUNCH_FAILURE:-core did not come up within ~5s}"
     exit 1
   fi

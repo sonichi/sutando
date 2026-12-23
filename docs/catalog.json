@@ -21,7 +21,7 @@
    ],
    "status": "active",
    "canonical_for": "per-channel tier rules: TOFU onboarding, allowFrom/tierMap, Discord contextNotFrom gate, the bridge-owned sandbox runners (src/sandbox/), AG2 Space collaborator opt-in, AG2 Space owner-mention tasks, ambient taskify provenance",
-   "last_verified": "2026-12-14"
+   "last_verified": "2026-12-23"
   },
   "docs/adr/0001-pointer-teacher-brain.md": {
    "title": "Pointer Teacher brain: accessibility-first, Gemini-vision fallback",
@@ -53,7 +53,7 @@
    ],
    "status": "canonical",
    "canonical_for": "running, attributing, reporting, and comparing black-box Sutando benchmarks",
-   "last_verified": "2026-11-25"
+   "last_verified": "2026-12-05"
   },
   "docs/benchmark-reports/2026-08-24-3a73e03.md": {
    "title": "Sutando comprehensive benchmark — 2026-08-24",
@@ -504,7 +504,7 @@
    ],
    "status": "canonical",
    "canonical_for": "why each proactive-loop step exists: the measurement, the incident and the reasoning the skill file no longer carries",
-   "last_verified": "2026-12-08"
+   "last_verified": "2026-12-22"
   },
   "docs/recovery-issue-metrics.md": {
    "title": "Recovery issue metrics",
@@ -544,8 +544,8 @@
     "contributors"
    ],
    "status": "canonical",
-   "canonical_for": "optional task-sequencing skill: validated dependency plans and outcome-driven readiness frontiers",
-   "last_verified": "2026-12-05"
+   "canonical_for": "optional task-sequencing skill: dependency readiness from supplied outcomes and failed-task retry previews",
+   "last_verified": "2026-12-10"
   },
   "docs/task-watcher-hosting-modes.md": {
    "title": "Task watcher hosting modes — session watcher, standby, supervisor",
@@ -555,7 +555,7 @@
    ],
    "status": "canonical",
    "canonical_for": "how one inbox keeps exactly one announcer: the session watcher and the supervisor's standby, the tag and verdicts, readiness, the handoff contract, the task-watch Mod (default for pool workers, opt-in for the core) and the alert-only standby on a Mod seat",
-   "last_verified": "2026-12-07"
+   "last_verified": "2026-12-22"
   },
   "docs/learning-window.md": {
    "title": "Retained learning windows",
@@ -628,7 +628,7 @@
    ],
    "status": "canonical",
    "canonical_for": "agent-native design rules: Action parity under the same authority, controls instead of prose for known actions, card and click trust rules, and the contributor and reviewer checklist",
-   "last_verified": "2026-11-11"
+   "last_verified": "2026-12-22"
   },
   "docs/core-recovery-record.md": {
    "title": "Core recovery record (core_recovery.v1)",
@@ -638,7 +638,7 @@
    ],
    "status": "canonical",
    "canonical_for": "the core recovery record state/core-recovery.json: its states, fields, bounds, runtimes, single writer and the core_recovery.v1 contract fixtures",
-   "last_verified": "2026-12-19"
+   "last_verified": "2026-12-22"
   },
   "docs/mcp-turn-grants.md": {
    "title": "Sparrow MCP turn grants",

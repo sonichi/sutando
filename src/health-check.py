@@ -101,6 +101,7 @@ from gateway_serving import (  # noqa: E402
 from task_archive import find_task_file  # noqa: E402
 from sutando_config import config_get  # noqa: E402
 import skill_roots  # noqa: E402
+from policy.guardrail import SANDBOXED_CODEX_COMMAND  # noqa: E402
 import system_load  # noqa: E402
 # Workspace = runtime-state root (tasks/, results/, state/). REPO_DIR stays the
 # source-code root (src/, skills/, logs/, .env, build_log.md). Before PR #762's
@@ -920,6 +921,11 @@ def check_pane_key_fence(socket: "str | None" = None) -> dict:
         return {"name": "pane-key-fence", "status": "fail", "detail": (
             f"automated sends blocked on {', '.join(fenced)}; stop the old server and reconcile "
             "delivery before explicit recovery (docs/codex-core.md)")}
+    stuck = sorted(f"{pane} on {path}" for path in sockets for pane in tmux_pane_keys.stuck_panes(path, tmux=_resolve_tmux_bin()))
+    if stuck:
+        return {"name": "pane-key-fence", "status": "fail", "detail": (
+            f"automated sends blocked in pane {', '.join(stuck)}: a person's turn there ended and its input "
+            "line still holds text or cannot be read; open the pane, close any dialog and clear it there (Enter would send it)")}
     return {"name": "pane-key-fence", "status": "ok",
             "detail": "busy" if "busy" in states.values() else "clear"}
 
@@ -1673,19 +1679,26 @@ def check_workspace_wiring() -> "dict | None":
 
 def check_decision_card_clicks(workspace_dir: Optional[Path] = None) -> "dict | None":
     """The periodic wakeup for decision-card clicks: a deferred click, or a handoff whose lease ran
-    out unacked, has no task left to trigger its retry, so this warns until a `clicks` pass runs."""
+    out unacked, has no task left to trigger its retry, so this warns until a `clicks` pass runs. A click
+    another session has left waiting too long is named with that session, since only it can take it."""
     import pending_questions_reader as pq_reader  # noqa: PLC0415 — the core contract, adapter injected
     ws = Path(workspace_dir) if workspace_dir else WORKSPACE_DIR
     try:
-        due, _ = pq_reader.due_clicks(ws, skill_roots.declared(pq_reader.DECLARATION, ws))
+        store = skill_roots.declared(pq_reader.DECLARATION, ws)
+        due, _ = pq_reader.due_clicks(ws, store)
+        held, _ = pq_reader.held_clicks(ws, store)
     except Exception:  # noqa: BLE001 — an unreadable store is not a click owed
         return None
-    if not due:
-        return None
-    return {"name": "decision-card-clicks", "status": "warn",
-            "detail": (f"{len(due)} decision-card click(s) owe a pass or need attention ({', '.join(due)}) — run "
-                       "`python3 src/pending_questions_reader.py clicks` and handle its output as for a "
-                       "`hitl_click: true` task (CLAUDE.md, Pending decisions)")}
+    parts = []
+    if due:
+        parts.append(f"{len(due)} decision-card click(s) owe a pass or need attention ({', '.join(due)}) — run "
+                     "`python3 src/pending_questions_reader.py clicks` and handle its output as for a "
+                     "`hitl_click: true` task (CLAUDE.md, Pending decisions)")
+    late = [f"{h['ask_id']} for {h['asker']}" for h in held or [] if h["overdue"]]
+    if late:
+        parts.append(f"{len(late)} answered card(s) wait for the session that sent them ({', '.join(late)}) — have "
+                     "that session run its own `clicks`; a retired worker's answers come to the core")
+    return {"name": "decision-card-clicks", "status": "warn", "detail": "; ".join(parts)} if parts else None
 
 
 def check_task_event_handler(workspace_dir: Optional[Path] = None) -> "dict | None":
@@ -11111,7 +11124,7 @@ def check_sandbox_delegation(window_sec: int = 86400) -> dict:
         f"{', …' if len(hits) > 3 else ''}). The sandbox is the ONLY permitted path "
         "for a non-owner task, so those senders were answered by nobody. "
         "Isolation held; the capability behind it did not. Run "
-        "`codex exec --sandbox read-only -C /tmp -- 'reply OK'` to see the reason, "
+        f"`{SANDBOXED_CODEX_COMMAND} -C /tmp -- 'reply OK'` to see the reason, "
         "and report it to the owner: Codex provider and model settings are theirs to change."
     )
     if unreadable:

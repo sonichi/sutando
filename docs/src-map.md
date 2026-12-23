@@ -175,6 +175,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`launch_hooks.py`** — Launch hooks: the scripts installed skills declare with the manifest field `on_launch`, each started once per core launch, detached, so no launch waits on or fails because of one.
 - **`limit_auto_switch.py`** — On a usage limit, switch the session to the next model that has quota, once, when the owner has turned that on (the model-switch skill's MODEL_SWITCH_AUTO_ON_LIMIT, read by scripts/switch-model.sh).
 - **`limit_wording.py`** — The words a CLI uses to name a usage limit ("session", "weekly", "5-hour"), as regex text shared by every reader of a refused turn or a limit banner.
+- **`line-lock.sh`** — Sourced: one automated line at a time per session, from its first byte to its Enter.
 - **`live-agent-runtime.ts`** — LiveAgentRuntime — step 5a-2 of the interaction-planes refactor.
 - **`local_api_gate.py`** — The one gate for the loopback HTTP services' privileged routes.
 - **`local_record.py`** — Local JSON records: one object per file under a directory, each written whole in one rename and read back only when its file name is a safe single path segment that the record itself names.
@@ -209,6 +210,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`owner_room_access.py`** — How a room-database adapter reaches the owner's room: capability lookup, owner DM, agent identity and credentials.
 - **`pane_composer.py`** — The one reader of a CLI's input box (its composer) from a captured tmux pane: the prompt row, the text typed in it, and whether the box's frame is on screen.
 - **`pane_key_policy.py`** — Which pane keys may confirm or cancel a dialog, and Claude Code's account screen that must never get one.
+- **`pane_typist.py`** — A person's turn at an agent's keyboard: a short lease on one pane that holds automated senders back.
 - **`peer-watch.py`** — Read a peer host's restart-watch signal WITHOUT confusing a stale view for a dead peer.
 - **`pending_questions_reader.py`** — The one way core reads owner pending questions: through the store adapter an installed skill declares in its manifest (`pending_questions_store`), loaded by the path an edge injects — core names no skill, scans no root and carries no question schema.
 - **`pending_questions_triage.py`** — Triage-queue policy for owner pending questions: ranking, re-check verdict, dismissal.
@@ -334,6 +336,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`team_result_guard.py`** — Alias of `policy.egress.result` (phase-1a restructure); one transition window.
 - **`telegram-bridge.py`** — Telegram bridge for Sutando — polls bot messages, writes to tasks/, sends replies from results/.
 - **`telemetry.py`** — Anonymous, opt-out product telemetry for Sutando (PostHog).
+- **`terminal_session.py`** — One interface to the terminal an agent runs in: start, send, read, status, attach, stop.
 - **`tmp-paths.ts`** — Shared cross-platform temp-file paths used by both writers and readers.
 - **`tmux-pane-keys.sh`** — tmux-pane-keys.sh [--tmux BIN] --python PY -S SOCKET -t TARGET [--timeout SECS] [--expected-pid PID] -- <send-keys args...> tmux-pane-keys.sh [--tmux BIN] --python PY -S SOCKET -t PANE [--timeout SECS] --fence PREDICATE ACTION Leaves pane mode and sends in one tmux step, bounded; or runs ACTION only while the format PREDICATE holds for PANE, else orphans the ticket (exit 1, nothing sent).
 - **`tmux-probe-cli.py`** — Tiny CLI over tmux_probe.has_session(), for callers (start-cli.sh's relay loop) that cannot import Python but must not duplicate its ABSENT_SIGNATURES.
@@ -407,6 +410,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`graceful-restart.sh`** — Graceful core-restart orchestrator.
 - **`launch-path.sh`** — Launch-PATH policy shared by the runtime launchers and health-check's restart env: the engine-owned directories a core launch needs that a launchd job's PATH lacks.
 - **`restart-guard.sh`** — Shared policy for both runtime launchers: a `--restart` issued from inside the core session kill-sessions the very agent running the command.
+- **`restart-lock.sh`** — The graceful-restart lock's guard: every read-then-change of that lock, by the orchestrator or a launcher, runs whole under one kernel lock, which the kernel frees if the process dies.
 - **`restart-prep.sh`** — Graceful-restart Phase-1 prep; see notes/graceful-restart-design.md.
 - **`start-cli.sh`** — Canonical persistent-core launcher.
 - **`stop-core.sh`** — src/agent/stop-core.sh — stop ONLY the core CLI tmux session (sonichi#2401).
@@ -606,5 +610,6 @@ One entry per agent-facing module. 5 without a usable header comment.
 
 ## `src/sandbox/`
 
+- **`codex-argv.sh`** — The start of every non-owner codex command, for bash callers.
 - **`codex-bounded.sh`** — Bounded runner for sandboxed codex (or any) delegation.
 - **`review-pr.sh`** — review-pr <pr-number> [--max secs] [--stall secs] — read-only Codex review of a PR.

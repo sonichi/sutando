@@ -338,7 +338,7 @@ from . import undelivered_quarantine
 from . import claude_local_profile
 from . import deleted_binding
 from . import result_labels
-from .proactive_routing import (PROACTIVE_OUTBOX_DIRNAME, about_task, about_task_ts, proactive_filename,
+from .proactive_routing import (PROACTIVE_OUTBOX_DIRNAME, about_task, about_task_ts, is_bare_room, proactive_filename,
                                 proactive_item_id, read_attachment, resolve_attachment_path)
 from .team_guardrail import ag2space_tier_lines, owner_mention_lines
 from . import team_result_guard
@@ -350,6 +350,7 @@ from . import delivery_destination as _delivery_destination
 from .outbox import dispatch_unsettled, record_provider_ref, released_by_operator
 from .outbox import RetrySchedule, delivered_body_differs, effective_item_id, read_item, source_digest
 from .outbox import list_items, requeue_item_with_epoch, RequeueOutcome, withdraw_unsent
+from .outbox import forget_first_attempt, note_first_attempt
 from .proactive_recovery import claim_owner_may_be_alive as _pid_alive
 from .send_failure_policy import MAX_TRANSIENT_ATTEMPTS, ROOM_REFUSAL_ATTEMPTS
 from .delivery_core import (WITHDRAWN, DeliveryCore, DesignAClaimBackend, DrainStatus,
@@ -365,7 +366,7 @@ from .result_ready import (identity_of, read_ready_result, read_ready_result_wit
 from . import result_disposal as disposal
 from .result_publish import (is_staged_for as _is_staged_for, publish_staged as _publish_staged_whole,
                              stage_text as _stage_text)
-from .dedup_recovery import plan_dedup_recovery, classify_holder_delivery
+from .dedup_recovery import plan_dedup_recovery, classify_holder_delivery, resolve_holder_id
 from . import pool_record
 from . import task_attempts
 from . import task_step_publisher
@@ -1520,6 +1521,14 @@ def _handle_hitl_action(task: dict):
         out = handler.offer_task(task)
     except Exception as e:  # noqa: BLE001 — a broken click must not stall the poll loop
         _log(f"hitl: task-relay click {task_id} not applied: {diagnostics.describe(e)}")
+        if not getattr(handler, "last_words", ""):
+            return False
+        out = "applied"
+    words = getattr(handler, "last_words", "")
+    if words:
+        # The owner's own message, not a recorded click. To the card's sender when it recorded one, else
+        # to the core: a session card's own session is the stopped one.
+        task["task"], task["requested_worker"] = words, getattr(handler, "last_asker", "") or "core"
         return False
     if out == "rejected":
         return "rejected:" + (getattr(handler, "last_reason", "") or "stale or malformed")
@@ -1531,6 +1540,10 @@ def _handle_hitl_action(task: dict):
         # Recorded, and the requirement asked for a turn: the same relay task goes on to
         # the core (idempotent by id) with a header saying it is a click, not an order.
         task["hitl_click"] = "true"
+        task["task"] = handler.turn_text(str(task.get("task") or ""))
+        asker = getattr(handler, "last_asker", "")
+        if asker:  # the turn is the card's sender's: the router delivers it there, and wakes it
+            task["requested_worker"] = asker
         return False
     if out == "ignored" and getattr(handler, "last_branch", None) == "fallback":
         # A non-owner typed a label as a reply: that is a message, not a click
@@ -2647,6 +2660,9 @@ PROACTIVE_ROOM_KEEP: Callable[[], bool] | None = None
 # Host-injected () -> bool: whether this bridge owns unaddressed nudges and the owner's cards.
 # None (standalone default): only the bridge launched without GATEWAY_INSTANCE does.
 OWNS_UNADDRESSED: Callable[[], bool] | None = None
+# Host-injected (room) -> bool: whether this lane serves a room id that names no server.
+# None (standalone default): the bridge that owns unaddressed nudges does.
+SERVES_BARE_ROOM: Callable[[str], bool] | None = None
 # Host-injected (path) -> bool: an owner-directed file this lane delivers although it owns no
 # unaddressed ones (a worker's lane, its worker's files). None: only `owns_unaddressed` decides.
 PROACTIVE_OWN_FILE: Callable[..., bool] | None = None
@@ -9068,7 +9084,7 @@ def _fold_target(tid: str, wire: str, holder: "str | None") -> "str | None":
     relay = _relay_result(tid, wire)
     if not relay:
         return None if relay is None else ""
-    delivery = _delivery_tid((holder or "").strip())
+    delivery = _delivery_tid(resolve_holder_id(TASKS_DIR, tid, (holder or "").strip()))
     if delivery is None:
         _log(f"delivery deferred for {tid} — alias ledger unreadable")
         return None
@@ -9528,8 +9544,35 @@ def _own_homeserver() -> str:
     return _delivery_destination.homeserver_of(_lane_identity())
 
 
+def _serves_bare_room(room: str) -> bool:
+    if SERVES_BARE_ROOM is None:
+        return owns_unaddressed()
+    try:
+        return bool(SERVES_BARE_ROOM(room))
+    except Exception as e:  # noqa: BLE001 - an unanswerable host leaves the file for a later pass
+        _log_backoff(("serves-bare-room", type(e).__name__),
+                     f"could not tell which connection serves a room id with no server ({diagnostics.describe(e)})")
+        return False
+
+
 def _room_is_deliverable_here(room: str) -> bool:
-    return _delivery_destination.deliverable_here(room, _own_homeserver())
+    return _delivery_destination.deliverable_here(room, _own_homeserver(), _serves_bare_room)
+
+
+# A first send to a room id with no server is not made once its file is this old: bridges that did
+# not know these ids left such files queued, and a late burst of them helps nobody.
+BARE_ROOM_FIRST_SEND_MAX_AGE_S = 24 * 3600
+
+
+def _bare_room_expired(claim: Path, item: dict) -> bool:
+    """Whether `item`, the file's own outbox item, is past its first send: old, and never tried. A
+    record alone is no try: it is written before the send, which may then never have started."""
+    tried = (item.get("status") not in ("READY", "QUEUED") or item.get("attempts") or item.get("resend_epoch")
+             or dispatch_unsettled(item))
+    try:
+        return not tried and time.time() - claim.stat().st_mtime > BARE_ROOM_FIRST_SEND_MAX_AGE_S
+    except OSError:
+        return False
 
 
 _EVENT_ID_RE = re.compile(r"\$\S+")
@@ -9566,6 +9609,7 @@ def _reap_hidden_delivered() -> None:
                          f"delivered proactive {h.name} still not archived ({diagnostics.describe(e)})")
 _ROOM_UPGRADED = "room-upgraded"
 _DESTINATION_CHANGED = "destination-changed"
+_TOO_OLD = "too-old"
 
 
 def _payload_room(payload) -> "str | None":
@@ -9857,10 +9901,10 @@ def _post_proactive() -> None:
                          "cannot tell which rooms it serves (no lane record, relay whoami gave none)")
             continue
         if route == "send" and peek_room is not None and not _room_is_deliverable_here(peek_room):
+            where = (f"on {peek_room.split(':', 1)[1]}, this lane is {_own_homeserver() or '?'}"
+                     if ":" in peek_room else "an id that names no server, which another connection serves")
             _log_backoff(("proactive-other-lane", f.name),
-                         f"proactive {f.name} left for another lane: its room is on "
-                         f"{peek_room.split(':', 1)[1] if ':' in peek_room else '?'}, "
-                         f"this lane is {_own_homeserver() or '?'}")
+                         f"proactive {f.name} left for another lane: its room is {where}")
             continue  # another homeserver's lane owns it; a claim here can only park it
         # No target of its own AND no default: skip BEFORE claiming. Claiming it
         # would spin (claim -> no destination -> hand back) on every pass.
@@ -10021,6 +10065,12 @@ def _send_proactive(claim: Path, f: Path, envelope: dict, owner_dm: bool, notice
         else:
             _log(f"proactive {f.name} HELD: it was queued for {stored_room} and its destination now "
                  f"resolves to {envelope['room_id']}; it is not re-routed")
+    elif not owner_dm and is_bare_room(envelope["room_id"]) and _bare_room_expired(claim, stored) \
+            and not core.backend.park_unclaimed(item_id, _TOO_OLD, on_release=_log_dead_claim_released):
+        _hand_back(claim, f)  # a claim still holds it: a later pass sets it aside
+        _log_backoff(("proactive-expired-claimed", item_id),
+                     f"proactive {f.name} not sent: it is too old for a first send and its item is still claimed")
+        return
     # The send and its dispatch-time recheck run under the send lock a producer takes to commit
     # an answer, so a message about a task is sent before its answer is queued or never.
     try:
@@ -10091,6 +10141,10 @@ def _send_proactive(claim: Path, f: Path, envelope: dict, owner_dm: bool, notice
             _log(f"proactive {f.name} may have reached {room} but the send was not confirmed "
                  f"({result.detail or 'no outcome'}); {where}, not sent again. Check the room first; "
                  f"to send it again (it may post twice): {how}")
+        elif reason == _TOO_OLD:
+            _log(f"proactive {f.name} NOT sent to {room}: it was written over "
+                 f"{BARE_ROOM_FIRST_SEND_MAX_AGE_S // 3600}h ago and never tried, too late for a first send to a "
+                 f"room id with no server; {where}. To send it, run (moving or copying the file back does not): {how}")
         elif reason == _DESTINATION_CHANGED:
             _log(f"proactive {f.name} held for {room}, its stored room ({where}); not re-routed. "
                  f"To send it to {room}: {how}")
@@ -11310,6 +11364,7 @@ def _start_delivery(items: list, inflight: "set[str]", room: "str | None" = None
             _DELIVERING_ROOMS.add(room)
 
     def run():
+        n = 0
         try:
             for n, (tid, rfile, raw, generation) in enumerate(items):
                 if _outbound_spent():          # checked before every send, the first included
@@ -11320,6 +11375,10 @@ def _start_delivery(items: list, inflight: "set[str]", room: "str | None" = None
                     _release_unsent(items[n + 1:])
                     _log(f"room order: {tid} is still in flight — its room's later replies wait")
                     break
+        except Exception as e:  # noqa: BLE001 — the rest go back to be offered again, in order
+            _log(f"room order: the worker failed at {items[n][0]} ({diagnostics.describe(e)}) — "
+                 f"{len(items) - n} repl{'y' if len(items) - n == 1 else 'ies'} offered again next pass")
+            _release_unsent(items[n:])
         finally:
             if room:
                 with _DELIVERING_MUTEX:
@@ -11369,15 +11428,33 @@ def _reply_room(tid: str, rfile: Path, rooms: "dict[str, str]") -> "str | None":
     return _ordered_room(tid, raw, rooms)
 
 
+def _first_send_attempt(tid: str, rfile: Path) -> "float | None":
+    """When the drain first tried to send tid's reply (kept in the outbox across restarts); the
+    reply's write time when that stamp cannot be kept."""
+    try:
+        at = note_first_attempt(_delivery_core().backend.root, _broker_tid(tid))
+    except Exception:  # noqa: BLE001 — falls back to the write time below
+        at = None
+    if at is not None:
+        return at
+    try:
+        return rfile.stat().st_mtime
+    except OSError:
+        return None
+
+
 def _holds_room(tid: str, rfile: Path, inflight: "set[str]") -> bool:
     """Whether tid's reply, not yet settled, still holds its room's later replies back; past
-    ROOM_ORDER_MAX_WAIT_S it stops holding them, so one stuck reply never silences a room."""
+    ROOM_ORDER_MAX_WAIT_S from its first send attempt it stops, so one stuck reply never
+    silences a room."""
     if _result_settled(tid, inflight):
+        with contextlib.suppress(Exception):
+            forget_first_attempt(_delivery_core().backend.root, _broker_tid(tid))
         return False
-    try:
-        waited = time.time() - rfile.stat().st_mtime
-    except OSError:
+    first = _first_send_attempt(tid, rfile)
+    if first is None:
         return True
+    waited = time.time() - first
     if waited <= ROOM_ORDER_MAX_WAIT_S:
         return True
     _log_backoff((tid, "room-order"), f"room order: {tid} unsent after {int(waited)}s — "
@@ -11440,6 +11517,8 @@ def _post_ready_results(inflight: set[str]) -> None:
         if reply_room and (reply_room in held or _room_busy(reply_room)):
             held.add(reply_room)
             continue                            # an earlier reply in its room is not out yet
+        if reply_room:
+            _first_send_attempt(tid, rfile)
         try:
             changed |= _offer_result(tid, rfile, inflight, rooms, queued, started)
         finally:

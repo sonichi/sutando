@@ -63,7 +63,7 @@ SUMMARY author=<login> email=<owner email> repos=1 prs=44 not_mine=3 due=12 comp
 | `conflicting` | `merge-base` | Merge the base into the branch (`git merge origin/<base>`), resolve, run the tests the conflict touched, push. No rebase, no force-push. |
 | `ci_red` | `triage-ci` | `python3 skills/review-preflight/scripts/ci-triage.py <N> --repo <o/r>` maps failing checks to filed issues. Caused by this PR: fix and push. Already failing on the base or filed: comment the issue link once and record it. |
 | `behind` | `merge-base` | `gh pr update-branch <N> --repo <o/r>` (a merge, not a rebase). A mechanical base merge needs no reviewer ping. |
-| `approved` | `ask-owner` | Approved on the current head, mergeable, CI not red: ask the owner once with `scripts/ask-owner.py` (with `--option`, so it is a card). Do not merge and do not enqueue: a merge queue merges, and merging is the owner's call. |
+| `approved` | `ask-owner` | Approved on the current head, mergeable, CI not red: ask the owner once with `scripts/ask-owner.py` (with `--option` and `--acts-on-answer self`, so it is a card). Do not merge and do not enqueue: a merge queue merges, and merging is the owner's call. |
 | `needs_reviewer` | `request-review` | No reviewer requested and no review yet. Pick reviewers with the `collaboration-intelligence` skill, request them on GitHub, and notify them where they read (step 4). |
 | `approved_ci_pending`, `waiting_review`, `queued` | `none` | Nothing to do this pass. |
 | `unknown` | `recheck` | GitHub has not computed mergeability yet; the next pass sees it. |

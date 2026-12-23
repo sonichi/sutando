@@ -316,11 +316,19 @@ def fallback_claims_name(name, this_channel: str) -> bool:
 
 # Discord snowflake / Matrix room-or-alias / Slack channel id. Anchored whole:
 # a substring match would classify `#room:server` off its leading character.
+# A Matrix room id that names no server (room version 12): `!` + a SHA-256 in unpadded base64url.
+BARE_ROOM = r"![A-Za-z0-9_-]{43}"
+_BARE_ROOM_RE = re.compile(BARE_ROOM)
 _TARGET_KINDS = (
     ("discord", re.compile(r"\d{17,20}\Z")),
-    ("ag2space", re.compile(r"[!#][^\s:]+:[^\s:]+\Z")),
+    ("ag2space", re.compile(rf"(?:[!#][^\s:]+:[^\s:]+|{BARE_ROOM})\Z")),
     ("slack", re.compile(r"[CDG][A-Z0-9]{6,}\Z")),
 )
+
+
+def is_bare_room(room) -> bool:
+    """Whether `room` is a Matrix room id that names no server, by its exact format."""
+    return isinstance(room, str) and bool(_BARE_ROOM_RE.fullmatch(room))
 
 
 def target_channel_kind(target) -> "str | None":

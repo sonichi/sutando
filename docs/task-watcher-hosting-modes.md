@@ -180,6 +180,9 @@ in the environment of a worker spawn opts that worker out. Either way the launch
 the Mod only when `claude --version` is at least `MIN_CLAUDE_VERSION` in
 `src/agent/claude/task-watch-mod/hooks/version.ts`; below it, it logs one line and the session keeps
 the `Monitor`. The Mod checks the same floor itself.
+A core whose Claude quits within a few seconds of starting is started once more with no plugins at all;
+that session's marker is empty, so it is on the `Monitor` until the next start, which tries the plugins
+again. The reason is on the launcher's stderr and in `<workspace>/logs/restart-attempts.log`.
 The worker default covers Claude workers only: `launch-worker-session.sh` hands a Codex worker to
 `launch-codex-worker-session.sh` before `add_task_watch_mod`, so a Codex worker keeps the supervisor's task notifier.
 

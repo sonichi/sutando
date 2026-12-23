@@ -8,7 +8,9 @@ a config dir holding channel .env files) and carries marked token, URL and insta
 agent identity values. An audit hook records every open, every environment handed to a
 grandchild, and the process's own environment at each gateway-module import and at exit;
 no sentinel file may be opened and no marked value may appear in any of them.
-The Hatch adapter suite's case runs from tests/hermetic-env-sentinels-hatch-adapter.test.py.
+The two heaviest cases run from their own files: the Hatch adapter suite's from
+tests/hermetic-env-sentinels-hatch-adapter.test.py, and the suite that stops all patches from
+tests/hermetic-env-sentinels-stopped-patches.test.py.
 """
 from __future__ import annotations
 
@@ -153,9 +155,6 @@ class Sentinels(unittest.TestCase):
                                 "the recorded child was not built from the harness file")
                 self.assertFalse(leaks(record), leaks(record))
                 self.assertEqual({e.get("SUTANDO_TELEMETRY") for e in (child, record["final_env"])}, {"0"})
-
-    def test_a_suite_that_stops_all_patches_reads_no_outer_selector(self):
-        self.check(["tests/core-restart-heartbeat-and-cron-hold.test.py"])
 
 
 class Isolator(unittest.TestCase):

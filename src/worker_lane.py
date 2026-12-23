@@ -277,9 +277,12 @@ def is_worker_card_lane(instance: str, worker: str, workspace=None, room_id: str
 
 def note_lane(worker: str, room_id: str = "", workspace=None):
     """The identity row whose lane posts `worker`'s note bound for `room_id`, or None when none can: a room
-    names its server's serving identity; a note naming no server goes to the home lane."""
+    names its server's serving identity; a note naming no server goes to the home lane, and one bound
+    for a room id that names none to the lane a card for it would take."""
     from connections import server_of_room, worker_identity, _serving
     server = server_of_room(room_id or "")
+    if room_id and not server:
+        return card_lane(worker, room_id, workspace)
     if not server:
         return primary_identity(worker, workspace)
     row = worker_identity(worker, workspace, server=server)

@@ -219,21 +219,20 @@ CONTENDER = ("import sys; sys.path.insert(0, %r); from ag2_sparrow import connec
              "cm.AGENT_LOCK_WAIT_S = 0.3; cm.LAUNCH_WAIT_S = 0.3\n"
              "print('install', cm.install(other.LOCAL, {}, %r), flush=True)\n"
              "print('launch', cm.launch_admission(%r)[1] or 'admitted', flush=True)")
-# The manager's start, as every Runner start does it: the production admission, then the root. Its stop
-# (stdin closed) is recorded as a signal, which ends a wait in admission at once, as in production.
-LAUNCHED = ("import os, signal, sys, threading; sys.path.insert(0, %r)\n"
+# The manager's start: the production admission, then the root; closing its stdin reads as a stop signal, which
+# ends the wait in admission. One thread, as every real launcher has: `_retire_run` counts on that.
+LAUNCHED = ("import os, select, signal, sys; sys.path.insert(0, %r)\n"
             "from ag2_sparrow import connect_common as cm, holder_lock, task_io\n"
             "signal.signal(cm.RETIRE_SIGNAL, lambda *a: os._exit(75))\n"
             "install = %r\n"
             "if install: holder_lock.install_id = lambda: install\n"
-            "state, stopped = {'sig': None}, threading.Event()\n"
-            "def eof():\n"
-            "    sys.stdin.read(); state['sig'] = 15; stopped.set()\n"
-            "threading.Thread(target=eof, daemon=True).start()\n"
-            "fd, why = cm.launch_admission(sys.argv[1], state, wait_s=5)\n"
+            "class State:\n"
+            "    def get(self, key):\n"
+            "        return 15 if key == 'sig' and select.select([sys.stdin], [], [], 0)[0] else None\n"
+            "fd, why = cm.launch_admission(sys.argv[1], State(), wait_s=5)\n"
             "if why: print('refused', why, flush=True); sys.exit(75)\n"
             "o = task_io.acquire_lock(sys.argv[1], %r); cm.end_admission(fd)\n"
-            "print('held', flush=True); stopped.wait(); task_io.release_lock(o)")
+            "print('held', flush=True); sys.stdin.read(); task_io.release_lock(o)")
 # The real launcher entry point (hold_and_supervise), a sleep for its consumer; argv: root, a file whose
 # absence holds it between admission and the root ('' for none), a file it appends to once it acts.
 REAL_LAUNCHER = ("import os, subprocess, sys, time; sys.path.insert(0, %r)\n"
