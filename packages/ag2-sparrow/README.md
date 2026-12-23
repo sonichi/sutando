@@ -424,8 +424,9 @@ used, withdrawn or never given, 3 when it could not be read. A no, or a card tha
 withdrawn or lapsed (read on the keepawake run, so within about 15 minutes; one that cannot be
 read is skipped, and ends after its 7 days), ends the item with one line to the asker. One lock
 per task covers reading, sending and changing its card record, so two workers send one card and
-get one go. Before the card or the notice is sent, the bridge's own check must say that the DM
-holds only the agent and its owner now. Once the card stands, `hold` queues one
+get one go. Before the card or the notice is sent, the bridge's own guard must confirm that the
+DM holds exactly the agent and its registered owner now. A yes counts only while the one who gave
+it is still that owner. `approved` guarantees one go, not what the agent does with it. Once the card stands, `hold` queues one
 line to the item's room (in its thread when it has one), then records a hold marker
 (`RESULT_DIR/.task-holds/<task id>.json`). The line is the served `runtime_text.held_line` from the
 setup cache `wake-context` reads, when that cache is usable and the line is one plain

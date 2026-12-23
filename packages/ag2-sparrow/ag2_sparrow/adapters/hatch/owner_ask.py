@@ -27,6 +27,7 @@ TRIES, RETRY_S = 3, 2.0
 USED_QUIET_S = 3600.0
 SWEEP_BUDGET_S = 45.0
 OPTIONS = [{"id": "approve", "label": "Approve"}, {"id": "decline", "label": "Decline"}]
+ANSWERED_BY = {"answerable_by": "targets", "allow_free_text": False, "response_mode": "first"}
 NO_PROPOSAL = "I was asked for something that needs your OK, and I have no recommendation."
 # How long an answer that cannot be checked is kept from the worker before it is listed as it came.
 UNCHECKED_MAX_S = 600
@@ -35,7 +36,7 @@ _QUESTION_ID = re.compile(r'"question_id":\s?"([A-Za-z0-9_-]{1,128})"')
 ENDED = {"declined": "My owner said no to this.",
          "expired": "My owner didn't answer within 7 days, so I haven't done this. Ask again if you still need it.",
          "cancelled": "The question to my owner was closed without an answer, so I haven't done this.",
-         "changed": "The question to my owner is no longer the one I asked, so I haven't done this."}
+         "changed": "The question I put to my owner no longer stands, so I haven't done this."}
 
 
 class NotAsked(Exception):
@@ -67,7 +68,8 @@ def prompt_for(fields: dict, proposal: str) -> str:
     return "\n".join(lines)
 
 
-def _owner(call: agent_actions.Client, cfg: dict) -> str:
+def _who(call: agent_actions.Client, cfg: dict) -> dict:
+    """This agent and its owner, as S.space has them now."""
     who = call.tool("ag2.whoami", {})
     actor, runtime, via = (who.get(k) if isinstance(who.get(k), dict) else {}
                            for k in ("actor", "runtime", "delegation"))
@@ -77,12 +79,12 @@ def _owner(call: agent_actions.Client, cfg: dict) -> str:
     owner = str(via.get("delegated_by") or runtime.get("owner_id") or "")
     if not valid_mxid(owner):
         raise NotAsked("I can't tell who my owner is", "ag2.whoami names no owner")
-    return owner
+    return {"agent": str(actor.get("id") or ""), "owner": owner}
 
 
 def _arguments(record: dict) -> dict:
     return {"prompt": record["prompt"], "options": OPTIONS, "target_members": [record["owner"]],
-            "answerable_by": "targets", "allow_free_text": False, "expires_in_seconds": EXPIRES_S}
+            **ANSWERED_BY, "expires_in_seconds": EXPIRES_S}
 
 
 def _question(call: agent_actions.Client, question_id: str, room: str) -> dict:
@@ -93,43 +95,52 @@ def _question(call: agent_actions.Client, question_id: str, room: str) -> dict:
 
 def _same_card(question: dict, record: dict) -> bool:
     options = [{k: o.get(k) for k in ("id", "label")} for o in question.get("options") or [] if isinstance(o, dict)]
-    return (question.get("room_id") == record["room"] and question.get("prompt") == record["prompt"]
-            and options == OPTIONS and question.get("target_members") == [record["owner"]])
+    want = {"room_id": record["room"], "question_id": record["question_id"], "created_by": record["agent"],
+            "prompt": record["prompt"], "target_members": [record["owner"]], **ANSWERED_BY}
+    return options == OPTIONS and all(question.get(k) == v for k, v in want.items())
 
 
-def _dm_is_private(cfg: dict, room: str, owner: str) -> "bool | None":
-    """The bridge's own answer to whether `room` holds only the agent and its owner now; None: it can't say."""
+class _DmHeld(agent_actions.ActionError):
+    """The owner's DM is not confirmed as this agent's and this owner's alone, so nothing was sent."""
+
+
+def _dm_hold(cfg: dict, record: dict) -> "str | None":
+    """Why nothing may go to the owner's DM now, or None: the bridge's one guard for owner-private sends."""
     os.environ["AG2_DEVICE_ENV"] = str(_cli.device_env_path())
     for key, name in (("STATE_DIR", "AGENT_CONNECT_STATE_DIR"), ("GATEWAY_INSTANCE", "GATEWAY_INSTANCE"),
                       ("AGENT_MXID", "AGENT_MXID")):
         if cfg.get(key):
             os.environ[name] = cfg[key]
     from ... import remote_gateway_bridge
-    return remote_gateway_bridge._owner_dm_is_private(room, owner)
+    return remote_gateway_bridge._owner_dm_send_hold(record["room"], {k: record[k] for k in ("agent", "owner")})
 
 
-def _find(value, key: str):
-    if isinstance(value, dict):
-        return value[key] if isinstance(value.get(key), str) else next(
-            (got for v in value.values() if (got := _find(v, key))), None)
-    return None
+def _to_owner(cfg: dict, call: agent_actions.Client, record: dict, action: str, arguments: dict, suffix="") -> dict:
+    """One call that writes in the owner's DM, checked right before it."""
+    if why := _dm_hold(cfg, record):
+        raise _DmHeld(why, transient=True)
+    return call.execute(action, arguments, record["room"], record["operation_id"] + suffix)
 
 
 def _earlier(call: agent_actions.Client, record: dict) -> "str | None":
     """The question an earlier call made under this operation id, only when it is this very card."""
     try:
-        found = _find(call.tool("operation.inspect", {"operation_id": record["operation_id"]}), "question_id")
-        return found if found and _same_card(_question(call, found, record["room"]), record) else None
+        op = call.tool("operation.inspect", {"operation_id": record["operation_id"]}).get("operation")
+        op = op if isinstance(op, dict) else {}
+        found = (op.get("result") or {}).get("question_id")
+        mine = found and op.get("action") == "room.question.ask" and op.get("room_id") == record["room"]
+        return found if mine and _same_card(_question(call, found, record["room"]),
+                                            {**record, "question_id": found}) else None
     except agent_actions.ActionError:
         return None
 
 
-def _send(call: agent_actions.Client, record: dict, sleep) -> "str | None":
+def _send(cfg: dict, call: agent_actions.Client, record: dict, sleep) -> "str | None":
     """The card's question id; None when a card may stand under this id that is not known to be this one."""
     lost = record.get("tried", False)
     for left in range(TRIES - 1, -1, -1):
         try:
-            got = call.execute("room.question.ask", _arguments(record), record["room"], record["operation_id"])
+            got = _to_owner(cfg, call, record, "room.question.ask", _arguments(record))
             if isinstance(got.get("question_id"), str) and got["question_id"]:
                 return got["question_id"]
             raise agent_actions.ActionError("room.question.ask named no question")
@@ -138,7 +149,9 @@ def _send(call: agent_actions.Client, record: dict, sleep) -> "str | None":
                 return _earlier(call, record)
             if not e.transient and lost:
                 return None  # an earlier try may have landed, so a refusal now proves nothing about it
-            lost = lost or e.transient
+            lost = lost or (e.transient and not isinstance(e, _DmHeld))
+            if not left and not lost:
+                raise NotAsked("I can't confirm that our direct chat is private", str(e)) from None
             if not (e.transient and left):
                 raise
         sleep(RETRY_S)
@@ -161,22 +174,15 @@ def _ensure(cfg: dict, result_dir: Path, tid: str, fields: dict, dm: str, propos
         if record is None:
             if not dm:
                 raise NotAsked("I have no direct chat with them", "Sparrow has read no owner DM")
-            record = {"state": "sending", "operation_id": f"hold-{tid}", "room": dm, "owner": _owner(call, cfg),
+            record = {"state": "sending", "operation_id": f"hold-{tid}", "room": dm, **_who(call, cfg),
                       "prompt": prompt_for(fields, proposal), "at": time.time()}
         else:
             record = {**record, "tried": True}  # its writer may have sent it before it stopped
-        for left in range(TRIES - 1, -1, -1):
-            private = _dm_is_private(cfg, record["room"], record["owner"])
-            if private is not None or not left:
-                break
-            sleep(RETRY_S)
-        if private is not True and not record.get("tried"):
-            raise NotAsked("I can't confirm that our direct chat is private" if private is None
-                           else "someone else is in our direct chat", "the owner DM is not confirmed private")
-        if private is not True:
-            raise agent_actions.ActionError("the owner DM is not confirmed private", transient=True)
         task_hold.write_ask(result_dir, tid, record)
-        question_id = _send(call, record, sleep)
+        question_id = _send(cfg, call, record, sleep)
+    except NotAsked:
+        task_hold.drop_ask(result_dir, tid)
+        raise
     except agent_actions.ActionError as e:
         if e.transient:  # whether it was sent is unknown: a repeat asks the same
             if record is not None:
@@ -194,9 +200,7 @@ def _tell_owner(cfg: dict, call: agent_actions.Client, result_dir: Path, tid: st
     body = (f"There is already a question card from me for this request, and I can't confirm that it asks exactly "
             f"this. I won't act on it. If you want me to do this, tell me here:\n\n{record['prompt']}")
     try:
-        if _dm_is_private(cfg, record["room"], record["owner"]) is not True:
-            raise agent_actions.ActionError("the owner DM is not confirmed private", transient=True)
-        call.execute("room.message.send", {"body": body}, record["room"], f"{record['operation_id']}-unmatched")
+        _to_owner(cfg, call, record, "room.message.send", {"body": body}, "-unmatched")
     except agent_actions.ActionError as e:
         print(f"NOTE hold: your owner was not told about {tid} yet ({e})", file=sys.stderr)
         return record
@@ -223,24 +227,25 @@ def check(cfg: dict, result_dir: Path, task_dir: Path, tid: str, instance: str =
     """`_check` on the record as it stands under its lock, noting the try first so a card that cannot be read
     goes behind the others."""
     with task_hold.ask_lock(result_dir, tid, wait_s):
-        record = task_hold.read_ask(result_dir, tid)
-        if record is None or record["state"] not in ("open", "unknown", "approved"):
-            return record or {"state": "none"}
-        record = {**record, "read_at": time.time()}
-        task_hold.write_ask(result_dir, tid, record)
-        return _check(cfg, result_dir, task_dir, tid, record, instance)
+        return _read_again(cfg, result_dir, task_dir, tid, instance)
+
+
+def _read_again(cfg: dict, result_dir: Path, task_dir: Path, tid: str, instance: str) -> dict:
+    record = task_hold.read_ask(result_dir, tid)
+    if record is None or record["state"] not in ("open", "unknown", "approved"):
+        return record or {"state": "none"}
+    record = {**record, "read_at": time.time()}
+    task_hold.write_ask(result_dir, tid, record)
+    return _check(cfg, result_dir, task_dir, tid, record, instance)
 
 
 def use(cfg: dict, result_dir: Path, task_dir: Path, tid: str, instance: str = "") -> dict:
-    """Read the card once more and spend its approval: `state` is "used", with `spent` True for the one caller
-    that may act. Any other state gives no go."""
-    record = check(cfg, result_dir, task_dir, tid, instance, task_hold.ASK_LOCK_WAIT_S)
-    if record["state"] != "approved":
-        return record
+    """Read the card once more and spend its approval, in one hold of its lock: `state` is "used", with `spent`
+    True for the one caller that may act. Any other state gives no go."""
     with task_hold.ask_lock(result_dir, tid):
-        record = task_hold.read_ask(result_dir, tid)
-        if record is None or record["state"] != "approved":
-            return record or {"state": "none"}
+        record = _read_again(cfg, result_dir, task_dir, tid, instance)
+        if record["state"] != "approved":
+            return record
         record = {**record, "state": "used", "used_at": time.time()}
         task_hold.write_ask(result_dir, tid, record)
     return {**record, "spent": True}
@@ -254,11 +259,14 @@ def _check(cfg: dict, result_dir: Path, task_dir: Path, tid: str, record: dict, 
             return record if record.get("told") else _tell_owner(cfg, client(cfg), result_dir, tid, record)
         return _end(result_dir, task_dir, tid, {**record, "state": "expired"}, instance)
     try:
-        now = verdict(_question(client(cfg), record["question_id"], record["room"]), record)
+        call = client(cfg)
+        now = verdict(_question(call, record["question_id"], record["room"]), record)
     except (agent_actions.ActionError, NotAsked):
         if record["state"] != "open" or time.time() - record["at"] < EXPIRES_S + EXPIRES_GRACE_S:
             raise
         now = "expired"  # never readable, and past its own end: nobody waits on it for good
+    if now == "approved" and _who(call, cfg) != {k: record[k] for k in ("agent", "owner")}:
+        now = "changed"  # a yes counts only while the one who gave it owns this agent
     if now == "pending" and record["state"] == "approved":
         now = "cancelled"  # the yes was taken back
     if now == "pending":

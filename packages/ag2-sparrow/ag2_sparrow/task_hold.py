@@ -393,7 +393,7 @@ def _ask_name(tid: str) -> str:
 
 
 def _ask_fields(record) -> "dict | None":
-    texts = ("operation_id", "room", "owner", "prompt")
+    texts = ("operation_id", "room", "agent", "owner", "prompt")
     if not (isinstance(record, dict) and record.get("state") in ASK_STATES
             and all(isinstance(record.get(k), str) and record[k] for k in texts)
             and isinstance(record.get("question_id", ""), str) and _valid_since(record.get("at"))

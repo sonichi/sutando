@@ -12,7 +12,6 @@ import sys
 import tempfile
 import threading
 import time
-import types
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -28,7 +27,7 @@ from ag2_sparrow.adapters.hatch import cli, keepalive, owner_ask, runtime_text, 
 
 AGENT, OWNER, ASKER = "@muse.agent:example.org", "@owner:example.org", "@dot.agent:example.org"
 ROOM, DM = "!room:example.org", "!dm:example.org"
-REAL_PRIVATE = owner_ask._dm_is_private
+REAL_HOLD = owner_ask._dm_hold
 TID, ANSWER = "task-1784700000001", "task-1784700000009"
 PROPOSAL = "I'd do this.\n\nPost in Design: “Ship it on Friday.”"
 
@@ -76,7 +75,9 @@ class Space:
             return True, {"actor": {"id": self.actor}, "delegation": None, "runtime": {"id": self.actor, "owner_id": self.owner}}
         if name == "operation.inspect":
             found = self.operations.get(a["operation_id"])
-            return (True, {"operation": {"result": {"question_id": found[1]}}}) if found and self.lookup else (
+            return (True, {"operation": {
+                "action": "room.question.ask", "room_id": self.questions[found[1]]["room_id"],
+                "result": {"question_id": found[1]}}}) if found and self.lookup else (
                 False, {"code": "NOT_FOUND"})
         if name == "room.action.read":
             q = self.questions[a["arguments"]["question_id"]]
@@ -92,7 +93,7 @@ class Space:
         if not known:
             qid = f"q_{len(self.questions) + 1}"
             self.questions[qid] = {**a["arguments"], "question_id": qid, "room_id": a["room_id"], "status": "pending",
-                                   "accepted_answers": []}
+                                   "created_by": self.actor, "accepted_answers": []}
             self.operations[a["operation_id"]] = known = (words, qid)
         return True, {"result": {"question_id": known[1], "event_id": "$card"}}
 
@@ -120,12 +121,12 @@ class Base(unittest.TestCase):
         env.chmod(0o600)
         self.cfg = {"AGENT_MXID": AGENT, "RESULT_DIR": str(self.results), "TASK_DIR": str(self.tasks),
                     "STATE_DIR": str(self.state), "GATEWAY_INSTANCE": ""}
-        self.dm, self.private = DM, True
+        self.dm, self.held = DM, None
         for patch in (mock.patch.object(cli, "_installed_config", lambda: self.cfg),
                       mock.patch.object(cli, "device_env_path", lambda: env),
                       mock.patch.object(runtime_text, "owner_dm_room", lambda *a: self.dm),
                       mock.patch.object(cli, "_lane_snapshot", lambda *a: (os.getpid(), "example.org", True)),
-                      mock.patch.object(owner_ask, "_dm_is_private", lambda *a: self.private),
+                      mock.patch.object(owner_ask, "_dm_hold", lambda *a: self.held),
                       mock.patch.object(owner_ask, "RETRY_S", 0.0)):
             patch.start()
             self.addCleanup(patch.stop)
@@ -198,7 +199,7 @@ class Asking(Base):
         self.assertEqual([n for n, a in self.space.calls][-2:], ["room.action.execute_safe", "room.action.execute"])
 
     def test_a_lost_answer_is_asked_again_with_the_same_words_even_when_new_ones_are_given(self):
-        with mock.patch.object(owner_ask, "_owner", return_value=OWNER):
+        with mock.patch.object(owner_ask, "_who", return_value={"agent": AGENT, "owner": OWNER}):
             self.space.fail = [503] * owner_ask.TRIES
             code, said = self.hold()
         self.assertEqual(code, cli.REPLY_UNCONFIRMED, said)
@@ -217,14 +218,13 @@ class Asking(Base):
             self.space.tool = lambda name, a: (False, {"code": "FORBIDDEN"}) if "execute" in name else Space.tool(
                 self.space, name, a)
         cases = ((no_dm, "I have no direct chat with them"),
-                 (lambda: setattr(self, "private", False), "someone else is in our direct chat"),
-                 (lambda: setattr(self, "private", None), "I can't confirm that our direct chat is private"),
+                 (lambda: setattr(self, "held", "not private"), "I can't confirm that our direct chat is private"),
                  (lambda: setattr(self.space, "owner", ""), "I can't tell who my owner is"),
                  (lambda: setattr(self.space, "actor", ASKER), "signed in here as another agent"),
                  (refused, "the question wasn't accepted"))
         for n, (arrange, why) in enumerate(cases):
             with self.subTest(why):
-                self.dm, self.space.owner, self.space.actor, self.private = DM, OWNER, AGENT, True
+                self.dm, self.space.owner, self.space.actor, self.held = DM, OWNER, AGENT, None
                 tid = f"task-178470000010{n}"
                 self.task(tid, ASKER, ROOM, "Do it", tier="team")
                 arrange()
@@ -271,33 +271,43 @@ class Asking(Base):
     def test_a_repeat_waits_while_the_dm_is_not_confirmed_private_and_no_notice_goes_there(self):
         with mock.patch.object(owner_ask, "_send", side_effect=agent_actions.ActionError("lost", transient=True)):
             self.assertEqual(self.hold()[0], cli.REPLY_UNCONFIRMED)
-        self.private = False
+        self.held = "not private"
         self.assertEqual(self.hold()[0], cli.REPLY_UNCONFIRMED)
         self.assertEqual((self.space.asks(), self.said()), ([], None))
-        self.private = True
+        self.held = None
         self.bound_to("Pay Dot")
-        asked = iter([True])
-        with mock.patch.object(owner_ask, "_dm_is_private", lambda *a: next(asked, False)):
+        asked = iter([None])
+        with mock.patch.object(owner_ask, "_dm_hold", lambda *a: next(asked, "not private")):
             self.assertEqual(self.hold()[0], cli.REPLY_POSTED)
         self.assertEqual(self.told(), [])
 
-    def test_the_private_check_is_the_bridges_own_for_this_installs_account(self):
-        seen = {}
+    def test_the_dm_is_checked_again_at_every_try_of_the_card(self):
+        self.space.fail = [503]
+        checks = []
+        with mock.patch.object(owner_ask, "_who", return_value={"agent": AGENT, "owner": OWNER}), \
+                mock.patch.object(owner_ask, "_dm_hold", lambda _c, r: checks.append((r["agent"], r["owner"])) or (
+                "not private" if len(checks) == 2 else None)):
+            self.assertEqual(self.hold()[0], cli.REPLY_POSTED)
+        self.assertEqual(checks, [(AGENT, OWNER)] * 3)
 
-        def answer(room, owner):
-            seen.update(room=room, owner=owner, env=os.environ["AG2_DEVICE_ENV"], state=os.environ["AGENT_CONNECT_STATE_DIR"],
-                        agent=os.environ["AGENT_MXID"])
-            return True
-        fake = types.SimpleNamespace(_owner_dm_is_private=answer)
-        with mock.patch.dict(os.environ), mock.patch.dict(sys.modules, {"ag2_sparrow.remote_gateway_bridge": fake}), \
-                mock.patch("ag2_sparrow.remote_gateway_bridge", fake, create=True):
-            self.assertIs(REAL_PRIVATE(self.cfg, DM, OWNER), True)
-        self.assertEqual((seen["room"], seen["owner"], seen["state"], seen["agent"]), (DM, OWNER, str(self.state), AGENT))
+    def test_the_dm_check_is_the_bridges_own_guard_with_the_registered_owner_and_exact_members(self):
+        from ag2_sparrow import remote_gateway_bridge as bridge
+        record = {"room": DM, "agent": AGENT, "owner": OWNER}
+        cases = ((OWNER, [AGENT, OWNER], True), (ASKER, [AGENT, OWNER], False), (OWNER, [AGENT, OWNER, ASKER], False),
+                 (OWNER, [AGENT], False))
+        for owner, members, free in cases:
+            def answer(method, path, *a, **k):
+                return {"agents": [{"id": AGENT, "owner": owner}]} if path == "/v1/agents" else {
+                    "members": [{"user_id": m} for m in members]}
+            with self.subTest(owner=owner, members=members), mock.patch.dict(os.environ), \
+                    mock.patch.object(bridge, "_req", answer):
+                self.assertEqual(REAL_HOLD(self.cfg, record) is None, free)
 
     def bound_to(self, prompt, room=DM):
         """A card someone else sent under this item's operation id."""
         self.space.tool("room.action.execute", {"action": "room.question.ask", "operation_id": f"hold-{TID}", "room_id": room, "arguments": {
-            "prompt": prompt, "options": owner_ask.OPTIONS, "target_members": [OWNER], "expires_in_seconds": 1}})
+            "prompt": prompt, "options": owner_ask.OPTIONS, "target_members": [OWNER], **owner_ask.ANSWERED_BY,
+            "expires_in_seconds": 1}})
 
     def test_an_earlier_card_is_adopted_only_when_it_is_this_very_card(self):
         words = owner_ask.prompt_for(task_fields.task_fields(self.tasks / f"{TID}.txt", self.results), PROPOSAL)
@@ -384,6 +394,8 @@ class Answers(Base):
 
     def test_a_card_that_changed_ends_the_hold_and_is_no_yes(self):
         for n, change in enumerate(({"prompt": "Something else"}, {"options": [{"id": "approve", "label": "Decline"}]},
+                                    {"created_by": ASKER}, {"question_id": "q_other"}, {"answerable_by": "any"},
+                                    {"allow_free_text": True}, {"response_mode": "multiple"},
                                     {"prompt": "Something else", "status": "expired", "accepted_answers": []})):
             with self.subTest(change):
                 tid = f"task-178470000020{n}"
@@ -431,6 +443,29 @@ class Answers(Base):
                 (self.results / f"{TID}.txt").unlink()
                 (self.results / ".hatch-reply-claims" / TID).unlink()
                 task_hold.write_ask(self.results, TID, {**self.record(), "state": "open"})
+
+    def test_a_former_owners_yes_gives_no_go(self):
+        self.space.answer("approve")
+        self.answer_task()
+        self.assertIn("owner_approved", self.items()[TID])
+        self.space.owner = "@new-owner:example.org"
+        self.assertEqual(self.approved()[0], cli.REPLY_NOT_POSTED)
+        self.assertEqual((self.record()["state"], self.said()), ("changed", f"{ASKER} {owner_ask.ENDED['changed']}\n"))
+
+    def test_another_agents_credential_gives_no_go_and_spends_nothing(self):
+        self.space.answer("approve")
+        self.answer_task()
+        self.items()
+        self.space.actor = ASKER
+        self.assertEqual(self.approved()[0], cli.REPLY_UNCONFIRMED)
+        self.assertEqual(self.record()["state"], "approved")
+
+    def test_the_last_read_and_the_spending_are_one_hold_of_the_lock(self):
+        self.space.answer("approve")
+        locks, real = [], task_hold.ask_lock
+        with mock.patch.object(task_hold, "ask_lock", side_effect=lambda *a: locks.append(a) or real(*a)):
+            self.assertTrue(owner_ask.use(self.cfg, self.results, self.tasks, TID)["spent"])
+        self.assertEqual(len(locks), 1)
 
     def test_two_workers_get_one_go(self):
         self.space.answer("approve")
