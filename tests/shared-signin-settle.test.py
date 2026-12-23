@@ -297,7 +297,7 @@ class TheMoveAsItHappened(Sessions):
 
     def test_a_state_file_left_stuck_by_an_earlier_version_recovers_on_its_next_request(self):
         later = self.stuck()
-        self.assertEqual(self.change(), (self.old, self.new, clh.LIKELY))
+        self.assertEqual(self.change(), (self.old, self.new, clh.PENDING), "what it kept names no change of now")
         self.assertIsNone(self.served(later))
         self.assertTrue(self.line(CORE, "new", later))
         rec = self.rec()
@@ -922,6 +922,27 @@ class WhatCannotBeReadIsWithheld(Sessions):
         self.assertGreaterEqual(clh.observe_switch(self.ws, other, self.old, T0 + 200)["gen"], 1)
         record.unlink()
         self.assertEqual(clh.observe_switch(self.ws, other, self.old, T0 + 300)["gen"], 0, "no record at all: a first sight")
+
+    def test_a_confirmation_from_before_a_rewritten_history_does_not_match_the_same_generation_and_account(self):
+        """Confirmed on the new account at generation 1; the record is lost and written anew, again the new
+        account at generation 1. What was confirmed then is not confirmed now."""
+        at = self.confirmed()
+        record, fk = self.ws / "state" / clh.SWITCH_FILE, clh._folder_key(self.folder)
+        was = json.loads(record.read_text())[fk]
+        record.write_text("{not json")
+        clh.observe_session_switch(self.ws, None, at + 100)
+        now = json.loads(record.read_text())[fk]
+        self.assertEqual((now["gen"], now["account"]), (was["gen"], was["account"]), "the same generation and account")
+        self.assertNotEqual(now["since"], was["since"])
+        self.assertEqual(self.change()[2], clh.PENDING, "not confirmed for this change")
+        self.assertIsNone(clh.moved_at(self.ws))
+        self.assertIsNone(self.served(at + 101))
+        before = self.rec()
+        self.assertFalse(self.line(CORE, "new", at + 110, request=False), "before any new settled reply")
+        self.assertFalse(self.line(CORE, "new", at + 120), "a reply inside the new settle period")
+        self.assertEqual(self.rec(), before)
+        self.assertTrue(self.line(CORE, "new", at + 100 + SETTLE + 5), "a request started after it settled")
+        self.assertEqual(self.served(at + 100 + SETTLE + 6)["seven_day"]["used_pct"], 20.0)
 
     def launch_file(self, env=CORE):
         seat = env.get("SUTANDO_TMUX_SESSION")

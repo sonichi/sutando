@@ -326,9 +326,10 @@ class Policy(Base):
         """The core, not launched again, with two requests finished since its folder moved to `to`."""
         import json as _json
         self.transcript = self.ws / "transcript.jsonl"
+        since = clh.last_signin_change(self.ws, self.cfg)["since"]
         (self.ws / "state" / clh.SIGNIN_USE_FILE).write_text(_json.dumps({
-            "launched_at": clh._launch_record(self.ws)["at"], "gen": gen, "to": key(to), "requests_ms": 9.0,
-            "grown": 2, "transcript": str(self.transcript)}))
+            "launched_at": clh._launch_record(self.ws)["at"], "gen": gen, "to": key(to), "since": since,
+            "requests_ms": 9.0, "grown": 2, "transcript": str(self.transcript)}))
         self.entries = 0
 
     def turn_ends_on_a_limit(self, began, failed):
