@@ -414,7 +414,7 @@ class Asking(Base):
         for option, state in (("approve", "approved"), ("decline", "declined")):
             with self.subTest(option):
                 self.setUp()
-                self.lose_answers()
+                self.lose_answers(owner_ask.TRIES)
                 self.assertEqual(self.hold()[0], cli.REPLY_POSTED)
                 self.space.answer(option)
                 self.answer_task()
@@ -424,16 +424,33 @@ class Asking(Base):
                 self.assertEqual(self.said(), None if option == "approve" else f"{ASKER} {owner_ask.ENDED['declined']}\n")
                 self.only_the_honest_line()
 
-    def test_a_tap_on_another_card_confirms_nothing(self):
-        self.lose_answers()
+    def test_an_older_yes_on_a_card_with_the_same_words_is_never_used(self):
+        for lost, state in ((owner_ask.TRIES, "open"), (99, "sending")):
+            with self.subTest(state):
+                self.setUp()
+                self.lose_answers(lost)
+                self.hold()
+                self.space.questions["q_old"] = {**self.space.questions["q_1"], "question_id": "q_old"}
+                self.space.answer("approve", qid="q_old")
+                self.answer_task("q_old")
+                got = self.items()
+                self.assertEqual(self.record()["state"], state)
+                self.assertNotIn("owner_approved", got[TID])
+                self.assertNotIn("owner_approved", got[ANSWER])
+                self.assertEqual(self.record().get("question_id", ""), "q_1" if state == "open" else "")
+
+    def test_a_tap_whose_card_cannot_be_looked_up_does_nothing_until_the_next_run(self):
+        self.lose_answers(owner_ask.TRIES + 1)
         self.hold()
-        for change in ({"prompt": "Something else"}, {"created_by": ASKER}, {"room_id": ROOM}):
-            with self.subTest(change):
-                self.space.questions["q_2"] = {**self.space.questions["q_1"], "question_id": "q_2", **change}
-                self.space.answer("approve", qid="q_2")
-                self.answer_task("q_2")
-                self.assertNotIn("owner_approved", self.items().get(TID, {}))
-                self.assertEqual(self.record()["state"], "sending")
+        self.space.answer("approve")
+        self.answer_task()
+        for _ in range(2):
+            self.assertNotIn("owner_approved", self.items()[TID])
+        self.assertEqual((self.record()["state"], len(self.space.asks())), ("sending", owner_ask.TRIES + 1),
+                         "one try, not one at every poll")
+        self.later(owner_ask.RETRY_AFTER_S + 1)
+        self.assertEqual(self.record()["state"], "approved")
+        self.assertIn("owner_approved", self.items()[TID])
 
 
 class Answers(Base):

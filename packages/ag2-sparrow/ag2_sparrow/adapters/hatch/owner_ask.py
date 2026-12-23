@@ -139,10 +139,10 @@ def _earlier(call: agent_actions.Client, record: dict) -> "str | None":
         return None
 
 
-def _send(cfg: dict, call: agent_actions.Client, record: dict, sleep) -> "str | None":
+def _send(cfg: dict, call: agent_actions.Client, record: dict, sleep, tries: int) -> "str | None":
     """The card's question id; None when a card may stand under this id that is not known to be this one."""
     lost = record.get("tried", False)
-    for left in range(TRIES - 1, -1, -1):
+    for left in range(tries - 1, -1, -1):
         try:
             got = _to_owner(cfg, call, record, "room.question.ask", _arguments(record))
             if isinstance(got.get("question_id"), str) and got["question_id"]:
@@ -169,7 +169,8 @@ def ensure(cfg: dict, result_dir: Path, tid: str, fields: dict, dm: str, proposa
         return _ensure(cfg, result_dir, tid, fields, dm, proposal, sleep)
 
 
-def _ensure(cfg: dict, result_dir: Path, tid: str, fields: dict, dm: str, proposal: str, sleep) -> dict:
+def _ensure(cfg: dict, result_dir: Path, tid: str, fields: dict, dm: str, proposal: str, sleep,
+            tries: int = 0) -> dict:
     record = task_hold.read_ask(result_dir, tid)
     if record is not None and record["state"] not in UNCONFIRMED:
         return record
@@ -183,7 +184,7 @@ def _ensure(cfg: dict, result_dir: Path, tid: str, fields: dict, dm: str, propos
         else:
             record = {**record, "tried": True}  # its writer may have sent it before it stopped
         task_hold.write_ask(result_dir, tid, record)
-        question_id = _send(cfg, call, record, sleep)
+        question_id = _send(cfg, call, record, sleep, tries or TRIES)
     except NotAsked:
         task_hold.drop_ask(result_dir, tid)
         raise
@@ -302,18 +303,17 @@ def _grant(record: dict, tid: str, task_dir: Path, result_dir: Path) -> dict:
             "result_file": str(result_dir / f"{tid}.txt")}
 
 
-def _adopt_answered(cfg: dict, result_dir: Path, asks: dict, question_id: str) -> None:
-    """An answer to a card whose send was never confirmed: the question itself says whether it is that card."""
-    waiting = {tid: r for tid, r in asks.items() if r["state"] in UNCONFIRMED}
-    for room in sorted({r["room"] for r in waiting.values()})[:1]:
-        question = _question(client(cfg), question_id, room)
-        mine = [tid for tid, r in waiting.items() if _same_card(question, {**r, "question_id": question_id})]
-        if len(mine) == 1:  # two alike are told apart by their operation ids, in `sweep`
-            with task_hold.ask_lock(result_dir, mine[0], 0.0):
-                record = task_hold.read_ask(result_dir, mine[0])
-                if record is not None and record["state"] in UNCONFIRMED:
-                    asks[mine[0]] = {**record, "state": "open", "question_id": question_id}
-                    task_hold.write_ask(result_dir, mine[0], asks[mine[0]])
+def _replay(cfg: dict, result_dir: Path, asks: dict) -> None:
+    """Ask the server once, by its own operation id, which question an unconfirmed send made. Only that names it:
+    another card may say the same. A failed try is not made again within RETRY_AFTER_S, so it can't stall the hook."""
+    tid = min((r.get("replayed_at", 0), t) for t, r in asks.items() if r["state"] in UNCONFIRMED)[1]
+    if time.time() - asks[tid].get("replayed_at", 0) < RETRY_AFTER_S:
+        return
+    with task_hold.ask_lock(result_dir, tid, 0.0):
+        record = task_hold.read_ask(result_dir, tid)
+        if record is not None and record["state"] in UNCONFIRMED:
+            task_hold.write_ask(result_dir, tid, {**record, "replayed_at": time.time()})
+            asks[tid] = _ensure(cfg, result_dir, tid, {}, "", "", time.sleep, tries=1)
 
 
 def apply(items: list, cfg: dict, task_dir: Path, result_dir: Path, instance: str = "", now=time.time) -> list:
@@ -323,13 +323,13 @@ def apply(items: list, cfg: dict, task_dir: Path, result_dir: Path, instance: st
     if not asks:
         return items
     by_question = {r["question_id"]: tid for tid, r in asks.items() if r.get("question_id")}
-    unknown = [q for i in items if (q := answered_question(Path(i["task_file"]))) and q not in by_question]
+    unknown = any((q := answered_question(Path(i["task_file"]))) and q not in by_question for i in items)
     if unknown and any(r["state"] in UNCONFIRMED for r in asks.values()):
         try:
-            _adopt_answered(cfg, result_dir, asks, unknown[0])
+            _replay(cfg, result_dir, asks)
             by_question = {r["question_id"]: tid for tid, r in asks.items() if r.get("question_id")}
         except (agent_actions.ActionError, NotAsked, OSError, ValueError) as e:
-            print(f"NOTE hold: an answer could not be matched to its card ({diagnostics.describe(e)})", file=sys.stderr)
+            print(f"NOTE hold: an unconfirmed card could not be looked up ({diagnostics.describe(e)})", file=sys.stderr)
     answers = {i["task_id"]: held for i in items if (held := by_question.get(answered_question(Path(i["task_file"]))))}
     unchecked = sorted((held for held in set(answers.values()) if asks[held]["state"] == "open"),
                        key=lambda held: (asks[held].get("read_at", 0), held))
