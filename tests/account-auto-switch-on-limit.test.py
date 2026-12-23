@@ -326,9 +326,9 @@ class Policy(Base):
         """The core, not launched again, with two requests finished since its folder moved to `to`."""
         import json as _json
         self.transcript = self.ws / "transcript.jsonl"
-        since = clh.last_signin_change(self.ws, self.cfg)["since"]
+        epoch = clh.last_signin_change(self.ws, self.cfg)["epoch"]
         (self.ws / "state" / clh.SIGNIN_USE_FILE).write_text(_json.dumps({
-            "launched_at": clh._launch_record(self.ws)["at"], "gen": gen, "to": key(to), "since": since,
+            "launched_at": clh._launch_record(self.ws)["at"], "gen": gen, "to": key(to), "epoch": epoch,
             "requests_ms": 9.0, "grown": 2, "transcript": str(self.transcript)}))
         self.entries = 0
 
