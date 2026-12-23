@@ -7,6 +7,9 @@ Blocks (exit 2, the fix on stderr), each only where the host tool is the BSD one
                command does not probe for it (`command -v timeout && ...`)
   sed_inplace  GNU `sed -i` / `--in-place` without a suffix, with /usr/bin/sed on macOS
   base64_file  GNU `base64 <file>`, with /usr/bin/base64 on macOS
+  zsh_expansion     `${(f)x}`-style flagged zsh expansions, which Claude Code's own safety check cannot read
+  rm_recursive_var  `rm -r` on an unquoted variable operand, same reason
+  subshell_parens   `((` opening commands, which reads as arithmetic (these three: SHELL_TRAP_GUARD_UNREADABLE=0 turns them off)
 Warns (exit 0, JSON ``additionalContext``; the call still runs):
   pgrep_self        `pgrep -f pat` with no self-exclusion in its own pipeline
                     (`[p]at`, `$$`, or `| grep -v`): it also matches the invoking shell
@@ -54,7 +57,8 @@ except Exception:
     _shell_scan = None  # decide() then allows everything
 
 BLOCK, WARN = "blocked", "warned"
-ALL_RULES = ("timeout", "sed_inplace", "base64_file", "pgrep_self", "for_unquoted_var")
+UNREADABLE_RULES = ("zsh_expansion", "rm_recursive_var", "subshell_parens")
+ALL_RULES = ("timeout", "sed_inplace", "base64_file", "pgrep_self", "for_unquoted_var") + UNREADABLE_RULES
 LOG_CMD_CHARS = 2000
 SHELL_PATH_TTL = 600
 SHELL_PROBE_TIMEOUT = 2
@@ -92,6 +96,13 @@ MSG = {
     "base64_file": "`base64 <file>` is the GNU form; on macOS use `base64 -i <file>` or `base64 < <file>`.",
     "pgrep_self": "`pgrep -f` also matches the invoking shell whose command line contains the pattern; "
                   "use the bracket trick (`pgrep -f '[m]yproc'`) or exclude `$$`.",
+    "zsh_expansion": "zsh-only expansions (`${(f)x}`, `${(s:,:)x}`) cannot be checked by Claude Code and stop at a "
+                     "permission prompt: loop with `while IFS= read -r l; do ...; done <<< \"$x\"`, or put the command in "
+                     "a script file and run it with `bash file.sh`.",
+    "rm_recursive_var": "`rm -r` on an unquoted variable path cannot be checked and stops at a permission prompt: write the "
+                        "literal full path of what to remove, in its own command.",
+    "subshell_parens": "`((` followed by commands reads as arithmetic and stops at a permission prompt: write `( (` with a "
+                       "space, or put the commands in a script file and run it with `bash file.sh`.",
     "for_unquoted_var": "`for x in $%s` does not word-split in zsh, so the loop runs once over the whole "
                         "output; use `for x in ${=%s}`, `${(f)%s}` for lines, or `while read -r x`.",
 }
@@ -103,6 +114,8 @@ def host_rules(argv=(), need_timeout=True):
     if override is not None:
         return {r.strip() for r in override.split(",") if r.strip() in ALL_RULES}
     rules = {"pgrep_self"}
+    if os.environ.get("SHELL_TRAP_GUARD_UNREADABLE") != "0":
+        rules.update(UNREADABLE_RULES)
     darwin = sys.platform == "darwin"
     if need_timeout and shutil.which("timeout") is None and not _on_shell_path("timeout", argv):
         rules.add("timeout")
@@ -397,7 +410,79 @@ def check_for_unquoted(pipes, body):
     return None
 
 
+def _outside_single_quotes(raw):
+    """`raw` (a word as written) without its single-quoted spans and backslash-escaped characters."""
+    out, quote, i = [], "", 0
+    while i < len(raw):
+        ch = raw[i]
+        if ch == "\\" and quote != "'":
+            i += 2
+            continue
+        if ch in ("'", '"') and quote in ("", ch):
+            quote = "" if quote else ch
+        elif quote != "'":
+            out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+ZSH_EXPANSION_RE = re.compile(r"\$\{\(")
+RM_RECURSIVE_RE = re.compile(r"^-[A-Za-z]*[rR][A-Za-z]*$")
+
+
+def check_zsh_expansion(body):
+    """A zsh-only parameter expansion outside single quotes (the scanner splits words at its parentheses)."""
+    return MSG["zsh_expansion"] if ZSH_EXPANSION_RE.search(_outside_single_quotes(body)) else None
+
+
+def _unquoted_expansion(raw):
+    """Whether a word as written holds a `$` or backtick outside every quote (so the shell splits and globs it)."""
+    quote, i = "", 0
+    while i < len(raw):
+        ch = raw[i]
+        if ch == "\\" and quote != "'":
+            i += 2
+            continue
+        if ch in ("'", '"') and quote in ("", ch):
+            quote = "" if quote else ch
+        elif not quote and ch in "$`":
+            return True
+        i += 1
+    return False
+
+
+def check_rm_recursive_var(words, seg_words):
+    if _base(words) != "rm" or len(words) < 2:
+        return None
+    raws = {w.text: w.raw for w in seg_words}
+    recursive = any(t == "--recursive" or RM_RECURSIVE_RE.match(t) for t in words[1:] if t.startswith("-") and t != "--")
+    operands = [t for t in words[1:] if not t.startswith("-") or t == "-"]
+    if recursive and any(_unquoted_expansion(raws.get(t, t)) for t in operands):
+        return MSG["rm_recursive_var"]
+    return None
+
+
+def check_subshell_parens(body):
+    """`((` + space opening commands (`;`, `|` or `&` before the closing `))`), outside quotes and not `$((`."""
+    masked = []
+    quote = ""
+    for i, ch in enumerate(body):
+        if ch in ("'", '"') and quote in ("", ch) and (i == 0 or body[i - 1] != "\\"):
+            quote = "" if quote else ch
+            masked.append(" ")
+        else:
+            masked.append(" " if quote else ch)
+    text = "".join(masked)
+    for m in re.finditer(r"(?<![$(])\(\(\s", text):
+        end = text.find("))", m.end())
+        inner = text[m.end():end if end != -1 else len(text)]
+        if re.search(r"[;|&]", inner):
+            return MSG["subshell_parens"]
+    return None
+
+
 SEGMENT_RULES = (("timeout", check_timeout), ("sed_inplace", check_sed), ("base64_file", check_base64))
+RAW_SEGMENT_RULES = (("rm_recursive_var", check_rm_recursive_var),)
 
 
 def analyze(cmd, rules=None, argv=()):
@@ -417,11 +502,25 @@ def analyze(cmd, rules=None, argv=()):
                     if msg:
                         seen.add(rule)
                         hits.append((rule, BLOCK, msg))
+            for rule, fn in RAW_SEGMENT_RULES:
+                if rule in rules and rule not in seen:
+                    msg = fn(words, seg)
+                    if msg:
+                        seen.add(rule)
+                        hits.append((rule, BLOCK, msg))
         if "pgrep_self" in rules and "pgrep_self" not in seen:
             msg = check_pgrep(pipe)
             if msg:
                 seen.add("pgrep_self")
                 hits.append(("pgrep_self", WARN, msg))
+    if "zsh_expansion" in rules:
+        msg = check_zsh_expansion(body)
+        if msg:
+            hits.append(("zsh_expansion", BLOCK, msg))
+    if "subshell_parens" in rules:
+        msg = check_subshell_parens(body)
+        if msg:
+            hits.append(("subshell_parens", BLOCK, msg))
     if "for_unquoted_var" in rules:
         msg = check_for_unquoted(pipes, body)
         if msg:

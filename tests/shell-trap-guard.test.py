@@ -27,7 +27,7 @@ _spec = importlib.util.spec_from_file_location("shell_trap_guard", HOOK)
 stg = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(stg)
 
-ALL = set(stg.ALL_RULES)
+ALL = set(stg.ALL_RULES) - set(stg.UNREADABLE_RULES)
 
 
 def rules(cmd):
@@ -205,7 +205,7 @@ class HostRules(unittest.TestCase):
         which = {"timeout": "/usr/bin/timeout", "sed": "/usr/bin/sed", "base64": "/usr/bin/base64"}.get
         with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(stg.sys, "platform", "linux"), \
                 mock.patch.object(stg.shutil, "which", which):
-            self.assertEqual(stg.host_rules(), {"pgrep_self"})
+            self.assertEqual(stg.host_rules(), {"pgrep_self"} | set(stg.UNREADABLE_RULES))
 
     def test_stock_macos_zsh_gets_every_rule(self):
         env = no_shell_probe_env()
@@ -213,7 +213,7 @@ class HostRules(unittest.TestCase):
         which = {"sed": "/usr/bin/sed", "base64": "/usr/bin/base64"}.get
         with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(stg.sys, "platform", "darwin"), \
                 mock.patch.object(stg.shutil, "which", which):
-            self.assertEqual(stg.host_rules(), ALL)
+            self.assertEqual(stg.host_rules(), set(stg.ALL_RULES))
 
     def test_gnu_tools_first_on_macos_path_are_not_blocked(self):
         env = no_shell_probe_env()
@@ -482,6 +482,80 @@ class Registration(unittest.TestCase):
         words = subprocess.run(["/bin/bash", "-c", "printf '%s\\n' " + blk[0]["hooks"][0]["command"]],
                                capture_output=True, text=True, check=True).stdout.splitlines()
         self.assertEqual(words, ["python3", hook, "--repo", "/x/y z"])
+
+
+class Unreadable(unittest.TestCase):
+    """Commands whose shape sets off Claude Code's own safety check ("can't be sure it read this command
+    the way the shell will", "runs rm and could not be checked"). The shapes come from real prompts; no
+    content is kept. The hook may only refuse (exit 2, one line) or stay silent."""
+
+    NEW = set(stg.UNREADABLE_RULES)
+
+    def fired(self, cmd):
+        return {r for r, a, _ in stg.analyze(cmd, self.NEW)}
+
+    def test_zsh_only_expansions_are_refused(self):
+        for cmd in ('for n in ${(s:|:)N}; do echo "$n"; done',
+                    'python -m pytest -q ${(f)F} > out.log',
+                    'echo "${(f)x}"', 'x=${(j:,:)arr}; echo $x'):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.fired(cmd), {"zsh_expansion"})
+
+    def test_the_same_text_as_data_is_not_refused(self):
+        for cmd in ("echo '${(f)x}'", "cat <<'E'\n${(f)x} and ${=y}\nE", "echo \\${(f)x}", "grep -F '${=' file",
+                    "for n in ${=N}; do echo $n; done", "echo ${~pattern} ${^arr}.txt", "echo ${HOME} ${x:=1} ${y:-a} ${#z} ${a[@]} ${x//a/b} ${x:0:2} $((1+2))"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.fired(cmd), set())
+
+    def test_recursive_rm_on_a_variable_is_refused(self):
+        for cmd in ("cd /a && S=/b; rm -rf $S/wt-parent; git worktree add x", "rm -r $D", "rm -fr ${D}/x", "rm -Rf $(mktemp -d)",
+                    "rm -rf `mktemp -d`", "rm --recursive $D", "FOO=1 rm -rf $S/x", "sudo rm -rf $S", "rm -rf $S/'a b'",
+                    "rm -rf ./$D"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.fired(cmd), {"rm_recursive_var"})
+
+    def test_rm_on_a_literal_path_or_without_recursion_is_not_refused(self):
+        for cmd in ("rm -rf /tmp/some/literal/path", "rm -rf ./build/*", "rm -f $F", "rm $F", "rm -rf '$not_a_var'",
+                    'rm -rf "$S/wt"', 'rm -rf "${PWD:?}/sk"', 'rm -rf "$S"/*', 'rm -r "$D" "$E/x"', "rm -rf \\$S",
+                    "echo rm -rf $S", "grep 'rm -rf $x' file", "rm -r -- ./a ./b", "ls -r $D", "git rm -r $D"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.fired(cmd), set())
+
+    def test_double_parentheses_that_open_commands_are_refused(self):
+        for cmd in ("pkill -f x; F=/t/log; (( sleep 2; echo; sleep 9 ) | BROWSER=true gh auth refresh > $F 2>&1 &); sleep 1",
+                    "(( a | b ) &)"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.fired(cmd), {"subshell_parens"})
+        for cmd in ("(( i = 1 ))", "echo $(( 1 + 2 ))", "if (( x > 3 )); then :; fi", "( ( sleep 2; echo ) | cat )",
+                    "echo '(( a; b ))'", "x=$(( (1+2) * 3 ))"):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.fired(cmd), set())
+
+    def test_the_hook_refuses_with_one_line_and_never_allows(self):
+        for cmd in ("rm -rf $S/x", "echo ${(f)x}", "(( a; b ) &)"):
+            code, out, err = stg.decide(json.dumps({"tool_name": "Bash", "tool_input": {"command": cmd}}))
+            self.assertEqual((code, out), (2, ""))
+            self.assertEqual(len(err.strip().splitlines()), 1)
+            self.assertIn("bash file.sh" if "${" in cmd or "((" in cmd else "literal", err)
+        code, out, err = stg.decide(json.dumps({"tool_name": "Bash", "tool_input": {"command": "rm -rf /tmp/literal"}}))
+        self.assertEqual((code, out, err), (0, "", ""), "silent means the normal check goes on; nothing is approved")
+
+    def test_the_switch_turns_them_off_and_the_rules_can_be_named(self):
+        with mock.patch.dict(os.environ, {"SHELL_TRAP_GUARD_UNREADABLE": "0"}):
+            self.assertFalse(stg.host_rules() & self.NEW)
+        with mock.patch.dict(os.environ, {"SHELL_TRAP_GUARD_UNREADABLE": ""}):
+            self.assertTrue(self.NEW <= stg.host_rules())
+        with mock.patch.dict(os.environ, {"SHELL_TRAP_GUARD_RULES": "rm_recursive_var"}):
+            self.assertEqual(stg.host_rules(), {"rm_recursive_var"})
+        with mock.patch.dict(os.environ, {"SHELL_TRAP_GUARD_DISABLE": "1"}):
+            self.assertEqual(stg.decide(json.dumps({"tool_name": "Bash", "tool_input": {"command": "rm -rf $S"}}))[0], 0)
+
+    def test_an_unreadable_or_odd_command_goes_on_to_the_normal_check(self):
+        for cmd in ("echo 'unterminated ${(f)x}", "", "   ", "rm", "rm -rf", "${(f)", "(("):
+            with self.subTest(cmd=cmd):
+                code = stg.decide(json.dumps({"tool_name": "Bash", "tool_input": {"command": cmd}}))[0]
+                self.assertIn(code, (0, 2))
+        self.assertEqual(stg.decide(json.dumps({"tool_name": "Read", "tool_input": {"command": "rm -rf $S"}}))[0], 0)
 
 
 if __name__ == "__main__":
