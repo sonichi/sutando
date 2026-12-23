@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import NamedTuple, Optional
 
 import skill_config
+from glance_activity import Activity
 from terminal_session import TerminalSession, panes
 
 SKILL = Path(__file__).resolve().parents[2] / "agent-glance"
@@ -74,6 +75,7 @@ class Glances:
     def __init__(self, terminals, log, root: "Path | None" = None):
         self._terminals, self._log, self._root = terminals, log, root
         self._looks = ThreadPoolExecutor(1, "glance")
+        self._activity = Activity()
         self._was: "dict[str, str]" = {}                 # agent: the terminal it was last seen running in
         self._raw: "dict[tuple[str, int], str]" = {}     # (terminal, pid): the id given to a program without hooks
         self._answering, self._failed, self._on = 0, "", False
@@ -130,13 +132,14 @@ class Glances:
             return None
         self._raw = {(s.terminal, s.pid): self._raw.get((s.terminal, s.pid)) or "a-" + secrets.token_hex(8)
                      for s in seen[0] if s.record is None}
+        signals = self._activity.sample(seen[0])
         out = {}
         for seat in seen[0]:
             if seat.record:
                 event = gs.event(seat.record)
             else:
                 event = {**gs.raw_event(self._raw[seat.terminal, seat.pid], gs.capture([seat.session.socket, seat.pane]),
-                                        why="no_hooks"), "kind": seat.kind}
+                                        why="no_hooks"), "kind": seat.kind, **signals.get(seat.source, {})}
             out[event["agent"]] = {"type": "glance", "event": event,
                                    **({"terminal": seat.terminal} if self._terminals.listed else {})}
         # The worker can lose eligibility or change programs without the pane moving.

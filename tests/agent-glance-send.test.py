@@ -134,6 +134,96 @@ class Eligibility(unittest.IsolatedAsyncioTestCase):
                 give.assert_not_called()
 
 
+
+class SparrowActivity(unittest.TestCase):
+    def setUp(self):
+        import glance_activity as activity
+        self.activity = activity
+        self.sample = activity.Activity().sample
+        self.session = tv.TerminalSession("/tmp/test-socket", "one").pinned("$1", "100", "42", "50")
+        self.worker = glances.Seat("t-worker", self.session, "%1", None, "codex", 81)
+        self.binding = {"one": {"id": "thread-id", "pid": 81, "cwd": "/project"}}
+        self.rows = [{"agent": "codex", "id": "thread-id", "registration": "observed",
+                      "activity": {"source": "codex_app_server", "state": "blocked", "kind": "permission"}}]
+        self.stack = contextlib.ExitStack()
+        self.addCleanup(self.stack.close)
+        self.env = self.stack.enter_context(mock.patch.dict(os.environ, {
+            "AGENT_GLANCE_ENABLED": "1", "TERMINAL_VIEW_SPARROW": json.dumps(self.binding)}))
+        self.inventory = self.stack.enter_context(mock.patch.object(activity, "_inventory", return_value=self.rows))
+
+    def test_only_the_pinned_session_can_supply_status_and_it_cannot_supply_answers(self):
+        held = glances.Glances(tv.Terminals([(self.session, "One")]), self.fail, Path("/missing"))
+        self.addCleanup(held.close)
+        self.rows[0]["activity"].update(question={"id": "untrusted"}, headline="private")
+        self.rows.insert(0, {**self.rows[0], "id": "other", "activity": {"state": "idle"}})
+        with mock.patch.object(held, "_seats", return_value=([self.worker], [])), mock.patch.object(gs, "capture", return_value=""):
+            for kind in ("permission", "question"):
+                self.rows[1]["activity"]["kind"] = kind
+                event = next(iter(held.events().values()))["event"]
+                self.assertEqual((event["state"], event["why"], event["waiting"]), ("needs_you", kind, 0))
+                self.assertFalse(any(event[k] for k in ("answer", "question", "headline")))
+                self.assertNotIn("thread-id", str(event))
+                self.assertNotIn("untrusted", str(event))
+            self.rows[1]["activity"].update(state="idle", kind=None)
+            self.assertEqual(next(iter(held.events().values()))["event"]["state"], "ready")
+            self.inventory.return_value = []
+            self.assertIsNone(next(iter(held.events().values()))["event"]["state"])
+
+    def test_exact_engine_live_registration_and_unique_id_required(self):
+        row = self.rows[0]
+        for more in ({"agent": "claude"}, {"id": "thread"}, {"registration": "ended"},
+                     {"activity": {**row["activity"], "source": "claude_registration"}},
+                     {"activity": {**row["activity"], "kind": "other"}}, {"activity": None}):
+            self.inventory.return_value = [{**row, **more}]
+            self.assertEqual(self.sample([self.worker]), {})
+        self.inventory.return_value = self.rows * 2
+        self.assertEqual(self.sample([self.worker]), {})
+
+    def test_no_probe_without_a_matching_live_process_or_over_a_hook(self):
+        for seat in (self.worker._replace(pid=82), self.worker._replace(record={"agent": "a", "pid": 81})):
+            self.assertEqual(self.sample([seat]), {})
+        for setting in ("{}", "[]", "bad"):
+            self.env["TERMINAL_VIEW_SPARROW"] = setting
+            self.assertEqual(self.sample([self.worker]), {})
+        self.inventory.assert_not_called()
+
+    def test_one_sample_per_project_stable_since_and_no_stale_state(self):
+        second = self.worker._replace(session=self.session.sibling("two"), pid=92, kind="claude-code")
+        self.binding["two"] = {"pid": 92, "id": "session-id", "cwd": "/project"}
+        self.env["TERMINAL_VIEW_SPARROW"] = json.dumps(self.binding)
+        self.rows.append({"agent": "claude", "id": "session-id", "registration": "registered",
+                          "activity": {"source": "claude_registration", "state": "working", "kind": None}})
+        seats = [self.worker, second]
+        with mock.patch.object(time, "time", return_value=20):
+            first = self.sample(seats)
+        self.inventory.assert_called_once_with("/project")
+        self.assertEqual(first[second.source]["state"], "working")
+        self.assertEqual(self.sample(seats), first)
+        self.inventory.return_value = []
+        self.assertEqual(self.sample(seats), {})
+        self.inventory.return_value = self.rows
+        self.assertGreater(self.sample(seats)[second.source]["since"], 20)
+
+    def test_removing_a_binding_during_read_discards_the_result(self):
+        def remove(_cwd):
+            self.env["TERMINAL_VIEW_SPARROW"] = "{}"
+            return self.rows
+        self.inventory.side_effect = remove
+        self.assertEqual(self.sample([self.worker]), {})
+
+    def test_cli_is_bounded_and_only_reads_the_inventory(self):
+        self.stack.close()
+        with mock.patch.object(shutil, "which", return_value="/bin/sparrow"), \
+                mock.patch.object(subprocess, "run") as run:
+            run.return_value.stdout = json.dumps({"sessions": self.rows}).encode()
+            self.assertEqual(self.activity._inventory("/project"), self.rows)
+            self.assertEqual(run.call_args.args[0], ["/bin/sparrow", "--agent", "glance", "list_agents"])
+            self.assertEqual(run.call_args.kwargs["cwd"], "/project")
+            self.assertLessEqual(run.call_args.kwargs["timeout"], 2)
+            run.side_effect = subprocess.TimeoutExpired([], 1)
+            self.assertEqual(self.activity._inventory("/project"), [])
+
+
 @unittest.skipUnless(base.HAVE_TMUX, "tmux is not installed")
 class Sending(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):

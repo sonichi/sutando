@@ -6,7 +6,7 @@ It is an option on top of the agent's own terminal, never a replacement: the ful
 
 This page is the contract between the computer, the relay and the screen. The computer side for Claude Code is
 [`skills/agent-glance`](../skills/agent-glance/SKILL.md); [`skills/terminal-view`](../skills/terminal-view/SKILL.md) carries it
-to and from the relay. The screen does not exist yet.
+to and from the relay. A viewer may also show status without a question.
 
 ## Four rules
 
@@ -162,7 +162,7 @@ terminal shows one agent**: the one in the pane in front, else the one that repo
 
 - **Whose they are.** Only agents in the terminal list are sent: the process that reported must run on the tty of a pane of that
   very session. An answer is taken only for a question of such an agent.
-- **An agent program without hooks** (or another kind of agent) sends its raw lines with `no_hooks`. A plain shell sends nothing.
+- **An agent program without hooks** sends raw lines with `no_hooks` unless the owner also pinned a live Sparrow session (below). A plain shell sends nothing.
 - **An agent that leaves the list**, or whose eligibility cannot be confirmed, is sent once more as `offline`.
   This clears its headline, lines, question, answer and controls. A fresh check after capture must confirm the same
   terminal, session, pane and program before publishing. A failed refresh never authorizes answers from a cached roster.
@@ -175,4 +175,11 @@ relay itself can read the content, as it can the terminal view's.
 
 ## Other agents
 
-Codex fits the same event through its app-server or its hooks. Which of them can return a decision has not been checked.
+For a terminal with no Glance hook record, the optional Sparrow binding in
+[terminal-view](../skills/terminal-view/SKILL.md#sparrow-status) reports a pinned session's activity.
+An explicit permission or input wait produces `state: "needs_you"`, `why: "permission"` or `"question"`,
+`waiting: 0`, `question: null` and `answer: null`. The only action supported by that **status** is opening
+the indicated terminal. Only a separately authenticated, still-open native request can take an answer.
+An active session reports `working`, an idle session `ready`. Polling the same state preserves `since`.
+Missing or unverified activity falls back to raw lines, and loss of the terminal itself withdraws everything.
+No CLI prompt, native session ID, PID, or project path is added from the inventory.

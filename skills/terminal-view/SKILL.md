@@ -120,3 +120,25 @@ Every setting but the interpreter is re-read every 30 seconds, so turning it off
 - `src/worker_terminals.py`: the pool's workers, read from the records the pool keeps.
 - `src/pane_typist.py`: a person's turn at the keyboard. `src/tmux_pane_keys.py` makes automated sends wait for it.
 - `tests/terminal-view.test.py`, `tests/pane-typist.test.py`, `tests/agent-glance-send.test.py`: a real throwaway tmux server and an in-memory relay connection.
+
+## Sparrow status
+
+For an already shared terminal without Glance hooks, the owner can opt in to status from Sparrow.
+Use the CLI with session activity support in the worker's PATH. In a project with discovery enabled,
+check `sparrow --agent glance list_agents`. Confirm the **full** id under `sessions` for the intended
+interactive agent and its current program PID in that terminal. Do not use a session name, list position,
+or a different thread in the same directory to infer identity.
+
+Set `TERMINAL_VIEW_SPARROW` on the worker to a JSON object keyed by a terminal session name already
+shared on this computer. For example, for a worker named `review`:
+
+```json
+{"review":{"pid":12345,"cwd":"/absolute/project","id":"full-session-id"}}
+```
+
+Use the actual process ID, absolute working directory and native session ID from your own run.
+Replace the binding whenever the process or session changes. An empty object (default) does no polling.
+The worker needs the same isolated CLI profiles as the terminal. It runs a local inventory in each
+configured directory at most once per Glance refresh. It never sends the inventory to the relay.
+Glance hooks take precedence. An unknown, ended, ambiguous or missing match has no status.
+A wait can lead the owner to the right terminal. It cannot grant a permission or type for the owner.
