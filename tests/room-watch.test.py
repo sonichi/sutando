@@ -212,8 +212,9 @@ class OwnerWatch(unittest.TestCase):
 
     def task(self, body, room=ROOM, **headers):
         self.n += 1
-        h = {"user_id": PEER, "source_message_id": f"$ev{self.n}", "channel_id": room}
+        h = {"user_id": PEER, "source_message_id": f"$ev{self.n}", "channel_id": room, "watch_mode": "observe"}
         h.update(headers)
+        h = {k: v for k, v in h.items() if v is not None}
         p = self.ws / f"task-{self.n}.txt"
         p.write_text(task_text(body, **h), encoding="utf-8")
         return p
@@ -294,17 +295,19 @@ class OwnerWatch(unittest.TestCase):
             "id: task-mid", "source: ag2space", "task_layout: mid",
             "task: which deadline did you mean?",
             f"channel_id: {ROOM}", f"user_id: {PEER}", f"replied_to: {OWNER}",
-            "source_message_id: $mid", "channel_kind: room", "mentions_you: false", ""]),
+            "source_message_id: $mid", "channel_kind: room", "mentions_you: false",
+            "watch_mode: observe", ""]),
             encoding="utf-8")
         self.assertEqual(self.classify(p), (0, "report: unanswered_reply_to_owner"))
 
-    def test_the_platforms_word_decides_and_one_default_covers_silence(self):
-        unstated = self.task("ask Qingyun")
-        observed = self.task("ask Qingyun", watch_mode="observe")
-        self.assertEqual(self.classify(unstated), (0, "report: ask_owner"))
-        with mock.patch.object(ws, "REPORT_BY_DEFAULT", False):
-            self.assertEqual(self.classify(unstated), (3, "[no-send]"))
-            self.assertEqual(self.classify(observed), (0, "report: ask_owner"))
+    def test_only_a_room_the_platform_says_is_watched_is_reported(self):
+        ask = "ask Qingyun"
+        self.assertEqual(self.classify(self.task(ask)), (0, "report: ask_owner"))
+        for mode in (None, "", "answer"):
+            with self.subTest(mode=mode):
+                self.assertEqual(self.classify(self.task(ask, watch_mode=mode)), (3, "[no-send]"))
+        self.assertEqual(self.classify(self.task(ask, watch_mode=None, owner_mentioned="true")),
+                         (0, "report: owner_mentioned"))
 
     def test_an_old_per_room_switch_is_ignored(self):
         state = self.ws / "state" / "room-watch.json"

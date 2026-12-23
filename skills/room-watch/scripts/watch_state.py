@@ -13,8 +13,7 @@ Usage:
   watch_state.py forget    --room <id>
       drops the watch verdict only; the room's reply history stays
 
-Owner-watch (the platform says per room, in the task's `watch_mode`; REPORT_BY_DEFAULT covers a
-message it says nothing about):
+Owner-watch (the platform decides per room, in the task's `watch_mode`; there is no switch here):
   watch_state.py classify  --task-file <task> --owner <mxid> [--owner-name <name>]...
                            [--answered] [--needs-input <why>]
       prints `report: <reason>` (exit 0) or `[no-send]` (exit 3)
@@ -62,6 +61,7 @@ from typing import Optional
 REPO = Path(__file__).resolve().parents[3]  # lint-workspace-resolution: allow-repo-root
 if str(REPO / "src") not in sys.path:
     sys.path.insert(0, str(REPO / "src"))
+from agent_triggers import WATCH_OBSERVE, watch_mode_value  # noqa: E402
 from file_lock import locked_file  # noqa: E402
 from workspace_default import status_path, write_status  # noqa: E402
 from local_task_protocol import (  # noqa: E402
@@ -73,9 +73,6 @@ WATCH_FIELDS = ("watching", "source", "checked_at", "event_id")
 # Owner-watch: at most one DM per room per window; a reported event id is remembered for a week;
 # a claimed batch must be acked within its lease or it goes back to the queue; a DM lists so many items.
 DM_WINDOW = 600
-# Whether a message the platform says nothing about (no `watch_mode`) may be reported to the owner.
-# It never decides whether to answer in the room: agent_triggers.read_only_message does.
-REPORT_BY_DEFAULT = True
 REPORTED_TTL = 7 * 86400
 LEASE = 300
 SEND_TIMEOUT = 120
@@ -208,13 +205,14 @@ def _flag(headers, key) -> bool:
 
 
 def reports(workspace: Optional[Path], room: str, headers: dict) -> bool:
-    """Whether a message of this room may be reported: the platform's word on it, else the default.
-    Unreadable state reports nothing."""
+    """Whether this message may be reported: the platform says the agent watches here, or it mentions
+    the owner. Unreadable state reports nothing."""
     try:
         _entry(workspace, room)
     except StateCorrupt:
         return False
-    return headers.get("watch_mode") is not None or REPORT_BY_DEFAULT
+    return (watch_mode_value(headers.get("watch_mode")) == WATCH_OBSERVE
+            or _flag(headers, "owner_mentioned"))
 
 
 def _names(owner: str, names) -> list:
