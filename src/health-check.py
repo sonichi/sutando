@@ -1678,19 +1678,26 @@ def check_workspace_wiring() -> "dict | None":
 
 def check_decision_card_clicks(workspace_dir: Optional[Path] = None) -> "dict | None":
     """The periodic wakeup for decision-card clicks: a deferred click, or a handoff whose lease ran
-    out unacked, has no task left to trigger its retry, so this warns until a `clicks` pass runs."""
+    out unacked, has no task left to trigger its retry, so this warns until a `clicks` pass runs. A click
+    another session has left waiting too long is named with that session, since only it can take it."""
     import pending_questions_reader as pq_reader  # noqa: PLC0415 — the core contract, adapter injected
     ws = Path(workspace_dir) if workspace_dir else WORKSPACE_DIR
     try:
-        due, _ = pq_reader.due_clicks(ws, skill_roots.declared(pq_reader.DECLARATION, ws))
+        store = skill_roots.declared(pq_reader.DECLARATION, ws)
+        due, _ = pq_reader.due_clicks(ws, store)
+        held, _ = pq_reader.held_clicks(ws, store)
     except Exception:  # noqa: BLE001 — an unreadable store is not a click owed
         return None
-    if not due:
-        return None
-    return {"name": "decision-card-clicks", "status": "warn",
-            "detail": (f"{len(due)} decision-card click(s) owe a pass or need attention ({', '.join(due)}) — run "
-                       "`python3 src/pending_questions_reader.py clicks` and handle its output as for a "
-                       "`hitl_click: true` task (CLAUDE.md, Pending decisions)")}
+    parts = []
+    if due:
+        parts.append(f"{len(due)} decision-card click(s) owe a pass or need attention ({', '.join(due)}) — run "
+                     "`python3 src/pending_questions_reader.py clicks` and handle its output as for a "
+                     "`hitl_click: true` task (CLAUDE.md, Pending decisions)")
+    late = [f"{h['ask_id']} for {h['asker']}" for h in held or [] if h["overdue"]]
+    if late:
+        parts.append(f"{len(late)} answered card(s) wait for the session that sent them ({', '.join(late)}) — have "
+                     "that session run its own `clicks`; a retired worker's answers come to the core")
+    return {"name": "decision-card-clicks", "status": "warn", "detail": "; ".join(parts)} if parts else None
 
 
 def check_task_event_handler(workspace_dir: Optional[Path] = None) -> "dict | None":
