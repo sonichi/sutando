@@ -39,13 +39,16 @@ class SavedRuleCheck(unittest.TestCase):
 
     def run_check(self, file, text=RULE, *, cwd=None, core=True, **env_extra):
         env = {k: v for k, v in os.environ.items()
-               if k not in ("SUTANDO_MEMORY_DIR", "SUTANDO_PRIVATE_DIR", "SUTANDO_CORE_SESSION", "CLAUDE_HOME")}
+               if k not in ("SUTANDO_MEMORY_DIR", "SUTANDO_PRIVATE_DIR", "SUTANDO_CORE_SESSION", "CLAUDE_HOME",
+                            "SUTANDO_CLAUDE_WORKING_DIR")}
         env.update(SUTANDO_TEST_MODE="1", SUTANDO_WORKSPACE=str(self.ws), CLAUDE_CONFIG_DIR=str(self.home))
         if core:
             env["SUTANDO_CORE_SESSION"] = "1"
         env.update(env_extra)
-        run = subprocess.run([sys.executable, str(SCRIPT), "--file", str(file), "--text", text,
-                              "--cwd", str(cwd or REPO)], capture_output=True, text=True, env=env, timeout=120)
+        argv = [sys.executable, str(SCRIPT), "--file", str(file), "--text", text]
+        if cwd:
+            argv += ["--cwd", str(cwd)]
+        run = subprocess.run(argv, capture_output=True, text=True, env=env, timeout=120, cwd=str(self.other))
         lines = run.stdout.splitlines()
         verdict = lines[0].split(":", 1)[0] if lines else ""
         say = lines[1] if len(lines) > 1 else ""
@@ -103,6 +106,14 @@ class SavedRuleCheck(unittest.TestCase):
         self.assert_verdict(got, 1, "not-saved", "say: not saved")
         self.assertIn(claude_project_slug(self.other), got[3])
         self.assertIn(str(self.mem), got[3])
+
+    def test_a_core_launched_from_a_separate_working_folder_is_not_saved(self):
+        self.index.write_text(f"- {RULE}\n")
+        got = self.run_check(self.index, SUTANDO_CLAUDE_WORKING_DIR=str(self.other))
+        self.assert_verdict(got, 1, "not-saved", "say: not saved")
+        self.assertIn(claude_project_slug(self.other), got[3])
+        refused = self.run_check(self.index, SUTANDO_CLAUDE_WORKING_DIR="relative/folder")
+        self.assertEqual((refused[0], refused[1]), (2, "cannot-answer"), refused[3])
 
     def test_a_memory_dir_override_that_differs_is_not_saved(self):
         override = Path(self._tmp.name).resolve() / "override-memory"

@@ -21,8 +21,9 @@ It prints one verdict line, then the sentence to say:
 Nothing is measured twice. What is injected is whatever `src/personal-claude-compact-hint.sh`
 prints in this environment; what the CLI loads of the index is health-check.py's
 `_index_effective_text` + `_index_loaded_prefix`. The CLI's memory folder is
-`<claude home>/projects/<slug of the session's working folder>/memory` (`--cwd`, default
-the current directory); the engine's is `util_paths.memory_dir()`.
+`<claude home>/projects/<slug of the core's working folder>/memory`, that folder being what
+`scripts/core-working-dir.sh` resolves (`--cwd` names another); the engine's is
+`util_paths.memory_dir()`.
 
 exit 0 loaded-every-session or read-on-demand, 1 not-saved, 2 cannot answer
 """
@@ -38,7 +39,7 @@ import sys
 from pathlib import Path
 from typing import Optional
 
-REPO = Path(__file__).resolve().parent.parent
+REPO = Path(__file__).resolve().parent.parent  # lint-workspace-resolution: allow-repo-root
 sys.path.insert(0, str(REPO / "src"))
 
 from util_paths import claude_home_path, claude_project_slug, memory_dir, personal_path  # noqa: E402
@@ -75,6 +76,17 @@ def injected_personal_text() -> str:
         return ""
 
 
+def core_working_dir() -> Optional[Path]:
+    """The folder the core's CLI launches from, by the one resolver for it; None when refused."""
+    script = '. "$1/scripts/core-working-dir.sh" && sutando_core_working_dir "$1"'
+    try:
+        run = subprocess.run(["bash", "-c", script, "bash", str(REPO)], capture_output=True, text=True,
+                             stdin=subprocess.DEVNULL, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return Path(run.stdout) if run.returncode == 0 and run.stdout.strip() else None
+
+
 def cli_memory_dir(cwd: Path) -> Path:
     return claude_home_path("projects", claude_project_slug(cwd), "memory")
 
@@ -97,7 +109,7 @@ def _points_to(line: str, target: Path) -> bool:
     return target.name in line or f"({target.stem})" in line
 
 
-def check(file: Path, text: str, cwd: Path) -> tuple[str, str]:
+def check(file: Path, text: str, cwd: Optional[Path]) -> tuple[str, str]:
     """(verdict, reason) for ``text`` read back from ``file``."""
     try:
         content = file.read_text(encoding="utf-8")
@@ -118,6 +130,9 @@ def check(file: Path, text: str, cwd: Path) -> tuple[str, str]:
             return "read-on-demand", "this is not a core session, so nothing injects the file here"
         return "read-on-demand", "it is below the always-loaded part of the file"
 
+    cwd = cwd or core_working_dir()
+    if cwd is None:
+        return "cannot-answer", "the core's working folder could not be resolved"
     cli_dir, engine_dir = cli_memory_dir(cwd), memory_dir()
     if not (_inside(file, cli_dir) or _inside(file, engine_dir)):
         return "read-on-demand", "the file is not one a session is given"
@@ -157,7 +172,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--cwd", default=None)
     args = parser.parse_args(argv)
     file = Path(os.path.expanduser(args.file))
-    verdict, reason = check(file, args.text, Path(args.cwd) if args.cwd else Path.cwd())
+    verdict, reason = check(file, args.text, Path(args.cwd) if args.cwd else None)
     print(f"{verdict}: {reason}")
     if verdict == "cannot-answer":
         return 2
