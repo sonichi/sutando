@@ -125,18 +125,10 @@ class EventDispatchTests(FakeTmuxHarness):
         # never waited for it, and neither does this: the line queues behind it.
         self.write_task("task-c.txt")
         self.pane_file.write_text(BUSY_FOOTER + "\n")
-
-        import threading
-        def _finish():
-            for _ in range(50):
-                if "ENTER" in self.sendkeys_log_text():
-                    self.write_result("task-c.txt")
-                    return
-                time.sleep(0.1)
-        t = threading.Thread(target=_finish)
-        t.start()
-        result = self.run_event("task-c.txt")
-        t.join(timeout=5)
+        # No wait for a result: what is checked happens before it, and a result written "in time"
+        # depends on the machine. The timeout only stops a notifier that hangs.
+        result = self.run_event("task-c.txt", timeout=60,
+                                env_extra={"SUTANDO_NOTIFIER_COMPLETION_TIMEOUT": "0"})
         self.assertEqual(result.returncode, 0, result.stderr)
         log = self.sendkeys_log_text()
         self.assertIn("TYPE Sutando task ready: task-c.txt", log,
