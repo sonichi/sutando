@@ -2222,8 +2222,7 @@ def _project_claude_local(mods, room: str, log=print):
                 store.save(req, store.projection(req.id))
     if not projector.pending_ids(manager):
         return projector.ProjectionPass([], [], [])
-    _bind_hitl_cards(manager, "claude-local", room)
-    return projector.project_pass(manager, _hitl_sender(), room, describe=_http_error_body)
+    return projector.project_pass(manager, _hitl_sender(manager.store), room, describe=_http_error_body)
 
 
 def _private_holds_file() -> Path:
@@ -2232,70 +2231,50 @@ def _private_holds_file() -> Path:
 
 _PRIVATE_HOLDS_KEPT = 200
 _PRIVATE_HOLD_RESEEN_S = 300
-_PRIVATE_HOLDS_OMITTED = "+omitted"
+_PRIVATE_HOLDS_OVERFLOW = "+overflow"
+_PRIVATE_HOLD_EXPIRES_S = 3600
 
 
 def _note_private_hold(what: str, reason: str) -> None:
-    """Record that `what` is held and why, with when it first was, for the health surface."""
+    """Record that `what` is held and why, with when it first was, for the health surface. The
+    newest _PRIVATE_HOLDS_KEPT keep their reason; an older one keeps only its name and when it was
+    last found held, so a reader can still count it, once, while it lasts."""
     holds = _read_private_json(_private_holds_file()) or {}
     prior = holds.get(what) if isinstance(holds.get(what), dict) else {}
     now = int(time.time())
     if prior.get("reason") == reason and now - int(prior.get("seen") or 0) < _PRIVATE_HOLD_RESEEN_S:
         return
-    omitted = holds.pop(_PRIVATE_HOLDS_OMITTED, 0)
+    over = holds.pop(_PRIVATE_HOLDS_OVERFLOW, None)
+    over = {k: v for k, v in over.items() if isinstance(v, int)} if isinstance(over, dict) else {}
+    over.pop(what, None)
     holds.pop(what, None)
     # `seen` is when it was last found held: a reader drops a record nothing has renewed.
     holds[what] = {"reason": reason, "since": prior.get("since") or now, "seen": now}
-    over = max(0, len(holds) - _PRIVATE_HOLDS_KEPT)
-    kept = dict(list(holds.items())[over:])
-    if over or omitted:
-        # How many holds this record has had no room for, so a reader can say the list is short.
-        kept[_PRIVATE_HOLDS_OMITTED] = (omitted if isinstance(omitted, int) else 0) + over
-    try:
-        _atomic_private_json(_private_holds_file(), kept)
-    except OSError as e:
-        _log_backoff(("private-holds", type(e).__name__), f"held-item record not written ({diagnostics.describe(e)})")
-
-
-def _clear_private_hold(what: str) -> None:
-    holds = _read_private_json(_private_holds_file()) or {}
-    if holds.pop(what, None) is None:
-        return
+    for name in list(holds)[:max(0, len(holds) - _PRIVATE_HOLDS_KEPT)]:
+        over[name] = int(holds.pop(name).get("seen") or now)
+    over = {k: seen for k, seen in over.items() if now - seen <= _PRIVATE_HOLD_EXPIRES_S}
+    if over:
+        holds[_PRIVATE_HOLDS_OVERFLOW] = over
     try:
         _atomic_private_json(_private_holds_file(), holds)
     except OSError as e:
         _log_backoff(("private-holds", type(e).__name__), f"held-item record not written ({diagnostics.describe(e)})")
 
 
-def _hitl_bindings_file() -> Path:
-    return _STATE / f"hitl-owner-bindings{_INST_SUFFIX}.json"
-
-
-def _bind_hitl_cards(manager, drive: str, owner_dm: str) -> None:
-    """Record, once per card and before its first send, the room it goes to, whether that is the
-    owner DM, and the agent and owner it is for. Only a card raised while this connection's
-    current owner was already its checked owner gets a record: for one raised earlier, or already
-    posted, whom it was for is not known, and it is left without one. Records of cards the store
-    no longer holds are dropped."""
-    stored = _read_private_json(_hitl_bindings_file()) or {}
-    agent, owner = _reenroll_identity(), _ROUTING.get("checked_owner") or ""
-    since = float(_ROUTING.get("owner_since") or 0.0)
-    live, changed = set(), False
-    for req in manager.store.all():
-        live.add(req.id)
-        if req.id in stored or manager.projection_target(req.id) or not (agent and owner and since):
-            continue
-        if not isinstance(req.created_at, (int, float)) or req.created_at < since:
-            continue
-        room = req.room or owner_dm
-        stored[req.id] = {"drive": drive, "room": room, "private": room == owner_dm, "agent": agent, "owner": owner}
-        changed = True
-    for req_id in [i for i, b in stored.items()
-                   if not isinstance(b, dict) or (b.get("drive") == drive and i not in live)]:
-        del stored[req_id]
-        changed = True
-    if changed:
-        _atomic_private_json(_hitl_bindings_file(), stored)
+def _clear_private_hold(what: str) -> None:
+    holds = _read_private_json(_private_holds_file()) or {}
+    over = holds.get(_PRIVATE_HOLDS_OVERFLOW)
+    gone = holds.pop(what, None) is not None
+    if isinstance(over, dict) and over.pop(what, None) is not None:
+        gone = True
+        if not over:
+            del holds[_PRIVATE_HOLDS_OVERFLOW]
+    if not gone:
+        return
+    try:
+        _atomic_private_json(_private_holds_file(), holds)
+    except OSError as e:
+        _log_backoff(("private-holds", type(e).__name__), f"held-item record not written ({diagnostics.describe(e)})")
 
 
 def _hitl_payload_ids(payload: dict) -> list:
@@ -2311,32 +2290,50 @@ _HITL_WIRE_FIELD = "space.ag2.hitl"
 _HITL_NOTICE_FIELD = "space.ag2.hitl_notice"
 
 
-def _hitl_send_hold(payload: dict) -> "str | None":
-    """Why this card, edit or notice must wait, or None. Asked for each send: every card it is
-    for must have its stored record; one for the owner DM, or one now going anywhere but its own
-    room, passes the owner-private guard against the agent and owner stored for it."""
+def _card_recipient(store, req_id: str) -> "dict | None":
+    """Whom card `req_id` was raised for on this connection, from the record its creator stored
+    on it: the agent, the owner, the owner DM then, and that owner's epoch. None when the card
+    stores none for this agent: whom it was for is not known."""
+    agent = _reenroll_identity()
+    try:
+        stored = store.recipients(req_id)
+    except Exception:  # noqa: BLE001 - a record that cannot be read names nobody
+        return None
+    mine = [r for r in (stored or []) if r.get("agent") == agent] if agent else []
+    return mine[0] if len(mine) == 1 else None
+
+
+def _hitl_send_hold(payload: dict, store) -> "str | None":
+    """Why this card, edit or notice must wait, or None. Asked for each send. Every card it is
+    for must store whom it was raised for, in the same unbroken spell of that owner as now. A
+    post to the owner DM, then or now, or anywhere but the card's own room, passes the
+    owner-private guard against that stored agent and owner; a card raised for the owner DM is
+    never re-routed."""
     room, ids = payload.get("room_id"), _hitl_payload_ids(payload)
-    stored = _read_private_json(_hitl_bindings_file()) or {}
-    bound = [stored.get(i) for i in ids]
-    if not ids or not all(isinstance(b, dict) for b in bound):
+    raised = [(store.load(i), _card_recipient(store, i)) for i in ids]
+    if not ids or not all(req is not None and rec is not None for req, rec in raised):
         return f"a card post to {room} has no stored owner and room record; held, not posted"
-    for b in bound:
-        if b.get("private") and room != b.get("room"):
-            return f"a card queued for the owner DM {b.get('room')} is not re-routed to {room}; held"
-        if b.get("private") or room != b.get("room"):
-            hold = _owner_dm_send_hold(room, {"agent": b.get("agent"), "owner": b.get("owner")})
+    for req, rec in raised:
+        if rec.get("since") != _ROUTING.get("owner_since"):
+            return f"a card raised under an earlier spell of its owner is not sent to {room}; held"
+        own_room = req.room or rec.get("room")
+        private = own_room in (rec.get("room"), _ROUTING["owner_dm"])
+        if private and room != own_room:
+            return f"a card raised for the owner DM {own_room} is not re-routed to {room}; held"
+        if private or room != own_room:
+            hold = _owner_dm_send_hold(room, {"agent": rec.get("agent"), "owner": rec.get("owner")})
             if hold is not None:
                 return hold
     return None
 
 
-def _hitl_sender():
-    """The projection sender. Each card, edit or notice asks _hitl_send_hold right before it is
-    posted; a held one gets no answer, so the projector records nothing, charges nothing and
-    retries it on a later pass."""
+def _hitl_sender(store):
+    """The projection sender for `store`'s cards. Each card, edit or notice asks _hitl_send_hold
+    right before it is posted; a held one gets no answer, so the projector records nothing,
+    charges nothing and retries it on a later pass."""
     def send(payload: dict):
         what = "hitl:" + ",".join(_hitl_payload_ids(payload) or ["unknown"])
-        hold = _hitl_send_hold(payload)
+        hold = _hitl_send_hold(payload, store)
         if hold is not None:
             _note_private_hold(what, hold)
             _log_backoff(("hitl-owner-dm-held", hold), f"hitl: {hold}")
@@ -2412,8 +2409,7 @@ def _project_hitl(log=print) -> int:
             if drive == "claude-local":
                 got = _project_claude_local(mods, room, log)
             elif pending_ids(manager):
-                _bind_hitl_cards(manager, "default", room)
-                got = project_pass(manager, _hitl_sender(), room, describe=_http_error_body)
+                got = project_pass(manager, _hitl_sender(manager.store), room, describe=_http_error_body)
             else:
                 continue
         except Exception as e:  # noqa: BLE001 — re-raised below, after both passes
@@ -3001,6 +2997,24 @@ def refresh_routing(force: bool = False) -> None:
         _ROUTING["persisted_owner"] = record.get("owner", "")
         _ROUTING["persisted_owner_since"] = record.get("owner_since", 0.0)
     _ROUTING["next"] = now + (ROUTING_REFRESH_S if _ROUTING["owner_dm"] else ROUTING_RETRY_S)
+    _stamp_owner_verified(now)
+
+
+def _owner_verified_file() -> Path:
+    return _STATE / f"owner-verified{_INST_SUFFIX}.json"
+
+
+def _stamp_owner_verified(now: "float | None" = None) -> None:
+    """What this connection verified just now, for whoever raises a card to store on it: the
+    agent, its owner, the owner DM and since when that owner. Empty when no owner DM is held."""
+    stamp = {}
+    if _ROUTING["owner_dm"] and _ROUTING.get("checked_owner") and _ROUTING.get("owner_since"):
+        stamp = {"agent": _reenroll_identity(), "owner": _ROUTING["checked_owner"], "room": _ROUTING["owner_dm"],
+                 "since": _ROUTING["owner_since"], "at": time.time() if now is None else now}
+    try:
+        _atomic_private_json(_owner_verified_file(), stamp)
+    except OSError as e:
+        _log_backoff(("owner-verified", type(e).__name__), f"owner verification stamp not written ({diagnostics.describe(e)})")
 
 
 def _held(what: str) -> None:

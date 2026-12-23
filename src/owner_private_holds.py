@@ -22,19 +22,22 @@ from workspace_default import resolve_workspace, status_path
 HOLD_EXPIRES_S = 3600
 CARD_PREFIX = "hitl:"
 LEGACY_CARD_MARK = "no stored owner and room record"
-OMITTED_KEY = "+omitted"
+OVERFLOW_KEY = "+overflow"
 
 
-def omitted(workspace: Path) -> int:
-    """How many holds the gateway's bounded record had no room for: the list is short by these."""
+def omitted(workspace: Path, now: "float | None" = None) -> int:
+    """How many items are held now beyond the ones `held` lists: those the gateway's bounded
+    record keeps by name only, each counted once and only while something still renews it."""
+    now = time.time() if now is None else now
     total = 0
     for path in sorted(status_path("x", Path(workspace)).parent.glob("owner-private-holds*.json")):
         try:
             record = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
-        count = record.get(OMITTED_KEY) if isinstance(record, dict) else 0
-        total += count if isinstance(count, int) else 0
+        over = record.get(OVERFLOW_KEY) if isinstance(record, dict) else None
+        total += sum(1 for seen in (over.values() if isinstance(over, dict) else ())
+                     if isinstance(seen, (int, float)) and now - seen <= HOLD_EXPIRES_S)
     return total
 
 
@@ -74,7 +77,7 @@ def main(argv=None) -> int:
     for what, age, why in items:
         print(f"{what}\t{age // 3600}h{age % 3600 // 60:02d}m\t{why}")
     if more:
-        print(f"and {more} more held item(s) not listed: the hold record keeps the newest only")
+        print(f"and {more} more held now, not listed: the hold record keeps reasons for the newest only")
     if not items and not more:
         print("nothing is held")
     return 3 if items or more else 0

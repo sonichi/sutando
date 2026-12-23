@@ -81,6 +81,8 @@ class Base(unittest.TestCase):
         shutil.rmtree(rgb._STATE / "hitl", ignore_errors=True)
         self.store_root = card.store_root(rgb._STATE)
         self.store_root.mkdir(parents=True)
+        rgb._ROUTING.update(owner_dm=DM, persisted=DM, loaded=True, next=1e18, checked_owner=OWNER, owner_since=1.0)
+        rgb._stamp_owner_verified()  # what a refresh leaves for whoever raises a card
         self.default = HitlStore(card.default_root(rgb._STATE))
         self.default_req = HitlManager(self.default).create(HumanRequirement(
             kind="permission", runtime="claude", message="m", guard="g-%s" % os.urandom(3).hex(),
@@ -91,7 +93,6 @@ class Base(unittest.TestCase):
         self.req = card.manager(self.store_root)[1].create(card.build(
             card.KIND_STALL, incident="inc", install_id=self.opaque, room="", stall=STALL, tail=["l"],
             attach_cmd="ag2-sparrow-claude-local attach", failed_check="pane static"))
-        rgb._ROUTING.update(owner_dm=DM, persisted=DM, loaded=True, next=1e18, checked_owner=OWNER, owner_since=1.0)
 
     def project(self):
         sent = []

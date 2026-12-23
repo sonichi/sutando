@@ -250,12 +250,12 @@ class StaleProactiveBacklogTest(unittest.TestCase):
         self.assertEqual(rc, 3)
         self.assertEqual(len(lines), 1, "a hold nothing has renewed is no longer listed")
         self._holds({"hitl:card-1": {"reason": "held", "since": time.time() - TWO_HOURS, "seen": time.time()},
-                     "+omitted": 4})
+                     "+overflow": {"hitl:a": time.time(), "hitl:b": time.time(), "hitl:c": 1}})
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             rc = owner_private_holds.main(["--workspace", str(self.ws)])
-        self.assertIn("and 4 more held item(s) not listed", out.getvalue())
-        self.assertIn("(and 4 more not listed)", hc.check_stale_proactive_backlog()["detail"])
+        self.assertIn("and 2 more held now, not listed", out.getvalue())
+        self.assertIn("(and 2 more held now, not listed)", hc.check_stale_proactive_backlog()["detail"])
         self.assertTrue(lines[0].startswith("hitl:card-1\t2h00m\ta card posted before owner records existed"), lines)
 
     def test_a_held_owner_notice_and_an_unreadable_ledger_are_reported(self) -> None:

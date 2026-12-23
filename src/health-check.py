@@ -9584,7 +9584,7 @@ def check_stale_proactive_backlog(threshold_age_sec: int = 3600,
         what, age, why = held[0]
         more = owner_private_holds_omitted()
         parts.append(f"{len(held)} owner-private item(s) held unsent"
-                     + (f" (and {more} more not listed)" if more else "")
+                     + (f" (and {more} more held now, not listed)" if more else "")
                      + f"; oldest {what} ({_age_hm(age)}): {why}")
     return {"name": name, "status": "warn", "detail": "; ".join(parts) + partial}
 

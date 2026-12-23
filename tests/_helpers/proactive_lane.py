@@ -45,6 +45,8 @@ def known_owner(gb, agent: str = AGENT):
     gb._HITL_OWNER.update(mxid="", at=0.0, bad_at=None)
     # The connection has long had this owner: a card raised in the test was raised for them.
     gb._ROUTING.update(checked_owner=owner_of(gb._reenroll_identity()), owner_since=1.0)
+    if gb._ROUTING["owner_dm"]:
+        gb._stamp_owner_verified()  # what a refresh leaves for whoever raises a card
     try:
         yield
     finally:
