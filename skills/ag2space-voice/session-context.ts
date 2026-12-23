@@ -6,6 +6,8 @@ export const SESSION_CONTEXT_ACK_TYPE = 'session.context.ack';
 
 /** Matrix room id as the gateway's `_proactive_route` accepts it: `!opaque:server`, or a room v12 id, which names no server. */
 export const MATRIX_ROOM_ID_RE = /^!(?:[^\s:]+:\S+|[A-Za-z0-9_-]{43})$/;
+/** The id names the server whose connection serves the room. A room v12 id does not: which connection serves it can change. */
+export const roomNamesItsServer = (room: string): boolean => room.includes(':');
 export const NOT_A_ROOM_ID = 'not a matrix room id';
 /** Display names are prose from the client; capped before they reach a prompt. */
 export const ROOM_NAME_MAX_CHARS = 120;

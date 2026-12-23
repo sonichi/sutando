@@ -189,6 +189,8 @@ class RoomMembershipVerifier:
                 self._drop_if_stale(req)
                 continue
             out = self.verdict(room_id)
+            if not self._serves(room_id):
+                continue  # served by another connection since the read began: the answer is theirs
             try:
                 write_verdict(self.check_dir / (key + VERDICT_SUFFIX), out)
             except OSError as e:

@@ -733,6 +733,36 @@ describe('requestVoiceRoomVerdict — the file protocol with the gateway bridge'
 		assert.deepEqual([v.verified, v.reason], [false, 'owner not joined']);
 		assert.ok(!existsSync(requestPath), 'no request was written');
 	});
+
+	it('the primary connection changes mid-session: a room id with no server is asked again, of the one serving it now', async () => {
+		const room = `!${'A'.repeat(43)}`;
+		const bare = voiceRoomCheckKey(room), request = join(VOICE_ROOM_CHECK_DIR, `${bare}.request.json`);
+		let primary = 'alpha';
+		const answered: string[] = [];
+		// The two bridges: only the primary's answers, and only alpha can read the room.
+		const bridges = setInterval(() => {
+			if (!existsSync(request)) return;
+			answered.push(primary);
+			const verified = primary === 'alpha';
+			writeFileSync(join(VOICE_ROOM_CHECK_DIR, `${bare}.verdict.json`), JSON.stringify({ room_id: room, verified, reason: verified ? 'agent and owner joined' : 'members unreadable', checked_at: Date.now() / 1000 }));
+			rmSync(request, { force: true });
+		}, 10);
+		try {
+			setVoiceRoomVerifier(null);
+			const session = createRoomBinding({ set: () => {} });
+			const frame = { type: 'session.context', version: 1, room_id: room, surface: 'room' };
+			assert.equal((await session.bind(frame))?.change, 'entered');
+			assert.equal(await roomOrigin({ id: room }).verify!(), true);
+			primary = 'beta';
+			assert.equal(readVoiceRoomVerdict(room)?.verified, true, 'alpha\'s yes is still fresh on disk');
+			assert.equal(await roomOrigin({ id: room }).verify!(), false, 'a result is not sent to the room on alpha\'s word');
+			assert.deepEqual((await session.bind(frame))?.refused, { id: room, reason: 'members unreadable' });
+			assert.equal(session.current(), null);
+			assert.deepEqual(answered, ['alpha', 'alpha', 'beta', 'beta']);
+		} finally {
+			clearInterval(bridges);
+		}
+	});
 });
 
 describe('session.context.ack — what the client is told', () => {

@@ -1255,7 +1255,8 @@ not promise downstream Matrix delivery.
   has no connection to, no bridge answers, the voice client gives up after 6 s and
   the session stays on the owner DM, even if a connected agent is a member of that
   room. A room id that names no server (room version 12) is answered for by the
-  connection that posts to it: the only one, else the primary. The same verdict gates the claim of a
+  connection that posts to it: the only one, else the primary. Which one that is can
+  change, so the voice agent asks for such a room every time and reuses no saved verdict. The same verdict gates the claim of a
   voice result, and only this shape: a file named
   `results/proactive-result-*.to-ag2space.txt` whose body's `[channel: !room]`
   redirect names a Matrix room. An unverified room's file is left in place,
