@@ -2,7 +2,7 @@
   "name": "terminal-view",
   "enabled": false,
   "access_tier": "owner",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "owner": "github:sonichi/sutando",
   "license": "MIT",
   "stability": "experimental",

@@ -48,9 +48,13 @@ class TerminalSession:
         self._tmux, self._runner = tmux, runner
         self._running: tuple[str, ...] = ()
 
+    def sibling(self, name: str) -> "TerminalSession":
+        """The session of that name on the same server."""
+        return TerminalSession(self.socket, name, tmux=self._tmux, runner=self._runner)
+
     def pinned(self, *identity: str) -> "TerminalSession":
         """This session as it runs now: a later one that takes the same name is not it."""
-        one = TerminalSession(self.socket, self.name, tmux=self._tmux, runner=self._runner)
+        one = self.sibling(self.name)
         one._running = identity
         return one
 

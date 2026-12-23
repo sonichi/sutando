@@ -796,6 +796,219 @@ class Several(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("a-secret", out.getvalue())
 
 
+@unittest.skipUnless(HAVE_TMUX, "tmux is not installed")
+class Following(unittest.IsolatedAsyncioTestCase):
+    """One connection whose list follows the pool's records."""
+
+    tmux, stop, run_one = Views.tmux, Views.stop, Several.run_one
+    lists, ids = Several.lists, Several.ids
+
+    async def asyncSetUp(self):
+        self.dir = tempfile.mkdtemp(prefix="tv-", dir="/tmp")
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
+        self.sock, self.ws = os.path.join(self.dir, "s"), Path(self.dir, "ws")
+        self.addCleanup(self.tmux, "kill-server")
+        for name, value in (("typing_allowed", lambda: False), ("LIST_S", 0.1), ("SIZE_S", 0.2)):
+            patch = unittest.mock.patch.object(tv, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.logged, self.workers = [], {}
+        self.connections()
+        self.run_one(self.session("agent"), "in-agent")
+
+    def session(self, name):
+        return tv.TerminalSession(self.sock, name, tmux=TMUX)
+
+    def write(self, path, value):
+        path = self.ws / "state" / path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        part = path.with_name(path.name + ".part")
+        part.write_text(value if isinstance(value, str) else json.dumps(value))
+        part.replace(path)
+
+    def connections(self, *own):
+        self.write("connections.json", {"schema_version": 1, "connections": [
+            {"server": "relay.example", "instance": f"w-{wid}", "gateway_url": "https://relay.example/relay",
+             "token_ref": f"ref-{wid}", "primary": False, "verified": True, "server_source": "gateway",
+             "added_by": "agent_link", "added_at": "2026-01-01T00:00:00Z", "agent_mxid": f"@{wid}:relay.example",
+             "worker": wid} for wid in own]})
+
+    def roster(self):
+        self.write("roster.json", {"version": 1, "workers": self.workers, "bindings": {}})
+
+    def run_of(self, wid, socket=None, **more):
+        self.write(f"workers/{wid}/incarnations.json", {"incarnations": [
+            {"incarnation_id": "i", "ended_at": None, **more,
+             "tmux": {"socket": socket or self.sock, "session_name": f"sutando-worker-{wid}"}}]})
+
+    def add(self, wid, label, **row):
+        self.run_one(self.session(f"sutando-worker-{wid}"), f"in-{wid}")
+        self.run_of(wid)
+        self.workers[wid] = {"state": "live", "label": label, **row}
+        self.roster()
+
+    def retire(self, wid, kill=True):
+        self.workers[wid]["state"] = "retired"
+        self.roster()
+        if kill:
+            self.session(f"sutando-worker-{wid}").stop()
+
+    def pool(self, named=("agent",), own_agents=False):
+        return listing.Pool(self.ws, named, own_agents, self.logged.append)
+
+    def terminals(self, *first, **how):
+        return tv.Terminals([(self.session("agent"), "Main"), *first], self.pool(**how))
+
+    async def connect(self, terminals=None):
+        self.relay = Relay()
+        self.serving = asyncio.create_task(tv.answer(self.relay, terminals or self.terminals()))
+        self.addAsyncCleanup(self.stop)
+        await self.relay.until(lambda: self.lists())
+
+    async def named(self, *names):
+        await self.relay.until(lambda: [t["name"] for t in self.lists()[-1]] == list(names))
+
+    def shown(self, terminals):
+        return [t["name"] for t in terminals.list()]
+
+    async def test_workers_come_go_and_are_renamed_while_connected(self):
+        await self.connect()
+        await self.named("Main")
+        self.add("zz", "Writer")
+        await self.named("Main", "Writer")
+        self.add("aa", "Reviewer")
+        await self.named("Main", "Writer", "Reviewer")
+        ids = self.ids()
+        self.relay.ask("open", A, terminal=ids["Reviewer"])
+        await self.relay.until(lambda: b"in-aa" in self.relay.output.get(A, b""))
+        self.workers["zz"]["display_label"] = " Edi\u202etor\x1b "
+        self.roster()
+        await self.named("Main", "Editor", "Reviewer")
+        self.assertEqual(self.ids()["Editor"], ids["Writer"], "a new name is still the same terminal")
+        self.retire("zz")
+        await self.named("Main", "Reviewer")
+        self.assertEqual(self.ids(), {"Main": ids["Main"], "Reviewer": ids["Reviewer"]})
+        self.assertEqual(self.relay.kinds(), ["ready", "size"], "the open view went on")
+        self.assertNotIn("sutando-worker", json.dumps(self.relay.frames))
+
+    async def test_a_retired_workers_id_opens_nothing_even_when_its_name_is_used_again(self):
+        self.add("one", "Helper")
+        await self.connect()
+        await self.named("Main", "Helper")
+        old = self.ids()["Helper"]
+        self.retire("one", kill=False)
+        await self.named("Main")
+        self.relay.ask("open", A, terminal=old)
+        await self.relay.until(lambda: "exit" in self.relay.kinds())
+        self.add("two", "Helper")
+        await self.named("Main", "Helper")
+        self.relay.ask("open", B, terminal=old)
+        await self.relay.until(lambda: "exit" in self.relay.kinds(B))
+        self.assertEqual((self.relay.kinds(), self.relay.kinds(B), self.relay.output), (["exit"], ["exit"], {}))
+        self.workers["one"]["state"] = "live"
+        self.roster()
+        await self.named("Main", "Helper", "Helper")
+        self.assertNotIn(old, [t["id"] for t in self.lists()[-1]], "nor when the same worker is back")
+
+    async def test_an_unreadable_roster_leaves_the_list_as_it_was(self):
+        self.add("one", "Helper")
+        terminals = self.terminals()
+        before = terminals.list()
+        for broken in ('{"workers": {"one": {"st', "", "[]", "{}", '{"workers": []}', '{"workers": null}'):
+            self.write("roster.json", broken)
+            self.assertEqual(terminals.list(), before, broken)
+        self.assertEqual(self.logged, ["roster.json cannot be read; what was last read of it stands"])
+        self.assertEqual(terminals.open(before[1]["id"])[1], before[1]["id"])
+        self.add("two", "Second")
+        self.assertEqual(self.shown(terminals), ["Main", "Helper", "Second"])
+        self.write("roster.json", "{")
+        terminals.list()
+        self.assertEqual(len(self.logged), 2, "said again after it could be read")
+        self.write("roster.json", {"workers": {}})
+        self.assertEqual(self.shown(terminals), ["Main"], "an empty pool is not an unreadable one")
+
+    async def test_one_workers_unreadable_run_stops_only_that_worker_from_changing(self):
+        self.add("one", "Helper")
+        terminals = self.terminals()
+        self.assertEqual(self.shown(terminals), ["Main", "Helper"])
+        self.write("workers/one/incarnations.json", "{")
+        self.add("two", "Second")
+        self.write("workers/two/incarnations.json", "{")
+        self.add("three", "Third")
+        self.assertEqual(self.shown(terminals), ["Main", "Helper", "Third"])
+        self.retire("one", kill=False)
+        self.assertEqual(self.shown(terminals), ["Main", "Third"])
+
+    async def test_without_a_pool_only_the_configured_sessions_are_listed(self):
+        terminals = self.terminals()
+        self.assertEqual(self.shown(terminals), ["Main"])
+        self.add("one", "Helper")
+        self.assertEqual(self.shown(terminals), ["Main", "Helper"])
+        (self.ws / "state" / "roster.json").unlink()
+        self.assertEqual((self.shown(terminals), self.logged), (["Main"], []))
+
+    async def test_a_worker_with_an_agent_of_its_own_is_shown_only_when_asked_for(self):
+        self.add("one", "Helper")
+        self.add("two", "Own")
+        self.connections("two")
+        terminals, every = self.terminals(), self.terminals(own_agents=True)
+        self.assertEqual(self.shown(terminals), ["Main", "Helper"])
+        self.assertEqual(self.logged, ['not shown: 1 with an agent of their own; "workers": "all" shows them'])
+        self.assertEqual(self.shown(every), ["Main", "Helper", "Own"])
+        self.write("connections.json", "{")
+        self.add("three", "New")
+        self.assertEqual(self.shown(terminals), ["Main", "Helper"], "whose agent a new one is cannot be told")
+        self.assertEqual(self.shown(every), ["Main", "Helper", "Own", "New"])
+        # Named in the setting, it is shown as written there.
+        by_hand = self.terminals((self.session("sutando-worker-two"), "By hand"), named=("agent", "sutando-worker-two"),
+                                 own_agents=True)
+        self.assertEqual(self.shown(by_hand), ["Main", "By hand", "Helper", "New"])
+
+    async def test_what_is_not_a_workers_terminal_here_is_left_out(self):
+        for wid in ("ended", "elsewhere", "seat", "claude", "norun", "noname"):
+            self.add(wid, wid if wid == "noname" else wid.title(), runtime="codex" if wid == "seat" else "claude")
+        self.run_of("ended", ended_at="2026-01-01T00:00:00Z")
+        self.run_of("elsewhere", socket=self.sock + "2")
+        for wid in ("seat", "claude"):
+            self.write(f"codex-seat/sutando-worker-{wid}/host.json", {})
+        (self.ws / "state/workers/norun/incarnations.json").unlink()
+        self.assertEqual(self.shown(self.terminals()), ["Main", "Claude", "Worker"])
+        self.assertEqual(self.logged, [])
+
+    async def test_at_most_sixteen_and_the_newest_wait(self):
+        for n in range(listing.MAX_TERMINALS + 1):
+            self.add(f"w{n}", f"W{n}")
+        terminals = self.terminals()
+        self.assertEqual(self.shown(terminals), ["Main", *(f"W{n}" for n in range(15))])
+        self.assertEqual(self.shown(terminals)[-1], "W14")
+        self.assertEqual(len(self.logged), 1)
+        self.retire("w3")
+        self.assertEqual(self.shown(terminals)[-1], "W15")
+
+    async def test_the_setting_reaches_the_pool_and_nothing_does_without_it(self):
+        self.add("one", "Helper")
+        self.add("two", "Own")
+        self.connections("two")
+        wants = {None: ["Main"], False: ["Main"], True: ["Main", "Helper"], "all": ["Main", "Helper", "Own"]}
+        for workers, want in wants.items():
+            entry = {"token": "/t", "name": "Main", **({} if workers is None else {"workers": workers})}
+            env = {"TERMINAL_VIEW_ENABLED": "1", "TERMINAL_VIEW_SOCKET": self.sock,
+                   "TERMINAL_VIEW_SESSIONS": json.dumps({"agent": entry})}
+            seen = []
+
+            async def hold(terminals, token_file):
+                seen.append(self.shown(terminals))
+
+            async def sleep(seconds):
+                await asyncio.sleep(0.01)
+                raise asyncio.CancelledError
+            with unittest.mock.patch.dict(os.environ, env), contextlib.redirect_stderr(io.StringIO()), \
+                    unittest.mock.patch.object(tv, "resolve_workspace", lambda migrate: self.ws, create=True), \
+                    self.assertRaises(asyncio.CancelledError):
+                await tv.serve(hold=hold, sleep=sleep)
+            self.assertEqual(seen, [want], workers)
+
+
 class Saying(unittest.TestCase):
     """What the list says about a screen."""
 
@@ -881,6 +1094,17 @@ class Files(unittest.TestCase):
             ("/s", "/u"): (("alone", None),), ("/s", "/v"): (("named", "Just me"),)})
         many = json.dumps({f"s{n}": {"token": "/t", "name": "x"} for n in range(20)})
         self.assertEqual(len(self.settings(TERMINAL_VIEW_SESSIONS=many)[("/s", "/t")]), listing.MAX_TERMINALS)
+
+    def test_following_the_pool_is_part_of_the_setting(self):
+        named = {"one": {"token": "/t", "name": "Main", "workers": True}, "two": "/u"}
+        want = {("/s", "/t"): (("one", "Main"), (None, (("one", "two"), False))), ("/s", "/u"): (("two", None),)}
+        self.assertEqual(self.settings(TERMINAL_VIEW_SESSIONS=json.dumps(named)), want)
+        named["two"] = {"token": "/t", "workers": "all"}
+        self.assertEqual(self.settings(TERMINAL_VIEW_SESSIONS=json.dumps(named))[("/s", "/t")][-1],
+                         (None, (("one", "two"), True)))
+        for bad in (1, None, "yes", "", ["all"]):
+            named["one"]["workers"] = bad
+            self.assertEqual(self.settings(TERMINAL_VIEW_SESSIONS=json.dumps(named)), {}, bad)
 
     def test_unusable_settings_show_nothing(self):
         for named in ("", "{", "[]", '{"agent": "relative"}', '{"agent": 1}', '{"agent": {"name": "x"}}', '{"agent": {"token": "/t", "name": 1}}',

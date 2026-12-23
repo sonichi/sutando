@@ -39,7 +39,8 @@ from bounded_file_read import read_private
 from gateway_credential_sources import gateway_url_problem, raw_token_line
 from pane_typist import RENEW_S
 from terminal_session import TerminalSession
-from terminals import FIRST, MAX_TERMINALS, Terminals, clean
+from terminals import FIRST, MAX_TERMINALS, Pool, Terminals, clean
+from workspace_default import resolve_workspace
 
 MANIFEST = SKILL_DIR / "manifest.json"
 HOST_PATH = "/app/sutando/agent-terminal/host"
@@ -64,8 +65,10 @@ def log(text: str) -> None:
     print(f"terminal-view: {text}", file=sys.stderr, flush=True)
 
 
-def desired() -> "dict[tuple[str, str], tuple[tuple[str, str | None], ...]]":
-    """{(tmux socket, token file): ((session, the name to show), ...)} to serve now; {} while off or not readable."""
+def desired() -> "dict[tuple[str, str], tuple[tuple, ...]]":
+    """{(tmux socket, token file): ((session, the name to show), ...)} to serve now; {} while off or not readable.
+    A last (None, (every session the setting names, bool)) means: and the pool's other workers, those with an
+    agent of their own only if the bool is true."""
     if not skill_config.enabled("TERMINAL_VIEW_ENABLED", MANIFEST):
         return {}
     socket = skill_config.config_value("TERMINAL_VIEW_SOCKET", MANIFEST)
@@ -74,13 +77,20 @@ def desired() -> "dict[tuple[str, str], tuple[tuple[str, str | None], ...]]":
         if not socket or not isinstance(named, dict):
             raise ValueError
         groups: "dict[tuple[str, str], list]" = {}
+        following: "dict[tuple[str, str], bool]" = {}
         for name, value in named.items():
             TerminalSession(socket, name)
             path, shown = (value.get("token"), value.get("name", "")) if isinstance(value, dict) else (value, None)
             if not isinstance(path, str) or not os.path.isabs(os.path.expanduser(path)) or not isinstance(
                     shown, (str, type(None))):
                 raise ValueError
-            groups.setdefault((socket, os.path.expanduser(path)), []).append((name, shown))
+            key = (socket, os.path.expanduser(path))
+            groups.setdefault(key, []).append((name, shown))
+            follow = value.get("workers", False) if isinstance(value, dict) else False
+            if not (isinstance(follow, bool) or follow == "all"):
+                raise ValueError
+            if follow:
+                following[key] = following.get(key, False) or follow == "all"
     except ValueError:
         log("TERMINAL_VIEW_SOCKET or TERMINAL_VIEW_SESSIONS is not usable; showing nothing")
         return {}
@@ -92,6 +102,8 @@ def desired() -> "dict[tuple[str, str], tuple[tuple[str, str | None], ...]]":
         alone = entries[0][1] is None and len(entries) == 1
         out[key] = tuple((name, None if alone else clean(shown or "") or f"Terminal {n}")
                          for n, (name, shown) in enumerate(entries[:MAX_TERMINALS], 1))
+        if key in following:
+            out[key] += ((None, (tuple(named), following[key])),)
     return out
 
 
@@ -525,8 +537,9 @@ async def serve(*, wanted=desired, hold=keep, sleep=asyncio.sleep) -> None:
                 await asyncio.gather(task, return_exceptions=True)
             for key in now - set(running):
                 (socket, token_file), entries = key
+                pool = next((Pool(resolve_workspace(migrate=False), *of, log) for name, of in entries if name is None), None)
                 terminals = Terminals([(TerminalSession(socket, name, tmux=tmux_probe.tmux_binary()), shown)
-                                       for name, shown in entries])
+                                       for name, shown in entries if name is not None], pool)
                 running[key] = asyncio.create_task(hold(terminals, token_file))
             await sleep(CONFIG_S)
     finally:

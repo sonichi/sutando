@@ -29,19 +29,17 @@ import pool_roster  # noqa: E402
 import spawn_worker  # noqa: E402
 
 import worker_identity as wi  # noqa: E402
+import worker_terminals  # noqa: E402
 
 from workspace_default import resolve_workspace  # noqa: E402
 
 
 def live_incarnation(workspace, worker_id: str) -> "dict | None":
-    """The open run, or None. `ended_at is None` is what open means here; the
-    newest such row wins, because a crash can leave an older one unclosed."""
+    """The open run (worker_terminals.open_run), or None."""
     try:
-        rows = wi.incarnations(workspace, worker_id)
+        return worker_terminals.open_run(wi.incarnations(workspace, worker_id))
     except Exception:
         return None
-    open_rows = [r for r in rows if isinstance(r, dict) and r.get("ended_at") is None]
-    return open_rows[-1] if open_rows else None
 
 
 def agent_mxid(workspace, worker_id: str) -> str:
