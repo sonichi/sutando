@@ -551,8 +551,9 @@ report (`{"model", "used_pct", "resets_at"}`, most used first; absent when none 
 and is only ever sent in its place, never beside it: `{"v": 1, "state": "unconfirmed", "reason":
 "account_changed"}` while the agent's Claude folder is signed in to another account than the one its
 session is known to make requests on. It carries no number and no account. A client that does not
-know it shows what it shows for a missing block; one that does may say that usage is not known for
-this account yet. New states or reasons are added as new values; a client ignores one it does not
+know it shows what it shows for a missing block; one that does may say "Usage isn't known for this
+account yet. It updates once the account is confirmed for this agent." (a later reading or a restart
+can confirm it; neither is promised by this object). New states or reasons are added as new values; a client ignores one it does not
 know. A broker that answers `400` or `422` gets the same beat at once without it, before any other
 part is dropped, and beats without it for the next hour. Example:
 `contracts/quota_state.v1/heartbeat-unconfirmed.json`.
