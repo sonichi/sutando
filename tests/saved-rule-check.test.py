@@ -123,8 +123,8 @@ class SavedRuleCheck(unittest.TestCase):
         self.index.write_text("x" * 24_990 + "\n" + f"- {RULE}\n")
         self.assert_verdict(self.run_check(self.index), 0, "read-on-demand", "it is read on demand")
 
-    # ── a topic memory file: on demand, loaded only through a loaded index line ──
-    def test_a_topic_file_counts_only_when_a_loaded_index_line_points_to_it(self):
+    # ── a topic memory file is on demand; only the index line's own text is loaded ──
+    def test_a_topic_file_is_on_demand_even_when_a_loaded_index_line_points_to_it(self):
         topic = self.mem / "feedback_release_approval.md"
         topic.write_text(f"{RULE}\n")
         self.index.write_text("# Memory Index\n")
@@ -132,12 +132,18 @@ class SavedRuleCheck(unittest.TestCase):
 
         self.index.write_text("# Memory Index\n[release approval](feedback_release_approval)\n")
         got = self.run_check(topic)
-        self.assert_verdict(got, 0, "loaded-every-session", f"saved to {topic}, and it is loaded every session")
-        self.assertIn("the file itself is read on demand", got[3])
+        self.assert_verdict(got, 0, "read-on-demand", f"saved to {topic}; it is read on demand")
+        self.assertIn("the rule itself is not stated there", got[3])
 
         self.index.write_text("".join(f"- filler {i}\n" for i in range(200))
                               + "[release approval](feedback_release_approval.md)\n")
-        self.assert_verdict(self.run_check(topic), 0, "read-on-demand", "it is read on demand")
+        got = self.run_check(topic)
+        self.assert_verdict(got, 0, "read-on-demand", "it is read on demand")
+        self.assertIn("no index line", got[3])
+
+        self.index.write_text(f"# Memory Index\n[{RULE}](feedback_release_approval)\n")
+        self.assert_verdict(self.run_check(self.index), 0, "loaded-every-session",
+                            f"saved to {self.index}, and it is loaded every session")
 
     # ── read-back failure: never a save ──
     def test_a_failed_read_back_is_not_saved(self):

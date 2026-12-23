@@ -9,12 +9,12 @@ checked rather than assumed:
 
 It prints one verdict line, then the sentence to say:
 
-    loaded-every-session   the text is in what every session is given: the personal
+    loaded-every-session   the text itself is in what every session is given: the personal
                            instructions as the session-start hook injects them, or the
-                           part of the memory index the CLI loads (stated there, or in a
-                           memory file an index line inside that part points to)
+                           part of the memory index the CLI loads
     read-on-demand         the text is in the file, and nothing puts it in context unless
-                           a session opens the file
+                           a session opens the file; a memory file is this even when a
+                           loaded index line points to it
     not-saved              the read-back failed, the file is a handoff note, or the memory
                            folder the CLI loads from is not the one the engine reads
 
@@ -148,8 +148,8 @@ def check(file: Path, text: str, cwd: Optional[Path]) -> tuple[str, str]:
             return "loaded-every-session", "stated in the part of the memory index the CLI loads"
         return "read-on-demand", "it is past the part of the memory index the CLI loads"
     if any(_points_to(line, file) for line in loaded.splitlines()):
-        return "loaded-every-session", ("an index line the CLI loads points to this file; "
-                                        "the file itself is read on demand")
+        return "read-on-demand", ("an index line the CLI loads points to this file, but the rule itself "
+                                  "is not stated there")
     return "read-on-demand", "no index line in the part the CLI loads points to this file"
 
 
