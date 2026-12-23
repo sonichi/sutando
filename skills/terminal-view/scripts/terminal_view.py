@@ -240,10 +240,11 @@ async def show(ws, session: TerminalSession, view: str, terminal: "str | None" =
         async def follow_size(size) -> None:
             while True:
                 await asyncio.sleep(SIZE_S)
-                now = await asyncio.to_thread(session.client_size)
+                # First, and alone on its limit: a view that draws nothing ends here when tmux stops answering.
                 if not await confirmed():
                     client.kill()
                     return
+                now = await asyncio.to_thread(session.client_size, PROBE_S)
                 if now is not None and now != size:
                     size = now
                     _set_size(master, size)

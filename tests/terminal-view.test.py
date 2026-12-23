@@ -767,6 +767,39 @@ class Several(unittest.IsolatedAsyncioTestCase):
                 await self.relay.until(lambda: "exit" in self.relay.kinds(view))
                 self.assertEqual(len(self.relay.output[view]), sent)
 
+    async def test_a_tmux_that_stops_answering_ends_the_view_quietly_and_its_turn(self):
+        shim, trouble = Path(self.dir, "tmux"), Path(self.dir, "trouble")
+        shim.write_text(f'#!/bin/sh\ncase "$*" in *attach-session*) ;; *) [ -e {trouble} ] && exec sleep 30;; esac\n'
+                        f'exec "{TMUX}" "$@"\n')
+        shim.chmod(0o755)
+        self.terminals._sessions = [(tv.TerminalSession(self.sock, "secret-one", tmux=str(shim)), "Main")]
+        self.terminals._known.clear()
+        cases = [(draws, held) for draws in (True, False) for held in (False, True)]
+        for n, (draws, held) in enumerate(cases):
+            with self.subTest(draws=draws, held=held), unittest.mock.patch.multiple(tv, CONFIRM_S=0.5, PROBE_S=0.5):
+                trouble.unlink(missing_ok=True)
+                view = f"{n:032x}"
+                self.tmux("respawn-pane", "-k", "-t", "=secret-one:",
+                          "exec yes mine" if draws else "echo mine; exec cat")
+                self.relay.ask("open", view)
+                await self.relay.until(lambda: b"mine" in self.relay.output.get(view, b""))
+                if held:
+                    self.type("take", view=view)
+                    await self.told(view, ("on", None))
+                trouble.write_text("")
+                await asyncio.sleep(0.3)  # what was asked before
+                sent, began = len(self.relay.output[view]), time.monotonic()
+                await self.relay.until(lambda: "exit" in self.relay.kinds(view))
+                # One look at the size may be on its way, and then the limit.
+                self.assertLess(time.monotonic() - began, tv.SIZE_S + tv.CONFIRM_S + 1.5)
+                self.assertEqual(len(self.relay.output[view]), sent, "nothing is sent while it does not answer")
+                if held:
+                    await self.told(view, ("on", None), ("off", "ended"))
+                    self.type("text", "typed-late", view=view)
+                    await asyncio.sleep(0.3)
+                    trouble.unlink()
+                    self.assertNotIn("typed-late", self.first.read())
+
     async def test_nothing_is_said_before_the_session_is_confirmed(self):
         with unittest.mock.patch.object(tv, "CONFIRM_S", 0.5, create=True), \
                 unittest.mock.patch.object(tv.TerminalSession, "shown_by", return_value=None, create=True):
