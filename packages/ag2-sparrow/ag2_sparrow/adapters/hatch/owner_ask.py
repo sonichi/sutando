@@ -1,0 +1,260 @@
+"""The owner's question card for a held item: sent once, checked at S.space, and acted on here.
+
+`ensure` sends one `room.question.ask` card in the agent's DM with its owner and keeps, beside the hold
+marker, the exact proposal and the question's id. The record is written before the call, so a repeat sends the
+same words under the same operation id and the server answers with the same card. `check` reads that question
+back: only the owner's own `approve` on it releases the item. A no, or a card that lapsed, ends the item with one
+line to the asker. An id already used for other words is looked up and adopted only when it is this very card."""
+from __future__ import annotations
+
+import json
+import os
+import re
+import sys
+import time
+from pathlib import Path
+
+from ... import agent_actions, diagnostics, task_hold
+from . import cli as _cli
+from .task_fields import task_fields, valid_mxid
+
+ASK_TEXT_MAX = 1200
+MESSAGE_MAX = 400
+EXPIRES_S = 7 * 24 * 3600
+TRIES, RETRY_S = 3, 2.0
+CHECKS_PER_RUN = 5
+OPTIONS = [{"id": "approve", "label": "Approve"}, {"id": "decline", "label": "Decline"}]
+NO_PROPOSAL = "I was asked for something that needs your OK, and I have no recommendation."
+# How long an answer that cannot be checked is kept from the worker before it is listed as it came.
+UNCHECKED_MAX_S = 600
+_ANSWER_BLOCK = "[AG2 Space answer to your room question"
+_QUESTION_ID = re.compile(r'"question_id":\s?"([A-Za-z0-9_-]{1,128})"')
+ENDED = {"declined": "My owner said no to this.",
+         "expired": "My owner didn't answer within 7 days, so I haven't done this. Ask again if you still need it.",
+         "cancelled": "The question to my owner was closed without an answer, so I haven't done this."}
+
+
+class NotAsked(Exception):
+    """No card stands for the item. `why` is one plain clause for the asker's room."""
+
+    def __init__(self, why: str, detail: str = ""):
+        super().__init__(detail or why)
+        self.why = why
+
+
+def client(cfg: dict) -> agent_actions.Client:
+    got = agent_actions.for_env_file(str(_cli.device_env_path()), os.environ)
+    if got is None:
+        raise NotAsked("I'm not signed in to S.space", "no relay token to call S.space with")
+    return got
+
+
+def _plain(text: str, limit: int) -> str:
+    text = " ".join((text or "").split())
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
+def prompt_for(fields: dict, proposal: str) -> str:
+    """The card's words: the agent's recommendation and exact proposal first, then who asked, where and what."""
+    who = fields.get("sender_name") or fields.get("sender") or "someone"
+    where = "a DM" if fields.get("channel_kind") == "dm" else (fields.get("room_name") or "a room")
+    lines = [proposal.strip() or NO_PROPOSAL, "",
+             f"Asked by {_plain(who, 100)} in {_plain(where, 100)}: “{_plain(fields.get('snippet') or '', MESSAGE_MAX)}”"]
+    if fields.get("room_id") and fields.get("event_id"):
+        lines.append(f"https://matrix.to/#/{fields['room_id']}/{fields['event_id']}")
+    return "\n".join(lines)
+
+
+def _owner(call: agent_actions.Client, cfg: dict) -> str:
+    who = call.tool("ag2.whoami", {})
+    actor, runtime, via = (who.get(k) if isinstance(who.get(k), dict) else {}
+                           for k in ("actor", "runtime", "delegation"))
+    want = (cfg.get("AGENT_MXID") or "").strip().lower()
+    if want and str(actor.get("id") or "").lower() != want:
+        raise NotAsked("I'm signed in to S.space as another agent", "the relay token is another agent's")
+    owner = str(via.get("delegated_by") or runtime.get("owner_id") or "")
+    if not valid_mxid(owner):
+        raise NotAsked("I can't tell who my owner is", "ag2.whoami names no owner")
+    return owner
+
+
+def _arguments(record: dict) -> dict:
+    return {"prompt": record["prompt"], "options": OPTIONS, "target_members": [record["owner"]],
+            "answerable_by": "targets", "allow_free_text": False, "expires_in_seconds": EXPIRES_S}
+
+
+def _question(call: agent_actions.Client, question_id: str, room: str) -> dict:
+    got = call.read("room.question.inspect", {"question_id": question_id}, room)
+    question = got.get("question")
+    return {**question, "room_id": got.get("room_id")} if isinstance(question, dict) else {}
+
+
+def _same_card(question: dict, record: dict) -> bool:
+    return (question.get("room_id") == record["room"] and question.get("prompt") == record["prompt"]
+            and question.get("target_members") == [record["owner"]])
+
+
+def _find(value, key: str):
+    if isinstance(value, dict):
+        return value[key] if isinstance(value.get(key), str) else next(
+            (got for v in value.values() if (got := _find(v, key))), None)
+    return None
+
+
+def _earlier(call: agent_actions.Client, record: dict) -> "str | None":
+    """The question an earlier call made under this operation id, only when it is this very card."""
+    try:
+        found = _find(call.tool("operation.inspect", {"operation_id": record["operation_id"]}), "question_id")
+        return found if found and _same_card(_question(call, found, record["room"]), record) else None
+    except agent_actions.ActionError:
+        return None
+
+
+def _send(call: agent_actions.Client, record: dict, sleep) -> "str | None":
+    """The card's question id; None when a card stands under this id that is not known to be this one."""
+    for left in range(TRIES - 1, -1, -1):
+        try:
+            got = call.execute("room.question.ask", _arguments(record), record["room"], record["operation_id"])
+            if isinstance(got.get("question_id"), str) and got["question_id"]:
+                return got["question_id"]
+            raise agent_actions.ActionError("room.question.ask named no question")
+        except agent_actions.ActionError as e:
+            if e.code in ("CONFLICT", "conflict", "http_409"):
+                return _earlier(call, record)
+            if not (e.transient and left):
+                raise
+        sleep(RETRY_S)
+    raise AssertionError("unreachable")  # pragma: no cover
+
+
+def ensure(cfg: dict, result_dir: Path, tid: str, fields: dict, dm: str, proposal: str = "",
+           sleep=time.sleep) -> dict:
+    """The item's card record, sending the card when none stands. NotAsked when no card could be sent."""
+    record = task_hold.read_ask(result_dir, tid)
+    if record is not None and record["state"] != "sending":
+        return record
+    call = client(cfg)
+    try:
+        if record is None:
+            if not dm:
+                raise NotAsked("I have no direct chat with them", "Sparrow has read no owner DM")
+            record = {"state": "sending", "operation_id": f"hold-{tid}", "room": dm, "owner": _owner(call, cfg),
+                      "prompt": prompt_for(fields, proposal), "at": time.time()}
+            task_hold.write_ask(result_dir, tid, record)
+        question_id = _send(call, record, sleep)
+    except agent_actions.ActionError as e:
+        if e.transient:
+            raise  # whether it was sent is unknown: the record stays, and a repeat asks the same
+        task_hold.drop_ask(result_dir, tid)
+        raise NotAsked("S.space didn't take the question", str(e)) from None
+    record = {**record, "state": "open" if question_id else "unknown", "question_id": question_id or ""}
+    task_hold.write_ask(result_dir, tid, record)
+    return record
+
+
+def verdict(question: dict, record: dict) -> str:
+    """pending, approved, declined, expired or cancelled, as the owner's own answer on this card says;
+    "mismatch" when the question read is not the card that was sent."""
+    if not _same_card(question, record):
+        return "mismatch"
+    for answer in question.get("accepted_answers") or []:
+        if isinstance(answer, dict) and answer.get("respondent") == record["owner"]:
+            chosen = {"approve": "approved", "decline": "declined"}.get(answer.get("option_id"))
+            if chosen:
+                return chosen
+    status = question.get("status")
+    return status if status in ("expired", "cancelled") else "pending"
+
+
+def check(cfg: dict, result_dir: Path, task_dir: Path, tid: str, record: dict, instance: str = "") -> dict:
+    """Read the item's question once and act on it; the record as it then stands."""
+    now = verdict(_question(client(cfg), record["question_id"], record["room"]), record)
+    if now in ("pending", "mismatch"):
+        if now == "mismatch":
+            print(f"NOTE hold: the card of {tid} is not the one that was sent; {tid} stays held", file=sys.stderr)
+        return record
+    record = {**record, "state": now, "answered_at": time.time()}
+    if now == "approved":
+        task_hold.write_ask(result_dir, tid, record)  # before the release: an open item always says why
+        task_hold.release(result_dir, tid)
+        return record
+    sender = (task_fields(task_dir / f"{tid}.txt", result_dir, instance) or {}).get("sender") or ""
+    _cli.answer_now(result_dir, task_dir, tid, instance,
+                    (f"{sender} " if valid_mxid(sender) else "") + ENDED[now] + "\n")
+    task_hold.write_ask(result_dir, tid, record)
+    return record
+
+
+def answered_question(task_file: Path) -> str:
+    """The question id an open task claims to answer. A claim only: it says which card to read."""
+    try:
+        text = task_file.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    found = _QUESTION_ID.search(text) if _ANSWER_BLOCK in text else None
+    return found.group(1) if found else ""
+
+
+def _grant(record: dict, tid: str, task_dir: Path, result_dir: Path) -> dict:
+    return {"proposal": record["prompt"], "task_file": str(task_dir / f"{tid}.txt"),
+            "result_file": str(result_dir / f"{tid}.txt")}
+
+
+def apply(items: list, cfg: dict, task_dir: Path, result_dir: Path, instance: str = "", now=time.time) -> list:
+    """The open items as the worker may see them: an owner's checked yes is named on the item it frees and
+    on the answer that brought it, and an answer that ended an item is closed here."""
+    asks = task_hold.asks(result_dir)
+    if not asks:
+        return items
+    by_question = {r["question_id"]: tid for tid, r in asks.items() if r.get("question_id")}
+    answers = {i["task_id"]: held for i in items if (held := by_question.get(answered_question(Path(i["task_file"]))))}
+    unchecked = [held for held in dict.fromkeys(answers.values()) if asks[held]["state"] == "open"]
+    for held in unchecked[:1]:  # one a pass, before listing: the hook gives this step a few seconds
+        try:
+            asks[held] = check(cfg, result_dir, task_dir, held, asks[held], instance)
+            unchecked.remove(held)
+        except (agent_actions.ActionError, NotAsked, OSError, ValueError) as e:
+            print(f"NOTE hold: the answer for {held} could not be checked ({diagnostics.describe(e)})",
+                  file=sys.stderr)
+    out = []
+    for item in items:
+        tid = item["task_id"]
+        held = answers.get(tid, tid)
+        state = asks.get(held, {}).get("state")
+        done = (result_dir / f"{held}.txt").exists()
+        if held != tid:
+            if held in unchecked and now() - _mtime(Path(item["task_file"]), now()) < UNCHECKED_MAX_S:
+                continue
+            if state in ENDED or (state == "approved" and done):
+                _cli.answer_now(result_dir, task_dir, tid, instance, "[no-send]\n")
+                continue
+        elif done:
+            continue
+        if state == "approved":
+            item = {**item, "owner_approved": _grant(asks[held], held, task_dir, result_dir)}
+            item.pop("held", None)
+        out.append(item)
+    return out
+
+
+def _mtime(path: Path, default: float) -> float:
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return default
+
+
+def sweep(cfg: dict, result_dir: Path, task_dir: Path, instance: str = "") -> int:
+    """Read the open cards, oldest first, so one that lapsed or whose answer never arrived still ends."""
+    done = 0
+    waiting = sorted(((r["at"], tid, r) for tid, r in task_hold.asks(result_dir).items() if r["state"] == "open"),
+                     key=lambda x: x[:2])
+    for _at, tid, record in waiting[:CHECKS_PER_RUN]:
+        if not (task_dir / f"{tid}.txt").exists():
+            continue
+        try:
+            done += check(cfg, result_dir, task_dir, tid, record, instance)["state"] != "open"
+        except (agent_actions.ActionError, NotAsked, OSError, ValueError) as e:
+            print(f"NOTE hold: the card of {tid} could not be read ({diagnostics.describe(e)})", file=sys.stderr)
+            break
+    return done

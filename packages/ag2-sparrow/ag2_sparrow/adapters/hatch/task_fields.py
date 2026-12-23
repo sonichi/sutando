@@ -176,6 +176,9 @@ def main(argv=None) -> int:
         from . import hook_fetch
         hook_fetch.maybe_fetch()
     items = list_open_tasks(args.task_dir, args.result_dir, args.gateway_instance)
+    if items and task_hold.asks(args.result_dir):
+        from . import cli, owner_ask
+        items = owner_ask.apply(items, cli._installed_config(), args.task_dir, args.result_dir, args.gateway_instance)
     if os.environ.get(HELD_AWARE_ENV) != "1":
         items = [item for item in items if not item.get("held")]
     json.dump(items, sys.stdout)

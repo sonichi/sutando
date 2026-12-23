@@ -398,8 +398,22 @@ outside the wake (no worker_note) ends it with `ag2-sparrow-hatch no-reply
 like `reply`: exit 0 once Sparrow has settled the task with the gateway, 1 when
 it was not, 3 when it is queued but not confirmed. Work that needs
 GitHub, connectors, credentials or a browser ends in a `HANDOFF` block for the
-main session. An item that waits for the owner's go is parked with
-`ag2-sparrow-hatch hold <result_file>` before its `HANDOFF` block: it queues one
+main session. An item that needs the owner's go is parked with
+`ag2-sparrow-hatch hold --ask <result_file>`, with the agent's recommendation and exact
+proposal on stdin (at most 1,200 characters; without `--ask` the card says only who asked
+for what). It asks the owner first: one `room.question.ask` card in the agent's DM with its
+owner, Approve or Decline, answerable by the owner alone and open for 7 days, sent with the
+relay token Sparrow already holds. The proposal, the operation id (`hold-<task id>`) and the
+question's id are kept in `RESULT_DIR/.task-holds/<task id>.ask`, written before the call, so
+a repeat asks with the same words and never makes a second card. An id already used for other
+words is looked up: that card counts only when its question, DM, owner and words are these;
+otherwise the item is held and no replacement is sent. If the owner cannot be asked (no owner
+DM, no token, a refusal), `hold` tells the asker so and closes the item; if it is unknown
+whether the card was sent, it exits 3 and holds nothing. The answer is read back from
+S.space, never from quoted text: only the owner's own `approve` on that card frees the item,
+which the wake then lists with `owner_approved` (the proposal and the `result_file` to answer).
+A no, or a card that lapsed (read on the keepawake run, so within about 15 minutes), ends the
+item with one line to the asker. Once the card stands, `hold` queues one
 line to the item's room (in its thread when it has one), then records a hold marker
 (`RESULT_DIR/.task-holds/<task id>.json`). The line is the served `runtime_text.held_line` from the
 setup cache `wake-context` reads, when that cache is usable and the line is one plain
@@ -407,7 +421,7 @@ printable line of at most 300 characters with no backtick, no leading `[` or spa
 delivery marker anywhere in it (judged by `result_markers.neutralize_markers`, so a mid-line
 `[dm-only]`, `[attach: …]` or `[channel: …]` is refused) and no `@`, so it cannot mention
 anyone (`@room` or `@user:server`). Markdown or HTML in it is posted as plain text;
-otherwise it is the built-in "Waiting for my owner's go on this.". The line is never queued twice: a
+otherwise it is the built-in "I've asked my owner.". The line is never queued twice: a
 durable record (`<task id>.notice` beside the marker) is written before it is
 queued, and only the caller that wrote it queues the line. A hold is recorded
 only once the line is proven queued, being sent, or delivered per the drain's

@@ -5476,6 +5476,10 @@ class Hold(Base):
         self.mxid = AGENT
         self.lane_record = True  # the drain has published its lane, as self.mxid
         self.send_lock = True  # and declares the send-lock protocol
+        # The owner's card has its own suite (test_hatch_owner_ask.py): here it always stands.
+        card = mock.patch.object(hatch_cli.owner_ask, "ensure", return_value={"state": "open", "operation_id": "hold-x"})
+        card.start()
+        self.addCleanup(card.stop)
 
     def env(self):
         env = py_env(self.home)

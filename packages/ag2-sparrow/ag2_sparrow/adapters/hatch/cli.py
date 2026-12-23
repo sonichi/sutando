@@ -42,6 +42,7 @@ from ...delivery_core import WITHDRAWN
 from ...proactive_routing import about_task_filename
 from ...result_markers import parse_markers
 from ...service_manager import _systemctl, _systemd_run, systemd_user_available  # noqa: F401
+from . import owner_ask
 from .task_fields import item_id, task_fields, valid_mxid
 
 HOOK_ID = "ag2-sparrow-hatch"
@@ -69,7 +70,7 @@ REPLY_COMMAND = "ag2-sparrow-hatch"
 REPLY_PLACEHOLDER = "<REPLY_COMMAND>"
 # `reply` exit codes: posted, not posted, usage, sent to Sparrow but not yet confirmed.
 REPLY_POSTED, REPLY_NOT_POSTED, REPLY_UNCONFIRMED = 0, 1, 3
-HOLD_NOTICE = "Waiting for my owner's go on this."
+HOLD_NOTICE = "I've asked my owner."
 REPLY_WAIT_S, REPLY_WAIT_MAX_S, REPLY_MAX_BYTES = 30.0, 300.0, 64 * 1024
 NO_REPLY_REASON_MAX = 200
 SPARROW_COMMAND = "ag2-sparrow"
@@ -1566,6 +1567,12 @@ def hold(args) -> int:
     if found is None:
         return 2
     result_dir, task_dir, tid, _item, instance = found
+    proposal = sys.stdin.read(owner_ask.ASK_TEXT_MAX + 2).strip() if args.ask else ""
+    if len(proposal) > owner_ask.ASK_TEXT_MAX or (args.ask and not proposal):
+        print(f"error: --ask reads your recommendation and the exact proposal on stdin, 1 to "
+              f"{owner_ask.ASK_TEXT_MAX} characters. For a longer one, first post it whole in your owner's DM, "
+              "then give a summary and a link to that message", file=sys.stderr)
+        return 2
     try:
         task_hold.prune(result_dir, task_dir)
         held = task_hold.read(result_dir, tid)
@@ -1601,6 +1608,9 @@ def hold(args) -> int:
               f"could not be withdrawn once answered; no hold recorded and {tid} still reads "
               f"task-not-picked-up. {restart_hint()}", file=sys.stderr)
         return REPLY_UNCONFIRMED
+    refused = _ask_owner(cfg, result_dir, task_dir, tid, instance, fields, proposal)
+    if refused is not None:
+        return refused
     try:
         with delivery_destination.send_lock(result_dir):
             return _hold_under_lock(result_dir, tid, body,
@@ -1610,6 +1620,47 @@ def hold(args) -> int:
               f"no hold recorded and {tid} still reads task-not-picked-up. Run hold again",
               file=sys.stderr)
         return REPLY_UNCONFIRMED
+
+
+def _ask_owner(cfg: dict, result_dir: Path, task_dir: Path, tid: str, instance: str, fields: dict,
+               proposal: str) -> "int | None":
+    """None once the owner's card stands, else hold's exit code: the item is never held with nobody asked."""
+    from . import runtime_text
+    from ...agent_actions import ActionError
+    state = Path(cfg.get("STATE_DIR") or _dirs.state_dir())
+    dm = runtime_text.owner_dm_room(state, instance, cfg.get("AGENT_MXID") or "")
+    try:
+        record = owner_ask.ensure(cfg, result_dir, tid, fields, dm, proposal)
+    except owner_ask.NotAsked as e:
+        sender = fields.get("sender") or ""
+        answer_now(result_dir, task_dir, tid, instance, (f"{sender} " if valid_mxid(sender) else "")
+                   + f"This needs my owner's OK, and I couldn't ask them: {e.why}. Please ask them directly.\n")
+        print(f"NOT held: your owner could not be asked ({e}); the asker was told and the item is closed. "
+              "Do nothing more for it", file=sys.stderr)
+        return REPLY_NOT_POSTED
+    except (ActionError, OSError, ValueError) as e:
+        print(f"NOT confirmed: whether your owner was asked is unknown ({diagnostics.describe(e)}); no hold "
+              "recorded. Run hold again: it asks with the same card, never a second one", file=sys.stderr)
+        return REPLY_UNCONFIRMED
+    if record["state"] == "unknown":
+        print(f"NOTE: a card hold did not send stands under {record['operation_id']}, and it could not be matched "
+              "to this proposal. The item is held and no other card is sent; tell your owner in their DM",
+              file=sys.stderr)
+    return None
+
+
+def answer_now(result_dir: Path, task_dir: Path, tid: str, instance: str, body: str) -> bool:
+    """End an open item with `body` through reply's own commit; False when it already has an answer."""
+    item = item_id(tid, instance)
+    if item is None or not (task_dir / f"{tid}.txt").exists():
+        return False
+    root = gateway_instance.outbox_root(result_dir, instance)
+    item = outbox.effective_item_id(root, item, body.startswith("[no-send]"))
+    with delivery_destination.send_lock(result_dir):
+        committed, _where = _commit_answer_locked(result_dir, task_dir, tid, root, item,
+                                                  result_dir / f"{tid}.txt", body)
+    _release_quietly(result_dir, tid)
+    return committed
 
 
 def _hold_under_lock(result_dir: Path, tid: str, body: str, lane_unchanged) -> int:
@@ -1679,7 +1730,8 @@ def _hold_under_lock(result_dir: Path, tid: str, body: str, lane_unchanged) -> i
         _release_quietly(result_dir, tid, token)
         print(f"NOT held: {tid} was answered meanwhile", file=sys.stderr)
         return REPLY_NOT_POSTED
-    print(f"held: {tid} marked waiting for your owner's go; Sparrow posts the one notice")
+    print(f"held: {tid} waits for your owner, who was asked with one card in their DM; Sparrow posts the one "
+          "notice. Send no card yourself: the owner's checked answer comes back as owner_approved")
     return REPLY_POSTED
 
 
@@ -2058,9 +2110,11 @@ def main(argv=None) -> int:
     n.add_argument("--wait", type=float, default=REPLY_WAIT_S,
                    help=f"seconds to wait for Sparrow to confirm (default {REPLY_WAIT_S:g})")
     n.set_defaults(func=no_reply)
-    h = add("hold", help="park one wake item for your owner's go: mark it held and "
-                       "post one line saying so in its room, once")
+    h = add("hold", help="park one wake item for your owner's go: ask your owner with one question card in "
+                       "their DM, mark the item held and post one line saying so in its room, once")
     h.add_argument("result_file", help="the item's result_file from the wake payload")
+    h.add_argument("--ask", action="store_true", help="read the card's words on stdin: your recommendation, then "
+                   f"exactly what you would do or post (at most {owner_ask.ASK_TEXT_MAX} characters)")
     h.set_defaults(func=hold)
     w = add("wake-context", help="print the prompt and worker note a woken worker "
                        "follows (the backend's served copy when valid, else the built-in one)")
