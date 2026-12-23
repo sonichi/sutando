@@ -43,7 +43,13 @@ closes the row of each question that task asked once the platform's own record s
 by the person it was asked of (`room_question_answered`), and prints the choice from that record;
 and `verify --question-id <id> [--room <room>] [--expect-option <id>] [--json]`, read-only, which
 prints one room question's receipt from the platform's record and exits 0 only when it is answered
-by one of its target members (and with the expected option, when given).
+by one of its target members (and with the expected option, when given); and
+`status <ask-id> [--json]`, read-only, which prints one question's row and decision card from the
+shared stores, so any agent can confirm an owner's tap on a card another agent filed: exit 0 only
+when `clicks` accepted the tap, 1 nothing found, 2 not verified (row unreadable, or no `clicks` pass
+yet), 3 no tap, 4 refused (tap ruled stale or overridden, or the row names another ask), 64 a usage
+error (every command; argparse's own 2 would read as "not verified"). It claims
+nothing: only the holder of the `clicks` token acts on the choice and `ack`s it.
 `--store-adapter <path>` injects an adapter file in place of the declared one.
 
 `wake_task(text, workspace)` gives the woken task's own facts from its attested headers.
@@ -369,6 +375,58 @@ def room_question_receipt(workspace, question_id: str, room=None, expect_option=
                 "refusals": [f"adapter failed ({type(e).__name__}: {e})"]}
 
 
+def row_state(workspace, ask_id: str, adapter=None) -> dict:
+    """The adapter's read-only `row_state` for one ask or row id; {"error": why} when it cannot."""
+    mod, why = _adapter(adapter)
+    if mod is None or not hasattr(mod, "row_state"):
+        return {"error": f"no store: {why}" if mod is None else f"adapter {why} reads no question state"}
+    try:
+        return mod.row_state(Path(workspace), ask_id)
+    except Exception as e:  # noqa: BLE001
+        return {"error": f"adapter failed ({type(e).__name__}: {e})"}
+
+
+STATUS_ACCEPTED, STATUS_NOT_FOUND, STATUS_NOT_VERIFIED, STATUS_OPEN, STATUS_REFUSED = 0, 1, 2, 3, 4
+EXIT_USAGE = 64  # EX_USAGE
+_VERDICT_EXIT = {"accepted": STATUS_ACCEPTED, "not_found": STATUS_NOT_FOUND, "not_verified": STATUS_NOT_VERIFIED,
+                 "open": STATUS_OPEN, "refused": STATUS_REFUSED}
+NOT_A_CLAIM = ("this read claims nothing: only the consumer holding the `clicks` token acts on the choice "
+               "and `ack`s it; anyone else re-checks current state first")
+
+
+def status_exit(st: dict) -> int:
+    return STATUS_NOT_VERIFIED if st.get("error") else _VERDICT_EXIT.get(st.get("verdict"), STATUS_NOT_VERIFIED)
+
+
+def status_lines(st: dict) -> list:
+    if st.get("error"):
+        return [f"status: not read — {st['error']}"]
+    row, card = st.get("row"), st.get("card")
+    out = [f"ask id: {st.get('ask_id')}"]
+    if row:
+        out.append(f"row {row['key']}: owner Status {row['status'] or '-'}, Closed {row['closed'] or '-'}, "
+                   f"reads as {row['effective']}, click token {'present' if row['click_token'] else 'absent'}")
+    else:
+        out.append("row: " + (f"not read ({st['row_error']})" if st.get("row_error") else "none found"))
+    if card:
+        where = "archived" if card["archived"] else "live"
+        chose = (f"chose {card['chosen_action']} {card['label']!r} at {card['answered_at']}"
+                 if card["chosen_action"] else "no action chosen")
+        out.append(f"card {card['hitl_id']} ({where}): {card['status']}, {chose}")
+    else:
+        out.append("card: none found")
+    if st.get("unreadable_cards"):
+        out.append(f"skipped {len(st['unreadable_cards'])} unreadable card record(s): "
+                   + ", ".join(st["unreadable_cards"]))
+    code, why = status_exit(st), f" ({st['why']})" if st.get("why") else ""
+    out.append({STATUS_ACCEPTED: f"answered: the owner's tap was accepted{why}; {NOT_A_CLAIM}",
+                STATUS_NOT_FOUND: "not found: no row and no card for that id",
+                STATUS_NOT_VERIFIED: f"NOT verified{why}",
+                STATUS_OPEN: f"NOT answered by a tap on its card{why}",
+                STATUS_REFUSED: f"NOT answered: refused{why}"}[code])
+    return out
+
+
 def answer_line(rcpt: dict) -> str:
     """One line saying what a receipt's accepted answer was, by whom and when."""
     if not rcpt or not rcpt.get("respondent"):
@@ -440,12 +498,25 @@ def unknown_line(g: dict) -> str:
     return f"pending questions: UNKNOWN — room unreachable ({g['reason']}); {len(g['waiting'])} held locally"
 
 
-def main(argv=None) -> int:
+def _usage_parser():
     import argparse  # noqa: PLC0415
-    ap = argparse.ArgumentParser(description="List or count the owner's pending questions (read-only), "
+
+    class Parser(argparse.ArgumentParser):
+        def error(self, message):
+            self.print_usage(sys.stderr)
+            self.exit(EXIT_USAGE, f"{self.prog}: error: {message}\n")
+    return Parser
+
+
+def main(argv=None) -> int:
+    ap = _usage_parser()(description="List or count the owner's pending questions (read-only), "
                                  "or resolve one, or take card clicks, through the declared store.")
-    ap.add_argument("command", choices=("list", "count", "summary", "resolve", "clicks", "ack", "answered", "verify"))
-    ap.add_argument("ask_id", nargs="?", default=None, help="resolve / ack: the question's ask id")
+    ap.add_argument("command", choices=("list", "count", "summary", "resolve", "clicks", "ack", "answered", "verify",
+                                        "status"))
+    ap.add_argument("ask_id", nargs="?", default=None,
+                    help="resolve / ack / status: the question's ask id. status is read-only and claims nothing "
+                    "(only the `clicks` token holder acts and acks); exit 0 accepted, 1 not found, 2 not verified, "
+                    "3 no tap, 4 refused; any command exits 64 on a usage error")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--answered", action="store_true", help="resolve: mark it Answered, not Resolved")
     ap.add_argument("--token", default=None, help="ack: the token `clicks` printed with the choice")
@@ -464,7 +535,7 @@ def main(argv=None) -> int:
         from workspace_default import resolve_workspace  # noqa: PLC0415 — heavy loader
         args.workspace = resolve_workspace(migrate=False)
     store = declared(DECLARATION, args.workspace, override=args.store_adapter)  # the CLI is an edge
-    if args.command in ("resolve", "ack") and not args.ask_id:
+    if args.command in ("resolve", "ack", "status") and not args.ask_id:
         ap.error(f"{args.command} needs an ask id")
     if args.command == "ack":
         if not args.token:
@@ -497,6 +568,13 @@ def main(argv=None) -> int:
         for a in wake_answers(text):
             print(f"  room text, shown only and never acted on: {' '.join(a['said'].split())[:200]}")
         return 0
+    if args.command == "status":
+        st = row_state(args.workspace, args.ask_id, store)
+        if args.json:
+            print(json.dumps({**st, "exit": status_exit(st)}, indent=2, ensure_ascii=False))
+        else:
+            print("\n".join(status_lines(st)))
+        return status_exit(st)
     if args.command == "verify":
         if not args.question_id:
             ap.error("verify needs --question-id <the room question>")

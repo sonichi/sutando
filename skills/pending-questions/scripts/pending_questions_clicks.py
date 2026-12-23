@@ -70,6 +70,22 @@ def answered_cards(manager) -> list:
     return out
 
 
+def cards_of(manager, ask_id: str) -> tuple:
+    """(every card of this question, live or archived, oldest first; ids of records that would not
+    load, skipped so one bad record hides no other question). Read-only."""
+    store, out, bad = manager.store, [], []
+    ids = {p.stem for root in (store.root, store.archive_root) if root.is_dir() for p in root.glob("hitl_*.json")}
+    for hitl_id in sorted(ids):
+        try:
+            req = manager.get(hitl_id) if store.valid_id(hitl_id) else None
+        except Exception:  # noqa: BLE001
+            bad.append(hitl_id)
+            continue
+        if req is not None and req.runtime == CARD_RUNTIME and ((req.subject or {}).get("ask_id") or req.guard) == ask_id:
+            out.append(req)
+    return sorted(out, key=lambda r: r.created_at), bad
+
+
 def stamp_subject(manager, hitl_id: str, **fields) -> bool:
     """Merge `fields` into the card's subject in one atomic store write under the store lock. False
     when the card is gone or terminal (retired meanwhile, e.g. by a concurrent `resolve`): not saved."""

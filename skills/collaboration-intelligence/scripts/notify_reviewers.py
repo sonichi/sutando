@@ -956,6 +956,9 @@ def main() -> int:
                          "probe GitHub cannot answer REFUSES rather than sends")
     ap.add_argument("--no-repo", dest="no_repo", metavar="REASON", default="",
                     help="deliberately send an ask that is about no repository")
+    ap.add_argument("--outcome-json", dest="outcome_json", action="store_true",
+                    help="also print one `OUTCOME {json}` line per send: reviewer, ok, event_id, and "
+                         "posted (false = refused before sending, null = may have posted)")
     a = ap.parse_args()
     if a.repo is not None and not _REPO_SLUG.fullmatch(a.repo):
         print(f"REFUSED: --repo {a.repo!r} is not OWNER/NAME (one slash, GitHub-legal "
@@ -1171,6 +1174,10 @@ def main() -> int:
               file=sys.stderr)
         a.message += (f"\n\n(Routed from a cached collaboration-map read of {bound.cached_at}; "
                       "the live map could not be read.)")
+    def outcome(t, ok, event, posted):
+        if a.outcome_json:
+            print("OUTCOME " + json.dumps({"reviewer": t["name"], "ok": ok, "event_id": event, "posted": posted}))
+
     for t in targets:
         log = _correlation()
         ix = log.mint_interaction_id() if a.kind == "ask" and log is not None else ""
@@ -1189,11 +1196,13 @@ def main() -> int:
         except subprocess.TimeoutExpired:
             print(f"{t['name']}: ok=False reason=room_ops exceeded the 60s timeout",
                   file=sys.stderr)
+            outcome(t, False, "", None)
             failures += 1
             continue
         except OSError as e:
             print(f"{t['name']}: ok=False reason=could not run room_ops ({e})",
                   file=sys.stderr)
+            outcome(t, False, "", False)
             failures += 1
             continue
         ok, event, reason = False, "", ""
@@ -1203,13 +1212,16 @@ def main() -> int:
             payload = None
         # A non-object payload has no .get and a non-string event_id breaks
         # the slice; an unusable one must not occupy `reason` and hide stderr.
+        posted = None
         if isinstance(payload, dict):
             ok = bool(payload.get("ok"))
             event = str(payload.get("event_id") or "")
             reason = str(payload.get("reason") or "")
+            posted = payload.get("posted") if payload.get("posted") in (True, False) else None
             fallback = "no reason reported"
         else:
             fallback = "unparseable room_ops output"
+        outcome(t, ok, event, posted)
         # room_ops reports refusals in-band: rc 0, empty stderr, ok:false + reason.
         # Printing stderr alone renders every such refusal as a blank line.
         if ok:
