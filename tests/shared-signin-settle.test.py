@@ -783,11 +783,7 @@ class ABoundedRead(Sessions):
         self.assertTrue(clh.reading_bound(str(path), T0 + SETTLE), "read again, the reply is there")
 
 
-class OneIntactHistory(Sessions):
-    """A session can be confirmed after a change only within the history of the switch record that its
-    launch found. The history is told by its id, which stays through ordinary changes and is new for a
-    record written anew or one that replaces a record that vanished."""
-
+class _Histories(Sessions):
     def record(self):
         return self.ws / "state" / clh.SWITCH_FILE
 
@@ -804,6 +800,13 @@ class OneIntactHistory(Sessions):
         self.assertFalse(clh.limit_attributable(self.ws, env.get("SUTANDO_TMUX_SESSION")))
         self.assertEqual(self.rec(), before)
         self.assertIsNone(self.served(at + 10 * SETTLE + 2))
+
+
+
+class OneIntactHistory(_Histories):
+    """A session can be confirmed after a change only within the history of the switch record that its
+    launch found. The history is told by its id, which stays through ordinary changes and is new for a
+    record written anew or one that replaces a record that vanished."""
 
     def test_the_history_id_stays_through_ordinary_changes_and_a_launch_keeps_it(self):
         self.launch(CORE)
@@ -889,6 +892,149 @@ class OneIntactHistory(Sessions):
             self.assertEqual(clh._history_seen(self.ws), {"unread": True})
             self.assertIsNotNone(self.change())
             self.assertFalse(clh.limit_attributable(self.ws))
+
+
+class OneFoldersLineage(_Histories):
+    """The same for one folder alone: its entry in the switch record was not whole and was written anew,
+    while the record's history as a whole was never lost."""
+
+    def break_entry(self, at):
+        record, fk = self.record(), clh._folder_key(self.folder)
+        data = json.loads(record.read_text())
+        was = data[fk]
+        record.write_text(json.dumps({**data, fk: {"account": was["account"]}}))   # no generation, no time
+        clh.observe_session_switch(self.ws, None, at)
+        now = json.loads(record.read_text())
+        self.assertEqual(now[clh.HISTORY_EPOCH], data[clh.HISTORY_EPOCH], "the record's history is intact")
+        self.assertNotIn(clh.HISTORY_LOST, now)
+        self.assertTrue(now[fk]["lost"])
+        self.assertNotEqual(now[fk]["lineage"], was["lineage"], "the folder's own lineage is another")
+        return was, now[fk]
+
+    def test_a_folders_lineage_stays_through_its_ordinary_changes_and_a_launch_keeps_it(self):
+        self.launch(CORE)
+        fk = clh._folder_key(self.folder)
+        first = json.loads(self.record().read_text())[fk]["lineage"]
+        self.assertEqual(clh._launch_record(self.ws)["switch_lineage"], first)
+        for n, acct in enumerate((NEW, OLD, NEW)):
+            self.label(acct)
+            clh.observe_session_switch(self.ws, None, T0 + 10 * n)
+            self.assertEqual(json.loads(self.record().read_text())[fk]["lineage"], first)
+
+    def test_after_one_entry_is_rebuilt_an_ordinary_change_does_not_make_the_old_session_confirmable(self):
+        self.launch(CORE)
+        self.assertTrue(self.line(CORE, "old", T0 - 60))
+        self.break_entry(T0)                                         # rebuilt, still on the first account
+        self.label(NEW)
+        clh.observe_session_switch(self.ws, None, T0 + 60)           # an ordinary change replaces the entry
+        entry = json.loads(self.record().read_text())[clh._folder_key(self.folder)]
+        self.assertNotIn("lost", entry, "ordinary again, and still not the launch's lineage")
+        self.withheld(CORE, T0 + 60 + SETTLE + 5)
+        self.label(OLD)                                              # and away and back
+        clh.observe_session_switch(self.ws, None, T0 + 20 * SETTLE)
+        self.withheld(CORE, T0 + 21 * SETTLE + 5)
+        self.launch(CORE, at=T0 + 40 * SETTLE)                       # a new launch resumes
+        self.assertIsNone(self.change())
+        self.assertTrue(self.line(CORE, "old", T0 + 40 * SETTLE + 5))
+        self.label(NEW)
+        self.assertFalse(self.line(CORE, "new", T0 + 41 * SETTLE))
+        self.assertTrue(self.line(CORE, "new", T0 + 42 * SETTLE + 5), "and is confirmed after a later change")
+
+    def test_another_folders_sessions_are_not_touched_by_it(self):
+        """The narrower cost: only the folder whose entry was written anew waits for a launch."""
+        other = self.label(OLD, self.root / "another")
+        clh.observe_switch(self.ws, other, None, T0 - 4000)
+        seat = W1["SUTANDO_TMUX_SESSION"]
+        clh.record_launch_account(self.ws, self.old, now=T0 - 3900, seat=seat, config_dir=other)
+        self.launch(CORE)
+        self.break_entry(T0)
+        self.assertFalse(clh.limit_attributable(self.ws), "the folder whose entry was rebuilt")
+        self.assertTrue(clh.limit_attributable(self.ws, seat), "a session on another folder is as it was")
+        self.assertIsNone(self.change(W1))
+
+
+class TwoAccountsWithTheSameWindows(Sessions):
+    """Both accounts' weeks and 5-hour windows end at the same moment, so no window tells them apart.
+    A session launched in the record's intact history is confirmed by a request tied to the change,
+    never by a percentage, and without being launched again."""
+
+    def setUp(self):
+        super().setUp()
+        same = mock.patch.dict(RESETS, {"new": RESETS["old"]})
+        same.start()
+        self.addCleanup(same.stop)
+
+    def elsewhere_files(self, at=T0 - 600):
+        """The destination account's own entry, filed by a session of another folder on that account."""
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": self.elsewhere}):
+            self.assertTrue(qr.record_statusline(self.ws, _reading("new", 0), now=at, config_dir=self.elsewhere,
+                                                 core_dir=self.folder))
+
+    def test_the_real_case_thousands_of_requests_after_the_switch_then_confirmed_without_a_relaunch(self):
+        self.elsewhere_files()
+        self.moved()
+        launched = (self.ws / "state" / clh.LAUNCH_ACCOUNT_FILE).read_text()
+        gap = (SETTLE - 2) / 2800
+        filed = sum(self.line(CORE, "new", T0 + 1 + n * gap) for n in range(2800))
+        self.assertEqual(filed, 0, "2,800 requests inside the settle period: none is filed")
+        self.assertEqual(self.change()[2], clh.LIKELY)
+        self.assertEqual(self.rec()["account"], self.old)
+        self.assertIsNone(self.served(T0 + SETTLE - 1))
+        self.assertEqual(qs.unknown(self.ws), REASON)
+        self.assertTrue(self.line(CORE, "new", T0 + SETTLE + 5), "a request started after the change settled")
+        self.assertIsNone(self.change())
+        rec = self.rec()
+        self.assertEqual((rec["account"], rec["utilization_7d"], rec["identity"]["organization"]),
+                         (self.new, 0.2, "Own Org"))
+        self.assertEqual(self.served(T0 + SETTLE + 6)["seven_day"]["used_pct"], 20.0)
+        self.assertEqual((self.ws / "state" / clh.LAUNCH_ACCOUNT_FILE).read_text(), launched, "not launched again")
+
+    def test_the_same_percentage_on_both_accounts_confirms_nothing_and_blocks_nothing(self):
+        with mock.patch.dict(USED, {"new": USED["old"]}):            # the same numbers, to the point
+            self.elsewhere_files()
+            self.moved()
+            for at in (10, 300, SETTLE - 30):
+                self.assertFalse(self.line(CORE, "new", T0 + at), "agreeing numbers are no evidence of the account")
+            self.assertEqual(self.change()[2], clh.LIKELY)
+            self.assertFalse(self.line(CORE, "old", T0 + SETTLE + 5, started=T0 - 30), "nor is a late result")
+            self.assertTrue(self.line(CORE, "new", T0 + SETTLE + 20), "a tied request is")
+            self.assertEqual(self.rec()["account"], self.new)
+
+    def test_a_stale_result_of_the_account_left_is_not_filed_though_nothing_tells_it_apart_by_sight(self):
+        self.elsewhere_files()
+        self.moved()
+        early = self.asks(CORE, T0 - 30)                             # asked on the account left
+        self.assertFalse(self.line(CORE, "old", T0 + SETTLE + 5, request=False))
+        self.answer(CORE, early, T0 + SETTLE + 60)                   # answered long after the change settled
+        self.spent["core"] += 500
+        self.assertFalse(self.line(CORE, "old", T0 + SETTLE + 61, request=False), "its request began before")
+        self.assertEqual(self.rec()["accounts"][self.new]["utilization_7d"], 0.2, "the destination keeps its own")
+        self.assertEqual(self.rec()["account"], self.old)
+        self.assertIsNotNone(self.change())
+
+    def test_with_nothing_on_record_for_the_destination_a_reading_like_the_old_one_stays_unknown(self):
+        """No session has filed the destination's windows: a reading that looks like the account left's
+        cannot be told from it, so it is not the first to be filed."""
+        self.moved()
+        for at in (5, 600, 10 * SETTLE):
+            self.assertFalse(self.line(CORE, "new", T0 + SETTLE + at))
+        self.assertIsNotNone(self.change())
+        self.assertIsNone(self.served(T0 + 11 * SETTLE))
+        self.elsewhere_files(at=T0 + 11 * SETTLE)                    # once the destination's own entry exists
+        self.assertTrue(self.line(CORE, "new", T0 + 11 * SETTLE + 30))
+
+    def test_a_session_launched_before_records_kept_a_history_id_waits_for_its_next_launch(self):
+        self.elsewhere_files()
+        self.launch(CORE, read_first=False)
+        self.assertTrue(self.line(CORE, "old", T0 - 60))
+        self.label(NEW)
+        for at in (0, SETTLE + 5, 10 * SETTLE):
+            self.assertFalse(self.line(CORE, "new", T0 + at))
+        self.assertIsNone(self.served(T0 + 10 * SETTLE + 1))
+        self.assertEqual(qs.unknown(self.ws), REASON)
+        self.assertEqual(self.rec()["accounts"][self.new]["utilization_7d"], 0.2, "the account's own entry stands")
+        self.launch(CORE, at=T0 + 11 * SETTLE, on=self.new)
+        self.assertTrue(self.line(CORE, "new", T0 + 11 * SETTLE + 5))
 
 
 class WhatCannotBeReadIsWithheld(Sessions):
