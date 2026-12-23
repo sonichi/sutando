@@ -1623,6 +1623,18 @@ class OutboundOwnership(unittest.TestCase):
         self.assertEqual(report["inflight"], [], "it starts from the set the pass saved after delivering")
         self.assertEqual([b["body"] for b in relay.posts("/v1/results")], ["hello back"])
 
+    def test_a_pass_that_lets_go_between_a_refused_take_and_the_holder_read_is_followed(self):
+        base = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, base, True)
+        m = load_bridge(base, once="")
+        takes = iter([False, True])
+        with mock.patch.object(m, "_acquire_singleton", lambda: next(takes)), \
+                mock.patch.object(m, "_hook_pass_holds", return_value=False):
+            self.assertTrue(m._take_locks(5), "the lock the pass freed is taken, not stood down from")
+        with mock.patch.object(m, "_acquire_singleton", return_value=False), \
+                mock.patch.object(m, "_hook_pass_holds", return_value=False):
+            self.assertFalse(m._take_locks(5), "a bridge that is not a pass still stands it down")
+
 
 class Liveness(unittest.TestCase):
     def test_the_shared_rule(self):

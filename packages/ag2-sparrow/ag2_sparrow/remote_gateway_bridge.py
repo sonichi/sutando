@@ -12726,8 +12726,11 @@ def _take_locks(wait_s: float = HOOK_PASS_WAIT_S) -> bool:
     while True:
         if _acquire_singleton() and _acquire_identity():
             return True
-        if ONCE_BUDGET_S or not _lock_on() or time.monotonic() >= end or not _hook_pass_holds():
+        if ONCE_BUDGET_S or not _lock_on() or time.monotonic() >= end:
             return False
+        if not _hook_pass_holds():
+            # The pass may have let go between the refused take and this read: one more take decides.
+            return _acquire_singleton() and _acquire_identity()
         if not said:
             _log("a hook pass holds the poller or identity lock — waiting for it to finish")
             said = True
