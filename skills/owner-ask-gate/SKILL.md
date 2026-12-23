@@ -72,13 +72,13 @@ It reads the text the owner would see and what the sender declared, and it match
 
 | Rule | Applies to | The check |
 |---|---|---|
-| Short enough to answer in one read | every ask | words in the question, context, reason and choices, at most `OWNER_CARD_MAX_WORDS` |
+| Short enough to answer in one read | every ask | words in the question, context, reason and choices, at most `OWNER_CARD_MAX_WORDS`, plus `OWNER_CARD_WORDS_PER_FURTHER_PR` for each further pull request on a card that gives `--work-together` |
 | Two or three buttons | every ask | at most `OWNER_CARD_MAX_BUTTONS` choices, Approve included |
 | The recommendation comes first, with the reason | a card that links a pull request, or `--kind merge` | `--default` and `--reason` are given; Approve is always shown first |
 | It says what was changed | a card that links a pull request | the first line of `--context` starts with `OWNER_CARD_CHANGED_PREFIX` (bold or plain, any case, a list marker allowed), has at least `OWNER_CARD_CHANGED_MIN_WORDS` words and is not only the question's words |
 | It names the main files changed | a card that links a pull request | that line and the lines under it, up to the first blank line, name at least one file: a path with a slash, or a name with an extension; a link is not a file (`OWNER_CARD_CHANGED_FILES`, `on`) |
 | One decision per card | a card that links pull requests | one pull request, unless `--work-together '<why, and the order>'` |
-| Approve covers this version, or a newer one with the same changes | a merge ask | `--default` contains `OWNER_CARD_MERGE_APPROVE` |
+| Approve covers this version, or a newer one with the same changes | a merge ask | `--default` contains `OWNER_CARD_MERGE_APPROVE`; more words may follow it in place of the full stop, and case, spacing, apostrophe style and "pull request's" for "PR's" do not matter |
 | It says when users get the change | a merge ask | `--users-get-it` is given |
 | A test-site merge does not need the owner | a merge ask | `--users-get-it` equal to `OWNER_CARD_TEST_SITE_ONLY` is refused |
 | The link, with the version | a merge ask | a pull-request link, and a commit id of 7 to 40 hex characters |

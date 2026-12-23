@@ -45,6 +45,11 @@ def _plain(text) -> str:
     return " ".join(str(text or "").replace("’", "'").split()).casefold()
 
 
+def _wording(text) -> str:
+    """A sentence for comparison: no closing full stop, and "pull request's" read as "PR's"."""
+    return _plain(text).replace("pull request's", "pr's").rstrip(". ")
+
+
 def _words(text) -> list:
     return WORD.findall(_plain(text))
 
@@ -122,15 +127,19 @@ def problems(card: dict) -> list:
     """One line per broken rule, each with its fix; [] for a card that may go."""
     out = []
     text = card_text(card)
-    count, limit = len(text.split()), _number("OWNER_CARD_MAX_WORDS")
+    prs = pull_requests(text)
+    together = bool((card.get("work_together") or "").strip())
+    further = max(len(prs) - 1, 0) if together else 0
+    count = len(text.split())
+    limit = _number("OWNER_CARD_MAX_WORDS") + further * _number("OWNER_CARD_WORDS_PER_FURTHER_PR")
     if count > limit:
-        out.append(f"too long: {count} words ({len(text)} characters), and the limit is {limit} words: "
+        scope = f" for a card with {len(prs)} pull requests" if further else ""
+        out.append(f"too long: {count} words ({len(text)} characters), and the limit is {limit} words{scope}: "
                    "leave out history, test logs, rule names and anything the owner would have to look up")
     most = _number("OWNER_CARD_MAX_BUTTONS")
     if buttons(card) > most:
         out.append(f"{buttons(card)} buttons, and the most is {most}: keep your recommendation and at "
                    f"most {most - 1} other choices")
-    prs = pull_requests(text)
     merge = is_merge_ask(card, prs)
     has_default = bool((card.get("default") or "").strip())
     everywhere = _config("OWNER_CARD_RECOMMENDATION_SCOPE").casefold() == "all"
@@ -145,7 +154,7 @@ def problems(card: dict) -> list:
                               _config("OWNER_CARD_CHANGED_FILES").casefold() != "off")
         if why:
             out.append(why)
-    if len(prs) > 1 and not (card.get("work_together") or "").strip():
+    if len(prs) > 1 and not together:
         out.append(f"{len(prs)} pull requests on one card ({', '.join(prs)}): send one card each, or, "
                    "if they only work together, pass --work-together '<why, and the order>'")
     if merge:
@@ -156,7 +165,7 @@ def problems(card: dict) -> list:
 def _merge_problems(card: dict, text: str, prs: list, has_default: bool) -> list:
     out = []
     sentence = _config("OWNER_CARD_MERGE_APPROVE")
-    if has_default and _plain(sentence) not in _plain(card.get("default")):
+    if has_default and _wording(sentence) not in _wording(card.get("default")):
         out.append(f"Approve says \"{' '.join(card['default'].split())}\": for a merge, --default must "
                    f"say \"{sentence}\"")
     when = _plain(card.get("users_get_it"))

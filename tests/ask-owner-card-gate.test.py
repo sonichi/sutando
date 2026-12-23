@@ -15,6 +15,9 @@ Through scripts/ask-owner.py with the shipped skills, a temp workspace, no netwo
 - two pull requests on one card are refused unless --work-together says why;
 - a merge that reaches only the test site, one with no version, and one another agent drives are refused;
 - --kind other switches the merge rules off for a card whose question merely says merge;
+- a card that may carry several pull requests gets 30 more words for each further one, and the
+  refusal names the limit that applied;
+- the Approve sentence is matched when more words follow it in place of its full stop;
 - limits come from the manifest config, and the switch turns the gate off.
 """
 import contextlib
@@ -227,6 +230,42 @@ class CardGate(unittest.TestCase):
         self.assertIn("- no link to the pull request", err)
         err = self.refused(*self.merge(CHANGED, STATE, base=but("--acts-on-answer")))
         self.assertIn("- it does not say that you merge it: pass --acts-on-answer self", err)
+
+    def test_each_further_pull_request_allows_more_words_only_with_work_together(self):
+        def card(pad, *links, extra=()):
+            state = " and ".join(f"{u} at 1a2b3c4d" for u in links)
+            return self.merge(CHANGED, "", "word " * pad, f"All checks pass. {state}", extra=extra)
+        together = ("--work-together", "the second reads the list the first writes")
+        base = len(gate.card_text({"question": QUESTION, "context": "\n".join([CHANGED, "", "", f"All checks pass. {LINK} at 1a2b3c4d and {OTHER} at 5e6f7a8b"]),
+                                   "default": SENTENCE, "reason": MERGE[5], "options": [tuple(NOT_NOW.split("=", 1))],
+                                   "users_get_it": "next release", "work_together": together[1]}).split())
+        self.assertEqual(self.ask(*card(230 - base, LINK, OTHER, extra=together)), ("proceeded", ""))
+        err = self.refused(*card(231 - base, LINK, OTHER, extra=together))
+        self.assertIn("- too long: 231 words", err)
+        self.assertIn("the limit is 230 words for a card with 2 pull requests", err)
+        err = self.refused(*card(231 - base, LINK, OTHER))
+        self.assertIn("the limit is 200 words:", err)
+        self.assertIn("- 2 pull requests on one card", err)
+        third = "https://github.com/example-org/example-repo/pull/103"
+        err = self.refused(*card(300, LINK, OTHER, third, extra=together))
+        self.assertIn("the limit is 260 words for a card with 3 pull requests", err)
+        err = self.refused(*card(300, LINK, extra=together))
+        self.assertIn("the limit is 200 words:", err)
+
+    def test_the_approve_sentence_may_run_on_in_place_of_its_full_stop(self):
+        def approve(said):
+            base = list(MERGE)
+            base[base.index("--default") + 1] = said
+            return self.ask(*self.merge(CHANGED, STATE, base=tuple(base)))
+        for said in ("I merge this version, or a newer one only if the PR's own changes are the same, and tell you when it's done.",
+                     "I merge this version, or a newer one only if the PR\u2019s own changes are the same",
+                     "i merge this  version, or a newer one only if the pull request's own changes are the same.",
+                     f"Recommended. {SENTENCE}"):
+            with self.subTest(said=said):
+                self.assertEqual(approve(said), ("proceeded", ""))
+        rc, err = approve("I merge this version and tell you when it's done.")
+        self.assertEqual(rc, 3)
+        self.assertIn("for a merge, --default must say", err)
 
     def test_kind_other_switches_the_merge_rules_off(self):
         ask = ("Undo yesterday's merge?", "--context", f"{CHANGED}\nIt broke sign-in. {LINK}", "--default",
