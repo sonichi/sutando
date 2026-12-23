@@ -190,10 +190,11 @@ def move_pairs(before: Optional[dict], after: Optional[dict]) -> list:
     return [(start, to, org) for start in starts]
 
 
-def approve_move(ws: Path, before: Optional[dict], after: Optional[dict], now: Optional[float] = None) -> int:
-    """Keep the owner's consent for the pairs a switch the owner confirmed will draw (`move_pairs`); the
-    count kept. Never raises."""
-    return sum(approve_pair(ws, *pair, now=now) for pair in move_pairs(before, after))
+def approve_move(ws: Path, read, before: Optional[dict], after: Optional[dict], now: Optional[float] = None) -> int:
+    """Keep the owner's consent for `read`, the pairs the words the owner confirmed were built from, and only
+    while they are exactly what the switch will draw (`move_pairs`); the count kept. Never raises."""
+    pairs = [tuple(p) for p in read]
+    return sum(approve_pair(ws, *pair, now=now) for pair in pairs) if pairs == move_pairs(before, after) else 0
 
 
 def record(ws: Path, folder, to: str, by: str, now: Optional[float] = None) -> bool:

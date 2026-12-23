@@ -734,7 +734,7 @@ ADMINS = ", and its organization's admins may be able to read it"
 # The core's card asks this only for a switch whose words the owner has not approved yet.
 CORE_CONFIRM_ID, CORE = "core-account-switch-confirm", "core"
 SWITCH_WORDS = "Switch"
-CORE_ASK = "Switch to {label}? {continues} Nothing has changed yet. Tap \"Switch\" within 5 minutes, or keep the account in use."
+CORE_ASK = "Switch to {label}? {continues}Nothing has changed yet. Tap \"Switch\" within 5 minutes, or keep the account in use."
 CORE_ASK_FALLBACK = "Switching to {label} needs your confirmation on the card. Nothing has changed."
 WORKER_ASK = ("This switches the core and every worker that shares its sign-in to {label}. Nothing has changed yet. "
               "Tap \"Switch the core and every worker\" within 5 minutes to switch, or keep the account in use.")
@@ -822,30 +822,31 @@ def worker_card(ws: Path, cur: dict, others: list, lead: str = "", names: Option
 
 
 def consent(ws: Path, cdir: Optional[Path], key: str) -> tuple:
-    """(the words a switch to the saved sign-in `key` must show first, the key of the account it leaves), or
-    ("", "") when it approves nothing new: its pairs are approved already, or cannot be told (an API key in use)."""
+    """(the words a switch to the saved sign-in `key` must show first, {"left": the key of the account it
+    leaves, "pairs": the pairs those words are built from, the only ones the answer approves}), or ("", {}) when
+    it approves nothing new: its pairs are approved already, or cannot be told (an API key in use)."""
     if api_keys.in_use(cdir):
-        return "", ""
-    before, entry = signins._identity(signins.oauth_account(str(cdir))) if cdir else None, signins._index(ws).get(key) or {}
-    pairs = signins.signin_moves.move_pairs(before, entry.get("account"))
-    left = signins.current_key(cdir)
+        return "", {}
+    pairs, left = signins.pairs_drawn(ws, cdir, key), signins.current_key(cdir)
     if not left or not pairs or all(signins.signin_moves.approved(ws, *pair) for pair in pairs):
-        return "", ""
-    was = signins.label_for(ws, left, before)
-    return CONTINUES.format(to=entry["label"], was=was, admins=ADMINS if pairs[0][2] else ""), left
+        return "", {}
+    was, to = signins.label_for(ws, left, signins.oauth_account(str(cdir))), signins._index(ws)[key]["label"]
+    return CONTINUES.format(to=to, was=was, admins=ADMINS if pairs[0][2] else ""), {"left": left, "pairs": pairs}
 
 
-def confirm_card(label: str, nonce: str, expires_at: float, continues: str = "") -> tuple:
+def confirm_card(label: str, nonce: str, expires_at: float, continues: str = "", lead: str = "") -> tuple:
     """(body, card) asking the owner to confirm a switch of the shared sign-in to `label`, as the worker or the
-    core, with what it approves (`continues`) in the card's own text."""
+    core, with what it approves (`continues`) in the card's own text, after `lead`."""
     if WORKER:
         card_id = WORKER_CONFIRM_ID
         words, body, go = " ".join(w for w in (WORKER_ASK.format(label=label), continues) if w), WORKER_ASK_FALLBACK, CONFIRM_WORDS
     else:
         card_id = CORE_CONFIRM_ID
-        words, body, go = CORE_ASK.format(label=label, continues=continues), CORE_ASK_FALLBACK, SWITCH_WORDS
+        words = CORE_ASK.format(label=label, continues=f"{continues} " if continues else "")
+        body, go = CORE_ASK_FALLBACK, SWITCH_WORDS
     return ac.build(card_id, "pending", title="Switch account", avatar_=ac.avatar(initial="A"),
-                    status="Confirm", text=words, body=body.format(label=label), expires_at_ms=int(expires_at * 1000),
+                    status="Confirm", text=f"{lead} {words}" if lead else words,
+                    body=body.format(label=label), expires_at_ms=int(expires_at * 1000),
                     buttons=[ac.button(go, "reply", style="primary", reply=go,
                                        command=ac.reply(KIND, TARGET, f"switch-confirm.{nonce}")),
                              ac.button(KEEP_WORDS, "reply", style="secondary", reply=KEEP_WORDS,
@@ -897,31 +898,33 @@ def void_confirm(ws: Path, worker: str, nonce: str = "") -> None:
 
 
 def take_confirm(ws: Path, want: dict, now: float) -> tuple:
-    """(the saved sign-in confirmation `want["nonce"]` was issued for, the account its words said it leaves),
-    ("", "") unless it is its asker's open one, in time, and issued for this very room, owner and card. A nonce
+    """(the saved sign-in confirmation `want["nonce"]` was issued for, what its words said, as `consent` gave it),
+    ("", {}) unless it is its asker's open one, in time, and issued for this very room, owner and card. A nonce
     that is presented is closed either way."""
     def change(asks):
         rec = asks.get(want["worker"])
         if not isinstance(rec, dict) or not want["nonce"] or rec.get("nonce") != want["nonce"]:
-            return "", ""
+            return "", {}
         del asks[want["worker"]]
         at = rec.get("ts")
         fits = all(v and rec.get(k) == v for k, v in want.items()) and isinstance(at, (int, float)) \
             and 0 <= now - at < CONFIRM_TTL_S
-        return (str(rec.get("key") or ""), str(rec.get("left") or "")) if fits else ("", "")
+        read = rec.get("read") if isinstance(rec.get("read"), dict) else {}
+        return (str(rec.get("key") or ""), read) if fits else ("", {})
     return _confirms(ws, change)
 
 
-def ask_confirm(ws: Path, headers: dict, key: str, label: str, t: float, *, core=None, execute=None) -> dict:
+def ask_confirm(ws: Path, headers: dict, key: str, label: str, t: float, *, core=None, execute=None,
+                lead: str = "") -> dict:
     """Post the confirmation of a switch to the saved sign-in `key` and keep it open: {"event_id", "say"}, or
     {"why"} when it was not shown, with nothing left open."""
     who, nonce = WORKER or CORE, secrets.token_hex(8)
     room, event = str(headers.get("channel_id") or ""), str(headers.get("reply_to_event") or "")
     try:
-        continues, left = consent(ws, claude_core_dir(), key)
+        continues, read = consent(ws, claude_core_dir(), key)
         stage_confirm(ws, {"nonce": nonce, "worker": who, "room": room, "owner": str(headers.get("user_id") or ""),
-                           "key": key, "card": event, "ts": t, **({"left": left} if left else {})})
-        body, card = confirm_card(label[:ac.LIMITS["label"]], nonce, t + CONFIRM_TTL_S, continues)
+                           "key": key, "card": event, "ts": t, **({"read": read} if read else {})})
+        body, card = confirm_card(label[:ac.LIMITS["label"]], nonce, t + CONFIRM_TTL_S, continues, lead)
         posted = _post(ws, room, body, card, f"account-card:confirm:{nonce}", reply_to=event, core=core,
                        execute=execute)
         if posted.get("event_id") and not posted.get("why"):
@@ -939,18 +942,18 @@ def ask_confirm(ws: Path, headers: dict, key: str, label: str, t: float, *, core
 
 
 def confirm_tap(ws: Path, headers: dict, kind: str, nonce: str, *, core=None, execute=None, now=time.time) -> tuple:
-    """(exit code, "", "") for a tap on a confirmation answered here, or (None, key, left) for the owner's taken
-    one: the saved sign-in to switch to, and the account its words said it leaves ("" when it showed none)."""
+    """(exit code, "", {}) for a tap on a confirmation answered here, or (None, key, read) for the owner's taken
+    one: the saved sign-in to switch to, and what its words said (`consent`; {} when it showed none)."""
     room, event, t = str(headers.get("channel_id") or ""), str(headers.get("reply_to_event") or ""), now()
     try:
-        key, left = take_confirm(ws, {"nonce": nonce, "worker": WORKER or CORE, "room": room,
+        key, read = take_confirm(ws, {"nonce": nonce, "worker": WORKER or CORE, "room": room,
                                       "owner": str(headers.get("user_id") or ""), "event": event}, t)
     except OSError:
         audit(ws, headers, "-", "refused:ledger_unreadable", t)
-        return _emit({"status": "refused", "say": WORKER_UNREAD}, 2), "", ""
+        return _emit({"status": "refused", "say": WORKER_UNREAD}, 2), "", {}
     if not key or offered_keys(ws, event) != [key]:
         audit(ws, headers, "-", "refused:confirmation", t)
-        return _emit({"status": "refused", "say": WORKER_NOT_OPEN}, 2), "", ""
+        return _emit({"status": "refused", "say": WORKER_NOT_OPEN}, 2), "", {}
     if kind == "cancel":
         audit(ws, headers, key, "cancelled", t)
         kept = WORKER_KEPT if WORKER else CORE_KEPT
@@ -958,8 +961,8 @@ def confirm_tap(ws: Path, headers: dict, kind: str, nonce: str, *, core=None, ex
                               avatar_=ac.avatar(initial="A"), status="Cancelled", text=kept, body=kept)
         posted = _post(ws, room, body, card, f"account-card:confirm-outcome:{nonce}", reply_to=event,
                        core=core, execute=execute)
-        return _emit({"status": "say", "say": kept, **_where(posted)}), "", ""
-    return None, key, left
+        return _emit({"status": "say", "say": kept, **_where(posted)}), "", {}
+    return None, key, read
 
 
 def worker_tap(ws: Path, headers: dict, command, *, core=None, execute=None, now=time.time) -> tuple:
@@ -967,7 +970,7 @@ def worker_tap(ws: Path, headers: dict, command, *, core=None, execute=None, now
     event, tap, t = str(headers.get("reply_to_event") or ""), str(headers.get("source_message_id") or ""), now()
     answer = WORKER_VERB_RE.fullmatch(command.verb)
     if command.kind != KIND or command.target != TARGET or not answer or not worker_switches(ws):
-        return _emit({"status": "refused", "say": GONE}, 2), "", ""
+        return _emit({"status": "refused", "say": GONE}, 2), "", {}
     kind, verb = answer.groups()
     if kind != "ask":
         return confirm_tap(ws, headers, kind, verb, core=core, execute=execute, now=now)
@@ -975,23 +978,23 @@ def worker_tap(ws: Path, headers: dict, command, *, core=None, execute=None, now
         _confirms(ws, lambda asks: None)
     except OSError:
         audit(ws, headers, "-", "refused:ledger_unreadable", t)
-        return _emit({"status": "refused", "say": WORKER_UNREAD}, 2), "", ""
+        return _emit({"status": "refused", "say": WORKER_UNREAD}, 2), "", {}
     names = saved_names(ws)
     if verb not in offered_keys(ws, event) or verb not in names:
         audit(ws, headers, verb, "refused:gone", t)
-        return _emit({"status": "refused", "say": GONE}, 2), "", ""
+        return _emit({"status": "refused", "say": GONE}, 2), "", {}
     try:
         if tap and not take_tap(ws, tap, t):
-            return _emit({"status": "say", "say": WORKER_ASKED}), "", ""
+            return _emit({"status": "say", "say": WORKER_ASKED}), "", {}
         asked = ask_confirm(ws, headers, verb, names[verb], t, core=core, execute=execute)
     except OSError as e:
         asked = {"why": type(e).__name__}
     if not asked.get("event_id"):
         release_tap(ws, tap)
         audit(ws, headers, verb, "failed", t)
-        return _emit({"status": "failed", "say": WORKER_NOT_ASKED, "why": asked.get("why", "")}, 1), "", ""
+        return _emit({"status": "failed", "say": WORKER_NOT_ASKED, "why": asked.get("why", "")}, 1), "", {}
     audit(ws, headers, verb, "asked", t)
-    return _emit({"status": "asked", **asked}), "", ""
+    return _emit({"status": "asked", **asked}), "", {}
 
 
 def _core(ws: Path) -> dict:
@@ -1354,11 +1357,11 @@ def cmd_reply(ws: Path, args, *, core=None, execute=None, popen=subprocess.Popen
     verb = verdict.command.verb
     if WORKER:
         # A worker's card acts only on the taken confirmation of a switch to a saved sign-in of the shared folder.
-        done, verb, left = worker_tap(ws, headers, verdict.command, core=core or None, execute=execute, now=now)
+        done, verb, read = worker_tap(ws, headers, verdict.command, core=core or None, execute=execute, now=now)
         if done is not None:
             return done
         return local_pick(ws, headers, verb, claude_core_dir(), now(), core=core, execute=execute, now=now,
-                          popen=popen, run=run, left=left)
+                          popen=popen, run=run, read=read)
     if verdict.command.kind == RUNTIME_KIND:
         # A pick in the "Runs on" row: the core runtime card's own command, acted on by that card's handler.
         return runtime_card().cmd_reply(ws, args, core=core or None, execute=execute, popen=popen, now=now,
@@ -1390,10 +1393,10 @@ def cmd_reply(ws: Path, args, *, core=None, execute=None, popen=subprocess.Popen
     if runtime() != "codex":
         asked = WORKER_VERB_RE.fullmatch(verb)
         if asked and asked.group(1) != "ask":
-            done, verb, left = confirm_tap(ws, headers, *asked.groups(), core=core or None, execute=execute, now=now)
+            done, verb, read = confirm_tap(ws, headers, *asked.groups(), core=core or None, execute=execute, now=now)
             return done if done is not None else local_pick(
                 ws, headers, verb, claude_core_dir(), t, core=core, execute=execute, now=now, popen=popen, run=run,
-                left=left)
+                read=read)
         return local_pick(ws, headers, verb, claude_core_dir(), t, core=core, execute=execute, now=now, popen=popen,
                           run=run)
     if verb.startswith(FORGET + api_keys.PREFIX):
@@ -1454,11 +1457,11 @@ def cmd_reply(ws: Path, args, *, core=None, execute=None, popen=subprocess.Popen
 # ── a self-run Claude core's pick, switched here through the Keychain ──────────────────────────────
 
 def local_pick(ws: Path, headers: dict, verb: str, cdir: Optional[Path], t: float, *, core=None, execute=None,
-               now=time.time, popen=subprocess.Popen, run=subprocess.run, left: str = "") -> int:
+               now=time.time, popen=subprocess.Popen, run=subprocess.run, read: Optional[dict] = None) -> int:
     """A "Use", "Forget" or "Replace saved sign-in" tap on a Claude core no desktop switches: done here,
     no restart, and its outcome posted under the card. A "Use" that would continue sessions on an account not
-    approved yet asks first (`consent`). `left`: the owner confirmed those words, for a switch away from that
-    account; without it the switch approves nothing."""
+    approved yet asks first (`consent`). `read`: what the words the owner confirmed said; only that is approved,
+    and when it no longer holds nothing is switched and he is asked again. Without it nothing is approved."""
     room, event = str(headers.get("channel_id") or ""), str(headers.get("reply_to_event") or "")
     act = next((a for a in (FORGET, REPLACE) if verb.startswith(a)), "")
     key = verb[len(act):]
@@ -1503,13 +1506,20 @@ def local_pick(ws: Path, headers: dict, verb: str, cdir: Optional[Path], t: floa
     elif not pool_adopts() and not (leaving and signins.current_key(cdir) == key):
         ok, words, outcome, state, status = False, POOL_RESTARTS, "refused:pool_restarts", "error", "Not switched"
     else:
-        if not left and not WORKER and consent(ws, cdir, key)[1]:
+        read = read or {}
+        if not read and not WORKER and consent(ws, cdir, key)[1]:
             asked = ask_confirm(ws, headers, key, names[key], t, core=core or None, execute=execute)
             if asked.get("event_id"):
                 audit(ws, headers, audit_key, "asked", t)
                 return _emit({"status": "asked", **asked})
         # The words were not shown: the switch goes on and approves nothing, so each session's screen asks.
-        ok, words = signins.switch(ws, cdir, key, expect=left, approve=bool(left))
+        ok, words = signins.switch(ws, cdir, key, expect=str(read.get("left") or ""), approve=read.get("pairs") or ())
+        if read and ok is False and signins.said_reworded(words):
+            lead = signins.REWORDED.format(label=names[key])
+            asked = ask_confirm(ws, headers, key, names[key], t, core=core or None, execute=execute, lead=lead)
+            audit(ws, headers, audit_key, "asked_again" if asked.get("event_id") else "refused:reworded", t)
+            return _emit({"status": "asked", **asked}) if asked.get("event_id") else \
+                _emit({"status": "refused", "say": f"{lead} Ask me for the account card again."}, 2)
         moved = False
         if leaving and ok is not False:
             ok, words, moved = leave_key(cdir, names[key], ok, words)
