@@ -272,11 +272,11 @@ unwatched_alert() {  # unwatched_alert <seconds unwatched> [reminder]
   ws="$(seat_workspace)"
   if [ -d "$ws/results" ]; then
     printf '%s\n' "$msg" | env -u SUTANDO_WORKER_ID "$PY" "$REPO/src/result_publish.py" \
-      "$ws/results/proactive-standby-unwatched-$(now_s)-$$-${alert_seq}.txt" >/dev/null 2>&1
+      "$ws/results/proactive-standby-unwatched-$(now_s)-$$-${alert_seq}.txt" --machine-notice >/dev/null 2>&1
     rc=$?
     case "$rc" in
       0) ;;
-      1|2) supervisor_log "could not publish the unwatched-inbox alert (exit $rc, nothing written); it will be retried" ;;
+      1|2|4|5) supervisor_log "could not publish the unwatched-inbox alert (exit $rc, nothing written); it will be retried" ;;
       3) supervisor_log "the unwatched-inbox alert was published, but its directory sync failed; not resent" ;;
       *) supervisor_log "the unwatched-inbox alert's publisher ended with exit $rc, outcome unknown; counted as sent, not resent" ;;
     esac
@@ -287,7 +287,7 @@ unwatched_alert() {  # unwatched_alert <seconds unwatched> [reminder]
     alert_notified=1
     bash "$REPO/src/macos-notify.sh" "$msg" || true
   fi
-  [ "$rc" != 1 ] && [ "$rc" != 2 ]
+  case "$rc" in 1|2|4|5) return 1 ;; esac
 }
 
 retry_wait() {  # retry_wait <consecutive failures>: 1 s doubling, capped at 300 s

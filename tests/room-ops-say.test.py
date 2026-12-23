@@ -98,6 +98,7 @@ class SayRefusesBeforePostingTests(unittest.TestCase):
             res = sy.say("hello", "", agent_mxid="@me:hs")
         self.assertFalse(res["ok"])
         self.assertEqual(res["reason"], "room_id required")
+        self.assertEqual(res["state"], "not_sent")
         self.assertEqual(calls, [])
 
     def test_empty_message(self):
@@ -106,6 +107,7 @@ class SayRefusesBeforePostingTests(unittest.TestCase):
             res = sy.say("", ROOM, agent_mxid="@me:hs")
         self.assertFalse(res["ok"])
         self.assertEqual(res["reason"], "message required")
+        self.assertEqual(res["state"], "not_sent")
         self.assertEqual(calls, [])
 
     def test_whitespace_only_message(self):
@@ -128,6 +130,7 @@ class SayRefusesBeforePostingTests(unittest.TestCase):
             res = sy.say("should not appear", ROOM, agent_mxid="@me:hs")
         self.assertFalse(res["ok"])
         self.assertIn("gate denied", res["reason"])
+        self.assertEqual(res["state"], "not_sent")
         self.assertEqual(calls, [])
 
     def test_no_gateway_configured(self):
@@ -140,6 +143,7 @@ class SayRefusesBeforePostingTests(unittest.TestCase):
             res = sy.say("hello", ROOM, agent_mxid="@me:hs")
         self.assertFalse(res["ok"])
         self.assertEqual(res["reason"], "no gateway configured")
+        self.assertEqual(res["state"], "not_sent")
 
 
 class SayAgentIdentityTests(unittest.TestCase):
@@ -170,6 +174,25 @@ class SayCliDispatchTests(unittest.TestCase):
         m.assert_called_once_with("hi there", ROOM, None, reply_to=None)
 
 
+class SayCliRefusalTests(unittest.TestCase):
+    def run_cli(self, argv):
+        import io
+        import json
+        import room_ops
+        from contextlib import redirect_stdout
+        out = io.StringIO()
+        with mock.patch.object(room_ops._say, "say", side_effect=AssertionError("posted")), redirect_stdout(out):
+            rc = room_ops._main(argv)
+        return rc, json.loads(out.getvalue())
+
+    def test_usage_refusals_say_nothing_was_sent(self):
+        for argv in (["say", ROOM], ["say", ROOM, "--body-file", "/nonexistent/body.txt"],
+                     ["say", ROOM, "hi", "--extra-content", "{bad"]):
+            rc, res = self.run_cli(argv)
+            self.assertNotEqual(rc, 0)
+            self.assertEqual(res["state"], "not_sent", argv)
+
+
 class SayNetworkFailureTests(unittest.TestCase):
     def test_http_error_degrades_and_does_not_raise(self):
         ctx, _calls = _capture(raises=sy.HTTPError("u", 403, "forbidden", None, None))
@@ -177,6 +200,7 @@ class SayNetworkFailureTests(unittest.TestCase):
             res = sy.say("hello", ROOM, agent_mxid="@me:hs")
         self.assertFalse(res["ok"])
         self.assertTrue(res["reason"])
+        self.assertEqual(res["state"], "failed", "an HTTP error may follow a delivered post")
 
     def test_url_error_is_reported_not_raised(self):
         ctx, _calls = _capture(raises=sy.URLError("boom"))
@@ -184,6 +208,7 @@ class SayNetworkFailureTests(unittest.TestCase):
             res = sy.say("hello", ROOM, agent_mxid="@me:hs")
         self.assertFalse(res["ok"])
         self.assertIn("network error", res["reason"])
+        self.assertEqual(res["state"], "failed")
 
     def test_confirmed_only_when_an_event_id_comes_back(self):
         ctx, _calls = _capture(parsed={"event_id": "$evt"})

@@ -137,14 +137,102 @@ class Marker(unittest.TestCase):
         ws = self.task_file("task-x") and self.ws
         token = m.acquire(ws, "task-x", 60)
         self.assertIsNotNone(token)
+        at = json.loads(m.marker_path(ws, "task-x").read_text())["delegated_at"]
         self.assertIsNone(m.acquire(ws, "task-x", 60), "a live marker is someone's hold")
-        m.mark(ws, "task-x", 60, now=token + 1)          # another holder's marker replaced it
+        replacement = m.mark(ws, "task-x", 60, now=at + 1)
+        current = json.loads(replacement.read_text())["lease_token"]
         self.assertFalse(m.release(ws, "task-x", token))
-        self.assertTrue(m.is_delegated(ws, "task-x", now=token + 2))
-        self.assertTrue(m.release(ws, "task-x", token + 1))
-        self.assertFalse(m.release(ws, "task-x", token + 1), "nothing left to release")
+        self.assertTrue(m.is_delegated(ws, "task-x", now=at + 2))
+        self.assertTrue(m.release(ws, "task-x", current))
+        self.assertFalse(m.release(ws, "task-x", current), "nothing left to release")
         m.marker_path(ws, "task-x").write_text("not json")
         self.assertFalse(m.release(ws, "task-x", token))
+
+    def test_reacquiring_at_the_same_time_gives_a_different_release_token(self):
+        at = time.time()
+        old = m.acquire(self.ws, TID, 60, now=at)
+        self.assertTrue(m.release(self.ws, TID, old))
+        current = m.acquire(self.ws, TID, 60, now=at)
+        before = m.marker_path(self.ws, TID).read_bytes()
+        self.assertNotEqual(old, current)
+        self.assertFalse(m.release(self.ws, TID, old))
+        self.assertEqual(m.marker_path(self.ws, TID).read_bytes(), before)
+        self.assertTrue(m.is_delegated(self.ws, TID, now=at + 1))
+        self.assertTrue(m.release(self.ws, TID, current))
+
+    def test_mark_at_the_same_time_replaces_ownership_without_changing_expiry(self):
+        at = time.time()
+        old = m.acquire(self.ws, TID, 60, now=at)
+        path = m.mark(self.ws, TID, 60, now=at)
+        replacement = json.loads(path.read_text())
+        self.assertNotEqual(replacement["lease_token"], old)
+        self.assertEqual(replacement["delegated_at"], at)
+        self.assertFalse(m.release(self.ws, TID, old))
+        self.assertFalse(m.release(self.ws, TID, at))
+        self.assertTrue(m.is_delegated(self.ws, TID, now=at + 59))
+        self.assertFalse(m.is_delegated(self.ws, TID, now=at + 60))
+        self.assertTrue(m.release(self.ws, TID, replacement["lease_token"]))
+
+    def test_expiry_and_task_rewrite_takeover_fence_the_previous_holder(self):
+        at = time.time()
+        for takeover in ("expiry", "rewrite"):
+            with self.subTest(takeover=takeover):
+                m.clear(self.ws, TID)
+                os.utime(self.task, (at - 1, at - 1))
+                old = m.acquire(self.ws, TID, 1 if takeover == "expiry" else 60, now=at)
+                if takeover == "rewrite":
+                    os.utime(self.task, (at + 0.5, at + 0.5))
+                current = m.acquire(self.ws, TID, 60, now=at + 1)
+                self.assertIsNotNone(current)
+                self.assertNotEqual(old, current)
+                before = m.marker_path(self.ws, TID).read_bytes()
+                self.assertFalse(m.release(self.ws, TID, old))
+                self.assertEqual(m.marker_path(self.ws, TID).read_bytes(), before)
+                self.assertTrue(m.release(self.ws, TID, current))
+
+    def test_legacy_marker_keeps_its_holder_and_timestamp_release_contract(self):
+        at = time.time()
+        path = m.marker_path(self.ws, TID)
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps({"task_id": TID, "delegated_at": at, "ttl_s": 60}))
+        self.assertTrue(m.is_delegated(self.ws, TID, now=at + 1))
+        self.assertEqual(m.holder(self.ws, TID, now=at + 1), m.BACKGROUND_HOLDER)
+        self.assertIsNone(m.acquire(self.ws, TID, 60, now=at + 1))
+        self.assertFalse(m.release(self.ws, TID, "0" * 32))
+        self.assertFalse(m.release(self.ws, TID, at + 1))
+        self.assertTrue(m.release(self.ws, TID, at))
+
+    def test_legacy_timestamp_never_releases_a_new_or_malformed_token_marker(self):
+        at = time.time()
+        path = m.mark(self.ws, TID, 60, now=at)
+        body = json.loads(path.read_text())
+        valid = body["lease_token"]
+        for token in (valid, None, "", "g" * 32, "A" * 32, "a" * 31, 1, True, [], {}):
+            with self.subTest(stored_token=token):
+                body["lease_token"] = token
+                path.write_text(json.dumps(body))
+                before = path.read_bytes()
+                self.assertFalse(m.release(self.ws, TID, at))
+                if token != valid:
+                    self.assertFalse(m.release(self.ws, TID, token))
+                self.assertEqual(path.read_bytes(), before)
+        body["lease_token"] = valid
+        path.write_text(json.dumps(body))
+        for token in (None, "", "A" * 32, 1, True, [], {}):
+            self.assertFalse(m.release(self.ws, TID, token))
+        self.assertTrue(m.release(self.ws, TID, valid))
+
+    def test_legacy_release_refuses_nonfinite_boolean_and_wrong_task_records(self):
+        path = m.marker_path(self.ws, TID)
+        path.parent.mkdir(parents=True)
+        for at in (True, False, float("nan"), float("inf"), float("-inf"), 10 ** 400, "100", None):
+            with self.subTest(timestamp=at):
+                path.write_text(json.dumps({"task_id": TID, "delegated_at": at, "ttl_s": 60}))
+                self.assertFalse(m.release(self.ws, TID, at))
+                self.assertTrue(path.exists())
+        for body in ([], {}, {"task_id": "task-other", "delegated_at": 100}):
+            path.write_text(json.dumps(body))
+            self.assertFalse(m.release(self.ws, TID, 100))
 
     def test_acquire_refuses_a_bad_ttl_and_release_without_a_store_is_false(self):
         with self.assertRaises(ValueError):
@@ -200,7 +288,8 @@ class Marker(unittest.TestCase):
         from unittest import mock
         self.task_file("task-x")
         token = m.acquire(self.ws, "task-x", 60)
-        real, done, newer = m._read_marker, threading.Event(), token + 1
+        at = json.loads(m.marker_path(self.ws, "task-x").read_text())["delegated_at"]
+        real, done, newer = m._read_marker, threading.Event(), at + 1
 
         def read(path):
             seen = real(path)

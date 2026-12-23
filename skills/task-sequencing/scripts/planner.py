@@ -102,7 +102,7 @@ def _target_tasks(dependencies, targets):
     return selected
 
 
-def plan_sequence(plan, outcomes=_UNSET, *, targets=None):
+def plan_sequence(plan, outcomes=_UNSET, *, targets=None, retry_ids=()):
     """Return a read-only dependency frontier; outcomes are observations, not execution proof."""
     dependencies = _graph(plan)
     waves = _waves(dependencies)
@@ -126,6 +126,20 @@ def plan_sequence(plan, outcomes=_UNSET, *, targets=None):
         dependencies = {task_id: deps for task_id, deps in dependencies.items() if task_id in selected}
         waves = [[task_id for task_id in wave if task_id in selected] for wave in waves]
         waves = [wave for wave in waves if wave]
+    if not isinstance(retry_ids, (list, tuple)):
+        raise ValueError("retry_ids must be a list or tuple of task ids")
+    retries = set()
+    for value in retry_ids:
+        task_id = _id(value, "retry task")
+        if states.get(task_id) != "failed":
+            raise ValueError(f"retry task must be reported failed in outcomes: {task_id}")
+        if task_id not in dependencies:
+            raise ValueError(f"retry task is outside the selected targets and prerequisites: {task_id}")
+        if task_id in retries:
+            raise ValueError(f"duplicate retry task: {task_id}")
+        retries.add(task_id)
+    states.update(dict.fromkeys(retries, "pending"))
+
     order = [task_id for wave in waves for task_id in wave]
     failed = {}
     for task_id in order:
@@ -134,6 +148,8 @@ def plan_sequence(plan, outcomes=_UNSET, *, targets=None):
             failed[task_id].update(failed[dep])
     result = {"version": 1, "ready": [], "running": [], "completed": [],
               "failed": [], "cancelled": [], "blocked": [], "order": order, "waves": waves}
+    if retries:
+        result["retry_requested"] = [task_id for task_id in dependencies if task_id in retries]
     rank = {task_id: index for index, task_id in enumerate(dependencies)}
     for task_id, deps in dependencies.items():
         state = states[task_id]

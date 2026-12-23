@@ -55,6 +55,12 @@ directory. Codex's bundled `.system/` skills and any entry already there with th
 same name are left alone. Codex reads skills at session start, so restart the core
 after installing.
 
+For skills shared through s.space, the [room skills adapter](../skills/agent-room-ops/SKILL.md#share-or-install-a-room-skill)
+writes the approved version directly into the configured Codex skills directory.
+It verifies each file and the package digest and preserves bundled links and local edits.
+A running session can read the returned SKILL.md immediately. The next session
+discovers the skill on startup. The adapter never restarts the core automatically.
+
 The tracked `type=codex` config entry sets `CODEX_HOME=~/.codex`, deliberately
 reusing the user's authenticated Codex installation rather than copying login
 tokens into the Sutando workspace. A local config may replace
@@ -403,6 +409,17 @@ it holds something open: a gate on the core's pane, an answer it has just typed,
 or an account continue. The next launcher run after that replaces it. A worker seat's monitor
 is not covered: it runs in the seat's own companion session and ends with the seat. An
 externally managed monitor (below) is the host's to restart.
+
+Nothing re-checks the core's monitor while the core keeps running: it follows new code only at the next
+launcher run (a start, a restart or an attach). A pool worker's monitor has no launcher, so the pool's sweep
+does it (`pool_remedy.replace_input_watch`): it compares the stamp in the monitor's start command with
+`core_monitor_reload.code_version`, a hash of the same files, and replaces at most one per sweep. It holds the
+lock the monitor keeps through each tick (`state/locks/monitor-tick-<state file>.lock`), so it never ends one in
+the middle of an answer. That counts only when the monitor's own reading says that process takes the lock
+(`tick_lock`: its pid, and `held`); one that could not take it says `held: false` before it acts again, and, like
+an older one that says nothing, is replaced only while no prompt is on the worker's screen or in its reading. The
+sweep ends only the monitor and its own `-input` session. A new monitor that writes no
+reading is reported in the sweep's output (`input_watches`), and no other is moved to that code until it does.
 
 ## Blocked-dialog hooks (on by default)
 

@@ -40,11 +40,13 @@ def main(argv=None):
                         help="plan a target and its prerequisites (repeat to select multiple targets)")
     parser.add_argument("plan", type=Path)
     parser.add_argument("--outcomes", type=Path, help="JSON mapping of task ids to observed states")
+    parser.add_argument("--retry", action="append", default=[], metavar="TASK_ID",
+                        help="preview a failed task as pending (repeatable)")
     args = parser.parse_args(argv)
     try:
         plan = read_json(args.plan)
         outcomes = read_json(args.outcomes) if args.outcomes else {}
-        result = plan_sequence(plan, outcomes, targets=args.target)
+        result = plan_sequence(plan, outcomes, targets=args.target, retry_ids=args.retry)
     except (OSError, ValueError, RecursionError) as exc:
         print(f"task-sequencing: {exc}", file=sys.stderr)
         return 2

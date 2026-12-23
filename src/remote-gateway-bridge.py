@@ -353,9 +353,21 @@ def _voice_room_owner() -> str:
     return owner
 
 
+def _voice_room_served_here(room: str) -> bool:
+    """Whether `room` is on this lane's own server, by the rule the drain posts by; a lane that does
+    not know its own agent answers for no room, since another lane may be the one that serves it."""
+    own = _delivery_destination.homeserver_of(_reenroll_identity())  # noqa: F821
+    if not own:
+        _log_backoff(("voice-room-lane-unknown",),  # noqa: F821
+                     "voice-room: question left unanswered: this lane's own agent is unknown")
+        return False
+    return _delivery_destination.deliverable_here(room, own, _serves_bare_room)  # noqa: F821
+
+
 VOICE_ROOM_VERIFIER = RoomMembershipVerifier(
     WS / "state" / CHECK_DIR_NAME, members=_gateway_room_members,
-    agent_mxid=lambda: _reenroll_identity(), owner_mxid=_voice_room_owner, log=lambda m: _log(m))  # noqa: F821
+    agent_mxid=lambda: _reenroll_identity(), owner_mxid=_voice_room_owner, log=lambda m: _log(m),  # noqa: F821
+    serves=_voice_room_served_here)
 _VOICE_ROOM_HELD: set = set()
 
 
@@ -615,6 +627,17 @@ PROACTIVE_ROOM_KEEP = _legacy_keeps_proactive_room if not GATEWAY_INSTANCE else 
 OWNS_UNADDRESSED = _owns_unaddressed
 
 
+def _ag2space_serves_bare_room(room: str) -> bool:
+    """A pool worker's claim gate has already picked its one lane; among the core's, its connections do."""
+    if _LANE_WORKER:
+        return True
+    from connections import serves_bare_room
+    return serves_bare_room(GATEWAY_INSTANCE, room, WS)  # noqa: F821
+
+
+SERVES_BARE_ROOM = _ag2space_serves_bare_room
+
+
 def _ag2space_lane_server() -> str:
     """The homeserver this lane's connection row names: a secondary lane's relay answer on another
     server is refused."""
@@ -690,11 +713,18 @@ def _card_undeliverable(req, room: str) -> None:
          f"no serving lane of it reaches {room or 'the owner DM'}")
 
 
+def start_voice_room_checks() -> None:
+    """Answer the voice session's room questions, for the core's agent: every lane sees the one request
+    folder, and a worker's lane would answer for its own agent, which the room need not hold."""
+    if not _LANE_WORKER:
+        VOICE_ROOM_VERIFIER.start()
+
+
 CARD_CLAIM = _ag2space_card_claim
 STAND_DOWN_GATE = (_legacy_stand_down if not GATEWAY_INSTANCE  # noqa: F821
                    and not gateway_credential_sources.is_seat(os.environ) else None)  # noqa: F821
 
 if _RUN_MAIN:  # pragma: no cover — script-entry tail; the subprocess suite drives it
     __name__ = "__main__"
-    VOICE_ROOM_VERIFIER.start()
+    start_voice_room_checks()
     run()  # noqa: F821  (defined by the exec above)

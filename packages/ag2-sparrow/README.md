@@ -71,8 +71,13 @@ The boundaries the contract establishes (`outbox.py`, `outbox_adapter.py`,
 ## Install
 
 ```sh
-pipx install ag2-sparrow        # or: pip install ag2-sparrow
+pipx install 'ag2-sparrow[seal]'        # or: pip install 'ag2-sparrow[seal]'
 ```
+
+The `seal` extra (`cryptography`) is what the claude-local Add-account card's
+encrypted sign-in box needs. Without it (`pip install ag2-sparrow`) that card says
+it cannot encrypt a sign-in code and takes none; everything else works. The quotes
+keep zsh from reading the brackets as a glob.
 
 ## Single-file download
 
@@ -138,6 +143,12 @@ Inbound message text is scanned for pasted secrets (tokens, keys, PEM
 blocks) before anything is persisted; detected values are replaced with
 placeholders and the task carries an in-band notice so downstream agents
 don't reproduce them.
+
+A result's files (`[file: …]`, `[send: …]` or `[attach: …]` in the result body) are uploaded
+to the room the task came from. A result whose leading `[channel: <room>]` line sends its
+text to another room uploads none of them, so no file is left in a room its reply did not
+go to; the text says `[attachment not sent: <file name> (a redirected reply carries no
+files; ask for it in this room)]` for each. Every engine's result body is treated the same.
 
 **Behind an HTTP proxy?** Sparrow's task pull is a long-poll (`GET /v1/tasks?wait=25`,
 held open for up to 25 s), and the standard-library HTTP client honours
@@ -222,6 +233,70 @@ command prints stands. The row does not change the presence status Sparrow
 reports. The Hatch adapter's
 `ag2-sparrow-hatch keepalive health` is one such command.
 
+## Result latency and compatibility
+
+The bridge listens for result files using kqueue on macOS and inotify on Linux.
+A notification wakes the existing outbound worker. Periodic scans still recover
+missed events. Set `REMOTE_OUTBOUND_WATCHER=off` to rely on scans alone.
+
+For any engine using `result_publish.publish_text` for `results/task-*.txt`,
+the publisher can record a completion hint on the staged file before fsync
+and atomic rename. Readers compare device, inode, modification time and body
+digest before skipping the short settling wait. The hint conveys no authority.
+Generation checks, durable delivery and suppression rules still apply.
+Direct writers, older publishers and volumes without extended attributes retain
+the settling check. To disable hints set `SPARROW_ATOMIC_RESULTS=off` in the
+publisher or reader. No additional Python package or side file is required.
+
+### Verifying the owner at intake
+
+By default Sparrow asks HTTPS brokers for a fresh owner check in each task
+poll. A supported broker can save one `GET /v1/agents` for a single new
+guarded task. The check is bound to that poll, credential, agent, task and
+lease. A missing or unusable check falls back to the usual registry lookup.
+Set `REMOTE_INTAKE_OWNER=off` before startup to disable the request header.
+
+All engines, including Sutando, Spacer, Hermes and OpenClaw, receive the same
+task files as before. No verification data enters the task file. A withheld
+result still requires a fresh owner check and is held if the owners differ.
+
+### When a result precedes its ACK
+
+All engines can finish a task before the broker processes its ordinary
+post-publication ACK. If the broker explicitly reports normal completion,
+Sparrow stops retrying that lease's obsolete ACK. HTTP 409 remains visible
+in gateway timings. The bridge still tracks the result until its own
+delivery completes. Staged tasks and attempt fencing keep their separate
+rules.
+
+### Measuring gateway time
+
+Set `REMOTE_GATEWAY_TIMINGS=1` in the bridge process environment before startup
+to include `gateway_timings` in the existing `state/gateway-status.json` snapshots.
+It defaults to off for all engines. Task files and the wire protocol stay unchanged.
+
+| Stage | What one sample measures |
+| --- | --- |
+| `intake_owner` | One direct registry lookup for a guarded task, including response validation. Successful poll verifications skip this request |
+| `task_ack` | One request call to acknowledge a task |
+| `result_post` | One request call to submit a result, including silent results |
+| `delivery_read` | One request call to read delivery status |
+
+Each stage appears after its first completed attempt. It reports cumulative
+`count`, `errors` (raised exceptions), `total_ms`, `max_ms` and `last_ms` for this
+bridge process. Durations use a monotonic clock, rounded down to whole
+milliseconds per attempt. Missing stages have no completed observations.
+A local deadline can expire before a request leaves the bridge. This still
+counts as an attempt and an error. A successful HTTP exchange can also
+return a negative application verdict without raising an exception.
+The next normal status write picks up completed calls. Restarting the bridge
+resets the counters. No task identifiers, paths, messages or exception text
+are recorded in these counters.
+
+Calls can overlap. A peer can begin processing while delivery confirmation is
+in progress. Measure end-to-end time independently from room events. Adding
+these counters would double count some of that time.
+
 ## Task headers for any engine
 
 Each task file carries the broker's facts as plain `key: value` lines above `task:`. Any engine's
@@ -237,6 +312,7 @@ when the broker sends a value.
 | `thread_starter` | mxid | Sender of the thread's root message (thread messages only) |
 | `you_in_thread` | `true` / `false` | Whether this agent has posted in that thread |
 | `addressed_via` | `owner` (the only value) | The agent was woken because its owner was mentioned or replied to, in a room that opted in. Absent otherwise |
+| `agent_chain_run` | positive integer | The triggering message was sent by an agent, and is the Nth agent message in a row in its chain (a human message resets it). Absent otherwise |
 
 The room context (`reply_to_me`, `reply_to_sender`, `addressed_to`, `thread_root`,
 `source_room_id`, `room_members`, `room_member_count`, `channel_kind`) sits above `task:` too.
@@ -427,6 +503,7 @@ minute before it exits, so its service manager does not restart it in a loop.
 | `~/.config/systemd/user/ag2-sparrow.service` | the Sparrow user service (see [Keeping Sparrow running](#keeping-sparrow-running)), only where `systemctl --user` works and unless you pass `--no-service` |
 | `~/workspace/cron.d/minutely/sparrow-keepawake__interval@15m.md` | the keepalive's install record (see [Keepalive](#keepalive-one-scheduled-task-and-the-health-panel)): health is timed from it until the first run, and it holds the command. Hatch's scheduler does not run it; the agent registers the task itself. Not written with `--no-keepalive`; install removes the `sparrow-watchdog` and `keepalive-probe` files an earlier install wrote |
 | `~/keepalive-probe.log` | one line per keepawake run, appended by the task (`--keepalive-log` moves it) |
+| `~/.config/ag2-sparrow-hatch/keepawake.sh` | only with `--wheel` and `--wheel-sha256`: the command the scheduler runs, which reinstalls the pinned wheel when the listener's command is gone (see [A host that loses the install](#a-host-that-loses-the-install)); mode 700 |
 
 `TASK_DIR`, `RESULT_DIR` and `STATE_DIR` are resolved the way `ag2-sparrow`
 resolves them (`AGENT_CONNECT_TASK_DIR` / `AGENT_CONNECT_RESULT_DIR` /
@@ -678,6 +755,191 @@ and connected, written by the process now running (after the unit's last start,
 or after install started it), and exits non-zero with an `error:` line saying
 why when it does not, for example a rejected token. `--no-start` skips this step;
 the keepawake task then starts Sparrow on its next run.
+
+### A host that loses the install
+
+Some hosts keep the home directory and reset everything else, so a copy of
+`ag2-sparrow` installed into the system Python disappears while the config, the
+relay token and the hook stay. The scheduled keepawake then names a command that
+is no longer there, and nothing restarts Sparrow. Two things prevent that:
+
+- Install under the home directory: `python3 -m venv ~/.ag2-sparrow/venv`, then
+  `~/.ag2-sparrow/venv/bin/pip install "<wheel>[hatch]"` and
+  `~/.ag2-sparrow/venv/bin/ag2-sparrow-hatch install --mxid ...`. `install`
+  records the commands by absolute path, so the keepawake and the hook name
+  files under the home directory.
+- Give `install` the wheel it came from and that wheel's released sha256:
+  `--wheel ~/.ag2-sparrow/wheel/ag2_sparrow-<version>-py3-none-any.whl
+  --wheel-sha256 <sha256>`. `install` refuses a wheel whose sha256 differs
+  (exit 2, nothing written). Otherwise it fetches the wheel's dependency
+  wheels once, with `pip download --only-binary :all:`, into
+  `~/.config/ag2-sparrow-hatch/keepawake.wheels/` beside a copy of the wheel,
+  and writes `keepawake.requirements`: one line per wheel there, each with its
+  exact version and sha256 (exit 2 if they cannot be fetched or one is not a
+  wheel). It records the wheel and its sha256 in the config
+  (`KEEPAWAKE_WHEEL`, `KEEPAWAKE_WHEEL_SHA256`), writes
+  `~/.config/ag2-sparrow-hatch/keepawake.sh`, and the `REQUIRED keepalive:`
+  line names that script in place of the keepawake command. A later `install`
+  that names no wheel keeps what is recorded.
+
+What the sha256 values protect: the wheel's is the one you pass, which the
+served setup takes from the release; it is kept beside the wheel, not shipped
+inside the package, so it shows that the wheel has not changed since install,
+not who made it. The dependency wheels' values are taken when `install`
+fetches them, from whatever index pip is configured with at that moment, the
+same trust as the first `pip install`. After that nothing is fetched again.
+
+Each run of the script, in order:
+
+1. **Is this install meant to run?** It needs three files: the marker
+   `~/.config/ag2-sparrow-hatch/keepawake.enabled`, the install config, and the
+   relay token's env file. `install` writes the marker with the script;
+   `uninstall --keepalive` and `install --no-keepalive` remove it. Without all
+   three the run prints `keepawake: this install is not enabled; nothing was
+   done` and exits 0: a scheduled task that outlives the install neither
+   reinstalls nor starts anything. `uninstall --keepalive` keeps the script for
+   that reason, says so, and names the scheduler task to delete. An agent
+   deleted or revoked on the server is not visible here: the token file is
+   still there, so removing the install (or the token file) is what stops it.
+2. **One run at a time.** It takes `flock -n` on
+   `~/.config/ag2-sparrow-hatch/keepawake.lock` and keeps it for the life of
+   the process; the kernel releases it when the process ends, however it ends,
+   so there is no stale lock to recover. A second run exits 0 with one line,
+   `repair outcome=busy reason=another-run-holds-the-lock`. Without `flock` on the host the script starts and repairs nothing
+   and prints `repair outcome=blocked reason=flock-missing needs=flock`: a
+   start is guarded against a concurrent uninstall by the second lock below,
+   so it is not made without one. A host without `flock` cannot run the
+   listener through this script. The same goes for `timeout`, which bounds
+   every probe: without it the line is `reason=timeout-missing needs=timeout`. So before served setup text passes `--wheel`
+   on a hosted machine, a run there has to show that it has `flock` and that
+   the script brings the listener back; neither has been shown yet.
+3. **Does the command run?** `<command> --help`, cut off after 20 seconds; a
+   command that hangs counts as one that does not run. Where the host's
+   `timeout` takes `-k`, a command that ignores the stop signal is killed 10
+   seconds later; where it does not, such a command holds the run until it
+   ends, and later runs print the busy line. When it runs, keepawake
+   runs under `timeout 120`, as before.
+4. **Otherwise, reinstall, offline.** The wheel's sha256 is checked against the
+   recorded one. Then pip installs only what `keepawake.requirements` lists,
+   only from `keepawake.wheels/`: `pip install --isolated --no-index
+   --find-links <wheels> --only-binary :all: --require-hashes -r
+   <requirements>`, with `PIP_CONFIG_FILE=/dev/null`. No index is contacted, no
+   source archive is built, pip's environment variables and the user's pip
+   configuration are not read, and a wheel whose sha256 is not the recorded one
+   is refused, whichever directory it sits in. (A machine-wide pip
+   configuration file is still read by pip; it cannot make pip accept a file
+   with another sha256.) For a venv install a new environment is built beside
+   the old one (`<venv>.new.<pid>`), the wheels are installed there and the new
+   command is run there (`--help`). Then the switch, below. An install outside
+   a venv has nothing to swap: pip reinstalls it in place. Then keepawake runs
+   and starts Sparrow. The venv step and each pip run are cut off after 10
+   minutes.
+5. **A repair that failed is not tried again for 30 minutes.** The reason is
+   kept in `keepawake.failed`; until then each run that finds the command not
+   running prints `repair outcome=blocked reason=backoff last=<reason>
+   retry-after=30m` and builds nothing. An environment already in place whose
+   install fails or whose command does not run, with no backup to go back to,
+   gets one try. It is then moved back out to its `<venv>.new.<digits>` name
+   and removed, so a command that still answers after a failed install cannot
+   be started; the journal says `discard` from before the move until it is
+   gone, so a run killed in between is finished by the next one. The same
+   backoff follows, and after it a fresh build. If the marker cannot be
+   written the run stops with `reason=backoff-marker-not-written` and keeps
+   the journal. If `discard` itself cannot be written, the journal it was
+   replacing stays (or one cut to nothing, read from the staging record), the
+   run ends blocked with the install's reason, and until the backoff is over
+   later runs neither reinstall in place nor start anything. Running `install` again, or a command
+   that runs, clears it.
+
+**The switch.** First the journal, `<venv>.switching`, is written with the new
+environment's path: to a temporary file beside it, renamed into place and read
+back. Before the rename the script asks for a sync, best effort: `sync` may be
+missing or do nothing on the host, and its result is not checked, so the
+journal is not promised to survive a power loss. What is checked is the rename
+and the read-back. If any of that fails nothing is moved, the new environment is
+removed, and the line is `repair outcome=blocked reason=journal-not-written`.
+Then the old environment is renamed to `<venv>.old.<pid>`, the backup, and the
+new one into place. A venv's commands name the path they were installed at, so pip writes
+them again in place (the same offline install with `--force-reinstall
+--no-deps`), and the command is run. The switch stands only if that install
+exits 0 and the command runs; a command that still answers after a failed
+install does not count. Otherwise the run ends with `repair outcome=blocked
+reason=in-place-install-failed` or `reason=in-place-command-does-not-run`,
+the backoff applies, and the new one is moved back
+out, the old one is put back, and the journal is rewritten as `restored`.
+
+The backup and the journal are removed only after the command in the final path
+has run, whether that is the new environment or the restored one. Until then
+they stay. The script removes only directories it recorded: the backup and the
+new environment the journal names, and a new environment left by a run killed
+while building, which that run recorded in `keepawake.staging` first. A
+directory of yours with a similar name, `<venv>.old` for one, is never
+touched, with or without a journal. A recorded path counts only as
+`<venv>.new.<digits>`: one with anything else after `.new.`, a `/../` for
+one, is ignored and nothing is removed. If a directory of yours has the very
+name this switch's backup would take while a switch is pending, the script
+drops that switch (its own new environment and the journal), leaves yours, and
+builds again under another name. A journal emptied by a power loss, or holding
+anything other than `discard`, `restored` or a `<venv>.new.<digits>` path, is
+read from the staging record instead; with no such record the run stops with
+`reason=journal-unrecognized ... next=<script> recover`, starts nothing and
+keeps the journal until you recover it.
+
+**Recovering a blocked switch.** Run `~/.config/ag2-sparrow-hatch/keepawake.sh
+recover`. Do not clear the journal by hand on the strength of a probe: the
+command answering `--help`, the venv's Python running and `pip check` passing
+all still hold after a pip install that failed partway, the very case the
+journal guards. The script records no evidence that a pinned install
+completed, so `recover` does not judge the environment in the final path; it
+replaces it. It acts only on a blocked switch (a journal no run can read with
+no readable staging record, or its own recovery record); otherwise it prints
+`repair recover outcome=refused reason=nothing-to-recover` and changes
+nothing. It holds the run lock for the whole recovery (a scheduled run in
+the meantime prints `outcome=busy` and starts nothing); checks the pinned
+wheel's sha256 and the wheelhouse, and refuses with nothing changed if either
+fails; builds a fresh environment offline from the wheelhouse
+(`--require-hashes`, as a repair does) and runs its command there; then, under
+the switch lock, writes the recovery record `recovering <pid>` to the journal
+before moving anything, moves the environment in the final path aside to
+`<venv>.quarantine.<pid>` (kept, never removed, for you to inspect or delete),
+moves the new one in, reinstalls in place and runs the command. Only then are
+the journal (the recovery record), the staging record and the backoff marker removed, and the line
+is `repair recover outcome=recovered quarantined=<path>`. If any step fails the
+line is `repair recover outcome=blocked reason=<step>`, the fresh build is
+removed, the quarantined environment is put back, and the journal stays.
+`recover` starts nothing itself; the next scheduled run starts Sparrow. A
+recovery cut short at any point leaves its record: every scheduled run stays
+blocked with `next=<script> recover` and never trusts the probe, and the next
+`recover` removes that run's build, puts the environment it set aside back,
+and starts over. The journal, the staging record and the
+backoff marker are each written by temporary file, rename and read-back. A run that finds the journal first finishes or undoes the switch by
+the same rules before it checks anything else. A rename that fails ends the
+run with `repair outcome=blocked reason=switch-not-finished`. When neither
+environment can be made to run, the old one is in place, the wheel and the
+journal are kept, and each run ends with one line, `repair outcome=blocked
+reason=command-still-missing`; a run never retries within itself.
+
+**Uninstall and a run in progress.** The switch and the start of keepawake each
+happen under a second `flock`, on `keepawake.switch`, and each re-checks the
+marker after taking it. `uninstall --keepalive` and `install --no-keepalive`
+take the same lock to remove the marker, waiting up to 200 seconds for a run
+that holds it. So a repair that began before an uninstall builds its new
+environment and then stops: it neither switches nor starts anything, and
+removes what it built. A start already under way finishes before uninstall
+returns; none follows it.
+
+A reinstall appends one line to the keepalive log and prints it: `<time>
+repair outcome=reinstalled wheel=<path>`. A wheel that is missing or whose
+sha256 changed is not installed: the line is `repair outcome=refused
+reason=wheel-missing` or `reason=wheel-sha256-mismatch`, the run exits 1 and
+Sparrow is not started. A failed venv, pip or move step is `repair
+outcome=blocked reason=...` with the path of its output,
+`<state dir>/hatch-keepalive-repair.log`. The script needs `sh`,
+`flock`, `timeout`, `find`, `sha256sum` or `shasum`, and a `python3`. After a self-upgrade the recorded wheel is the
+older, pinned one: a reinstall puts that version back and the next keepawake
+upgrades again. The locks are the script's own: a self-upgrade in progress
+holds a different one, so a run that finds the command not running during an
+upgrade can reinstall over it.
 
 ### Keepalive: one scheduled task and the health panel
 

@@ -77,25 +77,23 @@ FALLBACK_WHY = ("A stored sign-in file stops sessions picking up the new account
                 "they restart instead.")
 BUSY, BACKGROUND, DIALOG, UNREAD = "busy", "background", "dialog", "unread"
 WAITING = (BUSY, BACKGROUND, DIALOG, UNREAD)
-# Claude Code's footer counts of work it runs beside the turn ("· 3 shells, 2 monitors", "← 2 agents").
-_BACKGROUND = re.compile(r"\b(\d+)\s+(background tasks?|local agents?|agents?|shells?|monitors?)\b")
+_BACKGROUND = sup.BACKGROUND_COUNT
 
 
 def background_work(plain: str, own_watcher: bool = False) -> str:
     """What the pane's footer says runs in the background ("2 shells, 1 agent"), "" for nothing.
     Only the lines below the last prompt row are read, so the conversation above never counts.
     `own_watcher`: one monitor is the seat's own task watcher, which a restart starts again."""
-    lines = plain.splitlines()
-    last = max((i for i, ln in enumerate(lines) if ln.lstrip().startswith("❯")), default=-1)
+    rows = wc.footer(plain)
     found = []
-    for n, what in _BACKGROUND.findall("\n".join(lines[last + 1:])):
+    for n, what in _BACKGROUND.findall(rows):
         n = int(n)
         if own_watcher and what.startswith("monitor"):
             n, own_watcher = n - 1, False
             what = "monitor" if n == 1 else "monitors"
         if n > 0:
             found.append(f"{n} {what}")
-    if not found and wc.BACKGROUND_AGENT_ROW.search(plain):
+    if not found and wc.BACKGROUND_AGENT_ROW.search(rows):
         found = ["an agent"]
     return ", ".join(found)
 
@@ -183,6 +181,10 @@ _MENU_ROW = re.compile(r"^\s*(?:❯\s*)?\d+\.\s")
 _MENU_CARET = re.compile(r"^\s*❯\s*\d+\.\s")
 # tmux's search for the CLI's turn-in-flight line (cli_wedge.WORKING) anywhere on the screen.
 _WORKING_ROW = "#{C/ri:esc to interrupt}"
+# A line of rule characters alone: the top edge of the CLI's dialog panel, above which is transcript.
+_PANEL_RULE = re.compile(r"^[\s▔─]+$")
+# The panel's last line, its key hint: what is drawn under it (an input box, a status line) is not the menu's.
+_KEY_HINT = re.compile(r"\besc to \w+", re.I)
 
 
 def _row_search(row: str) -> str:
@@ -214,17 +216,19 @@ def menu_rows(text: str) -> list:
 
 
 def menu_context(text: str) -> list:
-    """The lines drawn against the live menu, above and below it up to a blank one: its heading and
-    its key hint. [] when there is no live menu."""
+    """The menu panel's own lines around the live menu: up to a blank line or the panel's top rule (left
+    out), its heading; down to its key hint, a blank line or a rule. [] when there is no live menu."""
     lines = sup.plain_text(text or "").splitlines()
     span = _menu_span(lines)
     if not span:
         return []
     first, last = span
-    while first > 0 and lines[first - 1].strip():
+    while first > 0 and lines[first - 1].strip() and not _PANEL_RULE.match(lines[first - 1]):
         first -= 1
-    while last + 1 < len(lines) and lines[last + 1].strip():
+    while last + 1 < len(lines) and lines[last + 1].strip() and not _PANEL_RULE.match(lines[last + 1]):
         last += 1
+        if _KEY_HINT.search(lines[last]):
+            break
     return lines[first:span[0]] + lines[span[1] + 1:last + 1]
 
 
@@ -241,12 +245,28 @@ def _screen(socket, session: str, runner, searches=()) -> list:
         all(x.isdigit() for x in parts[1:]) else []
 
 
-def send_menu_escape(socket, session: str, runner=subprocess.run) -> str:
+def _undrawn(rows: list, around: list, seen: list) -> str:
+    """Why the fence cannot be built from the lines tmux found (`seen`), "" when it can; names no screen text."""
+    if not rows:
+        return "the menu was gone when it was read again"
+    if not around:
+        return "no heading or key hint is drawn against the menu"
+    if not seen:
+        return "tmux could not read the pane"
+    missing = [i for i, at in enumerate(seen[5:-1]) if at == "0"]
+    if missing:
+        n = len(rows)
+        what = f"choice {missing[0] + 1}" if missing[0] < n else f"line {missing[0] - n + 1} around the menu"
+        return f"{what} is not drawn as one screen row"
+    return "a running turn's line is on the screen" if seen[-1] != "0" else ""
+
+
+def send_menu_escape(socket, session: str, runner=subprocess.run) -> tuple:
     """One Escape (cancel: no option chosen) to a pane read on the usage-limit menu just before the send.
     It goes through the fenced key sender, and the tmux server sends it only while each row of that menu,
     its heading and its key hint are still drawn on their lines, no turn-in-flight line is drawn, and the
     pane's process, cursor and history size are as read, checked in the same server command as the key.
-    "sent", "not-sent" (no key left this computer) or "unknown"."""
+    ("sent", ""), ("not-sent", why) (no key left this computer) or ("unknown", "")."""
     import tmux_pane_keys
     text = capture(socket, session, runner)
     rows = menu_rows(text) if stopped_at_limit(text) == "menu" else []
@@ -254,8 +274,9 @@ def send_menu_escape(socket, session: str, runner=subprocess.run) -> str:
     searches = [*map(_row_search, rows + around), _WORKING_ROW]
     seen = _screen(socket, session, runner, searches) if around else []
     # Every row read (choices, heading, key hint) must be drawn now: an absent one is never a condition.
-    if not seen or "0" in seen[5:-1] or seen[-1] != "0":
-        return "not-sent"
+    why = _undrawn(rows, around, seen)
+    if why:
+        return "not-sent", why
     pane = seen[0]
     terms = ["#{==:#{%s},%s}" % pair for pair in zip(("pane_pid", "cursor_x", "cursor_y", "history_size"), seen[1:5])]
     terms += ["#{==:%s,%s}" % pair for pair in zip(searches, seen[5:])]
@@ -266,10 +287,12 @@ def send_menu_escape(socket, session: str, runner=subprocess.run) -> str:
         done = runner(tmux_pane_keys.fence_keys_argv(socket, pane, fence, "Escape"), capture_output=True,
                       text=True, timeout=tmux_pane_keys.TIMEOUT_S)
     except (OSError, ValueError):
-        return "not-sent"
+        return "not-sent", "the key sender could not be run"
     except subprocess.TimeoutExpired:
-        return "unknown"
-    return "sent" if done.returncode == 0 else "not-sent" if done.returncode in ESCAPE_NOT_SENT else "unknown"
+        return "unknown", ""
+    if done.returncode in ESCAPE_NOT_SENT:
+        return "not-sent", f"the key sender withheld it (exit {done.returncode})"
+    return ("sent" if done.returncode == 0 else "unknown"), ""
 
 
 def continue_parked(workspace, repo, wid: str, key: str, *, runner=subprocess.run, now=None,
@@ -281,7 +304,7 @@ def continue_parked(workspace, repo, wid: str, key: str, *, runner=subprocess.ru
     the switch is `fresh` it gets at most one Escape for the switch (send_menu_escape), and continue
     follows only once the pane shows the limit at its prompt; else it is left ("menu").
     {"result": sent|unknown|already|menu|not-stopped|refused}: "unknown" (keys may have reached the pane)
-    keeps its claim and is never typed again."""
+    keeps its claim and is never typed again; "menu" says `why` when the Escape was tried and not sent."""
     import core_limit_hold as clh
     if not key:
         return {"result": "refused", "why": "the account could not be read"}
@@ -310,13 +333,13 @@ def continue_parked(workspace, repo, wid: str, key: str, *, runner=subprocess.ru
         except (OSError, ValueError):
             return {"result": "refused", "why": "its record could not be written"}
         if how == "menu":
-            sent = send_menu_escape(socket, session, runner)
+            sent, why = send_menu_escape(socket, session, runner)
             if sent == "not-sent":  # no key left this computer: the claim goes back
                 try:
                     clh.write_status(name, before, workspace=Path(workspace))
                 except (OSError, ValueError):
                     pass
-                return {"result": "menu"}
+                return {"result": "menu", "why": why}
             before = {**continued_for(workspace, wid), "state": ESCAPED if sent == "sent" else ESCAPE_UNKNOWN}
             try:  # the Escape is spent whatever the screen shows next: a slow redraw is not a lost key
                 clh.write_status(name, before, workspace=Path(workspace))
@@ -382,7 +405,7 @@ def unsafe(text: str, *, workspace=None, socket=None, session=None, watcher=None
         kind = sup.classify_pane_text(text, "claude", workspace=workspace, socket=socket, session=session)
         if kind == ps.PANE_WORKING or sup.cw.frame_working(plain):
             return BUSY, ""
-        if kind != ps.PANE_IDLE:
+        if kind not in (ps.PANE_IDLE, ps.PANE_BACKGROUND):
             return DIALOG, ""
     own = watcher() if watcher is not None and _monitors(plain) else False
     bg = background_work(plain, own_watcher=own is True)
@@ -699,7 +722,7 @@ def _adopt_pass(workspace, repo, manager, to: str, now: float, runner) -> dict:
     subj = dict(card.subject) if card is not None else {"source": SOURCE, "to": to, "switch": key, "started": now}
     subj.setdefault("to_label", _label(to))
     continued = dict(subj.get("continued") or {})
-    sent = []
+    sent, held = [], {}  # held: why each seat still on the menu got no Escape, for the pass's log
     for wid, w in seen["workers"].items():
         # On the new account only on evidence: a launch on it since the switch.
         if w["status"] == NOT_RUNNING or (w["status"] == ON_NEW and float(w.get("launched_at") or 0) >= since):
@@ -713,7 +736,8 @@ def _adopt_pass(workspace, repo, manager, to: str, now: float, runner) -> dict:
             if result in ("sent", "unknown", "already"):
                 continued[wid] = _settled_state(out.get("state") or result)
             elif result == "menu":
-                w["status"] = MENU
+                w.update(status=MENU, detail=str(out.get("why") or ""))
+                held[wid] = w["detail"] or "its one Escape is spent, or the switch is no longer recent"
                 continue
             elif result == "refused":
                 w.update(status=STOPPED, detail=str(out.get("why") or ""))
@@ -738,7 +762,7 @@ def _adopt_pass(workspace, repo, manager, to: str, now: float, runner) -> dict:
         req = choice_request(message, actions, f"{SOURCE}:{key}", state, runtime="claude",
                              title="Moving sessions to the new account", turn_on_action=False)
         card = manager.create(req)
-        return {"result": "carded", "to": to, "continued": sent, "hitl_id": card.id}
+        return {"result": "carded", "to": to, "continued": sent, "hitl_id": card.id, **({"menu": held} if held else {})}
     pressed = card.status == STATUS_IN_PROGRESS
     done = not needs_owner(state) or now - float(subj.get("started") or now) >= CARD_GIVE_UP_S
     changed = message != card.message or [a.id for a in card.actions] != [a["id"] for a in actions]
@@ -750,7 +774,8 @@ def _adopt_pass(workspace, repo, manager, to: str, now: float, runner) -> dict:
             clh.write_status(ADOPTED_FILE, {"key": key, "at": now}, workspace=Path(workspace))
         except (OSError, ValueError):
             pass
-    return {"result": "closed" if done else "updated", "to": to, "continued": sent, "hitl_id": card.id}
+    return {"result": "closed" if done else "updated", "to": to, "continued": sent, "hitl_id": card.id,
+            **({"menu": held} if held else {})}
 
 
 def run_pass(workspace, repo, *, runner=subprocess.run, popen=subprocess.Popen, now=None, manager=None) -> dict:

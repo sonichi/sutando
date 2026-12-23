@@ -139,8 +139,8 @@ class PublisherContract(unittest.TestCase):
     def test_cli_publishes_stdin_whole(self):
         with tempfile.TemporaryDirectory() as td:
             target = Path(td) / "results" / "proactive-1.txt"
-            proc = subprocess.run([sys.executable, str(REPO / "src" / "result_publish.py"), str(target)],
-                                  input=BODY, text=True, capture_output=True)
+            proc = subprocess.run([sys.executable, str(REPO / "src" / "result_publish.py"), str(target),
+                                  "--machine-notice"], input=BODY, text=True, capture_output=True)
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertEqual(target.read_text(encoding="utf-8"), BODY)
             self.assertEqual([p.name for p in target.parent.iterdir()], ["proactive-1.txt"])
@@ -295,7 +295,7 @@ class PublisherFailurePaths(unittest.TestCase):
                 err = io.StringIO()
                 with mock.patch.object(mod.os, "fsync", side_effect=fsync), \
                         mock.patch.object(mod.sys, "stdin", io.StringIO(BODY)), mock.patch.object(mod.sys, "stderr", err):
-                    self.assertEqual(mod.main(["result_publish.py", str(target)]), 3)
+                    self.assertEqual(mod.main(["result_publish.py", str(target), "--machine-notice"]), 3)
                 self.assertEqual(target.read_text(encoding="utf-8"), BODY)
                 self.assertIn("syncing its directory failed", err.getvalue())
 
@@ -306,7 +306,7 @@ class PublisherFailurePaths(unittest.TestCase):
                 with mock.patch.object(mod.os, "replace", side_effect=OSError("crash at publish")), \
                         mock.patch.object(mod.sys, "stdin", io.StringIO(BODY)):
                     with self.assertRaises(OSError) as caught:
-                        mod.main(["result_publish.py", str(target)])
+                        mod.main(["result_publish.py", str(target), "--machine-notice"])
                 self.assertNotIsInstance(caught.exception, mod.PublishedUnconfirmed)
                 self.assertEqual(list(Path(td).iterdir()), [])
         # Through the CLI, as the standby supervisor calls it: nonzero and not 3, nothing written.
@@ -329,7 +329,7 @@ class PublisherFailurePaths(unittest.TestCase):
             "        raise OSError(5, 'directory sync failed')\n"
             "    return real(fd)\n"
             "os.fsync = fsync\n"
-            "sys.argv = [sys.argv[1], sys.argv[2]]\n"
+            "sys.argv = [sys.argv[1], sys.argv[2], '--machine-notice']\n"
             "runpy.run_path(sys.argv[0], run_name='__main__')\n")
         with tempfile.TemporaryDirectory() as td:
             target = Path(td) / "results" / "proactive-1.txt"
@@ -351,7 +351,7 @@ class PublisherFailurePaths(unittest.TestCase):
             with self.subTest(mod=mod.__file__), tempfile.TemporaryDirectory() as td:
                 target = Path(td) / "proactive-1.txt"
                 with mock.patch.object(mod.sys, "stdin", io.StringIO(BODY)):
-                    self.assertEqual(mod.main(["result_publish.py", str(target)]), 0)
+                    self.assertEqual(mod.main(["result_publish.py", str(target), "--machine-notice"]), 0)
                 self.assertEqual(target.read_text(encoding="utf-8"), BODY)
                 with mock.patch.object(mod.sys, "stderr", io.StringIO()):
                     self.assertEqual(mod.main(["result_publish.py"]), 2)

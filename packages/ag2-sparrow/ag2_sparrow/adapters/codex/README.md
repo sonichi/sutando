@@ -61,6 +61,8 @@ owner writes the seat beside the agent's root (`<root>.bridge/channels/ag2space/
 `GATEWAY_INSTANCE` minted once and kept across reconnects), then `install --token-env-file <seat>/.env`
 runs. The bearer is only ever in the seat's `token`.
 
+`connect --experimental-connect --device --base <url> [--agent <id>]` is the same connect without a code: it prints only an approval link, and once the owner approves it in a browser writes the agent's new token (the old one is retired) straight to its seat, mode 600, as claude-local's `connect --device` does (`adapters/claude-code/README.md`).
+
 **The agent's bridge.** `--work` is a root a bridge you run feeds, as before. `--token-env-file` alone
 makes the root the agent's own (`<agents dir>/<segment of its id>`) and has install wire that agent's
 bridge, exactly as claude-local's install does: one launch environment (the root's `tasks/` and
@@ -221,7 +223,9 @@ live only on a thread no collaborator's turn is ever routed to:
   `state/owner-thread` kept from before. Without one the owner's DM runs on the shared thread, with no tools.
 - `install` prints a `NOTE mcp:` when the recorded options mean no tools. Existing installs are not changed.
 - Defence in depth: the shim forwards a call only under a live per-turn grant (`state/ag2-mcp-grant.json`),
-  written for an owner turn on a tools thread and removed when the turn ends. A resume Codex refuses, or
+  written for an owner turn on a tools thread and removed when the turn ends. Its
+  [bounded reader](../../../../../docs/mcp-turn-grants.md) refuses malformed or nonregular state
+  without forwarding the call, and rereads a restored valid grant on the next call. A resume Codex refuses, or
   does not answer in time, with the entry is retried on the same thread without it, and a start refused
   with it is started again without it.
 

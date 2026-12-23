@@ -642,7 +642,8 @@ class TestAg2SpaceInstallUnchanged(unittest.TestCase):
         v4 = (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 443))
         with mock.patch.object(rgb, "_resolve_bounded", return_value=[v6, v4]), \
                 mock.patch.object(rgb, "_PREFER_V4", True):
-            self.assertEqual(rgb._getaddrinfo_prefer_v4("chat.ag2.space", 443), [v4])
+            # IPv4 first, IPv6 kept behind it: an IPv6-only network still connects (#6978).
+            self.assertEqual(rgb._getaddrinfo_prefer_v4("chat.ag2.space", 443), [v4, v6])
             self.assertEqual(rgb._getaddrinfo_prefer_v4("api.anthropic.com", 443), [v6, v4])
 
 

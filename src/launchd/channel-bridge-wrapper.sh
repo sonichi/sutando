@@ -98,7 +98,7 @@ _age() { local t; t="$(head -n 1 "$1" 2>/dev/null || echo 0)"; echo $(( $(date +
 _stamp() { local t; t="$(head -n 1 "$1" 2>/dev/null || echo 0)"; echo "${t:-0}"; }
 publish_notice() {  # $1=file tag, $2=text
   printf '%s\n' "$2" \
-    | "$PYTHON" "$REPO/src/result_publish.py" "$WORKSPACE/results/proactive-$CHANNEL-bridge-$1-$NOW.txt" \
+    | "$PYTHON" "$REPO/src/result_publish.py" "$WORKSPACE/results/proactive-$CHANNEL-bridge-$1-$NOW.txt" --machine-notice \
     || echo "[$CHANNEL-bridge-wrapper] could not publish the $1 notice" >&2
   bash "$REPO/src/macos-notify.sh" "$2" || true
 }

@@ -257,6 +257,61 @@ class ArchivedOriginalTest(unittest.TestCase):
                     self.assertIn("task: q", (sp.tasks / f"{NEW}.txt").read_text())
 
 
+class InstanceHolderTest(unittest.TestCase):
+    """A named gateway instance stores `task-<instance>~<broker id>`, while the task file's own
+    `task_id:` header shows the broker id, so a marker may name the holder either way."""
+
+    INST = "task-lane-1a2b3c4d~"
+    ROUTE = "source: ag2space\nchannel_id: !room:ag2.space\nuser_id: @asker:ag2.space\n"
+
+    def _space(self, td, holder_body="the answer"):
+        sp = _Space(td)
+        arc = sp.tasks / "archive"; arc.mkdir()
+        for tid in (TID, HOLDER):
+            (arc / f"{self.INST}{tid}.txt").write_text(
+                f"id: {self.INST}{tid}\n{self.ROUTE}task_id: {tid}\ntask: q\n")
+        month = sp.results / "archive" / "2026-08"; month.mkdir()
+        (month / f"{self.INST}{HOLDER}-1785976425.txt").write_text(holder_body)
+        return sp
+
+    def _plan(self, sp, holder, state=None):
+        return plan_dedup_recovery(
+            sp.results, sp.tasks, self.INST + TID, holder, "!room:ag2.space", NEW,
+            holder_delivery_state=state)
+
+    def test_an_unprefixed_or_prefixed_holder_with_accepted_delivery_is_honoured(self):
+        for holder in (HOLDER, self.INST + HOLDER):
+            with self.subTest(holder=holder), tempfile.TemporaryDirectory() as td:
+                sp = self._space(td)
+                asked = []
+                self.assertEqual(
+                    self._plan(sp, holder, lambda h: asked.append(h) or "accepted"),
+                    ("honour", None))
+                self.assertEqual(asked, [self.INST + HOLDER])
+                self.assertFalse((sp.tasks / f"{NEW}.txt").exists())
+
+    def test_a_pending_holder_is_waited_on_under_its_stored_id(self):
+        with tempfile.TemporaryDirectory() as td:
+            self.assertEqual(self._plan(self._space(td), HOLDER, lambda _h: "pending"),
+                             ("wait", self.INST + HOLDER))
+
+    def test_without_delivery_evidence_the_holder_answer_is_still_found(self):
+        with tempfile.TemporaryDirectory() as td:
+            self.assertEqual(self._plan(self._space(td), HOLDER), ("honour", None))
+
+    def test_a_task_stored_under_the_unprefixed_id_is_the_holder_named(self):
+        """One tasks dir may hold the primary's tasks too: an exact name is never re-read."""
+        with tempfile.TemporaryDirectory() as td:
+            sp = self._space(td)
+            (sp.tasks / "archive" / f"{HOLDER}.txt").write_text(
+                f"id: {HOLDER}\nsource: ag2space\nchannel_id: !room:ag2.space\n"
+                "user_id: @other:ag2.space\ntask: q\n")
+            asked = []
+            action, _payload = self._plan(sp, HOLDER, lambda h: asked.append(h) or "accepted")
+            self.assertNotEqual(action, "honour")
+            self.assertNotIn(self.INST + HOLDER, asked)
+
+
 class CommitIdentityTest(unittest.TestCase):
     """Routing must be committed before the re-ask becomes visible."""
 

@@ -59,7 +59,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import cli_wedge  # noqa: E402
@@ -469,6 +469,32 @@ def status_line(hold: dict) -> str:
 
 def _write_hold(workspace: Path, hold: dict, seat: Optional[str] = None) -> None:
     write_status(_hold_file(seat), hold, workspace=Path(workspace))
+
+
+def _hold_guard(workspace: Path, seat: Optional[str] = None):
+    """The write guard every read-then-write of a hold record takes."""
+    return _state_lock(workspace, _hold_file(seat))
+
+
+def _amend_hold(workspace: Path, seat: Optional[str], change: Callable[[dict], dict]) -> Optional[dict]:
+    """`change` applied to the record as it stands now, under the guard: never to an earlier read of it,
+    which would write back a status another writer has changed since."""
+    with _hold_guard(workspace, seat):
+        hold = read_hold(workspace, seat)
+        if hold is None:
+            return None
+        hold = change(hold)
+        _write_hold(workspace, hold, seat)
+        return hold
+
+
+# What tells one pause from another: a decision written since (newer evidence, another account) differs.
+PAUSE_KEYS = ("started_at", "set_at", "evidence_at", "model", "account")
+
+
+def same_pause(a: Optional[dict], b: Optional[dict]) -> bool:
+    """Whether two reads of a hold record are the same pause."""
+    return bool(a and b) and all(a.get(k) == b.get(k) for k in PAUSE_KEYS)
 
 
 def _active_holds(workspace: Path, now: float) -> list:
@@ -955,14 +981,19 @@ class Decision:
     line: str
 
 
-def decide(workspace: Path, now: Optional[float] = None, *, quota=None,
-           projects_dir: Optional[Path] = None, launch_model: Optional[str] = None,
-           launch_account: Optional[str] = None, card_entry: Optional[str] = None,
-           evidence: tuple = (), seat: Optional[str] = None, seat_label: Optional[str] = None,
-           card_surface: bool = False, account_card: bool = False) -> Decision:
+def decide(workspace: Path, now: Optional[float] = None, *, seat: Optional[str] = None, **kw) -> Decision:
     """Launch, or hold and say why. The one writer of the hold record.
     `evidence` adds limits the caller observed itself, such as a live core's limit screen. A worker
     `seat` has its own record, and only that evidence: the provider record and status are the core's."""
+    with _hold_guard(workspace, seat):
+        return _decide(workspace, now, seat=seat, **kw)
+
+
+def _decide(workspace: Path, now: Optional[float] = None, *, quota=None,
+            projects_dir: Optional[Path] = None, launch_model: Optional[str] = None,
+            launch_account: Optional[str] = None, card_entry: Optional[str] = None,
+            evidence: tuple = (), seat: Optional[str] = None, seat_label: Optional[str] = None,
+            card_surface: bool = False, account_card: bool = False) -> Decision:
     now = time.time() if now is None else now
     workspace = Path(workspace)
     hold = read_hold(workspace, seat)
@@ -1079,19 +1110,34 @@ def decide(workspace: Path, now: Optional[float] = None, *, quota=None,
 
 
 def clear(workspace: Path, now: Optional[float] = None, by: Optional[str] = None,
-          mirror: bool = True, seat: Optional[str] = None) -> Optional[dict]:
+          mirror: bool = True, seat: Optional[str] = None, expect: Optional[dict] = None,
+          identity: Optional[tuple] = None) -> Optional[dict]:
     """Lift the hold. Its evidence stays recorded, so only a new refusal re-arms it.
-    `mirror` False leaves core-status alone, for a core that is running and writes its own."""
-    hold = read_hold(workspace, seat)
-    if not hold or hold.get("status") != "held":
-        return hold
-    hold = dict(_admit_arrivals(workspace, hold), status="cleared", released_at=time.time() if now is None else now)
-    if by:
-        hold["cleared_by"] = by
-    _write_hold(workspace, hold, seat)
+    `mirror` False leaves core-status alone, for a core that is running and writes its own.
+    With `expect` (the hold as the caller read it) only that pause is lifted while still held, and with
+    `identity` (model, account) only while it is in force and binds that launch; else None, nothing written."""
+    at = time.time() if now is None else now
+    with _hold_guard(workspace, seat):
+        hold = read_hold(workspace, seat)
+        if expect is not None and not _still_paused(hold, expect, at, identity):
+            return None
+        if not hold or hold.get("status") != "held":
+            return hold
+        hold = dict(_admit_arrivals(workspace, hold), status="cleared", released_at=at)
+        if by:
+            hold["cleared_by"] = by
+        _write_hold(workspace, hold, seat)
     if mirror and not seat:
         _mirror_core_status(workspace, "starting", "resuming after a provider limit", hold["released_at"])
     return hold
+
+
+def _still_paused(hold: Optional[dict], expect: dict, at: float, identity: Optional[tuple]) -> bool:
+    if not (hold and hold.get("status") == "held" and same_pause(hold, expect)):
+        return False
+    if identity is None:
+        return True
+    return isinstance(hold.get("until"), (int, float)) and at < hold["until"] and _binds(hold, *identity)
 
 
 def reinstate(workspace: Path, now: Optional[float] = None, by: Optional[str] = None,
@@ -1099,13 +1145,14 @@ def reinstate(workspace: Path, now: Optional[float] = None, by: Optional[str] = 
     """Put back the hold `clear(by=by)` lifted for a restart that did not happen, in force long
     enough for the owner's next "retry now" to count. Any other record is left as it is."""
     at = time.time() if now is None else now
-    hold = read_hold(workspace, seat)
-    if not hold or hold.get("status") != "cleared" or hold.get("cleared_by") != by:
-        return hold
-    back = {k: v for k, v in hold.items() if k not in ("released_at", "cleared_by")}
-    until = hold.get("until") if isinstance(hold.get("until"), (int, float)) else 0.0
-    back.update(status="held", until=max(float(until), at + BACKOFF_BASE_S), reinstated_at=at)
-    _write_hold(workspace, back, seat)
+    with _hold_guard(workspace, seat):
+        hold = read_hold(workspace, seat)
+        if not hold or hold.get("status") != "cleared" or hold.get("cleared_by") != by:
+            return hold
+        back = {k: v for k, v in hold.items() if k not in ("released_at", "cleared_by")}
+        until = hold.get("until") if isinstance(hold.get("until"), (int, float)) else 0.0
+        back.update(status="held", until=max(float(until), at + BACKOFF_BASE_S), reinstated_at=at)
+        _write_hold(workspace, back, seat)
     if mirror and not seat:
         _mirror_core_status(workspace, "paused", back.get("reason") or status_line(back), at)
     return back
@@ -1164,7 +1211,7 @@ def release_on_account_change(workspace: Path, now: Optional[float] = None, acco
     now_on = account
     if not held or not now_on or held == now_on:
         return None
-    return clear(workspace, now, by="account-change", seat=seat)
+    return clear(workspace, now, by="account-change", seat=seat, expect=hold)
 
 
 # A sign-in file Claude Code keeps in plain text: while it is there, a running session does not pick
@@ -1238,6 +1285,19 @@ def observe_switch(workspace: Path, folder, launched: Optional[str] = None,
     except (OSError, ValueError, TypeError):
         return None
     return {**seen, **base, "key": f"{fk}:{seen['gen']}"}
+
+
+def last_signin_change(workspace: Path, folder) -> Optional[dict]:
+    """The last change of `folder`'s sign-in the monitors observed ({"account", "gen", "since"}), read only;
+    None when none is kept."""
+    if not folder:
+        return None
+    try:
+        data = json.loads(status_read_path(SWITCH_FILE, Path(workspace)).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    seen = data.get(_folder_key(folder)) if isinstance(data, dict) else None
+    return seen if isinstance(seen, dict) else None
 
 
 # The first account the core's folder read after the core's launch, set once per core launch.
@@ -1543,7 +1603,11 @@ def observe_session_use(workspace: Path, status, env=None, now: Optional[float] 
     that account's. Each switch of the folder's sign-in (observe_switch) starts over from them (from
     the first reading after it when none is kept): only a reading whose still-open window resets
     differ proves the session is on the folder's account. Finished requests alone (the request total
-    grew twice) only make it LIKELY. Never raises."""
+    grew twice) only make it LIKELY. A switch back to the account the session is on proves nothing of
+    the move it undoes: a reading of other windows than its own then puts the session on the account
+    the folder was signed in to between (`back_from`). A move proved by matching the record keeps the
+    matching windows (`proved`): a reading of others is the account left's. Such a match never counts
+    while the reading also shows the windows this session reported before the switch. Never raises."""
     try:
         known, seat = session_seat(env)
         record = _launch_record(workspace, seat) if known else {}
@@ -1559,26 +1623,81 @@ def observe_session_use(workspace: Path, status, env=None, now: Optional[float] 
         new, kept = dict(seen), seen.get("requests_ms")
         if (seen.get("gen"), seen.get("to")) != (switch["gen"], switch["account"]):
             # The account being left: still the one an unproved switch was leaving, else its own readings.
-            was = seen.get("left") if seen and seen["on"] != seen.get("to") else seen.get("own")
+            unproved = bool(seen) and seen["on"] != seen.get("to")
+            was = _still_open(seen.get("left") if unproved else seen.get("own"), now)
             new, kept = {"launched_at": record.get("at"), "on": seen.get("on") or launched, "gen": switch["gen"],
-                         "to": switch["account"], "requests_ms": spent, "grown": 0, "left": _still_open(was, now),
+                         "to": switch["account"], "requests_ms": spent, "grown": 0, "left": was,
                          "own": seen.get("own") or {}}, spent
+            if new["on"] == new["to"]:
+                # Back on its own account, no account is left; the move this undoes may still have happened.
+                new.update(left={}, own=was)
+                if unproved and isinstance(seen.get("to"), str) and seen["to"]:
+                    new["back_from"] = seen["to"]
+                if isinstance(seen.get("moved_at"), (int, float)):
+                    new["moved_at"] = seen["moved_at"]
         left = _still_open(new.get("left"), now)
         if new["on"] == new["to"]:
-            if resets and _other_windows(left, resets) is not False:
+            if new.get("back_from") and _other_windows(_still_open(new.get("own"), now), resets):
+                # Not its own windows: it took the sign-in the folder has since left, and is still on it.
+                new.update(on=new.pop("back_from"), moved_at=now, left=resets, own=resets)
+            elif resets and _other_windows(left, resets) is not False \
+                    and not _other_windows(_still_open(new.get("proved"), now), resets):
                 new["own"] = resets
         else:
             if spent is not None and spent != kept:
                 # A smaller total is a new conversation's: counted from there, never as a request.
                 new.update(requests_ms=spent, grown=int(new.get("grown") or 0) + (kept is not None and spent > kept))
             if not left:
-                new["left"] = resets
+                new.update(left=resets, assumed=True)
             elif _other_windows(left, resets):
                 new.update(on=new["to"], moved_at=now, left=left, own=resets)
+            # Windows the session itself showed before the switch are the account left's: they prove nothing.
+            late = now - float(switch.get("since") or 0) <= MOVE_SETTLE_S
+            unsure = _other_windows(left, resets) is False and (late or not new.get("assumed")) \
+                or _other_windows(_recorded_windows(workspace, new["on"], now), resets) is False
+            if new["on"] != new["to"] and int(new.get("grown") or 0) >= 2 and "seven_day" in resets and not unsure \
+                    and _other_windows(_recorded_windows(workspace, new["to"], now), resets) is False:
+                # LIKELY, and showing the week the folder's account is recorded with: it is on it.
+                kept = {k: v for k, v in left.items() if k not in resets}
+                new.update(on=new["to"], moved_at=now, left=kept, own=resets, proved=resets)
         if new != seen:
             write_status(_seat_file(SIGNIN_USE_FILE, seat), new, workspace=Path(workspace))
     except (OSError, ValueError, TypeError):
         pass
+
+
+def _recorded_windows(workspace: Path, account: str, now: float) -> dict:
+    """{window: resets_at} the quota record keeps for `account`'s own entry, only those still open;
+    {} without its 7-day one: two accounts' 5-hour windows can end together, so it alone names neither."""
+    try:
+        data = json.loads(status_read_path("quota-state.json", Path(workspace)).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    held = data.get("accounts") if isinstance(data, dict) else None
+    entry = held.get(account) if isinstance(held, dict) else None
+    if not isinstance(entry, dict):
+        return {}
+    kept = {name: qa.parse_when(entry.get(f"resets_at_{short}")) for name, short in _RECORD_WINDOWS}
+    kept = _still_open(kept, now)
+    return kept if "seven_day" in kept else {}
+
+
+_RECORD_WINDOWS = (("five_hour", "5h"), ("seven_day", "7d"))
+
+
+def moved_at(workspace: Path, seat: Optional[str] = None) -> Optional[float]:
+    """When a reading proved the core (or worker `seat`) moved to the account its folder is signed in
+    to, during this launch; None when it never moved in place, is not there now, or unread."""
+    seen = _seen_use(workspace, seat, _launch_record(workspace, seat))
+    at = seen.get("moved_at")
+    proved = seen.get("on") == seen.get("to") and isinstance(at, (int, float)) and not isinstance(at, bool)
+    return float(at) if proved else None
+
+
+def session_moved_at(workspace: Path, env=None) -> Optional[float]:
+    """moved_at for the session `env` describes (session_seat); None for any other session."""
+    known, seat = session_seat(env)
+    return moved_at(workspace, seat) if known else None
 
 
 def _just_moved(workspace: Path, env, now: float) -> dict:
@@ -1604,8 +1723,11 @@ def reading_of_account_left(workspace: Path, status, env=None, now: Optional[flo
     moved off within MOVE_SETTLE_S: the late answer to a request sent before the move. Never raises."""
     try:
         now = time.time() if now is None else now
-        left = _still_open(_just_moved(workspace, env, now).get("left"), now)
-        return _other_windows(left, resets_from_statusline(status)) is False
+        moved, resets = _just_moved(workspace, env, now), resets_from_statusline(status)
+        if _other_windows(_still_open(moved.get("left"), now), resets) is False:
+            return True
+        # A move proved by matching windows may know none of the account left: other windows are its.
+        return _other_windows(_still_open(moved.get("proved"), now), resets) is True
     except (OSError, ValueError, TypeError):
         return False
 
@@ -1622,6 +1744,18 @@ def limit_account(workspace: Path, seat: Optional[str] = None) -> Optional[str]:
     once the session is on it or LIKELY there, else the one it still makes its requests on. Digests only."""
     on, now_on, how = _signin_use(workspace, seat)
     return now_on if now_on and how in (None, LIKELY) else on
+
+
+def between_accounts(workspace: Path, seat: Optional[str] = None) -> bool:
+    """Whether the core (or worker `seat`) is PENDING or LIKELY: no reading has yet proved which account
+    its requests are on, so neither account's numbers are its own for certain."""
+    return _signin_use(workspace, seat)[2] in (PENDING, LIKELY)
+
+
+def windows_apart(one, other, now: float) -> bool:
+    """Whether two {window: resets_at} readings show a still-open window ending over RESET_SLACK_S
+    apart: they are two accounts' readings. False when they share no open window."""
+    return _other_windows(_still_open(one, now), _still_open(other, now)) is True
 
 
 def session_account_change(workspace: Path, env=None) -> Optional[tuple]:
@@ -1693,7 +1827,7 @@ def release_pane_hold(workspace: Path, now: Optional[float] = None,
         return None
     if not hold or hold.get("status") != "held" or hold.get("source") != PANE_SOURCE:
         return None
-    return clear(workspace, now, by=PANE_SOURCE, mirror=False, seat=seat)
+    return clear(workspace, now, by=PANE_SOURCE, mirror=False, seat=seat, expect=hold)
 
 
 # ---- the owner's way out while the core is down -----------------------------
@@ -1858,13 +1992,13 @@ def _done(entry: dict) -> bool:
 
 def _mark(workspace: Path, task: str, step: str, seat: Optional[str] = None, value=True) -> None:
     """Persist one finished step of a recorded action; the record, not a file, says it is done."""
-    hold = read_hold(workspace, seat)
-    acts = _recorded_actions(hold)
-    for act in acts:
-        if act["task"] == task:
-            act[step] = value
-    if hold is not None:
-        _write_hold(workspace, dict(hold, actions=acts), seat)
+    def marked(hold: dict) -> dict:
+        acts = _recorded_actions(hold)
+        for act in acts:
+            if act["task"] == task:
+                act[step] = value
+        return dict(hold, actions=acts)
+    _amend_hold(workspace, seat, marked)
 
 
 def _finish(workspace: Path, entry: dict, now: float, relaunch: Optional[dict] = None,
@@ -2027,7 +2161,8 @@ def handle_owner_actions(workspace: Path, now: Optional[float] = None, *,
             why = _refusal(path, workspace, hold, sole)
             if why and path.stem not in (hold.get("refused") or []):
                 _audit(workspace, path, seat, None, f"refused: {why}", now)
-                _write_hold(workspace, dict(hold, refused=((hold.get("refused") or []) + [path.stem])[-HELD_TASKS_MAX:]), seat)
+                _amend_hold(workspace, seat, lambda h, t=path.stem: dict(
+                    h, refused=((h.get("refused") or []) + [t])[-HELD_TASKS_MAX:]))
                 if why == "ambiguous" and _find_result_for(workspace, path.stem) is None:
                     _answer_and_archive(workspace, path, "Several of my seats are paused, so I did not act on that. "
                                         "Reply to the pause message of the one you mean.")
@@ -2072,7 +2207,7 @@ def handle_owner_actions(workspace: Path, now: Optional[float] = None, *,
         entry = {"task": path.stem, "kind": kind, "model": model, "ok": ok, "reply": reply, "at": now}
         if relaunch and ok:
             entry["relaunch"] = {"model": model}
-        _write_hold(workspace, dict(hold, actions=_recorded_actions(hold) + [entry]), seat)
+        _amend_hold(workspace, seat, lambda h, e=entry: dict(h, actions=_recorded_actions(h) + [e]))
         _record_acted(workspace, path.stem)
         _audit(workspace, path, seat, action, "done" if ok else "refused: unsupported", now)
         _finish(workspace, entry, now, relaunch, seat)
