@@ -1638,6 +1638,20 @@ class OutboundOwnership(unittest.TestCase):
                 mock.patch.object(m, "_hook_pass_holds", return_value=False):
             self.assertFalse(m._take_locks(5), "a bridge that is not a pass still stands it down")
 
+    def test_the_identity_lock_alone_freed_between_a_refused_take_and_the_holder_read_is_taken(self):
+        base = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, base, True)
+        m = load_bridge(base, once="")
+        takes = iter([False, True])
+        with mock.patch.object(m, "_acquire_singleton", return_value=True), \
+                mock.patch.object(m, "_acquire_identity", lambda: next(takes)), \
+                mock.patch.object(m, "_hook_pass_holds", return_value=False):
+            self.assertTrue(m._take_locks(5), "the identity lock the pass freed is taken, not stood down from")
+        with mock.patch.object(m, "_acquire_singleton", return_value=True), \
+                mock.patch.object(m, "_acquire_identity", return_value=False), \
+                mock.patch.object(m, "_hook_pass_holds", return_value=False):
+            self.assertFalse(m._take_locks(5), "an identity another bridge holds still stands it down")
+
 
 class Liveness(unittest.TestCase):
     def test_the_shared_rule(self):
