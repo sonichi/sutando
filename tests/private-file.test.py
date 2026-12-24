@@ -27,11 +27,14 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from _helpers.hermetic_env import hermetic_env, isolate_os_environ  # noqa: E402
+
+# Before anything below reads the environment: no outer credential selector survives.
+isolate_os_environ()
+
 REPO = Path(__file__).resolve().parent.parent
-sys.path[:0] = [str(REPO / "src"), str(REPO / "shared"), str(REPO / "tests")]
-
-from _helpers.hermetic_env import hermetic_env  # noqa: E402
-
+sys.path.insert(0, str(REPO / "shared"))
+sys.path.insert(0, str(REPO / "src"))
 import private_file  # noqa: E402
 
 ME, OTHER, GROUP = "S-1-5-21-1-2-3-1001", "S-1-5-21-1-2-3-1002", "S-1-5-21-1-2-3-1050"
