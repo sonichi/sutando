@@ -8224,6 +8224,39 @@ def _cleaned_served_fields(task: dict) -> "tuple[dict, list]":
     return out, sorted(found)
 
 
+# A re-sent copy never stores: a late store could put an old value over a newer one.
+_RESENT_VAULT = "[vault: not stored from this re-sent copy; send the command again if the key is not stored]"
+
+
+def _sealed_click_only(task: dict) -> dict:
+    """`task` with its card click's typed `input` kept only when every value has the sealed shape
+    (card_seal.sealed); anything else is removed, so no plaintext a client sent is stored anywhere."""
+    click = task.get("card_click")
+    typed = click.get("input") if isinstance(click, dict) else None
+    if typed is None:
+        return task
+    if isinstance(typed, dict) and typed and all(card_seal.sealed(v) for v in typed.values()):
+        return task
+    _log("card input dropped unread: it did not come sealed")
+    return {**task, "card_click": {k: v for k, v in click.items() if k != "input"}}
+
+
+def _owner_rules_line(value) -> str:
+    """A served task's owner rules as the one line that may be written anywhere: bounded, each
+    rule's text with pasted secrets redacted; '' for none."""
+    return local_task_protocol.owner_rules_value(value, lambda text: filter_chat_secrets(text).text)
+
+
+def _with_cleaned_owner_rules(task: dict) -> dict:
+    """`task` with its `owner_rules` replaced by what `_owner_rules_line` keeps of them, or without
+    the field when nothing is kept, so no durable writer is handed the rules as they were served."""
+    if "owner_rules" not in task:
+        return task
+    line = _owner_rules_line(task["owner_rules"])
+    rest = {k: v for k, v in task.items() if k != "owner_rules"}
+    return {**rest, "owner_rules": json.loads(line)} if line else rest
+
+
 def _cleaned_for_reserve(task: dict) -> "tuple[dict, list]":
     """(the copy of a held serve that may be saved, what its redaction found): its body, media
     markers included, its wake, its owner rules and every other text field redacted, never storing
