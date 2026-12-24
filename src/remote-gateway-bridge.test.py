@@ -118,8 +118,8 @@ class Handler(BaseHTTPRequestHandler):
             n = int(self.headers.get("Content-Length") or 0)
             STATE["results"].append(json.loads(self.rfile.read(n).decode()))
             self.send_response(200); self.end_headers()
-            if STATE["delivery"] is not None:  # pragma: no cover - the server thread is outside the gate's trace
-                self.wfile.write(b'{"ok": true, "delivery_readable": true}')
+            # An older broker says ok and offers no delivery read; one gateway never starts answering with nothing.
+            self.wfile.write(b'{"ok": true}' if STATE["delivery"] is None else b'{"ok": true, "delivery_readable": true}')
         elif self.path.startswith("/v1/tasks/") and self.path.endswith("/ack"):
             if STATE["force_ack_404"]:
                 self.send_response(404); self.end_headers(); return
