@@ -39,7 +39,7 @@ class Space:
         self.fail, self.owner, self.actor = [], OWNER, AGENT
         self.members = [AGENT, OWNER]
         self.safe_refuses = self.lookup = self.no_messages = False
-        self.cut_questions = False
+        self.cut_questions, self.cut_action = False, ""
         self.steps = None  # agent.setup.steps' result, or None while it cannot be read
         space = self
 
@@ -69,6 +69,12 @@ class Space:
                     self._send(space.fail.pop(0), {})
                     return None
                 ok, env = space.tool(params["name"], params["arguments"])
+                if params["arguments"].get("action") == space.cut_action:  # done here, and the answer cut mid-chunk
+                    self.send_response(200)
+                    self.send_header("Transfer-Encoding", "chunked")
+                    self.end_headers()
+                    self.wfile.write(b"100\r\n{\"jsonrpc")
+                    return None
                 return self._send(200, {"jsonrpc": "2.0", "id": 1, "result": {"structuredContent": env, "isError": not ok}})
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.url = f"http://127.0.0.1:{self.server.server_port}"
@@ -353,6 +359,18 @@ class Asking(Base):
     def test_a_dm_sparrow_has_read_is_used_without_asking_again(self):
         self.hold()
         self.assertNotIn("agent.setup.steps", [n for n, _a in self.space.calls])
+
+    def test_a_card_whose_answer_was_cut_is_unknown_and_sent_once(self):
+        self.space.cut_action = "room.question.ask"
+        code, said = self.hold()
+        self.assertNotIn("Traceback", said)
+        self.assertIn("whether your owner got the card is unknown", said)
+        self.assertEqual((code, self.record()["state"]), (cli.REPLY_POSTED, "sending"))
+        self.space.cut_action = ""
+        self.space.answer("approve")
+        with mock.patch.object(owner_ask, "RETRY_AFTER_S", -1):
+            owner_ask.sweep(self.cfg, self.results, self.tasks)
+        self.assertEqual((self.record()["state"], len(self.space.questions)), ("approved", 1))
 
     def test_with_no_token_it_says_so(self):
         with mock.patch.object(cli, "device_env_path", lambda: self.state / "absent"), mock.patch.dict(os.environ):
@@ -862,6 +880,18 @@ class Answers(Base):
         self.assertEqual(owner_ask.sweep({"AGENT_MXID": AGENT}, self.results, self.tasks), 1)
         self.assertEqual(task_hold.read_ask(self.results, TID)["state"], "approved")
 
+    def test_the_listing_stays_json_whatever_prints_on_its_way(self):
+        from ag2_sparrow import remote_gateway_bridge as bridge
+        self.hold()
+        real = owner_ask.apply
+
+        def noisy(*a, **k):
+            bridge._log("a line of the bridge")
+            print("a stray print")
+            return real(*a, **k)
+        with mock.patch.object(owner_ask, "apply", noisy), mock.patch.object(bridge, "_append_log_file"):
+            self.assertEqual(list(self.items()), [TID])
+
     def test_an_answer_cut_on_its_way_is_an_error_with_its_size_in_the_log(self):
         from ag2_sparrow import remote_gateway_bridge as bridge
         whole = json.dumps({"agents": [{"id": AGENT, "owner": OWNER, "owner_dm_room": DM}]}).encode()
@@ -874,7 +904,10 @@ class Answers(Base):
             def do_GET(self):
                 body, length = case["is"]
                 self.send_response(200)
-                if length is not None:
+                if length == "chunked":
+                    self.send_header("Transfer-Encoding", "chunked")
+                    body = b"%x\r\n%s\r\n%x\r\n%s" % (15, body[:15], 100, body[15:])
+                elif length is not None:
                     self.send_header("Content-Length", str(length))
                 self.end_headers()
                 self.wfile.write(body)
@@ -884,13 +917,14 @@ class Answers(Base):
         self.addCleanup(server.shutdown)
         n = len(whole)
         lines = []
-        with mock.patch.object(bridge, "URL", f"http://127.0.0.1:{server.server_port}"), mock.patch.object(bridge, "_log", lines.append):
+        with mock.patch.object(bridge, "URL", f"http://127.0.0.1:{server.server_port}"), \
+                mock.patch.object(bridge, "_append_log_file", lines.append), contextlib.redirect_stdout(io.StringIO()) as printed:
             case["is"] = (whole, n)
             self.assertEqual(bridge._registry_row(AGENT)["owner_dm_room"], DM)
             self.assertEqual(lines, [])
             for body, length, size in ((whole[:20], n, f"20 bytes arrived, {n} announced"), (b"", n, f"0 bytes arrived, {n} announced"),
                                        (whole[:20], 20, "20 bytes arrived, 20 announced"), (whole[:20], None, "20 bytes arrived, no length announced"),
-                                       (b"", 0, None), (b"", None, None)):
+                                       (whole[:20], "chunked", "20 bytes arrived, no length announced"), (b"", 0, None), (b"", None, None)):
                 for within in (None, 5):
                     with self.subTest(body=body, length=length, within=within):
                         case["is"] = (body, length)
@@ -900,7 +934,12 @@ class Answers(Base):
                                 bridge._req("GET", "/v1/agents?x=1", deadline=time.monotonic() + within)["agents"]
                             else:
                                 bridge._registry_row(AGENT)
-                        self.assertEqual(lines, [f"broken answer to /v1/agents: {size}"] if size else [])
+                        self.assertEqual(lines, [f"[remote-gateway-bridge] broken answer to /v1/agents: {size}"] if size else [])
+            self.assertEqual(printed.getvalue(), "", "some callers' stdout is their answer")
+            with mock.patch.object(bridge, "_LAUNCHED_VIA", "supervised"), self.assertRaises(Exception):
+                case["is"] = (whole[:20], n)
+                bridge._registry_row(AGENT)
+            self.assertIn("20 bytes arrived", printed.getvalue(), "under a supervisor stdout is the log")
 
     def test_an_answer_that_cannot_be_checked_waits_then_is_listed_without_a_grant(self):
         self.space.answer("approve")

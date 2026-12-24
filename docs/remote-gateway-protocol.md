@@ -82,6 +82,11 @@ seconds and return as soon as work is available.
 { "tasks": [ { "id": "task-123", "task": "summarize this", "source": "...", ... }, ... ] }
 ```
 
+A poll may carry `max_tasks=<n>`: answer with at most that many tasks. The client sends `max_tasks=1` for ten
+minutes after a task answer that did not arrive whole, so that one long task cannot keep the others back on a
+connection that cuts long answers. A server may ignore it; then a short task served together with a long one is not
+sure to arrive.
+
 Return `{"tasks": []}` on long-poll timeout. The client uses an HTTP timeout of
 `wait + 10s`, so the server must respond within `wait` seconds.
 
@@ -415,6 +420,11 @@ no re-post. A retryable failure re-sends the stored payload, field included. The
 field name and value live in one
 place on the client: `RESULT_THREAD_FIELD` / `RESULT_THREAD_ASK` in
 `packages/ag2-sparrow/ag2_sparrow/delivery_core/provider_ag2space.py`.
+
+**The answer.** `200` with a JSON object, `{"ok": true}` at least, or an empty body. A relay that has ever answered a
+POST with an object is expected to go on doing so: an empty `200` from it means the body was lost on the way, so the
+client sends the result again under the same id, and reports an uploaded file as possibly sent. From a relay that only
+ever answers with an empty body, the empty `200` is the accept.
 
 ### `POST /v1/heartbeat`
 

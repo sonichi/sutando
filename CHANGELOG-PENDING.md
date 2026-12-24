@@ -4,7 +4,7 @@ Unreleased changes to be curated into the next `CHANGELOG.md` entry.
 
 **Instructions for contributors:** add a one-line entry under the appropriate section when your PR introduces a user-visible change. PR number in brackets at the end. Entries are curated (not auto-generated) before each release.
 
-Format: `- Brief description of what changed. ([#7579])`
+Format: `- Brief description of what changed. ([#NNN])`
 
 ---
 

@@ -3902,6 +3902,15 @@ def _log(msg: str) -> None:
     _append_log_file(line)
 
 
+def _log_unprinted(msg: str) -> None:
+    """A line for the log alone, from code that also runs inside commands whose stdout is their answer. Under a
+    supervisor stdout is the log."""
+    if _LAUNCHED_VIA == "supervised":
+        _log(msg)
+    else:
+        _append_log_file(f"[remote-gateway-bridge] {diagnostics.scrub(gateway_credentials.redact_text(msg, URL))}")
+
+
 def _append_log_file(line: str) -> None:
     if _LAUNCHED_VIA == "supervised":
         return  # stdout already persisted by the supervisor's redirect
@@ -3952,26 +3961,30 @@ def _gateway_call():
 _RESP_META = threading.local()
 
 
-def _read_by(resp, deadline: float, limit: "int | None" = None) -> bytes:
+def _read_by(resp, deadline: "float | None", limit: "int | None" = None) -> bytes:
     """The body, read in chunks against a wall-clock deadline: urllib's timeout bounds each
     socket operation, so a body that drips in could otherwise run on past it. With `limit`, it
-    returns once that many bytes are in (a caller's size cap reads cap + 1)."""
+    returns once that many bytes are in (a caller's size cap reads cap + 1). With no deadline, urllib's
+    timeout alone bounds it."""
     chunks, size = [], 0
     while limit is None or size < limit:
-        left = deadline - time.monotonic()
-        if left <= 0:
+        left = None if deadline is None else deadline - time.monotonic()
+        if left is not None and left <= 0:
             raise TimeoutError("response body still arriving at its deadline")
         # Looked up each pass: the response drops its socket once the last byte is read.
         sock = getattr(getattr(getattr(resp, "fp", None), "raw", None), "_sock", None)
-        if sock is not None:
+        if sock is not None and left is not None:
             with contextlib.suppress(OSError):
                 sock.settimeout(left)
         # read1 returns what one socket read gave; read(n) would wait for all n bytes.
-        chunk = (resp.read1 if hasattr(resp, "read1") else resp.read)(4096)
+        try:
+            chunk = (resp.read1 if hasattr(resp, "read1") else resp.read)(4096)
+        except http.client.IncompleteRead as e:  # a chunked body: it names only its last read
+            raise http.client.IncompleteRead(b"".join(chunks) + e.partial, e.expected) from None
         if not chunk:
             # read1 ends with b"" when the deadline's shutdown cuts the socket, and when the peer
             # hangs up early: neither is a whole body, which a short read would otherwise pass for.
-            if time.monotonic() >= deadline:
+            if deadline is not None and time.monotonic() >= deadline:
                 raise TimeoutError("response body still arriving at its deadline")
             if getattr(resp, "length", None):
                 raise http.client.IncompleteRead(b"".join(chunks), resp.length)
@@ -4009,7 +4022,9 @@ def _req(method: str, path: str, payload: dict | None = None, timeout: int = _RE
             req.add_header("Content-Type", "application/json")
         if deadline is None:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return _whole_reply(path, resp, resp.read)
+                # read() forgets the piece of a chunk it had when the connection ended; the log names every byte.
+                return _whole_reply(method, path, resp, (lambda: _read_by(resp, None)) if getattr(resp, "chunked", None) is True
+                                    else resp.read)
         challenge = None
         if (POLL_INTAKE_OWNER and method == "GET" and path.startswith("/v1/tasks?wait=")
                 and not origin and req.type == "https"):
@@ -4035,7 +4050,7 @@ def _req(method: str, path: str, payload: dict | None = None, timeout: int = _RE
                     e.close()  # its body is buffered: the connection is released now, not at GC
                 raise
             with opened as resp:
-                reply = _whole_reply(path, resp, lambda: _read_by(resp, deadline))
+                reply = _whole_reply(method, path, resp, lambda: _read_by(resp, deadline))
                 return challenge.bind(resp, reply) if challenge else reply
         except (OSError, http.client.HTTPException) as e:
             if time.monotonic() >= deadline and not isinstance(e, urllib.error.HTTPError):
@@ -4045,19 +4060,22 @@ def _req(method: str, path: str, payload: dict | None = None, timeout: int = _RE
             cut.cancel()
 
 
-def _whole_reply(path: str, resp, read):
+def _whole_reply(method: str, path: str, resp, read):
     """The parsed body `read` returns. One cut on its way or not JSON raises, after one line with its size: a proxy
     that cuts long answers is told by where they end."""
     try:
-        return _parse_response(resp, read())
+        reply = _parse_response(resp, read())
     except (http.client.IncompleteRead, ValueError) as e:
         got = len(e.partial) if isinstance(e, http.client.IncompleteRead) else _RESP_META.last["bytes"]
         length = (getattr(resp, "headers", None) or {}).get("Content-Length")
-        _log(f"broken answer to {'/'.join(path.partition('?')[0].split('/')[:3])}: {got} bytes arrived, "
-             f"{f'{int(length)} announced' if str(length or '').isdecimal() else 'no length announced'}")
+        _log_unprinted(f"broken answer to {'/'.join(path.partition('?')[0].split('/')[:3])}: {got} bytes arrived, "
+                       f"{f'{int(length)} announced' if str(length or '').isdecimal() else 'no length announced'}")
         if path.startswith("/v1/tasks?wait="):
             _note_cut_poll()
         raise
+    if method == "POST" and reply and isinstance(reply, dict):
+        _note_relay_speaks()
+    return reply
 
 
 def _deadline_handlers(deadline: float, timeout: float, socks: list, plain, tls) -> tuple:
@@ -9373,21 +9391,63 @@ def _relay_failed_sent(broker_id: str) -> bool:
 # time, so a long task cannot keep the others back. An older server ignores the parameter.
 CUT_POLL_HOLD_S = 600.0
 _CUT_POLLS: dict = {"until": 0.0, "count": 0, "since": None, "at": None}
+# `speaks`: this relay has answered a POST with an object, so an empty answer from it lost its body on the way.
+_RELAY: dict = {"key": None, "speaks": False}
+# Both are kept on disk: a bridge that polls once and exits would otherwise start every pass knowing neither.
+RELAY_ANSWERS_FILE = _STATE / f"relay-answers{_INST_SUFFIX}.json"
+
+
+def _recall_answers() -> None:
+    """Read, once per process and relay, what earlier processes noted. Unreadable, another relay's or out of bounds
+    counts as nothing noted."""
+    key = hashlib.sha256(URL.encode()).hexdigest()[:16]
+    if _RELAY["key"] == key:
+        return
+    kept = _read_private_json(RELAY_ANSWERS_FILE) or {}
+    kept = kept if kept.get("relay") == key else {}
+    _RELAY.update(key=key, speaks=kept.get("speaks") is True)
+    until, since, at, count = (kept.get(k) for k in ("until", "since", "at", "count"))
+    now = time.time()
+
+    def number(value) -> bool:
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    if number(until) and 0 < until - now <= CUT_POLL_HOLD_S:
+        _CUT_POLLS["until"] = until
+    if all(map(number, (since, at, count))) and count >= 1 and 0 <= now - at < CUT_POLL_HOLD_S and 0 <= since <= at:
+        _CUT_POLLS.update(since=since, at=at, count=int(count))
+
+
+def _keep_answers() -> None:
+    _durable_write(RELAY_ANSWERS_FILE, json.dumps({"relay": _RELAY["key"], "speaks": _RELAY["speaks"], **_CUT_POLLS}))
+
+
+def _relay_speaks() -> bool:
+    _recall_answers()
+    return _RELAY["speaks"]
+
+
+def _note_relay_speaks() -> None:
+    if not _relay_speaks():
+        _RELAY["speaks"] = True
+        _keep_answers()
 
 
 def _note_cut_poll(cut: bool = True) -> None:
     """`cut` False: closed with no answer at all, which a restarting relay does too, so it is not reported as a cut."""
+    _recall_answers()
     now = time.time()
     _CUT_POLLS["until"] = now + CUT_POLL_HOLD_S
     if cut:
         if not _cut_polls_lately():
             _CUT_POLLS.update(count=0, since=now)
         _CUT_POLLS.update(count=_CUT_POLLS["count"] + 1, at=now)
+    _keep_answers()
 
 
 def _cut_polls_lately() -> "dict | None":
     """The run of cut task answers for the status, None once CUT_POLL_HOLD_S passed without one. Empty answers in
     between end nothing: they are short, so they get through while tasks do not."""
+    _recall_answers()
     at = _CUT_POLLS["at"]
     if at is None or not 0 <= time.time() - at < CUT_POLL_HOLD_S:
         return None
@@ -9395,6 +9455,7 @@ def _cut_polls_lately() -> "dict | None":
 
 
 def _poll_path(wait: int) -> str:
+    _recall_answers()
     one = 0 < _CUT_POLLS["until"] - time.time() <= CUT_POLL_HOLD_S
     return f"/v1/tasks?wait={wait}{_POLL_PROOF}{'&max_tasks=1' if one else ''}"
 
@@ -9757,15 +9818,15 @@ def _upload_attachment(room: str, path_str: str) -> tuple[bool, str]:
         return False, reason
     safe_room = urllib.parse.quote(room, safe="")
     try:
-        _req("POST", f"/v1/rooms/{safe_room}/media",
-             {"filename": name, "content_b64": content_b64}, timeout=_UPLOAD_TIMEOUT_S)
+        answer = _req("POST", f"/v1/rooms/{safe_room}/media",
+                      {"filename": name, "content_b64": content_b64}, timeout=_UPLOAD_TIMEOUT_S)
     except urllib.error.HTTPError as e:
         return False, f"HTTP {e.code}"
     except (urllib.error.URLError, TimeoutError) as e:
         return False, f"network error: {e}"
     except _BROKEN_ANSWER:
         return False, _MAYBE_SENT
-    return True, ""
+    return (True, "") if answer or not _relay_speaks() else (False, _MAYBE_SENT)
 
 
 def _upload_task_attachment(wire_id: str, ordinal: int, path_str: str,
@@ -9782,9 +9843,9 @@ def _upload_task_attachment(wire_id: str, ordinal: int, path_str: str,
         return "note", reason
     safe_tid = urllib.parse.quote(wire_id, safe="")
     try:
-        _req("POST", f"/v1/tasks/{safe_tid}/media",
-             {"ordinal": ordinal, "filename": name, "content_b64": content_b64},
-             timeout=_UPLOAD_TIMEOUT_S)
+        answer = _req("POST", f"/v1/tasks/{safe_tid}/media",
+                      {"ordinal": ordinal, "filename": name, "content_b64": content_b64},
+                      timeout=_UPLOAD_TIMEOUT_S)
     except urllib.error.HTTPError as e:
         if e.code == 409:
             return "note", "content conflicts with the recorded upload"
@@ -9797,7 +9858,7 @@ def _upload_task_attachment(wire_id: str, ordinal: int, path_str: str,
         return "defer", f"network error: {e}"
     except _BROKEN_ANSWER:
         return "note", _MAYBE_SENT
-    return "ok", ""
+    return ("ok", "") if answer or not _relay_speaks() else ("note", _MAYBE_SENT)
 
 
 def _archive_result(path: Path, tid: str, generation) -> bool:
@@ -11145,7 +11206,8 @@ def _delivery_core(lane: str = "result") -> DeliveryCore:
                     else AG2SpaceRoomMessageProvider(lambda *a: _post_proactive_message(*a),
                                                      lambda *a: _record_proactive_receipt(*a))
                     if proactive
-                    else AG2SpaceResultProvider(lambda *a, **k: _req(*a, **k), read_back=not relay))
+                    else AG2SpaceResultProvider(lambda *a, **k: _req(*a, **k), read_back=not relay,
+                                                 speaks=_relay_speaks))
         current = DeliveryCore(
             DesignAClaimBackend(root, retry_schedule=_RELAY_RETRY if relay else RetrySchedule(),
                                 republish_delivered=False,

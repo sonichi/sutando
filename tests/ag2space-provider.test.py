@@ -343,6 +343,23 @@ def main() -> int:
         lost = e
     check("an empty 200 from a gateway that has answered with an object -> Indeterminate, not accepted",
           isinstance(lost, ProviderIndeterminate), repr(lost))
+    class CutBody(io.BytesIO):
+        def read(self, *a):
+            raise http.client.IncompleteRead(b"{")
+    for name, body in (("cut", CutBody()), ("no JSON", io.BytesIO(b'{"error_code": "task_al'))):
+        r, _ = outcome_of(urllib.error.HTTPError("http://x", 409, "conflict", {}, body))
+        check(f"a 409 whose body arrived {name} -> Indeterminate: it may say the item is closed",
+              isinstance(r, ProviderIndeterminate), repr(r))
+    for broken in (http.client.IncompleteRead(b"{"), json.JSONDecodeError("cut", "{", 1)):
+        def send(*a, exc=broken):
+            raise exc
+        room = _pm.AG2SpaceRoomMessageProvider(send, lambda *a: None)
+        try:
+            r = room.deliver("m", json.dumps({"room_id": "!r:x", "body": "x"}).encode(), "m#0")
+        except ProviderIndeterminate as e:
+            r = e
+        check(f"a room message whose answer was cut ({type(broken).__name__}) -> Indeterminate",
+              isinstance(r, ProviderIndeterminate), repr(r))
     r, gw = outcome_of(json.JSONDecodeError("cut", "{", 1))
     check("an answer that is no JSON -> Indeterminate: the reply may be stored, and is sent again",
           isinstance(r, ProviderIndeterminate), repr(r))
