@@ -32,6 +32,7 @@ ACCOUNT = '@agent-0123456789abcdef0123456789abcdef:s'
 CARD = 'card_' + '0123456789abcdef' * 2
 SHA, DIGEST, HEX32 = '3f9a1c7e5b' * 4, '9f8e7d6c5b4a3210' * 4, '0a1b2c3d4e5f6071' * 2
 UUID = '3f9a1c7e-5b3f-4a1c-9e5b-3f9a1c7e5b3f'
+SEALED = 's1.B' + 'A' * 86 + '.' + 'A' * 16 + '.' + 'A' * 40
 BASE = {'task': 'What is next?', 'source': 'ag2space', 'channel_id': '!r:s', 'source_room_id': '!r:s',
         'source_message_id': '$m', 'user_id': '@o:s', 'access_tier': 'owner'}
 # One served field of each family that is text, with a made-up token in it, and words kept beside it.
@@ -100,8 +101,12 @@ class Entry(unittest.TestCase):
                   'room_name': 'Ops room', 'sender_name': 'Sam', 'made_up_note': {'deep': ['plain words', 7]}}
         self.assertEqual(gw._cleaned_served_fields(served), (served, []))
         self.assertEqual(gw._cleaned_for_reserve(served), (served, []))
-        typed = {'card_click': {'card_id': CARD, 'action': 'Approve', 'input': {'code': TOKEN}}}
-        self.assertEqual(gw._cleaned_served_fields(typed), (typed, []), 'a sealed value is not text to clean')
+        typed = {'id': 'task-sealed', **BASE, 'card_click': {'card_id': CARD, 'action': 'Approve',
+                                                          'input': {'code': SEALED}}}
+        self.assertEqual(gw._cleaned_served_fields(typed), (typed, []), 'a sealed value is kept byte for byte')
+        self.assertEqual(gw._cleaned_for_reserve(typed), (typed, []))
+        unsealed = {'card_click': {'card_id': CARD, 'action': 'Approve', 'input': {'code': f'kept words {TOKEN}'}}}
+        self.assertNotIn(TOKEN, json.dumps(gw._cleaned_served_fields(unsealed)[0]), 'kept whole only while sealed')
 
     def test_a_task_with_nothing_to_redact_is_written_as_it_was_before_the_step(self):
         fields = dict(reply_to_event=EVENT, thread_root=EVENT, room_name='Ops room', sender_name='Sam',
@@ -202,6 +207,64 @@ class Entry(unittest.TestCase):
         self.assertIn('task: What is next?', self.written('task-deep', made_up_note=deep))
         saved = gw._cleaned_for_reserve({'id': 'task-deep', **BASE, 'made_up_note': deep})[0]
         self.assertNotIn(TOKEN, json.dumps(saved))
+
+    def test_a_name_that_is_kept_in_one_place_is_text_everywhere_else(self):
+        said = f'kept words {TOKEN}'
+        ids = {'hook_id': 'hk_1', 'fire_id': 'fire_1', 'caused_by': '@o:s'}
+        for n, fields in enumerate((
+                {'picker_command': 'add', 'picker_args': {'input': {'free_text': said}}},
+                {'picker_command': 'add', 'picker_args': {'source': said}},
+                {'picker_command': 'add', 'picker_args': {'x_id': said, 'y_id': TOKEN, 'z_ids': [said]}},
+                {'hook': {**ids, 'input': {'code': said}, 'source': said, 'made_up_id': {'note': said}}},
+                {'hook': {**ids, 'card_click': {'card_id': said, 'input': {'code': SEALED + ' ' + said}}}},
+                {'made_up_id': {'note': said}, 'made_up_ids': [said]})):
+            with self.subTest(fields=sorted(fields)):
+                text = self.written(f'task-place-{n}', **fields)
+                saved, found = gw._cleaned_for_reserve({'id': f'task-place-{n}', **BASE, **fields})
+                self.assertNotIn(TOKEN, text, 'the task file')
+                self.assertNotIn(TOKEN, json.dumps(saved), 'the saved copy')
+                self.assertIn('GitHub Token', found)
+                self.assertIn('kept words ', json.dumps(saved))
+                if 'made_up_id' not in fields:
+                    self.assertIn('kept words ', text, 'written, cleaned')
+
+    def test_a_value_at_a_kept_place_that_is_not_of_its_shape_is_text(self):
+        said = f'kept words {TOKEN}'
+        for fields in ({'reply_to_event': said}, {'thread_root': said}, {'room_members': said},
+                       {'hook': {'hook_id': 'hk_1', 'fire_id': 'fire_1', 'caused_by': said}},
+                       {'platform_card': {'card_url': said, 'card_sha256': said, 'sig': said, 'key_id': said,
+                                          'alg': said}},
+                       {'mentions': [{'id': said, 'username': said}, said]}, {'signal': {'cid': said}}):
+            with self.subTest(fields=sorted(fields)):
+                cleaned, found = gw._cleaned_served_fields({'id': 'task-shape', **BASE, **fields})
+                self.assertNotIn(TOKEN, json.dumps(cleaned))
+                self.assertIn('GitHub Token', found)
+        text = self.written('task-shape-file', reply_to_event=said)
+        self.assertNotIn(TOKEN, text)
+        self.assertIn('reply_to_event: kept words ', text)
+
+    def test_the_depth_bound_holds_under_every_name(self):
+        def nested():
+            top = leaf = {}
+            for _ in range(2000):
+                leaf['in'] = {}
+                leaf = leaf['in']
+            leaf['note'] = f'Use {TOKEN} now'
+            return top
+        ids = {'hook_id': 'hk_1', 'fire_id': 'fire_1', 'caused_by': '@o:s'}
+        for n, (fields, cut, rendered) in enumerate((
+                ({'picker_command': 'add', 'picker_args': {'input': nested()}}, 1, True),
+                ({'hook': {**ids, 'source': nested(), 'made_up_id': nested()}}, 2, True),
+                ({'made_up_id': nested(), 'source_room_id': nested()}, 2, False))):
+            with self.subTest(fields=sorted(fields)):
+                saved = gw._cleaned_for_reserve({'id': f'task-deep-{n}', **BASE, **fields})[0]
+                dumped = json.dumps(saved)
+                self.assertNotIn(TOKEN, dumped)
+                self.assertEqual(dumped.count(gw._TOO_DEEP), cut, 'each one is cut, whatever it is named')
+                if rendered:
+                    self.assertIn('task: What is next?', self.written(f'task-deep-{n}', **fields))
+        click = {'card_click': {'card_id': CARD, 'action': 'Approve', 'input': nested()}}
+        self.assertIn(gw._TOO_DEEP, json.dumps(gw._cleaned_served_fields(click)[0]), 'not sealed: walked, and bounded')
 
     def test_the_fields_with_a_step_of_their_own_are_left_to_it(self):
         for field in gw._SERVED_OWN_CLEANING:

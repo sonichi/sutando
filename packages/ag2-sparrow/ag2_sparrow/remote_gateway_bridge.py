@@ -8145,32 +8145,53 @@ _RESERVE_OWNER_FLAG = "owner_verified"
 # to the saved copy's `cleaned`, never rendered.
 QUESTION_REDACTED = "room_question_redacted"
 
-# The fields of a served task that are not text, at any depth: ids, account ids, enums, flags,
-# times, and signed or sealed values. Left as served; every other string is cleaned.
-_SERVED_NOT_TEXT = frozenset({
-    "id", "task_id", "timestamp", "session_scope", "requested_worker", "priority", "source",
-    "channel_id", "source_room_id", "room_id", "thread_root", "channel_kind", "task_layout",
-    "execution_generation", "lease_id", "ack_first", "interaction_type", "source_kind",
-    "event_id", "source_event_id", "source_message_id", "reply_to_event", "replaces_event_id",
-    "edit_of", "edit_ts", "event_type", "agent_trigger_id", "playbook", "ui_origin",
-    "user_id", "asked_by", "addressed_to", "addressed_via", "reply_to_me", "reply_to_sender",
-    "mentions", "mentions_you", "replied_to", "replied_to_you", "thread_starter", "you_in_thread",
-    "owner_mentioned", "room_members", "room_agent_members", "room_member_count", "agent_chain_run",
-    "access_tier", "requested_access_tier", "collaborator", "sensitive_data_filter",
-    "hitl_action", "hitl_click", "picker_command", "platform_card", "signal",
-    "card_id", "input", "input_ref", "hook_id", "fire_id", "caused_by", "database", "row_id",
-    "run_id", "agent_id", "created_at", RESERVE_CLEANED, RESERVE_INTAKE_OWNER, RESERVE_OWNER_VERIFIED,
-})
+# The shapes a value that is not text may have. A value at a listed place that is not of its
+# shape is text, and is cleaned like any other.
+_SHAPE_ID = re.compile(r"[A-Za-z0-9_.:@!$#+=/~%-]{1,256}")
+_SHAPE_EVENT = re.compile(r"\$\S{1,254}")
+_SHAPE_ROOM = re.compile(r"!\S{1,254}")
+_SHAPE_ACCOUNT = re.compile(r"@[^\s,]{1,254}")
+_SHAPE_ROSTER = re.compile(r"@[^\s,]{1,254}(?:, @[^\s,]{1,254})*(?: \(\+\d{1,9} more\))?")
+_SHAPE_WORD = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
+_SHAPE_URL = re.compile(r"https?://\S{1,2000}")
+_SHAPE_SIGNED = re.compile(r"[A-Za-z0-9+/=_.:-]{1,2048}")
+# Where in a served task a string is not text, by its exact place (the names from the top; a list
+# does not add one) and the shape it must have there. Every other string is cleaned.
+_SERVED_AS_IS = {
+    **{(k,): _SHAPE_ID for k in ("id", "task_id", "channel_id", "lease_id", "agent_trigger_id",
+                                 "requested_worker", "ui_origin", "timestamp")},
+    **{(k,): _SHAPE_EVENT for k in ("event_id", "source_event_id", "source_message_id", "reply_to_event",
+                                    "replaces_event_id", "edit_of", "thread_root")},
+    **{(k,): _SHAPE_ACCOUNT for k in ("user_id", "asked_by", "addressed_to", "reply_to_sender", "replied_to",
+                                      "thread_starter", "mentions", RESERVE_INTAKE_OWNER)},
+    **{(k,): _SHAPE_ROSTER for k in ("room_members", "room_agent_members")},
+    **{(k,): _SHAPE_WORD for k in (
+        "source", "session_scope", "priority", "channel_kind", "task_layout", "interaction_type",
+        "source_kind", "event_type", "playbook", "addressed_via", "access_tier", "requested_access_tier",
+        "picker_command", "owner_mentioned", "mentions_you", "replied_to_you", "you_in_thread",
+        "reply_to_me", "agent_chain_run")},
+    ("source_room_id",): _SHAPE_ROOM,
+    ("mentions", "id"): _SHAPE_ACCOUNT,
+    ("recent_tasks", "task_id"): _SHAPE_ID,
+    **{("hook", k): _SHAPE_ID for k in ("hook_id", "fire_id", "caused_by")},
+    **{("summon", k): _SHAPE_ID for k in ("task_id", "caused_by", "room_id", "database", "row_id")},
+    ("onboarding", "run_id"): _SHAPE_ID,
+    ("agent_setup", "agent_id"): _SHAPE_ID,
+    ("card_click", "card_id"): _SHAPE_ID,
+    ("platform_card", "card_url"): _SHAPE_URL,
+    ("platform_card", "card_sha256"): _SHAPE_ID,
+    ("platform_card", "sig"): _SHAPE_SIGNED,
+    ("platform_card", "key_id"): _SHAPE_ID,
+    ("platform_card", "alg"): _SHAPE_WORD,
+    ("signal", "cid"): _SHAPE_ID,
+    ("signal", "source_root"): _SHAPE_EVENT,
+    ("signal", "source_room"): _SHAPE_ROOM,
+}
+# The one object kept whole: a card click's typed values, and only while every one is sealed.
+_SERVED_SEALED_INPUT = ("card_click", "input")
 # Text with a cleaning step of its own: the body (the only place a vault command is stored from),
 # the wake rendered into it, the question and the owner's rules.
 _SERVED_OWN_CLEANING = frozenset({"task", "wake", "room_question", "owner_rules"})
-
-
-def _served_as_is(key) -> bool:
-    """Whether a served field is left as served: one that is not text, or any other named as an id."""
-    return key in _SERVED_NOT_TEXT or (isinstance(key, str) and key.endswith(("_id", "_ids")))
-
-
 # A whole value of one of these shapes names a thing (a commit, a digest, an id): not a pasted secret.
 _WHOLE_ID_RE = re.compile(r"[0-9a-fA-F]{32}|[0-9a-fA-F]{40}|[0-9a-fA-F]{64}"
                           r"|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
@@ -8179,17 +8200,21 @@ _SERVED_DEPTH_MAX = 100
 _TOO_DEEP = "[not kept: nested too deep]"
 
 
-def _cleaned_string(text: str, found: set) -> str:
-    """`text` redacted (_redact_quoted), unless the whole of it is one id, commit or digest shape."""
-    return text if _WHOLE_ID_RE.fullmatch(text) else _redact_quoted(text, found)
+def _cleaned_string(text: str, found: set, path: tuple = ()) -> str:
+    """`text` redacted (_redact_quoted), unless it has the shape listed for its place or the whole
+    of it is one id, commit or digest shape."""
+    shape = _SERVED_AS_IS.get(path)
+    if (shape is not None and shape.fullmatch(text)) or _WHOLE_ID_RE.fullmatch(text):
+        return text
+    return _redact_quoted(text, found)
 
 
-def _cleaned_entries(entries: dict, found: set, depth: int, own=frozenset()) -> dict:
-    """`entries` with each name and value cleaned, but for what `own` and _served_as_is keep. Two
-    names that clean to the same text are both kept, the later one numbered."""
+def _cleaned_entries(entries: dict, found: set, path: tuple, depth: int, own=frozenset()) -> dict:
+    """`entries` with each name and value cleaned, but for the fields in `own`. Two names that
+    clean to the same text are both kept, the later one numbered."""
     out: dict = {}
     for key, value in entries.items():
-        if key in own or _served_as_is(key):
+        if key in own:
             out[key] = value
             continue
         name = base = _cleaned_string(key, found) if isinstance(key, str) else key
@@ -8197,27 +8222,30 @@ def _cleaned_entries(entries: dict, found: set, depth: int, own=frozenset()) -> 
         while name in out:
             n += 1
             name = f"{base} ({n})"
-        out[name] = _cleaned_text(value, found, depth + 1)
+        out[name] = _cleaned_text(value, found, (*path, key), depth + 1)
     return out
 
 
-def _cleaned_text(value, found: set, depth: int = 0):
-    """`value` with every string in it cleaned, names included, to _SERVED_DEPTH_MAX levels."""
+def _cleaned_text(value, found: set, path: tuple = (), depth: int = 0):
+    """`value` with every string in it cleaned, names included, to _SERVED_DEPTH_MAX levels. `path`
+    is where it sits in the served task; only a string of the shape listed for that place is kept."""
     if isinstance(value, (dict, list)) and depth >= _SERVED_DEPTH_MAX:
         return _TOO_DEEP
     if isinstance(value, dict):
-        return _cleaned_entries(value, found, depth)
+        if path == _SERVED_SEALED_INPUT and value and all(card_seal.sealed(v) for v in value.values()):
+            return value
+        return _cleaned_entries(value, found, path, depth)
     if isinstance(value, list):
-        return [_cleaned_text(v, found, depth + 1) for v in value]
-    return _cleaned_string(value, found) if isinstance(value, str) else value
+        return [_cleaned_text(v, found, path, depth + 1) for v in value]
+    return _cleaned_string(value, found, path) if isinstance(value, str) else value
 
 
 def _cleaned_served_fields(task: dict) -> "tuple[dict, list]":
-    """(`task` with the text of every field cleaned, the secret types found). A field is text unless
-    _served_as_is says otherwise or it has a cleaning step of its own, so one not known here is
-    covered. A task with nothing to redact comes back equal to what was served."""
+    """(`task` with the text of every field cleaned, the secret types found). A string is text
+    unless it sits at a place listed in _SERVED_AS_IS with the shape listed for it, or its field has
+    a cleaning step of its own. A task with nothing to redact comes back equal to what was served."""
     found: set = set()
-    out = _cleaned_entries(task, found, 0, own=_SERVED_OWN_CLEANING)
+    out = _cleaned_entries(task, found, (), 0, own=_SERVED_OWN_CLEANING)
     # A click is judged as served: cleaning that shortens its action must not make it usable.
     if _click_usable(out.get("card_click")) and not _click_usable(task.get("card_click")):
         out["card_click"] = "invalid"
