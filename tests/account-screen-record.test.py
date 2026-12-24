@@ -89,6 +89,49 @@ class Mask(unittest.TestCase):
         self.assertEqual(rec.block(""), [])
 
 
+class DefaultIsMasked(unittest.TestCase):
+    """Everything is masked unless it is an exact known phrase of the screen, on every line."""
+    NAMES = ("priya.raman@initech-global.example", "priya.raman@initech-global.example (Initech Global Holdings)",
+             "Priya Raman", "Priya Raman (Initech Global Holdings)", "Initech (EU) Holdings")
+    SECRET_WORDS = ("priya", "raman", "initech", "global", "holdings")
+    LINES = (
+        "Started as {n}", "Logged in as {n}", "Copy to {n} and continue", "Continue, and don't ask again for {n}",
+        "Continue, and don't ask again for {n} → {m}", "Copy this session to {n}?", "Continue this session as {n}",
+        "Continuing this conversation under {n}", "You won't be asked again for {n}",
+        "You won't be asked again about sessions started as {n} while you're logged in as {m}.",
+        "Please ask {n} about it", "{n}", "x{n}y and {m}",
+    )
+
+    def test_every_line_with_a_name_in_every_place_it_can_stand_keeps_no_name_and_its_width(self):
+        count = 0
+        for template in self.LINES:
+            for n in self.NAMES:
+                for m in self.NAMES:
+                    line = "  " + template.format(n=n, m=m)
+                    masked = rec.mask_line(line, rec._Names())
+                    with self.subTest(line=line):
+                        self.assertEqual(len(masked), len(line))
+                        for word in self.SECRET_WORDS:
+                            self.assertNotIn(word, masked.lower())
+                    count += 1
+        self.assertGreaterEqual(count, 300)
+
+    def test_the_fixed_text_around_a_name_stays_readable_and_a_line_nobody_foresaw_keeps_only_its_shape(self):
+        names = rec._Names()
+        self.assertEqual(rec.mask_line("  Continue, and don't ask again for Priya Raman", names),
+                         "  Continue, and don't ask again for xxxxx xxxxx")
+        self.assertEqual(rec.mask_line("  Continuing this conversation under Priya Raman", names),
+                         "  Continuing this conversation under xxxxx xxxxx")
+        self.assertEqual(rec.mask_line("  Started as another account", names), "  Started as another account")
+        self.assertEqual(rec.mask_line("  Enter to confirm · Esc to exit", names), "  Enter to confirm · Esc to exit")
+        self.assertEqual(rec.mask_line("  Your Initech trial ends 12 Dec", names), "  xxxx xxxxxxx xxxxx xxxx xx xxx")
+
+    def test_a_name_that_only_looks_like_part_of_a_phrase_is_masked(self):
+        names = rec._Names()
+        self.assertEqual(rec.mask_line("  Continued Priya", names), "  xxxxxxxxx xxxxx")
+        self.assertEqual(rec.mask_line("  Go Backwards", names), "  xx xxxxxxxxx")
+
+
 class Record(unittest.TestCase):
     def setUp(self):
         td = tempfile.TemporaryDirectory()

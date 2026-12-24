@@ -23,13 +23,17 @@ KEEP = 6
 FOLDER = "account-screens"
 _ADDRESS = re.compile(r"[^\s()@?,…]+@[^\s()?,…]*")
 _PERSONAL = "'s Organization"
-_KNOWN = re.compile(
-    r"^(?:This session belongs to another account|Started as\b|Logged in as\b|Copy this session to\b|Continue this session as\b|"
-    r"(?:[❯›]\s*)?(?:Exit Claude Code|Change login|Copy to .* and continue|Continue, and don't ask again for .*|Continue|Go Back)$|"
-    r"Enter to confirm\b|Continuing this conversation\b|account\.$|You won't be asked again\b)")
-_PLAIN_START = ("another account",)
-# What may follow the last account on a line of the screen; any other tail is text that is not the screen's.
-_TAIL = re.compile(r"\s*(?:and continue)?[?.]?\s*")
+# The screen's own fixed text, and nothing else: everything not in this list is masked, on every line.
+KNOWN_PHRASES = (
+    "This session belongs to another account", "Started as", "Logged in as", "another account",
+    "Copy this session to", "Continue this session as", "Exit Claude Code", "Change login", "Copy to", "and continue",
+    "Continue, and don't ask again for", "Continue", "Go Back",
+    "Enter to confirm", "Esc to exit", "Esc to cancel",
+    "Continuing this conversation in a new account shares its history, including the files that Claude read, with that",
+    "Continuing this conversation under", "account", "You won't be asked again about sessions started as",
+    "You won't be asked again for", "while you're logged in as",
+)
+_PHRASES = re.compile(r"(?<![^\W_])(?:" + "|".join(re.escape(p) for p in sorted(KNOWN_PHRASES, key=len, reverse=True)) + r")(?![^\W_])")
 
 
 def _letters(text: str, letter: str) -> str:
@@ -68,32 +72,30 @@ def _group_end(text: str, start: int) -> Optional[int]:
     return None
 
 
+def _readable(raw: str) -> str:
+    """`raw` with every letter and digit masked except inside an exact known phrase."""
+    out, pos = [], 0
+    for m in _PHRASES.finditer(raw):
+        out += [_letters(raw[pos:m.start()], "x"), m.group(0)]
+        pos = m.end()
+    out.append(_letters(raw[pos:], "x"))
+    return "".join(out)
+
+
 def mask_line(line: str, names: _Names) -> str:
-    """One known line with its addresses and organisations masked; any other line keeps only its shape."""
-    clean = sag._clean(line)
-    start = clean.lstrip("❯› ").strip()
-    if not _KNOWN.match(start):
-        return _letters(line, "x")
+    """One line with every address and organisation masked by name and everything else masked unless it is
+    an exact known phrase of the screen, so a line nobody foresaw keeps only its shape."""
     out, pos = [], 0
     for m in _ADDRESS.finditer(line):
-        out.append(line[pos:m.start()])
-        out.append(names.address(m.group(0)))
+        out += [_readable(line[pos:m.start()]), names.address(m.group(0))]
         pos = m.end()
         if line.startswith(" (", pos):
             end = _group_end(line, pos + 1)
-            if end is None:  # cut or wrapped: the rest of the line is the name
-                out.append(" (" + names.org(line[pos + 2:]))
-                pos = len(line)
-            else:
-                out.append(" (" + names.org(line[pos + 2:end - 1]) + ")")
-                pos = end
-    tail = line[pos:]
-    out.append(tail if not _ADDRESS.search(line) or _TAIL.fullmatch(tail) else _letters(tail, "x"))
-    text = "".join(out)
-    m = re.match(r"^(\s*(?:[│┃║|]\s*)?Started as\s+)(.*)$", text)
-    if m and not _ADDRESS.search(line) and m.group(2).strip().lower() not in _PLAIN_START:
-        text = m.group(1) + _letters(m.group(2), "x")
-    return text
+            inner = line[pos + 2:] if end is None else line[pos + 2:end - 1]  # cut or wrapped: the rest is the name
+            out += [" (", names.org(inner)] + ([")"] if end is not None else [])
+            pos = len(line) if end is None else end
+    out.append(_readable(line[pos:]))
+    return "".join(out)
 
 
 def block(text: str) -> List[str]:
