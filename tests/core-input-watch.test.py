@@ -281,7 +281,7 @@ class TestClassify(unittest.TestCase):
         st, _d, prompt, kind = compose_state(_FABLE_REFUSED_MONITOR, "idle", True, styled_pane=_own(_FABLE_REFUSED_MONITOR))
         self.assertEqual((st, kind), ("blocked-known", "fable-limit-refused"))
         self.assertIn("reached your Fable limit", prompt)
-        self.assertEqual(auto_answer("fable-limit-refused"), ("/model opus", "Enter"))
+        self.assertEqual(auto_answer("fable-limit-refused"), ("/model claude-opus-5-6", "Enter"))
 
     def test_the_2026_10_19_worker_pane_is_switched(self):
         st, _d, prompt, kind = compose_state(_FABLE_REFUSED_20261019, "idle", True, styled_pane=_own(_FABLE_REFUSED_20261019))
@@ -1529,7 +1529,7 @@ class TestMainAutoAnswerWiring(unittest.TestCase):
 
     def test_a_refused_turn_types_only_the_switch_on_its_tick(self):
         sent, payload = self._tick([], pane=_own(_FABLE_REFUSED_MONITOR))
-        self.assertEqual(sent, [("/tmp/x.sock", "sutando-core", ("/model opus", "Enter"))])
+        self.assertEqual(sent, [("/tmp/x.sock", "sutando-core", ("/model claude-opus-5-6", "Enter"))])
         self.assertEqual(payload["auto_answered"]["kind"], "fable-limit-refused")
         self.assertEqual(payload["auto_answered"]["episode"], payload["auto_answered"]["at"])
 
@@ -1591,21 +1591,28 @@ class TestMainAutoAnswerWiring(unittest.TestCase):
         # plain idle pane (no refusal line) fires it instead of re-typing.
         sent = self._ticks([_own(_FABLE_REFUSED_MONITOR), _IDLE])
         self.assertEqual(sent, [
-            ("/tmp/x.sock", "sutando-core", ("/model opus", "Enter")),
+            ("/tmp/x.sock", "sutando-core", ("/model claude-opus-5-6", "Enter")),
             ("/tmp/x.sock", "sutando-core", ("continue", "Enter")),
         ])
+
+    def test_the_dialog_the_typed_switch_opens_is_confirmed_once_and_the_turn_goes_on(self):
+        dialog = ("  Switch model?\n  This conversation is cached for the current model.\n\n  ❯ 1. Yes, switch to claude-opus-5-6\n"
+                  "    2. No, go back\n\n  enter to confirm · esc to cancel\n")
+        sent = self._ticks([_own(_FABLE_REFUSED_MONITOR), dialog, dialog, _IDLE])
+        self.assertEqual([k for _s, _x, k in sent], [("/model claude-opus-5-6", "Enter"), "Enter", ("continue", "Enter")])
+        self.assertEqual(self._ticks([dialog, dialog]), [], "one a person opened is theirs")
 
     def test_a_draft_at_idle_ready_holds_the_follow_up_in_the_loop(self):
         draft = _IDLE.replace("❯ ", "❯ half-typed reply")
         sent = self._ticks([_own(_FABLE_REFUSED_MONITOR), draft, draft])
-        self.assertEqual(sent, [("/tmp/x.sock", "sutando-core", ("/model opus", "Enter"))])
+        self.assertEqual(sent, [("/tmp/x.sock", "sutando-core", ("/model claude-opus-5-6", "Enter"))])
 
     def test_a_second_refusal_within_the_cooldown_is_not_retyped(self):
         # tick2 (idle) resets answered_prompt; tick3's recurring refusal must
         # not be retyped inside TYPED_ANSWER_COOLDOWN_S.
         sent = self._ticks([_own(_FABLE_REFUSED_MONITOR), _IDLE, _own(_FABLE_REFUSED_MONITOR)])
         self.assertEqual(sent, [
-            ("/tmp/x.sock", "sutando-core", ("/model opus", "Enter")),
+            ("/tmp/x.sock", "sutando-core", ("/model claude-opus-5-6", "Enter")),
             ("/tmp/x.sock", "sutando-core", ("continue", "Enter")),
         ])
 
@@ -1652,16 +1659,16 @@ class TestResumeAfterSignIn(unittest.TestCase):
         both = "❯ /login\n  ⎿  Login successful\n" + _IDLE
         sent = self._ticks([_own(_FABLE_REFUSED_MONITOR), both, both])
         self.assertEqual([k for _s, _x, k in sent],
-                         [("/model opus", "Enter"), ("continue", "Enter"), ("/startup", "Enter")])
+                         [("/model claude-opus-5-6", "Enter"), ("continue", "Enter"), ("/startup", "Enter")])
         sent = self._ticks([_own(_FABLE_REFUSED_MONITOR), both])
-        self.assertEqual([k for _s, _x, k in sent], [("/model opus", "Enter"), ("continue", "Enter")])
+        self.assertEqual([k for _s, _x, k in sent], [("/model claude-opus-5-6", "Enter"), ("continue", "Enter")])
 
     def test_a_failed_follow_up_send_still_spends_the_capture(self):
         # The follow-up's Enter failed: "continue" may sit staged in the composer, so the
         # boot prompt must wait for a fresh capture instead of submitting "continue/startup".
         both = "❯ /login\n  ⎿  Login successful\n" + _IDLE
         sent = self._ticks([_own(_FABLE_REFUSED_MONITOR), both], fail_keys=(("continue", "Enter"),))
-        self.assertEqual([k for _s, _x, k in sent], [("/model opus", "Enter"), ("continue", "Enter")])
+        self.assertEqual([k for _s, _x, k in sent], [("/model claude-opus-5-6", "Enter"), ("continue", "Enter")])
 
     def test_resume_step_skips_codex_and_honours_the_cooldown(self):
         rs = _mod.resume_step

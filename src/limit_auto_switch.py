@@ -11,8 +11,8 @@ The session's monitor (core-input-watch.py) calls `step` each tick its pane stan
   the monitor or a fallback model that is limited too never switches again: the normal card follows.
 - The model is the first the runtime offers (runtime_models.offer) that is neither the one in use (a
   worker's own, core_limit_hold.worker_model_in_use) nor the one that hit its limit; it is chosen on the
-  limit screen and kept across that screen's Escape. While no list was read off the runtime's own menu, the
-  owner's choices of the model card stand in for it (`switch-model.sh --choices`).
+  limit screen and kept across that screen's Escape. The owner's choice on the model card (`switch-model.sh
+  --choices`) names the version of a family; a family the runtime's own menu, once read, does not list is left out.
 - A model Claude Code says this account cannot use is left out for the window and the next one is tried; a
   switch refused before anything was typed is tried again up to TRIES times and never spends the window. The
   limit card says either (`memo["note"]`). Before every try the setting is asked again and the session's model
@@ -125,6 +125,11 @@ def card_choices(run=subprocess.run) -> list:
     return rows
 
 
+def after_fable(run=subprocess.run) -> str:
+    """What Claude Code's own Fable refusal is answered with: the model card's first choice that is not Fable."""
+    return next((r["arg"] for r in card_choices(run) if not _is(r["arg"], "fable")), "opus")
+
+
 def _is(arg: str, model: Optional[str]) -> bool:
     """Whether a card choice may be `model`: the same id, or one of the two names only their family."""
     arg, model = arg.lower().replace("[1m]", ""), (model or "").lower().replace("[1m]", "")
@@ -136,12 +141,15 @@ def _is(arg: str, model: Optional[str]) -> bool:
 
 def pick(workspace: Path, runtime: Optional[str], current: Optional[str], limited: Optional[str],
          avoid=(), run=subprocess.run) -> Optional[dict]:
-    """The first model that is not in use, not the limited one and not in `avoid`: from the runtime's own list,
-    or from the model card's choices while there is none."""
+    """The first model that is not in use, not the limited one and not in `avoid`: the model card's choices, those
+    whose family the runtime's own menu listed once that was read, then the menu's other rows."""
     import runtime_models
-    rows = runtime_models.offer(Path(workspace), runtime, current, limited)
-    if not rows and not runtime_models.entries(Path(workspace), runtime):
-        rows = [r for r in card_choices(run) if not _is(r["arg"], current) and not _is(r["arg"], limited)]
+    rows = [r for r in card_choices(run) if not _is(r["arg"], current) and not _is(r["arg"], limited)]
+    listed = runtime_models.entries(Path(workspace), runtime)
+    if listed:
+        families = {m.group(1).lower() for e in listed if (m := _FAMILY.search(e.get("arg") or ""))}
+        rows = [r for r in rows if _FAMILY.search(r["arg"]).group(1).lower() in families]
+    rows += runtime_models.offer(Path(workspace), runtime, current, limited)
     # Never one that can cost extra: no 1M context, and the rows a menu marks as billed apart are never in its list.
     return next((r for r in rows if r["arg"] not in avoid and not r["arg"].endswith("[1m]")), None)
 
@@ -331,8 +339,8 @@ def status(workspace: Path, run=subprocess.run, now: Optional[float] = None) -> 
     on = setting_on(run)
     listed = len(runtime_models.entries(workspace, "claude"))
     said = [f"automatic switch: {'on' if on else 'OFF'}",
-            f"models to pick from: {listed or len(card_choices(run))} "
-            f"({'Claude Code menu' if listed else 'model card choices'})"]
+            f"models to pick from: {len(card_choices(run))} on the model card, {listed} read from Claude Code's menu",
+            f"after Fable's own refusal: {after_fable(run)}"]
     code = max((p.stat().st_mtime for p in core_monitor_reload.monitor_files()), default=0.0)
     for out in sorted(Path(workspace).glob("state/core-supervisor*.json")):
         session = out.name[len("core-supervisor."):-len(".json")] or "sutando-core"
@@ -348,7 +356,7 @@ def status(workspace: Path, run=subprocess.run, now: Optional[float] = None) -> 
                 if had and had.get("result") != UNAVAILABLE else f"switch to {choice['arg']}")
         said.append(f"{session} (on {current or 'unknown'}): {does}"
                     + ("" if started >= code else "; ITS MONITOR IS OLDER THAN THE CODE, restart it"))
-    if len(said) == 2:
+    if len(said) == 3:
         said.append("NO MONITOR RUNS")
     return "\n".join(said)
 

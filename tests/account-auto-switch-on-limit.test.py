@@ -618,6 +618,7 @@ class Monitor(Base):
         self.offer = []
         for target, name, value in ((limit_auto_switch, "setting_on", lambda run=None: False),
                                     (runtime_models, "offer", lambda *a: list(self.offer)),
+                                    (limit_auto_switch, "card_choices", lambda *a: []),
                                     (runtime_models, "entries", lambda *a: [{"key": "fable", "model": "Fable 1"}])):
             p = mock.patch.object(target, name, value)
             p.start()

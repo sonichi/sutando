@@ -221,7 +221,7 @@ class NoList(unittest.TestCase):
             {"key": "haiku", "label": "Haiku 4.5", "model": "Haiku 4.5", "arg": "claude-haiku-4-5", "current": False}]}))
         run = Runner(choices=CHOICES)
         self.assertEqual(self.step({}, run), las.SWITCHED)
-        self.assertEqual(run.switches[0][2], "claude-haiku-4-5")
+        self.assertEqual(run.switches[0][2], "haiku", "only a family the menu listed, by the card's own choice")
         self.assertEqual(self.step({}, Runner(choices=CHOICES), current="claude-haiku-4-5", prompt="Usage limit reached",
                                    now=1e6), las.NONE, "a list that was read is the whole offer")
 
@@ -276,6 +276,19 @@ class NoList(unittest.TestCase):
         self.assertEqual(self.step(memo, run), las.NONE)
         self.assertEqual((run.switches, memo["note"]), ([], las.NOTHING_LEFT))
         self.assertIsNone(las.spent(self.ws, "sutando-core", 1000.0))
+
+    def test_every_way_off_a_limited_fable_lands_on_the_version_the_card_names(self):
+        want = las.card_choices()[0]
+        self.assertEqual((want["arg"], want["label"]), ("claude-opus-5-6", "Opus 5.6"))
+        self.assertEqual(las.pick(self.ws, "claude", "claude-fable-5-2", None), want)
+        self.assertEqual(las.pick(self.ws, "claude", None, "Fable"), want)
+        self.assertEqual(M.auto_answer("fable-limit-refused"), ("/model " + want["arg"], "Enter"))
+        self.assertEqual([r["arg"] for r in las.card_choices()], ["claude-opus-5-6", "sonnet", "haiku"], "then plain Sonnet, then Haiku")
+        self.assertEqual(las.pick(self.ws, "claude", "claude-opus-5-6", None)["arg"], "sonnet")
+        self.assertEqual(las.after_fable(mock.Mock(side_effect=OSError())), "opus", "no list at all: the family's own name")
+        self.record(json.dumps({"v": 1, "runtime": "claude", "at": 1, "entries": [
+            {"key": "opus", "label": "Opus 5.5", "model": "Opus 5.5", "arg": "claude-opus-5-5", "current": False}]}))
+        self.assertEqual(las.pick(self.ws, "claude", "claude-fable-5-2", None), want, "a menu that lists the family's older one")
 
     def test_a_later_try_looks_again_at_the_setting_and_the_model_in_use(self):
         """The first try is held back; meanwhile the person turns the setting off, or picks a model."""
@@ -343,10 +356,11 @@ class NoList(unittest.TestCase):
         with mock.patch("recovery_actions.session_model", lambda ws, seat=None: models[seat]):
             said = las.status(self.ws, both).splitlines()
             self.assertEqual(sorted(p.name for p in self.ws.rglob("*")), before)
-            self.assertEqual(said[:2], ["automatic switch: on", "models to pick from: 2 (model card choices)"])
-            self.assertEqual(said[2], "sutando-core (on claude-fable-5-2): switch to opus; "
+            self.assertEqual(said[:2], ["automatic switch: on", "models to pick from: 2 on the model card, 0 read from Claude Code's menu"])
+            self.assertEqual(said[2], "after Fable's own refusal: opus")
+            self.assertEqual(said[3], "sutando-core (on claude-fable-5-2): switch to opus; "
                                       "ITS MONITOR IS OLDER THAN THE CODE, restart it")
-            self.assertEqual(said[3:], ["sutando-worker-a (on opus): switch to haiku"])
+            self.assertEqual(said[4:], ["sutando-worker-a (on opus): switch to haiku"])
             las._write(self.ws, "sutando-worker-a", {"at": M.time.time(), "result": "switched"}, M.time.time())
             self.assertIn("nothing until", las.status(self.ws, both))
             models["sutando-worker-a"] = None
@@ -420,7 +434,7 @@ class Scope(Base):
     def test_an_account_wide_limit_or_no_other_model_leaves_the_account_switch(self):
         self.assertIsNone(las.model_only(self.ws, "claude", "You've hit your usage limit · resets 3am", "fable"))
         self.assertIsNone(las.model_only(self.ws, "claude", None, "fable"))
-        with mock.patch.object(runtime_models, "offer", lambda *a: []):
+        with mock.patch.object(runtime_models, "offer", lambda *a: []), mock.patch.object(las, "card_choices", lambda *a: []):
             self.assertIsNone(las.model_only(self.ws, "claude", REFUSED, "fable"))
         with mock.patch.object(runtime_models, "offer", mock.Mock(side_effect=OSError())):
             self.assertIsNone(las.model_only(self.ws, "claude", REFUSED, "fable"))
@@ -459,6 +473,23 @@ class Monitor(Base):
             self.assertIsNone(did)
             self.assertTrue(memo)
             self.assertEqual(self.call(memo, "idle-ready", None, None, 12.0 + M.AUTO_SWITCH_KEEP_S + 1)[1], {})
+
+    def test_the_dialog_its_own_typed_switch_opens_is_confirmed_and_no_other(self):
+        """Claude Code 2.1.353 asks before it leaves a cached conversation's model."""
+        dialog = ("  Switch model?\n  Your next response will be slower and use more tokens\n\n  ❯ 1. Yes, switch to {}\n"
+                  "    2. No, go back\n\n  enter to confirm · esc to cancel")
+        typed = {"kind": "fable-limit-refused", "key": ("/model claude-opus-5-6", "Enter"), "at": 100.0}
+        for name in ("claude-opus-5-6", "Opus 5.6"):
+            self.assertEqual(M.own_switch_confirm("selection", dialog.format(name), typed, 103.0), "Enter")
+        yes = dialog.format("claude-opus-5-6")
+        for what, args in {"another model": ("selection", dialog.format("Haiku 5.5"), typed, 103.0),
+                           "a dialog nobody here opened": ("selection", yes, None, 103.0),
+                           "another answer": ("selection", yes, {**typed, "kind": "press-enter"}, 103.0),
+                           "later": ("selection", yes, typed, 170.0), "twice": ("selection", yes, {**typed, "confirmed": True}, 103.0),
+                           "the caret on No": ("selection", yes.replace("❯ 1", "  1").replace("  2. No", "❯ 2. No"), typed, 103.0),
+                           "another dialog": ("selection", "Delete it?\n❯ 1. Yes, switch to claude-opus-5-6", typed, 103.0),
+                           "no dialog": ("usage-limit", yes, typed, 103.0)}.items():
+            self.assertIsNone(M.own_switch_confirm(*args), what)
 
     def test_an_explicit_off_leaves_claude_codes_own_fable_offers_to_the_owner(self):
         for kind, human in (("fable-limit-refused", "turn-rejected"), ("fable-limit", "fable-limit-unfocused")):

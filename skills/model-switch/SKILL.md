@@ -173,7 +173,10 @@ under those titles (a Codex core: `MODEL_SWITCH_CODEX_CHOICES` when set, else th
 itself lists in its home's `models_cache.json`, hidden ones left out, by Codex's priority); each carries a slug of its id (`sonnet-1m`), unique on the card, and the exact ids
 the card was built with are kept by its event id (`<workspace>/state/model-card-choices.json`). A tap
 is resolved through its own card's ids (`sonnet[1m]`), so it never changes the context size the list
-names, and it acts only while the list still has that id. An entry whose id is not a model name (one
+names, and it acts only while the list still has that id or `MODEL_SWITCH_CHOICES_BEFORE` names it as an earlier
+choice (then it switches to exactly that id). A choice with a version in its id says it in its title, as `Opus 5.6`
+(`claude-opus-5-6`) does because `opus` gives 5.5 before Claude Code 2.1.354; a title without a version (`Sonnet`,
+`Haiku`, `Fable`) is the CLI's alias and follows it. An entry whose id is not a model name (one
 starting with `-`, say) or whose title is too long for a button is left out. The card names the model in
 use: the one the core's session reports, else its configured one (`src/core_session_model.py`); the
 record in `<workspace>/state/model-switch.json` names it only while it agrees. It is matched to the
@@ -254,8 +257,11 @@ model's own, while another model is offered, never moves the shared sign-in to a
 refusal that says "switch models with /model", and its "Switch to … and continue" row): the limit card follows
 instead. While nobody has set it, those are answered as before.
 
-**Which model.** The first one Claude Code's own `/model` menu listed (`state/runtime-models.claude.json`). While that
-menu was never read, the model card's choices stand in for it (`switch-model.sh --choices`). Never one that can cost
+**Which model.** The first of the model card's choices (`switch-model.sh --choices`), so `Opus 5.6`, which
+Claude Code's own `opus` gives only from 2.1.354 on; once Claude Code's own `/model` menu was read (`state/runtime-models.claude.json`), only choices whose
+family it listed, then its other rows. Claude Code's own Fable refusal ("switch models with /model") is answered by
+the monitor with the first choice that is not Fable, unless the owner said off, and the dialog that switch opens
+("Switch model?", for a cached conversation) is confirmed. Never one that can cost
 extra: no 1M-context model, and none the menu marks as billed apart; when no other is left, nothing is changed and the
 limit card says so. A model Claude Code says this account cannot use (exit
 16) is skipped for the window and the next one tried. The monitor reads the setting and the choices from the host's
