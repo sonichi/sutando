@@ -25,6 +25,7 @@ import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 # helpers live in the core; repo root is parents[3] from this directory
@@ -397,6 +398,31 @@ def publish_task_event_handler(workspace):
     return cfg
 
 
+class HandlerConfigError(Exception):
+    """The handler declaration could not be read or understood."""
+
+
+def unpublish_task_event_handler(workspace) -> bool:
+    """Withdraw this skill's handler declaration, leaving absent or foreign configs alone."""
+    handler = str(Path(__file__).resolve().parent / "pool_route_handler.py")
+    cfg = task_event_handler_config_path(Path(workspace) / "state")
+    try:
+        declared = json.loads(cfg.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return False
+    except OSError as e:
+        raise HandlerConfigError(f"cannot read task-event handler config: {e}") from e
+    except (ValueError, RecursionError) as e:
+        raise HandlerConfigError("malformed task-event handler config: expected UTF-8 JSON") from e
+    declared_handler = declared.get("handler") if isinstance(declared, dict) else None
+    if not isinstance(declared_handler, str) or not declared_handler:
+        raise HandlerConfigError("malformed task-event handler config: expected a non-empty handler string")
+    if declared_handler != handler:
+        return False
+    cfg.unlink(missing_ok=True)
+    return True
+
+
 def register_worker(workspace, worker_id: str, label: str, room=None, runtime=None) -> dict:
     """Add a worker to the roster and, if given, bind its room — the one
     production writer for this transaction.
@@ -629,9 +655,10 @@ def set_worker_state(workspace, target: str, state: str, *, unbind: bool = False
         return wid, old, compile_roster(workspace, workers, bindings), rooms
 
 
-def remove_worker(workspace, target: str) -> "tuple[str, dict, dict]":
+def remove_worker(workspace, target: str) -> "tuple[str, dict, dict, Optional[str]]":
     """Drop a retired worker's row from the roster. Its identity records and
-    delivery folder stay on disk as history. Returns (worker id, row, roster)."""
+    delivery folder stay on disk as history; the last row gone withdraws the
+    task-event handler. Returns (worker id, row, roster, handler withdrawal error)."""
     with _locked(workspace):
         _, workers, wid = _locked_worker(workspace, target)
         row = workers[wid]
@@ -643,7 +670,15 @@ def remove_worker(workspace, target: str) -> "tuple[str, dict, dict]":
         del workers[wid]
         # The tombstone keeps the retirement fence after the row is gone.
         tombstones = set((_load_existing_roster_strict(workspace) or {}).get("removed") or [])
-        return wid, row, compile_roster(workspace, workers, bindings, removed=tombstones | {wid})
+        roster = compile_roster(workspace, workers, bindings, removed=tombstones | {wid})
+        handler_error = None
+        # Under the same lock a registration publishes under, so a worker joining now keeps it.
+        if not workers:
+            try:
+                unpublish_task_event_handler(workspace)
+            except (HandlerConfigError, OSError) as e:
+                handler_error = f"{type(e).__name__}: {e}"
+        return wid, row, roster, handler_error
 
 
 PLUGIN_OK, PLUGIN_MISSING, PLUGIN_INVALID, PLUGIN_REDIRECTED = (
