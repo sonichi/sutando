@@ -1,0 +1,19 @@
+{
+  "name": "memory-guard",
+  "version": "0.1.0",
+  "owner": "github:sonichi/sutando",
+  "license": "MIT",
+  "stability": "experimental",
+  "description": "Report the container's cgroup v2 memory limit, use and headroom, and run a heavy command (a test suite, a build) so that it is stopped before the container reaches its limit, instead of the kernel restarting the whole container. A no-op wrapper where there is no limit. Contributes no tools; manifest present to DECLARE config per skills/MANIFEST.md: MEMORY_GUARD_MAX_FRACTION is the share of memory.max at which `run` stops its command.",
+  "permissions": {
+    "network": false,
+    "filesystem": "read-only",
+    "secrets": "none"
+  },
+  "provenance": {
+    "source_repo": "https://github.com/sonichi/sutando"
+  },
+  "config": {
+    "MEMORY_GUARD_MAX_FRACTION": "0.85"
+  }
+}
