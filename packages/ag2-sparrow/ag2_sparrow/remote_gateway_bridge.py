@@ -7736,6 +7736,10 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
         task[QUESTION_REDACTED] = list(question_found)
     # Before any durable writer, as the question is: the task carries only the cleaned rules.
     task = _with_cleaned_owner_rules(task)
+    # Every other text field, once, before the task file and the saved copy part ways.
+    task, served_found = _cleaned_served_fields(task)
+    if served_found:
+        task[QUESTION_REDACTED] = sorted({*(task.get(QUESTION_REDACTED) or ()), *served_found})
     # One helper decides the tier, once per task, so no tier read can disagree (_sender_tier_and_collaborator).
     sender_tier, collaborator_enabled = _sender_tier_and_collaborator(task)
     # Verified once, at acceptance; a saved generation published later carries it, never a new lookup.
@@ -7784,7 +7788,9 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
     # Which instance took delivery (shared-room fan-out: each Sutando writes its own
     # task file). Emitted just after id: below; KNOWN_HEADER_KEYS defangs a forged body copy.
     _recv = _reenroll_identity()
-    _secret_types: tuple = ()
+    _secret_types: tuple = tuple(served_found)
+    if served_found:
+        _log(f"redacted pasted secret(s) in {tid} fields: {', '.join(served_found)}")
     for f in _TASK_FIELDS:
         if f == "session_scope":
             if task.get(f) == "room":
@@ -8129,8 +8135,53 @@ RESERVE_OWNER_VERIFIED = "reserve_owner_verified"
 _RESERVE_FORMAT = 2
 # The envelope's copy of that mark; earlier readers ignore both, so a rollback still reads every copy.
 _RESERVE_OWNER_FLAG = "owner_verified"
-# What the question's one redaction found, carried to the saved copy's `cleaned`; never rendered.
+# What the cleaning where a task comes in found, in its question and its other text fields; carried
+# to the saved copy's `cleaned`, never rendered.
 QUESTION_REDACTED = "room_question_redacted"
+
+# The fields of a served task that are not text, at any depth: ids, account ids, enums, flags,
+# times, and signed or sealed values. Left as served; every other string is cleaned.
+_SERVED_NOT_TEXT = frozenset({
+    "id", "task_id", "timestamp", "session_scope", "requested_worker", "priority", "source",
+    "channel_id", "source_room_id", "room_id", "thread_root", "channel_kind", "task_layout",
+    "execution_generation", "lease_id", "ack_first", "interaction_type", "source_kind",
+    "event_id", "source_event_id", "source_message_id", "reply_to_event", "replaces_event_id",
+    "edit_of", "edit_ts", "event_type", "agent_trigger_id", "playbook", "ui_origin",
+    "user_id", "asked_by", "addressed_to", "addressed_via", "reply_to_me", "reply_to_sender",
+    "mentions", "mentions_you", "replied_to", "replied_to_you", "thread_starter", "you_in_thread",
+    "owner_mentioned", "room_members", "room_agent_members", "room_member_count", "agent_chain_run",
+    "access_tier", "requested_access_tier", "collaborator", "sensitive_data_filter",
+    "hitl_action", "hitl_click", "picker_command", "platform_card", "signal",
+    "card_id", "input", "input_ref", "hook_id", "fire_id", "caused_by", "database", "row_id",
+    "run_id", "agent_id", "created_at", RESERVE_CLEANED, RESERVE_INTAKE_OWNER, RESERVE_OWNER_VERIFIED,
+})
+# Text with a cleaning step of its own: the body (the only place a vault command is stored from),
+# the wake rendered into it, the question and the owner's rules.
+_SERVED_OWN_CLEANING = frozenset({"task", "wake", "room_question", "owner_rules"})
+
+
+def _served_as_is(key) -> bool:
+    """Whether a served field is left as served: one that is not text, or any other named as an id."""
+    return key in _SERVED_NOT_TEXT or (isinstance(key, str) and key.endswith(("_id", "_ids")))
+
+
+def _cleaned_text(value, found: set):
+    """`value` with every string in it redacted (_redact_quoted), but for what _served_as_is keeps."""
+    if isinstance(value, dict):
+        return {k: v if _served_as_is(k) else _cleaned_text(v, found) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_cleaned_text(v, found) for v in value]
+    return _redact_quoted(value, found) if isinstance(value, str) else value
+
+
+def _cleaned_served_fields(task: dict) -> "tuple[dict, list]":
+    """(`task` with the text of every field cleaned, the secret types found). A field is text unless
+    _served_as_is says otherwise or it has a cleaning step of its own, so one not known here is
+    covered. A task with nothing to redact comes back equal to what was served."""
+    found: set = set()
+    out = {k: v if k in _SERVED_OWN_CLEANING or _served_as_is(k) else _cleaned_text(v, found)
+           for k, v in task.items()}
+    return out, sorted(found)
 
 
 # A re-sent copy never stores: a late store could put an old value over a newer one.
@@ -8168,8 +8219,9 @@ def _with_cleaned_owner_rules(task: dict) -> dict:
 
 def _cleaned_for_reserve(task: dict) -> "tuple[dict, list]":
     """(the copy of a held serve that may be saved, what its redaction found): its body, media
-    markers included, its wake and its owner rules redacted, never storing a vault command (the
-    owner's is told to resend); its room question was redacted as the task came in."""
+    markers included, its wake, its owner rules and every other text field redacted, never storing
+    a vault command (the owner's is told to resend); its room question was redacted as the task
+    came in."""
     found = {str(t) for t in task.get(QUESTION_REDACTED) or ()}
     out = {k: v for k, v in _sealed_click_only(task).items()
            if k not in (RESERVE_CLEANED, QUESTION_REDACTED, RESERVE_INTAKE_OWNER, RESERVE_OWNER_VERIFIED)}
@@ -8184,7 +8236,8 @@ def _cleaned_for_reserve(task: dict) -> "tuple[dict, list]":
         out["task"] = r.text
     if "wake" in out:
         out["wake"] = _redact_quoted(out["wake"], found)
-    return _with_cleaned_owner_rules(out), sorted(found)
+    out, served_found = _cleaned_served_fields(_with_cleaned_owner_rules(out))
+    return out, sorted(found | set(served_found))
 
 
 def _save_reserve(wire_tid: str, run: str, lease: "str | None", task: dict,

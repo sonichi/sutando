@@ -1,0 +1,142 @@
+#!/usr/bin/env python3
+"""A served task's text is cleaned once, where it comes in, whatever field holds it.
+
+One step covers every field of a served task that is text, a field this code does not know
+included, before the task file and the saved copy of a held serve part ways. Ids, flags and signed
+or sealed values are not text and stay as served, so a click and a reply still match.
+Run: python3 tests/served-task-entry-cleaning.test.py
+"""
+from __future__ import annotations
+
+import contextlib
+import importlib
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from _helpers.hermetic_gateway import isolate_then_import  # noqa: E402
+_GW, _IMPORT_READS = isolate_then_import()
+
+REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO / 'src'))
+sys.path.insert(1, str(REPO / 'packages' / 'ag2-sparrow'))
+gw = importlib.import_module('ag2_sparrow.remote_gateway_bridge')
+ltp = importlib.import_module('local_task_protocol')
+
+TOKEN = 'ghp_' + 'A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8'
+EVENT = '$' + 'Zk3vQ9xLm2Nw8Rt5Yb1Hc7Jd4Gf6Sa0Pe_Uo-IiKlMnB'
+ACCOUNT = '@agent-0123456789abcdef0123456789abcdef:s'
+CARD = 'card_' + '0123456789abcdef' * 2
+BASE = {'task': 'What is next?', 'source': 'ag2space', 'channel_id': '!r:s', 'source_room_id': '!r:s',
+        'source_message_id': '$m', 'user_id': '@o:s', 'access_tier': 'owner'}
+# One served field of each family that is text, with a made-up token in it, and words kept beside it.
+FAMILIES = {
+    'recent_tasks': ({'recent_tasks': [{'task_id': 'task-earlier', 'title': f'Rotate {TOKEN} today',
+                                        'status': 'done', 'created_at': 1}]}, ''),
+    'room_name': ({'room_name': f'Ops {TOKEN} room'}, 'room_name: Ops '),
+    'sender_name': ({'sender_name': f'Sam {TOKEN}'}, 'sender_name: Sam '),
+    'hook': ({'hook': {'hook_id': 'hk_1', 'fire_id': 'fire_1', 'caused_by': '@o:s',
+                       'note': f'kept words {TOKEN}'}}, 'kept words '),
+    'summon': ({'summon': {'task_id': 'task-s', 'caused_by': '@o:s', 'room_id': '!r:s', 'database': 'db_1',
+                           'row_id': 'row_1', 'comment': [f'kept words {TOKEN}']}}, 'kept words '),
+    'onboarding': ({'onboarding': {'run_id': 'run_1', 'hint': f'kept words {TOKEN}'}}, 'kept words '),
+    'agent_setup': ({'agent_setup': {'agent_id': 'agent_1', 'label': f'kept words {TOKEN}'}}, 'kept words '),
+    'picker_args': ({'picker_command': 'add', 'picker_args': {'label': f'kept words {TOKEN}'}}, 'kept words '),
+    'card_click': ({'card_click': {'card_id': CARD, 'action': f'Use {TOKEN} now'},
+                    'reply_to_event': EVENT}, '"action":"Use '),
+    'a field not known here': ({'made_up_note': {'deep': [f'kept words {TOKEN}', 7, None]}}, ''),
+}
+
+
+class Entry(unittest.TestCase):
+    def written(self, tid, **kw):
+        with tempfile.TemporaryDirectory() as tmp:
+            tasks = Path(tmp) / 'tasks'
+            stack = contextlib.ExitStack()
+            for name, value in dict(TASKS_DIR=tasks, RESULTS_DIR=Path(tmp) / 'results',
+                                    _STATE=Path(tmp) / 'state', LOCAL_TIER='owner', TASK_PRELUDE='sutando',
+                                    _load_tier_map=lambda: {}, _fleet_agent_ids=lambda: set(),
+                                    _req=lambda *a, **k: (_ for _ in ()).throw(OSError('offline')),
+                                    _log=lambda *_: None).items():
+                stack.enter_context(patch.object(gw, name, value))
+            stack.enter_context(patch.object(gw.local_task_protocol, 'local_time_value', lambda: 'fixed'))
+            with stack:
+                got = gw._write_task({'id': tid, **BASE, **kw})
+                return (tasks / f'{got[0]}.txt').read_text()
+
+    def test_a_token_in_any_text_field_reaches_neither_the_task_file_nor_the_saved_copy(self):
+        for n, (family, (fields, kept)) in enumerate(FAMILIES.items()):
+            with self.subTest(family=family):
+                text = self.written(f'task-clean-{n}', **fields)
+                self.assertNotIn(TOKEN, text)
+                self.assertIn(kept, text, 'the words beside it are kept')
+                saved, found = gw._cleaned_for_reserve({'id': f'task-clean-{n}', **BASE, **fields})
+                self.assertNotIn(TOKEN, json.dumps(saved))
+                self.assertIn('GitHub Token', found, 'and the saved copy records what was found')
+                self.assertEqual(set(saved), {'id', *BASE, *fields}, 'no field is dropped')
+
+    def test_what_is_found_is_named_once_for_the_agent_as_for_a_body(self):
+        from_field = self.written('task-clean-note', room_name=f'Ops {TOKEN} room')
+        from_body = self.written('task-clean-body', task=f'Use {TOKEN} now')
+        notice = [ln for ln in from_body.splitlines() if 'GitHub Token' in ln and TOKEN not in ln]
+        self.assertTrue(notice, 'a body names what was redacted')
+        for line in notice:
+            self.assertIn(line, from_field.splitlines())
+
+    def test_ids_flags_and_sealed_values_stay_as_served(self):
+        served = {'id': 'task-ids', **BASE, 'source_message_id': EVENT, 'reply_to_event': EVENT,
+                  'thread_root': EVENT, 'user_id': ACCOUNT, 'asked_by': ACCOUNT, 'addressed_to': ACCOUNT,
+                  'room_members': f'{ACCOUNT}, @o:s', 'room_agent_members': ACCOUNT, 'mentions_you': True,
+                  'lease_id': 'L' + '9f' * 20, 'made_up_parent_id': '9f' * 20,
+                  'card_click': {'card_id': CARD, 'action': 'Approve'},
+                  'hook': {'hook_id': '9f' * 16, 'fire_id': '7c' * 16, 'caused_by': ACCOUNT, 'note': 'plain words'},
+                  'platform_card': {'card_url': 'https://s/card', 'card_sha256': '9f' * 32, 'sig': 'Zk3v' * 20,
+                                    'key_id': 'k1', 'alg': 'ed25519'},
+                  'room_name': 'Ops room', 'sender_name': 'Sam', 'made_up_note': {'deep': ['plain words', 7]}}
+        self.assertEqual(gw._cleaned_served_fields(served), (served, []))
+        self.assertEqual(gw._cleaned_for_reserve(served), (served, []))
+        typed = {'card_click': {'card_id': CARD, 'action': 'Approve', 'input': {'code': TOKEN}}}
+        self.assertEqual(gw._cleaned_served_fields(typed), (typed, []), 'a sealed value is not text to clean')
+
+    def test_a_task_with_nothing_to_redact_is_written_as_it_was_before_the_step(self):
+        fields = dict(reply_to_event=EVENT, thread_root=EVENT, room_name='Ops room', sender_name='Sam',
+                      card_click={'card_id': CARD, 'action': 'Approve'}, task='Approve',
+                      hook={'hook_id': 'hk_1', 'fire_id': 'fire_1', 'caused_by': ACCOUNT, 'note': 'plain words'},
+                      picker_command='add', picker_args={'label': 'reviewer'}, made_up_note='plain words')
+        with_step = self.written('task-same', **fields)
+        with patch.object(gw, '_cleaned_served_fields', lambda task: (task, [])):
+            without = self.written('task-same', **fields)
+        self.assertEqual(with_step, without)
+        self.assertIn(f'\nreply_to_event: {EVENT}\n', with_step)
+
+    def test_a_click_and_the_reply_it_answers_still_match(self):
+        card = importlib.import_module('agent_card')
+        text = self.written('task-click', reply_to_event=EVENT, task='Approve',
+                            card_click={'card_id': CARD, 'action': 'Approve'})
+        parsed = ltp.parse_task_headers_trusted(text)
+        self.assertIn(f'\nreply_to_event: {EVENT}\n', text, 'the event a reply is matched by')
+        self.assertEqual(card.card_click(parsed.headers), {'card_id': CARD, 'action': 'Approve'})
+        self.assertEqual(card.card_click(parsed.headers)['action'], ltp.sender_words(parsed))
+
+    def test_a_click_whose_action_holds_a_token_is_written_as_its_words_are(self):
+        card = importlib.import_module('agent_card')
+        said = f'Use {TOKEN} now'
+        text = self.written('task-click-token', reply_to_event=EVENT, task=said,
+                            card_click={'card_id': CARD, 'action': said})
+        parsed = ltp.parse_task_headers_trusted(text)
+        self.assertNotIn(TOKEN, text)
+        click = card.card_click(parsed.headers)
+        self.assertEqual(click['card_id'], CARD)
+        self.assertEqual(click['action'], ltp.sender_words(parsed), 'the click and the words are cleaned alike')
+
+    def test_the_fields_with_a_step_of_their_own_are_left_to_it(self):
+        for field in gw._SERVED_OWN_CLEANING:
+            served = {field: f'Use {TOKEN} now'}
+            self.assertEqual(gw._cleaned_served_fields(served), (served, []), field)
+
+
+if __name__ == '__main__':
+    unittest.main(verbosity=2)

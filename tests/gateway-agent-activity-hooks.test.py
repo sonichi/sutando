@@ -291,6 +291,31 @@ class Hooks(unittest.TestCase):
         self.assertEqual(kept[1], "End every answer with the word Kumquat-7731.")
         self.assertTrue(kept[0].startswith("Use ") and kept[0].endswith(" for the repo."), kept[0])
 
+    def test_a_held_serve_saves_every_text_field_cleaned_and_runs_from_that_copy(self):
+        token = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+        event = "$" + "Zk3vQ9xLm2Nw8Rt5Yb1Hc7Jd4Gf6Sa0Pe_Uo-IiKlMnB"
+        fields = {"room_name": f"Ops {token} room", "sender_name": f"Sam {token}", "reply_to_event": event,
+                  "made_up_note": {"deep": [f"kept words {token}"]}}
+        tid = "task-fields-held"
+        self.addCleanup(self.forget, tid)
+        fake, inflight = self.served_acked(tid), {tid}
+        self.assertEqual(gw._write_task(_task(tid, lease_id="L2", source_event_id="$e", **fields)),
+                         (tid, True), "served again under L2: held")
+        saved = self.saved(tid).read_text()
+        self.assertNotIn(token, saved, "the saved copy is the cleaned one")
+        self.assertIn("kept words ", saved, "a field not known here is kept, cleaned")
+        self.assertIn(event, saved, "an id is not text")
+        self.assertIn("GitHub Token", json.loads(saved)["cleaned"])
+        fake.answers[f"/v1/tasks/{tid}/ack"] = lambda p: _ack(tid, 2)
+        self.assertTrue(gw._post_task_ack(tid, durable=True, lease_id="L2"))
+        gw._ATTEMPTS.take_ownership()                               # a restart before it runs
+        gw._post_task_beats(inflight, force=True)
+        text = (gw.TASKS_DIR / f"{gw._ATTEMPTS.get(tid)['run']}.txt").read_text()
+        self.assertNotIn(token, text)
+        self.assertNotIn(token, json.dumps(ledger()))
+        self.assertIn("\nroom_name: Ops ", text)
+        self.assertIn(f"\nreply_to_event: {event}\n", text)
+
     def test_a_secret_across_the_length_cap_of_a_rule_leaves_no_part_of_itself_anywhere(self):
         token = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
         rules = {"rules": [{"id": "rule_1", "text": "word " * 198 + token + " and the rest."}]}
