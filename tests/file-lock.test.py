@@ -17,6 +17,7 @@ from unittest.mock import Mock, patch
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "src"))
 
+from _helpers.subprocess_coverage import covered_code  # noqa: E402
 from file_lock import locked_file  # noqa: E402
 import file_lock
 
@@ -94,7 +95,7 @@ class LockContract(unittest.TestCase):
                 "    print('timeout', isinstance(e, TimeoutError))\n")
 
         def waiter(path):
-            return subprocess.run([sys.executable, "-c", code, str(path)], capture_output=True, text=True, timeout=30,
+            return subprocess.run([sys.executable, "-c", covered_code(code), str(path)], capture_output=True, text=True, timeout=30,
                                   env={**os.environ, "PYTHONPATH": str(Path(file_lock.__file__).parent)}).stdout.strip()
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "lock"

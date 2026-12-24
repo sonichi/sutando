@@ -13,6 +13,7 @@
 Cards here are made by a test-only path; the ask side does not create them yet.
 """
 from _helpers.hermetic_env import hermetic_env, isolate_os_environ
+from _helpers.subprocess_coverage import covered_code
 
 # Before anything reads the environment: no outer credential selector survives.
 isolate_os_environ()
@@ -159,8 +160,8 @@ class _Room(unittest.TestCase):
     def bounded(self, body):
         """Run `body` in a child under a deadline: a wait that never ends fails here, promptly."""
         try:
-            r = subprocess.run([sys.executable, "-c", self.code(body)], env=self.env, capture_output=True,
-                               text=True, timeout=BOUNDED_SEC)
+            r = subprocess.run([sys.executable, "-c", covered_code(self.code(body))], env=self.env,
+                               capture_output=True, text=True, timeout=BOUNDED_SEC)
         except subprocess.TimeoutExpired:
             self.fail(f"still waiting on the clicks lock after {BOUNDED_SEC}s")
         self.assertEqual(r.returncode, 0, r.stderr[-2000:])
