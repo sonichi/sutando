@@ -176,6 +176,40 @@ class RealTmux(unittest.TestCase):
         self.assertEqual(self.bytes(), b"")
 
 
+    def test_a_screen_that_only_quotes_the_menu_or_is_another_panel_gets_no_key(self):
+        box = ["╭" + "─" * 50 + "╮", "│ >                                              │", "╰" + "─" * 50 + "╯"]
+        quoted = [ROWS[0].strip().replace("❯ ", "❯ "), *ROWS[1:]]
+        cases = {
+            "a reply quoting the three rows, an empty input box below": ["Here is what it showed:", "", *ROWS, "", *box],
+            "a finished turn's line, then the quoted rows, the input box below": ["✻ Baked for 12s", "", *ROWS, "", *box],
+            "the same rows under another panel's heading": [RULE, "  Buy more usage?", "", *ROWS, "", HINT],
+            "a question to the owner offering both rows": [RULE, "  Which would you rather do?", "", *ROWS, "", HINT],
+            "the menu quoted with heading and hint, the input box below": [RULE, HEADING, "", *ROWS, "", HINT, "", *box],
+            "an unsent draft that quotes the rows": ["Earlier output", "", *box[:2], *ROWS, *box[2:]],
+            "tool output quoting the rows, a spinner below, no 'esc to interrupt'": [HEADING, *ROWS, HINT, "", "✳ Moonwalking… (15s · ↓ 1.2k tokens)"],
+            "the same with 'esc to interrupt' in the footer": [HEADING, *ROWS, HINT, "", "✳ Moonwalking… (15s · ↓ 1.2k tokens)", "  esc to interrupt"],
+        }
+        for name, lines in cases.items():
+            with self.subTest(name):
+                self.pane("\n".join(lines) + "\n")
+                sent, why = pam.send_menu_escape(self.sock, "worker")
+                self.assertEqual(sent, "not-sent", why)
+                self.assertEqual(self.bytes(), b"", "no key reached it")
+
+    def test_a_spinner_drawn_after_the_read_stops_the_key_at_the_fence(self):
+        """The read passes (as it would a moment earlier); tmux, checking in the key's own command, finds the spinner."""
+        self.pane("\n".join([HEADING, *ROWS, HINT, "", "✳ Moonwalking… (15s · ↓ 1.2k tokens)"]) + "\n")
+        with mock.patch.object(pam, "_not_this_menu", return_value=""):
+            sent, why = pam.send_menu_escape(self.sock, "worker")
+        self.assertEqual((sent, why), ("not-sent", "a running turn's line is on the screen"))
+        self.assertEqual(self.bytes(), b"")
+
+    def test_the_recorded_stuck_screen_still_gets_its_one_escape(self):
+        self.pane(menu(1, 1))
+        self.assertEqual(pam.send_menu_escape(self.sock, "worker"), ("sent", ""))
+        self.assertEqual(self.bytes(), b"\x1b")
+
+
 class ReadAgain(unittest.TestCase):
     def test_a_seat_held_at_its_limit_that_the_reader_does_not_recognise_is_read_again(self):
         reads, naps = iter(["", "half a screen", menu()]), []
@@ -218,13 +252,19 @@ class StuckCard(unittest.TestCase):
     def cards(self):
         return [r for r in self.hitl.active() if (r.subject or {}).get("gate") == "limit-menu-after-switch"]
 
-    def test_the_waiting_is_dated_from_the_first_look_once_per_move_and_cleared_with_the_menu(self):
+    def test_the_waiting_is_dated_from_the_first_look_whatever_the_moves_key_and_cleared_with_the_menu(self):
         self.assertEqual(clh.note_seat_waiting(self.ws, "sutando-worker-a", "m1", 100.0), 100.0)
         self.assertEqual(clh.note_seat_waiting(self.ws, "sutando-worker-a", "m1", 400.0), 100.0)
-        self.assertEqual(clh.note_seat_waiting(self.ws, "sutando-worker-a", "m2", 500.0), 500.0, "another move starts afresh")
+        self.assertEqual(clh.note_seat_waiting(self.ws, "sutando-worker-a", "m2", 500.0), 100.0, "the key changing after 30 minutes does not restart it")
+        self.assertFalse(clh.seat_carded(self.ws, "sutando-worker-a"))
+        clh.mark_seat_carded(self.ws, "sutando-worker-a")
+        self.assertTrue(clh.seat_carded(self.ws, "sutando-worker-a"))
+        self.assertEqual(clh.note_seat_waiting(self.ws, "sutando-worker-a", "m3", 900.0), 100.0)
+        self.assertTrue(clh.seat_carded(self.ws, "sutando-worker-a"), "kept with the wait")
         self.assertEqual(clh.note_seat_waiting(self.ws, "sutando-worker-b", "m2", 900.0), 900.0, "per seat")
         clh.clear_seat_waiting(self.ws, "sutando-worker-a")
         self.assertEqual(clh.note_seat_waiting(self.ws, "sutando-worker-a", "m2", 950.0), 950.0)
+        self.assertFalse(clh.seat_carded(self.ws, "sutando-worker-a"), "a new screen may be carded again")
         clh.clear_seat_waiting(self.ws, "sutando-never")  # nothing to clear: no error
 
     def test_one_card_per_seat_and_move_says_what_to_do_and_a_second_look_adds_none(self):
@@ -265,11 +305,13 @@ class StuckCard(unittest.TestCase):
                 mock.patch.object(M, "stuck_menu_card", lambda *a, **k: calls.append(a[2:])), \
                 mock.patch.object(M, "is_usage_limit", lambda kind, prompt: True):
             prompt = menu()
-            for at, want in ((1000.0, 0), (1030.0, 0), (1061.0, 1)):
+            for at, want in ((1000.0, 0), (1030.0, 0), (1061.0, 1), (1100.0, 1), (4000.0, 1)):
                 M.limit_reply_step(self.ws, ("blocked-human", "selection", prompt), ("blocked-human", "selection", prompt),
                                    prompt, "claude", now=at, seat="sutando-worker-a", label="a",
                                    retry_cmd=["x"], account_cmd=["y"], hitl=self.hitl)
                 self.assertEqual(len(calls), want, at)
+                if at == 1100.0:  # after 30 minutes the switch's key is another one: the same screen, the same card
+                    clh.seat_move_due = lambda ws, seat, now: "m2"
         with mock.patch.object(clh, "seat_move_due", lambda ws, seat, now: None):
             before = len(calls)
             M.limit_reply_step(self.ws, ("blocked-human", "selection", menu()), ("blocked-human", "selection", menu()),

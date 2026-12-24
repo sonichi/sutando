@@ -1727,8 +1727,10 @@ def limit_reply_step(workspace, settled, seen, pane, runtime, now=None, repo=_RE
                 if owed:
                     at = time.time() if now is None else now
                     waited = core_limit_hold.note_seat_waiting(workspace, seat, owed, at)
-                    if hitl is not None and at - waited >= core_limit_hold.SEAT_WAITING_CARD_S:
-                        stuck_menu_card(hitl, workspace, seat, label, runtime, prompt, owed, waited)
+                    if hitl is not None and at - waited >= core_limit_hold.SEAT_WAITING_CARD_S \
+                            and not core_limit_hold.seat_carded(workspace, seat):
+                        stuck_menu_card(hitl, workspace, seat, label, runtime, prompt, str(int(waited)), waited)
+                        core_limit_hold.mark_seat_carded(workspace, seat)
                 if core_limit_hold.restart_seat_on_account_change(workspace, seat, account_cmd, now):
                     print("seat restart asked: it is signed in to another account", file=_sys.stderr, flush=True)
                     return []

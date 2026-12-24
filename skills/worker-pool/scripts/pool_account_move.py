@@ -180,7 +180,7 @@ _SCREEN = "#{pane_id} #{pane_pid} #{cursor_x} #{cursor_y} #{history_size}"
 _MENU_ROW = re.compile(r"^\s*(?:❯\s*)?\d+\.\s")
 _MENU_CARET = re.compile(r"^\s*❯\s*\d+\.\s")
 # tmux's search for the CLI's turn-in-flight line (cli_wedge.WORKING) anywhere on the screen.
-_WORKING_ROW = "#{C/ri:esc to interrupt}"
+_WORKING_ROW = "#{C/ri:esc to interrupt|[^ ]+ \\([0-9]+[smh]}"
 # A line of rule characters alone: the top edge of the CLI's dialog panel, above which is transcript.
 _PANEL_RULE = re.compile(r"^[\s▔─]+$")
 # The panel's last line, its key hint: what is drawn under it (an input box, a status line) is not the menu's.
@@ -274,6 +274,26 @@ def _screen(socket, session: str, runner, searches=()) -> list:
         all(x.isdigit() for x in parts[1:]) else []
 
 
+_HEADING_OK = re.compile(r"what do you want to do|^\s*❯\s*/|limit|resets", re.I)
+
+
+def _not_this_menu(text: str, rows: list, around: list) -> str:
+    """Why the pane is not the limit menu holding the input, "" when it is: below its rows only blank lines and
+    its key hint (an input box, a spinner or a footer there means the rows are a quote); a heading drawn
+    above the rows must be this menu's own (the rows alone count only when none is drawn)."""
+    lines = sup.plain_text(text or "").splitlines()
+    span = _menu_span(lines)
+    if not span:
+        return "the menu was gone when it was read again"
+    tail = [ln for ln in lines[span[1] + 1:] if ln.strip()]
+    if any(not _KEY_HINT.search(ln) for ln in tail):
+        return "something is drawn below the menu besides its key hint"
+    above = [ln for ln in around if ln not in tail and ln.strip() and not _KEY_HINT.search(ln)]
+    if above and not _HEADING_OK.search(above[-1]):
+        return "the heading drawn above the menu is not its own"
+    return ""
+
+
 def _undrawn(rows: list, around: list, seen: list) -> str:
     """Why the fence cannot be built from the lines tmux found (`seen`), "" when it can; names no screen text."""
     if not rows:
@@ -298,6 +318,9 @@ def send_menu_escape(socket, session: str, runner=subprocess.run) -> tuple:
     text = capture(socket, session, runner)
     rows = menu_rows(text) if stopped_at_limit(text) == "menu" else []
     around = menu_context(text) if rows else []
+    other = _not_this_menu(text, rows, around) if rows else ""
+    if other:
+        return "not-sent", other
     searches = [*map(_row_search, rows + around), _WORKING_ROW]
     seen = _screen(socket, session, runner, searches) if rows else []
     # Every row read must be drawn now (an absent one is no condition); the rows alone name the limit menu,

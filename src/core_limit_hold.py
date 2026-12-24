@@ -2206,15 +2206,21 @@ def seat_move_due(workspace: Path, seat: str, now: Optional[float] = None) -> Op
     return (seat_switch_due(workspace, seat, now) or seat_account_change(workspace, seat, now)) if seat else None
 
 
-def note_seat_waiting(workspace: Path, seat: str, to: str, now: Optional[float] = None) -> float:
-    """When `seat` was first found waiting on its limit screen for the move `to`, kept once per move: a
-    seat that is moved on another switch starts afresh. A record that cannot be kept gives `now`."""
-    now = time.time() if now is None else now
+def _seat_waiting(workspace: Path, seat: str) -> dict:
     try:
         got = json.loads(status_read_path(_seat_file(SEAT_WAITING_FILE, seat), Path(workspace)).read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        got = {}
-    since = got.get("since") if isinstance(got, dict) and got.get("to") == to else None
+        return {}
+    return got if isinstance(got, dict) else {}
+
+
+def note_seat_waiting(workspace: Path, seat: str, to: str, now: Optional[float] = None) -> float:
+    """When `seat` was first found waiting on its limit screen, kept until it leaves that screen (the
+    key of its move changing after the switch is no longer fresh does not restart it). A record that cannot
+    be kept gives `now`."""
+    now = time.time() if now is None else now
+    got = _seat_waiting(workspace, seat)
+    since = got.get("since")
     if isinstance(since, (int, float)) and not isinstance(since, bool) and since <= now + 60:
         return float(since)
     try:
@@ -2222,6 +2228,22 @@ def note_seat_waiting(workspace: Path, seat: str, to: str, now: Optional[float] 
     except (OSError, ValueError):
         pass
     return now
+
+
+def seat_carded(workspace: Path, seat: str) -> bool:
+    """Whether the stuck-screen card for the seat's present wait was made (open or closed)."""
+    return _seat_waiting(workspace, seat).get("carded") is True
+
+
+def mark_seat_carded(workspace: Path, seat: str) -> None:
+    """Keep that the card was made: a closed one does not come back until the seat leaves the screen."""
+    got = _seat_waiting(workspace, seat)
+    if not got:
+        return
+    try:
+        write_status(_seat_file(SEAT_WAITING_FILE, seat), {**got, "carded": True}, workspace=Path(workspace))
+    except (OSError, ValueError):
+        pass
 
 
 def clear_seat_waiting(workspace: Path, seat: str) -> None:
