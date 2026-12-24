@@ -1257,7 +1257,7 @@ class AdoptionEdges(Pool):
         self.panes[self.session(W1)] = MENU + wide + "\n"
         self.sign_in("B")
         self.go()
-        self.assertEqual(self.escapes, [(self.session(W1), ("Escape",))])
+        self.assertEqual(self.escapes, [], "anything drawn under the hint means the rows are not holding the input")
 
     def test_an_escape_not_sent_says_why_on_the_card_and_in_each_pass(self):
         rows, around = ["❯ 1. a", "  2. b"], ["heading", "hint"]
@@ -1307,8 +1307,7 @@ class AdoptionEdges(Pool):
         self.assertEqual(self.go()["result"], "menu")
         self.assertEqual((self.at_dispatch, self.escapes, self.typed), ([], [], []))
 
-    def test_a_heading_or_hint_redrawn_between_the_read_and_the_fence_does_not_stop_the_key(self):
-        # The fence checks the choices themselves, so a changed heading or hint around them is not a reason to hold.
+    def test_a_heading_or_hint_redrawn_between_the_read_and_the_fence_is_never_dispatched(self):
         for name, after in (("heading", MENU.replace("What do you want to do?", "Allow this command to run?")),
                             ("key hint", MENU.replace("Enter to confirm · Esc to cancel", "Enter to confirm"))):
             with self.subTest(case=name):
@@ -1318,7 +1317,7 @@ class AdoptionEdges(Pool):
                 self.sign_in("B")
                 self.before_screen = lambda: self.panes.__setitem__(self.session(W1), after)
                 self.go()
-                self.assertEqual(self.escapes, [(self.session(W1), ("Escape",))])
+                self.assertEqual(self.escapes, [])
 
     def test_a_menu_read_with_no_heading_or_hint_beside_it_gets_the_key(self):
         bare = "\n".join(pam.menu_rows(MENU)) + "\n"
@@ -1542,15 +1541,15 @@ class RealMenuFence(unittest.TestCase):
         self.assertEqual(pam.send_menu_escape(self.sock, "w"), ("sent", ""))
         self.wait(lambda: (self.dir / "bytes").read_bytes() == b"\x1b")
 
-    def test_a_line_wider_than_the_pane_under_the_menu_does_not_stop_the_escape(self):
-        # The pane is 120 wide, so tmux finds the status line on no single row.
+    def test_a_line_drawn_under_the_menu_gets_no_key_however_wide(self):
+        # Anything under the key hint (here a line wider than the 120-wide pane) means the rows are not holding the input.
         shown = MENU + "  " + "status text " * 14 + "\n"
         (self.dir / "other").write_text(shown)
         (self.dir / "swap").touch()
         self.wait(lambda: "status text" in pam.capture(self.sock, "w", subprocess.run))
         self.assertEqual(pam.stopped_at_limit(pam.capture(self.sock, "w", subprocess.run)), "menu")
-        self.assertEqual(pam.send_menu_escape(self.sock, "w"), ("sent", ""))
-        self.wait(lambda: (self.dir / "bytes").read_bytes() == b"\x1b")
+        self.assertEqual(pam.send_menu_escape(self.sock, "w")[0], "not-sent")
+        self.assertEqual((self.dir / "bytes").read_bytes(), b"")
 
     def test_a_screen_redrawn_in_place_with_the_same_metadata_gets_no_key(self):
         self.redrawn_before_the_send("ask again")
