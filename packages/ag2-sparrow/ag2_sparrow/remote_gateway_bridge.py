@@ -2033,8 +2033,8 @@ def _guarded_result_body(tid: str, body: str, queued: bool = False):
     if tfile is not None:
         try:
             headers, asked = account_identity.sender_asked(tfile.read_text(encoding="utf-8", errors="replace"))
-            # The owner's own ask in a room is read by the others there; no other rule applies to it.
-            if not guarded_tier(tier) and not account_identity.owner_only(
+            # Who reads it decides, not who asked; they get one plain line, never silence.
+            if not account_identity.owner_only(
                     body, headers, lambda room: room == resolve_destination(OWNER_PRIVATE)) \
                     and account_identity.discloses(body, asked):
                 return _settle_withheld(cached, team_result_guard.TeamResultVerdict(

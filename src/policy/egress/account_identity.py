@@ -56,9 +56,13 @@ class Known(NamedTuple):
     names: tuple = ()
 
 
+# Cyrillic and Greek letters that look like Latin ones.
+_LOOKALIKE = str.maketrans("аеорсухіјѕԁһкмтνοαρικτ", "aeopcyxijsdhkmtvoapikt")
+
+
 def _plain(text: str) -> str:
-    """`text` with entities, look-alike forms and case folded and the characters nobody sees removed."""
-    folded = unicodedata.normalize("NFKC", html.unescape(text)).casefold()
+    """`text` with entities, look-alike letters and case folded and the characters nobody sees removed."""
+    folded = unicodedata.normalize("NFKC", html.unescape(text)).casefold().translate(_LOOKALIKE)
     return "".join(c for c in folded if unicodedata.category(c) != "Cf")
 
 
@@ -80,8 +84,9 @@ def values(labels) -> Known:
         for part in re.sub(r" #\d+$", "", _plain(str(label or ""))).split("·"):
             found = _ADDRESS.search(part)
             if found:
-                addresses.add(_squeezed(found.group())[0])
-                local = found.group().split("@")[0]
+                local, domain = found.group().split("@")
+                local = local.split("+")[0] or local
+                addresses.add(f"{local}@{domain}")
                 if len(local) >= LOCAL_MIN and local not in _MAILBOX:
                     names.add(local)
             elif len(part.split()) > 1:
@@ -165,15 +170,23 @@ def _workspace() -> Path:
 # ── the check ──
 
 def reader_is_owner(headers) -> bool:
-    """Whether a task's answer is read by the owner alone, by its trusted headers: an owner-tier sender who
-    is no collaborator, not in a room (any named channel kind but the DM)."""
+    """Whether a task's answer is read by the owner alone, by its trusted headers: an owner-tier sender who is
+    no collaborator, writing in a DM. Each bridge says that its own way; one that says nothing has no room."""
     try:
         from .local_task_protocol import canonical_access_tier
     except ImportError:
         from local_task_protocol import canonical_access_tier
-    head = {k: str((headers or {}).get(k) or "").strip() for k in ("access_tier", "collaborator", "channel_kind")}
-    return canonical_access_tier(head["access_tier"] or "owner") == "owner" and not head["collaborator"] \
-        and head["channel_kind"] in ("", "dm")
+    head = {k: str(v or "").strip() for k, v in (headers or {}).items()}
+    if canonical_access_tier(head.get("access_tier") or "owner") != "owner" or head.get("collaborator"):
+        return False
+    source = head.get("source")
+    if source == "discord":
+        return head.get("guild_name", "DM") == "DM"
+    if source == "slack":
+        return head.get("channel_id", "D").startswith("D")
+    if source == "telegram":
+        return not head.get("chat_id", "").startswith("-")
+    return head.get("channel_kind", "") in ("", "dm")
 
 
 def owner_only(text, headers, owner_dm=lambda room: False) -> bool:
@@ -196,7 +209,7 @@ def sender_asked(task_text: str) -> "tuple[dict, str]":
         import local_task_protocol as ltp
     parsed = ltp.parse_task_headers_trusted(task_text)
     headers = dict(parsed.headers)
-    if reader_is_owner(dict(headers, channel_kind="")):
+    if reader_is_owner({k: headers.get(k) for k in ("access_tier", "collaborator")}):
         return headers, ""
     return headers, ltp.split_reply_context(ltp.sender_words(parsed))[1]
 
@@ -217,14 +230,13 @@ def _tells(text: str, asked: bool, who: Known) -> bool:
     plain = _plain(text)
     squeezed, at = _squeezed(plain)
     for address in who.addresses:
-        i = squeezed.find(address)
-        while i >= 0:
-            start, end = at[i][0], at[i + len(address) - 1][1]
+        local, domain = map(re.escape, address.split("@"))
+        for m in re.finditer(local + r"(?:\+[\w.-]{0,64})?@" + domain, squeezed):
+            start, end = at[m.start()][0], at[m.end() - 1][1]
             beside = plain[max(0, start - NEAR):start] + " | " + plain[end:end + NEAR]
             if _ACCOUNT.search(beside) or (not _GIT.search(beside)
-                                           and (asked or len(squeezed) - len(address) <= BARE_MAX)):
+                                           and (asked or len(squeezed) - len(m.group()) <= BARE_MAX)):
                 return True
-            i = squeezed.find(address, i + 1)
     for name in who.names:
         # A handle, a path or a longer word that only contains the name is not the name.
         for m in re.finditer(r"(?<![\w@/.:-])%s(?![\w@/:-])" % re.escape(name).replace(r"\ ", r"\s+"), plain):

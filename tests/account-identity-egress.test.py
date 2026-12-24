@@ -53,6 +53,8 @@ LEAKS = (
     "account: **jordan.example**@`mail.example`",
     "The login is jordan.example, at the usual provider.",
     "The plan belongs to the Example Research Group organisation.",
+    "account: jordan.example+work@mail.example",
+    "account: jоrdаn.ехаmрlе@mail.example",      # Cyrillic о, а, е, х, р
     "登录的账号是 " + MAIL,
     MAIL,
     "Sure! It's %s." % MAIL,
@@ -118,7 +120,11 @@ class Reader(unittest.TestCase):
                             ({"access_tier": "owner", "channel_kind": "room"}, False),
                             ({"access_tier": "owner", "collaborator": "true"}, False),
                             ({"access_tier": "team", "channel_kind": "dm"}, False),
-                            ({"access_tier": "guest"}, False), ({"access_tier": "made-up"}, False)):
+                            ({"access_tier": "guest"}, False),
+                            ({"source": "discord", "guild_name": "DM"}, True), ({"source": "discord", "guild_name": "Lab"}, False),
+                            ({"source": "slack", "channel_id": "D01"}, True), ({"source": "slack", "channel_id": "C01"}, False),
+                            ({"source": "telegram", "chat_id": "12"}, True), ({"source": "telegram", "chat_id": "-12"}, False),
+                            ({"access_tier": "made-up"}, False)):
             self.assertEqual(ai.reader_is_owner(head), owner, head)
 
     def test_markers_say_where_it_goes(self):
@@ -328,14 +334,17 @@ class Gateway(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
 
-    def body(self, kind, text=LEAKS[0]):
+    def body(self, kind, text=LEAKS[0], tier="owner"):
         self.m._WITHHELD_TASK_OUTPUT.clear()
-        (self.dir / "task-abc.txt").write_text(task("which account?", tier="owner", kind=kind))
+        (self.dir / "task-abc.txt").write_text(task("which account?", tier=tier, kind=kind))
         return self.m._guarded_result_body("task-abc", text)
 
     def test_the_owner_asking_in_a_room_and_in_his_dm(self):
         self.assertEqual(self.body("room"), (ai.FIXED_LINE, ai.ACCOUNT_DETAIL))
         self.assertEqual(self.body("dm"), (LEAKS[0], None))
+        for tier in ("team", "guest"):
+            for kind in ("room", "dm"):
+                self.assertEqual(self.body(kind, tier=tier), (ai.FIXED_LINE, ai.ACCOUNT_DETAIL), "a line, not silence")
         self.assertEqual(self.body("room", WORK[0]), (WORK[0], None))
         redirected = "[channel: !dm:chat.example]\n" + LEAKS[0]
         self.assertEqual(self.body("room", redirected), (redirected, None))
