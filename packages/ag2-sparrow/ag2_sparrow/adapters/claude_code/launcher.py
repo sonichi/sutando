@@ -211,7 +211,7 @@ def configured_tmux(cfg: dict, environ=None, job: "cm.Shape | None" = None) -> "
 _MENU_HEAD = re.compile(r"^\s*What do you want to do\?\s*$")
 _MENU_ROW = re.compile(r"^\s*(?P<sel>[\u276f>])?\s*(?P<n>\d+)\.\s+(?P<text>\S.*)$")
 _MENU_WAIT = re.compile(r"^(?:stop and )?wait for (?:the |your )?(?:[\w-]+ )?limit to reset\b", re.I)
-_MENU_FOOT = re.compile(r"\bEsc to cancel\b")
+_MENU_FOOT = re.compile(r"\bEsc to cancel\b", re.I)
 LIMIT_MENU_LINES = 12
 
 
@@ -666,7 +666,8 @@ class Launcher:
 
     def stop_session(self, rec: dict, why: str) -> str:
         """/exit through the fence, CLAUDE_GRACE_S for the consumer to be gone, kill-session through
-        the fence, the server's own exit; every refusal is one line and the session stays."""
+        the fence, the server's own exit; every refusal is one line and the session stays. While a person
+        types there, or left text unsent, /exit is left out: it would send their draft, and a stop does not wait for them."""
         gen, title = rec.get("generation"), rec.get("title_token") or ""
         if not gen:
             return "nothing to stop"
@@ -675,9 +676,13 @@ class Launcher:
         # A viewer's scroll can leave the pane in copy mode, where /exit would be swallowed: leave it first.
         pane = tmux_pane_keys.tmux_quote(gen["pane_id"])
         rc = self.fenced(gen, title, "copy-mode -q -t %s ; send-keys -t %s /exit Enter" % (pane, pane))
-        if rc != 0:
+        person = rc == tmux_pane_keys.BUSY and tmux_pane_keys.person_typing(
+            self.tm.sock, ["--tmux", str(self.tm.tmux), "-t", gen["pane_id"]])
+        if person:
+            self.log("a person is typing in pane %s, or left text unsent there: ending the session without /exit" % gen["pane_id"])
+        elif rc != 0:
             return self.unsent(gen, title, rc, "/exit") or self.stopped(started)
-        deadline = time.monotonic() + CLAUDE_GRACE_S
+        deadline = time.monotonic() + (0 if person else CLAUDE_GRACE_S)
         consumer = task_io.holder_consumer(self.root)
         while consumer and consumer.get("live") is not False and time.monotonic() < deadline:
             self.sleep(0.5)

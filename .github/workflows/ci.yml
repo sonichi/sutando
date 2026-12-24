@@ -39,6 +39,8 @@ jobs:
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          # Names and trees are all this job diffs, so history comes without old file contents.
+          filter: blob:none
 
       - name: Classify changed files
         id: classify
@@ -229,8 +231,25 @@ jobs:
           timeout -k 5 120 python3 skills/agent-room-ops/test_room_ops.py
           timeout -k 5 120 python3 skills/make-viral-video/scripts/test_source_tag.py
 
+      - name: Install Python deps for the Mod harness
+        run: python3 -m pip install 'detect-secrets>=1.5.0' 'discord.py>=2.3' 'cryptography>=42'
+
+      # The claude-local Mod tests run only under the CLI engine harness (`claude plugin
+      # test`), which needs no login. The CLI version is pinned so a release cannot move the harness.
+      - name: Run the claude-local Mod harness tests
+        env:
+          CLAUDE_CODE_ENABLE_FUNCTION_HOOKS: '1'
+        run: |
+          npm install --no-save --no-audit --no-fund --prefix "$RUNNER_TEMP/claude-cli" @anthropic-ai/claude-code@2.1.303
+          cd packages/ag2-sparrow/ag2_sparrow/adapters/claude_code
+          timeout -k 5 120 "$RUNNER_TEMP/claude-cli/node_modules/.bin/claude" plugin test ag2space-inbox
+          cd "$GITHUB_WORKSPACE/skills/pr-watch"
+          timeout -k 5 120 "$RUNNER_TEMP/claude-cli/node_modules/.bin/claude" plugin test mod
+          cd "$GITHUB_WORKSPACE/src/agent/claude"
+          timeout -k 5 120 "$RUNNER_TEMP/claude-cli/node_modules/.bin/claude" plugin test task-watch-mod
+
   # The suites that used to run after the typecheck in the job above, now beside
-  # it: node and the Mod harness each on their own runner.
+  # it on their own runner. The Mod harness is short enough to stay there.
   node-tests:
     name: node tests (ts + esm)
     needs: changes
@@ -303,51 +322,6 @@ jobs:
           done < <(find tests -name '*.test.mjs' -not -path '*/node_modules/*' | sort)
           exit "$failed"
 
-  mod-harness-tests:
-    name: claude-local Mod harness
-    needs: changes
-    if: needs.changes.outputs.code == 'true'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup Node
-        uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-
-      # Keyed on both manifests: a package.json edit without its lockfile misses, so `npm ci`
-      # still refuses the mismatch. `tsc + tests (clean install)` always runs a real `npm ci`.
-      - name: Restore node_modules
-        id: node-modules
-        uses: actions/cache@v4
-        with:
-          path: node_modules
-          key: node-modules-${{ runner.os }}-node22-${{ hashFiles('package.json', 'package-lock.json') }}
-
-      - name: Install dependencies (clean)
-        if: steps.node-modules.outputs.cache-hit != 'true'
-        run: npm ci
-
-      - name: Install Python test deps
-        run: python3 -m pip install 'detect-secrets>=1.5.0' 'discord.py>=2.3' 'cryptography>=42'
-
-      # The claude-local Mod tests run only under the CLI engine harness (`claude plugin
-      # test`), which needs no login. The CLI version is pinned so a release cannot move the harness.
-      - name: Run the claude-local Mod harness tests
-        env:
-          CLAUDE_CODE_ENABLE_FUNCTION_HOOKS: '1'
-        run: |
-          npm install --no-save --no-audit --no-fund --prefix "$RUNNER_TEMP/claude-cli" @anthropic-ai/claude-code@2.1.303
-          cd packages/ag2-sparrow/ag2_sparrow/adapters/claude_code
-          timeout -k 5 120 "$RUNNER_TEMP/claude-cli/node_modules/.bin/claude" plugin test ag2space-inbox
-          cd "$GITHUB_WORKSPACE/skills/pr-watch"
-          timeout -k 5 120 "$RUNNER_TEMP/claude-cli/node_modules/.bin/claude" plugin test mod
-          cd "$GITHUB_WORKSPACE/src/agent/claude"
-          timeout -k 5 120 "$RUNNER_TEMP/claude-cli/node_modules/.bin/claude" plugin test task-watch-mod
-
   shell-standalone-tests:
     name: shell tests (lanes ${{ matrix.shard }}/2)
     needs: changes
@@ -395,36 +369,61 @@ jobs:
           bash scripts/run-shell-suites.sh lanes 2 "$SHARD"
 
   shell-tail-tests:
-    name: shell tests (serial tail ${{ matrix.shard }}/6)
+    name: shell tests (process-table ${{ matrix.shard }}/2)
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
-    # The process-table suites run one at a time per runner: six runners, each
-    # a cost-balanced sixth of the tail, so the tail is no longer the longest job.
+    # Suites that read the host's process table: each runs in its own PID namespace, so they can
+    # share a runner without seeing one another's processes. Two runners, three suites at a time on each.
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6]
+        shard: [1, 2]
     timeout-minutes: 10
     steps:
       - name: Checkout
         uses: actions/checkout@v4
       - name: Install Python test deps
         run: python3 -m pip install 'detect-secrets>=1.5.0' 'discord.py>=2.3' 'cryptography>=42'
-      - name: Run shell standalone tests (serial tail)
-        run: bash scripts/run-shell-suites.sh tail 6 ${{ matrix.shard }}
+      # Without fswatch the real watcher exits at start, and the suite that checks its beat checks nothing.
+      - name: Restore fswatch packages
+        id: fswatch-debs
+        uses: actions/cache@v4
+        with:
+          path: ~/fswatch-debs
+          key: fswatch-debs-ubuntu-24.04-v1
 
-  # The gate the ag2-sparrow tag publish runs, on the same 3.11, as three cost-balanced legs. On a PR it runs
+      # A miss downloads the .debs once; a hit installs them without `apt-get update`.
+      - name: Install fswatch
+        env:
+          HIT: ${{ steps.fswatch-debs.outputs.cache-hit }}
+        run: |
+          set -euo pipefail
+          if [ "$HIT" != true ]; then
+            mkdir -p ~/fswatch-debs/partial
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq --download-only -o Dir::Cache::archives="$HOME/fswatch-debs" fswatch
+            sudo chown -R "$(id -u):$(id -g)" ~/fswatch-debs
+          fi
+          sudo dpkg -i ~/fswatch-debs/*.deb || { sudo apt-get update -qq && sudo apt-get install -y -qq fswatch; }
+          command -v fswatch
+      # Ubuntu 24.04 refuses unprivileged user namespaces by default, and the PID namespace needs one.
+      - name: Allow user namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Run shell standalone tests (process-table suites)
+        run: bash scripts/run-shell-suites.sh tail 2 ${{ matrix.shard }}
+
+  # The gate the ag2-sparrow tag publish runs, on the same 3.11, as two cost-balanced legs. On a PR it runs
   # only when `changes` says the diff reaches it; required-tests reads that skip as a pass.
   sparrow-publish-gate:
-    name: ag2-sparrow publish gate (python 3.11, ${{ matrix.shard }}/3)
+    name: ag2-sparrow publish gate (python 3.11, ${{ matrix.shard }}/2)
     needs: changes
     if: needs.changes.outputs.code == 'true' && needs.changes.outputs.sparrow == 'true'
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3]
+        shard: [1, 2]
     timeout-minutes: 15
     steps:
       - name: Checkout
@@ -435,24 +434,32 @@ jobs:
         with:
           python-version: '3.11'
 
-      # The package's one runtime dep (card_seal), as pip would install it with the wheel.
+      # The package's `seal` extra (card_seal), as `pip install 'ag2-sparrow[seal]'` would install it.
       - name: Install ag2-sparrow runtime deps
         run: python3 -m pip install 'cryptography>=42'
 
+      # ubuntu-24.04 ships no tmux: without it the launcher real-tmux tests skip on every run.
+      - name: Install tmux
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends tmux
+          tmux -V
+
       - name: Test before publish (package suites + src-drift guard)
-        run: bash packages/ag2-sparrow/tools/publish_gate.sh 3 ${{ matrix.shard }}
+        run: bash packages/ag2-sparrow/tools/publish_gate.sh 2 ${{ matrix.shard }}
 
   python-standalone-tests:
-    name: python standalone tests (${{ matrix.shard }}/18)
+    name: python standalone tests (${{ matrix.shard }}/15)
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
-    # Legs 1-16 share the files by measured cost; legs 17-18 run the load-sensitive
+    # Legs 1-12 share the files by measured cost; legs 13-15 run the load-sensitive
     # suites (see the step). The coverage-gate job combines every leg's data.
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
+        shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
     # Split out of `tsc + tests` so the three suites run beside each other rather
     # than one after another. Same environment, same commands — only sequencing.
     # 20, not 15: the suite now runs under coverage instrumentation (the only
@@ -485,7 +492,7 @@ jobs:
 
 
       - name: Install Python test deps
-        run: python3 -m pip install coverage 'detect-secrets>=1.5.0' 'discord.py>=2.3' 'cryptography>=42'
+        run: python3 -m pip install coverage 'detect-secrets>=1.5.0' 'discord.py>=2.3' 'cryptography>=42' 'jsonschema==4.26.0'
 
       # watch-tasks-stream-config-hot-reload.test.py exercises the real
       # live-streaming fswatch path (no stub) -- ubuntu-24.04 does not ship
@@ -522,11 +529,14 @@ jobs:
       - name: Run Python standalone tests
         env:
           SHARD: ${{ matrix.shard }}
+          # Python's own monitoring records the same lines as the default tracer for less CPU.
+          COVERAGE_CORE: sysmon
         run: |
           # Records are collected per file and replayed below in the leg's own
           # order (heaviest first), so `failed_files` keeps that order.
-          # Cost-shared legs; the matrix is these plus the load-sensitive pair after them.
-          SHARED_LEGS=16
+          # Cost-shared legs; the matrix is these plus the load-sensitive legs and the serial leg after them.
+          SHARED_LEGS=12
+          LOAD_LEGS=2
           failed=0
           failed_files=()
           WORKERS="$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)"
@@ -541,8 +551,8 @@ jobs:
           LIST=tests/python-load-sensitive-suites.txt
           if [ "${SHARD:-1}" -gt "$SHARED_LEGS" ]; then
             # The last leg runs the list's `serial` suites alone, so they never share a runner's CPU.
-            KIND=only; WORKERS=2; [ "${SHARD:-1}" = $((SHARED_LEGS + 2)) ] && { KIND=serial; WORKERS=1; }
-            bash scripts/select-load-sensitive-suites.sh "$KIND" "$LIST" "$RECDIR" < "$RECDIR/all" > "$RECDIR/sensitive"
+            KIND=only; WORKERS=2; [ "${SHARD:-1}" = $((SHARED_LEGS + LOAD_LEGS + 1)) ] && { KIND=serial; WORKERS=1; }
+            bash scripts/select-load-sensitive-suites.sh "$KIND" "$LIST" "$RECDIR" "$LOAD_LEGS" "$((SHARD - SHARED_LEGS))" tests/python-suite-costs.txt < "$RECDIR/all" > "$RECDIR/sensitive"
             bash scripts/shard-by-cost.sh 1 1 tests/python-suite-costs.txt < "$RECDIR/sensitive" > "$RECDIR/files"
             SELECTED="$RECDIR/sensitive"
           else
@@ -552,7 +562,8 @@ jobs:
             # Measured cost, heaviest first onto the lightest leg: every file lands in
             # exactly one leg, and the legs finish together instead of by line parity.
             bash scripts/shard-by-cost.sh "$SHARED_LEGS" "${SHARD:-1}" tests/python-suite-costs.txt < "$RECDIR/rest" > "$RECDIR/files"
-            KIND=without SELECTED="$RECDIR/rest"
+            # Suites wait more than they compute: at one per core a leg's CPU is half idle.
+            KIND=without SELECTED="$RECDIR/rest" WORKERS="$((WORKERS * 3 / 2))"
           fi
           # Runs whatever the branches did: no receipt, or a list edited after selection, exits 4.
           bash scripts/select-load-sensitive-suites.sh verify "$KIND" "$LIST" "$RECDIR" "$SELECTED" "$RECDIR/files"
@@ -616,16 +627,41 @@ jobs:
           # diff-coverage job combines the legs and measures this run.
           python3 -m coverage combine --quiet
           mv .coverage ".coverage.shard${SHARD:-1}"
+          # The suites that left a result here; the coverage gate checks the legs' lists add up to discovery.
+          _idx=0
+          while IFS= read -r f; do
+            _idx=$((_idx + 1)); [ ! -f "$RECDIR/$_idx.rc" ] || echo "$f"
+          done < "$RECDIR/files" > "suites-run.shard${SHARD:-1}.txt"
 
       # `.coverage` is a dotfile, which upload-artifact v4 skips by default.
       - name: Upload coverage data
         uses: actions/upload-artifact@v4
         with:
           name: coverage-data-${{ matrix.shard }}
-          path: .coverage.shard${{ matrix.shard }}
+          path: |
+            .coverage.shard${{ matrix.shard }}
+            suites-run.shard${{ matrix.shard }}.txt
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 3
+
+      # ubuntu-24.04 ships no tmux, so the suites above skip the real-server classes of the key sender.
+      # The last leg is short, so it then installs tmux and runs them, server-side fences included.
+      - name: Install tmux
+        if: matrix.shard == 15
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends tmux
+          tmux -V
+
+      - name: Run the real-tmux suites
+        if: matrix.shard == 15
+        run: |
+          set -euo pipefail
+          python3 tests/tmux-pane-keys.test.py
+          python3 tests/tmux-pane-keys-hold.test.py
+          python3 tests/start-cli-tmux-tui-features.test.py
 
   coverage-gate:
     name: diff coverage >= 95% (python)
@@ -646,6 +682,8 @@ jobs:
         with:
           # diff-cover needs the base branch locally to compute changed lines.
           fetch-depth: 0
+          # History without blobs: diff-cover reads only the changed files, fetched on demand.
+          filter: blob:none
 
       - name: Install coverage tooling
         run: python3 -m pip install coverage diff-cover
@@ -655,6 +693,10 @@ jobs:
         with:
           pattern: coverage-data-*
           merge-multiple: true
+
+      # Discovery is the reference, so a suite a leg split loses, or runs twice, fails here.
+      - name: Every discovered Python suite ran exactly once
+        run: bash scripts/check-suites-ran-once.sh suites-run.shard*.txt
 
       - name: Run coverage gate
         env:
@@ -686,7 +728,7 @@ jobs:
     # Carries the name the `main` ruleset requires. Splitting a suite into its
     # own job removes it from the required-context list; this keeps one gate
     # that fails when any suite fails, so a split cannot weaken protection.
-    needs: [changes, typecheck-and-test, node-tests, mod-harness-tests, shell-standalone-tests, shell-tail-tests, python-standalone-tests, sparrow-publish-gate]
+    needs: [changes, typecheck-and-test, node-tests, shell-standalone-tests, shell-tail-tests, python-standalone-tests, sparrow-publish-gate]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -727,7 +769,6 @@ jobs:
           check "changes"                 "${{ needs.changes.result }}"
           check "typecheck-and-test"      "${{ needs.typecheck-and-test.result }}"
           check "node-tests"              "${{ needs.node-tests.result }}"
-          check "mod-harness-tests"       "${{ needs.mod-harness-tests.result }}"
           check "shell-standalone-tests"  "${{ needs.shell-standalone-tests.result }}"
           check "shell-tail-tests"        "${{ needs.shell-tail-tests.result }}"
           check "python-standalone-tests" "${{ needs.python-standalone-tests.result }}"

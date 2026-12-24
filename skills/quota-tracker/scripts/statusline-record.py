@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Claude Code status line command: records the input's `rate_limits` into
 state/quota-state.json (src/quota_record.py) and, in the core's own session, its model
-(src/core_session_model.py), then prints the passthrough status
+(src/core_session_model.py), starts a due usage report fetch for a subscriber's account
+(usage_report.py, detached), then prints the passthrough status
 line's output unchanged, or a short line of its own. Never fails, never waits long.
 """
 from __future__ import annotations
@@ -29,20 +30,37 @@ def _short_line(status) -> str:
         used = win.get("used_percentage") if isinstance(win, dict) else None
         if isinstance(used, (int, float)) and not isinstance(used, bool):
             parts.append(f"{label} {used:g}%")
+    parts += [f"{lane['model']} {lane['used_pct']:g}%" for lane in _scoped_lanes()]
     who = _account_label()
     if who:
         parts.append(who)
     return " · ".join(parts)
 
 
+def _scoped_lanes() -> list:
+    """This session's account's fresh model-scoped weekly lanes from the quota record; [] if none."""
+    try:
+        import quota_record
+        import quota_status
+        import statusline_config as cfg
+        from claude_account import account_key
+        rec = quota_record.read(quota_record.quota_path(cfg.workspace()))
+        held = rec.get("accounts") if isinstance(rec.get("accounts"), dict) else {}
+        return quota_status.scoped_lanes(held.get(account_key(os.environ.get("CLAUDE_CONFIG_DIR"))))
+    except Exception:  # noqa: BLE001
+        return []
+
+
 PREVIOUS = "previous account"
 RESTART_TO_SWITCH = "restart to switch"
+NEXT_REQUEST = "next request uses"
 
 
 def _account_label() -> str:
     """Which login and organisation this session is on, as the quota record names it; "" if unknown.
-    A session still on the account it launched with, after its folder signed in to another, names
-    the launch account and the restart that switches it."""
+    After its folder signed in to another account: a session that keeps its launch account names it
+    and the restart that switches it; one that has moved in place names the folder's; one that moves
+    with its next request says so."""
     try:
         from claude_account import account_digest, account_identity, oauth_account
         acct = oauth_account(os.environ.get("CLAUDE_CONFIG_DIR"))
@@ -58,13 +76,16 @@ def _account_label() -> str:
         change = core_limit_hold.session_account_change(ws)
         if not change:
             return label
-        launched, to = change
-        old = quota_record.recorded_label(ws, launched)
+        on, to, use = change
+        if use == core_limit_hold.LIKELY:
+            return label
+        old = quota_record.recorded_label(ws, on)
+        new = label if label and label != old and account_digest(acct) == to else ""
+        if use == core_limit_hold.PENDING:
+            return " · ".join(p for p in (old or PREVIOUS, f"{NEXT_REQUEST} {new}" if new else "") if p)
         if not old:
             return f"{PREVIOUS} · {RESTART_TO_SWITCH}"
-        if label and label != old and account_digest(acct) == to:
-            return f"{old} · restart to use {label}"
-        return f"{old} · {RESTART_TO_SWITCH}"
+        return f"{old} · restart to use {new}" if new else f"{old} · {RESTART_TO_SWITCH}"
     except Exception:  # noqa: BLE001 — unread is today's label, never a guess
         return label
 
@@ -80,6 +101,11 @@ def main() -> None:
     cfg = None
     try:
         import statusline_config as cfg
+        import core_limit_hold
+        core_limit_hold.observe_session_use(cfg.workspace(), status)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
         import quota_record
         quota_record.record_statusline(cfg.workspace(), status)
     except Exception:  # noqa: BLE001
@@ -87,6 +113,13 @@ def main() -> None:
     try:
         import core_session_model
         core_session_model.record_statusline(cfg.workspace(), status)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        import quota_record
+        import usage_report
+        if quota_record.windows_from_statusline(status) is not None:  # a subscriber's session
+            usage_report.maybe_spawn(cfg.workspace(), os.environ.get("CLAUDE_CONFIG_DIR"))
     except Exception:  # noqa: BLE001
         pass
     try:

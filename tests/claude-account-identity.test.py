@@ -18,6 +18,7 @@ import os
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -119,6 +120,9 @@ class Display(unittest.TestCase):
 
 class Workspace(unittest.TestCase):
     def setUp(self):
+        off = mock.patch.dict(os.environ, {"QUOTA_USAGE_REPORT_ENABLED": "false"})  # no real `claude` spawned
+        off.start()
+        self.addCleanup(off.stop)
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         root = Path(self._tmp.name)
@@ -250,7 +254,7 @@ class Surfaces(Workspace):
     def test_read_quota_routes_the_record_of_the_core_still_on_its_launch_account(self):
         import core_limit_hold as clh
         clh.record_launch_account(self.ws, self.a)
-        self.sl(self.core)
+        self.sl(self.core, now=time.time())
         self._login(Path(self.core), ORG_B)  # the folder switches; the core has not restarted
         out = json.loads(self._read_quota(["read-quota.py", "--json"]))
         self.assertTrue(out["routed"], out)
@@ -381,10 +385,8 @@ class Dashboard(Workspace):
         self.assertEqual(self.dash._quota_account_label({"available": True}), "")
 
 
-class LaunchAccount(Workspace):
-    """A running session keeps the account it launched with; its folder's new sign-in reaches it
-    only on a restart, so the status line names the launch account and the restart."""
-
+class _Launched(Workspace):
+    STORED = True  # the folder holds a stored sign-in file, so a running session keeps its sign-in
     CORE_ENV = {"SUTANDO_CORE_SESSION": "1"}
     SEAT = "sutando-w1"
     WORKER_ENV = {"SUTANDO_WORKER_ID": "w1", "SUTANDO_TMUX_SESSION": SEAT, "SUTANDO_CORE_SESSION": ""}
@@ -399,6 +401,8 @@ class LaunchAccount(Workspace):
         self.addCleanup(patch.stop)
         self.mod = _load("statusline_record_launch", SCRIPTS / "statusline-record.py")
         self.old, self.new = f"{EMAIL} · Org A", f"{EMAIL} · Org B"
+        if self.STORED:
+            (Path(self.core) / clh.STORED_SIGNIN).touch()
 
     def line(self, folder, env):
         with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": folder, **env}):
@@ -406,6 +410,16 @@ class LaunchAccount(Workspace):
 
     def switch(self, folder):
         self._login(Path(folder), ORG_B)
+
+    def record(self, env, now=T0 + 60, five=55, wrote=True):
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": self.core, **env}):
+            self.assertEqual(self.sl(self.core, now=now, five=five), wrote)
+        return self.rec()
+
+
+class LaunchAccount(_Launched):
+    """With a stored sign-in file a running session keeps the account it launched with; its folder's
+    new sign-in reaches it only on a restart, so the status line names the launch account and the restart."""
 
     def test_the_core_after_a_switch_names_its_launch_account_and_the_restart(self):
         self.sl(self.core)                                  # the quota record names A
@@ -456,17 +470,12 @@ class LaunchAccount(Workspace):
         with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": self.core}), \
                 mock.patch.object(self.clh, "account_fingerprint", side_effect=read_while_relaunched):
             change = self.clh.session_account_change(self.ws, self.CORE_ENV)
-        self.assertEqual(change, (self.a, self.b))
+        self.assertEqual(change, (self.a, self.b, self.clh.HELD))
 
     def test_a_core_launch_whose_account_is_unread_replaces_the_last_runs(self):
         self.clh.record_launch_account(self.ws, self.a)
         self.clh.record_launch_account(self.ws, None)
         self.assertIsNone(self.clh.running_account(self.ws))
-
-    def record(self, env, now=T0 + 60, five=55):
-        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": self.core, **env}):
-            self.assertTrue(self.sl(self.core, now=now, five=five))
-        return self.rec()
 
     def test_a_session_launched_on_a_files_its_usage_under_a_after_its_folder_signs_in_to_b(self):
         self.sl(self.core)
@@ -517,13 +526,13 @@ class LaunchAccount(Workspace):
         self.clh.record_launch_account(self.ws, self.a)
         self.assertEqual(self.record({}, T0 + 240, 58)["accounts"][self.b]["utilization_5h"], 0.58, "not a session")
         with mock.patch.object(self.clh, "session_account_change", side_effect=OSError):
-            rec = self.record(self.CORE_ENV, T0 + 300, 59)
-        self.assertEqual(rec["accounts"][self.b]["utilization_5h"], 0.59)
+            rec = self.record(self.CORE_ENV, T0 + 300, 59, wrote=False)
+        self.assertEqual(rec["accounts"][self.b]["utilization_5h"], 0.58, "unread: filed under no account")
         self.assertNotIn(self.a, rec["accounts"])
         with mock.patch.object(self.clh, "session_account_change", side_effect=OSError), \
                 mock.patch.object(self.clh, "running_account", side_effect=OSError):
-            rec = self.record(self.CORE_ENV, T0 + 360, 61)
-        self.assertEqual((rec["account"], rec["accounts"][self.b]["utilization_5h"]), (self.b, 0.61), "core unread")
+            rec = self.record(self.CORE_ENV, T0 + 360, 61, wrote=False)
+        self.assertEqual(rec["accounts"][self.b]["utilization_5h"], 0.58, "core unread: the folder is no default")
 
     def test_a_launch_replacing_the_record_mid_check_never_files_under_two_runs_pairing(self):
         self.clh.record_launch_account(self.ws, self.a)
@@ -533,15 +542,17 @@ class LaunchAccount(Workspace):
         def read_while_relaunched(folder):
             self.clh.record_launch_account(self.ws, self.b)
             return real(folder)
-        with mock.patch.object(self.clh, "account_fingerprint", side_effect=read_while_relaunched):
-            rec = self.record(self.CORE_ENV)
-        self.assertEqual(list(rec["accounts"]), [self.a], "the launch read before the relaunch")
+        with mock.patch.object(self.clh, "account_fingerprint", side_effect=read_while_relaunched), \
+                mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": self.core, **self.CORE_ENV}):
+            self.assertFalse(self.sl(self.core, now=T0 + 60, five=55), "relaunched between the check and the write")
+        self.assertFalse(self.path.exists(), "so nothing is filed, under either run's account")
 
     def test_the_record_label_is_read_only_for_the_digest_asked(self):
         self.sl(self.core)
         self.assertEqual(qr.recorded_label(self.ws, self.a), self.old)
         self.assertIsNone(qr.recorded_label(self.ws, self.b))
         self.assertIsNone(qr.recorded_label(self.ws, None))
+
 
 
 class OwnerOnly(Workspace):

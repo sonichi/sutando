@@ -37,7 +37,7 @@ from . import agent_triggers
 from .acp_client import AUTH_REQUIRED, AcpError, AcpGone, AcpTimeout
 from .file_lock import locked_file
 from .local_task_protocol import parse_attachments
-from .result_markers import _ATTACH_RE, _SPAN_RE, _code_lines, neutralize_markers, parse_markers
+from .result_markers import issued_attachments, neutralize_markers, parse_markers
 from .task_io import AUDIENCE_RULE, NON_OWNER_NOTE
 
 SESSIONS_NAME = "sessions.json"
@@ -341,25 +341,49 @@ def quoted(text):
     return out if not delivery_markers(out) else "(withheld: the text carried a delivery marker)"
 
 
-def owner_text(text, cwd):
+# How many different files one answer may name; each costs several looks at the disk, over a second for thousands.
+MAX_FILES_NAMED = 200
+
+
+def owner_text(text, cwd, log=None):
     """`text` as the owner's turn publishes it: its delivery markers act, as a Claude Code or Codex result's
     do ([channel:], [thread], [reply:], [dm-only], [no-send]), except that an attach marker acts only for a
     regular file under the working directory, rewritten to that file's absolute resolved path (the bridge
     resolves a relative one against its own directory); any other is neutralised and said not attached.
-    Checked again by the guard: if any attach still names a file outside, the whole text is `quoted`."""
+    Each different path is looked at once, and only the first MAX_FILES_NAMED of them: markers past that stay
+    as text, and `log` is told how many.
+    The working directory is resolved once, and every look uses that real folder: a link pointed elsewhere
+    meanwhile cannot widen what is sent. Checked again at the end, as things are then: if the working directory
+    is another folder by now, or an attach names a file outside, the whole text is `quoted`."""
     text = text or ""
-    code, spans = _code_lines(text), [(m.start(), m.end()) for m in _SPAN_RE.finditer(text)]
+    parts, last, seen, past = [], 0, {}, 0
+    markers = issued_attachments(text)    # one shown in code is left as written
+    root = os.path.realpath(cwd)
+    here = not at_or_above_home(root)
 
-    def attach(m):
-        if text.count("\n", 0, m.start()) in code or any(a <= m.start() < b for a, b in spans):
-            return m.group(0)   # shown in code, never issued: left as written
-        path = resolved(cwd, m.group(1).strip()) if m.group(1).strip() else None
-        if path and not at_or_above_home(cwd) and under(cwd, path) and os.path.isfile(path):
-            return "[file: %s]" % path
-        return neutralize_markers(m.group(0)) + " (not attached: only a file under the working directory is sent)"
-    out = _ATTACH_RE.sub(attach, text)
-    if any(a.kind == "attach" and not (under(cwd, a.value) and os.path.isfile(a.value))
-           for a in delivery_markers(out)):
+    def sendable(raw):
+        path = resolved(root, raw) if raw and here else None
+        # Against the folder as resolved above, never resolved anew.
+        return path if path and path.startswith(root.rstrip(os.sep) + os.sep) and os.path.isfile(path) else None
+    for start, end, wanted in markers:
+        if wanted not in seen and len(seen) < MAX_FILES_NAMED:
+            seen[wanted] = sendable(wanted)
+        parts.append(text[last:start])
+        if seen.get(wanted):
+            parts.append("[file: %s]" % seen[wanted])
+        else:
+            past += wanted not in seen
+            parts.append(neutralize_markers(text[start:end]) + (
+                " (not attached: only a file under the working directory is sent)" if wanted in seen
+                else " (not attached: too many different files in one answer)"))
+        last = end
+    if past and log:
+        log("%d attach markers left as text: an answer names at most %d different files" % (past, MAX_FILES_NAMED))
+    out = "".join(parts) + text[last:]
+    sent = {a.value for a in delivery_markers(out) if a.kind == "attach"}
+    # As written too: the bridge resolves a relative path against its own directory.
+    if sent and (os.path.realpath(cwd) != root or at_or_above_home(root)
+                 or any(not (sendable(path) and os.path.isfile(path)) for path in sent)):
         return quoted(text)
     return out
 

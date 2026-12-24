@@ -42,7 +42,8 @@ older than 5 minutes, larger than 4 KiB or outside the schema as absent.
 | `blocked_prompt` | any other prompt that needs a person |
 | `crash_loop` | the core is down after 4 launches in 10 minutes, or the backend supervisor spent a service's recovery budget |
 | `starting` | the core is down and will be revived |
-| `unknown` | nothing reliable to read (hung, unobserved, gateway down, no monitor record) |
+| `disconnected` | the core is up but the relay gateway cannot reach s.space (a network problem; no action is offered, because restarting the core cannot fix it) |
+| `unknown` | nothing reliable to read (hung, unobserved, no monitor record) |
 
 `offline` is never written: the server derives it from missing heartbeats.
 
@@ -78,6 +79,12 @@ older than 5 minutes, larger than 4 KiB or outside the schema as absent.
 
 An unknown runtime gets `restart_core` and `escape_prompt` only.
 
+A blocked prompt that is Claude Code's "This session belongs to another account" screen (gate
+`session-account`) is never offered `escape_prompt`: Escape on that screen exits the CLI. The
+executor also refuses `escape_prompt`, and a worker's Retry now sends no Escape, while that screen
+shows. Its card's buttons, `continue_account`, `continue_account_always` and `leave_account`, are card-only
+verbs (`CARD_ONLY_ACTIONS`), never published in the record.
+
 ## On the heartbeat
 
 The gateway bridge sends the record as `health.recovery` with the `core_recovery.v1`
@@ -108,6 +115,7 @@ the recovery actions for its state, picked by `recovery_actions.card_controls`:
 | Limit menu (`/rate-limit-options`) | every choice the menu shows, in its own words, but a purchase or a model switch (keystrokes), Refresh options; the core also gets Restart core |
 | Paused by the relaunch hold | Retry now, Switch to <model>, Switch runtime, Refresh options |
 | Other blocked prompt (core) | Refresh options, Restart core |
+| "This session belongs to another account" (core or worker seat) | Continue, and don't ask again (the same verified answer the monitor gives, for exactly the account and organisation the card names, `delivery.session_account_gate`, choosing the screen's "don't ask again" row where it is drawn and the account has no organisation, else the copy row, whose screen names the organisation; the owner's consent for that pair is kept for every session on this computer), Continue this once (the copy row), Leave it (nothing pressed); never Escape, which exits the CLI on that screen |
 | Crash loop (`core_crash_loop`) | the core: Restart core; a stopped service: none (only an app restart clears it) |
 
 No card offers a purchase or an account change: a step-up id (`buy_credits`, `add_account`,
@@ -132,9 +140,15 @@ menu: if the screen changed since the tap, nothing is typed. The record publishe
 `switch_models` (keys), `model_labels` and `menu` (the runtime's words, at most 8, never a
 purchase).
 
-A worker seat is never offered or run a switch: it shares the core's config dir, where the CLI's
-`/model` saves the default for every session. The card, the notice and the reply say so in one
-sentence (`hitl.recovery.SEAT_MODEL_LOCKED`). Codex rows are shown but not switchable yet.
+A Claude pool worker's limit card offers the same rows, less the model that worker runs. A tap
+switches it in place with `scripts/switch-model.sh <model> --confirm --target worker --shared-folder`,
+as its own model card does: the core starts on its own pick, so its model does not change. The CLI
+takes no `/model` under its limit menu, so a worker's menu is dismissed first with one Escape (never
+on the session-account screen), and the switch runs only once the menu is gone. A wait-for-the-reset
+banner still up after the switch gets one Escape too, and `continue` follows once the worker is idle, unless it was already
+working again when the tap ran. With no list read yet, the card points to Change on the Model row in its
+profile (`hitl.recovery.SEAT_MODEL_SWITCH`), as the text notice and its reply do. Codex rows are shown
+but not switchable yet.
 
 A tap goes through the HITL reply handler (owner only, the card's own room, revision and guard)
 to `state/recovery/actions/<hitl_id>.json`. The monitor watching that card's session runs it
@@ -209,6 +223,16 @@ the card. The reply handler records the revision the accepted tap answered
 hand-off runs only when its revision is the one the card accepted. A hand-off of any other tap
 (one made before the card last asked again, or one that is not the tap the card is running) is
 never run and never changes the card or its receipt; it adds one `stale` audit line.
+
+**Words typed with a tap.** The monitor reads the button only, so words the owner types with a tap
+on a card about a session (`<label>: <words>`, or the client's `answer`) go on to the core as his
+message, after the same owner, tier and room checks, naming the card, the button and the session
+(`hitl.replies.owed_words`, `last_words`). The button runs as usual. On the core's own card the
+message waits in the task queue the core reads when it is back, like any message sent meanwhile. The
+card keeps the ids of the taps whose words it took (`words_from`), so a tap served again neither
+presses the button nor asks a second time; only a hand-off the bridge stopped before writing is
+written again, and the monitor runs one tap once. If the card had changed, the words still arrive and say
+that the button did nothing.
 
 A receipt names its own tap: beside `action_id` it carries the optional field `tap_revision`, the
 card revision the tap answered, written in the receipt's one atomic file (left out when the

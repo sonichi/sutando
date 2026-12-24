@@ -14,9 +14,11 @@ mkdir -p "$WORK/stubbin"
 cp "$REPO/tests/fixtures/fswatch-poll-stub.sh" "$WORK/stubbin/fswatch"; chmod +x "$WORK/stubbin/fswatch"
 # A stand-in core: bash under the name `claude`, which is what the ancestor walk reads.
 ln -s "$(command -v bash)" "$WORK/stubbin/claude"
-# The real ps, except the owner check's own query reports another start time once $PS_REUSE_FLAG exists.
+# The real ps, except that once the flag file exists one query reports another start time:
+# $PS_REUSE_FLAG the owner check's about the core, $PS_SELF_FLAG its question about the watcher itself.
 printf '%s\n' '#!/bin/bash' \
-  'if [ -n "${PS_REUSE_FLAG:-}" ] && [ -e "$PS_REUSE_FLAG" ] && [ "$1 $2" = "-o stat=,lstart=" ]; then' \
+  'if { [ -e "${PS_REUSE_FLAG:-/nonexistent}" ] && [ "$1 $2" = "-o stat=,lstart=" ]; } ||' \
+  '   { [ -e "${PS_SELF_FLAG:-/nonexistent}" ] && [ "$1 $2 $3 $4" = "-o stat= -o lstart=" ]; }; then' \
   "  out=\"\$($(command -v ps) \"\$@\")\" || exit \$?" \
   '  printf "%s\n" "$out" | sed -E "s/[0-9]+:[0-9]+:[0-9]+/00:00:00/"; exit 0' \
   'fi' \
@@ -133,6 +135,19 @@ gone_within "$w" 10; check "(f) with the core's pid reused (same pid, new start 
 alive "$core"; check "(f) ...while that pid itself is still alive" $?
 grep -q "the core that owns this watcher (pid $core) is gone; exiting" "$WS/logs/watch-tasks-stream.log" 2>/dev/null; check "(f) ...and logs the exit" $?
 kill -KILL "$core" 2>/dev/null; sleep 0.3
+
+# (g) The watcher's own pid now names another process: the checker leaves it alone, though the core is gone.
+new_ws selfreuse
+PS_SELF_FLAG="$WS/reused" detach "$WS" claude -c 'echo $$ > "$WS/core.pid"; '"$WCMD"' & wait' _ session
+waitfile "$WS/core.pid"; core="$(cat "$WS/core.pid")"; PIDS+=("$core")
+w="$(stamped "$WS")"; PIDS+=("$w")
+for i in $(seq 1 50); do n="$(nap)"; [ -n "$n" ] && break; sleep 0.1; done
+[ -n "$n" ]; check "(g) the owner checker is running" $?
+touch "$WS/reused"; kill -KILL "$core"
+sleep 8
+alive "$w"; check "(g) a process that reused the watcher's pid is never signalled" $? "$(tail -3 "$WS/w.err" | tr '\n' '|')"
+[ -z "$(nap)" ]; check "(g) ...and the checker has ended" $?
+kill -TERM "$w" 2>/dev/null; sleep 0.3
 
 # (c) No runtime ancestor, the plain-shell launcher killed: never self-exits.
 new_ws noowner

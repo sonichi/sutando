@@ -62,6 +62,16 @@ def offered(card: Mapping[str, object]) -> dict:
     return {t: c for t, c in out.items() if t and c is not None}
 
 
+def sealed_offers(card: Mapping[str, object]) -> list:
+    """The reply texts of `card` that hand over its sealed input (uses_input, on an input with a seal)."""
+    inp = card.get("input")
+    if not (isinstance(inp, dict) and isinstance(inp.get("seal"), dict)):
+        return []
+    offers = offered(card)
+    return sorted({b["reply"].strip() for b in _actions(card) if b.get("kind") == "reply" and b.get("uses_input") is True
+                   and isinstance(b.get("reply"), str) and b["reply"].strip() in offers})
+
+
 def has_picker(card: Mapping[str, object]) -> bool:
     """Whether `card` holds a connect picker, whose no-match path replies "Connect <typed text>"."""
     return any(b.get("kind") == "connect_picker" for b in _actions(card))
@@ -118,6 +128,7 @@ def record(workspace: Path, event_id: str, card: Mapping[str, object], *, room: 
     if not (isinstance(event_id, str) and event_id.startswith("$")):
         return False
     payloads, picker, card_id = offered(card), has_picker(card), str(card.get("id") or "")
+    sealed = {"sealed": sealed_offers(card)} if sealed_offers(card) else {}
     from file_lock import locked_file
     from local_record import write_whole
     now = time.time() if now is None else now
@@ -145,7 +156,7 @@ def record(workspace: Path, event_id: str, card: Mapping[str, object], *, room: 
                 # Recorded after the card that replaced it: kept as it would be had it been recorded first.
                 by = max(newer, key=lambda k: float(same[k].get("issued_at") or 0))
                 mine = {"card_id": card_id, "offers": payloads, "picker": picker, "room": room, "lane": lane,
-                        "handler": handler, "expires_at": now + ttl_s}
+                        "handler": handler, "expires_at": now + ttl_s, **sealed}
                 retired[event_id] = _retire(mine, "replaced", now, by=by)
                 _save(path, cards, retired)
                 return False
@@ -154,7 +165,8 @@ def record(workspace: Path, event_id: str, card: Mapping[str, object], *, room: 
                 retired[k] = _retire(v, "replaced", now, by=event_id)
         if payloads or picker:
             cards[event_id] = {"card_id": card_id, "offers": payloads, "picker": picker, "room": room,
-                               "lane": lane, "handler": handler, "expires_at": now + ttl_s, "issued_at": order}
+                               "lane": lane, "handler": handler, "expires_at": now + ttl_s, "issued_at": order,
+                               **sealed}
         _save(path, cards, retired)
     return bool(payloads or picker)
 
@@ -175,7 +187,7 @@ def _retire_until(entry: object, now: float) -> float:
 
 
 # What a retired record keeps of its card, so a later tap on it is still known as one on this agent's card.
-_KEPT = ("room", "card_id", "lane", "handler", "offers", "picker")
+_KEPT = ("room", "card_id", "lane", "handler", "offers", "picker", "sealed")
 
 
 def _retire(entry: object, why: str, now: float, by: str = "") -> dict:

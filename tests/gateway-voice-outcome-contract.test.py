@@ -485,6 +485,17 @@ class NamedInstance(_Bridge):
         self.assertTrue(self.accepted(ASK_B))
         self.assertEqual(gw._delivery_core().backend.root.name, ".outbox.dev")
 
+    def test_a_fold_that_names_its_holder_by_broker_id_sends_that_id(self):
+        # The task file's own `task_id:` header shows the broker id, without the instance.
+        holder = self.serve(voice_ask(ASK_A))
+        asker = self.serve(voice_ask(ASK_B))
+        self.answer(holder, "[REPLIED]")
+        self.answer(asker, f"[deduped: {ASK_A}]")
+        self.drain(asker)
+        self.assertEqual(self.broker.results(), [
+            {"id": ASK_B, "body": "", "consolidated_into": ASK_A, "capabilities": CONTRACT,
+             "dm_only": False}])
+
     def test_a_fold_into_a_re_ask_strips_the_instance_and_the_hash(self):
         ask = self.serve(voice_ask(ASK_A))
         gw.ARCHIVE_RESULTS_DIR.mkdir(parents=True, exist_ok=True)

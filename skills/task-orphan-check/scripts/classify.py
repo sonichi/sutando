@@ -108,6 +108,7 @@ if str(REPO / "src") not in sys.path:
 
 import core_limit_hold  # noqa: E402
 import local_task_protocol as ltp  # noqa: E402
+from result_markers import neutralize_markers  # noqa: E402
 
 # The worker-pool skill is optional: without it there is no router, so nobody can
 # hold a task. Any stat failure but ENOENT propagates — unreadable is not absent.
@@ -250,6 +251,14 @@ def channel_label(headers: dict) -> str:
     return f"{name} ({cid})" if name else (cid or "DM")
 
 
+def request_preview(text: str, limit: int = 100) -> str:
+    """The first line of what the person asked (the `task:` value, past any quoted reply and bridge
+    block), with file/skip/redirect markers made inert before the cut."""
+    words = ltp.split_reply_context(ltp.sender_words(ltp.parse_task_headers(text)))[1]
+    first = next((ln.strip() for ln in words.splitlines() if ln.strip()), "")
+    return neutralize_markers(first)[:limit]
+
+
 def classify_task(path: Path, workspace: Path, now: float, held: frozenset | None = None) -> dict:
     text = path.read_text(errors="replace")
     # Shape-union parser: this pass classifies files from every writer and
@@ -269,6 +278,7 @@ def classify_task(path: Path, workspace: Path, now: float, held: frozenset | Non
         "access_tier": tier,
         "channel_id": headers.get("channel_id") or headers.get("chat_id") or "",
         "label": channel_label(headers),
+        "preview": request_preview(text),
         "age_s": age_s,
         "age_from": age_from,
         "import": False,

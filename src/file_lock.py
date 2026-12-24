@@ -16,6 +16,11 @@ except ModuleNotFoundError:
 
 
 _WIN_LOCK_OFFSET = 1 << 20
+_POLL_SEC = 0.05
+
+
+class LockTimeout(TimeoutError):
+    """Another holder kept the lock past the caller's `timeout`."""
 
 
 def lock_fd(fd: int, *, blocking: bool = True) -> None:
@@ -56,15 +61,28 @@ def unlock_fd(fd: int) -> None:
     msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
 
 
+def lock_fd_within(fd: int, path: Path, timeout: "float | None") -> None:
+    """Take the exclusive lock, waiting at most `timeout` seconds (None: indefinitely), else LockTimeout."""
+    if timeout is None:
+        lock_fd(fd)
+        return
+    deadline = time.monotonic() + timeout
+    while not try_lock_fd(fd):
+        if time.monotonic() >= deadline:
+            raise LockTimeout(f"{path} still held by another process after {timeout:g}s")
+        time.sleep(_POLL_SEC)
+
+
 @contextmanager
-def locked_file(path: Path, *, create_mode: int = 0o644):
-    """Hold a blocking exclusive lock for the duration of a transaction."""
+def locked_file(path: Path, *, create_mode: int = 0o644, timeout: "float | None" = None):
+    """Hold an exclusive lock for the duration of a transaction. With `timeout`, waits at most that
+    many seconds for another holder, then raises LockTimeout; without it, waits indefinitely."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(str(path), os.O_CREAT | os.O_RDWR, create_mode)
     acquired = False
     try:
-        lock_fd(fd)
+        lock_fd_within(fd, path, timeout)
         acquired = True
         yield fd
     finally:

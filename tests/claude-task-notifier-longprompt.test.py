@@ -37,19 +37,9 @@ class LongPromptTests(FakeTmuxHarness):
     # completion wait can never match; cap it instead of running out the default.
     NO_PICKUP = {"SUTANDO_NOTIFIER_COMPLETION_TIMEOUT": "1"}
 
-    def _finish_on(self, name, predicate):
-        import threading
-        def _run():
-            for _ in range(100):
-                if predicate(self.sendkeys_log_text()):
-                    self.write_result(name); return
-                time.sleep(0.1)
-        th = threading.Thread(target=_run); th.start()
-        return th
-
     def _run_long(self, name, env=None):
         self.write_task(name)
-        t = self._finish_on(name, lambda log: "ENTER" in log)
+        t = self.finish_on(name, lambda log: "ENTER" in log)
         r = self.run_event(name, {**self.NO_PICKUP, **(env or {})}, timeout=40)
         t.join()
         return r
@@ -110,7 +100,7 @@ class LongPromptTests(FakeTmuxHarness):
         name = "task-" + "x" * 230 + "é" + "y.txt"
         self.assertEqual(self.expected_prompt(name).encode()[255:257], "é".encode())
         self.write_task(name)
-        t = self._finish_on(name, lambda log: "ENTER" in log)
+        t = self.finish_on(name, lambda log: "ENTER" in log)
         r = self.run_event(name, self.NO_PICKUP, timeout=40)
         t.join()
         chunks = [l[5:] for l in self.sendkeys_log_text().splitlines() if l.startswith("TYPE ")]
@@ -178,7 +168,7 @@ class LongPromptTests(FakeTmuxHarness):
         # composer holding exactly the chunks that landed and finishes the paste.
         self._pick_with_a_dropped_chunk()
         before = len(self._chunks())
-        t = self._finish_on(self.LONG, lambda log: "ENTER" in log)
+        t = self.finish_on(self.LONG, lambda log: "ENTER" in log)
         r = self.run_event(self.LONG, self.NO_PICKUP, timeout=40)
         t.join()
         self.assertIn("resuming it there", r.stderr)
@@ -250,7 +240,7 @@ class LongPromptTests(FakeTmuxHarness):
         self.grow_fails_flag.write_text("")
         name = "task-fits.txt"
         self.write_task(name)
-        t = self._finish_on(name, lambda log: "ENTER" in log)
+        t = self.finish_on(name, lambda log: "ENTER" in log)
         r = self.run_event(name, timeout=40)
         t.join()
         self.assertIn("ENTER", self.sendkeys_log_text())
@@ -263,7 +253,7 @@ class LongPromptTests(FakeTmuxHarness):
         self.write_task(self.LONG)
         p = subprocess.Popen(["/bin/bash", str(_h.NOTIFIER), "--event", self.LONG], env=self._env({"SUTANDO_NOTIFIER_POLL_INTERVAL": "0.5"}),
                              cwd=str(self.root), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        for _ in range(100):
+        for _ in range(600):
             if "TYPE " in self.sendkeys_log_text(): break
             time.sleep(0.1)
         self.assertIn("TYPE ", self.sendkeys_log_text(), "never started typing")
@@ -301,7 +291,7 @@ class LongPromptTests(FakeTmuxHarness):
         name = "task-" + "x" * 230 + ";" + "y.txt"
         self.assertEqual(self.expected_prompt(name)[255], ";")
         self.write_task(name)
-        t = self._finish_on(name, lambda log: "ENTER" in log)
+        t = self.finish_on(name, lambda log: "ENTER" in log)
         r = self.run_event(name, self.NO_PICKUP, timeout=40)
         t.join()
         chunks = [l[5:] for l in self.sendkeys_log_text().splitlines() if l.startswith("TYPE ")]

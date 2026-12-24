@@ -524,6 +524,7 @@ class Heartbeat(unittest.TestCase):
         for name, value in (("_STATE", Path(tmp.name)), ("_heartbeat_retry_at", 0.0),
                             ("_last_heartbeat_at", 0.0), ("_last_core_health", None),
                             ("_core_recovery_refused_until", 0.0), ("_quota_status_refused_until", 0.0),
+                            ("_quota_scoped_refused_until", 0.0),
                             ("_HEALTH_COMMAND", None), ("_core_recovery_logged", None),
                             ("_CORE_RECOVERY_READER", None),
                             ("_QUOTA_STATUS_READER", lambda: self.block)):
@@ -571,6 +572,85 @@ class Heartbeat(unittest.TestCase):
         self.assertEqual(rgb._core_recovery_refused_until, 0.0)
         nxt = self.beat(core_row(), force=True, req=refuse)
         self.assertEqual((len(self.sent), "quota" in nxt["health"]), (1, False), "held back, one POST")
+
+    def _scoped(self):
+        self.block = {**self.block, "weekly_scoped": [{"model": "Opus", "used_pct": 61.0, "resets_at": 1796547600}]}
+        return {k: v for k, v in self.block.items() if k != "weekly_scoped"}
+
+    @staticmethod
+    def _refuse(key):
+        def req(body):
+            quota = (body.get("health") or {}).get("quota")
+            if quota is not None and (key is None or key in quota):
+                raise urllib.error.HTTPError("u", 422, "bad", {}, io.BytesIO(b""))
+            return {}
+        return req
+
+    def test_refused_scoped_lanes_fall_back_to_the_base_block(self):
+        base = self._scoped()
+        body = self.beat(core_row(), force=True, req=self._refuse("weekly_scoped"))
+        self.assertEqual(len(self.sent), 2)
+        self.assertEqual(body["health"]["quota"], base)
+        self.assertIn(rgb.QUOTA_STATUS_CAPABILITY, body["capabilities"])
+        self.assertEqual(rgb._quota_status_refused_until, 0.0)
+        nxt = self.beat(core_row(), force=True, req=self._refuse("weekly_scoped"))
+        self.assertEqual((len(self.sent), nxt["health"]["quota"]), (1, base), "lanes held back, one POST")
+
+    def test_a_refused_base_block_is_still_omitted_for_the_hour(self):
+        self._scoped()
+        body = self.beat(core_row(), force=True, req=self._refuse(None))
+        self.assertEqual(["quota" in (b.get("health") or {}) for b in self.sent], [True, True, False])
+        self.assertNotIn("weekly_scoped", self.sent[1]["health"]["quota"])
+        self.assertNotIn(rgb.QUOTA_STATUS_CAPABILITY, body["capabilities"])
+        self.assertGreater(rgb._quota_status_refused_until, time.time())
+        nxt = self.beat(core_row(), force=True, req=self._refuse(None))
+        self.assertEqual((len(self.sent), "quota" in nxt["health"]), (1, False), "held back, one POST")
+
+    def test_scoped_lanes_are_tried_again_after_the_bound(self):
+        self._scoped()
+        self.beat(core_row(), force=True, req=self._refuse("weekly_scoped"))
+        later = time.time() + rgb.CORE_RECOVERY_REFUSED_BACKOFF_S + 1
+        with mock.patch.object(rgb.time, "time", return_value=later):
+            body = self.beat(core_row(), force=True)
+        self.assertEqual((len(self.sent), body["health"]["quota"]), (1, self.block))
+
+    def test_an_accepting_broker_gets_the_scoped_block_in_one_post(self):
+        self._scoped()
+        body = self.beat(core_row(), force=True)
+        self.assertEqual((len(self.sent), body["health"]["quota"]), (1, self.block))
+        self.assertEqual(rgb._quota_scoped_refused_until, 0.0)
+
+    def test_an_answer_other_than_400_or_422_sets_no_lane_hold(self):
+        self._scoped()
+        for code in (500, 503, 429, 401):
+            def fail(body, code=code):
+                raise urllib.error.HTTPError("u", code, "no", {}, io.BytesIO(b""))
+            rgb._last_core_health = None
+            try:
+                self.assertIsNone(self.beat(core_row(), force=True, req=fail))
+            except urllib.error.HTTPError as e:
+                self.assertEqual(e.code, 401, "only an auth refusal leaves the beat as an error")
+            self.assertEqual(len(self.sent), 1, f"HTTP {code}: no resend")
+            self.assertIn("weekly_scoped", self.sent[0]["health"]["quota"])
+            self.assertEqual((rgb._quota_scoped_refused_until, rgb._quota_status_refused_until), (0.0, 0.0))
+            rgb._heartbeat_retry_at = 0.0
+            nxt = self.beat(core_row(), force=True)
+            self.assertEqual(nxt["health"]["quota"], self.block, f"HTTP {code}: lanes on the next beat")
+
+    def test_the_largest_block_the_recorder_can_write_fits_the_bound(self):
+        import quota_record as qr
+        now = 1_800_000_000.0
+        rows = [{"kind": "weekly_scoped", "percent": 99.9 - i, "resets_at": qr.iso(now + 86400),
+                 "scope": {"model": {"display_name": "M" * 60}}} for i in range(qr.MAX_SCOPED_LANES + 5)]
+        lanes = qr.lanes_from_usage_report({"rate_limits": {"limits": rows}})
+        self.assertEqual([len(r["model"]) for r in lanes["weekly_scoped"]], [40] * qr.MAX_SCOPED_LANES)
+        rec = {"utilization_5h": 9.9999, "resets_at_5h": qr.iso(now + 3600), "utilization_7d": 9.9999,
+               "resets_at_7d": qr.iso(now + 86400), "limit_state": "rejected",
+               "rejected_until": qr.iso(now + 86400), "last_checked": qr.iso(now),
+               "usage_report": {**lanes, "read_at": qr.iso(now), "stale_after_s": 1800}}
+        block = qs.project(rec, now=now + 60, scoped=True)
+        self.assertEqual(len(block["weekly_scoped"]), qr.MAX_SCOPED_LANES)
+        self.assertLessEqual(len(json.dumps(block)), rgb.QUOTA_STATUS_MAX_BYTES)
 
     def test_a_held_block_does_not_beat_early_and_a_moved_one_does(self):
         clock = [1000.0]
@@ -641,6 +721,12 @@ class Switch(unittest.TestCase):
         self.assertTrue(skill_config.enabled("QUOTA_STATUS_PUBLISH", self.MANIFEST, environ={}))
         self.assertFalse(skill_config.enabled("QUOTA_STATUS_PUBLISH", self.MANIFEST,
                                               environ={"QUOTA_STATUS_PUBLISH": "false"}))
+
+    def test_scoped_weekly_lanes_on_by_default_and_off_by_env(self):
+        import skill_config
+        self.assertTrue(skill_config.enabled("QUOTA_SCOPED_WEEKLY_PUBLISH", self.MANIFEST, environ={}))
+        self.assertFalse(skill_config.enabled("QUOTA_SCOPED_WEEKLY_PUBLISH", self.MANIFEST,
+                                              environ={"QUOTA_SCOPED_WEEKLY_PUBLISH": "false"}))
 
 
 if __name__ == "__main__":

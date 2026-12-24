@@ -8,22 +8,30 @@ only a record of the core's own login, by the rule the recovery record and the l
 and a proxy record to its `acct_` label). With `worker`, a pool worker on the core's Claude folder
 gets the core's block; one on its own folder the record of the account its current run was launched
 on (`core_limit_hold.seat_launch`): the top level when it is that login's, else its entry under
-`accounts`; an unknown account has no block.
+`accounts`; an unknown account has no block. While the core is between two accounts (its folder
+sign-in changed under it and the session is not confirmed there yet) there is no block.
 The block carries only the 5-hour and 7-day used percentages and reset times, the limit state, when a limit resumes, and when the
-record was last checked. Never the account digest, the `accounts` map, headers, the rejection
+record was last checked; with `scoped`, also each fresh model-scoped weekly lane of the usage report (`scoped_lanes`). Never the account digest, the `accounts` map, headers, the rejection
 ledger, the model or anything else in the record.
 
 `Debounced` holds the block steady between meaningful changes, so the heartbeat's own
 change check beats early only when a percentage moved by at least one point or the limit state
 flipped; otherwise the held block is refreshed at most every five minutes.
 
-    quota_status.py show     the block as it would be sent now (read-only)
+    quota_status.py show     the block as it would be sent now, else why there is none (read-only);
+                             that reason is a `quota_state.v1` object, never a quota block
+
+`unknown()` says why no block is served, when that is known, as the `quota_state.v1` object the bridge
+sends as `health.quota_state` in place of the block: `{"v": 1, "state": "unconfirmed", "reason":
+"account_changed"}`. It carries no name and no limit state. When the Mac holds a current reading for the account the folder is
+signed in to, it also carries `account_reading` (`account_reading()`), marked as that account's, not the session's.
 
 The literal wire example is `contracts/quota_status.v1/heartbeat.json`.
 """
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import sys
@@ -33,12 +41,18 @@ from typing import Any, Callable, Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import quota_availability as qa
+import quota_record
 from workspace_default import resolve_workspace, status_read_path
 
 CAPABILITY = "quota_status.v1"
 VERSION = 1
 LIMIT_STATES = ("allowed", "overage", "rejected")
 WINDOWS = (("five_hour", "5h"), ("seven_day", "7d"))
+STATE_CAPABILITY = "quota_state.v1"
+UNCONFIRMED = {"v": VERSION, "state": "unconfirmed", "reason": "account_changed"}
+# The account's own reading is shown only while it is this fresh (its own `last_checked`).
+ACCOUNT_READING_MAX_AGE_S = 600.0
+ACCOUNT_SCOPE = "account"
 MIN_POINTS = 1.0
 MAX_HOLD_S = 300.0
 
@@ -53,7 +67,7 @@ def _epoch(value: Any) -> Optional[int]:
     n = _num(value)
     if n is not None:
         return int(n)
-    at = qa._parse_when(value)
+    at = qa.parse_when(value)
     return int(at) if at is not None else None
 
 
@@ -78,6 +92,54 @@ def _window(record: dict, short: str) -> Optional[dict]:
     return {"used_pct": round(frac * 100.0, 1), "resets_at": reset}
 
 
+def _report(record: dict, now: float, since: Optional[float] = None) -> Optional[dict]:
+    """The record's usage report block while it is fresh (read within its own `stale_after_s`), else None.
+    Never one read before `since` (when the session moved to this account), nor one whose all-model
+    week is another account's than the record's own 7-day window."""
+    rep = record.get("usage_report") if isinstance(record.get("usage_report"), dict) else None
+    read_at = qa.parse_when(rep.get("read_at")) if rep else None
+    ttl = _num(rep.get("stale_after_s")) if rep else None
+    if read_at is None or ttl is None or not read_at <= now + 60 or now - read_at > ttl:
+        return None
+    if since is not None and read_at < since:
+        return None
+    week = _window(record, "7d")
+    if quota_record.report_of_another_account(rep, week["resets_at"] if week else None, now):
+        return None
+    return rep
+
+
+def _lane(win: Any, now: float) -> Optional[dict]:
+    used = _num(win.get("used_pct")) if isinstance(win, dict) else None
+    if used is None or not math.isfinite(used) or used < 0:
+        return None
+    reset = _epoch(win.get("resets_at"))
+    if reset is not None and reset <= now:
+        return None
+    return {"used_pct": round(min(used, 100.0), 1), "resets_at": reset}
+
+
+def scoped_lanes(record: Any, now: Optional[float] = None, since: Optional[float] = None) -> list:
+    """Each model-scoped weekly lane of a fresh usage report whose window has not reset:
+    [{"model": <the report's display name>, "used_pct", "resets_at"}], most used first."""
+    at = time.time() if now is None else now
+    rep = _report(record, at, since) if isinstance(record, dict) else None
+    out = []
+    for row in (rep.get("weekly_scoped") if rep and isinstance(rep.get("weekly_scoped"), list) else []):
+        lane = _lane(row, at)
+        if lane is not None and isinstance(row.get("model"), str) and row["model"]:
+            out.append({"model": row["model"], **lane})
+    return sorted(out, key=lambda r: -r["used_pct"])
+
+
+def report_window(record: Any, kind: str, now: Optional[float] = None,
+                  since: Optional[float] = None) -> Optional[dict]:
+    """The fresh usage report's `kind` row (`session`, `weekly_all`) as a window, else None."""
+    at = time.time() if now is None else now
+    rep = _report(record, at, since) if isinstance(record, dict) else None
+    return _lane(rep.get(kind), at) if rep else None
+
+
 def _limit_state(record: dict) -> str:
     state = record.get("limit_state")
     return state if state in LIMIT_STATES else qa.classify_limit_state(record)
@@ -92,8 +154,11 @@ def _resumes_at(record: dict, windows: dict, now: float) -> Optional[int]:
     return max(ahead)[1] if ahead else None
 
 
-def project(record: Any, now: Optional[float] = None) -> Optional[dict]:
-    """The `quota_status.v1` block for a trusted record, or None when it names no window."""
+def project(record: Any, now: Optional[float] = None, scoped: bool = False,
+            since: Optional[float] = None) -> Optional[dict]:
+    """The `quota_status.v1` block for a trusted record, or None when it names no window. A 5-hour
+    window the status line did not report comes from a fresh usage report's session row. With `since`
+    (when the session moved to the record's account), a usage report read before it gives nothing."""
     if not isinstance(record, dict):
         return None
     at = time.time() if now is None else now
@@ -102,34 +167,129 @@ def project(record: Any, now: Optional[float] = None) -> Optional[dict]:
         win = _window(record, short)
         if win is not None:
             windows[name] = win
+    if "five_hour" not in windows and (session := report_window(record, "session", at, since)) is not None:
+        windows["five_hour"] = session
     if not windows:
         return None
     state = _limit_state(record)
     block = {"v": VERSION, **windows, "limit_state": state}
     if state != "allowed":
         block["resumes_at"] = _resumes_at(record, windows, at)
-    block["last_checked"] = _epoch(record.get("last_checked"))
+    block["last_checked"] = _epoch(qa.observed_at(record))
+    lanes = scoped_lanes(record, at, since) if scoped else []
+    if lanes:
+        block["weekly_scoped"] = lanes
     return block
 
 
 def read(workspace: Path, runtime: Optional[str] = None, now: Optional[float] = None,
          worker: Optional[str] = None,
-         own_folder: Optional[Callable[[str], Optional[bool]]] = None) -> Optional[dict]:
+         own_folder: Optional[Callable[[str], Optional[bool]]] = None, scoped: bool = False) -> Optional[dict]:
     """The block for the core's current login, or for pool worker `worker` (`read_worker`): a worker
     on the core's Claude folder the core's, one on its own folder its own; None when unknown or Codex."""
     if worker is not None:
-        return read_worker(workspace, worker, own_folder, now)[1]
+        return read_worker(workspace, worker, own_folder, now, scoped)[1]
     if runtime == "codex":
         return None
+    between, since = _core_move(workspace)
     raw = _quota_record(workspace)
-    if raw is None:
+    if raw is None or between is not False:  # between accounts, or unread: no account's numbers are the core's
         return None
     # record_for_account applies trusted_record to a status line record; a proxy record needs its label.
-    return project(qa.record_for_account(raw, _core_account(workspace), workspace), now)
+    return project(qa.record_for_account(raw, _core_account(workspace), workspace), now, scoped, since)
+
+
+def unknown(workspace: Path, runtime: Optional[str] = None, worker: Optional[str] = None,
+            own_folder: Optional[Callable[[str], Optional[bool]]] = None,
+            now: Optional[float] = None, with_basis: bool = False) -> Optional[dict]:
+    """Why `read` serves no block, as the `quota_state.v1` object, when the reason is known: the core
+    (or a pool worker on the core's Claude folder) is between two accounts. Else None. No name; the folder
+    account's own reading rides along as `account_reading` when there is a current one; the bridge
+    sends it only to a broker that said it accepts it.
+    A worker's run is read before and after, as `read_worker` does: a run replaced meanwhile gets no reason."""
+    before = None
+    if worker is not None:
+        before = worker_account(workspace, worker, own_folder)
+        run, _account, worker_runtime, shared = before
+        if run is None or worker_runtime == "codex" or not shared:
+            return None
+        import core_recovery_state
+        runtime = core_recovery_state.recorded_runtime(Path(workspace))
+    if runtime == "codex" or _core_move(workspace)[0] is not True:
+        return None
+    if worker is not None and worker_account(workspace, worker, own_folder) != before:
+        return None
+    out = dict(UNCONFIRMED)
+    got, basis = _reading_with_basis(workspace, now)
+    if got is not None:
+        out["account_reading"] = got
+        if with_basis:
+            out["_basis"] = basis  # the sender re-checks it at the moment of sending, and never sends it
+    return out
+
+
+def account_reading(workspace: Path, now: Optional[float] = None) -> Optional[dict]:
+    """The reading `_reading_with_basis` makes, or None."""
+    return _reading_with_basis(workspace, now)[0]
+
+
+def reading_for_basis(workspace: Path, basis: Any, now: Optional[float] = None) -> Optional[dict]:
+    """The reading as it stands now for the folder's account and change generation a reading was taken
+    for (`basis`, from `unknown(with_basis=True)`): rebuilt from the record, so its own date and windows
+    are checked now, not carried over from when it was captured. None when the basis changed or no
+    current reading exists. Called at the moment of sending."""
+    try:
+        reading, current = _reading_with_basis(workspace, now)
+        return reading if reading is not None and current is not None and tuple(basis) == current else None
+    except Exception:  # noqa: BLE001 - unsure is not current
+        return None
+
+
+def reading_basis_current(workspace: Path, basis: Any, now: Optional[float] = None) -> bool:
+    """Whether `reading_for_basis` has a reading now."""
+    return reading_for_basis(workspace, basis, now) is not None
+
+
+def _folder_basis(workspace: Path) -> Optional[tuple]:
+    import core_limit_hold
+    change = core_limit_hold.folder_change(Path(workspace))
+    keys = ("account", "gen", "since", "epoch", "lineage", "history")
+    return None if change is None else tuple(change.get(k) for k in keys)
+
+
+def _reading_with_basis(workspace: Path, now: Optional[float] = None) -> tuple:
+    """(reading, basis) of the account the core's folder is signed in to, for a display while it is
+    not known which account the session is on: {"scope": "account", "checked_at", "five_hour",
+    "seven_day"} with each window's used_pct and resets_at, from that account's own quota record entry
+    (its login checked by `record_for_seat`) for the account of the folder's present sign-in change
+    (basis: account, generation, time, read before and after, so a change meanwhile gives none), read
+    within ACCOUNT_READING_MAX_AGE_S, its windows not yet reset. (None, None) otherwise. It carries no
+    limit state, no resume time and no name: nothing may hold, resume or switch anything by it."""
+    try:
+        basis = _folder_basis(workspace)
+        raw = _quota_record(workspace)
+        if basis is None or raw is None:
+            return None, None
+        at = time.time() if now is None else now
+        record = record_for_seat(raw, basis[0])
+        checked = _epoch(record.get("last_checked")) if record else None
+        if checked is None or not at - ACCOUNT_READING_MAX_AGE_S <= checked <= at:  # never dated ahead of now
+            return None, None
+        out = {"scope": ACCOUNT_SCOPE, "checked_at": checked}
+        for name, short in WINDOWS:
+            win = _window(record, short)
+            if win is not None and win["resets_at"] is not None and win["resets_at"] > at \
+                    and math.isfinite(win["used_pct"]) and win["used_pct"] >= 0:
+                out[name] = {"used_pct": min(win["used_pct"], 100.0), "resets_at": win["resets_at"]}
+        if len(out) <= 2 or _folder_basis(workspace) != basis:
+            return None, None
+        return out, basis
+    except Exception:  # noqa: BLE001 - no reading is shown rather than a guess
+        return None, None
 
 
 def read_worker(workspace: Path, worker: str, own_folder: Optional[Callable[[str], Optional[bool]]] = None,
-                now: Optional[float] = None) -> tuple:
+                now: Optional[float] = None, scoped: bool = False) -> tuple:
     """(identity, block) for pool worker `worker` from one consistent read: the identity (run id,
     account digest, shared folder) is read before and after the quota, and a change between gives (None, None)."""
     before = worker_account(workspace, worker, own_folder)
@@ -138,10 +298,11 @@ def read_worker(workspace: Path, worker: str, own_folder: Optional[Callable[[str
         block = None
     elif shared:  # it follows the folder's sign-in: exactly the core's block, under the core's runtime
         import core_recovery_state
-        block = read(workspace, runtime=core_recovery_state.recorded_runtime(Path(workspace)), now=now)
+        block = read(workspace, runtime=core_recovery_state.recorded_runtime(Path(workspace)), now=now,
+                     scoped=scoped)
     else:
         raw = _quota_record(workspace)
-        block = project(record_for_seat(raw, account), now) if raw is not None else None
+        block = project(record_for_seat(raw, account), now, scoped) if raw is not None else None
     if worker_account(workspace, worker, own_folder) != before:
         return None, None
     return ((run, account, shared) if block is not None else None), block
@@ -220,6 +381,15 @@ def worker_account(workspace: Path, worker: str,
     return run["id"], account, run["runtime"], shared
 
 
+def _core_move(workspace: Path) -> tuple:
+    """(is between accounts, when it was confirmed on its folder's new one) for the core; (None, None) unread."""
+    try:
+        import core_limit_hold
+        return core_limit_hold.between_accounts(Path(workspace)), core_limit_hold.moved_at(Path(workspace))
+    except Exception:  # noqa: BLE001 -- unread: neither a block nor a reason
+        return None, None
+
+
 def _core_account(workspace: Path) -> Optional[str]:
     """The digest of the account the core is signed in to, as the recovery record reads it."""
     try:
@@ -243,7 +413,10 @@ def moved(old: Optional[dict], new: Optional[dict], min_points: float = MIN_POIN
             return True
         if a and b and abs(a["used_pct"] - b["used_pct"]) >= min_points:
             return True
-    return False
+    lanes = [{r.get("model"): r.get("used_pct") for r in (blk.get("weekly_scoped") or [])} for blk in (old, new)]
+    if lanes[0].keys() != lanes[1].keys():
+        return True
+    return any(abs(lanes[0][m] - lanes[1][m]) >= min_points for m in lanes[0])
 
 
 class Debounced:
@@ -280,10 +453,14 @@ class Debounced:
 
 def main(argv=None) -> int:
     args = sys.argv[1:] if argv is None else argv
-    if args != ["show"]:
-        print("usage: quota_status.py show", file=sys.stderr)
+    if args not in (["show"], ["show", "--scoped"]):
+        print("usage: quota_status.py show [--scoped]", file=sys.stderr)
         return 2
-    print(json.dumps(read(Path(resolve_workspace(migrate=False))), indent=2))
+    import core_recovery_state
+    workspace = Path(resolve_workspace(migrate=False))
+    runtime = core_recovery_state.recorded_runtime(workspace)  # as the gateway adapter reads it
+    block = read(workspace, runtime=runtime, scoped="--scoped" in args)
+    print(json.dumps(block or unknown(workspace, runtime=runtime), indent=2))
     return 0
 
 

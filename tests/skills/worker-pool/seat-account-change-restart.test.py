@@ -644,5 +644,25 @@ class TheSpawnRecordsTheAccount(unittest.TestCase):
             self.assertIsNone(clh.running_account(Path(td), "sutando-worker-x"))
 
 
+    def test_the_record_names_the_model_the_run_starts_on_for_that_run_only(self):
+        with tempfile.TemporaryDirectory() as td:
+            ws, cfg = Path(td) / "ws", Path(td) / "claude"
+            (ws / "state" / "workers" / WID).mkdir(parents=True)
+            cfg.mkdir()
+            (cfg / "settings.json").write_text(json.dumps({"model": "opus"}))
+            with patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(cfg)}):
+                self.assertEqual(sw.launch_model(ws, WID, str(cfg)), "opus", "no pick: the folder's default")
+                (ws / "state" / "workers" / WID / "model").write_text("claude-sonnet-5\n")
+                started = sw.launch_model(ws, WID, str(cfg))
+                self.assertEqual(started, "claude-sonnet-5", "the owner's pick, which the launcher passes")
+                sw.record_launch_account(ws, "sutando-worker-x", ("acct", str(cfg)), "run-1", started)
+            (ws / "state" / "workers" / WID / "model").write_text("claude-haiku-5\n")
+            self.assertEqual(clh.seat_launch_run(ws, "sutando-worker-x", "run-1"),
+                             ("acct", str(cfg), "claude-sonnet-5"), "a later pick never rewrites the launch")
+            self.assertEqual(clh.seat_launch_run(ws, "sutando-worker-x", "run-0"), (None, None, None))
+            with patch.object(clh, "launch_model", side_effect=OSError("unreadable")):
+                self.assertIsNone(sw.launch_model(ws, "not a worker id!", str(cfg)))
+
+
 if __name__ == "__main__":
     unittest.main()

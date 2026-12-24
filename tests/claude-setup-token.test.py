@@ -304,17 +304,17 @@ check(persist("explicit-fake-token", drop=True), "7 an explicit token still pers
 import auth_preflight  # noqa: E402
 
 gate = auth_preflight.check_auth_state
-v = gate(str(CORE), keychain_check=lambda: False, env={}, setup_token_check=lambda d: True, direct_check=lambda: False)
+v = gate(str(CORE), keychain_check=lambda _cd: False, env={}, setup_token_check=lambda d: True, direct_check=lambda: False)
 check(v["verdict"] == "ok", "8 setup token, proxy route: boot gate passes", repr(v))
-v = gate(str(CORE), keychain_check=lambda: False, env={}, setup_token_check=lambda d: True, direct_check=lambda: True)
+v = gate(str(CORE), keychain_check=lambda _cd: False, env={}, setup_token_check=lambda d: True, direct_check=lambda: True)
 check(v["verdict"] == "login_required" and "only the credential proxy can use it" in " ".join(v["reasons"]),
       "8 setup token only, direct mode: refused with a clear reason", repr(v))
-v = gate(str(CORE), keychain_check=lambda: False, env={"ANTHROPIC_BASE_URL": "https://gateway.example.test"},
+v = gate(str(CORE), keychain_check=lambda _cd: False, env={"ANTHROPIC_BASE_URL": "https://gateway.example.test"},
          setup_token_check=lambda d: True, direct_check=lambda: False)
 check(v["verdict"] == "login_required", "8 setup token only, another base URL: refused")
-v = gate(str(CORE), keychain_check=lambda: False, env={}, setup_token_check=lambda d: False, direct_check=lambda: False)
+v = gate(str(CORE), keychain_check=lambda _cd: False, env={}, setup_token_check=lambda d: False, direct_check=lambda: False)
 check(v["verdict"] == "login_required", "8 no setup token: login required, as before")
-v = gate(str(WORKER), keychain_check=lambda: False, env={}, setup_token_check=lambda d: True, direct_check=lambda: False)
+v = gate(str(WORKER), keychain_check=lambda _cd: False, env={}, setup_token_check=lambda d: True, direct_check=lambda: False)
 check(v["verdict"] == "login_required", "8 no account in the folder: login required (a token binds to an account)")
 
 # 9. The account card names the setup token and reads the account without a client secret.
