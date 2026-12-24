@@ -144,7 +144,7 @@ def _find_dm(cfg: dict, call: agent_actions.Client, agent: str, sleep, tries: in
             if isinstance(got, dict) and str(got.get("id") or got.get("agent_mxid") or "").lower() == agent.lower():
                 named = got.get("owner_dm_room", agent)  # a row without the field says nothing either
                 room = gateway_instance.owner_room_candidate(named, agent)
-                why = "found" if room else "names no usable room" if named else "names none"
+                why = "found" if room else "names none" if named is None or named == "" else "names no usable room"
                 unread, broken = unread or why == "names no usable room", broken or why == "names no usable room"
             else:
                 unread = True
