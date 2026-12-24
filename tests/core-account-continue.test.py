@@ -418,6 +418,14 @@ class CoreContinue(unittest.TestCase):
         clh.settle_account_continue(self.ws, second, "sent")
         self.assertFalse(clh.left_continue(self.ws))
 
+    def test_a_continue_the_sender_took_out_again_is_not_looked_for_later(self):
+        self.sign_in("B")
+        key = clh.claim_account_continue(self.ws, stopped_line=True)
+        clh.settle_account_continue(self.ws, key, "removed")
+        kept = json.loads((self.ws / "state" / clh.ACCOUNT_CONTINUE_FILE).read_text())
+        self.assertEqual((kept["state"], kept["removed"]), ("unknown", True))
+        self.assertFalse(clh.left_continue(self.ws), "one standing there now is a person's")
+
     def test_two_monitors_settling_an_unknown_send_at_once_tell_the_owner_once(self):
         self.sign_in("B")
         key = clh.claim_account_continue(self.ws, stopped_line=True)

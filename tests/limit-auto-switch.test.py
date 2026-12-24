@@ -289,6 +289,23 @@ class Monitor(Base):
                                            "Usage limit reached", 1.0, True, step=broken)
         self.assertEqual((did, memo["settled"]), (None, True))
 
+    def test_the_screen_a_closed_limit_menu_leaves_is_a_refused_turn(self):
+        """Claude Code 2.1.353 at a Fable limit, its menu closed: no completion line, and the limit named by the model."""
+        line = "─" * 40
+        pane = ("❯ {asked}\n  ⎿  {said}\n{more}" + line + "\n❯ {box}\n" + line + "\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n")
+        said = "You've hit your Fable limit · resets Dec 26 at 10:59pm (America/Los_Angeles)"
+
+        def at(asked="count to three", said=said, more="", box=""):
+            return pane.format(asked=asked, said=said, more=more, box=box)
+        self.assertEqual(M.refused_turn(at()), ("turn-rejected", said))
+        state, _, prompt, kind = M.compose_state(at(), "idle", True, runtime="claude")
+        self.assertEqual((state, M.is_usage_limit(kind, prompt)), ("blocked-human", True))
+        self.assertTrue(M.limit_under_left_continue(at(box="continue")))
+        for other in (at(box="a draft"), at(asked=""), at(said="Interrupted by user"), at(more="● Going on.\n"),
+                      at(more="✳ Thinking… (2s · esc to interrupt)\n"), at(said="Set model to Opus 5.6"),
+                      at() .replace("❯ count to three", "● done.")):
+            self.assertIsNone(M.refused_turn(other), other)
+
     def test_our_own_unsent_continue_is_taken_out_from_over_a_limit_and_nothing_else_is(self):
         import core_limit_hold
         line = "─" * 40
@@ -313,7 +330,7 @@ class Monitor(Base):
         with mock.patch.object(M, "_pg_deliver", side_effect=deliver):
             self.assertFalse(step(), "a word nobody recorded is not ours")
             record()
-            for other in ({"said": "Interrupted"}, {"box": "continue please"}, {"box": ""}, {"seat": "Worker one"},
+            for other in ({"said": "Interrupted"}, {"seat": "Worker one"},
                           {"enabled": False}, {"runtime": "codex"}):
                 self.assertFalse(step(**other), other)
             self.assertFalse(M.left_continue_step(self.ws, "/s.sock", "sutando-core", None, "claude", None))
@@ -330,6 +347,15 @@ class Monitor(Base):
         with mock.patch.object(M, "_pg_deliver", side_effect=lambda *a, **k: deliver(*a, code=5, **k)):
             self.assertFalse(step(), "the box no longer held exactly it")
         self.assertTrue(core_limit_hold.left_continue(self.ws))
+        # A person's own "continue", typed after ours was gone, is theirs: seen gone once, the record is closed.
+        kept.write_text(json.dumps({"key": "k:1", "at": M.time.time() - 10, "state": "unknown"}))
+        step(box="")
+        self.assertTrue(core_limit_hold.left_continue(self.ws), "too early: the word may still be being drawn")
+        record()
+        step(box="something else")
+        self.assertFalse(core_limit_hold.left_continue(self.ws))
+        with mock.patch.object(M, "_pg_deliver", side_effect=AssertionError("typed by the person, never touched")):
+            self.assertFalse(step())
 
 
 class WorkerWatcher(unittest.TestCase):

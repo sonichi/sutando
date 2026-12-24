@@ -770,7 +770,7 @@ def prompt_row(capture: Optional[str], adapter: RuntimeAdapter) -> Optional[int]
 
 def send_verdict(code: Optional[int], runtime: str = "claude") -> str:
     """"sent" for exit 0; "refused" only for an exit the sender gives before it types anything;
-    "unknown" for every other outcome (9: typed, Enter withheld; 10: typed, Enter not taken, removed;
+    "unknown" for every other outcome (9: typed, Enter withheld; 10: typed, not submitted, removed;
     1, 75, 124, 125; an exit no one documented; a sender that did not finish: `code` None), since keys
     may have reached the pane."""
     if code == 0:

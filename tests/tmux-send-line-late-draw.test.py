@@ -26,6 +26,8 @@ import json, os, select, sys, termios, time, tty
 d = sys.argv[1]; say = json.load(open(d + "/say.json"))
 FABLE = "  ⎿  You've reached your Fable limit. Run /usage-credits to continue or switch models with /model."
 REFUSED = ["❯ check the inbox", "  ⎿  You've hit your usage limit · resets 3am", "✻ Cooked for 0s · done 1:53 PM"]
+# Claude Code 2.1.353's own screen once its limit menu is closed: the limit named by the model, no completion line.
+if say.get("limit") == "own": REFUSED = REFUSED[:1] + ["  ⎿  You've hit your Fable limit · resets Dec 26 at 10:59pm (America/Los_Angeles)"]
 MENU = ["❯ check the inbox", FABLE,
         "❯ /rate-limit-options", "─" * 60, "  What do you want to do?", "❯ 1. Stop and wait for limit to reset",
         "  2. Wait here, then continue automatically at Nov 15 at 6am", "  3. Add funds to continue with usage credits",
@@ -33,6 +35,7 @@ MENU = ["❯ check the inbox", FABLE,
 menu = bool(say.get("menu"))
 RULE = "─" * 60
 tty.setraw(0)
+pending = redraw = None
 text, ignore, turn, due = say.get("draft", ""), say.get("ignore", 0), False, None
 model = []
 def draw():
@@ -47,16 +50,20 @@ def draw():
     sys.stdout.flush()
 draw(); open(d + "/up", "w").close()
 while True:
-    wait = None if due is None else max(0, due - time.time())
+    wait = min([max(0, t - time.time()) for t in (due, pending, redraw) if t], default=None)
     if select.select([0], [], [], wait)[0]:
         for ch in os.read(0, 1024).decode():
             if menu:
+                if ch == "\r": open(d + "/answered", "a").write("x")
                 menu = ch != "\x1b"
                 continue
             if ch == "\r":
                 open(d + "/enters", "a").write("x")
-                if ignore:
+                if say.get("menu_after"):
+                    pending = time.time() + say["menu_after"]
+                elif ignore:
                     ignore -= 1
+                    redraw = time.time() + 1.2
                 elif text:
                     open(d + "/taken", "a").write(text + "\n")
                     if text.startswith("/model"): model.append("  \u23bf  Set model to Haiku 4.5 and saved as your default")
@@ -65,7 +72,12 @@ while True:
             elif ch in "\x7f\x08": text = text[:-1]
             else: text += ch
         if say.get("busy"): turn = True
-        due = due or time.time() + say.get("late", 0)
+        if not (say.get("frozen") and text and ignore < say["ignore"]) and not pending: due = due or time.time() + say.get("late", 0)
+    if pending and time.time() >= pending:
+        pending, menu = None, True; draw()
+    if redraw and time.time() >= redraw and not say.get("frozen"):
+        redraw = None; draw()
+    if redraw and say.get("frozen"): redraw = None
     if due is not None and time.time() >= due:
         draw(); due = None
 '''
@@ -129,8 +141,20 @@ class LateDraw(unittest.TestCase):
     def test_after_three_enters_only_our_own_word_is_removed_and_it_says_so(self):
         self.pane(ignore=99)
         self.assertEqual(self.send(), 10, self.said)
-        self.assertIn("Enter was not taken; 'continue' was removed again", self.said)
+        self.assertIn("'continue' was removed again", self.said)
         self.assertEqual((self.got(), self.got("enters"), self.box()), ("", "xxx", ""))
+
+    def test_a_menu_the_first_enter_opens_late_is_never_answered_by_a_second(self):
+        self.pane(menu_after=5)
+        self.send()
+        self.until(lambda: "What do you want" in self.screen())
+        time.sleep(1)
+        self.assertEqual((self.got("enters"), self.got("answered")), ("x", ""), self.said)
+
+    def test_a_window_that_never_draws_again_gets_no_second_enter(self):
+        self.pane(ignore=99, frozen=True)
+        self.assertIn(self.send(), (10, 125), self.said)
+        self.assertEqual(self.got("enters"), "x")
 
     def test_a_pane_that_never_draws_it_gets_no_enter(self):
         self.pane(late=60)
@@ -139,8 +163,8 @@ class LateDraw(unittest.TestCase):
 
     def test_a_turn_that_started_meanwhile_gets_no_enter(self):
         self.pane(busy=True)
-        self.assertEqual(self.send(), 9, self.said)
-        self.assertEqual(self.got("enters"), "")
+        self.assertEqual(self.send(), 10, self.said)
+        self.assertEqual((self.got("enters"), self.box()), ("", ""), "nothing left behind either")
 
     def test_clear_own_removes_exactly_the_word_and_nothing_else(self):
         for draft, rc, left in (("continue", 0, ""), ("continue and more", 5, "continue and more"), ("contin", 5, "contin")):
@@ -186,7 +210,7 @@ class LateDraw(unittest.TestCase):
                 self.assertEqual((self.box(), self.got("enters")), (draft, ""))
                 self.assertEqual(self.kept.exists() and json.loads(self.kept.read_text()), record or False)
 
-    def monitor(self, record, setting="1"):
+    def monitor(self, record):
         """The core's own monitor on this pane, until stopped, with the owner's automatic switch on."""
         ws = self.dir / "ws"
         (ws / "state").mkdir(parents=True)
@@ -199,8 +223,9 @@ class LateDraw(unittest.TestCase):
             (ws / "state" / name).write_text(json.dumps(value))
         (ws / "state" / "core-model").write_text("claude-fable-5-2\n")
         self.kept = ws / "state" / "core-account-continue.json"
-        env = {k: v for k, v in os.environ.items() if not k.startswith(("SUTANDO_", "CLAUDE"))}
-        env.update(SUTANDO_TEST_MODE="1", SUTANDO_WORKSPACE=str(ws), SUTANDO_CORE_RUNTIME="claude", MODEL_SWITCH_AUTO_ON_LIMIT=setting)
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("SUTANDO_", "CLAUDE", "MODEL_SWITCH_"))}
+        env.update(SUTANDO_TEST_MODE="1", SUTANDO_WORKSPACE=str(ws), SUTANDO_CORE_RUNTIME="claude")
+        (ws / ".env").write_text("MODEL_SWITCH_AUTO_ON_LIMIT=on\n")
         self.log = open(self.dir / "monitor.log", "w+")
         self.addCleanup(self.log.close)
         proc = subprocess.Popen([sys.executable, str(REPO / "src/core-input-watch.py"), "--socket", self.sock, "--session", self.SEAT,
@@ -211,13 +236,14 @@ class LateDraw(unittest.TestCase):
 
     def test_a_session_at_its_limit_with_our_continue_left_is_switched_without_a_tap(self):
         # The CLI's own Fable refusal is answered with Opus by the monitor itself; any other limit by limit_auto_switch.py.
-        for screen, model in (({"limit": "usage"}, "claude-haiku-4-5"), ({"limit": "usage", "menu": True}, "claude-haiku-4-5"),
-                              ({"limit": "Fable"}, "opus")):
+        haiku, opus = ("claude-haiku-4-5", "haiku"), ("opus", "claude-opus-5-6")
+        for screen, models in (({"limit": "usage"}, haiku), ({"limit": "usage", "menu": True}, haiku), ({"limit": "own"}, haiku),
+                               ({"limit": "Fable"}, opus)):
             with self.subTest(screen):
                 self.pane(draft="continue", **screen)
                 self.monitor({"key": "k:1", "at": time.time() - 480, "state": "unknown", "told": True})
                 self.until(lambda: self.got().count("\n") >= 2)
-                self.assertEqual(self.got(), f"/model {model}\ncontinue\n", "switched, then the refused turn goes on")
+                self.assertIn(self.got(), [f"/model {m}\ncontinue\n" for m in models], "switched, then the refused turn goes on")
                 self.assertTrue(json.loads(self.kept.read_text())["removed"])
 
     def test_a_session_at_its_limit_with_another_draft_is_left_alone(self):

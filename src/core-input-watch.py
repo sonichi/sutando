@@ -279,7 +279,7 @@ def account_continue_step(workspace, styled, runtime, seat, enabled=True, now=No
 def send_account_continue(socket, session) -> str:
     """Type the core's continue through the one guarded sender (scripts/tmux-send-line.sh): under
     its send lock it re-reads the pane and types only into an empty composer that still waits on
-    the limit or shows the stopped-continue line, then Enter. Its pane_gate.send_verdict."""
+    the limit or shows the stopped-continue line, then Enter. Its pane_gate.send_verdict, or "removed": typed, not submitted, and taken out again."""
     if _held("the account continue"):
         return "refused"
     try:
@@ -289,29 +289,49 @@ def send_account_continue(socket, session) -> str:
         return "unknown"
     except OSError:
         return "refused"
-    return send_verdict(out.code)
+    return "removed" if out.code == 10 else send_verdict(out.code)
+
+
+def _box_row(pane):
+    """(rows, index of the input box's row, its text), the last two None when no row shows one."""
+    lines = (pane or "").splitlines()
+    at = next((i for i in range(len(lines) - 1, -1, -1) if _PROMPT_LINE.match(lines[i])), None)
+    return lines, at, None if at is None else lines[at].strip().lstrip("❯").strip()
 
 
 def limit_under_left_continue(pane):
     """Whether `pane` stands at a turn refused for a limit with exactly our own unsent "continue" in its input
     box, which hides the refusal from every reading that needs an empty composer."""
-    word = CONTINUE_AFTER_ACCOUNT_CHANGE[0]
-    lines = (pane or "").splitlines()
-    at = next((i for i in range(len(lines) - 1, -1, -1) if _PROMPT_LINE.match(lines[i])), None)
-    if at is None or lines[at].strip().lstrip("❯").strip() != word:
+    lines, at, text = _box_row(pane)
+    if text != CONTINUE_AFTER_ACCOUNT_CHANGE[0]:
         return False
     bare = "\n".join(lines[:at] + ["❯ "] + lines[at + 1:])
     refused = refused_turn(bare)
     return bool(fable_refusal(bare) or (refused and is_usage_limit(*refused)))
 
 
+def forget_left_continue(workspace, record, pane, now=None):
+    """The word seen gone from the input box is gone for good: a "continue" standing there later is a person's."""
+    text = _box_row(pane)[2]
+    if text is None or text == CONTINUE_AFTER_ACCOUNT_CHANGE[0] or not _is_idle_ready(pane):
+        return
+    if core_limit_hold.left_continue(workspace, record, now=now, older_than=LEFT_DRAWN_S):
+        core_limit_hold.left_continue(workspace, record, removed=True, now=now)
+
+
+#: Longer than Claude Code takes to draw a typed word, so a box still without it is not taken for one it left.
+LEFT_DRAWN_S = 60.0
+
+
 def left_continue_step(workspace, socket, session, pane, runtime, seat, enabled=True):
     """Take the account switch's own "continue", recorded as never seen taken, out of the box of a session that
     stands at a limit (the sender removes it only from a box that holds exactly it). True when it was removed: the
     limit is then read, switched or carded as on any other session."""
+    record = session if seat else None
+    if enabled and runtime in (None, "claude"):
+        forget_left_continue(workspace, record, pane)
     if not enabled or runtime not in (None, "claude") or not limit_under_left_continue(pane):
         return False
-    record = session if seat else None
     if not core_limit_hold.left_continue(workspace, record) or _held("removing the unsent continue"):
         return False
     try:
@@ -782,6 +802,19 @@ def fable_refusal(pane: str):
     return text
 
 
+def _refused_without_completion(lines):
+    """The refusal of a last turn that ended with no completion line (Claude Code 2.1.353, once its limit menu is
+    closed), else None: from the prompt row to the empty composer nothing but the turn's own `⎿` result."""
+    rows = [i for i, ln in enumerate(lines) if _PROMPT_LINE.match(ln)]
+    if len(rows) < 2 or not _composer_is_empty("\n".join(lines)):
+        return None
+    turn = [ln.strip() for ln in lines[rows[-2] + 1:rows[-1]] if not ln.strip().startswith("─")]
+    if not turn or not lines[rows[-2]].strip().lstrip("❯").strip() or not turn[0].startswith("⎿") \
+            or any(core[:1] in "●⏺✻⎿" for core in turn[1:]) or turn_running("\n".join(lines), CLAUDE):
+        return None
+    return next((core.lstrip("⎿").strip() for core in turn if _refusal_line(core)), None)
+
+
 def refused_turn(pane: str):
     """(kind, line) when the pane sits at the idle footer and the turn that ended there —
     the last completed one, with nothing newer below it — was refused: a short turn (≤1s
@@ -792,6 +825,9 @@ def refused_turn(pane: str):
     if not _is_idle_ready(pane):
         return None
     lines = [ln for ln in pane.splitlines() if ln.strip()][-_TURN_WINDOW:]
+    bare = _refused_without_completion(lines)
+    if bare:
+        return "turn-rejected", bare
     done = next((i for i in range(len(lines) - 1, -1, -1) if _TURN_DONE.match(lines[i])), None)
     if done is None:
         return None

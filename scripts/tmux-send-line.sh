@@ -6,7 +6,7 @@
 # · 8 pane no longer waits on a usage limit (--require-limit), or on it or a sign-in stop (--require-stopped)
 # · 9 line typed, Enter withheld: after the write the composer no longer holds exactly it, or the pane
 #   no longer waits on the limit (or the sign-in stop) with it (--require-limit/--require-stopped, claude)
-# · 10 line typed, Enter pressed ENTERS times and not taken, the line removed again (same flags, claude)
+# · 10 line typed, no Enter seen taken, the line removed again (same flags, claude)
 # --clear-own types nothing: it removes the line when the composer holds exactly it (0), else leaves all (5).
 # · 75 another sender busy, or a person's remote turn left text unsent there: retry; once it has not changed
 #   for LEFT_S (src/tmux_pane_keys.py) it is cut and the line sent · 124 send timed out and revoked (both: before the line was typed)
@@ -159,7 +159,7 @@ if [ "$RUNTIME" = claude ] && [ -n "$NEEDLIMIT" ]; then
     sleep "$STEP"
   done
   if [ "$SEEN" != staged ]; then
-    [ "$SEEN" != full ] || clear_own || true
+    if [ "$SEEN" = full ] && clear_own; then echo "tmux-send-line: pane changed after the write — Enter withheld; '$LINE' was removed again" >&2; exit 10; fi
     echo "tmux-send-line: pane changed after the write (composer or limit: $SEEN) — '$LINE' typed, Enter withheld" >&2; exit 9
   fi
   # A repeated Enter goes only where the line still stands: the server checks the cursor, right behind it, too.
@@ -168,16 +168,23 @@ if [ "$RUNTIME" = claude ] && [ -n "$NEEDLIMIT" ]; then
   ROW="$(_capture | "$PY" "$REPO/src/delivery/pane_gate.py" prompt-row --runtime "$RUNTIME")" || ROW=""
   STANDS="#{&&:#{&&:#{==:#{pane_id},$PANE0},#{==:#{cursor_x},$AT}},#{&&:#{==:#{cursor_y},$ROW},#{==:#{pane_in_mode},0}}}"
   [ -n "${EXPECT[1]:-}" ] && STANDS="#{&&:$STANDS,#{==:#{pane_pid},${EXPECT[1]}}}"
-  keys Enter
+  # tmux dates a pane's last output to the second: past that second, a later date is output that followed the Enter.
+  drawn() { "$TMUX" -S "$SOCK" display-message -p -t "$SESSION" '#{window_activity}' 2>/dev/null | tr -dc '0-9'; }
+  settle() { local t0=$SECONDS; while DREW="$(drawn)"; [ -n "$DREW" ] && [ "$(date +%s)" -le "$DREW" ] && [ $((SECONDS - t0)) -lt 2 ]; do sleep "$STEP"; done; }
+  settle; keys Enter
   for ((e = 1; ; e++)); do
-    T0=$SECONDS
-    while [ $((SECONDS - T0)) -lt "$TAKE_S" ]; do
+    T0=$SECONDS; REDREW=""
+    while [ $((SECONDS - T0)) -lt "$DRAW_S" ]; do
+      AT_LOOK="$(drawn)"
       [ "$(composer)" = staged ] || { echo "sent '$LINE' to $SESSION"; exit 0; }
+      # Another Enter only on proof the window has drawn since the last: one still pending may open a menu this would answer.
+      if [ -n "$DREW" ] && [ -n "$AT_LOOK" ] && [ "$AT_LOOK" -gt "$DREW" ]; then REDREW=1; [ $((SECONDS - T0)) -lt "$TAKE_S" ] || break; fi
       sleep "$STEP"
     done
     # A window that keeps the taken line on screen: its cursor has left the line.
     NOW="$(cursor)"; if [ -n "$STOOD" ] && [ -n "$NOW" ] && [ "$NOW" != "$STOOD" ]; then echo "sent '$LINE' to $SESSION"; exit 0; fi
-    [ "$e" -lt "$ENTERS" ] && [ -n "$AT" ] && [ -n "$ROW" ] || break
+    [ -n "$REDREW" ] && [ "$e" -lt "$ENTERS" ] && [ -n "$AT" ] && [ -n "$ROW" ] || break
+    settle; [ "$(composer)" = staged ] || { echo "sent '$LINE' to $SESSION"; exit 0; }
     pane_keys --fence-keys "$STANDS" Enter || true  # not sent or not known: the next look decides
   done
   if clear_own; then echo "tmux-send-line: Enter was not taken; '$LINE' was removed again" >&2; exit 10; fi

@@ -443,7 +443,8 @@ def continue_parked(workspace, repo, wid: str, key: str, *, runner=subprocess.ru
         if verdict != "refused":  # an outcome nobody confirmed keeps its claim and is never replayed
             try:
                 clh.write_status(name, {**continued_for(workspace, wid), "state": verdict,
-                                        **({"why": why} if verdict == "unknown" else {})}, workspace=Path(workspace))
+                                        **({"why": why} if verdict == "unknown" else {}),
+                                        **({"removed": True} if why == NOT_TAKEN else {})}, workspace=Path(workspace))
             except (OSError, ValueError):
                 pass
             return {"result": verdict, **({"why": why} if verdict == "unknown" else {})}

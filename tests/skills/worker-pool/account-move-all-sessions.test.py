@@ -1111,6 +1111,7 @@ class AdoptionEdges(Pool):
         self.cycle()
         self.assertEqual(len(self.typed), 1)
         self.assertIn("continue was typed, but its Enter was not taken, so it was removed again", self.row(W1))
+        self.assertFalse(clh.left_continue(self.ws, self.session(W1)), "a continue standing there later is a person's")
 
     def test_the_record_a_model_switch_reads_is_the_one_written_here(self):
         self.assertEqual(clh.SEAT_CONTINUE_FILE, pam.CONTINUE_FILE)

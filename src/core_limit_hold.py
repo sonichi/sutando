@@ -1495,7 +1495,7 @@ LEFT_STATES = ("unknown", "superseded")
 
 
 def left_continue(workspace: Path, seat: Optional[str] = None, removed: bool = False,
-                  now: Optional[float] = None) -> bool:
+                  now: Optional[float] = None, older_than: float = 0.0) -> bool:
     """Whether the account-switch continue typed for the core (or worker `seat`) may still stand in its input box:
     recorded within LEFT_CONTINUE_S, never seen taken, not removed since. `removed` records that it was taken out."""
     now = time.time() if now is None else now
@@ -1504,7 +1504,7 @@ def left_continue(workspace: Path, seat: Optional[str] = None, removed: bool = F
         with _state_lock(workspace, name):
             rec = json.loads(status_read_path(name, Path(workspace)).read_text(encoding="utf-8"))
             if not isinstance(rec, dict) or rec.get("state") not in LEFT_STATES or rec.get("removed") \
-                    or not 0 <= now - float(rec.get("at") or 0) <= LEFT_CONTINUE_S:
+                    or not older_than <= now - float(rec.get("at") or 0) <= LEFT_CONTINUE_S:
                 return False
             if removed:
                 write_status(name, {**rec, "removed": True}, workspace=Path(workspace))
@@ -1537,7 +1537,7 @@ def _newer_switch(held, key: str) -> bool:
 
 def settle_account_continue(workspace: Path, key: str, verdict: str, now: Optional[float] = None) -> None:
     """Record how the core's claimed continue for `key` ended (pane_gate.send_verdict): "sent" and
-    "unknown" keep the claim (an unknown one is never typed again), "refused" gives it back so the
+    "unknown" keep the claim (an unknown one is never typed again; "removed" is one taken out again), "refused" gives it back so the
     next pass may try. An unknown one is told by confirm_account_continue, if at all. Never raises."""
     try:
         with _state_lock(workspace, ACCOUNT_CONTINUE_FILE):
@@ -1546,6 +1546,8 @@ def settle_account_continue(workspace: Path, key: str, verdict: str, now: Option
                 if verdict == "unknown" and done.get("state") == "unknown":
                     return
                 before = done.pop("before", None) or {}
+                if verdict == "removed":
+                    verdict, done["removed"] = "unknown", True
                 kept = {**done, "state": verdict}
                 if verdict == "unknown":
                     kept["unknown_at"] = time.time() if now is None else now
