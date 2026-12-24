@@ -300,7 +300,7 @@ class TestHandleMessageCallSite(unittest.TestCase):
         self.assertIn("run health check please", body)
 
     def test_non_owner_instructions_run_the_shared_codex_command(self):
-        from policy.guardrail import SANDBOXED_CODEX_COMMAND
+        from policy.guardrail import CONFINED_CODEX_COMMAND
         for number, tier in enumerate(("team", "guest")):
             with self.subTest(tier=tier):
                 bridge.load_tier_map = lambda tier=tier: {"999": tier}
@@ -309,8 +309,9 @@ class TestHandleMessageCallSite(unittest.TestCase):
                 asyncio.run(bridge._handle_discord_message(self._msg))
                 body = (set(self._int_dir.glob("task-*.txt")) - before).pop().read_text()
                 self.assertIn(f"access_tier: {tier}", body)
-                self.assertIn(f"--max 240 -- {SANDBOXED_CODEX_COMMAND} -", body)
-                self.assertIn("never drop the flag", body)
+                self.assertIn(f"--max 240 -- {CONFINED_CODEX_COMMAND} -", body)
+                self.assertIn("never run codex any other way", body)
+                self.assertNotIn("codex exec", body)
                 self.assertNotIn("cannot read project files", body)
 
     def test_task_header_carries_receiving_instance_id(self):

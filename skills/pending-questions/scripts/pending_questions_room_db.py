@@ -287,23 +287,53 @@ def local_close_allowed(ws: Path, ask_id: str) -> tuple:
     return False, f"no held question {ask_id} and no room row was ever confirmed here; nothing to close"
 
 
-def _close_locally(ws: Path, ask_id: str, status: str, why: str, basis: Optional[str] = None) -> tuple:
+HOW_CLOSED = {"chat": "answered in chat, no button pressed", "superseded": "superseded, no answer given",
+              "expired": "expired, no answer given"}
+NOTE_IN_DM = "with a note in the DM"
+
+
+def answer_text(answer, store_room: Optional[str] = None) -> Optional[str]:
+    """The Answer cell for a close: the pressed option's label, the owner's typed words if there were
+    any and the question's room is the one this store's rows live in (else only that a note is in the
+    DM), and when it was answered (UTC). A close with no button (`how`: chat, superseded, expired, else the
+    asking agent's own) says so. None when `answer` is None."""
+    if answer is None:
+        return None
+    if isinstance(answer, str):
+        return answer
+    how = answer.get("how")
+    if not answer.get("label"):
+        return HOW_CLOSED.get(how, "closed by the asking agent, no button pressed")
+    at = answer.get("at")
+    when = f" — answered {time.strftime('%Y-%m-%d %H:%MZ', time.gmtime(float(at)))}" \
+        if isinstance(at, (int, float)) and not isinstance(at, bool) else ""
+    words = " ".join(str(answer.get("words") or "").split())
+    note = ""
+    if words:
+        note = f' — "{words}"' if store_room and answer.get("room") == store_room else f" — {NOTE_IN_DM}"
+    return f"{answer['label']}{when}{note}"
+
+
+def _close_locally(ws: Path, ask_id: str, status: str, why: str, basis: Optional[str] = None,
+                   answer: Optional[str] = None) -> tuple:
     """`basis` given: the caller has the row in view, so the gate is not asked."""
     if basis is None:
         allowed, basis = local_close_allowed(ws, ask_id)
         if not allowed:
             return False, f"not recorded: {basis} ({why})"
     try:
-        p = HeldRecords(ws).close(ask_id, status, note=why)
+        p = HeldRecords(ws).close(ask_id, status, note=why, answer=answer or "")
     except Exception as e:  # noqa: BLE001
         return False, f"UNRECORDED: {why}; and the local close record failed ({type(e).__name__}: {e})"
     return True, f"recorded locally as {status} in {p} ({why}; {basis}); the next reconcile applies it to the row"
 
 
-def resolve(workspace: Path, ask_id: str, status: str, manager=None) -> tuple:
+def resolve(workspace: Path, ask_id: str, status: str, manager=None, answer=None, how: Optional[str] = None) -> tuple:
     """`_close_row`, then the question's decision card is retired once the row is closed (or recorded
-    closed) or the room refuses the close, so no later click can read as a decision."""
-    ok, msg = _close_row(workspace, ask_id, status)
+    closed) or the room refuses the close, so no later click can read as a decision. The row's Answer
+    cell says what closed it: `answer` ({label, at, words, room}: the option pressed), else `how` (chat,
+    superseded, expired) or that the asking agent closed it with no button."""
+    ok, msg = _close_row(workspace, ask_id, status, answer if answer is not None else {"how": how})
     if ok or msg.startswith(REFUSED_PREFIX):
         try:
             gone = cards.retire_cards(manager or cards.manager_for(workspace), ask_id)
@@ -315,7 +345,7 @@ def resolve(workspace: Path, ask_id: str, status: str, manager=None) -> tuple:
     return ok, msg
 
 
-def _close_row(workspace: Path, ask_id: str, status: str) -> tuple:
+def _close_row(workspace: Path, ask_id: str, status: str, answer=None) -> tuple:
     """(closed, message): the row's Closed cell takes `status` (Answered or Resolved) after a
     reconcile files any held question; a store that cannot be written leaves a local close
     record instead. A row in view before the history marker was ever committed commits it
@@ -325,8 +355,9 @@ def _close_row(workspace: Path, ask_id: str, status: str) -> tuple:
     from util_paths import host_label
     ws = Path(workspace)
     store, where = room_store(ws)
+    text = answer_text(answer, where if store is not None else None)
     if store is None:
-        return _close_locally(ws, ask_id, status, f"room database: not used ({where})")
+        return _close_locally(ws, ask_id, status, f"room database: not used ({where})", answer=text)
     try:
         with getattr(store, "operation", nullcontext)():
             reconcile_pending(store, ws, host_label())
@@ -334,15 +365,16 @@ def _close_row(workspace: Path, ask_id: str, status: str) -> tuple:
                 try:
                     Outbox(ws).commit_history(ask_id)
                 except StoreError as e:
-                    return _close_locally(ws, ask_id, status, f"room database: left open — {e}", "its row is in view")
-            store.close(ask_id, status)
+                    return _close_locally(ws, ask_id, status, f"room database: left open — {e}", "its row is in view",
+                                          answer=text)
+            store.close(ask_id, status, answer=text)
             return True, f"room database: {ask_id} -> {status} in {store.where(ask_id)}"
     except GuardFailed as g:
         if not g.current and any(e["ask_id"] == ask_id for e in Outbox(ws).entries()):
-            return _close_locally(ws, ask_id, status, "its held entry has no row yet")
+            return _close_locally(ws, ask_id, status, "its held entry has no row yet", answer=text)
         return False, f"{REFUSED_PREFIX} — {type(g).__name__}: {g}"
     except Exception as e:  # noqa: BLE001
-        return _close_locally(ws, ask_id, status, f"room database unreachable ({type(e).__name__}: {e})")
+        return _close_locally(ws, ask_id, status, f"room database unreachable ({type(e).__name__}: {e})", answer=text)
 
 
 def _redeliver_now(ws: Path, store, out: dict) -> None:
@@ -367,7 +399,7 @@ def _redeliver_now(ws: Path, store, out: dict) -> None:
         out["db_error"] = f"row delivery record not rewritten yet ({type(e).__name__}: {e}); held for reconcile"
 
 
-def _close_for_click(ws: Path, ask_id: str, token: str) -> tuple:
+def _close_for_click(ws: Path, ask_id: str, token: str, answered=None) -> tuple:
     """(closed | stale | deferred, message) for a click claim. Only the room itself can say the
     owner's Status is open, so there is no local fallback: anything it cannot verify defers."""
     from util_paths import host_label
@@ -379,7 +411,8 @@ def _close_for_click(ws: Path, ask_id: str, token: str) -> tuple:
             reconcile_pending(store, ws, host_label())
             if not store_history(ws) and store.status_of(ask_id) is not None:
                 Outbox(ws).commit_history(ask_id)
-            store.close(ask_id, "Answered", require_open=True, token=token)
+            store.close(ask_id, "Answered", require_open=True, token=token,
+                        answer=answer_text(answered, where) if answered else None)
             return cards.CLOSED, f"room database: {ask_id} -> Answered in {store.where(ask_id)}"
     except GuardFailed as g:
         return refused_click(ask_id, g.current, lambda: store.click_token_of(ask_id), token,
@@ -627,11 +660,23 @@ def reconcile_room_asks(workspace: Path, now: Optional[float] = None, task_id: O
     return out
 
 
+def _epoch_of(value) -> Optional[float]:
+    """Seconds since the epoch of a receipt's ISO time (or a number); None when it is neither."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
 def _apply_answer(ws: Path, ask_id: str, rcpt: dict) -> dict:
     """Close the row a confirmed answer names. The answer is dropped only once the row is closed,
     a local close record stands in for it, or the room refuses the close; else it is kept."""
     try:
-        ok, msg = resolve(ws, ask_id, "Answered")
+        ok, msg = resolve(ws, ask_id, "Answered", answer={
+            "label": rcpt.get("option_label") or ("a typed answer" if rcpt.get("text") else None),
+            "at": _epoch_of(rcpt.get("accepted_at")), "words": rcpt.get("text"), "room": rcpt.get("room_id")})
     except Exception as e:  # noqa: BLE001 — the answer stays held for the next pass
         ok, msg = False, f"not closed ({type(e).__name__}: {e})"
     if ok or msg.startswith(REFUSED_PREFIX):
@@ -796,6 +841,7 @@ def row_state(workspace: Path, ask_id: str, manager=None, environ=None) -> dict:
                 out["row"] = {"key": key, "ask_id": cells.get("ask_id"),
                               "status": names.get(cells.get("status"), cells.get("status")),
                               "closed": str(cells.get("closed") or "").partition("@")[0] or None,
+                              "answer": cells.get("answer") or None,
                               "effective": effective_status(cells), "click_token": bool(click_token(cells))}
     cell_ask = (out["row"] or {}).get("ask_id")
     if ask is None:  # a digest key names its ask only by hash
