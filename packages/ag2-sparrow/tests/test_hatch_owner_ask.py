@@ -258,9 +258,11 @@ class Asking(Base):
                 if row is None:
                     raise json.JSONDecodeError("Unterminated string", "", 0)
                 return {"agents": [row]}
+            if members is None:
+                raise TimeoutError("no such room")
             return {"members": [{"user_id": m} for m in members]}
         self.assertEqual(list(self.state.glob("owner-routing*")), [])
-        self.space.steps, self.space.members = steps, list(members)
+        self.space.steps, self.space.members = steps, members and list(members)
         log = self.state / "bridge.log"
         log.unlink(missing_ok=True)
         with mock.patch.object(runtime_text, "owner_dm_room", REAL_DM_ROOM), mock.patch.object(owner_ask, "_dm_hold", REAL_HOLD), \
@@ -311,7 +313,13 @@ class Asking(Base):
         for n, (row, steps, words, logged) in enumerate((
                 (None, None, broken, "over the relay: not read (JSONDecodeError"), ({**self.ROW, **none}, None, cut, "over the relay: names none; over MCP: not read"),
                 (None, {**self.STEPS, "agent_mxid": ASKER}, broken, "over MCP: no answer about this agent"),
-                ({**self.ROW, "owner_dm_room": "not a room"}, {**self.STEPS, **none}, no_chat, "over MCP: names none"))):
+                ({**self.ROW, "owner_dm_room": "not a room"}, {**self.STEPS, **none}, broken, "over the relay: names no usable room; over MCP: names none"),
+                ({**self.ROW, "owner_dm_room": DM[:-3] + ":"}, {**self.STEPS, **none}, broken, "names no usable room"),
+                ({**self.ROW, "owner_dm_room": "!dm:elsewhere.org"}, {**self.STEPS, **none}, broken, "names no usable room"),
+                ({"id": AGENT, "owner": OWNER}, {**self.STEPS, **none}, broken, "names no usable room"),
+                ({**self.ROW, **none}, {**self.STEPS, "owner_dm_room": 7}, broken, "over MCP: names no usable room"),
+                ({**self.ROW, "owner_dm_room": ""}, {**self.STEPS, **none}, no_chat, "over the relay: names none; over MCP: names none"),
+                ({**self.ROW, **none}, {**self.STEPS, **none}, no_chat, "over the relay: names none; over MCP: names none"))):
             with self.subTest(words, row=row, steps=steps):
                 tid = f"task-178470000030{n}"
                 self.task(tid, ASKER, ROOM, "Do it", tier="team")
@@ -321,6 +329,24 @@ class Asking(Base):
                 self.assertIn(logged, log)
                 self.assertEqual(log.count("owner DM:"), 1 if words == no_chat else owner_ask.TRIES)
                 self.assertIsNone(task_hold.read_ask(self.results, tid), "a repeat may ask again")
+
+    def test_a_room_id_with_no_server_part_is_used_once_its_members_are_proven(self):
+        room = "!" + "Ab3_-" * 8 + "xyz"
+        code, said, log = self.from_empty({**self.ROW, "owner_dm_room": room}, None)
+        self.assertEqual(code, cli.REPLY_POSTED, said)
+        self.assertEqual([a["room_id"] for a in self.space.asks()], [room])
+        self.assertNotIn(room, log)
+
+    def test_a_cut_room_id_that_no_one_can_read_is_an_incomplete_answer_and_not_no_chat(self):
+        for n, (members, words) in enumerate(((None, "the answer arrived incomplete"), ([AGENT, ASKER], "can't confirm that our direct chat is private"))):
+            with self.subTest(members=members):
+                tid = f"task-178470000040{n}"
+                self.task(tid, ASKER, ROOM, "Do it", tier="team")
+                code, _said, _log = self.from_empty({**self.ROW, "owner_dm_room": DM.partition(":")[0]}, self.STEPS, members, tid)
+                self.assertEqual((code, self.space.asks()), (cli.REPLY_NOT_POSTED, []))
+                self.assertIn(words, self.said(tid))
+                self.assertNotIn("no direct chat", self.said(tid))
+                self.assertIsNone(task_hold.read_ask(self.results, tid), "a repeat looks the chat up afresh")
 
     def test_a_dm_sparrow_has_read_is_used_without_asking_again(self):
         self.hold()

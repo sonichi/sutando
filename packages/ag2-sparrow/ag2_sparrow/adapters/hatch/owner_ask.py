@@ -105,6 +105,10 @@ def _same_card(question: dict, record: dict) -> bool:
     return options == OPTIONS and all(question.get(k) == v for k, v in want.items())
 
 
+DM_INCOMPLETE = "I couldn't look up our direct chat: the answer arrived incomplete"
+DM_UNSEEN = "the owner DM could not be read"
+
+
 class _DmHeld(agent_actions.ActionError):
     """The owner's DM is not confirmed as this agent's and this owner's alone, so nothing was sent."""
 
@@ -138,8 +142,10 @@ def _find_dm(cfg: dict, call: agent_actions.Client, agent: str, sleep, tries: in
                 got, why = None, f"not read ({diagnostics.describe(e)})"
                 broken |= isinstance(e, (json.JSONDecodeError, ConnectionResetError, http.client.IncompleteRead))
             if isinstance(got, dict) and str(got.get("id") or got.get("agent_mxid") or "").lower() == agent.lower():
-                room = gateway_instance.owner_room(got.get("owner_dm_room"), agent)
-                why = "found" if room else "names none"
+                named = got.get("owner_dm_room", agent)  # a row without the field says nothing either
+                room = gateway_instance.owner_room_candidate(named, agent)
+                why = "found" if room else "names no usable room" if named else "names none"
+                unread, broken = unread or why == "names no usable room", broken or why == "names no usable room"
             else:
                 unread = True
             said.append(f"{road}: {why}")
@@ -153,7 +159,7 @@ def _find_dm(cfg: dict, call: agent_actions.Client, agent: str, sleep, tries: in
             raise NotAsked("I have no direct chat with them", "the server names no owner DM: " + "; ".join(said))
         if left:
             sleep(RETRY_S)
-    raise NotAsked("I couldn't look up our direct chat: the answer arrived incomplete" if broken
+    raise NotAsked(DM_INCOMPLETE if broken
                    else "I couldn't look up our direct chat just now", "the owner DM was not read: " + "; ".join(said))
 
 
@@ -182,7 +188,8 @@ def _dm_hold(cfg: dict, record: dict, call: agent_actions.Client) -> "str | None
     # Only to the file: this can run in the hook's step, whose stdout is its answer. No id is in it.
     bridge._append_log_file("[remote-gateway-bridge] owner card: " + diagnostics.scrub(
         f"{said}; {'sent' if over_mcp == 'confirmed' else 'held'}"))
-    return None if over_mcp == "confirmed" else f"the owner DM is not confirmed: {said}"
+    unseen = facts.members == bridge.NOT_READ and over_mcp.startswith("not read")
+    return None if over_mcp == "confirmed" else f"{DM_UNSEEN if unseen else 'the owner DM is not confirmed'}: {said}"
 
 
 def _to_owner(cfg: dict, call: agent_actions.Client, record: dict, action: str, arguments: dict, suffix="") -> dict:
@@ -221,7 +228,9 @@ def _send(cfg: dict, call: agent_actions.Client, record: dict, sleep, tries: int
                 return None  # an earlier try may have landed, so a refusal now proves nothing about it
             lost = lost or (e.transient and not isinstance(e, _DmHeld))
             if not left and not lost:
-                raise NotAsked("I can't confirm that our direct chat is private", str(e)) from None
+                # An id with no server part whose room nobody can read may be the front of one that was cut.
+                cut = ":" not in record["room"] and str(e).startswith(DM_UNSEEN)
+                raise NotAsked(DM_INCOMPLETE if cut else "I can't confirm that our direct chat is private", str(e)) from None
             if not (e.transient and left):
                 raise
         sleep(RETRY_S)
