@@ -1655,6 +1655,9 @@ def stuck_menu_card(hitl, workspace, seat, label, runtime, prompt, move, since=N
         from hitl import recovery, tui_gate
         from hitl.schema import Action
         guard = "stuck-menu-" + hashlib.sha256(f"{seat}|{move}".encode()).hexdigest()[:12]
+        if any((r.device or {}).get("id") == seat and not (r.guard or "").startswith("stuck-menu-")
+               for r in hitl.active()):
+            return
         who = label or seat
         when = f" since {_clock(since)}" if since else ""
         text = (f"{who} has stood still{when}: after its account moved it is still on its usage-limit menu. "
