@@ -419,16 +419,16 @@ def main() -> int:
 
     gw = Gateway(); ws, mod = connection(gw, AGENT_A)
     (ws / "results" / "proactive-plain-6.txt").write_text("[dm-only]\nfor the owner\n", encoding="utf-8")
-    real_registry, calls = mod._registry_owner, []
+    real_registry, calls = mod._registry_row, []
 
-    def fails_for_the_extra_read(timeout=None):
+    def fails_for_the_extra_read(identity, timeout=None):
         calls.append(timeout)
         if len(calls) == 2:  # the binding's read, then this one, then the guard's own
             raise OSError("registry unreachable")
-        return real_registry(timeout)
-    mod._registry_owner = fails_for_the_extra_read
+        return real_registry(identity, timeout)
+    mod._registry_row = fails_for_the_extra_read
     mod._post_proactive()
-    mod._registry_owner = real_registry
+    mod._registry_row = real_registry
     check(gw.rooms() == [DM_A] and len(calls) >= 3,
           f"j) the extra read failing holds nothing: the guard's own read decides, and it is sent ({len(calls)} reads)")
 
@@ -605,7 +605,7 @@ def main() -> int:
     check(owner_notice.notify(ws, "g6", FYI)[0] == "held" and "receipt" in entry("g6")["held"],
           "g) a receipt for a room it was not queued for is held")
     gw.registry_down = True
-    check(mod._owner_read_now(1) == "" and mod._payload_binding(b"\xff") is None,
+    check(mod._owner_dm_facts(DM_A, AGENT_A).owner == mod.NOT_READ and mod._payload_binding(b"\xff") is None,
           "g) an owner that cannot be read, and a payload that cannot be parsed, name nobody")
     gw.registry_down = False
 

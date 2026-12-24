@@ -93,6 +93,7 @@ import urllib.parse
 import urllib.request
 from collections.abc import Callable
 from pathlib import Path
+from typing import NamedTuple
 
 from .dotspace import NO_FETCH as _NO_FETCH, dotspace_for as _dotspace_for
 
@@ -756,21 +757,23 @@ def _read_private_json(path: Path) -> "dict | None":
         return None
 
 
+def _registry_row(identity: str, timeout: "float | None" = None) -> dict:
+    """The /v1/agents row of `identity`, {} for a missing or malformed reading. Raises when the request fails."""
+    answer = (_req("GET", "/v1/agents") if timeout is None
+              else _req("GET", "/v1/agents", timeout=timeout))
+    agents = answer.get("agents") if isinstance(answer, dict) else None
+    return next((row for row in agents if isinstance(row, dict) and row.get("id") == identity), {}) \
+        if isinstance(agents, list) else {}
+
+
 def _registry_owner(timeout: "int | None" = None) -> "tuple[str, str]":
     """(owner mxid, owner DM room id) from this agent's /v1/agents row, "" for a
     missing or malformed reading. Raises when the request itself fails."""
     identity = _reenroll_identity()
     if not identity:
         return "", ""  # no local identity to match; never fall through to a row keyed by ""
-    answer = (_req("GET", "/v1/agents") if timeout is None
-              else _req("GET", "/v1/agents", timeout=timeout))
-    agents = answer.get("agents") if isinstance(answer, dict) else None
-    if not isinstance(agents, list):
-        return "", ""
-    row = next((row for row in agents
-                if isinstance(row, dict) and row.get("id") == identity), None)
-    owner = str((row or {}).get("owner") or "")
-    hint = str((row or {}).get("owner_dm_room") or "")
+    row = _registry_row(identity, timeout)
+    owner, hint = str(row.get("owner") or ""), str(row.get("owner_dm_room") or "")
     return gateway_instance.owner_mxid(owner, identity), gateway_instance.owner_room(hint, identity)
 
 
@@ -835,28 +838,27 @@ _HITL_OWNER_UNKNOWN = "hitl: card click ignored, owner unknown"
 _ROSTER_PARTIAL_KEYS = ("next", "next_batch", "next_token", "has_more", "truncated", "partial")
 
 
-# Why the last owner-DM read of each kind said nothing, for a line that must say it; "" when it did.
-_OWNER_DM_UNREAD = {"owner": "", "members": ""}
+def _room_seen(room: str, timeout: float) -> "tuple[frozenset, str]":
+    """(every member id one read of `room` shows, "") when the read is complete and well formed: not partial,
+    each row exactly one distinct user id. Else (the ids it shows all the same, why it is not a roster)."""
+    try:
+        answer = _req("POST", "/v1/room", {"op": "members", "room_id": room}, timeout=timeout)
+    except Exception as e:  # noqa: BLE001 - unreadable is undecided, never a roster
+        return frozenset(), diagnostics.describe(e)
+    rows = answer.get("members") if isinstance(answer, dict) else None
+    rows, listed = (rows, True) if isinstance(rows, list) else ([], False)
+    found = [r.get("user_id") if isinstance(r, dict) else None for r in rows]
+    ids = [u for u in found if isinstance(u, str) and u]
+    whole = (listed and not answer.get("error") and not any(answer.get(k) for k in _ROSTER_PARTIAL_KEYS)
+             and answer.get("total", len(rows)) == len(rows) and len(set(ids)) == len(rows))
+    return frozenset(ids), "" if whole else "not a complete list"
 
 
 def _room_roster(room: str, timeout: float = 10) -> "frozenset | None":
     """Every member of `room`, from one complete and well-formed read; None for a failed read, an
     answer that says it is partial, or any row that is not exactly one distinct user id."""
-    try:
-        answer = _req("POST", "/v1/room", {"op": "members", "room_id": room}, timeout=timeout)
-        _OWNER_DM_UNREAD["members"] = ""
-    except Exception as e:  # noqa: BLE001 - unreadable is undecided, never a roster
-        _OWNER_DM_UNREAD["members"] = diagnostics.describe(e)
-        return None
-    if not isinstance(answer, dict) or answer.get("error") or not isinstance(answer.get("members"), list):
-        return None
-    rows = answer["members"]
-    if any(answer.get(k) for k in _ROSTER_PARTIAL_KEYS) or answer.get("total", len(rows)) != len(rows):
-        return None
-    ids = [r.get("user_id") if isinstance(r, dict) else None for r in rows]
-    if any(not isinstance(u, str) or not u for u in ids) or len(set(ids)) != len(ids):
-        return None
-    return frozenset(ids)
+    ids, why = _room_seen(room, timeout)
+    return None if why else ids
 
 
 def _owner_dm_is_private(room: str, owner: str, timeout: float = 10) -> "bool | None":
@@ -9963,16 +9965,39 @@ OWNER_DM_SEND_CHECK_TIMEOUT_S = 5.0
 _OWNER_PRIVATE_KEY = "owner_private"
 
 
-def _owner_read_now(timeout: float) -> str:
-    """This connection's owner, read from the registry for this call; "" when it cannot be read.
-    A configured owner is never an answer here: only the registry knows a relink."""
+# What one relay read says of an owner DM. Only NOT_READ leaves a question open; the others are answers.
+NOT_READ = "not read"
+OWNER_SAME, OWNER_OTHER = "the same", "another"
+ROOM_EXACT, ROOM_ELSE, ROOM_MISSING = "exactly the two", "someone else", "a member missing"
+
+
+class OwnerDmFacts(NamedTuple):
+    owner: str
+    members: str
+    detail: str = ""  # why what was not read was not, with no id in it
+
+
+def _owner_dm_facts(room: str, agent: str, owner: str = "", owner_first: bool = False) -> OwnerDmFacts:
+    """Whether `owner` (with none, whoever is registered) is the registered owner of `agent`, and whether only
+    the two are in `room`: each read once, for this send. A name or a member that was read counts even in an
+    answer that is otherwise unusable. `owner_first` leaves the members unread when the owner was not read."""
+    named, detail = "", []
     try:
-        owner = _registry_owner(timeout)[0]
-        _OWNER_DM_UNREAD["owner"] = "" if owner else "the registry answer names no owner for this agent"
-        return owner
+        named = str(_registry_row(agent, OWNER_DM_SEND_CHECK_TIMEOUT_S).get("owner") or "") if agent else ""
+        detail += [] if named else ["the registry names no owner"]
     except Exception as e:  # noqa: BLE001 - an owner that cannot be read is unknown
-        _OWNER_DM_UNREAD["owner"] = diagnostics.describe(e)
-        return ""
+        detail.append(diagnostics.describe(e))
+    registered = gateway_instance.owner_mxid(named, agent) if named else ""
+    owner = owner or registered
+    if named and (registered != owner or not owner or owner == agent):
+        return OwnerDmFacts(OWNER_OTHER, NOT_READ)
+    if not room or not named and (owner_first or not owner):
+        return OwnerDmFacts(OWNER_SAME if named else NOT_READ, NOT_READ, "; ".join(detail))
+    ids, why = _room_seen(room, OWNER_DM_SEND_CHECK_TIMEOUT_S)
+    detail += [why] if why else []
+    members = (ROOM_ELSE if ids - {agent, owner} else NOT_READ if why
+               else ROOM_EXACT if ids == {agent, owner} else ROOM_MISSING)
+    return OwnerDmFacts(OWNER_SAME if named else NOT_READ, members, "; ".join(detail))
 
 
 def _owner_private_binding(name: str, room: str) -> "dict | None":
@@ -9995,16 +10020,15 @@ def _owner_dm_send_hold(room, bound=None) -> "str | None":
     An unbound room that is not the DM reading is not this check's."""
     if not isinstance(bound, dict) and (not room or room != _ROUTING["owner_dm"]):
         return None
-    agent, owner = _reenroll_identity(), _owner_read_now(OWNER_DM_SEND_CHECK_TIMEOUT_S)
-    if isinstance(bound, dict):
-        if not agent or bound.get("agent") != agent:
-            return f"a message queued for another connection's agent is not this connection's to send to {room}; held"
-        if not owner or bound.get("owner") != owner:
-            return f"the owner this message was queued for is not this connection's owner now; held, not posted to {room}"
-    private = _owner_dm_is_private(room, owner, timeout=OWNER_DM_SEND_CHECK_TIMEOUT_S)
-    if private is True:
+    agent, owner = _reenroll_identity(), bound.get("owner") if isinstance(bound, dict) else ""
+    if isinstance(bound, dict) and (not agent or bound.get("agent") != agent):
+        return f"a message queued for another connection's agent is not this connection's to send to {room}; held"
+    facts = _owner_dm_facts(room, agent, owner, owner_first=True)
+    if isinstance(bound, dict) and (not owner or facts.owner != OWNER_SAME):
+        return f"the owner this message was queued for is not this connection's owner now; held, not posted to {room}"
+    if (facts.owner, facts.members) == (OWNER_SAME, ROOM_EXACT):
         return None
-    if private is False:
+    if facts.members == ROOM_ELSE:
         # The refresh is due now, not run here under the send lock: it clears the reading, and
         # the next pass then holds the message unclaimed until a private owner DM is read again.
         _ROUTING["next"] = 0.0
