@@ -8050,6 +8050,8 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
                 lines.append(f"agent_chain_run: {int(_run)}")
         elif f in ("watch_mode", "room_watch", "sender_may_ask"):
             lines.extend(f"{k}: {_one_line(v)}" for k, v in agent_triggers.served_facts(task).items() if k == f)
+            if f == "sender_may_ask" and agent_triggers.read_only_served(task):
+                lines.append(f"watched_for: {_one_line(_checked_connection()[1])}")
         elif f in ("mentions_you", "replied_to_you", "you_in_thread"):
             _mv = task.get(f)
             _mv = ("true" if _mv else "false") if isinstance(_mv, bool) else _mv

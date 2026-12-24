@@ -63,6 +63,7 @@ export const HEADER_KEYS: readonly string[] = [
 	'watch_mode',
 	'room_watch',
 	'sender_may_ask',
+	'watched_for',
 	'asked_by',
 	'task_layout',
 	'hook',

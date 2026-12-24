@@ -40,11 +40,11 @@ Each output line is one room's batch, claimed for you to send: JSON with `room`,
 
 ```bash
 python3 skills/room-observe/scripts/observe_state.py classify --task-file <task> \
-  --owner '<owner mxid>' --owner-name '<owner display name>' --owner-name '<first name>' \
+  --owner-name '<owner display name>' --owner-name '<first name>' \
   [--answered] [--needs-input '<what you need from them>']
 ```
 
-- `--owner` is the `delegation.delegated_by` field from `ag2.whoami`.
+- Whose message it is comes from the task's `watched_for` line, the owner checked when it arrived. You do not pass it.
 - `--owner-name` takes each name the room shows for your owner.
 
 It prints one of two things:
@@ -98,7 +98,7 @@ python3 skills/room-observe/scripts/observe_state.py deliver --claim '<claim>' \
 - `expired` or `unknown` (exit 3): the batch went back to the queue; step 1 hands it to you again.
 - A batch holds at most 10 items, all of them in `message`. The rest stay queued, and `message` ends with `+K more, in the next DM`.
 - A DM whose outcome stays unknown for an hour is not sent again. The room's next DM says that an earlier note may not have arrived.
-- `classify` ties a note to its `--owner`. If your owner changes after that, the note is discarded at whatever step it is, never told to the new one. `discarded` (exit 3) from `report` says so: write `[no-send]`.
+- `classify` ties a note to the owner the message arrived for (`watched_for`). If your owner changes after that, the note is discarded at whatever step it is, never told to the new one. `discarded` (exit 3) from `report` says so: write `[no-send]`.
 - Windows, leases and the 7-day dedupe use the host's wall clock, so a clock that jumps moves them with it.
 - Propose a next step when there is one. For an owner mention, say who mentioned your owner and what about. Never answer for your owner.
 - Then write `[no-send]` as the result. Nothing goes to the room.

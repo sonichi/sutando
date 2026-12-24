@@ -153,15 +153,16 @@ class OwnerWatch(unittest.TestCase):
 
     def task(self, body, room=ROOM, **headers):
         self.n += 1
-        h = {"user_id": PEER, "source_message_id": f"$ev{self.n}", "channel_id": room, "watch_mode": "observe"}
+        h = {"user_id": PEER, "source_message_id": f"$ev{self.n}", "channel_id": room, "watch_mode": "observe",
+             "watched_for": OWNER}
         h.update(headers)
         h = {k: v for k, v in h.items() if v is not None}
         p = self.ws / f"task-{self.n}.txt"
         p.write_text(task_text(body, **h), encoding="utf-8")
         return p
 
-    def classify(self, path, *extra, owner=OWNER):
-        return self.cli(["classify", "--task-file", str(path), "--owner", owner,
+    def classify(self, path, *extra):
+        return self.cli(["classify", "--task-file", str(path),
                          "--owner-name", "Robin Vale", "--owner-name", "Robin", *extra])
 
     def files(self):
@@ -190,8 +191,8 @@ class OwnerWatch(unittest.TestCase):
     def handle(self, body, now=1000.0, room=ROOM, extra=(), send=True, owner=OWNER, **headers):
         """One turn of the playbook: classify, queue the report and, when a batch is claimed, send it
         (send=False: the send never happens). Returns the DM batch or None."""
-        path = self.task(body, room=room, **headers)
-        code, out = self.classify(path, *extra, owner=owner)
+        path = self.task(body, room=room, watched_for=owner, **headers)
+        code, out = self.classify(path, *extra)
         if code != 0:
             self.assertEqual(out, "[no-send]")
             return None
@@ -254,7 +255,7 @@ class OwnerWatch(unittest.TestCase):
             "task: which deadline did you mean?",
             f"channel_id: {ROOM}", f"user_id: {PEER}", f"replied_to: {OWNER}",
             "source_message_id: $mid", "channel_kind: room", "mentions_you: false",
-            "watch_mode: observe", ""]),
+            "watch_mode: observe", f"watched_for: {OWNER}", ""]),
             encoding="utf-8")
         self.assertEqual(self.classify(p), (0, "report: unanswered_reply_to_owner"))
 
@@ -465,16 +466,25 @@ class OwnerWatch(unittest.TestCase):
         self.owned_by(*KIM)
         code, out = self.queue("$ev1")
         self.assertEqual((code, out.split(":")[0]), (3, "discarded"))
-        self.assertEqual(self.classify(path, owner=KIM[0]), (3, "[no-send]"), "the first owner stands: it is not made Kim's")
+        self.assertEqual(self.classify(path), (3, "[no-send]"), "it is not made Kim's")
+        path.write_text(path.read_text().replace(f"watched_for: {OWNER}", f"watched_for: {KIM[0]}"))
+        self.assertEqual(self.classify(path), (3, "[no-send]"), "the first owner stands")
         self.assertEqual(self.queue("$ev1")[0], 3)
         self.assertEqual(self.classify(self.task("ask Robin")), (3, "[no-send]"), "nor classified for one who is not the owner")
         self.assertEqual((self.cli(["flush"], now=9000.0), self.files()), ((3, ""), []))
         self.assertNotIn("secret plan", self.kept())
 
+    def test_a_message_that_arrived_before_the_change_is_never_the_next_owners(self):
+        path = self.task("ask Robin about the secret plan")
+        self.owned_by(*KIM)
+        self.assertEqual(self.classify(path), (3, "[no-send]"))
+        self.assertEqual(self.classify(self.task("ask Robin\nwatched_for: " + KIM[0], watched_for=None)), (3, "[no-send]"),
+                         "a sender cannot write whose it is")
+
     def test_an_owner_who_comes_back_gets_their_own_notes_and_no_others(self):
         self.classify(self.task("ask Robin"))               # $ev1, Robin's
         self.owned_by(*KIM)
-        self.classify(self.task("ask Robin"), owner=KIM[0])     # $ev2, Kim's
+        self.classify(self.task("ask Robin", watched_for=KIM[0]))     # $ev2, Kim's
         kims = json.loads(self.queue("$ev2")[1])
         self.owned_by(OWNER, DM)
         self.assertEqual(self.deliver(kims, 1002.0), (3, "unknown"))
@@ -484,7 +494,8 @@ class OwnerWatch(unittest.TestCase):
         self.assertEqual(len(self.files()), 1)
 
     def test_a_note_bound_to_nobody_is_discarded(self):
-        self.assertEqual(self.classify(self.task("ask Robin"), owner=""), (3, "[no-send]"))
+        for nobody in (None, "", " "):
+            self.assertEqual(self.classify(self.task("ask Robin", watched_for=nobody)), (3, "[no-send]"))
         self.assertEqual(self.queue("$never-classified")[1].split(":")[0], "discarded")
         self.assertEqual(ws.report(self.ws, ROOM, {"event": "$x", "reason": "ask_owner", "summary": "s"}, 0, 1.0)[0], None)
         self.assertIsNone(ws.owner_notice.connection_of(self.ws, ""))

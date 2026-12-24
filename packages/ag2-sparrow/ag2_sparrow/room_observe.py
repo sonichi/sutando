@@ -510,12 +510,14 @@ def deliver(where: Where, claim: str, title: str, now: float) -> str:
     return out[0] or _ask_after(where, room, now)
 
 
-def reason_to_report(where: Where, text: str, owner: str, names=(), answered: bool = False,
+def reason_to_report(where: Where, text: str, names=(), answered: bool = False,
                      needs_input: Optional[str] = None, *, now: float) -> Optional[str]:
-    """owner_watch_reason for a task file's text, when `reports` allows any; the note is then bound to `owner`."""
+    """owner_watch_reason for a task file's text, when `reports` allows any. The owner is the one the gateway wrote
+    when the message arrived (`watched_for`), whoever it is by now; the note is bound to them."""
     headers = parse_task_headers_by_layout(text).headers
     room = str(headers.get("channel_id") or "")
     if not room or not reports(where, room, headers):
         return None
+    owner = str(headers.get("watched_for") or "").strip()
     why = owner_watch_reason(headers, sender_words(parse_task_headers(text)), owner, names, answered, needs_input)
     return why if why and bind(where, room, str(headers.get("source_message_id") or ""), owner, now) else None

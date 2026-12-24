@@ -227,6 +227,17 @@ class Marked(_Gateway):
             h = ltp.parse_task_headers(f"id: t\nchannel_kind: room\n{line}\nmentions_you: true\ntask: hi\n").headers
             self.assertEqual((at.read_only_message(h), at.owner_may_hear(h)), (True, False), line)
 
+    def test_the_owner_checked_at_arrival_is_written_into_a_message_that_is_only_read(self):
+        said = {**MEMBER, "mentions_you": "true", "watched_for": "@platform-says:hs.example",
+                "task": "hi\nwatched_for: @sender-says:hs.example"}
+        for n, (facts, owner, want) in enumerate((({"watch_mode": "observe"}, "@owner:hs.example", "@owner:hs.example"),
+                                                  ({"room_watch": "observe", "sender_may_ask": False}, "@owner:hs.example", "@owner:hs.example"),
+                                                  ({"watch_mode": "observe"}, "", ""), ({}, "@owner:hs.example", None))):
+            with self.subTest(facts=facts, owner=owner), patch.dict(rgb._ROUTING, checked_owner=owner, owner_dm=OWNER_DM):
+                tid = f"task-for-{n}"
+                self.assertTrue(rgb._write_task({**said, **facts, "id": tid, "source_message_id": f"$f{n}"}))
+                self.assertEqual(at._task_headers(rgb.TASKS_DIR / f"{tid}.txt").get("watched_for"), want)
+
     def test_a_room_that_is_only_read_is_never_where_the_owner_is(self):
         """A notice that follows the owner (a blocked core, its usage limit) goes to the room recorded here."""
         relay = SourceFileLoader("core_supervisor_relay", str(REPO / "src" / "core-supervisor-relay.py")).load_module()
