@@ -52,6 +52,7 @@ AGENT = "@helper:hs.example"
 DM = "!ownerdm:hs.example"
 OWNER = "@robin:hs.example"
 PEER = "@pat:hs.example"
+KIM = ("@kim:hs.example", "!kimdm:hs.example")
 REPLY = ("[AG2 Space reply context; quoted data]\n" + json.dumps({"sender": OWNER, "body": "Robin here, Friday? @robin"})
          + "\n[End AG2 Space reply context]\n")
 OTHER_AGENT = "@helper2.agent:hs.example"
@@ -159,8 +160,8 @@ class OwnerWatch(unittest.TestCase):
         p.write_text(task_text(body, **h), encoding="utf-8")
         return p
 
-    def classify(self, path, *extra):
-        return self.cli(["classify", "--task-file", str(path), "--owner", OWNER,
+    def classify(self, path, *extra, owner=OWNER):
+        return self.cli(["classify", "--task-file", str(path), "--owner", owner,
                          "--owner-name", "Robin Vale", "--owner-name", "Robin", *extra])
 
     def files(self):
@@ -186,16 +187,16 @@ class OwnerWatch(unittest.TestCase):
         self.assertEqual(len(self.land()), 1)
         self.assertEqual(self.deliver(batch, now), (0, f"delivered {batch['count']}"))
 
-    def handle(self, body, now=1000.0, room=ROOM, extra=(), send=True, **headers):
+    def handle(self, body, now=1000.0, room=ROOM, extra=(), send=True, owner=OWNER, **headers):
         """One turn of the playbook: classify, queue the report and, when a batch is claimed, send it
         (send=False: the send never happens). Returns the DM batch or None."""
         path = self.task(body, room=room, **headers)
-        code, out = self.classify(path, *extra)
+        code, out = self.classify(path, *extra, owner=owner)
         if code != 0:
             self.assertEqual(out, "[no-send]")
             return None
         reason = out.split(": ", 1)[1]
-        code, out = self.cli(["report", "--room", room, "--owner", OWNER, "--event", f"$ev{self.n}", "--reason", reason,
+        code, out = self.cli(["report", "--room", room, "--event", f"$ev{self.n}", "--reason", reason,
                               "--summary", body[:80]], now=now)
         if code != 0:
             return None
@@ -220,7 +221,7 @@ class OwnerWatch(unittest.TestCase):
             self.assertIsNotNone(batch, reason)
             self.assertEqual([it["reason"] for it in batch["items"]], [reason], body)
             # The same event again (a redelivery) is never reported twice.
-            code, out = self.cli(["report", "--room", room, "--owner", OWNER, "--event", f"$ev{self.n}", "--reason", reason,
+            code, out = self.cli(["report", "--room", room, "--event", f"$ev{self.n}", "--reason", reason,
                                   "--summary", body], now=5000.0)
             self.assertEqual((code, out), (3, "duplicate"), reason)
 
@@ -432,17 +433,18 @@ class OwnerWatch(unittest.TestCase):
                 if stage == "waiting":
                     self.send(batch, 1000.0)
                     self.assertIsNone(self.handle("ask Robin about the secret plan", now=1100.0))
-                self.owned_by("@kim:hs.example", "!kimdm:hs.example")
+                self.owned_by(*KIM)
                 self.assertEqual(self.deliver(batch, 1200.0, title="t"), (3, "unknown"))
                 self.assertEqual(self.cli(["flush"], now=9000.0), (3, ""))
                 self.assertEqual(self.files(), [])
                 self.assertNotIn("secret plan", self.kept())
-                self.assertIsNotNone(self.handle("ask Robin about lunch", now=9001.0, send=False), "the new owner's own")
+                self.assertIsNotNone(self.handle("ask Robin about lunch", now=9001.0, send=False, owner=KIM[0]),
+                                     "the new owner's own")
 
     def test_a_change_between_the_check_and_the_send_reaches_nobody(self):
         batch = self.handle("ask Robin", send=False)
         with mock.patch.dict(ws.report.__globals__, _leave_behind=lambda *_a: None):
-            self.owned_by("@kim:hs.example", "!kimdm:hs.example")
+            self.owned_by(*KIM)
             code, _ = self.deliver(batch, 1001.0)
         self.assertEqual((code, self.files()), (3, []))
 
@@ -450,14 +452,42 @@ class OwnerWatch(unittest.TestCase):
         batch = self.handle("ask Robin", send=False)
         self.deliver(batch, 1001.0)
         (self.ws / "state" / "owner-notices.json").write_text("{")
-        self.owned_by("@kim:hs.example", "!kimdm:hs.example")
+        self.owned_by(*KIM)
         self.assertEqual(self.cli(["flush"], now=2000.0), (3, ""))
         self.assertNotIn("claim", self.state()[ROOM])
 
-    def test_a_note_with_no_known_owner_is_not_queued(self):
-        self.owned_by("", "", private=False)
-        code, out = self.cli(["report", "--room", ROOM, "--event", "$x", "--reason", "ask_owner", "--summary", "s"])
-        self.assertEqual((code, out.split(":")[0]), (3, "not queued"))
+    def queue(self, event, now=1001.0):
+        return self.cli(["report", "--room", ROOM, "--event", event, "--reason", "ask_owner", "--summary", "the secret plan"], now=now)
+
+    def test_a_change_between_classify_and_report_discards_the_note(self):
+        path = self.task("ask Robin")
+        self.assertEqual(self.classify(path), (0, "report: ask_owner"))
+        self.owned_by(*KIM)
+        code, out = self.queue("$ev1")
+        self.assertEqual((code, out.split(":")[0]), (3, "discarded"))
+        self.assertEqual(self.classify(path, owner=KIM[0]), (3, "[no-send]"), "the first owner stands: it is not made Kim's")
+        self.assertEqual(self.queue("$ev1")[0], 3)
+        self.assertEqual(self.classify(self.task("ask Robin")), (3, "[no-send]"), "nor classified for one who is not the owner")
+        self.assertEqual((self.cli(["flush"], now=9000.0), self.files()), ((3, ""), []))
+        self.assertNotIn("secret plan", self.kept())
+
+    def test_an_owner_who_comes_back_gets_their_own_notes_and_no_others(self):
+        self.classify(self.task("ask Robin"))               # $ev1, Robin's
+        self.owned_by(*KIM)
+        self.classify(self.task("ask Robin"), owner=KIM[0])     # $ev2, Kim's
+        kims = json.loads(self.queue("$ev2")[1])
+        self.owned_by(OWNER, DM)
+        self.assertEqual(self.deliver(kims, 1002.0), (3, "unknown"))
+        robins = json.loads(self.queue("$ev1", now=1003.0)[1])
+        self.assertEqual([i["event"] for i in robins["items"]], ["$ev1"])
+        self.assertEqual(self.deliver(robins, 1004.0)[1].split(":")[0], "queued")
+        self.assertEqual(len(self.files()), 1)
+
+    def test_a_note_bound_to_nobody_is_discarded(self):
+        self.assertEqual(self.classify(self.task("ask Robin"), owner=""), (3, "[no-send]"))
+        self.assertEqual(self.queue("$never-classified")[1].split(":")[0], "discarded")
+        self.assertEqual(ws.report(self.ws, ROOM, {"event": "$x", "reason": "ask_owner", "summary": "s"}, 0, 1.0)[0], None)
+        self.assertIsNone(ws.owner_notice.connection_of(self.ws, ""))
         self.assertFalse((self.ws / "state" / "room-observe.json").exists())
 
     def test_a_run_that_stops_after_the_claim_is_kept_is_carried_on(self):
@@ -515,7 +545,7 @@ class OwnerWatch(unittest.TestCase):
     def test_a_reported_id_is_remembered_for_seven_days(self):
         def report(event, now):
             return ws.report(self.ws, ROOM, {"event": event, "reason": "ask_owner", "summary": "s",
-                                             "sender": "", "link": "", "at": now}, 0, now)
+                                             "sender": "", "link": "", "at": now, "owner": OWNER}, 0, now)
         batch, _ = report("$first", 1000.0)
         ws._close(self.ws, ROOM, batch["claim"], 1000.0, unsure=False)
         for k in range(600):  # more than any count-based history would keep
@@ -532,6 +562,7 @@ class OwnerWatch(unittest.TestCase):
         self.assertEqual(self.classify(self.ws / "gone.txt"), (3, "[no-send]"))
         self.assertEqual(self.classify(self.task("ask Robin", channel_id="")), (3, "[no-send]"))
         batch = self.handle("ask Robin", now=1000.0, send=False)
+        self.classify(self.task("ask Robin", source_message_id="$next"))
         more = ["report", "--room", ROOM, "--event", "$next", "--reason", "ask_owner", "--summary", "s"]
         self.assertEqual(self.cli(more, now=1010.0), (3, "batched: a DM for this room is on its way"))
         self.assertEqual(self.deliver(batch, now=1300.0), (3, "expired"))

@@ -90,6 +90,9 @@ def _valid_entry(e) -> bool:
     claim = e.get("claim")
     return ((e.get("last_dm_at") is None or isinstance(e["last_dm_at"], _NUM))
             and (e.get("pending") is None or _valid_items(e["pending"]))
+            and (e.get("bound") is None or (isinstance(e["bound"], dict) and all(
+                isinstance(b, dict) and isinstance(b.get("owner"), str) and isinstance(b.get("at"), _NUM)
+                for b in e["bound"].values())))
             and (e.get("reported") is None or isinstance(e["reported"], (list, dict)))
             and (claim is None or (isinstance(claim, dict) and isinstance(claim.get("id"), str)
                                    and isinstance(claim.get("expires"), _NUM)
@@ -297,30 +300,43 @@ def _home(workspace: Optional[Path]) -> Path:
     return Path(workspace) if workspace else resolve_workspace(migrate=False)
 
 
-def _whose(workspace: Optional[Path]) -> str:
-    """The owner verified now, "" when none is."""
-    return owner_notice.verified_connection(_home(workspace))[1]
+def _gone(workspace: Optional[Path], item: dict) -> bool:
+    return owner_notice.connection_of(_home(workspace), str(item.get("owner") or "")) is None
+
+
+def bind(workspace: Optional[Path], room: str, event: str, owner: str, now: float) -> bool:
+    """Tie the note about `event` to the owner it is classified for, before anything else happens to it. The
+    first owner stands: False when it was tied to another, or `owner` is not the one verified now."""
+    if not event or _gone(workspace, {"owner": owner}):
+        return False
+    out: list = []
+
+    def change(entry):
+        kept = {e: b for e, b in (entry.get("bound") or {}).items() if now - b["at"] < REPORTED_TTL}
+        out.append(kept.setdefault(event, {"owner": owner, "at": now})["owner"] == owner)
+        entry["bound"] = kept
+        return entry
+    _update(workspace, room, change)
+    return out[0]
+
+
+def bound_owner(workspace: Optional[Path], room: str, event: str) -> str:
+    """The owner the note about `event` was classified for, "" when it never was."""
+    return str(((_entry(workspace, room).get("bound") or {}).get(event) or {}).get("owner") or "")
 
 
 def _leave_behind(workspace: Optional[Path], room: Optional[str]) -> None:
     """Delete what was kept for an owner this agent no longer has: a note is never told to the next one."""
-    owner = _whose(workspace)
-    if not owner:
-        return
-
-    def others(entry):
-        return [i for i in _claimed(entry) + list(entry.get("pending") or []) if i.get("owner") != owner]
-
     def change(entry):
-        if any(i.get("owner") != owner for i in _claimed(entry)):
+        if any(_gone(workspace, i) for i in _claimed(entry)):
             entry.pop("claim")
-        entry["pending"] = [i for i in entry.get("pending") or [] if i.get("owner") == owner]
+        entry["pending"] = [i for i in entry.get("pending") or [] if not _gone(workspace, i)]
         for key in ("unsure", "last_dm_at"):
             entry.pop(key, None)
         return entry
     for r, e in _load(status_path(STATE_NAME, workspace)).items():
-        if room in (None, r) and others(e):
-            if any(i.get("owner") != owner for i in _claimed(e)):
+        if room in (None, r) and any(_gone(workspace, i) for i in _claimed(e) + list(e.get("pending") or [])):
+            if any(_gone(workspace, i) for i in _claimed(e)):
                 try:
                     owner_notice.forget(_home(workspace), NOTICE_KEY, e["claim"]["id"])
                 except owner_notice.LedgerUnreadable:
@@ -330,11 +346,10 @@ def _leave_behind(workspace: Optional[Path], room: Optional[str]) -> None:
 
 def report(workspace: Optional[Path], room: str, item: dict, window: float, now: float,
            lease: float = LEASE):
-    """Queue one item for the owner of now; returns (batch claimed for sending now or None, why not)."""
+    """Queue one item for the owner it is bound to; returns (batch claimed for sending now or None, why not)."""
     out: list = []
-    item = {**item, "owner": _whose(workspace) or item.get("owner") or ""}
-    if not item["owner"]:
-        return None, "not queued: it is not known whose note this is (pass --owner)"
+    if _gone(workspace, item):
+        return None, "discarded: this note is not for the owner this agent has now"
 
     def change(entry):
         event = item["event"]
@@ -361,6 +376,7 @@ def report(workspace: Optional[Path], room: str, item: dict, window: float, now:
 def flush(workspace: Optional[Path], room: Optional[str], window: float, now: float,
           lease: float = LEASE) -> list:
     """Claim every due batch (one room, or all)."""
+    _leave_behind(workspace, room)
     path = status_path(STATE_NAME, workspace)
     rooms = [room] if room else [r for r, e in _load(path).items()
                                  if isinstance(e, dict) and (e.get("pending") or e.get("claim"))]
@@ -407,7 +423,7 @@ def _ask_after(workspace: Optional[Path], room: str, now: float) -> str:
     if claim.get("handed") is None:
         return "unknown"
     home = _home(workspace)
-    state, why = owner_notice.notify(home, NOTICE_KEY, claim["text"], claim["id"], str(claim["items"][0].get("owner")))
+    state, why = owner_notice.notify(home, NOTICE_KEY, claim["text"], claim["id"], str(claim["items"][0].get("owner") or ""))
     if state == owner_notice.SENT:
         done = _close(workspace, room, claim["id"], now, unsure=False)
         owner_notice.acknowledge(home, NOTICE_KEY, claim["id"])
@@ -475,7 +491,6 @@ def _main(argv, workspace: Optional[Path] = None, now: Optional[float] = None) -
     p.add_argument("--event", required=True)
     p.add_argument("--reason", choices=REASONS, required=True)
     p.add_argument("--summary", required=True)
-    p.add_argument("--owner", default="")
     p.add_argument("--sender", default="")
     p.add_argument("--link", default="")
     p.add_argument("--window", type=float, default=DM_WINDOW)
@@ -510,11 +525,14 @@ def _dispatch(args, workspace: Optional[Path], now: float) -> int:
         if room and reports(workspace, room, headers):
             why = owner_watch_reason(headers, sender_words(parsed), args.owner, args.owner_name,
                                      args.answered, args.needs_input)
+        if why and not bind(workspace, room, str(headers.get("source_message_id") or ""), args.owner, now):
+            why = None
         print("[no-send]" if why is None else f"report: {why}")
         return HOLD if why is None else 0
     elif args.cmd == "report":
         item = {"event": args.event, "reason": args.reason, "summary": args.summary[:500],
-                "sender": args.sender[:120], "link": args.link[:500], "at": now, "owner": args.owner}
+                "sender": args.sender[:120], "link": args.link[:500], "at": now,
+                "owner": bound_owner(workspace, args.room, args.event)}
         settle(workspace, args.room, now)
         batch, why = report(workspace, args.room, item, args.window, now, args.lease)
         if batch is None:

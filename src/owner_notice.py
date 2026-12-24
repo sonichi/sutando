@@ -62,6 +62,14 @@ def verified_connection(workspace: Path) -> "tuple[str, str, str]":
     return (agent, owner, room) if routing.get("private") is True and agent and owner and room else ("", "", "")
 
 
+def connection_of(workspace: Path, owner: str) -> "tuple[str, str, str] | None":
+    """The one check of whose a note is, asked wherever a note bound to `owner` is queued, claimed or sent: the
+    verified connection while `owner` is its owner, ("", "", "") while none is verified (the note waits), and None
+    when the note is nobody's here, because another owner is verified or none was named (it is discarded)."""
+    now = verified_connection(workspace)
+    return now if owner and now[1] in ("", owner) else None
+
+
 def _results(workspace: Path) -> Path:
     return Path(workspace) / "results"
 
@@ -120,12 +128,14 @@ def _publish(workspace: Path, entry: dict, ledger: dict) -> None:
     _write_ledger(workspace, ledger)
 
 
-def _queue(workspace: Path, eid: str, key: str, message: str, ledger: dict, whose: str) -> "tuple[str, str]":
-    agent, owner, room = verified_connection(workspace)
+def _queue(workspace: Path, eid: str, key: str, message: str, ledger: dict,
+           whose: Optional[str]) -> "tuple[str, str]":
+    bound = verified_connection(workspace) if whose is None else connection_of(workspace, whose)
+    if bound is None:
+        return HELD, "it was for an owner this connection no longer has; nothing was queued"
+    agent, owner, room = bound
     if not room:
         return HELD, "this connection has no verified owner and owner DM yet; nothing was queued"
-    if whose and whose != owner:
-        return HELD, "it was for an owner this connection no longer has; nothing was queued"
     token = f"{hashlib.sha256(eid.encode('utf-8')).hexdigest()[:16]}-{time.time_ns()}"
     entry = {"name": owner_notice_filename(token, agent, owner, room)[:-len(".txt")], "room": room,
              "text": neutralize_markers(message).strip(), "published": False, "state": QUEUED,
@@ -145,7 +155,8 @@ def _hold(workspace: Path, entry: dict, ledger: dict, why: str) -> "tuple[str, s
     return HELD, why
 
 
-def _settle(workspace: Path, eid: str, key: str, message: str, ledger: dict, whose: str) -> "tuple[str, str]":
+def _settle(workspace: Path, eid: str, key: str, message: str, ledger: dict,
+            whose: Optional[str]) -> "tuple[str, str]":
     entry = ledger.get(eid)
     if entry is None:
         if not message.strip():
@@ -191,12 +202,13 @@ def _locked(workspace: Path):
     return locked_file(status_path(f"{LEDGER}.lock", Path(workspace)))
 
 
-def notify(workspace: Path, key: str, message: str, episode: str = "", whose: str = "") -> "tuple[str, str]":
+def notify(workspace: Path, key: str, message: str, episode: str = "",
+           whose: Optional[str] = None) -> "tuple[str, str]":
     """(SENT | PENDING | HELD, why) for one key and episode, under the ledger's lock. The notice
     is queued at most once, bound to the connection, owner and owner DM verified then, and keeps
     that one name whatever a later run finds. SENT on a receipt for that room, and on every run
     after it; an outcome that is not known is HELD. `whose`: the owner it was written for, and it is queued
-    for no other."""
+    for no other (None: whoever is the owner now)."""
     workspace = Path(workspace)
     with _locked(workspace):
         try:
