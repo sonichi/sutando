@@ -82,7 +82,7 @@ def answer_in_progress(cfg: dict, now: float) -> "str | None":
     except OSError:
         pass
     if keepalive._within(now, keepalive._mtime(keepalive._activity_file(cfg)), ACTIVITY_FRESH_S) \
-            and keepalive.open_tasks(cfg, now)[0] is not None:
+            and keepalive.open_tasks(cfg, now)[0]:
         return "a worker is on an open task"
     return None
 
