@@ -164,8 +164,8 @@ class Covers(Switch):
         team = "Some Very Long Team Name Incorporated International"
         text = "\n".join(["This session belongs to another account", "",
                           f"Started as me@example.com ({team})", "Logged in as to@example.com", "",
-                          "❯ 1. Exit Claude Code", "  2. Change login", "  3. Copy to to@example.com and continue", "",
-                          "Enter to confirm · Esc to cancel"]) + "\n"
+                          "❯ Exit Claude Code", "  Change login", "  Copy to to@example.com and continue", "",
+                          "Enter to confirm · Esc to exit"]) + "\n"
         for width in (80, 60, 40):
             with self.subTest(width=width):
                 sock = os.path.join(tempfile.mkdtemp(prefix="nw", dir="/tmp"), "s")
@@ -184,6 +184,8 @@ class Covers(Switch):
                 personal = {"status": "expected", "by": "tap", "confirmed": True, "email": "to@example.com",
                             "org": "to@example.com's Organization", "from_email": "me@example.com",
                             "from_org": "me@example.com's Organization"}
+                whole = sag.parse(seen)
+                self.assertEqual(whole is not None, all(len(ln) <= width for ln in text.splitlines()), "the whole screen is read or not at all")
                 if line.endswith(")"):  # the line fitted whole: its organisation is the drawn one, not the personal account's
                     self.assertEqual(sag.account_text(line), ("me@example.com", team))
                 else:  # wrapped: the first line is unclosed
