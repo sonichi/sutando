@@ -7821,10 +7821,12 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
                 _secret_types = tuple(sorted(set(_secret_types) | set(_filtered.secret_types)))
                 _log(f"redacted pasted secret(s) in {tid} body: "
                      f"{', '.join(sorted(_secret_types))}")
-            lines.append(f"task: {_one_line(_filtered.text)}")
+            # Every sender, the owner included: a body may quote text that is not the sender's own.
+            _body = local_task_protocol.defang_owner_rules_markers(_filtered.text)
+            lines.append(f"task: {_one_line(_body)}")
             # Make the sanitized body authoritative everywhere, not just this task file —
             # _write_owner_activity() re-reads task["task"] independently and isn't vault-aware.
-            task["task"] = _filtered.text
+            task["task"] = _body
             # interaction-model 4D, step 1.5: if a media marker was fetched,
             # stamp structured attachments[]/content_modalities/media_form
             if _media_refs:
