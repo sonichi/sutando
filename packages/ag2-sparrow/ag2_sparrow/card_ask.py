@@ -25,6 +25,8 @@ _TOPIC = {
 _ASKING = ("which", "what's", "whats", "what", "who", "哪一个", "哪个", "哪", "什么", "啥", "吗",
            "see", "tell me", "show me", "show", "看得到", "看得见", "看到", "看见", "告诉我")
 _SWITCH = ("switch", "change", "切换", "更换", "换")
+# Removing a saved account is the account card's to do ("remove account"); never a model's.
+_REMOVE = ("remove", "delete", "forget", "移除", "删除", "删掉", "删")
 _MINE = ("my", "我的")      # the owner's own account only with a switch: "switch my account"
 # What the owner may call the agent: product names in one string, never paths to an adapter.
 _NAMES = tuple("claude code|agy|antigravity|codex|claude|gemini".split("|"))
@@ -48,7 +50,7 @@ _OBJECT = frozenset(("this", "that", "it"))
 _DEFINES = ("什么是",)
 
 _KINDS = ([(w, "topic:" + k) for k, ws in _TOPIC.items() for w in ws] + [(w, "ask") for w in _ASKING]
-          + [(w, "switch") for w in _SWITCH] + [(w, "mine") for w in _MINE] + [(w, "glue") for w in _GLUE]
+          + [(w, "switch") for w in _SWITCH] + [(w, "remove") for w in _REMOVE] + [(w, "mine") for w in _MINE] + [(w, "glue") for w in _GLUE]
           + [(w, "defines") for w in _DEFINES])
 _KIND_OF = {w: k for w, k in _KINDS}
 
@@ -101,6 +103,10 @@ def _read(text) -> tuple:
     kinds = {k for _, k, _ in words}
     if "defines" in kinds or ("mine" in kinds and "switch" not in kinds):
         return frozenset(), False
+    if "remove" in kinds:
+        # "remove account" asks for the account card (where a saved one is removed); "delete the model" for none.
+        return (frozenset((ACCOUNT,)), True) if kinds & {"topic:" + ACCOUNT} and "topic:" + MODEL not in kinds \
+            else (frozenset(), False)
     # Asked with a question or a switch; else only a bare name for it ("我说 agy account", "account?").
     if not kinds & {"ask", "switch"} and any(k == "glue" and w not in _BARE for w, k, _ in words):
         return frozenset(), False
