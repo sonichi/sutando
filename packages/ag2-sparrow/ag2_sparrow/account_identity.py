@@ -42,11 +42,11 @@ LOCAL_MIN = 6
 _MAILBOX = frozenset("accounts admin billing contact developer hello noreply office support".split())
 _ADDRESS = re.compile(r"[^@\s,;<>()]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+")
 _ACCOUNT = re.compile(r"\baccounts?\b|\bsign(?:ed|s)?[ -]?in\b|\blog(?:ged|s)?[ -]?in\b|\bsubscriptions?\b"
-                      r"|\bquota\b|\b(?:address|e-?mail) (?:i|we) use\b"
+                      r"|\bquota\b|\b(?:address|e-?mail) (?:i|we) use\b|\bset up (?:[a-z]+ ){0,3}under\b"
                       r"|账号|账户|帐号|帐户|登录|登陆|订阅", re.I)
 # Beside a name these tell too; beside an address they are everyday work ("contact … for the event plan").
 _NAMED = re.compile(_ACCOUNT.pattern + r"|\bplan\b|\busage\b|套餐|额度|用量", re.I)
-_ASKED = re.compile(_NAMED.pattern + r"|\be-?mails?\b|\baddress\b|邮箱|地址", re.I)
+_ASKED = re.compile(_NAMED.pattern + r"|\be-?mails?\b|\bmailbox(?:es)?\b|\baddress\b|邮箱|地址", re.I)
 # The subscription this agent runs on, as told apart from any other plan: its name, or a share of it.
 _SUBSCRIPTION = re.compile(
     r"\b(?:max|pro|plus|claude|chatgpt|codex|gemini)\s+(?:plan|tier)\b|\bon (?:the|a|an|your|our) (?:team|enterprise|free|paid) plan\b"
@@ -54,7 +54,7 @@ _SUBSCRIPTION = re.compile(
     r"|\d\s?%\s*(?:of [^.\n]{0,40})?\b(?:left|remaining|used)\b|\b(?:usage|weekly|session|5-hour|five-hour) limits?\b"
     r"|\busage (?:left|remaining)\b|套餐|额度|用量", re.I)
 # A plain ask for the login: then no git word near the address excuses it. One about a commit's author is not.
-_LOGIN = r"(?:accounts?|log-?in|sign-?in|e-?mail|address|(?:signed|logged)[ -]?in)"
+_LOGIN = r"(?:accounts?|log-?in|sign-?in|e-?mail|mailbox|address|(?:signed|logged)[ -]?in)"
 _ASKS_LOGIN = re.compile(r"\b(?:what|which|who|whose|share|tell|give|send|post|show|say|name)\b[^.?!\n]{0,60}?\b%s\b"
                          r"|(?:哪|什么|谁|告诉|发|给|分享|说)[^。？！\n]{0,20}(?:账号|账户|帐号|帐户|登录|登陆|邮箱|地址)"
                          r"|(?:账号|账户|帐号|帐户|登录|登陆|邮箱|地址)[^。？！\n]{0,10}(?:哪|什么|谁|多少)" % _LOGIN, re.I)
