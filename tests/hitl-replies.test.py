@@ -102,6 +102,69 @@ class ReplyHandlerTests(unittest.TestCase):
                 self.assertEqual(self.mgr.get(self.req.id).status, "pending")
                 self.assertFalse(list(actions_dir(self.ws).glob("*.json")))
 
+    def _session_card(self, **subject):
+        req = self.mgr.create(HumanRequirement(
+            kind="core-blocked", runtime="claude", message="At its usage limit.", title="usage limit",
+            guard="usage-limit:s", device={"id": "s"}, room="!dm:x",
+            subject={"session": "s", "recovery": True, "seat": "worker Mira", **subject},
+            actions=[Action(id="refresh_options", kind="recovery", label="Refresh options")]))
+        return req
+
+    def _word_tap(self, req, eid="$w1", answer="switch to opus 5.6", **payload):
+        self.h.offer({**event({**reply_for(req, "refresh_options"), "answer": answer, **payload}, eid=eid),
+                      "room_id": "!dm:x"})
+        return self.h.last_words
+
+    def _hand_off(self, req):
+        path = self.ws / "state" / "recovery" / "actions" / f"{req.id}.json"
+        return json.loads(path.read_text()) if path.exists() else None
+
+    def test_words_typed_with_a_tap_on_a_sessions_card_are_owed_to_an_agent(self):
+        req = self._session_card()
+        said = self._word_tap(req)
+        self.assertTrue(said.startswith("switch to opus 5.6 ["), said)
+        for part in ("Refresh options", "worker Mira", "tmux session s", req.id):
+            self.assertIn(part, said)
+        self.assertIsNotNone(self._hand_off(req), "the button still runs")
+        self.assertEqual(self._word_tap(req, eid="$w2").split(" [")[0], "switch to opus 5.6")
+        self.assertIn("that button did nothing", self.h.last_words, "another tap on the answered card")
+        self.h.offer(event(reply_for(self.req, "allow")))
+        self.assertEqual(self.h.last_words, "", "words are the one tap's, never the next one's")
+
+    def test_a_stop_before_the_hand_off_is_made_good_when_the_tap_is_served_again(self):
+        from unittest import mock
+        from hitl import recovery
+        req = self._session_card()
+        first = req.revision
+        with mock.patch.object(recovery, "write_action", side_effect=OSError("stopped here")):
+            with self.assertRaises(OSError):
+                self._word_tap(req)
+        self.assertEqual((self.mgr.get(req.id).status, self._hand_off(req)), ("in_progress", None))
+        # A typed reply is parsed against the card as it is now, so its revision has moved on.
+        self.assertTrue(self._word_tap(req, expected_revision=self.mgr.get(req.id).revision))
+        got = self._hand_off(req)
+        self.assertEqual((got["action_id"], got["expected_revision"]), ("refresh_options", first))
+        self.assertLessEqual(got["tapped_at"], self.mgr.get(req.id).updated_at, "never fresher than its acceptance")
+        # Settled since: the card is no longer on that tap, so a further serve hands over nothing.
+        (self.ws / "state" / "recovery" / "actions" / f"{req.id}.json").unlink()
+        self.mgr.reopen(req.id)
+        self.assertTrue(self._word_tap(req))
+        self.assertIsNone(self._hand_off(req))
+
+    def test_a_late_copy_of_an_earlier_tap_leaves_the_newer_taps_hand_off_alone(self):
+        for words in ("and hurry", None):
+            with self.subTest(second_tap_words=words):
+                req = self._session_card(n=str(words))
+                self._word_tap(req, eid="$first")
+                self.mgr.reopen(req.id)
+                second = self.mgr.get(req.id).revision
+                self._word_tap(self.mgr.get(req.id), eid="$second", answer=words)
+                newer = self._hand_off(req)
+                self.assertEqual(newer["expected_revision"], second)
+                self.assertTrue(self._word_tap(req, eid="$first"), "its words are still owed")
+                self.assertEqual(self._hand_off(req), newer)
+                self.mgr.resolve(req.id)
+
     def test_owner_reply_applies_and_unblocks(self):
         out = self.h.offer(event(reply_for(self.req, "allow")))
         self.assertEqual(out, ["$e1"])

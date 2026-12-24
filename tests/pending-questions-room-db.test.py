@@ -912,8 +912,8 @@ class TestDelegation(unittest.TestCase):
 
     def test_the_store_confirms_the_exact_ask_id_before_the_outbox_entry_goes(self):
         s = self.src(self.SKILL + "pending_questions_store.py")
-        self.assertIn("if not store.complete(q.ask_id):", s)
-        self.assertLess(s.index("store.complete(q.ask_id)"), s.index("self.delete(q.ask_id)"))
+        self.assertIn("store.unconfirmed(rows, q.ask_id)", s)
+        self.assertLess(s.index("store.unconfirmed(rows, q.ask_id)"), s.index("self.delete(q.ask_id)"))
         self.assertIn('if cells.get("ask_id") != ask_id or not self.owns(cells):', s)
         self.assertNotRegex(s, r"FileStore|def resync|def stamp|set_status|re\.sub\(r\"\[\^A-Za-z0-9_-\]\"")
 

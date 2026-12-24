@@ -7,7 +7,9 @@
 - a later pass, by any process, never offers it again until `ack`; a claim left `claiming` by a
   pass that died is re-offered under the lock (no pid is probed);
 - crash and concurrency boundaries are exercised by real processes (os._exit) against the
-  production stores: the HITL store and the room database through the adapter's own serve.
+  production stores: the HITL store and the room database through the adapter's own serve;
+- an answer goes only to the session that sent its card; the core also takes a card with no recorded
+  sender and one whose worker is gone.
 Cards here are made by a test-only path; the ask side does not create them yet.
 """
 from _helpers.hermetic_env import hermetic_env, isolate_os_environ
@@ -19,6 +21,8 @@ import contextlib
 import importlib.util
 import io
 import json
+import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -37,6 +41,7 @@ import pending_questions_clicks as cards
 import pending_questions_lease as lease_mod
 import pending_questions_reader as reader
 import pending_questions_room_db as room_db
+import pending_questions_store as pq_store
 from hitl.manager import HitlManager, HitlStore
 from hitl.schema import (Action, ActionReply, HumanRequirement, STATUS_CANCELLED, STATUS_IN_PROGRESS,
                          STATUS_RESOLVED)
@@ -172,6 +177,257 @@ class HandedOnce(_Room):
         text = "".join(o for o, _ in outs)
         self.assertEqual(text.count(" chose option-1 'Hold'"), 1, text)
         self.assertEqual(self.m.get(self.card).status, STATUS_IN_PROGRESS, "claimed until ack, never cancelled")
+
+class AnswerGoesToItsAsker(_Room):
+    """Cards asked through the production ask path by the core and by pool workers in one workspace."""
+
+    W1, W2 = "worker-one", "worker-two"
+
+    def setUp(self):
+        super().setUp()
+        state = self.ws / "state"
+        (state / "last-owner-activity.json").write_text(json.dumps({"channel": "ag2space"}))
+        import connections  # noqa: PLC0415
+        connections.record_path(self.ws).write_text(
+            json.dumps({"schema_version": connections.SCHEMA_VERSION, "connections": []}))
+        self.roster({self.W1: "live", self.W2: "live"})
+        real = pq_store.ScriptDbClient._call
+
+        def call(client, req):  # the room child reads the default workspace, which holds no worker record
+            with mock.patch.dict("os.environ"):
+                os.environ.pop("SUTANDO_WORKER_ID", None)
+                return real(client, req)
+        patch = mock.patch.object(pq_store.ScriptDbClient, "_call", call)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def roster(self, workers):
+        (self.ws / "state" / "roster.json").write_text(
+            json.dumps({"workers": {w: {"state": s} for w, s in workers.items()}}))
+
+    def session(self, worker):
+        env = {"SUTANDO_WORKER_ID": worker, "SUTANDO_INSTANCE_ID": worker,
+               "SUTANDO_WORKER_ACT_AS_CORE": "1"} if worker else {}
+        return mock.patch.dict("os.environ", env)
+
+    def ask_and_answer(self, worker, question):
+        with self.session(worker):
+            out = room_db.ask_owner(question, urgency="durable", workspace=self.ws, host=RDBT.HOST,
+                                    store=self.store, default_action="do it", options=[("Hold", "wait")])
+        self.assertEqual(out.get("card_outcome"), "stored", out.get("card_error"))
+        click(self.m, out["card"], "approve")
+        return out["ask_id"], out["card"]
+
+    def cli(self, worker, *args):
+        out, err = io.StringIO(), io.StringIO()
+        with self.session(worker), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = reader.main(["clicks", *args, "--workspace", str(self.ws), "--store-adapter", ADAPTER])
+        return rc, out.getvalue(), err.getvalue()
+
+    def chosen(self, worker):
+        with self.session(worker):
+            got, why = reader.clicks(self.ws, ADAPTER)
+        self.assertIsNone(why)
+        return [c["ask_id"] for c in got if c["actionable"]]
+
+    def test_two_sessions_two_answers_each_gets_only_its_own(self):
+        for first, second in ((self.W1, self.W2), (None, self.W1), (self.W2, None)):
+            with self.subTest(first=first, second=second):
+                (a, card_a), (b, card_b) = (self.ask_and_answer(w, f"Ship {first} {second} {i}?")
+                                            for i, w in enumerate((first, second)))
+                self.assertEqual(self.chosen(first), [a])
+                self.assertNotIn("claim", self.m.get(card_b).subject, "not claimed, leased or offered")
+                self.assertNotEqual(self.store.status_of(b), "Answered", "its row is still the asker's to close")
+                self.assertEqual(self.chosen(second), [b])
+                self.assertEqual((self.chosen(first), self.chosen(second)), ([], []))
+                for ask_id, card in ((a, card_a), (b, card_b)):
+                    self.assertTrue(reader.ack(self.ws, ask_id, token_of(self.m, card), ADAPTER)[0])
+
+    def test_another_sessions_answer_is_named_but_not_handed_out_or_owed(self):
+        ask_id, card = self.ask_and_answer(self.W1, "Ship it?")
+        before = self.m.get(card).subject
+        rc, out, _ = self.cli(None)
+        self.assertEqual(rc, 0)
+        self.assertNotIn(" chose ", out)
+        self.assertIn(f"[{ask_id}] answered, waiting for worker {self.W1}", out)
+        rc, out, err = self.cli(None, "--json")
+        self.assertEqual((json.loads(out), ask_id in err), ([], True))
+        self.assertEqual(self.cli(None, "--due")[0], 1, "the core owes it no pass")
+        self.assertEqual(self.cli(self.W1, "--due")[0], 0, "its asker does")
+        self.assertEqual(self.m.get(card).subject, before)
+
+    def test_a_live_sessions_unacked_answer_is_reoffered_only_to_it(self):
+        ask_id, card = self.ask_and_answer(self.W1, "Ship it?")
+        self.assertEqual(self.chosen(self.W1), [ask_id])
+        t = lease_of(self.m, card)["observed_at"]
+        for step in (1, 2):  # the core's health probe ages the lease; the answer stays the worker's
+            now = t + step * cards.LEASE_MAX_STEP_SEC
+            self.assertEqual(room_db.held_clicks(self.ws, self.m, now, caller="core"), [], "inside its lease")
+            self.assertEqual(room_db.due_clicks(self.ws, self.m, now, caller="core"), [])
+        self.assertEqual(room_db.held_clicks(self.ws, self.m, now, caller="core"),
+                         [{"ask_id": ask_id, "asker": self.W1, "overdue": True, "handed": True,
+                           "handed_at": self.m.get(card).subject["claim"]["handed_at"]}])
+        self.assertEqual(room_db.clicks(self.ws, self.m, now, caller="core"), [])
+        [c] = room_db.clicks(self.ws, self.m, now, caller=self.W1)
+        self.assertEqual((c["ask_id"], c["reoffered"]), (ask_id, True))
+
+    def test_a_handed_but_unacked_answer_reads_differently_from_one_never_handed(self):
+        ask_id, card = self.ask_and_answer(self.W1, "Ship it?")
+        late = self.m.get(card).updated_at + cards.HANDED_LEASE_SEC
+        [never] = room_db.held_clicks(self.ws, self.m, late, caller="core")
+        self.assertEqual(reader.held_line(never),
+                         f"- [{ask_id}] answered, waiting for worker {self.W1}, which sent the card — not yours, "
+                         "do not act on it; that session runs `clicks` to take it (overdue: tell it)")
+        self.assertEqual(self.chosen(self.W1), [ask_id])
+        stamp_handed_at = 1766400000.0
+        cards.stamp_claim(self.m, card, {**self.m.get(card).subject["claim"], "handed_at": stamp_handed_at,
+                                         "lease": lease_mod.new(stamp_handed_at)})
+        now = stamp_handed_at
+        for _ in range(3):
+            now += cards.LEASE_MAX_STEP_SEC
+            room_db.due_clicks(self.ws, self.m, now, caller="core")
+        [taken] = room_db.held_clicks(self.ws, self.m, now, caller="core")
+        self.assertEqual(reader.held_line(taken),
+                         f"- [{ask_id}] answered, handed to worker {self.W1}, which sent the card, at "
+                         "2025-12-22 10:40 UTC — not yours, do not act on it; that session has not confirmed "
+                         "acting on it (overdue: tell it to check the outcome, then acknowledge)")
+        self.assertIn("which sent the card — not yours", reader.held_line({**taken, "handed_at": None}))
+
+    def test_a_card_with_no_recorded_asker_goes_to_the_core_once(self):
+        click(self.m, self.card, "option-1")  # setUp's card carries no asker, as every older card
+        self.assertEqual(self.chosen(self.W1), [])
+        self.assertIn("waiting for the core session", self.cli(self.W1)[1])
+        self.assertEqual(self.chosen(None), [self.ask_id])
+        self.assertEqual(self.chosen(None), [])
+
+    def test_an_older_card_naming_its_worker_goes_to_that_worker(self):
+        cards.stamp_subject(self.m, self.card, by_worker=self.W1)
+        click(self.m, self.card, "option-1")
+        self.assertEqual(self.chosen(None), [])
+        self.assertEqual(self.chosen(self.W1), [self.ask_id])
+
+    def test_a_gone_workers_answer_goes_to_the_core_once(self):
+        for label, workers in (("retired", {self.W1: "retired"}), ("removed", {})):
+            with self.subTest(label):
+                self.roster({self.W1: "live", self.W2: "live"})
+                ask_id, card = self.ask_and_answer(self.W1, f"Ship it, {label}?")
+                self.roster(workers)
+                self.assertEqual(self.chosen(self.W2), [], "another worker never takes it")
+                self.assertEqual(self.chosen(None), [ask_id])
+                self.assertEqual(self.chosen(None), [])
+                self.assertTrue(reader.ack(self.ws, ask_id, token_of(self.m, card), ADAPTER)[0])
+                self.assertEqual(self.m.get(card).status, STATUS_RESOLVED)
+                self.assertFalse((self.m.store.root / f"{card}.json").exists(), "archived: no lane will post it")
+
+    def overdue(self, card):
+        req = self.m.get(card)
+        req.updated_at -= 10 * cards.HANDED_LEASE_SEC
+        self.m.store.save(req)
+
+    def test_a_missing_roster_keeps_the_answer_and_a_valid_one_without_the_worker_releases_it(self):
+        ask_id, _ = self.ask_and_answer(self.W1, "Ship it?")
+        (self.ws / "state" / "roster.json").unlink()
+        self.assertEqual(self.chosen(None), [])
+        self.roster({self.W2: "live"})
+        self.assertEqual(self.chosen(None), [ask_id])
+
+    def test_an_overdue_answer_with_the_roster_missing_is_alerted_and_stays_its_askers(self):
+        ask_id, card = self.ask_and_answer(self.W1, "Ship it?")
+        (self.ws / "state" / "roster.json").unlink()
+        self.overdue(card)
+        for _ in range(2):  # the alert itself changes nothing
+            detail = HC.check_decision_card_clicks(self.ws)["detail"]
+            self.assertIn(f"{ask_id} for {self.W1}", detail)
+            self.assertNotIn("owe a pass", detail)
+            self.assertEqual((self.chosen(None), self.chosen(self.W2)), ([], []))
+        self.assertEqual(self.chosen(self.W1), [ask_id])
+
+    def test_a_worker_retired_after_the_handoff_leaves_the_reoffer_to_the_core(self):
+        ask_id, card = self.ask_and_answer(self.W1, "Ship it?")
+        self.assertEqual(self.chosen(self.W1), [ask_id])
+        self.roster({self.W1: "retired"})
+        self.assertEqual(self.chosen(None), [], "inside the lease it is not offered again")
+        set_lease(self.m, card, observed_at=time.time(), elapsed=cards.HANDED_LEASE_SEC)
+        self.assertEqual(self.chosen(None), [ask_id])
+
+    def test_retired_workers_handed_answer_recovers_across_cli_processes(self):
+        self.addCleanup(shutil.rmtree, self.ws)
+        ask_id, card = self.ask_and_answer(self.W1, "Proceed with the draft?")
+        other_id, other_card = self.ask_and_answer(self.W2, "Proceed with the summary?")
+
+        def run(worker, *args, expected_exit=0):
+            env = self.env.copy()
+            if worker is not None:
+                env["SUTANDO_INSTANCE_ID"] = worker
+            result = subprocess.run([sys.executable, str(PQ / "pq.py"), *args, "--workspace", str(self.ws)],
+                                    env=env, capture_output=True, text=True, timeout=120)
+            self.assertEqual(result.returncode, expected_exit, result.stdout + result.stderr)
+            return result
+
+        [original] = json.loads(run(self.W1, "clicks", "--json").stdout)
+        self.assertEqual((original["ask_id"], original["actionable"], original["reoffered"]),
+                         (ask_id, True, False))
+        old_token = original["token"]
+        self.assertTrue(old_token)
+        self.assertEqual(self.store.status_of(ask_id), "Answered")
+
+        (self.ws / "state" / "roster.json").unlink()
+        set_lease(self.m, card, observed_at=time.time(), elapsed=cards.HANDED_LEASE_SEC)
+        claim = self.m.get(card).subject["claim"]
+        room_state = (self.ws / "room.json").read_bytes()
+        held = run(None, "clicks", "--json")
+        self.assertEqual(json.loads(held.stdout), [])
+        self.assertIn(f"[{ask_id}] answered, handed to worker {self.W1}", held.stderr)
+        self.assertNotIn(old_token, held.stderr)
+        self.assertEqual(self.m.get(card).subject["claim"], claim)
+
+        self.roster({self.W1: "retired", self.W2: "live"})
+        [reoffer] = json.loads(run(None, "clicks", "--json").stdout)
+        self.assertEqual((reoffer["ask_id"], reoffer["action_id"], reoffer["consequence"],
+                          reoffer["actionable"], reoffer["reoffered"]),
+                         (ask_id, "approve", "do it", True, True))
+        new_token = reoffer["token"]
+        self.assertTrue(new_token)
+        self.assertNotEqual(new_token, old_token)
+        stale = run(self.W1, "ack", ask_id, "--token", old_token, expected_exit=1)
+        self.assertIn(f"stale ack for {ask_id}", stale.stdout)
+        self.assertEqual(self.m.get(card).status, STATUS_IN_PROGRESS)
+        self.assertEqual(token_of(self.m, card), new_token)
+
+        run(None, "ack", ask_id, "--token", new_token)
+        self.assertEqual(self.m.get(card).status, STATUS_RESOLVED)
+        self.assertFalse((self.m.store.root / f"{card}.json").exists(), "settled card archived")
+        self.assertEqual(json.loads(run(None, "clicks", "--json").stdout), [])
+        self.assertNotIn("claim", self.m.get(other_card).subject)
+        self.assertEqual((self.ws / "room.json").read_bytes(), room_state)
+        [other] = json.loads(run(self.W2, "clicks", "--json").stdout)
+        self.assertEqual((other["ask_id"], other["actionable"]), (other_id, True))
+
+    def test_an_unreadable_roster_proves_no_worker_gone(self):
+        ask_id, _ = self.ask_and_answer(self.W1, "Ship it?")
+        for text in ("{", "[]", '{"workers": null}'):
+            with self.subTest(text):
+                (self.ws / "state" / "roster.json").write_text(text)
+                self.assertEqual(self.chosen(None), [])
+        self.assertEqual(self.chosen(self.W1), [ask_id])
+
+    def test_the_health_check_names_a_session_that_leaves_its_answer_waiting(self):
+        ask_id, card = self.ask_and_answer(self.W1, "Ship it?")
+        self.assertIsNone(HC.check_decision_card_clicks(self.ws), "just answered: its session has time")
+        self.overdue(card)
+        detail = HC.check_decision_card_clicks(self.ws)["detail"]
+        self.assertIn(f"{ask_id} for {self.W1}", detail)
+        self.assertNotIn("owe a pass", detail)
+
+    def test_the_reader_reports_a_store_that_lists_no_other_sessions_clicks(self):
+        with mock.patch.object(reader, "_adapter", return_value=(None, "no adapter")):
+            self.assertEqual(reader.held_clicks(self.ws), (None, "no store: no adapter"))
+        with mock.patch.object(reader, "_adapter", return_value=(object(), "p")):
+            self.assertIn("lists no other session's clicks", reader.held_clicks(self.ws)[1])
+        boom = mock.Mock(held_clicks=mock.Mock(side_effect=OSError("x")))
+        with mock.patch.object(reader, "_adapter", return_value=(boom, "p")):
+            self.assertIn("adapter failed", reader.held_clicks(self.ws)[1])
+
 
 class CrashBoundaries(_Room):
     def die_in_close(self, after_close: bool):
@@ -937,6 +1193,234 @@ class CoreEntries(_Room):
         [c] = room_db.clicks(self.ws)
         self.assertTrue(c["actionable"])
         self.assertTrue(room_db.ack_click(self.ws, self.ask_id, c["token"])[0])
+
+
+class StatusForAnyAgent(_Room):
+    """`status <ask-id>`: any reader on the host reads the row and the card, archive included."""
+
+    def status(self, ident, *extra):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = reader.main(["status", ident, "--workspace", str(self.ws), "--store-adapter", ADAPTER, *extra])
+        return rc, buf.getvalue()
+
+    def test_another_process_confirms_the_tap(self):
+        click(self.m, self.card, "approve")
+        [c] = self.run_clicks()
+        self.assertTrue(room_db.ack_click(self.ws, self.ask_id, c["token"], self.m)[0])
+        self.assertTrue(self.m.store.archive(self.card))
+        r = subprocess.run([sys.executable, str(REPO / "src" / "pending_questions_reader.py"), "status",
+                            self.ask_id, "--workspace", str(self.ws), "--store-adapter", ADAPTER],
+                           env=self.env, capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr[-1500:])
+        self.assertIn("chose approve 'Approve'", r.stdout)
+
+    def test_a_digest_row_key_takes_this_hosts_suffix(self):
+        got = room_db.row_state(self.ws, "qh-" + "0" * 64, manager=self.m)
+        self.assertEqual((got["row"], got["card"], got["row_error"]), (None, None, None))
+        self.assertEqual(reader.status_exit(got), 1)
+
+    def test_an_unreachable_room_still_reads_the_card(self):
+        with mock.patch.object(room_db, "room_store", return_value=(None, "no room")):
+            got = room_db.row_state(self.ws, self.ask_id, manager=self.m)
+        self.assertEqual(got["row_error"], "room database not used (no room)")
+        self.assertIn("row: not read (room database not used (no room))", "\n".join(reader.status_lines(got)))
+        self.assertEqual(reader.status_exit(got), 3, "the card is found")
+        broken = mock.MagicMock(host="h", row_key=mock.Mock(side_effect=OSError("down")))
+        with mock.patch.object(room_db, "room_store", return_value=(broken, "r")):
+            got = room_db.row_state(self.ws, self.ask_id, manager=self.m)
+        self.assertEqual(got["row_error"], "OSError: down")
+
+    def _owner_sets(self, cells):
+        self.store.client.set_cells(room_db.DB_SCHEMA, self.store.row_key(self.ask_id), cells)
+
+    def direct(self, ident):
+        """In this process, so a patch on room_db applies (the CLI loads its own adapter copy)."""
+        got = room_db.row_state(self.ws, ident, manager=self.m)
+        return reader.status_exit(got), "\n".join(reader.status_lines(got))
+
+    def test_a_tap_after_the_owner_resolved_is_never_0(self):
+        self._owner_sets({"status": "resolved"})
+        click(self.m, self.card, "approve")
+        rc, out = self.status(self.ask_id)
+        self.assertEqual(rc, 4, out)
+        self.assertIn("the owner set Resolved", out)
+        [c] = self.run_clicks()
+        self.assertTrue(c["stale"])
+        rc, out = self.status(self.ask_id)
+        self.assertEqual(rc, 4, out)
+        self.assertIn("its card was cancelled", out)
+
+    def test_an_outage_or_a_tap_no_clicks_pass_has_closed_is_not_verified(self):
+        click(self.m, self.card, "approve")
+        rc, out = self.status(self.ask_id)
+        self.assertEqual(rc, 2, out)
+        self.assertIn("no `clicks` pass has closed its row", out)
+        with mock.patch.object(room_db, "room_store", return_value=(None, "room unreachable")):
+            rc, out = self.direct(self.ask_id)
+        self.assertEqual(rc, 2, out)
+        self.assertIn("the row cannot be read (room database not used (room unreachable))", out)
+        [c] = self.run_clicks()
+        with mock.patch.object(room_db, "room_store", return_value=(None, "room unreachable")):
+            rc, out = self.direct(self.ask_id)
+        self.assertEqual(rc, 0, "a handed claim was accepted before the outage")
+        self.assertIn("this read claims nothing", out)
+        self.assertEqual(self.m.get(self.card).subject["claim"]["token"], c["token"], "status takes no claim")
+
+    def test_a_row_closed_for_a_tap_whose_card_is_elsewhere_is_not_verified(self):
+        elsewhere = tempfile.TemporaryDirectory()
+        self.addCleanup(elsewhere.cleanup)
+        here, self.m = self.m, cards.manager_for(Path(elsewhere.name))
+        key = self.store.row_key(self.ask_id)
+        self.assertEqual(self.direct(self.ask_id)[0], 3, "an open row with no card here has no tap")
+        click(here, self.card, "approve")
+        room_db.clicks(self.ws, manager=here)
+        for ident in (self.ask_id, key):
+            rc, out = self.direct(ident)
+            self.assertEqual(rc, 2, f"{ident}: {out}")
+            self.assertIn("the card is not on this computer", out)
+        self._owner_sets({"recovery": None})
+        self.assertEqual(self.direct(self.ask_id)[0], 3, "a close with no click token is not a tap")
+
+    def test_an_unreadable_row_with_no_card_to_settle_it_is_not_verified(self):
+        digest = room_db.row_id("ask needs hashing")
+        self.assertTrue(digest.startswith("qh-"), digest)
+        broken = mock.MagicMock(host="h", row_key=mock.Mock(side_effect=OSError("down")),
+                                row_by_key=mock.Mock(side_effect=OSError("down")))
+        for store in ((None, "room unreachable"), (broken, "r")):
+            with mock.patch.object(room_db, "room_store", return_value=store):
+                for ident in (digest, digest + "~0123456789ab", "ask-0-0-000000"):
+                    rc, out = self.direct(ident)
+                    self.assertEqual(rc, 2, f"{ident}: {out}")
+                    self.assertIn("the row cannot be read", out)
+
+    def test_a_hashed_row_key_resolves_to_its_ask(self):
+        ask = "ask needs hashing"
+        self.store.insert_raw(ask, "Hash it?", "body")
+        card = make_card(self.m, ask)
+        click(self.m, card, "approve")
+        [c] = [x for x in self.run_clicks() if x["ask_id"] == ask]
+        key = self.store.row_key(ask)
+        self.assertTrue(key.startswith(room_db.row_id(ask) + "~"), key)
+        for ident in (ask, key, key.split("~")[0]):
+            got = room_db.row_state(self.ws, ident, manager=self.m)
+            self.assertEqual((got["ask_id"], got["verdict"], got["card"]["hitl_id"]), (ask, "accepted", card), ident)
+
+    def test_a_usage_error_exits_64_not_2(self):
+        for argv in (["status"], ["status", "a", "--bogus"], ["ack", "a"]):
+            with contextlib.redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit) as ex:
+                reader.main([*argv, "--workspace", str(self.ws), "--store-adapter", ADAPTER])
+            self.assertEqual(ex.exception.code, reader.EXIT_USAGE, err.getvalue())
+            self.assertIn("error:", err.getvalue())
+
+    def test_a_row_closed_by_this_claim_whose_handoff_was_never_saved_is_accepted(self):
+        click(self.m, self.card, "approve")
+        cards.stamp_claim(self.m, self.card, {"token": "t1", "state": cards.CLAIMING})
+        self.store.close(self.ask_id, "Answered", require_open=True, token="t1")
+        self.assertEqual(self.status(self.ask_id)[0], 0)
+        cards.stamp_claim(self.m, self.card, {"token": "t2", "state": cards.CLAIMING})
+        rc, out = self.status(self.ask_id)
+        self.assertEqual(rc, 4, "another claim's close")
+        with mock.patch.object(room_db, "refused_click", return_value=(cards.DEFERRED, "x")):
+            self.assertEqual(self.direct(self.ask_id)[0], 2)
+
+    def test_a_row_naming_another_ask_is_refused(self):
+        key = self.store.row_key(self.ask_id)
+        self._owner_sets({"ask_id": "ask-1-1-other"})
+        for ident in (self.ask_id, key):
+            rc, out = self.status(ident)
+            self.assertEqual(rc, 4, out)
+            self.assertIn("the row's ask id 'ask-1-1-other' is not the one queried", out)
+        digest = room_db.row_id(self.ask_id)
+        fake = mock.MagicMock(host="h", row_by_key=mock.Mock(return_value={"cells": {"ask_id": self.ask_id}}))
+        with mock.patch.object(room_db, "room_store", return_value=(fake, "r")):
+            got = room_db.row_state(self.ws, digest, manager=self.m)
+        self.assertEqual((got["ask_id"], got["verdict"], got["card"]["hitl_id"]), (self.ask_id, "open", self.card))
+
+    def test_one_unreadable_card_record_hides_no_other_question(self):
+        (self.m.store.root / "hitl_0000000000000000corrupt.json").write_text("{not json")
+        click(self.m, self.card, "approve")
+        [c] = self.run_clicks()
+        rc, out = self.status(self.ask_id)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("skipped 1 unreadable card record(s): hitl_0000000000000000corrupt", out)
+        other = room_db.ask_owner("Ship it?", urgency="durable", workspace=self.ws, host=RDBT.HOST,
+                                  store=self.store)["ask_id"]
+        rc, out = self.status(other)
+        self.assertEqual(rc, 2, out)
+        self.assertIn("an unreadable record may be its card", out)
+
+    def test_the_reader_reports_a_store_it_cannot_ask(self):
+        with mock.patch.object(reader, "_adapter", return_value=(None, "none here")):
+            got = reader.row_state(self.ws, "ask-1")
+        self.assertEqual(got, {"error": "no store: none here"})
+        self.assertEqual((reader.status_exit(got), reader.status_lines(got)), (2, ["status: not read — no store: none here"]))
+        with mock.patch.object(reader, "_adapter", return_value=(object(), "p")):
+            self.assertEqual(reader.row_state(self.ws, "ask-1"), {"error": "adapter p reads no question state"})
+        boom = mock.Mock(row_state=mock.Mock(side_effect=OSError("x")))
+        with mock.patch.object(reader, "_adapter", return_value=(boom, "p")):
+            self.assertEqual(reader.row_state(self.ws, "ask-1"), {"error": "adapter failed (OSError: x)"})
+
+    def forms(self):
+        key = self.store.row_key(self.ask_id)
+        self.assertTrue(key.startswith(f"q-{self.ask_id}~"), key)
+        return (self.ask_id, key.split("~")[0], key)
+
+    def test_an_open_card_exits_3_in_every_id_form(self):
+        for ident in self.forms():
+            rc, out = self.status(ident)
+            self.assertEqual(rc, 3, out)
+            self.assertIn("owner Status Open", out)
+            self.assertIn("click token absent", out)
+            self.assertIn(f"card {self.card} (live): pending, no action chosen", out)
+
+    def test_an_answered_archived_card_exits_0_with_its_chosen_action(self):
+        click(self.m, self.card, "option-1")
+        [c] = self.run_clicks()
+        self.assertTrue(room_db.ack_click(self.ws, self.ask_id, c["token"], self.m)[0])
+        self.assertTrue(self.m.store.archive(self.card))
+        self.assertEqual(reader.gather(self.ws, ADAPTER)["waiting"], [], "hidden from the open view")
+        for ident in self.forms():
+            rc, out = self.status(ident)
+            self.assertEqual(rc, 0, out)
+            self.assertIn("Closed Answered, reads as Answered, click token present", out)
+            self.assertIn(f"card {self.card} (archived): resolved, chose option-1 'Hold' at ", out)
+            self.assertNotIn(c["token"], out, "the token is never printed")
+        rc, out = self.status(self.ask_id, "--json")
+        got = json.loads(out)
+        self.assertEqual((rc, got["exit"], got["card"]["chosen_action"], got["card"]["label"], got["card"]["archived"]),
+                         (0, 0, "option-1", "Hold", True))
+        self.assertTrue(got["card"]["answered_at"])
+        self.assertNotIn(c["token"], out)
+
+    def test_another_hosts_row_is_read_by_its_own_key(self):
+        with mock.patch.dict("os.environ", {"SUTANDO_HOST_LABEL": "other-host"}):
+            other, _ = room_db.room_store(self.ws)
+            ask = room_db.ask_owner("Ship it?", urgency="durable", workspace=self.ws, host="other-host",
+                                    store=other)["ask_id"]
+            key = other.row_key(ask)
+        rc, out = self.status(key)
+        self.assertEqual(rc, 3, out)
+        self.assertIn(f"row {key}: owner Status Open", out)
+        rc, out = self.status(ask)
+        self.assertIn("row: none found", out, "a bare ask id reads this host's row")
+
+    def test_an_unknown_id_exits_1(self):
+        for ident in ("ask-0-0-000000", "q-ask-0-0-000000", "q-ask-0-0-000000~0123456789ab"):
+            rc, out = self.status(ident)
+            self.assertEqual(rc, 1, out)
+            self.assertIn("not found", out)
+
+    def test_verify_given_an_ask_or_row_id_points_at_status(self):
+        for ident in self.forms():
+            got = room_db.room_question_receipt(self.ws, ident)
+            self.assertEqual(got["refusals"], ["that is a row or ask id, not a room question id; use `status <ask-id>`"])
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = reader.main(["verify", "--question-id", ident, "--workspace", str(self.ws),
+                                  "--store-adapter", ADAPTER])
+            self.assertEqual(rc, 1)
+            self.assertIn("use `status <ask-id>`", buf.getvalue())
 
 
 if __name__ == "__main__":

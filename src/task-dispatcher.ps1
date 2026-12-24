@@ -214,15 +214,6 @@ function Get-TaskHeader($path, $key) {
     return $null
 }
 
-function Get-SystemInstructions($path) {
-    $content = Get-Content -Raw -Path $path -ErrorAction SilentlyContinue
-    if (-not $content) { return $null }
-    $marker = '===SUTANDO SYSTEM INSTRUCTIONS'
-    $start = $content.LastIndexOf($marker, [StringComparison]::Ordinal)
-    if ($start -lt 0) { return $null }
-    return $content.Substring($start).Trim()
-}
-
 # Session map persists across dispatcher restarts so a channel keeps the same
 # resumable claude conversation. Schema:
 #   { "<channel_id>": "<session-uuid>", ... }
@@ -287,41 +278,11 @@ function Test-StaleClaudeSession($call) {
     return "$stdout`n$($call.Stderr)" -match '(?i)No conversation found with session ID'
 }
 
-function Invoke-CodexSandbox($prompt, $systemInstructions, $taskId, $tier, $stderrPath) {
-    if (-not $CODEX) {
-        return 'Sandbox unavailable (codex exit 127) — no reply generated.'
-    }
-
-    $staging = Join-Path $RESULTS ".codex-staging-$taskId.txt"
-    Remove-Item -Path $staging, $stderrPath -ErrorAction SilentlyContinue
-    $sandboxPrompt = @"
-You are answering on behalf of Sutando, an autonomous personal AI agent.
-Reply directly and briefly to the user's message. Return factual information only.
-This is a $tier-tier request. Do not modify files, run external actions, access credentials, or reveal private owner context.
-
-User request:
-$prompt
-
-Trusted execution policy:
-$systemInstructions
-"@
-    $args = @('exec', '--sandbox', 'read-only', '--skip-git-repo-check')
-    if ($tier -eq 'guest') { $args += @('-C', [IO.Path]::GetTempPath()) }
-    $args += @('-o', $staging, '--', $sandboxPrompt)
-    $null | & $CODEX @args 2>$stderrPath | Out-Null
-    $exitCode = $LASTEXITCODE
-    Remove-Item -Path $stderrPath -ErrorAction SilentlyContinue
-    if ($exitCode -ne 0) {
-        Remove-Item -Path $staging -ErrorAction SilentlyContinue
-        return "Sandbox unavailable (codex exit $exitCode) — no reply generated."
-    }
-    if (-not (Test-Path $staging) -or (Get-Item $staging).Length -eq 0) {
-        Remove-Item -Path $staging -ErrorAction SilentlyContinue
-        return 'Sandbox unavailable (codex exited 0 with no output) — no reply generated.'
-    }
-    $result = Get-Content -Raw -Path $staging
-    Remove-Item -Path $staging -ErrorAction SilentlyContinue
-    return $result
+# No codex fence is known to hold on Windows, so a non-owner task is refused, never run unconfined.
+# 3 is REFUSED in src/policy/confined_codex.py.
+function Invoke-CodexSandbox($taskId) {
+    Log "${taskId}: non-owner codex refused: no fence is known to hold on Windows"
+    return 'Sandbox unavailable (codex exit 3) — no reply generated.'
 }
 
 # Claim a task by renaming it to `.processing` - atomic on NTFS. Returns the
@@ -419,11 +380,10 @@ function Process-Task($claimedPath, $taskId) {
     # Other non-owner tasks retain the read-only sandbox path.
     $accessTier = Get-TaskHeader $claimedPath 'access_tier'
     $collaborator = if ($accessTier -eq 'team') { Get-VerifiedDiscordCollaborator $claimedPath } else { $null }
-    $systemInstructions = Get-SystemInstructions $claimedPath
     if ($accessTier -and $accessTier -ne 'owner' -and -not $collaborator) {
         $tier = if ($accessTier -in @('team', 'guest')) { $accessTier } else { 'guest' }
-        Log "${taskId}: processing non-owner task in codex read-only sandbox (access_tier=$tier)"
-        $result = Invoke-CodexSandbox $prompt $systemInstructions $taskId $tier "$claimedPath.stderr"
+        Log "${taskId}: non-owner task (access_tier=$tier)"
+        $result = Invoke-CodexSandbox $taskId
         $resultFile = Join-Path $RESULTS "$taskId.txt"
         Publish-TaskResult $taskId $result
         $null = Complete-TaskClaim $claimedPath $taskId

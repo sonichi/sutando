@@ -8,9 +8,10 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import re
 from pathlib import Path
 from typing import Optional
+
+from claude_signin_rules import IDENTITY_TEXT_MAX, account_digest, identity_text as _identity_text  # noqa: F401
 
 
 KEYCHAIN_SERVICE = "Claude Code-credentials"
@@ -41,29 +42,10 @@ def account_fingerprint(config_dir: Optional[str]) -> Optional[str]:
     return account_digest(oauth_account(config_dir))
 
 
-def account_digest(acct: Optional[dict]) -> Optional[str]:
-    """The digest of an `oauthAccount` object; only its non-secret identity fields are read."""
-    if not isinstance(acct, dict):
-        return None
-    ident = [str(acct.get(k) or "") for k in ("accountUuid", "organizationUuid", "emailAddress")]
-    if not any(ident):
-        return None
-    return hashlib.sha256("\0".join(ident).encode("utf-8")).hexdigest()[:16]
-
-
 IDENTITY_FIELDS = (("email", "emailAddress"), ("organization", "organizationName"),
                    ("organization_type", "organizationType"), ("organization_role", "organizationRole"))
 IDENTITY_KEYS = tuple(k for k, _ in IDENTITY_FIELDS) + ("label",)
-IDENTITY_TEXT_MAX = 120
 LABEL_SEPARATOR = " \u00b7 "
-_UNPRINTABLE = re.compile(r"[\x00-\x20\x7f]+")
-
-
-def _identity_text(value: object) -> str:
-    """One line of display text: control characters and runs of spaces collapsed, capped."""
-    if not isinstance(value, str):
-        return ""
-    return _UNPRINTABLE.sub(" ", value).strip(" ")[:IDENTITY_TEXT_MAX].strip(" ")
 
 
 def account_identity(acct: Optional[dict]) -> Optional[dict]:

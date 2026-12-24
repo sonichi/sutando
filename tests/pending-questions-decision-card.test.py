@@ -134,7 +134,8 @@ class Delegation(unittest.TestCase):
         cc.assert_called_once()
         self.assertEqual(cc.call_args.args[2], out["ask_id"])
         self.assertEqual(cc.call_args.args[3], {"ask_id": out["ask_id"],
-                                                "choices": {"approve": "merge it", "option-1": "wait for the CLA"}})
+                                                "choices": {"approve": "merge it", "option-1": "wait for the CLA"},
+                                                "asker": "core"})
         self.assertEqual(cc.call_args.kwargs["runtime"], ask.CARD_RUNTIME)
 
 class QueueQuestion(unittest.TestCase):

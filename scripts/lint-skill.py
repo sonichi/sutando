@@ -80,7 +80,7 @@ KNOWN_TOP = {
     "hooks", "documented_for_core", "core_description", "supervised_worker",
     "pending_questions_store", "claude_plugin", "orphan_reaper", "audience", "on_launch",
     "on_stop_requested", "on_session_config", "on_session_route", "playbook", "platform_card_taps",
-    "owner_question_gate", "result_gate",
+    "owner_question_gate", "result_gate", "result_gate_results",
 }
 AUDIENCES = {"user", "developer"}
 # Fields a runtime scan activates straight from <repo>/skills, past the installers'
@@ -181,6 +181,11 @@ def _lint_manifest(skill_dir: Path) -> tuple[list[str], list[str]]:
         elif not (skill_dir / pqs).resolve().is_relative_to(skill_dir.resolve()):
             err(f"{field} must resolve inside the skill directory; {pqs} resolves to "
                 f"{(skill_dir / pqs).resolve()}")
+
+    rgr = m.get("result_gate_results")
+    if "result_gate_results" in m and (
+            not isinstance(rgr, list) or not rgr or any(v not in ("task", "proactive") for v in rgr)):
+        err('result_gate_results must be a non-empty list of "task" and/or "proactive"')
 
     # required
     for req in ("name", "version", "owner", "stability"):

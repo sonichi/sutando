@@ -34,9 +34,10 @@ import time
 import uuid
 
 from ... import (account_request, account_switch, card_desk, connector_cards, desktop_accounts, held_start, live_view,
-                 mcp_auth, mcp_stdio, model_switch, quota_notice, signin_watch)
+                 mcp_auth, mcp_stdio, model_switch, quota_notice, signin_watch, turn_error)
 from ...acp_host import quoted
 from ...bounded_file_read import read_regular
+from ...confined_codex import FEATURES_OFF, PROFILE, WEB_SEARCH, confined_permissions, link_folders  # noqa: F401
 from ...collaborator_turn import TIER_BLOCK_END, TIER_BLOCK_HEADER, TIER_REWRITES, stage_own_attachments, with_staged_paths
 from ...relay_loop import count_arg
 from ...task_io import (ALLOW_COLLABORATOR_FLAG, AUDIENCE_RULE,
@@ -54,9 +55,8 @@ NON_OWNER_SANDBOX = "read-only"
 LIST_AT_START_S = 15      # a slow model list never holds up the tasks waiting
 # A turn without integrations (turn_policy's restricted kind): Codex's own web search and the owner's
 # connectors, plugins, hooks and memories off; each configured MCP server is disabled by name in start_thread.
-NO_INTEGRATIONS = {"web_search": "disabled",
-                   "features": dict.fromkeys(("apps", "plugins", "hooks", "memories", "browser_use",
-                                              "browser_use_external", "computer_use", "in_app_browser"), False)}
+# One list for every non-owner codex turn, this adapter's threads and the one-shot runner alike.
+NO_INTEGRATIONS = {"web_search": WEB_SEARCH, "features": dict.fromkeys(FEATURES_OFF, False)}
 
 
 # The tools the ag2-space server's shim grants the owner's DM thread, the one thread no collaborator runs on:
@@ -71,48 +71,13 @@ class IntegrationsUnknown(RuntimeError):
 
 # Codex's read-only sandbox stops writes and the network, not reads: a command in such a turn read a file
 # under the owner's home, another turn's temp folder and CODEX_HOME (measured, codex-cli 0.167.0).
-CONFINED_PROFILE = "sparrow_restricted"
+CONFINED_PROFILE = PROFILE
 
 
 class Unconfined(RuntimeError):
     """The isolated turn's thread did not start under CONFINED_PROFILE, so the turn is not run."""
 
 
-def link_folders(path, limit=40):
-    """The folder of every symlink met while resolving `path`, then the folder of the file it ends at.
-    Codex starts its own executable as a sandboxed helper by the path it was launched with, so a
-    profile that cannot read these cannot start a thread."""
-    out, todo = [], os.path.abspath(path)
-    for _ in range(limit):
-        parts, cur, moved = todo.split(os.sep), os.sep, False
-        for i, part in enumerate(parts[1:], 1):
-            nxt = os.path.join(cur, part)
-            if os.path.islink(nxt):
-                if cur not in out:
-                    out.append(cur)
-                todo = os.path.join(os.path.normpath(os.path.join(cur, os.readlink(nxt))), *parts[i + 1:])
-                moved = True
-                break
-            cur = nxt
-        if not moved:
-            break
-    end = os.path.dirname(todo)
-    return out if end in out else out + [end]
-
-
-def confined_permissions(codex, platform=None):
-    """The thread config that confines an isolated turn's reads to its own working directory: the
-    platform's minimal runtime set, the project root (the turn's empty scratch dir), and the folders
-    Codex needs to start itself. On macOS /tmp is named, since the minimal set leaves it readable."""
-    rules = {":minimal": "read", ":project_roots": {".": "read"}}
-    if (platform or sys.platform) == "darwin":
-        # /tmp and the folder it is a link to there: the minimal read set leaves both readable.
-        rules.update({folder: "deny" for folder in ("/tmp", os.path.realpath("/tmp"))})
-    # Only an executable that is found: an unresolved name would resolve against the connector's own cwd.
-    exe = shutil.which(codex) if codex else None
-    for folder in link_folders(exe) if exe else ():
-        rules[folder] = "read"
-    return {"default_permissions": CONFINED_PROFILE, "permissions": {CONFINED_PROFILE: {"filesystem": rules}}}
 NO_REPLY = "[no reply] Codex completed the turn without a message."
 # What a turn with no message did instead, for the line posted in its place: fixed words and counts only.
 DECLINED_WORDS = {"item/commandExecution/requestApproval": "command", "execCommandApproval": "command",
@@ -1574,7 +1539,7 @@ class Connector:
             raise SigninUnknown("the sign-in file could not be read after the account changed")
         raise SigninNotReady(self.signin_failed or "the sign-in kept changing while Codex restarted")
 
-    def result_body(self, status, text, err):
+    def result_body(self, status, text, err, access_tier=None, channel_kind=None):
         if status == "completed":
             said = (text or "").strip()
             if said:
@@ -1590,7 +1555,9 @@ class Connector:
         elif status == "failed" and not self.turn_worked and model_refused(err):
             head = self.model_refused_words()
         else:
-            head = "Codex ended this task with status %s." % status
+            message = err.get("message") if isinstance(err, dict) else None
+            why = turn_error.owner_reason(access_tier, channel_kind, message).rstrip(".")
+            head = "Codex ended this task with status %s%s." % (status, ": " + why if why else "")
         partial = (text or "").strip()
         return head + ("\n\nPartial reply:\n" + partial if partial else "")
 
@@ -1811,7 +1778,7 @@ class Connector:
             if status == NOT_READY:
                 log("not sent ->", task_id, "(no server on the selected account: %s)" % err)
                 self.signin_told = True
-            out = self.result_body(status, text, err)
+            out = self.result_body(status, text, err, headers["access_tier"], headers.get("channel_kind"))
             if limit is not None:
                 out = LIMITED_NO_SEND if self.quota.limited() or self.quota.answered(task_id) else quoted(quota_notice.words(
                     "Codex", quota_notice.reset_from_text(limit.get("message") if isinstance(limit, dict) else ""), ""))

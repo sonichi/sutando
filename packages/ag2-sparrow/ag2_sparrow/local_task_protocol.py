@@ -253,6 +253,9 @@ KNOWN_HEADER_KEYS = (
     # A guided-setup trigger's run (one JSON line: run_id, step). Bridge-written above task:,
     # so the guard defangs a forged body copy.
     "onboarding",
+    # An agent_setup.linked trigger's agent (one JSON line: agent_id, vendor, room_id, question_id).
+    # Bridge-written above task:, so the guard defangs a forged body copy.
+    "agent_setup",
     # The message this task is the sender's edit of (the broker's replaces_event_id) and the edit's
     # own time in ms, which orders two edits of one message. Bridge-written above task:.
     "edit_of", "edit_ts",
@@ -327,6 +330,15 @@ def valid_local_task_id(tid) -> bool:
     inst, sep, broker = tid[len("task-"):].partition("~")
     return (tid.startswith("task-") and bool(sep) and INSTANCE_ID_RE.fullmatch(inst) is not None
             and valid_broker_id(broker))
+
+
+def instance_local_id(task_id, other) -> "str | None":
+    """`other` as the named gateway instance that owns `task_id` stores it; None when `task_id`
+    has no instance prefix or `other` is not a bare broker id."""
+    if not valid_local_task_id(task_id) or not valid_broker_id(other):
+        return None
+    prefix, sep, _broker = split_run_id(task_id)[0].partition("~")
+    return f"{prefix}~{other}" if sep else None
 
 
 # A later local run of one served task (published again, or woken): `<local id>~~<n>`, n >= 2.

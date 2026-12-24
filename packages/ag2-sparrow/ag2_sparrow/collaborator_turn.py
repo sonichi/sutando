@@ -14,7 +14,7 @@ import tempfile
 
 from .local_task_protocol import parse_attachments
 from .result_markers import neutralize_markers, parse_markers
-from .team_guardrail import SANDBOXED_DELEGATION_CODEX
+from .team_guardrail import is_codex_delegation
 
 # CLAUDE_CONFIG_DIR selects which login the CLI uses; without it the CLI falls back to the user default.
 ENV_KEEP = ("PATH", "HOME", "USER", "LANG", "CLAUDE_CONFIG_DIR")
@@ -234,7 +234,7 @@ def isolated_lines(operator_lines):
         elif line.startswith(TIER_BLOCK_END):
             in_block = False
         elif in_block:
-            if line.strip() == SANDBOXED_DELEGATION_CODEX:
+            if is_codex_delegation(line):
                 out.append(ISOLATED_NOT_CODEX)
                 continue
             for pattern, said in TIER_REWRITES:

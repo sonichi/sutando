@@ -118,7 +118,8 @@ class OneMessage(Harness):
         again, _ = self.tick(kind="usage-limit", prompt=S.LIMIT)  # the menu left; the limit banner stands
         self.project()
         self.assertEqual(self.cards(), [("message", None), ("edit", "$m1")])
-        self.assertEqual([a["id"] for a in self.wire()["actions"]], ["refresh_options", "open_terminal"])
+        self.assertEqual([a["id"] for a in self.wire()["actions"] if not a["id"].startswith("switch_model:")],
+                         ["refresh_options", "open_terminal"])
         self.assertEqual(again.subject["options"], [], "the card's own record of the screen moved with it")
         self.assertNotIn(RA.REREAD, again.subject)
 
@@ -921,7 +922,7 @@ class NoDeadButtons(S.Base):
                     with self.subTest(card=name, button=aid):
                         verb = recovery.parse(aid)[0]
                         self.assertFalse(verb in RA.STEP_UP and verb not in RA.STEP_UP_READY)
-                        self.assertFalse(seat and (verb in recovery.CORE_ONLY or verb == recovery.SWITCH_MODEL))
+                        self.assertFalse(seat and verb in recovery.CORE_ONLY)
                         card = raise_card()  # a fresh card and state for each button
                         self.click(card, aid)
                         target = RA.Target(self.ws, S.SOCK, S.SEAT_SESSION if seat else S.CORE, seat=seat,
@@ -945,7 +946,8 @@ class NoDeadButtons(S.Base):
         self.click(self.mgr.get(card.id), recovery.ADD_ACCOUNT)
         RA.run_pending(self.mgr, RA.Target(self.ws, S.SOCK, S.SEAT_SESSION, seat=S.SEAT), runner=S.Run())
         again = self.card(seat=S.SEAT, fresh=False)
-        self.assertEqual((again.id, self.offered(again)), (card.id, [recovery.REFRESH_OPTIONS]))
+        self.assertEqual((again.id, [i for i in self.offered(again) if not i.startswith("switch_model:")]),
+                         (card.id, [recovery.REFRESH_OPTIONS]))
 
 
 if __name__ == "__main__":
