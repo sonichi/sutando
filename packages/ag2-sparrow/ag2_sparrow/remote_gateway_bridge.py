@@ -8230,10 +8230,20 @@ _VAULT_PLACEHOLDER_RE = re.compile("(" + "|".join(re.escape(p) for p in (
     _VAULT_UNAVAILABLE, vault_set_grammar.redact_vault_commands.__kwdefaults__["placeholder"])) + ")")
 
 
+# The shortest credential a named pattern describes in full; a shorter match is a prefix in an id.
+_CREDENTIAL_MIN = 20
+
+
 def _named_credential(text: str) -> bool:
     """Whether a credential a named pattern knows (a prefixed token, a signed web token and the
-    like) sits anywhere in `text`, alone or beside other characters."""
-    return any(pattern.search(text) for _name, pattern in _FALLBACK_PATTERNS)
+    like) sits in `text`: a match of at least _CREDENTIAL_MIN characters with no letter or digit
+    against either end, so an id that only contains a pattern's prefix is not one."""
+    for _name, pattern in _FALLBACK_PATTERNS:
+        for m in pattern.finditer(text):
+            if (m.end() - m.start() >= _CREDENTIAL_MIN and not text[max(m.start() - 1, 0):m.start()].isalnum()
+                    and not text[m.end():m.end() + 1].isalnum()):
+                return True
+    return False
 
 
 def _opaque(path: tuple, text: str) -> bool:

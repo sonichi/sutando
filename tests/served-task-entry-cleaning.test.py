@@ -33,6 +33,17 @@ CARD = 'card_' + '0123456789abcdef' * 2
 SHA, DIGEST, HEX32 = '3f9a1c7e5b' * 4, '9f8e7d6c5b4a3210' * 4, '0a1b2c3d4e5f6071' * 2
 UUID = '3f9a1c7e-5b3f-4a1c-9e5b-3f9a1c7e5b3f'
 SEALED = 's1.B' + 'A' * 86 + '.' + 'A' * 16 + '.' + 'A' * 40
+# Ordinary ids whose text merely contains the start of a named credential pattern: each stays as served.
+LOOKALIKE_SENDERS = (
+    '@maxapp-1:example.org', '@xoxo-2024:example.org', '@xoxb-1:example.org',              # Slack
+    '@eyJoe.a.b:example.org',                                                             # signed web token
+    '@1234567890:' + 'a' * 40 + '.example.org',                                           # Telegram
+    '@ghp_team:example.org', '@ghs_runner-2:example.org',                                 # GitHub
+    '@AKIA2024OPS:example.org',                                                           # AWS
+    '@sk-team:example.org', '@task-sk-proj-builder:example.org',                          # sk-
+)
+LOOKALIKE_WORKERS = ('linuxapp-1', 'boxapp-1', 'xoxo-2024', 'eyJob.v1.x', 'ghp_runner', 'AKIA-ops', 'sk-proj-builder',
+                     '1234567890:' + 'a' * 40)
 BASE = {'task': 'What is next?', 'source': 'ag2space', 'channel_id': '!r:s', 'source_room_id': '!r:s',
         'source_message_id': '$m', 'user_id': '@o:s', 'access_tier': 'owner'}
 # One served field of each family that is text, with a made-up token in it, and words kept beside it.
@@ -341,6 +352,45 @@ class Entry(unittest.TestCase):
         self.assertIn('SECURITY NOTICE', text)
         self.assertNotIn(TOKEN, json.dumps(gw._cleaned_for_reserve(
             {'id': 'task-beside-file', **BASE, 'requested_worker': 'worker:' + TOKEN})[0]))
+
+    def test_an_id_that_only_contains_a_patterns_prefix_stays_as_served(self):
+        for n, sender in enumerate(LOOKALIKE_SENDERS):
+            with self.subTest(sender=sender[:14]):
+                served = {'id': f'task-prefix-{n}', **BASE, 'user_id': sender, 'asked_by': sender,
+                          'room_members': f'@o:s, {sender}', 'mentions': [{'id': sender}]}
+                self.assertEqual(gw._cleaned_served_fields(served), (served, []))
+                text = self.written(f'task-prefix-{n}', user_id=sender)
+                self.assertIn(f'\nuser_id: {sender}\n', text)
+                self.assertIn('\naccess_tier: owner\n', text, 'and its sender keeps the tier it was served with')
+                self.assertNotIn('SECURITY NOTICE', text)
+                with patch.object(gw, '_load_tier_map', lambda: {}), patch.object(gw, 'LOCAL_TIER', 'owner'), \
+                        patch.object(gw, '_log', lambda *_: None):
+                    saved, found = gw._cleaned_for_reserve(served)
+                    self.assertEqual((saved, found), (served, []), 'the saved copy')
+                    self.assertEqual(gw._sender_tier_and_collaborator(saved), ('owner', False))
+        for n, worker in enumerate(LOOKALIKE_WORKERS):
+            with self.subTest(worker=worker):
+                served = {'id': f'task-worker-{n}', **BASE, 'requested_worker': worker, 'channel_id': f'!{worker}room:s',
+                          'summon': {'task_id': 'task-s', 'caused_by': '@o:s', 'room_id': '!r:s', 'database': 'db_1',
+                                     'row_id': worker},
+                          'platform_card': {'card_url': f'https://example.org/{worker}/card', 'card_sha256': '9f' * 32,
+                                            'sig': 'Zk3v' * 20, 'key_id': 'k1', 'alg': 'ed25519'}}
+                self.assertEqual(gw._cleaned_served_fields(served), (served, []))
+                self.assertEqual(gw._cleaned_for_reserve(served), (served, []), 'the saved copy')
+                text = self.written(f'task-worker-{n}', requested_worker=worker)
+                self.assertIn(f'\nrequested_worker: {worker}\n', text)
+                self.assertIn('\naccess_tier: owner\n', text)
+                self.assertNotIn('SECURITY NOTICE', text)
+
+    def test_a_kept_place_takes_its_own_words_and_an_event_place_its_own_forms(self):
+        short = 'xoxb-1a2b3c'                                       # a token's prefix: too short for the search
+        for fields in ({'priority': short}, {'session_scope': short}, {'mentions_you': short},
+                       {'reply_to_event': '$' + short}, {'thread_root': '$' + short}):
+            with self.subTest(fields=sorted(fields)):
+                cleaned, found = gw._cleaned_served_fields({'id': 'task-own-words', **fields})
+                self.assertNotIn(short, json.dumps(cleaned), 'not a word of that field, so it is text')
+                self.assertTrue(found)
+        self.assertEqual(gw._cleaned_served_fields({'requested_worker': short})[0], {'requested_worker': short})
 
     def test_an_event_id_is_opaque_only_in_its_random_form(self):
         for place in ('reply_to_event', 'thread_root', 'source_message_id'):
