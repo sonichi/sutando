@@ -61,6 +61,7 @@ CONTINUE = "Continue"
 # owner approved (the caller's check) that names no organisation (`picks_dont_ask`).
 CHOOSE_DONT_ASK_AGAIN = True
 
+FIRST_ANSWERED = "first-answered"
 ANSWERED, NOT_SHOWN, MISMATCH = "answered", "not-shown", "other-account"
 UNVERIFIED, UNCONFIRMED = "unverified", "unconfirmed"
 MOVE_KEYS = ("Up", "Down")
@@ -395,6 +396,8 @@ def answer(read: Callable[[], Optional[Capture]], send: Callable[[Pane, str, str
         if sent != "sent":
             why(f"enter-{sent}")
             return UNVERIFIED if sent == "not-sent" else UNCONFIRMED
+        if d.stage not in SECOND:
+            why(FIRST_ANSWERED)
         end = clock() + wait_s
         while True:
             sleep(settle_s)
@@ -564,6 +567,31 @@ def flow_open(workspace: Path, ref: str, seat: str, pane: str = "", now: Optiona
         return False
     kept = str(got.get("pane") or "")
     return ignore_pane or not (kept and pane) or kept == pane
+
+
+def answer_and_close(workspace: Path, ref: str, seat: str, run: Callable[[], str], *, second: bool,
+                     owner: bool = False, pane: str = "", now: Optional[float] = None,
+                     trace_of: Optional[Callable[[], list]] = None) -> Optional[str]:
+    """The one place a Continue is pressed for a screen the owner's yes covers: it runs `run()` (the verified
+    answer) and ends the seat's flow with it, whichever way it went; an outcome not known (UNCONFIRMED)
+    ends it too, and the owner is asked. The yes is kept only for a seat parked on a second screen on which
+    no Continue was pressed (UNVERIFIED or MISMATCH there: a retry may follow, in the same pane). A first
+    screen, or the owner's tap (`owner`), opens the flow for the duration of the call; a second screen met on
+    its own needs a flow already open for this pane, else None (nothing was pressed)."""
+    now = time.time() if now is None else now
+    if second and not owner and not flow_open(workspace, ref, seat, pane=pane, now=now):
+        return None
+    if not second or owner:
+        open_flow(workspace, ref, seat, now=now, pane=pane)
+    try:
+        got = run()
+    except BaseException:
+        close_flow(workspace, ref, seat, now=now)
+        raise
+    parked = second or FIRST_ANSWERED in (trace_of() if trace_of else [])
+    if not (parked and got in (UNVERIFIED, MISMATCH)):
+        close_flow(workspace, ref, seat, now=now)
+    return got
 
 
 def card_guard(session: str, ref: Optional[str]) -> str:

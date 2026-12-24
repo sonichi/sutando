@@ -537,11 +537,8 @@ def _continue_account(req, target: Target, now: float, always: bool = False):
         kept = REMEMBERED.format(start=account.start, dest=dest) if saved else NOT_REMEMBERED
     ref = str(subject.get("account_ref") or "")
     seat = target.seat or sag.CORE
-    pane = _pane_identity(target)
-    sag.open_flow(target.workspace, ref, seat, now=now, pane=pane)  # the owner's tap opens this seat's flow
-    got = target.answer_account(account, always)
-    if got != sag.ANSWERED or not account.start:
-        sag.close_flow(target.workspace, ref, seat, now=now)  # a second screen, or no answer, ends it
+    got = sag.answer_and_close(target.workspace, ref, seat, lambda: target.answer_account(account, always),
+                               second=not account.start, owner=True, pane=_pane_identity(target), now=now)
     sag.note(target.workspace, ref, target.seat or sag.CORE, got, email, by="owner", now=now)
     if got == sag.ANSWERED:
         return "done", None, f"Continued the session on {dest}.{kept}", {}

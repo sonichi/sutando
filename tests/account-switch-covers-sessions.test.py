@@ -322,7 +322,7 @@ class RealTmux(Switch):
         self.assertNotIn(b"\x1b", self.keys().replace(b"\x1b[B", b"").replace(b"\x1b[A", b""), "Escape is never pressed")
         log = (self.ws / "logs" / "account-move.log").read_text()
         self.assertIn('"outcome": "answered"', log)
-        self.assertTrue(sag.flow_open(self.ws, card["ref"], sag.CORE))
+        self.assertFalse(sag.flow_open(self.ws, card["ref"], sag.CORE), "answered: the yes is used up")
 
     def test_a_screen_that_names_the_destinations_own_organisation_goes_on_too_and_another_one_does_not(self):
         self.switch(B_WORK)
@@ -348,16 +348,14 @@ class RealTmux(Switch):
             acted, _, card = self.step()
             self.assertEqual((acted, card["why"], self.keys()), (False, M.NEW_PAIR, b""), kw)
 
-    def test_the_second_screen_is_answered_by_a_restarted_monitor_while_the_switch_stands(self):
+    def test_a_second_screen_left_after_an_unknown_outcome_is_the_owners_even_for_a_restarted_monitor(self):
         self.cli(flags="stall-second-once")
         acted, memo, card = self.step()
         self.assertEqual((acted, card["why"]), (False, sag.UNCONFIRMED), "the first screen was answered, the second stalled")
         self.assertIn("Copy this session to", self.screen())
-        # the monitor restarts: a new one, no memory of the first screen; the flow is on disk
-        acted, _, card = self.step(None)
-        self.assertEqual((acted, card["why"]), (True, sag.ANSWERED), self.screen())
-        self.assertIn("ready", self.screen())
-        self.assertNotIn(b"\x1b\x1b", self.keys())
+        sent = self.keys()
+        acted, _, card = self.step(None)  # a new monitor: the unknown outcome closed the yes, so the owner is asked
+        self.assertEqual((acted, card["why"], self.keys()), (False, M.LONE_SECOND, sent), self.screen())
 
     def test_a_second_screen_nobody_opened_a_flow_for_is_the_owners(self):
         self.cli()

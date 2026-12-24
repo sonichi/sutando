@@ -49,10 +49,11 @@ login is the account switched to (its address and organisation). An organisation
 that account (one address can sit in several organisations, each another account); none drawn counts for a
 personal account only, since the recorded screens draw a team's name, so a team's account, or one whose
 organisation is not saved, with none drawn asks.
-Both screens are one flow: once a seat's first screen is covered (or the owner answered its card), its second
-screen is answered once by whoever finds it, in the same pane process, within 15 minutes, also after a monitor
-restart; the flow ends when that second screen is answered, and when the seat shows a first screen the switch does
-not cover. A try
+Both screens are one flow, and the yes is used up by the answer: one function (`session_account_gate.answer_and_close`)
+presses Continue for the monitor and for the owner's tap alike and closes the seat's flow with the answer, whichever
+way it went (an unknown outcome closes it too, and the owner is asked). Only a seat parked on a second screen with
+nothing pressed on it keeps it, within 15 minutes and the same pane process. Any first screen drawn that the switch does
+not cover closes the flow before any "already tried" check. A try
 that could not confirm its selection is read again every 8 seconds, up to six times; its one card follows a
 minute after the screen was first seen. Each answer's line in `logs/account-move.log` carries the seat, the
 switch, the outcome and, when it stopped short, `detail`: why (no row to select, the selection not drawn, a move

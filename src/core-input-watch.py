@@ -416,10 +416,13 @@ def account_dialog_step(memo, workspace, script, socket, session, seat, runtime,
     retry = memo.get("retry") or {}
     due = bool(retry) and retry.get("n", 0) < MAX_TRIES and now - retry.get("at", 0) >= RETRY_S
     waiting = bool(retry) and retry.get("n", 0) < MAX_TRIES and now - retry.get("since", now) < CARD_AFTER_S
+    d = sag.parse(prompt)
+    seat_name = seat or sag.CORE
     if memo.get("prompt") == prompt and memo.get("card") and not due:
+        if d is not None and d.stage not in sag.SECOND:
+            sag.close_flow(workspace, memo["card"].get("ref"), seat_name, now=now)
         card = {**memo["card"], "retrying": waiting} if retry else memo["card"]
         return False, memo, card  # this screen was handled: no lookup or key until it changes (or a retry is due)
-    d = sag.parse(prompt)
     second = d is not None and d.stage in sag.SECOND
     org = sag.org_of(d) if d else None
     account = sag.Account("", d.email, org) if second and org is not None else sag.account_of(d) if d else None
@@ -429,7 +432,6 @@ def account_dialog_step(memo, workspace, script, socket, session, seat, runtime,
         # No move on record: the folder's own last sign-in change keys this seat's one card.
         switch = core_limit_hold.observe_session_switch(workspace, session if seat else None, now)
         ref = f"folder:{switch['key']}" if switch else ""
-    seat_name = seat or sag.CORE
     key = f"{ref}|{d.stage if d else ''}"
     def pane_now():
         return cli_wedge.pane_identity(socket, cli_wedge.core_target(socket, session) or session) or ""
@@ -437,13 +439,13 @@ def account_dialog_step(memo, workspace, script, socket, session, seat, runtime,
     card = {"info": info, "ref": ref, "email": d.email if d else "", "why": memo.get("why", ""),
             "account": account.__dict__ if account else None, "shown": d.shown if d else "",
             "dont_ask": bool(d and sag.picks_dont_ask(d))}
+    if d is not None and not second and ref:
+        sag.close_flow(workspace, ref, seat_name, now=now)  # a first screen is only ever answered under its own flow
     if key in memo.get("tried", ()) and not due:
         card["retrying"] = waiting
         return False, {**memo, "prompt": prompt, "card": card}, card
     trace: list = []
     via = info.get("via")
-    if d is not None and not second and ref:
-        sag.close_flow(workspace, ref, seat_name, now=now)  # a first screen starts its own flow, or none
     if not enabled:
         why = "off"
     elif d is None or account is None:
@@ -454,17 +456,14 @@ def account_dialog_step(memo, workspace, script, socket, session, seat, runtime,
         why = sag.MISMATCH
     elif info.get("approved") is not True:
         why = LONE_SECOND if second else NEW_PAIR
-    elif second and not sag.flow_open(workspace, ref, seat_name, pane=pane_now(), now=now):
-        why = LONE_SECOND
     else:
-        if not second:
-            sag.open_flow(workspace, ref, seat_name, now=now, pane=pane_now())
         extra = {k: v for k, v in (("dont_ask", False if via == "switch" else None), ("lone_second", second or None)) if v is not None}
         LAST_TRACE.clear()
-        why = (answer or answer_account)(socket, session, account, **extra)
+        why = sag.answer_and_close(workspace, ref, seat_name, lambda: (answer or answer_account)(socket, session, account, **extra),
+                                   second=second, pane=pane_now(), now=now, trace_of=lambda: list(LAST_TRACE))
         trace = list(LAST_TRACE)
-        if second and why == sag.ANSWERED:
-            sag.close_flow(workspace, ref, seat_name, now=now)
+        if why is None:
+            why = LONE_SECOND
     label = str(info.get("label") or "")
     sag.note(workspace, ref, seat_name, why, label, now=now, detail=",".join(trace))
     card["why"] = why
@@ -475,7 +474,9 @@ def account_dialog_step(memo, workspace, script, socket, session, seat, runtime,
         memo = {"tried": [*memo.get("tried", ()), key][-4:], "why": why, "prompt": prompt, "card": card,
                 "retry": {"at": now, "n": tries, "since": since}}
     else:
-        memo = {"tried": [*memo.get("tried", ()), key][-4:], "why": why, "prompt": prompt, "card": card}
+        done = why == sag.ANSWERED  # an answered screen is over: the same kind of screen later is another session's
+        tried = [*memo.get("tried", ()), *([] if done else [key])][-4:]
+        memo = {"tried": tried, "why": why, "prompt": prompt, "card": card}
     return why == sag.ANSWERED, memo, card
 
 
