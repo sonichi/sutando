@@ -299,14 +299,15 @@ def _box_row(pane):
     return lines, at, None if at is None else lines[at].strip().lstrip("❯").strip()
 
 
-def limit_under_left_continue(pane):
+def limit_under_left_continue(pane, styled=None):
     """Whether `pane` stands at a turn refused for a limit with exactly our own unsent "continue" in its input
     box, which hides the refusal from every reading that needs an empty composer."""
     lines, at, text = _box_row(pane)
     if text != CONTINUE_AFTER_ACCOUNT_CHANGE[0]:
         return False
-    bare = "\n".join(lines[:at] + ["❯ "] + lines[at + 1:])
-    refused = refused_turn(bare)
+    drawn = (styled or "").splitlines()
+    bare, drawn = ("\n".join(rows[:at] + ["❯ "] + rows[at + 1:]) for rows in (lines, drawn))
+    refused = refused_turn(bare, drawn)
     return bool(fable_refusal(bare) or (refused and is_usage_limit(*refused)))
 
 
@@ -323,14 +324,14 @@ def forget_left_continue(workspace, record, pane, now=None):
 LEFT_DRAWN_S = 60.0
 
 
-def left_continue_step(workspace, socket, session, pane, runtime, seat, enabled=True):
+def left_continue_step(workspace, socket, session, pane, runtime, seat, enabled=True, styled=None):
     """Take the account switch's own "continue", recorded as never seen taken, out of the box of a session that
     stands at a limit (the sender removes it only from a box that holds exactly it). True when it was removed: the
     limit is then read, switched or carded as on any other session."""
     record = session if seat else None
     if enabled and runtime in (None, "claude"):
         forget_left_continue(workspace, record, pane)
-    if not enabled or runtime not in (None, "claude") or not limit_under_left_continue(pane):
+    if not enabled or runtime not in (None, "claude") or not limit_under_left_continue(pane, styled):
         return False
     if not core_limit_hold.left_continue(workspace, record) or _held("removing the unsent continue"):
         return False
@@ -768,11 +769,16 @@ _TOOL_HEADER = re.compile(r"^\s*[⏺●]\s+[\w-]+\(")
 _AUTOCOMPACT = re.compile(r"^\s*\d+% until auto-compact\s*$")
 
 
+#: The effort level Claude Code draws at the right, over the input box ("● high · /effort"): no part of any turn.
+_EFFORT_ROW = re.compile(r"^ {20,}\S \w+ · /effort\s*$", re.M)
+
+
 def fable_refusal(pane: str):
     """The Fable-limit refusal line when it is the last thing the pane printed above an idle,
     empty composer, else None. A worker's turns open on `⏺ Monitor event`, not on a `❯`
     line, so `refused_turn`'s turn bounds never isolate it there. A tool's output that
     quotes the line is excluded by its `⏺ Tool(` header."""
+    pane = _EFFORT_ROW.sub("", pane or "")
     if not (_is_idle_ready(pane) and _composer_is_empty(pane)):
         return None
     lines = [ln for ln in pane.splitlines() if ln.strip()][-_TURN_WINDOW:]
@@ -802,30 +808,44 @@ def fable_refusal(pane: str):
     return text
 
 
-def _refused_without_completion(lines):
+#: The CLI's own error row: `⎿`, then one colour, not the default and not a grey, to the end of the row. What a command
+#: printed under the same `⎿` is in the default colour, whatever its words.
+_ERROR_ROW = re.compile(r"^(?:\x1b\[[0-9;]*m|\s)*⎿(?:\x1b\[(?:39|49|0)?m|\s)*"
+                        r"\x1b\[(?:38;5;(?!2(?:3[2-9]|4\d|5[0-5])m)\d+|38;2;\d+;\d+;\d+|3[1-6]|9[1-6])m"
+                        r"(?P<text>[^\x1b]+)\x1b\[(?:39|0)?m\s*$")
+
+
+def _refused_without_completion(pane, styled):
     """The refusal of a last turn that ended with no completion line (Claude Code 2.1.353, once its limit menu is
-    closed), else None: from the prompt row to the empty composer nothing but the turn's own `⎿` result."""
-    rows = [i for i, ln in enumerate(lines) if _PROMPT_LINE.match(ln)]
-    if len(rows) < 2 or not _composer_is_empty("\n".join(lines)):
+    closed), else None: from the prompt row to the empty composer nothing but one `⎿` result, drawn as the CLI's own
+    error. Without the same capture's colours, or with any other result there, it is not told from quoted words."""
+    plain, drawn = pane.splitlines(), (styled or "").splitlines()
+    if len(plain) != len(drawn) or turn_running(pane, CLAUDE):
         return None
-    turn = [ln.strip() for ln in lines[rows[-2] + 1:rows[-1]] if not ln.strip().startswith("─")]
-    if not turn or not lines[rows[-2]].strip().lstrip("❯").strip() or not turn[0].startswith("⎿") \
-            or any(core[:1] in "●⏺✻⎿" for core in turn[1:]) or turn_running("\n".join(lines), CLAUDE):
+    at = [i for i, ln in enumerate(plain) if re.match(r"^\s*[❯!]", ln)]
+    if len(at) < 2 or not _PROMPT_LINE.match(plain[at[-2]]) or not plain[at[-2]].strip().lstrip("❯").strip() \
+            or plain[at[-1]].strip().lstrip("❯").strip():
         return None
-    return next((core.lstrip("⎿").strip() for core in turn if _refusal_line(core)), None)
+    turn = [i for i in range(at[-2] + 1, at[-1]) if plain[i].strip() and not plain[i].strip().startswith("─")]
+    if not turn or any(plain[i].strip()[:1] in "●⏺✻⎿" for i in turn[1:]):
+        return None
+    row = _ERROR_ROW.match(drawn[turn[0]])
+    return row.group("text").strip() if row and _refusal_line(row.group("text").strip()) else None
 
 
-def refused_turn(pane: str):
+def refused_turn(pane: str, styled_pane: "str | None" = None):
     """(kind, line) when the pane sits at the idle footer and the turn that ended there —
     the last completed one, with nothing newer below it — was refused: a short turn (≤1s
     or no duration) whose only content is a `⎿` result carrying a _refusal_line. Else
     None — a long turn that merely mentions the words, a turn that ran (any `●`/`⏺`
     line, so a tool result that quoted a refusal stays the tool's), a completion with a
-    newer prompt or active turn below it, or a pane not at the footer all stay as they were."""
+    newer prompt or active turn below it, or a pane not at the footer all stay as they were.
+    With `styled_pane`, the same capture with its colours, a refusal that left no completion line is one too."""
+    pane = _EFFORT_ROW.sub("", pane or "")
     if not _is_idle_ready(pane):
         return None
     lines = [ln for ln in pane.splitlines() if ln.strip()][-_TURN_WINDOW:]
-    bare = _refused_without_completion(lines)
+    bare = _refused_without_completion(pane, styled_pane)
     if bare:
         return "turn-rejected", bare
     done = next((i for i in range(len(lines) - 1, -1, -1) if _TURN_DONE.match(lines[i])), None)
@@ -954,7 +974,7 @@ def compose_state(pane, base_health, gateway_alive, process=True, prev_pane=None
     fable = fable_refusal(pane) if pane else None
     if fable:
         return "blocked-known", "at known gate: fable-limit-refused", fable, "fable-limit-refused"
-    refused = refused_turn(pane) if pane else None
+    refused = refused_turn(pane, styled_pane) if pane else None
     if refused:
         kind, line = refused
         return "blocked-human", f"awaiting user: {kind}", line, kind
@@ -1840,7 +1860,7 @@ def stuck_menu_card(hitl, workspace, seat, label, runtime, prompt, move, since=N
         return False
 
 
-def limit_reply_step(workspace, settled, seen, pane, runtime, now=None, repo=_REPO,
+def limit_reply_step(workspace, settled, seen, pane, runtime, now=None, repo=_REPO, styled=None,
                      seat=None, label=None, retry_cmd=None, card_surface=False, quota=None,
                      account_cmd=None, auto=None, hitl=None):
     """While a live seat stands at a provider-limit screen, hold it and act on the owner's bare
@@ -1906,7 +1926,7 @@ def limit_reply_step(workspace, settled, seen, pane, runtime, now=None, repo=_RE
         seen_state, seen_kind, seen_prompt = seen
         if pane and pane.strip() and not (seen_state == "blocked-human" and is_usage_limit(seen_kind, seen_prompt)) \
                 and not is_signed_out(seen_state, seen_kind) \
-                and ((_is_idle_ready(pane, runtime) and refused_turn(pane) is None) or cli_wedge.frame_working(pane)):
+                and ((_is_idle_ready(pane, runtime) and refused_turn(pane, styled) is None) or cli_wedge.frame_working(pane)):
             core_limit_hold.release_pane_hold(workspace, now, seat=seat)
             if seat:
                 core_limit_hold.clear_seat_waiting(workspace, seat)
@@ -2098,7 +2118,8 @@ def main():
         owes = owes_work(a.seat, workspace, owes_cmd, owes_memo) if limit_banner(pane or "") else None
         if owes_memo.get("asked") != asked:
             continue  # the query took time: act only on a frame captured after it, with its answer cached
-        if left_continue_step(workspace, a.socket, a.session, pane, runtime, a.seat, a.auto_answer):
+        if left_continue_step(workspace, a.socket, a.session, pane, runtime, a.seat, a.auto_answer,
+                              styled=styled_pane):
             continue  # read again without the word
         limit_stale, banner_baseline = limit_step(pane, banner_baseline, workspace, a.socket, a.session,
                                                    owes_work=owes)
@@ -2159,7 +2180,7 @@ def main():
         # A passive monitor acts on nothing; a worker seat acts only with its pool's restart.
         if a.auto_answer and not auto_acted:
             limit_reply_step(workspace, (state, kind, prompt), (seen_state, seen_kind, seen_prompt),
-                             pane, runtime, seat=a.session if a.seat else None, label=a.seat or None,
+                             pane, runtime, styled=styled_pane, seat=a.session if a.seat else None, label=a.seat or None,
                              retry_cmd=shlex.split(a.retry_cmd) if a.retry_cmd else None,
                              card_surface=a.chat_escalation, quota=quota,
                              account_cmd=shlex.split(a.account_change_cmd) if a.account_change_cmd else None,

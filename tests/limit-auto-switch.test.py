@@ -289,22 +289,64 @@ class Monitor(Base):
                                            "Usage limit reached", 1.0, True, step=broken)
         self.assertEqual((did, memo["settled"]), (None, True))
 
-    def test_the_screen_a_closed_limit_menu_leaves_is_a_refused_turn(self):
-        """Claude Code 2.1.353 at a Fable limit, its menu closed: no completion line, and the limit named by the model."""
-        line = "─" * 40
-        pane = ("❯ {asked}\n  ⎿  {said}\n{more}" + line + "\n❯ {box}\n" + line + "\n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n")
-        said = "You've hit your Fable limit · resets Dec 26 at 10:59pm (America/Los_Angeles)"
+    # Rows as Claude Code 2.1.353 drew them: its own error in one colour, a command's output in the default one.
+    ASKED = "\x1b[38;5;248m\x1b[48;5;236m❯ \x1b[38;5;231m%s\x1b[39m"
+    OWN = "\x1b[38;5;248m\x1b[49m  ⎿ \xa0\x1b[38;5;211m%s\x1b[39m"
+    PRINTED = "\x1b[38;5;248m\x1b[49m  ⎿ \xa0\x1b[39m%s"
+    LIMIT = "You've hit your Fable limit · resets Dec 26 at 10:59pm (America/Los_Angeles)"
 
-        def at(asked="count to three", said=said, more="", box=""):
-            return pane.format(asked=asked, said=said, more=more, box=box)
-        self.assertEqual(M.refused_turn(at()), ("turn-rejected", said))
-        state, _, prompt, kind = M.compose_state(at(), "idle", True, runtime="claude")
-        self.assertEqual((state, M.is_usage_limit(kind, prompt)), ("blocked-human", True))
-        self.assertTrue(M.limit_under_left_continue(at(box="continue")))
-        for other in (at(box="a draft"), at(asked=""), at(said="Interrupted by user"), at(more="● Going on.\n"),
-                      at(more="✳ Thinking… (2s · esc to interrupt)\n"), at(said="Set model to Opus 5.6"),
-                      at() .replace("❯ count to three", "● done.")):
-            self.assertIsNone(M.refused_turn(other), other)
+    def drawn(self, *rows, box=""):
+        line = "\x1b[38;5;244m" + "─" * 40 + "\x1b[39m"
+        styled = "\n".join([*rows, line, f"\x1b[39m❯\xa0{box}\x1b[7m \x1b[0m", line,
+                            "\x1b[39m  \x1b[38;5;211m⏵⏵ bypass permissions on\x1b[38;5;248m (shift+tab to cycle)\x1b[39m"])
+        return M._ANSI_SGR.sub("", styled), styled
+
+    def test_the_screen_a_closed_limit_menu_leaves_is_a_refused_turn(self):
+        """At a Fable limit with its menu closed: no completion line, and the limit named by the model."""
+        hint = "                \x1b[38;5;248mtmux focus-events off\x1b[39m"
+        for rows in ([self.ASKED % "count to three", self.OWN % self.LIMIT], [self.ASKED % "/startup", self.OWN % self.LIMIT, hint]):
+            pane, styled = self.drawn(*rows)
+            self.assertEqual(M.refused_turn(pane, styled), ("turn-rejected", self.LIMIT))
+            state, _, prompt, kind = M.compose_state(pane, "idle", True, runtime="claude", styled_pane=styled)
+            self.assertEqual((state, M.is_usage_limit(kind, prompt)), ("blocked-human", True))
+            self.assertIsNone(M.refused_turn(pane), "without its colours it is not told from quoted words")
+            self.assertTrue(M.limit_under_left_continue(*self.drawn(*rows, box="continue")))
+
+    def test_the_effort_level_drawn_over_the_box_hides_no_refusal(self):
+        effort, line = " " * 60 + "● high · /effort\n", "─" * 40 + "\n"
+        for said, read in (("  ⎿  You've hit your usage limit · resets 3am\n", M.refused_turn),
+                           ("⏺ You've reached your Fable limit. Run /usage-credits to continue or switch models with /model.\n",
+                            M.fable_refusal)):
+            pane = "❯ go on\n" + said + "✻ Brewed for 0s · done 3:51 PM\n" + effort + line + "❯ \n" + line + "  ⏵⏵ bypass permissions on\n"
+            self.assertTrue(read(pane), said)
+        pane, styled = self.drawn(self.ASKED % "go on", self.OWN % self.LIMIT, " " * 60 + "\x1b[38;5;248m● high · /effort\x1b[39m")
+        self.assertEqual(M.refused_turn(pane, styled), ("turn-rejected", self.LIMIT))
+
+    def test_words_that_only_quote_a_limit_are_not_one(self):
+        asked, reply = self.ASKED % "what did it say?", "\x1b[38;5;231m\x1b[49m⏺\x1b[39m "
+        bang = "\x1b[38;5;211m\x1b[48;5;236m! \x1b[38;5;231mcat limits.log\x1b[39m"
+        done = "\x1b[38;5;248m✻\x1b[39m \x1b[38;5;248mBrewed for 3s · done 3:54 PM"
+        for what, rows in {
+            "a slash command's output": [self.ASKED % "/limits", self.PRINTED % self.LIMIT],
+            "a ! command's output": [bang, self.PRINTED % self.LIMIT],
+            "a ! command after a real limit": [asked, self.OWN % self.LIMIT, bang, self.PRINTED % self.LIMIT],
+            "a command's output in its own grey": [self.ASKED % "/limits", self.PRINTED % ("\x1b[38;5;245m" + self.LIMIT + "\x1b[39m")],
+            "a red word inside an output row": [self.ASKED % "/limits", self.PRINTED % ("log: \x1b[31m" + self.LIMIT + "\x1b[39m")],
+            "a quoted reply": [asked, reply + self.LIMIT],
+            "a quoted reply, finished": [asked, reply + self.LIMIT, done],
+            "a tool's output": [asked, reply + "Bash(cat limits.log)", self.PRINTED % self.LIMIT],
+            "a tool's failure in the error colour": [asked, reply + "Bash(cat limits.log)", self.OWN % self.LIMIT],
+            "a pasted log": [self.ASKED % self.LIMIT, "\x1b[48;5;236m  \x1b[38;5;231m" + self.LIMIT + "\x1b[39m\x1b[49m"],
+            "a model switched since": [asked, self.OWN % self.LIMIT, self.ASKED % "/model haiku", self.PRINTED % "Set model to Haiku 5.5"],
+            "nothing asked": [reply + "Hello.", self.OWN % self.LIMIT],
+        }.items():
+            with self.subTest(what):
+                pane, styled = self.drawn(*rows)
+                self.assertIsNone(M.refused_turn(pane, styled))
+                self.assertFalse(M.limit_under_left_continue(*self.drawn(*rows, box="continue")))
+                self.assertEqual(M.compose_state(pane, "idle", True, runtime="claude", styled_pane=styled)[0], "idle-ready")
+        pane, styled = self.drawn(self.ASKED % "count to three", self.OWN % self.LIMIT, box="a draft")
+        self.assertIsNone(M.refused_turn(pane, styled), "a draft in the box")
 
     def test_our_own_unsent_continue_is_taken_out_from_over_a_limit_and_nothing_else_is(self):
         import core_limit_hold
