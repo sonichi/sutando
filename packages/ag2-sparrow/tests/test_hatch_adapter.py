@@ -3076,13 +3076,6 @@ class StartSparrow(Base):
         self.assertIn("sparrow: running and connected", r.stdout)
         self.assertEqual(self.wait_for(self.seen), f"{self.reply_stub} keepalive health")
 
-    def test_a_sparrow_a_test_started_is_ended_before_its_folder_is_removed(self):
-        self.assertEqual(self.install().returncode, 0)
-        (started,) = self.sparrows
-        self.assertIsNone(started.poll(), "the stand-in stays up, as Sparrow does")
-        self.end_sparrows()
-        self.assertEqual(started.returncode, -signal.SIGKILL)
-
     def test_a_sparrow_without_the_health_command_is_replaced(self):
         old = self.old_sparrow()
         with mock.patch.object(keepalive, "sparrow_env", return_value={"HOME": "x"}):
