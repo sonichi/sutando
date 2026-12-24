@@ -30,6 +30,8 @@ TOKEN = 'ghp_' + 'A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8'
 EVENT = '$' + 'Zk3vQ9xLm2Nw8Rt5Yb1Hc7Jd4Gf6Sa0Pe_Uo-IiKlMnB'
 ACCOUNT = '@agent-0123456789abcdef0123456789abcdef:s'
 CARD = 'card_' + '0123456789abcdef' * 2
+SHA, DIGEST, HEX32 = '3f9a1c7e5b' * 4, '9f8e7d6c5b4a3210' * 4, '0a1b2c3d4e5f6071' * 2
+UUID = '3f9a1c7e-5b3f-4a1c-9e5b-3f9a1c7e5b3f'
 BASE = {'task': 'What is next?', 'source': 'ag2space', 'channel_id': '!r:s', 'source_room_id': '!r:s',
         'source_message_id': '$m', 'user_id': '@o:s', 'access_tier': 'owner'}
 # One served field of each family that is text, with a made-up token in it, and words kept beside it.
@@ -138,6 +140,68 @@ class Entry(unittest.TestCase):
         text = self.written('task-click-over', **over)
         self.assertIn('\ncard_click: invalid\n', text)
         self.assertEqual(gw._cleaned_for_reserve({'id': 'task-click-over', **BASE, **over})[0]['card_click'], 'invalid')
+
+    def test_a_whole_value_that_is_a_commit_a_digest_or_an_id_is_not_a_secret(self):
+        fields = {'summon': {'task_id': 'task-s', 'caused_by': '@o:s', 'room_id': '!r:s', 'database': 'db_1',
+                             'row_id': 'row_1', 'digest': DIGEST, 'changes': [{'from': SHA[::-1], 'to': SHA}]},
+                  'hook': {'hook_id': 'hk_1', 'fire_id': 'fire_1', 'caused_by': '@o:s', 'digest': DIGEST,
+                           'head': SHA, 'ref': HEX32, 'page': UUID, 'named': {SHA: 'by a commit'}}}
+        served = {'id': 'task-shapes', **BASE, **fields}
+        self.assertEqual(gw._cleaned_served_fields(served), (served, []))
+        text = self.written('task-shapes', **fields)
+        self.assertNotIn('SECURITY NOTICE', text, 'nothing was found, so nothing is announced')
+        for kept in (DIGEST, SHA, HEX32, UUID):
+            self.assertIn(kept, text)
+
+    def test_a_hex_run_of_another_length_and_a_token_as_a_whole_value_are_still_cleaned(self):
+        run = '3f9a1c7e5b2d' * 4                                    # 48: no commit, digest or id is this long
+        text = self.written('task-hex-run', room_name=run)
+        self.assertNotIn(run, text)
+        self.assertIn('SECURITY NOTICE', text)
+        whole = self.written('task-token-whole', hook={'hook_id': 'hk_1', 'fire_id': 'fire_1', 'caused_by': '@o:s',
+                                                       'note': TOKEN})
+        self.assertNotIn(TOKEN, whole)
+        self.assertIn('SECURITY NOTICE', whole)
+
+    def test_an_earlier_task_titled_with_a_commit_alone_announces_no_secret(self):
+        fields = {'recent_tasks': [{'task_id': 'task-earlier', 'title': SHA, 'status': 'done', 'created_at': 1}]}
+        self.assertEqual(gw._cleaned_served_fields({'id': 'task-later', **BASE, **fields})[1], [])
+        self.assertNotIn('SECURITY NOTICE', self.written('task-later', **fields))
+
+    def test_a_token_used_as_a_name_is_cleaned_and_two_that_clean_alike_are_both_kept(self):
+        other = 'ghp_' + 'Z9y8X7w6V5u4T3s2R1q0P9o8N7m6L5k4J3i2'
+        for family, fields in (
+                ('hook', {'hook': {'hook_id': 'hk_1', 'fire_id': 'fire_1', 'caused_by': '@o:s',
+                                   'n': {TOKEN: 'first words', other: 'second words'}}}),
+                ('picker_args', {'picker_command': 'add',
+                                 'picker_args': {TOKEN: 'first words', other: 'second words'}})):
+            with self.subTest(family=family):
+                text = self.written(f'task-name-{family}', **fields)
+                saved = gw._cleaned_for_reserve({'id': f'task-name-{family}', **BASE, **fields})[0]
+                for where in (text, json.dumps(saved)):
+                    self.assertNotIn(TOKEN, where)
+                    self.assertNotIn(other, where)
+                    self.assertIn('first words', where)
+                    self.assertIn('second words', where, 'the second name is kept, not dropped')
+                names = saved['hook']['n'] if family == 'hook' else saved['picker_args']
+                self.assertEqual(list(names.values()), ['first words', 'second words'])
+                self.assertTrue(list(names)[1].endswith(' (2)'), list(names))
+
+    def test_a_value_nested_past_any_real_task_is_served_once_cleanly(self):
+        deep = leaf = {}
+        for _ in range(2000):
+            leaf['in'] = {}
+            leaf = leaf['in']
+        leaf['note'] = f'Use {TOKEN} now'
+        cleaned, found = gw._cleaned_served_fields({'id': 'task-deep', **BASE, 'made_up_note': deep})
+        levels, at = 0, cleaned['made_up_note']
+        while isinstance(at, dict):
+            levels, at = levels + 1, at.get('in')
+        self.assertEqual((at, found), (gw._TOO_DEEP, []))
+        self.assertLessEqual(levels, gw._SERVED_DEPTH_MAX)
+        self.assertIn('task: What is next?', self.written('task-deep', made_up_note=deep))
+        saved = gw._cleaned_for_reserve({'id': 'task-deep', **BASE, 'made_up_note': deep})[0]
+        self.assertNotIn(TOKEN, json.dumps(saved))
 
     def test_the_fields_with_a_step_of_their_own_are_left_to_it(self):
         for field in gw._SERVED_OWN_CLEANING:

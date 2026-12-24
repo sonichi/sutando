@@ -8171,13 +8171,45 @@ def _served_as_is(key) -> bool:
     return key in _SERVED_NOT_TEXT or (isinstance(key, str) and key.endswith(("_id", "_ids")))
 
 
-def _cleaned_text(value, found: set):
-    """`value` with every string in it redacted (_redact_quoted), but for what _served_as_is keeps."""
+# A whole value of one of these shapes names a thing (a commit, a digest, an id): not a pasted secret.
+_WHOLE_ID_RE = re.compile(r"[0-9a-fA-F]{32}|[0-9a-fA-F]{40}|[0-9a-fA-F]{64}"
+                          r"|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
+# No served task nests this deep; a value that does is not walked, so cleaning never fails on depth.
+_SERVED_DEPTH_MAX = 100
+_TOO_DEEP = "[not kept: nested too deep]"
+
+
+def _cleaned_string(text: str, found: set) -> str:
+    """`text` redacted (_redact_quoted), unless the whole of it is one id, commit or digest shape."""
+    return text if _WHOLE_ID_RE.fullmatch(text) else _redact_quoted(text, found)
+
+
+def _cleaned_entries(entries: dict, found: set, depth: int, own=frozenset()) -> dict:
+    """`entries` with each name and value cleaned, but for what `own` and _served_as_is keep. Two
+    names that clean to the same text are both kept, the later one numbered."""
+    out: dict = {}
+    for key, value in entries.items():
+        if key in own or _served_as_is(key):
+            out[key] = value
+            continue
+        name = base = _cleaned_string(key, found) if isinstance(key, str) else key
+        n = 1
+        while name in out:
+            n += 1
+            name = f"{base} ({n})"
+        out[name] = _cleaned_text(value, found, depth + 1)
+    return out
+
+
+def _cleaned_text(value, found: set, depth: int = 0):
+    """`value` with every string in it cleaned, names included, to _SERVED_DEPTH_MAX levels."""
+    if isinstance(value, (dict, list)) and depth >= _SERVED_DEPTH_MAX:
+        return _TOO_DEEP
     if isinstance(value, dict):
-        return {k: v if _served_as_is(k) else _cleaned_text(v, found) for k, v in value.items()}
+        return _cleaned_entries(value, found, depth)
     if isinstance(value, list):
-        return [_cleaned_text(v, found) for v in value]
-    return _redact_quoted(value, found) if isinstance(value, str) else value
+        return [_cleaned_text(v, found, depth + 1) for v in value]
+    return _cleaned_string(value, found) if isinstance(value, str) else value
 
 
 def _cleaned_served_fields(task: dict) -> "tuple[dict, list]":
@@ -8185,45 +8217,11 @@ def _cleaned_served_fields(task: dict) -> "tuple[dict, list]":
     _served_as_is says otherwise or it has a cleaning step of its own, so one not known here is
     covered. A task with nothing to redact comes back equal to what was served."""
     found: set = set()
-    out = {k: v if k in _SERVED_OWN_CLEANING or _served_as_is(k) else _cleaned_text(v, found)
-           for k, v in task.items()}
+    out = _cleaned_entries(task, found, 0, own=_SERVED_OWN_CLEANING)
     # A click is judged as served: cleaning that shortens its action must not make it usable.
     if _click_usable(out.get("card_click")) and not _click_usable(task.get("card_click")):
         out["card_click"] = "invalid"
     return out, sorted(found)
-
-
-# A re-sent copy never stores: a late store could put an old value over a newer one.
-_RESENT_VAULT = "[vault: not stored from this re-sent copy; send the command again if the key is not stored]"
-
-
-def _sealed_click_only(task: dict) -> dict:
-    """`task` with its card click's typed `input` kept only when every value has the sealed shape
-    (card_seal.sealed); anything else is removed, so no plaintext a client sent is stored anywhere."""
-    click = task.get("card_click")
-    typed = click.get("input") if isinstance(click, dict) else None
-    if typed is None:
-        return task
-    if isinstance(typed, dict) and typed and all(card_seal.sealed(v) for v in typed.values()):
-        return task
-    _log("card input dropped unread: it did not come sealed")
-    return {**task, "card_click": {k: v for k, v in click.items() if k != "input"}}
-
-
-def _owner_rules_line(value) -> str:
-    """A served task's owner rules as the one line that may be written anywhere: bounded, each
-    rule's text with pasted secrets redacted; '' for none."""
-    return local_task_protocol.owner_rules_value(value, lambda text: filter_chat_secrets(text).text)
-
-
-def _with_cleaned_owner_rules(task: dict) -> dict:
-    """`task` with its `owner_rules` replaced by what `_owner_rules_line` keeps of them, or without
-    the field when nothing is kept, so no durable writer is handed the rules as they were served."""
-    if "owner_rules" not in task:
-        return task
-    line = _owner_rules_line(task["owner_rules"])
-    rest = {k: v for k, v in task.items() if k != "owner_rules"}
-    return {**rest, "owner_rules": json.loads(line)} if line else rest
 
 
 def _cleaned_for_reserve(task: dict) -> "tuple[dict, list]":
