@@ -29,6 +29,13 @@ def is_refused_for_good(reason: object) -> bool:
                                         or reason.startswith(f"{REFUSED_FOR_GOOD}:"))
 
 
+def is_really_delivered(record: object) -> bool:
+    """A delivery the broker took as the answer, not one it settled by refusing it (a late generation,
+    a closed task): both read DELIVERED."""
+    return (isinstance(record, dict) and record.get("status") == "DELIVERED"
+            and not str(record.get("provider_ref") or "").startswith("settled:"))
+
+
 class DesignAClaimBackend:
     """A: free-standing claim records + flock-serialized transitions.
     Reclaim TTL is A's dead-owner recovery window; force-release exists

@@ -1416,32 +1416,13 @@ def _hold_notice(result_dir: Path, tid: str) -> Path:
     return result_dir / about_task_filename(tid, (record or {}).get("gen") or 0)
 
 
-def task_outbox_answer(result_dir: Path, tid: str,
-                       state_dir: "Path | None" = None) -> "tuple[str, float | None] | None":
-    """(status, when its record last changed) of the outbox item holding the task's answer in its
-    instance's outbox; None when the outbox has no record of one. With `state_dir`, the answer of the run
-    now open under this id: a run of its own has the item the ledger names, and an unreadable ledger is None."""
-    instance = tid[len("task-"):].split("~", 1)[0] if "~" in tid else ""
-    item = item_id(tid, instance)
-    if item is not None and state_dir is not None:
-        run = task_attempts.TaskAttempts(state_dir, suffix=gateway_instance.suffix(instance)).run_item(tid)
-        item = None if run is task_attempts.UNKNOWN else run or item
-    if item is None:
-        return None
-    root = gateway_instance.outbox_root(result_dir, instance)
-    status = outbox.item_status(root, item)
-    if status is None:
-        return None
-    try:
-        changed = outbox._item_path(root, item).stat().st_mtime
-    except OSError:
-        changed = None
-    return status, changed
-
-
 def task_settled(result_dir: Path, tid: str) -> bool:
     """The task has a result, or its instance's outbox already has a record of one."""
-    return (result_dir / f"{tid}.txt").exists() or task_outbox_answer(result_dir, tid) is not None
+    instance = tid[len("task-"):].split("~", 1)[0] if "~" in tid else ""
+    item = item_id(tid, instance)
+    root = gateway_instance.outbox_root(result_dir, instance)
+    return ((result_dir / f"{tid}.txt").exists()
+            or (item is not None and outbox.item_status(root, item) is not None))
 
 
 # Bounded rescans for a line the drain moves mid-check (claim, hand-back, delivery).

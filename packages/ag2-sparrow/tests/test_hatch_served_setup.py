@@ -35,7 +35,7 @@ sys.path.insert(0, str(PKG_ROOT))
 from ag2_sparrow import (  # noqa: E402
     __version__ as PKG_VERSION, agent_actions, diagnostics, gateway_credentials, gateway_instance, outbox, setup_fetch,
     workspace_lock)
-from ag2_sparrow.adapters.hatch import (  # noqa: E402
+from ag2_sparrow.adapters.hatch import (answers,   # noqa: E402
     cli as hatch_cli, keepalive, runtime_text, self_upgrade, task_fields)
 
 AGENT = "@watch-agent:ag2.space"
@@ -3720,7 +3720,7 @@ class Upgrade(Base):
         with mock.patch.object(keepalive, "_found", return_value=[self.home]), \
                 mock.patch.object(keepalive, "last_keepawake", return_value=5000.0), \
                 mock.patch.object(keepalive, "hook_last_run", return_value=None), \
-                mock.patch.object(keepalive, "open_tasks", return_value=([], None, {}, None)):
+                mock.patch.object(keepalive, "open_tasks", return_value=([], None, {})):
             row = keepalive.health_row(self.cfg, self.home / "log", now=5000.0)
         self.assertEqual((row["condition"], row["reason"]),
                          ("abnormal", self_upgrade.UPGRADE_FAILED), label)
@@ -5380,43 +5380,77 @@ class Health(Base):
         row = self.task_row(now)
         self.assertEqual((row["condition"], row["reason"]), ("healthy", None))
 
-    def test_an_answer_the_outbox_has_not_delivered_reads_delivery_pending(self):
-        now, tid = time.time(), "task-blue~task-1784700000005"
-        root = hatch_cli.gateway_instance.outbox_root(self.home / "r", "blue")
-        outbox.park_item(root, hatch_cli.item_id(tid, "blue"), "retry-window-exhausted")
-        row = self.task_row(now, [(tid, now - 3 * 3600)])
-        self.assertEqual(row["condition"], "healthy",
-                         "an answer the outbox moved recently is in its retry window, not stuck")
-        changed = now - keepalive.DELIVERY_PENDING_S - 120
-        record = next((root / outbox.ITEMS_DIR).iterdir())
-        os.utime(record, (changed, changed))
-        row = self.task_row(now)
-        self.assertEqual((row["condition"], row["reason"], row["since"]),
-                         ("abnormal", keepalive.TASK_DELIVERY_PENDING,
-                          changed + keepalive.DELIVERY_PENDING_S))
-        self.assertIn("a task was answered", keepalive.REASON_HINTS[row["reason"]])
+    PENDING = keepalive.DELIVERY_PENDING_S
 
-    def test_task_outbox_answer_reads_the_items_status_and_age(self):
-        results, tid = self.home / "r", "task-1784700000005"
-        self.assertIsNone(hatch_cli.task_outbox_answer(results, tid), "no record")
-        self.assertIsNone(hatch_cli.task_outbox_answer(results, "task-not a task"), "no item id")
-        root = hatch_cli.gateway_instance.outbox_root(results, "")
-        outbox.record_delivered(root, tid)
-        status, changed = hatch_cli.task_outbox_answer(results, tid)
-        self.assertEqual(status, "DELIVERED")
-        self.assertAlmostEqual(changed, time.time(), delta=60)
-        self.assertTrue(hatch_cli.task_settled(results, tid))
-        # A record that goes between the status read and its stat has no age.
-        with mock.patch.object(outbox, "item_status", return_value="QUEUED"):
-            self.assertEqual(hatch_cli.task_outbox_answer(results, "task-1784700000006"),
-                             ("QUEUED", None))
+    def item(self, tid, status, at, live=False, archived=False, instance="", **fields):
+        """One answer as the bridge leaves it: its outbox record, last changed at `at`, its result file while
+        `live`, and its task file archived once the task is retired."""
+        results, tasks = self.home / "r", self.home / "t"
+        root = hatch_cli.gateway_instance.outbox_root(results, instance)
+        name = hatch_cli.item_id(tid, instance)
+        outbox._write_item(root, name, {"item_id": name, "status": status, **fields})
+        os.utime(outbox._item_path(root, name), (at, at))
+        if live:
+            (results / f"{tid}.txt").write_text("the answer")
+        if archived:
+            (tasks / "archive").mkdir(parents=True, exist_ok=True)
+            (tasks / "archive" / f"{tid}.txt").write_text("id: x\n")
+            os.utime(tasks / "archive" / f"{tid}.txt", (at, at))
 
-    def test_an_undelivered_answer_with_no_record_time_ages_from_its_task_file(self):
+    def told(self, now, tasks=()):
+        row = self.task_row(now, tasks)
+        return row["condition"], row["reason"]
+
+    def test_an_answer_still_to_be_sent_reads_pending_while_its_result_file_waits(self):
+        now, old = time.time(), time.time() - self.PENDING - 120
+        self.task_row(now)
+        for n, status in enumerate(("READY", "CLAIMED", "QUEUED")):
+            with self.subTest(status):
+                tid = f"task-178470000001{n}"
+                self.item(tid, status, now - 60, live=True)
+                self.assertEqual(self.told(now, [(tid, old)]), ("healthy", None), "in its retry window")
+                self.item(tid, status, old, live=True)
+                self.assertEqual(self.told(now), ("abnormal", keepalive.TASK_DELIVERY_PENDING))
+                # Later answers going out does not send this one: it stays an alarm until it is sent or given up.
+                self.item("task-1784700000099", "DELIVERED", now)
+                self.assertEqual(self.told(now), ("abnormal", keepalive.TASK_DELIVERY_PENDING))
+                self.item(tid, "DELIVERED", now)
+                self.assertEqual(self.told(now), ("healthy", None))
+
+    def test_an_answer_nothing_tried_to_send_reads_pending(self):
         now, tid = time.time(), "task-1784700000005"
-        with mock.patch.object(hatch_cli, "task_outbox_answer", return_value=("PARKED", None)):
-            row = self.task_row(now, [(tid, now - 3600)])
-        self.assertEqual((row["reason"], row["since"]),
-                         (keepalive.TASK_DELIVERY_PENDING, now - 3600 + keepalive.DELIVERY_PENDING_S))
+        self.task_row(now, [(tid, now - 3600)])
+        path = self.home / "r" / f"{tid}.txt"
+        path.write_text("the answer")
+        self.assertEqual(self.told(now), ("healthy", None))
+        os.utime(path, (now - self.PENDING - 60,) * 2)
+        self.assertEqual(self.told(now), ("abnormal", keepalive.TASK_DELIVERY_PENDING))
+        with mock.patch.object(Path, "glob", side_effect=OSError("gone")):
+            self.assertEqual(answers._never_published(self.home / "r", self.state), [])
+
+    def test_a_refused_answer_is_reported_after_its_task_and_result_were_retired(self):
+        now, old = time.time(), time.time() - 5 * 3600
+        self.task_row(now)
+        for name, tid, instance in (("archived", "task-1784700000005", ""), ("a named instance", "task-blue~task-1784700000005", "blue")):
+            with self.subTest(name):
+                self.item(tid, "PARKED", old, archived=True, instance=instance)
+                self.assertEqual(self.told(now), ("abnormal", keepalive.TASK_DELIVERY_PENDING))
+                self.item("task-1784700000006", "DELIVERED", old + 60, provider_ref="settled:late_generation")
+                self.assertEqual(self.told(now), ("abnormal", keepalive.TASK_DELIVERY_PENDING), "a refusal proves nothing")
+                self.item("task-1784700000006", "DELIVERED", old + 60, provider_ref="$event")
+                self.assertEqual(self.told(now), ("healthy", keepalive.TASK_DELIVERY_PENDING), "named, no alarm")
+                outbox._item_path(hatch_cli.gateway_instance.outbox_root(self.home / "r", ""), "task-1784700000006").unlink()
+
+    def test_a_damaged_record_counts_as_refused_and_a_room_line_is_no_answer(self):
+        now, old = time.time(), time.time() - 5 * 3600
+        self.task_row(now)
+        for folder, expected in ((answers.PROACTIVE_OUTBOX_DIRNAME, ("healthy", None)),
+                                 (".outbox", ("abnormal", keepalive.TASK_DELIVERY_PENDING))):
+            items = self.home / "r" / folder / outbox.ITEMS_DIR
+            items.mkdir(parents=True)
+            (items / "x.json").write_text("[1")
+            os.utime(items / "x.json", (old, old))
+            self.assertEqual(self.told(now), expected)
 
     def test_a_task_past_the_hooks_wake_window_reads_overdue_and_a_newer_stuck_one_outranks_it(self):
         now = time.time()
@@ -5446,32 +5480,44 @@ class Health(Base):
             outbox.record_delivered(root, f"{tid}.wake-2")
             self.assertIsNone(self.task_row(now)["reason"], "its own answer went out")
 
-    def test_one_task_never_answered_is_named_without_an_alarm_once_a_later_one_was_answered(self):
+    def test_one_task_never_answered_is_named_without_an_alarm_once_a_later_one_was_really_answered(self):
         now = time.time()
-        old, root = now - 30 * 3600, hatch_cli.gateway_instance.outbox_root(self.home / "r", "")
-        archive = self.home / "t" / "archive" / "2026-01"
-        archive.mkdir(parents=True)
-
-        def archived(tid, arrived, answer):
-            (archive / f"{tid}.txt").write_text("id: x\n")
-            os.utime(archive / f"{tid}.txt", (arrived, arrived))
-            answer(root, tid)
-        for name, tid, arrived, answer, condition in (
-                ("nothing else came", None, 0, None, "abnormal"),
-                ("an earlier one was answered, however late", "task-1784700000001", old - 60, outbox.record_delivered, "abnormal"),
-                ("a later one's answer is parked", "task-1784700000002", old + 60,
-                 lambda r, t: outbox.park_item(r, t, "retry-window-exhausted"), "abnormal"),
-                ("a later one ended with no answer", "task-1784700000003", old + 60, lambda r, t: None, "abnormal"),
-                ("a later one was answered", "task-1784700000004", old + 60, outbox.record_delivered, "healthy")):
+        old, tid = now - 30 * 3600, "task-1784700000005"
+        self.task_row(now)
+        for n, (name, later, status, fields, condition) in enumerate((
+                ("nothing else came", None, None, {}, "abnormal"),
+                ("an earlier one was answered, however late", -60, "DELIVERED", {}, "abnormal"),
+                ("a later one was refused as a late generation", 60, "DELIVERED", {"provider_ref": "settled:late_generation"}, "abnormal"),
+                ("a later one was refused as closed", 60, "DELIVERED", {"provider_ref": "settled:task_closed"}, "abnormal"),
+                ("a later one was answered", 60, "DELIVERED", {"provider_ref": "$event"}, "healthy"))):
             with self.subTest(name):
-                if tid:
-                    archived(tid, arrived, answer)
-                row = self.task_row(now, [("task-1784700000005", old)])
+                if status:
+                    self.item(f"task-178470000002{n}", status, old + later, archived=True, **fields)
+                row = self.task_row(now, [(tid, old)])
                 self.assertEqual((row["condition"], row["reason"], row["since"]),
                                  (condition, keepalive.TASK_OVERDUE, old + keepalive.TASK_OVERDUE_S))
         # A second one that arrived after the last answer raises the alarm again, dated by itself.
         row = self.task_row(now, [("task-1784700000006", old + 120)])
         self.assertEqual((row["condition"], row["since"]), ("abnormal", old + 120 + keepalive.TASK_OVERDUE_S))
+
+    def test_an_answer_of_an_attempt_since_replaced_proves_no_pickup(self):
+        now, old, later = time.time(), time.time() - 30 * 3600, "task-1784700000007"
+        sent = {"run": later, "execution_generation": 1, "wake_episode": None}
+        self.task_row(now, [("task-1784700000005", old)])
+        self.item(later, "DELIVERED", old + 60, archived=True, provider_ref="$event", lifecycle=sent)
+        ledger = answers.task_attempts
+        for name, entry, run, condition in (
+                ("the attempt is over", None, None, "healthy"), ("it is this one", dict(sent), None, "healthy"),
+                ("a newer generation runs", {**sent, "execution_generation": 2}, None, "abnormal"),
+                ("a wake runs, its own answer not sent", {**sent, "wake_episode": "e2"}, f"{later}.wake-2", "abnormal"),
+                ("the ledger cannot be read", ledger.UNKNOWN, None, "abnormal")):
+            with self.subTest(name), mock.patch.object(ledger.TaskAttempts, "entry", return_value=entry), \
+                    mock.patch.object(ledger.TaskAttempts, "run_item", return_value=run):
+                self.assertEqual(self.told(now)[0], condition)
+        self.assertFalse(answers.really_answered(self.home / "r", "task-not a task", self.state))
+        self.assertFalse(answers.really_answered(self.home / "r", "task-other~../x", self.state))
+        with mock.patch.object(outbox, "read_item", side_effect=OSError("gone")):
+            self.assertFalse(answers.really_answered(self.home / "r", later, self.state))
 
     def test_the_overdue_age_is_the_hooks_wake_window(self):
         text = (PKG_ROOT / "ag2_sparrow" / "adapters" / "hatch" / "ag2-sparrow-hatch.sh").read_text()
@@ -5483,14 +5529,14 @@ class Health(Base):
 
     def test_an_unlistable_task_dir_reports_nothing_open(self):
         with mock.patch.object(task_fields, "list_open_tasks", side_effect=OSError("gone")):
-            self.assertEqual(keepalive.open_tasks({}, time.time()), ([], None, {}, None))
+            self.assertEqual(keepalive.open_tasks({}, time.time()), ([], None, {}))
 
     def test_the_row_uses_the_served_stuck_task_age(self):
         cfg = {"STATE_DIR": str(self.state)}
         with mock.patch.object(keepalive, "_found", return_value=[self.home]), \
                 mock.patch.object(keepalive, "last_keepawake", return_value=1000.0), \
                 mock.patch.object(keepalive, "hook_last_run", return_value=None), \
-                mock.patch.object(keepalive, "open_tasks", return_value=([1000.0 - 1000], None, {}, None)):
+                mock.patch.object(keepalive, "open_tasks", return_value=([1000.0 - 1000], None, {})):
             row = keepalive.health_row(cfg, self.home, now=1000.0)
             self.assertEqual((row["reason"], row["since"]), (keepalive.TASK_NOT_PICKED_UP, 900.0))
             # A cache applies only with a revision that normalises; a tunables-only cache is no cache.
@@ -5509,7 +5555,7 @@ class Health(Base):
         with mock.patch.object(keepalive, "_found", return_value=[self.home]), \
                 mock.patch.object(keepalive, "last_keepawake", return_value=1000.0), \
                 mock.patch.object(keepalive, "hook_last_run", return_value=None), \
-                mock.patch.object(keepalive, "open_tasks", return_value=([], None, {}, None)):
+                mock.patch.object(keepalive, "open_tasks", return_value=([], None, {})):
             self.assertEqual(keepalive.health_row(cfg, self.home, now=1000.0 + 11 * 60)
                              ["condition"], "healthy")
             self.assertEqual(keepalive.health_row(cfg, self.home, now=1000.0 + 31 * 60)

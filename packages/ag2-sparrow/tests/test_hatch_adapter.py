@@ -2808,7 +2808,7 @@ class Keepalive(Base):
 
     def test_an_unlistable_task_dir_reports_neither_held_nor_stuck(self):
         with mock.patch.object(task_fields, "list_open_tasks", side_effect=OSError("gone")):
-            self.assertEqual(keepalive.open_tasks({}, time.time()), ([], None, {}, None))
+            self.assertEqual(keepalive.open_tasks({}, time.time()), ([], None, {}))
 
     def test_the_health_command_survives_a_path_with_a_space(self):
         command = keepalive.health_command("/opt/my tools/ag2-sparrow-hatch")
