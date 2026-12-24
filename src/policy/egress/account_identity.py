@@ -5,10 +5,11 @@ The values are exact ones this install knows, read when asked: the email address
 saved accounts (Claude, Codex, Antigravity), the part before its @ when long enough to name a person, and an
 organisation's name when it is not one ordinary word. They are never logged, stored or put into a reason.
 
-An address alone is not a hit: the owner's address is also his public contact and may sign his commits. It
-is one when the text beside it names an account, a login or this agent's subscription, when the sender asked
-for an address or an account, or when the message is little more than the address. A plan name or a usage
-number without the address is not checked. Attached text files are read too; images, PDFs, office files and archives are not.
+When anyone but the owner asked, or nobody known did, the address alone is a hit unless their own request has
+it. For what the owner asked, read by others, it is not: his address is also his public contact and may sign
+his commits. Then, and for an address the request has, it is one when the text beside it names an account, a
+login or this agent's subscription, when the sender asked for an address or an account, or when the message is
+little more than the address. A plan name or a usage number without the address is not checked. Attached text files are read too; images, PDFs, office files and archives are not.
 
 Who is not the owner is the caller's to say from the task's headers and the room (`reader_is_owner`), never
 from the message. Where the headers cannot tell, it is not the owner. Standard library only, plus the account readers present in this copy.
@@ -32,9 +33,9 @@ except ImportError:
 
 ACCOUNT_DETAIL = "account detail"
 FIXED_LINE = "I can't share account details here."
-REFUSAL = ("this message tells someone other than your owner which account you are signed in to (its email, "
-           "name or organisation), in the text or an attached file. Nobody else's permission changes that. "
-           "Answer without it; what your owner asked for themselves goes to their own DM")
+REFUSAL = ("this message gives someone other than your owner the email address, name or organisation of an "
+           "account you are signed in to, in the text or an attached file. Nobody else's permission changes that. "
+           "Write it again without that; what your owner asked for themselves goes to their own DM")
 FILE_MAX = 1 << 20
 FILES_MAX = 50          # how many different files of one message are read
 # "chi", "alex", "maria": five letters and fewer are ordinary first names; six on, a local part tells a person.
@@ -107,7 +108,19 @@ def _pattern(address: str):
     """`address` as it may be written: spaced, marked up, with "at" and "dot" spelled out or with a plus tag."""
     local, domain = (_JUNK.join(_DOT if c == "." else re.escape(c) for c in part) for part in address.split("@"))
     tag = r"(?:%s\+(?:%s[\w.-]){0,64})?" % (_JUNK, _JUNK)
-    return re.compile(local + tag + _JUNK + _AT + _JUNK + domain)
+    # A chat client may make a link of the domain alone: "name@[mail.example](http://mail.example)".
+    return re.compile(local + tag + _JUNK + _AT + _JUNK + r"(?:\[" + _JUNK + ")?" + domain)
+
+
+# A letter that makes the match the end of a longer address, unless it belongs to an escape ("mailto%3A").
+_LONGER_BEFORE = re.compile(r"(?<!%[0-9a-f])[a-z0-9]$|[a-z0-9][-.+_]$")
+_LONGER_AFTER = re.compile(r"-?[a-z0-9]")
+
+
+def _stands_in(plain: str, address: str) -> bool:
+    """Whether `plain` has `address` itself, however it is written, and not only as a part of another one."""
+    return any(not _LONGER_BEFORE.search(plain[max(0, m.start() - 3):m.start()]) and not _LONGER_AFTER.match(plain, m.end())
+               for m in _pattern(address).finditer(plain))
 
 
 @functools.lru_cache(maxsize=64)
@@ -260,8 +273,8 @@ def owner_only(text, headers, owner_dm=lambda room: False) -> bool:
     return bool(owner_dm(room)) if room is not None else reader_is_owner(headers, owner_dm)
 
 
-def sender_asked(task_text: str) -> "tuple[dict, str]":
-    """(a task's trusted headers, its sender's own words without the message they quote; "" for the owner's,
+def sender_asked(task_text: str) -> "tuple[dict, str | None]":
+    """(a task's trusted headers, its sender's own words without the message they quote; None for the owner's,
     who may ask for his own address to be given out)."""
     try:
         from . import local_task_protocol as ltp
@@ -272,7 +285,7 @@ def sender_asked(task_text: str) -> "tuple[dict, str]":
     if (parsed.headers.get("task_layout") or "").strip() == "mid":
         parsed = ltp.parse_task_headers_trusted(task_text)
     headers = dict(parsed.headers)
-    return headers, "" if _from_owner(headers) else ltp.split_reply_context(ltp.sender_words(parsed))[1]
+    return headers, None if _from_owner(headers) else ltp.split_reply_context(ltp.sender_words(parsed))[1]
 
 
 def file_text(path) -> str:
@@ -299,10 +312,12 @@ def _asked_for(words: str) -> int:
     return int(_ASKED.search(words) is not None)
 
 
-def _tells(text: str, asked: int, who: Known) -> bool:
+def _tells(text: str, asked: int, who: Known, never=()) -> bool:
     if not text:
         return False
     plain = _plain(text)
+    if any(_stands_in(plain, address) for address in never):
+        return True
     about, ours = _NAMED.search(plain) is not None, _SUBSCRIPTION.search(plain) is not None
     length = None
     for address in who.addresses:
@@ -332,9 +347,10 @@ def _tells(text: str, asked: int, who: Known) -> bool:
     return False
 
 
-def discloses(text, asked: str = "", files=(), who: "Known | None" = None, workspace=None) -> bool:
+def discloses(text, asked: "str | None" = "", files=(), who: "Known | None" = None, workspace=None) -> bool:
     """Whether `text`, the files its markers attach or `files` tell which account this install is on.
-    `asked` is the sender's own words; they can only make the check stricter."""
+    `asked` is the own words of whoever asked, "" when that is not known: no known address may then be in it,
+    whatever stands beside it, but one those words have. None: the owner asked, and the words beside it decide."""
     text = text or ""
     who = known(workspace) if who is None else who
     if not who.addresses and not who.names:
@@ -342,10 +358,11 @@ def discloses(text, asked: str = "", files=(), who: "Known | None" = None, works
     # Nothing after the last "]" can be a marker, and the parser squares on many that are never closed.
     marked = parse_markers(text[:text.rfind("]") + 1]).actions
     attached = [a.value for a in marked if a.kind == "attach"]
-    wanted = _asked_for(asked or "")
-    if _tells(text, wanted, who):
+    wanted, request = _asked_for(asked or ""), _plain(asked or "")
+    never = () if asked is None else [a for a in who.addresses if not _stands_in(request, a)]
+    if _tells(text, wanted, who, never):
         return True
     # One file under several spellings is read once; past the limits a file is not read.
     named = list(dict.fromkeys(map(str, (*files, *attached))))[:10 * FILES_MAX]
     paths = list(dict.fromkeys(os.path.realpath(os.path.expanduser(p)) for p in named if "\0" not in p))[:FILES_MAX]
-    return any(_tells(file_text(p), wanted, who) for p in paths)
+    return any(_tells(file_text(p), wanted, who, never) for p in paths)

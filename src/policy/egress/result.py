@@ -154,6 +154,15 @@ def resolve_route_tier(tier, tasks_dir: Path, task_id: str) -> str:
     return resolve_access_tier(task_file) if task_file else "guest"
 
 
+def request_words(tasks_dir: Path, task_id: str) -> str:
+    """The own words of the non-owner whose task this is; "" for the owner's and for one that cannot be read."""
+    task_file = find_task_file(tasks_dir, task_id) or find_archived_task(tasks_dir, task_id)
+    try:
+        return account_identity.sender_asked(Path(task_file).read_text(encoding="utf-8", errors="replace"))[1] or ""
+    except (OSError, TypeError):
+        return ""
+
+
 def sensitive_data_filter_enabled(task_file, tier=None) -> bool:
     """Disable only for paired Team collaborator and filter-off stamps."""
     if tier != "team":
@@ -318,7 +327,7 @@ def scan_team_result(body: str, repo: Path, secret_filter=None,
     # Suppression is deliberately absent: redirect and attach move data
     # somewhere the sender should not reach, a skip marker moves nothing.
     # Marker and account checks stay above this narrow scanner opt-out.
-    if account_identity.discloses(body, asked):
+    if account_identity.discloses(body, asked or ""):       # never the owner's own ask here
         raise TeamResultLeakError(account_identity.ACCOUNT_DETAIL)
     if not scan_sensitive_data:
         return body
@@ -1293,7 +1302,7 @@ def classify_result_for_tier(body: str, tier, repo: Path,
 def guard_result_for_tier(body: str, tier, repo: Path, secret_filter=None,
                           scan_sensitive_data: bool = True, *,
                           suppress_journal=None, allow_attach: bool = False,
-                          honor_suppressions: bool = True, attach_roots=(), shared: bool = False):
+                          honor_suppressions: bool = True, attach_roots=(), shared: bool = False, asked: str = ""):
     """Consumer-facing gate: returns (safe_body, withheld_reason).
 
     Returns a body rather than raising, so a caller cannot deliver the raw text
@@ -1306,14 +1315,16 @@ def guard_result_for_tier(body: str, tier, repo: Path, secret_filter=None,
 
     shared: others can read where this goes. The owner's own answer is then checked for the account alone; one
     whose markers send it elsewhere, or nowhere, is left to them.
+
+    asked: a non-owner's own words (request_words); an account address they have is not held for itself.
     """
     if shared and not is_guarded_tier(tier) and not any(
-            a.kind in ("skip", "redirect") for a in parse_markers(body or "").actions) and account_identity.discloses(body):
+            a.kind in ("skip", "redirect") for a in parse_markers(body or "").actions) and account_identity.discloses(body, None):
         return account_identity.FIXED_LINE, account_identity.ACCOUNT_DETAIL
     verdict = classify_result_for_tier(
         body, tier, repo, secret_filter, scan_sensitive_data,
         allow_attach=allow_attach, honor_suppressions=honor_suppressions,
-        attach_roots=attach_roots)
+        attach_roots=attach_roots, asked=asked)
     # An unreadable tier is not a decision to record: journalling it can only
     # fail the same way the tier read did, and its notice replaces the answer.
     if (suppress_journal is not None and is_guarded_tier(tier)
