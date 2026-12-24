@@ -252,20 +252,37 @@ test('a submit the engine refuses is kept and retried, never dropped', async () 
   expect(h.submitted).toEqual(['TASK_FILE: task-1.txt\nQUEUE: 3 pending after this'])
 })
 
-test('a submit that never settles times out: its announcement is kept and sent again, and later ones still arrive in order', async () => {
-  const h = setup({ submitDelays: [Infinity] })
+test('a submit that has not settled in its timeout is not sent again: it is still open, and later ones follow it in order', async () => {
+  const h = setup({ submitDelays: [200_000] })
   const first = 'TASK_FILE: task-1.txt\nQUEUE: 1 pending after this'
   const second = 'TASK_FILE: task-2.txt\nQUEUE: 0 pending after this'
   await h.clock.advance(0)
   h.children[0].out(`${first}\n`)
   await h.clock.advance(0)
   expect(h.attempts).toEqual([first])
-  expect(h.submitted).toEqual([])
   await h.clock.advance(30_000 + 5_000)
   h.children[0].out(`${second}\n`)
-  await h.clock.advance(0)
-  expect(h.attempts).toEqual([first, first, second])
+  await h.clock.advance(150_000)
+  expect(h.attempts).toEqual([first])
+  await h.clock.advance(20_000)
+  expect(h.attempts).toEqual([first, second])
   expect(h.submitted).toEqual([first, second])
+})
+
+test('a submit that times out three times over is still one submit, and only what is pending is announced when it settles', async () => {
+  const h = setup({ submitDelays: [700_000], dispositions: { 'task-2.txt': 'answered' } })
+  const first = 'TASK_FILE: task-1.txt\nQUEUE: 1 pending after this'
+  const second = 'TASK_FILE: task-2.txt\nQUEUE: 0 pending after this'
+  await h.clock.advance(0)
+  h.children[0].out(`${first}\n`)
+  await h.clock.advance(0)
+  h.children[0].out(`${second}\n`)
+  await h.clock.advance(600_000)
+  expect(h.attempts).toEqual([first])
+  expect(h.trail.filter((l) => l.includes('timeout after 30000ms')).length).toBe(1)
+  await h.clock.advance(100_000)
+  expect(h.attempts).toEqual([first])
+  expect(h.submitted).toEqual([first])
 })
 
 test('while a submit is stuck the watcher is still read and a completed turn is not held; a late delivery is not repeated', async () => {
@@ -292,9 +309,10 @@ test('while a submit is stuck the watcher is still read and a completed turn is 
     'watcher announced: TASK_FILE: task-1.txt', 'watcher announced: QUEUE: 1 pending after this',
     'submit #1 start: TASK_FILE: task-1.txt | QUEUE: 1 pending after this',
     'watcher announced: TASK_FILE: task-2.txt', 'watcher announced: QUEUE: 0 pending after this',
-    'submit #1 timeout after 30000ms; kept, retrying in 5s',
+    'submit #1 timeout after 30000ms; still open, not sent again',
     'submit #1 settled after its timeout: delivered late',
-    'submit #1 is not sent again: it was delivered late',
+    'submit #1 ok',
+    'submit #1 confirmed: a main turn started with it',
     'submit #2 start: TASK_FILE: task-2.txt | QUEUE: 0 pending after this', 'submit #2 ok',
     'submit #2 confirmed: a main turn started with it',
   ])
