@@ -566,6 +566,9 @@ class NotOwner(Intercept):
         began = time.process_time()
         for word in ("hi ", "ok, ", "claude ", "what account and model ", "are you on ", "你 ", "请", "usage left "):
             self.assertEqual(card_words.owner_only_kinds((word * 80)[:78] + "§"), frozenset())
+        self.assertFalse(card_words.only_asks("你是什么模型、" * 200 + "§"), "any length may be handed to it")
+        full = "what model are you?".ljust(card_words.PICK_MAX, "?")
+        self.assertEqual([card_words.only_asks(full), card_words.only_asks(full + "?")], [True, False])
         self.assertLess(time.process_time() - began, 1)
 
     def test_what_our_own_mention_tool_writes_is_read_as_the_words_after_it(self):

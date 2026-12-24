@@ -197,7 +197,10 @@ _BY_HAN = re.compile(r"\s+(?=[㐀-鿿])|(?<=[㐀-鿿])\s+")
 
 def only_asks(said: str, request: bool = False) -> bool:
     """Whether every piece of `said` is a question about this agent's account or model, or a courtesy; with
-    `request`, also whether it is one bare request for them ("switch account", "model") and nothing else."""
+    `request`, also whether it is one bare request for them ("switch account", "model") and nothing else.
+    False past PICK_MAX characters: the patterns' time grows fast with the length."""
+    if len(said or "") > PICK_MAX:
+        return False
     plain = _BY_HAN.sub("", " ".join((said or "").lower().split()))
     return bool(_QUESTIONS_ONLY.fullmatch(plain) or (request and _REQUEST_ONLY.fullmatch(plain)))
 
