@@ -2942,8 +2942,8 @@ class Keepalive(Base):
                       self.cli("verify").stdout)
 
 
-class StartSparrow(Base):
-    """install leaves a Sparrow running and connected, with no manual stop on an upgrade."""
+class StandInSparrow(Base):
+    """What install and keepawake find running: a process that holds the lock and reports as Sparrow does."""
     cli, state = Cli.cli, Cli.state
     crons = Keepalive.crons
     task = Keepalive.task
@@ -3040,19 +3040,6 @@ class StartSparrow(Base):
             {"connected": True, "ts": int(time.time()) - 5, "error": None}))
         return proc
 
-    def test_each_fixture_sparrow_is_waited_for_by_its_own_pid(self):
-        # The holder's argv is read from the live process, so a readiness file an earlier
-        # call left behind must not satisfy the next one.
-        first, second = self.old_sparrow(), self.old_sparrow()
-        try:
-            self.assertNotEqual(first.pid, second.pid)
-            for proc in (first, second):
-                self.assertTrue((self.home / f"old-sparrow-ready.{proc.pid}").exists(),
-                                f"old_sparrow returned before pid {proc.pid} was ready")
-        finally:
-            self.done_with(first)
-            self.done_with(second)
-
     def sparrow_cmdline(self, proc):
         """keepalive._proc, reading `proc`'s argv from the fixture on hosts without /proc (macOS)."""
         real_proc = keepalive._proc
@@ -3068,6 +3055,26 @@ class StartSparrow(Base):
         while not path.exists() and time.monotonic() < deadline:
             time.sleep(0.05)
         return path.read_text().strip()
+
+    def cfg(self):
+        return {"STATE_DIR": str(self.state), "GATEWAY_INSTANCE": ""}
+
+
+class StartSparrow(StandInSparrow):
+    """install leaves a Sparrow running and connected, with no manual stop on an upgrade."""
+
+    def test_each_fixture_sparrow_is_waited_for_by_its_own_pid(self):
+        # The holder's argv is read from the live process, so a readiness file an earlier
+        # call left behind must not satisfy the next one.
+        first, second = self.old_sparrow(), self.old_sparrow()
+        try:
+            self.assertNotEqual(first.pid, second.pid)
+            for proc in (first, second):
+                self.assertTrue((self.home / f"old-sparrow-ready.{proc.pid}").exists(),
+                                f"old_sparrow returned before pid {proc.pid} was ready")
+        finally:
+            self.done_with(first)
+            self.done_with(second)
 
     def test_nothing_running_install_starts_sparrow_with_the_health_command(self):
         r = self.install()
@@ -3096,9 +3103,6 @@ class StartSparrow(Base):
         self.assertIsNone(old.poll())
         self.assertFalse(self.seen.exists())
         self.assertIn("sparrow: running and connected", r.stdout)
-
-    def cfg(self):
-        return {"STATE_DIR": str(self.state), "GATEWAY_INSTANCE": ""}
 
     def keepawake(self, env):
         """keepawake against the old Sparrow, its environment read as `env`."""

@@ -37,7 +37,7 @@ from pathlib import Path
 from ... import (_dirs, agent_identity, delivery_destination, diagnostics, gateway_instance, task_hold,
                  workspace_lock)
 from ...persisted_number import bounded_number
-from . import cli as _cli, liveness, task_fields
+from . import cli as _cli, liveness, running_version, task_fields
 
 TASK, INTERVAL_MIN = "sparrow-keepawake", 15
 # Tasks an earlier install wrote; re-running install removes them.
@@ -66,6 +66,7 @@ OLD_DRAIN = "drain-predates-send-lock"
 LANE_GRACE_S = 120
 # Another install's upgrade of this Python environment is unsettled: nothing is restarted.
 UPGRADE_HELD = "upgrade-held"
+RESTART_PENDING, UNSUPPORTED_INSTALL = running_version.RESTART_PENDING, "unsupported-install"
 REASON_HINTS = {
     UPGRADE_HELD: "another install's ag2-sparrow upgrade of this Python environment is not settled, "
                   "so its files are unverified and Sparrow is not restarted until it settles",
@@ -95,6 +96,11 @@ REASON_HINTS = {
     UPGRADE_FAILED: "an automatic ag2-sparrow upgrade failed; its outcome and the version "
                     "installed now are in hatch-upgrade.json and hatch-upgrade.log in the "
                     "state dir",
+    RESTART_PENDING: "a newer ag2-sparrow is installed than the one Sparrow runs, and Sparrow was not "
+                     "restarted yet; keepawake says why, and restarts it once per installed version",
+    UNSUPPORTED_INSTALL: "a newer ag2-sparrow is served, but this copy cannot update itself (an editable, "
+                         "source or web install, or one without its install record); install the served "
+                         "version by hand",
 }
 RUN_TIMEOUT_S = 120
 GAP_MINUTES = 16
@@ -1291,8 +1297,8 @@ def quiesce_sparrow(cfg: dict) -> "tuple[bool, str, str | None]":
 
 def ensure_sparrow(cfg: dict, health: bool) -> int:
     """Leave a Sparrow running and connected: start one if none runs, replace one outside
-    the installed service, one that is a stale_listener, or (with `health`) one that lacks
-    REMOTE_HEALTH_COMMAND."""
+    the installed service, one that is a stale_listener, one that is not the installed version
+    (running_version), or (with `health`) one that lacks REMOTE_HEALTH_COMMAND."""
     state, instance = _state_dir(cfg), _instance(cfg)
     started = time.time()
     owner, alive, fresh = resolve_sparrow(cfg)
@@ -1360,6 +1366,8 @@ def ensure_sparrow(cfg: dict, health: bool) -> int:
             return _await_connected(state, instance, started)
     else:
         start = not listener_up(cfg, started)
+    if not start and (rc := _install_current(cfg, started)) is not None:
+        return rc
     if start:
         ok, how = restart_listener(cfg)
         if not ok:
@@ -1369,6 +1377,23 @@ def ensure_sparrow(cfg: dict, health: bool) -> int:
             return 1
         print(f"started: {how}")
     return _await_connected(state, instance, started if start else since)
+
+
+def _install_current(cfg: dict, now: float) -> "int | None":
+    """install's part of running_version.bring_current, under the upgrade lock: 0 once the installed version
+    runs, 1 when its restart failed, None when nothing was restarted (said, when it stays pending)."""
+    from . import self_upgrade
+    with self_upgrade.upgrade_lock(_state_dir(cfg)) as free:
+        done = running_version.bring_current(cfg, now) if free else None
+    if done is None:
+        return None
+    ok, how = done
+    if ok is None:
+        print(f"NOTE sparrow: restart pending: {how}")
+        return None
+    print(f"started: {how}" if ok else f"error: Sparrow was not replaced: {how}",
+          file=sys.stdout if ok else sys.stderr)
+    return 0 if ok else 1
 
 
 def _connected_since(state: Path, instance: str, since: "float | None") -> "tuple[bool, str]":
@@ -1536,8 +1561,8 @@ def _log_line(log: Path, line: str) -> None:
 
 
 def _keep_listener(cfg: dict, now: float) -> "tuple[str, int, int, str | None]":
-    """Restart Sparrow if it is down, or replace one without the health command:
-    (listener label as found, restarted, rc, reason)."""
+    """Restart Sparrow if it is down, or replace one without the health command or one that is not the
+    installed version (running_version): (listener label as found, restarted, rc, reason)."""
     up, restarted, rc, reason = listener_up(cfg, now), 0, 0, None
     label = listener_label(cfg, now, up)
     snap = liveness.snapshot(cfg) if up and _hook_fetch_on(cfg) else None
@@ -1572,6 +1597,13 @@ def _keep_listener(cfg: dict, now: float) -> "tuple[str, int, int, str | None]":
             else:
                 print(f"the replace failed: {how}", file=sys.stderr)
                 rc = 1
+        else:
+            current = running_version.bring_current(cfg, now)
+            if current is not None:
+                ok, how = current
+                restarted, rc, reason = int(ok is True), int(ok is False), RESTART_PENDING
+                print(f"restarted: {how}" if ok else f"restart pending: {how}",
+                      file=sys.stdout if ok else sys.stderr)
     return label, restarted, rc, reason
 
 
@@ -1645,19 +1677,28 @@ def _end_lapsed_asks(cfg: dict) -> None:
 
 def last_keepawake(log: Path) -> float | None:
     """The time of the log's last keepawake line, or None."""
+    return _last_line(log)[0]
+
+
+def last_upgrade_decision(log: Path) -> "str | None":
+    """What the last keepawake run decided about the served version (its `upgrade=` word), or None."""
+    return next((w[len("upgrade="):] for w in _last_line(log)[1] if w.startswith("upgrade=")), None)
+
+
+def _last_line(log: Path) -> "tuple[float | None, list[str]]":
     try:
         with log.open("rb") as fh:
             fh.seek(max(0, fh.seek(0, os.SEEK_END) - TAIL_BYTES))
             lines = fh.read().decode("utf-8", errors="replace").splitlines()
     except OSError:
-        return None
+        return None, []
     for line in reversed(lines):
         parts = line.split()
         if len(parts) > 1 and parts[1] == "keepawake":
             ts = _parse_utc(parts[0])
             if ts is not None:
-                return ts
-    return None
+                return ts, parts[2:]
+    return None, []
 
 
 def _mtime(path: Path) -> float | None:
@@ -1750,9 +1791,17 @@ def health_row(cfg: dict, log: Path, now: float | None = None) -> dict | None:
         since = stuck.get(outcome)
         if since is not None and now - since > HELD_LINE_DELIVER_S:
             problems.append((reason, since + HELD_LINE_DELIVER_S))
+    late = running_version.behind(cfg)
+    if late is not None:
+        problems.append((RESTART_PENDING, running_version.pending_since(cfg, late["installed"], now)))
     failed = self_upgrade.failed_since(_state_dir(cfg))
+    decision = last_upgrade_decision(log)
+    if failed is None and decision is not None:
+        failed = self_upgrade.unfinished_since(_state_dir(cfg), decision)
     if failed is not None:
         problems.append((UPGRADE_FAILED, failed))
+    if decision == UNSUPPORTED_INSTALL:
+        problems.append((UNSUPPORTED_INSTALL, None))
     # Fresh but never run: no evidence either way yet.
     condition = "abnormal" if problems else "healthy" if ran is not None else "unknown"
     reason, since = (problems[0] if problems else (TASK_HELD, held) if held is not None
@@ -1774,6 +1823,7 @@ def status_line(cfg: dict, now: float | None = None) -> "tuple[str, dict | None]
     flag = up and unmanaged_health_problem(cfg)[1] == NO_HEALTH_COMMAND
     return (f"{_utc(now)} listener={label} "
             f"last_keepawake={_utc(last) if last is not None else 'never'} health={health}"
+            + running_version.describe(cfg)
             + (f" flag=sparrow-{NO_HEALTH_COMMAND}" if flag else ""), row)
 
 

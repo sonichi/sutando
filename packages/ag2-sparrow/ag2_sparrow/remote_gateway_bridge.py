@@ -346,7 +346,7 @@ from .team_guardrail import ag2space_tier_lines, owner_mention_lines
 from . import team_result_guard
 from ._gateway_timings import GatewayTimings
 from . import _intake_owner as poll_owner
-from . import health_command
+from . import health_command, installed_package
 from . import __version__ as _PACKAGE_VERSION
 from . import delivery_destination as _delivery_destination
 from .outbox import dispatch_unsettled, record_provider_ref, released_by_operator
@@ -4118,7 +4118,8 @@ def _connect_by(addr, deadline: float, cap, source, socks) -> "socket.socket":
 def _parse_response(resp, body: bytes):
     headers = getattr(resp, "headers", None) or {}
     _RESP_META.last = {"status": getattr(resp, "status", None),
-                       "content_length": headers.get("Content-Length"),
+                       "content_length": headers.get("Content-Length"), "bytes": len(body),
+                       "chunked": "chunked" in str(headers.get("Transfer-Encoding") or "").lower(),
                        "cf_ray": headers.get("CF-Ray")}
     raw = body.decode().strip()
     _LAST_REQ_OK["at"] = time.time()
@@ -5636,6 +5637,9 @@ def _post_heartbeat(inflight: set[str], force: bool = False) -> bool:
             "capabilities": ["task-ack", "heartbeat", "result-skip-markers",
                              "core-status", "team-collaborator", VOICE_OUTCOME_CONTRACT],
         }
+        installed = installed_package.version()
+        if installed is not None:
+            payload["installed_version"] = installed
         # Only include when present so a status-less node never clobbers the
         # broker's last-known core-status (the broker only records on presence).
         if _status is not None:
@@ -6979,6 +6983,11 @@ def _record_setup_hint(reply) -> None:
 _SETUP_REFRESHER: "setup_fetch.Refresher | None" = None
 
 
+def _broken_reply() -> str:
+    meta = getattr(_RESP_META, "last", None) or {}
+    return setup_fetch.broken_reply(meta.get("bytes"), meta.get("content_length"), meta.get("chunked"))
+
+
 def _refresh_served_setup(reply) -> None:
     """Fetch the served setup when the reply announces a revision Sparrow does not hold; never
     raises, and a failed fetch keeps the last good copy (setup_fetch.Refresher)."""
@@ -6988,7 +6997,7 @@ def _refresh_served_setup(reply) -> None:
     if _SETUP_REFRESHER is None:
         _SETUP_REFRESHER = setup_fetch.Refresher(
             lambda path, t: _req("GET", path, timeout=t, deadline=time.monotonic() + t),
-            _durable_write, _STATE, GATEWAY_INSTANCE, log=_log, gateway_url=URL)
+            _durable_write, _STATE, GATEWAY_INSTANCE, log=_log, gateway_url=URL, broken=_broken_reply)
     try:
         agent = _reenroll_identity()
     except Exception as e:  # noqa: BLE001 - an unread identity only skips the agent_mxid check
@@ -7049,6 +7058,8 @@ def _emit_gateway_status(connected: bool, *, error: str | None = None,
             "gateway_binding": (gateway_instance.binding_digest(_reenroll_identity(), URL)
                                 or None) if connected else None,
             "launched_via": _LAUNCHED_VIA,
+            # The version this process loaded; an adapter compares it with the installed one.
+            "package_version": _PACKAGE_VERSION,
             # Read by an adapter's verify: which inbox this bridge actually feeds.
             "tasks_dir": os.path.realpath(TASKS_DIR),
             "results_dir": os.path.realpath(RESULTS_DIR),

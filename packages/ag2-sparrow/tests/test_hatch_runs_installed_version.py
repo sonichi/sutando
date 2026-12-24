@@ -1,0 +1,537 @@
+#!/usr/bin/env python3
+"""A Hatch Sparrow ends up RUNNING the installed version, not only having it on disk.
+
+Installed: real wheels in a real environment, a real listener process and a stand-in gateway, offline. The old
+wheel is this tree with what older releases lacked taken out. Current: the restart's conditions, one by one."""
+import base64
+import contextlib
+import hashlib
+import io
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import zipfile
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import test_hatch_adapter as base  # noqa: E402
+
+from ag2_sparrow import __version__, setup_fetch  # noqa: E402
+from ag2_sparrow.adapters.hatch import cli as hatch_cli, keepalive, self_upgrade  # noqa: E402
+
+PKG = Path(__file__).resolve().parents[1] / "ag2_sparrow"
+AGENT, OWNER, DM, ROOM = "@m.agent:example.org", "@o:example.org", "!dm:example.org", "!room:example.org"
+OLD, NEW, NEWER = "0.12.18", "9.1.0", "9.2.0"
+CAN_STOP = hasattr(os, "pidfd_open") or sys.platform == "darwin"
+# macOS has no pidfd; its process-exit event is the same kind of handle.
+PIDFD = '''import os, select, signal
+if not hasattr(os, "pidfd_open"):
+    held, close = {}, os.close
+    def pidfd_open(pid, flags=0):
+        q = select.kqueue()
+        q.control([select.kevent(pid, select.KQ_FILTER_PROC, select.KQ_EV_ADD, select.KQ_NOTE_EXIT)], 0)
+        held[q.fileno()] = (q, pid)
+        return q.fileno()
+    os.pidfd_open = pidfd_open
+    signal.pidfd_send_signal = lambda fd, sig, *a: os.kill(held[fd][1], sig)
+    os.close = lambda fd: held.pop(fd)[0].close() if fd in held else close(fd)
+'''
+
+
+def wheel(folder: Path, version: str, older=False) -> Path:
+    """This tree as pip's own build lays it out, under `version`. `older`: without the running version in the
+    status, and refusing to update a copy installed from a wheel file, as released versions to 0.12.21 do."""
+    files = {}
+    for path in sorted(PKG.rglob("*")):
+        if path.is_file() and "__pycache__" not in path.parts:
+            files[f"ag2_sparrow/{path.relative_to(PKG).as_posix()}"] = path.read_bytes()
+    init = "ag2_sparrow/__init__.py"
+    files[init] = re.sub(rb'(?m)^__version__ = .*$', f'__version__ = "{version}"'.encode(), files[init])
+    if older:
+        for name, line, was in (
+                ("ag2_sparrow/remote_gateway_bridge.py", b'            "package_version": _PACKAGE_VERSION,\n'
+                 b'            # Re-read', b"            # Re-read"),
+                ("ag2_sparrow/remote_gateway_bridge.py", b'            "launched_via": _LAUNCHED_VIA,\n            # The '
+                 b'version this process loaded; an adapter compares it with the installed one.\n'
+                 b'            "package_version": _PACKAGE_VERSION,\n', b'            "launched_via": _LAUNCHED_VIA,\n'),
+                ("ag2_sparrow/adapters/hatch/self_upgrade.py", b" and not _from_wheel_file(direct_url, dist.version)", b"")):
+            files[name] = files[name].replace(line, was)
+    info = f"ag2_sparrow-{version}.dist-info"
+    files[f"{info}/METADATA"] = f"Metadata-Version: 2.1\nName: ag2-sparrow\nVersion: {version}\nProvides-Extra: hatch\n".encode()
+    files[f"{info}/WHEEL"] = b"Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\nTag: py3-none-any\n"
+    files[f"{info}/entry_points.txt"] = (b"[console_scripts]\nag2-sparrow = ag2_sparrow.remote_gateway_bridge:run\n"
+                                         b"ag2-sparrow-hatch = ag2_sparrow.adapters.hatch.cli:main\n")
+    rows = [f"{name},sha256={base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b'=').decode()},{len(data)}"
+            for name, data in files.items()]
+    files[f"{info}/RECORD"] = ("\n".join([*rows, f"{info}/RECORD,,"]) + "\n").encode()
+    out = folder / f"ag2_sparrow-{version}-py3-none-any.whl"
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
+        for name, data in files.items():
+            z.writestr(name, data)
+    return out
+
+
+class Gateway:
+    """The relay as this listener uses it: a task is served until it is acknowledged."""
+
+    def __init__(self, target: "Path | None"):
+        self.target, self.versions, self.installed, self.sent = target, [], [], []
+        self.waiting, self.answers = {}, []
+        gateway = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                size = int(self.headers.get("Content-Length") or 0)
+                sent = json.loads(self.rfile.read(size) or b"{}")
+                body = json.dumps(gateway.answer(self.path.split("?")[0], sent)).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                with contextlib.suppress(OSError):
+                    self.wfile.write(body)
+            do_GET = do_PUT = do_POST
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server.daemon_threads = True
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.url = f"http://127.0.0.1:{self.server.server_port}"
+
+    def setup(self):
+        package = {} if self.target is None else {
+            "min_version": "0.6.3", "target_version": self.target.name.split("-")[1],
+            "target_sha256": {self.target.name: hashlib.sha256(self.target.read_bytes()).hexdigest()}}
+        text = json.loads((PKG / "adapters/hatch/builtin-runtime-text.json").read_text())
+        return {"schema_version": 1, "revision": f"acp.muse.{package.get('target_version', 'none')}", "agent_mxid": AGENT,
+                "kind": "acp", "vendor": "muse", "text_schema_version": 1, "tunables": {}, "package": package,
+                "runtime_text": {k: text[k] for k in ("prompt", "worker_note", "restart_hint")}}
+
+    def answer(self, path, sent):
+        if path.endswith("/v1/heartbeat"):
+            self.versions += [v for v in [sent.get("package_version")] if self.versions[-1:] != [v]]
+            self.installed.append(sent.get("installed_version"))
+            return {"ok": True, "setup_revision": self.setup()["revision"]}
+        if path.endswith("/v1/setup"):
+            return self.setup()
+        if path.endswith("/v1/agents"):
+            return {"agents": [{"id": AGENT, "owner": OWNER, "owner_dm_room": DM}]}
+        if path.endswith("/v1/room") and sent.get("op") == "members":
+            return {"ok": True, "members": [{"user_id": AGENT}, {"user_id": OWNER}]}
+        if path.endswith("/v1/room"):
+            self.sent.append(sent.get("body"))
+            return {"ok": True, "event_id": f"$e{len(self.sent)}"}
+        if path.endswith("/ack"):
+            self.waiting.pop(sent.get("id"), None)
+        if path.endswith("/v1/results"):
+            self.answers.append((sent.get("id"), sent.get("body")))
+        time.sleep(0.3)
+        return {"ok": True, "tasks": list(self.waiting.values())}
+
+    def ask(self, tid):
+        self.waiting[tid] = {"id": tid, "source": "ag2space", "channel_id": ROOM, "user_id": OWNER, "task": "hello",
+                             "access_tier": "owner", "timestamp": "2026-01-01T00:00:00Z"}
+
+
+@unittest.skipUnless(CAN_STOP, "no handle on a process here")
+class Installed(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.root = Path(tempfile.mkdtemp())
+        cls.addClassCleanup(base.shutil.rmtree, cls.root, ignore_errors=True)
+        cls.dist = cls.root / "wheels"
+        cls.dist.mkdir()
+        cls.old, cls.new, cls.newer = wheel(cls.dist, OLD, older=True), wheel(cls.dist, NEW), wheel(cls.dist, NEWER)
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp(dir=self.root))
+        self.venv, self.home = self.dir / "venv", self.dir / "home"
+        subprocess.run([sys.executable, "-m", "venv", str(self.venv)], check=True)
+        site = next(self.venv.glob("lib/python3*/site-packages"))
+        (site / "pidfd_stand_in.py").write_text(PIDFD)
+        (site / "pidfd_stand_in.pth").write_text("import pidfd_stand_in\n")
+        for name in ("state", "result_dir", "task_dir"):
+            (self.home / ".ag2-sparrow" / name).mkdir(parents=True)
+        self.state, self.results = self.home / ".ag2-sparrow/state", self.home / ".ag2-sparrow/result_dir"
+        self.addCleanup(self.end_all)
+
+    def gateway(self, target=None):
+        gw = Gateway(target)
+        self.addCleanup(gw.server.shutdown)
+        env = self.home / ".config/ag2-sparrow/relay.env"
+        env.parent.mkdir(parents=True)
+        env.write_text(f"REMOTE_TASK_TOKEN={gw.url}|stand-in\n")
+        env.chmod(0o600)
+        return gw
+
+    def run_(self, name, *args):
+        env = {"HOME": str(self.home), "PATH": f"{self.venv}/bin:/usr/bin:/bin", "PIP_NO_INDEX": "1",
+               "PIP_FIND_LINKS": str(self.dist), "PIP_DISABLE_PIP_VERSION_CHECK": "1", "PIP_NO_CACHE_DIR": "1"}
+        r = subprocess.run([str(self.venv / "bin" / name), *map(str, args)], env=env, capture_output=True, text=True, timeout=180)
+        self.log = r.stdout + r.stderr
+        return r
+
+    def put(self, what):
+        """pip install from the wheel file, as the setup steps do."""
+        r = self.run_("python", "-m", "pip", "install", "-q", f"{what}[hatch]")
+        self.assertEqual(r.returncode, 0, self.log)
+
+    def install(self):
+        return self.run_("ag2-sparrow-hatch", "install", "--mxid", AGENT, "--no-service")
+
+    def keepawake(self):
+        self.run_("ag2-sparrow-hatch", "keepalive", "keepawake")
+        return (self.home / "keepalive-probe.log").read_text().splitlines()[-1]
+
+    def until(self, what, seconds=60):
+        end = time.monotonic() + seconds
+        while not what() and time.monotonic() < end:
+            time.sleep(0.2)
+        return bool(what())
+
+    def holder(self):
+        with contextlib.suppress(OSError, ValueError):
+            return json.loads((self.state / "locks/gateway-bridge.lock").read_text())["pid"]
+
+    def end_all(self):
+        for line in subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True, text=True).stdout.splitlines():
+            if str(self.venv) in line and "/ag2-sparrow" in line:
+                with contextlib.suppress(OSError):
+                    os.kill(int(line.split()[0]), signal.SIGKILL)
+
+    def say(self, name):
+        (self.results / f"proactive-{name}.txt").write_text(f"[channel: {ROOM}]\n{name}\n")
+
+    def old_running(self, target=None):
+        gw = self.gateway(target)
+        self.put(self.old)
+        self.assertEqual(self.install().returncode, 0, self.log)
+        self.assertTrue(self.until(lambda: gw.versions == [OLD]), gw.versions)
+        return gw, self.holder()
+
+    def test_a_task_and_its_answer_cross_the_restart_once(self):
+        gw, old = self.old_running()
+        tasks = self.home / ".ag2-sparrow/task_dir"
+        for tid in ("task-1", "task-2"):
+            gw.ask(tid)
+            self.assertTrue(self.until(lambda: (tasks / f"{tid}.txt").exists()), list(tasks.iterdir()))
+            if tid == "task-1":  # it arrived at the old one; the new one sends its answer and takes the next
+                self.put(self.new)
+                self.assertIn("restarted=1", self.keepawake(), self.log)
+                self.assertNotEqual(self.holder(), old)
+            (self.results / f"{tid}.txt").write_text(f"answer to {tid}")
+            self.assertTrue(self.until(lambda: len(gw.answers) >= int(tid[-1])), gw.answers)
+        time.sleep(3)
+        self.assertEqual([(t, b.strip()) for t, b in gw.answers], [(t, f"answer to {t}") for t in ("task-1", "task-2")])
+        self.assertEqual(gw.versions, [OLD, NEW])
+
+    def test_the_setup_steps_over_an_old_copy_end_with_the_new_version_running(self):
+        gw, old = self.old_running()
+        self.say("before")
+        self.assertTrue(self.until(lambda: gw.sent == ["before"]), gw.sent)
+        self.put(self.new)
+        self.say("around")
+        for _ in range(3):  # the setup steps may repeat, and an answer in progress may hold the first one back
+            self.assertEqual(self.install().returncode, 0, self.log)
+            if self.until(lambda: gw.versions[-1:] == [NEW], 5):
+                break
+        self.assertEqual(gw.versions, [OLD, NEW], self.log)
+        self.assertNotEqual(self.holder(), old)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(old, 0)
+        self.say("after")
+        self.assertTrue(self.until(lambda: len(gw.sent) >= 3), gw.sent)
+        time.sleep(3)
+        self.assertEqual(sorted(gw.sent), ["after", "around", "before"], "each message once")
+        self.assertEqual(gw.installed[-1], NEW)
+        now = self.holder()
+        self.assertEqual(self.install().returncode, 0, self.log)
+        self.assertEqual(self.holder(), now, "a repeated setup restarts nothing")
+        status = self.run_("ag2-sparrow-hatch", "keepalive", "status").stdout
+        self.assertIn(f"running={NEW} installed={NEW}", status)
+
+    def test_new_files_alone_are_running_after_the_next_scheduled_check(self):
+        gw, old = self.old_running()
+        self.put(self.new)
+        health = json.loads(self.run_("ag2-sparrow-hatch", "keepalive", "health").stdout)
+        self.assertEqual((health["condition"], health["reason"]), ("abnormal", "restart-pending"), health)
+        self.assertIn("restarted=1 reason=restart-pending", self.keepawake(), self.log)
+        self.assertTrue(self.until(lambda: gw.versions == [OLD, NEW]), gw.versions)
+        now = self.holder()
+        self.assertNotEqual(now, old)
+        self.assertIn("restarted=0", self.keepawake())
+        self.assertEqual(self.holder(), now)
+        health = json.loads(self.run_("ag2-sparrow-hatch", "keepalive", "health").stdout)
+        self.assertEqual(health["condition"], "healthy", health)
+
+    def test_a_copy_from_a_wheel_file_updates_itself_to_the_next_release(self):
+        gw = self.gateway(self.newer)
+        self.put(self.new)
+        self.assertEqual(self.install().returncode, 0, self.log)
+        self.assertTrue(self.until(lambda: (self.state / "served-setup.json").exists()))
+        self.assertIn(f"upgrade={NEWER}:started", self.keepawake(), self.log)
+        self.assertTrue(self.until(lambda: gw.versions == [NEW, NEWER], 90), (gw.versions, self.log))
+
+    def test_an_old_copy_from_a_wheel_file_stays_old_and_the_next_one_put_in_by_hand_does_not(self):
+        gw, old = self.old_running(self.newer)
+        self.assertTrue(self.until(lambda: (self.state / "served-setup.json").exists()))
+        self.assertIn("upgrade=unsupported-install", self.keepawake())
+        self.assertEqual((gw.versions, self.holder()), ([OLD], old))
+        self.put(self.newer)
+        self.assertEqual(self.install().returncode, 0, self.log)
+        self.assertTrue(self.until(lambda: gw.versions == [OLD, NEWER]), gw.versions)
+
+
+class Current(base.StandInSparrow):
+    """The conditions of the one restart, with a stand-in Sparrow."""
+
+    def setUp(self):
+        super().setUp()
+        from ag2_sparrow.adapters.hatch import running_version
+        self.rv = running_version
+        self.on_disk(NEW)
+        want = keepalive.health_command(str(self.reply_stub))
+        p = mock.patch.object(keepalive, "sparrow_env", return_value={"REMOTE_HEALTH_COMMAND": want})
+        p.start()
+        self.addCleanup(p.stop)
+        self.old = self.old_sparrow()
+        lock = self.state / "locks" / "gateway-bridge.lock"
+        self.gen = keepalive.process_start(self.old.pid)
+        lock.write_text(json.dumps({**json.loads(lock.read_text()), "proc_start": self.gen,
+                                    "send_lock": keepalive.delivery_destination.SEND_LOCK_PROTOCOL}))
+        self.status(OLD)
+        self.cli("install", "--mxid", base.AGENT, "--no-service")
+
+    def on_disk(self, version, changed=None):
+        for attr, value in (("version", version), ("changed_at", changed)):
+            p = mock.patch.object(self.rv.installed_package, attr, return_value=value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def call(self, fn, *args):
+        """Run `fn` as the installed command would: with this test's HOME, PATH and dirs."""
+        env = {"HOME": str(self.home), "PATH": f"{self.bin}:{os.environ['PATH']}",
+               "AGENT_CONNECT_STATE_DIR": str(self.state)}
+        with mock.patch.dict(os.environ, env, clear=True):
+            return fn(self.full(), *args)
+
+    def status(self, version, **extra):
+        body = {"connected": True, "ts": int(time.time()), "error": None, "pid": self.old.pid, "proc_start": self.gen}
+        if version is not None:
+            body["package_version"] = version
+        (self.state / "gateway-status.json").write_text(json.dumps({**body, **extra}))
+
+    def full(self):
+        return {**self.cfg(), "RESULT_DIR": str(self.results), "TASK_DIR": str(self.tasks),
+                "ACTIVITY_FILE": str(self.home / "active"), "AGENT_MXID": base.AGENT}
+
+    def bring(self, now=None):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            return self.call(self.rv.bring_current, time.time() if now is None else now)
+
+    def journal(self):
+        return json.loads((self.state / self.rv.JOURNAL).read_text())
+
+    def left_alone(self, done, why):
+        self.assertIsNone(done[0], done)
+        self.assertIn(why, done[1])
+        self.assertIsNone(self.old.poll(), "nothing was signalled")
+
+    def test_another_version_is_restarted_once_and_the_new_one_is_not(self):
+        with mock.patch.object(keepalive, "_await_successor", return_value=(True, "up")):
+            done = self.bring()
+        self.assertIs(done[0], True, done)
+        self.assertEqual(self.old.wait(5), -signal.SIGTERM)
+        self.assertEqual(self.journal()["restarted"], [NEW])
+
+    def test_a_second_restart_for_the_same_version_never_happens(self):
+        (self.state / self.rv.JOURNAL).write_text(json.dumps({"restarted": [NEW], "version": NEW, "since": 1}))
+        self.left_alone(self.bring(), "already restarted once")
+
+    def test_an_unreadable_journal_restarts_nothing(self):
+        (self.state / self.rv.JOURNAL).write_text("[1")
+        self.left_alone(self.bring(), "cannot be read")
+
+    def test_the_installed_version_is_left_running(self):
+        self.status(NEW)
+        self.assertIsNone(self.bring())
+        self.assertIsNone(self.old.poll())
+
+    def test_a_sparrow_that_states_no_version_is_judged_by_when_it_started(self):
+        for changed, late in ((time.time() - 60, False), (time.time(), True), (None, False)):
+            with self.subTest(changed=changed):
+                self.status(None)
+                self.on_disk(NEW, changed)
+                self.assertEqual(self.rv.behind(self.full()) is not None, late)
+
+    def test_a_version_another_process_wrote_is_not_its_own(self):
+        self.status(NEW, pid=self.old.pid + 1)
+        self.on_disk(NEW, time.time())
+        self.assertEqual(self.rv.behind(self.full())["running"], None)
+
+    def test_a_source_tree_is_never_behind(self):
+        self.on_disk(None)
+        self.assertIsNone(self.bring())
+
+    def test_a_pid_now_running_something_else_is_never_signalled(self):
+        with mock.patch.object(keepalive, "proven_sparrow", return_value=False):
+            self.assertIsNone(self.bring())
+        with mock.patch.object(keepalive, "process_start", return_value="linux:other"):
+            self.left_alone(self.bring(), "not proven")
+        self.assertEqual(self.journal()["restarted"], [], "nothing was signalled, so nothing is counted")
+
+    def test_no_process_handle_restarts_nothing_and_says_how(self):
+        with mock.patch.object(keepalive, "_pidfd_open", return_value=None):
+            self.left_alone(self.bring(), f"kill -TERM {self.old.pid}")
+
+    def test_an_answer_in_progress_holds_it_back_up_to_the_limit(self):
+        queued = self.results / "task-1.txt"
+        claim = self.results / ".outbox" / ".claims" / "x.claim"
+        for name, make, undo in (
+                ("queued", lambda: queued.write_text("hi"), queued.unlink),
+                ("being sent", lambda: (claim.parent.mkdir(parents=True), claim.write_text("{}")), claim.unlink)):
+            with self.subTest(name):
+                make()
+                self.left_alone(self.bring(), "so the restart waits")
+                undo()
+        self.add_task("task-2", "$q")
+        (self.home / "active").touch()
+        self.left_alone(self.bring(), "a worker is on an open task")
+        queued.write_text("hi")
+        since = self.journal()["since"]
+        self.left_alone(self.bring(since + self.rv.DEFER_S - 1), "so the restart waits")
+        with mock.patch.object(keepalive, "_await_successor", return_value=(True, "up")):
+            self.assertIs(self.bring(since + self.rv.DEFER_S)[0], True)
+
+    def test_nothing_is_stopped_when_nothing_could_be_started(self):
+        with mock.patch.object(hatch_cli, "_find_console_script", return_value=""):
+            self.left_alone(self.bring(), "is not found")
+
+    def test_an_idle_open_task_does_not_hold_it_back(self):
+        self.add_task("task-2", "$q")
+        self.assertIsNone(self.rv.answer_in_progress(self.full(), time.time()))
+
+    def test_an_unsettled_upgrade_restarts_nothing(self):
+        with mock.patch.object(self_upgrade, "recovery_blocked", return_value="held"):
+            self.left_alone(self.bring(), "held")
+
+    def test_a_service_that_is_not_ours_is_left_to_its_owner(self):
+        for owner in ("other", keepalive.UNIT_UNREACHABLE):
+            with self.subTest(owner), mock.patch.object(keepalive, "_unit_owner", return_value=owner):
+                self.left_alone(self.bring(), "restart that service")
+
+    def test_our_service_is_restarted_by_its_manager_only_while_it_runs_that_process(self):
+        with mock.patch.object(keepalive, "_unit_owner", return_value="ours"), \
+                mock.patch.object(hatch_cli, "_unit_props", return_value={"MainPID": self.old.pid, "ActiveState": "active"}), \
+                mock.patch.object(keepalive, "_await_successor", return_value=(True, "up")), \
+                mock.patch.object(keepalive, "restart_listener", return_value=(True, "unit")) as restart, \
+                mock.patch.object(keepalive, "stop_proven") as stop:
+            self.assertIs(self.bring()[0], True)
+        restart.assert_called_once()
+        stop.assert_not_called()
+
+    def test_a_restart_that_fails_is_reported_and_not_repeated(self):
+        with mock.patch.object(keepalive, "restart_listener", return_value=(False, "no console script")):
+            done = self.bring()
+        self.assertIs(done[0], False)
+        self.assertIn("none is running now", done[1])
+        self.assertEqual(self.journal()["restarted"], [NEW])
+
+    def test_install_says_a_restart_that_waits_and_leaves_the_old_one_connected(self):
+        (self.results / "task-1.txt").write_text("hi")
+        r = self.install("--result-dir", str(self.results))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("NOTE sparrow: restart pending: ", r.stdout)
+        self.assertIsNone(self.old.poll())
+
+    def row(self):
+        log = self.home / "keepalive-probe.log"
+        with mock.patch.object(keepalive, "hook_last_run", return_value=None):
+            return self.call(keepalive.health_row, log)
+
+    def line(self, decision):
+        (self.home / "keepalive-probe.log").write_text(f"{keepalive._utc(time.time())} keepawake listener=up restarted=0 upgrade={decision}\n")
+
+    def test_health_names_each_way_the_version_is_not_right(self):
+        self.status(NEW)
+        self.line("current")
+        self.assertEqual(self.row()["condition"], "healthy")
+        self.line("unsupported-install")
+        self.assertEqual((self.row()["condition"], self.row()["reason"]), ("abnormal", "unsupported-install"))
+        for outcome, reason in (("stop-failed", "upgrade-failed"), ("no-download", "upgrade-failed"), ("started", None)):
+            with self.subTest(outcome):
+                self.line(f"{NEWER}:attempted")
+                tried = {"at": time.time(), "from": NEW, "outcome": outcome, **({"phase": outcome} if reason else {})}
+                self_upgrade.save_state(self.state, {"attempted": {NEWER: tried}})
+                self.assertEqual(self.row()["reason"], reason)
+        self.line("current")
+        self.status(OLD)
+        self.assertEqual((self.row()["condition"], self.row()["reason"]), ("abnormal", "restart-pending"))
+        self.assertEqual(self.row(), self.row(), "a waiting restart does not change the row at every read")
+        for reason in ("restart-pending", "unsupported-install"):
+            self.assertIn(reason, keepalive.REASON_HINTS)
+
+    def test_the_status_line_names_both_versions(self):
+        self.assertIn(f"running={OLD} installed={NEW}", self.call(keepalive.status_line)[0])
+
+
+class BrokenSetupReply(unittest.TestCase):
+    """What a client can tell about a reply that did not arrive whole: it adds no size limit of its own."""
+
+    def fetch(self, raw: bytes):
+        import socket
+        from ag2_sparrow import remote_gateway_bridge as gw
+        server = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(server.close)
+
+        def serve():
+            conn, _ = server.accept()
+            conn.recv(65536)
+            conn.sendall(raw)
+            conn.close()
+        threading.Thread(target=serve, daemon=True).start()
+        with mock.patch.object(gw, "URL", f"http://127.0.0.1:{server.getsockname()[1]}"), mock.patch.object(gw, "TOKEN", "t"):
+            said = []
+            folder = Path(tempfile.mkdtemp())
+            self.addCleanup(base.shutil.rmtree, folder)
+            with mock.patch.object(gw, "_SETUP_REFRESHER", None), mock.patch.object(gw, "_STATE", folder), \
+                    mock.patch.object(gw, "_log", said.append), mock.patch.object(gw, "_reenroll_identity", return_value=""):
+                gw._refresh_served_setup({"setup_revision": "rev-1"})
+            return (folder / "served-setup.json").exists(), said[-1]
+
+    def test_the_log_tells_a_reply_changed_on_the_way_from_one_that_stopped(self):
+        whole = json.dumps({"schema_version": 1, "runtime_text": "x" * 60000}).encode()
+        head = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+        for name, raw, words in (
+                ("cut and re-announced", head + b"Content-Length: 4000\r\n\r\n" + whole[:4000],
+                 "broken reply: 4000 bytes received, Content-Length 4000, chunked no"),
+                ("cut, no length", head + b"Connection: close\r\n\r\n" + whole[:4000],
+                 "broken reply: 4000 bytes received, Content-Length none, chunked no"),
+                ("the connection dropped", head + f"Content-Length: {len(whole)}\r\n\r\n".encode() + whole[:4000],
+                 "IncompleteRead")):
+            with self.subTest(name):
+                got, said = self.fetch(raw)
+                self.assertFalse(got)
+                self.assertIn(words, said)
+                self.assertNotIn("xxx", said)
+
+    def test_a_large_whole_reply_is_read_whole(self):
+        body = json.dumps({"schema_version": 1, "revision": "rev-1", "kind": "acp", "vendor": "muse", "steps": "x" * 200000}).encode()
+        got, _said = self.fetch(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(body) + body)
+        self.assertTrue(got, _said)
+
+
+if __name__ == "__main__":
+    self_version = __version__  # the tree's own version is never the stand-in ones
+    assert self_version not in (OLD, NEW, NEWER)
+    unittest.main()

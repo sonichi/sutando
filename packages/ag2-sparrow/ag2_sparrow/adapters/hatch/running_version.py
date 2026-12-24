@@ -1,0 +1,169 @@
+"""Whether the running Sparrow is the installed one, and the one restart that makes it so.
+
+New files on disk change nothing in a Sparrow that already runs: only a restart loads them. `behind` compares the
+proven lock holder with the install; `bring_current` restarts it, at most once per installed version, and waits while
+an answer is in progress, for at most DEFER_S. The journal (JOURNAL) is written before the stop, so a crash in between
+never adds a second restart. Messages wait on disk and at the relay while Sparrow is stopped."""
+from __future__ import annotations
+
+import calendar
+import json
+import time
+from pathlib import Path
+
+from ... import _dirs, agent_identity, diagnostics, gateway_instance, installed_package, outbox, workspace_lock
+from ...persisted_number import bounded_number
+from . import cli as _cli, liveness
+
+RESTART_PENDING = "restart-pending"
+JOURNAL = "hatch-listener-restart.json"
+# An answer in progress holds the restart back this long, then it happens anyway.
+DEFER_S = 45 * 60
+ACTIVITY_FRESH_S = 5 * 60
+KEPT_VERSIONS = 50
+
+
+def _began(pid: int) -> "float | None":
+    try:
+        return calendar.timegm(time.strptime(agent_identity.start_time(pid) or "", "%Y-%m-%dT%H:%M:%SZ"))
+    except ValueError:
+        return None
+
+
+def running(cfg: dict) -> "tuple[int, str | None, dict] | None":
+    """(pid, version, lock) of the proven Sparrow holding the lock; the version None when it wrote none."""
+    from . import keepalive
+    lock = _cli._lock_record(liveness.state_dir(cfg), liveness.instance(cfg))
+    pid = _cli.live_lock_holder(lock)
+    if pid is None or not keepalive.proven_sparrow(cfg, pid, lock):
+        return None
+    status = liveness.read_status(liveness.state_dir(cfg), liveness.instance(cfg)) or {}
+    own = status.get("pid") == pid and workspace_lock.same_start(lock.get("proc_start"), status.get("proc_start"))
+    version = diagnostics.version_field(status.get("package_version")) if own else None
+    return pid, version, lock
+
+
+def behind(cfg: dict) -> "dict | None":
+    """{pid, lock, running, installed} when the running Sparrow is not the installed version. One that states no
+    version is judged by time: it started before the installed files were put in place. None when that is not shown."""
+    installed, found = installed_package.version(), running(cfg)
+    if installed is None or found is None:
+        return None
+    pid, version, lock = found
+    if version is None:
+        began, changed = _began(pid), installed_package.changed_at()
+        # The start is whole seconds, so only a change a full second after it is later.
+        if began is None or changed is None or changed < began + 1:
+            return None
+    elif version == installed:
+        return None
+    return {"pid": pid, "lock": lock, "running": version, "installed": installed}
+
+
+def describe(cfg: dict) -> str:
+    """` running=<version> installed=<version>` for the status line; empty for a source tree."""
+    installed = installed_package.version()
+    if installed is None:
+        return ""
+    found = running(cfg)
+    word = "none" if found is None else found[1] or ("an-older-one" if behind(cfg) else "unknown")
+    return f" running={word} installed={installed}"
+
+
+def answer_in_progress(cfg: dict, now: float) -> "str | None":
+    """Why a restart should wait: an answer is queued or being sent, or a worker is on an open task."""
+    from . import keepalive
+    results = Path(cfg.get("RESULT_DIR") or _dirs.result_dir())
+    try:
+        if any(p.suffix == ".txt" and not p.name.startswith(".") for p in results.iterdir()):
+            return "an answer is waiting to be sent"
+        if any(any((root / outbox.CLAIMS_DIR).glob("*.claim")) for root in results.glob(".*outbox*")):
+            return "an answer is being sent"
+    except OSError:
+        pass
+    if keepalive._within(now, keepalive._mtime(keepalive._activity_file(cfg)), ACTIVITY_FRESH_S) \
+            and keepalive.open_tasks(cfg, now)[0] is not None:
+        return "a worker is on an open task"
+    return None
+
+
+def _journal_path(cfg: dict) -> Path:
+    return liveness.state_dir(cfg) / JOURNAL.replace(".json", f"{gateway_instance.suffix(liveness.instance(cfg))}.json")
+
+
+def _journal(cfg: dict) -> "dict | None":
+    """{restarted: [versions], version, since}; empty when there is none, None when it cannot be read as one."""
+    try:
+        got = json.loads(_journal_path(cfg).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {"restarted": []}
+    except (OSError, ValueError):
+        return None
+    ok = isinstance(got, dict) and isinstance(got.get("restarted"), list) \
+        and all(isinstance(v, str) for v in got["restarted"])
+    return got if ok else None
+
+
+def _save(cfg: dict, journal: dict) -> None:
+    _cli._write(_journal_path(cfg), json.dumps(journal, sort_keys=True) + "\n", 0o600)
+
+
+def pending_since(cfg: dict, installed: str, now: float) -> "float | None":
+    """When this installed version was first seen not running, else when its files were put in place."""
+    journal = _journal(cfg) or {}
+    since = bounded_number(journal.get("since"), 0, now) if journal.get("version") == installed else None
+    changed = installed_package.changed_at() if since is None else None
+    return since if changed is None else min(now, changed)
+
+
+def bring_current(cfg: dict, now: float) -> "tuple[bool | None, str] | None":
+    """Restart a Sparrow that is not the installed version: None when it is, (True, how) once the installed one is
+    connected, (False, why) when a restart failed, (None, why) when nothing was touched and it stays pending."""
+    from . import keepalive, self_upgrade
+    late = behind(cfg)
+    if late is None:
+        return None
+    installed, journal = late["installed"], _journal(cfg)
+    what = f"Sparrow (pid {late['pid']}) runs {late['running'] or 'an older version'}, {installed} is installed"
+    if journal is None:
+        return None, f"{what}; {_journal_path(cfg)} cannot be read, so it is not restarted"
+    if installed in journal["restarted"]:
+        return None, f"{what}; it was already restarted once for {installed}"
+    if journal.get("version") != installed or bounded_number(journal.get("since"), 0, now) is None:
+        journal.update(version=installed, since=now)
+        _save(cfg, journal)
+    since = journal["since"]
+    held = self_upgrade.recovery_blocked(liveness.state_dir(cfg)) or self_upgrade.env_hold(liveness.state_dir(cfg))
+    if held:
+        return None, f"{what}; {held}"
+    busy = answer_in_progress(cfg, now)
+    if busy and now - since < DEFER_S:
+        return None, f"{what}; {busy}, so the restart waits (at most {DEFER_S // 60} minutes)"
+    owner, pid, lock = keepalive._unit_owner(), late["pid"], late["lock"]
+    if owner in ("other", keepalive.UNIT_UNREACHABLE):
+        return None, f"{what}; {_cli.service_path()} runs it, so restart that service"
+    props = _cli._unit_props() if owner == "ours" else None
+    if owner == "ours" and props is None:
+        return None, f"{what}; systemctl --user show {_cli.service_name()} did not give a well-formed state"
+    if owner is None and not _cli._find_console_script(_cli.SPARROW_COMMAND):
+        return None, f"{what}; {_cli.SPARROW_COMMAND} is not found, so nothing could be started in its place"
+    identity, began = (pid, agent_identity.start_time(pid)), time.time()
+    _save(cfg, {**journal, "restarted": [*journal["restarted"], installed][-KEPT_VERSIONS:]})
+    if props is not None and props["MainPID"] == pid:
+        again = _cli._lock_record(liveness.state_dir(cfg), liveness.instance(cfg)) or {}
+        unproven = None if all(again.get(k) == lock.get(k) for k in keepalive._IDENTITY) \
+            else f"the lock no longer names pid {pid}"
+        stopped = unproven is None  # the restart below stops it
+    else:
+        stopped, unproven = keepalive.stop_proven(lock, pid)
+    if unproven:
+        _save(cfg, journal)  # nothing was signalled, so this was no restart
+        return None, f"{what}; {unproven}. Stop it with: kill -TERM {pid} ; keepawake then starts {installed}"
+    print(f"replacing: {what}")
+    if not stopped:
+        return False, f"{what}; it did not stop"
+    ok, how = keepalive.restart_listener(cfg)
+    if not ok:
+        return False, f"{how}; the old Sparrow (pid {pid}) was stopped, so none is running now"
+    ok, detail = keepalive._await_successor(cfg, identity, began)
+    return ok, f"{how}; {detail}"

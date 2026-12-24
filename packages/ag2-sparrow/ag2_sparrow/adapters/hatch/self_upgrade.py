@@ -375,6 +375,22 @@ def failed_since(state_dir: Path, installed: str = __version__) -> "float | None
     return None
 
 
+# Attempts that ended with the old version kept and wrote no `failed` summary; each target is tried once.
+GAVE_UP = frozenset(("not-started", "no-download", "no-inventory", "no-snapshot", "no-pip-check", "stop-failed"))
+
+
+def unfinished_since(state_dir: Path, decision: str) -> "float | None":
+    """When the attempt `decision` ("<target>:attempted") names gave up without installing; else None."""
+    target, sep, word = decision.rpartition(":")
+    if not sep or word not in ("attempted", "not-started"):
+        return None
+    try:
+        tried = load_state(state_dir)["attempted"].get(target) or {}
+    except JournalError:
+        return None  # failed_since reports an unreadable journal
+    return float(tried["at"]) if tried.get("outcome") in GAVE_UP else None
+
+
 def env_lock_path() -> Path:
     """One lock per Python environment, which every install upgrading it shares (--instance)."""
     key = hashlib.sha256(os.path.realpath(sys.prefix).encode("utf-8")).hexdigest()[:16]

@@ -1016,6 +1016,17 @@ and notes the second, and `keepalive status` ends with
 `flag=sparrow-no-health-command`; the health row cannot say so, since such a
 Sparrow never runs the command that prints it.
 
+New files on disk change nothing in a Sparrow that already runs. So the run, and `install`,
+restart one that is not the installed version, logged as `restarted=1 reason=restart-pending`.
+Sparrow states the version it loaded in `state/gateway-status.json` (`package_version`); one from
+before that field is judged by time: it started before the installed files were put in place. Only
+the process proven to hold Sparrow's lock (its pid and process start, through a pidfd) is stopped,
+and a service `install` did not write is left to its owner. It happens at most once per installed
+version (`STATE_DIR/hatch-listener-restart.json`). While an answer is queued, being sent or written
+by a worker it waits, `restarted=0 reason=restart-pending`, for at most 45 minutes. Messages
+wait at the relay and answers in the results dir meanwhile. `keepalive status` prints
+`running=<version> installed=<version>`, and the heartbeat sends both.
+
 A job that the scheduler stops running cannot report that it stopped, so
 Sparrow reports it. `install` puts `REMOTE_HEALTH_COMMAND=<ag2-sparrow-hatch>
 keepalive health` in the user service, and the keepawake run puts it in the
@@ -1030,7 +1041,7 @@ panel shows this agent's core instead of asking you to update:
 | none yet | timed from when install wrote the task: `unknown` for its first 30 minutes (neither red nor green), then `abnormal` / `keepawake-not-running` (a task the scheduler never runs) | | |
 | no `sparrow-keepawake` task installed | no row: the panel shows the basic status, as before | | |
 
-Three more checks turn the row `abnormal` whatever the keepawake line says, so a
+More checks turn the row `abnormal` whatever the keepawake line says, so a
 fresh keepawake line never hides a stopped hook:
 
 | Check | `reason` |
@@ -1038,6 +1049,9 @@ fresh keepawake line never hides a stopped hook:
 | the hook's last run (`STATE_DIR/hatch-hook-last-run`) is over 5 minutes old; a hook that never ran is timed from when `install` last wrote a script | `hook-not-running` |
 | Sparrow's status file says it is running but not connected (the check `verify` reports as "Sparrow is running but not connected", for example a rejected relay token), and has for over 5 minutes (`listener_disconnect_age_s`), timed from the later of its last good poll (`last_ok_ts`) and the start of the Sparrow holding the lock, so one failed poll or a start that has not connected yet is not reported; with neither known it is reported at once. `verify`'s own check and the `listener=` value report it at once. A restart does not fix this: fix the token or the connection | `listener-not-connected` |
 | a task file with no result (any `GATEWAY_INSTANCE`, the agent's own messages excepted) is over 15 minutes old | `task-not-picked-up` |
+| another version is installed than the one Sparrow runs | `restart-pending` |
+| an automatic update failed, or gave up before it installed anything (each version is tried once) | `upgrade-failed` |
+| a newer version is served and this copy cannot update itself | `unsupported-install` |
 
 A held task whose room line has not been delivered is counted too, once the hold is over 10
 minutes old. The drain's own state decides which reason applies:
@@ -1049,7 +1063,8 @@ minutes old. The drain's own state decides which reason applies:
 
 When more than one applies, `reason` names the first of
 `keepawake-not-running`, `hook-not-running`, `listener-not-connected`, `task-not-picked-up`,
-`task-held-line-undelivered`, `task-held-line-unconfirmed`, and `since`
+`task-held-line-undelivered`, `task-held-line-unconfirmed`, `restart-pending`,
+`upgrade-failed`, `unsupported-install`, and `since`
 is when that one went bad.
 
 These two reasons report a held task; nothing acts on it. Keepawake never releases or changes a
