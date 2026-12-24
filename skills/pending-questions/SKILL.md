@@ -24,7 +24,7 @@ python3 skills/pending-questions/scripts/pq.py ask "<question>" [--context "<why
     [--acts-on-answer self] [--priority High|Medium|Low]
 python3 skills/pending-questions/scripts/pq.py list [--json]
 python3 skills/pending-questions/scripts/pq.py reconcile
-python3 skills/pending-questions/scripts/pq.py resolve <ask-id> [--answered]
+python3 skills/pending-questions/scripts/pq.py resolve <ask-id> [--answered] [--how chat|superseded|expired]
 python3 skills/pending-questions/scripts/pq.py remind [--force]
 python3 skills/pending-questions/scripts/pq.py clicks [--json]
 python3 skills/pending-questions/scripts/pq.py ack <ask-id> --token <token>
@@ -245,8 +245,9 @@ adapter's `clicks` (`scripts/pending_questions_clicks.py`):
   same token.
 - The pass claims the click (a token, saved atomically on the card) and closes the row as
   Answered in one guarded write that requires the owner's Status to be open. The same write puts
-  a plain `Answered@<host>` in Closed (what a reader that predates click tokens understands) and
-  the token in Recovery (`click:<token>@<host>`, which such a reader ignores). A refused close
+  a plain `Answered@<host>` in Closed (what a reader that predates click tokens understands),
+  the token in Recovery (`click:<token>@<host>`, which such a reader ignores) and what was pressed in
+  Answer (see below). A refused close
   first checks the owner's Status: Answered or Resolved makes the click stale whatever any mark
   says. Otherwise a Recovery token equal to this claim's is the claim's own earlier close, and any
   other refusal (a close by code such as `resolve`) makes the click stale: "already answered — not
@@ -264,6 +265,13 @@ adapter's `clicks` (`scripts/pending_questions_clicks.py`):
   a new lease, so a consumer that died after the handoff does not strand the choice. After that
   single re-offer an unacked claim is listed as "NEEDS ATTENTION — handed out twice, never
   acknowledged" and never offered again; `clicks --due` (and so the health check) surfaces it.
+- **What closed a row is in its Answer cell**, written by the same guarded write as the Closed mark (Closed keeps
+  its `Answered@<host>` shape; the readers parse it). A card click or a room-question answer writes the pressed
+  option's label and when (UTC): `Approve — answered 2026-12-23 14:51Z`. The owner's typed words follow it,
+  quoted, only when the question's room is the room the rows live in; otherwise it says `with a note in the
+  DM` and the words stay there. A close with no button says how: `resolve --how chat` (`answered in chat, no
+  button pressed`), `--how superseded`, `--how expired`, and none: `closed by the asking agent, no button
+  pressed`. An answer the owner gave by setting Status on the row himself has none. `status <ask-id>` prints it.
 - To confirm an owner's tap on a card another agent filed: `python3 src/pending_questions_reader.py
   status <ask-id> [--json]` (also `q-<ask-id>` or `q-<ask-id>~<host hash>`, another host's row).
   Read-only: the row's owner Status, Closed mark and whether a click token is there (never the

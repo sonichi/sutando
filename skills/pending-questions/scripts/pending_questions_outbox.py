@@ -133,13 +133,15 @@ class Outbox:
     def delete(self, ask_id: str) -> None:
         self._held.delete(safe_ask_id(ask_id))
 
-    def close(self, ask_id: str, status: str, note: str = "", now: Optional[float] = None) -> Path:
+    def close(self, ask_id: str, status: str, note: str = "", now: Optional[float] = None,
+              answer: str = "") -> Path:
         """Record a closure no store could take: replayed by the next reconcile with a store."""
         if status not in TERMINAL:
             raise ValueError(f"a close is Answered or Resolved, not {status!r}")
         at = datetime.now(timezone.utc).timestamp() if now is None else now
         return self._closed.write(safe_ask_id(ask_id),
-                                  {"ask_id": ask_id, "status": status, "at": _iso(at), "note": note})
+                                  {"ask_id": ask_id, "status": status, "at": _iso(at), "note": note,
+                                   **({"answer": answer} if answer else {})})
 
     def closes(self) -> dict:
         """ask id -> close record, for every local close not yet applied to a row."""

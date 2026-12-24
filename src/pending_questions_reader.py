@@ -269,14 +269,14 @@ def reconcile_then_gather(workspace, adapter=None) -> dict:
     return g
 
 
-def resolve(workspace, ask_id: str, status: str, adapter=None) -> tuple:
+def resolve(workspace, ask_id: str, status: str, adapter=None, how: Optional[str] = None) -> tuple:
     """(closed, message): the adapter's `resolve`; (False, why) with nothing recorded when there
     is no adapter or it raises (see the module doc)."""
     mod, why = _adapter(adapter)
     if mod is None:
         return False, f"not closed: {why}; nothing records the close"
     try:
-        return mod.resolve(Path(workspace), ask_id, status)
+        return mod.resolve(Path(workspace), ask_id, status, **({"how": how} if how else {}))
     except Exception as e:  # noqa: BLE001
         return False, f"not closed: adapter failed ({type(e).__name__}: {e}); nothing records the close"
     finally:
@@ -418,7 +418,8 @@ def status_lines(st: dict) -> list:
     out = [f"ask id: {st.get('ask_id')}"]
     if row:
         out.append(f"row {row['key']}: owner Status {row['status'] or '-'}, Closed {row['closed'] or '-'}, "
-                   f"reads as {row['effective']}, click token {'present' if row['click_token'] else 'absent'}")
+                   f"reads as {row['effective']}, click token {'present' if row['click_token'] else 'absent'}"
+                   + (f", Answer: {row['answer']}" if row.get("answer") else ""))
     else:
         out.append("row: " + (f"not read ({st['row_error']})" if st.get("row_error") else "none found"))
     if card:
@@ -544,6 +545,8 @@ def main(argv=None) -> int:
                     "3 no tap, 4 refused; any command exits 64 on a usage error")
     ap.add_argument("--json", action="store_true")
     ap.add_argument("--answered", action="store_true", help="resolve: mark it Answered, not Resolved")
+    ap.add_argument("--how", choices=("chat", "superseded", "expired"), default=None,
+                    help="resolve: how it was closed when no option button was pressed (the row's Answer says so)")
     ap.add_argument("--token", default=None, help="ack: the token `clicks` printed with the choice")
     ap.add_argument("--due", action="store_true",
                     help="clicks: only say whether a pass is owed (exit 0 when it is, 1 when not); "
@@ -636,7 +639,8 @@ def main(argv=None) -> int:
             print(held_line(h), file=sys.stderr if args.json else sys.stdout)
         return 0
     if args.command == "resolve":
-        ok, msg = resolve(args.workspace, args.ask_id, "Answered" if args.answered else "Resolved", store)
+        ok, msg = resolve(args.workspace, args.ask_id, "Answered" if args.answered else "Resolved", store,
+                          how=getattr(args, "how", None))
         print(msg)
         return 0 if ok else 1
     g = gather(args.workspace, store)

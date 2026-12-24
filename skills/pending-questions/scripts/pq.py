@@ -105,10 +105,13 @@ def cmd_resolve(args: list) -> int:
     ap = argparse.ArgumentParser(prog="pq.py resolve")
     ap.add_argument("ask_id")
     ap.add_argument("--answered", action="store_true", help="mark it Answered, not Resolved")
+    ap.add_argument("--how", choices=("chat", "superseded", "expired"), default=None,
+                    help="how it was closed when no option button was pressed; the row's Answer says so")
     ap.add_argument("--workspace", default=None, help=argparse.SUPPRESS)
     opts = ap.parse_args(args)
     import pending_questions_room_db as adapter  # noqa: PLC0415
-    ok, msg = adapter.resolve(_workspace(opts.workspace), opts.ask_id, "Answered" if opts.answered else "Resolved")
+    ok, msg = adapter.resolve(_workspace(opts.workspace), opts.ask_id, "Answered" if opts.answered else "Resolved",
+                              how=opts.how)
     print(msg)
     return 0 if ok else 1
 

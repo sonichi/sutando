@@ -55,6 +55,7 @@ APPROVE = "Approve"
 LEDGER_FIELD_RE = re.compile(
     r"\*\*(?=(?:Status|Options|Asked|Question|Sent|Ask id):\*\*)", re.IGNORECASE)
 # An ask id a row key may carry verbatim; anything else is keyed by its full digest.
+ANSWER_MAX = 400
 ROW_SAFE_RE = re.compile(r"^[A-Za-z0-9_-]{1,120}$")
 
 
@@ -153,12 +154,13 @@ DB_SCHEMA = {
         {"id": "asked_by", "name": "Asked by", "type": "text"},
         {"id": "recovery", "name": "Recovery", "type": "text"},
         {"id": "closed", "name": "Closed", "type": "text"},
+        {"id": "answer", "name": "Answer", "type": "text"},
     ],
     "views": [
         {"id": "board", "name": "Board", "layout": "board", "groupBy": "status",
-         "hidden": ["ask_id", "host", "recovery", "closed"],
+         "hidden": ["ask_id", "host", "recovery", "closed", "answer"],
          "filter": [{"prop": "recovery", "op": "empty"}, {"prop": "closed", "op": "empty"}]},
-        {"id": "table", "name": "Table", "layout": "table", "hidden": ["host", "recovery", "closed"],
+        {"id": "table", "name": "Table", "layout": "table", "hidden": ["host", "recovery", "closed", "answer"],
          "filter": [{"prop": "recovery", "op": "empty"}, {"prop": "closed", "op": "empty"}]},
     ],
 }
@@ -537,14 +539,19 @@ class RoomDbStore:
     def _tag(self, value: str) -> str:
         return f"{value}@{self.host}" if self.host else value
 
-    def close(self, ask_id: str, to: str, require_open: bool = False, token: Optional[str] = None) -> None:
+    def close(self, ask_id: str, to: str, require_open: bool = False, token: Optional[str] = None,
+              answer: Optional[str] = None) -> None:
         """Record a closure made by code in the Closed cell; Status stays the owner's.
         `require_open`: an owner's terminal Status refuses the close in the same guarded write.
-        `token`: the click claim closing it, left in Recovery in the same write (see CLICK_MARK)."""
+        `token`: the click claim closing it, left in Recovery in the same write (see CLICK_MARK).
+        `answer`: what closed it (the pressed option, or how it was closed), in the Answer cell of that write;
+        the Closed cell keeps its `Answered@host` shape, which `_mark` and `effective_status` parse."""
         if to not in TERMINAL:
             raise StoreError(f"code only closes a row; {to!r} is not Answered or Resolved")
         expect = {"closed": [None], **({"status": OPEN_RAW} if require_open else {})}
         cells = {"closed": self._tag(to), **({"recovery": self._tag(CLICK_MARK + token)} if token else {})}
+        if answer and answer.strip():
+            cells["answer"] = " ".join(neutralize(answer).split())[:ANSWER_MAX]
         self._guarded(ask_id, cells, expect)
 
     def click_token_of(self, ask_id: str) -> Optional[str]:
@@ -579,7 +586,7 @@ class RoomDbStore:
             out.append({"ask_id": cells["ask_id"], "title": cells.get("name") or "",
                         "body": (r.get("body") or "").strip(), "host": cells.get("host") or None,
                         "priority": cells.get("priority") or None, "stale": stale_marks(cells),
-                        "incomplete": _mark(cells, "recovery") == INCOMPLETE,
+                        "incomplete": _mark(cells, "recovery") == INCOMPLETE, "answer": cells.get("answer") or None,
                         "asked_at": created / 1000 if isinstance(created, (int, float)) else None,
                         "status": effective_status(cells)})
         return out
@@ -674,7 +681,7 @@ class Outbox(HeldRecords):
                 break
             try:
                 try:
-                    store.close(ask_id, rec["status"])
+                    store.close(ask_id, rec["status"], answer=rec.get("answer") or None)
                 except GuardFailed as g:
                     if not g.current:
                         raise StoreError("its held entry has no row yet" if ask_id in held else
