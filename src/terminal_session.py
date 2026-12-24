@@ -3,7 +3,8 @@
 Callers name what they want done to a session and never spell a tmux command, so the
 program underneath can change in one place. tmux is the only backend today. The rules
 that already have an owner stay there: `tmux_probe` decides present / absent / unknown,
-and `scripts/tmux-send-line.sh` is the one sender for a line typed into a pane.
+`scripts/tmux-send-line.sh` is the one sender for a line typed into a pane, and
+`pane_typist` is the one way a person's own keys reach it.
 
 Every target is exact (`=name`), so a session never resolves to a sibling that shares
 its prefix. An operation that could not be observed says so; it never reads as absent.
@@ -13,6 +14,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import time
 from pathlib import Path
 from typing import Callable, Mapping, Optional, Sequence
 
@@ -20,6 +22,7 @@ import tmux_probe
 
 SEND_LINE = Path(__file__).resolve().parent.parent / "scripts" / "tmux-send-line.sh"  # lint-workspace-resolution: allow-repo-root
 
+SETTLE_S = 2.0
 STARTED, EXISTS, STOPPED, ABSENT, UNKNOWN = "started", "exists", "stopped", "absent", "unknown"
 
 
@@ -50,8 +53,12 @@ class TerminalSession:
         # The colon is required: tmux reads a bare `=name` as a pane name, not a session.
         return self.target + ":"
 
+    @property
+    def tmux(self) -> str:
+        return self._tmux or tmux_probe.tmux_binary()
+
     def _argv(self, *args: str) -> list[str]:
-        return [self._tmux or tmux_probe.tmux_binary(), "-S", self.socket, *args]
+        return [self.tmux, "-S", self.socket, *args]
 
     def _run(self, *args: str, timeout: float, **kw):
         """The completed process, or None when tmux could not be run or did not answer."""
@@ -95,6 +102,11 @@ class TerminalSession:
         except (OSError, subprocess.SubprocessError):
             return 125
 
+    def typist(self):
+        """A person's own turn at the keyboard, not yet taken; automated sends wait while it is held."""
+        from pane_typist import Typist
+        return Typist(self)
+
     def read(self, *, styled: bool = False, join: bool = False, history: int = 0,
              timeout: float = 10) -> Optional[str]:
         """The visible screen, with `history` lines above it; None when it could not be read."""
@@ -125,4 +137,8 @@ class TerminalSession:
         if self.status(timeout) is False:
             return ABSENT
         self._run("kill-session", "-t", self.target, timeout=timeout)
-        return STOPPED if self.status(timeout) is False else UNKNOWN
+        # Its last session takes the server along, and one that is exiting answers neither yes nor no.
+        give_up = time.monotonic() + SETTLE_S
+        while (seen := self.status(timeout)) is None and time.monotonic() < give_up:
+            time.sleep(0.05)
+        return STOPPED if seen is False else UNKNOWN

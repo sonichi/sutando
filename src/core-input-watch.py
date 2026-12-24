@@ -317,6 +317,9 @@ def expected_account(script, workspace, seat_session, account=None, runner=subpr
 
 #: tmux_pane_keys' fenced-send exits that mean no key was sent.
 _FENCE_NOT_SENT = (1, 2, 75)
+#: How long an answer's key waits for another session's sender on this tmux server: after a switch the core
+#: and every worker ask at once, and each send holds the one guard for that server.
+_SENDER_WAIT_S, _SENDER_RETRY_S = 20.0, 0.2
 _PANE_IDENT = "#{pane_id} #{pane_pid} #{pane_current_command}"
 
 
@@ -343,17 +346,23 @@ def read_identified(socket, session, runner=subprocess.run):
 
 def send_fenced(socket, pane, predicate, key, answer=False):
     """`key` to the pane `pane` names, only while tmux finds `predicate` true in the same command:
-    "sent", "not-sent" or "unknown". Through the shared sender's fenced mode, never a bare key."""
+    "sent", "not-sent" or "unknown". Through the shared sender's fenced mode, never a bare key. While another
+    sender is busy no key was sent, so it is tried again, `predicate` checked anew by tmux each time."""
     import tmux_pane_keys
-    if _held(repr(key)):
-        return "not-sent"
-    try:
-        r = subprocess.run(tmux_pane_keys.fence_keys_argv(socket, pane.pane_id, predicate, key, account_answer=answer),
-                           capture_output=True, timeout=tmux_pane_keys.TIMEOUT_S)
-    except subprocess.TimeoutExpired:
-        return "unknown"
-    except OSError:
-        return "not-sent"
+    end = time.monotonic() + _SENDER_WAIT_S
+    while True:
+        if _held(repr(key)):
+            return "not-sent"
+        try:
+            r = subprocess.run(tmux_pane_keys.fence_keys_argv(socket, pane.pane_id, predicate, key, account_answer=answer),
+                               capture_output=True, timeout=tmux_pane_keys.TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            return "unknown"
+        except OSError:
+            return "not-sent"
+        if r.returncode != tmux_pane_keys.BUSY or time.monotonic() >= end:
+            break
+        time.sleep(_SENDER_RETRY_S)
     return "sent" if r.returncode == 0 else "not-sent" if r.returncode in _FENCE_NOT_SENT else "unknown"
 
 
@@ -370,26 +379,87 @@ def approve_account_pair(script, workspace, account, runner=subprocess.run):
     return r.returncode == 0
 
 
-def answer_account(socket, session, account):
-    """The verified answer (session_account_gate.answer) on this pane, for `account`."""
-    return sag.answer(lambda: read_identified(socket, session),
-                      lambda pane, pred, key, ans: send_fenced(socket, pane, pred, key, ans), account)
+def answer_account(socket, session, account, dont_ask=None, lone_second=False, trace=None):
+    """The verified answer (session_account_gate.answer) on this pane, for `account`; `dont_ask` False
+    copies the session this once where the screen also draws "don't ask again". `lone_second`: a second
+    screen of a flow this seat has open may be answered on its own. `trace` collects why it stopped short."""
+    trace = [] if trace is None else trace
+    got = sag.answer(lambda: read_identified(socket, session),
+                     lambda pane, pred, key, ans: send_fenced(socket, pane, pred, key, ans), account,
+                     dont_ask=dont_ask, lone_second=lone_second, trace=trace)
+    LAST_TRACE[:] = trace
+    return got
+
+
+#: Why the last answer stopped short, for the log (set by `answer_account`).
+LAST_TRACE: list = []
+
+
+#: A try that stopped short (the selection or the screen could not be confirmed) is looked at again this often,
+#: this many times, and its one card follows when the minute is up.
+RETRY_S, MAX_TRIES, CARD_AFTER_S = 8.0, 6, 60.0
+_RETRYABLE = (sag.UNVERIFIED, sag.UNCONFIRMED)
+
+
+_CLAUDE_VERSION: list = []
+
+
+def _claude_version():
+    if not _CLAUDE_VERSION:
+        try:
+            out = subprocess.run([shutil.which("claude") or "claude", "--version"], capture_output=True, text=True, timeout=5).stdout
+            _CLAUDE_VERSION.append(out.strip()[:60] or None)
+        except (OSError, subprocess.SubprocessError, ValueError):
+            _CLAUDE_VERSION.append(None)
+    return _CLAUDE_VERSION[0]
+
+
+def _pane_width(socket, session):
+    """The width of the pane the screen is captured from (cli_wedge.core_target); None when unknown."""
+    try:
+        target = cli_wedge.core_target(socket, session)
+        out = subprocess.run(["tmux", "-S", str(socket), "display-message", "-p", "-t", target, "#{pane_width}"],
+                             capture_output=True, text=True, timeout=5).stdout.strip() if target else ""
+        return int(out) if out.isdigit() else None
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+
+def record_account_screen(workspace, socket, session, prompt, decided, now=None):
+    """Keep one masked, local-only copy of the drawn account screen (delivery.account_screen_record). Never raises."""
+    try:
+        from delivery import account_screen_record
+        account_screen_record.record(workspace, prompt, width=lambda: _pane_width(socket, session), version=_claude_version,
+                                     decided=decided, now=now)
+    except Exception:  # noqa: BLE001 - never let the record take down the monitor
+        pass
 
 
 def account_dialog_step(memo, workspace, script, socket, session, seat, runtime, state, kind, prompt,
                         enabled=True, lookup=None, answer=None, now=None, readable=True):
     """(answered this tick, memo, what a card for it needs or None). On a settled session-account
-    screen: answer it when the skill expects the account it names and the owner approved its pair; one try
-    per screen and switch. A second screen met on its own is never answered: only the uninterrupted flow
-    session_account_gate.answer runs from the first screen is. The tries are kept across ticks; an
-    unreadable capture changes nothing."""
+    screen: answer it when the skill expects the account it names and either the owner's confirmed switch
+    covers it (the screen's addresses, never its wording of the organisation) or the owner approved its
+    pair. A second screen is answered too when this seat has a flow open under the switch
+    (session_account_gate.open_flow), also after a restart, since the record is on disk. A try that stopped
+    short (unverified, unconfirmed) is looked at again every RETRY_S, MAX_TRIES times; its card is held
+    back until CARD_AFTER_S after the screen was first seen. An unreadable capture changes nothing."""
     now = time.time() if now is None else now
     if kind != sag.KIND or state != "blocked-human" or runtime == "codex":
         return False, (memo if not readable else {"tried": list(memo.get("tried", ()))}), None
-    if memo.get("prompt") == prompt and memo.get("card"):
-        return False, memo, memo["card"]  # this screen was handled: no lookup or key until it changes
+    retry = memo.get("retry") or {}
+    due = bool(retry) and retry.get("n", 0) < MAX_TRIES and now - retry.get("at", 0) >= RETRY_S
+    waiting = bool(retry) and retry.get("n", 0) < MAX_TRIES and now - retry.get("since", now) < CARD_AFTER_S
     d = sag.parse(prompt)
-    account = sag.account_of(d) if d else None
+    seat_name = seat or sag.CORE
+    if memo.get("prompt") == prompt and memo.get("card") and not due:
+        if d is not None and d.stage not in sag.SECOND:
+            sag.close_flow(workspace, memo["card"].get("ref"), seat_name, now=now)
+        card = {**memo["card"], "retrying": waiting} if retry else memo["card"]
+        return False, memo, card  # this screen was handled: no lookup or key until it changes (or a retry is due)
+    second = d is not None and d.stage in sag.SECOND
+    org = sag.org_of(d) if d else None
+    account = sag.Account("", d.email, org) if second and org is not None else sag.account_of(d) if d else None
     info = (lookup or expected_account)(script, workspace, session if seat else "", account)
     ref = str(info.get("ref") or "") if info.get("status") == "expected" else ""
     if not ref:
@@ -397,14 +467,21 @@ def account_dialog_step(memo, workspace, script, socket, session, seat, runtime,
         switch = core_limit_hold.observe_session_switch(workspace, session if seat else None, now)
         ref = f"folder:{switch['key']}" if switch else ""
     key = f"{ref}|{d.stage if d else ''}"
+    def pane_now():
+        return cli_wedge.pane_identity(socket, cli_wedge.core_target(socket, session) or session) or ""
+
     card = {"info": info, "ref": ref, "email": d.email if d else "", "why": memo.get("why", ""),
-            "account": account.__dict__ if account else None, "shown": d.shown if d else ""}
-    if key in memo.get("tried", ()):
+            "account": account.__dict__ if account else None, "shown": d.shown if d else "",
+            "dont_ask": bool(d and sag.picks_dont_ask(d))}
+    if d is not None and not second and ref:
+        sag.close_flow(workspace, ref, seat_name, now=now)  # a first screen is only ever answered under its own flow
+    if key in memo.get("tried", ()) and not due:
+        card["retrying"] = waiting
         return False, {**memo, "prompt": prompt, "card": card}, card
+    trace: list = []
+    via = info.get("via")
     if not enabled:
         why = "off"
-    elif d is not None and d.stage == sag.COPY:
-        why = LONE_SECOND
     elif d is None or account is None:
         why = "unreadable"
     elif info.get("status") != "expected":
@@ -412,14 +489,29 @@ def account_dialog_step(memo, workspace, script, socket, session, seat, runtime,
     elif not sag.same_email(d.email, info.get("email")):
         why = sag.MISMATCH
     elif info.get("approved") is not True:
-        why = NEW_PAIR
+        why = LONE_SECOND if second else NEW_PAIR
     else:
-        why = (answer or answer_account)(socket, session, account)
+        extra = {k: v for k, v in (("dont_ask", False if via == "switch" else None), ("lone_second", second or None)) if v is not None}
+        LAST_TRACE.clear()
+        why = sag.answer_and_close(workspace, ref, seat_name, lambda: (answer or answer_account)(socket, session, account, **extra),
+                                   second=second, pane=pane_now(), now=now, trace_of=lambda: list(LAST_TRACE))
+        trace = list(LAST_TRACE)
+        if why is None:
+            why = LONE_SECOND
+    record_account_screen(workspace, socket, session, prompt, why if d is not None else f"{why} (not parsed)", now)
     label = str(info.get("label") or "")
-    seat_name = seat or sag.CORE
-    sag.note(workspace, ref, seat_name, why, label, now=now)
+    sag.note(workspace, ref, seat_name, why, label, now=now, detail=",".join(trace))
     card["why"] = why
-    memo = {"tried": [*memo.get("tried", ()), key][-4:], "why": why, "prompt": prompt, "card": card}
+    if why in _RETRYABLE and enabled:
+        since = retry.get("since", now) if memo.get("prompt") == prompt or retry else now
+        tries = retry.get("n", 0) + 1
+        card["retrying"] = tries < MAX_TRIES and now - since < CARD_AFTER_S
+        memo = {"tried": [*memo.get("tried", ()), key][-4:], "why": why, "prompt": prompt, "card": card,
+                "retry": {"at": now, "n": tries, "since": since}}
+    else:
+        done = why == sag.ANSWERED  # an answered screen is over: the same kind of screen later is another session's
+        tried = [*memo.get("tried", ()), *([] if done else [key])][-4:]
+        memo = {"tried": tried, "why": why, "prompt": prompt, "card": card}
     return why == sag.ANSWERED, memo, card
 
 
@@ -430,10 +522,10 @@ LONE_SECOND = "second-screen-alone"
 ACCOUNT_WHY = {
     "off": "Automatic answers are off for this session.",
     "unreadable": "I could not read the screen's options exactly, so I did not answer it.",
-    NEW_PAIR: "I did not answer it because you have not said a session may be copied from {start} to {dest}.",
-    LONE_SECOND: ("I did not answer it because I only answer this second question straight after answering "
-                  "the first one myself, and it does not say which account the session started on. Answer it "
-                  "in its terminal."),
+    NEW_PAIR: ("I did not answer it because the switch you confirmed does not cover a session started on {start} "
+               "continuing on {dest}, and you have not said it may be copied."),
+    LONE_SECOND: ("I did not answer it because I have no confirmed switch of this sign-in that covers it, or I "
+                  "did not see the first question of this session. Answer it in its terminal."),
     sag.MISMATCH: "I did not answer it because the account I last switched to is {label}, not {email}.",
     sag.UNVERIFIED: "I tried to answer it but could not confirm the selection on screen, so I stopped.",
     sag.UNCONFIRMED: "I answered it but the screen did not move on as expected, so I stopped.",
@@ -455,11 +547,17 @@ def account_card_copy(card):
     copies = f"this copies the session's history and the files it read to {dest}"
     if account.get("org"):
         copies += "; that organisation's admins may be able to read it"
+    again = (("picks that row on the screen and confirms it, and I remember the pair, so neither Claude Code nor I "
+              "will ask again") if card.get("dont_ask") else
+             ("copies the session and continues, and I remember the pair: Claude Code may still ask, and I "
+              "answer it for you"))
     body = (f"After an account switch, Claude Code is asking whether this session should continue on {dest}. "
-            f"It will not take any work until this is answered.\n\n{why}\n\nCopy and continue: {copies}. "
-            f"Always for these two accounts: the same, and from then on a session started on {start} is "
-            f"copied to {dest} without asking. Leave it: nothing is pressed. Escape on that screen would "
-            "close Claude Code, so it is never pressed.")
+            f"It will not take any work until this is answered.\n\n{why}\n\n"
+            f"Continue, and don't ask again: {again}. This covers every session on this computer, the core and "
+            f"its workers, that started on {start} and continues on {dest}; {copies}. "
+            "Continue this once: copies this session only, and you are asked again next time. "
+            "Leave it: nothing is pressed. "
+            "Escape on that screen would close Claude Code, so it is never pressed.")
     return "Confirm the account this session continues on", body
 
 
@@ -958,11 +1056,35 @@ def hook_verdict(socket, session, state_dir, now):
     return core_block_signal.verdict(core_block_signal.read(state_dir, socket, pane_id), pane_pid, now)
 
 
+def hook_commands(socket, session, state_dir):
+    """Full commands the core pane's session may be asking about: the hook's pending permission
+    request, and the unanswered Bash calls in the session's transcripts. Candidates, not a verdict."""
+    if not core_block_signal.has_records(state_dir, socket):
+        return []
+    target = cli_wedge.core_target(socket, session)
+    ident = core_block_signal.pane_identity(socket, target) if target else None
+    if ident is None:
+        return []
+    rec = core_block_signal.read(state_dir, socket, ident[1])
+    out = [c for c in [core_block_signal.pending_command(rec, ident[2])] if c]
+    transcript = core_block_signal.transcript_of(rec, ident[2])
+    if transcript:
+        import transcript_pending
+        out += [(c, "record") for c in transcript_pending.pending_commands(transcript)]
+    return out
+
+
 def capture(socket, session):
     """Plain capture. Kept for its own direct tests; the main loop now calls
     `capture_styled()` once and derives this text from it instead (below)."""
     target = cli_wedge.core_target(socket, session)
     return cli_wedge.capture_pane(socket, target) if target else None
+
+
+def capture_history(socket, session, lines=300):
+    """The pane with `lines` of scrollback above the screen; a dialog's long command may start there."""
+    target = cli_wedge.core_target(socket, session)
+    return cli_wedge.capture_pane(socket, target, history=lines) if target else None
 
 
 def capture_styled(socket, session):
@@ -1204,7 +1326,7 @@ def host_reports(state, kind, states=(), kinds=()):
 
 
 def escalate(manager, state, detail, kind, prompt, session, seat=None, queued=0, runtime=None,
-             workspace=None, account=None):
+             workspace=None, account=None, history=None, command=None):
     """Raise ONE requirement per episode. The Manager dedups on
     (runtime, kind, device) + guard, so the prompt IS the episode key: the same
     prompt returns the same record, a different one mints a new card. A usage
@@ -1231,14 +1353,15 @@ def escalate(manager, state, detail, kind, prompt, session, seat=None, queued=0,
                                        guard=(sag.card_guard(session, (account or {}).get("ref"))
                                               if kind == sag.KIND else
                                               core_card.episode_guard(session, state, kind, prompt)),
-                                       controls=controls,
+                                       controls=controls, history=history, command=command,
                                        model_names=recovery_actions.model_names(workspace, runtime) if controls else None)
         if kind == sag.KIND:
             req.title, req.message = account_card_copy(account or {})
             pair = (account or {}).get("account") or {}
             req.subject = {**(req.subject or {}), "account_email": (account or {}).get("email") or "",
                            "account_ref": (account or {}).get("ref") or "", "account_start": pair.get("start", ""),
-                           "account_org": pair.get("org", ""), "account_paired": bool(pair)}
+                           "account_org": pair.get("org", ""), "account_paired": bool(pair),
+                           "account_dont_ask": bool((account or {}).get("dont_ask"))}
         if controls and limit and not seat:
             line = recovery_actions.models_line(workspace, runtime, prompt)
             if line:
@@ -1346,7 +1469,7 @@ def recovery_step(manager, workspace, socket, session, runtime, seat, enabled=Tr
         target = recovery_actions.Target(workspace, socket, session, seat=seat or None,
                                          send_key=lambda k: send_keys(socket, session, k), brain=brain,
                                          retry_cmd=retry_cmd, read_pane=lambda: capture_styled(socket, session),
-                                         answer_account=lambda acct: answer_account(socket, session, acct),
+                                         answer_account=lambda acct, dont_ask: answer_account(socket, session, acct, dont_ask),
                                          approve_pair=lambda acct: approve_account_pair(script, workspace, acct))
         owed = []
         # A tap can run a script that types (a model switch): the hold is read as it is claimed.
@@ -1598,9 +1721,45 @@ def card_replaces_notice(quota, kind, prompt, now=None):
     return (limit is None or limit.kind == "usage-limit") and quota.carded()
 
 
+def _clock(at):
+    return time.strftime("%-I:%M %p", time.localtime(at))
+
+
+def stuck_menu_card(hitl, workspace, seat, label, runtime, prompt, move, since=None):
+    """The one card for a worker that is still on its usage-limit menu a minute after its account moved:
+    which worker stands still, since when, and that one tap on Continue makes it go on (the existing Retry now
+    for a seat: Escape through the guarded sender, then continue, checked, restarted if still blocked). One per
+    seat and move (its guard), cleared when the seat leaves the menu. Never raises. True only when the card is
+    posted (or already open for this screen); False when it could not be, or another card of the seat is open."""
+    try:
+        import hashlib
+        from hitl import recovery, tui_gate
+        from hitl.schema import Action
+        guard = "stuck-menu-" + hashlib.sha256(f"{seat}|{move}".encode()).hexdigest()[:12]
+        if any((r.device or {}).get("id") == seat and not (r.guard or "").startswith("stuck-menu-")
+               for r in hitl.active()):
+            return False
+        who = label or seat
+        when = f" since {_clock(since)}" if since else ""
+        text = (f"{who} has stood still{when}: after its account moved it is still on its usage-limit menu. "
+                "One tap on Continue makes it go on. If it is still stuck after that, it is restarted; "
+                "the restart keeps its conversation and its waiting tasks.")
+        req = tui_gate.requirement_for("blocked-human", "limit-menu-after-switch", prompt, seat, "awaiting user: usage-limit menu",
+                                       text, runtime=runtime, guard=guard, controls=[recovery.RETRY_NOW])
+        req.actions = [Action(id=a.id, kind=a.kind, label="Continue") if a.id == recovery.RETRY_NOW else a
+                       for a in req.actions]
+        if label:
+            req = _name_seat(req, seat, label)
+        hitl.create(req)
+        return True
+    except Exception as exc:  # noqa: BLE001 — a card that cannot be posted never takes down the monitor
+        print(f"stuck-menu card failed: {exc}", file=_sys.stderr)
+        return False
+
+
 def limit_reply_step(workspace, settled, seen, pane, runtime, now=None, repo=_REPO,
                      seat=None, label=None, retry_cmd=None, card_surface=False, quota=None,
-                     account_cmd=None, auto=None):
+                     account_cmd=None, auto=None, hitl=None):
     """While a live seat stands at a provider-limit screen, hold it and act on the owner's bare
     "switch to <model>" / "retry now" replies (core_limit_hold). Once its pane shows it idle or
     working again, a hold that screen caused is lifted. `settled` and `seen` are (state, kind,
@@ -1646,16 +1805,28 @@ def limit_reply_step(workspace, settled, seen, pane, runtime, now=None, repo=_RE
             if core_limit_hold.hold_while_wedged(workspace, prompt, now, seat=seat, seat_label=label,
                                                  card_surface=card_surface, account_card=carded) is None:
                 return []
-            if seat and account_cmd and core_limit_hold.restart_seat_on_account_change(
-                    workspace, seat, account_cmd, now):
-                print("seat restart asked: it is signed in to another account", file=_sys.stderr, flush=True)
-                return []
+            if seat and account_cmd:
+                owed = core_limit_hold.seat_move_due(workspace, seat, now)
+                if owed:
+                    at = time.time() if now is None else now
+                    waited = core_limit_hold.note_seat_waiting(workspace, seat, owed, at)
+                    if hitl is not None and at - waited >= core_limit_hold.SEAT_WAITING_CARD_S \
+                            and core_limit_hold.seat_card_due(workspace, seat, at):
+                        if stuck_menu_card(hitl, workspace, seat, label, runtime, prompt, str(int(waited)), waited):
+                            core_limit_hold.mark_seat_carded(workspace, seat)
+                        else:
+                            core_limit_hold.note_seat_card_tried(workspace, seat, at)
+                if core_limit_hold.restart_seat_on_account_change(workspace, seat, account_cmd, now):
+                    print("seat restart asked: it is signed in to another account", file=_sys.stderr, flush=True)
+                    return []
             return core_limit_hold.handle_owner_actions(workspace, now, relaunch=relaunch, seat=seat)
         seen_state, seen_kind, seen_prompt = seen
         if pane and pane.strip() and not (seen_state == "blocked-human" and is_usage_limit(seen_kind, seen_prompt)) \
                 and not is_signed_out(seen_state, seen_kind) \
                 and ((_is_idle_ready(pane, runtime) and refused_turn(pane) is None) or cli_wedge.frame_working(pane)):
             core_limit_hold.release_pane_hold(workspace, now, seat=seat)
+            if seat:
+                core_limit_hold.clear_seat_waiting(workspace, seat)
             if auto is not None:
                 auto.clear()
             if not seat:
@@ -1680,6 +1851,34 @@ def _atomic_write(path, payload):
     with open(tmp, "w") as f:
         json.dump(payload, f, indent=2)
     os.replace(tmp, path)
+
+
+def _hold_tick(tick, seconds):
+    """Take the seat's `tick` lock (core_monitor_reload.TickLock). When it cannot be had, the state file says
+    so before this monitor acts again, after one more wait: the pool's sweep may just have read the old word."""
+    if tick.take() or tick.told:
+        return
+    try:
+        with open(tick.out, encoding="utf-8") as fh:
+            reading = json.load(fh)
+    except (OSError, ValueError):
+        reading = {}
+    _atomic_write(tick.out, {**(reading if isinstance(reading, dict) else {}), "tick_lock": tick.reading()})
+    tick.told = True
+    print("the tick lock could not be taken; running without it", file=_sys.stderr, flush=True)
+    _sleep(seconds)
+
+
+def _rest(seconds, tick):
+    """The wait between ticks; a worker seat's `tick` lock is free only here."""
+    if tick is None:
+        _sleep(seconds)
+        return
+    tick.drop()
+    try:
+        _sleep(seconds)
+    finally:
+        _hold_tick(tick, seconds)
 
 
 def _sleep(seconds):
@@ -1728,7 +1927,7 @@ def main():
                          "it with `core_input_hold.py set`, which waits out a key being sent")
     ap.add_argument("--launch-stamp", default="",
                     help="the launcher's version of the code this monitor loads; read from this "
-                         "process's arguments by a later launch (core_monitor_reload.py), unused here")
+                         "process's arguments by a later launch (core_monitor_reload.py) or the pool's sweep, unused here")
     a = ap.parse_args()
     global _HOLD_FILE
     _HOLD_FILE = a.hold_file or None
@@ -1791,6 +1990,11 @@ def main():
             [_sys.executable, a.quota_card_script], workspace, a.session if a.seat else "",
             lambda *parts: print(*parts, file=_sys.stderr, flush=True)),
             lambda *parts: print(*parts, file=_sys.stderr, flush=True))
+    tick = None
+    if a.seat and not a.once:
+        import core_monitor_reload
+        tick = core_monitor_reload.TickLock(a.out)
+        _hold_tick(tick, a.interval)
     while True:
         # Before the capture, so this tick reads the pane a recovery action left.
         if a.chat_escalation:
@@ -1828,7 +2032,7 @@ def main():
             # The model picker on screen is the one read for the card's model list; it is no gate.
             if a.once:
                 return
-            _sleep(a.interval)  # pragma: no cover - daemon heartbeat (tests use --once)
+            _rest(a.interval, tick)  # pragma: no cover - daemon heartbeat (tests use --once)
             continue
         if a.chat_escalation and not a.seat:
             crash_loop_step(hitl, workspace, a.session, runtime, last_live_pane, time.time())
@@ -1874,7 +2078,7 @@ def main():
                              retry_cmd=shlex.split(a.retry_cmd) if a.retry_cmd else None,
                              card_surface=a.chat_escalation, quota=quota,
                              account_cmd=shlex.split(a.account_change_cmd) if a.account_change_cmd else None,
-                             auto=auto_account)
+                             auto=auto_account, hitl=hitl)
             if not a.seat:
                 signed_out_step(quota, state, kind, runtime)
 
@@ -1929,6 +2133,8 @@ def main():
                        "prompt": prompt, "kind": kind, "session": a.session}
             if a.seat:
                 payload["seat"] = a.seat
+            if tick is not None:
+                payload["tick_lock"] = tick.reading()
             if last_answered:
                 payload["auto_answered"] = last_answered
             _atomic_write(a.out, payload)
@@ -1957,6 +2163,8 @@ def main():
                     or (is_signed_out(state, kind) and quota is not None
                         and quota.carded(core_quota_notice.SIGNED_OUT))):
                 pass  # the account card is this limit's (or sign-out's) one message
+            elif verdict == "escalate" and account_card and account_card.get("retrying"):
+                pass  # still being answered: its one card follows if it is not answered within the minute
             elif verdict == "escalate" and (account_acted or (account_card and sag.carded(
                     workspace, account_card["ref"], a.seat or sag.CORE) and not _card_open(hitl, a.session))):
                 pass  # answered, or this seat's one card for this switch has been and gone
@@ -1967,7 +2175,9 @@ def main():
                 queued = 0 if a.seat else (core_gate_notice.queued_count(workspace) or 0)
                 req = None if host_reports(state, kind, a.no_card_state, a.no_card_kind) else escalate(
                     hitl, state, detail, kind, prompt, a.session, seat=a.seat or None,
-                    queued=queued, runtime=runtime, workspace=workspace, account=account_card)
+                    queued=queued, runtime=runtime, workspace=workspace, account=account_card,
+                    history=lambda: capture_history(a.socket, a.session),
+                    command=lambda: hook_commands(a.socket, a.session, state_dir))
                 if not a.seat:
                     notice_queued(hitl, req, workspace, state, kind)
             elif verdict == "resolve":
@@ -1979,7 +2189,7 @@ def main():
                     core_gate_notice.end_outage(workspace)
         if a.once:
             return
-        _sleep(a.interval)  # pragma: no cover - daemon heartbeat (tests use --once)
+        _rest(a.interval, tick)  # pragma: no cover - daemon heartbeat (tests use --once)
 
 
 if __name__ == "__main__":

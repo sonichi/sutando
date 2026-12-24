@@ -20,13 +20,13 @@ fi
 for f in "$here/scripts/coverage-gate.sh" "$here/.github/workflows/ci.yml" \
          "$here/scripts/parallel-suite-lane.sh"; do
     code="$(sed 's/#.*$//' "$f")"
-    if printf '%s' "$code" | grep -q 'tr "/\.\|tr .\/\.'; then
+    if grep -q 'tr "/\.\|tr .\/\.' <<<"$code"; then
         echo "  FAIL: $(basename "$f") derives the record key from the path — not injective"; fail=1
     else
         echo "  OK: $(basename "$f") does not key records by path name (comments excluded)"
     fi
     # A lane either resolves by index itself or delegates to the shared scheduler.
-    printf '%s' "$code" | grep -qE 'sed -n "\$\{idx\}p"|parallel-suite-lane\.sh' \
+    grep -qE 'sed -n "\$\{idx\}p"|parallel-suite-lane\.sh' <<<"$code" \
         || { echo "  FAIL: $(basename "$f") neither keys by index nor calls the scheduler"; fail=1; }
 done
 

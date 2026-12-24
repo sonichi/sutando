@@ -26,7 +26,9 @@ def load_tests(loader, tests, pattern):
         "test_exit_reaches_a_pane_a_viewer_left_in_copy_mode",
         # The plain stop: /exit, sent with copy-mode -q in front, still reaches the pane.
         "test_stop_sends_exit_then_kills_the_session_through_the_fence_and_frees_the_root",
-    )])
+        # With a person typing there, /exit is left out and the session still ends.
+        "test_a_stop_while_a_person_types_ends_the_session_and_never_sends_their_draft",
+    )] + [adapter_tests.TmuxClientUtf8("test_pane_keys_send_and_fenced_action_reach_tmux_with_u")])
 
 
 if __name__ == "__main__":

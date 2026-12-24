@@ -24,7 +24,7 @@ python3 skills/pending-questions/scripts/pq.py ask "<question>" [--context "<why
     [--acts-on-answer self] [--priority High|Medium|Low]
 python3 skills/pending-questions/scripts/pq.py list [--json]
 python3 skills/pending-questions/scripts/pq.py reconcile
-python3 skills/pending-questions/scripts/pq.py resolve <ask-id> [--answered]
+python3 skills/pending-questions/scripts/pq.py resolve <ask-id> [--answered] [--how chat|superseded|expired]
 python3 skills/pending-questions/scripts/pq.py remind [--force]
 python3 skills/pending-questions/scripts/pq.py clicks [--json]
 python3 skills/pending-questions/scripts/pq.py ack <ask-id> --token <token>
@@ -239,14 +239,37 @@ adapter's `clicks` (`scripts/pending_questions_clicks.py`):
   Words the owner typed with the tap follow the button's label in that task's text: read them with
   the choice. Typed on a card already answered or closed, they arrive as an ordinary message that
   says the tap did nothing more.
-- Each pass runs under one exclusive lock beside the HITL store
-  (`state/hitl/pending-questions-clicks.lock`); its holder is the only live claimant, so no pid
-  is probed. A claim still marked `claiming` was left by a pass that died; it is retried with the
-  same token.
+- **A pass is bounded, and holds nobody up.** One pass ends within 2 minutes
+  (`PASS_DEADLINE_SEC`), a store call that never returns included, and closes at most 5 clicks
+  (`MAX_CLOSES`), newest tap first; the CLI says how many it did not reach, and they are due for
+  the next pass. A click whose close was deferred goes behind those tried less often, so one that
+  always fails never holds up the rest. The second close of each pass goes to the click that has
+  waited longest since its tap or its last try, so a steady flow of newer taps never starves an older
+  one; a store that is down is asked once, and no click loses its place for it. Before closing anything the pass reads the rows once: the cards of questions closed
+  already are retired from that read, all of them, outside the cap. The outbox is replayed only when
+  a click's own row is missing, incomplete or carries a stale mark.
+- **Two locks** beside the HITL store. `state/hitl/pending-questions-clicks.lock` covers one local
+  state change at a time and is never held across a store call.
+  `state/hitl/pending-questions-clicks-pass.<session>.lock` lets one pass at a time close that
+  session's clicks. Each wait ends after 30 s with `busy, try again later`, naming the holder's pid;
+  nothing was handed over, so run it again. The click path waits as long, and no longer, for the HITL
+  store's own lock (`HitlStore.lock_timeout`; the store's other users still wait without a limit).
+  Every claim save re-reads the card under the HITL store lock, so of two passes that closed one click
+  only one hands it over; a stale verdict cancels a card only while its claim carries the token that
+  verdict was judged by, since another pass may have claimed it and closed the row in between. A claim still marked
+  `claiming` was left by a pass that died or ran out of time; it is retried with the same token.
+- **An ack waits for no pass**: it is one write under the HITL store lock, so it lands inside the
+  lease however long a pass runs, and an acked choice is never re-offered.
+- **Acted on the tap as an ordinary message?** Then run `... ack <ask-id> --acted`, with no token:
+  it settles the card and records the close here, with no store call and no wait for a pass, and the
+  next reconcile writes it to the row. Only the session that sent the card can, and only before a
+  pass handed the click out (then the token settles it). Without it the click stays owed and a later
+  pass offers it as a new decision; a `chose` line says how old a tap is once it is a day old.
 - The pass claims the click (a token, saved atomically on the card) and closes the row as
   Answered in one guarded write that requires the owner's Status to be open. The same write puts
-  a plain `Answered@<host>` in Closed (what a reader that predates click tokens understands) and
-  the token in Recovery (`click:<token>@<host>`, which such a reader ignores). A refused close
+  a plain `Answered@<host>` in Closed (what a reader that predates click tokens understands),
+  the token in Recovery (`click:<token>@<host>`, which such a reader ignores) and what was pressed in
+  Answer (see below). A refused close
   first checks the owner's Status: Answered or Resolved makes the click stale whatever any mark
   says. Otherwise a Recovery token equal to this claim's is the claim's own earlier close, and any
   other refusal (a close by code such as `resolve`) makes the click stale: "already answered — not
@@ -264,6 +287,13 @@ adapter's `clicks` (`scripts/pending_questions_clicks.py`):
   a new lease, so a consumer that died after the handoff does not strand the choice. After that
   single re-offer an unacked claim is listed as "NEEDS ATTENTION — handed out twice, never
   acknowledged" and never offered again; `clicks --due` (and so the health check) surfaces it.
+- **What closed a row is in its Answer cell**, written by the same guarded write as the Closed mark (Closed keeps
+  its `Answered@<host>` shape; the readers parse it). A card click or a room-question answer writes the pressed
+  option's label and when (UTC): `Approve — answered 2026-12-23 14:51Z`. The owner's typed words follow it,
+  quoted, only when the question's room is the room the rows live in; otherwise it says `with a note in the
+  DM` and the words stay there. A close with no button says how: `resolve --how chat` (`answered in chat, no
+  button pressed`), `--how superseded`, `--how expired`, and none: `closed by the asking agent, no button
+  pressed`. An answer the owner gave by setting Status on the row himself has none. `status <ask-id>` prints it.
 - To confirm an owner's tap on a card another agent filed: `python3 src/pending_questions_reader.py
   status <ask-id> [--json]` (also `q-<ask-id>` or `q-<ask-id>~<host hash>`, another host's row).
   Read-only: the row's owner Status, Closed mark and whether a click token is there (never the
@@ -304,7 +334,9 @@ adapter's `clicks` (`scripts/pending_questions_clicks.py`):
   reads that through the core reader (`clicks --due`, whose only write is crediting each handed
   lease with this pass) and warns
   `decision-card-clicks`, naming `… clicks` to run; the core handles that output as for a
-  `hitl_click` task. A host that never runs the health check retries only on the next click task.
+  `hitl_click` task. While a pass runs within its time the check says nothing; a pass past its limit
+  (5 minutes) is named with its pid and its session, the only one it holds up; a clicks lock or a
+  store lock that is never released holds up every session, and is named too. A host that never runs the health check retries only on the next click task.
 
 A pass that dies after recording `handed` and before its caller printed the choice leaves it
 handed but unseen; it is shown as awaiting ack until the lease runs out, then re-offered.

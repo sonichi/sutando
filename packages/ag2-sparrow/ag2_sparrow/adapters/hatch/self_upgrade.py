@@ -643,11 +643,27 @@ def _distribution():
         return None
 
 
+def _from_wheel_file(direct_url: str, version: str) -> bool:
+    """Whether pip's direct_url.json says a local ag2_sparrow wheel of `version` was installed. Its files are
+    copies like any release's; an editable or source tree, a repository, an sdist or a web address is not that."""
+    try:
+        got = json.loads(direct_url)
+        url = got["url"]
+        name = url.rsplit("/", 1)[-1]
+        return (url.startswith("file:///") and isinstance(got.get("archive_info"), dict)
+                and "dir_info" not in got and "vcs_info" not in got
+                and re.fullmatch(rf"ag2_sparrow-{re.escape(version)}-[A-Za-z0-9_.]+-[A-Za-z0-9_]+-[A-Za-z0-9_.]+\.whl", name)
+                is not None)
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return False
+
+
 def unsupported_install(dist) -> str:
     """Why this install cannot be upgraded and restored file by file; '' when it can."""
     if dist is None:
         return "ag2-sparrow is not installed as a package here"
-    if dist.read_text("direct_url.json") is not None:
+    direct_url = dist.read_text("direct_url.json")
+    if direct_url is not None and not _from_wheel_file(direct_url, dist.version):
         return "ag2-sparrow is an editable or URL install (direct_url.json)"
     if not dist.files:
         return "ag2-sparrow's install record (RECORD) is missing"

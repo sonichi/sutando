@@ -37,6 +37,7 @@ shapes through the client's own put_database / put_row_body.
 from __future__ import annotations
 
 import argparse
+import contextlib
 from contextlib import nullcontext
 import asyncio
 import json
@@ -149,7 +150,9 @@ def room_store(workspace: Path, environ=None, timeout: float = 90.0, collab_url:
             "--user-id", user, "--skill-scripts", str(scripts)]
     if url_override:
         argv += ["--collab-url", url_override]
-    return RoomDbStore(ScriptDbClient(argv, timeout), label=f"the owner's {'room' if shared else 'DM room'} {room}",
+    client = ScriptDbClient(argv, timeout, session_argv=argv + ["--session"],
+                            backoff_path=status_path("pending-questions-db-backoff.json", Path(workspace)))
+    return RoomDbStore(client, label=f"the owner's {'room' if shared else 'DM room'} {room}",
                        lock=status_path("pending-questions-db.lock", Path(workspace)), host=host_label(),
                        link=db_link(room, DB_SCHEMA["id"])), room
 
@@ -284,23 +287,53 @@ def local_close_allowed(ws: Path, ask_id: str) -> tuple:
     return False, f"no held question {ask_id} and no room row was ever confirmed here; nothing to close"
 
 
-def _close_locally(ws: Path, ask_id: str, status: str, why: str, basis: Optional[str] = None) -> tuple:
+HOW_CLOSED = {"chat": "answered in chat, no button pressed", "superseded": "superseded, no answer given",
+              "expired": "expired, no answer given"}
+NOTE_IN_DM = "with a note in the DM"
+
+
+def answer_text(answer, store_room: Optional[str] = None) -> Optional[str]:
+    """The Answer cell for a close: the pressed option's label, the owner's typed words if there were
+    any and the question's room is the one this store's rows live in (else only that a note is in the
+    DM), and when it was answered (UTC). A close with no button (`how`: chat, superseded, expired, else the
+    asking agent's own) says so. None when `answer` is None."""
+    if answer is None:
+        return None
+    if isinstance(answer, str):
+        return answer
+    how = answer.get("how")
+    if not answer.get("label"):
+        return HOW_CLOSED.get(how, "closed by the asking agent, no button pressed")
+    at = answer.get("at")
+    when = f" — answered {time.strftime('%Y-%m-%d %H:%MZ', time.gmtime(float(at)))}" \
+        if isinstance(at, (int, float)) and not isinstance(at, bool) else ""
+    words = " ".join(str(answer.get("words") or "").split())
+    note = ""
+    if words:
+        note = f' — "{words}"' if store_room and answer.get("room") == store_room else f" — {NOTE_IN_DM}"
+    return f"{answer['label']}{when}{note}"
+
+
+def _close_locally(ws: Path, ask_id: str, status: str, why: str, basis: Optional[str] = None,
+                   answer: Optional[str] = None) -> tuple:
     """`basis` given: the caller has the row in view, so the gate is not asked."""
     if basis is None:
         allowed, basis = local_close_allowed(ws, ask_id)
         if not allowed:
             return False, f"not recorded: {basis} ({why})"
     try:
-        p = HeldRecords(ws).close(ask_id, status, note=why)
+        p = HeldRecords(ws).close(ask_id, status, note=why, answer=answer or "")
     except Exception as e:  # noqa: BLE001
         return False, f"UNRECORDED: {why}; and the local close record failed ({type(e).__name__}: {e})"
     return True, f"recorded locally as {status} in {p} ({why}; {basis}); the next reconcile applies it to the row"
 
 
-def resolve(workspace: Path, ask_id: str, status: str, manager=None) -> tuple:
+def resolve(workspace: Path, ask_id: str, status: str, manager=None, answer=None, how: Optional[str] = None) -> tuple:
     """`_close_row`, then the question's decision card is retired once the row is closed (or recorded
-    closed) or the room refuses the close, so no later click can read as a decision."""
-    ok, msg = _close_row(workspace, ask_id, status)
+    closed) or the room refuses the close, so no later click can read as a decision. The row's Answer
+    cell says what closed it: `answer` ({label, at, words, room}: the option pressed), else `how` (chat,
+    superseded, expired) or that the asking agent closed it with no button."""
+    ok, msg = _close_row(workspace, ask_id, status, answer if answer is not None else {"how": how})
     if ok or msg.startswith(REFUSED_PREFIX):
         try:
             gone = cards.retire_cards(manager or cards.manager_for(workspace), ask_id)
@@ -312,7 +345,7 @@ def resolve(workspace: Path, ask_id: str, status: str, manager=None) -> tuple:
     return ok, msg
 
 
-def _close_row(workspace: Path, ask_id: str, status: str) -> tuple:
+def _close_row(workspace: Path, ask_id: str, status: str, answer=None) -> tuple:
     """(closed, message): the row's Closed cell takes `status` (Answered or Resolved) after a
     reconcile files any held question; a store that cannot be written leaves a local close
     record instead. A row in view before the history marker was ever committed commits it
@@ -322,8 +355,9 @@ def _close_row(workspace: Path, ask_id: str, status: str) -> tuple:
     from util_paths import host_label
     ws = Path(workspace)
     store, where = room_store(ws)
+    text = answer_text(answer, where if store is not None else None)
     if store is None:
-        return _close_locally(ws, ask_id, status, f"room database: not used ({where})")
+        return _close_locally(ws, ask_id, status, f"room database: not used ({where})", answer=text)
     try:
         with getattr(store, "operation", nullcontext)():
             reconcile_pending(store, ws, host_label())
@@ -331,15 +365,16 @@ def _close_row(workspace: Path, ask_id: str, status: str) -> tuple:
                 try:
                     Outbox(ws).commit_history(ask_id)
                 except StoreError as e:
-                    return _close_locally(ws, ask_id, status, f"room database: left open — {e}", "its row is in view")
-            store.close(ask_id, status)
+                    return _close_locally(ws, ask_id, status, f"room database: left open — {e}", "its row is in view",
+                                          answer=text)
+            store.close(ask_id, status, answer=text)
             return True, f"room database: {ask_id} -> {status} in {store.where(ask_id)}"
     except GuardFailed as g:
         if not g.current and any(e["ask_id"] == ask_id for e in Outbox(ws).entries()):
-            return _close_locally(ws, ask_id, status, "its held entry has no row yet")
+            return _close_locally(ws, ask_id, status, "its held entry has no row yet", answer=text)
         return False, f"{REFUSED_PREFIX} — {type(g).__name__}: {g}"
     except Exception as e:  # noqa: BLE001
-        return _close_locally(ws, ask_id, status, f"room database unreachable ({type(e).__name__}: {e})")
+        return _close_locally(ws, ask_id, status, f"room database unreachable ({type(e).__name__}: {e})", answer=text)
 
 
 def _redeliver_now(ws: Path, store, out: dict) -> None:
@@ -364,19 +399,88 @@ def _redeliver_now(ws: Path, store, out: dict) -> None:
         out["db_error"] = f"row delivery record not rewritten yet ({type(e).__name__}: {e}); held for reconcile"
 
 
-def _close_for_click(ws: Path, ask_id: str, token: str) -> tuple:
+class _PassCloser:
+    """The store side of one clicks pass: one connection and one read of the rows for all its clicks.
+    `settled` gives the verdict of every click whose question is closed already; a call closes one row.
+    The reconcile (outbox replay, stale marks) runs at most once, and only for a click whose row needs
+    it: a backlog held in the outbox does not stand between a tap and its close."""
+
+    def __init__(self, ws: Path):
+        self.ws, self.store, self.where, self.rows = ws, None, "", {}
+        self.down, self.reconciled, self._op = None, False, None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        op, self._op = self._op, None
+        shut = getattr(getattr(self.store, "client", None), "shut", None)
+        if shut is not None:
+            shut()  # first: a call the pass gave up on must not start another request
+        if op is not None:
+            op.__exit__(None, None, None)
+        cards.wait_for_left_behind(5)
+
+    def settled(self, claims: dict) -> dict:
+        """{hitl_id: (stale | closed, message)} for {hitl_id: (ask_id, claim token)}, from local close
+        records and one read of the rows; a click whose question is open or unknown is left out."""
+        closed = HeldRecords(self.ws).closes()
+        out = {h: (cards.STALE, f"{REFUSED_PREFIX} — recorded here as {closed[a]['status']} already")
+               for h, (a, _) in claims.items() if a in closed}
+        # Under the pass's own limit, so the store gives up by itself before the pass gives up on it.
+        self.store, self.where = room_store(self.ws, timeout=cards.PASS_DEADLINE_SEC * 0.8)
+        if self.store is None:
+            self.down = f"room database not used ({self.where}); the owner's Status cannot be checked"
+            return out
+        try:
+            op = getattr(self.store, "operation", nullcontext)()
+            op.__enter__()
+            self._op = op
+            self.rows = {e["ask_id"]: e for e in self.store.entries()}
+        except Exception as e:  # noqa: BLE001
+            self.down = f"room database unreachable ({type(e).__name__}: {e})"
+            return out
+        for hitl_id, (ask_id, token) in claims.items():
+            row = self.rows.get(ask_id)
+            if hitl_id not in out and row and row["status"] in TERMINAL:
+                current = {"status": row["owner_status"] or "Open", "closed": row["status"]}
+                out[hitl_id] = refused_click(ask_id, current, lambda row=row: row["click_token"], token,
+                                            f"its row is closed ({row['status']})")
+        return out
+
+    def _reconcile(self) -> None:
+        from util_paths import host_label
+        self.reconciled = True
+        try:
+            reconcile_pending(self.store, self.ws, host_label())
+        except Exception as e:  # noqa: BLE001 — the close below says what the store answers
+            print(f"pending-questions clicks: reconcile failed ({type(e).__name__}: {e})", file=sys.stderr)
+
+    def __call__(self, ws: Path, ask_id: str, token: str, answered=None) -> tuple:
+        if self.down:
+            return cards.DEFERRED, f"deferred: {self.down}"
+        row = self.rows.get(ask_id)
+        if not self.reconciled and (row is None or row["stale"] or row["incomplete"]):
+            self._reconcile()
+        return _close_for_click(ws, ask_id, token, answered, (self.store, self.where))
+
+
+def _close_for_click(ws: Path, ask_id: str, token: str, answered=None, opened=None) -> tuple:
     """(closed | stale | deferred, message) for a click claim. Only the room itself can say the
-    owner's Status is open, so there is no local fallback: anything it cannot verify defers."""
+    owner's Status is open, so there is no local fallback: anything it cannot verify defers.
+    `opened`: the pass's own (store, where), already read; without it one is opened and reconciled."""
     from util_paths import host_label
-    store, where = room_store(ws)
+    store, where = opened or room_store(ws)
     if store is None:
         return cards.DEFERRED, f"deferred: room database not used ({where}); the owner's Status cannot be checked"
     try:
         with getattr(store, "operation", nullcontext)():
-            reconcile_pending(store, ws, host_label())
+            if opened is None:
+                reconcile_pending(store, ws, host_label())
             if not store_history(ws) and store.status_of(ask_id) is not None:
                 Outbox(ws).commit_history(ask_id)
-            store.close(ask_id, "Answered", require_open=True, token=token)
+            store.close(ask_id, "Answered", require_open=True, token=token,
+                        answer=answer_text(answered, where) if answered else None)
             return cards.CLOSED, f"room database: {ask_id} -> Answered in {store.where(ask_id)}"
     except GuardFailed as g:
         return refused_click(ask_id, g.current, lambda: store.click_token_of(ask_id), token,
@@ -404,7 +508,8 @@ def refused_click(ask_id: str, current: dict, row_token, token: Optional[str], w
 def clicks(workspace: Path, manager=None, now=None, caller=None) -> list:
     """The owner's clicks on the calling session's own decision cards, each handed over as an actionable
     choice once, and again only after an unacked lease (pending_questions_clicks); the row closes through this adapter."""
-    return cards.clicks(Path(workspace), _close_for_click, manager, now, caller)
+    with _PassCloser(Path(workspace)) as closer:
+        return cards.clicks(Path(workspace), closer, manager, now, caller)
 
 
 def due_clicks(workspace: Path, manager=None, now=None, caller=None) -> list:
@@ -415,8 +520,27 @@ def held_clicks(workspace: Path, manager=None, now=None, caller=None) -> list:
     return cards.held_clicks(Path(workspace), manager, now, caller)
 
 
+def unhanded_clicks(workspace: Path, manager=None, caller=None) -> list:
+    return cards.unhanded_clicks(Path(workspace), manager, caller)
+
+
+def stuck_clicks(workspace: Path, manager=None) -> Optional[str]:
+    return cards.stuck_holder(manager or cards.manager_for(Path(workspace)))
+
+
 def ack_click(workspace: Path, ask_id: str, token: str, manager=None) -> tuple:
     return cards.ack_click(Path(workspace), ask_id, token, manager)
+
+
+def ack_acted(workspace: Path, ask_id: str, manager=None, caller=None) -> tuple:
+    """(done, message): this session acted on the tap from its message. The card is settled and the row's
+    close is recorded here, with no store call; the next reconcile writes it to the row."""
+    ws = Path(workspace)
+
+    def record(c: dict) -> tuple:
+        text = answer_text({"label": c["label"], "at": c["tapped_at"], "words": c["words"], "room": c["room"]})
+        return _close_locally(ws, ask_id, "Answered", "acted on as a message", answer=text)
+    return cards.settle_acted(ws, ask_id, record, manager, caller)
 
 
 # ---- the ask ----------------------------------------------------------------------
@@ -624,11 +748,23 @@ def reconcile_room_asks(workspace: Path, now: Optional[float] = None, task_id: O
     return out
 
 
+def _epoch_of(value) -> Optional[float]:
+    """Seconds since the epoch of a receipt's ISO time (or a number); None when it is neither."""
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
 def _apply_answer(ws: Path, ask_id: str, rcpt: dict) -> dict:
     """Close the row a confirmed answer names. The answer is dropped only once the row is closed,
     a local close record stands in for it, or the room refuses the close; else it is kept."""
     try:
-        ok, msg = resolve(ws, ask_id, "Answered")
+        ok, msg = resolve(ws, ask_id, "Answered", answer={
+            "label": rcpt.get("option_label") or ("a typed answer" if rcpt.get("text") else None),
+            "at": _epoch_of(rcpt.get("accepted_at")), "words": rcpt.get("text"), "room": rcpt.get("room_id")})
     except Exception as e:  # noqa: BLE001 — the answer stays held for the next pass
         ok, msg = False, f"not closed ({type(e).__name__}: {e})"
     if ok or msg.startswith(REFUSED_PREFIX):
@@ -793,6 +929,7 @@ def row_state(workspace: Path, ask_id: str, manager=None, environ=None) -> dict:
                 out["row"] = {"key": key, "ask_id": cells.get("ask_id"),
                               "status": names.get(cells.get("status"), cells.get("status")),
                               "closed": str(cells.get("closed") or "").partition("@")[0] or None,
+                              "answer": cells.get("answer") or None,
                               "effective": effective_status(cells), "click_token": bool(click_token(cells))}
     cell_ask = (out["row"] or {}).get("ask_id")
     if ask is None:  # a digest key names its ask only by hash
@@ -980,6 +1117,30 @@ async def _serve(args, req: dict) -> object:
         return result
 
 
+async def _serve_session(args) -> None:
+    """One connection for every request line on stdin; an open that failed answers each the same."""
+    cap = _load_capability(args.skill_scripts)
+    from room_collab_client import open_room_collab  # noqa: PLC0415
+    async with contextlib.AsyncExitStack() as stack:
+        doc, failed = None, None
+        try:
+            url, token = _credentials(cap, args.collab_url or None, args.room)
+            doc = await stack.enter_async_context(open_room_collab(url, args.room, token, kind="db"))
+        except (Exception, SystemExit) as e:  # noqa: BLE001
+            failed = e
+        while line := await asyncio.to_thread(sys.stdin.readline):
+            try:
+                if failed is not None:
+                    raise failed
+                req = json.loads(line)
+                result = await apply(doc, req, args.user_id, int(time.time() * 1000), db_link(args.room, req["schema"]["id"]))
+                await doc.settle(SETTLE_SEC)
+                reply = {"ok": True, "result": result}
+            except (Exception, SystemExit) as e:  # noqa: BLE001
+                reply = {"ok": False, "error": f"{type(e).__name__}: {e}"}
+            print(json.dumps(reply, ensure_ascii=False), flush=True)
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="Serve one pending-questions room-database request.")
     ap.add_argument("command", choices=("serve",))
@@ -987,7 +1148,11 @@ def main(argv=None) -> int:
     ap.add_argument("--user-id", required=True)
     ap.add_argument("--skill-scripts", required=True)
     ap.add_argument("--collab-url", default=None)
+    ap.add_argument("--session", action="store_true")
     args = ap.parse_args(argv)
+    if args.session:
+        asyncio.run(_serve_session(args))
+        return 0
     try:
         _load_capability(args.skill_scripts)
         req = json.loads(sys.stdin.read())

@@ -33,7 +33,7 @@ isolate_os_environ()
 PKG_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PKG_ROOT))
 from ag2_sparrow import (  # noqa: E402
-    __version__ as PKG_VERSION, diagnostics, gateway_credentials, gateway_instance, outbox, setup_fetch,
+    __version__ as PKG_VERSION, agent_actions, diagnostics, gateway_credentials, gateway_instance, outbox, setup_fetch,
     workspace_lock)
 from ag2_sparrow.adapters.hatch import (  # noqa: E402
     cli as hatch_cli, keepalive, runtime_text, self_upgrade, task_fields)
@@ -2337,7 +2337,8 @@ class FakeSite:
         self.target_adds = {}  # more site-relative files every target version records
         self.install(version)
         if direct_url:
-            (self.dist_info(version) / "direct_url.json").write_text('{"url": "file:///src"}')
+            (self.dist_info(version) / "direct_url.json").write_text(
+                '{"url": "file:///src"}' if direct_url is True else json.dumps(direct_url))
 
     def dist_info(self, version):
         return self.site / f"ag2_sparrow-{version}.dist-info"
@@ -4725,6 +4726,38 @@ class Upgrade(Base):
         spawn.assert_not_called()
         self.assertEqual(fake.calls, [])
 
+    WHEEL = "ag2_sparrow-0.5.4-py3-none-any.whl"
+
+    def test_only_a_local_wheel_of_the_installed_version_counts_as_a_release(self):
+        archive = {"archive_info": {"hashes": {"sha256": SHA_OLD}}}
+        for name, direct_url, ok in (
+                ("a wheel file", {"url": f"file:///gone/{self.WHEEL}", **archive}, True),
+                ("an older pip's record", {"url": f"file:///gone/{self.WHEEL}", "archive_info": {}}, True),
+                ("editable", {"url": "file:///src", "dir_info": {"editable": True}}, False),
+                ("a source tree", {"url": "file:///src", "dir_info": {}}, False),
+                ("a tree named as a wheel", {"url": f"file:///{self.WHEEL}", "dir_info": {}, **archive}, False),
+                ("a repository", {"url": "https://example.org/r.git", "vcs_info": {"vcs": "git"}}, False),
+                ("a web address", {"url": f"https://example.org/{self.WHEEL}", **archive}, False),
+                ("an sdist", {"url": "file:///x/ag2_sparrow-0.5.4.tar.gz", **archive}, False),
+                ("another version's wheel", {"url": "file:///x/ag2_sparrow-0.5.3-py3-none-any.whl", **archive}, False),
+                ("another package's wheel", {"url": "file:///x/other-0.5.4-py3-none-any.whl", **archive}, False),
+                ("no url", archive, False), ("not a record", ["x"], False)):
+            with self.subTest(name):
+                site = FakeSite(self.home / name.replace(" ", "-"), direct_url=direct_url)
+                why = self_upgrade.unsupported_install(site.distribution())
+                self.assertEqual(why == "", ok, why)
+
+    def test_a_copy_from_a_wheel_file_that_is_gone_upgrades_and_is_put_back_whole_when_that_fails(self):
+        record = {"url": f"file:///gone/{self.WHEEL}", "archive_info": {}}
+        self.site = FakeSite(self.home / "from-wheel", direct_url=record)
+        with mock.patch.object(self_upgrade, "_distribution", self.site.distribution):
+            self.assertEqual(self.run_upgrade(self.fake(fail_first=("install",))), "rolled-back")
+            self.assertEqual(self.site.version(), "0.5.4")
+            self.assertEqual(json.loads((self.site.dist_info("0.5.4") / "direct_url.json").read_text()), record)
+            self.assertEqual(self_upgrade.namespace_drift(self.state, "0.5.4"), [])
+            self.assertEqual(self.run_upgrade(self.fake()), "ok")
+        self.assertEqual(self.site.version(), "0.6.0")
+
     def test_an_install_pip_did_not_record_is_never_upgraded(self):
         self.assertIn("not installed", self_upgrade.unsupported_install(None))
         (self.site.dist_info("0.5.4") / "RECORD").unlink()
@@ -5227,6 +5260,67 @@ class KeepawakeUpgrade(Base):
         cfg = {"STATE_DIR": str(self.state), "AUTO_UPGRADE": "0"}
         line, _ = self.keepawake(cfg, setup=Upgrade.setup())
         self.assertIn("upgrade=off", line)
+
+    def over_mcp(self, answer, hint="rev-9", **cfg):
+        """The keepawake line and the upgrades spawned when only the MCP read is left; what was asked."""
+        cfg = {"STATE_DIR": str(self.state), "AGENT_MXID": AGENT, **cfg}
+        (self.state / "setup-hint.json").write_text(json.dumps({"setup_revision": hint} if hint else {}))
+        asked, spawned = [], []
+
+        class Client:
+            def tool(self, name, arguments):
+                asked.append((name, arguments))
+                if isinstance(answer, Exception):
+                    raise answer
+                return {"status": "completed", "result": answer}
+        log = self.home / "log"
+        log.unlink(missing_ok=True)
+        with mock.patch.object(agent_actions, "for_environ", lambda env, timeout: Client()), \
+                mock.patch.object(self_upgrade, "_distribution", return_value=mock.Mock(
+                    read_text=lambda _n: None, files=["x"])), \
+                mock.patch.object(keepalive, "_unit_owner", return_value=None), \
+                mock.patch.object(self_upgrade, "_spawn", lambda argv, _log: spawned.append(argv) or True), \
+                mock.patch.object(keepalive, "listener_up", return_value=True), \
+                mock.patch.object(keepalive, "unmanaged_health_problem", return_value=(None, None)), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
+            keepalive.keepawake(cfg, log, now=time.time())
+        return log.read_text(), spawned, asked, err.getvalue()
+
+    @staticmethod
+    def steps(**changed):
+        """agent.setup.steps as the server answers it: no runtime text, no tunables."""
+        return {"schema_version": 1, "reason": "steps", "agent_mxid": AGENT, "revision": "rev-9", "kind": "acp",
+                "vendor": "muse", "steps": [{"id": "install"}], "text_schema_version": 1, "runtime_text": None,
+                "tunables": None, **Upgrade.setup("99.0.0"), **changed}
+
+    def test_a_target_the_setup_route_could_not_bring_is_read_over_mcp_with_its_hash(self):
+        line, spawned, asked, _ = self.over_mcp(self.steps())
+        self.assertIn("upgrade=99.0.0:started", line)
+        self.assertEqual(asked, [("agent.setup.steps", {})])
+        self.assertEqual(json.loads(spawned[0][4]), {"ag2_sparrow-99.0.0-py3-none-any.whl": SHA_NEW})
+        self.assertFalse(runtime_text.cache_path(self.state).exists(), "it brings no text")
+        self.assertIsNone(runtime_text.current_cache(self.state))
+
+    def test_an_answer_that_is_not_this_agents_announced_setup_starts_nothing(self):
+        for name, answer in {
+                "another agent": self.steps(agent_mxid="@else:example.org"), "another app": self.steps(vendor="dot"),
+                "another revision": self.steps(revision="rev-8"), "no revision": self.steps(revision=None),
+                "no package": self.steps(package=None), "no hash": self.steps(**Upgrade.setup("99.0.0", sha={})),
+                "a bad hash": self.steps(**Upgrade.setup("99.0.0", sha={"x.whl": "zz"})), "nothing": None,
+                "a cut answer": agent_actions.ActionError("agent.setup.steps got no answer", transient=True)}.items():
+            with self.subTest(name):
+                line, spawned, asked, _ = self.over_mcp(answer)
+                self.assertEqual((spawned, len(asked)), ([], 1), line)
+
+    def test_nothing_is_asked_over_mcp_without_an_announcement_or_while_the_setup_is_held(self):
+        self.assertEqual(self.over_mcp(self.steps(), hint=None)[1:3], ([], []))
+        with mock.patch.object(runtime_text, "refresh_cache", return_value=Upgrade.setup("99.0.0")):
+            line, spawned, asked, _ = self.over_mcp(self.steps())
+        self.assertEqual((len(spawned), asked), (1, []), line)
+
+    def test_a_failed_mcp_read_is_said(self):
+        err = self.over_mcp(agent_actions.ActionError("answered http 502", code="http_502"))[3]
+        self.assertRegex(err, r"not read over MCP either: ActionError.*, http_502\n")
 
     def test_keepawake_leaves_sparrow_alone_while_an_upgrade_runs(self):
         cfg = {"STATE_DIR": str(self.state)}

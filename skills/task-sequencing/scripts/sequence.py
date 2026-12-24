@@ -38,11 +38,13 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("plan", type=Path)
     parser.add_argument("--outcomes", type=Path, help="JSON mapping of task ids to observed states")
+    parser.add_argument("--retry", action="append", default=[], metavar="TASK_ID",
+                        help="preview a failed task as pending (repeatable)")
     args = parser.parse_args(argv)
     try:
         plan = read_json(args.plan)
-        result = (plan_sequence(plan, read_json(args.outcomes)) if args.outcomes
-                  else plan_sequence(plan))
+        outcomes = read_json(args.outcomes) if args.outcomes else {}
+        result = plan_sequence(plan, outcomes, retry_ids=args.retry)
     except (OSError, ValueError, RecursionError) as exc:
         print(f"task-sequencing: {exc}", file=sys.stderr)
         return 2

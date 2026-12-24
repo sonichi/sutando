@@ -433,9 +433,8 @@ Skip step 6 (end the pass early after step 3) if and only if one of these applie
        --state "$WORKSPACE/state/idle-streak.json"
    # -> post <hash>   (changed set: surface it)   |   quiet <hash>  (unchanged)
 
-   # Check owner_channel.py --workspace "$WORKSPACE" before posting.
-   # A refusal means no send and no surface-hash commit.
-   # 2. Post the message. THEN, and only then, stamp the set as surfaced:
+   # 2. Queue the message for the owner's DM: src/owner_notice.py --key <hash> --message "<FYI>".
+   # THEN, and only once a later run of it prints `sent`, stamp the set as surfaced:
    echo '[["3166","owner"],["3274","owner"]]' |
      python3 skills/proactive-loop/scripts/idle-surface-hash.py \
        --state "$WORKSPACE/state/idle-streak.json" --commit
@@ -736,11 +735,70 @@ Skip step 6 (end the pass early after step 3) if and only if one of these applie
 
 ## Bound-room speech gate
 
-Recent owner activity identifies a destination, not who owns its voice.
-`src/owner_channel.py` consults the workspace bindings before the core posts:
-unbound rooms are allowed; a bound room is refused while its worker is alive
-or its liveness is unknown. Only a readable sentinel whose PID is positively
-dead releases the room for recovery. Missing or unreadable evidence is not
-proof of death. The supervisor relay uses the same policy after validating
-the destination. A refused proactive FYI must not commit its surface hash,
-because no message was sent.
+Two kinds of speech are kept apart. Speech in a room names that room:
+`src/owner_channel.py --channel <room>` consults the workspace bindings before
+the core posts there. Unbound rooms are allowed; a bound room is refused while
+its worker is alive or its liveness is unknown. Only a readable sentinel whose
+PID is positively dead releases the room for recovery. Missing or unreadable
+evidence is not proof of death. The gate answers whose voice a room is, not who
+reads it, so it names no room by itself: with no `--channel` it refuses, and
+recent owner activity is never a destination. The supervisor relay uses the
+same policy after validating the destination.
+
+## Owner-private notices
+
+A notice for the owner alone (the idle-surface FYI) names no room.
+`src/owner_notice.py` queues it `[dm-only]` in the proactive outbox under a
+name bound to the connection's agent, its owner and the owner DM the routing
+record marks checked, and destined to the one bridge that can check them. With
+no checked owner DM nothing is queued.
+
+Every owner-private send passes one guard right before it leaves: the owner is
+read from the registry and the room's members are read again, and the send goes
+only when one complete, well-formed read lists exactly the agent and its owner.
+Anyone else, a missing member, a malformed row or a failed read holds it. A
+configured owner is not an answer at the send. A send is also held when the
+registry, read for it, names a different owner DM than its room; a registry
+that names none decides nothing. The agent and owner a message was
+first queued for are stored with its outbox item and kept through a room
+upgrade and recovery; if either differs at the send (another connection, or a
+relink to another owner) it is held, never sent to the new owner. A card, its
+edits and its notices pass the same guard at each send, against the current
+owner DM; a card addressed to any other room is held, never sent unchecked. A
+card stores no record of whom it was raised for yet, so one raised right around
+a relink goes to the current owner's exact two-member DM.
+
+The notice ledger keeps one entry, and one name, per key and episode. The key
+is surfaced only when a later run finds the outbox receipt naming the room the
+notice was queued for, and the entry then answers `sent` on every run until the
+caller, having committed its own marker, acknowledges it with `--ack`. A new
+notice for the same key is a new `--episode`, which `idle-surface-hash.py
+--episode` names. An entry that is not acknowledged is never dropped. A send
+with no known outcome, and a notice that left the queue with no receipt, stay
+held and are never queued again; only a receipt that says nothing was delivered
+lets the next run queue it anew. A run that died before its file was written
+resumes under the same name. A ledger that cannot be read queues nothing.
+
+A held item is reported by the `stale-proactive-backlog` health check with its
+reason, and the `owner_private_holds.py` script beside the other core modules lists every one. The list also counts, once each
+and only while they last, the held items its bounded record keeps by name
+alone.
+
+A held item is not asked about on every pass: it is checked again after 30
+seconds, doubling to 5 minutes, and at once when the owner DM reading changes.
+The wait is kept in memory, so after a restart each held item is checked once
+and then waits again. After a hard kill while a message was held, it is
+delivered by itself about 5 minutes after the restart, once the dead process's
+claim times out.
+
+To recover a held item by hand:
+
+1. Read its reason in that list and look in the owner DM to see whether the
+   message arrived.
+2. If the cause can be put right (someone else in the owner DM, a registry row
+   or member list that could not be read), put it right: the next pass sends
+   the held item by itself. An item the outbox set aside is sent again only
+   with the `outbox_cli.py requeue` command the bridge log printed for it.
+3. If it arrived, or must not be sent (the connection now has another owner),
+   remove its file from `results/` and, for a notice, its entry from
+   `state/owner-notices.json`; a held card is cleared by resolving the card.

@@ -73,7 +73,7 @@ from ...mcp_stdio import (DESCRIPTOR_NAME, MINT_ENV_KEEP, MINT_TIMEOUT_S, PROXY_
 from ...relay_loop import count_arg
 from .gemini_key import API_KEY_AUTH, UNREAD, authenticate_with_app_key
 from . import agy_account, agy_usage
-from ...team_guardrail import SANDBOXED_DELEGATION_CODEX
+from ...team_guardrail import is_codex_delegation
 from ...task_io import (ALLOW_COLLABORATOR_FLAG, COLLABORATOR, NON_OWNER_NOTE, NON_OWNER_REFUSED, OWNER, RESTRICTED,
                         LockRefused, acquire_lock, exit_code, exit_on_sigterm, holder_consumer, load_done, make_dirs,
                         parse_task, record_done, release_lock, root_path, stop_requested, turn_policy)
@@ -425,7 +425,7 @@ def tier_block_lines(operator_lines):
         elif line.startswith(TIER_BLOCK_END):
             in_block = False
         elif in_block:
-            if line.strip() == SANDBOXED_DELEGATION_CODEX:
+            if is_codex_delegation(line):
                 out.append(ISOLATED_NOT_CODEX)
                 continue
             for pattern, said in TIER_REWRITES:
@@ -763,7 +763,7 @@ class Connector:
                 return "[no-send] %s chose not to post\n" % self.name
             if said:
                 if headers.get("access_tier") == "owner":
-                    return acp_host.owner_text(said, self.args.cwd) + "\n"
+                    return acp_host.owner_text(said, self.args.cwd, log) + "\n"
                 return quoted(said) + "\n"
             if not message:
                 return "[no-send] %s handled the event without posting\n" % self.name
