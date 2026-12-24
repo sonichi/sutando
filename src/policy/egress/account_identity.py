@@ -66,6 +66,8 @@ _LOOKALIKE = str.maketrans("аеорсухіјѕԁһкмтνοαρικτ", "aeop
 
 
 def _same_letters(char: str) -> str:
+    """`char` as the letter a reader takes it for, "" for one nobody sees. For addresses, not credentials: a
+    secret is matched by gateway_credentials' case fold, which must not turn one letter into another."""
     folded = unicodedata.normalize("NFKC", char).casefold().translate(_LOOKALIKE)
     return "".join(c for c in folded if unicodedata.category(c) != "Cf")
 
