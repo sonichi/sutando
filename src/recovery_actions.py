@@ -527,9 +527,10 @@ def _continue_account(req, target: Target, now: float, always: bool = False):
     if always:
         saved = target.approve_pair is not None and target.approve_pair(account)
         kept = REMEMBERED.format(start=account.start, dest=dest) if saved else NOT_REMEMBERED
+    ref = str(subject.get("account_ref") or "")
+    sag.open_flow(target.workspace, ref, target.seat or sag.CORE, now=now)  # the owner's tap opens this seat's flow
     got = target.answer_account(account, always)
-    sag.note(target.workspace, str(subject.get("account_ref") or ""), target.seat or sag.CORE,
-             got, email, by="owner", now=now)
+    sag.note(target.workspace, ref, target.seat or sag.CORE, got, email, by="owner", now=now)
     if got == sag.ANSWERED:
         return "done", None, f"Continued the session on {dest}.{kept}", {}
     why = ACCOUNT_LINES.get(got, ACCOUNT_LINES[sag.UNCONFIRMED]) + kept

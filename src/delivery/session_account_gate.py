@@ -64,6 +64,7 @@ CHOOSE_DONT_ASK_AGAIN = True
 ANSWERED, NOT_SHOWN, MISMATCH = "answered", "not-shown", "other-account"
 UNVERIFIED, UNCONFIRMED = "unverified", "unconfirmed"
 MOVE_KEYS = ("Up", "Down")
+SELECT_POLLS = 6
 SETTLE_S = 0.4
 WAIT_S = 6.0
 
@@ -325,7 +326,8 @@ def look(read: Callable[[], Optional[Capture]]) -> Tuple[str, Optional[Dialog], 
 
 def answer(read: Callable[[], Optional[Capture]], send: Callable[[Pane, str, str, bool], str],
            account: Account, *, dont_ask: Optional[bool] = None, sleep: Callable[[float], None] = time.sleep,
-           clock: Callable[[], float] = time.monotonic, settle_s: float = SETTLE_S, wait_s: float = WAIT_S) -> str:
+           clock: Callable[[], float] = time.monotonic, settle_s: float = SETTLE_S, wait_s: float = WAIT_S,
+           lone_second: bool = False, trace: Optional[list] = None) -> str:
     """Continue the session on `account`, through both screens: every screen read must name exactly that
     account and organisation (`matches`) and the same one as drawn as the first. The first screen's "don't
     ask again" row is chosen as `picks_dont_ask` says unless `dont_ask` is False (the copy row). `read()`
@@ -339,53 +341,78 @@ def answer(read: Callable[[], Optional[Capture]], send: Callable[[Pane, str, str
     Only the uninterrupted flow is automated: this one call reads the first screen and verifies it against
     `account`, its first Enter is confirmed sent, and within `wait_s` every capture is the same pane
     incarnation until the second screen it led to is drawn. The second screens name no start account, so
-    one met on its own (read first, or after a first Enter not confirmed sent) gets no key: that
-    confirmation is the owner's."""
+    one met on its own (read first, or after a first Enter not confirmed sent) gets no key unless the
+    caller says it belongs to a flow this seat has open (`lone_second`, see `open_flow`): then it is
+    answered with the same checks. `trace` collects why an answer stopped short, for the log."""
+    def why(code: str) -> None:
+        if trace is not None:
+            trace.append(code)
     seen, d, origin = look(read)
     if seen != DIALOG:
+        why("not-drawn" if seen == GONE else "unreadable")
         return NOT_SHOWN if seen == GONE else UNCONFIRMED
-    if d.stage in SECOND:
+    if d.stage in SECOND and not lone_second:
+        why("second-screen-alone")
         return UNVERIFIED
     first = None
     while True:
         if not matches(d, account) or (first is not None and not same_account(d, first)):
+            why("other-account")
             return MISMATCH
         first = first or d
         t = target(d, dont_ask)
         fence = screen_fence(origin, d)
         if t is None or d.caret is None or fence is None:
+            why("no-target-row" if t is None else "no-selection-drawn" if d.caret is None else "no-exact-row-for-the-fence")
             return UNVERIFIED
         for key in moves(d, dont_ask):
             sent = send(origin, fence, key, False) if key in MOVE_KEYS else "not-sent"
             if sent != "sent":
+                why(f"move-{sent}")
                 return UNVERIFIED if sent == "not-sent" else UNCONFIRMED
         if d.caret != t:
             sleep(settle_s)
-        seen, now, pane = look(read)
-        if seen != DIALOG or pane != origin:
-            return UNCONFIRMED
-        if (now.stage != d.stage or now.rows != d.rows or now.caret != t or now.shown != d.shown
-                or now.started_line != d.started_line or not matches(now, account)):
+        # The selection is read again until it stands on the target row: a redraw may take a few reads.
+        polls = 0
+        while True:
+            seen, now, pane = look(read)
+            if seen != DIALOG or pane != origin:
+                why("changed-after-moves")
+                return UNCONFIRMED
+            if now.caret == t or polls >= SELECT_POLLS:
+                break
+            polls += 1
+            sleep(settle_s)
+        if now.stage != d.stage or now.rows != d.rows or now.shown != d.shown \
+                or now.started_line != d.started_line or not matches(now, account) or now.caret != t:
+            why("screen-differs-after-moves:" + ("selection" if now.caret != t else "rows-or-account"))
             return UNVERIFIED
         fence = enter_fence(origin, now, t)
         if fence is None:
+            why("no-exact-row-for-enter")
             return UNVERIFIED
         sent = send(origin, fence, "Enter", True)
         if sent != "sent":
+            why(f"enter-{sent}")
             return UNVERIFIED if sent == "not-sent" else UNCONFIRMED
         end = clock() + wait_s
         while True:
             sleep(settle_s)
             seen, nxt, pane = look(read)
             if seen == UNREAD or pane != origin:
+                why("unreadable-after-enter")
                 return UNCONFIRMED
             if seen == GONE:
+                if not ends_dialog(d, t):
+                    why("gone-before-the-second-screen")
                 return ANSWERED if ends_dialog(d, t) else UNCONFIRMED
             if nxt.stage != d.stage:
                 break
             if clock() >= end:
+                why("screen-did-not-move-on")
                 return UNCONFIRMED
         if not (d.stage == ACCOUNT and nxt.stage == next_stage(d, t)):
+            why("unexpected-next-screen")
             return UNCONFIRMED
         d = nxt
 
@@ -435,7 +462,7 @@ def told_line(label: str, seat: str) -> str:
 
 
 def note(workspace: Path, ref: str, seat: str, outcome: str, label: str = "", by: str = "monitor",
-         now: Optional[float] = None) -> dict:
+         now: Optional[float] = None, detail: str = "") -> dict:
     """Record one event for `seat` under switch `ref` ("answered", "carded" or another outcome), log it,
     and tell the owner at the switch's first answer. Returns {"told": bool, "logged": bool}."""
     from local_record import write_text_whole, write_whole
@@ -446,7 +473,8 @@ def note(workspace: Path, ref: str, seat: str, outcome: str, label: str = "", by
         log.parent.mkdir(parents=True, exist_ok=True)
         with open(log, "a", encoding="utf-8") as fh:
             fh.write(json.dumps({"at": int(now), "event": KIND, "seat": seat, "expected": label,
-                                 "outcome": outcome, "by": by, "switch": ref}, ensure_ascii=False) + "\n")
+                                 "outcome": outcome, "by": by, "switch": ref,
+                                 **({"detail": detail[:200]} if detail else {})}, ensure_ascii=False) + "\n")
         out["logged"] = True
     except OSError:
         pass
@@ -471,6 +499,35 @@ def note(workspace: Path, ref: str, seat: str, outcome: str, label: str = "", by
     except (OSError, ValueError):
         pass
     return out
+
+
+FLOW = "flow-open"
+
+
+def open_flow(workspace: Path, ref: str, seat: str, now: Optional[float] = None) -> bool:
+    """Keep that `seat` has a first screen under switch `ref` that the switch's own consent covers (the
+    monitor verified it, or the owner answered its card): its second screen may then be answered by whoever
+    finds it, for as long as the switch's record stands, also after a monitor restart. True when kept."""
+    from local_record import write_whole
+    if not ref or not seat:
+        return False
+    now = time.time() if now is None else now
+    try:
+        with _lock(workspace):
+            switches = _read(workspace)
+            entry = dict(switches.get(ref) or {"at": int(now)})
+            entry["flow"] = sorted(set(_seats(entry, "flow")) | {seat})[:SEATS_MAX]
+            switches[ref] = entry
+            kept = sorted(switches.items(), key=lambda kv: kv[1].get("at") or 0)[-MAX_SWITCHES:]
+            write_whole(_record_path(workspace), {"v": 1, "switches": dict(kept)})
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def flow_open(workspace: Path, ref: str, seat: str) -> bool:
+    """Whether `open_flow` kept `seat` under `ref`."""
+    return bool(ref) and seat in (_read(workspace).get(ref) or {}).get("flow", [])
 
 
 def card_guard(session: str, ref: Optional[str]) -> str:

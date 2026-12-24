@@ -1141,7 +1141,7 @@ class MonitorHook(unittest.TestCase):
         self.lookups.append(seat)
         return {"approved": True, **self.info} if self.info.get("status") == "expected" else dict(self.info)
 
-    def answer(self, socket, session, account):
+    def answer(self, socket, session, account, **kw):
         self.answers.append((session, account.email))
         return self.outcome
 
@@ -1192,7 +1192,8 @@ class MonitorHook(unittest.TestCase):
                 ws = self.ws / f"{after}-{how}"
                 (ws / "results").mkdir(parents=True)
                 pane = FlakyPane(after, how)
-                drive = lambda s, sess, a, p=pane: sag.answer(p.read, p.send, a, sleep=lambda x: None)
+                drive = lambda s, sess, a, p=pane, lone_second=False, **kw: sag.answer(
+                    p.read, p.send, a, sleep=lambda x: None, lone_second=lone_second)
                 step = lambda memo, prompt, readable=True, w=ws, d=drive: M.account_dialog_step(
                     memo, w, "x", "/tmp/none.sock", "sutando-core", "", "claude", "blocked-human",
                     sag.KIND if prompt else None, prompt, True, lookup=self.lookup, answer=d, readable=readable)
@@ -1204,11 +1205,10 @@ class MonitorHook(unittest.TestCase):
                 self.assertEqual(list((ws / "results").glob("proactive-*")), [], "not told before success")
                 acted, memo, _ = step(memo, None, readable=False)  # an unreadable tick changes nothing
                 self.assertFalse(acted)
-                if after == 1:  # the second screen is up on its own: the owner's, no key
+                if after == 1:  # the second screen is up on its own: its flow is open, so it is answered
                     acted, memo, card = step(memo, pane.text())
-                    self.assertEqual((acted, card["why"]), (False, M.LONE_SECOND), how)
-                    self.assertEqual(pane.keys, sent)
-                    self.assertEqual(list((ws / "results").glob("proactive-*")), [])
+                    self.assertEqual((acted, card["why"]), (True, sag.ANSWERED), how)
+                    self.assertEqual(pane.keys[:len(sent)], sent)
                 else:  # past both screens: a readable tick sees neither, and nothing more is sent
                     self.assertEqual(step(memo, None)[0], False)
                     self.assertEqual(pane.keys, sent)
@@ -1231,7 +1231,7 @@ class MonitorHook(unittest.TestCase):
         title, body = M.account_card_copy(card)
         self.assertIn("this copies the session's history and the files it read to user@example.com (Acme Corp); "
                       "that organisation's admins may be able to read it", body)
-        self.assertIn(f"you have not said a session may be copied from {STARTED} to user@example.com (Acme Corp)", body)
+        self.assertIn(f"does not cover a session started on {STARTED} continuing on user@example.com (Acme Corp)", body)
         self.info = {**self.info, "approved": True}
         _, _, card = self.step(prompt=account_screen(started=STARTED, four=True), enabled=False)
         self.assertNotIn("admins", M.account_card_copy(card)[1], "no organisation, no organisation sentence")
@@ -1240,8 +1240,8 @@ class MonitorHook(unittest.TestCase):
 
     def drive(self, pane, memo=None, seat="", dont_ask=None):
         """One monitor step whose keys go to `pane`."""
-        answer = lambda socket, session, account: sag.answer(pane.read, pane.send, account, dont_ask=dont_ask,
-                                                             sleep=lambda s: None)
+        answer = lambda socket, session, account, lone_second=False, **kw: sag.answer(
+            pane.read, pane.send, account, dont_ask=dont_ask, lone_second=lone_second, sleep=lambda s: None)
         return M.account_dialog_step(memo or {}, self.ws, "x", "/tmp/none.sock",
                                      "sutando-worker-a" if seat else "sutando-core", seat, "claude", "blocked-human",
                                      sag.KIND, pane.text(), True, lookup=self.lookup, answer=answer)
@@ -1255,12 +1255,13 @@ class MonitorHook(unittest.TestCase):
                 self.assertEqual((acted, card["why"], pane.keys), (True, sag.ANSWERED, keys), (seat, org))
             self.assertEqual(self.lookups[-1], "sutando-worker-a" if seat else "", "the seat's own sign-in is looked up")
 
-    def test_a_second_screen_naming_no_organisation_goes_back_to_the_owner_as_a_card(self):
+    def test_a_second_screen_naming_no_organisation_stops_that_answer_and_is_answered_on_the_next_look(self):
         pane = FakePane(org="Acme Corp", four=True, copy_org=None)
         acted, memo, card = self.drive(pane, seat="worker w (1)")
         self.assertEqual((acted, card["why"], pane.keys), (False, sag.MISMATCH, ["Down", "Down", "Enter"]))
+        # the second screen draws no organisation, which the switch's consent allows: the next look answers it
         acted, _, card = self.drive(pane, memo, seat="worker w (1)")
-        self.assertEqual((acted, card["why"], len(pane.keys)), (False, M.LONE_SECOND, 3), "a card, and no further key")
+        self.assertEqual((acted, card["why"], pane.keys[3:]), (True, sag.ANSWERED, ["Up", "Enter"]))
 
     def test_the_card_text_says_what_its_button_does_where_the_row_is_not_drawn(self):
         self.info = {**self.info, "approved": False}
@@ -1271,16 +1272,28 @@ class MonitorHook(unittest.TestCase):
                       "answer it for you. This covers every session on this computer, the core and its workers", body)
         self.assertNotIn("Always for these two accounts", body)
 
-    def test_a_lone_second_screen_always_goes_to_the_owner_with_no_key(self):
+    def test_a_lone_second_screen_is_answered_only_inside_a_flow_this_seat_opened_under_the_switch(self):
         _, memo, _ = self.step(prompt=account_screen(org="Acme Corp", four=True, started=STARTED))
-        self.assertEqual(len(self.answers), 1, "the first screen of an approved pair is answered")
+        self.assertEqual(len(self.answers), 1, "the first screen of a covered switch is answered")
+        self.assertTrue(sag.flow_open(self.ws, "f:k:1", sag.CORE), "and its flow is on disk, for a restarted monitor too")
         for name, held in (("a fresh monitor", {}), ("right after this monitor answered the first", memo)):
             for second in (copy_screen(org="Acme Corp"), continue_screen(org="Acme Corp")):
+                before = len(self.answers)
                 acted, _, card = self.step(held, prompt=second)
-                self.assertEqual((acted, card["why"], card["account"]), (False, M.LONE_SECOND, None), name)
-        self.assertEqual(len(self.answers), 1, "no key for a lone second screen")
+                self.assertEqual((acted, card["why"], len(self.answers)), (True, sag.ANSWERED, before + 1), name)
+        # another switch, no flow of this seat's under it: the owner's, no key
+        self.info = {**self.info, "ref": "f:k:2"}
+        before = len(self.answers)
+        for second in (copy_screen(org="Acme Corp"), continue_screen(org="Acme Corp")):
+            acted, _, card = self.step({}, prompt=second)
+            self.assertEqual((acted, card["why"]), (False, M.LONE_SECOND))
+        self.assertEqual(len(self.answers), before, "no key without an open flow")
         title, body = M.account_card_copy(card)
         self.assertIn("Answer it in its terminal.", body)
+        # and one that the switch's consent does not cover is the owner's too, flow or not
+        self.info = {**self.info, "ref": "f:k:1", "approved": False}
+        acted, _, card = self.step({}, prompt=copy_screen(org="Acme Corp"))
+        self.assertEqual((acted, card["why"], len(self.answers)), (False, M.LONE_SECOND, before))
 
     def test_other_screens_and_codex_are_left_alone(self):
         self.assertEqual(self.step(kind="unknown"), (False, {"tried": []}, None))

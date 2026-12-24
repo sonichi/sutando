@@ -507,7 +507,9 @@ def _switch(ws: Path, cdir: Path, key: str, by: str = signin_moves.TAP, approve=
     except (OSError, ValueError) as e:
         return _reconcile(cdir, service, account, before, want, entry["account"], was_acct, label, left,
                           f"Couldn't switch to {label}: the folder's settings could not be updated ({type(e).__name__}).")
-    if signin_moves.record(ws, cdir, key, by) and approve:
+    left_key = account_digest(was_acct) or ""
+    if signin_moves.record(ws, cdir, key, by, left={"key": left_key} if left_key else None,
+                            confirmed=bool(approve) and by == signin_moves.TAP) and approve:
         signin_moves.approve_move(ws, approve, was_acct, entry["account"])
     try:
         accounts = _index(ws)

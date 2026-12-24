@@ -379,44 +379,68 @@ def approve_account_pair(script, workspace, account, runner=subprocess.run):
     return r.returncode == 0
 
 
-def answer_account(socket, session, account, dont_ask=None):
+def answer_account(socket, session, account, dont_ask=None, lone_second=False, trace=None):
     """The verified answer (session_account_gate.answer) on this pane, for `account`; `dont_ask` False
-    copies the session this once where the screen also draws "don't ask again"."""
-    return sag.answer(lambda: read_identified(socket, session),
-                      lambda pane, pred, key, ans: send_fenced(socket, pane, pred, key, ans), account,
-                      dont_ask=dont_ask)
+    copies the session this once where the screen also draws "don't ask again". `lone_second`: a second
+    screen of a flow this seat has open may be answered on its own. `trace` collects why it stopped short."""
+    trace = [] if trace is None else trace
+    got = sag.answer(lambda: read_identified(socket, session),
+                     lambda pane, pred, key, ans: send_fenced(socket, pane, pred, key, ans), account,
+                     dont_ask=dont_ask, lone_second=lone_second, trace=trace)
+    LAST_TRACE[:] = trace
+    return got
+
+
+#: Why the last answer stopped short, for the log (set by `answer_account`).
+LAST_TRACE: list = []
+
+
+#: A try that stopped short (the selection or the screen could not be confirmed) is looked at again this often,
+#: this many times, and its one card follows when the minute is up.
+RETRY_S, MAX_TRIES, CARD_AFTER_S = 8.0, 6, 60.0
+_RETRYABLE = (sag.UNVERIFIED, sag.UNCONFIRMED)
 
 
 def account_dialog_step(memo, workspace, script, socket, session, seat, runtime, state, kind, prompt,
                         enabled=True, lookup=None, answer=None, now=None, readable=True):
     """(answered this tick, memo, what a card for it needs or None). On a settled session-account
-    screen: answer it when the skill expects the account it names and the owner approved its pair; one try
-    per screen and switch. A second screen met on its own is never answered: only the uninterrupted flow
-    session_account_gate.answer runs from the first screen is. The tries are kept across ticks; an
-    unreadable capture changes nothing."""
+    screen: answer it when the skill expects the account it names and either the owner's confirmed switch
+    covers it (the screen's addresses, never its wording of the organisation) or the owner approved its
+    pair. A second screen is answered too when this seat has a flow open under the switch
+    (session_account_gate.open_flow), also after a restart, since the record is on disk. A try that stopped
+    short (unverified, unconfirmed) is looked at again every RETRY_S, MAX_TRIES times; its card is held
+    back until CARD_AFTER_S after the screen was first seen. An unreadable capture changes nothing."""
     now = time.time() if now is None else now
     if kind != sag.KIND or state != "blocked-human" or runtime == "codex":
         return False, (memo if not readable else {"tried": list(memo.get("tried", ()))}), None
-    if memo.get("prompt") == prompt and memo.get("card"):
-        return False, memo, memo["card"]  # this screen was handled: no lookup or key until it changes
+    retry = memo.get("retry") or {}
+    due = bool(retry) and retry.get("n", 0) < MAX_TRIES and now - retry.get("at", 0) >= RETRY_S
+    waiting = bool(retry) and retry.get("n", 0) < MAX_TRIES and now - retry.get("since", now) < CARD_AFTER_S
+    if memo.get("prompt") == prompt and memo.get("card") and not due:
+        card = {**memo["card"], "retrying": waiting} if retry else memo["card"]
+        return False, memo, card  # this screen was handled: no lookup or key until it changes (or a retry is due)
     d = sag.parse(prompt)
-    account = sag.account_of(d) if d else None
+    second = d is not None and d.stage in sag.SECOND
+    org = sag.org_of(d) if d else None
+    account = sag.Account("", d.email, org) if second and org is not None else sag.account_of(d) if d else None
     info = (lookup or expected_account)(script, workspace, session if seat else "", account)
     ref = str(info.get("ref") or "") if info.get("status") == "expected" else ""
     if not ref:
         # No move on record: the folder's own last sign-in change keys this seat's one card.
         switch = core_limit_hold.observe_session_switch(workspace, session if seat else None, now)
         ref = f"folder:{switch['key']}" if switch else ""
+    seat_name = seat or sag.CORE
     key = f"{ref}|{d.stage if d else ''}"
     card = {"info": info, "ref": ref, "email": d.email if d else "", "why": memo.get("why", ""),
             "account": account.__dict__ if account else None, "shown": d.shown if d else "",
             "dont_ask": bool(d and sag.picks_dont_ask(d))}
-    if key in memo.get("tried", ()):
+    if key in memo.get("tried", ()) and not due:
+        card["retrying"] = waiting
         return False, {**memo, "prompt": prompt, "card": card}, card
+    trace: list = []
+    via = info.get("via")
     if not enabled:
         why = "off"
-    elif d is not None and d.stage in sag.SECOND:
-        why = LONE_SECOND
     elif d is None or account is None:
         why = "unreadable"
     elif info.get("status") != "expected":
@@ -424,14 +448,27 @@ def account_dialog_step(memo, workspace, script, socket, session, seat, runtime,
     elif not sag.same_email(d.email, info.get("email")):
         why = sag.MISMATCH
     elif info.get("approved") is not True:
-        why = NEW_PAIR
+        why = LONE_SECOND if second else NEW_PAIR
+    elif second and not sag.flow_open(workspace, ref, seat_name):
+        why = LONE_SECOND
     else:
-        why = (answer or answer_account)(socket, session, account)
+        if not second:
+            sag.open_flow(workspace, ref, seat_name, now=now)
+        extra = {k: v for k, v in (("dont_ask", False if via == "switch" else None), ("lone_second", second or None)) if v is not None}
+        LAST_TRACE.clear()
+        why = (answer or answer_account)(socket, session, account, **extra)
+        trace = list(LAST_TRACE)
     label = str(info.get("label") or "")
-    seat_name = seat or sag.CORE
-    sag.note(workspace, ref, seat_name, why, label, now=now)
+    sag.note(workspace, ref, seat_name, why, label, now=now, detail=",".join(trace))
     card["why"] = why
-    memo = {"tried": [*memo.get("tried", ()), key][-4:], "why": why, "prompt": prompt, "card": card}
+    if why in _RETRYABLE and enabled:
+        since = retry.get("since", now) if memo.get("prompt") == prompt or retry else now
+        tries = retry.get("n", 0) + 1
+        card["retrying"] = tries < MAX_TRIES and now - since < CARD_AFTER_S
+        memo = {"tried": [*memo.get("tried", ()), key][-4:], "why": why, "prompt": prompt, "card": card,
+                "retry": {"at": now, "n": tries, "since": since}}
+    else:
+        memo = {"tried": [*memo.get("tried", ()), key][-4:], "why": why, "prompt": prompt, "card": card}
     return why == sag.ANSWERED, memo, card
 
 
@@ -442,10 +479,10 @@ LONE_SECOND = "second-screen-alone"
 ACCOUNT_WHY = {
     "off": "Automatic answers are off for this session.",
     "unreadable": "I could not read the screen's options exactly, so I did not answer it.",
-    NEW_PAIR: "I did not answer it because you have not said a session may be copied from {start} to {dest}.",
-    LONE_SECOND: ("I did not answer it because I only answer this second question straight after answering "
-                  "the first one myself, and it does not say which account the session started on. Answer it "
-                  "in its terminal."),
+    NEW_PAIR: ("I did not answer it because the switch you confirmed does not cover a session started on {start} "
+               "continuing on {dest}, and you have not said it may be copied."),
+    LONE_SECOND: ("I did not answer it because I have no confirmed switch of this sign-in that covers it, or I "
+                  "did not see the first question of this session. Answer it in its terminal."),
     sag.MISMATCH: "I did not answer it because the account I last switched to is {label}, not {email}.",
     sag.UNVERIFIED: "I tried to answer it but could not confirm the selection on screen, so I stopped.",
     sag.UNCONFIRMED: "I answered it but the screen did not move on as expected, so I stopped.",
@@ -2035,6 +2072,8 @@ def main():
                     or (is_signed_out(state, kind) and quota is not None
                         and quota.carded(core_quota_notice.SIGNED_OUT))):
                 pass  # the account card is this limit's (or sign-out's) one message
+            elif verdict == "escalate" and account_card and account_card.get("retrying"):
+                pass  # still being answered: its one card follows if it is not answered within the minute
             elif verdict == "escalate" and (account_acted or (account_card and sag.carded(
                     workspace, account_card["ref"], a.seat or sag.CORE) and not _card_open(hitl, a.session))):
                 pass  # answered, or this seat's one card for this switch has been and gone

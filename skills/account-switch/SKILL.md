@@ -42,7 +42,19 @@ is still on that account) switches and approves; "Keep the account in use" does 
 built from; when they are no longer what the switch would draw (an account's organisation name was learned since),
 nothing is switched or approved and the question is asked again with the new words. When the question can't
 be shown, or a switch is made without it (Settings, `claude_signins.py switch`), the switch approves nothing and
-each session's screen asks. An automatic switch approves nothing and uses a pair already approved. Otherwise the owner gets one card:
+each session's screen asks. An automatic switch approves nothing and uses a pair already approved. Pressing "Switch" on that question is itself the consent for the sessions that were on the account the switch
+left: the switch's record keeps the account left (its address and organisation) and that the owner confirmed it,
+and a session's screen is covered when its "Started as" is that account (its address, and an organisation drawn
+there must be its own: one address can sit in several organisations, another one is a third account) and its
+login is the account switched to (an organisation drawn after it must be that account's own; none drawn is fine).
+Both screens are one flow: once a seat's first screen is covered (or the owner answered its card), its second
+screen is answered by whoever finds it, also after a monitor restart, while the switch's record stands. A try
+that could not confirm its selection is read again every 8 seconds, up to six times; its one card follows a
+minute after the screen was first seen. Each answer's line in `logs/account-move.log` carries the seat, the
+switch, the outcome and, when it stopped short, `detail`: why (no row to select, the selection not drawn, a move
+not sent, the screen differing after the moves, the screen not moving on, ...). A switch made by a plain "Use"
+pick, in Settings, by `claude_signins.py switch` or automatically is not covered: each session's screen asks.
+Otherwise the owner gets one card:
 "Continue, and don't ask again" (keeps the pair, `--approve`, and copies the session; the screen's own row of that
 name is chosen only when the account has no organisation, because the screen after it may not name one),
 "Continue this once" or "Leave it".
