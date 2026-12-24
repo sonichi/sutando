@@ -211,9 +211,10 @@ _SUTANDO_QUOTA_STATE_READER = _sutando_quota_state_reader()
 
 
 def _SUTANDO_QUOTA_READING_CHECK(basis):
-    """Whether the folder's account and switch generation are still those a reading was taken for."""
+    """The account reading rebuilt now for the folder's account and switch generation a reading was taken
+    for, or None: what is sent is this, never the captured reading."""
     import quota_status
-    return quota_status.reading_basis_current(WS, basis)
+    return quota_status.reading_for_basis(WS, basis)
 
 
 def _sutando_runtime_profile():

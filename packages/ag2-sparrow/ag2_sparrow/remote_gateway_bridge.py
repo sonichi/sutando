@@ -5473,20 +5473,22 @@ def _quota_account_reading(got) -> "dict | None":
 
 
 def _without_stale_reading(payload: dict) -> dict:
-    """`payload` without the account reading unless, now, the last answer still lists it and the
-    adapter says the folder's account and switch generation are still those it was taken for."""
+    """`payload` carrying, at the moment of sending, the account reading the adapter rebuilds now for
+    the basis the captured one was taken for (its own date and windows checked now, never the captured
+    ones): the payload's reading is replaced by it, or dropped when the last answer no longer lists the
+    field, the basis changed, or the adapter has no current reading in the contract's shape."""
     state = (payload.get("health") or {}).get("quota_state")
     if not isinstance(state, dict) or QUOTA_ACCOUNT_READING_KEY not in state:
         return payload
+    fresh = None
     try:
-        current = QUOTA_ACCOUNT_READING_ACCEPT in _broker_accepts and callable(_QUOTA_READING_CHECK) \
-            and bool(_QUOTA_READING_CHECK(_quota_reading_basis))
+        if QUOTA_ACCOUNT_READING_ACCEPT in _broker_accepts and callable(_QUOTA_READING_CHECK):
+            fresh = _quota_account_reading(_QUOTA_READING_CHECK(_quota_reading_basis))
     except Exception:  # noqa: BLE001 -- unsure is not current
-        current = False
-    if current:
-        return payload
-    return {**payload, "health": {**payload["health"], "quota_state": {
-        k: v for k, v in state.items() if k != QUOTA_ACCOUNT_READING_KEY}}}
+        fresh = None
+    kept = {k: v for k, v in state.items() if k != QUOTA_ACCOUNT_READING_KEY}
+    return {**payload, "health": {**payload["health"], "quota_state": (
+        kept if fresh is None else {**kept, QUOTA_ACCOUNT_READING_KEY: fresh})}}
 
 
 def _quota_state() -> "dict | None":

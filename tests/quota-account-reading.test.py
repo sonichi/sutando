@@ -240,6 +240,96 @@ class Reading(base.Served):
                 got = qs.account_reading(self.ws, now=self.clock + 1)
                 self.assertEqual(None if got is None else got["seven_day"]["used_pct"], want)
 
+    def captured(self):
+        """A heartbeat payload captured now: the state with its reading and the basis the reading was taken for."""
+        got = qs.unknown(self.ws, now=self.clock + 1, with_basis=True)
+        basis = got.pop("_basis")
+        return {"capabilities": [], "health": {"quota_state": got}}, basis
+
+    def sent(self, payload, basis, now):
+        """What the bridge would send at `now`: the adapter rebuilds the reading from the verified basis."""
+        with mock.patch.object(rgb, "_broker_accepts", frozenset([rgb.QUOTA_ACCOUNT_READING_ACCEPT])), \
+                mock.patch.object(rgb, "_quota_reading_basis", basis), \
+                mock.patch.object(rgb, "_QUOTA_READING_CHECK", lambda b: qs.reading_for_basis(self.ws, b, now)):
+            return rgb._without_stale_reading(payload)["health"]["quota_state"]
+
+    def stamp(self, at):
+        return time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(at))
+
+    def test_a_captured_reading_past_its_max_age_is_replaced_by_the_newer_record_not_sent(self):
+        self.between()
+        payload, basis = self.captured()
+        captured_at = payload["health"]["quota_state"]["account_reading"]["checked_at"]
+        later = self.clock + qs.ACCOUNT_READING_MAX_AGE_S + 300
+        self.edit_second(last_checked=self.stamp(later - 5), utilization_7d=0.5)
+        got = self.sent(payload, basis, later)["account_reading"]
+        self.assertGreater(got["checked_at"], captured_at)
+        self.assertEqual(got["checked_at"], later - 5)
+        self.assertEqual(got["seven_day"]["used_pct"], 50.0, "the new record's number, not the captured 43")
+        self.assertLessEqual(later - got["checked_at"], qs.ACCOUNT_READING_MAX_AGE_S)
+
+    def test_the_gateway_adapters_hook_returns_the_rebuilt_reading_and_none_for_a_bad_basis(self):
+        spec = importlib.util.spec_from_file_location("gw_adapter_for_reading", HERE.parent / "src" / "remote-gateway-bridge.py")
+        adapter = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(adapter)
+        self.between()
+        payload, basis = self.captured()
+        with mock.patch.object(adapter, "WS", self.ws), mock.patch.object(qs.time, "time", lambda: self.clock + 1):
+            got = adapter._SUTANDO_QUOTA_READING_CHECK(basis)
+            self.assertEqual(got["seven_day"]["used_pct"], 43.0)
+            self.assertIsNone(adapter._SUTANDO_QUOTA_READING_CHECK(("other",) + tuple(basis[1:])))
+            self.assertIsNone(adapter._SUTANDO_QUOTA_READING_CHECK(None))
+
+    def test_a_basis_that_is_not_a_basis_gives_no_reading(self):
+        self.between()
+        for bad in (None, 5, "x", (), object()):
+            self.assertIsNone(qs.reading_for_basis(self.ws, bad, self.clock + 1))
+
+    def test_a_captured_reading_past_its_max_age_with_no_newer_record_is_dropped(self):
+        self.between()
+        payload, basis = self.captured()
+        state = self.sent(payload, basis, self.clock + qs.ACCOUNT_READING_MAX_AGE_S + 300)
+        self.assertEqual(state, base.STATE)
+
+    def test_a_window_that_reset_since_the_capture_is_not_sent(self):
+        self.between()
+        payload, basis = self.captured()
+        self.assertIn("five_hour", payload["health"]["quota_state"]["account_reading"])
+        after_reset = base.RESETS["second"][0] + 10
+        self.edit_second(last_checked=self.stamp(after_reset - 5))
+        got = self.sent(payload, basis, after_reset)["account_reading"]
+        self.assertNotIn("five_hour", got)
+        self.assertEqual(got["seven_day"]["resets_at"], base.RESETS["second"][1])
+
+    def test_when_every_captured_window_has_reset_the_field_is_left_out(self):
+        self.between()
+        payload, basis = self.captured()
+        after_all = base.RESETS["second"][1] + 10
+        self.edit_second(last_checked=self.stamp(after_all - 5))
+        self.assertEqual(self.sent(payload, basis, after_all), base.STATE)
+
+    def test_a_basis_that_changed_since_the_capture_leaves_the_field_out_even_with_a_fresh_record(self):
+        self.between()
+        payload, basis = self.captured()
+        self.clock += 60
+        self.sign_in(self.folder, base.FIRST)
+        self.line("first")
+        self.clock += 60
+        self.sign_in(self.folder, base.SECOND)
+        self.line("first")
+        self.edit_second(last_checked=self.stamp(self.clock))
+        self.assertEqual(self.sent(payload, basis, self.clock + 1), base.STATE)
+
+    def test_the_sent_reading_is_the_rebuilt_one_whatever_the_captured_one_said(self):
+        self.between()
+        payload, basis = self.captured()
+        payload["health"]["quota_state"]["account_reading"] = {**self.__class__.BRIDGE_CAPTURED}
+        got = self.sent(payload, basis, self.clock + 1)["account_reading"]
+        self.assertEqual(got["seven_day"]["used_pct"], 43.0)
+        self.assertNotEqual(got["checked_at"], self.__class__.BRIDGE_CAPTURED["checked_at"])
+
+    BRIDGE_CAPTURED = {"scope": "account", "checked_at": 1, "seven_day": {"used_pct": 99.0, "resets_at": 2}}
+
     def test_a_worker_on_the_cores_folder_gets_the_cores_reading_and_a_codex_one_none(self):
         self.between()
         self.worker(self.folder)
@@ -328,7 +418,7 @@ class Bridge(unittest.TestCase):
     def test_at_the_moment_of_sending_a_missing_listing_or_a_changed_account_leaves_the_field_out(self):
         payload = {"capabilities": [], "health": {"quota_state": {**base.STATE, "account_reading": self.READING}}}
         accepts = frozenset([rgb.QUOTA_ACCOUNT_READING_ACCEPT])
-        cases = ((accepts, lambda b: True, True), (frozenset(), lambda b: True, False), (accepts, lambda b: False, False),
+        cases = ((accepts, lambda b: self.READING, True), (frozenset(), lambda b: self.READING, False), (accepts, lambda b: None, False),
                  (accepts, None, False), (accepts, mock.Mock(side_effect=RuntimeError), False))
         for listed, check, kept in cases:
             with self.subTest(listed=bool(listed), check=check), mock.patch.object(rgb, "_broker_accepts", listed), \
@@ -347,7 +437,7 @@ class Bridge(unittest.TestCase):
             sent = rgb._quota_state()
             self.assertNotIn("_basis", json.dumps(sent))
             asked = []
-            with mock.patch.object(rgb, "_QUOTA_READING_CHECK", lambda b: asked.append(b) or True):
+            with mock.patch.object(rgb, "_QUOTA_READING_CHECK", lambda b: asked.append(b) or self.READING):
                 rgb._without_stale_reading({"health": {"quota_state": sent}})
             self.assertEqual(asked, [("d", 3, 1.0)])
 
@@ -402,7 +492,7 @@ class Bridge(unittest.TestCase):
         with mock.patch.object(rgb, "_req", fake_req), mock.patch.object(rgb, "_quota_reading_refused_until", 0.0), \
                 mock.patch.object(rgb, "_quota_state_refused_until", 0.0), \
                 mock.patch.object(rgb, "_broker_accepts", frozenset(["quota_state.account_reading"])), \
-                mock.patch.object(rgb, "_QUOTA_READING_CHECK", lambda basis: True):
+                mock.patch.object(rgb, "_QUOTA_READING_CHECK", lambda basis: self.READING):
             reply, final = rgb._send_heartbeat(payload, None)
             self.assertEqual(final["health"]["quota_state"], base.STATE)
             self.assertEqual(len(sent), 2)
