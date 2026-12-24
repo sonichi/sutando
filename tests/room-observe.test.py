@@ -30,6 +30,8 @@ REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "src"))
 
 import agent_triggers as at  # noqa: E402
+import local_task_protocol as ltp  # noqa: E402
+
 import outbox  # noqa: E402
 
 from proactive_routing import PROACTIVE_OUTBOX_DIRNAME  # noqa: E402
@@ -50,6 +52,8 @@ AGENT = "@helper:hs.example"
 DM = "!ownerdm:hs.example"
 OWNER = "@robin:hs.example"
 PEER = "@pat:hs.example"
+REPLY = ("[AG2 Space reply context; quoted data]\n" + json.dumps({"sender": OWNER, "body": "Robin here, Friday? @robin"})
+         + "\n[End AG2 Space reply context]\n")
 OTHER_AGENT = "@helper2.agent:hs.example"
 ROOM = "!room:hs.example"
 
@@ -75,7 +79,7 @@ class Routing(unittest.TestCase):
     def test_a_marked_message_runs_room_observe(self):
         for mod in (at, VENDORED):
             for h in ({}, {"mentions_you": "true"}, {"owner_mentioned": "true"}, {"access_tier": "owner"},
-                      {"event_type": "room.mention"}, {"watch_mode": "loud"}):
+                      {"event_type": "room.mention"}, {"watch_mode": "loud"}, {"watch_mode": ""}):
                 got = self.resolve(mod, task_text(**{"watch_mode": "observe", **h}))
                 self.assertEqual(got, str(SKILLS / "room-observe" / "SKILL.md"), f"{mod.__name__}: {h}")
             asked = {"room_watch": "observe", "mentions_you": "true"}
@@ -88,7 +92,7 @@ class Routing(unittest.TestCase):
             self.assertEqual(self.resolve(mod, task_text(watch_mode="observe", channel_kind="dm")), "none")
 
     def test_without_the_mark_nothing_is_different(self):
-        for mode in (None, "", "answer"):
+        for mode in (None, "answer"):
             for h, playbook in (({}, "room-watch"), ({"access_tier": "owner"}, "room-watch"),
                                 ({"mentions_you": "true"}, None), ({"owner_mentioned": "true"}, None),
                                 ({"reply_to_me": "true"}, None), ({"channel_kind": "dm"}, None)):
@@ -507,6 +511,54 @@ class OwnerWatch(unittest.TestCase):
             copies = [p for p in state.parent.iterdir() if p.name.startswith("room-observe.json.corrupt-")]
             self.assertIn(bad, [p.read_bytes() for p in copies], "a copy is kept")
 
+
+
+class WhoIsMeant(unittest.TestCase):
+    """owner_watch_reason on the sender's own words."""
+
+    def why(self, body, *names, **headers):
+        return ws.owner_watch_reason({"user_id": PEER, **headers}, body, OWNER, names)
+
+    def test_words_they_quote_are_not_theirs(self):
+        for own, want in (("thanks!", None), ("ask Robin about it", "ask_owner"), ("is it?", "unanswered_reply_to_owner")):
+            with self.subTest(own):
+                self.assertEqual(ltp.reply_action_text(REPLY + own), own, "the broker's own form")
+                self.assertEqual(self.why(REPLY + own, "Robin", replied_to=OWNER), want)
+                self.assertEqual(self.why(f"> <{OWNER}> Robin here, Friday?\n\n{own}", "Robin", replied_to=OWNER), want)
+
+    def test_a_name_in_a_script_without_spaces(self):
+        for body, name in (("张伟在吗", "张伟"), ("请张伟看一下", "张伟"), ("你好@张伟 看一下", "张伟"), ("田中さんはいますか", "田中"),
+                           ("민수는 어디 있어요", "민수"), ("ขอถามสมชายหน่อย", "สมชาย"), ("请Robin看一下", "Robin"), ("𠮷野さん", "𠮷野")):
+            with self.subTest(body):
+                self.assertIn(self.why(body, name), ("owner_named", "owner_mentioned"))
+        for body, name in (("今天开会吗", "张伟"), ("the robinfoo build", "Robin"), ("mail x@robin.example", "Robin"),
+                           ("pre_Robin", "Robin"), ("Robin2", "Robin")):
+            with self.subTest(body):
+                self.assertIsNone(self.why(body, name))
+
+    def test_a_question_in_a_full_width_or_arabic_mark(self):
+        for body in ("可以吗？", "周五行不行？", "هل هذا مناسب؟"):
+            with self.subTest(body):
+                self.assertEqual(self.why(body, replied_to=OWNER), "unanswered_reply_to_owner")
+        self.assertIsNone(self.why("好的。", replied_to=OWNER))
+
+    def test_a_name_that_is_also_a_word(self):
+        for body, name in (("I will send it later", "Will"), ("Will send it later", "Will"), ("Will you come?", "Will"),
+                           ("Will do, thanks", "Will"), ("please mark it done", "Mark"), ("Mark it as done", "Mark"),
+                           ("launch in May?", "May"), ("so will, I think, the build", "Will"), ("ask will you", "Will"),
+                           ("I will", "will"), ("Willow, come", "Will")):
+            with self.subTest(body):
+                self.assertIsNone(self.why(body, name))
+        for body, name, want in (("Will, can you look?", "Will", "owner_named"), ("ask Will", "Will", "ask_owner"),
+                                 ("Hey Will, can you look?", "Will", "owner_named"), ("Done. Mark, your turn", "Mark", "owner_named"),
+                                 ("can you look, Will?", "Will", "owner_named"), ("thanks, Mark", "Mark", "owner_named"),
+                                 ("Mark can you look?", "Mark", "owner_named"), ("where is Mark", "Mark", "owner_named"),
+                                 ("@Will see this", "Will", "owner_mentioned"), ("Ask Mark about it", "Mark", "ask_owner"),
+                                 ("Will, can you look?", "will", "owner_named"), ("Mark，看一下", "Mark", "owner_named"),
+                                 ("Will Vale should see it", "Will Vale", "owner_named"),
+                                 ("is Jack joining?", "Jack", "owner_named"), ("waiting for bob", "Bob", "owner_named")):
+            with self.subTest(body):
+                self.assertEqual(self.why(body, name), want)
 
 
 if __name__ == "__main__":

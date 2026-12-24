@@ -37,7 +37,8 @@ if str(REPO / "src") not in sys.path:
 import owner_notice  # noqa: E402,F401
 
 from room_observe import (  # noqa: E402,F401
-    DM_WINDOW, LEASE, REASONS, StateCorrupt, _ask_after, _close, deliver, flush, reason_to_report, report, settle)
+    DM_WINDOW, LEASE, REASONS, StateCorrupt, _ask_after, _close, deliver, flush, owner_watch_reason,
+    reason_to_report, report, settle)
 
 HOLD = 3
 
