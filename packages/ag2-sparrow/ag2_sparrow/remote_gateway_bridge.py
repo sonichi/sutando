@@ -838,26 +838,34 @@ _HITL_OWNER_UNKNOWN = "hitl: card click ignored, owner unknown"
 _ROSTER_PARTIAL_KEYS = ("next", "next_batch", "next_token", "has_more", "truncated", "partial")
 
 
-def _room_seen(room: str, timeout: float) -> "tuple[frozenset, str]":
-    """(every member id one read of `room` shows, "") when the read is complete and well formed: not partial,
-    each row exactly one distinct user id. Else (the ids it shows all the same, why it is not a roster)."""
+def _members_shown(answer) -> "tuple[frozenset, str, bool]":
+    """(the member ids a members answer shows, why that is not the whole roster or "", whether it says anything
+    at all). A list that arrived speaks for the room, unclear or not; only an answer with no list says nothing."""
+    answer = answer if isinstance(answer, dict) else {}
+    listed, total = isinstance(answer.get("members"), list), answer.get("total")
+    rows = answer["members"] if listed else []
+    ids = [r["user_id"] for r in rows if isinstance(r, dict) and isinstance(r.get("user_id"), str) and r["user_id"]]
+    if any(answer.get(k) for k in _ROSTER_PARTIAL_KEYS) or isinstance(total, (int, float)) and total > len(rows):
+        return frozenset(ids), "it says there are more members than it lists", True
+    why = ("no member list" if not listed else "an error beside the list" if answer.get("error")
+           else "a row without a user id" if len(ids) != len(rows) else "a member listed twice" if len(set(ids)) != len(ids)
+           else "a total that is not its rows" if "total" in answer and total != len(rows) else "")
+    return frozenset(ids), why, listed
+
+
+def _room_seen(room: str, timeout: float) -> "tuple[frozenset, str, bool]":
+    """_members_shown for one read of `room`; a read that failed says nothing."""
     try:
         answer = _req("POST", "/v1/room", {"op": "members", "room_id": room}, timeout=timeout)
     except Exception as e:  # noqa: BLE001 - unreadable is undecided, never a roster
-        return frozenset(), diagnostics.describe(e)
-    rows = answer.get("members") if isinstance(answer, dict) else None
-    rows, listed = (rows, True) if isinstance(rows, list) else ([], False)
-    found = [r.get("user_id") if isinstance(r, dict) else None for r in rows]
-    ids = [u for u in found if isinstance(u, str) and u]
-    whole = (listed and not answer.get("error") and not any(answer.get(k) for k in _ROSTER_PARTIAL_KEYS)
-             and answer.get("total", len(rows)) == len(rows) and len(set(ids)) == len(rows))
-    return frozenset(ids), "" if whole else "not a complete list"
+        return frozenset(), diagnostics.describe(e), False
+    return _members_shown(answer)
 
 
 def _room_roster(room: str, timeout: float = 10) -> "frozenset | None":
     """Every member of `room`, from one complete and well-formed read; None for a failed read, an
     answer that says it is partial, or any row that is not exactly one distinct user id."""
-    ids, why = _room_seen(room, timeout)
+    ids, why, _says = _room_seen(room, timeout)
     return None if why else ids
 
 
@@ -9968,7 +9976,8 @@ _OWNER_PRIVATE_KEY = "owner_private"
 # What one relay read says of an owner DM. Only NOT_READ leaves a question open; the others are answers.
 NOT_READ = "not read"
 OWNER_SAME, OWNER_OTHER = "the same", "another"
-ROOM_EXACT, ROOM_ELSE, ROOM_MISSING = "exactly the two", "someone else", "a member missing"
+ROOM_EXACT, ROOM_ELSE, ROOM_MISSING, ROOM_UNCLEAR = (
+    "exactly the two", "someone else", "a member missing", "an unclear list")
 
 
 class OwnerDmFacts(NamedTuple):
@@ -9993,9 +10002,9 @@ def _owner_dm_facts(room: str, agent: str, owner: str = "", owner_first: bool = 
         return OwnerDmFacts(OWNER_OTHER, NOT_READ)
     if not room or not named and (owner_first or not owner):
         return OwnerDmFacts(OWNER_SAME if named else NOT_READ, NOT_READ, "; ".join(detail))
-    ids, why = _room_seen(room, OWNER_DM_SEND_CHECK_TIMEOUT_S)
+    ids, why, says = _room_seen(room, OWNER_DM_SEND_CHECK_TIMEOUT_S)
     detail += [why] if why else []
-    members = (ROOM_ELSE if ids - {agent, owner} else NOT_READ if why
+    members = (ROOM_ELSE if ids - {agent, owner} else NOT_READ if not says else ROOM_UNCLEAR if why
                else ROOM_EXACT if ids == {agent, owner} else ROOM_MISSING)
     return OwnerDmFacts(OWNER_SAME if named else NOT_READ, members, "; ".join(detail))
 

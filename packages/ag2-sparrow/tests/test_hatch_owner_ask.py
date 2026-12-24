@@ -81,6 +81,8 @@ class Space:
                 "result": {"question_id": found[1]}}}) if found and self.lookup else (
                 False, {"code": "NOT_FOUND"})
         if name == "room.action.read" and a["action"] == "room.members.list":
+            if isinstance(self.members, dict):
+                return True, {"result": self.members}
             return (False, {"code": "UPSTREAM_UNAVAILABLE"}) if self.members is None else (
                 True, {"result": {"members": [{"user_id": m, "display_name": ""} for m in self.members]}})
         if name == "room.action.read":
@@ -314,6 +316,14 @@ class Asking(Base):
     THIRD = "@third:example.org"
     ROOMS = {"the two": [AGENT, OWNER], "a third": [AGENT, OWNER, THIRD], "owner missing": [AGENT],
              "one twice": [AGENT, OWNER, OWNER], "failed": None}
+    BOTH = [{"user_id": AGENT}, {"user_id": OWNER}]
+    #: Lists of the two that are not a clear, whole list, and answers with no list.
+    UNCLEAR = {"has_more": {"members": BOTH, "has_more": True}, "a next page": {"members": BOTH, "next_batch": "t"},
+               "a larger total": {"members": BOTH, "total": 3}, "a smaller total": {"members": BOTH, "total": 1},
+               "a total that is no number": {"members": BOTH, "total": None},
+               "a row with no id": {"members": [*BOTH, {}]}, "a row that is no record": {"members": [*BOTH, "x"]},
+               "an error beside the list": {"members": BOTH, "error": "e"}, "no list but more": {"members": None, "total": 3}}
+    NO_LIST = {"an error": {"error": "e"}, "a null list": {"members": None}, "no object": []}
 
     def dm_hold(self, relay_owner, relay_room, mcp_owner, mcp_room, extra=None):
         """(whether the card may go, the relay calls, whether MCP was asked, the log) for one check."""
@@ -329,6 +339,8 @@ class Asking(Base):
             members = rooms.pop(0) if len(rooms) > 1 else rooms[0]
             if members is None:
                 raise ValueError("Unterminated string")
+            if isinstance(members, dict) or members == []:
+                return members
             return {"members": [{"user_id": m} for m in members], **(extra or {})}
         self.space.owner, self.space.members = mcp_owner, mcp_room
         self.space.calls.clear()
@@ -346,13 +358,14 @@ class Asking(Base):
         sent = set()
         for owner_is, relay_owner in (("same", OWNER), ("another", other), ("another server's", "@owner:else.org"),
                                       ("nobody", ""), ("failed", None)):
-            for room, relay_room in self.ROOMS.items():
+            for room, relay_room in {**self.ROOMS, **self.UNCLEAR, **self.NO_LIST}.items():
                 for mcp_owner in (OWNER, other):
-                    for mcp, mcp_room in self.ROOMS.items():
+                    for mcp, mcp_room in {**self.ROOMS, **self.UNCLEAR}.items():
                         cell = (owner_is, room, "same" if mcp_owner == OWNER else "another", mcp)
                         with self.subTest(cell):
                             goes, calls, asked, _log = self.dm_hold(relay_owner, relay_room, mcp_owner, mcp_room)
-                            open_ = owner_is in ("same", "nobody", "failed") and room in ("the two", "failed", "one twice")
+                            open_ = owner_is in ("same", "nobody", "failed") and (
+                                room in ("the two", "failed", *self.NO_LIST))
                             settled = owner_is == "same" and room == "the two"
                             self.assertEqual(asked, open_ and not settled, "MCP is asked only what the relay left open")
                             self.assertLessEqual(calls.count("/v1/room"), 1, "the members are read once")
@@ -361,7 +374,7 @@ class Asking(Base):
                                 sent.add(cell)
         self.assertEqual({c for c in sent if c[2:] == ("same", "the two")},
                          {(o, r, "same", "the two") for o in ("same", "nobody", "failed")
-                          for r in ("the two", "failed", "one twice")})
+                          for r in ("the two", "failed", *self.NO_LIST)})
         self.assertEqual({c[:2] for c in sent if c[2:] != ("same", "the two")}, {("same", "the two")})
 
     def test_a_former_owner_gets_no_card_when_only_mcp_still_names_them(self):
@@ -371,7 +384,14 @@ class Asking(Base):
         third = [AGENT, OWNER, self.THIRD]
         self.assertFalse(self.dm_hold(OWNER, (third, None), OWNER, [AGENT, OWNER])[0])
         self.assertFalse(self.dm_hold(OWNER, third, OWNER, [AGENT, OWNER], {"next_batch": "t"})[0], "in a partial list")
-        self.assertTrue(self.dm_hold(OWNER, [AGENT, OWNER], OWNER, [AGENT, OWNER], {"next_batch": "t"})[0])
+
+    def test_a_list_of_the_two_that_says_there_is_more_blocks_and_mcp_is_not_asked(self):
+        for name in ("a larger total", "has_more", "a row with no id"):
+            for relay_owner in (OWNER, None):
+                with self.subTest(name, owner=relay_owner):
+                    goes, _calls, asked, log = self.dm_hold(relay_owner, self.UNCLEAR[name], OWNER, [AGENT, OWNER])
+                    self.assertEqual((goes, asked), (False, False))
+                    self.assertIn("members: an unclear list", log)
 
     def test_the_log_says_what_each_read_showed_and_names_nobody(self):
         for args, words in (((None, [AGENT], OWNER, [AGENT, OWNER]),

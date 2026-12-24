@@ -110,8 +110,8 @@ class _DmHeld(agent_actions.ActionError):
 
 def _dm_hold(cfg: dict, record: dict, call: agent_actions.Client) -> "str | None":
     """Why nothing may go to the owner's DM now, or None. It may only when the record's owner is the registered
-    owner and exactly the two are in the room. The relay is asked first, once: another owner, someone else or a
-    missing member there is final. Only what it could not read is asked over `call`, which must confirm both."""
+    owner and exactly the two are in the room. The relay is asked first, once: another owner, someone else, a
+    missing member or an unclear list there is final. Only what it could not read is asked over `call`, which must confirm both."""
     os.environ["AG2_DEVICE_ENV"] = str(_cli.device_env_path())
     for key, name in (("STATE_DIR", "AGENT_CONNECT_STATE_DIR"), ("GATEWAY_INSTANCE", "GATEWAY_INSTANCE"),
                       ("AGENT_MXID", "AGENT_MXID")):
@@ -127,11 +127,11 @@ def _dm_hold(cfg: dict, record: dict, call: agent_actions.Client) -> "str | None
     over_mcp = "not asked"
     if facts.owner in (bridge.OWNER_SAME, bridge.NOT_READ) and facts.members in (bridge.ROOM_EXACT, bridge.NOT_READ):
         try:
-            ids = sorted(m["user_id"] for m in call.read("room.members.list", {}, room)["members"])
-            same = _who(call, cfg) == two
-            over_mcp = "confirmed" if same and ids == sorted(two.values()) else \
-                f"{len(ids)} members, {'the same' if same else 'another'} agent and owner"
-        except (agent_actions.ActionError, NotAsked, KeyError, TypeError) as e:
+            same = _who(call, cfg) == two  # before the members, so they are read last
+            ids, unclear, _says = bridge._members_shown(call.read("room.members.list", {}, room))
+            over_mcp = "confirmed" if same and not unclear and ids == set(two.values()) else \
+                f"{unclear or f'{len(ids)} members'}, {'the same' if same else 'another'} agent and owner"
+        except (agent_actions.ActionError, NotAsked) as e:
             over_mcp = f"not read ({diagnostics.describe(e)})"
     said = (f"over the relay, owner: {facts.owner}, members: {facts.members}"
             + (f" ({facts.detail})" if facts.detail else "") + f"; over MCP: {over_mcp}")
