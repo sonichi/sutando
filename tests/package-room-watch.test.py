@@ -179,6 +179,22 @@ class Watching(Base):
                 self.assertEqual(fate == "consumed", not case["answered_in_room"])
                 self.assertEqual(len(self.gw.posts), posted)
 
+    def test_a_voice_ask_that_carries_a_watch_mark_is_only_read(self):
+        ask = {"id": "ask-5f3c9e0a1b2c", "source": "matrixrtc-voice", "ack_first": True, "task": "what is on today?",
+               "channel_id": ROOM, "user_id": OWNER, "access_tier": "owner", "source_message_id": "$voice"}
+        self.serve("ask Robin about lunch")
+        self.gw.results.clear()
+        for mark in ({"watch_mode": "observe"}, {"watch_mode": "loud"}, {"room_watch": "observe", "sender_may_ask": False}):
+            with self.subTest(mark), mock.patch.object(self.m, "_write_task", side_effect=AssertionError("staged")):
+                fates: dict = {}
+                self.assertFalse(self.m._take_ack_first({**ask, **mark}, set(), fates))
+                self.assertEqual(list(fates.values()), ["consumed"])
+                self.assertEqual(self.gw.results.pop()["body"], "[no-send]")
+        self.assertIn("lunch", self.notes(after=200)[0], "and it answers no message of the room")
+        with mock.patch.object(self.m, "_write_task", return_value=None) as staged:
+            self.m._take_ack_first(ask, set(), {})
+        staged.assert_called_once()     # an ask without a mark goes on as before
+
     def test_malformed_and_unknown_words(self):
         for kw, queued in (({"watch_mode": None, "sender_may_ask": "true"}, False), ({"watch_mode": None, "sender_may_ask": None}, False),
                            ({"watch_mode": None}, True), ({"watch_mode": "loud"}, False),

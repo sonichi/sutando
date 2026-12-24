@@ -612,7 +612,7 @@ def _watched_message(task: dict) -> "bool | None":
         watcher = _room_watcher()
         if watcher is None and read_only:
             raise RuntimeError("no checked owner DM now")
-        if watcher is not None:
+        if watcher is not None and task.get("ack_first") is not True:      # a voice ask answers no message
             room_watcher.answered(watcher, task)
         why = room_watcher.take(watcher, task, headers, time.time()) if read_only else ""
     except Exception as exc:  # noqa: BLE001 — a watched message never goes to the engine instead
@@ -9536,6 +9536,18 @@ def _isolated(task: dict, take, *args, fates: "dict | None" = None) -> bool:
     return False
 
 
+def _settled_by_watcher(task: dict, fates: "dict | None") -> bool:
+    """Whether the built-in watcher decided this task: closed with nothing said, or left unserved."""
+    watched = _watched_message(task)
+    if watched is False:
+        return False
+    if watched:
+        _queue_review_control_result(task)
+        _retry_review_control_results()
+    _set_fate(fates, task, "consumed" if watched else "dropped")
+    return True
+
+
 def _take_served_task(task: dict, inflight: "set[str]", pending_ack: list,
                       fates: "dict | None" = None, deferred: "list | None" = None) -> bool:
     """One served task that is not `ack_first`: consumed as a control, or queued and its
@@ -9561,14 +9573,7 @@ def _take_served_task(task: dict, inflight: "set[str]", pending_ack: list,
         _log(f"consumed owner DM command {task.get('id')}")
         _set_fate(fates, task, "consumed")
         return False
-    watched = _watched_message(task)
-    if watched is None:
-        _set_fate(fates, task, "dropped")
-        return False
-    if watched:
-        _queue_review_control_result(task)
-        _retry_review_control_results()
-        _set_fate(fates, task, "consumed")
+    if _settled_by_watcher(task, fates):
         return False
     try:
         return _queue_served(task, inflight, pending_ack, fates)
@@ -9697,6 +9702,8 @@ def _take_ack_first(task: dict, inflight: "set[str]", fates: "dict | None" = Non
                     dropped: "list | None" = None) -> bool:
     """A task served with `ack_first`: staged, acked on its own and published only once
     the ack is accepted, so a withdrawn ask never reaches the core. True once published."""
+    if _settled_by_watcher(task, fates):
+        return False
     written = _write_task(task, hold=True)
     if written is None:
         _set_fate(fates, task, "dropped")       # _write_task logged why
