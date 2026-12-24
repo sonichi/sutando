@@ -388,7 +388,11 @@ def main(argv=None, *, workspace: Optional[Path] = None, environ: Optional[Mappi
     alert(last_rc, ws)
     argv_exec = [sys.executable, str(LOADER)]
     if inst:
-        connections.record_supervised_start(inst, pid=os.getpid(), repo=REPO, workspace=ws)
+        try:
+            connections.record_supervised_start(inst, pid=os.getpid(), repo=REPO, workspace=ws)
+        except OSError as e:
+            # The record is status only: a bridge that can run is not held back for it.
+            _log(f"lane {inst}: its launch record was not written ({type(e).__name__}); starting the bridge")
         _lane_log(inst, ws)
     if not env.get(RESTART_OWNER_ENV):
         env[RESTART_OWNER_ENV] = "sparrowd"

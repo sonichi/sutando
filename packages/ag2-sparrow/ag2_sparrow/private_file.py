@@ -3,17 +3,18 @@
 `replace_text` is the one temp-file-and-replace writer for a private file. On macOS and Linux it is
 the mode on the temp file, as before. On Windows a mode means nothing, and a new file takes the
 access list its folder hands down, so the temp file is created with a protected list (this user,
-SYSTEM, Administrators) and carries it through the replace. `repair` gives that list to a file
-that was written before, when it is a regular file this user owns whose every name lies in the
-app's data folder. A failure to set the list never
-stops a write: the file is written as before and `report` records it, without contents.
+SYSTEM, Administrators) and carries it through the replace. If that temp file
+cannot be created, nothing is written: the file already there keeps its bytes and its list, `report`
+records the failure without contents, and the caller gets NotPrivate (an OSError). `repair` gives
+the list to a file written before, when it is a regular file this user owns whose every name lies
+in the app's data folder, judged by the identity of the folders above each name. That judgement
+and the change are not one step: a name added, or a folder moved, after the last check is not seen.
 Stdlib only; vendored byte-identical into the ag2-sparrow package by tools/sync_from_src.py.
 """
 from __future__ import annotations
 
 import contextlib
 import json
-import ntpath
 import os
 import secrets
 import sys
@@ -38,6 +39,10 @@ class Facts(NamedTuple):
     owner: str
     me: str
     aces: Optional[Sequence[tuple]]
+
+
+class NotPrivate(OSError):
+    """A private file could not be created with the protected list, so nothing was written."""
 
 
 class Repair(NamedTuple):
@@ -78,28 +83,16 @@ def why_not_repaired(facts: Facts) -> str:
     return ""
 
 
-def _parts(path: str) -> tuple:
-    return tuple(part for part in ntpath.normcase(path).split("\\") if part)
-
-
-def is_inside(name: str, root: str) -> bool:
-    """Whether `name` lies under the folder `root`, by whole components and without regard to
-    case. Both are final paths in one form: no link, short name or `..` left to resolve."""
-    inner, outer = _parts(name), _parts(root)
-    if not outer or {".", ".."} & set(inner + outer):
-        return False
-    return len(inner) > len(outer) and inner[:len(outer)] == outer
-
-
-def why_names_not_ours(links: int, names: Optional[Sequence[str]], roots: Sequence[str]) -> str:
-    """Why a file with `links` names is not this module's to change, '' when it is: `names`,
-    the final path of each name found, must be all `links` of them, each under one of `roots`."""
-    if names is None or len(names) != links or len({_parts(name) for name in names}) != links:
-        return "it has more than one name, and not all of them could be listed"
+def why_names_not_ours(links: int, names: Optional[Sequence[tuple]], roots: Sequence) -> str:
+    """Why a file with `links` names is not this module's to change, '' when it is. `names` is
+    one (path, the identity of each folder above it) per name found: all `links` of them, each
+    with one of `roots`, folder identities, above it."""
+    if names is None or len(names) != links or len({path for path, _ in names}) != links:
+        return "not all of its names could be listed"
     if not roots:
-        return "it has more than one name, and the app's data folder is not known"
-    if not all(any(is_inside(name, root) for root in roots) for name in names):
-        return "it has more than one name, one of them outside the app's data folder"
+        return "the app's data folder is not known"
+    if not all(set(above) & set(roots) for _, above in names):
+        return "it has a name outside the app's data folder"
     return ""
 
 
@@ -110,7 +103,7 @@ def _app_roots() -> list:
 def _why_names_block(layer: Any, handle: int, facts: Facts, roots: Optional[Sequence]) -> str:
     names, folders = None, []
     with contextlib.suppress(Exception):
-        found = list(layer.names(handle))
+        found = list(layer.names(handle, facts.links))
         # A name added or removed while listing shows as changed facts on the same handle.
         if layer.facts(handle) == facts:
             names = found
@@ -181,8 +174,8 @@ def recent_problems(record: Any, *, since: float) -> list:
 
 def open_temp(path: Any, mode: int = 0o600, *, suffix: str = "", win: Any = None) -> "tuple[int, str]":
     """(fd, name) of a new temp file beside `path`, for a writer that does its own replace: on
-    Windows, for a `mode` that lets nobody else in, one born with the protected list;
-    otherwise mkstemp's."""
+    Windows, for a `mode` that lets nobody else in, one born with the protected list, or
+    NotPrivate with nothing created; otherwise mkstemp's."""
     path = os.fspath(path)
     folder, prefix = os.path.dirname(path) or ".", f".{os.path.basename(path)}."
     if not mode & 0o077 and _is_windows():
@@ -193,8 +186,9 @@ def open_temp(path: Any, mode: int = 0o600, *, suffix: str = "", win: Any = None
                 with contextlib.suppress(FileExistsError):
                     return layer.create_private(name), name
             raise FileExistsError("no free temp name")
-        except Exception as e:  # noqa: BLE001 - any failure to set the list: write as before
-            report(path, "written without the private access list", e)
+        except Exception as e:  # noqa: BLE001 - any failure to set the list: nothing is written
+            report(path, "not written: a private file could not be created", e)
+            raise NotPrivate(f"{path}: a private file could not be created ({type(e).__name__})") from e
     return tempfile.mkstemp(dir=folder, prefix=prefix, suffix=suffix)
 
 
@@ -202,7 +196,7 @@ def replace_text(path: Any, text: str, mode: int = 0o600, *, fsync: bool = False
                  suffix: str = "", win: Any = None) -> None:
     """`text` at `path` through a temp file and os.replace, so no reader sees a torn file. The
     temp file carries `mode` before a byte is written; a `mode` that lets nobody else in is,
-    on Windows, the protected list."""
+    on Windows, the protected list, and NotPrivate leaves `path` as it was when that fails."""
     path = os.fspath(path)
     fd, tmp = open_temp(path, mode, suffix=suffix, win=win)
     try:
@@ -230,11 +224,10 @@ def replace_text(path: Any, text: str, mode: int = 0o600, *, fsync: bool = False
 def repair(path: Any, *, win: Any = None, log: Optional[Callable[[str], None]] = None,
            roots: Optional[Sequence] = None) -> Repair:
     """Give an existing file the protected list, when it is a regular file this user owns and
-    another account has access. A file with more than one name is changed only when every name
-    is found and lies under one of `roots`: by default the app's data folder alone, named by
-    APP_DATA_ENV when the call is made, and with none never. The list belongs to the file, so
-    one change covers every name. Says which accounts lost
-    access. Does nothing off Windows, to a folder or a link, or to a file that is already
+    another account has access. It is changed only when every name it has is found and lies
+    under one of `roots`: by default the app's data folder alone, named by APP_DATA_ENV when
+    the call is made, and with none never. The list belongs to the file, so one change covers
+    every name. Says which accounts lost access. Does nothing off Windows, to a folder or a link, or to a file that is already
     private; a file left alone while another account has access is reported, with the rule."""
     if not _is_windows():
         return Repair()
@@ -248,7 +241,7 @@ def repair(path: Any, *, win: Any = None, log: Optional[Callable[[str], None]] =
             facts = layer.facts(handle)
             skipped = why_not_repaired(facts)
             removed = others_with_access(facts) if facts.regular else ()
-            if not skipped and removed and facts.links != 1:
+            if not skipped and removed:
                 skipped = _why_names_block(layer, handle, facts, roots)
             if skipped:
                 if removed:
@@ -453,24 +446,38 @@ class _Windows:  # pragma: no cover - Windows only; the Windows runtime workflow
             raise self._failed("the file's identity could not be read")
         return held.raw
 
-    def folder(self, path: str) -> str:
-        """The final path of the folder `path`, through any link; never a whole volume."""
+    def _folder(self, handle: int) -> bytes:
+        info = (self.w.DWORD * 13)()
+        if not self.k32.GetFileInformationByHandle(handle, info) or info[0] & (_DIRECTORY | _REPARSE_POINT) != _DIRECTORY:
+            raise self._failed("not a folder")
+        return self._identity(handle)
+
+    def folder(self, path: str) -> bytes:
+        """The identity of the folder `path`, through any link; never a whole volume."""
         if not os.path.isabs(path):
             raise OSError("not an absolute path")
         with self._open(path, _BACKUP_SEMANTICS) as handle:
-            info = (self.w.DWORD * 13)()
-            if not self.k32.GetFileInformationByHandle(handle, info) or not info[0] & _DIRECTORY:
-                raise self._failed("not a folder")
-            final = self._final(handle)
-        if not final.partition("}\\")[2].strip("\\"):
-            raise OSError("a whole volume is not a folder to trust")
-        return final
+            if not self._final(handle).partition("}\\")[2].strip("\\"):
+                raise OSError("a whole volume is not a folder to trust")
+            return self._folder(handle)
 
-    def names(self, handle: int) -> list:
-        """The final path of every name of the open file. Each name is listed by Windows, then
-        opened at its final path and proved to be this same file; raises when one is not."""
+    def _above(self, final: str) -> tuple:
+        """The identity of each folder above the final path `final`, below its volume's top."""
+        volume, _, rest = final.partition("}\\")
+        folders, found = rest.split("\\")[:-1], []
+        for depth in range(len(folders), 0, -1):
+            path = volume + "}\\" + "\\".join(folders[:depth])
+            with self._open(path, _BACKUP_SEMANTICS | _OPEN_REPARSE_POINT) as handle:
+                found.append(self._folder(handle))
+        return tuple(found)
+
+    def names(self, handle: int, links: int) -> list:
+        """(final path, the identity of each folder above it) for every name of the open file.
+        More than one: Windows lists them, and each is opened and proved to be this same file."""
         c, k32 = self.c, self.k32
         own, mine = self._final(handle), self._identity(handle)
+        if links == 1:
+            return [(own, self._above(own))]
         volume = own[:own.index("}") + 1]
         held, size = c.create_unicode_buffer(_LONGEST_PATH), self.w.DWORD(_LONGEST_PATH)
         search = k32.FindFirstFileNameW(own, 0, c.byref(size), held)
@@ -505,7 +512,7 @@ class _Windows:  # pragma: no cover - Windows only; the Windows runtime workflow
             with self._open(final, _OPEN_REPARSE_POINT) as named:
                 if self._identity(named) != mine:
                     raise OSError("a listed name is another file")
-            found.append(final)
+            found.append((final, self._above(final)))
         return found
 
     def set_private(self, handle: int, me: str) -> None:

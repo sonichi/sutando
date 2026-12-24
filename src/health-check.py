@@ -1682,7 +1682,7 @@ PRIVATE_FILE_PROBLEM_WINDOW_S = 24 * 3600
 
 
 def check_private_file_access(record: Optional[Path] = None, now: Optional[float] = None) -> "dict | None":
-    """A credential file written or left without its private access list in the last day: which
+    """A credential file not written, or left without its private access list, in the last day: which
     files and why, never what they hold. None when there is nothing to say."""
     record = record or WORKSPACE_DIR / "state" / private_file.PROBLEMS_NAME
     since = (time.time() if now is None else now) - PRIVATE_FILE_PROBLEM_WINDOW_S

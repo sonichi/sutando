@@ -305,6 +305,14 @@ class Named(H.Base):
         rec = json.loads(C.launch_record_path(self.inst, self.ws).read_text())
         self.assertEqual((rec["ok"], rec["lease"], rec["pid"]), (True, "supervised", os.getpid()))
 
+    def test_a_launch_record_that_cannot_be_written_is_said_and_the_bridge_still_starts(self):
+        with mock.patch.object(C, "legacy_parked", return_value=True), \
+                mock.patch.object(C, "_atomic_text", side_effect=PermissionError("not private")):
+            rc, seen, err = self.run_main([f"--expect={self.inst}"])
+        self.assertEqual((rc, seen["env"]["GATEWAY_INSTANCE"]), (0, self.inst))
+        self.assertIn(f"lane {self.inst}: its launch record was not written (PermissionError)", err)
+        self.assertFalse(C.launch_record_path(self.inst, self.ws).exists())
+
     def test_main_stands_down_when_the_decision_moved_or_there_is_nothing(self):
         with mock.patch.object(C, "legacy_parked", return_value=True):
             rc, seen, err = self.run_main(["--expect="])
