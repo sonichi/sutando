@@ -966,23 +966,34 @@ class ReconnectPreflight(Base):
         self.assertNotIsInstance(cm.exception, C.RelaunchPreflightFailed)
         self.assertEqual((self.killed, C.bridge_pid("beta-fixture-net", self.ws)), ([], bridge.pid))
 
-    def unrecorded_start(self, removable):
-        """A bridge running from a start whose record could not be written, over an earlier start's
-        record: a failed one that remembers an older checkout. Returns (the bridge, that checkout)."""
+    def earlier(self, **fields):
+        """An earlier start's record that remembers an older checkout; returns that checkout."""
         old = self.ws / "older"
-        (old / "src").mkdir(parents=True)
+        (old / "src").mkdir(parents=True, exist_ok=True)
         (old / "src" / "remote-gateway-bridge.py").write_text("")
-        C._record_launch("beta-fixture-net", self.ws, ok=False, reason="launch_failed", last_repo=str(old))
-        bridge = self.running()
-        held = unittest.mock.patch.object(Path, "unlink", side_effect=PermissionError("held"))
-        with unittest.mock.patch.object(C, "_atomic_text", side_effect=PermissionError("not private")), \
-                (contextlib.nullcontext() if removable else held), self.assertRaises(PermissionError):
-            C.record_supervised_start("beta-fixture-net", pid=bridge.pid, repo=self.ws / "main", workspace=self.ws)
-        self.assertEqual(C.launch_record_path("beta-fixture-net", self.ws).exists(), not removable)
-        return bridge, old
+        C._record_launch("beta-fixture-net", self.ws, **{"ok": False, "reason": "launch_failed", "last_repo": str(old), **fields})
+        return old
+
+    def supervised(self, pid, *, unlink=None, emptied=None, lock=None):
+        """A supervised start whose record cannot be written; each named step is made to fail as given."""
+        patches = [unittest.mock.patch.object(C, "_atomic_text", side_effect=PermissionError("not private"))]
+        if unlink:
+            patches.append(unittest.mock.patch.object(Path, "unlink", side_effect=unlink))
+        if emptied is not None:
+            patches.append(unittest.mock.patch.object(C, "_emptied", return_value=emptied))
+        if lock:
+            patches.append(unittest.mock.patch.object(C, "locked_file", side_effect=lock))
+        with contextlib.ExitStack() as stack:
+            for patch in patches:
+                stack.enter_context(patch)
+            return C.record_supervised_start("beta-fixture-net", pid=pid, repo=self.ws / "main", workspace=self.ws)
 
     def row(self):
         return next(r for r in self.rows() if r["instance"] == "beta-fixture-net")
+
+    def seen(self):
+        status = C.status_for(self.row(), self.ws)
+        return status["state"], status["reason"], status["launched_at"]
 
     def failing(self, argvs):
         def spawn(argv, env, log_path):
@@ -990,41 +1001,133 @@ class ReconnectPreflight(Base):
             raise OSError("will not start")
         return spawn
 
-    def test_an_earlier_record_that_could_not_be_removed_speaks_for_neither_status_nor_reconnect(self):
-        bridge, old = self.unrecorded_start(removable=False)
-        self.assertEqual(C._launch_record("beta-fixture-net", self.ws).get("last_repo"), str(old), "still on disk")
-        status = C.status_for(self.row(), self.ws)
-        self.assertEqual((status["state"] == "failed", status["reason"], status["running"]), (False, None, True),
-                         "the earlier failure is not this bridge's")
-        argvs = []
-        with self.assertRaises(C.LaunchFailed) as cm:
-            self.reconnect(self.ws / "wt", spawn=self.failing(argvs))
-        self.assertIn(f"the launch record is not the stopped bridge's (pid {bridge.pid}), so the checkout it names "
-                      "was not tried", str(cm.exception))
-        self.assertEqual(argvs, [self.ws / "wt"], "the older checkout is never started")
-
-    def test_an_earlier_record_that_was_removed_leaves_status_to_the_bridge_and_reconnect_nothing_to_bring_back(self):
-        self.unrecorded_start(removable=True)
-        status = C.status_for(self.row(), self.ws)
-        self.assertEqual((status["state"] == "failed", status["launched_at"], status["running"]), (False, None, True))
+    def nothing_brought_back(self):
+        self.running()
         argvs = []
         with self.assertRaisesRegex(C.LaunchFailed, "no previous bridge to bring back"):
             self.reconnect(self.ws / "wt", spawn=self.failing(argvs))
-        self.assertEqual(argvs, [self.ws / "wt"])
+        self.assertEqual(argvs, [self.ws / "wt"], "the older checkout is never started")
 
-    def test_a_record_that_names_the_bridge_is_used_by_status_and_reconnect_as_before(self):
+    def test_an_unrecorded_start_goes_on_only_once_the_earlier_record_is_gone(self):
+        self.earlier()
+        self.assertEqual(self.seen()[:2], ("failed", "launch_failed"))
+        with self.assertRaises(PermissionError):
+            self.supervised(4242)
+        self.assertFalse(C.launch_record_path("beta-fixture-net", self.ws).exists())
+        self.assertEqual(self.seen(), ("pending", None, None), "status has no launch to speak of")
+        with self.assertRaises(PermissionError):
+            self.supervised(4242)
+        self.assertEqual(self.seen(), ("pending", None, None), "and none where there was no record to remove")
+        self.nothing_brought_back()
+
+    def test_an_earlier_record_that_cannot_be_removed_stops_the_start_and_is_emptied(self):
+        self.earlier()
+        record = C.launch_record_path("beta-fixture-net", self.ws)
+        with self.assertRaises(C.StaleLaunchRecord) as cm:
+            self.supervised(4242, unlink=PermissionError("held"))
+        self.assertNotIsInstance(cm.exception, OSError, "a caller that goes on after a failed write does not go on here")
+        self.assertEqual(str(cm.exception), f"the launch record {record} was not written (PermissionError) and the "
+                         "earlier one could not be removed (PermissionError); it was emptied")
+        self.assertEqual((record.read_bytes(), C._launch_record("beta-fixture-net", self.ws)), (b"", {}))
+        self.assertEqual(self.seen(), ("pending", None, None), "the earlier failure and its time are not shown as now")
+        self.nothing_brought_back()
+
+    def test_an_earlier_record_that_can_be_neither_removed_nor_emptied_stops_the_start_and_says_it_still_reads(self):
+        old = self.earlier()
+        before = C.launch_record_path("beta-fixture-net", self.ws).read_bytes()
+        with self.assertRaisesRegex(C.StaleLaunchRecord, "it could not be emptied either and still reads as the last launch"):
+            self.supervised(4242, unlink=PermissionError("held"), emptied=False)
+        self.assertEqual(C.launch_record_path("beta-fixture-net", self.ws).read_bytes(), before)
+        self.assertEqual(C._launch_record("beta-fixture-net", self.ws)["last_repo"], str(old))
+
+    def test_emptying_cuts_a_file_in_place_and_never_makes_one(self):
+        record = C.launch_record_path("beta-fixture-net", self.ws)
+        self.assertFalse(C._emptied(record))
+        self.assertFalse(record.exists())
+        self.earlier()
+        inode = record.stat().st_ino
+        self.assertTrue(C._emptied(record))
+        self.assertEqual((record.read_bytes(), record.stat().st_ino), (b"", inode))
+
+    def test_without_the_records_lock_the_start_stops_and_touches_nothing(self):
+        self.earlier()
+        record = C.launch_record_path("beta-fixture-net", self.ws)
+        before = record.read_bytes()
+        with unittest.mock.patch.object(C, "_record_launch") as write, self.assertRaises(C.StaleLaunchRecord) as cm:
+            self.supervised(4242, lock=PermissionError("no lock"))
+        self.assertEqual(str(cm.exception), "the records lock could not be taken (PermissionError), so whether an "
+                         f"earlier launch record is at {record} could not be checked")
+        self.assertEqual((write.called, record.read_bytes()), (False, before))
+
+    def test_the_record_is_written_and_removed_under_the_records_lock(self):
+        self.earlier()
+        held = []
+        key = os.path.abspath(str(C._lock_path(self.ws)))
+        depth = lambda: bool(getattr(C._LOCK_DEPTH, "held", {}).get(key))  # noqa: E731
+        real = Path.unlink
+
+        def unlink(path, *a, **kw):
+            if path == C.launch_record_path("beta-fixture-net", self.ws):
+                held.append(("unlink", depth()))
+            return real(path, *a, **kw)
+        with unittest.mock.patch.object(C, "_atomic_text", side_effect=lambda *a: held.append(("write", depth())) or
+                                        (_ for _ in ()).throw(PermissionError("not private"))), \
+                unittest.mock.patch.object(Path, "unlink", unlink), self.assertRaises(PermissionError):
+            C.record_supervised_start("beta-fixture-net", pid=4242, repo=self.ws / "main", workspace=self.ws)
+        self.assertEqual(held, [("write", True), ("unlink", True)])
+        self.assertFalse(depth(), "and the lock is let go")
+
+    def test_a_start_with_the_earlier_records_pid_cannot_leave_that_record_to_be_read(self):
+        """The same pid over another checkout's record: the supervised path cannot reach the readers with it."""
+        for unlink in (None, PermissionError("held")):
+            old = self.earlier(ok=True, reason=None, last_repo=None, pid=4242, lease="held", repo=str(self.ws / "older"))
+            self.assertTrue(C._may_name(C._launch_record("beta-fixture-net", self.ws), 4242), "the pid alone would pass")
+            with self.assertRaises(C.StaleLaunchRecord if unlink else PermissionError):
+                self.supervised(4242, unlink=unlink)
+            self.assertEqual(C._launch_record("beta-fixture-net", self.ws), {}, f"{old} is not there to be read")
+
+    def test_reconnect_reads_the_record_under_the_records_lock(self):
+        self.earlier()
+        key = os.path.abspath(str(C._lock_path(self.ws)))
+        held = []
+        real = C._launch_record
+        with unittest.mock.patch.object(C, "_launch_record", lambda *a: held.append(
+                bool(getattr(C._LOCK_DEPTH, "held", {}).get(key))) or real(*a)), self.assertRaises(C.LaunchFailed):
+            self.reconnect(self.ws / "wt", spawn=self.failing([]))
+        self.assertEqual(held[0], True)
+
+    def test_reconnect_tries_no_checkout_from_a_record_that_does_not_give_the_stopped_bridge_as_its_own(self):
+        for fields in ({"pid": None}, {"pid": "other"}, {"pid": "other", "holder_pid": "stopped"},
+                       {"pid": "stopped", "lease": "alias_running"}):
+            with self.subTest(fields):
+                bridge = self.running()
+                pids = {"stopped": bridge.pid, "other": bridge.pid + 1}
+                old = self.earlier(ok=True, reason=None, last_repo=None, repo=str(self.ws / "older"),
+                                   **{k: pids.get(v, v) for k, v in fields.items()})
+                argvs = []
+                with self.assertRaises(C.LaunchFailed) as cm:
+                    self.reconnect(self.ws / "wt", spawn=self.failing(argvs))
+                self.assertIn(f"the launch record does not give the stopped bridge (pid {bridge.pid}) as the process it "
+                              "started, so the checkout it names was not tried", str(cm.exception))
+                self.assertNotIn(old, argvs)
+
+    def test_a_failed_record_decides_status_unless_a_bridge_it_does_not_account_for_contradicts_it(self):
         C._record_launch("beta-fixture-net", self.ws, ok=False, reason="launch_failed")
-        failed = C.status_for(self.row(), self.ws)
-        self.assertEqual((failed["state"], failed["reason"]), ("failed", "launch_failed"), "a start that failed, nothing running")
+        ts = C._launch_record("beta-fixture-net", self.ws)["ts"]
+        self.assertEqual(self.seen(), ("failed", "launch_failed", ts), "a start that failed, nothing running")
+        for polled, shown in ((ts - 5, ("failed", "launch_failed", ts)), (ts, ("failed", "launch_failed", ts)),
+                              (None, ("failed", "launch_failed", ts)), (True, ("failed", "launch_failed", ts)),
+                              (ts + 5, ("disconnected", None, None))):
+            with unittest.mock.patch.object(C, "_sidecar", return_value={"connected": False, "last_ok_ts": polled}):
+                self.assertEqual(self.seen(), shown, f"last good poll {polled}")
         bridge = self.running()
         C._record_launch("beta-fixture-net", self.ws, ok=False, reason="lease_timeout", pid=bridge.pid)
-        named = C.status_for(self.row(), self.ws)
-        self.assertEqual((named["state"], named["reason"]), ("failed", "lease_timeout"), "the record is this bridge's start")
-        for field in ("pid", "holder_pid"):
-            self.assertTrue(C._launch_names({field: bridge.pid}, bridge.pid))
-        for record in ({}, {"pid": bridge.pid + 1}, {"pid": None}):
-            self.assertFalse(C._launch_names(record, bridge.pid))
-        self.assertFalse(C._launch_names({"pid": 0}, 0), "no bridge is named by no record")
+        self.assertEqual(self.seen()[:2], ("failed", "lease_timeout"), "the record gives the holder as its own start")
+        C._record_launch("beta-fixture-net", self.ws, ok=False, reason="launch_failed")
+        self.assertEqual((self.seen()[0] == "failed", self.seen()[1:]), (False, (None, None)),
+                         "a holder the record does not give")
+        C._record_launch("beta-fixture-net", self.ws, ok=True, pid=bridge.pid + 1, lease="held", repo=str(self.ws))
+        self.assertEqual(self.seen()[2], C._launch_record("beta-fixture-net", self.ws)["ts"], "a good record is left as it was")
 
     def test_with_no_previous_bridge_the_failure_says_so(self):
         def spawn(argv, env, log_path):

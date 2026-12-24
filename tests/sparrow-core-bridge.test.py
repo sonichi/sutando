@@ -314,21 +314,28 @@ class Named(H.Base):
                 mock.patch.object(C, "_atomic_text", side_effect=PermissionError("not private")):
             rc, seen, err = self.run_main([f"--expect={self.inst}"])
         self.assertEqual((rc, seen["env"]["GATEWAY_INSTANCE"]), (0, self.inst))
-        self.assertIn(f"lane {self.inst}: its launch record was not written (PermissionError); "
-                      "status shows no launch record; starting the bridge", err)
+        self.assertIn(f"lane {self.inst}: its launch record was not written (PermissionError) and no earlier one is "
+                      "left; status shows no launch record; starting the bridge", err)
         self.assertFalse(record.exists(), "the earlier record does not stand in for a start it did not record")
         self.assertEqual(C._launch_record(self.inst, self.ws), {}, "reconnect finds no earlier checkout to bring back")
         self.assertEqual(C.derive_state({"connected": True}, {}), ("connected", None))
-        C._record_launch(self.inst, self.ws, ok=False, reason="launch_failed")
+
+    def test_an_earlier_launch_record_that_stays_stops_the_start_before_any_bridge_runs(self):
+        record = C.launch_record_path(self.inst, self.ws)
+        C._record_launch(self.inst, self.ws, ok=False, reason="launch_failed", last_repo="/an/older/checkout")
         with mock.patch.object(C, "legacy_parked", return_value=True), \
                 mock.patch.object(C, "_atomic_text", side_effect=PermissionError("not private")), \
                 mock.patch.object(Path, "unlink", side_effect=PermissionError("held")):
-            rc, _, err = self.run_main([f"--expect={self.inst}"])
-        self.assertEqual(rc, 0)
-        self.assertIn("an earlier record could not be removed; it names another bridge, so status and reconnect "
-                      "pass it over; starting the bridge", err)
-        self.assertFalse(C._launch_names(C._launch_record(self.inst, self.ws), os.getpid()),
-                         "the record left behind does not name this start")
+            rc, seen, err = self.run_main([f"--expect={self.inst}"])
+        self.assertEqual((rc, "env" in seen, "log" in seen), (core.LAUNCHER_FAILED_RC, False, False), "nothing was started")
+        self.assertIn(f"lane {self.inst} not started: the launch record {record} was not written (PermissionError) and "
+                      "the earlier one could not be removed (PermissionError); it was emptied; retrying with backoff", err)
+        self.assertEqual(C._launch_record(self.inst, self.ws), {}, "nothing of the earlier start is left to read")
+        with mock.patch.object(C, "legacy_parked", return_value=True), \
+                mock.patch.object(C, "locked_file", side_effect=PermissionError("no lock")):
+            rc, seen, err = self.run_main([f"--expect={self.inst}"])
+        self.assertEqual((rc, "env" in seen), (core.LAUNCHER_FAILED_RC, False))
+        self.assertIn("the records lock could not be taken (PermissionError)", err)
 
     def test_main_stands_down_when_the_decision_moved_or_there_is_nothing(self):
         with mock.patch.object(C, "legacy_parked", return_value=True):
