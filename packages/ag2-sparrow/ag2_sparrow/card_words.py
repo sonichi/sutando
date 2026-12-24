@@ -3,6 +3,8 @@ policy for the core (switch_card_intercept) and every connector (ag2_sparrow.car
 
 Owner 2026-11-26: a team member (a collaborator too) is told the model's name and nothing else, a guest to
 ask the owner; the account (who is signed in, its email, plan or usage) is told to no one but the owner.
+Code answers only a message that is that question and nothing else (`lone_ask`, `owner_only_kinds`); any
+other message is the agent's, whose task block carries the same rule (policy/guardrail.OWNER_ONLY_RULE).
 Standard library only, plus local_task_protocol (relative first, as the package bundles it).
 """
 from __future__ import annotations
@@ -24,6 +26,19 @@ ASK_OWNER_ZH = "请问我的主人。"
 
 CJK = re.compile(r"[㐀-鿿]")
 PICK_MAX = 80
+
+
+_MENTIONS = re.compile(r"(?:@[A-Za-z0-9._=/+-]+(?::[A-Za-z0-9.-]+(?::\d+)?)?[\s,:，：]*)+")
+_SIGN_IN_REPORT = re.compile(r"(?:signed|logged)\s+in\b[^?？]*$", re.I)
+
+
+def lone_ask(text) -> str:
+    """The sender's words with the leading @mentions dropped, when they are one short line that could be an
+    ask and nothing else; '' for more than PICK_MAX characters, a second line, or a report of a sign-in
+    ("signed in as Claude"). Only what this returns may be answered in code to anyone but the owner."""
+    said = (text or "").replace("’", "'").strip()
+    said = said[_MENTIONS.match(said).end():].strip() if said.startswith("@") and _MENTIONS.match(said) else said
+    return "" if len(said) > PICK_MAX or len(said.splitlines()) > 1 or _SIGN_IN_REPORT.match(said) else said
 
 
 def is_zh(words) -> bool:
@@ -78,17 +93,18 @@ def names_a_pick(text) -> bool:
     return bool(lead) and bool(_PICKED.fullmatch(said, lead.end()))
 
 
-# Asked of this agent at any length, by anyone but the owner: its account (who is signed in, the email,
-# the plan, the usage left) or its model. Each needs the agent ("you", "你") or a remaining-usage phrase.
+# Asked of this agent by anyone but the owner: its account (who is signed in, the email, the plan, the
+# usage left) or its model. Each needs the agent ("you", "你") or a remaining-usage phrase.
 _Q = r"(?:what|which|whose|what's|whats|tell me|share|show me|give me)"
 _ACCOUNT_NOUN = (r"(?:accounts?|e-?mails?(?:\s+address(?:es)?)?|subscriptions?|billing|login|plan\s+tier|"
                  r"usage(?:\s+limits?)?|quotas?|credits?|rate\s+limits?)")
 _ACCOUNT_EN = re.compile(
     r"\b" + _Q + r"\b[^.?!\n]{0,25}\b(?:your|ur)\s+(?:\w+\s+){0,2}?" + _ACCOUNT_NOUN + r"(?!\s+(?:of|for)\b)(?![\w-])"
     r"|\b(?:what|which)\s+(?:\w+\s+)?(?:accounts?|e-?mail(?:\s+address)?|plan|subscription|tier)\s+"
+    r"(?:and\s+(?:\w+\s+)?models?\s+)?"
     r"(?:(?:are|r)\s+(?:you|u)\s+(?:on|using|signed|logged|running|subscribed)"
     r"|(?:do|did)\s+(?:you|u)\s+(?:use|have|sign|log|run|pay))\b"
-    r"|\b(?:are|r)\s+(?:you|u)\s+(?:signed|logged)\s+in\b|\b(?:signed|logged)\s+in\s+as\b"
+    r"|\b(?:are|r)\s+(?:you|u)\s+(?:signed|logged)\s+in\b|\bwho\b[^.?!\n]*\b(?:signed|logged)\s+in\s+as\b"
     r"|\b(?:your|ur)\s+(?:current\s+)?(?:subscription|billing|paid|pricing|pro|max|plus|team|enterprise|"
     r"claude|chatgpt|codex|gemini|google|anthropic|openai)\s+plan\b"
     r"|\b(?:are|r)\s+(?:you|u)\s+on\s+(?:a|an|the)\s+(?:\w+\s+){0,2}?plan\b"
@@ -97,37 +113,61 @@ _ACCOUNT_EN = re.compile(
     r"|\b(?:usage|quota|credits?)\s+(?:do\s+(?:you|u)\s+have\s+|(?:is|are)\s+(?:still\s+)?)?(?:left|remaining)\b"
     r"|\b(?:remaining|left)\s+(?:usage|quota|credits?)\b"
     r"|\bhow\s+much\s+(?:usage|quota|credits?)\b(?=[^.?!\n]*\b(?:left|remaining|you|u)\b)", re.I)
-# Someone else's usage or account ("how much of my quota is left", "usage left on the GCP project").
-_FOREIGN = re.compile(r"\b(?:my|our|their|his|her|mine)\b|\b(?:on|for|in|of)\s+(?:the|this|that)\s+(?!agent\b)\w", re.I)
+# Another thing's usage ("how much usage is left on the team plan").
+_FOREIGN = re.compile(r"\b(?:on|for|in|of)\s+(?:the|this|that)\s+(?!agent\b)\w", re.I)
 _YOUR_ACCOUNT = re.compile(r"\b(?:your|ur|you|u)\b", re.I)
 _ACCOUNT_ZH = re.compile(
     r"(?:你|您)[^。？?！!，,]{0,10}(?:账号|账户|帐号|帐户|邮箱|套餐|订阅|额度|用量|配额|余额|plan|email|quota|usage)"
     r"(?=[^。！!]*(?:什么|哪|多少|吗|么|是不是|几|？|\?|$))"
-    r"|(?:额度|用量|配额|余额)[^。？?！!]{0,6}(?:还剩|剩下|剩多少|还有多少|够不够|用完)|还剩多少(?:额度|用量|配额)", re.I)
+    r"|(?:额度|用量|配额|余额)[^。？?！!]{0,6}(?:还剩|剩下|剩多少|还有多少|够不够|用完)|还剩多少(?:额度|用量|配额)"
+    r"|(?:在用|用的|用着)[^。？?！!，,]{0,10}(?:账号|账户|帐号|帐户|邮箱|套餐)", re.I)
 _MODEL_EN = re.compile(
-    r"\b(?:what|which)\s+(?:\w+\s+){0,2}?(?:models?|llms?)\s+(?:(?:are|r)\s+(?:you|u)|(?:do|does|did)\s+(?:you|u)\s+"
+    r"\b(?:what|which)\s+(?:\w+\s+){0,2}?(?:models?|llms?)\s+(?:and\s+(?:\w+\s+)?accounts?\s+)?"
+    r"(?:(?:are|r)\s+(?:you|u)|(?:do|does|did)\s+(?:you|u)\s+"
     r"(?:use|run|have)|(?:is|'s)\s+(?:powering|behind|running)\s+(?:you|u|this\s+agent))\b"
     r"|\b" + _Q + r"\b[^.?!\n]{0,20}\b(?:your|ur)\s+(?:current\s+|underlying\s+|base\s+)?(?:model|llm)\b(?!\s+(?:of|for)\b)",
     re.I)
 _MODEL_ZH = re.compile(
     r"(?:你|您)[^。？?！!，,]{0,10}(?:什么|哪个|哪一个|啥|哪种)\s*(?:模型|model|llm)"
-    r"|(?:你|您)(?:的)?\s*(?:模型|model)\s*(?:是|叫)?\s*(?:什么|哪个|啥)", re.I)
-# Advice about models in general, not the one this agent runs: "which model should you use for this".
-_ADVICE = re.compile(r"\b(?:should|best|better|recommend|suggest|prefer)\b|应该|推荐|哪个好|更好", re.I)
-_MINE_ZH = re.compile(r"我的|我们的")
+    r"|(?:你|您)(?:的)?\s*(?:模型|model)\s*(?:是|叫)?\s*(?:什么|哪个|啥)"
+    r"|(?:在用|用的|用着)[^。？?！!，,]{0,10}(?:模型|model|llm)", re.I)
+# The only words such a question is made of; any other word makes the message more than the question.
+_WORDS = frozenset(
+    "hi hey hello ok okay so and or also please pls plz thanks thank who who's what what's whats which whose how much "
+    "many tell show share give me can could would do does did are is am r you u your ur you're youre yourself the a an "
+    "this agent now right currently current just still any use using used have got run running on in with as to of at "
+    "over near close out hitting signed logged sign log subscribed pay paying paid powering behind underlying base left "
+    "remaining account accounts email emails e-mail e-mails address addresses subscription subscriptions billing login "
+    "plan tier usage limit limits quota quotas credit credits rate model models llm llms pro max plus team enterprise "
+    "free claude code chatgpt codex gemini google anthropic openai antigravity".split())
+_LATIN = re.compile(r"[a-z]+(?:['-][a-z]+)*")
+_HAN = re.compile("|".join(sorted(
+    "你好 你 您 的 是不是 是 现在 目前 当前 在 用完 用 使用 着 什么 哪一个 哪个 哪种 哪 啥 谁 几 一下 个 种 多少 还有 还 剩下 剩 "
+    "有 够不够 够 能不能 能 可以 了 吗 么 呢 啊 呀 吧 嘛 和 跟 请问 请 告诉我 我想知道 麻烦 叫 登录 登陆 底层 背后 "
+    "账号 账户 帐号 帐户 邮箱 套餐 订阅 额度 用量 配额 余额 模型".split(), key=len, reverse=True)))
+_PUNCTUATION = " \t,.;:!?&/，。、；：！？~～"
+_ASKING = re.compile(r"^(?:(?:hi|hey|hello|ok|okay|so|and|please|pls|plz)[\s,!.]+)*"
+                     r"(?:what|whats|which|who|whose|how|are|r|is|do|does|did|can|could|would|tell|show|share|give)\b"
+                     r"|[?？]\s*$|什么|哪|啥|谁|几|多少|吗|么|是不是|够不够|能不能|告诉我", re.I)
+
+
+def _only_a_question(said: str) -> bool:
+    """Whether `said` is asked as a question and has no word but those of the account or model question."""
+    rest = _LATIN.sub(lambda m: "" if m.group() in _WORDS else m.group(), said.lower())
+    return bool(_ASKING.search(said)) and not _HAN.sub("", rest).strip(_PUNCTUATION)
 
 
 def owner_only_kinds(text) -> frozenset:
-    """{"account"} / {"model"} / both, when a message of any length asks about this agent's account
-    (signed-in user, email, plan, usage) or its model; empty for anything else ("email me the report",
-    "what's the usage of this API", "which model is best for coding")."""
-    said = (text or "").replace("’", "'").strip()
-    if not said:
+    """{"account"} / {"model"} / both, when the whole message is a short question about this agent's account
+    (signed-in user, email, plan, usage) or its model; empty for anything else: a longer message, one with
+    any other word in it ("which model is best for coding"), or a statement that only names them."""
+    said = lone_ask(text)
+    if not said or not _only_a_question(said):
         return frozenset()
     kinds = set()
     if (_ACCOUNT_EN.search(said) and (not _FOREIGN.search(said) or _YOUR_ACCOUNT.search(said))) \
-            or (_ACCOUNT_ZH.search(said) and not _MINE_ZH.search(said)):
+            or _ACCOUNT_ZH.search(said):
         kinds.add("account")
-    if (_MODEL_EN.search(said) or _MODEL_ZH.search(said)) and not _ADVICE.search(said):
+    if _MODEL_EN.search(said) or _MODEL_ZH.search(said):
         kinds.add("model")
     return frozenset(kinds)
