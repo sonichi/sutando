@@ -673,7 +673,8 @@ export class TaskWatch {
    * Submits what is ready, one message at a time, in order. A submit that is refused keeps its text: it goes
    * back to the front after a wait and is sent again. One that has not settled within the timeout is still
    * open (the engine holds it until the session is idle): nothing else is sent until it settles or
-   * OPEN_SUBMIT_MAX_MS pass, so a session that cannot start a turn is not given the same notice again and again;
+   * OPEN_SUBMIT_MAX_MS of idle time pass (a running turn is not counted), or a turn has started and ended since and 30 s of idle
+   * time then went by (the session was free: the notice is lost), so a session that cannot start a turn is not given the same notice again and again;
    * after that the text goes back to be checked and sent, and the old submit's late settle changes nothing.
    *
    * Submits are only issued while no main turn runs, and the timeout only counts idle time: the engine holds
@@ -714,6 +715,7 @@ export class TaskWatch {
         const id = ++this.submits
         let timedOut = false
         this.starts = []
+        const turns0 = this.mainTurns
         this.note(`submit #${id} start: ${text.replace(/\n/g, ' | ')}`)
         const settled = (async () => this.host.submit(text))().then(
           (drop) => {
@@ -745,16 +747,28 @@ export class TaskWatch {
           this.note(`submit #${id} timeout after ${this.submitTimeoutMs}ms; still open, not sent again`)
           await this.host.log(`a turn did not start within ${this.submitTimeoutMs / 1000}s (submit #${id}); waiting for it, not sending again`)
           let waited = this.submitTimeoutMs
-          while (!result && waited < OPEN_SUBMIT_MAX_MS) {
-            const step = Math.min(backoffMs(++timeouts), OPEN_SUBMIT_MAX_MS - waited)
+          // A turn that started and ended since the submit freed the session; the engine then had its 30 s: lost.
+          let lost = this.mainTurns > turns0
+          while (!result && !lost && waited < OPEN_SUBMIT_MAX_MS) {
+            if (this.turnRunning) {
+              result = await Promise.race([settled, new Promise<null>((wake) => { this.idleWaiters.push(() => wake(null)) })])
+              if (this.stopped) return
+              continue
+            }
+            const before = this.mainTurns
+            const freed = before > turns0
+            const step = Math.min(freed ? this.submitTimeoutMs : backoffMs(++timeouts), OPEN_SUBMIT_MAX_MS - waited)
             result = await Promise.race([settled, this.host.sleep(step).then(() => null)])
-            waited += step
             if (this.stopped) return
+            if (result || this.turnRunning || this.mainTurns !== before) continue // a running turn is not idle time
+            waited += step
+            lost = freed
           }
           if (!result) {
             timeouts = 0
-            this.note(`submit #${id} gave up after ${waited / 1000}s; announcing what is still pending again`)
-            await this.host.log(`submit #${id} never settled in ${waited / 1000}s; announcing again what is still pending`)
+            const why = lost || this.mainTurns > turns0 ? 'a turn has run since and it is still open' : `it never settled in ${waited / 1000}s`
+            this.note(`submit #${id} given up: ${why}; announcing what is still pending again`)
+            await this.host.log(`submit #${id} given up (${why}); announcing again what is still pending`)
             this.ann.unshift(text)
             continue
           }

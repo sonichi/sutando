@@ -283,7 +283,7 @@ test('a submit that never settles is given up after 10 minutes: the task still p
   expect(h.attempts.length).toBeGreaterThan(1)
   expect(h.submitted.join('\n')).toContain('task-1.txt')
   expect(h.submitted.join('\n')).toContain('task-2.txt')
-  expect(h.trail.filter((l) => l.includes('gave up after 600s')).length).toBe(1)
+  expect(h.trail.filter((l) => l.includes('it never settled in 600s')).length).toBe(1)
 })
 
 test('a task answered while its submit was open is not announced again when the submit is given up', async () => {
@@ -309,6 +309,43 @@ test('a submit given up that settles late changes nothing: no third notice', asy
   await h.clock.advance(300_000)
   expect(h.attempts).toEqual([first, first])
   expect(h.submitted.length).toBe(2)
+})
+
+test('a lost notice with a turn between: once the turn ended and 30 s went by, the next task is announced within about 40 s', async () => {
+  const h = setup({ submitDelays: [Infinity] })
+  const first = 'TASK_FILE: task-1.txt\nQUEUE: 0 pending after this'
+  const second = 'TASK_FILE: task-2.txt\nQUEUE: 0 pending after this'
+  await h.clock.advance(0)
+  h.children[0].out(`${first}\n`)
+  await h.clock.advance(40_000)
+  h.w.turnStart()
+  await h.clock.advance(60_000)
+  h.w.turnIdle()
+  void h.w.flush()
+  await h.clock.advance(1_000)
+  h.children[0].out(`${second}\n`)
+  await h.clock.advance(20_000)
+  expect(h.attempts).toEqual([first])
+  await h.clock.advance(40_000)
+  expect(h.attempts.length).toBeGreaterThan(1)
+  expect(h.submitted.join('\n')).toContain('task-2.txt')
+  expect(h.trail.some((l) => l.includes('a turn has run since and it is still open'))).toBe(true)
+})
+
+test('a 15-minute turn after a dialog: the held notice is not counted against, one notice in all', async () => {
+  const h = setup({ submitDelays: [945_000] })
+  const first = 'TASK_FILE: task-1.txt\nQUEUE: 0 pending after this'
+  await h.clock.advance(0)
+  h.children[0].out(`${first}\n`)
+  await h.clock.advance(35_000)
+  h.w.turnStart()
+  await h.clock.advance(900_000)
+  expect(h.attempts).toEqual([first])
+  h.w.turnIdle()
+  void h.w.flush()
+  await h.clock.advance(20_000)
+  expect(h.attempts).toEqual([first])
+  expect(h.submitted).toEqual([first])
 })
 
 test('a slow submit that settles within the limit is one notice', async () => {
