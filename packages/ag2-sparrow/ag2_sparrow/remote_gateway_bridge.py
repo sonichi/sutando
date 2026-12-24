@@ -64,6 +64,7 @@ Stdlib only (urllib) — no new dependencies.
 from __future__ import annotations
 
 import atexit
+import functools
 import glob
 import base64
 import contextlib
@@ -2034,9 +2035,10 @@ def _guarded_result_body(tid: str, body: str, queued: bool = False):
         try:
             headers, asked = account_identity.sender_asked(tfile.read_text(encoding="utf-8", errors="replace"))
             # Who reads it decides, not who asked; they get one plain line, never silence.
+            told = functools.partial(account_identity.discloses, body, asked)
+            # The owner's DM is looked up over the network, so only for a body that would be stopped.
             if not account_identity.owner_only(
-                    body, headers, lambda room: room == resolve_destination(OWNER_PRIVATE)) \
-                    and account_identity.discloses(body, asked):
+                    body, headers, lambda room: not told() or room == resolve_destination(OWNER_PRIVATE)) and told():
                 return _settle_withheld(cached, team_result_guard.TeamResultVerdict(
                     team_result_guard.VERDICT_LEAK, account_identity.FIXED_LINE, account_identity.ACCOUNT_DETAIL))
             context = {key: headers.get(key, "") for key in (

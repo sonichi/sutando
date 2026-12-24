@@ -371,6 +371,9 @@ class Gateway(unittest.TestCase):
         self.assertEqual(self.body("room", WORK[0]), (WORK[0], None))
         redirected = "[channel: !dm:chat.example]\n" + LEAKS[0]
         self.assertEqual(self.body("room", redirected), (redirected, None))
+        with mock.patch.object(self.m, "resolve_destination") as lookup:
+            self.body("room", "[channel: !other:chat.example]\n" + WORK[0])
+        lookup.assert_not_called()
 
     def test_the_package_reads_the_connector_and_the_desktop(self):
         for folder, name, data in (("claude-local/x", "index.json", {"k": "one@desk.example (Max)"}),
