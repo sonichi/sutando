@@ -5425,8 +5425,75 @@ class Health(Base):
         self.assertEqual(self.told(now), ("healthy", None))
         os.utime(path, (now - self.PENDING - 60,) * 2)
         self.assertEqual(self.told(now), ("abnormal", keepalive.TASK_DELIVERY_PENDING))
-        with mock.patch.object(Path, "glob", side_effect=OSError("gone")):
-            self.assertEqual(answers._never_published(self.home / "r", self.state), [])
+
+    def test_an_answer_whose_attempt_cannot_be_read_is_never_healthy(self):
+        """The task is left out because its answer exists, so the answer is the only sign of waiting work left."""
+        now, tid, old = time.time(), "task-1784700000005", time.time() - 2 * 3600
+        self.assertEqual(self.told(now, [(tid, now - 3 * 3600)]), ("abnormal", keepalive.TASK_OVERDUE))
+        path = self.home / "r" / f"{tid}.txt"
+        path.write_text("the answer")
+        os.utime(path, (old, old))
+        pending = ("abnormal", keepalive.TASK_DELIVERY_PENDING)
+        self.assertEqual(self.told(now), pending)
+        ledger = self.state / "relay-task-ledger.json"
+        for damage in ("{broken", "[]", '{"tasks": 1, "runs": 1}'):
+            with self.subTest(damage):
+                ledger.write_text(damage)
+                self.assertEqual(self.told(now), pending)
+                self.item(tid, "DELIVERED", now, provider_ref="$event")  # an earlier attempt's, for all that can be told
+                self.assertEqual(self.told(now), pending)
+                outbox._item_path(self.home / "r" / ".outbox", tid).unlink()
+        ledger.unlink()
+        self.item(tid, "DELIVERED", now, provider_ref="$event")
+        self.assertEqual(self.told(now), ("healthy", None))
+        (self.home / "r" / "task-not an id.txt").write_text("an answer no bridge can send")
+        os.utime(self.home / "r" / "task-not an id.txt", (old, old))
+        self.assertEqual(self.told(now), pending)
+
+    @unittest.skipIf(os.name == "nt" or not hasattr(os, "geteuid") or os.geteuid() == 0, "needs file permissions")
+    def test_whatever_is_there_and_cannot_be_read_is_reported_and_what_is_not_there_is_nothing(self):
+        now, old, tid = time.time(), time.time() - 2 * 3600, "task-1784700000005"
+        self.task_row(now)
+        self.item("task-1784700000009", "DELIVERED", now, provider_ref="$event")
+        self.assertEqual(self.told(now), ("healthy", None))
+        items = self.home / "r" / ".outbox" / outbox.ITEMS_DIR
+        for name, path, reason in (
+                ("an outbox record", next(items.iterdir()), keepalive.TASK_DELIVERY_PENDING), ("the outbox", items, keepalive.TASK_DELIVERY_PENDING),
+                ("the results folder", self.home / "r", keepalive.TASK_DELIVERY_PENDING),
+                ("the tasks folder", self.home / "t", keepalive.TASK_NOT_PICKED_UP)):
+            with self.subTest(name):
+                mode = path.stat().st_mode
+                path.chmod(0)
+                try:
+                    cfg = {"STATE_DIR": str(self.state), "CRON_DIR": str(self.home / "cron"), "AGENT_MXID": AGENT,
+                           "TASK_DIR": str(self.home / "t"), "RESULT_DIR": str(self.home / "r")}
+                    with mock.patch.object(keepalive, "hook_last_run", return_value=None):
+                        row = keepalive.health_row(cfg, self.home / "log", now=now)
+                finally:
+                    path.chmod(mode)
+                self.assertEqual((row["condition"], row["reason"]), ("abnormal", reason))
+        self.assertEqual(self.told(now), ("healthy", None))
+        self.task_row(now, [(tid, old)])
+        (self.home / "t" / f"{tid}.txt").chmod(0)
+        self.assertEqual(self.told(now), ("abnormal", keepalive.TASK_OVERDUE), "a task file that cannot be read")
+        (self.home / "t" / f"{tid}.txt").unlink()
+        shutil.rmtree(self.home / "t")
+        shutil.rmtree(self.home / "r")
+        with mock.patch.object(keepalive, "hook_last_run", return_value=None):
+            row = keepalive.health_row(cfg, self.home / "log", now=now)
+        self.assertEqual((row["condition"], row["reason"]), ("healthy", None), "nothing there is nothing open")
+
+    def test_an_entry_that_goes_while_it_is_read_is_nothing(self):
+        gone, odd = mock.Mock(path="/x/task-1.txt"), mock.Mock(path="/x/task-2.txt")
+        gone.name, odd.name = "task-1.txt", "task-2.txt"
+        gone.stat.side_effect, odd.stat.side_effect = FileNotFoundError, PermissionError
+        for entry, unreadable in ((gone, False), (odd, True)):
+            with mock.patch.object(answers.os, "scandir") as scan:
+                scan.return_value.__enter__.return_value = [entry]
+                self.assertEqual(answers.listing(Path("/x"), "task-", ".txt"), ([], unreadable))
+        self.item("task-1784700000009", "DELIVERED", time.time())
+        with mock.patch.object(Path, "read_text", side_effect=FileNotFoundError):
+            self.assertEqual(answers._records(self.home / "r"), ([], False))
 
     def test_a_refused_answer_is_reported_after_its_task_and_result_were_retired(self):
         now, old = time.time(), time.time() - 5 * 3600

@@ -1,12 +1,14 @@
 """What became of the answers this agent gave, read from the outbox itself.
 
 A task file and a result file come and go: a result stays while its delivery is retried, and a refused one is moved
-aside with its task archived. The outbox record outlives both, so health reads it, never the files' presence."""
+aside with its task archived. The outbox record outlives both, so health reads it, never the files' presence. What is there and cannot be read is unknown, and unknown is reported,
+never taken for nothing."""
 from __future__ import annotations
 
-import contextlib
 import json
+import os
 from pathlib import Path
+from typing import NamedTuple
 
 from ... import gateway_instance, local_task_protocol, outbox, task_attempts
 from ...delivery_core import is_really_delivered
@@ -15,52 +17,72 @@ from ...proactive_routing import PROACTIVE_OUTBOX_DIRNAME
 ENDED = ("DELIVERED", "PARKED")
 
 
-def _roots(result_dir: Path) -> "list[Path]":
-    """Every instance's result outbox; the proactive one holds lines, not answers."""
-    with contextlib.suppress(OSError):
-        return sorted(p for p in Path(result_dir).glob(".outbox*") if p.name != PROACTIVE_OUTBOX_DIRNAME and p.is_dir())
-    return []
-
-
-def _read(path: Path) -> dict:
+def listing(folder: Path, prefix: str = "", suffix: str = "") -> "tuple[list[tuple[Path, float]], bool]":
+    """([(entry, when it last changed)], whether anything there could not be read). A folder or an entry that is
+    not there is nothing; one that is there and cannot be read is never taken for nothing."""
+    found, unreadable = [], False
     try:
-        record = json.loads(path.read_text(encoding="utf-8"))
-    except (ValueError, RecursionError):
-        record = None
-    return record if isinstance(record, dict) else {"status": "PARKED"}
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                if entry.name.startswith(prefix) and entry.name.endswith(suffix):
+                    try:
+                        found.append((Path(entry.path), entry.stat().st_mtime))
+                    except FileNotFoundError:
+                        continue
+                    except OSError:
+                        unreadable = True
+    except FileNotFoundError:
+        pass
+    except OSError:
+        unreadable = True
+    return sorted(found), unreadable
 
 
-def _records(result_dir: Path) -> "list[tuple[dict, float]]":
-    """(record, when it last changed) of every answer in the outboxes; one that cannot be read is PARKED."""
+def _records(result_dir: Path) -> "tuple[list[tuple[dict, float]], bool]":
+    """([(record, when it last changed)] of every answer in every instance's outbox, whether any part could not be
+    read). A record that is no record is PARKED; the proactive outbox holds room lines, not answers."""
+    roots, unreadable = listing(result_dir, ".outbox")
     found = []
-    for root in _roots(result_dir):
-        for path in outbox._items_dir(root).glob("*.json"):
-            with contextlib.suppress(OSError):
-                found.append((_read(path), path.stat().st_mtime))
-    return found
+    for root, _at in roots:
+        if root.name == PROACTIVE_OUTBOX_DIRNAME or not root.is_dir():
+            continue
+        items, unread = listing(outbox._items_dir(root), suffix=".json")
+        unreadable |= unread
+        for path, at in items:
+            try:
+                record = json.loads(path.read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                continue
+            except OSError:
+                unreadable = True
+                continue
+            except (ValueError, RecursionError):
+                record = None
+            found.append((record if isinstance(record, dict) else {"status": "PARKED"}, at))
+    return found, unreadable
 
 
-def undelivered(result_dir: Path, state_dir: Path) -> "tuple[float | None, float | None, float | None]":
-    """Three times, each since when the oldest such answer made no progress: one still to be sent; a parked one with
-    no answer really delivered after it; any parked one. A later delivery shows the way out works again."""
-    records = _records(result_dir)
+class Undelivered(NamedTuple):
+    """Each time is since when the oldest such answer made no progress, or None. `waiting`: still to be sent, or its
+    attempt cannot be told. `unproven`: given up, with no answer really delivered after it. `parked`: given up,
+    whatever came after. `unreadable`: some answer or record is there and cannot be read."""
+    waiting: "float | None"
+    unproven: "float | None"
+    parked: "float | None"
+    unreadable: bool
+
+
+def undelivered(result_dir: Path, state_dir: Path) -> Undelivered:
+    records, unreadable = _records(result_dir)
+    results, unread = listing(result_dir, "task-", ".txt")
     waiting = [at for record, at in records if record.get("status") not in ENDED]
-    waiting += _never_published(result_dir, state_dir)
+    # An answer on disk that no outbox record accounts for: nothing sent it, or the ledger cannot say which would be.
+    waiting += [at for path, at in results if not recorded(result_dir, path.stem, state_dir)]
     last = max((at for record, at in records if is_really_delivered(record)), default=None)
     parked = [at for record, at in records if record.get("status") == "PARKED"]
     unproven = [at for at in parked if last is None or last <= at]
-    return min(waiting, default=None), min(unproven, default=None), min(parked, default=None)
-
-
-def _never_published(result_dir: Path, state_dir: Path) -> "list[float]":
-    """Times of the answers on disk that no outbox has a record of: nothing has tried to send them."""
-    found = []
-    with contextlib.suppress(OSError):
-        for path in Path(result_dir).glob("task-*.txt"):
-            root, item, _entry = _current(result_dir, path.stem, state_dir)
-            if item is not None and outbox.item_status(root, item) is None:
-                found.append(path.stat().st_mtime)
-    return found
+    return Undelivered(min(waiting, default=None), min(unproven, default=None), min(parked, default=None),
+                       unreadable or unread)
 
 
 def _current(result_dir: Path, tid: str, state_dir: Path) -> "tuple[Path, str | None, object]":
@@ -80,7 +102,8 @@ def _current(result_dir: Path, tid: str, state_dir: Path) -> "tuple[Path, str | 
 
 
 def recorded(result_dir: Path, tid: str, state_dir: Path) -> bool:
-    """The outbox has an answer of the attempt now current for `tid`, whatever became of it."""
+    """The outbox has an answer of the attempt now current for `tid`, whatever became of it. False when the ledger or
+    the record cannot be read, so the task or its answer still counts as waiting."""
     root, item, _entry = _current(result_dir, tid, state_dir)
     return item is not None and outbox.item_status(root, item) is not None
 

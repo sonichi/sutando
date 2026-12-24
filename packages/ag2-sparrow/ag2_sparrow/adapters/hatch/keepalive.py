@@ -89,7 +89,7 @@ REASON_HINTS = {
                            f"and has made no progress on it for over {DELIVERY_PENDING_S // 60} "
                            "minutes (queued, retrying or parked): check Sparrow's log and "
                            "RESULT_DIR/undelivered/. The row is healthy with this reason once a later "
-                           "answer was delivered",
+                           "answer was delivered. Without a time: a result or an outbox record there cannot be read",
     LISTENER_NOT_CONNECTED: "Sparrow is running but not connected to its gateway, so no task reaches "
                             "this agent; a restart does not fix a rejected token: fix the relay "
                             "token (REMOTE_TASK_TOKEN) or the connection; ag2-sparrow-hatch "
@@ -1706,8 +1706,11 @@ def open_tasks(cfg: dict, now: float) -> "tuple[list, float | None, dict]":
         items = task_fields.list_open_tasks(Path(cfg.get("TASK_DIR") or _dirs.task_dir()),
                                             result_dir, instance=None)
     except OSError:
-        return [], None, {}
-    waiting: list = []
+        return [], None, {}  # health_row reports a folder that cannot be read
+    # A task file that is there and cannot be read is still a task nobody took.
+    known = {item["task_id"] for item in items}
+    waiting: list = [at for path, at in answers.listing(Path(cfg.get("TASK_DIR") or _dirs.task_dir()), "task-", ".txt")[0]
+                     if path.stem not in known and not os.path.lexists(result_dir / path.name)]
     held = None
     stuck: dict = {}
     for item in items:
@@ -1726,7 +1729,7 @@ def open_tasks(cfg: dict, now: float) -> "tuple[list, float | None, dict]":
                 stuck[outcome] = min(t for t in (stuck.get(outcome), mark["since"]) if t is not None)
         elif ts is not None:
             waiting.append(ts)
-    return waiting, held, stuck
+    return sorted(waiting), held, stuck
 
 
 def _answered_later(cfg: dict, arrived: float) -> bool:
@@ -1785,7 +1788,12 @@ def health_row(cfg: dict, log: Path, now: float | None = None) -> dict | None:
     unproven = next((t for t in overdue if not _answered_later(cfg, t)), None)
     if unproven is not None:
         problems.append((TASK_OVERDUE, unproven + overdue_s))
-    unsent, refused, parked = answers.undelivered(Path(cfg.get("RESULT_DIR") or _dirs.result_dir()), _state_dir(cfg))
+    if answers.listing(Path(cfg.get("TASK_DIR") or _dirs.task_dir()), "task-", ".txt")[1]:
+        problems.append((TASK_NOT_PICKED_UP, None))
+    unsent, refused, parked, unreadable = answers.undelivered(
+        Path(cfg.get("RESULT_DIR") or _dirs.result_dir()), _state_dir(cfg))
+    if unreadable:
+        problems.append((TASK_DELIVERY_PENDING, None))
     pending = min((t for t in (unsent, refused) if t is not None), default=None)
     if pending is not None and now - pending > DELIVERY_PENDING_S:
         problems.append((TASK_DELIVERY_PENDING, pending + DELIVERY_PENDING_S))
