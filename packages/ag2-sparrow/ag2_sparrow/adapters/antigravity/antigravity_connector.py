@@ -970,7 +970,8 @@ def build_parser():
     ap.add_argument("--once", type=count_arg, default=0, help="exit after N tasks")
     ap.add_argument("--idle-exit", type=float, default=0, help="exit after S idle seconds")
     ap.add_argument("--poll", type=float, default=0.2)
-    ap.add_argument("--turn-timeout", type=float, default=900)
+    ap.add_argument("--turn-timeout", type=float, default=1800,
+                    help="seconds one turn may run (the job's TURN_TIMEOUT); 30 minutes unless set")
     ap.add_argument("--rpc-timeout", type=float, default=60)
     ap.add_argument("--interrupt-grace", type=float, default=15)
     return ap

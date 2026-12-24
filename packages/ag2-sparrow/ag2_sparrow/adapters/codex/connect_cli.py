@@ -100,7 +100,8 @@ def connector_argv(cfg: dict, root: str, root_fd: int) -> list:
     # The AG2 Space tools as the agent itself: only with both its own token file and the desktop's proxy.
     if cfg.get("MCP_PROXY_COMMAND") and cfg.get("TOKEN_ENV_FILE"):
         argv += ["--token-env-file", cfg["TOKEN_ENV_FILE"], "--mcp-proxy-command", cfg["MCP_PROXY_COMMAND"]]
-    return argv
+    # The room tools' per-turn grant lasts as long as the turn may (codex_connector: turn timeout + grace).
+    return argv + cb.turn_timeout_argv(cfg)
 
 
 def resume_thread_problem(thread: str, codex_home: str) -> str:

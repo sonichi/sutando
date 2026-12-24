@@ -94,7 +94,7 @@ def connector_argv(cfg: dict, root: str, root_fd: int) -> list:
         argv += ["--token-env-file", cfg["TOKEN_ENV_FILE"], "--agent-id", cfg.get("AGENT_ID", "")]
     if cfg.get("MCP_PROXY_COMMAND"):
         argv += ["--mcp-proxy-command", cfg["MCP_PROXY_COMMAND"]]
-    return argv
+    return argv + cb.turn_timeout_argv(cfg)
 
 
 def probe(cfg: dict, factory=gc.AcpClient, timeout: float = PROBE_TIMEOUT_S) -> "tuple[str, str]":
