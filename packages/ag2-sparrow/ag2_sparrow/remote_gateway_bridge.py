@@ -4055,6 +4055,8 @@ def _whole_reply(path: str, resp, read):
         length = (getattr(resp, "headers", None) or {}).get("Content-Length")
         _log(f"broken answer to {'/'.join(path.partition('?')[0].split('/')[:3])}: {got} bytes arrived, "
              f"{f'{int(length)} announced' if str(length or '').isdecimal() else 'no length announced'}")
+        if path.startswith("/v1/tasks?wait="):
+            _note_cut_poll()
         raise
 
 
@@ -7105,6 +7107,9 @@ def _emit_gateway_status(connected: bool, *, error: str | None = None,
             payload["gateway_timings"] = _GATEWAY_TIMINGS.snapshot()
         if _POLL_STREAK["timeouts"]:
             payload["consecutive_poll_timeouts"] = _POLL_STREAK["timeouts"]
+        cut = _cut_polls_lately()
+        if cut:
+            payload["cut_polls"] = cut
         if _POLL_STREAK["stuck_since"] is not None:
             payload["stuck_poll"] = True
             payload["stuck_since"] = int(_POLL_STREAK["stuck_since"])
@@ -9354,6 +9359,36 @@ def _relay_failed_sent(broker_id: str) -> bool:
     return False
 
 
+# From a task answer that did not arrive whole until this long passed without one, a poll asks for one task at a
+# time, so a long task cannot keep the others back. An older server ignores the parameter.
+CUT_POLL_HOLD_S = 600.0
+_CUT_POLLS: dict = {"until": 0.0, "count": 0, "since": None, "at": None}
+
+
+def _note_cut_poll(cut: bool = True) -> None:
+    """`cut` False: closed with no answer at all, which a restarting relay does too, so it is not reported as a cut."""
+    now = time.time()
+    _CUT_POLLS["until"] = now + CUT_POLL_HOLD_S
+    if cut:
+        if not _cut_polls_lately():
+            _CUT_POLLS.update(count=0, since=now)
+        _CUT_POLLS.update(count=_CUT_POLLS["count"] + 1, at=now)
+
+
+def _cut_polls_lately() -> "dict | None":
+    """The run of cut task answers for the status, None once CUT_POLL_HOLD_S passed without one. Empty answers in
+    between end nothing: they are short, so they get through while tasks do not."""
+    at = _CUT_POLLS["at"]
+    if at is None or not 0 <= time.time() - at < CUT_POLL_HOLD_S:
+        return None
+    return {"count": _CUT_POLLS["count"], "since": int(_CUT_POLLS["since"]), "last_at": int(at)}
+
+
+def _poll_path(wait: int) -> str:
+    one = 0 < _CUT_POLLS["until"] - time.time() <= CUT_POLL_HOLD_S
+    return f"/v1/tasks?wait={wait}{_POLL_PROOF}{'&max_tasks=1' if one else ''}"
+
+
 _POLL_ANOMALIES = 0
 _POLL_ANOMALY_LINE = ""  # the last anomaly's line: built from our own fields, logged by the loop
 
@@ -9374,6 +9409,7 @@ def _poll_task_list(resp) -> list:
     if isinstance(tasks, list):
         return tasks
     _POLL_ANOMALIES += 1
+    _note_cut_poll()
     meta = getattr(_RESP_META, "last", None) or {}
     shape = "an empty body" if resp == {} else f"{type(resp).__name__} without a tasks list"
     _POLL_ANOMALY_LINE = (
@@ -13519,7 +13555,7 @@ def _serve_once(budget_s: float) -> int:
         left = intake_end - ONCE_ACK_RESERVE_S - time.monotonic()
         if left >= 1:
             try:
-                resp = _req("GET", f"/v1/tasks?wait={max(1, int(left))}{_POLL_PROOF}",
+                resp = _req("GET", _poll_path(max(1, int(left))),
                             timeout=POLL_READ_TIMEOUT_S, deadline=time.monotonic() + left)
                 answered = True
             except (TimeoutError, socket.timeout):
@@ -13530,6 +13566,7 @@ def _serve_once(budget_s: float) -> int:
                 if not isinstance(getattr(e, "reason", e), http.client.RemoteDisconnected):
                     raise
                 _log("hook pass: the poll was closed with no answer — read as an empty poll")
+                _note_cut_poll(cut=False)
                 resp, answered = {"tasks": []}, False
             tasks, fates = _receive_round(poll_owner.tasks(resp, _poll_task_list(resp)))
             dropped: list = []
@@ -13731,7 +13768,7 @@ def main() -> int | None:
             _RESP_META.last = None
             try:
                 # The whole poll is bounded, not each socket read: a body that drips held it open.
-                resp = _req("GET", f"/v1/tasks?wait={_poll_wait(inflight)}{_POLL_PROOF}",
+                resp = _req("GET", _poll_path(_poll_wait(inflight)),
                             timeout=POLL_READ_TIMEOUT_S,
                             deadline=time.monotonic() + POLL_READ_TIMEOUT_S)
                 last_poll_ok = poll_grace_since = time.time()
@@ -13750,7 +13787,9 @@ def main() -> int | None:
                 _log(f"poll read timed out after {POLL_READ_TIMEOUT_S}s inside the "
                      f"{POLL_TIMEOUT_GRACE_S:g}s grace — treated as an empty poll")
                 resp = {"tasks": []}
-            except _NETWORK_ERRORS:
+            except _NETWORK_ERRORS as e:
+                if isinstance(e, http.client.RemoteDisconnected):
+                    _note_cut_poll(cut=False)
                 # Not a held poll. HTTPError is a URLError, so a poll answered 502 ends the
                 # streak too: the relay answered the poll instead of holding it.
                 _poll_streak_reset()

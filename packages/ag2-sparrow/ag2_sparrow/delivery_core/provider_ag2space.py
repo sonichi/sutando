@@ -142,9 +142,9 @@ class AG2SpaceResultProvider:
                     f"gateway refused {item_id}: HTTP {e.code}") from e
             raise ProviderIndeterminate(
                 f"gateway retryable response for {item_id}: HTTP {e.code}") from e
-        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError) as e:
-            # urllib can't separate connect-refused from response-lost-
-            # after-send; the idempotent re-send resolves the ambiguity.
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError, ValueError) as e:
+            # urllib can't separate connect-refused from response-lost-after-send, and an answer cut on its way
+            # (a ValueError: no JSON) may follow a stored result; the idempotent re-send resolves the ambiguity.
             raise ProviderIndeterminate(
                 f"transport failure for {item_id}: {e}") from e
         # A 2xx is the broker RECORDING the result, not its Matrix send; only an

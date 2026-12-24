@@ -334,6 +334,9 @@ def main() -> int:
     check("IncompleteRead on the delivery read -> unreadable -> CONFIRMED on the accept",
           r.outcome is DeliveryOutcome.CONFIRMED and r.provider_ref == "accepted"
           and "unconfirmed" in r.detail)
+    r, gw = outcome_of(json.JSONDecodeError("cut", "{", 1))
+    check("an answer that is no JSON -> Indeterminate: the reply may be stored, and is sent again",
+          isinstance(r, ProviderIndeterminate), repr(r))
     r, gw = outcome_of(http.client.IncompleteRead(b""))
     check("IncompleteRead on the POST -> Indeterminate (re-send resolves it)",
           isinstance(r, ProviderIndeterminate))
