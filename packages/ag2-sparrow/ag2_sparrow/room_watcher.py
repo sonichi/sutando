@@ -71,6 +71,8 @@ def take(w: Watcher, task: dict, headers: dict, now: float) -> str:
     why = room_observe.owner_watch_reason(facts, str(task.get("task") or ""), w.owner, w.names) or ""
     if not (why and room and event) or (_is_agent(sender) and why != "owner_mentioned"):
         return ""
+    if not room_observe.bind(w.home, room, event, w.owner, now):
+        return ""       # it was read for another owner first, or the owner has just changed
     label = " ".join(w.clean(str(task.get("sender_name") or "")).split())[:120]
     room_observe.enqueue(w.home, room, {
         "event": event, "reason": why, "summary": _excerpt(w.clean(said)), "sender": label or "Someone", "from": sender,

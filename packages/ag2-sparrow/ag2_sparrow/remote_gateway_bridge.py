@@ -569,15 +569,21 @@ ROOM_WATCH_TICK_S = 10.0
 _ROOM_WATCH_NEXT = {"at": 0.0}
 
 
+def _checked_connection() -> tuple:
+    """(agent, owner, owner DM) as checked now, asked anew each time; three empty words while unchecked."""
+    owner, room = str(_ROUTING.get("checked_owner") or ""), _ROUTING["owner_dm"]
+    return (_reenroll_identity(), owner, room) if owner and room else ("", "", "")
+
+
 def _room_watcher() -> "room_watcher.Watcher | None":
     """The built-in watcher, while it is on, the host has no playbook of its own, and there is a checked owner
     DM to tell: without one the capability is not named, so the platform hands over no watched message."""
-    owner, room = str(_ROUTING.get("checked_owner") or ""), _ROUTING["owner_dm"]
-    if not ROOM_WATCH or not (owner and room) or _host_observes():
+    owner = _checked_connection()[1]
+    if not ROOM_WATCH or not owner or _host_observes():
         return None
     state = _STATE / f"room-watch{_INST_SUFFIX}" if _INST_SUFFIX else _STATE
     return room_watcher.Watcher(
-        owner_notice.Home(state, RESULTS_DIR, lambda: (_reenroll_identity(), owner, room)), owner,
+        owner_notice.Home(state, RESULTS_DIR, _checked_connection), owner,
         room_watcher.owner_names(os.environ.get("SPARROW_OWNER_NAMES")),
         lambda text: filter_chat_secrets(text).text, room_link)
 

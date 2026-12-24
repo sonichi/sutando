@@ -178,6 +178,30 @@ class Watching(Base):
             self.serve("noon is fine", **{"user_id": OTHER, **talk})
         self.assertIn("lunch", self.notes(after=200)[0])
 
+    def owned_by(self, owner, dm):
+        self.m._ROUTING.update(owner_dm=dm, checked_owner=owner)
+
+    def test_a_message_read_for_one_owner_is_never_told_to_the_next(self):
+        q = dict(source_message_id="$q", id="task-q")
+        with mock.patch.object(self.m, "refresh_routing"):
+            self.serve("ask Robin about the secret plan", **q)
+            self.owned_by("@kim:example.org", "!kimdm:example.org")
+            self.serve("ask Robin about the secret plan", **q)          # served again, to the next owner's agent
+            self.m._send_watch_notes()
+            self.serve("ask Robin about lunch", source_message_id="$k", id="task-k")    # Kim's own
+            self.owned_by(OWNER, DM)
+            self.assertEqual(self.notes(after=5000), [], "Kim's is not Robin's, and Robin's went with the change")
+
+    def test_an_owner_who_changes_while_the_message_is_read_gets_nothing(self):
+        real = self.m.room_watcher.room_observe.bind
+
+        def late(*a):
+            self.owned_by("@kim:example.org", "!kimdm:example.org")
+            return real(*a)
+        with mock.patch.object(self.m.room_watcher.room_observe, "bind", side_effect=late):
+            self.assertEqual(self.serve("ask Robin"), "consumed")
+        self.assertFalse((self.m._STATE / "room-observe.json").exists())
+
     def test_a_note_never_goes_to_the_next_owner(self):
         self.serve("ask Robin about the secret plan")
         self.m._ROUTING.update(owner_dm="!kimdm:example.org", checked_owner="@kim:example.org")

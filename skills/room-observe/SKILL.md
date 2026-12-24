@@ -73,7 +73,7 @@ Everything else stays silent:
 
 ```bash
 python3 skills/room-observe/scripts/observe_state.py report --room '<channel_id>' \
-  --owner '<owner mxid>' --event '<source_message_id>' --reason <reason> --summary '<one line: who wants what>' \
+  --event '<source_message_id>' --reason <reason> --summary '<one line: who wants what>' \
   --sender '<sender_name>' --link '<matrix.to link to the message>'
 ```
 
@@ -98,7 +98,7 @@ python3 skills/room-observe/scripts/observe_state.py deliver --claim '<claim>' \
 - `expired` or `unknown` (exit 3): the batch went back to the queue; step 1 hands it to you again.
 - A batch holds at most 10 items, all of them in `message`. The rest stay queued, and `message` ends with `+K more, in the next DM`.
 - A DM whose outcome stays unknown for an hour is not sent again. The room's next DM says that an earlier note may not have arrived.
-- A note belongs to the owner you had when it was queued. If your owner changes, what waits is deleted, never told to the new one.
+- `classify` ties a note to its `--owner`. If your owner changes after that, the note is discarded at whatever step it is, never told to the new one. `discarded` (exit 3) from `report` says so: write `[no-send]`.
 - Windows, leases and the 7-day dedupe use the host's wall clock, so a clock that jumps moves them with it.
 - Propose a next step when there is one. For an owner mention, say who mentioned your owner and what about. Never answer for your owner.
 - Then write `[no-send]` as the result. Nothing goes to the room.

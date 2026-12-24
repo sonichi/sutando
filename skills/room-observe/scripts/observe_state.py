@@ -37,7 +37,7 @@ if str(REPO / "src") not in sys.path:
 import owner_notice  # noqa: E402,F401
 
 from room_observe import (  # noqa: E402,F401
-    DM_WINDOW, LEASE, REASONS, StateCorrupt, _ask_after, _close, deliver, flush, owner_watch_reason,
+    DM_WINDOW, LEASE, REASONS, StateCorrupt, _ask_after, _close, bound_owner, deliver, flush, owner_watch_reason,
     reason_to_report, report, settle)
 
 HOLD = 3
@@ -57,7 +57,6 @@ def _main(argv, workspace: Optional[Path] = None, now: Optional[float] = None) -
     p.add_argument("--event", required=True)
     p.add_argument("--reason", choices=REASONS, required=True)
     p.add_argument("--summary", required=True)
-    p.add_argument("--owner", default="")
     p.add_argument("--sender", default="")
     p.add_argument("--link", default="")
     p.add_argument("--window", type=float, default=DM_WINDOW)
@@ -85,12 +84,14 @@ def _dispatch(args, workspace: Optional[Path], now: float) -> int:
         except OSError:
             print("[no-send]")
             return HOLD
-        why = reason_to_report(workspace, text, args.owner, args.owner_name, args.answered, args.needs_input)
+        why = reason_to_report(workspace, text, args.owner, args.owner_name, args.answered, args.needs_input,
+                               now=now)
         print("[no-send]" if why is None else f"report: {why}")
         return HOLD if why is None else 0
     elif args.cmd == "report":
         item = {"event": args.event, "reason": args.reason, "summary": args.summary[:500],
-                "sender": args.sender[:120], "link": args.link[:500], "at": now, "owner": args.owner}
+                "sender": args.sender[:120], "link": args.link[:500], "at": now,
+                "owner": bound_owner(workspace, args.room, args.event)}
         settle(workspace, args.room, now)
         batch, why = report(workspace, args.room, item, args.window, now, args.lease)
         if batch is None:
