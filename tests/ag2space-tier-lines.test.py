@@ -71,6 +71,8 @@ class TierLines(unittest.TestCase):
         for tier, collaborator in (("team", False), ("team", True), ("guest", False)):
             block = "\n".join(guardrail.ag2space_tier_lines(tier, collaborator, self.PATH))
             self.assertEqual(block.count(guardrail.OWNER_ONLY_RULE), 1, (tier, collaborator))
+        # Discord writes its team and guest blocks itself; the collaborator one is the shared rulebook.
+        self.assertEqual((REPO / "src" / "discord-bridge.py").read_text().count("- {OWNER_ONLY_RULE}"), 2)
         for said in ("account", "email", "plan and usage", "TEAM", "GUEST", "ask the owner"):
             self.assertIn(said, guardrail.OWNER_ONLY_RULE)
 

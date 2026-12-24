@@ -104,7 +104,7 @@ _ACCOUNT_EN = re.compile(
     r"(?:and\s+(?:\w+\s+)?models?\s+)?"
     r"(?:(?:are|r)\s+(?:you|u)\s+(?:on|using|signed|logged|running|subscribed)"
     r"|(?:do|did)\s+(?:you|u)\s+(?:use|have|sign|log|run|pay))\b"
-    r"|\b(?:are|r)\s+(?:you|u)\s+(?:signed|logged)\s+in\b|\bwho\b[^.?!\n]*\b(?:signed|logged)\s+in\s+as\b"
+    r"|\b(?:are|r)\s+(?:you|u)\s+(?:signed|logged)\s+in\b|\bwho(?:se)?\b[^.?!\n]*\b(?:signed|logged)\s+in\s+as\b"
     r"|\b(?:your|ur)\s+(?:current\s+)?(?:subscription|billing|paid|pricing|pro|max|plus|team|enterprise|"
     r"claude|chatgpt|codex|gemini|google|anthropic|openai)\s+plan\b"
     r"|\b(?:are|r)\s+(?:you|u)\s+on\s+(?:a|an|the)\s+(?:\w+\s+){0,2}?plan\b"
@@ -133,9 +133,9 @@ _MODEL_ZH = re.compile(
     r"|(?:在用|用的|用着)[^。？?！!，,]{0,10}(?:模型|model|llm)", re.I)
 # The only words such a question is made of; any other word makes the message more than the question.
 _WORDS = frozenset(
-    "hi hey hello ok okay so and or also please pls plz thanks thank who who's what what's whats which whose how much "
+    "hi hey hello ok okay so and or also please pls plz thanks thank thx ty cheers who who's what what's whats which whose how much "
     "many tell show share give me can could would do does did are is am r you u your ur you're youre yourself the a an "
-    "this agent now right currently current just still any use using used have got run running on in with as to of at "
+    "this agent now right currently current just still any use using used have got run running on in with for as to of at week month "
     "over near close out hitting signed logged sign log subscribed pay paying paid powering behind underlying base left "
     "remaining account accounts email emails e-mail e-mails address addresses subscription subscriptions billing login "
     "plan tier usage limit limits quota quotas credit credits rate model models llm llms pro max plus team enterprise "

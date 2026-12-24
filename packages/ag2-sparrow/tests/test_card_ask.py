@@ -314,13 +314,16 @@ class Desk(unittest.TestCase):
         for tier in ("team", "guest"):
             for said in WORK_MESSAGES + ("/model is broken on the settings page", "/account shows the wrong name"):
                 with self.subTest(tier=tier, said=said):
-                    self.assertEqual(self.task(said, tier=tier, kind="room"), "")
+                    self.assertEqual(self.task(" ".join(said.splitlines()), tier=tier, kind="room"), "")
         self.assertEqual((self.offers(), self.written, self.by_card), ((0, [0, 0]), [], []))
 
     def test_a_question_after_a_mention_is_answered(self):
         self.model.current_name = lambda: "Opus"
         said_of = {"account": (card_desk.ACCOUNT_OWNER_ONLY, card_desk.ACCOUNT_OWNER_ONLY_ZH),
                    "model": (card_desk.MODEL_NAME % "Opus", card_desk.MODEL_NAME_ZH % "Opus")}
+        self.assertEqual(self.answered("@agent-a:example.org switch account", "team"), card_desk.SWITCH_OWNER_ONLY)
+        self.assertEqual(self.answered("@agent-a:example.org /model", "guest"), card_desk.ASK_OWNER)
+        self.written.clear()
         for said, kind in MENTIONED:
             with self.subTest(said=said):
                 self.assertEqual(self.answered(said, "team"), said_of[kind][card_words.is_zh(said)])
@@ -330,6 +333,7 @@ class Desk(unittest.TestCase):
                 '"@x:example.org", "body": "which account are you on?"} [End AG2 Space reply context] ')
         self.assertEqual(self.task(lead + "done, thanks", tier="team", kind="room"), "")
         self.assertEqual(self.task(lead + "> which account are you on?\n\ndone", tier="team", kind="room"), "")
+        self.assertEqual(self.task("> which account are you on? done", tier="team", kind="room"), "")
         self.assertEqual(self.written, [])
 
     def test_a_short_question_about_the_account_or_model_is_answered_in_code(self):
