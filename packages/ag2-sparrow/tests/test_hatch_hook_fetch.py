@@ -1608,7 +1608,7 @@ class OutboundOwnership(unittest.TestCase):
         def blocked(method, path, body=None, **k):
             if path == "/v1/results":
                 succ["proc"] = subprocess.Popen([sys.executable, "-c", BLOCKED_OUTBOUND_SUCCESSOR], env=env,
-                                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+                                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
                 self.assertTrue(read_until(succ["proc"].stdout, "waiting"))
                 time.sleep(1.5)                    # the send is stuck; the successor is trying the locks
                 succ["early"] = succ["proc"].poll()
@@ -1616,8 +1616,11 @@ class OutboundOwnership(unittest.TestCase):
         m._req = blocked
         m._serve_once(5)
         m._release_singleton()
-        out, _ = succ["proc"].communicate(timeout=30)
-        report = json.loads([ln for ln in out.splitlines() if ln.startswith("{")][-1])
+        out, err = succ["proc"].communicate(timeout=30)
+        reports = [ln for ln in out.splitlines() if ln.startswith("{")]
+        self.assertTrue(reports, f"the successor printed no report (exit {succ['proc'].returncode})"
+                                 f"\nstderr: {err[-2000:]}")
+        report = json.loads(reports[-1])
         self.assertIsNone(succ["early"], "the successor did not get the locks during the send")
         self.assertGreaterEqual(report["waited"], 1.4)
         self.assertEqual(report["inflight"], [], "it starts from the set the pass saved after delivering")
