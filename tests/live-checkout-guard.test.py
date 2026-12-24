@@ -118,6 +118,42 @@ class Live(unittest.TestCase):
         self.refused("cd $W; git merge x")
         self.refused("cd - ; git merge x")
 
+    def test_a_cd_that_is_itself_conditional_may_be_skipped_so_the_place_before_it_counts(self):
+        p = self.tree  # an existing directory: `git worktree add` on it fails, and `cd` after && is then skipped
+        self.refused(f"git worktree add {p} -b b origin/main && cd {p}; git merge x")
+        self.refused(f"true || cd {p}; git merge x")
+        self.refused(f"test -d {p} && cd {p}; git merge x")
+        self.refused(f"if test -d {p}; then cd {p}; fi; git merge x")
+        self.refused(f"cd {self.root / 'missing'} && cd {p}; git merge x", cwd=self.live)
+        self.allowed(f"cd {self.other} && cd {p}; git merge x", cwd=self.live)  # the first cd works: never in live
+        self.allowed(f"cd {p}; git merge x")  # a cd that always runs and works
+        self.allowed(f"cd {p} && git merge x")
+        self.allowed(f"true && cd {p} && git merge x")  # skipped together with the call
+        self.allowed(f"git worktree add {p} -b b origin/main && cd {p} && git merge x")
+
+    def test_pull_is_allowed_only_when_it_can_only_fast_forward(self):
+        for cmd in ("git pull", "git pull origin main", "git pull --rebase", "git pull --no-ff", "git pull --ff", "git pull --squash",
+                    "git pull --rebase --ff-only", "git -c pull.rebase=true pull"):
+            with self.subTest(cmd=cmd):
+                self.refused(cmd)
+        for cmd in ("git pull --ff-only", "git pull --ff-only origin main", "git -C . pull --ff-only", "git -c pull.ff=only pull"):
+            with self.subTest(cmd=cmd):
+                self.allowed(cmd)
+        git("config", "pull.ff", "only", cwd=self.live)  # the repository's own setting makes a plain pull fast-forward only
+        self.allowed("git pull")
+        self.allowed("git pull origin main")
+        self.refused("git pull --rebase")
+        self.refused("git pull --no-ff")
+        self.allowed("git pull", cwd=self.tree)
+
+    def test_cherry_pick_revert_and_am_are_refused_and_restore_and_clean_are_not(self):
+        for cmd in ("git cherry-pick abc", "git revert HEAD", "git am x.patch"):
+            with self.subTest(cmd=cmd):
+                self.refused(cmd)
+        for cmd in ("git restore a.txt", "git clean -n", "git stash list"):  # left out on purpose
+            with self.subTest(cmd=cmd):
+                self.allowed(cmd)
+
     def test_nothing_is_decided_without_a_configured_repo_or_with_a_repo_that_is_not_one(self):
         self.assertEqual(self.hits("git merge x", argv=[]), [])
         self.assertEqual(self.hits("git merge x", argv=["--repo", str(self.other)]), [])
