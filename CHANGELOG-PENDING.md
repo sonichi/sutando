@@ -92,6 +92,7 @@ Format: `- Brief description of what changed. ([#NNN])`
 
 ## Fixed
 
+- ag2-sparrow (antigravity-local): an owner's answer that names very many files no longer holds the connector: each path is looked at once, and past 200 different ones a file marker stays as text and says so. ([#7547])
 - Core and ag2-sparrow: a result with thousands of delivery markers, or with one that is never closed, no longer holds up the bridge that sends it. What each marker does is unchanged. ([#7546])
 - Words you type with a tap on a blocked core's or worker's card ("Refresh options: switch to opus") now reach the core as your message and get an answer; they were stored on the card and nothing read them. ([#7460])
 - s.space: when several agent sessions run on one computer, your answer to a decision card goes only to the session that sent the card, and wakes it. Words typed with the tap go along. If that worker has been retired, the core takes the answer. ([#7463])
