@@ -28,7 +28,9 @@ from pathlib import Path
 from unittest import mock
 
 REPO = Path(__file__).resolve().parent.parent
-sys.path[:0] = [str(REPO / "src"), str(REPO / "shared")]
+sys.path[:0] = [str(REPO / "src"), str(REPO / "shared"), str(REPO / "tests")]
+
+from _helpers.hermetic_env import hermetic_env  # noqa: E402
 
 import private_file  # noqa: E402
 
@@ -289,9 +291,8 @@ class EngineWriters(unittest.TestCase):
     def test_a_seats_repair_names_its_two_files_and_nothing_else(self):
         asked = []
         self.sources.repair_seat_credentials("/seat/channels/ag2space/.env", repair=asked.append)
-        self.assertEqual([os.path.normpath(p) for p in asked],
-                         [os.path.normpath("/seat/channels/ag2space/.env"),
-                          os.path.normpath("/seat/channels/ag2space/token")])
+        self.assertEqual(asked, [os.path.abspath("/seat/channels/ag2space/.env"),
+                                 os.path.abspath("/seat/channels/ag2space/token")])
 
     def test_health_check_reads_what_report_wrote(self):
         record = self.tmp / "problems.jsonl"
@@ -326,7 +327,7 @@ class RealWindows(unittest.TestCase):
         os.mkdir(self.folder)
 
     def icacls(self, path, *change):
-        done = subprocess.run(["icacls", str(path), *change], capture_output=True, text=True)
+        done = subprocess.run(["icacls", str(path), *change], capture_output=True, text=True, env=hermetic_env())
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         return done.stdout
 
@@ -349,6 +350,15 @@ class RealWindows(unittest.TestCase):
     def test_a_repair_closes_an_inherited_entry_and_says_who(self):
         path, said = self.folder / "token", []
         path.write_text("x")
+        layer = private_file._windows()
+        with layer.open_existing(str(path)) as handle:
+            found = layer.facts(handle)
+        if found.owner != found.me:
+            # An administrator's new file belongs to the Administrators group: not ours to change.
+            self.assertEqual(private_file.repair(path, log=said.append),
+                             private_file.Repair(skipped="not owned by this user"))
+            self.assertEqual((self.others(path), said), (("S-1-5-32-545",), []))
+            self.icacls(path, "/setowner", f"*{found.me}")
         self.assertEqual(private_file.repair(path, log=said.append), private_file.Repair(removed=("S-1-5-32-545",)))
         self.assertEqual((self.others(path), len(said), path.read_text()), ((), 1, "x"))
         self.assertEqual(private_file.repair(path, log=said.append), private_file.Repair())
