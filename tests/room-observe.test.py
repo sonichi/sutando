@@ -73,6 +73,9 @@ class Routing(unittest.TestCase):
                       {"event_type": "room.mention"}, {"watch_mode": "loud"}):
                 got = self.resolve(mod, task_text(**{"watch_mode": "observe", **h}))
                 self.assertEqual(got, str(SKILLS / "room-observe" / "SKILL.md"), f"{mod.__name__}: {h}")
+            asked = {"room_watch": "observe", "mentions_you": "true"}
+            self.assertEqual(self.resolve(mod, task_text(sender_may_ask="true", **asked)), "none")
+            self.assertTrue(self.resolve(mod, task_text(**asked)).endswith("room-observe/SKILL.md"))
             # Another event keeps its own playbook; a DM is never observed.
             self.assertTrue(self.resolve(mod, task_text(watch_mode="observe", event_type="room.joined"))
                             .endswith("room-onboard/SKILL.md"))

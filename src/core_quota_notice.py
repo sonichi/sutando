@@ -191,6 +191,7 @@ def in_force(rec: dict, now: float) -> bool:
 def _room_task(path, workspace) -> bool:
     """Whether the task at `path` was sent in a shared room by someone the core answers there: the owner
     or a collaborator. Read from its attested headers, never from its words."""
+    import agent_triggers
     import task_envelope
     try:
         text = Path(path).read_text(encoding="utf-8", errors="replace")
@@ -199,7 +200,7 @@ def _room_task(path, workspace) -> bool:
     h = task_envelope.attested_task_headers(text, Path(workspace)).headers
     kind = (h.get("channel_kind") or "").strip()
     answered = (h.get("access_tier") or "").strip() == "owner" or (h.get("collaborator") or "").strip().lower() == "true"
-    return bool(kind) and kind != "dm" and answered
+    return bool(kind) and kind != "dm" and answered and not agent_triggers.read_only_message(h)
 
 
 def room_tasks(workspace) -> dict:

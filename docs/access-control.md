@@ -197,8 +197,10 @@ address the agent `watch_mode: observe`, written above `task:`, and `skills/room
 playbook: the agent never answers in the room, and tells the owner in their DM only when somebody is
 looking for them or it needs their input, at most one DM per room per ten minutes. A value this engine
 does not know is read the same way, and nothing is reported from it. The result-file guard above
-applies to every such task. A message that addresses the agent carries no such mark and stays an
-ordinary task; without the header, and with `answer`, nothing is different. The engine tells the
+applies to every such task. Watching and who may ask are independent: a message there that addresses the
+agent carries `room_watch: observe` and is an ordinary task only with `sender_may_ask: true` and no
+`watch_mode: observe`; any other is context and starts no request, reply, status line or action. Without
+these headers, and with `answer`, nothing is different. The engine tells the
 platform it can do this (`watch-observe-v1`) only while the playbook is installed. The rule is
 `agent_triggers.read_only_message`.
 

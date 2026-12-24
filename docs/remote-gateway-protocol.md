@@ -217,7 +217,7 @@ contract itself, and serves a poll without it the tasks behind that ask; a relay
 that predates the parameter ignores it. A poll also carries
 `&capabilities=watch-observe-v1` when the engine behind this bridge has a
 playbook for a message it only reads: the bridge reads a message marked
-`watch_mode: observe` and never answers it in its room, and the playbook decides
+`watch_mode: observe` and never answers it in its room (nor any message of a room marked `room_watch: "observe"` whose `sender_may_ask` is not JSON `true`), and the playbook decides
 what is worth telling the owner. The host says whether it has one
 (`OBSERVE_PLAYBOOK_INSTALLED`, asked for every poll and heartbeat; Sutando's
 launcher answers from its `skills/room-observe`). A bridge with no host, or whose

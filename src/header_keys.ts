@@ -61,6 +61,8 @@ export const HEADER_KEYS: readonly string[] = [
 	'hitl_click',
 	'owner_mentioned',
 	'watch_mode',
+	'room_watch',
+	'sender_may_ask',
 	'asked_by',
 	'task_layout',
 	'hook',

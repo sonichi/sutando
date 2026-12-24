@@ -12,6 +12,7 @@ import time
 from pathlib import Path
 
 from . import card_ask, card_words, connector_cards
+from .agent_triggers import read_only_message
 
 ANSWERED = "[no-send] the card answers\n"
 # A room is no place for a switch; anyone but the owner hears one line (card_words, shared with the core).
@@ -87,6 +88,8 @@ class Desk:
             self.publish(result_file, self.quoted(verdict.say) + "\n")
             return "card-refused"
         ask, _, words = said.strip().partition(" ")
+        if read_only_message(sent):
+            return ""       # a message that is only read asks this agent nothing
         if agent_card.owner_may_act(sent, dm_only=False) is not None:
             # Anyone else asking which account or model, or to switch, is answered here; other words go on.
             return self.not_owner(sent, said, result_file)

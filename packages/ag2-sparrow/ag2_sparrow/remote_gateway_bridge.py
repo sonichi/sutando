@@ -539,6 +539,9 @@ VOICE_OUTCOME_CONTRACT = "voice-outcome-v1"
 # The word that a message marked `watch_mode: observe` is read and never answered here. The
 # platform sends such messages only to a poll that names it.
 OBSERVE_CAPABILITY = "watch-observe-v1"
+# The lines agent_triggers.read_only_message decides by.
+_READ_ONLY_FACTS = tuple(f"{key}: " for key in (
+    "watch_mode", "room_watch", "sender_may_ask", "channel_kind"))
 # Host-injected () -> bool: whether this engine has a playbook for a message it only reads.
 # None (standalone default) never says OBSERVE_CAPABILITY, so the platform starts no watch.
 OBSERVE_PLAYBOOK_INSTALLED: "Callable[[], bool] | None" = None
@@ -3483,7 +3486,7 @@ _TASK_FIELDS = ("id", "timestamp", "session_scope",
                 # Above "task" so the strict parser reads it and a body cannot claim it.
                 "owner_mentioned",
                 # The platform's word on whether this message may be answered in its room.
-                "watch_mode",
+                "watch_mode", "room_watch", "sender_may_ask",
                 # Who asked a relay task; its user_id is the account it runs for. Above "task"
                 # so the strict parser reads it, and the dedup fold checks it.
                 "asked_by",
@@ -7963,6 +7966,12 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
             if (isinstance(_run, str) and 0 < len(_run) <= 6 and _run.isascii()
                     and _run.isdigit() and int(_run) > 0):
                 lines.append(f"agent_chain_run: {int(_run)}")
+        elif f == "room_watch":
+            if task.get(f) == agent_triggers.WATCH_OBSERVE:     # its one value; any other says nothing
+                lines.append(f"{f}: {agent_triggers.WATCH_OBSERVE}")
+        elif f == "sender_may_ask":
+            if f in task:       # only the JSON true is a yes: a string, a number or null is not
+                lines.append(f"{f}: {'true' if task[f] is True else 'false'}")
         elif f in ("mentions_you", "replied_to_you", "you_in_thread"):
             _mv = task.get(f)
             _mv = ("true" if _mv else "false") if isinstance(_mv, bool) else _mv
@@ -8056,7 +8065,7 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
         lines.append(UI_ORIGIN_NOTE)
     # Last, after every tier block: it keeps their limits and replaces their reply step.
     if agent_triggers.read_only_message(dict(
-            ln.split(": ", 1) for ln in lines if ln.startswith(("watch_mode: ", "channel_kind: ")))):
+            ln.split(": ", 1) for ln in lines if ln.startswith(_READ_ONLY_FACTS))):
         lines.extend(read_only_lines(f"results/{tid}.txt"))
     elif task.get("owner_mentioned") == "true":
         lines.extend(owner_mention_lines(f"results/{tid}.txt"))
@@ -8239,6 +8248,8 @@ _SERVED_AS_IS = {
     ("task_layout",): frozenset({"mid"}).__contains__,
     ("addressed_via",): frozenset({"owner"}).__contains__,
     ("owner_mentioned",): frozenset({"true"}).__contains__,
+    ("watch_mode",): frozenset({agent_triggers.WATCH_OBSERVE, agent_triggers.WATCH_ANSWER}).__contains__,
+    ("room_watch",): frozenset({agent_triggers.WATCH_OBSERVE}).__contains__,
     ("interaction_type",): _INTERACTION_TYPES.__contains__,
     ("agent_chain_run",): _SHAPE_COUNT,
     **{(k,): (lambda v, ok=ok: ok(v) == v) for k, ok in _TRIGGER_SANITIZERS.items()},
