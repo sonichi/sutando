@@ -2,7 +2,7 @@
 
 Nobody has recorded the real screen: the fixtures are drawings. So when the monitor sees it, covered or
 refused, one copy of the drawn block (title down to the key hint) is kept under
-`<workspace>/state/account-screens/`, with the pane width, the Claude Code version and what the parser
+the workspace's `account-screens` state folder, with the pane width, the Claude Code version and what the parser
 decided. Addresses and organisation names become letters of the same width (one letter per distinct name, so
 two accounts stay two), spaces and punctuation stay, so the wrapping is kept. A line that is not a known line
 of the screen keeps only its shape. One file per distinct drawing, at most KEEP of them, the oldest dropped.
@@ -10,6 +10,7 @@ It is never put in a card, a room, the relay or a PR. Never raises.
 """
 import hashlib
 import json
+import os
 import re
 import time
 import unicodedata
@@ -19,7 +20,7 @@ from typing import List, Optional
 from delivery import session_account_gate as sag
 
 KEEP = 6
-DIR = ("state", "account-screens")
+FOLDER = "account-screens"
 _ADDRESS = re.compile(r"[^\s()@?,…]+@[^\s()?,…]*")
 _PERSONAL = "'s Organization"
 _KNOWN = re.compile(
@@ -113,14 +114,15 @@ def record(workspace, text: str, *, width, version, decided: str, now: Optional[
         if not lines:
             return None
         key = hashlib.sha256(json.dumps(lines).encode()).hexdigest()[:16]
-        folder = Path(workspace).joinpath(*DIR)
+        from workspace_default import status_path, write_status
+        folder = status_path(FOLDER, Path(workspace))
         path = folder / f"{key}.json"
         if path.exists():
             return None
-        from local_record import write_whole
         ask = lambda v: v() if callable(v) else v  # noqa: E731
-        write_whole(path, {"screen": lines, "width": ask(width), "claude_code": ask(version), "decided": decided,
-                           "at": int(time.time() if now is None else now)})
+        write_status(f"{FOLDER}/{key}.json", {"screen": lines, "width": ask(width), "claude_code": ask(version),
+                                              "decided": decided, "at": int(time.time() if now is None else now)}, Path(workspace))
+        os.chmod(folder, 0o700)  # the files are 0600 (mkstemp); the folder is the owner's too
         files = sorted(folder.glob("*.json"), key=lambda p: (p.stat().st_mtime, p.name))
         for old in files[:-KEEP]:
             old.unlink(missing_ok=True)

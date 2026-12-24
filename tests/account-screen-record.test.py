@@ -135,8 +135,14 @@ class Record(unittest.TestCase):
         rec.record(self.ws, screen(), width=lambda: asked.append(1) or 80, version="v", decided="x")
         self.assertEqual(len(asked), 1, "the second look asks nobody")
 
+    def test_the_folder_and_files_are_the_owners_alone(self):
+        path = rec.record(self.ws, screen(), width=80, version="v", decided="x")
+        self.assertEqual(oct(path.stat().st_mode & 0o777), "0o600")
+        self.assertEqual(oct(path.parent.stat().st_mode & 0o777), "0o700")
+        self.assertEqual(path.parent, self.ws / "state" / "account-screens")
+
     def test_a_record_that_cannot_be_kept_never_raises(self):
-        with mock.patch("local_record.write_whole", side_effect=OSError("disk full")):
+        with mock.patch("workspace_default.write_status", side_effect=OSError("disk full")):
             self.assertIsNone(rec.record(self.ws, screen(), width=80, version="v", decided="x"))
         self.assertIsNone(rec.record(Path("/proc/none/x"), screen(), width=80, version="v", decided="x"))
 
