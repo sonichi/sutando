@@ -163,7 +163,8 @@ if [ "$RUNTIME" = claude ] && [ -n "$NEEDLIMIT" ]; then
     echo "tmux-send-line: pane changed after the write (composer or limit: $SEEN) — '$LINE' typed, Enter withheld" >&2; exit 9
   fi
   # A repeated Enter goes only where the line still stands: the server checks the cursor, right behind it, too.
-  AT="$("$TMUX" -S "$SOCK" display-message -p -t "$SESSION" '#{cursor_x}' 2>/dev/null | tr -dc '0-9')"
+  cursor() { "$TMUX" -S "$SOCK" display-message -p -t "$SESSION" '#{cursor_x} #{cursor_y}' 2>/dev/null; }
+  STOOD="$(cursor)"; AT="${STOOD%% *}"; AT="${AT//[!0-9]/}"
   ROW="$(_capture | "$PY" "$REPO/src/delivery/pane_gate.py" prompt-row --runtime "$RUNTIME")" || ROW=""
   STANDS="#{&&:#{&&:#{==:#{pane_id},$PANE0},#{==:#{cursor_x},$AT}},#{&&:#{==:#{cursor_y},$ROW},#{==:#{pane_in_mode},0}}}"
   [ -n "${EXPECT[1]:-}" ] && STANDS="#{&&:$STANDS,#{==:#{pane_pid},${EXPECT[1]}}}"
@@ -174,6 +175,8 @@ if [ "$RUNTIME" = claude ] && [ -n "$NEEDLIMIT" ]; then
       [ "$(composer)" = staged ] || { echo "sent '$LINE' to $SESSION"; exit 0; }
       sleep "$STEP"
     done
+    # A window that keeps the taken line on screen: its cursor has left the line.
+    NOW="$(cursor)"; if [ -n "$STOOD" ] && [ -n "$NOW" ] && [ "$NOW" != "$STOOD" ]; then echo "sent '$LINE' to $SESSION"; exit 0; fi
     [ "$e" -lt "$ENTERS" ] && [ -n "$AT" ] && [ -n "$ROW" ] || break
     pane_keys --fence-keys "$STANDS" Enter || true  # not sent or not known: the next look decides
   done
