@@ -8,6 +8,7 @@ import contextlib
 import hashlib
 import importlib.metadata
 import io
+import itertools
 import json
 import os
 import re
@@ -462,6 +463,12 @@ class Current(base.StandInSparrow):
         with mock.patch.object(hatch_cli, "_find_console_script", return_value=""):
             self.left_alone(self.bring(), "is not found")
 
+    def test_a_results_folder_that_cannot_be_read_holds_it_back_and_a_missing_one_does_not(self):
+        with mock.patch.object(Path, "iterdir", side_effect=PermissionError):
+            self.left_alone(self.bring(), "cannot be read, so whether an answer waits is unknown")
+        with mock.patch.object(Path, "iterdir", side_effect=FileNotFoundError):
+            self.assertIsNone(self.rv.answer_in_progress(self.full(), time.time()))
+
     def test_an_idle_open_task_does_not_hold_it_back(self):
         self.add_task("task-2", "$q")
         self.assertIsNone(self.rv.answer_in_progress(self.full(), time.time()))
@@ -552,6 +559,63 @@ class Current(base.StandInSparrow):
                 self.assertIsNone(self.next.poll(), "the new one was not stopped")
                 self.assertEqual(calls, [], "nothing was started or restarted beside it")
 
+    MANAGERS = {"no unit": (None, None), "ours, down": ("ours", ("inactive", 0)), "ours, running": ("ours", ("active", 222)),
+                "a hand-made unit": ("other", ("active", 333)), "unreachable": (keepalive.UNIT_UNREACHABLE, None)}
+
+    @contextlib.contextmanager
+    def managed(self, before, after, at):
+        """The manager is `before`, and `after` once keepalive's `at` ran; everything done to it, or started."""
+        now, done, real = [before], [], getattr(keepalive, at)
+
+        def props():
+            state = self.MANAGERS[now[0]][1]
+            return state and {"ActiveState": state[0], "MainPID": state[1], "ExecMainStartTimestampMonotonic": 1}
+
+        def systemctl(args, unit=None, locate=False):
+            done.append(" ".join(args))
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        def spawn(_cfg):
+            done.append("spawn")
+            return True, "spawned"
+
+        def then(*args):
+            result = real(*args)
+            now[0] = after
+            return result
+        with mock.patch.object(keepalive, "_unit_owner", lambda: self.MANAGERS[now[0]][0]), \
+                mock.patch.object(hatch_cli, "_unit_props", props), mock.patch.object(hatch_cli, "_systemctl", systemctl), \
+                mock.patch.object(keepalive, "_spawn_sparrow", spawn), mock.patch.object(keepalive, at, then), \
+                mock.patch.object(self.rv, "_await_current", return_value=(True, "judged")):
+            yield done
+
+    def test_nothing_running_is_ever_restarted_whoever_manages_it_before_and_after_the_stop(self):
+        """Every manager before the stop by every manager after it. A start is all that may follow."""
+        started = {("no unit", "no unit"): ["spawn"], ("ours, down", "ours, down"): ["--user start"],
+                   ("ours, running", "ours, down"): ["--user start"]}
+        for before, after in itertools.product(self.MANAGERS, self.MANAGERS):
+            with self.subTest(before=before, after=after):
+                self.setUp_again()
+                with self.managed(before, after, "_stop") as done:
+                    result = self.bring()
+                if self.MANAGERS[before][0] in ("other", keepalive.UNIT_UNREACHABLE):
+                    self.left_alone(result, "restart that service")
+                    self.assertEqual(done, [])
+                    continue
+                self.assertEqual(self.old.wait(5), -signal.SIGTERM)
+                self.assertEqual(done, started.get((before, after), []))
+                self.assertIs(result[0], True, "whichever one came up is judged")
+
+    def test_a_manager_that_changes_before_the_signal_leaves_the_old_one_running(self):
+        for before, after in itertools.product(("no unit", "ours, down", "ours, running"), self.MANAGERS):
+            if self.MANAGERS[after][0] == self.MANAGERS[before][0]:
+                continue
+            with self.subTest(before=before, after=after):
+                self.setUp_again()
+                with self.managed(before, after, "_pidfd_open") as done:
+                    self.left_alone(self.bring(), "who manages Sparrow changed")
+                self.assertEqual((done, self.journal()["restarted"]), ([], []), "no try is used up")
+
     def test_an_answer_that_begins_between_the_checks_holds_the_restart_back(self):
         real = keepalive._pidfd_open
 
@@ -577,7 +641,7 @@ class Current(base.StandInSparrow):
         self.assertIn(f"runs {OLD}, not {NEW}", done[1])
 
     def test_a_restart_that_fails_is_reported_and_not_repeated(self):
-        with mock.patch.object(keepalive, "restart_listener", return_value=(False, "no console script")):
+        with mock.patch.object(keepalive, "_spawn_sparrow", return_value=(False, "no console script")), mock.patch.object(keepalive, "START_WAIT_S", 0.2):
             done = self.bring()
         self.assertIs(done[0], False)
         self.assertIn("was stopped", done[1])

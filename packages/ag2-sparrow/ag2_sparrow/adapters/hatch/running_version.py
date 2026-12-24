@@ -81,8 +81,10 @@ def answer_in_progress(cfg: dict, now: float) -> "str | None":
             return "an answer is waiting to be sent"
         if any(any((root / outbox.CLAIMS_DIR).glob("*.claim")) for root in results.glob(".*outbox*")):
             return "an answer is being sent"
-    except OSError:
+    except FileNotFoundError:
         pass
+    except OSError:
+        return "the results folder cannot be read, so whether an answer waits is unknown"
     if keepalive._within(now, keepalive._mtime(keepalive._activity_file(cfg)), ACTIVITY_FRESH_S) \
             and keepalive.open_tasks(cfg, now)[0]:
         return "a worker is on an open task"
@@ -141,6 +143,18 @@ def _await_current(cfg: dict, old: dict, since: float, installed: str, wait_s: f
         time.sleep(0.5)
 
 
+def _start_only(cfg: dict, owner: "str | None", pid: int) -> str:
+    """Start a Sparrow the way `owner` said when `pid` was judged, and say what was done. Nothing here restarts,
+    resets or stops anything: a unit gets a bare `start` while it is down, and with no unit a detached Sparrow is
+    spawned, which ends by itself when another holds the lock. A manager that changed meanwhile is left to its own."""
+    from . import keepalive
+    if keepalive._unit_owner() != owner:
+        return "who manages Sparrow changed while the old one stopped, so nothing was started"
+    if owner is None:
+        return keepalive._spawn_sparrow(cfg)[1]
+    return keepalive.restart_listener(cfg, bound=("stopped", pid))[1]
+
+
 def bring_current(cfg: dict, now: float) -> "tuple[bool | None, str] | None":
     """Restart a Sparrow that is not the installed version: None when it is, (True, how) once the installed one is
     connected, (False, why) when a restart failed, (None, why) when nothing was touched and it stays pending.
@@ -169,6 +183,8 @@ def bring_current(cfg: dict, now: float) -> "tuple[bool | None, str] | None":
     def refuse() -> "str | None":
         """Judged with the handle on `pid` held, right before its signal; the journal is the last thing written."""
         refused.append(True)
+        if keepalive._unit_owner() != owner:
+            return "who manages Sparrow changed since it was judged"
         again = behind(cfg)
         if again is None or again["installed"] != installed \
                 or any(again["lock"].get(k) != lock.get(k) for k in keepalive._IDENTITY):
@@ -196,9 +212,8 @@ def bring_current(cfg: dict, now: float) -> "tuple[bool | None, str] | None":
     print(f"replacing: {what}")
     if not stopped:
         return False, f"{what}; it did not stop"
-    ok, how = keepalive.restart_listener(cfg, bound=("stopped", pid) if owner == "ours" else None)
-    # One that came up by itself meanwhile is left as it is and judged like the one started here.
+    how = _start_only(cfg, owner, pid)
+    # Whichever one came up, by itself or by this start, is left as it is and judged the same way.
     wait_s = keepalive.START_WAIT_S + (UNIT_RESTART_S if owner == "ours" else 0)
     current, detail = _await_current(cfg, lock, began, installed, wait_s)
-    return current, f"{how}; {detail}" + ("" if ok is not False or current else
-                                          f"; the old Sparrow (pid {pid}) was stopped")
+    return current, f"{how}; {detail}" + ("" if current else f"; the old Sparrow (pid {pid}) was stopped")
