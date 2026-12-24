@@ -12,7 +12,9 @@ the gateway bridge. So the plugin drops `<key>.request.json` into
 `state/voice-room-checks/`, the verifier thread answers with
 `<key>.verdict.json` (one gateway read per room per TTL), and the proactive
 claim gate re-asks the same verifier before a voice result may post into a
-room. Anything the gateway cannot confirm reads as NOT verified.
+room. Anything the gateway cannot confirm reads as NOT verified. The core may
+have a connection to each of several servers: `serves` says which rooms this
+one answers for, and a question about any other room is left for theirs.
 """
 
 from __future__ import annotations
@@ -24,6 +26,8 @@ import threading
 import time
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
+
+from proactive_routing import is_bare_room
 
 CHECK_DIR_NAME = "voice-room-checks"
 REQUEST_SUFFIX = ".request.json"
@@ -39,6 +43,10 @@ _KEY_RE = re.compile(r"^[A-Za-z0-9._-]{1,160}$")
 MembersFn = Callable[[str], Optional[List[str]]]
 
 
+def _is_room_id(room: object) -> bool:
+    return isinstance(room, str) and (bool(_MATRIX_ROOM_RE.match(room)) or is_bare_room(room))
+
+
 def membership_verdict(room_id: str, members: Optional[List[str]],
                        agent: str, owner: str, now: Optional[float] = None) -> dict:
     """Pure verdict: verified only when BOTH the agent and its owner are joined.
@@ -46,7 +54,7 @@ def membership_verdict(room_id: str, members: Optional[List[str]],
     now = time.time() if now is None else now
     out = {"room_id": room_id, "verified": False, "agent_joined": False,
            "owner_joined": False, "reason": "", "checked_at": now, "ttl_s": VERDICT_TTL_S}
-    if not _MATRIX_ROOM_RE.match(room_id or ""):
+    if not _is_room_id(room_id):
         out["reason"] = "not a matrix room id"
         return out
     if not agent:
@@ -86,7 +94,8 @@ class RoomMembershipVerifier:
                  agent_mxid: Callable[[], str], owner_mxid: Callable[[], str],
                  log: Callable[[str], None] = print, ttl_s: float = VERDICT_TTL_S,
                  clock: Callable[[], float] = time.time,
-                 cache_max: int = CACHE_MAX_ENTRIES) -> None:
+                 cache_max: int = CACHE_MAX_ENTRIES,
+                 serves: Callable[[str], bool] = lambda room_id: True) -> None:
         self.check_dir = Path(check_dir)
         self._members = members
         self._agent_mxid = agent_mxid
@@ -95,10 +104,13 @@ class RoomMembershipVerifier:
         self._ttl_s = ttl_s
         self._clock = clock
         self._cache_max = max(1, cache_max)
+        self._serves = serves
         # Keyed on everything the verdict depends on: a re-enrolled agent or a
         # re-bound owner must never be answered from the previous identity's read.
         self._cache: Dict[Tuple[str, str, str], dict] = {}
         self._lock = threading.Lock()
+        # One entry per read in progress, as [lock, callers]; the last caller drops it.
+        self._reading: Dict[Tuple[str, str, str], list] = {}
 
     def _identity(self, reader: Callable[[], str]) -> str:
         try:
@@ -120,20 +132,32 @@ class RoomMembershipVerifier:
 
     def verdict(self, room_id: str) -> dict:
         """The cached verdict while fresh, else one new gateway read."""
-        now = self._clock()
         agent = self._identity(self._agent_mxid)
         owner = self._identity(self._owner_mxid) if agent else ""
         key = (room_id, agent, owner)
         with self._lock:
-            cached = self._cache.get(key)
-            if cached and now - cached["checked_at"] < self._ttl_s:
-                return dict(cached)
-        members = self._read_members(room_id) if agent and owner else None
-        out = membership_verdict(room_id, members, agent, owner, now=now)
-        with self._lock:
-            self._evict(now)
-            self._cache[key] = dict(out)
-        return out
+            reading = self._reading.setdefault(key, [threading.Lock(), 0])
+            reading[1] += 1
+        # The request thread and the outbound gate ask about one room together: the second waits here
+        # and takes the first one's answer. Other rooms hold other locks.
+        try:
+            with reading[0]:
+                now = self._clock()  # after the wait: an answer that expired meanwhile is not fresh
+                with self._lock:
+                    cached = self._cache.get(key)
+                    if cached and now - cached["checked_at"] < self._ttl_s:
+                        return dict(cached)
+                members = self._read_members(room_id) if agent and owner else None
+                out = membership_verdict(room_id, members, agent, owner, now=now)
+                with self._lock:
+                    self._evict(now)
+                    self._cache[key] = dict(out)
+                return out
+        finally:
+            with self._lock:
+                reading[1] -= 1
+                if not reading[1]:
+                    del self._reading[key]
 
     def _evict(self, now: float) -> None:
         """Drop expired entries, then the oldest beyond the cap (caller holds the lock)."""
@@ -161,7 +185,12 @@ class RoomMembershipVerifier:
                 # An unreadable request is dropped: nothing sound can answer it.
                 req.unlink(missing_ok=True)
                 continue
+            if not self._serves(room_id):
+                self._drop_if_stale(req)
+                continue
             out = self.verdict(room_id)
+            if not self._serves(room_id):
+                continue  # served by another connection since the read began: the answer is theirs
             try:
                 write_verdict(self.check_dir / (key + VERDICT_SUFFIX), out)
             except OSError as e:
@@ -172,6 +201,14 @@ class RoomMembershipVerifier:
             self._log(f"voice-room: {room_id} {'verified' if out['verified'] else 'REFUSED'} ({out['reason']})")
         return answered
 
+    def _drop_if_stale(self, req: Path) -> None:
+        """A question no connection serves goes after one TTL: its asker gave up seconds after asking."""
+        try:
+            if self._clock() - req.stat().st_mtime >= self._ttl_s:
+                req.unlink()
+        except FileNotFoundError:
+            pass  # the connection that serves it has answered
+
     @staticmethod
     def _request_room(req: Path) -> Optional[str]:
         try:
@@ -179,7 +216,7 @@ class RoomMembershipVerifier:
         except (OSError, ValueError):
             return None
         room = body.get("room_id") if isinstance(body, dict) else None
-        return room if isinstance(room, str) and _MATRIX_ROOM_RE.match(room) else None
+        return room if _is_room_id(room) else None
 
     def run(self, stop: threading.Event, poll_s: float = 0.25) -> None:
         """Daemon loop: a request is answered within one poll interval."""

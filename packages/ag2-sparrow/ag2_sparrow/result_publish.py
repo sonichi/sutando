@@ -24,10 +24,32 @@ with a destination header, or a proactive result routed to the owner's channel);
 published straight into the month's `results/archive/`: the same missing bridge is
 the one that would otherwise retire it, so a live copy stays in `results/` forever.
 
+An installed skill may declare a `result_gate` (skills/MANIFEST.md): for a task's result
+(`task-*.txt`) the CLI runs each gate's `check(path, text)` on the body before publishing, and
+publishes the text it returns. A gate's refusal publishes nothing (exit 4). A gate that is declared
+but cannot run (its script missing or outside its skill, a load failure, or it raises) holds the
+body too (exit 5). A gate sees only the results its manifest's `result_gate_results` lists
+(default: task results only). A proactive result (`proactive-*.txt`) loads only the gates that list
+`proactive`, with the same refusal and hold outcomes; `--machine-notice` is a script's own opt-out
+that skips them. With none declared, or in a copy without the engine's skill scan, nothing
+changes. `--result-gate <path>` adds a gate to the task results' declared ones; it never replaces them.
+
+A task's result is refused (exit 2, nothing written) when the task is another seat's: a pool worker
+holds it, or a header its envelope verifies addresses it to a pool worker's agent, and this session
+is not that worker (`seat_guard.foreign_seat`). A task already closed (its task file archived after
+an earlier result answered it) refuses a new body with exit 6: nothing would deliver it, so the
+caller hears so instead of a silent success (bug report fb_1ab44366dd). Both fail open in a copy
+without `seat_guard`.
+
+A result read by anyone but the owner that tells which account this install is signed in to is refused once
+with the reason (exit 4); a second one for the same task is replaced by one fixed line
+(`policy/egress/account_identity`).
+
 CLI exit codes: 0 published; 2 refused or misused (nothing written); 3 published, but the
 directory could not be synced afterwards (`PublishedUnconfirmed`), so the body is visible and a
-retry under a new name would duplicate it; any other nonzero (1) failed before the rename, so
-nothing was published.
+retry under a new name would duplicate it; 4 refused by a result gate and 5 held because a declared
+gate cannot run (nothing written either way); 6 the task is already closed (nothing written); any
+other nonzero (1) failed before the rename, so nothing was published.
 """
 from __future__ import annotations
 
@@ -36,12 +58,20 @@ import secrets
 import sys
 from pathlib import Path
 
-__all__ = ["STAGED_SUFFIX", "PublishedUnconfirmed", "EXIT_PUBLISHED_UNCONFIRMED", "stage_text",
+__all__ = ["STAGED_SUFFIX", "PublishedUnconfirmed", "EXIT_PUBLISHED_UNCONFIRMED", "RESULT_GATE",
+           "EXIT_RESULT_GATE_REFUSED", "EXIT_RESULT_GATE_UNAVAILABLE", "EXIT_TASK_CLOSED",
+           "ResultGateUnavailable", "result_gates", "proactive_result_gates", "apply_result_gates",
+           "is_task_result", "is_proactive_result", "stage_text",
            "is_staged_for", "publish_staged", "publish_text", "undeliverable_reason", "retired_path",
            "result_labels_for", "main"]
 
 STAGED_SUFFIX = ".tmp"
 EXIT_PUBLISHED_UNCONFIRMED = 3
+EXIT_RESULT_GATE_REFUSED = 4
+EXIT_RESULT_GATE_UNAVAILABLE = 5
+EXIT_TASK_CLOSED = 6
+RESULT_GATE = "result_gate"
+RESULT_GATE_RESULTS = "result_gate_results"
 
 
 class PublishedUnconfirmed(OSError):
@@ -65,6 +95,15 @@ def stage_text(path: str | Path, text: str, mode: int = 0o666) -> Path:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(text)
             fh.flush()
+            if target.name.startswith("task-") and target.suffix == ".txt" and target.parent.name == "results":
+                try:
+                    if __package__:
+                        from . import result_commit
+                    else:
+                        import result_commit
+                    result_commit.mark(fh.fileno(), text)
+                except (OSError, ImportError, AttributeError, NotImplementedError):
+                    pass  # optional hint, never a prerequisite for publication
             os.fsync(fh.fileno())
     except BaseException:
         tmp.unlink(missing_ok=True)
@@ -276,6 +315,128 @@ def retired_path(path: str | Path, text: str) -> Path | None:
     return dest
 
 
+class ResultGateUnavailable(RuntimeError):
+    """A declared result gate cannot run; the body waits until it can."""
+
+
+def is_task_result(path) -> bool:
+    """True for a task's result file, the only kind a result gate sees."""
+    name = Path(path).name
+    return name.startswith("task-") and name.endswith(".txt")
+
+
+def is_proactive_result(path) -> bool:
+    """True for a proactive result file, which loads only the gates that ask for it."""
+    name = Path(path).name
+    return name.startswith("proactive-") and name.endswith(".txt")
+
+
+def proactive_result_gates() -> list:
+    """The declared gate scripts whose manifest lists `proactive` in `result_gate_results`; [] when none."""
+    return _declared_gates("proactive")
+
+
+def result_gates(extra=None) -> list:
+    """The declared result-gate scripts, then `extra` when given; [] when none is declared and this
+    copy has no skill scan. A declaration whose script is missing or outside its skill, or an `extra`
+    that is not a file, raises ResultGateUnavailable."""
+    if extra and not Path(extra).is_file():
+        raise ResultGateUnavailable(f"--result-gate {extra} is not a file")
+    return _declared_gates() + ([Path(extra)] if extra else [])
+
+
+def _declared_gates(kind: str = "task") -> list:
+    try:
+        try:
+            from . import skill_roots
+        except ImportError:
+            import skill_roots
+    except ImportError:
+        return []
+    roots = skill_roots.skill_roots(_helpers()[3].resolve_workspace(migrate=False))
+    scopes = {n: v for n, v in skill_roots.declared_values(RESULT_GATE_RESULTS, roots)}
+
+    def wants(name):
+        listed = scopes.get(name)
+        return kind in (listed if isinstance(listed, list) else ["task"])
+
+    usable = [(n, s) for n, s in skill_roots.declared_scripts(RESULT_GATE, roots, (".py",)) if wants(n)]
+    declared = {n for n, _ in skill_roots.declared_values(RESULT_GATE, roots) if wants(n)}
+    broken = sorted(declared - {n for n, _ in usable})
+    if broken:
+        raise ResultGateUnavailable(f"{', '.join(broken)} declares {RESULT_GATE} but its script is "
+                                    "missing or outside the skill (an incomplete install)")
+    return [script for _, script in usable]
+
+
+def apply_result_gates(path, text: str, scripts) -> "tuple[str, str]":
+    """(refusal or "", the body to publish) after each gate's `check(path, text)` in turn; a gate
+    that fails to load or raises is ResultGateUnavailable, never an allow."""
+    import importlib.util
+    for script in scripts:
+        try:
+            spec = importlib.util.spec_from_file_location("result_gate", script)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            refusal, text = mod.check(str(path), text)
+        except Exception as exc:  # noqa: BLE001 — any failure of a declared gate holds the body
+            raise ResultGateUnavailable(f"{script} failed ({type(exc).__name__}: {exc})") from exc
+        if refusal:
+            return str(refusal), text
+    return "", text
+
+
+def _account_module():
+    try:
+        from . import account_identity
+    except ImportError:
+        from policy.egress import account_identity
+    return account_identity
+
+
+def tells_account(path, text: str, extra: str = "") -> bool:
+    """Whether `text` published at `path` would tell someone other than the owner this install's account.
+    Who reads it comes from the task's headers and the room; a task that cannot be found is not the owner's."""
+    protocol, _, archive, wsd = _helpers()
+    account = _account_module()
+    workspace = wsd.resolve_workspace(migrate=False).resolve()
+    try:
+        import connections
+        to_owner = lambda room: connections.is_owner_dm(room, workspace)  # noqa: E731
+    except ImportError:
+        to_owner = lambda room: False  # noqa: E731
+    headers, asked = {"channel_kind": "dm"}, ""       # a note that names no room goes to the owner's DM
+    if is_task_result(path):
+        headers = {"access_tier": "guest"}
+        task_id = archive.task_id_from_filename(Path(path).name)
+        tasks = _task_home(task_id, workspace)["tasks"] if task_id else None
+        found = tasks and (archive.find_task_file(tasks, task_id) or protocol.find_archived_task(tasks, task_id))
+        if found:
+            headers, asked = account.sender_asked(found.read_text(encoding="utf-8", errors="replace"))
+    if account.owner_only(text, headers, to_owner):
+        return False
+    return account.discloses(f"{text}\n{extra}" if extra else text, asked, workspace=workspace)
+
+
+TOLD_KEPT_S = 7 * 86400
+
+
+def _told_before(path) -> bool:
+    """Whether this result was already refused for telling the account; records that it now was. A record
+    that cannot be kept reads as told, so the agent is never sent round twice. Records past a week go."""
+    import time
+    try:
+        mark = _helpers()[3].resolve_workspace(migrate=False) / "state" / "account-egress" / Path(path).name
+        mark.parent.mkdir(parents=True, exist_ok=True)
+        for old in mark.parent.iterdir():
+            if old.lstat().st_mtime < time.time() - TOLD_KEPT_S:
+                old.unlink(missing_ok=True)
+        os.close(os.open(mark, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+    except OSError:
+        return True
+    return False
+
+
 def _labels_module():
     try:
         from . import result_labels
@@ -309,18 +470,20 @@ def result_labels_for(text: str, title=None, outcome=None, parent=None) -> "tupl
 
 
 _USAGE = ("usage: result_publish.py [--allow-undeliverable] [--title TEXT] [--outcome TEXT]"
-          " [--parent TASK_ID] <path>"
+          " [--parent TASK_ID] [--result-gate PATH] [--machine-notice] <path>"
           "   (body on stdin)")
 
 
 def _parse(args: list[str]):
-    """(path, allow, title, outcome, parent), or None for a malformed command line."""
-    allow, flags, paths = False, {}, []
+    """(path, allow, title, outcome, parent, gate, machine), or None for a malformed command line."""
+    allow, machine, flags, paths = False, False, {}, []
     it = iter(args)
     for a in it:
         if a == "--allow-undeliverable":
             allow = True
-        elif a in ("--title", "--outcome", "--parent"):
+        elif a == "--machine-notice":
+            machine = True
+        elif a in ("--title", "--outcome", "--parent", "--result-gate"):
             value = next(it, None)
             if value is None or a in flags:
                 return None
@@ -331,7 +494,41 @@ def _parse(args: list[str]):
             paths.append(a)
     if len(paths) != 1:
         return None
-    return paths[0], allow, flags.get("--title"), flags.get("--outcome"), flags.get("--parent")
+    return (paths[0], allow, flags.get("--title"), flags.get("--outcome"), flags.get("--parent"),
+            flags.get("--result-gate"), machine)
+
+
+def _seat_refusal(path: Path) -> "tuple[str | None, int]":
+    """(why this session may not answer the task `path` is the result of, exit code), or (None, 0).
+
+    Another seat's task refuses with 2; an already-closed task with EXIT_TASK_CLOSED. A copy without
+    `seat_guard` (the vendored bundle) or a workspace it cannot read publishes as before."""
+    try:
+        try:
+            from . import seat_guard, workspace_default
+        except ImportError:
+            import seat_guard
+            import workspace_default
+    except ImportError:
+        return None, 0
+    try:
+        ws = workspace_default.resolve_workspace(migrate=False)
+    except Exception:  # noqa: BLE001 — fail open
+        return None, 0
+    task_id = path.stem
+    tasks_dir = ws / "tasks"
+    try:
+        import connections
+        tasks_dir = connections.task_home(task_id, ws)["tasks"]
+    except Exception:  # noqa: BLE001 — the shared tasks/ when the home cannot be read
+        pass
+    foreign = seat_guard.foreign_seat(ws, task_id, tasks_dir=tasks_dir)
+    if foreign:
+        return foreign, 2
+    closed = seat_guard.closed_reason(path.parent, tasks_dir, task_id)
+    if closed:
+        return (f"{closed}; post any follow-up in the room directly", EXIT_TASK_CLOSED)
+    return None, 0
 
 
 def main(argv: list[str]) -> int:
@@ -347,7 +544,7 @@ def _main(argv: list[str]) -> int:
     if parsed is None:
         print(_USAGE, file=sys.stderr)
         return 2
-    path, allow, title, outcome, parent = parsed
+    path, allow, title, outcome, parent, gate, machine = parsed
     rel = Path(path)
     if not rel.is_absolute() and (len(rel.parts) != 2 or rel.parts[0] != "results" or rel.parts[1] in (".", "..")):
         # A relative path is anchored to the workspace; anything but results/<name> lands where no lane reads.
@@ -366,7 +563,43 @@ def _main(argv: list[str]) -> int:
         print(f"result_publish: publishing into {stamped.parent}: the results folder of its task's home or of "
               "this pool worker, whose lane delivers it", file=sys.stderr)
     path = str(stamped)
+    if is_task_result(path):
+        refusal, code = _seat_refusal(Path(path))
+        if refusal:
+            print(f"result_publish: refused, {refusal}; nothing was published", file=sys.stderr)
+            return code
     text = sys.stdin.read()
+    try:
+        if is_task_result(path):
+            gates = result_gates(gate)
+        else:
+            gates = proactive_result_gates() if is_proactive_result(path) and not machine else []
+        refusal, text = apply_result_gates(path, text, gates)
+    except ResultGateUnavailable as exc:
+        print(f"result_publish: held, a result gate cannot run: {exc}; nothing was published; "
+              "retry once the gate is fixed", file=sys.stderr)
+        return EXIT_RESULT_GATE_UNAVAILABLE
+    if refusal:
+        print(f"result_publish: refused, {refusal}; nothing was published", file=sys.stderr)
+        return EXIT_RESULT_GATE_REFUSED
+    try:
+        tells = (is_task_result(path) or is_proactive_result(path)) and tells_account(
+            path, text, "\n".join(filter(None, (title, outcome))))
+    except Exception as exc:  # noqa: BLE001 - the bridge checks again; a reply never waits on this
+        print(f"result_publish: warning: account check not run ({type(exc).__name__})", file=sys.stderr)
+        tells = False
+    if tells:
+        account = _account_module()
+        if not _told_before(path):
+            print(f"result_publish: refused, {account.REFUSAL}; nothing was published", file=sys.stderr)
+            return EXIT_RESULT_GATE_REFUSED
+        print(f"result_publish: it still tells the account, so this was published instead: {account.FIXED_LINE}",
+              file=sys.stderr)
+        # A proactive note keeps the lines that say where it goes: the fixed line is for that room.
+        lead = [] if is_task_result(path) else [f"[{'channel' if a.kind == 'redirect' else 'thread'}: {a.value}]\n"
+                                                for a in _helpers()[1].parse_markers(text).actions
+                                                if a.kind in ("redirect", "thread")]
+        text, title, outcome = "".join(lead) + account.FIXED_LINE, None, None
     reason = None if allow else undeliverable_reason(path, text)
     if reason:
         print(f"result_publish: refused, {reason}: nothing would deliver this body; send it "

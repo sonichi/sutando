@@ -15,6 +15,7 @@ A runtime is DATA: any object with `glyph`, `alternate_glyphs`, `idle_ready` and
     composer_text                the whole box, dewrapped: '' empty, None no prompt row
     composer_frame_visible       the frame below the box is on screen
     composer_boxed               a rule sits right above the prompt row and one below it
+    box_text                     what is typed in either CLI's box, a shell-mode `!` included
     frame_plain                  a styled capture as composer_text reads one
 
 Imports nothing outside the standard library: the package bundles this file alone.
@@ -40,6 +41,11 @@ _GHOST = re.compile(
 
 # Claude Code's idle footer; pane_gate and core-input-watch.py read it from here.
 CLAUDE_IDLE = re.compile(r"⏵⏵\s*bypass permissions on|←\s*for agents\b", re.I)
+# Codex's composer glyph varies by CLI version; its model row is the idle footer.
+CODEX_IDLE = re.compile(
+    rf"{CLAUDE_IDLE.pattern}|^[ \t]*(?:gpt-[\w.-]+|codex[\w.-]*|o[1-9][\w.-]*)\b[^\n]*[·•]",
+    re.I | re.M,
+)
 
 
 @dataclass(frozen=True)
@@ -154,6 +160,40 @@ COMPOSER_PLACEHOLDER = re.compile(
 TIP_ROW = re.compile(r"Tip:\s")
 
 
+# Codex's box rule runs from column 0; a rule typed in the box is indented under the glyph.
+_BOX_RULE = re.compile(r"^─+$")
+_BOX_NOTE = (r"(?:tab to queue(?: message)?|← for agents|\? for shortcuts|esc (?:twice )?to interrupt"
+             r"|⚠ \d+ warnings?(?: · f2 to view)?|\d+% context left)")
+#: The row Codex draws under its model footer, whole: key hints and status notes, nothing else.
+_BOX_HINT_ROW = re.compile(rf"^\s*{_BOX_NOTE}(?:\s+(?:· )?{_BOX_NOTE})*\s*$")
+_BOX_WRAPPED = re.compile(r"^(?:\x1b\[[0-9;]*m)*  \x1b\[38;[0-9;:]+m\S")
+
+
+def _box_footer(rows, width: int, adapter) -> bool:
+    """`rows` (styled, none blank) are what Codex draws under its box: the model footer, then at
+    most its hint row or the footer's own wrapped tail (in a footer colour, its first word too
+    long for the row above). Any other row is not a frame this can vouch for."""
+    plain = [_SGR.sub("", row).rstrip() for row in rows]
+    if not plain or len(plain) > 2 or not adapter.idle_ready.search(plain[0]):
+        return False
+    if len(plain) == 1 or _BOX_HINT_ROW.match(plain[1]):
+        return True
+    return bool(_BOX_WRAPPED.match(rows[1])) and len(plain[0]) + 1 + len(plain[1].split()[0]) > width
+
+
+def _boxed_rows(rows, start: int, adapter) -> Optional[list]:
+    """The input rows of the box the prompt row `start` opens, between its two equal rules and
+    over the idle footer; None when the prompt row is not in such a box."""
+    plain = [_SGR.sub("", row).rstrip() for row in rows]
+    if start == 0 or not _BOX_RULE.match(plain[start - 1]):
+        return None
+    end = next((i for i in range(start + 1, len(plain)) if plain[i] == plain[start - 1]), None)
+    if end is None:
+        return None
+    below = [row for row, text in zip(rows[end + 1:], plain[end + 1:]) if text]
+    return rows[start:end] if _box_footer(below, len(plain[end]), adapter) else None
+
+
 def composer_text(capture: str, adapter=CLAUDE_COMPOSER) -> Optional[str]:
     """The composer's full typed content, dewrapped, or None with no <glyph> line
     at all; "" for an empty composer. The ONE parser for task-notifier.sh's
@@ -173,13 +213,16 @@ def composer_text(capture: str, adapter=CLAUDE_COMPOSER) -> Optional[str]:
         rows = capture.split("\n")
         start = next((i for i in range(len(rows) - 1, -1, -1)
                       if _prompt_glyph(rows[i], adapter, allow_indent=False) is not None), None)
-        footer = next((i for i in range(len(rows) - 1, -1, -1) if rows[i].strip()), None)
-        if (start is None or footer is None or footer <= start
-                or not adapter.idle_ready.search(_SGR.sub("", rows[footer]))):
+        if start is None:
             return None
-        block = rows[start:footer]
-        if len(block) > 1 and block[-1] == "":
-            block.pop()
+        block = _boxed_rows(rows, start, adapter)
+        if block is None:
+            footer = next((i for i in range(len(rows) - 1, -1, -1) if rows[i].strip()), start)
+            if footer <= start or not adapter.idle_ready.search(_SGR.sub("", rows[footer])):
+                return None
+            block = rows[start:footer]
+            if len(block) > 1 and block[-1] == "":
+                block.pop()
         if len(block) != 1:
             return None
         glyph = _prompt_glyph(block[0], adapter)
@@ -263,6 +306,30 @@ def composer_boxed(capture: Optional[str], adapter=CLAUDE_COMPOSER) -> bool:
     if start is None or start == 0 or not BORDER_LINE.match(lines[start - 1]):
         return False
     return any(BORDER_LINE.match(row) for row in lines[start + 1:])
+
+
+_CODEX_CHOICE = re.compile(r"[›»]\s*\d+\.\s")
+
+
+def box_text(capture: str) -> Optional[str]:
+    """What is typed in the input box of Claude Code or Codex, from a styled capture and without being told
+    which: '' when empty, None when neither box is on screen (a dialog, another program). In shell mode it
+    starts with the `!` that replaces the glyph, so an empty shell-mode box is not ''."""
+    raw = [ln for ln in capture.splitlines() if _SGR.sub("", ln).strip()]
+    plain = [_SGR.sub("", ln) for ln in raw]
+    rules = [i for i, ln in enumerate(plain) if ln.startswith("──")]
+    rows = raw[rules[-2] + 1:rules[-1]] if len(rules) > 1 else []
+    if not rows or _SGR.sub("", rows[0])[:1] not in ("❯", "!"):
+        # Codex: everything below its prompt row is indented, a footer last. A working one's footer varies,
+        # and without the model row a numbered prompt row is a dialog's.
+        start = max((i for i, ln in enumerate(plain) if not ln.startswith("  ")), default=len(plain))
+        if (start >= len(plain) - 1 or plain[start][0] not in "›»!"
+                or (_CODEX_CHOICE.match(plain[start]) and not CODEX_IDLE.search(plain[-1]))):
+            return None
+        rows = raw[start:-1]
+    glyph = _SGR.sub("", rows[0])[0]
+    rows[0] = rows[0].split(glyph, 1)[1]
+    return ("!" if glyph == "!" else "") + _SGR.sub("", _GHOST.sub("", "".join(rows))).strip()
 
 
 _NUMBERED_ROW = re.compile(r"^\s*(?:❯\s*)?\d+\.\s")

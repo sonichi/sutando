@@ -115,7 +115,10 @@ class CodexCoreLauncherTests(unittest.TestCase):
             "src/agent/codex/cli/task-notifier-supervisor.sh",
             "src/tmux-pane-keys.sh",
             "src/tmux_pane_keys.py",
+            "src/tmux_probe.py",
             "src/bounded-wait.sh",
+            "src/line-lock.sh",
+            "src/stop-child.sh",
             "src/agent/codex/cli/codex-observer.mjs",
             "src/agent/start-cli.sh",
             "src/agent/restart-guard.sh",
@@ -147,10 +150,15 @@ class CodexCoreLauncherTests(unittest.TestCase):
             "src/delivery/__init__.py",
             "src/delivery/worker-stage.sh",
             "src/delivery/pane_gate.py",
+            "src/delivery/session_account_gate.py",
+            "src/pane_key_policy.py",
+            # pane_gate and hitl/tui_gate read the limit wording from here.
+            "src/limit_wording.py",
             # pane_gate reads whether a sign-in followed the last limit banner.
             "src/worker_auth_state.py",
             # pane_gate consults the proxy's quota record through this authority.
             "src/quota_availability.py",
+            "src/claude_signin_rules.py",
             "src/delivery/readiness.py",
             "src/delivery/task_dispatch.py",
             "src/delivery/codex_pickup.py",
@@ -1906,13 +1914,15 @@ exit 0
         (workspace / "state" / "core-status.json").write_text(
             '{"status":"idle","ts":1}\n'
         )
+        # The scan leaves a file when it runs, so skipping it is read directly, not from the time taken.
+        scanned = self.root / "history-was-scanned"
         module = self.root / "src" / "task_workstreams.py"
         source = module.read_text()
         needle = "def scan_task_history(workspace: Path) -> list[TaskRecord]:\n"
         self.assertIn(needle, source)
         module.write_text(source.replace(
             needle,
-            needle + "    import time as _slow_history\n    _slow_history.sleep(8)\n",
+            needle + f"    Path({str(scanned)!r}).write_text('scanned')\n",
             1,
         ))
         watcher = self.root / "src/watch-tasks-stream.sh"
@@ -1944,15 +1954,13 @@ exit 0
             SUTANDO_NOTIFIER_COMPLETION_TIMEOUT="2",
         )
         script = self.root / "src/agent/codex/cli/task-notifier.sh"
-        started = time.monotonic()
         result = subprocess.run(
-            ["/bin/bash", str(script)], env=env, capture_output=True, text=True, timeout=12
+            ["/bin/bash", str(script)], env=env, capture_output=True, text=True, timeout=60  # stops a hang
         )
-        elapsed = time.monotonic() - started
 
         self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
-        # Half the injected 8s scan: a scan always fails it, a slow runner's bounded sends do not.
-        self.assertLess(elapsed, 4.0, f"unassigned delivery took {elapsed:.2f}s")
+        self.assertNotIn("context lookup failed", result.stderr)  # it ran, so the file can speak for it
+        self.assertFalse(scanned.exists(), "an unassigned task's delivery scanned the task history")
         calls = self._tmux_calls()
         self.assertIn("task-unassigned.txt", calls)
         self.assertNotIn("Related prior workstream context", calls)
@@ -3044,7 +3052,7 @@ exit 0
         watcher.write_text(
             "#!/bin/bash\n"
             f"printf 'TASK_FILE: {payload}\\n'\n"
-            "sleep 3\n"
+            'i=0; while [ ! -s "$SUTANDO_RESULTS_DIR/task-owner.txt" ] && [ "$i" -lt 200 ]; do sleep 0.05; i=$((i+1)); done\n'
         )
         watcher.chmod(0o755)
         pane_buf = Path(self.tmp.name) / "pane-buffer"
@@ -3259,4 +3267,5 @@ class CoreWindowRestartTests(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    from _helpers import suite_parts
+    suite_parts.main(__file__)

@@ -55,13 +55,15 @@ from cli_wedge import (PROVIDER_LIMIT_PATTERNS, FrameAbnormal, capture_pane,  # 
                        core_target, frame_abnormal, frame_working, needs_login_line, normalize,
                        state_id)
 from file_lock import locked_file  # noqa: E402  (cross-platform; never fcntl directly)
+from limit_wording import HIT_LIMIT, LIMIT_NOUN as _LIMIT_NOUN  # noqa: E402
 # The input-box parse is src/pane_composer.py's (bundled for claude-local); re-exported for importers.
 import pane_composer  # noqa: E402
-from pane_composer import (BORDER_LINE, CLAUDE_COMPOSER, CLAUDE_IDLE, COMPOSER_PLACEHOLDER,  # noqa: E402,F401
+from pane_composer import (BORDER_LINE, CLAUDE_COMPOSER, CLAUDE_IDLE, CODEX_IDLE, COMPOSER_PLACEHOLDER,  # noqa: E402,F401
                            SGR_STRIP, TIP_ROW, PromptLine, _GHOST, _SGR, _prompt_glyph, after_prompt,
                            composer_boxed, composer_frame_visible, composer_text, frame_plain,
                            pending_text, prompt_line)
 from quota_availability import provider_allows_now  # noqa: E402
+from delivery.session_account_gate import KIND as SESSION_ACCOUNT, SIGNATURE as SESSION_ACCOUNT_TITLE  # noqa: E402
 from workspace_default import resolve_workspace  # noqa: E402
 # The completed-turn grammar (TURN_DONE) is the sign-in reading's: one copy for both.
 from worker_auth_state import (TURN_DONE, VERB_MARKS, VERB_START, TurnPattern,  # noqa: E402,F401
@@ -91,11 +93,10 @@ FABLE_TEXT = re.compile(r"reached your Fable limit|included Fable usage for this
 # The CLI's wait-for-the-reset banner ("Usage limit reached · …", "Continuing automatically at …"); near
 # the reset its second row reads "Continuing shortly · Esc to cancel", often captured without the first.
 LIMIT_WAIT = re.compile(r"Continuing automatically (?:at\b|shortly\b)|Continuing shortly\s*·\s*Esc to cancel"
-                        r"|\b(?:session|usage|weekly) limit reached\b"
+                        rf"|\b{_LIMIT_NOUN} reached\b"
                         # The limit's own title row, "Weekly limit · resets Nov 28 at 1pm": at the row's start,
                         # so a sentence that names a limit and a reset elsewhere is not one.
-                        r"|^[ \t⎿⚠]*(?:session|usage|weekly) limit\s*·\s*resets?\b", re.I | re.M)
-_LIMIT_NOUN = r"(?:session|usage|weekly) limit"
+                        rf"|^[ \t⎿⚠]*{_LIMIT_NOUN}\s*·\s*resets?\b", re.I | re.M)
 _LIMIT_TITLE = re.compile(
     rf"^[ \t⎿⚠]*(?:You(?:'ve| have) (?:hit|reached|used|exceeded) (?:all of )?your {_LIMIT_NOUN}"
     rf"|{_LIMIT_NOUN} reached)[ \t]*(?:[.!]?[ \t]*$|·[ \t]*(?:limit )?resets?\b)"
@@ -107,10 +108,10 @@ TURN_SHORT = re.compile(r"[01]s")
 # A turn the CLI refuses outright is a FINISHED turn: the reason is its `⎿` result and the
 # pane returns to the idle footer, so no gate is on screen. Explicit list, extended by hand.
 LIMIT_REFUSAL = re.compile(
-    r"out of usage credits|/usage-credits|hit your (?:session|usage|weekly) limit"
+    rf"out of usage credits|/usage-credits|{HIT_LIMIT}"
     # The CLI's own line: "You've used your weekly limit · resets …" opening its row and ending its clause.
     r"|(?:\A|(?<=\n)|(?<=⎿))[ \t⎿⚠]*You(?:'ve| have) (?:reached|used|exceeded) (?:all of )?your"
-    r" (?:session|usage|weekly) limit(?=[ \t]*(?:[·.!\n]|\Z))", re.I)
+    rf" {_LIMIT_NOUN}(?=[ \t]*(?:[·.!\n]|\Z))", re.I)
 REFUSAL = re.compile(
     LIMIT_REFUSAL.pattern
     # A bare "not logged in" is a refusal only as the CLI's own line-start `⎿` row.
@@ -124,12 +125,13 @@ def refusal_line(line: str) -> bool:
 CLAUDE_GATE_SIGNATURES: List[Tuple[str, "re.Pattern[str]"]] = [
     ("fable-limit", re.compile(r"❯\s*Switch to .{1,80}? and continue", re.I)),
     ("fable-limit-unfocused", FABLE_TEXT),
-    ("session-limit", re.compile(r"hit your (?:session|usage|weekly) limit", re.I)),
+    ("session-limit", re.compile(HIT_LIMIT, re.I)),
     ("usage-limit", LIMIT_WAIT),
     # Codex 0.160 asks "Trust this folder?"; Claude Code, "Do you trust the files in this folder?".
     ("folder-trust", re.compile(r"trust the files in this folder|Do you trust|Trust this folder\?", re.I)),
     ("bypass-permissions", re.compile(r"Bypass Permissions mode|Yes, I accept", re.I)),
     ("login", re.compile(r"Select login method|Paste code here|Browser didn'?t open", re.I)),
+    (SESSION_ACCOUNT, SESSION_ACCOUNT_TITLE),
     ("press-enter", re.compile(r"Press Enter to continue", re.I)),
     ("selection", re.compile(r"(❯\s*\d+\.|\bSelect\b).*", re.S)),
     ("permission", re.compile(r"Do you want to (proceed|allow)|Allow this action|permission to", re.I)),
@@ -250,11 +252,6 @@ class RuntimeAdapter:
 CLAUDE = RuntimeAdapter(
     name="claude", glyph=CLAUDE_COMPOSER.glyph, idle_ready=CLAUDE_IDLE,
     gate_signatures=tuple(CLAUDE_GATE_SIGNATURES), spinner_turns=True,
-)
-# Codex's composer glyph varies by CLI version; its model row is the idle footer.
-CODEX_IDLE = re.compile(
-    rf"{CLAUDE_IDLE.pattern}|^[ \t]*(?:gpt-[\w.-]+|codex[\w.-]*|o[1-9][\w.-]*)\b[^\n]*[·•]",
-    re.I | re.M,
 )
 CODEX_PICKER_ROW = re.compile(r"[›»]\s*\d+\.")
 CODEX = RuntimeAdapter(

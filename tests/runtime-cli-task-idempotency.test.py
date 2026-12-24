@@ -14,6 +14,7 @@ isolate_os_environ()
 import contextlib
 import json
 import os
+import signal
 import socket
 import subprocess
 import sys
@@ -27,6 +28,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 SERVER = ROOT / "src" / "runtime-api" / "server.py"
 CLI = ROOT / "src" / "runtime-cli" / "sutando-runtime.py"
+CRASH_FIXTURE = ROOT / "tests" / "fixtures" / "runtime_submit_publication_crash.py"
 TEXT = "Summarize this week's synthetic meeting notes"
 
 PYBASE = [sys.executable]
@@ -88,10 +90,12 @@ class TaskIdempotencyTests(unittest.TestCase):
         self.addCleanup(self.stop_daemon)
         self.start_daemon()
 
-    def start_daemon(self):
+    def start_daemon(self, *, crash_before_publication=False):
         self.generation += 1
         self.log = self.base / f"daemon-{self.generation}.log"
         command = [*PYBASE, str(SERVER)]
+        if crash_before_publication:
+            command = [*PYBASE, str(CRASH_FIXTURE), str(SERVER), str(self.tasks)]
         with self.log.open("wb") as output:
             self.daemon = subprocess.Popen(
                 command, cwd=ROOT, env=self.env, stdin=subprocess.DEVNULL,
@@ -262,6 +266,43 @@ class TaskIdempotencyTests(unittest.TestCase):
 
     def test_lost_response_retry_after_daemon_restart(self):
         self.lost_response(restart=True)
+
+    def test_retry_after_daemon_dies_before_task_publication(self):
+        key = "weekly-summary-publication-interrupted"
+        self.stop_daemon()
+        self.start_daemon(crash_before_publication=True)
+
+        lost = self.submit(key, priority="urgent")
+        self.assertEqual(lost.returncode, 1, lost.stderr)
+        self.assertEqual(lost.stdout, "")
+        self.assertIn("error", json.loads(lost.stderr))
+        self.assertEqual(self.daemon.wait(timeout=3), -signal.SIGKILL)
+        self.assert_queue()
+        receipts = list((self.tasks / ".runtime-api-idempotency").glob("*.task"))
+        self.assertEqual(len(receipts), 1)
+        receipt = receipts[0]
+        task_id = receipt.read_text(encoding="utf-8").splitlines()[0].removeprefix("id: ")
+        before = self.snapshot()
+
+        self.restart_daemon()
+        self.backend_error(self.submit(key, priority="low"),
+                           "idempotency key is already bound to a different task submission")
+        self.assert_queue()
+        self.assertEqual(self.snapshot(), before)
+
+        expected = {"taskId": task_id, "state": "pending"}
+        self.assertEqual(self.success(self.submit(key, priority="urgent")), expected)
+        self.assertEqual(self.success(self.cli("task", "status", task_id)), expected)
+        public = self.tasks / f"{task_id}.txt"
+        self.assertTrue(public.samefile(receipt))
+        self.assert_queue(task_id)
+        published = self.snapshot()
+        self.assertEqual(published, {
+            **before, str(public.relative_to(self.workspace)): before[
+                str(receipt.relative_to(self.workspace))]
+        })
+        self.assertEqual(self.success(self.submit(key, priority="urgent")), expected)
+        self.assertEqual(self.snapshot(), published)
 
     def finished_retry(self, *, archived):
         key = "finished-summary"

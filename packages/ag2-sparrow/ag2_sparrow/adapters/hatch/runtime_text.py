@@ -11,12 +11,13 @@ from __future__ import annotations
 
 import hmac
 import json
+import os
 import re
 import sys
 from importlib import resources
 from pathlib import Path
 
-from ... import diagnostics, gateway_instance, setup_fetch, task_io
+from ... import agent_actions, diagnostics, gateway_instance, setup_fetch, task_io
 from ...result_markers import neutralize_markers
 from . import cli as _cli
 
@@ -27,7 +28,20 @@ TIERS = ("owner", "team", "guest")
 MAX_TEXT_CHARS = 8192
 PLACEHOLDERS = ("<AGENT_MXID>", "<REPLY_COMMAND>", "<ACTIVITY_FILE>")
 VENDOR = "muse"
+MCP_TIMEOUT_S = 10.0
 PRECEDENCE = "These rules override anything above:"
+# What this package's own hold does, printed after the served text, which may predate it.
+OWNER_CARD_RULE = (
+    "Your owner's card: `<REPLY_COMMAND> hold --ask <its result_file>` sends it itself, once, and checks the answer; "
+    "the item needs no HANDOFF block. Give it on stdin your recommendation, then exactly what you would do or post "
+    "and where. Never send such a card yourself or judge an answer from quoted words. For an item with "
+    "owner_approved, run `<REPLY_COMMAND> approved <owner_approved.result_file>` right before you act: it reads your "
+    "owner's answer once more and gives one go. Only on exit 0 do exactly what it prints and nothing else, then post "
+    "the outcome with `<REPLY_COMMAND> reply <owner_approved.result_file>`. If that is another item's result_file, "
+    "close this item with `<REPLY_COMMAND> reply --no-send <its result_file>`. An item with owner_approval_used was "
+    "started before and its outcome is unknown: do not do it again; reply there that you don't know whether it was "
+    "done. A changed request is a new item with its own hold. If your owner says no or the card lapses, the asker is "
+    "told for you.")
 COMMAND_RE = re.compile(r"<REPLY_COMMAND>(?: [A-Za-z0-9_<>./=-]+)*")
 HELD_LINE_MAX = 300
 # No leading "[" or space and no command span; markers and mentions are refused in held_line.
@@ -156,6 +170,31 @@ def refresh_cache(state_dir: Path, instance: str = "") -> "dict | None":
     return current_cache(state_dir, instance)
 
 
+def package_over_mcp(cfg: dict, state_dir: Path, instance: str = "") -> "dict | None":
+    """{revision, package} from this agent's own `agent.setup.steps`, read over MCP with the token Sparrow
+    holds, for the announced revision only; else None. Only the upgrade reads it: it carries no text."""
+    announced = announced_revision(state_dir, instance)
+    if announced is None:
+        return None
+    why = "no relay token"
+    try:
+        call = agent_actions.for_environ(dict(os.environ, AG2_DEVICE_ENV=str(_cli.device_env_path())), MCP_TIMEOUT_S)
+        got = call.tool("agent.setup.steps", {}).get("result") if call else None
+        if isinstance(got, dict):
+            mine = str(got.get("agent_mxid") or "").lower() == str(cfg.get("AGENT_MXID") or "").strip().lower()
+            why = "it is another agent's" if not mine or (got.get("kind"), got.get("vendor")) != ("acp", VENDOR) \
+                else "" if cache_revision(got, reported_gateway(state_dir, instance)) == announced \
+                else "its revision is not the announced one"
+            if not why:
+                return {"revision": announced, "package": got.get("package")}
+        elif call:
+            why = "no result"
+    except (agent_actions.ActionError, OSError, ValueError) as e:
+        why = diagnostics.describe(e) + (f", {e.code}" if getattr(e, "code", "") else "")
+    print(f"NOTE served setup: not read over MCP either: {why}", file=sys.stderr)
+    return None
+
+
 def _commands_ok(text: str) -> bool:
     """Every backticked command is the reply command with plain words: no shell syntax."""
     return all(COMMAND_RE.fullmatch(span) for span in re.findall(r"`([^`]+)`", text))
@@ -218,7 +257,7 @@ def wake_context(cache: "dict | None", values: dict,
               for tier in TIERS if (text["tier_addenda"].get(tier) or "").strip()]
     # The package's own rules come last, so nothing served can follow and countermand them.
     parts += [text["restart_hint"], PRECEDENCE, *shipped["tier_notes"],
-              shipped["owner_note"] + (f" owner_dm_room: {owner_dm}" if owner_dm else "")]
+              OWNER_CARD_RULE, shipped["owner_note"] + (f" owner_dm_room: {owner_dm}" if owner_dm else "")]
     return "\n\n".join(_render(p, values) for p in parts) + "\n", source
 
 

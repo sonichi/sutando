@@ -282,6 +282,35 @@ def gateway(room_id=None):
     return creds.base_url, headers
 
 
+def account_refusal(room_id, *parts, files=()):
+    """Why a post in `room_id` must not go out because it tells this install's account to someone other than
+    the owner, or "". Only the owner's own DM is not checked; a copy without the core's `src/` checks nothing."""
+    if not _core_src_on_path():
+        return ""
+    try:
+        import connections
+        from policy.egress import account_identity
+        if connections.is_owner_dm(room_id):
+            return ""
+        asked = ""
+        if _TASK_FILE:
+            with open(_TASK_FILE, encoding="utf-8", errors="replace") as f:
+                asked = account_identity.sender_asked(f.read())[1]
+        text = "\n".join(s for part in parts for s in _strings(part))
+        return account_identity.REFUSAL if account_identity.discloses(text, asked, files) else ""
+    except Exception as e:  # noqa: BLE001 - a post never waits on an account reader
+        print(f"account check not run ({type(e).__name__})", file=sys.stderr)
+        return ""
+
+
+def _strings(value):
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, (dict, list, tuple)):
+        for v in value.values() if isinstance(value, dict) else value:
+            yield from _strings(v)
+
+
 def http_request(method, url, headers=None, data=None, max_bytes=None):
     """Raw request → (status, body_bytes, response_headers). Raises on HTTP error.
 

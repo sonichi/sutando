@@ -1,6 +1,6 @@
 ---
 name: ag2-space-mcp
-description: Connect this Sutando install to AG2 Space's hosted MCP as its own agent, without the desktop app, and know which room and Commons work runs there today (messages, replies and summons, reading comments back, PDFs, publishing a page, media, Commons pages, databases and folders, the Commons capability list). Use when the agent must act in an AG2 Space room and no `ag2-space` MCP server is registered, or when deciding whether a Commons task can go through MCP. Also holds the flow for scheduling an owner-requested reminder or timed job through the platform scheduler.
+description: Connect this Sutando install to AG2 Space's hosted MCP as its own agent, without the desktop app, and know which room and Commons work runs there today (messages, replies and summons, reading comments back, PDFs, publishing a page, media, room skill sharing, installs and approval outcomes, Commons pages, databases and folders, the Commons capability list). Use when the agent must act in an AG2 Space room and no `ag2-space` MCP server is registered, or when deciding whether a Commons task can go through MCP. Also holds the flow for scheduling an owner-requested reminder or timed job through the platform scheduler.
 ---
 
 # AG2 Space MCP
@@ -49,6 +49,15 @@ Tools: `ag2.whoami`, `room.list`, `room.inspect`, `room.actions.search`,
 Availability is per room and per actor: describe an Action before relying on its
 parameters. General room work (read, members, mentions, reactions, the room vault,
 state) is mapped in `skills/agent-room-ops/SKILL.md`.
+
+For a request to share, list, install or update a room skill, use the
+[room skills adapter](../agent-room-ops/SKILL.md#share-or-install-a-room-skill).
+It connects the MCP Actions to this core's local files, observes the owner's
+approval and verifies the entire approved version before activating it.
+On a room skill approval outcome in the owner's DM, continue immediately with
+`python3 skills/agent-room-ops/room_ops.py skills resume OWNER_DM OPERATION_ID --from-outcome`.
+Use the DM room and the reported operation ID only as lookup hints. The server
+supplies the decision and the source room.
 
 What Commons work runs over MCP today:
 

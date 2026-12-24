@@ -2,7 +2,7 @@
 """Regenerate the package modules from the canonical sutando src/ (single source).
 
 Everything in MAP below is bundled verbatim from sonichi/sutando `src/`, which is
-canonical for those modules — currently 54 of them, including outbox.py and its
+canonical for those modules — currently 59 of them, including outbox.py and its
 transport seam outbox_adapter.py. Only the modules NOT in MAP are package-canonical
 and intentionally diverge from src (remote_gateway_bridge, _dirs, send_allowlist:
 dir-interface, no workspace-resolution).
@@ -39,6 +39,7 @@ MAP = {
     "src/delivery/readiness.py": "result_ready.py",
     # the one results/ publisher: the bridge stages and renames through it
     "src/result_publish.py": "result_publish.py",
+    "src/result_commit.py": "result_commit.py",
     # a result's Activity labels side file; the hatch and result_publish write it, the bridge reads it
     "src/result_labels.py": "result_labels.py",
     # terminal disposal of a result file (claim / verify / quarantine / recover);
@@ -58,11 +59,15 @@ MAP = {
     "src/workspace_lock.py": "workspace_lock.py",
     "src/chat_secret_filter.py": "chat_secret_filter.py",
     "src/policy/egress/result.py": "team_result_guard.py",
+    # whether an outgoing text tells a non-owner this install's account; the guard calls it
+    "src/policy/egress/account_identity.py": "account_identity.py",
     # which digests a Team result may carry; the guard and the chat filter share it
     "src/policy/egress/public_digest.py": "public_digest.py",
     # its config declaration; the helper reads it from beside itself
     "src/policy/egress/public_digest.manifest.json": "public_digest.manifest.json",
     "src/policy/guardrail.py": "team_guardrail.py",
+    # the runner the guardrail's delegation line names, by its path beside the guardrail
+    "src/policy/confined_codex.py": "confined_codex.py",
     "src/vault_set_grammar.py": "vault_set_grammar.py",
     "src/send_failure_policy.py": "send_failure_policy.py",
     # send_failure_policy.resolve_failed_send imports it; vendoring one without
@@ -93,6 +98,7 @@ MAP = {
     # the tmux tri-state probe and the guarded pane-key send with its two shell scripts
     "src/tmux_probe.py": "tmux_probe.py",
     "src/tmux_pane_keys.py": "tmux_pane_keys.py",
+    "src/pane_key_policy.py": "pane_key_policy.py",
     # what typing /model into Claude Code relies on, shared with the core's model-switch skill
     "src/claude_model_switch.py": "claude_model_switch.py",
     # the one reader of a CLI's input box (the core's pane gate re-exports it); claude_model_switch imports it
@@ -118,6 +124,8 @@ MAP = {
     # core's account card
     "src/detached_login.py": "detached_login.py",
     "src/claude_signin_handoff.py": "claude_signin_handoff.py",
+    # what a Claude sign-in may show on a runtime profile; the claude-local reader builds its block with it
+    "src/claude_signin_rules.py": "claude_signin_rules.py",
 }
 PKG_DIR = Path(__file__).resolve().parent.parent / "ag2_sparrow"
 REPO_ROOT = Path(__file__).resolve().parents[3]

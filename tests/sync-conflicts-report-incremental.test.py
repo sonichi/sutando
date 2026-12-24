@@ -12,6 +12,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO = Path(__file__).resolve().parent.parent
 SCRIPT = REPO / "scripts" / "sync-conflicts-report.py"
@@ -395,23 +396,25 @@ class TestDailyGate(_Base):
         self.assertFalse((missing / "state" / MOD.LAST_RUN_NAME).exists())
 
 
-class TestTiming(_Base):
-    def test_a_rerun_on_an_unchanged_tree_is_much_faster(self):
-        body = "".join(f"live line {j} with some words in it\n" for j in range(1500))
+class TestRerunCost(_Base):
+    def test_a_rerun_on_an_unchanged_tree_reads_no_copy(self):
+        # Counted, not timed: a rerun is fast because it opens none of the compared files.
         for i in range(40):
-            self._live(f"notes/{i}.md", body)
-            self._saved(f"notes/{i}.md",
-                        "".join(f"peer only line {i} {j}\n" for j in range(150)))
-        t0 = time.perf_counter()
-        first = self._main(str(self.ws))
-        t1 = time.perf_counter()
-        second = self._main(str(self.ws))
-        t2 = time.perf_counter()
+            self._live(f"notes/{i}.md", "live line\n")
+            self._saved(f"notes/{i}.md", f"peer only line {i}\n")
+        opened, real = [], io.open
+
+        def counting(file, *a, **kw):
+            if isinstance(file, (str, os.PathLike)) and Path(file).parent.name == "notes":
+                opened.append(str(file))
+            return real(file, *a, **kw)
+        with mock.patch.object(io, "open", counting):
+            first = self._main(str(self.ws))
+            self.assertEqual(len(opened), 80, "the first run reads each copy and its live file once")
+            opened.clear()
+            second = self._main(str(self.ws))
         self.assertEqual(first, second)
-        cold, warm = t1 - t0, t2 - t1
-        print(f"\ncold {cold:.3f}s  warm {warm:.3f}s  ratio {cold / warm:.0f}x",
-              file=sys.stderr)
-        self.assertLess(warm * 5, cold, f"cold {cold:.3f}s warm {warm:.3f}s")
+        self.assertEqual(opened, [], "a rerun on an unchanged tree read files again")
 
 
 if __name__ == "__main__":

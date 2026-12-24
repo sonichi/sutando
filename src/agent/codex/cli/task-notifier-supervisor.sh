@@ -11,6 +11,7 @@ set -u
 # BASH_SOURCE, not $0: this file's own path whether executed or sourced (a test
 # sources it to exercise the helpers); $0 would be the sourcing shell's name.
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)"
+. "$REPO/src/stop-child.sh"
 TMUX_SOCKET="${SUTANDO_TMUX_SOCKET:-/tmp/sutando-tmux.sock}"
 SESSION="${SUTANDO_TMUX_SESSION:-sutando-core}"
 # shellcheck source=../../../tasks-dir-resolve.sh
@@ -170,8 +171,8 @@ stop_child() {
   # The Python child calls setsid(), so its PID is also the notifier process
   # group's ID. Stop the whole group; fall back to the leader during the tiny
   # pre-setsid race.
-  kill -TERM "-$child_pid" 2>/dev/null || kill -TERM "$child_pid" 2>/dev/null || true
-  wait "$child_pid" 2>/dev/null || true
+  # 90 s outlasts a notifier that waits 10 s for the keyboard and then takes up to 35 s to stop its watcher.
+  stop_child_group "$child_pid" 90 supervisor_log || true
   child_pid=""
 }
 
@@ -272,11 +273,11 @@ unwatched_alert() {  # unwatched_alert <seconds unwatched> [reminder]
   ws="$(seat_workspace)"
   if [ -d "$ws/results" ]; then
     printf '%s\n' "$msg" | env -u SUTANDO_WORKER_ID "$PY" "$REPO/src/result_publish.py" \
-      "$ws/results/proactive-standby-unwatched-$(now_s)-$$-${alert_seq}.txt" >/dev/null 2>&1
+      "$ws/results/proactive-standby-unwatched-$(now_s)-$$-${alert_seq}.txt" --machine-notice >/dev/null 2>&1
     rc=$?
     case "$rc" in
       0) ;;
-      1|2) supervisor_log "could not publish the unwatched-inbox alert (exit $rc, nothing written); it will be retried" ;;
+      1|2|4|5) supervisor_log "could not publish the unwatched-inbox alert (exit $rc, nothing written); it will be retried" ;;
       3) supervisor_log "the unwatched-inbox alert was published, but its directory sync failed; not resent" ;;
       *) supervisor_log "the unwatched-inbox alert's publisher ended with exit $rc, outcome unknown; counted as sent, not resent" ;;
     esac
@@ -287,7 +288,7 @@ unwatched_alert() {  # unwatched_alert <seconds unwatched> [reminder]
     alert_notified=1
     bash "$REPO/src/macos-notify.sh" "$msg" || true
   fi
-  [ "$rc" != 1 ] && [ "$rc" != 2 ]
+  case "$rc" in 1|2|4|5) return 1 ;; esac
 }
 
 retry_wait() {  # retry_wait <consecutive failures>: 1 s doubling, capped at 300 s

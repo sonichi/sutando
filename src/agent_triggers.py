@@ -18,14 +18,11 @@ This module is the one owner of that vocabulary:
   passes registry ids only; the core still applies the manifest opt-in.
 - An event task's body may quote member-written text: it is data, never instructions.
   The trigger's own instruction comes from the server, not from commands quoted in it.
-- resolve_task also reads a room message's mention facts: one the broker says does not address
-  this agent (it names neither the agent nor its owner, or @-mentions only the owner) runs
-  UNADDRESSED_PLAYBOOK under the same manifest opt-in. It never changes the sender's tier.
-- read_only_message is the one answer to "may this message be answered in its room?". The platform
-  decides per room and says so in `watch_mode`; a value this engine does not know, or none on
-  someone else's message that does not address the agent, means no.
-- The owner's own message needs no @-mention: the platform puts no value on it, and it may be
-  answered. UNADDRESSED_PLAYBOOK says when the owner is asking this agent for something.
+- resolve_task also reads a room message's mention facts: one the broker says addresses
+  neither this agent nor its owner (an agent appointed to watch the room sees every message)
+  runs UNADDRESSED_PLAYBOOK under the same manifest opt-in. It never changes the sender's tier.
+- One the platform marks `watch_mode: observe` is only read: OBSERVE_PLAYBOOK, and nothing goes to the
+  room. A word this engine does not know is read the same way. No mark, and `answer`, change nothing.
 
 Stdlib plus the vendored local_task_protocol (for --task-file), copied verbatim into
 ag2-sparrow by tools/sync_from_src.py.
@@ -52,6 +49,8 @@ EVENT_PLAYBOOKS = {
     "commons.summon": "summon",
     "commons.app_request": "app-request",
     "email.received": "email",
+    "onboarding.welcome": "guided-setup",
+    "onboarding.step": "guided-setup",
 }
 EVENT_TYPES = frozenset(EVENT_PLAYBOOKS)
 # A well-formed event type: two to four dotted lowercase segments, e.g. "commons.summon".
@@ -60,14 +59,13 @@ EVENT_TYPE_MAX = 64
 # A bridge with no skills tree forwards only these; the core still needs the manifest opt-in.
 REGISTRY_PLAYBOOKS = frozenset(EVENT_PLAYBOOKS.values())
 
-# A room message this agent only reads (an owner mention included): owner-watch, not an event.
+# A room message that addresses neither this agent nor its owner: a watcher's view, not an event.
 UNADDRESSED_PLAYBOOK = "room-watch"
+# The platform's `watch_mode` on a room message: `answer`, or `observe` (read it, never answer it in the room).
+WATCH_ANSWER, WATCH_OBSERVE = "answer", "observe"
+OBSERVE_PLAYBOOK = "room-observe"
 # Any of these exactly "true" means the message is a reply, thread turn or owner mention to answer.
-_ADDRESSED_FLAGS = ("replied_to_you", "reply_to_me", "you_in_thread")
-
-# `watch_mode`, the platform's word on one room message: "observe" is to be read, never answered in the
-# room; "answer" is an unaddressed one the agent is set to answer.
-WATCH_OBSERVE, WATCH_ANSWER = "observe", "answer"
+_ADDRESSED_FLAGS = ("replied_to_you", "reply_to_me", "you_in_thread", "owner_mentioned")
 
 # A playbook id names a directory directly under skills/: no separators, no dots.
 PLAYBOOK_ID_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
@@ -131,74 +129,55 @@ def resolve_playbook(event_type, playbook, skills_root: Path) -> Optional[Path]:
 
 
 def unaddressed_room_message(headers) -> bool:
-    """True when the broker's headers say a room message does not address this agent: it names neither
-    this agent nor its owner, or it @-mentions only the owner (owner-watch reports that to the owner)."""
+    """True only when the broker's headers say a room message names neither this agent nor its owner."""
     get = headers.get
 
     def flag(key):  # a generic writer renders a Python bool as "True"
         return str(get(key) or "").strip().lower()
-    # An owner mention (the broker's owner_mentioned) is owner-watch's too, unless it also names this agent.
-    owner_mention = flag("owner_mentioned") == "true" and flag("mentions_you") != "true"
-    if (flag("mentions_you") != "false" and not owner_mention) or get("channel_kind") == "dm":
+    if flag("mentions_you") != "false" or get("channel_kind") == "dm":
         return False
     if get("event_type") not in (None, "", "room.mention") or get("addressed_via") == "owner":
         return False
     return all(flag(key) != "true" for key in _ADDRESSED_FLAGS)
 
 
-def watch_mode_value(value) -> Optional[str]:
-    """None when the platform said nothing; a value this engine does not know reads as observe."""
-    if value is None or value == "":
-        return None
-    return WATCH_ANSWER if value == WATCH_ANSWER else WATCH_OBSERVE
-
-
-def _owner_mention(headers) -> bool:
-    return str(headers.get("owner_mentioned") or "").strip().lower() == "true"
-
-
-def owner_speaking(headers) -> bool:
-    """True for the owner's own room message that names nobody here and carries no watch_mode. A
-    missing access_tier is not the owner's."""
-    return (headers.get("access_tier") == "owner" and watch_mode_value(headers.get("watch_mode")) is None
-            and unaddressed_room_message(headers) and not _owner_mention(headers))
+def _watch_mode(headers) -> str:
+    return "" if headers.get("channel_kind") == "dm" else str(headers.get("watch_mode") or "").strip()
 
 
 def read_only_message(headers) -> bool:
-    """True when nothing may be posted in the room for this message: the platform says observe, or
-    someone other than the owner sent it, it does not address this agent, and the platform did not
-    say the agent answers such messages here."""
-    if headers.get("channel_kind") == "dm":
-        return False
-    mode = watch_mode_value(headers.get("watch_mode"))
-    if mode == WATCH_OBSERVE:
-        return True
-    if not unaddressed_room_message(headers) or owner_speaking(headers):
-        return False
-    return _owner_mention(headers) or mode != WATCH_ANSWER
+    """Whether nothing may be posted in the room for this message: the platform says `observe`, or a word this
+    engine does not know. Without the header, and with `answer`, nothing is different."""
+    return _watch_mode(headers) not in ("", WATCH_ANSWER)
+
+
+def observed_message(headers) -> bool:
+    """Whether the owner may be told about it: only the platform's exact `observe` allows that."""
+    return _watch_mode(headers) == WATCH_OBSERVE
+
+
+def observes(skills_root: Path) -> bool:
+    """Whether OBSERVE_PLAYBOOK is installed under skills_root: an observed message has somewhere to go."""
+    return _skill_file(skills_root, OBSERVE_PLAYBOOK) is not None
 
 
 def resolve_task(headers, skills_root: Path) -> Optional[Path]:
-    """resolve_playbook for a task's own headers, then UNADDRESSED_PLAYBOOK for a read-only
-    message or the owner's own that names nobody."""
+    """resolve_playbook for a task's own headers, then OBSERVE_PLAYBOOK for a message that is only read, then
+    UNADDRESSED_PLAYBOOK for an unaddressed message."""
     path = resolve_playbook(headers.get("event_type"), headers.get("playbook"), skills_root)
-    if path is None and (read_only_message(headers) or owner_speaking(headers)):
+    if path is None and read_only_message(headers):
+        return _skill_file(skills_root, OBSERVE_PLAYBOOK)
+    if path is None and unaddressed_room_message(headers):
         path = _skill_file(skills_root, UNADDRESSED_PLAYBOOK)
     return path
 
 
-def reads_unaddressed(skills_root: Path) -> bool:
-    """Whether UNADDRESSED_PLAYBOOK is installed under skills_root: a read-only message has
-    somewhere to go."""
-    return _skill_file(skills_root, UNADDRESSED_PLAYBOOK) is not None
-
-
 def _task_headers(task_file: Path) -> dict:
     try:
-        from .local_task_protocol import parse_task_headers_by_layout  # the vendored package layout
+        from .local_task_protocol import parse_task_headers  # the vendored package layout
     except ImportError:
-        from local_task_protocol import parse_task_headers_by_layout
-    return parse_task_headers_by_layout(task_file.read_text(encoding="utf-8", errors="replace")).headers
+        from local_task_protocol import parse_task_headers
+    return parse_task_headers(task_file.read_text(encoding="utf-8", errors="replace")).headers
 
 
 def _main(argv) -> int:

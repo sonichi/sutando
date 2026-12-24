@@ -2006,6 +2006,23 @@ class LauncherTmux(ConnectBase):
         self.assertEqual(launcher.classify(lc.tm, lc.record(), self.cfg, str(self.work))[0], "create",
                          "the next start creates and resumes by id")
 
+    def test_a_stop_while_a_person_types_ends_the_session_and_never_sends_their_draft(self):
+        lc, rec = self.created()
+        gen, seen, real = rec["generation"], [], lc.fenced
+        self.tmux("set-option", "-p", "-t", gen["pane_id"], tmux_pane_keys.TYPIST_OPTION,
+                  "%s:%d" % ("a" * 32, time.time() + 60))
+
+        def fenced(gen, title, action):
+            if action.startswith("kill-session"):
+                seen.append(self.tmux("capture-pane", "-p", "-t", gen["pane_id"]).stdout)
+            return real(gen, title, action)
+        started = time.monotonic()
+        with mock.patch.object(lc, "fenced", fenced), mock.patch.object(launcher, "CLAUDE_GRACE_S", 60):
+            self.assertEqual(lc.stop_session(rec, "test"), "stopped")
+        self.assertLess(time.monotonic() - started, 60, "no wait for an /exit that was not sent")
+        self.assertNotIn("/exit", seen[0])
+        self.assertIs(lc.tm.has_session(), False)
+
     def test_the_model_is_switched_by_typing_claude_codes_own_command_and_only_a_reported_switch_counts(self):
         (self.home / "claude-exit-on-exit").write_text("1")
         lc, rec = self.created()
@@ -2663,7 +2680,8 @@ class TmuxClientUtf8(unittest.TestCase):
             for argv in (tmux_pane_keys.argv(sock, "%1", "Enter", tmux=str(fake)),
                          tmux_pane_keys.fence_argv(sock, "%1", pred, "send-keys -t %1 Enter", tmux=str(fake))):
                 subprocess.run(argv, capture_output=True, timeout=30)
-            self.assertEqual(log.read_text().split(), ["-u", "-u"])
+            # Each send asks who is typing, then sends.
+            self.assertEqual(log.read_text().split(), ["-u"] * 4)
 
 
 class LocalCommands(ConnectBase):

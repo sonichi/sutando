@@ -1617,6 +1617,11 @@ def _lane_owner_dms(row: Mapping[str, object], workspace: Optional[Path]) -> set
     return {dm for dm in (_owner_dm_as(row, inst, workspace) for inst in names) if dm}
 
 
+def is_owner_dm(room: str, workspace: Optional[Path] = None) -> bool:
+    """Whether `room` is the owner's checked DM with any agent of this install; no record is no."""
+    return bool(room) and any(room in _lane_owner_dms(row, workspace) for row in [{}, *read_rows(workspace)])
+
+
 def unaddressed_owner(workspace: Optional[Path] = None) -> "tuple[Optional[dict], Optional[dict]]":
     """(the row whose bridge owns unaddressed messages, the designated row it was handed from or None).
     Designated: the primary row. A designated lane with no owner DM can only hold them, so they go
@@ -1791,6 +1796,21 @@ def connection_for_room(room_id: Optional[str], workspace: Optional[Path] = None
         primary = next((r for r in rows if r["primary"]), None)
         return dict(primary) if primary else None
     return dict(_server_row(rows, server))
+
+
+def serves_bare_room(instance: str, room_id: str, workspace: Optional[Path] = None) -> bool:
+    """Whether the core lane `instance` serves `room_id`, an id that names no server: the row
+    `connection_for_room` acts through there, else the only row; with neither, the unsuffixed bridge."""
+    row = connection_for_room(room_id, workspace, environ={})
+    if row is None:
+        try:
+            rows = _core_rows(_read(record_path(workspace)))
+        except (SchemaError, OSError):
+            rows = []
+        if len(rows) != 1:
+            return not instance
+        row = rows[0]
+    return instance in [str(row["instance"])] + alias_instances(row)
 
 
 def _server_row(rows: list, server: str) -> dict:

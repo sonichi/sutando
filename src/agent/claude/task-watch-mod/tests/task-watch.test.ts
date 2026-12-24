@@ -252,20 +252,131 @@ test('a submit the engine refuses is kept and retried, never dropped', async () 
   expect(h.submitted).toEqual(['TASK_FILE: task-1.txt\nQUEUE: 3 pending after this'])
 })
 
-test('a submit that never settles times out: its announcement is kept and sent again, and later ones still arrive in order', async () => {
-  const h = setup({ submitDelays: [Infinity] })
+test('a submit that has not settled in its timeout is not sent again: it is still open, and later ones follow it in order', async () => {
+  const h = setup({ submitDelays: [200_000] })
   const first = 'TASK_FILE: task-1.txt\nQUEUE: 1 pending after this'
   const second = 'TASK_FILE: task-2.txt\nQUEUE: 0 pending after this'
   await h.clock.advance(0)
   h.children[0].out(`${first}\n`)
   await h.clock.advance(0)
   expect(h.attempts).toEqual([first])
-  expect(h.submitted).toEqual([])
   await h.clock.advance(30_000 + 5_000)
   h.children[0].out(`${second}\n`)
-  await h.clock.advance(0)
-  expect(h.attempts).toEqual([first, first, second])
+  await h.clock.advance(150_000)
+  expect(h.attempts).toEqual([first])
+  await h.clock.advance(20_000)
+  expect(h.attempts).toEqual([first, second])
   expect(h.submitted).toEqual([first, second])
+})
+
+test('a submit that never settles is given up after 10 minutes: the task still pending is announced again, and a task announced meanwhile follows', async () => {
+  const h = setup({ submitDelays: [Infinity] })
+  const first = 'TASK_FILE: task-1.txt\nQUEUE: 1 pending after this'
+  const second = 'TASK_FILE: task-2.txt\nQUEUE: 0 pending after this'
+  await h.clock.advance(0)
+  h.children[0].out(`${first}\n`)
+  await h.clock.advance(0)
+  h.children[0].out(`${second}\n`)
+  await h.clock.advance(590_000)
+  expect(h.attempts).toEqual([first])
+  await h.clock.advance(20_000)
+  expect(h.attempts.length).toBeGreaterThan(1)
+  expect(h.submitted.join('\n')).toContain('task-1.txt')
+  expect(h.submitted.join('\n')).toContain('task-2.txt')
+  expect(h.trail.filter((l) => l.includes('it never settled in 600s')).length).toBe(1)
+})
+
+test('a task answered while its submit was open is not announced again when the submit is given up', async () => {
+  const h = setup({ submitDelays: [Infinity] })
+  const first = 'TASK_FILE: task-1.txt\nQUEUE: 0 pending after this'
+  await h.clock.advance(0)
+  h.children[0].out(`${first}\n`)
+  await h.clock.advance(0)
+  h.dispositions['task-1.txt'] = 'answered'
+  await h.clock.advance(700_000)
+  expect(h.attempts).toEqual([first])
+  expect(h.submitted).toEqual([])
+})
+
+test('a submit given up that settles late changes nothing: no third notice', async () => {
+  const h = setup({ submitDelays: [700_000] })
+  const first = 'TASK_FILE: task-1.txt\nQUEUE: 0 pending after this'
+  await h.clock.advance(0)
+  h.children[0].out(`${first}\n`)
+  await h.clock.advance(0)
+  await h.clock.advance(610_000)
+  expect(h.attempts).toEqual([first, first])
+  await h.clock.advance(300_000)
+  expect(h.attempts).toEqual([first, first])
+  expect(h.submitted.length).toBe(2)
+})
+
+test('a lost notice with a turn between: once the turn ended and 30 s went by, the next task is announced within about 40 s', async () => {
+  const h = setup({ submitDelays: [Infinity] })
+  const first = 'TASK_FILE: task-1.txt\nQUEUE: 0 pending after this'
+  const second = 'TASK_FILE: task-2.txt\nQUEUE: 0 pending after this'
+  await h.clock.advance(0)
+  h.children[0].out(`${first}\n`)
+  await h.clock.advance(40_000)
+  h.w.turnStart()
+  await h.clock.advance(60_000)
+  h.w.turnIdle()
+  void h.w.flush()
+  await h.clock.advance(1_000)
+  h.children[0].out(`${second}\n`)
+  await h.clock.advance(20_000)
+  expect(h.attempts).toEqual([first])
+  await h.clock.advance(40_000)
+  expect(h.attempts.length).toBeGreaterThan(1)
+  expect(h.submitted.join('\n')).toContain('task-2.txt')
+  expect(h.trail.some((l) => l.includes('a turn has run since and it is still open'))).toBe(true)
+})
+
+test('a lost notice with a short turn at about 400 s: the sleep ends with the turn, and the next task follows within about 40 s of its end', async () => {
+  const h = setup({ submitDelays: [Infinity] })
+  const first = 'TASK_FILE: task-1.txt\nQUEUE: 0 pending after this'
+  const second = 'TASK_FILE: task-2.txt\nQUEUE: 0 pending after this'
+  await h.clock.advance(0)
+  h.children[0].out(`${first}\n`)
+  await h.clock.advance(1_000)
+  // a lost notice, no turn yet: the loop sleeps in growing steps (5 s, 10 s, ... up to 5 min)
+  await h.clock.advance(399_000)
+  h.w.turnStart()
+  await h.clock.advance(5_000)
+  h.w.turnIdle()
+  void h.w.flush()
+  h.children[0].out(`${second}\n`)
+  await h.clock.advance(10_000)
+  expect(h.attempts).toEqual([first])
+  await h.clock.advance(35_000)
+  expect(h.submitted.join('\n')).toContain('task-2.txt')
+})
+
+test('a 15-minute turn after a dialog: the held notice is not counted against, one notice in all', async () => {
+  const h = setup({ submitDelays: [945_000] })
+  const first = 'TASK_FILE: task-1.txt\nQUEUE: 0 pending after this'
+  await h.clock.advance(0)
+  h.children[0].out(`${first}\n`)
+  await h.clock.advance(35_000)
+  h.w.turnStart()
+  await h.clock.advance(900_000)
+  expect(h.attempts).toEqual([first])
+  h.w.turnIdle()
+  void h.w.flush()
+  await h.clock.advance(20_000)
+  expect(h.attempts).toEqual([first])
+  expect(h.submitted).toEqual([first])
+})
+
+test('a slow submit that settles within the limit is one notice', async () => {
+  const h = setup({ submitDelays: [400_000] })
+  const first = 'TASK_FILE: task-1.txt\nQUEUE: 0 pending after this'
+  await h.clock.advance(0)
+  h.children[0].out(`${first}\n`)
+  await h.clock.advance(0)
+  await h.clock.advance(700_000)
+  expect(h.attempts).toEqual([first])
+  expect(h.submitted).toEqual([first])
 })
 
 test('while a submit is stuck the watcher is still read and a completed turn is not held; a late delivery is not repeated', async () => {
@@ -292,9 +403,10 @@ test('while a submit is stuck the watcher is still read and a completed turn is 
     'watcher announced: TASK_FILE: task-1.txt', 'watcher announced: QUEUE: 1 pending after this',
     'submit #1 start: TASK_FILE: task-1.txt | QUEUE: 1 pending after this',
     'watcher announced: TASK_FILE: task-2.txt', 'watcher announced: QUEUE: 0 pending after this',
-    'submit #1 timeout after 30000ms; kept, retrying in 5s',
+    'submit #1 timeout after 30000ms; still open, not sent again',
     'submit #1 settled after its timeout: delivered late',
-    'submit #1 is not sent again: it was delivered late',
+    'submit #1 ok',
+    'submit #1 confirmed: a main turn started with it',
     'submit #2 start: TASK_FILE: task-2.txt | QUEUE: 0 pending after this', 'submit #2 ok',
     'submit #2 confirmed: a main turn started with it',
   ])
@@ -611,10 +723,10 @@ test('a publish whose directory sync is unconfirmed counts as sent; a definite f
   await holdOne(sent)
   await sent.clock.advance(3_600_000)
   expect(sent.publishes.length).toBe(1)
-  const failed = setup({ dropSubmits: 1, publishOutcomes: ['rc=1\n', 'rc=2\n', null] })
+  const failed = setup({ dropSubmits: 1, publishOutcomes: ['rc=1\n', 'rc=2\n', 'rc=4\n', 'rc=5\n', null] })
   await holdOne(failed)
   await failed.clock.advance(3_600_000)
-  expect(failed.publishes.length).toBe(3)
+  expect(failed.publishes.length).toBe(5)
   expect(new Set(failed.publishes.map((p) => p[0])).size).toBe(1)
   expect(failed.names.length).toBe(1)
 })

@@ -48,7 +48,7 @@ ROOM = "!shared:ag2.space"
 
 
 def _task(tid, **kw):
-    t = {"id": tid, "task": "@sam can you look at the deck?", "source": "ag2space",
+    t = {"id": tid, "task": "@chi can you look at the deck?", "source": "ag2space",
          "channel_id": ROOM, "source_room_id": ROOM, "source_message_id": "$m1",
          "user_id": "@alice:ag2.space", "access_tier": "team"}
     t.update(kw)
@@ -121,9 +121,9 @@ class SharedPolicyInSrc(unittest.TestCase):
 
     def test_refusal_rule(self):
         task = "id: t\nowner_mentioned: true\ntask: hi\n"
-        self.assertTrue(egress.result_refused_by_room(task, "tell Sam"))
+        self.assertTrue(egress.result_refused_by_room(task, "tell Chi"))
         self.assertFalse(egress.result_refused_by_room(task, "[no-send]"))
-        self.assertFalse(egress.result_refused_by_room("id: t\ntask: hi\n", "tell Sam"))
+        self.assertFalse(egress.result_refused_by_room("id: t\ntask: hi\n", "tell Chi"))
 
     def test_instruction_lines(self):
         from policy.guardrail import owner_mention_lines
@@ -193,8 +193,8 @@ class DeliveryRefusesTheRoom(_DeliveryHarness):
 
     def test_a_redirect_in_the_result_cannot_reach_another_room(self):
         # Owner tier: a Team result's redirect is already withheld by the Team guard.
-        self.run_result("om-d2", f"[channel: {ROOM}]\nreplying for Sam", owner_mentioned="true",
-                        access_tier="owner", user_id="@sam:ag2.space")
+        self.run_result("om-d2", f"[channel: {ROOM}]\nreplying for Chi", owner_mentioned="true",
+                        access_tier="owner", user_id="@chi:ag2.space")
         self.assertEqual(self.posts, [("om-d2", "[no-send]", True)])
         dm = self.dm_file("om-d2").read_text()
         self.assertEqual(rgb._proactive_route(dm)[:2], ("send", OWNER_DM))
@@ -212,14 +212,14 @@ class DeliveryRefusesTheRoom(_DeliveryHarness):
 
     def test_no_owner_dm_reading_holds_the_result(self):
         with patch.object(rgb, "resolve_destination", lambda audience, **kw: ""):
-            left = self.run_result("om-d5", "tell Sam", owner_mentioned="true")
+            left = self.run_result("om-d5", "tell Chi", owner_mentioned="true")
         self.assertEqual(self.posts, [], "nothing posted anywhere while the DM is unknown")
         self.assertEqual(left, {"om-d5"})
         self.assertTrue((rgb.RESULTS_DIR / "om-d5.txt").exists(), "result kept for retry")
 
     def test_retry_after_a_failed_lease_close_does_not_queue_a_second_dm(self):
         self.write("om-d6", owner_mentioned="true")
-        (rgb.RESULTS_DIR / "om-d6.txt").write_text("tell Sam")
+        (rgb.RESULTS_DIR / "om-d6.txt").write_text("tell Chi")
         with patch.object(rgb, "_deliver_result_payload", return_value=False):
             rgb._post_ready_results({"om-d6"})
         first = self.dm_file("om-d6")
@@ -232,20 +232,20 @@ class DeliveryRefusesTheRoom(_DeliveryHarness):
 
     def test_unreadable_task_file_holds_the_result(self):
         self.write("om-d10", owner_mentioned="true")
-        (rgb.RESULTS_DIR / "om-d10.txt").write_text("tell Sam")
+        (rgb.RESULTS_DIR / "om-d10.txt").write_text("tell Chi")
         with patch.object(rgb, "find_task_file", lambda d, tid: rgb.TASKS_DIR):  # a directory: read fails
             rgb._post_ready_results({"om-d10"})
         self.assertEqual(self.posts, [], "an unreadable task is never assumed to allow the room")
         self.assertTrue((rgb.RESULTS_DIR / "om-d10.txt").exists())
 
     def test_a_result_with_no_task_file_is_not_an_owner_mention(self):
-        self.assertIs(rgb._owner_mention_disposition("om-none", "tell Sam"), False)
+        self.assertIs(rgb._owner_mention_disposition("om-none", "tell Chi"), False)
         self.assertFalse(self.dm_file("om-none").exists())
 
     def test_dm_file_is_destined_to_the_ag2space_bridge(self):
         import re
         from proactive_routing import proactive_destination
-        self.run_result("om-d7", "tell Sam", owner_mentioned="true")
+        self.run_result("om-d7", "tell Chi", owner_mentioned="true")
         name = self.dm_file("om-d7").name
         self.assertTrue(self.dm_file("om-d7").exists())
         # task-bridge.ts DESTINED_PROACTIVE_RE: the voice drain leaves this file alone.
@@ -253,12 +253,12 @@ class DeliveryRefusesTheRoom(_DeliveryHarness):
         self.assertEqual(proactive_destination(name), "ag2space")
 
     def test_team_tier_withheld_redirect_goes_to_the_dm_and_opens_no_room_review(self):
-        self.run_result("om-d8", "[channel: !other:ag2.space]\nAlice asked Sam about the deck",
+        self.run_result("om-d8", "[channel: !other:ag2.space]\nAlice asked Chi about the deck",
                         owner_mentioned="true")
         self.assertEqual(self.posts, [("om-d8", "[no-send]", True)])
         dm = self.dm_file("om-d8").read_text()
         self.assertEqual(rgb._proactive_route(dm)[:2], ("send", OWNER_DM))
-        self.assertIn("Alice asked Sam about the deck", dm)
+        self.assertIn("Alice asked Chi about the deck", dm)
         self.assertFalse(egress.withheld_review_path(rgb._STATE, "om-d8").exists())
         reviews = rgb._STATE / "withheld-team-results"
         self.assertFalse(any("om-d8" in f.read_text() for f in reviews.glob("*.json")) if reviews.is_dir() else False,
@@ -303,20 +303,19 @@ class OrphanSweepRefusesTheRoom(_DeliveryHarness):
 
     def test_aged_owner_mention_result_is_not_recovered_into_the_room(self):
         self.sweep("task-om-orphan1", "Alice asked about the deck in #shared: link",
-                   owner_mentioned="true", access_tier="owner", user_id="@sam:ag2.space")
+                   owner_mentioned="true", access_tier="owner", user_id="@chi:ag2.space")
         self.assertEqual(self.posts, [("task-om-orphan1", "[no-send]", True)])
         self.assertIn("Alice asked about the deck", self.dm_file("task-om-orphan1").read_text())
 
     def test_aged_owner_mention_result_with_no_owner_dm_reading_is_held(self):
         with patch.object(rgb, "resolve_destination", lambda audience, **kw: ""):
-            self.sweep("task-om-orphan3", "tell Sam", owner_mentioned="true")
+            self.sweep("task-om-orphan3", "tell Chi", owner_mentioned="true")
         self.assertEqual(self.posts, [])
         self.assertTrue((rgb.RESULTS_DIR / "task-om-orphan3.txt").exists())
 
-    def test_aged_read_only_result_is_not_recovered_into_the_room(self):
+    def test_aged_observed_result_is_not_recovered_into_the_room(self):
         self.sweep("task-om-orphan4", "They picked Tuesday", mentions_you="false", watch_mode="observe")
-        self.assertEqual([p for p in self.posts if p[0] == "task-om-orphan4"],
-                         [("task-om-orphan4", "[no-send]", True)])
+        self.assertEqual([p for p in self.posts if p[0] == "task-om-orphan4"], [("task-om-orphan4", "[no-send]", True)])
         self.assertIn("They picked Tuesday", self.dm_file("task-om-orphan4").read_text())
 
     def test_aged_ordinary_result_is_still_recovered(self):

@@ -37,20 +37,20 @@ from typing import NamedTuple
 # derives its classification from parse_markers rather than a parallel grammar.
 try:  # pragma: no cover - the packaged twin exercises the relative imports
     from .result_markers import parse_markers  # packaged sibling (ag2-sparrow)
-    from .local_task_protocol import (
-        canonical_access_tier, find_archived_task, parse_task_headers, parse_task_headers_by_layout)
+    from .local_task_protocol import canonical_access_tier, find_archived_task, parse_task_headers
     from .task_archive import find_task_file
     from .file_lock import lock_fd, unlock_fd
-    from .agent_triggers import read_only_message
+    from .agent_triggers import observed_message, read_only_message
     from .public_digest import anonymous_fetch, configured_sources, verified_public_digests
+    from . import account_identity
 except ImportError:
     from result_markers import parse_markers  # monorepo src/ on sys.path
-    from local_task_protocol import (
-        canonical_access_tier, find_archived_task, parse_task_headers, parse_task_headers_by_layout)
+    from local_task_protocol import canonical_access_tier, find_archived_task, parse_task_headers
     from task_archive import find_task_file
     from file_lock import lock_fd, unlock_fd
-    from agent_triggers import read_only_message
+    from agent_triggers import observed_message, read_only_message
     from policy.egress.public_digest import anonymous_fetch, configured_sources, verified_public_digests
+    from policy.egress import account_identity
 
 TEAM_LEAK_RESULT = (
     "I completed the Team task, but the response was withheld because it may "
@@ -180,6 +180,14 @@ def sensitive_data_filter_enabled(task_file, tier=None) -> bool:
     return filter_values != ["false"] or collaborator_values != ["true"]
 
 
+def collaborator_attachments_allowed(access_data, channel_id) -> bool:
+    """A channel's owner opt-in, in its access.json `groups` entry, for a collaborator's
+    [file:]/[attach:] markers. Default off; each path is still authorized at upload."""
+    groups = access_data.get("groups") if isinstance(access_data, dict) else None
+    cfg = groups.get(str(channel_id)) if isinstance(groups, dict) and channel_id else None
+    return isinstance(cfg, dict) and cfg.get("collaboratorAttachments") is True
+
+
 def trusted_attach_root(root) -> str | None:
     """Return a real, non-symlink task root or None."""
     try:
@@ -295,7 +303,7 @@ def scan_team_result(body: str, repo: Path, secret_filter=None,
                      scan_sensitive_data: bool = True,
                      allow_attach: bool = False,
                      attach_roots=(), digest_sources=None,
-                     digest_fetch=anonymous_fetch) -> str:
+                     digest_fetch=anonymous_fetch, asked: str = "") -> str:
     """Return `body` unchanged, or raise TeamResultLeakError if it must be withheld."""
     kinds = {action.kind for action in parse_markers(body or "").actions}
     # dm-only only suppresses a redirect the guard already withholds, and a
@@ -311,7 +319,9 @@ def scan_team_result(body: str, repo: Path, secret_filter=None,
         raise TeamResultLeakError("result delivery control marker")
     # Suppression is deliberately absent: redirect and attach move data
     # somewhere the sender should not reach, a skip marker moves nothing.
-    # Marker checks stay above this narrow scanner opt-out.
+    # Marker and account checks stay above this narrow scanner opt-out.
+    if account_identity.discloses(body, asked):
+        raise TeamResultLeakError(account_identity.ACCOUNT_DETAIL)
     if not scan_sensitive_data:
         return body
     if carries_internal_error_detail(body):
@@ -356,16 +366,18 @@ def is_owner_mention_task(task_text) -> bool:
     return (headers.get(OWNER_MENTION_HEADER) or "").strip() == "true"
 
 
-def is_read_only_task(task_text) -> bool:
-    """True when the task's room message is to be read, not answered (agent_triggers owns the rule)."""
-    return read_only_message(parse_task_headers_by_layout(task_text or "").headers)
-
-
 def result_refused_by_room(task_text, body: str) -> bool:
-    """An owner-mention or read-only task may close its room turn silently and nothing more:
-    any other result goes to the owner's DM, never to the room the message came from."""
-    return ((is_owner_mention_task(task_text) or is_read_only_task(task_text))
-            and not is_suppression_only(body))
+    """An owner-mention task, or one that is only read (agent_triggers.read_only_message), may close its room
+    turn silently and nothing more: any other result goes to the owner's DM, never to that room."""
+    headers = parse_task_headers(task_text or "").headers
+    return (is_owner_mention_task(task_text) or read_only_message(headers)) and not is_suppression_only(body)
+
+
+def result_reaches_owner(task_text) -> bool:
+    """Whether a result the room refused is handed to the owner's DM: not for a `watch_mode` this engine does
+    not know, which allows no word to anyone."""
+    headers = parse_task_headers(task_text or "").headers
+    return is_owner_mention_task(task_text) or observed_message(headers)
 
 
 VERDICT_DELIVER = "deliver"
@@ -955,8 +967,9 @@ def _write_artifact(path: Path, payload: dict, field: str) -> bool:
 
 def materialize_withheld_verdict(verdict: TeamResultVerdict, body: str,
                                  state_dir: Path, task_id: str, context=None,
-                                 agent_id: str = "", now=None) -> TeamResultVerdict:
-    """Persist a leak verdict for private owner review and suppress the room post."""
+                                 agent_id: str = "", now=None, owner: str = "") -> TeamResultVerdict:
+    """Persist a leak verdict for private owner review and suppress the room post. `owner`, the
+    agent's verified owner, is written with the body: the only owner the review is ever sent to."""
     if verdict.kind != VERDICT_LEAK:
         return verdict
     timestamp = float(time.time() if now is None else now)
@@ -974,6 +987,7 @@ def materialize_withheld_verdict(verdict: TeamResultVerdict, body: str,
             "created_at": datetime.fromtimestamp(timestamp, timezone.utc).isoformat(),
             "task_id": task_id,
             "agent_id": agent_id,
+            **({"review_owner": owner} if owner else {}),
             "reason": verdict.reason,
             "context": bounded,
             "withheld_body": body,
@@ -1259,7 +1273,7 @@ def classify_result_for_tier(body: str, tier, repo: Path,
                              scan_sensitive_data: bool = True,
                              allow_attach: bool = False,
                              honor_suppressions: bool = True,
-                             attach_roots=()) -> TeamResultVerdict:
+                             attach_roots=(), asked: str = "") -> TeamResultVerdict:
     """The guard-owned policy verdict. Adapters apply transport mechanics only;
     re-deciding (or bypassing) this classification in a bridge is a boundary
     violation, not an implementation choice."""
@@ -1273,7 +1287,7 @@ def classify_result_for_tier(body: str, tier, repo: Path,
         return TeamResultVerdict(
             VERDICT_DELIVER,
             scan_team_result(body, repo, secret_filter, scan_sensitive_data,
-                         allow_attach=allow_attach, attach_roots=attach_roots),
+                         allow_attach=allow_attach, attach_roots=attach_roots, asked=asked),
             None)
     except TeamResultLeakError as exc:
         if str(exc) == "result delivery control marker":
@@ -1342,6 +1356,9 @@ def guard_proactive_for_destination(body: str, destination, owner_destination, d
     """
     if destination is None or destination == owner_destination:
         return body, None
+    # The whole body: a file its markers attach goes to that audience too.
+    if account_identity.discloses(body):
+        return account_identity.FIXED_LINE, account_identity.ACCOUNT_DETAIL
     safe, reason = guard_result_for_tier(parse_markers(body or "").body, destination_tier, repo,
                                          secret_filter, scan_sensitive_data, honor_suppressions=False)
     return (body, None) if reason is None else (safe, reason)
