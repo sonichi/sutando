@@ -1299,6 +1299,18 @@ def session_model(workspace, seat=None):
     return recovery_actions.session_model(workspace, seat)
 
 
+def respect_off(state, detail, kind, off=None):
+    """(state, detail, kind) with Claude Code's own Fable offers left to the owner while he said the automatic model
+    switch is off: a refused turn is then a limit like any other, its dialog one nobody answers for him."""
+    human = {"fable-limit-refused": "turn-rejected", "fable-limit": "fable-limit-unfocused"}.get(kind)
+    if not human:
+        return state, detail, kind
+    import limit_auto_switch
+    if not (off or limit_auto_switch.turned_off)():
+        return state, detail, kind
+    return "blocked-human", f"awaiting user: {human}", human
+
+
 def auto_switch_step(memo, workspace, socket, session, runtime, seat, state, kind, prompt, now,
                      enabled=True, step=None, send=None):
     """(what limit_auto_switch did this tick or None, memo to keep). Runs while the settled pane stands at a
@@ -2045,6 +2057,7 @@ def main():
             process=(base.get("signals") or {}).get("process", True), prev_pane=prev_pane,
             runtime=runtime, styled_pane=styled_pane, limit_stale=limit_stale, still_s=still_s,
             hook=hook_verdict(a.socket, a.session, state_dir, time.time()))
+        state, detail, kind = respect_off(state, detail, kind)
         prev_pane = pane
         if pane and pane.strip():
             last_live_pane = pane

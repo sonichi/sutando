@@ -444,6 +444,22 @@ class Monitor(Base):
             self.assertTrue(memo)
             self.assertEqual(self.call(memo, "idle-ready", None, None, 12.0 + M.AUTO_SWITCH_KEEP_S + 1)[1], {})
 
+    def test_an_explicit_off_leaves_claude_codes_own_fable_offers_to_the_owner(self):
+        for kind, human in (("fable-limit-refused", "turn-rejected"), ("fable-limit", "fable-limit-unfocused")):
+            was = ("blocked-known", "at known gate: " + kind, kind)
+            self.assertEqual(M.respect_off(*was, off=lambda: False), was, "unset or on: as before")
+            state, _, now = M.respect_off(*was, off=lambda: True)
+            self.assertEqual((state, now), ("blocked-human", human))
+            self.assertIsNone(M.answer_step(state, now, "x", None), "nothing is typed or pressed")
+        with mock.patch.object(las, "turned_off", side_effect=AssertionError("asked only at such an offer")):
+            self.assertEqual(M.respect_off("idle-ready", "d", None), ("idle-ready", "d", None))
+        answers = [("off", 0, True), ("on", 0, False), ("unset", 0, False), ("off", 1, False), ("", 0, False)]
+        for said, rc, off in answers:
+            run = lambda argv, **k: subprocess.CompletedProcess(argv, rc, stdout=said + "\n")  # noqa: E731, B023
+            self.assertEqual(las.turned_off(run), off, said)
+        self.assertFalse(las.turned_off(mock.Mock(side_effect=OSError())))
+        self.assertIn("respect_off(state, detail, kind)", (REPO / "src" / "core-input-watch.py").read_text())
+
     def test_the_loop_skips_the_card_and_owes_continue_on_a_switch(self):
         self.assertEqual(M.auto_switch_outcome("switched", 5.0), ({"key": ("continue", "Enter"), "at": 5.0}, True))
         self.assertEqual(M.auto_switch_outcome("escaped", 5.0), (None, True))

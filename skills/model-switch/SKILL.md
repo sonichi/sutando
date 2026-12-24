@@ -248,6 +248,10 @@ gets one Escape first. `switch-model.sh --auto-on-limit-setting` prints the sett
 model's own, while another model is offered, never moves the shared sign-in to another account
 (`model_only`), whether this setting is on or off.
 
+**An explicit off.** `off` in the host's `.env` also stops the monitor's answers to Claude Code's own Fable offers (the
+refusal that says "switch models with /model", and its "Switch to … and continue" row): the limit card follows
+instead. While nobody has set it, those are answered as before.
+
 **Which model.** The first one Claude Code's own `/model` menu listed (`state/runtime-models.claude.json`). While that
 menu was never read, the model card's choices stand in for it (`switch-model.sh --choices`). Never one that can cost
 extra: no 1M-context model, and none the menu marks as billed apart; when no other is left, nothing is changed and the

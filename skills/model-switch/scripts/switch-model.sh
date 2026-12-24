@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # switch-model.sh <model> [--dry-run] [--confirm] [--offline] [--accept-timeout S] [--picker-dismiss-after S] [--state-dir DIR] [--brain DIR] [--session NAME] [--target core|worker] [--socket PATH] [--launcher PATH] [--shared-folder]
 # switch-model.sh --auto-on-limit-setting: prints on|off, the owner's MODEL_SWITCH_AUTO_ON_LIMIT (env > host .env > manifest; default off).
+# switch-model.sh --auto-on-limit-owner: prints on|off when the owner set it (env > host .env), else unset.
 # switch-model.sh --choices: prints the owner's MODEL_SWITCH_CHOICES (same order of sources), `id=Title;...`.
 # --tell-unsent: a failure (1, 7 or 15) before anything of the switch was typed exits 17 instead.
 # Claude core: sends /model through the shared sender and records only after the CLI accepts THAT model; settings.json is the CLI's to write.
@@ -13,7 +14,7 @@ SESSION_SRC=descriptor; [ -n "$SESSION" ] && SESSION_SRC=env
 while [ $# -gt 0 ]; do case "$1" in
   --dry-run) DRY=1;; --offline) OFFLINE=1;; --state-dir) STATE_DIR="${2:?}"; shift;; --confirm) CONFIRM=1;; --accept-timeout) ACCEPT_TIMEOUT="${2:?}"; shift;;
   --picker-dismiss-after) DISMISS_AFTER="${2:?}"; shift;;
-  --shared-folder) SHARED_OK=1;; --auto-on-limit-setting) SETTING=1;; --choices) SETTING=choices;; --tell-unsent) TELL=1;;
+  --shared-folder) SHARED_OK=1;; --auto-on-limit-setting) SETTING=1;; --choices) SETTING=choices;; --auto-on-limit-owner) SETTING=owner;; --tell-unsent) TELL=1;;
   --session) SESSION="${2:?}"; SESSION_SRC=flag; shift;; --target) TARGET="${2:?}"; shift;; --launcher) LAUNCHER="${2:?}"; shift;; --socket) SOCK="${2:?}"; shift;; --brain) BRAIN="${2:?}"; shift;; --descriptor-file) DESCF="${2:?}"; shift;;
   -*) echo "switch-model: unknown flag $1" >&2; exit 2;;
   *) [ -z "$MODEL" ] && MODEL="$1" || { echo "switch-model: one model, got '$1' too" >&2; exit 2; };;
@@ -23,6 +24,11 @@ REPO="$(cd "$(dirname "$0")/../../.." && pwd)"
 PY="$(bash "$REPO/scripts/sutando-config.sh" python-bin)"
 if [ "$SETTING" = choices ]; then
   "$PY" "$REPO/src/skill_config.py" value MODEL_SWITCH_CHOICES "$REPO/skills/model-switch/manifest.json" "$REPO" 2>/dev/null; exit 0
+fi
+if [ "$SETTING" = owner ]; then
+  AUTO="${MODEL_SWITCH_AUTO_ON_LIMIT:-$("$PY" "$REPO/src/skill_config.py" dotenv MODEL_SWITCH_AUTO_ON_LIMIT "$REPO" 2>/dev/null)}"
+  case "$(printf '%s' "$AUTO" | tr '[:upper:]' '[:lower:]')" in "") echo unset;; 1|true|yes|on) echo on;; *) echo off;; esac
+  exit 0
 fi
 if [ -n "$SETTING" ]; then
   AUTO="$("$PY" "$REPO/src/skill_config.py" value MODEL_SWITCH_AUTO_ON_LIMIT "$REPO/skills/model-switch/manifest.json" "$REPO" 2>/dev/null)"

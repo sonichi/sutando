@@ -202,6 +202,17 @@ def setting_on(run=subprocess.run) -> bool:
     return out.returncode == 0 and (out.stdout or "").strip() == "on"
 
 
+def turned_off(run=subprocess.run) -> bool:
+    """Whether the owner said off himself (host .env), not merely left it unset: then no model is switched for a
+    limit at all, Claude Code's own Fable offers included."""
+    try:
+        out = run(["bash", str(REPO / "scripts" / "switch-model.sh"), "--auto-on-limit-owner"], capture_output=True, text=True,
+                  timeout=SETTING_TIMEOUT_S, env=_live_env(), stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return out.returncode == 0 and (out.stdout or "").strip() == "off"
+
+
 def owner_line(label: Optional[str], limited: Optional[str], name: str) -> str:
     if label:
         what = f"its {limited} limit" if limited else "a usage limit"

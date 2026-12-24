@@ -314,4 +314,9 @@ rc=$(TMUX_NO_ACCEPT=1 run opus --tell-unsent --accept-timeout 1); [ "$rc" = 8 ] 
 rc=$(TMUX_PANE_TEXT='────\n❯ half-typed message\n────\n' run opus --tell-unsent); [ "$rc" = 5 ] && ok "79 text in the input box stays exit 5" || fail "79" "rc=$rc"
 rc=$(SUTANDO_TMUX_SOCKET="$T/enter2.sock" TMUX_HANG_ENTER=1 run opus --tell-unsent); [ "$rc" = 7 ] && grep -q -- "-l /model opus" "$TMUX_LOG" && ok "80 typed, then its Enter cannot be confirmed: exit 7, never 17" || fail "80" "rc=$rc $(cat "$T/err")"
 
-echo; [ $fails -eq 0 ] && echo "switch-model: all 80 checks pass" || { echo "switch-model: $fails FAILED"; exit 1; }
+# --- --auto-on-limit-owner: the owner's own word, or unset (the manifest's default is not his)
+O=""; for v in off on 0 ""; do O="$O$(MODEL_SWITCH_AUTO_ON_LIMIT="$v" "$HERE/scripts/switch-model.sh" --auto-on-limit-owner) "; done
+if [ -e "$HERE/.env" ]; then want="off on off $("$HERE/scripts/switch-model.sh" --auto-on-limit-owner) "; else want="off on off unset "; fi
+[ "$O" = "$want" ] && ok "81 --auto-on-limit-owner: on, off, or unset when nobody set it" || fail "81" "'$O'"
+
+echo; [ $fails -eq 0 ] && echo "switch-model: all 81 checks pass" || { echo "switch-model: $fails FAILED"; exit 1; }
