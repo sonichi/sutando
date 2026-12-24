@@ -6,7 +6,8 @@ records a click (`chosen_action`) and forwards it as a `hitl_click` task; `click
 recorded click into an actionable choice:
 
 - Every pass runs under one exclusive lock beside the HITL store, so the lock's holder is the only
-  live claimant. A claim still marked `claiming` was left by a pass that died; it is retried with
+  live claimant. A pass waits LOCK_WAIT_SEC for it, the health probe not at all, and an ack does
+  not take it. A claim still marked `claiming` was left by a pass that died; it is retried with
   the same token.
 - The pass claims the click (a token, saved atomically), then the adapter closes the row as
   Answered in one guarded write that requires the owner's Status to be open and leaves the token
@@ -90,7 +91,7 @@ def clicks_lock(manager):
     return locked_file(Path(manager.store.root).parent / LOCK_NAME, create_mode=0o600, timeout=LOCK_WAIT_SEC)
 
 
-class ClicksBusy(RuntimeError):
+class ClicksBusy(TimeoutError):
     """A clicks pass holds the lock; the probe does not wait for it."""
 
 
@@ -332,9 +333,12 @@ def held_clicks(workspace: Path, manager=None, now: Optional[float] = None,
 
 def ack_click(workspace: Path, ask_id: str, token: str, manager=None) -> tuple:
     """(done, message): the consumer that holds this question's handed choice acted on it. The
-    token must be the claim's current one: after a re-offer, the earlier consumer's ack is stale."""
+    token must be the claim's current one: after a re-offer, the earlier consumer's ack is stale.
+    It takes the HITL store lock, not the clicks lock, so a running pass never delays it past the
+    lease. A pass's own claim save takes that lock too and refuses a settled card: whichever is
+    first wins, and an acked choice is never re-offered."""
     manager = manager or manager_for(workspace)
-    with clicks_lock(manager):
+    with manager.store.locked():
         for c in answered_cards(manager):
             claim = c["claim"]
             if c["ask_id"] != ask_id or claim.get("state") != HANDED:

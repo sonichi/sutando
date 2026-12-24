@@ -243,6 +243,10 @@ adapter's `clicks` (`scripts/pending_questions_clicks.py`):
   (`state/hitl/pending-questions-clicks.lock`); its holder is the only live claimant, so no pid
   is probed. A claim still marked `claiming` was left by a pass that died; it is retried with the
   same token.
+- Nothing queues behind a running pass: another pass gives up after 30 s and says it is busy
+  (nothing was read or changed: run it again), the health check's probe does not wait at all, and
+  `ack` never takes that lock. An ack is one write under the HITL store lock, so it lands inside
+  the lease however long a pass runs, and an acked choice is never re-offered.
 - The pass claims the click (a token, saved atomically on the card) and closes the row as
   Answered in one guarded write that requires the owner's Status to be open. The same write puts
   a plain `Answered@<host>` in Closed (what a reader that predates click tokens understands),

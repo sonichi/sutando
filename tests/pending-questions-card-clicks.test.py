@@ -103,6 +103,33 @@ ws = Path({ws!r})
 """
 
 
+# The health check, loaded as the scheduled run loads it, in a process a test can put a deadline on.
+HEALTH_PROBE = f"""
+import importlib.util
+spec = importlib.util.spec_from_file_location("health_check_probe", {str(REPO / "src" / "health-check.py")!r})
+HC = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(HC)
+"""
+BOUNDED_SEC = 60  # far past a healthy run, far short of a hung suite
+
+
+@contextlib.contextmanager
+def held_clicks_lock(ws: Path):
+    """Another process holds the clicks lock, as a long pass does."""
+    lock = ws / "state" / "hitl" / cards.LOCK_NAME
+    holder = subprocess.Popen(
+        [sys.executable, "-c", f"import sys\nsys.path.insert(0, {str(REPO / 'src')!r})\n"
+         "from file_lock import locked_file\n"
+         f"with locked_file({str(lock)!r}):\n    print('held', flush=True)\n    sys.stdin.read()"],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    try:
+        assert holder.stdout.readline().strip() == "held"
+        yield holder.pid
+    finally:
+        holder.kill()
+        holder.communicate()
+
+
 class _Room(unittest.TestCase):
     """A workspace with the fake room capability on disk, one question row, and its clicked card."""
 
@@ -128,6 +155,16 @@ class _Room(unittest.TestCase):
 
     def code(self, body):
         return CHILD.format(src=str(REPO / "src"), pq=str(PQ), ws=str(self.ws), body=body)
+
+    def bounded(self, body):
+        """Run `body` in a child under a deadline: a wait that never ends fails here, promptly."""
+        try:
+            r = subprocess.run([sys.executable, "-c", self.code(body)], env=self.env, capture_output=True,
+                               text=True, timeout=BOUNDED_SEC)
+        except subprocess.TimeoutExpired:
+            self.fail(f"still waiting on the clicks lock after {BOUNDED_SEC}s")
+        self.assertEqual(r.returncode, 0, r.stderr[-2000:])
+        return r.stdout.strip().splitlines()[-1]
 
     def child(self, body, rc=17):
         r = subprocess.run([sys.executable, "-c", self.code(body)], env=self.env, capture_output=True,
@@ -162,17 +199,37 @@ class HandedOnce(_Room):
         self.assertTrue((self.ws / "state" / "hitl" / cards.LOCK_NAME).exists())
 
     def test_a_pass_gives_up_on_a_held_lock_instead_of_queueing_forever(self):
-        from file_lock import LockTimeout, locked_file
         click(self.m, self.card, "option-1")
-        lock = self.ws / "state" / "hitl" / cards.LOCK_NAME
-        with mock.patch.object(cards, "LOCK_WAIT_SEC", 0.2), locked_file(lock):
-            started = time.monotonic()
-            with self.assertRaises(LockTimeout):
-                self.run_clicks()
-            with self.assertRaises(LockTimeout):
-                room_db.ack_click(self.ws, self.ask_id, "any-token", self.m)
-            self.assertLess(time.monotonic() - started, 10)
+        with held_clicks_lock(self.ws):
+            out = self.bounded("import pending_questions_clicks as cards\ncards.LOCK_WAIT_SEC = 0.2\n"
+                               "print(json.dumps(reader.clicks(ws, " + repr(ADAPTER) + ")))")
+        done, why = json.loads(out)
+        self.assertIsNone(done)
+        self.assertTrue(why.startswith("busy, try again later:"), why)
         self.assertEqual(room_db.due_clicks(self.ws, self.m), [self.ask_id], "the lock is usable once freed")
+
+    def test_an_ack_never_waits_for_a_running_pass_and_its_choice_is_not_reoffered(self):
+        click(self.m, self.card, "option-1")
+        [c] = self.run_clicks()
+        with held_clicks_lock(self.ws):
+            out = self.bounded(f"print(json.dumps(reader.ack(ws, {self.ask_id!r}, {c['token']!r}, {ADAPTER!r})))")
+        self.assertTrue(json.loads(out)[0], out)
+        self.assertEqual(self.m.get(self.card).status, STATUS_RESOLVED)
+        self.assertEqual(room_db.clicks(self.ws, manager=self.m, now=time.time() + 10 * cards.HANDED_LEASE_SEC), [])
+
+    def test_an_ack_landing_while_a_pass_reoffers_the_same_choice_wins(self):
+        click(self.m, self.card, "option-1")
+        [c] = self.run_clicks()
+        set_lease(self.m, self.card, observed_at=time.time(), elapsed=cards.HANDED_LEASE_SEC)
+        real, acked = cards._token, []
+
+        def ack_first():  # the pass has read the expired claim and is about to save its re-offer
+            acked.append(room_db.ack_click(self.ws, self.ask_id, c["token"], self.m))
+            return real()
+        with mock.patch.object(cards, "_token", side_effect=ack_first):
+            [again] = self.run_clicks()
+        self.assertTrue(acked[0][0], acked)
+        self.assertEqual((again["actionable"], again.get("retired"), again["token"]), (False, True, None))
 
     def test_two_concurrent_consumers_get_one_actionable_choice(self):
         click(self.m, self.card, "option-1")
@@ -771,19 +828,14 @@ class Wakeup(_Room):
 
     def test_the_due_probe_never_waits_for_a_running_clicks_pass(self):
         # A pass can hold the clicks lock for minutes; the health probe must not queue behind it.
-        import fcntl
-        import time
         click(self.m, self.card, "option-1")
-        lock = Path(self.m.store.root).parent / cards.LOCK_NAME
-        lock.parent.mkdir(parents=True, exist_ok=True)
-        with open(lock, "a+") as held:
-            fcntl.flock(held.fileno(), fcntl.LOCK_EX)
-            started = time.monotonic()
-            with self.assertRaises(cards.ClicksBusy):
-                room_db.due_clicks(self.ws, self.m)
-            self.assertIsNone(HC.check_decision_card_clicks(self.ws), "a running pass is not a click owed")
-            self.assertLess(time.monotonic() - started, 5, "the probe returned at once")
-            fcntl.flock(held.fileno(), fcntl.LOCK_UN)
+        with held_clicks_lock(self.ws):
+            out = self.bounded(HEALTH_PROBE + "print(json.dumps([reader.due_clicks(ws, " + repr(ADAPTER) + "), "
+                               "HC.check_decision_card_clicks(ws)]))")
+        (due, why), warn = json.loads(out)
+        self.assertIsNone(due)
+        self.assertIn("a decision-card clicks pass is running", why)
+        self.assertIsNone(warn, "a running pass is not a click owed")
         self.assertEqual(room_db.due_clicks(self.ws, self.m), [self.ask_id], "free again: the probe reads it")
 
     def test_an_unreadable_store_raises_no_warn(self):

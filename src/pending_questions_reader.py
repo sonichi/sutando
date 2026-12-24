@@ -290,6 +290,8 @@ def clicks(workspace, adapter=None) -> tuple:
         return None, f"no store: {why}" if mod is None else f"adapter {why} takes no card clicks"
     try:
         return mod.clicks(Path(workspace)), None
+    except TimeoutError as e:  # another pass holds the lock: nothing was read or changed
+        return None, f"busy, try again later: {e}"
     except Exception as e:  # noqa: BLE001
         return None, f"adapter failed ({type(e).__name__}: {e})"
 
@@ -301,6 +303,8 @@ def due_clicks(workspace, adapter=None) -> tuple:
         return None, f"no store: {why}" if mod is None else f"adapter {why} takes no card clicks"
     try:
         return mod.due_clicks(Path(workspace)), None
+    except TimeoutError as e:
+        return None, f"busy, try again later: {e}"
     except Exception as e:  # noqa: BLE001
         return None, f"adapter failed ({type(e).__name__}: {e})"
 
