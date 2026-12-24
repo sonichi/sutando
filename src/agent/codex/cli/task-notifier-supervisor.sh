@@ -171,7 +171,8 @@ stop_child() {
   # The Python child calls setsid(), so its PID is also the notifier process
   # group's ID. Stop the whole group; fall back to the leader during the tiny
   # pre-setsid race.
-  stop_child_group "$child_pid"
+  # 90 s outlasts a notifier that waits 10 s for the keyboard and then takes up to 35 s to stop its watcher.
+  stop_child_group "$child_pid" 90 supervisor_log || true
   child_pid=""
 }
 

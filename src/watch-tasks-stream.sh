@@ -1472,15 +1472,20 @@ if [ -n "${SUTANDO_WATCHER_BEAT:-}" ] && [ -f "${SUTANDO_WATCHER_BEAT}" ]; then
 fi
 # A session watcher lives only as long as the core that owns it: a SIGKILLed core
 # runs no Stop hook, and its orphan would hold the inbox until its next write.
-# Without its own start time the check could not tell this watcher from a process that reused its pid.
-WATCHER_START="$(live_start "$WATCHER_PID")"
-if [ -n "$WATCHER_OWNER_PID" ] && [ -n "$WATCHER_START" ]; then
+# Without its own mark the check could not tell this watcher from a process that reused its pid.
+WATCHER_MARK="$(process_mark "$WATCHER_PID")"
+if [ -n "$WATCHER_OWNER_PID" ] && [ -n "$WATCHER_MARK" ]; then
   (
+    # Also on disk: stderr's only reader was that core, so the line would otherwise be lost.
+    say() {
+      echo "watch-tasks-stream: $*" >&2
+      { mkdir -p "$WORKSPACE_DIR/logs" && printf '%s watch-tasks-stream: %s (watcher pid %s)\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" "$WATCHER_PID" >> "$WORKSPACE_DIR/logs/watch-tasks-stream.log"; } 2>/dev/null
+    }
     # The owner was the only reader of stderr: once it is gone a log write raises SIGPIPE.
     trap '' PIPE
     while sleep 3; do
-      now="$(live_start "$WATCHER_PID")"
-      if [ "$now" != "$WATCHER_START" ]; then
+      now="$(process_mark "$WATCHER_PID")"
+      if [ "$now" != "$WATCHER_MARK" ]; then
         # Gone, ended or replaced; an empty answer about a pid that still exists is ps failing.
         [ -z "$now" ] && kill -0 "$WATCHER_PID" 2>/dev/null && continue
         exit 0
@@ -1489,12 +1494,9 @@ if [ -n "$WATCHER_OWNER_PID" ] && [ -n "$WATCHER_START" ]; then
       [ "${stat#Z}" = "$stat" ] && [ "$start" = "$WATCHER_OWNER_START" ] && continue
       # An empty answer about a pid that still exists is ps failing, not the owner gone.
       [ -z "$stat" ] && kill -0 "$WATCHER_OWNER_PID" 2>/dev/null && continue
-      msg="watch-tasks-stream: the core that owns this watcher (pid $WATCHER_OWNER_PID) is gone; exiting"
-      echo "$msg" >&2
-      # Also on disk: stderr's only reader was that core, so the line would otherwise be lost.
-      { mkdir -p "$WORKSPACE_DIR/logs" && printf '%s %s (watcher pid %s)\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$msg" "$WATCHER_PID" >> "$WORKSPACE_DIR/logs/watch-tasks-stream.log"; } 2>/dev/null
+      say "the core that owns this watcher (pid $WATCHER_OWNER_PID) is gone; exiting"
       # A minute of asking, then it is left alone: --force-restart clears a holder that will not go.
-      term_until_gone "$WATCHER_PID" "$WATCHER_START" 20 3
+      term_until_gone "$WATCHER_PID" "$WATCHER_MARK" 20 3 || say "the watcher did not exit after 20 TERMs; NOT stopped"
       exit 0
     done
   ) 3<&- > /dev/null &

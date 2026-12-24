@@ -69,7 +69,8 @@ queue_dir=""
 
 stop_watcher() {
   [ -n "$watcher_pid" ] || return 0
-  stop_child_group "$watcher_pid"
+  # 30 s outlasts the watcher's slowest step, a handler bounded at 10 s.
+  stop_child_group "$watcher_pid" 30 log_notifier || true
   watcher_pid=""
 }
 

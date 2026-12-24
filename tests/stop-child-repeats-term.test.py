@@ -88,71 +88,86 @@ class StopChild(unittest.TestCase):
                     with contextlib.suppress(ProcessLookupError):
                         os.killpg(int((Path(td) / "pid").read_text()), signal.SIGKILL)
 
-    def fake(self, call, ps, jobs="", refused=()):
-        """The TERMs `call` sends when ps, kill, jobs, sleep and wait are all fakes, so no real pid is ever touched.
+    def fake(self, call, ps=(), jobs=(), refused=()):
+        """What `call` sends when ps, kill, jobs, sleep and wait are all fakes, so no real pid is ever touched.
 
-        ps and jobs are given one answer per second; kill refuses (no such process) in the seconds in `refused`."""
+        ps and jobs are given one answer per second, the last one for good; kill refuses (no such process) in the
+        seconds in `refused`. Returns the lines sent and said, then the call's status."""
         with tempfile.TemporaryDirectory() as td:
             t = Path(td)
             for name, answers in (("ps", ps), ("jobs", jobs)):
-                for i, a in enumerate(answers):
+                for i, a in enumerate(answers or [""]):
                     (t / f"{name}{i}").write_text(a + "\n" if a else "")
             for i in refused:
                 (t / f"refused{i}").touch()
-            (t / "ms").write_text("0")
             script = f"""set -euo pipefail
             . "{HELPER}"
-            now() {{ echo $(( $(cat "{td}/ms") / 1000 )); }}
-            ps() {{ cat "{td}/ps$(now)" 2>/dev/null; }}
-            jobs() {{ [ "$1" != -rp ] || cat "{td}/jobs$(now)" 2>/dev/null || true; }}
-            sleep() {{ local ms=1000; [ "$1" != 0.1 ] || ms=100; echo $(( $(cat "{td}/ms") + ms )) > "{td}/ms"; }}
+            ms=0
+            answer() {{ local s=$((ms / 1000)); while [ ! -e "{td}/$1$s" ]; do s=$((s - 1)); done; cat "{td}/$1$s"; }}
+            ps() {{ answer ps; }}
+            jobs() {{ [ "$1" != -rp ] || answer jobs; }}
+            sleep() {{ case "$1" in 0.1) ms=$((ms + 100)) ;; *) ms=$((ms + 1000)) ;; esac; }}
             wait() {{ echo waited; }}
-            kill() {{ [ "$1" != -0 ] || {{ [ -s "{td}/ps$(now)" ]; return; }}
-                     [ ! -e "{td}/refused$(now)" ] || return 1; echo "$(now) $*"; }}
-            {call}
-            echo end"""
+            say() {{ echo "$((ms / 1000)) said $*"; }}
+            kill() {{ [ "$1" != -0 ] || {{ [ -n "${{EXISTS:-}}" ] || [ -n "$(answer ps)" ]; return; }}
+                     [ ! -e "{td}/refused$((ms / 1000))" ] || return 1; echo "$((ms / 1000)) $*"; }}
+            rc=0; {call} || rc=$?
+            echo "rc=$rc" """
             r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=60)
             self.assertEqual((r.returncode, r.stderr), (0, ""))
-            *sent, end = r.stdout.splitlines()
-            self.assertEqual(end, "end")
-            return sent
+            return r.stdout.splitlines()
 
-    OURS, OTHER, ZOMBIE = "S  Wed Dec 23 10:00:00 2026", "S  Wed Dec 23 10:00:07 2026", "Z  Wed Dec 23 10:00:00 2026"
-
-    def test_a_child_is_signalled_only_while_it_is_the_same_unreaped_process(self):
-        ours, other, zombie = self.OURS, self.OTHER, self.ZOMBIE
-        for what, ps, jobs, refused, want in (
-                ("repeated until reaped", [ours] * 3, ["42"] * 3, (), [0, 1, 2]),
-                ("reaped, and its pid already someone else's", [other] * 3, [""], (), []),
-                ("reaped after the first, its pid reused at once", [ours, other, other], ["42", ""], (), [0]),
-                ("another process under its pid", [ours, other, other], ["42"] * 3, (), [0]),
-                ("start time unreadable, then readable", ["", "", ours], ["42"] * 3, (), [2]),
-                ("start time never readable", [""] * 3, ["42"] * 3, (), []),
-                ("ended, not yet reaped", [ours, zombie, zombie], ["42"] * 3, (), [0]),
-                ("gone between the check and the signal", [ours, ""], ["42", ""], (0,), []),
-                ("another child's pid contains this one", [ours] * 2, ["142\n421"] * 2, (), [])):
+    def test_a_child_is_signalled_while_the_job_table_holds_it_and_never_after(self):
+        for what, jobs, refused, want in (
+                ("repeated until reaped", ["42", "42", "42", ""], (), [0, 1, 2]),
+                ("already reaped, whoever has its pid now", [""], (), []),
+                ("reaped after the first", ["42", ""], (), [0]),
+                ("gone between the check and the signal", ["42", ""], (0,), []),
+                ("only other children, whose pids contain this one", ["142\n421"], (), [])):
             with self.subTest(what):
-                sent = self.fake("stop_child_group 42", ps, jobs, refused)
-                self.assertEqual(sent, [f"{i} -TERM -42" for i in want] + ["waited"])
+                self.assertEqual(self.fake("stop_child_group 42 30 say", jobs=jobs, refused=refused),
+                                 [f"{i} -TERM -42" for i in want] + ["waited", "rc=0"])
+
+    def test_a_child_is_stopped_without_ps(self):
+        self.assertEqual(self.fake("ps() { echo 'ps was asked'; }; stop_child_group 42 30 say", jobs=["42", ""]),
+                         ["0 -TERM -42", "waited", "rc=0"])
+
+    def test_a_child_that_never_stops_is_killed_at_the_limit_and_said_once(self):
+        said = "3 said stop-child: pid 42 did not stop within 3s of TERM; sending KILL"
+        self.assertEqual(self.fake("stop_child_group 42 3 say", jobs=["42"] * 4 + [""]),
+                         ["0 -TERM -42", "1 -TERM -42", "2 -TERM -42", said, "3 -KILL -42", "waited", "rc=0"])
+
+    def test_a_child_that_survives_kill_is_reported_not_waited_for(self):
+        out = self.fake("stop_child_group 42 1 say", jobs=["42"])
+        self.assertEqual(out[-2:], ["6 said stop-child: pid 42 is still there 5s after KILL; NOT stopped", "rc=1"])
+        self.assertNotIn("waited", out)
+
+    def test_a_real_child_that_ignores_term_is_killed(self):
+        self.assertEqual(self.stop(1000, True, stopper='stop_child_group "$p" 2'), (0, "gone", 2))
+
+    MARK = "Wed Dec 23 10:00:00 2026       42 bash watch.sh"
+    OURS, ZOMBIE = "S    " + MARK, "Z    " + MARK
 
     def test_a_process_that_is_not_our_child_is_signalled_only_while_it_is_the_same_one(self):
-        ours, other, zombie = self.OURS, self.OTHER, self.ZOMBIE
-        for what, ps, refused, want in (
-                ("until it is gone", [ours, ours], (), [0, 1]),
-                ("its pid reused", [ours, other, other], (), [0]),
-                ("its pid reused before the first signal", [other] * 3, (), []),
-                ("start time unreadable once", ["", ours], (), []),
-                ("ended", [ours, zombie, zombie], (), [0]),
-                ("gone between the check and the signal", [ours, ""], (0,), []),
-                ("never goes: it gives up", [ours] * 9, (), [0, 1, 2, 3])):
+        ours, later = self.OURS, self.OURS.replace("10:00:00", "10:00:07")
+        for what, ps, refused, want, rc in (
+                ("until it is gone", [ours, ours, ""], (), [0, 1], 0),
+                ("its pid reused", [ours, later], (), [0], 0),
+                ("its pid reused before the first signal", [later], (), [], 0),
+                ("reused in the same second, by another command", [ours, ours.replace("watch.sh", "x.sh")], (), [0], 0),
+                ("reused in the same second, in another group", [ours, ours.replace(" 42 ", " 43 ")], (), [0], 0),
+                ("ended", [ours, self.ZOMBIE], (), [0], 0),
+                ("gone between the check and the signal", [ours, ""], (0,), [], 0),
+                ("never goes: it gives up and says so", [ours], (), [0, 1, 2, 3], 1)):
             with self.subTest(what):
-                sent = self.fake(f"term_until_gone 42 '{ours[3:]}' 4 1", ps, refused=refused)
-                self.assertEqual(sent, [f"{i} -TERM 42" for i in want])
+                self.assertEqual(self.fake(f"term_until_gone 42 '{self.MARK}' 4 1", ps, refused=refused),
+                                 [f"{i} -TERM 42" for i in want] + [f"rc={rc}"])
 
-    def test_an_unreadable_start_time_of_a_live_pid_is_asked_again_not_signalled(self):
-        sent = self.fake("kill() { [ \"$1\" = -0 ] || echo \"$(now) $*\"; }\n"
-                         f"term_until_gone 42 '{self.OURS[3:]}' 4 1", ["", "", self.OURS, self.OTHER])
-        self.assertEqual(sent, ["2 -TERM 42"])
+    def test_a_process_that_is_not_our_child_gets_nothing_while_ps_cannot_answer(self):
+        for what, ps, want, rc in (("for good", [""], [], 1), ("for two seconds", ["", "", self.OURS], [2, 3], 1)):
+            with self.subTest(what):
+                self.assertEqual(self.fake(f"EXISTS=1; term_until_gone 42 '{self.MARK}' 4 1", ps),
+                                 [f"{i} -TERM 42" for i in want] + [f"rc={rc}"])
 
     def test_every_stop_and_wait_of_a_watcher_or_notifier_uses_it(self):
         for rel, function in (("src/agent/claude/cli/task-notifier.sh", "stop_watcher"),
