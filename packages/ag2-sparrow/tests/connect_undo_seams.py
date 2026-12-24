@@ -104,11 +104,12 @@ class UndoSeams:
             with mock.patch.object(cb, "wire_bridge", return_value="the bridge was refused"):
                 return self.connect(self.backend(), fake)
         with mock.patch.object(cb, "wire_bridge", side_effect=OSError("bridge write failed")):
+            got = (None, "", "")
             try:
-                self.install_seat(fake)
+                got = self.install_seat(fake)
             except OSError:
                 refused.append("raised")
-        return None, "", ""
+        return None, *got[1:]       # what an install that never reached its bridge write said
 
     def test_seam_an_external_start_between_the_probe_and_the_start_call_is_never_ours(self):
         for name, mac in MANAGERS:
@@ -226,7 +227,7 @@ class UndoSeams:
                     verbs = after_start(fake)
                     try:
                         self.assertTrue(rc or refused, out + err)
-                        self.assertTrue(successor)
+                        self.assertTrue(successor, out + err)
                         self.assertIsNone(successor[0].poll(), "the successor is alive")
                         self.assertFalse(STOPS & set(verbs), "the job was not stopped by name over it")
                         if how == "connect":

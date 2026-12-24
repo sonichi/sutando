@@ -60,7 +60,9 @@ adapter checks nothing about it beyond the single-process lock. The binary enfor
   (`cloud-session/1`) last by temp + fsync + rename, then fsync `state/`, `$CLOUD_WORK` and its
   parent; an interrupted init completes on the next start. With the marker, `state/` may hold only
   `format`, `claims/`, `settled-ids`, `rate.jsonl`, `done` and `collaborator-turns.json` (a plain
-  file when present), and the ledger and `claims/` must exist; anything else refuses naming it.
+  file when present), and the ledger and `claims/` must exist; anything else refuses naming it, with what
+  to do. A plain file a hard kill left there under a writer's own temp name, the marker's and the probe's
+  included, is accepted, never read, and removed once it is two minutes old.
 - **Probe.** Rename and hard link must work in `results/` and `state/`, else exit 2.
 
 ## Setup (once)
