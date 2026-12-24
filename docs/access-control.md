@@ -213,6 +213,15 @@ line, sent where the first was going; room_ops refuses each try. Not checked: pl
 words in languages other than English and Chinese, images, PDFs, office files and archives, a text file past its
 first 1 MiB, and an address split over two messages, encoded, reversed, or given by its domain alone.
 
+## A non-owner asking which account or model
+
+Which account the agent is signed in to, its email, plan and usage are told to no one but the owner. A
+team member (a collaborator too) may be told the model's name and nothing more; a guest is told to ask the
+owner; only the owner switches either. A message that is only that short question is answered in code
+(`src/card_words.py`, also when the core is busy or at its limit). Every other message reaches the agent,
+however it mentions an account or a model, with the rule in its SYSTEM INSTRUCTIONS block
+(`OWNER_ONLY_RULE` in `src/policy/guardrail.py`): do the work it asks for, and keep to the rule.
+
 ## A non-owner asking to report a bug
 
 Filing a bug or feature report (`skills/report-feedback/`) is owner-tier: it files under the owner's
