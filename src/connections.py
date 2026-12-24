@@ -4119,7 +4119,7 @@ def record_supervised_start(instance: str, *, pid: int, repo: Path, workspace: O
     reads the start and not an earlier failed one; its lease is proven later, by the lease itself. Under
     the records lock. When it cannot be written, the OSError is raised only once no file is left at the
     record's path; while one is (it could not be removed, or the lock could not be taken to look),
-    StaleLaunchRecord is raised and the start must not go on. A file that stays is emptied if it can be."""
+    StaleLaunchRecord is raised and the start must not go on. A file that stays keeps its bytes."""
     path = launch_record_path(instance, workspace)
     with contextlib.ExitStack() as held:
         try:
@@ -4136,20 +4136,10 @@ def record_supervised_start(instance: str, *, pid: int, repo: Path, workspace: O
             except FileNotFoundError:
                 pass
             except OSError as kept:
-                left = "it was emptied" if _emptied(path) else "it could not be emptied either and still reads as the last launch"
                 raise StaleLaunchRecord(f"the launch record {path} was not written ({type(unwritten).__name__}) and the "
-                                        f"earlier one could not be removed ({type(kept).__name__}); {left}") from None
+                                        f"earlier one could not be removed ({type(kept).__name__}); it is left as it "
+                                        "was and is not this start's") from None
             raise
-
-
-def _emptied(path: Path) -> bool:
-    """Cut the file at `path` to no bytes, in place and never creating one; whether that was done.
-    Every reader takes an empty launch record for none."""
-    try:
-        os.close(os.open(str(path), os.O_WRONLY | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)))
-    except OSError:
-        return False
-    return True
 
 
 def _may_name(launch: Mapping[str, object], pid: int) -> bool:

@@ -322,19 +322,24 @@ class Named(H.Base):
 
     def test_an_earlier_launch_record_that_stays_stops_the_start_before_any_bridge_runs(self):
         record = C.launch_record_path(self.inst, self.ws)
-        C._record_launch(self.inst, self.ws, ok=False, reason="launch_failed", last_repo="/an/older/checkout")
-        with mock.patch.object(C, "legacy_parked", return_value=True), \
-                mock.patch.object(C, "_atomic_text", side_effect=PermissionError("not private")), \
-                mock.patch.object(Path, "unlink", side_effect=PermissionError("held")):
-            rc, seen, err = self.run_main([f"--expect={self.inst}"])
-        self.assertEqual((rc, "env" in seen, "log" in seen), (core.LAUNCHER_FAILED_RC, False, False), "nothing was started")
-        self.assertIn(f"lane {self.inst} not started: the launch record {record} was not written (PermissionError) and "
-                      "the earlier one could not be removed (PermissionError); it was emptied; retrying with backoff", err)
-        self.assertEqual(C._launch_record(self.inst, self.ws), {}, "nothing of the earlier start is left to read")
+        for earlier in ({"ok": False, "reason": "launch_failed", "last_repo": "/an/older/checkout"},
+                        {"ok": True, "pid": os.getpid(), "lease": "held", "repo": "/an/older/checkout"}):
+            with self.subTest(earlier):
+                C._record_launch(self.inst, self.ws, **earlier)
+                before = record.read_bytes()
+                with mock.patch.object(C, "legacy_parked", return_value=True), \
+                        mock.patch.object(C, "_atomic_text", side_effect=PermissionError("not private")), \
+                        mock.patch.object(Path, "unlink", side_effect=PermissionError("held")):
+                    rc, seen, err = self.run_main([f"--expect={self.inst}"])
+                self.assertEqual((rc, "env" in seen, "log" in seen), (core.LAUNCHER_FAILED_RC, False, False), "nothing ran")
+                self.assertIn(f"lane {self.inst} not started: the launch record {record} was not written (PermissionError) "
+                              "and the earlier one could not be removed (PermissionError); it is left as it was and is "
+                              "not this start's; retrying with backoff", err)
+                self.assertEqual(record.read_bytes(), before, "the earlier record keeps every byte")
         with mock.patch.object(C, "legacy_parked", return_value=True), \
                 mock.patch.object(C, "locked_file", side_effect=PermissionError("no lock")):
             rc, seen, err = self.run_main([f"--expect={self.inst}"])
-        self.assertEqual((rc, "env" in seen), (core.LAUNCHER_FAILED_RC, False))
+        self.assertEqual((rc, "env" in seen, record.read_bytes()), (core.LAUNCHER_FAILED_RC, False, before))
         self.assertIn("the records lock could not be taken (PermissionError)", err)
 
     def test_main_stands_down_when_the_decision_moved_or_there_is_nothing(self):
@@ -619,6 +624,20 @@ class TheGateAndHealth(unittest.TestCase):
                                  {"name": "gateway-bridge", "status": "warn", "detail": HC.GATEWAY_CORE_HELD_DETAIL})
             with mock.patch.object(core, "core_worker_state", side_effect=RuntimeError("x")):
                 self.assertFalse(HC._sparrowd_core_held())
+            refused = {"state": "backoff", "pid": None, "restarts": 3, "last_exit": core.LAUNCHER_FAILED_RC}
+            for worker, shown in ((refused, True), ({**refused, "last_exit": 1}, False), ({**refused, "state": "running"}, False)):
+                sup.status.return_value = {"workers": {SD.CORE_WORKER: worker}}
+                self.assertEqual(core.core_start_refused(ws), shown, worker)
+            sup.status.return_value = {"workers": {SD.CORE_WORKER: refused}}
+            with mock.patch.object(HC, "WORKSPACE_DIR", ws), mock.patch.object(HC, "_gateway_configured", return_value=True):
+                shown = HC.check_gateway_bridge()
+            self.assertEqual(shown, {"name": "gateway-bridge", "status": "warn", "detail": HC.GATEWAY_CORE_NOT_STARTED_DETAIL})
+            self.assertFalse(shown["detail"].startswith(HC.GATEWAY_DOWN_DETAIL), "health-check starts no bridge of its own for it")
+            self.assertIn("names a launch record", shown["detail"])
+            sup.status.return_value = {"workers": {}}
+            self.assertEqual((core.core_worker(ws), core.core_worker_state(ws), core.core_start_refused(ws)), ({}, None, False))
+            with mock.patch.object(core, "core_start_refused", side_effect=RuntimeError("x")):
+                self.assertFalse(HC._sparrowd_core_not_started())
 
     def test_lease_free_reads_the_lease_and_an_unprovable_one_is_not_free(self):
         with mock.patch.object(C, "bridge_pid", return_value=0):

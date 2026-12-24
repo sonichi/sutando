@@ -178,6 +178,19 @@ def lease_free(instance: str, workspace: Path) -> bool:
 def core_worker_state(workspace: Path, timeout: float = 2.0) -> Optional[str]:
     """The core worker's state as the running sparrowd reports it (`running`, `held`, ...); None when no
     sparrowd answers or it supervises no core."""
+    return core_worker(workspace, timeout).get("state")
+
+
+def core_start_refused(workspace: Path, timeout: float = 2.0) -> bool:
+    """Whether the running sparrowd is waiting to retry a core whose launcher last ended before any
+    bridge ran (LAUNCHER_FAILED_RC)."""
+    worker = core_worker(workspace, timeout)
+    return worker.get("state") == "backoff" and worker.get("last_exit") == LAUNCHER_FAILED_RC
+
+
+def core_worker(workspace: Path, timeout: float = 2.0) -> dict:
+    """The core worker's row in the running sparrowd's status; empty when no sparrowd answers or it
+    supervises no core."""
     import socket
     from ag2_sparrow.control_socket import control_socket_path
     try:
@@ -187,9 +200,10 @@ def core_worker_state(workspace: Path, timeout: float = 2.0) -> Optional[str]:
             c.connect(str(path))
             c.sendall(b'{"op": "status"}\n')
             status = json.loads(c.makefile("r").readline())
-        return status["workers"][CORE_WORKER]["state"]
+        worker = status["workers"][CORE_WORKER]
+        return worker if isinstance(worker, dict) else {}
     except (OSError, ValueError, KeyError, TypeError):
-        return None
+        return {}
 
 
 def claim_path(workspace: Path) -> Path:

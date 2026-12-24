@@ -7180,6 +7180,23 @@ GATEWAY_CORE_HELD_DETAIL = (
     '"The core bridge under sparrowd")')
 
 
+GATEWAY_CORE_NOT_STARTED_DETAIL = (
+    "sparrowd could not start its core gateway bridge and is retrying: its launcher ended before any "
+    "bridge ran, so this install's own bridge is not serving. The reason is the latest "
+    '"[sparrow-core-bridge] ... not started" line in the log sparrowd writes to; one that names a launch '
+    "record means the workspace's state folder cannot be written by this user (docs/connections.md, "
+    '"The core bridge under sparrowd")')
+
+
+def _sparrowd_core_not_started() -> bool:
+    """Whether a running sparrowd reports its core's launcher refused the start; False when none answers."""
+    try:
+        import sparrow_core_bridge  # noqa: PLC0415
+        return sparrow_core_bridge.core_start_refused(WORKSPACE_DIR)
+    except Exception:  # noqa: BLE001 - a probe that cannot run reports nothing
+        return False
+
+
 def _sparrowd_core_held() -> bool:
     """Whether a running sparrowd reports its core gateway bridge held; False when none answers."""
     try:
@@ -7209,6 +7226,8 @@ def check_gateway_bridge() -> "dict | None":
         return None
     if _sparrowd_core_held():
         return {"name": "gateway-bridge", "status": "warn", "detail": GATEWAY_CORE_HELD_DETAIL}
+    if _sparrowd_core_not_started():
+        return {"name": "gateway-bridge", "status": "warn", "detail": GATEWAY_CORE_NOT_STARTED_DETAIL}
     try:
         # pgrep exits 1 for no-match but 2/3 when broken; probe_pids keeps those
         # apart. The relay name is a compat stub, so it is a real duplicate.

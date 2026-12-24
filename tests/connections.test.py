@@ -974,13 +974,11 @@ class ReconnectPreflight(Base):
         C._record_launch("beta-fixture-net", self.ws, **{"ok": False, "reason": "launch_failed", "last_repo": str(old), **fields})
         return old
 
-    def supervised(self, pid, *, unlink=None, emptied=None, lock=None):
+    def supervised(self, pid, *, unlink=None, lock=None):
         """A supervised start whose record cannot be written; each named step is made to fail as given."""
         patches = [unittest.mock.patch.object(C, "_atomic_text", side_effect=PermissionError("not private"))]
         if unlink:
             patches.append(unittest.mock.patch.object(Path, "unlink", side_effect=unlink))
-        if emptied is not None:
-            patches.append(unittest.mock.patch.object(C, "_emptied", return_value=emptied))
         if lock:
             patches.append(unittest.mock.patch.object(C, "locked_file", side_effect=lock))
         with contextlib.ExitStack() as stack:
@@ -1020,34 +1018,20 @@ class ReconnectPreflight(Base):
         self.assertEqual(self.seen(), ("pending", None, None), "and none where there was no record to remove")
         self.nothing_brought_back()
 
-    def test_an_earlier_record_that_cannot_be_removed_stops_the_start_and_is_emptied(self):
-        self.earlier()
+    def test_an_earlier_record_that_cannot_be_removed_stops_the_start_and_keeps_its_bytes(self):
+        old = self.earlier()
         record = C.launch_record_path("beta-fixture-net", self.ws)
+        before, ts = record.read_bytes(), C._launch_record("beta-fixture-net", self.ws)["ts"]
         with self.assertRaises(C.StaleLaunchRecord) as cm:
             self.supervised(4242, unlink=PermissionError("held"))
         self.assertNotIsInstance(cm.exception, OSError, "a caller that goes on after a failed write does not go on here")
         self.assertEqual(str(cm.exception), f"the launch record {record} was not written (PermissionError) and the "
-                         "earlier one could not be removed (PermissionError); it was emptied")
-        self.assertEqual((record.read_bytes(), C._launch_record("beta-fixture-net", self.ws)), (b"", {}))
-        self.assertEqual(self.seen(), ("pending", None, None), "the earlier failure and its time are not shown as now")
-        self.nothing_brought_back()
-
-    def test_an_earlier_record_that_can_be_neither_removed_nor_emptied_stops_the_start_and_says_it_still_reads(self):
-        old = self.earlier()
-        before = C.launch_record_path("beta-fixture-net", self.ws).read_bytes()
-        with self.assertRaisesRegex(C.StaleLaunchRecord, "it could not be emptied either and still reads as the last launch"):
-            self.supervised(4242, unlink=PermissionError("held"), emptied=False)
-        self.assertEqual(C.launch_record_path("beta-fixture-net", self.ws).read_bytes(), before)
-        self.assertEqual(C._launch_record("beta-fixture-net", self.ws)["last_repo"], str(old))
-
-    def test_emptying_cuts_a_file_in_place_and_never_makes_one(self):
-        record = C.launch_record_path("beta-fixture-net", self.ws)
-        self.assertFalse(C._emptied(record))
-        self.assertFalse(record.exists())
-        self.earlier()
-        inode = record.stat().st_ino
-        self.assertTrue(C._emptied(record))
-        self.assertEqual((record.read_bytes(), record.stat().st_ino), (b"", inode))
+                         "earlier one could not be removed (PermissionError); it is left as it was and is not this start's")
+        self.assertEqual(record.read_bytes(), before, "not a byte of the earlier record is changed")
+        self.assertEqual(C._launch_record("beta-fixture-net", self.ws)["last_repo"], str(old), "its history is kept")
+        self.assertEqual(self.seen(), ("failed", "launch_failed", ts), "status still reads it: nothing contradicts it")
+        with unittest.mock.patch.object(C, "_sidecar", return_value={"connected": False, "last_ok_ts": ts + 5}):
+            self.assertEqual(self.seen(), ("disconnected", None, None), "a later good poll does")
 
     def test_without_the_records_lock_the_start_stops_and_touches_nothing(self):
         self.earlier()
@@ -1077,14 +1061,19 @@ class ReconnectPreflight(Base):
         self.assertEqual(held, [("write", True), ("unlink", True)])
         self.assertFalse(depth(), "and the lock is let go")
 
-    def test_a_start_with_the_earlier_records_pid_cannot_leave_that_record_to_be_read(self):
-        """The same pid over another checkout's record: the supervised path cannot reach the readers with it."""
+    def test_a_start_with_the_earlier_records_pid_does_not_go_on_over_that_record(self):
+        """The same pid over another checkout's record: no supervised bridge runs while that record is there."""
         for unlink in (None, PermissionError("held")):
             old = self.earlier(ok=True, reason=None, last_repo=None, pid=4242, lease="held", repo=str(self.ws / "older"))
             self.assertTrue(C._may_name(C._launch_record("beta-fixture-net", self.ws), 4242), "the pid alone would pass")
+            record = C.launch_record_path("beta-fixture-net", self.ws)
+            before = record.read_bytes()
             with self.assertRaises(C.StaleLaunchRecord if unlink else PermissionError):
                 self.supervised(4242, unlink=unlink)
-            self.assertEqual(C._launch_record("beta-fixture-net", self.ws), {}, f"{old} is not there to be read")
+            if unlink:
+                self.assertEqual(record.read_bytes(), before, f"kept whole, and the start that would run over {old} stopped")
+            else:
+                self.assertFalse(record.exists())
 
     def test_reconnect_reads_the_record_under_the_records_lock(self):
         self.earlier()
