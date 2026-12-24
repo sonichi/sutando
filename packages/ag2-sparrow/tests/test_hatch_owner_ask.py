@@ -307,7 +307,7 @@ class Asking(Base):
     def test_it_says_that_it_could_not_look_or_that_there_is_none_whichever_is_true(self):
         none = {"owner_dm_room": None}
         cut, no_chat = "I couldn't look up our direct chat just now", "I have no direct chat with them"
-        broken = "I couldn't look up our direct chat: the answer from S.space arrived incomplete"
+        broken = "I couldn't look up our direct chat: the answer arrived incomplete"
         for n, (row, steps, words, logged) in enumerate((
                 (None, None, broken, "over the relay: not read (JSONDecodeError"), ({**self.ROW, **none}, None, cut, "over the relay: names none; over MCP: not read"),
                 (None, {**self.STEPS, "agent_mxid": ASKER}, broken, "over MCP: no answer about this agent"),
