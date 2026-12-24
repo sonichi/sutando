@@ -765,7 +765,10 @@ when Sparrow is not running and 11 when it is running but not connected. The
   the server cannot place starts a re-link claim, shown as `"pending": true`
   with its approval code. The server is asked once per rejection episode, so a
   record that is lost later in the same episode is not noticed until the next
-  rejection.
+  rejection. A claim the server answers with HTTP 410 `bearer_retired` (the key
+  was rotated away) is final for the episode: no more claims, no code, and the
+  status file shows `"credential": "replaced"` with `"retired": true`; the fix
+  is to reconnect the agent in the app or save a new relay token, as above.
 - Any other result (the check itself failed) logs `ag2-sparrow-hatch sparrow
   check failed` with its exit code and leaves the heartbeat as it is.
 
