@@ -190,7 +190,7 @@ def owner_watch_reason(headers: dict, body: str, owner: str, names=(), answered:
 
     Two cases only: someone is looking for the owner, or this agent needs the owner's input.
     The facts come from the gateway's headers above `task:`; the body is matched for the owner's
-    name, never trusted for a header. `answered`: the owner (or anyone) already answered it.
+    name, never trusted for a header. `answered`: the owner, or a reply to that message, already answered it.
     """
     if needs_input and needs_input.strip():
         return "needs_input"
@@ -267,24 +267,59 @@ def _due(entry: dict, window: float, now: float) -> bool:
 
 def _claim(room: str, entry: dict, window: float, lease: float, now: float) -> Optional[dict]:
     """Claim the first DM_LIST queued items for one DM when it is due; the rest stay queued.
-    The claim lasts `lease` seconds."""
+    The claim lasts `lease` seconds, and is for one owner."""
     _release_expired(entry, now)
     items = list(entry.get("pending") or [])
     if entry.get("claim") or not items or not _due(entry, window, now):
         return None
     cid = uuid.uuid4().hex
-    rest = items[DM_LIST:]
-    items = items[:DM_LIST]
+    batch = [i for i in items if i.get("owner") == items[0].get("owner")][:DM_LIST]
+    rest = [i for i in items if i not in batch]
+    items = batch
     entry["pending"] = rest
     entry["claim"] = {"id": cid, "items": items, "at": now, "expires": now + lease}
     return {"room": room, "claim": cid, "expires": now + lease, "count": len(items),
             "more": len(rest), "items": items, "message": _message(items, len(rest))}
 
 
+def _whose(where: Where) -> str:
+    """The owner verified now, "" when none is."""
+    return owner_notice.home_of(where).connection()[1]
+
+
+def _leave_behind(where: Where, room: Optional[str]) -> None:
+    """Delete what was kept for an owner this agent no longer has: a note is never told to the next one."""
+    owner = _whose(where)
+    if not owner:
+        return
+
+    def others(entry):
+        return [i for i in _claimed(entry) + list(entry.get("pending") or []) if i.get("owner") != owner]
+
+    def change(entry):
+        if any(i.get("owner") != owner for i in _claimed(entry)):
+            entry.pop("claim")
+        entry["pending"] = [i for i in entry.get("pending") or [] if i.get("owner") == owner]
+        for key in ("unsure", "last_dm_at"):
+            entry.pop(key, None)
+        return entry
+    for r, e in _load(_state(where)).items():
+        if room in (None, r) and others(e):
+            if any(i.get("owner") != owner for i in _claimed(e)):
+                try:
+                    owner_notice.forget(where, NOTICE_KEY, e["claim"]["id"])
+                except owner_notice.LedgerUnreadable:
+                    pass        # the claim goes, and nothing else queues its notice
+            _update(where, r, change)
+
+
 def report(where: Where, room: str, item: dict, window: float, now: float,
            lease: float = LEASE):
-    """Queue one item; returns (batch claimed for sending now or None, why not)."""
+    """Queue one item for the owner of now; returns (batch claimed for sending now or None, why not)."""
     out: list = []
+    item = {**item, "owner": _whose(where) or item.get("owner") or ""}
+    if not item["owner"]:
+        return None, "not queued: it is not known whose note this is (pass --owner)"
 
     def change(entry):
         event = item["event"]
@@ -357,7 +392,7 @@ def _ask_after(where: Where, room: str, now: float) -> str:
     if claim.get("handed") is None:
         return "unknown"
     home = owner_notice.home_of(where)
-    state, why = owner_notice.notify(home, NOTICE_KEY, claim["text"], claim["id"])
+    state, why = owner_notice.notify(home, NOTICE_KEY, claim["text"], claim["id"], str(claim["items"][0].get("owner")))
     if state == owner_notice.SENT:
         done = _close(where, room, claim["id"], now, unsure=False)
         owner_notice.acknowledge(home, NOTICE_KEY, claim["id"])
@@ -377,6 +412,7 @@ def _outcome_unknown(home: owner_notice.Home, claim: str) -> bool:
 
 def settle(where: Where, room: Optional[str], now: float) -> None:
     """Ask after every DM that was handed over and has no receipt yet (one room's, or all)."""
+    _leave_behind(where, room)
     for r, e in _load(_state(where)).items():
         if room in (None, r) and (e.get("claim") or {}).get("handed") is not None:
             _ask_after(where, r, now)
@@ -385,6 +421,7 @@ def settle(where: Where, room: Optional[str], now: float) -> None:
 def deliver(where: Where, claim: str, title: str, now: float) -> str:
     """Hand the claim over as one owner DM. Its text is kept with the claim first, so a run that stops here
     is carried on by the next `flush`; a second call for the same claim only asks where the DM is."""
+    _leave_behind(where, None)
     room = _room_of(where, claim)
     if room is None:
         return "unknown"

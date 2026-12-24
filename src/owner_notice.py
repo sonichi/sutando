@@ -149,10 +149,12 @@ def _publish(home: Home, entry: dict, ledger: dict) -> None:
     _write_ledger(home, ledger)
 
 
-def _queue(home: Home, eid: str, key: str, message: str, ledger: dict) -> "tuple[str, str]":
+def _queue(home: Home, eid: str, key: str, message: str, ledger: dict, whose: str) -> "tuple[str, str]":
     agent, owner, room = home.connection()
     if not room:
         return HELD, "this connection has no verified owner and owner DM yet; nothing was queued"
+    if whose and whose != owner:
+        return HELD, "it was for an owner this connection no longer has; nothing was queued"
     token = f"{hashlib.sha256(eid.encode('utf-8')).hexdigest()[:16]}-{time.time_ns()}"
     entry = {"name": owner_notice_filename(token, agent, owner, room)[:-len(".txt")], "room": room,
              "text": neutralize_markers(message).strip(), "published": False, "state": QUEUED,
@@ -172,12 +174,12 @@ def _hold(home: Home, entry: dict, ledger: dict, why: str) -> "tuple[str, str]":
     return HELD, why
 
 
-def _settle(home: Home, eid: str, key: str, message: str, ledger: dict) -> "tuple[str, str]":
+def _settle(home: Home, eid: str, key: str, message: str, ledger: dict, whose: str) -> "tuple[str, str]":
     entry = ledger.get(eid)
     if entry is None:
         if not message.strip():
             return HELD, "no message to queue"
-        return _queue(home, eid, key, message, ledger)
+        return _queue(home, eid, key, message, ledger, whose)
     if entry["state"] in (DELIVERED, ACKED):
         return SENT, ("already sent and acknowledged" if entry["state"] == ACKED
                       else "delivered to the owner DM; acknowledge it with --ack once it is recorded")
@@ -218,11 +220,13 @@ def _locked(home: Home):
     return locked_file(home.state / f"{LEDGER}.lock")
 
 
-def notify(workspace: "Path | Home", key: str, message: str, episode: str = "") -> "tuple[str, str]":
+def notify(workspace: "Path | Home", key: str, message: str, episode: str = "",
+           whose: str = "") -> "tuple[str, str]":
     """(SENT | PENDING | HELD, why) for one key and episode, under the ledger's lock. The notice
     is queued at most once, bound to the connection, owner and owner DM verified then, and keeps
     that one name whatever a later run finds. SENT on a receipt for that room, and on every run
-    after it; an outcome that is not known is HELD."""
+    after it; an outcome that is not known is HELD. `whose`: the owner it was written for, and it is queued
+    for no other."""
     home = home_of(workspace)
     with _locked(home):
         try:
@@ -230,7 +234,7 @@ def notify(workspace: "Path | Home", key: str, message: str, episode: str = "") 
         except LedgerUnreadable as exc:
             return HELD, (f"the notice ledger cannot be read ({exc}); nothing was queued. Check the owner DM, "
                           f"then repair or move aside state/{LEDGER}")
-        return _settle(home, entry_id(key, episode), key, message, ledger)
+        return _settle(home, entry_id(key, episode), key, message, ledger, whose)
 
 
 def acknowledge(workspace: "Path | Home", key: str, episode: str = "") -> "tuple[bool, str]":
@@ -250,6 +254,18 @@ def acknowledge(workspace: "Path | Home", key: str, episode: str = "") -> "tuple
             ledger[entry_id(key, episode)] = {**ledger.pop(entry_id(key, episode)), "state": ACKED}
             _write_ledger(home, ledger)
         return True, "acknowledged"
+
+
+def forget(workspace: "Path | Home", key: str, episode: str = "") -> None:
+    """Delete a notice that is not to be sent any more, its words included; one a bridge has already taken
+    stays bound to the owner it was queued for."""
+    home = home_of(workspace)
+    with _locked(home):
+        ledger = read_ledger(home)
+        entry = ledger.pop(entry_id(key, episode), None)
+        if entry is not None:
+            (home.results / f"{entry['name']}.txt").unlink(missing_ok=True)
+            _write_ledger(home, ledger)
 
 
 def held_entries(workspace: "Path | Home") -> "list[tuple[str, str, int]]":

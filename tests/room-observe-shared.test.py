@@ -71,7 +71,8 @@ from ag2_sparrow import outbox, owner_notice, room_observe
 base = Path(sys.argv[1])
 who = [("", "", "")]
 home = owner_notice.Home(base / "s", base / "r", lambda: who[0])
-item = {"event": "$m1", "reason": "ask_owner", "summary": "asks for you", "sender": "Sam", "link": ""}
+item = {"event": "$m1", "reason": "ask_owner", "summary": "asks for you", "sender": "Sam", "link": "",
+        "owner": "@robin:hs.example"}
 batch, _ = room_observe.report(home, "!room:hs.example", item, 600, 1000.0)
 out = [room_observe.deliver(home, batch["claim"], "One waits", 1000.0).split(":")[0], len(list((base / "r").glob("*.txt")))]
 who[0] = ("@agent:hs.example", "@robin:hs.example", "!dm:hs.example")

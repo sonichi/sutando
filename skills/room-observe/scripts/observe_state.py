@@ -57,6 +57,7 @@ def _main(argv, workspace: Optional[Path] = None, now: Optional[float] = None) -
     p.add_argument("--event", required=True)
     p.add_argument("--reason", choices=REASONS, required=True)
     p.add_argument("--summary", required=True)
+    p.add_argument("--owner", default="")
     p.add_argument("--sender", default="")
     p.add_argument("--link", default="")
     p.add_argument("--window", type=float, default=DM_WINDOW)
@@ -89,7 +90,7 @@ def _dispatch(args, workspace: Optional[Path], now: float) -> int:
         return HOLD if why is None else 0
     elif args.cmd == "report":
         item = {"event": args.event, "reason": args.reason, "summary": args.summary[:500],
-                "sender": args.sender[:120], "link": args.link[:500], "at": now}
+                "sender": args.sender[:120], "link": args.link[:500], "at": now, "owner": args.owner}
         settle(workspace, args.room, now)
         batch, why = report(workspace, args.room, item, args.window, now, args.lease)
         if batch is None:
