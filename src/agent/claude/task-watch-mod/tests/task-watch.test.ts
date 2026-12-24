@@ -332,6 +332,26 @@ test('a lost notice with a turn between: once the turn ended and 30 s went by, t
   expect(h.trail.some((l) => l.includes('a turn has run since and it is still open'))).toBe(true)
 })
 
+test('a lost notice with a short turn at about 400 s: the sleep ends with the turn, and the next task follows within about 40 s of its end', async () => {
+  const h = setup({ submitDelays: [Infinity] })
+  const first = 'TASK_FILE: task-1.txt\nQUEUE: 0 pending after this'
+  const second = 'TASK_FILE: task-2.txt\nQUEUE: 0 pending after this'
+  await h.clock.advance(0)
+  h.children[0].out(`${first}\n`)
+  await h.clock.advance(1_000)
+  // a lost notice, no turn yet: the loop sleeps in growing steps (5 s, 10 s, ... up to 5 min)
+  await h.clock.advance(399_000)
+  h.w.turnStart()
+  await h.clock.advance(5_000)
+  h.w.turnIdle()
+  void h.w.flush()
+  h.children[0].out(`${second}\n`)
+  await h.clock.advance(10_000)
+  expect(h.attempts).toEqual([first])
+  await h.clock.advance(35_000)
+  expect(h.submitted.join('\n')).toContain('task-2.txt')
+})
+
 test('a 15-minute turn after a dialog: the held notice is not counted against, one notice in all', async () => {
   const h = setup({ submitDelays: [945_000] })
   const first = 'TASK_FILE: task-1.txt\nQUEUE: 0 pending after this'

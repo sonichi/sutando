@@ -758,7 +758,8 @@ export class TaskWatch {
             const before = this.mainTurns
             const freed = before > turns0
             const step = Math.min(freed ? this.submitTimeoutMs : backoffMs(++timeouts), OPEN_SUBMIT_MAX_MS - waited)
-            result = await Promise.race([settled, this.host.sleep(step).then(() => null)])
+            const turnEnds = new Promise<null>((wake) => { this.idleWaiters.push(() => wake(null)) })
+            result = await Promise.race([settled, this.host.sleep(step).then(() => null), turnEnds])
             if (this.stopped) return
             if (result || this.turnRunning || this.mainTurns !== before) continue // a running turn is not idle time
             waited += step
