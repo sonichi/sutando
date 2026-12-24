@@ -179,8 +179,9 @@ ESCAPED, ESCAPE_UNKNOWN = "escaped", "escape-unknown"
 _SCREEN = "#{pane_id} #{pane_pid} #{cursor_x} #{cursor_y} #{history_size}"
 _MENU_ROW = re.compile(r"^\s*(?:❯\s*)?\d+\.\s")
 _MENU_CARET = re.compile(r"^\s*❯\s*\d+\.\s")
-# tmux's search for the CLI's turn-in-flight line (cli_wedge.WORKING) anywhere on the screen.
-_WORKING_ROW = "#{C/ri:esc to interrupt|[^ ]+ \\([0-9]+[smh]}"
+# tmux's search for the CLI's turn-in-flight line anywhere on the screen: its verb ends in "…" before the
+# time; finished output with a time ("test_a passed (12s)") has none and is not a running turn.
+_WORKING_ROW = "#{C/ri:esc to interrupt|… \\([0-9]+[smh]}"
 # A line of rule characters alone: the top edge of the CLI's dialog panel, above which is transcript.
 _PANEL_RULE = re.compile(r"^[\s▔─]+$")
 # The panel's last line, its key hint: what is drawn under it (an input box, a status line) is not the menu's.
