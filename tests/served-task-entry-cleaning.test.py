@@ -55,13 +55,13 @@ FAMILIES = {
 
 
 class Entry(unittest.TestCase):
-    def written(self, tid, **kw):
+    def written(self, tid, tiers=None, **kw):
         with tempfile.TemporaryDirectory() as tmp:
             tasks = Path(tmp) / 'tasks'
             stack = contextlib.ExitStack()
             for name, value in dict(TASKS_DIR=tasks, RESULTS_DIR=Path(tmp) / 'results',
                                     _STATE=Path(tmp) / 'state', LOCAL_TIER='owner', TASK_PRELUDE='sutando',
-                                    _load_tier_map=lambda: {}, _fleet_agent_ids=lambda: set(),
+                                    _load_tier_map=lambda: tiers or {}, _fleet_agent_ids=lambda: set(),
                                     _req=lambda *a, **k: (_ for _ in ()).throw(OSError('offline')),
                                     _log=lambda *_: None).items():
                 stack.enter_context(patch.object(gw, name, value))
@@ -265,6 +265,55 @@ class Entry(unittest.TestCase):
                     self.assertIn('task: What is next?', self.written(f'task-deep-{n}', **fields))
         click = {'card_click': {'card_id': CARD, 'action': 'Approve', 'input': nested()}}
         self.assertIn(gw._TOO_DEEP, json.dumps(gw._cleaned_served_fields(click)[0]), 'not sealed: walked, and bounded')
+
+    def test_the_tier_is_worked_out_from_the_sender_as_served(self):
+        plain, odd = '@capped:s', f'@capped:s, {TOKEN}'
+        tiers = {plain: 'guest', odd: 'guest'}
+        for n, sender in enumerate((plain, odd)):
+            with self.subTest(sender=n):
+                text = self.written(f'task-tier-{n}', tiers=tiers, user_id=sender)
+                self.assertNotIn(TOKEN, text)
+                self.assertEqual([ln for ln in text.splitlines() if ln.startswith('access_tier:')],
+                                 ['access_tier: guest'], 'the cap on the sender holds')
+        self.assertIn('access_tier: owner', self.written('task-tier-free', tiers=tiers, user_id='@free:s'))
+        with patch.object(gw, '_load_tier_map', lambda: tiers), patch.object(gw, 'LOCAL_TIER', 'owner'), \
+                patch.object(gw, '_log', lambda *_: None):
+            saved = gw._cleaned_for_reserve({'id': 'task-tier-held', **BASE, 'user_id': odd,
+                                             'requested_access_tier': 'team', 'collaborator': True})[0]
+            self.assertNotIn(TOKEN, json.dumps(saved))
+            self.assertEqual(gw._sender_tier_and_collaborator(saved), ('guest', False),
+                             'a later read of the saved copy cannot give more than the cap did')
+
+    def test_a_named_credential_alone_at_a_kept_place_is_cleaned(self):
+        aws, jwt = 'AKIA' + 'ABCDEFGHIJKLMNOP', 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ4In0.c2lnbmF0dXJlLXBhcnQ'
+        ids = {'fire_id': 'fire_1', 'caused_by': '@o:s'}
+        for fields, secret in (({'requested_worker': TOKEN}, TOKEN), ({'asked_by': '@' + TOKEN}, TOKEN),
+                               ({'priority': aws}, aws), ({'ui_origin': jwt}, jwt),
+                               ({'hook': {**ids, 'hook_id': TOKEN}}, TOKEN),
+                               ({'card_click': {'card_id': TOKEN, 'action': 'Approve'}}, TOKEN),
+                               ({'room_members': f'@o:s, @{TOKEN}'}, TOKEN)):
+            with self.subTest(fields=sorted(fields)):
+                cleaned, found = gw._cleaned_served_fields({'id': 'task-named', **BASE, **fields})
+                self.assertNotIn(secret, json.dumps(cleaned))
+                self.assertTrue(found)
+        text = self.written('task-named-file', requested_worker=TOKEN)
+        self.assertNotIn(TOKEN, text)
+        self.assertIn('SECURITY NOTICE', text)
+        saved = gw._cleaned_for_reserve({'id': 'task-named-file', **BASE, 'requested_worker': TOKEN})[0]
+        self.assertNotIn(TOKEN, json.dumps(saved))
+
+    def test_cleaning_a_cleaned_task_again_changes_nothing(self):
+        served = {'id': 'task-again', **BASE, 'sender_name': 'vault set K V', 'room_name': f'Ops {TOKEN} room',
+                  'made_up_note': ['vault set OTHER hunter2secret and more', {TOKEN: 'named'}]}
+        once, found = gw._cleaned_served_fields(served)
+        self.assertNotEqual(once['sender_name'], 'vault set K V')
+        self.assertTrue(once['sender_name'].startswith('vault set K ['), once['sender_name'])
+        self.assertIn('vault-set command', found)
+        self.assertEqual(gw._cleaned_served_fields(once), (once, []), 'a second pass finds and changes nothing')
+        saved = gw._cleaned_for_reserve(once)[0]
+        self.assertEqual({k: saved[k] for k in ('sender_name', 'room_name', 'made_up_note')},
+                         {k: once[k] for k in ('sender_name', 'room_name', 'made_up_note')})
+        self.assertEqual(gw._cleaned_served_fields(saved), (saved, []), 'nor a third, as a held serve makes')
 
     def test_the_fields_with_a_step_of_their_own_are_left_to_it(self):
         for field in gw._SERVED_OWN_CLEANING:

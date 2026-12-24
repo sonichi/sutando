@@ -325,7 +325,8 @@ socket.getaddrinfo = _getaddrinfo_prefer_v4
 # resolve_workspace lives alongside this file in src/ — put THIS directory on
 # the path (no repo-walking; the old triple-parent form predated the move into
 from ._dirs import task_dir as _task_dir, result_dir as _result_dir, state_dir as _state_dir
-from .chat_secret_filter import filter_chat_secrets, secret_handling_instruction
+from .chat_secret_filter import _FALLBACK_PATTERNS, filter_chat_secrets, secret_handling_instruction
+from . import vault_set_grammar
 from .task_archive import archive_month_dir, find_task_file, partition_flat_archive
 from .local_task_protocol import find_archived_task
 from . import (agent_card, agent_identity, card_input, card_seal, agent_triggers, diagnostics, gateway_credential_io, gateway_credential_sources,
@@ -2745,11 +2746,14 @@ def _vault_intercept_fns():
     return _VAULT_INTERCEPT_FNS
 
 
+_VAULT_UNAVAILABLE = "[VAULT-SET-REDACTED: interceptor unavailable]"
+
+
 def _local_redact_vault_set(text: str) -> str:
     """Last-resort redaction when no monorepo `vault_intercept.py` is found.
     Delegates to this package's own vendored `vault_set_grammar`, not a hand-copied regex."""
     from .vault_set_grammar import redact_vault_commands as _grammar_redact
-    return _grammar_redact(text, placeholder="[VAULT-SET-REDACTED: interceptor unavailable]")
+    return _grammar_redact(text, placeholder=_VAULT_UNAVAILABLE)
 
 
 def _read_text(path: str) -> str:
@@ -7741,14 +7745,15 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
         task["room_question"], question_found = (_redacted_question(task["room_question"])
                                                  if TURN_CONTEXT else (None, ()))
         task[QUESTION_REDACTED] = list(question_found)
+    # One helper decides the tier, once per task, so no tier read can disagree (_sender_tier_and_collaborator).
+    # From the values as served: cleaning below must never change who the sender is taken to be.
+    sender_tier, collaborator_enabled = _sender_tier_and_collaborator(task)
     # Before any durable writer, as the question is: the task carries only the cleaned rules.
     task = _with_cleaned_owner_rules(task)
-    # Every other text field, once, before the task file and the saved copy part ways.
+    # Every other text field, before the task file and the saved copy part ways.
     task, served_found = _cleaned_served_fields(task)
     if served_found:
         task[QUESTION_REDACTED] = sorted({*(task.get(QUESTION_REDACTED) or ()), *served_found})
-    # One helper decides the tier, once per task, so no tier read can disagree (_sender_tier_and_collaborator).
-    sender_tier, collaborator_enabled = _sender_tier_and_collaborator(task)
     # Verified once, at acceptance; a saved generation published later carries it, never a new lookup.
     intake_owner = (_intake_owner(sender_tier, None if hold else proof)
                     if run is None else (intake_owner or ""))
@@ -8200,13 +8205,33 @@ _SERVED_DEPTH_MAX = 100
 _TOO_DEEP = "[not kept: nested too deep]"
 
 
+# The listed places whose value is opaque and random by nature, so it can spell a credential's
+# prefix by chance: an event id, a lease, a signature. Never tested against the named patterns.
+_SERVED_OPAQUE = frozenset({p for p, shape in _SERVED_AS_IS.items() if shape in (_SHAPE_EVENT, _SHAPE_SIGNED)}
+                           | {("lease_id",)})
+# What the vault redactor leaves in place of a value. Text around one is cleaned; it is kept, so
+# cleaning a cleaned text again changes nothing.
+_VAULT_PLACEHOLDER_RE = re.compile("(" + "|".join(re.escape(p) for p in (
+    _VAULT_UNAVAILABLE, vault_set_grammar.redact_vault_commands.__kwdefaults__["placeholder"])) + ")")
+
+
+def _named_credential(text: str) -> bool:
+    """Whether `text`, or one comma-separated member of it, is whole one credential a named
+    pattern knows (a prefixed token, a signed web token and the like), after any leading id sigil."""
+    return any(pattern.fullmatch(part.lstrip("$@!#")) for part in text.split(", ")
+               for _name, pattern in _FALLBACK_PATTERNS)
+
+
 def _cleaned_string(text: str, found: set, path: tuple = ()) -> str:
-    """`text` redacted (_redact_quoted), unless it has the shape listed for its place or the whole
-    of it is one id, commit or digest shape."""
+    """`text` redacted (_redact_quoted), unless it has the shape listed for its place and is no
+    named credential, or the whole of it is one id, commit or digest shape."""
     shape = _SERVED_AS_IS.get(path)
-    if (shape is not None and shape.fullmatch(text)) or _WHOLE_ID_RE.fullmatch(text):
+    if shape is not None and shape.fullmatch(text) and (path in _SERVED_OPAQUE or not _named_credential(text)):
         return text
-    return _redact_quoted(text, found)
+    if _WHOLE_ID_RE.fullmatch(text):
+        return text
+    parts = _VAULT_PLACEHOLDER_RE.split(text)
+    return "".join(part if n % 2 or not part else _redact_quoted(part, found) for n, part in enumerate(parts))
 
 
 def _cleaned_entries(entries: dict, found: set, path: tuple, depth: int, own=frozenset()) -> dict:
@@ -8249,6 +8274,10 @@ def _cleaned_served_fields(task: dict) -> "tuple[dict, list]":
     # A click is judged as served: cleaning that shortens its action must not make it usable.
     if _click_usable(out.get("card_click")) and not _click_usable(task.get("card_click")):
         out["card_click"] = "invalid"
+    # A sender id that cleaning changed names no one: a later read of this copy gives the lowest tier.
+    if out.get("user_id") != task.get("user_id"):
+        out = {k: v for k, v in out.items() if k not in ("requested_access_tier", "collaborator")}
+        out["access_tier"] = "guest"
     return out, sorted(found)
 
 
