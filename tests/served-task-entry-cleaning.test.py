@@ -42,6 +42,13 @@ LOOKALIKE_SENDERS = (
     '@AKIA2024OPS:example.org',
     '@sk-team:example.org', '@task-sk-proj-builder:example.org',
 )
+# Ordinary account ids, long enough and separated enough to read as a credential to a pattern alone.
+LONG_LOOKALIKE_SENDERS = (
+    '@sk-customer-support-assistant-for-emea-region:s.space',
+    '@team-sk-bratislava-office-meeting-room-booking:s.space',
+    '@xoxo-2024-winter-campaign-agent:s.space',
+    '@xapp-1-release-candidate-bot:s.space',
+)
 LOOKALIKE_WORKERS = ('linuxapp-1', 'boxapp-1', 'xoxo-2024', 'eyJob.v1.x', 'ghp_runner', 'AKIA-ops', 'sk-proj-builder',
                      '1234567890:' + 'a' * 40)
 BASE = {'task': 'What is next?', 'source': 'ag2space', 'channel_id': '!r:s', 'source_room_id': '!r:s',
@@ -337,7 +344,10 @@ class Entry(unittest.TestCase):
         for fields in ({'requested_worker': 'worker:' + TOKEN}, {'requested_worker': 'audit:' + TOKEN},
                        {'source': 'audit:' + TOKEN}, {'source': TOKEN + '.x'}, {'requested_worker': TOKEN + ':x'},
                        {'hook': {'hook_id': 'hk:' + TOKEN, 'fire_id': 'fire_1', 'caused_by': '@o:s'}},
-                       {'asked_by': '@team.' + TOKEN + ':s'}, {'room_members': f'@o:s, @x.{TOKEN}:s'}):
+                       {'asked_by': '@team.' + TOKEN}, {'room_members': f'@o:s, @x.{TOKEN}'},
+                       {'user_id': f'@o:s {TOKEN}'}, {'source_room_id': f'!r:s,{TOKEN}'},
+                       {'requested_worker': 'worker%3A' + TOKEN},
+                       {'platform_card': {'card_url': 'https://example.org/card?k%3D' + TOKEN}}):
             with self.subTest(fields=sorted(fields)):
                 cleaned, found = gw._cleaned_served_fields({'id': 'task-beside', **fields})
                 self.assertNotIn(TOKEN, json.dumps(cleaned))
@@ -381,6 +391,29 @@ class Entry(unittest.TestCase):
                 self.assertIn(f'\nrequested_worker: {worker}\n', text)
                 self.assertIn('\naccess_tier: owner\n', text)
                 self.assertNotIn('SECURITY NOTICE', text)
+
+    def test_a_whole_account_or_room_id_is_kept_whatever_its_name_resembles(self):
+        tiers = (('owner', {'access_tier': 'owner'}, ('owner', False)),
+                 ('team', {'access_tier': 'guest', 'requested_access_tier': 'team', 'collaborator': True},
+                  ('team', True)))
+        for n, sender in enumerate(LONG_LOOKALIKE_SENDERS):
+            room = '!' + sender[1:]
+            for tier, attested, resolved in tiers:
+                with self.subTest(sender=sender[:16], tier=tier):
+                    served = {'id': f'task-long-{n}-{tier}', **BASE, **attested, 'user_id': sender,
+                              'asked_by': sender, 'addressed_to': sender, 'room_members': f'@o:s, {sender} (+3 more)',
+                              'mentions': [{'id': sender}, sender], 'channel_id': room, 'source_room_id': room,
+                              'hook': {'hook_id': 'hk_1', 'fire_id': 'fire_1', 'caused_by': sender}}
+                    self.assertEqual(gw._cleaned_served_fields(served), (served, []))
+                    text = self.written(f'task-long-{n}-{tier}', **{k: v for k, v in served.items() if k != 'id'})
+                    self.assertIn(f'\nuser_id: {sender}\n', text)
+                    self.assertIn(f'\naccess_tier: {tier}\n', text, 'the tier it was served with')
+                    self.assertNotIn('The bridge detected and redacted', text)
+                    with patch.object(gw, '_load_tier_map', lambda: {}), patch.object(gw, 'LOCAL_TIER', 'owner'), \
+                            patch.object(gw, '_log', lambda *_: None):
+                        saved, found = gw._cleaned_for_reserve(served)
+                        self.assertEqual((saved, found), (served, []), 'the saved copy')
+                        self.assertEqual(gw._sender_tier_and_collaborator(saved), resolved)
 
     def test_a_kept_place_takes_its_own_words_and_an_event_place_its_own_forms(self):
         short = 'xoxb-1a2b3c'                                       # a token's prefix: too short for the search

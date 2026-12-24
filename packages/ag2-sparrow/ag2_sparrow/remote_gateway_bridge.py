@@ -8176,9 +8176,13 @@ QUESTION_REDACTED = "room_question_redacted"
 # shape is text, and is cleaned like any other.
 _SHAPE_ID = re.compile(r"[A-Za-z0-9_.:@!$#+=/~%-]{1,256}").fullmatch
 _SHAPE_EVENT = re.compile(r"\$[A-Za-z0-9_-]{43}|\$[^\s:]{1,200}:[^\s:]{1,200}(?::\d{1,5})?").fullmatch
-_SHAPE_ROOM = re.compile(r"!\S{1,254}").fullmatch
-_SHAPE_ACCOUNT = re.compile(r"@[^\s,]{1,254}").fullmatch
-_SHAPE_ROSTER = re.compile(r"@[^\s,]{1,254}(?:, @[^\s,]{1,254})*(?: \(\+\d{1,9} more\))?").fullmatch
+_ADDRESS = r"[A-Za-z0-9._=/+-]{1,255}:[A-Za-z0-9.-]{1,255}(?::\d{1,5})?"
+_SHAPE_ROOM = re.compile(rf"!{_ADDRESS}|![A-Za-z0-9_-]{{43}}").fullmatch
+_SHAPE_ACCOUNT = re.compile(rf"@{_ADDRESS}").fullmatch
+_SHAPE_ROSTER = re.compile(rf"@{_ADDRESS}(?:, @{_ADDRESS})*(?: \(\+\d{{1,9}} more\))?").fullmatch
+# A whole, well-formed account id, room id or roster is a name people chose: kept as it is, and
+# never searched for a credential, which an ordinary name can resemble at any length.
+_SHAPES_UNSEARCHED = frozenset({_SHAPE_ROOM, _SHAPE_ACCOUNT, _SHAPE_ROSTER})
 _SHAPE_WORD = re.compile(r"[A-Za-z0-9_.:-]{1,64}").fullmatch
 _SHAPE_COUNT = re.compile(r"\d{1,6}").fullmatch
 _SHAPE_URL = re.compile(r"https?://\S{1,2000}").fullmatch
@@ -8229,6 +8233,9 @@ _SERVED_AS_IS = {
     ("signal", "source_root"): _SHAPE_EVENT,
     ("signal", "source_room"): _SHAPE_ROOM,
 }
+# Places listed under an id's shape that often hold an account or a room id: one is kept unsearched too.
+_SERVED_ADDRESS_TOO = {("channel_id",): _SHAPE_ROOM, ("summon", "room_id"): _SHAPE_ROOM,
+                       ("hook", "caused_by"): _SHAPE_ACCOUNT, ("summon", "caused_by"): _SHAPE_ACCOUNT}
 # The one object kept whole: a card click's typed values, and only while every one is sealed.
 _SERVED_SEALED_INPUT = ("card_click", "input")
 # Text with a cleaning step of its own: the body (the only place a vault command is stored from),
@@ -8250,6 +8257,7 @@ _VAULT_PLACEHOLDER_RE = re.compile("(" + "|".join(re.escape(p) for p in (
 
 # The shortest credential a named pattern describes in full; a shorter match is a prefix in an id.
 _CREDENTIAL_MIN = 20
+_PERCENT_ESCAPE = re.compile(r"%[0-9A-Fa-f]{2}").fullmatch
 
 
 def _named_credential(text: str) -> bool:
@@ -8258,8 +8266,10 @@ def _named_credential(text: str) -> bool:
     against either end, so an id that only contains a pattern's prefix is not one."""
     for _name, pattern in _FALLBACK_PATTERNS:
         for m in pattern.finditer(text):
-            if (m.end() - m.start() >= _CREDENTIAL_MIN and not text[max(m.start() - 1, 0):m.start()].isalnum()
-                    and not text[m.end():m.end() + 1].isalnum()):
+            before = text[max(m.start() - 3, 0):m.start()]
+            # A percent-escape ends in a letter or digit and is still a separator.
+            glued = before[-1:].isalnum() and not _PERCENT_ESCAPE(before)
+            if m.end() - m.start() >= _CREDENTIAL_MIN and not glued and not text[m.end():m.end() + 1].isalnum():
                 return True
     return False
 
@@ -8273,8 +8283,11 @@ def _opaque(path: tuple, text: str) -> bool:
 def _cleaned_string(text: str, found: set, path: tuple = ()) -> str:
     """`text` redacted (_redact_quoted), unless it has the shape listed for its place and is no
     named credential, or the whole of it is one id, commit or digest shape."""
-    shape = _SERVED_AS_IS.get(path)
-    if shape is not None and shape(text) and (_opaque(path, text) or not _named_credential(text)):
+    shape, address = _SERVED_AS_IS.get(path), _SERVED_ADDRESS_TOO.get(path)
+    if address is not None and address(text):
+        return text
+    if shape is not None and shape(text) and (shape in _SHAPES_UNSEARCHED or _opaque(path, text)
+                                              or not _named_credential(text)):
         return text
     if _WHOLE_ID_RE.fullmatch(text):
         return text
