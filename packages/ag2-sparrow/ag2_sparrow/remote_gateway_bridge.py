@@ -8171,8 +8171,9 @@ _SHAPE_TIER = frozenset({"owner", "team", "guest", "other", "ambient"}).__contai
 # credential patterns, because a random run can spell such a pattern's prefix by chance.
 _SERVED_EVENTS = ("event_id", "source_event_id", "source_message_id", "reply_to_event",
                   "replaces_event_id", "edit_of", "thread_root")
-_SERVED_OPAQUE = frozenset({*((k,) for k in _SERVED_EVENTS), ("signal", "source_root"), ("lease_id",),
-                            ("platform_card", "sig")})
+_SERVED_EVENT_PLACES = frozenset({*((k,) for k in _SERVED_EVENTS), ("signal", "source_root")})
+_SERVED_OPAQUE = _SERVED_EVENT_PLACES | {("lease_id",), ("platform_card", "sig")}
+_SHAPE_EVENT_RANDOM = re.compile(r"\$[A-Za-z0-9_-]{43}").fullmatch
 # Where in a served task a string is not text, by its exact place (the names from the top; a list
 # does not add one) and the shape or the exact words it must have there. Every other string is cleaned.
 _SERVED_AS_IS = {
@@ -8230,17 +8231,22 @@ _VAULT_PLACEHOLDER_RE = re.compile("(" + "|".join(re.escape(p) for p in (
 
 
 def _named_credential(text: str) -> bool:
-    """Whether `text`, or one comma-separated member of it, is whole one credential a named
-    pattern knows (a prefixed token, a signed web token and the like), after any leading id sigil."""
-    return any(pattern.fullmatch(part.lstrip("$@!#")) for part in text.split(", ")
-               for _name, pattern in _FALLBACK_PATTERNS)
+    """Whether a credential a named pattern knows (a prefixed token, a signed web token and the
+    like) sits anywhere in `text`, alone or beside other characters."""
+    return any(pattern.search(text) for _name, pattern in _FALLBACK_PATTERNS)
+
+
+def _opaque(path: tuple, text: str) -> bool:
+    """Whether the value at `path` is random by nature, so never tested against the named patterns:
+    a lease, a signature, and an event id only in its fixed-length random form."""
+    return path in _SERVED_OPAQUE and (path not in _SERVED_EVENT_PLACES or bool(_SHAPE_EVENT_RANDOM(text)))
 
 
 def _cleaned_string(text: str, found: set, path: tuple = ()) -> str:
     """`text` redacted (_redact_quoted), unless it has the shape listed for its place and is no
     named credential, or the whole of it is one id, commit or digest shape."""
     shape = _SERVED_AS_IS.get(path)
-    if shape is not None and shape(text) and (path in _SERVED_OPAQUE or not _named_credential(text)):
+    if shape is not None and shape(text) and (_opaque(path, text) or not _named_credential(text)):
         return text
     if _WHOLE_ID_RE.fullmatch(text):
         return text

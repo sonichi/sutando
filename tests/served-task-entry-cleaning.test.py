@@ -322,6 +322,39 @@ class Entry(unittest.TestCase):
         saved = gw._cleaned_for_reserve({'id': 'task-named-file', **BASE, 'requested_worker': TOKEN})[0]
         self.assertNotIn(TOKEN, json.dumps(saved))
 
+    def test_a_named_credential_beside_other_characters_at_a_kept_place_is_cleaned(self):
+        for fields in ({'requested_worker': 'worker:' + TOKEN}, {'requested_worker': 'audit:' + TOKEN},
+                       {'source': 'audit:' + TOKEN}, {'source': TOKEN + '.x'}, {'requested_worker': TOKEN + ':x'},
+                       {'hook': {'hook_id': 'hk:' + TOKEN, 'fire_id': 'fire_1', 'caused_by': '@o:s'}},
+                       {'asked_by': '@team.' + TOKEN + ':s'}, {'room_members': f'@o:s, @x.{TOKEN}:s'}):
+            with self.subTest(fields=sorted(fields)):
+                cleaned, found = gw._cleaned_served_fields({'id': 'task-beside', **fields})
+                self.assertNotIn(TOKEN, json.dumps(cleaned))
+                self.assertIn('GitHub Token', found, 'and it is announced')
+        real = {'id': 'task-real', 'requested_worker': 'pro-fast.worker_2', 'source': 'ag2space',
+                'asked_by': '@agent-0123456789abcdef:server.example', 'channel_id': '!room:server.example',
+                'hook': {'hook_id': 'hk_01HZX4T7Q9', 'fire_id': 'fire:2026-01-02T03:04:05Z', 'caused_by': '@o:s'}}
+        self.assertEqual(gw._cleaned_served_fields(real), (real, []), 'real values come through unchanged')
+        text = self.written('task-beside-file', requested_worker='worker:' + TOKEN)
+        self.assertNotIn(TOKEN, text)
+        self.assertIn('requested_worker: worker:', text)
+        self.assertIn('SECURITY NOTICE', text)
+        self.assertNotIn(TOKEN, json.dumps(gw._cleaned_for_reserve(
+            {'id': 'task-beside-file', **BASE, 'requested_worker': 'worker:' + TOKEN})[0]))
+
+    def test_an_event_id_is_opaque_only_in_its_random_form(self):
+        for place in ('reply_to_event', 'thread_root', 'source_message_id'):
+            with self.subTest(place=place):
+                legacy = {'id': 'task-legacy', place: f'${TOKEN}:server.example'}
+                cleaned, found = gw._cleaned_served_fields(legacy)
+                self.assertNotIn(TOKEN, json.dumps(cleaned), 'the older form is tested like any id')
+                self.assertIn('GitHub Token', found)
+                for real in ('$15012345678abcDEF:server.example', EVENT, '$sk-' + 'A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8S9t0'):
+                    kept = {'id': 'task-event', place: real}
+                    self.assertEqual(gw._cleaned_served_fields(kept), (kept, []), real[:6])
+        nested = {'id': 'task-signal', 'signal': {'cid': 'cid-1', 'source_root': f'${TOKEN}:server.example'}}
+        self.assertNotIn(TOKEN, json.dumps(gw._cleaned_served_fields(nested)[0]))
+
     def test_cleaning_a_cleaned_task_again_changes_nothing(self):
         served = {'id': 'task-again', **BASE, 'sender_name': 'vault set K V', 'room_name': f'Ops {TOKEN} room',
                   'made_up_note': ['vault set OTHER hunter2secret and more', {TOKEN: 'named'}]}
