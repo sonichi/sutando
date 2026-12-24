@@ -507,6 +507,18 @@ class OwnerWatch(unittest.TestCase):
             copies = [p for p in state.parent.iterdir() if p.name.startswith("room-observe.json.corrupt-")]
             self.assertIn(bad, [p.read_bytes() for p in copies], "a copy is kept")
 
+    def test_a_queued_item_waits_and_can_be_taken_out(self):
+        queue = sys.modules[ws.report.__module__]
+        item = {"reason": "ask_owner", "summary": "s", "sender": "Sam", "at": 1000.0}
+        for event in ("$a", "$b"):
+            self.assertTrue(queue.enqueue(self.ws, ROOM, {**item, "event": event}, 1000.0))
+        self.assertFalse(queue.enqueue(self.ws, ROOM, {**item, "event": "$a"}, 1001.0))
+        self.assertEqual(queue.drop(self.ws, ROOM, lambda i: i["event"] == "$z"), 0)
+        self.assertEqual(queue.drop(self.ws, ROOM, lambda i: i["event"] == "$a"), 1)
+        self.assertEqual(queue.flush(self.ws, None, 600, 1119.0, settle_s=120), [])
+        batch, = queue.flush(self.ws, None, 600, 1120.0, settle_s=120)
+        self.assertEqual([i["event"] for i in batch["items"]], ["$b"])
+        self.assertEqual(queue.drop(self.ws, ROOM, lambda i: True), 0, "a claimed item is on its way")
 
 
 if __name__ == "__main__":

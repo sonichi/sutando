@@ -343,9 +343,25 @@ shows its agent one rendering, from the header, and does not also fetch the rule
 marked `watch_mode: observe`, and only to an engine that says `watch-observe-v1` in its poll and
 heartbeat. Sparrow says it only when its host sets `OBSERVE_PLAYBOOK_INSTALLED` (a `() -> bool`,
 asked each time) and that answers `True`: the host has a playbook that decides what is worth
-telling the owner. A standalone Sparrow, or any engine without such a playbook, never says it,
+telling the owner, or when its own watcher is on (below). Any other Sparrow never says it,
 so the platform starts no watch for that agent and sends it no such message. Leave
 `SPARROW_OBSERVE_REACT` off for an agent that watches: that receipt goes by room, not by message.
+
+**The built-in watcher** is for an agent with no such playbook: set `SPARROW_ROOM_WATCH=1` (default
+off). Sparrow then reads a watched message itself. It writes no task file, so your engine is not
+woken and nothing is posted in the room. Rules in code, not a model, decide whether somebody is looking for the
+owner: a mention, their name, or a question in reply to them. If so, the owner gets a note in
+their DM with the words (200 characters, credentials taken out) and a link.
+
+- Put the owner's names in `SPARROW_OWNER_NAMES`, separated by commas. Without it, only their id counts.
+- The first note of a room waits 2 minutes, and a message answered in that time is left out. After that,
+  one note per room every 10 minutes at most; each message is told once.
+- An agent's message counts only when it mentions the owner.
+- It needs the owner's checked DM. Without one Sparrow does not say `watch-observe-v1`.
+- A message it cannot keep is left unserved and comes again; it never goes to your engine instead.
+- A host playbook wins: the built-in watcher is then off.
+
+To turn it off, unset the setting and restart Sparrow.
 
 ## Acting in AG2 Space: the MCP server (`ag2-sparrow-mcp`)
 
@@ -1384,6 +1400,8 @@ task delivery — a channel failure never affects the task loop.
 | Env | Meaning |
 |---|---|
 | `SPARROW_EVENTS` | `1` enables the event channel + consumer (default off) |
+| `SPARROW_ROOM_WATCH` | `1` enables the built-in watcher of rooms the agent only reads (default off), see "Watching a room" |
+| `SPARROW_OWNER_NAMES` | what the owner is called in rooms, separated by commas; read by `SPARROW_ROOM_WATCH` |
 | `SPARROW_OBSERVE_REACT` | `1` enables the built-in 👀 observed-receipt (default off). Off by default because the receipt is scoped by room id alone — no owner/DM scope, allowlist, or mention test — so it must not react in shared rooms without an explicit choice |
 | `SPARROW_HA_OWNER` | owner mxid; enables human-action decision routing — the owner's typed/reacted answers to pending question cards resolve them. HITL card clicks use it when set, else the owner the gateway registry (`/v1/agents`) names for this agent |
 | `SPARROW_HA_ROOM` | room id where question cards are posted (with `SPARROW_HA_OWNER`) |

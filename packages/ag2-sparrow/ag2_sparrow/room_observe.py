@@ -223,12 +223,13 @@ def _due(entry: dict, window: float, now: float) -> bool:
     return not isinstance(last, (int, float)) or now - last >= window
 
 
-def _claim(room: str, entry: dict, window: float, lease: float, now: float) -> Optional[dict]:
+def _claim(room: str, entry: dict, window: float, lease: float, now: float, settle_s: float = 0) -> Optional[dict]:
     """Claim the first DM_LIST queued items for one DM when it is due; the rest stay queued.
-    The claim lasts `lease` seconds."""
+    The claim lasts `lease` seconds. `settle_s`: only once the oldest item is that old."""
     _release_expired(entry, now)
     items = list(entry.get("pending") or [])
-    if entry.get("claim") or not items or not _due(entry, window, now):
+    if entry.get("claim") or not items or not _due(entry, window, now) \
+            or now - float(items[0].get("at") or 0) < settle_s:
         return None
     cid = uuid.uuid4().hex
     rest = items[DM_LIST:]
@@ -239,20 +240,50 @@ def _claim(room: str, entry: dict, window: float, lease: float, now: float) -> O
             "more": len(rest), "items": items, "message": _message(items, len(rest))}
 
 
+def _add(entry: dict, item: dict, now: float) -> bool:
+    """Queue `item` in the room's entry; False when its message was already reported or queued."""
+    entry["reported"] = _reported(entry, now)
+    pending = list(entry.get("pending") or [])
+    if item["event"] in entry["reported"] or any(q.get("event") == item["event"] for q in pending + _claimed(entry)):
+        return False
+    entry["pending"] = pending + [item]
+    return True
+
+
+def enqueue(where: Where, room: str, item: dict, now: float) -> bool:
+    """Queue one item and claim nothing; False for one already reported or queued."""
+    out: list = []
+
+    def change(entry):
+        out.append(_add(entry, item, now))
+        return entry
+    _update(where, room, change)
+    return out[0]
+
+
+def drop(where: Where, room: str, gone) -> int:
+    """Take queued items for which `gone(item)` out, never one already claimed. Returns how many."""
+    if not any(gone(i) for i in _entry(where, room).get("pending") or []):
+        return 0
+    out: list = []
+
+    def change(entry):
+        kept = [i for i in entry.get("pending") or [] if not gone(i)]
+        out.append(len(entry["pending"]) - len(kept))
+        return {**entry, "pending": kept}
+    _update(where, room, change)
+    return out[0]
+
+
 def report(where: Where, room: str, item: dict, window: float, now: float,
            lease: float = LEASE):
     """Queue one item; returns (batch claimed for sending now or None, why not)."""
     out: list = []
 
     def change(entry):
-        event = item["event"]
-        reported = _reported(entry, now)
-        entry["reported"] = reported
-        queued = list(entry.get("pending") or []) + _claimed(entry)
-        if event in reported or any(q.get("event") == event for q in queued):
+        if not _add(entry, item, now):
             out.append((None, "duplicate"))
             return entry
-        entry["pending"] = list(entry.get("pending") or []) + [item]
         batch = _claim(room, entry, window, lease, now)
         if batch is not None:
             out.append((batch, ""))
@@ -267,7 +298,7 @@ def report(where: Where, room: str, item: dict, window: float, now: float,
 
 
 def flush(where: Where, room: Optional[str], window: float, now: float,
-          lease: float = LEASE) -> list:
+          lease: float = LEASE, settle_s: float = 0) -> list:
     """Claim every due batch (one room, or all)."""
     path = _state(where)
     rooms = [room] if room else [r for r, e in _load(path).items()
@@ -275,7 +306,7 @@ def flush(where: Where, room: Optional[str], window: float, now: float,
     batches = []
     for r in rooms:
         def change(entry, r=r):
-            batch = _claim(r, entry, window, lease, now)
+            batch = _claim(r, entry, window, lease, now, settle_s)
             if batch is not None:
                 batches.append(batch)
             return entry

@@ -345,7 +345,7 @@ from .proactive_routing import (PROACTIVE_OUTBOX_DIRNAME, about_task, about_task
                                 is_owner_notice, owner_notice_bind, owner_notice_binding, proactive_item_id,
                                 read_attachment, resolve_attachment_path)
 from .team_guardrail import ag2space_tier_lines, owner_mention_lines, read_only_lines
-from . import account_identity, team_result_guard
+from . import account_identity, owner_notice, room_watcher, team_result_guard
 from ._gateway_timings import GatewayTimings
 from . import _intake_owner as poll_owner
 from . import health_command, installed_package
@@ -550,12 +550,87 @@ OBSERVE_PLAYBOOK_INSTALLED: "Callable[[], bool] | None" = None
 def _declared_contracts() -> list:
     """The contracts the heartbeat declares and every poll names again, asked each time."""
     words = [VOICE_OUTCOME_CONTRACT]
-    try:
-        if OBSERVE_PLAYBOOK_INSTALLED is not None and OBSERVE_PLAYBOOK_INSTALLED() is True:
-            words.append(OBSERVE_CAPABILITY)
-    except Exception:  # noqa: BLE001 — a check that cannot answer is not support
-        pass
+    if _host_observes() or _room_watcher() is not None:
+        words.append(OBSERVE_CAPABILITY)
     return words
+
+
+def _host_observes() -> bool:
+    try:
+        return OBSERVE_PLAYBOOK_INSTALLED is not None and OBSERVE_PLAYBOOK_INSTALLED() is True
+    except Exception:  # noqa: BLE001 — a check that cannot answer is not support
+        return False
+
+
+# The bridge's own quiet watching (room_watcher.py), for an engine with no playbook for it.
+ROOM_WATCH = os.environ.get("SPARROW_ROOM_WATCH") == "1"
+ROOM_WATCH_TICK_S = 10.0
+_ROOM_WATCH_NEXT = {"at": 0.0}
+
+
+def _room_watcher() -> "room_watcher.Watcher | None":
+    """The built-in watcher, while it is on, the host has no playbook of its own, and there is a checked owner
+    DM to tell: without one the capability is not named, so the platform hands over no watched message."""
+    owner, room = str(_ROUTING.get("checked_owner") or ""), _ROUTING["owner_dm"]
+    if not ROOM_WATCH or not (owner and room) or _host_observes():
+        return None
+    state = _STATE / f"room-watch{_INST_SUFFIX}" if _INST_SUFFIX else _STATE
+    return room_watcher.Watcher(
+        owner_notice.Home(state, RESULTS_DIR, lambda: (_reenroll_identity(), owner, room)), owner,
+        room_watcher.owner_names(os.environ.get("SPARROW_OWNER_NAMES")),
+        lambda text: filter_chat_secrets(text).text, _message_link)
+
+
+def _message_link(room: str, event: str) -> str:
+    known = _dotspace_for(room, fetch=_NO_FETCH)
+    via = known.link_via or known.server
+    return f"https://matrix.to/#/{room}/{event}" + (f"?via={via}" if via else "")
+
+
+def _watch_facts(task: dict) -> "dict[str, str]":
+    """The platform's words on whether this room message may be answered, as the task file carries them."""
+    facts = {}
+    if task.get("watch_mode") not in (None, ""):
+        facts["watch_mode"] = _one_line(task["watch_mode"])
+    if task.get("room_watch") == agent_triggers.WATCH_OBSERVE:      # its one value; any other says nothing
+        facts["room_watch"] = agent_triggers.WATCH_OBSERVE
+    if "sender_may_ask" in task:        # only the JSON true is a yes: a string, a number or null is not
+        facts["sender_may_ask"] = "true" if task["sender_may_ask"] is True else "false"
+    return facts
+
+
+def _watched_message(task: dict) -> "bool | None":
+    """Whether the built-in watcher took this served message: True, its turn is closed with nothing said.
+    False, it is not one that is only read. None, it could not be kept: it stays unserved and comes again."""
+    if not ROOM_WATCH or _host_observes() or task.get("channel_kind") == "dm":
+        return False
+    headers = {**_watch_facts(task), "channel_kind": str(task.get("channel_kind") or "")}
+    if task.get("owner_mentioned") == "true":
+        headers["owner_mentioned"] = "true"
+    read_only = agent_triggers.read_only_message(headers)
+    try:
+        watcher = _room_watcher()
+        if watcher is None and read_only:
+            raise RuntimeError("no checked owner DM now")
+        if watcher is not None:
+            room_watcher.answered(watcher, task)
+        why = room_watcher.take(watcher, task, headers, time.time()) if read_only else ""
+    except Exception as exc:  # noqa: BLE001 — a watched message never goes to the engine instead
+        _log_backoff(("room-watch",), f"room watch: {diagnostics.describe(exc)}"
+                     + (" — a watched message is left for a re-serve" if read_only else ""))
+        return None if read_only else False
+    if why:
+        _log(f"watched message {task.get('id')} kept for the owner ({why})")
+    return read_only
+
+
+def _send_watch_notes() -> None:
+    if not ROOM_WATCH or time.monotonic() < _ROOM_WATCH_NEXT["at"]:
+        return
+    _ROOM_WATCH_NEXT["at"] = time.monotonic() + ROOM_WATCH_TICK_S
+    watcher = _room_watcher()
+    if watcher is not None:
+        room_watcher.send_due(watcher, time.time())
 
 
 def _poll_proof() -> str:
@@ -3174,6 +3249,10 @@ def _outbound_cycle(inflight: "set[str]", first_seen: "dict[str, float]") -> Non
         _post_ready_results(inflight)
     except Exception as e:  # noqa: BLE001 — failure isolation per cycle
         _log(f"outbound worker: results drain error (isolated): {diagnostics.describe(e)}")
+    try:
+        _send_watch_notes()
+    except Exception as e:  # noqa: BLE001
+        _log(f"outbound worker: room-watch notes error (isolated): {diagnostics.describe(e)}")
     try:
         if not _outbound_spent():
             _post_proactive()
@@ -7966,12 +8045,8 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
             if (isinstance(_run, str) and 0 < len(_run) <= 6 and _run.isascii()
                     and _run.isdigit() and int(_run) > 0):
                 lines.append(f"agent_chain_run: {int(_run)}")
-        elif f == "room_watch":
-            if task.get(f) == agent_triggers.WATCH_OBSERVE:     # its one value; any other says nothing
-                lines.append(f"{f}: {agent_triggers.WATCH_OBSERVE}")
-        elif f == "sender_may_ask":
-            if f in task:       # only the JSON true is a yes: a string, a number or null is not
-                lines.append(f"{f}: {'true' if task[f] is True else 'false'}")
+        elif f in ("watch_mode", "room_watch", "sender_may_ask"):
+            lines.extend(f"{k}: {v}" for k, v in _watch_facts(task).items() if k == f)
         elif f in ("mentions_you", "replied_to_you", "you_in_thread"):
             _mv = task.get(f)
             _mv = ("true" if _mv else "false") if isinstance(_mv, bool) else _mv
@@ -9484,6 +9559,15 @@ def _take_served_task(task: dict, inflight: "set[str]", pending_ack: list,
         _queue_review_control_result(task, body=taken[0], extra={_OWNER_DM_COMMAND_KEY: taken[1]})
         _retry_review_control_results()
         _log(f"consumed owner DM command {task.get('id')}")
+        _set_fate(fates, task, "consumed")
+        return False
+    watched = _watched_message(task)
+    if watched is None:
+        _set_fate(fates, task, "dropped")
+        return False
+    if watched:
+        _queue_review_control_result(task)
+        _retry_review_control_results()
         _set_fate(fates, task, "consumed")
         return False
     try:

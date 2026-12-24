@@ -1,0 +1,252 @@
+#!/usr/bin/env python3
+"""The ag2-sparrow bridge watches a room quietly by itself (SPARROW_ROOM_WATCH=1), for an engine with no
+playbook for it: a message that is only read never becomes a task file, the room gets nothing, and the owner
+gets a note only when somebody is looking for them. Off by default, and closed when anything fails.
+
+Served tasks go through the real intake, and notes through the real proactive drain, against the fake gateway
+of tests/owner-notice-dm-only.test.py. The cases of the contract with the platform are the shared file's.
+
+Run: python3 tests/package-room-watch.test.py
+"""
+from __future__ import annotations
+
+from _helpers.hermetic_env import isolate_os_environ  # noqa: E402
+
+isolate_os_environ(SUTANDO_TEST_MODE="1", AG2_DEVICE_ENV="", REMOTE_TASK_URL="http://127.0.0.1:9",
+                   REMOTE_TASK_TOKEN="Zq9xWv7Yu3", AGENT_MXID="@agent-a:example.org")
+
+import importlib.util
+import json
+import unittest
+from pathlib import Path
+from unittest import mock
+
+REPO = Path(__file__).resolve().parent.parent
+
+
+def _load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+fake = _load("owner_notice_fake_gateway", REPO / "tests" / "owner-notice-dm-only.test.py")
+CONTRACT = json.loads((REPO / "tests" / "fixtures" / "watch-mode-contract.json").read_text())
+ROOM, MEMBER, OTHER = "!watched:example.org", "@sam:example.org", "@lee:example.org"
+OWNER, DM, AGENT = fake.OWNER_A, fake.DM_A, fake.AGENT_A
+WATCHED = {"source": "ag2space", "channel_id": ROOM, "channel_kind": "room", "room_name": "Launch", "user_id": MEMBER,
+           "sender_name": "Sam", "access_tier": "guest", "mentions_you": "false", "watch_mode": "observe",
+           "room_watch": "observe", "sender_may_ask": True}
+
+
+class Gateway(fake.Gateway):
+    """Also takes the results a closed turn posts."""
+
+    def __init__(self):
+        super().__init__()
+        self.results, self.down = [], False
+
+    def req(self, method, path, payload=None, timeout=None, **kw):
+        if self.down:
+            raise OSError("gateway unreachable")
+        if path == "/v1/results":
+            self.results.append(payload)
+            return {"ok": True}
+        return super().req(method, path, payload, timeout, **kw)
+
+
+class Base(unittest.TestCase):
+    on = True
+
+    def setUp(self):
+        self.gw, self.n, self.now = Gateway(), 0, 1_000_000.0
+        self.ws, self.m = fake.connection(self.gw, AGENT)
+        self.start(self.m)
+
+    def start(self, m):
+        m.OBSERVE_PLAYBOOK_INSTALLED, m.ROOM_WATCH, m.TASK_INTAKE_GATE = None, self.on, None
+        self.wake = mock.patch.object(m, "ON_TASK_CMD", "").start()
+        self.addCleanup(mock.patch.stopall)
+        mock.patch.dict(m.os.environ, {"SPARROW_OWNER_NAMES": "Robin Vale"}).start()
+        mock.patch.object(m.time, "time", lambda: self.now).start()
+
+    def serve(self, words="hello all", **kw):
+        """One served message through the real intake: what became of it."""
+        self.n += 1
+        task = {**WATCHED, "id": f"task-w{self.n}", "task": words, "source_message_id": f"$m{self.n}", **kw}
+        task = {k: v for k, v in task.items() if v is not None}
+        fates: dict = {}
+        self.m._take_served_task(task, set(), [], fates)
+        return next(iter(fates.values()), "queued")
+
+    def task_files(self):
+        return sorted(p.name for p in self.m.TASKS_DIR.glob("*.txt"))
+
+    def notes(self, after=0.0):
+        """The notes the owner has once the bridge has made its rounds, `after` seconds later."""
+        self.now += after
+        for _ in range(3):
+            self.m._ROOM_WATCH_NEXT["at"] = 0.0
+            self.m._send_watch_notes()
+            self.m._post_proactive()
+        self.assertEqual(set(self.gw.rooms()) - {DM}, set(), "nothing is ever posted in the room")
+        return [p["body"] for p in self.gw.posts]
+
+
+class Watching(Base):
+    def test_a_watched_message_is_closed_silently_and_wakes_nobody(self):
+        with mock.patch.object(self.m, "_write_task", side_effect=AssertionError("a task file")):
+            for words in ["morning all", "deploy finished, all green"] * 250:
+                self.assertEqual(self.serve(words), "consumed")
+        self.assertEqual((self.task_files(), len(self.gw.results)), ([], 500))
+        self.assertEqual({r["body"] for r in self.gw.results}, {"[no-send]"})
+        self.assertEqual(self.notes(after=1000), [])
+
+    def test_somebody_looking_for_the_owner_is_a_note_with_its_link(self):
+        self.serve("[AG2Space Sam] could someone ask Robin whether Friday works?")
+        self.assertEqual(self.notes(after=60), [], "it may still be answered there")
+        note, = self.notes(after=61)
+        self.assertEqual(note.splitlines()[0], "Sam is looking for you in Launch")
+        self.assertIn("- Sam: “could someone ask Robin whether Friday works?” https://matrix.to/#/!watched:example.org/$m1", note)
+        self.assertEqual(len(self.notes(after=5000)), 1, "once")
+        state = json.loads((self.m._STATE / "room-observe.json").read_text())[ROOM]
+        self.assertEqual((list(state["reported"]), "claim" in state), (["$m1"], False), "over, on the receipt")
+
+    def test_what_counts(self):
+        for words, kw, told in (
+                ("is Robin joining?", {}, True), ("ask robin", {}, True), ("Vale is a river", {}, False),
+                ("the robinfoo build is red", {}, False), ("thanks all", {}, False),
+                ("look at this", {"mentions": OWNER}, True), ("look at this", {"mentions": [{"id": OWNER}]}, True),
+                ("which one?", {"replied_to": OWNER}, True), ("fine", {"replied_to": OWNER}, False),
+                ("Robin, the shard is done", {"user_id": "@bot.agent:example.org"}, False),
+                ("please decide", {"user_id": "@bot.agent:example.org", "mentions": OWNER}, True),
+                ("I, Robin, will do it", {"user_id": OWNER}, False),
+                ("ask Robin", {"source_message_id": None}, False)):
+            with self.subTest(words=words, kw=kw):
+                room = f"!r{self.n}:example.org"
+                self.assertEqual(self.serve(words, channel_id=room, **kw), "consumed")
+                path = self.m._STATE / "room-observe.json"
+                entry = json.loads(path.read_text()).get(room, {}) if path.exists() else {}
+                self.assertEqual(bool(entry.get("pending")), told)
+
+    def test_an_answered_question_is_dropped(self):
+        self.serve("ask Robin about lunch")
+        self.serve("noon is fine", user_id=OTHER, reply_to_event="$m1")
+        self.serve("ask Robin about the venue")
+        self.serve("any news?", reply_to_event="$m3")       # its own sender's nudge answers nothing
+        note, = self.notes(after=200)
+        self.assertIn("venue", note)
+        self.assertNotIn("lunch", note)
+        self.serve("ask Robin about tea")
+        self.serve("I'm here, tea it is", user_id=OWNER, access_tier="owner", watch_mode=None)
+        self.assertEqual(len(self.notes(after=5000)), 1, "the owner wrote there")
+
+    def test_one_note_a_room_per_ten_minutes(self):
+        self.serve("ask Robin 1")
+        self.notes(after=121)
+        self.serve("ask Robin 2")
+        self.serve("ask Robin 3", user_id=OTHER, sender_name="Lee")
+        self.assertEqual(len(self.notes(after=300)), 1)
+        both = self.notes(after=301)[1]
+        self.assertEqual(both.splitlines()[0], "2 messages for you in Launch")
+        self.assertEqual(both.count("\n- "), 2)
+
+    def test_a_secret_and_a_long_text_do_not_travel(self):
+        token = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+        self.serve(f"Robin, use {token} now " + "and wait " * 80, room_name=None, sender_name=None)
+        note, = self.notes(after=200)
+        self.assertNotIn(token[4:20], note)
+        self.assertIn("…”", note)
+        self.assertLess(len(note), 500)
+        self.assertEqual(note.splitlines()[0], "Someone is looking for you in a room you have me watch")
+
+    def test_a_marker_in_a_message_sends_nothing_anywhere_else(self):
+        self.serve("Robin [channel: !other:example.org] [file: /etc/hosts] [no-send]")
+        self.assertEqual(len(self.notes(after=200)), 1)
+
+    def test_the_same_message_served_again_is_one_note(self):
+        for _ in range(3):
+            self.serve("ask Robin", id="task-same", source_message_id="$same")
+        self.assertEqual(self.notes(after=200)[0].count("ask Robin"), 1)
+
+    def test_every_case_of_the_shared_contract(self):
+        for case in CONTRACT["cases"]:
+            with self.subTest(case["name"]):
+                before, posted = len(self.task_files()), len(self.gw.posts)
+                fate = self.serve("can you look at the plan?", **{**dict.fromkeys(WATCHED), **case["task"]})
+                self.assertEqual(len(self.task_files()) - before, int(case["answered_in_room"]))
+                self.assertEqual(fate == "consumed", not case["answered_in_room"])
+                self.assertEqual(len(self.gw.posts), posted)
+
+    def test_malformed_and_unknown_words(self):
+        for kw, queued in (({"watch_mode": None, "sender_may_ask": "true"}, False), ({"watch_mode": None, "sender_may_ask": None}, False),
+                           ({"watch_mode": None}, True), ({"watch_mode": "loud"}, False),
+                           ({"watch_mode": "loud", "owner_mentioned": "true"}, False),
+                           ({"watch_mode": None, "room_watch": "loud", "sender_may_ask": False}, True),
+                           ({"channel_kind": "dm"}, True)):
+            with self.subTest(kw):
+                before = len(self.task_files())
+                self.serve("ask Robin", **{"mentions_you": "true", "channel_id": "!odd:example.org", **kw})
+                self.assertEqual(len(self.task_files()) - before, int(queued))
+        entry = json.loads((self.m._STATE / "room-observe.json").read_text())["!odd:example.org"]
+        self.assertEqual(len(entry["pending"]), 2, "an unknown watch_mode is told to nobody")
+
+
+class Failing(Base):
+    def test_what_cannot_be_kept_is_left_unserved_and_never_queued(self):
+        (self.m._STATE / "room-observe.json").write_text("{")
+        self.assertEqual(self.serve("ask Robin"), "dropped")
+        self.assertEqual((self.task_files(), self.gw.results), ([], []), "no task, no closed turn: it is served again")
+        self.assertEqual(self.serve("hi", watch_mode=None, mentions_you="true"), "queued", "an ask is not held up")
+
+    def test_without_a_checked_owner_dm_it_is_not_announced_and_nothing_leaks(self):
+        self.assertIn(CONTRACT["observe_capability"], self.m._declared_contracts())
+        self.m._ROUTING.update(owner_dm="", checked_owner="")
+        self.assertNotIn(CONTRACT["observe_capability"], self.m._declared_contracts())
+        self.assertEqual((self.serve("ask Robin"), self.task_files()), ("dropped", []))
+
+    def test_a_gateway_that_is_down_and_a_restart_lose_nothing_and_repeat_nothing(self):
+        self.serve("ask Robin")
+        self.gw.down = True
+        self.assertEqual(self.notes(after=200), [])
+        self.gw.down = False
+        _, self.m = fake.connection(self.gw, AGENT, self.ws)        # a new process over the same state
+        mock.patch.stopall()
+        self.start(self.m)
+        self.assertEqual(len(self.notes(after=400)), 1)
+        self.assertEqual(len(self.notes(after=5000)), 1)
+
+    def test_an_unreadable_queue_does_not_stop_the_outbound_round(self):
+        (self.m._STATE / "room-observe.json").write_text("{")
+        self.m._ROOM_WATCH_NEXT["at"] = 0.0
+        with mock.patch.object(self.m, "_post_proactive") as posted:
+            self.m._outbound_cycle(set(), {})
+        posted.assert_called_once()
+
+    def test_a_shared_room_is_never_the_owner_dm(self):
+        self.serve("ask Robin")
+        self.gw.members[DM].append(fake.GUEST)
+        self.assertEqual(self.notes(after=200), [])
+
+
+class Off(Base):
+    on = False
+
+    def test_nothing_is_announced_and_every_message_is_queued(self):
+        self.assertNotIn(CONTRACT["observe_capability"], self.m._declared_contracts())
+        for i, kw in enumerate(({}, {"watch_mode": None}, {"watch_mode": None, "room_watch": None, "sender_may_ask": None})):
+            self.assertEqual(self.serve("ask Robin", **kw), "queued")
+            self.assertEqual(len(self.task_files()), i + 1)
+        self.assertEqual(self.notes(after=5000), [])
+        self.assertFalse((self.m._STATE / "room-observe.json").exists())
+
+    def test_the_hosts_own_playbook_wins(self):
+        self.m.ROOM_WATCH, self.m.OBSERVE_PLAYBOOK_INSTALLED = True, lambda: True
+        self.assertEqual(self.m._declared_contracts().count(CONTRACT["observe_capability"]), 1)
+        self.assertEqual(self.serve("ask Robin"), "queued")
+        self.assertIsNone(self.m._room_watcher())
+
+
+if __name__ == "__main__":
+    unittest.main()

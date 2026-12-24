@@ -1,0 +1,96 @@
+"""Quiet watching for an engine that has no playbook for it: the bridge reads a watched message itself.
+
+Off unless SPARROW_ROOM_WATCH=1. A message that is only read (agent_triggers.read_only_message) then never
+becomes a task file, so no engine is woken, nothing is charged and nothing can be posted in the room. Rules in
+code decide whether somebody is looking for the owner (room_observe.owner_watch_reason); if so the owner gets a
+note in their DM, with room_observe's limits. An agent's message counts only when it mentions the owner.
+
+A note is not sent when it is already answered: the first one of a room waits SETTLE_S, and an item goes when
+the owner writes in that room, or anyone replies to that message, before then.
+
+Fails closed: `take` raises when it cannot keep an item, and the bridge then leaves the message unserved.
+"""
+from __future__ import annotations
+
+import re
+from typing import Callable, NamedTuple
+
+from . import agent_triggers, local_task_protocol, owner_notice, room_observe
+
+SETTLE_S = 120
+EXCERPT_MAX = 200
+# "[AG2Space Name] words": the broker's own label before a room message.
+_LABEL = re.compile(r"\[AG2Space\s+[^\]]+\]\s*")
+
+
+class Watcher(NamedTuple):
+    """`names`: what the owner is called, beside the first part of their id. `clean` takes credentials out of
+    a text; `link` is (room, event) -> the message's link."""
+    home: owner_notice.Home
+    owner: str
+    names: tuple
+    clean: "Callable[[str], str]"
+    link: "Callable[[str, str], str]"
+
+
+def owner_names(value: "str | None") -> tuple:
+    """SPARROW_OWNER_NAMES, separated by commas; a name also counts by its first word."""
+    whole = [" ".join(n.split()) for n in str(value or "").split(",") if n.strip()]
+    return tuple(dict.fromkeys([*whole, *(n.split(" ")[0] for n in whole)]))
+
+
+def words_of(task: dict) -> str:
+    """The sender's own words, on one line, without what they quote."""
+    said = local_task_protocol.split_reply_context(str(task.get("task") or ""))[1]
+    return " ".join(_LABEL.sub("", said, count=1).split())
+
+
+def _is_agent(mxid: str) -> bool:
+    return mxid.split(":", 1)[0].endswith(".agent")
+
+
+def answered(w: Watcher, task: dict) -> None:
+    """Every room message passes here: what it answers is no longer waiting for the owner."""
+    room, sender = str(task.get("channel_id") or ""), str(task.get("user_id") or "")
+    about = {str(task.get(k) or "") for k in ("reply_to_event", "thread_root")} - {""}
+    room_observe.drop(w.home, room, lambda item: sender == w.owner
+                      or (item["event"] in about and sender != item.get("from")))
+
+
+def take(w: Watcher, task: dict, headers: dict, now: float) -> str:
+    """Read one message that is only read. Returns why it was kept for the owner, or ""."""
+    if not agent_triggers.observed_message(headers):
+        return ""       # a watch_mode this engine does not know: nobody is told
+    room, event = (str(task.get(k) or "") for k in ("channel_id", "source_message_id"))
+    said, sender = words_of(task), str(task.get("user_id") or "")
+    named = task.get("mentions")
+    if isinstance(named, list):
+        named = ", ".join(str(m.get("id") if isinstance(m, dict) else m) for m in named)
+    facts = {**headers, "user_id": sender, "mentions": str(named or ""), "replied_to": str(task.get("replied_to") or "")}
+    why = room_observe.owner_watch_reason(facts, said, w.owner, w.names) or ""
+    if not (why and room and event) or (_is_agent(sender) and why != "owner_mentioned"):
+        return ""
+    label = " ".join(w.clean(str(task.get("sender_name") or "")).split())[:120]
+    room_observe.enqueue(w.home, room, {
+        "event": event, "reason": why, "summary": _excerpt(w.clean(said)), "sender": label or "Someone", "from": sender,
+        "room_name": " ".join(w.clean(str(task.get("room_name") or "")).split())[:80], "link": w.link(room, event),
+        "at": now}, now)
+    return why
+
+
+def _excerpt(said: str) -> str:
+    return f"“{said if len(said) <= EXCERPT_MAX else said[:EXCERPT_MAX - 1].rstrip() + '…'}”"
+
+
+def title(items: list) -> str:
+    where = next((i["room_name"] for i in items if i.get("room_name")), "") or "a room you have me watch"
+    if len(items) == 1:
+        return f"{items[0]['sender']} is looking for you in {where}"
+    return f"{len(items)} messages for you in {where}"
+
+
+def send_due(w: Watcher, now: float) -> None:
+    """Ask after the notes on their way, then hand over each room's due batch."""
+    room_observe.settle(w.home, None, now)
+    for batch in room_observe.flush(w.home, None, room_observe.DM_WINDOW, now, settle_s=SETTLE_S):
+        room_observe.deliver(w.home, batch["claim"], title(batch["items"]), now)
