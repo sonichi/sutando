@@ -2337,7 +2337,8 @@ class FakeSite:
         self.target_adds = {}  # more site-relative files every target version records
         self.install(version)
         if direct_url:
-            (self.dist_info(version) / "direct_url.json").write_text('{"url": "file:///src"}')
+            (self.dist_info(version) / "direct_url.json").write_text(
+                '{"url": "file:///src"}' if direct_url is True else json.dumps(direct_url))
 
     def dist_info(self, version):
         return self.site / f"ag2_sparrow-{version}.dist-info"
@@ -4724,6 +4725,38 @@ class Upgrade(Base):
         self.assertIn("editable or URL install", self.err)
         spawn.assert_not_called()
         self.assertEqual(fake.calls, [])
+
+    WHEEL = "ag2_sparrow-0.5.4-py3-none-any.whl"
+
+    def test_only_a_local_wheel_of_the_installed_version_counts_as_a_release(self):
+        archive = {"archive_info": {"hashes": {"sha256": SHA_OLD}}}
+        for name, direct_url, ok in (
+                ("a wheel file", {"url": f"file:///gone/{self.WHEEL}", **archive}, True),
+                ("an older pip's record", {"url": f"file:///gone/{self.WHEEL}", "archive_info": {}}, True),
+                ("editable", {"url": "file:///src", "dir_info": {"editable": True}}, False),
+                ("a source tree", {"url": "file:///src", "dir_info": {}}, False),
+                ("a tree named as a wheel", {"url": f"file:///{self.WHEEL}", "dir_info": {}, **archive}, False),
+                ("a repository", {"url": "https://example.org/r.git", "vcs_info": {"vcs": "git"}}, False),
+                ("a web address", {"url": f"https://example.org/{self.WHEEL}", **archive}, False),
+                ("an sdist", {"url": "file:///x/ag2_sparrow-0.5.4.tar.gz", **archive}, False),
+                ("another version's wheel", {"url": "file:///x/ag2_sparrow-0.5.3-py3-none-any.whl", **archive}, False),
+                ("another package's wheel", {"url": "file:///x/other-0.5.4-py3-none-any.whl", **archive}, False),
+                ("no url", archive, False), ("not a record", ["x"], False)):
+            with self.subTest(name):
+                site = FakeSite(self.home / name.replace(" ", "-"), direct_url=direct_url)
+                why = self_upgrade.unsupported_install(site.distribution())
+                self.assertEqual(why == "", ok, why)
+
+    def test_a_copy_from_a_wheel_file_that_is_gone_upgrades_and_is_put_back_whole_when_that_fails(self):
+        record = {"url": f"file:///gone/{self.WHEEL}", "archive_info": {}}
+        self.site = FakeSite(self.home / "from-wheel", direct_url=record)
+        with mock.patch.object(self_upgrade, "_distribution", self.site.distribution):
+            self.assertEqual(self.run_upgrade(self.fake(fail_first=("install",))), "rolled-back")
+            self.assertEqual(self.site.version(), "0.5.4")
+            self.assertEqual(json.loads((self.site.dist_info("0.5.4") / "direct_url.json").read_text()), record)
+            self.assertEqual(self_upgrade.namespace_drift(self.state, "0.5.4"), [])
+            self.assertEqual(self.run_upgrade(self.fake()), "ok")
+        self.assertEqual(self.site.version(), "0.6.0")
 
     def test_an_install_pip_did_not_record_is_never_upgraded(self):
         self.assertIn("not installed", self_upgrade.unsupported_install(None))
