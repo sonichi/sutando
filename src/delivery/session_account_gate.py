@@ -206,11 +206,16 @@ def parse(text: Optional[str]) -> Optional[Dialog]:
             return None
         k, m = found[0]
         stage, shown_as, email, body, account = ACCOUNT, m.group(1), m.group(2), lines[k + 1:hint], lines[k]
-        began = [(ln, _STARTED_AS.match(_clean(ln))) for ln in lines[top + 1:k]]
+        between = [ln for ln in lines[top + 1:k] if _clean(ln)]
+        began = [(ln, _STARTED_AS.match(_clean(ln))) for ln in between]
         began = [(ln, b.group(1).strip()) for ln, b in began if b]
-        started_line, started = began[0] if len(began) == 1 else ("", "")
+        if len(between) > 1 or (between and len(began) != 1):
+            return None  # only the one "Started as" line may stand between the title and "Logged in as": a wrapped line does
+        started_line, started = began[0] if began else ("", "")
     if not _EMAIL.fullmatch(email):
         return None
+    if copy and top + 1 < hint and _clean(lines[top + 1]):
+        return None  # a second screen's title is followed by a blank line: anything else is its wrapped end
     rows = [(i, *_row(ln)) for i, ln in enumerate(body) if _clean(ln)]
     if stage in SECOND:
         # The second screens' rows are the block under their body text.

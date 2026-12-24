@@ -1417,6 +1417,98 @@ class MonitorHook(unittest.TestCase):
         self.assertEqual(pane.keys, ["Down", "Down", "Enter", "Up", "Enter"])
 
 
+def word_wrap(text, width):
+    """What a terminal that breaks between words does to `text` at `width` columns (a word longer than a line is split)."""
+    import textwrap
+    out = []
+    for ln in text.splitlines():
+        if len(ln) <= width:
+            out.append(ln)
+            continue
+        indent = " " * (len(ln) - len(ln.lstrip()))
+        out += textwrap.wrap(ln.strip(), width, initial_indent=indent, subsequent_indent=indent,
+                             break_long_words=True, break_on_hyphens=False)
+    return "\n".join(out)
+
+
+class WrappedDrawings(unittest.TestCase):
+    """An account line is read whole or not at all, whatever width the screen was drawn at."""
+    LEFT, TO, LONG_TO = "from@example.com", "to@example.com", "a-very-long-local-part-for-an-address@a-long-domain-name.example.com"
+    # the last one's first word is too long for the rest of its line, so the wrap falls right after the address
+    TEAMS = ("Another Team", "A Very Long Team Name Incorporated International Holdings",
+             "Extraordinarilylongfirstwordofateamname Inc")
+
+    def got(self, left_org, dest, dest_org):
+        return {"status": "expected", "by": "tap", "confirmed": True, "email": dest, "org": dest_org,
+                "from_email": self.LEFT, "from_org": left_org}
+
+    @staticmethod
+    def intact(whole, wrapped):
+        """Every account line of the screen (the ones the parse reads) is drawn unbroken; wrapped prose does not matter."""
+        keys = ("Started as", "Logged in as", "Copy this session to", "Continue this session as", "Copy to")
+        return all(ln in wrapped.splitlines() for ln in whole.splitlines() if ln.strip().startswith(keys))
+
+    def covered_first(self, text, got):
+        d = sag.parse(text)
+        return d is not None and sag.org_of(d) is not None and signin_moves.covers(got, d.started, d.email, sag.org_of(d))
+
+    def covered_second(self, text, got):
+        d = sag.parse(text)
+        return d is not None and d.stage in sag.SECOND and sag.org_of(d) is not None and signin_moves.covers(got, None, d.email, sag.org_of(d))
+
+    def test_the_first_screen_is_covered_only_when_drawn_whole_and_a_wrapped_team_is_never_the_personal_account(self):
+        for width in (40, 50, 60, 70, 80):
+            for dest in (self.TO, self.LONG_TO):
+                personal_dest = f"{dest}'s Organization"
+                for team in self.TEAMS:
+                    with self.subTest(width=width, dest=dest[:8], team=team[:8]):
+                        # the account left is personal; the screen is a third account (same address, a team)
+                        drawn = account_screen(email=dest, started=f"{self.LEFT} ({team})", four=False)
+                        self.assertFalse(self.covered_first(word_wrap(drawn, width), self.got(f"{self.LEFT}'s Organization", dest, personal_dest)))
+                        # the account left is that team: covered exactly when nothing was wrapped
+                        whole = account_screen(email=dest, started=f"{self.LEFT} ({team})", four=False)
+                        wrapped = word_wrap(whole, width)
+                        self.assertEqual(self.covered_first(wrapped, self.got(team, dest, personal_dest)), self.intact(whole, wrapped))
+
+    def test_the_second_screens_are_covered_only_when_drawn_whole(self):
+        for width in (40, 50, 60, 70, 80):
+            for make in (copy_screen, continue_screen):
+                for dest in (self.TO, self.LONG_TO):
+                    personal_dest = f"{dest}'s Organization"
+                    for team in self.TEAMS:
+                        with self.subTest(width=width, screen=make.__name__, dest=dest[:8], team=team[:8]):
+                            # destination saved as personal, the screen names a team after the address
+                            team_drawn = word_wrap(make(email=dest, org=team), width)
+                            self.assertFalse(self.covered_second(team_drawn, self.got("x", dest, personal_dest)))
+                            # destination saved as that team: covered exactly when whole
+                            whole = make(email=dest, org=team)
+                            wrapped = word_wrap(whole, width)
+                            self.assertEqual(self.covered_second(wrapped, self.got("x", dest, team)), self.intact(whole, wrapped))
+                            plain = make(email=dest)
+                            wrapped = word_wrap(plain, width)
+                            self.assertEqual(self.covered_second(wrapped, self.got("x", dest, personal_dest)), self.intact(plain, wrapped))
+
+    def test_todays_real_case_at_80_goes_on_and_at_40_the_wrapped_screen_is_the_owners(self):
+        got = {"status": "expected", "by": "tap", "confirmed": True, "email": "me@personal.example",
+               "org": "me@personal.example's Organization", "from_email": "me@team.example", "from_org": "AG2"}
+        whole = account_screen(email="me@personal.example", started="me@team.example (AG2)")
+        for width, goes_on in ((80, True), (60, True), (40, False)):
+            wrapped = word_wrap(whole, width)
+            self.assertEqual(wrapped == whole, goes_on, width)
+            self.assertEqual(self.covered_first(wrapped, got), goes_on, width)
+
+    def test_a_started_as_line_whose_end_wraps_onto_the_next_line_is_unreadable(self):
+        lines = account_screen(email=self.TO, started=self.LEFT).splitlines()
+        at = next(i for i, ln in enumerate(lines) if "Started as" in ln)
+        wrapped = "\n".join(lines[:at + 1] + ["  (Another Team)"] + lines[at + 1:])
+        self.assertIsNone(sag.parse(wrapped))
+        self.assertIsNotNone(sag.parse("\n".join(lines)))
+        copy = copy_screen(email=self.TO).splitlines()
+        self.assertIsNone(sag.parse("\n".join([copy[0], copy[1].replace("?", ""), "  (Another Team)?", *copy[2:]])))
+        cont = continue_screen(email=self.TO).splitlines()
+        self.assertIsNone(sag.parse("\n".join([cont[0], cont[1], "  (Another Team)", *cont[2:]])))
+
+
 class ThirdAccountInTheSamePane(unittest.TestCase):
     """The yes is used up when the second screen is answered, on every path; a third account's session
     drawn in the same pane process afterwards gets no key, and a legitimate second session still goes on."""
