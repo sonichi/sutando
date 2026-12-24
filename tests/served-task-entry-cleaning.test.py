@@ -27,7 +27,7 @@ gw = importlib.import_module('ag2_sparrow.remote_gateway_bridge')
 ltp = importlib.import_module('local_task_protocol')
 
 TOKEN = 'ghp_' + 'A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8'
-EVENT = '$' + 'Zk3vQ9xLm2Nw8Rt5Yb1Hc7Jd4Gf6Sa0Pe_Uo-IiKlMnB'
+EVENT = '$' + 'Zk3vQ9xLm2Nw8Rt5Yb1Hc7Jd4Gf6Sa0Pe_Uo-IiKlMn'
 ACCOUNT = '@agent-0123456789abcdef0123456789abcdef:s'
 CARD = 'card_' + '0123456789abcdef' * 2
 SHA, DIGEST, HEX32 = '3f9a1c7e5b' * 4, '9f8e7d6c5b4a3210' * 4, '0a1b2c3d4e5f6071' * 2
@@ -276,6 +276,8 @@ class Entry(unittest.TestCase):
                 self.assertEqual([ln for ln in text.splitlines() if ln.startswith('access_tier:')],
                                  ['access_tier: guest'], 'the cap on the sender holds')
         self.assertIn('access_tier: owner', self.written('task-tier-free', tiers=tiers, user_id='@free:s'))
+        uncapped = self.written('task-tier-odd-free', tiers=tiers, user_id=f'@free:s, {TOKEN}')
+        self.assertIn('\naccess_tier: guest\n', uncapped, 'an id that cleaning changes names no one, capped or not')
         with patch.object(gw, '_load_tier_map', lambda: tiers), patch.object(gw, 'LOCAL_TIER', 'owner'), \
                 patch.object(gw, '_log', lambda *_: None):
             saved = gw._cleaned_for_reserve({'id': 'task-tier-held', **BASE, 'user_id': odd,
@@ -283,6 +285,17 @@ class Entry(unittest.TestCase):
             self.assertNotIn(TOKEN, json.dumps(saved))
             self.assertEqual(gw._sender_tier_and_collaborator(saved), ('guest', False),
                              'a later read of the saved copy cannot give more than the cap did')
+            self.assertEqual(gw._sender_tier(saved), 'guest')
+            with tempfile.TemporaryDirectory() as tmp:
+                staged = Path(tmp) / 'task-tier-1.txt'
+                staged.write_text(self.written('task-tier-1', tiers=tiers, user_id=odd))
+                frozen, sender = gw._staged_policy_tier(staged)
+                self.assertEqual((frozen, gw._tier_for(sender, frozen)), ('guest', 'guest'),
+                                 'the tier read back from the task file')
+                seen = Path(tmp) / 'last-owner-activity.json'
+                with patch.object(gw, 'OWNER_ACTIVITY_FILE', seen):
+                    gw._write_owner_activity(saved)
+                self.assertFalse(seen.exists(), 'and no owner presence is recorded for it')
 
     def test_a_named_credential_alone_at_a_kept_place_is_cleaned(self):
         aws, jwt = 'AKIA' + 'ABCDEFGHIJKLMNOP', 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ4In0.c2lnbmF0dXJlLXBhcnQ'
@@ -296,6 +309,13 @@ class Entry(unittest.TestCase):
                 cleaned, found = gw._cleaned_served_fields({'id': 'task-named', **BASE, **fields})
                 self.assertNotIn(secret, json.dumps(cleaned))
                 self.assertTrue(found)
+        for fields in ({'reply_to_event': '$' + TOKEN}, {'session_scope': TOKEN}, {'access_tier': TOKEN},
+                       {'event_type': TOKEN}, {'mentions_you': TOKEN}):
+            with self.subTest(fields=sorted(fields)):
+                self.assertNotIn(TOKEN, json.dumps(gw._cleaned_served_fields({'id': 'task-word', **fields})[0]))
+        random_id = '$sk-' + 'A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8S9t0'
+        kept = {'id': 'task-event', 'reply_to_event': random_id, 'thread_root': random_id}
+        self.assertEqual(gw._cleaned_served_fields(kept), (kept, []), 'an event id is random: its prefix is chance')
         text = self.written('task-named-file', requested_worker=TOKEN)
         self.assertNotIn(TOKEN, text)
         self.assertIn('SECURITY NOTICE', text)

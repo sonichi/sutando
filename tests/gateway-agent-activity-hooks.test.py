@@ -293,7 +293,7 @@ class Hooks(unittest.TestCase):
 
     def test_a_held_serve_saves_every_text_field_cleaned_and_runs_from_that_copy(self):
         token = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
-        event = "$" + "Zk3vQ9xLm2Nw8Rt5Yb1Hc7Jd4Gf6Sa0Pe_Uo-IiKlMnB"
+        event = "$" + "Zk3vQ9xLm2Nw8Rt5Yb1Hc7Jd4Gf6Sa0Pe_Uo-IiKlMn"
         fields = {"room_name": f"Ops {token} room", "sender_name": f"Sam {token}", "reply_to_event": event,
                   "made_up_note": {"deep": [f"kept words {token}"]}}
         tid = "task-fields-held"

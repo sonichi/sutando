@@ -7748,10 +7748,14 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
     # One helper decides the tier, once per task, so no tier read can disagree (_sender_tier_and_collaborator).
     # From the values as served: cleaning below must never change who the sender is taken to be.
     sender_tier, collaborator_enabled = _sender_tier_and_collaborator(task)
+    served_sender = task.get("user_id")
     # Before any durable writer, as the question is: the task carries only the cleaned rules.
     task = _with_cleaned_owner_rules(task)
     # Every other text field, before the task file and the saved copy part ways.
     task, served_found = _cleaned_served_fields(task)
+    if task.get("user_id") != served_sender:
+        # Every later reader has only the cleaned id, which names no one: the lowest tier, here too.
+        sender_tier, collaborator_enabled = "guest", False
     if served_found:
         task[QUESTION_REDACTED] = sorted({*(task.get(QUESTION_REDACTED) or ()), *served_found})
     # Verified once, at acceptance; a saved generation published later carries it, never a new lookup.
@@ -8152,29 +8156,43 @@ QUESTION_REDACTED = "room_question_redacted"
 
 # The shapes a value that is not text may have. A value at a listed place that is not of its
 # shape is text, and is cleaned like any other.
-_SHAPE_ID = re.compile(r"[A-Za-z0-9_.:@!$#+=/~%-]{1,256}")
-_SHAPE_EVENT = re.compile(r"\$\S{1,254}")
-_SHAPE_ROOM = re.compile(r"!\S{1,254}")
-_SHAPE_ACCOUNT = re.compile(r"@[^\s,]{1,254}")
-_SHAPE_ROSTER = re.compile(r"@[^\s,]{1,254}(?:, @[^\s,]{1,254})*(?: \(\+\d{1,9} more\))?")
-_SHAPE_WORD = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
-_SHAPE_URL = re.compile(r"https?://\S{1,2000}")
-_SHAPE_SIGNED = re.compile(r"[A-Za-z0-9+/=_.:-]{1,2048}")
+_SHAPE_ID = re.compile(r"[A-Za-z0-9_.:@!$#+=/~%-]{1,256}").fullmatch
+_SHAPE_EVENT = re.compile(r"\$[A-Za-z0-9_-]{43}|\$[^\s:]{1,200}:[^\s:]{1,200}(?::\d{1,5})?").fullmatch
+_SHAPE_ROOM = re.compile(r"!\S{1,254}").fullmatch
+_SHAPE_ACCOUNT = re.compile(r"@[^\s,]{1,254}").fullmatch
+_SHAPE_ROSTER = re.compile(r"@[^\s,]{1,254}(?:, @[^\s,]{1,254})*(?: \(\+\d{1,9} more\))?").fullmatch
+_SHAPE_WORD = re.compile(r"[A-Za-z0-9_.:-]{1,64}").fullmatch
+_SHAPE_COUNT = re.compile(r"\d{1,6}").fullmatch
+_SHAPE_URL = re.compile(r"https?://\S{1,2000}").fullmatch
+_SHAPE_SIGNED = re.compile(r"[A-Za-z0-9+/=_.:-]{1,2048}").fullmatch
+_SHAPE_FLAG = frozenset({"true", "false"}).__contains__
+_SHAPE_TIER = frozenset({"owner", "team", "guest", "other", "ambient"}).__contains__
+# The event ids, and the two values that are random by nature: none is tested against the named
+# credential patterns, because a random run can spell such a pattern's prefix by chance.
+_SERVED_EVENTS = ("event_id", "source_event_id", "source_message_id", "reply_to_event",
+                  "replaces_event_id", "edit_of", "thread_root")
+_SERVED_OPAQUE = frozenset({*((k,) for k in _SERVED_EVENTS), ("signal", "source_root"), ("lease_id",),
+                            ("platform_card", "sig")})
 # Where in a served task a string is not text, by its exact place (the names from the top; a list
-# does not add one) and the shape it must have there. Every other string is cleaned.
+# does not add one) and the shape or the exact words it must have there. Every other string is cleaned.
 _SERVED_AS_IS = {
-    **{(k,): _SHAPE_ID for k in ("id", "task_id", "channel_id", "lease_id", "agent_trigger_id",
-                                 "requested_worker", "ui_origin", "timestamp")},
-    **{(k,): _SHAPE_EVENT for k in ("event_id", "source_event_id", "source_message_id", "reply_to_event",
-                                    "replaces_event_id", "edit_of", "thread_root")},
+    **{(k,): _SHAPE_ID for k in ("id", "task_id", "channel_id", "lease_id", "requested_worker", "ui_origin",
+                                 "timestamp")},
+    **{(k,): _SHAPE_EVENT for k in _SERVED_EVENTS},
     **{(k,): _SHAPE_ACCOUNT for k in ("user_id", "asked_by", "addressed_to", "reply_to_sender", "replied_to",
                                       "thread_starter", "mentions", RESERVE_INTAKE_OWNER)},
     **{(k,): _SHAPE_ROSTER for k in ("room_members", "room_agent_members")},
-    **{(k,): _SHAPE_WORD for k in (
-        "source", "session_scope", "priority", "channel_kind", "task_layout", "interaction_type",
-        "source_kind", "event_type", "playbook", "addressed_via", "access_tier", "requested_access_tier",
-        "picker_command", "owner_mentioned", "mentions_you", "replied_to_you", "you_in_thread",
-        "reply_to_me", "agent_chain_run")},
+    **{(k,): _SHAPE_WORD for k in ("source", "channel_kind", "source_kind", "picker_command")},
+    **{(k,): _SHAPE_FLAG for k in ("mentions_you", "replied_to_you", "you_in_thread", "reply_to_me")},
+    **{(k,): _SHAPE_TIER for k in ("access_tier", "requested_access_tier")},
+    ("session_scope",): frozenset({"room"}).__contains__,
+    ("priority",): frozenset({"urgent", "normal", "low"}).__contains__,
+    ("task_layout",): frozenset({"mid"}).__contains__,
+    ("addressed_via",): frozenset({"owner"}).__contains__,
+    ("owner_mentioned",): frozenset({"true"}).__contains__,
+    ("interaction_type",): _INTERACTION_TYPES.__contains__,
+    ("agent_chain_run",): _SHAPE_COUNT,
+    **{(k,): (lambda v, ok=ok: ok(v) == v) for k, ok in _TRIGGER_SANITIZERS.items()},
     ("source_room_id",): _SHAPE_ROOM,
     ("mentions", "id"): _SHAPE_ACCOUNT,
     ("recent_tasks", "task_id"): _SHAPE_ID,
@@ -8205,10 +8223,6 @@ _SERVED_DEPTH_MAX = 100
 _TOO_DEEP = "[not kept: nested too deep]"
 
 
-# The listed places whose value is opaque and random by nature, so it can spell a credential's
-# prefix by chance: an event id, a lease, a signature. Never tested against the named patterns.
-_SERVED_OPAQUE = frozenset({p for p, shape in _SERVED_AS_IS.items() if shape in (_SHAPE_EVENT, _SHAPE_SIGNED)}
-                           | {("lease_id",)})
 # What the vault redactor leaves in place of a value. Text around one is cleaned; it is kept, so
 # cleaning a cleaned text again changes nothing.
 _VAULT_PLACEHOLDER_RE = re.compile("(" + "|".join(re.escape(p) for p in (
@@ -8226,7 +8240,7 @@ def _cleaned_string(text: str, found: set, path: tuple = ()) -> str:
     """`text` redacted (_redact_quoted), unless it has the shape listed for its place and is no
     named credential, or the whole of it is one id, commit or digest shape."""
     shape = _SERVED_AS_IS.get(path)
-    if shape is not None and shape.fullmatch(text) and (path in _SERVED_OPAQUE or not _named_credential(text)):
+    if shape is not None and shape(text) and (path in _SERVED_OPAQUE or not _named_credential(text)):
         return text
     if _WHOLE_ID_RE.fullmatch(text):
         return text
