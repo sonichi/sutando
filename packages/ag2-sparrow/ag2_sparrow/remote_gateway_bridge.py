@@ -611,6 +611,7 @@ def _send_watch_notes() -> None:
     if not ROOM_WATCH or time.monotonic() < _ROOM_WATCH_NEXT["at"]:
         return
     _ROOM_WATCH_NEXT["at"] = time.monotonic() + ROOM_WATCH_TICK_S
+    refresh_routing()       # reads only when due; an owner DM missed at connect is found, a shared one dropped
     watcher = _room_watcher()
     if watcher is not None:
         room_watcher.send_due(watcher, time.time())

@@ -229,6 +229,13 @@ class Failing(Base):
         self.assertNotIn(CONTRACT["observe_capability"], self.m._declared_contracts())
         self.assertEqual((self.serve("ask Robin"), self.task_files()), ("dropped", []))
 
+    def test_an_owner_dm_missed_at_connect_is_found_later(self):
+        (self.m._STATE / "owner-routing.json").unlink()
+        self.m._ROUTING.update(owner_dm="", checked_owner="", persisted="", persisted_owner="", next=0.0)
+        self.assertNotIn(CONTRACT["observe_capability"], self.m._declared_contracts())
+        self.m._send_watch_notes()
+        self.assertIn(CONTRACT["observe_capability"], self.m._declared_contracts())
+
     def test_a_gateway_that_is_down_and_a_restart_lose_nothing_and_repeat_nothing(self):
         self.serve("ask Robin")
         self.gw.down = True
