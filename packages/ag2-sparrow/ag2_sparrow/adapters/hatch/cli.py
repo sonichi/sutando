@@ -981,6 +981,8 @@ def _install(args) -> int:
                            _hook_fetch_value(args), wheel, wheel_sha256)
     _install_file(config_path(), config, 0o600, refuse_drift=False, force=True)
     activity.parent.mkdir(parents=True, exist_ok=True)
+    # The hook reads it from its first poll on, which may come before Sparrow files the first task.
+    task_dir.mkdir(parents=True, exist_ok=True)
     owner = keepalive._unit_owner() if args.no_service else None
     left_stopped, held = False, None
     if not args.no_start:
