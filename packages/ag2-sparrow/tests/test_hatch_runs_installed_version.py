@@ -296,6 +296,8 @@ class Installed(unittest.TestCase):
         self.put(self.newer)
         self.assertEqual(self.install().returncode, 0, self.log)
         self.assertTrue(self.until(lambda: gw.versions == [OLD, NEWER]), gw.versions)
+        health = json.loads(self.run_("ag2-sparrow-hatch", "keepalive", "health").stdout)
+        self.assertEqual(health["reason"], None, "healthy at once, not after the next scheduled check")
 
 
 class Current(base.StandInSparrow):
@@ -635,6 +637,17 @@ class Current(base.StandInSparrow):
         self.assertEqual(self.row(), self.row(), "a waiting restart does not change the row at every read")
         for reason in ("restart-pending", "unsupported-install"):
             self.assertIn(reason, keepalive.REASON_HINTS)
+
+    def test_a_decision_the_version_before_wrote_about_itself_is_not_this_ones(self):
+        self.status(NEW)
+        for decision, reason in (("unsupported-install", "unsupported-install"), (f"{NEWER}:attempted", "upgrade-failed")):
+            tried = {"at": time.time(), "from": NEW, "outcome": "stop-failed", "phase": "stop-failed"}
+            self_upgrade.save_state(self.state, {"attempted": {NEWER: tried}})
+            self.line(decision)
+            for changed, want in ((time.time() - 60, reason), (time.time() + 60, None)):
+                with self.subTest(decision, changed=changed):
+                    self.on_disk(NEW, changed)
+                    self.assertEqual(self.row()["reason"], want)
 
     def test_the_status_line_names_both_versions(self):
         self.assertIn(f"running={OLD} installed={NEW}", self.call(keepalive.status_line)[0])

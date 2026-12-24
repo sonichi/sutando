@@ -35,8 +35,8 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
-from ... import (_dirs, agent_identity, delivery_destination, diagnostics, gateway_instance, task_hold,
-                 workspace_lock)
+from ... import (_dirs, agent_identity, delivery_destination, diagnostics, gateway_instance, installed_package,
+                 task_hold, workspace_lock)
 from ...persisted_number import bounded_number
 from . import cli as _cli, liveness, running_version, task_fields
 
@@ -1798,7 +1798,9 @@ def health_row(cfg: dict, log: Path, now: float | None = None) -> dict | None:
     if late is not None:
         problems.append((RESTART_PENDING, running_version.pending_since(cfg, late["installed"], now)))
     failed = self_upgrade.failed_since(_state_dir(cfg))
-    decision = last_upgrade_decision(log)
+    # A decision written before the installed files changed was another version's, about itself.
+    changed = installed_package.changed_at()
+    decision = last_upgrade_decision(log) if ran is not None and (changed is None or ran >= int(changed)) else None
     if failed is None and decision is not None:
         failed = self_upgrade.unfinished_since(_state_dir(cfg), decision)
     if failed is not None:
