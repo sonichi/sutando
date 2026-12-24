@@ -28,6 +28,8 @@ _KNOWN = re.compile(
     r"(?:[❯›]\s*)?(?:Exit Claude Code|Change login|Copy to .* and continue|Continue, and don't ask again for .*|Continue|Go Back)$|"
     r"Enter to confirm\b|Continuing this conversation\b|account\.$|You won't be asked again\b)")
 _PLAIN_START = ("another account",)
+# What may follow the last account on a line of the screen; any other tail is text that is not the screen's.
+_TAIL = re.compile(r"\s*(?:and continue)?[?.]?\s*")
 
 
 def _letters(text: str, letter: str) -> str:
@@ -79,10 +81,14 @@ def mask_line(line: str, names: _Names) -> str:
         pos = m.end()
         if line.startswith(" (", pos):
             end = _group_end(line, pos + 1)
-            if end is not None:
+            if end is None:  # cut or wrapped: the rest of the line is the name
+                out.append(" (" + names.org(line[pos + 2:]))
+                pos = len(line)
+            else:
                 out.append(" (" + names.org(line[pos + 2:end - 1]) + ")")
                 pos = end
-    out.append(line[pos:])
+    tail = line[pos:]
+    out.append(tail if not _ADDRESS.search(line) or _TAIL.fullmatch(tail) else _letters(tail, "x"))
     text = "".join(out)
     m = re.match(r"^(\s*(?:[│┃║|]\s*)?Started as\s+)(.*)$", text)
     if m and not _ADDRESS.search(line) and m.group(2).strip().lower() not in _PLAIN_START:

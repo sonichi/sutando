@@ -175,6 +175,45 @@ class Monitor(unittest.TestCase):
         for word in SECRETS:
             self.assertNotIn(word, text)
 
+    def test_the_version_and_the_width_are_read_once_and_unknown_ones_are_recorded_as_unknown(self):
+        M._CLAUDE_VERSION.clear()
+        run = mock.Mock(return_value=mock.Mock(stdout="2.1.99 (Claude Code)\n"))
+        with mock.patch.object(M.subprocess, "run", run):
+            self.assertEqual((M._claude_version(), M._claude_version()), ("2.1.99 (Claude Code)",) * 2)
+            self.assertEqual(run.call_count, 1, "asked once per monitor process")
+            self.assertEqual(M._pane_width("/tmp/none.sock", "s"), None, "an answer that is not a number")
+        with mock.patch.object(M.subprocess, "run", mock.Mock(return_value=mock.Mock(stdout="80\n"))):
+            self.assertEqual(M._pane_width("/tmp/none.sock", "s"), 80)
+        M._CLAUDE_VERSION.clear()
+        with mock.patch.object(M.subprocess, "run", side_effect=OSError("no claude, no tmux")):
+            self.assertIsNone(M._claude_version())
+            self.assertIsNone(M._pane_width("/tmp/none.sock", "s"))
+        M._CLAUDE_VERSION[:] = ["2.1.99"]
+
+    def test_a_screen_seen_with_an_unknown_version_and_width_is_still_recorded(self):
+        M._CLAUDE_VERSION[:] = [None]
+        with mock.patch.object(M, "_pane_width", return_value=None):
+            self.step(screen())
+        [path] = self.files()
+        data = json.loads(path.read_text())
+        self.assertEqual((data["width"], data["claude_code"]), (None, None))
+
+    def test_a_recorder_that_raises_never_disturbs_the_monitor_step(self):
+        with mock.patch("delivery.account_screen_record.record", side_effect=RuntimeError("boom")):
+            acted, memo, card = self.step(screen())
+        self.assertFalse(acted)
+        self.assertTrue(card["why"])
+
+    def test_an_unclosed_organisation_is_masked_by_shape(self):
+        masked = rec.mask(screen(shown=f"{TO} (Gonzalez Family"))
+        self.assertNotIn("Gonzalez", "\n".join(masked))
+        self.assertNotIn("mgonzalez", "\n".join(masked))
+
+    def test_text_after_the_account_on_a_started_as_or_logged_in_line_keeps_only_its_shape(self):
+        masked = "\n".join(rec.mask(screen(started=f"{LEFT} ({TEAM}) · Acme Corp", shown=f"{TO} ({TEAM2}) last used by Maria")))
+        self.assertNotIn("Maria", masked)
+        self.assertNotIn("Acme Corp", masked)
+
     def test_another_kind_of_screen_writes_nothing(self):
         self.step("✻ Worked for 3s\n❯ \n", kind=None)
         self.step(screen(), kind="unknown")
