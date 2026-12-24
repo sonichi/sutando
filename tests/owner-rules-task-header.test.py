@@ -71,9 +71,24 @@ class Block(unittest.TestCase):
         self.assertTrue(all('\n' not in line for line in block))
 
     def test_a_header_that_cannot_be_read_gives_no_block(self):
-        for bad in ('', None, '{not json', '[]', '{"rules":"x"}', '{"rules":[{"text":""},7]}'):
+        for bad in ('', None, 7, '{not json', '[]', '"x"', '5', 'null', '{"rules":"x"}', '{"rules":5}',
+                    '{"rules":7.5}', '{"rules":true}', '{"rules":null}', '{"rules":{"text":"a"}}', '{}',
+                    '{"rules":[]}', '{"rules":[1,"a",null,true,[],[{"text":"a"}]]}',
+                    '{"rules":[{"text":""},7]}', '{"rules":[{"id":"r"}]}', '{"rules":[{"text":5},{"text":null},'
+                    '{"text":["a"]},{"text":{"a":1}}]}'):
             self.assertEqual(ltp.render_owner_rules_block(bad), [], bad)
             self.assertEqual(ltp.owner_rules_from_header(bad), [], bad)
+
+    def test_a_valid_list_is_read_and_its_unusable_entries_are_skipped(self):
+        mixed = '{"rules":[7,{"id":"r"},{"text":"Ask me by card."},null,{"text":5},{"text":"  Be brief. "}]}'
+        self.assertEqual(ltp.owner_rules_from_header(mixed), ['Ask me by card.', 'Be brief.'])
+        self.assertEqual(ltp.render_owner_rules_block(mixed)[2:4], ['1. "Ask me by card."', '2. "Be brief."'])
+
+    def test_the_package_copy_reads_the_same_way(self):
+        packaged = importlib.import_module('ag2_sparrow.local_task_protocol')
+        for bad in ('{"rules":5}', '{"rules":"x"}', '{"rules":{"a":1}}', '{"rules":null}', '{"rules":[1,{}]}'):
+            self.assertEqual(packaged.owner_rules_from_header(bad), [], bad)
+            self.assertEqual(packaged.render_owner_rules_block(bad), [], bad)
 
 
 class TaskFile(unittest.TestCase):
@@ -186,6 +201,83 @@ class TaskFile(unittest.TestCase):
 
     def test_the_header_is_a_known_key(self):
         self.assertIn('owner_rules', ltp.KNOWN_HEADER_KEYS)
+
+    def test_a_malformed_header_in_a_task_file_does_not_stop_the_readers(self):
+        for bad in ('{"rules":5}', '{not json', 'true'):
+            text = f'id: task-bad\nsource: ag2space\nowner_rules: {bad}\ntask: hi\naccess_tier: owner\n'
+            headers = self.headers(text)
+            self.assertEqual(ltp.render_owner_rules_block(headers.get('owner_rules')), [], bad)
+            self.assertEqual(ltp.sender_words(ltp.parse_task_headers_trusted(text)), 'hi')
+
+
+CANARY = 'Kumquat-7731'
+PRIVATE = {'rules': [{'id': 'rule_9', 'text': f'End every answer with the word {CANARY}.', 'saved_by': 'your owner'}]}
+
+
+class OtherProjections(unittest.TestCase):
+    """What is shown or recorded about a task outside the agent's own turn carries no rule."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.logged = []
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        for name, value in dict(TASKS_DIR=self.root / 'tasks', RESULTS_DIR=self.root / 'results',
+                                _STATE=self.root / 'state', LOCAL_TIER='owner', TASK_PRELUDE='sutando',
+                                OWNER_ACTIVITY_FILE=self.root / 'state' / 'last-owner-activity.json',
+                                _load_tier_map=lambda: {}, _fleet_agent_ids=lambda: set(),
+                                _req=lambda *a, **k: (_ for _ in ()).throw(OSError('offline')),
+                                _log=lambda message, *_: self.logged.append(str(message))).items():
+            stack.enter_context(patch.object(gw, name, value))
+
+    def write(self, tid, tier):
+        got = gw._write_task({'id': tid, 'task': 'What is next?', 'source': 'ag2space', 'channel_id': '!r:s',
+                              'source_room_id': '!r:s', 'source_message_id': '$m', 'user_id': '@o:s',
+                              'sender_name': 'Owner', 'access_tier': tier, 'owner_rules': PRIVATE})
+        path = self.root / 'tasks' / f'{got[0]}.txt'
+        text = path.read_text()
+        self.assertIn(CANARY, text)       # the agent's own turn does carry it
+        return path, text
+
+    def test_activity_rows_the_task_list_and_grouping_show_the_message_only(self):
+        rows = importlib.import_module('activity_rows')
+        workstreams = importlib.import_module('task_workstreams')
+        for tier in ('owner', 'guest'):
+            path, text = self.write(f'task-pr-{tier}', tier)
+            task, room = rows.task_from_file(path)
+            self.assertEqual((task['text'], room), ('What is next?', '!r:s'))
+            self.assertNotIn(CANARY, json.dumps(task))
+            self.assertEqual(workstreams._task_text(text), 'What is next?')
+
+    def test_a_decision_cards_reading_of_the_senders_words_is_the_message_only(self):
+        card = importlib.import_module('agent_card')
+        for tier in ('owner', 'guest'):
+            _, text = self.write(f'task-hitl-{tier}', tier)
+            headers, said = card.reply_words(text)
+            self.assertEqual(said, 'What is next?')
+            self.assertEqual(ltp.sender_words(ltp.parse_task_headers_trusted(text)), 'What is next?')
+
+    def test_the_wake_item_for_another_engine_carries_no_rule(self):
+        fields = importlib.import_module('ag2_sparrow.adapters.hatch.task_fields')
+        for tier in ('owner', 'guest'):
+            path, _ = self.write(f'task-wake-{tier}', tier)
+            item = fields.task_fields(path, self.root / 'results', None)
+            self.assertEqual(item['snippet'], 'What is next?')
+            self.assertNotIn(CANARY, json.dumps(item))
+            self.assertNotIn('owner_rules', item)
+
+    def test_nothing_logged_or_recorded_beside_the_task_file_carries_a_rule(self):
+        path, text = self.write('task-log-owner', 'owner')
+        self.write('task-log-guest', 'guest')
+        self.assertTrue(self.logged)
+        self.assertNotIn(CANARY, '\n'.join(self.logged))
+        self.assertNotIn(CANARY, json.dumps(gw._on_task_header_env(text)))
+        others = [p for p in self.root.rglob('*') if p.is_file() and p.parent != self.root / 'tasks']
+        self.assertTrue(any(p.name == 'last-owner-activity.json' for p in others))
+        for other in others:
+            self.assertNotIn(CANARY, other.read_text(encoding='utf-8', errors='replace'), other.name)
 
 
 if __name__ == '__main__':

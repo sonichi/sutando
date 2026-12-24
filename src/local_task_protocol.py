@@ -1279,8 +1279,10 @@ def owner_rules_from_header(header_value) -> "list[str]":
     except ValueError:
         return []
     rules = parsed.get("rules") if isinstance(parsed, dict) else None
+    if not isinstance(rules, list):
+        return []
     texts = [defang_owner_rules_markers(_one_line_text(r.get("text"), OWNER_RULE_MAX_CHARS))
-             for r in rules or [] if isinstance(r, dict)]
+             for r in rules if isinstance(r, dict)]
     return [t for t in texts if t][:OWNER_RULES_MAX]
 
 
