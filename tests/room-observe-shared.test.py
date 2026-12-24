@@ -1,22 +1,54 @@
 #!/usr/bin/env python3
 """The packaged copies of room_observe and owner_notice work for a bridge that has no workspace: they keep to
-the folders and the connection they are handed, and import none of the core's own modules.
+the folders and the connection they are handed, and import none of the core's own modules. The suites of
+src/room_observe.py and src/owner_notice.py run here once more on the packaged copies.
 
 Run: python3 tests/room-observe-shared.test.py
 """
 from __future__ import annotations
 
+import contextlib
+import importlib.util
+import io
 import json
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from _helpers.hermetic_env import hermetic_env, isolate_os_environ  # noqa: E402
 
 isolate_os_environ()
 REPO = Path(__file__).resolve().parent.parent
+sys.path[:0] = [str(REPO / "src"), str(REPO / "packages" / "ag2-sparrow")]
+from ag2_sparrow import owner_notice, room_observe  # noqa: E402
+
+
+def _load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+suite = _load("room_observe_suite", REPO / "tests" / "room-observe.test.py")
+with mock.patch.dict(sys.modules, {"room_observe": room_observe, "owner_notice": owner_notice}):
+    PACKAGED = _load("packaged_observe_state", REPO / "skills" / "room-observe" / "scripts" / "observe_state.py")
+
+
+class PackagedQueue(suite.OwnerWatch):
+    def setUp(self):
+        super().setUp()
+        patch = mock.patch.object(suite, "ws", PACKAGED)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_the_packaged_copy_is_what_runs(self):
+        self.assertIs(suite.ws.report, room_observe.report)
+
+
 CORE = ("workspace_default", "connections", "owner_room_access", "gateway_serving")
 
 CHILD = '''
@@ -60,6 +92,14 @@ class Packaged(unittest.TestCase):
         self.assertEqual((queued, text), ("queued", "[dm-only]\nOne waits\n- Sam: asks for you\n"))
         self.assertEqual(after, "unknown", "delivered, so the batch is over")
         self.assertEqual(state, ["owner-notices.json", "owner-notices.json.lock", "room-observe.json", "room-observe.json.lock"])
+
+
+class PackagedNotice(unittest.TestCase):
+    def test_the_owner_notice_suite_on_the_packaged_copy(self):
+        checks = _load("owner_notice_suite", REPO / "tests" / "owner-notice-dm-only.test.py")
+        said = io.StringIO()
+        with mock.patch.object(checks, "owner_notice", owner_notice), contextlib.redirect_stdout(said):
+            self.assertEqual(checks.main(), 0, said.getvalue()[-2000:])
 
 
 if __name__ == "__main__":
