@@ -202,7 +202,7 @@ GitHub comments and uploads. For those the instruction in the task is what holds
 
 It looks for the email address of the signed-in and saved accounts (spelled out, spaced, tagged, or with hidden
 or common look-alike characters too), the part before the @ from six letters on, and an organisation's name of more
-than one word, in the text and in attached text files. Who reads it comes from the task's headers and the room,
+than one word, in the text, in an attached file's name and in attached text files. Who reads it comes from the task's headers and the room,
 never from the message. Only the owner's own DM is not checked; a room or channel he asks in is, and so is a task
 that does not say its reader, unless its room is the owner's checked DM. Nobody else's permission changes that.
 

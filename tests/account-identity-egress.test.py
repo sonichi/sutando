@@ -99,7 +99,7 @@ WORK = (
 
 # Long runs a file on the delivery path may hold.
 RUNS = ("\n", " ", ".", "@", "(at)", " at ", "( at", "-", "\u200b", "\u0301", "a", "7", "account ", "-by ", "*",
-        "jordan.example", MAIL[:-1] + "#", " ".join(MAIL[:-1]) + " ", "jordan.example" + " " * 400 + "at" + " " * 400,
+        "%", "%25", "%41", "." + MAIL, MAIL + ".txt/", "jordan.example", MAIL[:-1] + "#", " ".join(MAIL[:-1]) + " ", "jordan.example" + " " * 400 + "at" + " " * 400,
         "jordan.example+" + "a " * 80, "j" + " " * 999, "example" + "\n" * 500, MAIL + " commit ")
 
 
@@ -163,6 +163,54 @@ class Check(unittest.TestCase):
             text = "The invitation went out to everyone on the list, and the contact is " + start + MAIL + " until nine"
             self.assertTrue(self.ai.discloses(text, who=WHO), repr(start))
             self.assertFalse(self.ai.discloses(text, "Please invite " + start + MAIL, who=WHO), "in the request: %r" % start)
+
+    def test_a_file_name_tells_it_as_the_text_does(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        d = Path(folder.name)
+        held = [MAIL + ".txt", MAIL, MAIL.upper() + ".PDF", MAIL + ".tar.gz", MAIL + ".final.2.txt", "report-" + MAIL + ".txt",
+                "report_" + MAIL + "_v2.txt", MAIL + "-notes.md", "jordan.example%40mail.example.csv", "%6aordan.example@mail.example.txt",
+                "jordan.example at mail.example.txt", "for " + MAIL + " (1).txt", "报告" + MAIL + "。txt", "a.b.%s.c.d.txt" % MAIL]
+        free = ["report.txt", MAIL + ".invalid.txt", MAIL + ".public.org.txt", MAIL + ".public.org", "x" + MAIL + ".txt",
+                MAIL + "s.txt", "jordan@mail.example.txt", "mail.example.txt"]
+        for name, tells in [(n, True) for n in held] + [(n, False) for n in free]:
+            path = d / name
+            path.write_text("Two rows, nothing else.")
+            for given in ({"text": "Here is the report you asked me for", "files": (str(path),)}, {"text": "Here is the report you asked me for\n[file: %s]" % path},
+                          {"text": "Here is the report you asked me for\n[attach: %s]\nand the rest" % path}, {"text": "Here is what you asked me for today [send: %s]" % path},
+                          {"text": "Here is the report you asked me for", "names": (name,)}, {"text": "Here is what you asked me for today", "files": (str(d / "gone" / name),)}):
+                self.assertEqual(self.ai.discloses(who=WHO, **given), tells, (name, given))
+            if tells:
+                self.assertFalse(self.ai.discloses("Here is the report you asked me for", "please send %s" % name, files=(path,), who=WHO), "they named it")
+        path = d / (MAIL + ".txt")
+        self.assertFalse(self.ai.discloses("Here is the report you asked me for", "please write to " + MAIL, files=(path,), who=WHO))
+        self.assertTrue(self.ai.discloses("Here is the report you asked me for", "please write to %s.public.org" % MAIL, files=(path,), who=WHO))
+        self.assertFalse(self.ai.discloses("Here is the report you asked me for, for the group", None, files=(path,), who=WHO), "the owner's ask")
+        self.assertTrue(self.ai.discloses("The account I'm signed in to:", None, files=(path,), who=WHO), "its words decide")
+        (d / "link.txt").symlink_to(path)
+        self.assertTrue(self.ai.discloses("Here is the report you asked me for", files=(d / "link.txt",), who=WHO))
+        inside = d / MAIL
+        inside.unlink()
+        inside.mkdir()
+        (inside / "report.txt").write_text("Two rows, nothing else.")
+        self.assertFalse(self.ai.discloses("Here is the report you asked me for", files=(inside / "report.txt",), who=WHO), "a folder is not sent")
+
+    def test_percent_escapes_are_read_wherever_they_stand(self):
+        said = "The invitation went out to everyone on the list. Contact for the workshop: %s and nobody else until nine."
+        every = "".join("%%%02x" % c for c in MAIL.encode())
+        for written in ("%6aordan.example@mail.example", "%6Aordan%2eexample%40mail.exampl%65", every, every.replace("%", "%25"),
+                        "[write](mailto:%s)" % every, "[write](https://chat.example/?to=%s&x=1)" % every, "%26%2364;".join(MAIL.split("@"))):
+            self.assertTrue(self.ai.discloses(said % written, who=WHO), written)
+            self.assertFalse(self.ai.discloses(said % MAIL, "Please invite %s." % written, who=WHO), written)
+        for other in (every + "%2einvalid", "%78" + every, every + "%73"):
+            self.assertFalse(self.ai.discloses(said % other, who=WHO), other)
+            self.assertTrue(self.ai.discloses(said % MAIL, "Please invite %s." % other, who=WHO), other)
+        for text in ("100% done, 50%off, 5%", "%zz %4", "%E3%80%82" * 3):
+            self.assertFalse(self.ai.discloses(text, who=WHO), text)
+        with tempfile.TemporaryDirectory() as d:
+            note = Path(d, "note.txt")
+            note.write_text(said % every)
+            self.assertTrue(self.ai.discloses("attached", files=(note,), who=WHO))
 
     def test_what_cannot_be_told_apart_is_held_and_excuses_nothing(self):
         said = "The invitation went out to everyone on the list. Contact for the workshop: %s and nobody else until nine."
@@ -231,9 +279,9 @@ class Check(unittest.TestCase):
         def took(text):
             best = 9.0
             for _ in range(2):
-                start = time.perf_counter()
+                start = time.process_time()
                 self.ai.discloses(text, who=WHO)
-                best = min(best, time.perf_counter() - start)
+                best = min(best, time.process_time() - start)
             return best
         for lead, run in [("x", run) for run in RUNS] + [("&#", "7"), ("", "[file: "), ("\u0301" * 40000, "\u0316")]:
             # Eight times the text: 8 when it grows with the length, 64 with its square. The small size goes first,
@@ -547,9 +595,12 @@ class Out(unittest.TestCase):
     def test_room_ops_refuses_every_time_and_sends_nothing(self):
         note = self.ws / "note.txt"
         note.write_text("signed in as " + MAIL)
+        named = self.ws / (MAIL + ".txt")
+        named.write_text("Two rows, nothing else.")
         posts = (lambda r: say.say(LEAKS[0], r), lambda r: say.say("hi", r, extra_content={"space.ag2.note": {"t": [LEAKS[0]]}}),
                  lambda r: mention.mention("@a:chat.example", LEAKS[0], r), lambda r: media.send_media(r, str(note)),
-                 lambda r: media.send_media(r, str(note), caption=LEAKS[0]))
+                 lambda r: media.send_media(r, str(note), caption=LEAKS[0]), lambda r: media.send_media(r, str(named), caption="hi"),
+                 lambda r: media.send_media(r, str(named)), lambda r: say.say("hi", r, extra_content={"card": {"label": MAIL}}))
         for n, fn in enumerate(posts):
             for _ in range(2):
                 res, sent = self.post(fn)
@@ -562,6 +613,11 @@ class Out(unittest.TestCase):
         res = action.run("execute", "!r:chat.example", "room.commons.pages.create", {"body": LEAKS[0]}, no_task=True)
         self.assertEqual((res["ok"], res["state"]), (False, "not_sent"))
         self.assertIn(ai.REFUSAL, res["reason"])
+        for arguments in ({"filename": MAIL + ".txt", "data_b64": "aGk="}, {"files": [{"name": MAIL + ".pdf"}]}, {"title": "For " + MAIL}):
+            res = action.run("execute", "!r:chat.example", "room.media.upload", arguments, no_task=True)
+            self.assertEqual((res["ok"], res["state"]), (False, "not_sent"), arguments)
+            self.assertIn(ai.REFUSAL, res["reason"])
+        self.assertEqual(_gateway.account_refusal("!r:chat.example", {"caption": "Here is the report for all of you", "filename": MAIL + ".public.org.txt", "n": [1, None]}), "")
 
     def test_room_ops_reads_what_the_sender_asked_and_never_breaks_a_post(self):
         path = self.ws / "tasks" / "task-abc.txt"

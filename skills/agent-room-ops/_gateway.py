@@ -298,13 +298,22 @@ def account_refusal(room_id, *parts, files=()):
             with open(_TASK_FILE, encoding="utf-8", errors="replace") as f:
                 asked = account_identity.sender_asked(f.read())[1]
         text = "\n".join(s for part in parts for s in _strings(part))
-        if not account_identity.discloses(text, asked, files):
+        names = [n for part in parts for n in _file_names(part)]
+        if not account_identity.discloses(text, asked, files, names=names):
             return ""
         return account_identity.REFUSAL + ("" if _TASK_FILE else "; for a post your owner asked for, name their task "
                                            "with --task-file")
     except Exception as e:  # noqa: BLE001 - a post never waits on an account reader
         print(f"account check not run ({type(e).__name__})", file=sys.stderr)
         return ""
+
+
+def _file_names(value):
+    """The file names an Action's arguments carry; one ends in an extension, which a sentence would not."""
+    if isinstance(value, dict):
+        yield from (v for k, v in value.items() if k in ("filename", "file_name", "name") and isinstance(v, str))
+    for v in value.values() if isinstance(value, dict) else value if isinstance(value, (list, tuple)) else ():
+        yield from _file_names(v)
 
 
 def _strings(value):

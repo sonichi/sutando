@@ -9,7 +9,7 @@ When anyone but the owner asked, or nobody known did, the address alone is a hit
 it. For what the owner asked, read by others, it is not: his address is also his public contact and may sign
 his commits. Then, and for an address the request has, it is one when the text beside it names an account, a
 login or this agent's subscription, when the sender asked for an address or an account, or when the message is
-little more than the address. A plan name or a usage number without the address is not checked. Attached text files are read too; images, PDFs, office files and archives are not.
+little more than the address. A plan name or a usage number without the address is not checked. An attached file's name counts too, and a text file is read; images, PDFs, office files and archives are not.
 
 Who is not the owner is the caller's to say from the task's headers and the room (`reader_is_owner`), never
 from the message. Where the headers cannot tell, it is not the owner. Standard library only, plus the account readers present in this copy.
@@ -23,6 +23,7 @@ import os
 import re
 import sys
 import unicodedata
+import urllib.parse
 from pathlib import Path
 from typing import NamedTuple
 
@@ -78,6 +79,7 @@ _AT = "(?:%s)" % (_SPELLED % "@|%40").format(j=_JUNK, w="at")
 _DOT = "(?:%s)" % (_SPELLED % r"\.|%2e").format(j=_JUNK, w="dot")
 # html.unescape reads a reference's digits as one number, which Python refuses or squares when it is this long.
 _LONG_REFERENCE = re.compile(r"&#\d{4000,}")
+ESCAPED_MAX = 5         # how often one text may be escaped inside itself
 
 
 class Known(NamedTuple):
@@ -98,8 +100,11 @@ def _same_letters(char: str) -> str:
 
 
 def _plain(text: str) -> str:
-    """`text` with entities, look-alike letters and case folded and the characters nobody sees removed."""
-    text = html.unescape(_LONG_REFERENCE.sub(" ", text))
+    """`text` with entities, percent escapes, look-alike letters and case folded and the characters nobody sees removed."""
+    for _ in range(ESCAPED_MAX):
+        was, text = text, urllib.parse.unquote(html.unescape(_LONG_REFERENCE.sub(" ", text)))
+        if text == was:
+            break
     # Each different character once: normalising a whole text squares on a long run of combining marks.
     return text.lower() if text.isascii() else text.translate({ord(c): _same_letters(c) for c in set(text)})
 
@@ -141,6 +146,28 @@ def _stands_in(plain: str, address: str, surely: bool = False) -> bool:
                 or (not m.group().startswith(local) and _APART_BEFORE.search(before))
                 or (not m.group().endswith(domain) and _APART_AFTER.match(plain, end))):
             return True
+    return False
+
+
+# In a file's name "-", "_" and "." join words, so only a letter, or a longer domain with one of these endings, makes
+# another address of it: "report-name@mail.example.final.txt" has the address, "name@mail.example.public.org.txt" not.
+_DOMAIN_ENDS = frozenset("com org net edu gov mil io ai co info biz eu uk de fr nl se ch es it cn jp kr tw hk sg in au ca us br "
+                         "invalid example test localhost".split())
+EXTENSIONS_MAX = 8
+_NAME_BEFORE = re.compile(r"(?<!%[0-9a-f])[a-z0-9]$")
+_NAME_AFTER = re.compile(r"[a-z0-9]|" + _DOTTED + "[a-z0-9]")
+
+
+def _names_it(name: str, address: str) -> bool:
+    """Whether a file's folded `name` has `address`, whatever extensions follow it."""
+    for _ in range(EXTENSIONS_MAX):
+        for m in _pattern(address).finditer(name):
+            if not _NAME_BEFORE.search(name[max(0, m.start() - 3):m.start()]) and not _NAME_AFTER.match(name, m.end()):
+                return True
+        stem, dot, end = name.rpartition(".")
+        if not dot or end.strip() in _DOMAIN_ENDS:
+            break
+        name = stem
     return False
 
 
@@ -368,8 +395,14 @@ def _tells(text: str, asked: int, who: Known, never=()) -> bool:
     return False
 
 
-def discloses(text, asked: "str | None" = "", files=(), who: "Known | None" = None, workspace=None) -> bool:
-    """Whether `text`, the files its markers attach or `files` tell which account this install is on.
+def _file_name(path) -> str:
+    """The name a file is sent under, on one line."""
+    return " ".join(re.split(r"[/\\]", str(path or "").rstrip("/\\"))[-1].split())
+
+
+def discloses(text, asked: "str | None" = "", files=(), who: "Known | None" = None, workspace=None, names=()) -> bool:
+    """Whether `text`, the files its markers attach or `files`, by name or content, or the file `names` that go
+    with it tell which account this install is on.
     `asked` is the own words of whoever asked, "" when that is not known: no known address may then be in it,
     whatever stands beside it, but one those words have. None: the owner asked, and the words beside it decide."""
     text = text or ""
@@ -381,9 +414,17 @@ def discloses(text, asked: "str | None" = "", files=(), who: "Known | None" = No
     attached = [a.value for a in marked if a.kind == "attach"]
     wanted, request = _asked_for(asked or ""), _plain(asked or "")
     never = () if asked is None else [a for a in who.addresses if not _stands_in(request, a, surely=True)]
-    if _tells(text, wanted, who, never):
+    # The names of `files` are words of this message; a marker's are in `text` already.
+    beside = [_file_name(n) for n in (*files, *names)]
+    if _tells(text, wanted, who, never) or (beside and _tells("\n".join([text, *beside]), wanted, who)):
         return True
+    named = list(dict.fromkeys(map(str, (*files, *attached))))
+    seen = _plain("\n".join([*beside, *map(_file_name, attached), *(_file_name(os.path.realpath(p)) for p in named[:FILES_MAX]
+                                                                    if "\0" not in p)]))
+    for address in never:
+        if _pattern(address).search(seen) and any(_names_it(n, address) and n not in request for n in set(seen.split("\n"))):
+            return True
     # One file under several spellings is read once; past the limits a file is not read.
-    named = list(dict.fromkeys(map(str, (*files, *attached))))[:10 * FILES_MAX]
+    named = named[:10 * FILES_MAX]
     paths = list(dict.fromkeys(os.path.realpath(os.path.expanduser(p)) for p in named if "\0" not in p))[:FILES_MAX]
     return any(_tells(file_text(p), wanted, who, never) for p in paths)
