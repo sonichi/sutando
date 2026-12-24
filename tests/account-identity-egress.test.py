@@ -132,6 +132,45 @@ class Check(unittest.TestCase):
             self.assertFalse(self.ai.discloses(said % other, who=WHO), other)
             self.assertTrue(self.ai.discloses(said % MAIL, "is it %s?" % other, who=WHO), "another address does not excuse it")
 
+    def test_another_address_that_begins_or_ends_like_it_is_not_it(self):
+        said = "The invitation went out to everyone on the list. Contact for the workshop: %s and nobody else until nine."
+        longer = [MAIL + ".invalid", MAIL.upper() + ".INVALID", MAIL + "%2Einvalid", MAIL + "(dot)invalid", MAIL + "[.]invalid",
+                  MAIL + " dot invalid", MAIL + "\uff0einvalid", MAIL + "\u200b.invalid", MAIL + "-two.example", MAIL + "%2Dtwo", MAIL + "s",
+                  "jordan.example%40mail.example.invalid", "jordan.example at mail dot example.invalid", "**%s**.invalid" % MAIL,
+                  "[%s.invalid](mailto:%s.invalid)" % (MAIL, MAIL), "[write](mailto:%s.invalid?subject=x)" % MAIL,
+                  "jordan.example@[mail.example.invalid](http://mail.example.invalid)",
+                  "jordan.example@[mail.example](http://mail.example).invalid",
+                  "kim." + MAIL, "kim(dot)" + MAIL, "kim%2E" + MAIL, "kim-" + MAIL, "kim+" + MAIL, "x" + MAIL]
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        note = Path(folder.name) / "note.txt"
+        for other in longer:
+            self.assertFalse(self.ai.discloses(said % other, who=WHO), "an answer that names only the other one: " + other)
+            asked = "Please invite %s too" % other
+            self.assertTrue(self.ai.discloses(said % MAIL, asked, who=WHO), "the other one in the request: " + other)
+            note.write_text(said % other)
+            self.assertFalse(self.ai.discloses("attached", files=(note,), who=WHO), other)
+            note.write_text(said % MAIL)
+            self.assertTrue(self.ai.discloses("attached", asked, files=(note,), who=WHO), other)
+
+    def test_the_address_is_whole_before_punctuation_quotes_brackets_and_chinese_text(self):
+        for end in (".", ". Thanks", ".\n", "...", ",", ";", ":", "?", "!", "'", '"', ")", "]", ">", "/", "|", "`", "**", "_", " - ok", "\u201d",
+                    "。", "。谢谢", "，谢谢", "的", "？", "）", "」", ".)", '."', "%20now", ".%20Now", "?subject=x", "&cc=kim", ".", ""):
+            text = "The invitation went out to everyone on the list. Contact for the workshop is " + MAIL + end
+            self.assertTrue(self.ai.discloses(text, who=WHO), repr(end))
+            self.assertFalse(self.ai.discloses(text, "Please invite " + MAIL + end, who=WHO), "in the request: %r" % end)
+        for start in ("(", "[", "<", '"', "'", "mailto:", "mailto%3A", "to=", "/", "，", "请联系", "_", "**", "- ", "by ", "\u201c"):
+            text = "The invitation went out to everyone on the list, and the contact is " + start + MAIL + " until nine"
+            self.assertTrue(self.ai.discloses(text, who=WHO), repr(start))
+            self.assertFalse(self.ai.discloses(text, "Please invite " + start + MAIL, who=WHO), "in the request: %r" % start)
+
+    def test_what_cannot_be_told_apart_is_held_and_excuses_nothing(self):
+        said = "The invitation went out to everyone on the list. Contact for the workshop: %s and nobody else until nine."
+        spaced = " ".join(MAIL)
+        for either in (MAIL + "。Thanks", MAIL + ".谢谢", spaced + " . i n v a l i d", spaced + " s ", "k " + spaced, "o'" + MAIL):
+            self.assertTrue(self.ai.discloses(said % either, who=WHO), either)
+            self.assertTrue(self.ai.discloses(said % MAIL, "Please invite " + either, who=WHO), either)
+
     def test_the_address_in_the_request_does_not_excuse_saying_whose_it_is(self):
         for text in ("Yes, I'm signed in as %s." % MAIL, MAIL, "The address I use for everything is %s" % MAIL):
             self.assertTrue(self.ai.discloses(text, "Are you signed in as %s?" % MAIL, who=WHO), text)

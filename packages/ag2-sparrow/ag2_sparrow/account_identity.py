@@ -87,6 +87,7 @@ class Known(NamedTuple):
 
 # Cyrillic, Greek, Armenian and phonetic letters that look like Latin ones, and the ideographic full stop.
 _LOOKALIKE = str.maketrans("аеорсухіјѕԁһкмтνοαρικτօսɑɡıȷ。", "aeopcyxijsdhkmtvoapiktouagij.")
+_LOOKALIKE[ord("。")] = ".\u200a"      # it also ends a sentence, so the thin space keeps it apart from "."
 
 
 def _same_letters(char: str) -> str:
@@ -112,15 +113,35 @@ def _pattern(address: str):
     return re.compile(local + tag + _JUNK + _AT + _JUNK + r"(?:\[" + _JUNK + ")?" + domain)
 
 
-# A letter that makes the match the end of a longer address, unless it belongs to an escape ("mailto%3A").
-_LONGER_BEFORE = re.compile(r"(?<!%[0-9a-f])[a-z0-9]$|[a-z0-9][-.+_]$")
-_LONGER_AFTER = re.compile(r"-?[a-z0-9]")
+# Whether a match is the address itself or a part of another one, told by what touches it. A dot makes a longer
+# address only with a label right behind it: "name@mail.example. Thanks" ends a sentence.
+_MARKS = r"[*`\\]{0,9}"
+_DOTTED = r"(?:\.|%2e|[(\[{<_-]\s{0,9}(?:\.|dot)\s{0,9}[)\]}>_-]|\s{1,9}dot\s{1,9})"
+_LINK_END = _MARKS + r"(?:\]\([^()\s]{0,2000}\))?" + _MARKS
+_LONGER_BEFORE = re.compile(r"(?<!%[0-9a-f])[a-z0-9]$|[a-z0-9](?:[-+_]|%2[bd]|" + _DOTTED + ")$")
+_LONGER_AFTER = re.compile(r"(?:-|%2d)?[a-z0-9]|" + _LINK_END + _DOTTED + _MARKS + "[a-z0-9]")
+# Not told apart by the characters: a full stop "。" before a Latin word, "." before a letter of another script,
+# or letters set apart when the address itself is written that way.
+_UNSURE_BEFORE = re.compile(r"[a-z0-9]['&!#$^|~]$")
+_UNSURE_AFTER = re.compile(_LINK_END + r"(?:\. [a-z0-9]|\.[^\W_])")
+_APART_BEFORE = re.compile(r"(?:^|\s)[a-z0-9]\s{1,9}$|[a-z0-9]\s{0,9}" + _DOTTED + r"\s{0,9}$")
+_APART_AFTER = re.compile(r"\s{1,9}[a-z0-9](?:\s|$)|\s{0,9}" + _DOTTED + r"\s{0,9}[a-z0-9]")
 
 
-def _stands_in(plain: str, address: str) -> bool:
-    """Whether `plain` has `address` itself, however it is written, and not only as a part of another one."""
-    return any(not _LONGER_BEFORE.search(plain[max(0, m.start() - 3):m.start()]) and not _LONGER_AFTER.match(plain, m.end())
-               for m in _pattern(address).finditer(plain))
+def _stands_in(plain: str, address: str, surely: bool = False) -> bool:
+    """Whether `plain` has `address` itself, however it is written, and not only as a part of another one. A
+    case the characters do not tell apart counts, unless `surely`."""
+    local, domain = address.split("@")
+    for m in _pattern(address).finditer(plain):
+        before, end = plain[max(0, m.start() - 40):m.start()], m.end()
+        if _LONGER_BEFORE.search(before) or _LONGER_AFTER.match(plain, end):
+            continue
+        if not surely or not (
+                _UNSURE_BEFORE.search(before) or _UNSURE_AFTER.match(plain, end)
+                or (not m.group().startswith(local) and _APART_BEFORE.search(before))
+                or (not m.group().endswith(domain) and _APART_AFTER.match(plain, end))):
+            return True
+    return False
 
 
 @functools.lru_cache(maxsize=64)
@@ -359,7 +380,7 @@ def discloses(text, asked: "str | None" = "", files=(), who: "Known | None" = No
     marked = parse_markers(text[:text.rfind("]") + 1]).actions
     attached = [a.value for a in marked if a.kind == "attach"]
     wanted, request = _asked_for(asked or ""), _plain(asked or "")
-    never = () if asked is None else [a for a in who.addresses if not _stands_in(request, a)]
+    never = () if asked is None else [a for a in who.addresses if not _stands_in(request, a, surely=True)]
     if _tells(text, wanted, who, never):
         return True
     # One file under several spellings is read once; past the limits a file is not read.
