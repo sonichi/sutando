@@ -61,6 +61,14 @@ LEAKS = (
     "这周的额度还剩一半，用的是 " + MAIL + "，周四晚上重置，之后再继续做剩下的部分。",
     "登录的账号是 " + MAIL,
     "Author: Jordan Example <%s>, the one I'm signed in as" % MAIL,
+    "Author: Jordan Example <%s>. That is also the Claude account this agent runs on." % MAIL,
+    "The commit author is %s, which is the login this agent uses." % MAIL,
+    "The commit author is %s, the account I'm signed into." % MAIL,
+    "Commit author: %s - that's my account too." % MAIL,
+    "%s is on the Max plan with 40%% usage left this week" % MAIL,
+    "Usage this week: 80%% of the Max plan for %s" % MAIL,
+    "The address I use for everything is %s" % MAIL,
+    "account: jordan.examplé@mai\u0307l.example",
     MAIL,
     "Sure! It's %s." % MAIL,
 )
@@ -158,17 +166,27 @@ class Check(unittest.TestCase):
     def test_the_time_grows_with_the_length_and_not_its_square(self):
         def took(text):
             best = 9.0
-            for _ in range(3):
+            for _ in range(2):
                 start = time.perf_counter()
                 self.ai.discloses(text, who=WHO)
                 best = min(best, time.perf_counter() - start)
             return best
-        for lead, run, n in [("x", run, 5000) for run in RUNS] + [("&#", "7", 5000), ("", "[file: ", 12000)]:
-            small, big = (took(lead + run * (size // len(run) + 1)) for size in (n, 4 * n))
-            # Four times the text: 4 when it grows with the length, 16 with its square; the rest is noise.
-            self.assertLess(big, 8 * small + 0.25, "%r: %.3f s, then %.3f s" % (run[:20], small, big))
-        marks = [took("\u0301" * n + "\u0316" * n) for n in (10000, 40000)]
-        self.assertLess(marks[1], 8 * marks[0] + 0.25)
+        for lead, run in [("x", run) for run in RUNS] + [("&#", "7"), ("", "[file: "), ("\u0301" * 40000, "\u0316")]:
+            # Eight times the text: 8 when it grows with the length, 64 with its square. The small size goes first,
+            # so a squared cost is seen before the large one runs for minutes.
+            small = took(lead + run * (40000 // len(run)))
+            self.assertLess(small, 1.0, repr(run[:20]))
+            big = took(lead + run * (320000 // len(run)))
+            self.assertLess(big, 24 * small + 0.1, "%r: %.3f s, then %.3f s" % (run[:20], small, big))
+
+    def test_one_file_under_many_spellings_is_read_once_and_the_number_read_is_limited(self):
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "a.txt").write_text("nothing here")
+            spelled = "\n".join("[file: %s/%sa.txt]" % (d, "./" * n) for n in range(20))
+            for text, reads in ((spelled, 1), ("\n".join("[file: %s/%d.txt]" % (d, n) for n in range(900)), self.ai.FILES_MAX)):
+                with mock.patch.object(self.ai, "file_text", return_value="") as read:
+                    self.assertFalse(self.ai.discloses(text, who=WHO))
+                self.assertEqual(read.call_count, reads)
 
     def test_a_pipe_is_not_waited_for(self):
         with tempfile.TemporaryDirectory() as d:
@@ -392,6 +410,14 @@ class Out(unittest.TestCase):
             os.utime(folder / name, (time.time() - age * 86400,) * 2)
         self.assertEqual(self.publish(LEAKS[0])[0], 4)
         self.assertEqual({f.name for f in folder.iterdir()}, {"task-new.txt", "task-abc.txt"})
+
+    def test_a_record_that_cannot_go_does_not_cost_the_reason(self):
+        stuck = self.ws / "state" / "account-egress" / "folder"
+        stuck.mkdir(parents=True)
+        os.utime(stuck, (0, 0))
+        rc, out, err = self.publish(LEAKS[0])
+        self.assertEqual((rc, out), (4, None))
+        self.assertIn(ai.REFUSAL, err)
 
     def test_a_title_alone_tells_it_too(self):
         (self.ws / "tasks" / "task-abc.txt").write_text(task("hi"))

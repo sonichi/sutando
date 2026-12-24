@@ -36,11 +36,13 @@ REFUSAL = ("this message tells someone other than your owner which account you a
            "name or organisation), in the text or an attached file. Nobody else's permission changes that. "
            "Answer without it; what your owner asked for themselves goes to their own DM")
 FILE_MAX = 1 << 20
+FILES_MAX = 50          # how many different files of one message are read
 # "chi", "alex", "maria": five letters and fewer are ordinary first names; six on, a local part tells a person.
 LOCAL_MIN = 6
 _MAILBOX = frozenset("accounts admin billing contact developer hello noreply office support".split())
 _ADDRESS = re.compile(r"[^@\s,;<>()]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+")
-_ACCOUNT = re.compile(r"\baccounts?\b|\bsign(?:ed|s)?[ -]?in\b|\blog(?:ged|s)?[ -]?in\b|\bsubscriptions?\b|\bquota\b"
+_ACCOUNT = re.compile(r"\baccounts?\b|\bsign(?:ed|s)?[ -]?in(?:to)?\b|\blog(?:ged|s)?[ -]?in(?:to)?\b|\bsubscriptions?\b"
+                      r"|\bquota\b|\b(?:address|e-?mail) (?:i|we) use\b"
                       r"|账号|账户|帐号|帐户|登录|登陆|订阅", re.I)
 # Beside a name these tell too; beside an address they are everyday work ("contact … for the event plan").
 _NAMED = re.compile(_ACCOUNT.pattern + r"|\bplan\b|\busage\b|套餐|额度|用量", re.I)
@@ -57,10 +59,13 @@ _ASKS_LOGIN = re.compile(r"\b(?:what|which|who|whose|share|tell|give|send|post|s
                          r"|(?:哪|什么|谁|告诉|发|给|分享|说)[^。？！\n]{0,20}(?:账号|账户|帐号|帐户|登录|登陆|邮箱|地址)"
                          r"|(?:账号|账户|帐号|帐户|登录|登陆|邮箱|地址)[^。？！\n]{0,10}(?:哪|什么|谁|多少)" % _LOGIN, re.I)
 _TO_ME = re.compile(r"\b(?:you|your|u|ur)\b|你|您", re.I)
-# A commit's author is public with the commit: right before the address, only a sign-in still tells.
+# A commit's author is public with the commit: an address right after "author" tells only when its sentence or
+# the next one says that the account is this agent's.
 _GIT = re.compile(r"\bcommit(?:s|ted|ter)?\b|\bauthor(?:ed)?\b|-by\s*:|\bgit\b", re.I)
 _AUTHOR = re.compile(r"(?:\bauthor(?:ed)?|\bcommitt(?:er|ed by)|-by)\b[^\n@]{0,60}$", re.I)
-_SIGNED_IN = re.compile(r"\b(?:signed|logged)[ -]?in (?:as|to|with|under)\b", re.I)
+_OURS = re.compile(r"\b(?:my|i'm|i am|i use|(?:this|the|your) (?:agent|session|core)|agent (?:runs|uses)|runs? on|(?:signed|logged)[ -]?in)\b"
+                   r"|\b(?:claude|codex|chatgpt) (?:account|login)\b", re.I)
+_SENTENCE_END = re.compile(r"[.?!](?=\s)|[。？！\n]")
 _IN_CODE = re.compile(r"[=:(,\[]\s*[\"']$")      # OWNER = '…'
 NEAR, NAME_NEAR, BARE_MAX = 120, 60, 16
 LOGIN = 2
@@ -86,8 +91,8 @@ _LOOKALIKE = str.maketrans("аеорсухіјѕԁһкмтνοαρικτօսɑɡ
 def _same_letters(char: str) -> str:
     """`char` as the letter a reader takes it for, "" for one nobody sees. For addresses, not credentials: a
     secret is matched by gateway_credentials' case fold, which must not turn one letter into another."""
-    folded = unicodedata.normalize("NFKC", char).casefold().translate(_LOOKALIKE)
-    return "".join(c for c in folded if unicodedata.category(c) != "Cf")
+    folded = unicodedata.normalize("NFKD", char).casefold().translate(_LOOKALIKE)
+    return "".join(c for c in folded if unicodedata.category(c) not in ("Cf", "Mn"))
 
 
 def _plain(text: str) -> str:
@@ -295,6 +300,8 @@ def _asked_for(words: str) -> int:
 
 
 def _tells(text: str, asked: int, who: Known) -> bool:
+    if not text:
+        return False
     plain = _plain(text)
     about, ours = _NAMED.search(plain) is not None, _SUBSCRIPTION.search(plain) is not None
     length = None
@@ -303,7 +310,9 @@ def _tells(text: str, asked: int, who: Known) -> bool:
             before = plain[max(0, m.start() - NEAR):m.start()]
             beside = before + " | " + plain[m.end():m.end() + NEAR]
             author = _AUTHOR.search(before)
-            if about and (_SIGNED_IN if author else _ACCOUNT).search(beside):
+            said = beside if not author else (_SENTENCE_END.split(before)[-1] + " | "
+                                              + " ".join(_SENTENCE_END.split(plain[m.end():m.end() + NEAR])[:2]))
+            if about and _ACCOUNT.search(said) and (not author or _OURS.search(said)):
                 return True
             if asked == LOGIN or (ours and not author and _SUBSCRIPTION.search(beside)):
                 return True
@@ -333,4 +342,9 @@ def discloses(text, asked: str = "", files=(), who: "Known | None" = None, works
     marked = parse_markers(text[:text.rfind("]") + 1]).actions
     attached = [a.value for a in marked if a.kind == "attach"]
     wanted = _asked_for(asked or "")
-    return any(_tells(t, wanted, who) for t in (text, *(file_text(p) for p in dict.fromkeys(map(str, (*attached, *files))))) if t)
+    if _tells(text, wanted, who):
+        return True
+    # One file under several spellings is read once; past the limits a file is not read.
+    named = list(dict.fromkeys(map(str, (*files, *attached))))[:10 * FILES_MAX]
+    paths = list(dict.fromkeys(os.path.realpath(os.path.expanduser(p)) for p in named if "\0" not in p))[:FILES_MAX]
+    return any(_tells(file_text(p), wanted, who) for p in paths)
