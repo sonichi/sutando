@@ -22,6 +22,9 @@ Use repeatable `--retry TASK_ID` flags to preview explicitly failed tasks as
 pending. Check `retry_requested` against `ready` and `blocked`. After an actual
 retry completes, refresh the observed outcomes before planning dependent work.
 
+For selected deliverables, repeat `--target TASK_ID` for each one. Read `ready`
+for those targets and their prerequisites.
+
 Keep the existing task execution surface's authority, acceptance and completion
 checks. This tool trusts the supplied observations, grants no authority, does not
 write a checkpoint, and does not make the live watcher enforce dependencies.

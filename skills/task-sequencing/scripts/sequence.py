@@ -36,6 +36,8 @@ def read_json(path):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--target", action="append", metavar="TASK_ID",
+                        help="plan a target and its prerequisites (repeat to select multiple targets)")
     parser.add_argument("plan", type=Path)
     parser.add_argument("--outcomes", type=Path, help="JSON mapping of task ids to observed states")
     parser.add_argument("--retry", action="append", default=[], metavar="TASK_ID",
@@ -44,7 +46,7 @@ def main(argv=None):
     try:
         plan = read_json(args.plan)
         outcomes = read_json(args.outcomes) if args.outcomes else {}
-        result = plan_sequence(plan, outcomes, retry_ids=args.retry)
+        result = plan_sequence(plan, outcomes, targets=args.target, retry_ids=args.retry)
     except (OSError, ValueError, RecursionError) as exc:
         print(f"task-sequencing: {exc}", file=sys.stderr)
         return 2

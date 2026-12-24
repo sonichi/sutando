@@ -59,6 +59,30 @@ The preview leaves the input files untouched. After the execution surface
 confirms a retry outcome, use the updated observations for the next plan.
 Use the same command without retry flags to see the observed failures.
 
+## Plan selected deliverables
+
+Use `--target TASK_ID` when advancing only part of a shared plan. For example,
+if the plan also has an independent `file-expenses` task, targeting `review`
+keeps the research, draft and review steps together and excludes `file-expenses`.
+
+```bash
+python3 skills/task-sequencing/scripts/sequence.py plan.json --outcomes outcomes.json --target review
+```
+
+Repeat `--target` to include several deliverables and their transitive
+prerequisites. Each shared prerequisite appears once. Every result field,
+including `order` and `waves`, describes only the selected tasks and their
+prerequisites. Ties still follow plan declaration order. Outcome states and
+blockers keep their usual meanings. Omit the option to plan the whole graph.
+
+Each target must name a distinct task in the plan. The entire plan and outcome
+snapshot must be valid, including branches outside the selection. Exit 2 with
+empty stdout means correct the indicated target or input before replanning.
+
+Combine `--target` and `--retry` to preview retries within the selected work.
+Each retry ID must name a selected task or one of its transitive prerequisites.
+A retry request outside that set exits 2 with empty stdout.
+
 ## Result contract
 
 Stdout is one JSON object with:
@@ -69,8 +93,8 @@ Stdout is one JSON object with:
   `waiting_for` (direct unfinished dependencies, in their declared order) and
   `blocked_by` (failed/cancelled ancestors, including transitive ones, in plan order).
   An empty `blocked_by` means the task is waiting, not blocked by terminal failure.
-- `order`: a deterministic topological order for the entire plan.
-- `waves`: dependency stages for the entire plan, ignoring current outcomes;
+- `order`: a deterministic topological order for the tasks included in the result.
+- `waves`: dependency stages for those tasks, ignoring current outcomes;
   declaration order breaks ties inside each stage. These are not dispatch batches
   or a resource/concurrency limit.
 - `version`: result contract version, currently `1`.
