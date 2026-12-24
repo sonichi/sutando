@@ -525,13 +525,27 @@ class AgeOfAFreshlyWrittenRecord(Base):
         cadence = load("skills/proactive-loop/scripts/claude-quota-cadence.py")
         crons = self.root / "crons.json"
         crons.write_text(json.dumps([{"name": "main-loop", "cron": "*/5 * * * *"}]))
-        for name, (last, week, written, age) in self.CASES.items():
+        # name: (as in CASES, the reading's age, whether it is stale): its limit is wider than the file's
+        cases = {
+            **{name: (*case[:3], None if name.startswith(("no ", "a reading time")) else max(case[0], case[1] or 0),
+                      name == "a file not written since") for name, case in self.CASES.items()},
+            "a reply 44 minutes old": (44, None, 0, 44, False),
+            "a reply 46 minutes old": (46, None, 0, 46, True),
+            "a recent reply, the week 46 minutes old": (1, 46, 0, 46, True),
+            "a file 31 minutes old, a reply 1": (1, None, 31, 1, True),
+        }
+        for name, (last, week, written, age, stale) in cases.items():
             with self.subTest(name):
                 self.record(last, week, written)
                 with mock.patch.object(cadence, "choose_cadence", wraps=cadence.choose_cadence) as chosen:
                     got = cadence.evaluate_paths(self.path, crons, now=self.now)
-                self.assertAlmostEqual(chosen.call_args.kwargs["quota_age_seconds"], age * 60, delta=1)
-                self.assertEqual(got["reason"], "quota-unavailable" if age > 30 else "below-threshold")
+                ages = chosen.call_args.kwargs
+                self.assertAlmostEqual(ages["quota_age_seconds"], written * 60, delta=1)
+                if age is None:
+                    self.assertIsNone(ages["reading_age_seconds"])
+                else:
+                    self.assertAlmostEqual(ages["reading_age_seconds"], age * 60, delta=1)
+                self.assertEqual(got["reason"], "quota-unavailable" if stale else "below-threshold")
 
     def test_the_health_check_note(self):
         hc = load("src/health-check.py")
@@ -553,6 +567,74 @@ class AgeOfAFreshlyWrittenRecord(Base):
                 self.assertAlmostEqual(qa.read_quota_record(self.ws, now=self.now).age_s, age * 60, delta=1)
                 self.assertEqual(dash._quota_freshness(json.loads(self.path.read_text()), self.path)["age_h"],
                                  round(age / 60, 1))
+
+
+class PaceAfterAGap(Base):
+    """A pass reads the record before its own first reply is written, so what it sees is as old as the gap
+    before it. A slow pass must not make the next one slow."""
+    NORMAL, SLOW = "*/10 * * * *", "*/30 * * * *"
+
+    def setUp(self):
+        super().setUp()
+        self.cadence = load("skills/proactive-loop/scripts/claude-quota-cadence.py")
+        self.path = self.ws / "state" / "quota-state.json"
+        self.crons = self.root / "crons.json"
+        self.crons.write_text(json.dumps([{"name": "main-loop", "cron": self.NORMAL}]))
+
+    def replied_at(self, at):
+        self.assertTrue(self.replied(50, at, r7=at + 86400, r5=at + 3 * 3600))
+
+    def pace(self, now, written):
+        os.utime(self.path, (written, written))
+        return self.cadence.evaluate_paths(self.path, self.crons, now=now)["effective_cron"]
+
+    def test_a_pass_after_a_31_minute_gap(self):
+        self.replied_at(T)
+        now = T + 31 * 60
+        self.assertEqual(self.pace(now, written=now - 30), self.NORMAL, "the status line kept rewriting the file")
+        self.assertEqual(self.pace(now, written=T), self.SLOW, "nothing wrote the file")
+
+    def test_a_loop_already_slow_returns_to_its_pace_on_the_next_pass(self):
+        self.replied_at(T)
+        for late in (0, 1, 60, 120):
+            with self.subTest(late=late):
+                now = T + 30 * 60 + late
+                self.assertEqual(self.pace(now, written=now - 30), self.NORMAL)
+
+    def test_a_long_gap_slows_one_pass_only(self):
+        self.replied_at(T)
+        first = T + 46 * 60
+        self.assertEqual(self.pace(first, written=first - 30), self.SLOW)
+        second = first + 30 * 60
+        for ago in (29, 30, 31, 32):
+            with self.subTest(ago=ago):
+                self.path.unlink()
+                self.replied_at(second - ago * 60)
+                self.assertEqual(self.pace(second, written=second - 30), self.NORMAL)
+
+    def test_a_slow_pass_then_one_30_minutes_later_that_reads_the_old_record_is_at_the_normal_pace(self):
+        self.replied_at(T)
+        first = T + 46 * 60
+        self.assertEqual(self.pace(first, written=first - 30), self.SLOW, "pass 1 sees a reading past the limit")
+        during = first + 20
+        self.replied_at(during)  # pass 1's own reply; nothing of pass 2 is written yet
+        for late in (0, 120, 180):
+            with self.subTest(late=late):
+                second = first + 30 * 60 + late
+                self.assertEqual(self.pace(second, written=second - 30), self.NORMAL)
+                self.assertEqual(self.rec()["last_checked"], qr.iso(during), "pass 2 read the old record")
+
+    def test_a_reading_goes_stale_only_after_more_than_the_slow_interval(self):
+        slow = self.cadence.THROTTLED_MINUTES * 60
+        self.assertGreater(self.cadence.READING_STALE_AFTER_SECONDS, slow)
+
+    def test_an_idle_session_keeps_the_file_written_and_the_reading_old(self):
+        idle = status(50, self.transcript("idle", [reply(T)]))
+        self.assertTrue(self.write(idle, now=T + 1))
+        os.utime(self.path, (T, T))
+        self.assertTrue(self.write(idle, now=T + 31 * 60))
+        self.assertGreater(self.path.stat().st_mtime, T + 60, "the file moved")
+        self.assertEqual(self.rec()["last_checked"], qr.iso(T), "the reading did not")
 
 
 if __name__ == "__main__":
