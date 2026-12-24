@@ -5,7 +5,8 @@ src/policy/egress/account_identity.py looks for them in a message for anyone but
 import sys
 from pathlib import Path
 
-sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve().parents[3] / "src")]
+_HERE = Path(__file__).resolve()
+sys.path[:0] = [p for p in (str(_HERE.parent), str(_HERE.parents[3] / "src")) if p not in sys.path]
 
 import claude_signins  # noqa: E402
 import codex_signins  # noqa: E402

@@ -6,12 +6,11 @@ saved accounts (Claude, Codex, Antigravity), the part before its @ when long eno
 organisation's name when it is not one ordinary word. They are never logged, stored or put into a reason.
 
 An address alone is not a hit: the owner's address is also his public contact and may sign his commits. It
-is one when the text beside it names an account, login, plan or usage, when the sender asked for an address
-or an account, or when the message is little more than the address. A plan name or a usage number is not
-checked. Attached text files are read too; images, PDFs, office files and archives are not.
+is one when the text beside it names an account or a login, when the sender asked for an address or an
+account, or when the message is little more than the address. A plan name or a usage number is not checked. Attached text files are read too; images, PDFs, office files and archives are not.
 
 Who is not the owner is the caller's to say from the task's headers and the room (`reader_is_owner`), never
-from the message. Standard library only, plus the account readers present in this copy.
+from the message. Where the headers cannot tell, it is not the owner. Standard library only, plus the account readers present in this copy.
 """
 from __future__ import annotations
 
@@ -40,12 +39,17 @@ FILE_MAX = 1 << 20
 LOCAL_MIN = 6
 _MAILBOX = frozenset("accounts admin billing contact developer hello noreply office support".split())
 _ADDRESS = re.compile(r"[^@\s,;<>()]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+")
-_ACCOUNT = re.compile(r"\baccounts?\b|\bsign(?:ed|s)?[ -]?in\b|\blog(?:ged|s)?[ -]?in\b|\bsubscriptions?\b|\bplan\b"
-                      r"|\busage\b|\bquota\b|账号|账户|帐号|帐户|登录|登陆|套餐|订阅|额度|用量", re.I)
-_ASKED = re.compile(_ACCOUNT.pattern + r"|\be-?mails?\b|\baddress\b|邮箱|地址", re.I)
-# A commit's author is public with the commit.
+_ACCOUNT = re.compile(r"\baccounts?\b|\bsign(?:ed|s)?[ -]?in\b|\blog(?:ged|s)?[ -]?in\b|\bsubscriptions?\b|\bquota\b"
+                      r"|账号|账户|帐号|帐户|登录|登陆|订阅", re.I)
+# Beside a name these tell too; beside an address they are everyday work ("contact … for the event plan").
+_NAMED = re.compile(_ACCOUNT.pattern + r"|\bplan\b|\busage\b|套餐|额度|用量", re.I)
+_ASKED = re.compile(_NAMED.pattern + r"|\be-?mails?\b|\baddress\b|邮箱|地址", re.I)
+# A commit's author is public with the commit: right before the address, only a sign-in still tells.
 _GIT = re.compile(r"\bcommit(?:s|ted|ter)?\b|\bauthor(?:ed)?\b|-by\s*:|\bgit\b", re.I)
-NEAR, NAME_NEAR, BARE_MAX = 120, 60, 40
+_AUTHOR = re.compile(r"(?:\bauthor(?:ed)?|\bcommitt(?:er|ed by)|-by)\b[^\n@]{0,60}$", re.I)
+_SIGNED_IN = re.compile(r"\b(?:signed|logged)[ -]?in (?:as|to|with|under)\b", re.I)
+_IN_CODE = re.compile(r"[=:(,\[]\s*[\"']$")      # OWNER = '…'
+NEAR, NAME_NEAR, BARE_MAX = 120, 60, 16
 # What may stand between two letters of an address without changing it, and other spellings of @ and ".".
 # Neighbours in these patterns never share a character: a long run of any one is then read once, not squared.
 _JUNK = r"[\s*`\\]*"
@@ -61,8 +65,8 @@ class Known(NamedTuple):
     names: tuple = ()
 
 
-# Cyrillic and Greek letters that look like Latin ones.
-_LOOKALIKE = str.maketrans("аеорсухіјѕԁһкмтνοαρικτ", "aeopcyxijsdhkmtvoapikt")
+# Cyrillic, Greek, Armenian and phonetic letters that look like Latin ones, and the ideographic full stop.
+_LOOKALIKE = str.maketrans("аеорсухіјѕԁһкмтνοαρικτօսɑɡıȷ。", "aeopcyxijsdhkmtvoapiktouagij.")
 
 
 def _same_letters(char: str) -> str:
@@ -186,24 +190,33 @@ def _workspace() -> "Path | None":
 
 # ── the check ──
 
-def reader_is_owner(headers) -> bool:
-    """Whether a task's answer is read by the owner alone, by its trusted headers: an owner-tier sender who is
-    no collaborator, writing in a DM. Each bridge says that its own way; one that says nothing has no room."""
+def _from_owner(headers) -> bool:
+    """Whether the sender is the owner by the trusted tier; a missing one is the owner's, as everywhere."""
     try:
         from .local_task_protocol import canonical_access_tier
     except ImportError:
         from local_task_protocol import canonical_access_tier
-    head = {k: str(v or "").strip() for k, v in (headers or {}).items()}
-    if canonical_access_tier(head.get("access_tier") or "owner") != "owner" or head.get("collaborator"):
+    tier, collaborator = ((headers or {}).get(k) for k in ("access_tier", "collaborator"))
+    return canonical_access_tier(tier or "owner") == "owner" and not str(collaborator or "").strip()
+
+
+def reader_is_owner(headers, owner_dm=lambda room: False) -> bool:
+    """Whether a task's answer is read by the owner alone, by its trusted headers: he sent it, and from a DM as
+    its bridge says it, else from the room `owner_dm` knows as his. A source with no room is answered on this
+    computer; anything that says none of this is read by others."""
+    if not _from_owner(headers):
         return False
-    source = head.get("source")
+    head = {k: str(v or "").strip() for k, v in (headers or {}).items()}
+    source, room = head.get("source"), head.get("channel_id") or head.get("chat_id") or ""
+    if head.get("channel_kind"):
+        return head["channel_kind"] == "dm" and head.get("room_member_count", "") in ("", "2")
     if source == "discord":
-        return head.get("guild_name", "DM") == "DM"
+        return head.get("guild_name") == "DM"
     if source == "slack":
-        return head.get("channel_id", "D").startswith("D")
+        return room.startswith("D")
     if source == "telegram":
-        return not head.get("chat_id", "").startswith("-")
-    return head.get("channel_kind", "") in ("", "dm")
+        return room.isdigit()       # a group's id is negative
+    return bool(source and not room) or room.startswith("local-") or bool(owner_dm(room))
 
 
 def owner_only(text, headers, owner_dm=lambda room: False) -> bool:
@@ -212,9 +225,9 @@ def owner_only(text, headers, owner_dm=lambda room: False) -> bool:
     if any(a.kind == "skip" for a in actions):
         return True
     if any(a.kind == "dm-only" for a in actions) and (headers or {}).get("source") == "voice":
-        return reader_is_owner(dict(headers, channel_kind="dm"))
+        return _from_owner(headers)
     room = next((a.value for a in actions if a.kind == "redirect"), None)
-    return owner_dm(room) if room is not None else reader_is_owner(headers)
+    return bool(owner_dm(room)) if room is not None else reader_is_owner(headers, owner_dm)
 
 
 def sender_asked(task_text: str) -> "tuple[dict, str]":
@@ -224,11 +237,12 @@ def sender_asked(task_text: str) -> "tuple[dict, str]":
         from . import local_task_protocol as ltp
     except ImportError:
         import local_task_protocol as ltp
-    parsed = ltp.parse_task_headers_trusted(task_text)
+    parsed = ltp.parse_task_headers(task_text)
+    # Headers below the message count only in the layout whose writer puts the message on one line.
+    if (parsed.headers.get("task_layout") or "").strip() == "mid":
+        parsed = ltp.parse_task_headers_trusted(task_text)
     headers = dict(parsed.headers)
-    if reader_is_owner({k: headers.get(k) for k in ("access_tier", "collaborator")}):
-        return headers, ""
-    return headers, ltp.split_reply_context(ltp.sender_words(parsed))[1]
+    return headers, "" if _from_owner(headers) else ltp.split_reply_context(ltp.sender_words(parsed))[1]
 
 
 def file_text(path) -> str:
@@ -248,22 +262,23 @@ def file_text(path) -> str:
 
 def _tells(text: str, asked: bool, who: Known) -> bool:
     plain = _plain(text)
-    about = _ACCOUNT.search(plain) is not None
+    about = _NAMED.search(plain) is not None
     length = None
     for address in who.addresses:
         for m in _pattern(address).finditer(plain):
-            beside = plain[max(0, m.start() - NEAR):m.start()] + " | " + plain[m.end():m.end() + NEAR]
-            if about and _ACCOUNT.search(beside):
+            before = plain[max(0, m.start() - NEAR):m.start()]
+            beside = before + " | " + plain[m.end():m.end() + NEAR]
+            if about and (_SIGNED_IN if _AUTHOR.search(before) else _ACCOUNT).search(beside):
                 return True
             if _GIT.search(beside):
                 continue
             length = _letters(plain) if length is None else length
-            if asked or length - _letters(m.group()) <= BARE_MAX:
+            if asked or (length - _letters(m.group()) <= BARE_MAX and not _IN_CODE.search(before)):
                 return True
     for name in who.names if about else ():
         # A handle, a path or a longer word that only contains the name is not the name.
         for m in re.finditer(r"(?<![\w@/.:-])%s(?![\w@/:-])" % r"\s+".join(map(re.escape, name.split())), plain):
-            if _ACCOUNT.search(plain[max(0, m.start() - NAME_NEAR):m.start()] + " | " + plain[m.end():m.end() + NAME_NEAR]):
+            if _NAMED.search(plain[max(0, m.start() - NAME_NEAR):m.start()] + " | " + plain[m.end():m.end() + NAME_NEAR]):
                 return True
     return False
 

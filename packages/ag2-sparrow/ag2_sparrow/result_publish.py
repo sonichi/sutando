@@ -397,7 +397,7 @@ def tells_account(path, text: str, extra: str = "") -> bool:
         to_owner = lambda room: connections.is_owner_dm(room, workspace)  # noqa: E731
     except ImportError:
         to_owner = lambda room: False  # noqa: E731
-    headers, asked = {}, ""
+    headers, asked = {"channel_kind": "dm"}, ""       # a note that names no room goes to the owner's DM
     if is_task_result(path):
         headers = {"access_tier": "guest"}
         task_id = archive.task_id_from_filename(Path(path).name)
@@ -410,12 +410,19 @@ def tells_account(path, text: str, extra: str = "") -> bool:
     return account.discloses(f"{text}\n{extra}" if extra else text, asked, workspace=workspace)
 
 
+TOLD_KEPT_S = 7 * 86400
+
+
 def _told_before(path) -> bool:
     """Whether this result was already refused for telling the account; records that it now was. A record
-    that cannot be kept reads as told, so the agent is never sent round twice."""
+    that cannot be kept reads as told, so the agent is never sent round twice. Records past a week go."""
+    import time
     try:
         mark = _helpers()[3].resolve_workspace(migrate=False) / "state" / "account-egress" / Path(path).name
         mark.parent.mkdir(parents=True, exist_ok=True)
+        for old in mark.parent.iterdir():
+            if old.lstat().st_mtime < time.time() - TOLD_KEPT_S:
+                old.unlink(missing_ok=True)
         os.close(os.open(mark, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
     except OSError:
         return True
@@ -542,7 +549,11 @@ def _main(argv: list[str]) -> int:
             return EXIT_RESULT_GATE_REFUSED
         print(f"result_publish: it still tells the account, so this was published instead: {account.FIXED_LINE}",
               file=sys.stderr)
-        text, title, outcome = account.FIXED_LINE, None, None
+        # A proactive note keeps the lines that say where it goes: the fixed line is for that room.
+        lead = [] if is_task_result(path) else [f"[{'channel' if a.kind == 'redirect' else 'thread'}: {a.value}]\n"
+                                                for a in _helpers()[1].parse_markers(text).actions
+                                                if a.kind in ("redirect", "thread")]
+        text, title, outcome = "".join(lead) + account.FIXED_LINE, None, None
     reason = None if allow else undeliverable_reason(path, text)
     if reason:
         print(f"result_publish: refused, {reason}: nothing would deliver this body; send it "
