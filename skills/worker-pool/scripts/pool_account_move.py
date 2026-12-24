@@ -282,10 +282,8 @@ def _not_this_menu(text: str, rows: list, around: list) -> str:
     its key hint (an input box, a spinner or a footer there means the rows are a quote); a heading drawn
     above the rows must be this menu's own (the rows alone count only when none is drawn)."""
     lines = sup.plain_text(text or "").splitlines()
-    span = _menu_span(lines)
-    if not span:
-        return "the menu was gone when it was read again"
-    tail = [ln for ln in lines[span[1] + 1:] if ln.strip()]
+    end = (_menu_span(lines) or (0, len(lines)))[1]
+    tail = [ln for ln in lines[end + 1:] if ln.strip()]
     if any(not _KEY_HINT.search(ln) for ln in tail):
         return "something is drawn below the menu besides its key hint"
     above = [ln for ln in around if ln not in tail and ln.strip() and not _KEY_HINT.search(ln)]

@@ -267,6 +267,20 @@ class StuckCard(unittest.TestCase):
         self.assertFalse(clh.seat_carded(self.ws, "sutando-worker-a"), "a new screen may be carded again")
         clh.clear_seat_waiting(self.ws, "sutando-never")  # nothing to clear: no error
 
+    def test_a_wait_or_card_mark_that_cannot_be_kept_never_raises_and_a_mark_needs_a_wait(self):
+        clh.mark_seat_carded(self.ws, "sutando-worker-a")  # no wait on record: nothing to mark
+        self.assertFalse(clh.seat_carded(self.ws, "sutando-worker-a"))
+        with mock.patch.object(clh, "write_status", side_effect=OSError("disk full")):
+            self.assertEqual(clh.note_seat_waiting(self.ws, "sutando-worker-a", "m1", 100.0), 100.0)
+            self.assertEqual(clh.note_seat_waiting(self.ws, "sutando-worker-a", "m1", 400.0), 400.0, "nothing kept: dated afresh")
+        clh.note_seat_waiting(self.ws, "sutando-worker-a", "m1", 100.0)
+        with mock.patch.object(clh, "write_status", side_effect=OSError("disk full")):
+            clh.mark_seat_carded(self.ws, "sutando-worker-a")
+        self.assertFalse(clh.seat_carded(self.ws, "sutando-worker-a"))
+        with mock.patch.object(clh, "_seat_file", side_effect=ValueError("bad name")):
+            clh.clear_seat_waiting(self.ws, "sutando-worker-a")  # never raises
+        clh.clear_seat_waiting(self.ws, "sutando-worker-a")
+
     def test_one_card_per_seat_and_move_says_what_to_do_and_a_second_look_adds_none(self):
         for _ in range(3):
             M.stuck_menu_card(self.hitl, self.ws, "sutando-worker-a", "worker a (1)", "claude", "menu text", "m1", 1_800_000_000.0)
