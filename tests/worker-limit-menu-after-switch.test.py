@@ -165,6 +165,8 @@ class RealTmux(unittest.TestCase):
         low = HINT.lower()
         for name, text in (("more on the hint line", menu(1, 1, hint=low + " · tab to amend")),
                            ("another panel's hint", menu(1, 1, hint="  enter to select · esc to cancel")),
+                           ("a dotless i", menu(1, 1, hint=low.replace("confirm", "conf\u0131rm"))),
+                           ("a long s", menu(1, 1, hint=low.replace("esc", "e\u017fc"))),
                            ("an input box below", menu(1, 1, hint=low) + "\n│ >        │\n")):
             with self.subTest(name):
                 self.pane(text)
