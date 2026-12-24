@@ -283,17 +283,33 @@ class NoList(unittest.TestCase):
         self.assertEqual(self.step(memo, run), las.HELD)
         run.setting = "off"
         self.assertEqual(self.step(memo, run, now=1000.0 + las.RETRY_S), las.OFF)
+        self.assertNotIn("note", memo)
         run.setting = "on"
         self.assertIsNone(self.step(memo, run, now=1000.0 + 2 * las.RETRY_S), "the episode is over")
         run2, memo = Runner(choices=CHOICES, rc=[5, 0]), {}
         self.assertEqual(self.step(memo, run2), las.HELD)
+        self.assertIn("unsent text", memo["note"])
+        self.assertIsNone(self.step(memo, run2, now=1000.5, current=None), "not readable for a moment is nobody's pick")
+        self.assertNotIn("settled", [k for k, v in memo.items() if v is True])
         self.assertEqual(self.step(memo, run2, now=1001.0, current="haiku"), las.NONE)
+        self.assertEqual(memo["note"], las.PICKED, "the card says what happened, not the try before it")
         self.assertIsNone(self.step(memo, run2, now=1000.0 + las.RETRY_S))
+        # A model unknown at first and read later is a pick only when it is not the limited one.
+        for later, switched in (("claude-fable-5-2", 1), ("haiku", 0)):
+            run4, memo = Runner(choices=CHOICES), {}
+            self.assertEqual(self.step(memo, run4, menu=True, current=None), las.ESCAPED)
+            self.assertEqual(self.step(memo, run4, prompt=None, current=later), las.SWITCHED if switched else las.NONE)
+            self.assertEqual(len(run4.switches), switched)
+            las._write(self.ws, "sutando-core", None, 1000.0)
         # The same between the limit menu's Escape and the switch.
         run3, memo = Runner(choices=CHOICES), {}
         self.assertEqual(self.step(memo, run3, menu=True), las.ESCAPED)
         self.assertEqual(self.step(memo, run3, prompt=None, current="haiku"), las.NONE)
         self.assertEqual([len(r.switches) for r in (run, run2, run3)], [1, 1, 0])
+        run5, memo = Runner(choices=CHOICES, rc=[5, 0]), {}
+        self.assertEqual(self.step(memo, run5), las.HELD)
+        self.assertIsNone(self.step(memo, run5, now=1000.0 + las.RETRY_S, current=None))
+        self.assertEqual(self.step(memo, run5, now=1003.0 + las.RETRY_S), las.SWITCHED, "read again, unchanged: it goes on")
 
     def test_only_an_exit_that_proves_nothing_was_typed_is_tried_again(self):
         for rc in (1, 2, 4, 6, 7, 8, 15, 125):

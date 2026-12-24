@@ -51,6 +51,7 @@ SETTING_TIMEOUT_S = 20
 UNAVAILABLE_RC, OURS_RC = 16, {3: "its session was not found", 5: "its input box held unsent text",
                                14: "its session could not be told", 17: "its screen could not be read"}
 TRIES, RETRY_S = 5, 30.0
+PICKED = "You picked another model meanwhile, so I left it at that."
 NOTHING_LEFT = "No other model is left that costs nothing extra, so I changed nothing."
 #: How many lines above a limit menu may hold the refusal it opened under.
 PANE_TAIL = 30
@@ -265,8 +266,12 @@ def step(memo: Dict, workspace: Path, socket: str, session: str, runtime: Option
             return NONE
         memo["limited"], memo["choice"] = limited, choice
     if memo.setdefault("current", current) != current:
-        memo["settled"] = True      # the person picked a model meanwhile: theirs stands
-        return NONE
+        if current is None:
+            return None             # not readable just now, which is nobody's pick: look again on the next tick
+        if memo["current"] is not None or (limited and not _is(current, limited)):
+            memo.update(settled=True, note=PICKED)      # the person picked a model meanwhile: theirs stands
+            return NONE
+        memo["current"] = current
     if menu:
         if memo.get("escaped"):
             return None         # the menu outlived its Escape: the card, once the caller's episode settles
@@ -277,6 +282,7 @@ def step(memo: Dict, workspace: Path, socket: str, session: str, runtime: Option
         return None
     memo["settled"] = True
     if not setting_on(run):         # asked again before every try: turned off since, nothing is switched
+        memo.pop("note", None)
         return OFF
     arg, name = choice["arg"], choice.get("label") or choice["arg"]
     row = {"at": now, "from": limited or current, "to": arg, "seat": seat or "", "result": "started",
