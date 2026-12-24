@@ -65,6 +65,11 @@ def run_suite(mod, tag):
         check = _check
 
 
+# The scripts an adapter with a checkout injects; without them the step names no command.
+SCRIPTS = {"room_read_script": "skills/agent-room-ops/room_ops.py",
+           "channel_env_script": "scripts/channel-env.sh"}
+
+
 def _run_cases(build_requeued_task, render_skill_prelude):
     global stored_task
     def stored_task(source="dev-ag2space", stale_dir="ag2space", prelude=True):
@@ -80,13 +85,13 @@ def _run_cases(build_requeued_task, render_skill_prelude):
             return head
         stale = "\n".join(
             render_skill_prelude("!room1:dev.ag2.space", stale_dir,
-                                 "task-dev~task-orig111"))
+                                 "task-dev~task-orig111", **SCRIPTS))
         return head + stale + "\n"
 
     # --- the observed defect: stale lane dir is replaced by the header's own ---
     out = build_requeued_task(stored_task(), "task-dev~task-req222", 1,
                               "!other:dev.ag2.space", "task-holder",
-                              channel_dir="dev-ag2space")
+                              channel_dir="dev-ag2space", **SCRIPTS)
     check("channel-env.sh dev-ag2space --room" in out,
           "requeued prelude names the injecting caller's lane")
     check("channel-env.sh ag2space --room" not in out,
@@ -107,14 +112,14 @@ def _run_cases(build_requeued_task, render_skill_prelude):
         "user_id:", "addressed_to: @peer:ag2.space\nuser_id:")
     out2 = build_requeued_task(addressed, "task-dev~task-req333", 1,
                                "!other:dev.ag2.space", "task-holder",
-                               channel_dir="dev-ag2space")
+                               channel_dir="dev-ag2space", **SCRIPTS)
     check("ADDRESSING: this message replies to @peer:ag2.space" in out2,
           "addressed_to from the header is re-rendered into the fresh prelude")
 
     # --- a task born without a prelude must not gain one ---
     out3 = build_requeued_task(stored_task(prelude=False), "task-req444", 1,
                                "!other:dev.ag2.space", "task-holder",
-                               channel_dir="dev-ag2space")
+                               channel_dir="dev-ag2space", **SCRIPTS)
     check("===SKILL INSTRUCTIONS" not in out3,
           "a prelude-less (non-owner) task requeues without gaining a prelude")
     check("===SUTANDO SYSTEM INSTRUCTIONS" in out3,
@@ -125,7 +130,7 @@ def _run_cases(build_requeued_task, render_skill_prelude):
     diverged = stored_task(source="remote", stale_dir="ag2space")
     out4 = build_requeued_task(diverged, "task-req555", 1,
                                "!other:dev.ag2.space", "task-holder",
-                               channel_dir="ag2space")
+                               channel_dir="ag2space", **SCRIPTS)
     check("channel-env.sh ag2space --room" in out4,
           "injected lane dir wins over a diverging source header")
     check("channel-env.sh remote --room" not in out4,
@@ -133,7 +138,7 @@ def _run_cases(build_requeued_task, render_skill_prelude):
 
     out5 = build_requeued_task(stored_task(source="slack"), "task-req666", 1,
                                "!other:dev.ag2.space", "task-holder",
-                               channel_dir="ag2space")
+                               channel_dir="ag2space", **SCRIPTS)
     check("channel-env.sh ag2space --room" in out5 and "channel-env.sh slack --room" not in out5,
           "cross-provider source header cannot steal the lane from the injected dir")
 
@@ -176,6 +181,16 @@ def _run_cases(build_requeued_task, render_skill_prelude):
                 / "dedup_recovery.py").read_text()
     check("channel_dir=channel_dir" in recovery,
           "recovery threads the injected dir through to the renderer")
+    check("room_read_script=ROOM_READ_SCRIPT" in bridge and "room_read_script=room_read_script" in recovery,
+          "the bridge's injected script paths reach the requeue re-render")
+
+    # --- an adapter with no script re-renders a step that names no command ---
+    out8 = build_requeued_task(stored_task(), "task-req999", 1,
+                               "!other:dev.ag2.space", "task-holder",
+                               channel_dir="dev-ag2space")
+    check("room_ops.py" not in out8 and "channel-env.sh" not in out8
+          and "CONTEXT-FIRST (unconditional)" in out8,
+          "requeue without injected scripts drops the stale command, keeps the step")
 
 
 def _finish() -> int:
