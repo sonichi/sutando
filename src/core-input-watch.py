@@ -431,6 +431,9 @@ def account_dialog_step(memo, workspace, script, socket, session, seat, runtime,
         ref = f"folder:{switch['key']}" if switch else ""
     seat_name = seat or sag.CORE
     key = f"{ref}|{d.stage if d else ''}"
+    def pane_now():
+        return cli_wedge.pane_identity(socket, cli_wedge.core_target(socket, session) or session) or ""
+
     card = {"info": info, "ref": ref, "email": d.email if d else "", "why": memo.get("why", ""),
             "account": account.__dict__ if account else None, "shown": d.shown if d else "",
             "dont_ask": bool(d and sag.picks_dont_ask(d))}
@@ -439,6 +442,8 @@ def account_dialog_step(memo, workspace, script, socket, session, seat, runtime,
         return False, {**memo, "prompt": prompt, "card": card}, card
     trace: list = []
     via = info.get("via")
+    if d is not None and not second and ref:
+        sag.close_flow(workspace, ref, seat_name, now=now)  # a first screen starts its own flow, or none
     if not enabled:
         why = "off"
     elif d is None or account is None:
@@ -449,15 +454,17 @@ def account_dialog_step(memo, workspace, script, socket, session, seat, runtime,
         why = sag.MISMATCH
     elif info.get("approved") is not True:
         why = LONE_SECOND if second else NEW_PAIR
-    elif second and not sag.flow_open(workspace, ref, seat_name):
+    elif second and not sag.flow_open(workspace, ref, seat_name, pane=pane_now(), now=now):
         why = LONE_SECOND
     else:
         if not second:
-            sag.open_flow(workspace, ref, seat_name, now=now)
+            sag.open_flow(workspace, ref, seat_name, now=now, pane=pane_now())
         extra = {k: v for k, v in (("dont_ask", False if via == "switch" else None), ("lone_second", second or None)) if v is not None}
         LAST_TRACE.clear()
         why = (answer or answer_account)(socket, session, account, **extra)
         trace = list(LAST_TRACE)
+        if second and why == sag.ANSWERED:
+            sag.close_flow(workspace, ref, seat_name, now=now)
     label = str(info.get("label") or "")
     sag.note(workspace, ref, seat_name, why, label, now=now, detail=",".join(trace))
     card["why"] = why

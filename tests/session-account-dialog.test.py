@@ -1272,15 +1272,18 @@ class MonitorHook(unittest.TestCase):
                       "answer it for you. This covers every session on this computer, the core and its workers", body)
         self.assertNotIn("Always for these two accounts", body)
 
-    def test_a_lone_second_screen_is_answered_only_inside_a_flow_this_seat_opened_under_the_switch(self):
-        _, memo, _ = self.step(prompt=account_screen(org="Acme Corp", four=True, started=STARTED))
-        self.assertEqual(len(self.answers), 1, "the first screen of a covered switch is answered")
-        self.assertTrue(sag.flow_open(self.ws, "f:k:1", sag.CORE), "and its flow is on disk, for a restarted monitor too")
-        for name, held in (("a fresh monitor", {}), ("right after this monitor answered the first", memo)):
+    def test_a_lone_second_screen_is_answered_once_inside_a_flow_this_seat_opened_under_the_switch(self):
+        first = account_screen(org="Acme Corp", four=True, started=STARTED)
+        for name, fresh in (("a fresh monitor", True), ("right after this monitor answered the first", False)):
             for second in (copy_screen(org="Acme Corp"), continue_screen(org="Acme Corp")):
+                _, memo, _ = self.step(prompt=first)
+                self.assertTrue(sag.flow_open(self.ws, "f:k:1", sag.CORE), "its flow is on disk, for a restarted monitor too")
                 before = len(self.answers)
-                acted, _, card = self.step(held, prompt=second)
+                acted, _, card = self.step({} if fresh else memo, prompt=second)
                 self.assertEqual((acted, card["why"], len(self.answers)), (True, sag.ANSWERED, before + 1), name)
+                self.assertFalse(sag.flow_open(self.ws, "f:k:1", sag.CORE), "answered: the flow ends")
+                acted, _, card = self.step({}, prompt=second)
+                self.assertEqual((acted, card["why"], len(self.answers)), (False, M.LONE_SECOND, before + 1), "no second key")
         # another switch, no flow of this seat's under it: the owner's, no key
         self.info = {**self.info, "ref": "f:k:2"}
         before = len(self.answers)
@@ -1294,6 +1297,24 @@ class MonitorHook(unittest.TestCase):
         self.info = {**self.info, "ref": "f:k:1", "approved": False}
         acted, _, card = self.step({}, prompt=copy_screen(org="Acme Corp"))
         self.assertEqual((acted, card["why"], len(self.answers)), (False, M.LONE_SECOND, before))
+
+    def test_a_first_screen_the_switch_does_not_cover_ends_the_flow_and_so_does_time_or_another_pane(self):
+        first = account_screen(org="Acme Corp", four=True, started=STARTED)
+        second = copy_screen(org="Acme Corp")
+        self.step(prompt=first)
+        self.assertTrue(sag.flow_open(self.ws, "f:k:1", sag.CORE))
+        self.info = {**self.info, "approved": False}  # a first screen of a third account
+        self.step({}, prompt=first)
+        self.assertFalse(sag.flow_open(self.ws, "f:k:1", sag.CORE))
+        self.info = {**self.info, "approved": True}
+        before = len(self.answers)
+        acted, _, card = self.step({}, prompt=second)
+        self.assertEqual((acted, card["why"], len(self.answers)), (False, M.LONE_SECOND, before), "no key for the third account's second screen")
+        sag.open_flow(self.ws, "f:k:1", sag.CORE, now=1000.0, pane="1:100")
+        self.assertTrue(sag.flow_open(self.ws, "f:k:1", sag.CORE, pane="1:100", now=1000.0 + sag.FLOW_TTL_S))
+        self.assertFalse(sag.flow_open(self.ws, "f:k:1", sag.CORE, pane="1:100", now=1000.0 + sag.FLOW_TTL_S + 1), "too old")
+        self.assertFalse(sag.flow_open(self.ws, "f:k:1", sag.CORE, pane="2:100", now=1001.0), "another process in the pane")
+        self.assertTrue(sag.flow_open(self.ws, "f:k:1", sag.CORE, pane="", now=1001.0), "a pane not known now ties it to nothing")
 
     def test_other_screens_and_codex_are_left_alone(self):
         self.assertEqual(self.step(kind="unknown"), (False, {"tried": []}, None))

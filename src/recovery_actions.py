@@ -512,6 +512,14 @@ REMEMBERED = " From now on a session started on {start} continues on {dest} with
 NOT_REMEMBERED = " This pair could not be remembered, so the next session that asks will ask you again."
 
 
+def _pane_identity(target: Target) -> str:
+    try:
+        import cli_wedge
+        return cli_wedge.pane_identity(target.socket, cli_wedge.core_target(target.socket, target.session) or target.session) or ""
+    except Exception:  # noqa: BLE001 - an unknown pane ties the flow to nothing
+        return ""
+
+
 def _continue_account(req, target: Target, now: float, always: bool = False):
     """The card's continue buttons: the same verified answer the monitor gives, for exactly the pair and
     organisation the card names. With `always` the screen's "don't ask again" row is chosen where the gate
@@ -528,8 +536,12 @@ def _continue_account(req, target: Target, now: float, always: bool = False):
         saved = target.approve_pair is not None and target.approve_pair(account)
         kept = REMEMBERED.format(start=account.start, dest=dest) if saved else NOT_REMEMBERED
     ref = str(subject.get("account_ref") or "")
-    sag.open_flow(target.workspace, ref, target.seat or sag.CORE, now=now)  # the owner's tap opens this seat's flow
+    seat = target.seat or sag.CORE
+    pane = _pane_identity(target)
+    sag.open_flow(target.workspace, ref, seat, now=now, pane=pane)  # the owner's tap opens this seat's flow
     got = target.answer_account(account, always)
+    if got != sag.ANSWERED or not account.start:
+        sag.close_flow(target.workspace, ref, seat, now=now)  # a second screen, or no answer, ends it
     sag.note(target.workspace, ref, target.seat or sag.CORE, got, email, by="owner", now=now)
     if got == sag.ANSWERED:
         return "done", None, f"Continued the session on {dest}.{kept}", {}

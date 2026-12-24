@@ -308,25 +308,33 @@ def _same_org(drawn: str, own) -> bool:
     return bool(own) and drawn.strip().lower() == own.lower()
 
 
+def _org_ok(drawn: str, email, own) -> bool:
+    """Whether the organisation a screen draws beside `email` (none: "") is that account's own (`own`, the saved
+    one). Recorded screens draw a team's name and none for a personal account, so none drawn is the personal
+    account only; a team, or an organisation not saved, with none drawn is not covered, nor is any drawn
+    name that is not the saved one."""
+    own = str(own or "").strip()
+    if drawn:
+        return _same_org(drawn, own)
+    return own.lower() == f"{str(email or '').strip().lower()}'s organization"
+
+
 def covers(got: dict, start, dest, org) -> bool:
     """Whether the switch `got` (from `expected`) is one the owner confirmed and a screen belongs to it:
-    the login is the account moved to (its address), and, on a first screen, `start` ("Started as" text, None
-    for a second screen) is the account left: its address, and, when the text draws an organisation, that
-    account's own (one address can be in several organisations: another one is a third account). The
-    organisation text is a check, never a key: one the screen draws after the login must be the destination's
-    own; none drawn is fine. Both starts and
-    destinations of other accounts, and any switch the owner did not confirm, are not covered."""
+    the login is the account moved to (its address and organisation, `_org_ok`), and, on a first screen,
+    `start` ("Started as" text, None for a second screen) is the account left (its address and organisation,
+    the same way: one address can sit in several organisations, and each is another account). The
+    organisation text is a check, never a key. Other accounts, and any switch the owner did not confirm, are
+    not covered."""
     if got.get("status") != "expected" or got.get("by") != TAP or got.get("confirmed") is not True or not got.get("email"):
         return False
     if _address(dest) != str(got["email"]).strip().lower():
         return False
-    drawn = str(org or "").strip()
-    if drawn and got.get("org") and drawn != got["org"] and drawn != f"{got['email']}'s Organization":
+    if not _org_ok(str(org or "").strip(), got["email"], got.get("org")):
         return False
     if start is None:
         return True
     left = got.get("from_email")
     if not left or _address(start) != left:
         return False
-    start_org = _drawn_org(start)
-    return not start_org or _same_org(start_org, got.get("from_org"))
+    return _org_ok(_drawn_org(start), left, got.get("from_org"))

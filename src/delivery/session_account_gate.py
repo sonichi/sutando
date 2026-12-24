@@ -502,21 +502,28 @@ def note(workspace: Path, ref: str, seat: str, outcome: str, label: str = "", by
 
 
 FLOW = "flow-open"
+#: A flow ends when its second screen is answered, when its seat shows a first screen the switch does not
+#: cover, when the pane's process changes, and in any case after this long.
+FLOW_TTL_S = 900.0
 
 
-def open_flow(workspace: Path, ref: str, seat: str, now: Optional[float] = None) -> bool:
-    """Keep that `seat` has a first screen under switch `ref` that the switch's own consent covers (the
-    monitor verified it, or the owner answered its card): its second screen may then be answered by whoever
-    finds it, for as long as the switch's record stands, also after a monitor restart. True when kept."""
+def _flows(entry: dict) -> dict:
+    got = entry.get("flow")
+    return {k: v for k, v in got.items() if isinstance(k, str) and isinstance(v, dict)} if isinstance(got, dict) else {}
+
+
+def _edit_flow(workspace: Path, ref: str, seat: str, flow: Optional[dict], now: float) -> bool:
     from local_record import write_whole
-    if not ref or not seat:
-        return False
-    now = time.time() if now is None else now
     try:
         with _lock(workspace):
             switches = _read(workspace)
             entry = dict(switches.get(ref) or {"at": int(now)})
-            entry["flow"] = sorted(set(_seats(entry, "flow")) | {seat})[:SEATS_MAX]
+            flows = _flows(entry)
+            if flow is None:
+                flows.pop(seat, None)
+            else:
+                flows[seat] = flow
+            entry["flow"] = dict(sorted(flows.items())[:SEATS_MAX])
             switches[ref] = entry
             kept = sorted(switches.items(), key=lambda kv: kv[1].get("at") or 0)[-MAX_SWITCHES:]
             write_whole(_record_path(workspace), {"v": 1, "switches": dict(kept)})
@@ -525,9 +532,38 @@ def open_flow(workspace: Path, ref: str, seat: str, now: Optional[float] = None)
         return False
 
 
-def flow_open(workspace: Path, ref: str, seat: str) -> bool:
-    """Whether `open_flow` kept `seat` under `ref`."""
-    return bool(ref) and seat in (_read(workspace).get(ref) or {}).get("flow", [])
+def open_flow(workspace: Path, ref: str, seat: str, now: Optional[float] = None, pane: str = "") -> bool:
+    """Keep that `seat` has a first screen under switch `ref` that the switch's own consent covers (the
+    monitor verified it, or the owner answered its card): its second screen may then be answered, once, by
+    whoever finds it in the same pane process within FLOW_TTL_S, also after a monitor restart. True when kept."""
+    if not ref or not seat:
+        return False
+    now = time.time() if now is None else now
+    return _edit_flow(workspace, ref, seat, {"at": now, "pane": str(pane or "")}, now)
+
+
+def close_flow(workspace: Path, ref: str, seat: str, now: Optional[float] = None) -> bool:
+    """End `seat`'s flow under `ref`: a later second screen there is the owner's to answer."""
+    if not ref or not seat:
+        return False
+    if not flow_open(workspace, ref, seat, now=now, ignore_pane=True):
+        return True
+    return _edit_flow(workspace, ref, seat, None, time.time() if now is None else now)
+
+
+def flow_open(workspace: Path, ref: str, seat: str, pane: str = "", now: Optional[float] = None,
+              ignore_pane: bool = False) -> bool:
+    """Whether `open_flow` kept `seat` under `ref`, within FLOW_TTL_S, for this pane process (`pane`, as
+    given at the open: one that was not known then, or is not known now, ties it to nothing)."""
+    got = _flows((_read(workspace).get(ref) or {})).get(seat) if ref else None
+    if not got:
+        return False
+    now = time.time() if now is None else now
+    at = got.get("at")
+    if not isinstance(at, (int, float)) or isinstance(at, bool) or not -60.0 <= now - at <= FLOW_TTL_S:
+        return False
+    kept = str(got.get("pane") or "")
+    return ignore_pane or not (kept and pane) or kept == pane
 
 
 def card_guard(session: str, ref: Optional[str]) -> str:

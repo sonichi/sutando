@@ -3,9 +3,9 @@
 
 The approval is the switch's own record (account keys, address left, time), not a text pair matched against
 words Claude Code draws: the screen only has to be this dialog, show A's address as "Started as" and B's as
-the login. The organisation drawn after the login may differ in wording or be left out; one that names another
-organisation than B's is the owner's to answer. The second screen belongs to the same flow: it is answered by
-whoever finds it, also after a monitor restart, while the switch's record stands. A first try that could not
+the login. An organisation drawn must be the saved one of that account; none drawn counts for a personal
+account only (recorded screens draw a team's name). The second screen belongs to the same flow: it is answered
+once, by whoever finds it in the same pane, also after a monitor restart, and the flow then ends. A first try that could not
 confirm its selection is looked at again, and its one card follows after a minute.
 
 Unit tests cover the record (skills/account-switch/scripts/signin_moves.py) and the monitor step; the last
@@ -89,39 +89,56 @@ class Covers(Switch):
     def covers(self, start, dest, org, got=None):
         return signin_moves.covers(got or signin_moves.expected(self.ws, self.folder), start, dest, org)
 
-    def test_the_confirmed_switch_covers_a_first_screen_whatever_its_organisation_wording(self):
-        for org in ("", "to@example.com's Organization"):
-            for start in ("from@example.com", START_A, "FROM@example.com (Org A)", "from@example.com (Renamed)"):
+    def test_the_confirmed_switch_covers_a_first_screen_drawn_as_its_accounts_are(self):
+        # A is in a team (drawn by name), B is personal (none drawn, or its own spelling).
+        for org in ("", "to@example.com's Organization", "TO@example.com's organization"):
+            for start, want in ((START_A, True), ("FROM@example.com (org a)", True), ("from@example.com (Renamed)", False),
+                                ("from@example.com", False), ("from@example.com (to@example.com's Organization)", False)):
                 with self.subTest(org=org, start=start):
-                    self.assertEqual(self.covers(start, "to@example.com", org), start != "from@example.com (Renamed)")
+                    self.assertEqual(self.covers(start, "to@example.com", org), want)
 
-    def test_the_started_as_organisation_is_the_account_lefts_own_or_none(self):
-        """One address can sit in several organisations: another one's name is a third account."""
-        for start, want in (("from@example.com", True), ("from@example.com (Org A)", True),
-                            ("from@example.com (org a)", True), ("from@example.com (Org Z)", False),
-                            ("from@example.com (to@example.com's Organization)", False)):
-            with self.subTest(start=start):
-                self.assertEqual(self.covers(start, "to@example.com", ""), want)
-        # an account whose own organisation is the personal one: that spelling is its own, another is not
-        for own, cases in (("from@example.com's Organization", (("from@example.com", True),
-                                                                ("from@example.com (from@example.com's Organization)", True),
-                                                                ("from@example.com (Org A)", False))),
-                           ("", (("from@example.com", True), ("from@example.com (Org A)", False)))):
-            self.switch(B)
-            index = signins._index(self.ws)
-            index[account_digest(A)]["account"] = {**A, "organizationName": own}
-            signins._write_index(self.ws, index)
-            got = signin_moves.expected(self.ws, self.folder)
-            for start, want in cases:
-                with self.subTest(own=own, start=start):
-                    self.assertEqual(self.covers(start, "to@example.com", "", got), want)
+    def test_todays_case_a_team_to_a_personal_account_with_none_drawn_goes_on_by_itself(self):
+        got = {"status": "expected", "by": "tap", "confirmed": True, "email": "me@personal.example", "org": "me@personal.example's Organization",
+               "from_email": "me@team.example", "from_org": "AG2"}
+        self.assertTrue(signin_moves.covers(got, "me@team.example (AG2)", "me@personal.example", ""))
+        self.assertTrue(signin_moves.covers(got, None, "me@personal.example", ""))
+        self.assertFalse(signin_moves.covers(got, "me@team.example", "me@personal.example", ""), "a team's account draws its name")
+
+    def test_the_grid_of_start_and_destination_accounts_by_what_the_screen_draws(self):
+        """Each account is personal, in a team or not known; the screen draws its own organisation, another or none."""
+        def own(kind, email):
+            return {"personal": f"{email}'s Organization", "team": "Team One", "unknown": ""}[kind]
+
+        def drawn_for(how, kind, email):
+            return {"own": own(kind, email), "other": "Team Two", "none": ""}[how]
+
+        def ok(kind, how, email):  # none drawn is the personal account's; a name must be the saved one; unknown: never
+            return (how == "none" and kind == "personal") or (how == "own" and kind in ("personal", "team"))
+
+        for sk in ("personal", "team", "unknown"):
+            for dk in ("personal", "team", "unknown"):
+                for sh in ("own", "other", "none"):
+                    for dh in ("own", "other", "none"):
+                        got = {"status": "expected", "by": "tap", "confirmed": True, "email": "to@example.com",
+                               "org": own(dk, "to@example.com"), "from_email": "from@example.com",
+                               "from_org": own(sk, "from@example.com")}
+                        sd, dd = drawn_for(sh, sk, "from@example.com"), drawn_for(dh, dk, "to@example.com")
+                        start = f"from@example.com ({sd})" if sd else "from@example.com"
+                        want = ok(sk, sh, "from@example.com") and ok(dk, dh, "to@example.com")
+                        with self.subTest(start=(sk, sh), dest=(dk, dh)):
+                            self.assertEqual(signin_moves.covers(got, start, "to@example.com", dd), want)
+                            self.assertEqual(signin_moves.covers(got, None, "to@example.com", dd), ok(dk, dh, "to@example.com"))
 
     def test_an_organisation_the_screen_draws_that_is_not_the_destinations_is_the_owners(self):
         self.assertFalse(self.covers(START_A, "to@example.com", "Other Org"))
         got = self.switch(B_WORK)
         self.assertTrue(self.covers(START_A, "to@example.com", "Org B", got))
-        self.assertTrue(self.covers(START_A, "to@example.com", "", got), "none drawn is fine")
+        self.assertFalse(self.covers(START_A, "to@example.com", "", got), "a team draws its name: none is another account")
+        self.assertFalse(self.covers(START_A, "to@example.com", "to@example.com's Organization", got), "the personal one is not Org B")
         self.assertFalse(self.covers(START_A, "to@example.com", "Org A", got))
+        unknown = {**got, "org": ""}
+        self.assertFalse(self.covers(START_A, "to@example.com", "Org X", unknown), "an organisation not saved matches nothing")
+        self.assertFalse(self.covers(START_A, "to@example.com", "", unknown))
 
     def test_other_starts_other_destinations_and_unconfirmed_switches_are_not_covered(self):
         self.assertFalse(self.covers("third@example.com (Org C)", "to@example.com", ""), "a session started on a third account")
