@@ -305,6 +305,46 @@ class Repairing(Case):
             self.assertEqual(win.set, [], why)
         self.assertEqual(self.run_repair(FakeWindows(None))[0], private_file.Repair(skipped="absent"))
 
+    def recorded(self):
+        if not self.record.exists():
+            return []
+        return [json.loads(line) for line in self.record.read_text().splitlines()]
+
+    def test_an_exposed_file_left_alone_is_reported_and_a_private_or_irregular_one_is_not(self):
+        admins, open_to = "S-1-5-32-544", [*MINE, (GROUP, READ, 0, 0x10)]
+        for given, why in ((facts(open_to, owner=admins), "not owned by this user"),
+                           (facts(open_to, links=2), "it has more than one name")):
+            if self.record.exists():
+                self.record.unlink()
+            win = FakeWindows(given)
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(self.run_repair(win), (private_file.Repair(skipped=why), []))
+            problem = f"open to another account and left alone: {why}"
+            self.assertEqual(win.set, [], "reported, never changed")
+            self.assertEqual(err.getvalue(), f"private_file: {self.path}: {problem}\n")
+            self.assertEqual([(r["path"], r["problem"]) for r in self.recorded()], [(self.path, problem)])
+        self.record.unlink()
+        for given in (facts(MINE, owner=admins), facts(MINE, links=2), facts(open_to, regular=False)):
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                self.run_repair(FakeWindows(given))
+            self.assertEqual((err.getvalue(), self.recorded()), ("", []))
+
+    def test_a_repeated_problem_keeps_one_line_with_the_latest_time(self):
+        exposed = facts([*MINE, (GROUP, READ, 0, 0x10)], owner="S-1-5-32-544")
+        with contextlib.redirect_stderr(io.StringIO()), mock.patch.object(private_file.time, "time") as clock:
+            for at in (100, 200, 300):
+                clock.return_value = at
+                self.run_repair(FakeWindows(exposed))
+            self.assertEqual([r["at"] for r in self.recorded()], [300])
+            # Another file's line, and a different problem for this file, are each their own line.
+            private_file.report("other", "x")
+            private_file.report(self.path, "written without the private access list")
+            clock.return_value = 400
+            private_file.report("other", "x")
+            self.run_repair(FakeWindows(exposed))
+            self.assertEqual([(r["at"], r["path"]) for r in self.recorded()],
+                             [(300, self.path), (300, self.path), (400, "other"), (400, self.path)])
+
     def test_a_repair_that_fails_is_reported_and_never_raises(self):
         for step in ("open", "facts", "set"):
             win, err = FakeWindows(facts([*MINE, (GROUP, READ, 0, 0)]), fail={step: OSError("no")}), io.StringIO()
@@ -312,7 +352,7 @@ class Repairing(Case):
                 done, said = self.run_repair(win)
             self.assertEqual((done, said), (private_file.Repair(skipped="failed (OSError)"), []))
             self.assertIn("its access list could not be made private (OSError)", err.getvalue())
-        self.assertEqual(len(private_file.recent_problems(self.record, since=0)), 3)
+        self.assertEqual(len(private_file.recent_problems(self.record, since=0)), 1, "one line for one problem")
 
     def test_the_protected_list_names_this_user_system_and_administrators_only(self):
         self.assertEqual(private_file.private_sddl(ME), f"O:{ME}D:P(A;;FA;;;{ME})(A;;FA;;;SY)(A;;FA;;;BA)")

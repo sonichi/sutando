@@ -94,7 +94,8 @@ def _problems_path() -> str:
 
 def report(path: Any, what: str, error: Optional[BaseException] = None) -> None:
     """Say on stderr, and in the record health-check reads, that `path` is not private. The
-    line names the file and the failure, never anything the file holds. Never raises."""
+    line names the file and the failure, never anything the file holds; a repeat of a file's
+    last line replaces it. Never raises."""
     why = f"{what} ({type(error).__name__})" if error is not None else what
     with contextlib.suppress(Exception):
         print(f"private_file: {path}: {why}", file=sys.stderr)
@@ -105,8 +106,15 @@ def report(path: Any, what: str, error: Optional[BaseException] = None) -> None:
         kept = []
         with contextlib.suppress(OSError):
             with open(record, encoding="utf-8") as fh:
-                kept = fh.read().splitlines()[-(PROBLEMS_KEPT - 1):]
-        kept.append(json.dumps({"at": int(time.time()), "path": str(path), "problem": why}))
+                kept = fh.read().splitlines()
+        new = {"at": int(time.time()), "path": str(path), "problem": why}
+        for i in range(len(kept) - 1, -1, -1):
+            with contextlib.suppress(ValueError, AttributeError):
+                if json.loads(kept[i]).get("path") == new["path"]:
+                    if json.loads(kept[i]).get("problem") == why:
+                        del kept[i]
+                    break
+        kept = kept[-(PROBLEMS_KEPT - 1):] + [json.dumps(new)]
         os.makedirs(os.path.dirname(record), exist_ok=True)
         with open(record, "w", encoding="utf-8") as fh:
             fh.write("\n".join(kept) + "\n")
@@ -176,7 +184,8 @@ def replace_text(path: Any, text: str, mode: int = 0o600, *, fsync: bool = False
 def repair(path: Any, *, win: Any = None, log: Optional[Callable[[str], None]] = None) -> Repair:
     """Give an existing file the protected list, when it is a regular file with one name that
     this user owns and another account has access. Says which accounts lost access. Does
-    nothing off Windows, to a folder or a link, or to a file that is already private."""
+    nothing off Windows, to a folder or a link, or to a file that is already private; a file
+    left alone for its owner or a second name while another account has access is reported."""
     if not _is_windows():
         return Repair()
     path = os.fspath(path)
@@ -189,6 +198,8 @@ def repair(path: Any, *, win: Any = None, log: Optional[Callable[[str], None]] =
             facts = layer.facts(handle)
             skipped = why_not_repaired(facts)
             if skipped:
+                if facts.regular and others_with_access(facts):
+                    report(path, f"open to another account and left alone: {skipped}")
                 return Repair(skipped=skipped)
             removed = others_with_access(facts)
             if not removed:
