@@ -108,20 +108,42 @@ class _DmHeld(agent_actions.ActionError):
     """The owner's DM is not confirmed as this agent's and this owner's alone, so nothing was sent."""
 
 
-def _dm_hold(cfg: dict, record: dict) -> "str | None":
-    """Why nothing may go to the owner's DM now, or None: the bridge's one guard for owner-private sends."""
+def _dm_hold(cfg: dict, record: dict, call: agent_actions.Client) -> "str | None":
+    """Why nothing may go to the owner's DM now, or None. It may only when the record's owner is the registered
+    owner and exactly the two are in the room. The relay is asked first, once: another owner or none, someone else, a
+    missing member or an unclear list there is final. Only what it could not read is asked over `call`, which must confirm both."""
     os.environ["AG2_DEVICE_ENV"] = str(_cli.device_env_path())
     for key, name in (("STATE_DIR", "AGENT_CONNECT_STATE_DIR"), ("GATEWAY_INSTANCE", "GATEWAY_INSTANCE"),
                       ("AGENT_MXID", "AGENT_MXID")):
         if cfg.get(key):
             os.environ[name] = cfg[key]
-    from ... import remote_gateway_bridge
-    return remote_gateway_bridge._owner_dm_send_hold(record["room"], {k: record[k] for k in ("agent", "owner")})
+    from ... import remote_gateway_bridge as bridge
+    two, room = {k: record[k] for k in ("agent", "owner")}, record["room"]
+    if bridge._reenroll_identity() != two["agent"]:
+        return "the card is another agent's"
+    facts = bridge._owner_dm_facts(room, two["agent"], two["owner"])
+    if (facts.owner, facts.members) == (bridge.OWNER_SAME, bridge.ROOM_EXACT):
+        return None
+    over_mcp = "not asked"
+    if facts.owner in (bridge.OWNER_SAME, bridge.NOT_READ) and facts.members in (bridge.ROOM_EXACT, bridge.NOT_READ):
+        try:
+            same = _who(call, cfg) == two  # before the members, so they are read last
+            ids, unclear, _says = bridge._members_shown(call.read("room.members.list", {}, room))
+            over_mcp = "confirmed" if same and not unclear and ids == set(two.values()) else \
+                f"{unclear or f'{len(ids)} members'}, {'the same' if same else 'another'} agent and owner"
+        except (agent_actions.ActionError, NotAsked) as e:
+            over_mcp = f"not read ({diagnostics.describe(e)})"
+    said = (f"over the relay, owner: {facts.owner}, members: {facts.members}"
+            + (f" ({facts.detail})" if facts.detail else "") + f"; over MCP: {over_mcp}")
+    # Only to the file: this can run in the hook's step, whose stdout is its answer. No id is in it.
+    bridge._append_log_file("[remote-gateway-bridge] owner card: " + diagnostics.scrub(
+        f"{said}; {'sent' if over_mcp == 'confirmed' else 'held'}"))
+    return None if over_mcp == "confirmed" else f"the owner DM is not confirmed: {said}"
 
 
 def _to_owner(cfg: dict, call: agent_actions.Client, record: dict, action: str, arguments: dict, suffix="") -> dict:
     """One call that writes in the owner's DM, checked right before it."""
-    if why := _dm_hold(cfg, record):
+    if why := _dm_hold(cfg, record, call):
         raise _DmHeld(why, transient=True)
     return call.execute(action, arguments, record["room"], record["operation_id"] + suffix)
 

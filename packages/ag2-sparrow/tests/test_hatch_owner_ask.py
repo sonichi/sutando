@@ -36,6 +36,7 @@ class Space:
     def __init__(self):
         self.questions, self.operations, self.calls = {}, {}, []
         self.fail, self.owner, self.actor = [], OWNER, AGENT
+        self.members = [AGENT, OWNER]
         self.safe_refuses = self.lookup = self.no_messages = False
         space = self
 
@@ -79,6 +80,11 @@ class Space:
                 "action": "room.question.ask", "room_id": self.questions[found[1]]["room_id"],
                 "result": {"question_id": found[1]}}}) if found and self.lookup else (
                 False, {"code": "NOT_FOUND"})
+        if name == "room.action.read" and a["action"] == "room.members.list":
+            if isinstance(self.members, dict):
+                return True, {"result": self.members}
+            return (False, {"code": "UPSTREAM_UNAVAILABLE"}) if self.members is None else (
+                True, {"result": {"members": [{"user_id": m, "display_name": ""} for m in self.members]}})
         if name == "room.action.read":
             q = self.questions[a["arguments"]["question_id"]]
             return True, {"result": {"room_id": q["room_id"], "question": q}}
@@ -287,7 +293,7 @@ class Asking(Base):
         self.space.fail = [503]
         checks = []
         with mock.patch.object(owner_ask, "_who", return_value={"agent": AGENT, "owner": OWNER}), \
-                mock.patch.object(owner_ask, "_dm_hold", lambda _c, r: checks.append((r["agent"], r["owner"])) or (
+                mock.patch.object(owner_ask, "_dm_hold", lambda _c, r, _call: checks.append((r["agent"], r["owner"])) or (
                 "not private" if len(checks) == 2 else None)):
             self.assertEqual(self.hold()[0], cli.REPLY_POSTED)
         self.assertEqual(checks, [(AGENT, OWNER)] * 3)
@@ -303,7 +309,113 @@ class Asking(Base):
                     "members": [{"user_id": m} for m in members]}
             with self.subTest(owner=owner, members=members), mock.patch.dict(os.environ), \
                     mock.patch.object(bridge, "_req", answer):
-                self.assertEqual(REAL_HOLD(self.cfg, record) is None, free)
+                self.space.owner, self.space.members = owner, members
+                self.assertEqual(REAL_HOLD(self.cfg, record, owner_ask.client(self.cfg)) is None, free)
+
+    #: What each road can show. None: that read fails.
+    THIRD = "@third:example.org"
+    ROOMS = {"the two": [AGENT, OWNER], "a third": [AGENT, OWNER, THIRD], "owner missing": [AGENT],
+             "one twice": [AGENT, OWNER, OWNER], "failed": None}
+    BOTH = [{"user_id": AGENT}, {"user_id": OWNER}]
+    #: Lists of the two that are not a clear, whole list, and answers with no list.
+    UNCLEAR = {"has_more": {"members": BOTH, "has_more": True}, "a next page": {"members": BOTH, "next_batch": "t"},
+               "a larger total": {"members": BOTH, "total": 3}, "a smaller total": {"members": BOTH, "total": 1},
+               "a total that is no number": {"members": BOTH, "total": None},
+               "a row with no id": {"members": [*BOTH, {}]}, "a row that is no record": {"members": [*BOTH, "x"]},
+               "an error beside the list": {"members": BOTH, "error": "e"}, "no list but more": {"members": None, "total": 3}}
+    NO_LIST = {"an error": {"error": "e"}, "a null list": {"members": None}, "no object": []}
+
+    def dm_hold(self, relay_owner, relay_room, mcp_owner, mcp_room, extra=None):
+        """(whether the card may go, the relay calls, whether MCP was asked, the log) for one check."""
+        from ag2_sparrow import remote_gateway_bridge as bridge
+        calls, rooms = [], [relay_room] if not isinstance(relay_room, tuple) else list(relay_room)
+
+        def relay(method, path, *a, **k):
+            calls.append(path)
+            if path == "/v1/agents":
+                if relay_owner is None:
+                    raise ValueError("Unterminated string")
+                if isinstance(relay_owner, dict):
+                    return relay_owner
+                return {"agents": [{"id": AGENT, "owner": relay_owner}]}
+            members = rooms.pop(0) if len(rooms) > 1 else rooms[0]
+            if members is None:
+                raise ValueError("Unterminated string")
+            if isinstance(members, dict) or members == []:
+                return members
+            return {"members": [{"user_id": m} for m in members], **(extra or {})}
+        self.space.owner, self.space.members = mcp_owner, mcp_room
+        self.space.calls.clear()
+        log = self.state / "bridge.log"
+        log.unlink(missing_ok=True)
+        out = io.StringIO()
+        with mock.patch.dict(os.environ), mock.patch.object(bridge, "_req", relay), contextlib.redirect_stdout(out), \
+                mock.patch.object(bridge, "_LOG_DIR", self.state), mock.patch.object(bridge, "_LOG_FILE", log):
+            why = REAL_HOLD(self.cfg, {"room": DM, "agent": AGENT, "owner": OWNER}, owner_ask.client(self.cfg))
+        self.assertEqual(out.getvalue(), "", "the hook's step answers on stdout")
+        return why is None, calls, bool(self.space.calls), log.read_text() if log.exists() else ""
+
+    def test_the_card_goes_only_in_the_allowed_cells_of_owner_by_members_by_mcp(self):
+        other = "@new-owner:example.org"
+        sent = set()
+        for owner_is, relay_owner in (("same", OWNER), ("another", other), ("another server's", "@owner:else.org"),
+                                      ("nobody", ""), ("null", {"agents": [{"id": AGENT, "owner": None}]}),
+                                      ("no row", {"agents": [{"id": ASKER, "owner": OWNER}]}),
+                                      ("an empty list", {"agents": []}), ("no list", {"error": "e"}), ("failed", None)):
+            for room, relay_room in {**self.ROOMS, **self.UNCLEAR, **self.NO_LIST}.items():
+                for mcp_owner in (OWNER, other):
+                    for mcp, mcp_room in {**self.ROOMS, **self.UNCLEAR}.items():
+                        cell = (owner_is, room, "same" if mcp_owner == OWNER else "another", mcp)
+                        with self.subTest(cell):
+                            goes, calls, asked, _log = self.dm_hold(relay_owner, relay_room, mcp_owner, mcp_room)
+                            open_ = owner_is in ("same", "no list", "failed") and (
+                                room in ("the two", "failed", *self.NO_LIST))
+                            settled = owner_is == "same" and room == "the two"
+                            self.assertEqual(asked, open_ and not settled, "MCP is asked only what the relay left open")
+                            self.assertLessEqual(calls.count("/v1/room"), 1, "the members are read once")
+                            self.assertEqual(goes, settled or (open_ and cell[2:] == ("same", "the two")))
+                            if goes:
+                                sent.add(cell)
+        self.assertEqual({c for c in sent if c[2:] == ("same", "the two")},
+                         {(o, r, "same", "the two") for o in ("same", "no list", "failed")
+                          for r in ("the two", "failed", *self.NO_LIST)})
+        self.assertEqual({c[:2] for c in sent if c[2:] != ("same", "the two")}, {("same", "the two")})
+
+    def test_a_former_owner_gets_no_card_when_only_mcp_still_names_them(self):
+        self.assertFalse(self.dm_hold("@new-owner:example.org", [AGENT, OWNER], OWNER, [AGENT, OWNER])[0])
+
+    def test_a_registry_that_names_nobody_for_this_agent_blocks_and_mcp_is_not_asked(self):
+        for name, answer in (("no row", {"agents": [{"id": ASKER, "owner": OWNER}]}), ("an empty list", {"agents": []}),
+                             ("a cleared owner", {"agents": [{"id": AGENT, "owner": ""}]})):
+            with self.subTest(name):
+                goes, _calls, asked, log = self.dm_hold(answer, [AGENT, OWNER], OWNER, [AGENT, OWNER])
+                self.assertEqual((goes, asked), (False, False))
+                self.assertIn("owner: nobody", log)
+
+    def test_a_third_person_seen_once_blocks_even_if_a_later_read_fails(self):
+        third = [AGENT, OWNER, self.THIRD]
+        self.assertFalse(self.dm_hold(OWNER, (third, None), OWNER, [AGENT, OWNER])[0])
+        self.assertFalse(self.dm_hold(OWNER, third, OWNER, [AGENT, OWNER], {"next_batch": "t"})[0], "in a partial list")
+
+    def test_a_list_of_the_two_that_says_there_is_more_blocks_and_mcp_is_not_asked(self):
+        for name in ("a larger total", "has_more", "a row with no id"):
+            for relay_owner in (OWNER, None):
+                with self.subTest(name, owner=relay_owner):
+                    goes, _calls, asked, log = self.dm_hold(relay_owner, self.UNCLEAR[name], OWNER, [AGENT, OWNER])
+                    self.assertEqual((goes, asked), (False, False))
+                    self.assertIn("members: an unclear list", log)
+
+    def test_the_log_says_what_each_read_showed_and_names_nobody(self):
+        for args, words in (((None, [AGENT], OWNER, [AGENT, OWNER]),
+                             ("owner: not read", "members: a member missing", "ValueError", "over MCP: not asked; held")),
+                            ((None, [AGENT, OWNER], OWNER, [AGENT, OWNER]), ("owner: not read", "over MCP: confirmed; sent")),
+                            (("@new:example.org", None, OWNER, None), ("owner: another", "over MCP: not asked; held")),
+                            ((OWNER, None, OWNER, [AGENT]), ("members: not read", "over MCP: 1 members, the same agent"))):
+            line = self.dm_hold(*args)[3]
+            for w in words:
+                self.assertIn(w, line)
+            for secret in (DM, AGENT, OWNER, "@new:example.org", "relay-secret"):
+                self.assertNotIn(secret, line)
 
     def bound_to(self, prompt, room=DM):
         """A card someone else sent under this item's operation id."""
