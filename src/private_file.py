@@ -4,7 +4,8 @@
 the mode on the temp file, as before. On Windows a mode means nothing, and a new file takes the
 access list its folder hands down, so the temp file is created with a protected list (this user,
 SYSTEM, Administrators) and carries it through the replace. `repair` gives that list to a file
-that was written before, when it is a regular file this user owns. A failure to set the list never
+that was written before, when it is a regular file this user owns whose every name lies in the
+app's data folder. A failure to set the list never
 stops a write: the file is written as before and `report` records it, without contents.
 Stdlib only; vendored byte-identical into the ag2-sparrow package by tools/sync_from_src.py.
 """
@@ -12,6 +13,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import ntpath
 import os
 import secrets
 import sys
@@ -24,6 +26,7 @@ ACCESS_ALLOWED, ACCESS_DENIED, INHERIT_ONLY = 0, 1, 0x08
 PROBLEMS_ENV = "SUTANDO_PRIVATE_FILE_PROBLEMS"
 PROBLEMS_NAME = "private-file-problems.jsonl"
 PROBLEMS_KEPT = 50
+APP_DATA_ENV = "SUTANDO_APP_SUPPORT"
 CREATE_TRIES = 8
 
 
@@ -68,11 +71,54 @@ def why_not_repaired(facts: Facts) -> str:
     """Why a file with these facts is not this module's to change, '' when it is."""
     if not facts.regular:
         return "not a regular file"
-    if facts.links != 1:
-        return "it has more than one name"
+    if facts.links < 1:
+        return "it has no name"
     if not facts.owner or not facts.me or facts.owner.upper() != facts.me.upper():
         return "not owned by this user"
     return ""
+
+
+def _parts(path: str) -> tuple:
+    return tuple(part for part in ntpath.normcase(path).split("\\") if part)
+
+
+def is_inside(name: str, root: str) -> bool:
+    """Whether `name` lies under the folder `root`, by whole components and without regard to
+    case. Both are final paths in one form: no link, short name or `..` left to resolve."""
+    inner, outer = _parts(name), _parts(root)
+    if not outer or {".", ".."} & set(inner + outer):
+        return False
+    return len(inner) > len(outer) and inner[:len(outer)] == outer
+
+
+def why_names_not_ours(links: int, names: Optional[Sequence[str]], roots: Sequence[str]) -> str:
+    """Why a file with `links` names is not this module's to change, '' when it is: `names`,
+    the final path of each name found, must be all `links` of them, each under one of `roots`."""
+    if names is None or len(names) != links or len({_parts(name) for name in names}) != links:
+        return "it has more than one name, and not all of them could be listed"
+    if not roots:
+        return "it has more than one name, and the app's data folder is not known"
+    if not all(any(is_inside(name, root) for root in roots) for name in names):
+        return "it has more than one name, one of them outside the app's data folder"
+    return ""
+
+
+def _app_roots() -> list:
+    return [(os.environ.get(APP_DATA_ENV) or "").strip()]
+
+
+def _why_names_block(layer: Any, handle: int, facts: Facts, roots: Optional[Sequence]) -> str:
+    names, folders = None, []
+    with contextlib.suppress(Exception):
+        found = list(layer.names(handle))
+        # A name added or removed while listing shows as changed facts on the same handle.
+        if layer.facts(handle) == facts:
+            names = found
+    if names is not None:
+        for root in filter(None, _app_roots() if roots is None else roots):
+            with contextlib.suppress(Exception):
+                folders.append(layer.folder(os.fspath(root)))
+    return why_names_not_ours(facts.links, names, folders)
 
 
 def _is_windows() -> bool:
@@ -181,11 +227,15 @@ def replace_text(path: Any, text: str, mode: int = 0o600, *, fsync: bool = False
         raise
 
 
-def repair(path: Any, *, win: Any = None, log: Optional[Callable[[str], None]] = None) -> Repair:
-    """Give an existing file the protected list, when it is a regular file with one name that
-    this user owns and another account has access. Says which accounts lost access. Does
-    nothing off Windows, to a folder or a link, or to a file that is already private; a file
-    left alone for its owner or a second name while another account has access is reported."""
+def repair(path: Any, *, win: Any = None, log: Optional[Callable[[str], None]] = None,
+           roots: Optional[Sequence] = None) -> Repair:
+    """Give an existing file the protected list, when it is a regular file this user owns and
+    another account has access. A file with more than one name is changed only when every name
+    is found and lies under one of `roots`: by default the app's data folder alone, named by
+    APP_DATA_ENV when the call is made, and with none never. The list belongs to the file, so
+    one change covers every name. Says which accounts lost
+    access. Does nothing off Windows, to a folder or a link, or to a file that is already
+    private; a file left alone while another account has access is reported, with the rule."""
     if not _is_windows():
         return Repair()
     path = os.fspath(path)
@@ -197,11 +247,13 @@ def repair(path: Any, *, win: Any = None, log: Optional[Callable[[str], None]] =
         with opened as handle:
             facts = layer.facts(handle)
             skipped = why_not_repaired(facts)
+            removed = others_with_access(facts) if facts.regular else ()
+            if not skipped and removed and facts.links != 1:
+                skipped = _why_names_block(layer, handle, facts, roots)
             if skipped:
-                if facts.regular and others_with_access(facts):
+                if removed:
                     report(path, f"open to another account and left alone: {skipped}")
                 return Repair(skipped=skipped)
-            removed = others_with_access(facts)
             if not removed:
                 return Repair()
             layer.set_private(handle, facts.me)
@@ -222,6 +274,8 @@ _OPEN_REPARSE_POINT, _NORMAL = 0x00200000, 0x80
 _REPARSE_POINT, _DIRECTORY, _DISK = 0x400, 0x10, 1
 _FILE_OBJECT, _OWNER, _DACL, _PROTECTED_DACL = 1, 0x1, 0x4, 0x80000000
 _NOT_FOUND = (2, 3)
+_READ_ATTRIBUTES, _BACKUP_SEMANTICS, _GUID_PATH, _ID_INFO = 0x80, 0x02000000, 0x1, 18
+_NO_MORE_NAMES, _MORE_DATA, _LONGEST_PATH, _VOLUME = 38, 234, 32768, "\\\\?\\Volume{"
 
 
 class _Handle:
@@ -236,7 +290,7 @@ class _Handle:
 
 
 class _Windows:  # pragma: no cover - Windows only; the Windows runtime workflow runs it
-    """The Win32 calls, behind the four methods the rest of the module uses."""
+    """The Win32 calls, behind the six methods the rest of the module uses."""
 
     def __init__(self) -> None:
         import ctypes
@@ -251,6 +305,13 @@ class _Windows:  # pragma: no cover - Windows only; the Windows runtime workflow
             (k32, "CloseHandle", wintypes.BOOL, [handle]),
             (k32, "GetFileInformationByHandle", wintypes.BOOL, [handle, ctypes.c_void_p]),
             (k32, "GetFileType", dword, [handle]),
+            (k32, "GetFileInformationByHandleEx", wintypes.BOOL, [handle, ctypes.c_int,
+                                                                  ctypes.c_void_p, dword]),
+            (k32, "GetFinalPathNameByHandleW", dword, [handle, wintypes.LPWSTR, dword, dword]),
+            (k32, "FindFirstFileNameW", handle, [wintypes.LPCWSTR, dword, ctypes.POINTER(dword),
+                                                 wintypes.LPWSTR]),
+            (k32, "FindNextFileNameW", wintypes.BOOL, [handle, ctypes.POINTER(dword), wintypes.LPWSTR]),
+            (k32, "FindClose", wintypes.BOOL, [handle]),
             (k32, "GetCurrentProcess", handle, []),
             (k32, "LocalFree", ctypes.c_void_p, [ctypes.c_void_p]),
             (adv, "GetSecurityInfo", dword, [handle, ctypes.c_int, dword, out, out, out, out, out]),
@@ -370,6 +431,82 @@ class _Windows:  # pragma: no cover - Windows only; the Windows runtime workflow
             return Facts(regular, info[10], self._sid(owner.value), self.me(), aces)
         finally:
             self.k32.LocalFree(descriptor)
+
+    def _open(self, path: str, flags: int) -> _Handle:
+        handle = self.k32.CreateFileW(path, _READ_ATTRIBUTES, _SHARE_ALL, None, _OPEN_EXISTING, flags, None)
+        if handle in (None, self._invalid):
+            raise self._failed("a name could not be opened")
+        return _Handle(self.k32.CloseHandle, handle)
+
+    def _final(self, handle: int) -> str:
+        """The open object's path with links and short names resolved, on its volume's GUID."""
+        held = self.c.create_unicode_buffer(_LONGEST_PATH)
+        size = self.k32.GetFinalPathNameByHandleW(handle, held, _LONGEST_PATH, _GUID_PATH)
+        if not 0 < size < _LONGEST_PATH or not held.value.startswith(_VOLUME) or "}\\" not in held.value:
+            raise self._failed("a path could not be resolved")
+        return held.value
+
+    def _identity(self, handle: int) -> bytes:
+        # FILE_ID_INFO: the volume's 64-bit serial, then the file's 128-bit id.
+        held = self.c.create_string_buffer(24)
+        if not self.k32.GetFileInformationByHandleEx(handle, _ID_INFO, held, 24):
+            raise self._failed("the file's identity could not be read")
+        return held.raw
+
+    def folder(self, path: str) -> str:
+        """The final path of the folder `path`, through any link; never a whole volume."""
+        if not os.path.isabs(path):
+            raise OSError("not an absolute path")
+        with self._open(path, _BACKUP_SEMANTICS) as handle:
+            info = (self.w.DWORD * 13)()
+            if not self.k32.GetFileInformationByHandle(handle, info) or not info[0] & _DIRECTORY:
+                raise self._failed("not a folder")
+            final = self._final(handle)
+        if not final.partition("}\\")[2].strip("\\"):
+            raise OSError("a whole volume is not a folder to trust")
+        return final
+
+    def names(self, handle: int) -> list:
+        """The final path of every name of the open file. Each name is listed by Windows, then
+        opened at its final path and proved to be this same file; raises when one is not."""
+        c, k32 = self.c, self.k32
+        own, mine = self._final(handle), self._identity(handle)
+        volume = own[:own.index("}") + 1]
+        held, size = c.create_unicode_buffer(_LONGEST_PATH), self.w.DWORD(_LONGEST_PATH)
+        search = k32.FindFirstFileNameW(own, 0, c.byref(size), held)
+        if search in (None, self._invalid) and c.get_last_error() == _MORE_DATA:
+            held = c.create_unicode_buffer(size.value)
+            search = k32.FindFirstFileNameW(own, 0, c.byref(size), held)
+        if search in (None, self._invalid):
+            raise self._failed("the file's names could not be listed")
+        try:
+            listed = [held.value]
+            while True:
+                size.value = len(held)
+                more = k32.FindNextFileNameW(search, c.byref(size), held)
+                if not more and c.get_last_error() == _MORE_DATA:
+                    held = c.create_unicode_buffer(size.value)
+                    more = k32.FindNextFileNameW(search, c.byref(size), held)
+                if not more:
+                    # Only the end of the list is a full list; any other stop is a failure.
+                    if c.get_last_error() != _NO_MORE_NAMES:
+                        raise self._failed("the file's names could not be listed")
+                    break
+                listed.append(held.value)
+        finally:
+            k32.FindClose(search)
+        found = []
+        for name in listed:
+            above, _, last = name.rpartition("\\")
+            if not name.startswith("\\") or not last:
+                raise OSError("a listed name is not a path on the volume")
+            with self._open(f"{volume}{above}\\", _BACKUP_SEMANTICS) as parent:
+                final = self._final(parent).rstrip("\\") + "\\" + last
+            with self._open(final, _OPEN_REPARSE_POINT) as named:
+                if self._identity(named) != mine:
+                    raise OSError("a listed name is another file")
+            found.append(final)
+        return found
 
     def set_private(self, handle: int, me: str) -> None:
         """Replace the open file's access list with the protected one."""

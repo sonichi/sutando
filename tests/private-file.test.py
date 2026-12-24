@@ -7,8 +7,9 @@ Pins:
   - on Windows (a fake Win32 layer here) a private file's temp is born with the protected list
     and an open mode (0644) is not; a failure to set the list still writes the file and is
     recorded where health-check reads it, without contents;
-  - `repair` changes only a regular, single-name file this user owns that another account can
-    open, says who lost access, and never raises;
+  - `repair` changes only a regular file this user owns that another account can open, says who
+    lost access, and never raises; a file with more than one name only when every name is found
+    and lies under a folder the caller trusts, and says which rule left one alone;
   - the three engine writers go through the helper, and a seat's repair names its two files only.
 The Windows-only cases at the end need a real Windows host and are skipped elsewhere.
 Hermetic: temp files, no network, no real credential.
@@ -67,14 +68,23 @@ ME, OTHER, GROUP = "S-1-5-21-1-2-3-1001", "S-1-5-21-1-2-3-1002", "S-1-5-21-1-2-3
 FULL, READ = 0x1F01FF, 0x120089
 MINE = [(ME, FULL, 0, 0x10), (private_file.SYSTEM, FULL, 0, 0x10), (private_file.ADMINISTRATORS, FULL, 0, 0x10)]
 SECRET = "TOKEN=do-not-print"
+NOT_LISTED = "it has more than one name, and not all of them could be listed"
+NO_ROOT = "it has more than one name, and the app's data folder is not known"
+OUTSIDE = "it has more than one name, one of them outside the app's data folder"
+VOLUME = "\\\\?\\Volume{0a0a0a0a-0000-0000-0000-000000000001}"
+APP = VOLUME + "\\Users\\u\\AppData\\Roaming\\app"
+FIRST, SECOND = APP + "\\channels\\ag2space\\.env", APP + "\\workspace\\.cfg\\channels\\ag2space\\.env"
 
 
 class FakeWindows:
-    """The Win32 layer's four methods, over ordinary files, recording what was asked."""
+    """The Win32 layer's six methods, over ordinary files, recording what was asked. `names`
+    are the final paths the listing gives; `folders` maps a root to its final path (itself
+    when absent, an error when None); `later` is what the facts read after the listing."""
 
-    def __init__(self, facts=None, fail=None):
-        self.created, self.opened, self.set, self.closed = [], [], [], 0
-        self._facts, self._fail = facts, fail or {}
+    def __init__(self, facts=None, fail=None, names=(), folders=None, later=None):
+        self.created, self.opened, self.set, self.closed, self.listed = [], [], [], 0, 0
+        self._facts, self._fail, self._names, self._folders = facts, fail or {}, names, folders or {}
+        self._later = later
 
     def _maybe_fail(self, step):
         if step in self._fail:
@@ -94,7 +104,18 @@ class FakeWindows:
 
     def facts(self, handle):
         self._maybe_fail("facts")
-        return self._facts
+        return self._later if self.listed and self._later is not None else self._facts
+
+    def names(self, handle):
+        self.listed += 1
+        self._maybe_fail("names")
+        return list(self._names)
+
+    def folder(self, path):
+        final = self._folders.get(path, path)
+        if final is None:
+            raise OSError("no such folder")
+        return final
 
     def set_private(self, handle, me):
         self._maybe_fail("set")
@@ -299,7 +320,8 @@ class Repairing(Case):
         for given, why in ((facts(open_to, owner=OTHER), "not owned by this user"),
                            (facts(open_to, owner=""), "not owned by this user"),
                            (facts(open_to, regular=False), "not a regular file"),
-                           (facts(open_to, links=2), "it has more than one name")):
+                           (facts(open_to, links=0), "it has no name"),
+                           (facts(open_to, links=2), NOT_LISTED)):
             win = FakeWindows(given)
             self.assertEqual(self.run_repair(win), (private_file.Repair(skipped=why), []))
             self.assertEqual(win.set, [], why)
@@ -313,7 +335,7 @@ class Repairing(Case):
     def test_an_exposed_file_left_alone_is_reported_and_a_private_or_irregular_one_is_not(self):
         admins, open_to = "S-1-5-32-544", [*MINE, (GROUP, READ, 0, 0x10)]
         for given, why in ((facts(open_to, owner=admins), "not owned by this user"),
-                           (facts(open_to, links=2), "it has more than one name")):
+                           (facts(open_to, links=2), NOT_LISTED)):
             if self.record.exists():
                 self.record.unlink()
             win = FakeWindows(given)
@@ -404,11 +426,15 @@ class EngineWriters(Case):
         self.assertEqual(asked, [os.path.abspath("/seat/channels/ag2space/.env"),
                                  os.path.abspath("/seat/channels/ag2space/token")])
 
+    def test_the_trusted_folder_has_the_name_the_credential_owner_gives_the_apps_data_dir(self):
+        self.assertEqual(private_file.APP_DATA_ENV, self.sources.APP_SUPPORT_KEY)
+
 
 @unittest.skipUnless(os.name == "nt", "needs Windows: not run on other hosts")
 class RealWindows(Case):
     """A folder made by plain mkdir under a parent this test gives an inheritable entry for
-    Users, so a new file there is open to them unless the writer says otherwise."""
+    Users, so a new file there is open to them unless the writer says otherwise. The linked-file
+    cases need an ordinary temp folder: a packaged app's virtualised one refuses to list names."""
 
     def setUp(self):
         super().setUp()
@@ -458,6 +484,240 @@ class RealWindows(Case):
         self.assertEqual(private_file.repair(self.folder, log=said.append).skipped[:6], "failed",
                          "a folder is never opened for repair")
         self.assertEqual(len(said), 1)
+
+    def linked(self):
+        """An open file under app/, the trusted folder, reached here through an 8.3 or plain path."""
+        app, other = self.folder / "app", self.folder / "app-other"
+        for made in (app / "channels", app / "workspace" / "channels", app / "engine", other):
+            os.makedirs(made)
+        first = app / "channels" / ".env"
+        first.write_text("x")
+        layer = private_file._windows()
+        with layer.open_existing(str(first)) as handle:
+            found = layer.facts(handle)
+        if found.owner != found.me:
+            self.icacls(first, "/setowner", f"*{found.me}")
+        self.assertEqual(self.others(first), ("S-1-5-32-545",), "the folder hands nothing down: the test proves nothing")
+        return app, other, first
+
+    def test_a_file_with_every_name_under_the_trusted_folder_is_repaired_for_all_of_them(self):
+        app, _, first = self.linked()
+        second, said = app / "workspace" / "channels" / ".env", []
+        os.link(first, second)
+        self.assertEqual(private_file.repair(first, log=said.append).skipped,
+                         "it has more than one name, and the app's data folder is not known")
+        self.assertEqual(private_file.repair(first, log=said.append, roots=[str(app).upper()]),
+                         private_file.Repair(removed=("S-1-5-32-545",)))
+        self.assertEqual((self.others(first), self.others(second), len(said), second.read_text()), ((), (), 1, "x"))
+
+    def test_a_name_outside_the_trusted_folder_leaves_the_file_as_it_was(self):
+        app, other, first = self.linked()
+        outside, said = other / ".env", []
+        os.link(first, outside)
+        self.assertEqual(private_file.repair(first, log=said.append, roots=[str(app)]).skipped,
+                         "it has more than one name, one of them outside the app's data folder")
+        self.assertEqual((self.others(first), self.others(outside), said), (("S-1-5-32-545",),) * 2 + ([],))
+
+    def test_a_path_through_a_junction_is_judged_by_the_files_real_names(self):
+        app, other, first = self.linked()
+        second, said = app / "workspace" / "channels" / ".env", []
+        os.link(first, second)
+        for target, link in ((app / "workspace", app / "engine" / "workspace"), (app, other / "app")):
+            made = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)],
+                                  capture_output=True, text=True, env=hermetic_env())
+            self.assertEqual(made.returncode, 0, made.stdout + made.stderr)
+        through = app / "engine" / "workspace" / "channels" / ".env"
+        self.assertEqual(private_file.repair(through, log=said.append, roots=[str(other / "app")]),
+                         private_file.Repair(removed=("S-1-5-32-545",)), "the trusted folder is resolved through its link")
+        self.assertEqual((self.others(first), self.others(second), len(said)), ((), (), 1))
+
+
+class ManyNames(Case):
+    """A file with more than one name: changed only when every name is found, under a trusted folder."""
+
+    def setUp(self):
+        super().setUp()
+        self.tmp = Path(enter(self, tempfile.TemporaryDirectory()))
+        self.record = self.tmp / "problems.jsonl"
+        enter(self, as_windows(self.record))
+        self.open_to = [*MINE, (GROUP, READ, 0, 0x10)]
+
+    def run_repair(self, win, path=FIRST, roots=(APP,)):
+        said, err = [], io.StringIO()
+        with contextlib.redirect_stderr(err):
+            done = private_file.repair(path, win=win, log=said.append, roots=roots)
+        return done, said, err.getvalue()
+
+    def left_alone(self, win, why, **given):
+        done, said, err = self.run_repair(win, **given)
+        path = given.get("path", FIRST)
+        problem = f"open to another account and left alone: {why}"
+        self.assertEqual((done, said, win.set), (private_file.Repair(skipped=why), [], []))
+        self.assertEqual(err, f"private_file: {path}: {problem}\n", "the line names the rule and the asked path only")
+        rows = [json.loads(line) for line in self.record.read_text().splitlines()]
+        self.assertEqual((rows[-1]["path"], rows[-1]["problem"]), (path, problem))
+
+    def test_every_name_inside_the_trusted_folder_is_repaired_once_on_the_examined_handle(self):
+        for links, names in ((2, [FIRST, SECOND]), (3, [FIRST, SECOND, APP + "\\x\\token"]),
+                             (2, [FIRST.upper(), SECOND.replace("\\", "/")])):
+            win = FakeWindows(facts(self.open_to, links=links), names=names)
+            done, said, err = self.run_repair(win)
+            self.assertEqual(done, private_file.Repair(removed=(GROUP,)))
+            self.assertEqual((win.set, win.listed, win.closed, err), ([(7, ME)], 1, 1, ""))
+            self.assertEqual(said, [f"private_file: {FIRST}: access removed for {GROUP}"])
+        self.assertFalse(self.record.exists())
+
+    def test_a_name_outside_the_trusted_folder_leaves_the_file_alone_and_says_so(self):
+        for other in (VOLUME + "\\Users\\other\\copy", APP + "-other\\channels\\.env", VOLUME + "\\.env",
+                      APP, APP + "\\..\\elsewhere\\.env", "C:\\Users\\u\\AppData\\Roaming\\app\\x"):
+            self.left_alone(FakeWindows(facts(self.open_to, links=2), names=[FIRST, other]), OUTSIDE)
+        self.left_alone(FakeWindows(facts(self.open_to, links=3), names=[FIRST, SECOND, VOLUME + "\\tmp\\t"]), OUTSIDE)
+
+    def test_names_that_cannot_be_listed_or_do_not_match_the_count_leave_the_file_alone(self):
+        two = facts(self.open_to, links=2)
+        for win in (FakeWindows(two, fail={"names": OSError("no")}),
+                    FakeWindows(two, names=[FIRST]),
+                    FakeWindows(two, names=[FIRST, SECOND, APP + "\\third"]),
+                    FakeWindows(two, names=[FIRST, FIRST.upper()]),
+                    FakeWindows(two, names=[FIRST, SECOND], later=facts(self.open_to, links=3)),
+                    FakeWindows(two, names=[FIRST, SECOND], later=facts(self.open_to, links=2, owner=OTHER)),
+                    FakeWindows(facts(self.open_to, links=3), names=[FIRST, SECOND])):
+            self.left_alone(win, NOT_LISTED)
+
+    def test_no_trusted_folder_or_one_that_cannot_be_resolved_leaves_the_file_alone(self):
+        for roots in ((), None, [""]):
+            self.left_alone(FakeWindows(facts(self.open_to, links=2), names=[FIRST, SECOND]), NO_ROOT, roots=roots)
+        with mock.patch.dict(os.environ, {private_file.APP_DATA_ENV: "  "}):
+            self.left_alone(FakeWindows(facts(self.open_to, links=2), names=[FIRST, SECOND]), NO_ROOT, roots=None)
+        self.left_alone(FakeWindows(facts(self.open_to, links=2), names=[FIRST, SECOND], folders={APP: None}), NO_ROOT)
+
+    def test_the_trusted_folder_and_the_asked_path_are_resolved_before_comparing(self):
+        given = "C:\\Users\\U~1\\AppData\\Roaming\\APP"
+        junction = given + "\\engine\\sutando\\workspace\\.cfg\\channels\\ag2space\\.env"
+        win = FakeWindows(facts(self.open_to, links=2), names=[FIRST, SECOND], folders={given: APP})
+        done, said, _ = self.run_repair(win, path=junction, roots=[given])
+        self.assertEqual((done, win.set), (private_file.Repair(removed=(GROUP,)), [(7, ME)]))
+        self.assertEqual(win.opened, [junction], "one open, of the path asked for, though it is not one of the names")
+        elsewhere = FakeWindows(facts(self.open_to, links=2), names=[FIRST, SECOND],
+                                folders={given: VOLUME + "\\Users\\other"})
+        self.left_alone(elsewhere, OUTSIDE, path=junction, roots=[given])
+
+    def test_the_trusted_folder_is_the_apps_data_folder_read_when_the_call_is_made(self):
+        for named, names, done in ((f" {APP} ", [FIRST, SECOND], private_file.Repair(removed=(GROUP,))),
+                                   (APP + "\\workspace", [FIRST, SECOND], private_file.Repair(skipped=OUTSIDE))):
+            win = FakeWindows(facts(self.open_to, links=2), names=names)
+            with mock.patch.dict(os.environ, {private_file.APP_DATA_ENV: named}):
+                self.assertEqual(self.run_repair(win, roots=None)[0], done)
+
+    def test_a_private_file_with_many_names_is_left_alone_unlisted_and_unreported(self):
+        win = FakeWindows(facts(MINE, links=2), names=[FIRST, SECOND])
+        self.assertEqual(self.run_repair(win), (private_file.Repair(), [], ""))
+        self.assertEqual((win.listed, win.set, self.record.exists()), (0, [], False))
+
+    def test_one_name_never_asks_for_the_names_or_the_trusted_folder(self):
+        for roots in ((), (APP,)):
+            win = FakeWindows(facts(self.open_to), fail={"names": AssertionError("listed")}, folders={APP: None})
+            done, said, err = self.run_repair(win, roots=roots)
+            self.assertEqual((done, win.set, win.listed, err), (private_file.Repair(removed=(GROUP,)), [(7, ME)], 0, ""))
+
+    def test_inside_is_by_whole_components_whatever_the_case(self):
+        inside = private_file.is_inside
+        for name, root, expected in ((FIRST, APP, True), (FIRST, APP + "\\", True), (FIRST.lower(), APP.upper(), True),
+                                     (APP + "-other\\f", APP, False), (APP, APP, False), (FIRST, "", False),
+                                     (APP + "\\.\\f", APP, False), (APP + "\\a\\..\\f", APP, False),
+                                     (FIRST, APP + "\\channels\\ag2space\\.env\\x", False),
+                                     ("C:\\app\\f", "\\\\?\\C:\\app", False)):
+            self.assertEqual(inside(name, root), expected, (name, root))
+
+
+class DiskWindows(FakeWindows):
+    """The layer over real dummy files: names are the paths sharing the file's inode under
+    `tree`, another account's access is the group and other mode bits."""
+
+    def __init__(self, tree):
+        super().__init__()
+        self.tree = tree
+
+    def open_existing(self, path):
+        self.opened.append(path)
+        return private_file._Handle(os.close, os.open(path, os.O_RDONLY))
+
+    def facts(self, handle):
+        st = os.fstat(handle)
+        aces = [*MINE, (GROUP, READ, 0, 0)] if st.st_mode & 0o077 else MINE
+        return private_file.Facts(stat.S_ISREG(st.st_mode), st.st_nlink, ME, ME, aces)
+
+    def names(self, handle):
+        self.listed += 1
+        mine = os.fstat(handle).st_ino
+        return [os.path.join(top, name) for top, _, files in os.walk(self.tree) for name in files
+                if os.lstat(os.path.join(top, name)).st_ino == mine]
+
+    def folder(self, path):
+        return os.path.realpath(path)
+
+    def set_private(self, handle, me):
+        self.set.append((handle, me))
+        os.fchmod(handle, 0o600)
+
+
+@unittest.skipIf(os.name == "nt", "mode bits and inodes stand in for Windows here")
+class LinkedDummyFiles(Case):
+    def setUp(self):
+        super().setUp()
+        self.tmp = Path(os.path.realpath(enter(self, tempfile.TemporaryDirectory())))
+        enter(self, as_windows(self.tmp / "problems.jsonl"))
+        self.app = self.tmp / "app"
+        for folder in ("app/channels", "app/workspace/channels", "app-other", "app/engine"):
+            (self.tmp / folder).mkdir(parents=True)
+        self.first = self.app / "channels" / ".env"
+        self.first.write_text("dummy\n")
+        os.chmod(self.first, 0o640)
+
+    def mode(self, path):
+        return stat.S_IMODE(os.stat(path).st_mode)
+
+    def run_repair(self, path):
+        win, said = DiskWindows(self.tmp), []
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            done = private_file.repair(str(path), win=win, log=said.append, roots=[str(self.app)])
+        return done, win, said, err.getvalue()
+
+    def test_two_names_inside_are_made_private_by_one_change(self):
+        second = self.app / "workspace" / "channels" / ".env"
+        os.link(self.first, second)
+        done, win, said, _ = self.run_repair(self.first)
+        self.assertEqual((done, len(win.set), len(said)), (private_file.Repair(removed=(GROUP,)), 1, 1))
+        self.assertEqual((self.mode(self.first), self.mode(second), second.read_text()), (0o600, 0o600, "dummy\n"))
+        self.assertEqual(self.run_repair(second)[0], private_file.Repair(), "private now: nothing more to do")
+
+    def test_a_name_outside_leaves_every_name_as_it_was_and_is_reported(self):
+        outside = self.tmp / "app-other" / ".env"
+        os.link(self.first, outside)
+        done, win, said, err = self.run_repair(self.first)
+        self.assertEqual((done, win.set, said), (private_file.Repair(skipped=OUTSIDE), [], []))
+        self.assertEqual((self.mode(self.first), self.mode(outside)), (0o640, 0o640))
+        self.assertEqual(err, f"private_file: {self.first}: open to another account and left alone: {OUTSIDE}\n")
+
+    def test_a_path_through_a_linked_folder_reaches_the_file_and_its_real_names_decide(self):
+        second = self.app / "workspace" / "channels" / ".env"
+        os.link(self.first, second)
+        os.symlink(self.app / "workspace", self.app / "engine" / "workspace")
+        through = self.app / "engine" / "workspace" / "channels" / ".env"
+        self.assertEqual(self.run_repair(through)[0], private_file.Repair(removed=(GROUP,)))
+        self.assertEqual((self.mode(self.first), self.mode(second)), (0o600, 0o600))
+
+    def test_one_name_is_repaired_as_before(self):
+        done, win, _, _ = self.run_repair(self.first)
+        self.assertEqual((done, win.listed, self.mode(self.first)), (private_file.Repair(removed=(GROUP,)), 0, 0o600))
+
+
+class PackagedManyNames(ManyNames):
+    copy = PACKAGED
+
+
+class PackagedLinkedDummyFiles(LinkedDummyFiles):
+    copy = PACKAGED
 
 
 class PackagedPosixWrite(PosixWrite):
