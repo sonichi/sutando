@@ -49,7 +49,7 @@ the whole call.
 | `db.read(db, {bodies?})` | Resolves to `{id, name, props: [{id, name, type, options?}], rows: [{id, cells, body?}]}`; it rejects on refusal. `cells` is keyed by property name: selects and statuses come back as option names, person and `created_by` cells as arrays of account ids. |
 | `db.write(db, row, prop, value)` | Resolves to `{ok}` or `{ok: false, reason}`, which may also carry `unknown: true` and a `retry` token (see "Write with retry"). It never rejects. |
 | `db.createRow(db, {prop: value})` | Resolves to `{ok, rowId}` or `{ok: false, reason}`, which may also carry `unknown: true` and a `retry` token (see "Write with retry"). Every value must fit, or nothing is created. |
-| `db.onChange(db, fn, {bodies?})` | Calls `fn(snapshot)` with the same shape as `read` (`null` once the database is gone): once with the current rows when the watch starts, then on each change, with changes coalesced. Returns an unsubscribe function. |
+| `db.onChange(db, fn, {bodies?, current?})` | Calls `fn(snapshot)` with the same shape as `read` (`null` once the database is gone) on each change, with changes coalesced. With `current: true` it also calls `fn` once with the rows as they are when the watch starts; without it, nothing arrives until a change. Returns an unsubscribe function. |
 | `members()` | Resolves to the room's joined members, `[{id, name, avatar, kind}]` (at most 200). |
 | `personId(cell)` | Resolves to the `me.id`-style id of a joined member named in a person or `created_by` cell, else `null`. |
 | `state.get/keys/all/on(key \| "*", fn)` | Shared, persisted state that belongs to this page, not the room: JSON values up to 4,096 bytes, at most 500 keys, keys matching `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`. `get` returns the cached value. |
@@ -155,8 +155,10 @@ board grouped by the status column if there is one.
   Never hard-code a database id: the page must work in a copy of the room.
 - **Read, then follow** with `onChange`: register the watch just before the first read, so no
   edit lands in between. Re-render from each snapshot rather than patching local state, so
-  every viewer converges. A watch also starts with one snapshot of the current rows, so a page
-  that reads as well draws twice from the same rows: never treat a snapshot as news by itself.
+  every viewer converges. A page that would rather not read can pass `{current: true}` to
+  `onChange` and get the rows as they are once, when the watch starts; a client that does not
+  know the option sends nothing then, so read as well unless you have seen it work where your
+  page runs. That first snapshot is the current rows, not a change: never treat it as news.
 - **`show(kind, text)`** in these examples is the page's own helper for its one message of that
   kind. An empty `text` removes the message: don't draw an empty box for it.
 - **Write with retry.** Loop while the reason says the page is waiting for the viewer or the
