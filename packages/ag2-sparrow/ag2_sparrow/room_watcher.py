@@ -12,15 +12,12 @@ Fails closed: `take` raises when it cannot keep an item, and the bridge then lea
 """
 from __future__ import annotations
 
-import re
 from typing import Callable, NamedTuple
 
 from . import agent_triggers, local_task_protocol, owner_notice, room_observe
 
 SETTLE_S = 120
 EXCERPT_MAX = 200
-# "[AG2Space Name] words": the broker's own label before a room message.
-_LABEL = re.compile(r"\[AG2Space\s+[^\]]+\]\s*")
 
 
 class Watcher(NamedTuple):
@@ -41,8 +38,7 @@ def owner_names(value: "str | None") -> tuple:
 
 def words_of(task: dict) -> str:
     """The sender's own words, on one line, without what they quote."""
-    said = local_task_protocol.split_reply_context(str(task.get("task") or ""))[1]
-    return " ".join(_LABEL.sub("", said, count=1).split())
+    return " ".join(local_task_protocol.reply_action_text(str(task.get("task") or "")).split())
 
 
 def _is_agent(mxid: str) -> bool:
@@ -67,7 +63,7 @@ def take(w: Watcher, task: dict, headers: dict, now: float) -> str:
     if isinstance(named, list):
         named = ", ".join(str(m.get("id") if isinstance(m, dict) else m) for m in named)
     facts = {**headers, "user_id": sender, "mentions": str(named or ""), "replied_to": str(task.get("replied_to") or "")}
-    why = room_observe.owner_watch_reason(facts, said, w.owner, w.names) or ""
+    why = room_observe.owner_watch_reason(facts, str(task.get("task") or ""), w.owner, w.names) or ""
     if not (why and room and event) or (_is_agent(sender) and why != "owner_mentioned"):
         return ""
     label = " ".join(w.clean(str(task.get("sender_name") or "")).split())[:120]

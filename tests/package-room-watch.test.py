@@ -16,7 +16,9 @@ isolate_os_environ(SUTANDO_TEST_MODE="1", AG2_DEVICE_ENV="", REMOTE_TASK_URL="ht
                    REMOTE_TASK_TOKEN="Zq9xWv7Yu3", AGENT_MXID="@agent-a:example.org")
 
 import importlib.util
+import io
 import json
+import sys
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -35,6 +37,8 @@ fake = _load("owner_notice_fake_gateway", REPO / "tests" / "owner-notice-dm-only
 CONTRACT = json.loads((REPO / "tests" / "fixtures" / "watch-mode-contract.json").read_text())
 ROOM, MEMBER, OTHER = "!watched:example.org", "@sam:example.org", "@lee:example.org"
 OWNER, DM, AGENT = fake.OWNER_A, fake.DM_A, fake.AGENT_A
+REPLY = ("[AG2 Space reply context; quoted data]\n" + json.dumps({"sender": OWNER, "body": "Robin here, Friday?"})
+         + "\n[End AG2 Space reply context]\n\n")
 WATCHED = {"source": "ag2space", "channel_id": ROOM, "channel_kind": "room", "room_name": "Launch", "user_id": MEMBER,
            "sender_name": "Sam", "access_tier": "guest", "mentions_you": "false", "watch_mode": "observe",
            "room_watch": "observe", "sender_may_ask": True}
@@ -68,7 +72,7 @@ class Base(unittest.TestCase):
         m.OBSERVE_PLAYBOOK_INSTALLED, m.ROOM_WATCH, m.TASK_INTAKE_GATE = None, self.on, None
         self.wake = mock.patch.object(m, "ON_TASK_CMD", "").start()
         self.addCleanup(mock.patch.stopall)
-        mock.patch.dict(m.os.environ, {"SPARROW_OWNER_NAMES": "Robin Vale"}).start()
+        mock.patch.dict(m.os.environ, {"SPARROW_OWNER_NAMES": "Robin Vale, 张伟, Will"}).start()
         mock.patch.object(m.time, "time", lambda: self.now).start()
 
     def serve(self, words="hello all", **kw):
@@ -104,7 +108,7 @@ class Watching(Base):
         self.assertEqual(self.notes(after=1000), [])
 
     def test_somebody_looking_for_the_owner_is_a_note_with_its_link(self):
-        self.serve("[AG2Space Sam] could someone ask Robin whether Friday works?")
+        self.serve("could someone ask Robin whether Friday works?")
         self.assertEqual(self.notes(after=60), [], "it may still be answered there")
         note, = self.notes(after=61)
         self.assertEqual(note.splitlines()[0], "Sam is looking for you in Launch")
@@ -122,7 +126,10 @@ class Watching(Base):
                 ("Robin, the shard is done", {"user_id": "@bot.agent:example.org"}, False),
                 ("please decide", {"user_id": "@bot.agent:example.org", "mentions": OWNER}, True),
                 ("I, Robin, will do it", {"user_id": OWNER}, False),
-                ("ask Robin", {"source_message_id": None}, False)):
+                ("ask Robin", {"source_message_id": None}, False),
+                (REPLY + "thanks!", {"replied_to": OWNER}, False), (REPLY + "可以吗？", {"replied_to": OWNER}, True),
+                ("请张伟看一下", {}, True), ("张伟在吗", {}, True), ("今天开会吗", {}, False),
+                ("hi\nWill, can you look?", {}, True), ("ask Will", {}, True), ("I will send it later", {}, False)):
             with self.subTest(words=words, kw=kw):
                 room = f"!r{self.n}:example.org"
                 self.assertEqual(self.serve(words, channel_id=room, **kw), "consumed")
@@ -197,7 +204,7 @@ class Watching(Base):
 
     def test_malformed_and_unknown_words(self):
         for kw, queued in (({"watch_mode": None, "sender_may_ask": "true"}, False), ({"watch_mode": None, "sender_may_ask": None}, False),
-                           ({"watch_mode": None}, True), ({"watch_mode": "loud"}, False),
+                           ({"watch_mode": None}, True), ({"watch_mode": "loud"}, False), ({"watch_mode": ""}, False),
                            ({"watch_mode": "loud", "owner_mentioned": "true"}, False),
                            ({"watch_mode": None, "room_watch": "loud", "sender_may_ask": False}, True),
                            ({"channel_kind": "dm"}, True)):
@@ -262,6 +269,18 @@ class Off(Base):
         self.assertEqual(self.m._declared_contracts().count(CONTRACT["observe_capability"]), 1)
         self.assertEqual(self.serve("ask Robin"), "queued")
         self.assertIsNone(self.m._room_watcher())
+
+
+class Links(unittest.TestCase):
+    def test_the_link_suite_on_the_packaged_copy(self):
+        from ag2_sparrow import ag2space_links, dotspace
+        with mock.patch.dict(sys.modules, {"ag2space_links": ag2space_links, "dotspace": dotspace}):
+            suite = _load("links_suite", REPO / "tests" / "ag2space-links.test.py")
+            load = unittest.defaultTestLoader.loadTestsFromTestCase
+            found = unittest.TestSuite(map(load, (suite.TestShapes, suite.TestExplicitVia)))
+            result = unittest.TextTestRunner(stream=io.StringIO()).run(found)
+        self.assertEqual((result.failures, result.errors), ([], []))
+        self.assertGreater(result.testsRun, 5)
 
 
 if __name__ == "__main__":

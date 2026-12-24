@@ -31,12 +31,14 @@ try:  # pragma: no cover - the packaged copy (ag2-sparrow) takes these
     from . import owner_notice
     from .agent_triggers import observed_message
     from .file_lock import locked_file
-    from .local_task_protocol import parse_task_headers, parse_task_headers_by_layout, sender_words
+    from .local_task_protocol import (
+        parse_task_headers, parse_task_headers_by_layout, reply_action_text, sender_words)
 except ImportError:  # pragma: no cover - flat src/
     import owner_notice
     from agent_triggers import observed_message
     from file_lock import locked_file
-    from local_task_protocol import parse_task_headers, parse_task_headers_by_layout, sender_words
+    from local_task_protocol import (
+        parse_task_headers, parse_task_headers_by_layout, reply_action_text, sender_words)
 
 Where = Union[Path, "owner_notice.Home", None]
 STATE_NAME = "room-observe.json"
@@ -47,7 +49,11 @@ UNSURE_AFTER = 3600
 DM_LIST = 10
 NOTICE_KEY = "room-observe"
 REASONS = ("owner_mentioned", "owner_named", "ask_owner", "unanswered_reply_to_owner", "needs_input")
-_QUESTION = re.compile(r"\?|^\s*(who|what|when|where|why|how|can|could|would|should|will|do|does|did|is|are)\b",
+# Scripts written without spaces between words (and Korean, whose particles follow a name directly).
+_UNSPACED = ("\u0e00-\u0eff\u1000-\u109f\u1780-\u17ff\u3005-\u3007\u3040-\u30ff\u31f0-\u31ff\u3400-\u4dbf\u4e00-\u9fff"
+             "\uac00-\ud7a3\uf900-\ufaff\uff66-\uff9f\U00020000-\U0003ffff")
+_SPACED = rf"[^\W{_UNSPACED}]"      # a letter or digit that joins on to the word beside it
+_QUESTION = re.compile(r"[?？؟]|^\s*(who|what|when|where|why|how|can|could|would|should|will|do|does|did|is|are)\b",
                        re.IGNORECASE | re.MULTILINE)
 
 
@@ -148,6 +154,36 @@ def _names(owner: str, names) -> list:
     return out
 
 
+# Given names that are also English words: one counts only as _calls_on reads it, never as the bare word.
+_WORD_NAMES = frozenset("""
+    angel april art august autumn bill chance chase chip cliff crystal dale dawn drew eve faith frank grace grant
+    guy hazel herb hope hunter joy june lance lane mark may mercy miles olive page pat patience pearl penny prince
+    ray reed rich rob rock rose ruby sage scout sky skip star sterling stone sue summer sunny ward will willow
+""".split())
+_GREETING = r"(?:(?i:hi|hey|hello|dear|ok|okay|thanks|please|good morning|and|so)\s*,?\s+)?"
+
+
+def _calls_on(name: str, text: str) -> bool:
+    """Whether `text` speaks to or asks for a person called `name`, a name that is also a word: written with its
+    capital, and set off by a comma at the start or end of a sentence, "Name, can you", "ask Name", "where is Name"."""
+    n = re.escape(name[0].upper() + name[1:])
+    start, stop = r"(?:^|[.!?。！？\n])\s*", r"\s*(?:$|[.!?。！？\n])"
+    return any(re.search(p, text) for p in (
+        rf"{start}{_GREETING}{n}\s*[,，]", rf"[,，]\s*{n}{stop}",
+        rf"{start}{_GREETING}{n}\s+(?:can|could|would|will|are|do|did|have)\s+you\b",
+        rf"\b(?i:where is|where's|where’s)\s+{n}(?!{_SPACED})"))
+
+
+def _name_pattern(name: str) -> str:
+    """`name` as a word of its own; in a script without spaces, wherever it stands."""
+    end = rf"(?!{_SPACED})" if re.match(_SPACED, name[-1]) else ""
+    return re.escape(name) + end
+
+
+def _name_start(name: str) -> str:
+    return rf"(?<!{_SPACED})(?<!@)" if re.match(_SPACED, name[0]) else "(?<!@)"
+
+
 def owner_watch_reason(headers: dict, body: str, owner: str, names=(), answered: bool = False,
                        needs_input: Optional[str] = None) -> Optional[str]:
     """Why an unaddressed room message goes to the owner's DM, or None (stay silent).
@@ -166,18 +202,24 @@ def owner_watch_reason(headers: dict, body: str, owner: str, names=(), answered:
     mentions = [m.strip() for m in str(headers.get("mentions") or "").split(",")]
     if owner and owner in mentions:
         return "owner_mentioned"
-    text = body or ""
+    text = reply_action_text(body or "")       # the sender's own words, never those they quote
     if owner and owner in text:
         return "owner_mentioned"
     who = _names(owner, names)
     for name in who:
-        n = re.escape(name)
-        if re.search(rf"(?<![\w@])@{n}\b", text, re.IGNORECASE):
+        n = _name_pattern(name)
+        if re.search(rf"(?<!{_SPACED})(?<!@)@{n}", text, re.IGNORECASE):
             return "owner_mentioned"
-        if re.search(rf"\bask\s+{n}\b", text, re.IGNORECASE):
+        if name.lower() in _WORD_NAMES:
+            if re.search(rf"\b(?i:ask)\s+{_name_pattern(name[0].upper() + name[1:])}", text):
+                return "ask_owner"
+        elif re.search(rf"\bask\s+{n}", text, re.IGNORECASE):
             return "ask_owner"
     for name in who:
-        if re.search(rf"(?<![\w@]){re.escape(name)}\b", text, re.IGNORECASE):
+        if name.lower() in _WORD_NAMES:
+            if _calls_on(name, text):
+                return "owner_named"
+        elif re.search(_name_start(name) + _name_pattern(name), text, re.IGNORECASE):
             return "owner_named"
     if owner and str(headers.get("replied_to") or "") == owner and _QUESTION.search(text):
         return "unanswered_reply_to_owner"

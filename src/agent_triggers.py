@@ -23,7 +23,8 @@ This module is the one owner of that vocabulary:
   runs UNADDRESSED_PLAYBOOK under the same manifest opt-in. It never changes the sender's tier.
 - One the platform marks `watch_mode: observe` is only read: OBSERVE_PLAYBOOK, and nothing goes to the
   room. So is every message of a watched room (`room_watch: observe`) without `sender_may_ask: true`,
-  one that addresses the agent included. A watch_mode this engine does not know is read the same way.
+  one that addresses the agent included. A watch_mode this engine does not know, or an empty one, is read the
+  same way.
   Without these headers, and with `watch_mode: answer`, nothing is different.
 
 Stdlib plus the vendored local_task_protocol (for --task-file), copied verbatim into
@@ -65,6 +66,7 @@ REGISTRY_PLAYBOOKS = frozenset(EVENT_PLAYBOOKS.values())
 UNADDRESSED_PLAYBOOK = "room-watch"
 # The platform's `watch_mode` on a room message: `answer`, or `observe` (read it, never answer it in the room).
 WATCH_ANSWER, WATCH_OBSERVE = "answer", "observe"
+_NO_WORD = "unknown"     # stands for a watch_mode that came empty
 OBSERVE_PLAYBOOK = "room-observe"
 # Any of these exactly "true" means the message is a reply, thread turn or owner mention to answer.
 _ADDRESSED_FLAGS = ("replied_to_you", "reply_to_me", "you_in_thread", "owner_mentioned")
@@ -144,7 +146,26 @@ def unaddressed_room_message(headers) -> bool:
 
 
 def _watch_mode(headers) -> str:
-    return "" if headers.get("channel_kind") == "dm" else str(headers.get("watch_mode") or "").strip()
+    """"" only where the platform says nothing: a value that is there but empty is an unknown word."""
+    mode = headers.get("watch_mode")
+    return "" if mode is None or headers.get("channel_kind") == "dm" else str(mode).strip() or _NO_WORD
+
+
+def served_facts(task) -> dict:
+    """The words read_only_message goes by, from a task as the platform serves it, as its task file carries them."""
+    facts = {}
+    if "watch_mode" in task:
+        facts["watch_mode"] = " ".join(str(task["watch_mode"] or "").split()) or _NO_WORD
+    if task.get("room_watch") == WATCH_OBSERVE:     # its one value; any other says nothing
+        facts["room_watch"] = WATCH_OBSERVE
+    if "sender_may_ask" in task:        # only the JSON true is a yes: a string, a number or null is not
+        facts["sender_may_ask"] = "true" if task["sender_may_ask"] is True else "false"
+    return facts
+
+
+def read_only_served(task) -> bool:
+    """read_only_message for a task as the platform serves it, before it has a file."""
+    return read_only_message({**served_facts(task), "channel_kind": task.get("channel_kind")})
 
 
 def read_only_message(headers) -> bool:

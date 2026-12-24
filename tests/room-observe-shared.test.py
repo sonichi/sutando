@@ -49,6 +49,13 @@ class PackagedQueue(suite.OwnerWatch):
         self.assertIs(suite.ws.report, room_observe.report)
 
 
+class PackagedRules(suite.WhoIsMeant):
+    def setUp(self):
+        patch = mock.patch.object(suite, "ws", PACKAGED)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+
 CORE = ("workspace_default", "connections", "owner_room_access", "gateway_serving")
 
 CHILD = '''

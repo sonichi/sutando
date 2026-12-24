@@ -345,6 +345,7 @@ from .proactive_routing import (PROACTIVE_OUTBOX_DIRNAME, about_task, about_task
                                 is_owner_notice, owner_notice_bind, owner_notice_binding, proactive_item_id,
                                 read_attachment, resolve_attachment_path)
 from .team_guardrail import ag2space_tier_lines, owner_mention_lines, read_only_lines
+from .ag2space_links import room_link
 from . import account_identity, owner_notice, room_watcher, team_result_guard
 from ._gateway_timings import GatewayTimings
 from . import _intake_owner as poll_owner
@@ -578,25 +579,7 @@ def _room_watcher() -> "room_watcher.Watcher | None":
     return room_watcher.Watcher(
         owner_notice.Home(state, RESULTS_DIR, lambda: (_reenroll_identity(), owner, room)), owner,
         room_watcher.owner_names(os.environ.get("SPARROW_OWNER_NAMES")),
-        lambda text: filter_chat_secrets(text).text, _message_link)
-
-
-def _message_link(room: str, event: str) -> str:
-    known = _dotspace_for(room, fetch=_NO_FETCH)
-    via = known.link_via or known.server
-    return f"https://matrix.to/#/{room}/{event}" + (f"?via={via}" if via else "")
-
-
-def _watch_facts(task: dict) -> "dict[str, str]":
-    """The platform's words on whether this room message may be answered, as the task file carries them."""
-    facts = {}
-    if task.get("watch_mode") not in (None, ""):
-        facts["watch_mode"] = _one_line(task["watch_mode"])
-    if task.get("room_watch") == agent_triggers.WATCH_OBSERVE:      # its one value; any other says nothing
-        facts["room_watch"] = agent_triggers.WATCH_OBSERVE
-    if "sender_may_ask" in task:        # only the JSON true is a yes: a string, a number or null is not
-        facts["sender_may_ask"] = "true" if task["sender_may_ask"] is True else "false"
-    return facts
+        lambda text: filter_chat_secrets(text).text, room_link)
 
 
 def _watched_message(task: dict) -> "bool | None":
@@ -604,7 +587,7 @@ def _watched_message(task: dict) -> "bool | None":
     False, it is not one that is only read. None, it could not be kept: it stays unserved and comes again."""
     if not ROOM_WATCH or _host_observes() or task.get("channel_kind") == "dm":
         return False
-    headers = {**_watch_facts(task), "channel_kind": str(task.get("channel_kind") or "")}
+    headers = {**agent_triggers.served_facts(task), "channel_kind": str(task.get("channel_kind") or "")}
     if task.get("owner_mentioned") == "true":
         headers["owner_mentioned"] = "true"
     read_only = agent_triggers.read_only_message(headers)
@@ -7575,7 +7558,10 @@ def _fleet_agent_ids() -> set[str]:
 
 def _write_owner_activity(task: dict, sender_tier: str | None = None) -> None:
     """Record owner activity only for resolved owner-tier human senders.
-    Reuse the task's resolved tier so routing and presence cannot diverge."""
+    Reuse the task's resolved tier so routing and presence cannot diverge.
+    A message that is only read records nothing: a notice may be sent to the room recorded here."""
+    if agent_triggers.read_only_served(task):
+        return
     if sender_tier is None:
         sender_tier = _tier_for(task.get("user_id"), task.get("access_tier"))
     if sender_tier != "owner":
@@ -8046,7 +8032,7 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
                     and _run.isdigit() and int(_run) > 0):
                 lines.append(f"agent_chain_run: {int(_run)}")
         elif f in ("watch_mode", "room_watch", "sender_may_ask"):
-            lines.extend(f"{k}: {v}" for k, v in _watch_facts(task).items() if k == f)
+            lines.extend(f"{k}: {_one_line(v)}" for k, v in agent_triggers.served_facts(task).items() if k == f)
         elif f in ("mentions_you", "replied_to_you", "you_in_thread"):
             _mv = task.get(f)
             _mv = ("true" if _mv else "false") if isinstance(_mv, bool) else _mv

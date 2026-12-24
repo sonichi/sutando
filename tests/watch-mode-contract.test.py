@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from importlib.machinery import SourceFileLoader
 from pathlib import Path
 from unittest.mock import patch
 
@@ -213,13 +214,33 @@ class WithoutTheMark(_Gateway):
 
 class Marked(_Gateway):
     def test_a_word_this_engine_does_not_know_reaches_nobody(self):
-        for i, value in enumerate(("loud", "ANSWER", "answer\nx", True, ["answer"])):
+        for i, value in enumerate(("loud", "ANSWER", "answer\nx", True, ["answer"], "", "  ", None)):
             for addressed in ("true", "false"):
                 with self.subTest(value=value, addressed=addressed):
                     text, room, dm, playbook = self.run_task(f"task-watch-odd{i}{addressed}", {
                         **MEMBER, "mentions_you": addressed, "watch_mode": value})
                     self.assertEqual((room, dm), (None, None))
                     self.assertEqual(playbook.parent.name, "room-observe")
+
+    def test_an_empty_line_in_a_task_file_is_an_unknown_word(self):
+        for line in ("watch_mode:", "watch_mode: "):
+            h = ltp.parse_task_headers(f"id: t\nchannel_kind: room\n{line}\nmentions_you: true\ntask: hi\n").headers
+            self.assertEqual((at.read_only_message(h), at.owner_may_hear(h)), (True, False), line)
+
+    def test_a_room_that_is_only_read_is_never_where_the_owner_is(self):
+        """A notice that follows the owner (a blocked core, its usage limit) goes to the room recorded here."""
+        relay = SourceFileLoader("core_supervisor_relay", str(REPO / "src" / "core-supervisor-relay.py")).load_module()
+        said = {**MEMBER, "user_id": "@owner:hs.example", "access_tier": "owner", "mentions_you": "false"}
+        reads = ({"watch_mode": "observe"}, {"watch_mode": "loud"}, {"room_watch": "observe", "sender_may_ask": False})
+        with patch.object(rgb, "OWNER_ACTIVITY_FILE", rgb._STATE / "last-owner-activity.json"):
+            rgb._write_task({**said, "id": "task-here-0", "task": "hi", "source_message_id": "$h0"})
+            here = ("ag2space", said["channel_id"])
+            self.assertEqual(relay.resolve_active_target(rgb.OWNER_ACTIVITY_FILE), here, "where they talk to it")
+            for i, facts in enumerate(reads, 1):
+                with self.subTest(facts):
+                    self.assertTrue(rgb._write_task({**said, "id": f"task-here-{i}", "task": "hi", "source_message_id": f"$h{i}",
+                                                     "channel_id": "!watched:hs.example", **facts}))
+                    self.assertEqual(relay.resolve_active_target(rgb.OWNER_ACTIVITY_FILE), here)
 
     def test_an_owner_mention_reaches_the_owner_but_not_with_an_unknown_word(self):
         for i, (value, told) in enumerate((("observe", True), ("answer", True), ("loud", False), ("OBSERVE", False))):
