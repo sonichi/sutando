@@ -595,9 +595,8 @@ class TheGateAndHealth(unittest.TestCase):
         def broken(*a, **k):
             raise OSError("no bash")
         self.assertFalse(core.core_gate(Path("/ws"), run=broken))
-        self.assertIsNone(core.core_gate_answer(Path("/ws"), run=broken), "a check that cannot run is not an unset gate")
-        for rc, answer in ((0, True), (1, False), (2, None), (127, None)):
-            self.assertIs(core.core_gate_answer(Path("/ws"), run=lambda *a, rc=rc, **k: mock.Mock(returncode=rc)), answer)
+        lib = (ROOT / "src" / "launchd" / core.LIB.name).read_text()
+        self.assertIn('[ -f "$1/' + "/".join(core.GATE_PARTS) + '" ]', lib, "the strict answer looks at the lib's own path")
 
     def test_a_held_core_reads_as_not_serving_from_sparrowd_and_health_check(self):
         from ag2_sparrow.control_socket import control_socket_path

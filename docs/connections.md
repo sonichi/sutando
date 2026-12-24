@@ -1068,8 +1068,12 @@ itself. A host can move that job to sparrowd. Nothing changes until the opt-in f
   close whatever holds the old record open. The next retry then starts the lane. Until then `status`
   still shows the earlier record.
 - While the opt-in file is there, health-check's `--fix` does not evict or spawn a gateway bridge of
-  its own, whatever its check row said earlier, and it refuses the same way when it cannot read whether
-  the file is there. It still restarts the gateway's launchd job when this checkout owns one.
+  its own, whatever its check row said earlier. It reads the file's presence itself, before it plans,
+  before it evicts and before it spawns. Only a file proven absent under a workspace folder that
+  exists counts as "not opted in"; a workspace or `state` folder it cannot read, a missing workspace,
+  or a `core.enabled` that is a folder or a link to nothing counts as unknown, and unknown refuses.
+  It still restarts the gateway's launchd job when this checkout owns one. sparrowd's own scan and the
+  wrapper still use the wrapper library's check, which reads all of those as "not set".
 - One supervisor per bridge. A stray bridge of this checkout whose parent is gone is evicted. A
   bridge that another live process keeps (an app's keepalive, the gate-off wrapper) is refused, and
   the worker retries until that supervisor is gone.

@@ -69,19 +69,43 @@ class NoBridgeBesideSparrowd(unittest.TestCase):
             self.assertEqual((ok, self.acts), (False, []), f"stale={stale}")
             self.assertIn("could not be read — not evicting or spawning", how)
 
-    def test_a_probe_that_raises_or_a_gate_check_that_cannot_run_is_unknown_not_unset(self):
+    def test_a_probe_that_raises_is_unknown_not_unset(self):
         import sparrow_core_bridge
         with mock.patch.object(sparrow_core_bridge, "core_gate_answer", side_effect=RuntimeError("x")):
-            self.assertIsNone(hc._sparrowd_core_opted_in())
-        real = sparrow_core_bridge.core_gate_answer
-
-        def no_bash(*a, **k):
-            raise OSError("no bash")
-        with mock.patch.object(sparrow_core_bridge, "core_gate_answer", lambda ws: real(ws, run=no_bash)):
             self.assertIsNone(hc._sparrowd_core_opted_in())
             self.host(OSError("left to the real probe"))
             ok, _ = hc._restart_bridge("gateway-bridge")
         self.assertEqual((ok, self.acts), (False, []))
+
+    def test_an_opt_in_set_after_the_plan_stops_the_eviction_and_the_spawn(self):
+        for stale in (False, True):
+            self.host(False)
+            with mock.patch.object(hc, "_sparrowd_core_opted_in", side_effect=[False, True]):
+                ok, how = hc._restart_bridge("gateway-bridge", stale=stale)
+            self.assertEqual((ok, self.acts), (False, ["plan"]), f"stale={stale}: planned, then nothing done")
+            self.assertIn("not evicting or spawning", how)
+        self.host(False)
+        with mock.patch.object(hc, "_sparrowd_core_opted_in", side_effect=[False, None]):
+            self.assertFalse(hc._restart_bridge("gateway-bridge", stale=True)[0])
+        self.assertEqual(self.acts, ["plan"], "an answer that turns unreadable stops it too")
+
+    def test_an_opt_in_set_during_the_eviction_stops_the_spawn(self):
+        self.host(False)
+        with mock.patch.object(hc, "_sparrowd_core_opted_in", side_effect=[False, False, True]):
+            ok, _ = hc._restart_bridge("gateway-bridge", stale=True)
+        self.assertEqual((ok, self.acts), (False, ["plan", "evict"]), "the stale bridge is gone; none is put beside sparrowd")
+
+    def test_the_answer_is_read_before_the_plan_before_the_eviction_and_before_the_spawn(self):
+        self.host(False)
+        order = []
+        for name in ("_bridge_launch_plan", "_evict_own_stale_bridge", "_launch_bridge"):
+            real = getattr(hc, name)
+            patch = mock.patch.object(hc, name, lambda *a, n=name, r=real: order.append(n) or r(*a))
+            patch.start()
+            self.addCleanup(patch.stop)
+        with mock.patch.object(hc, "_sparrowd_core_opted_in", lambda: order.append("read") or False):
+            self.assertTrue(hc._restart_bridge("gateway-bridge", stale=True)[0])
+        self.assertEqual(order, ["read", "_bridge_launch_plan", "read", "_evict_own_stale_bridge", "read", "_launch_bridge"])
 
     def test_the_gate_is_read_from_the_workspace_when_the_restart_is_decided(self):
         with tempfile.TemporaryDirectory() as d, mock.patch.object(hc, "WORKSPACE_DIR", Path(d)):
@@ -127,6 +151,103 @@ class NoBridgeBesideSparrowd(unittest.TestCase):
             ok, how = hc._restart_bridge("gateway-bridge")
         self.assertEqual((ok, self.acts, run.call_args[0][0][1:3]), (True, [], ["kickstart", "-k"]))
         self.assertIn("restarted through launchd supervisor", how)
+
+
+class OnlyAProvenAbsenceIsNotOptedIn(unittest.TestCase):
+    """The strict answer on real folders: False needs the marker proven absent; the lib's own check
+    answers "unset" for every case here but the marker itself."""
+
+    def setUp(self):
+        import sparrow_core_bridge
+        self.core = sparrow_core_bridge
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.ws = Path(tmp.name) / "ws"
+        self.ws.mkdir()
+        self.marker = self.ws.joinpath(*self.core.GATE_PARTS)
+
+    def answer(self):
+        return self.core.core_gate_answer(self.ws)
+
+    def closed(self, folder):
+        """`folder` with no permission at all for the length of the block; skipped where that cannot hold."""
+        if os.name == "nt" or os.geteuid() == 0:
+            self.skipTest("a folder cannot be closed to its owner here (Windows modes, or running as root)")
+        stack = contextlib.ExitStack()
+        mode = folder.stat().st_mode
+        stack.callback(os.chmod, folder, mode)
+        os.chmod(folder, 0)
+        return stack
+
+    def test_a_marker_proven_absent_in_a_readable_tree_is_not_opted_in(self):
+        self.assertIs(self.answer(), False, "no state folder")
+        (self.ws / "state").mkdir()
+        self.assertIs(self.answer(), False, "no sparrowd folder")
+        self.marker.parent.mkdir()
+        self.assertIs(self.answer(), False, "no marker")
+        self.assertFalse(self.core.core_gate(self.ws), "and the lib agrees")
+
+    def test_a_marker_that_is_a_regular_file_is_opted_in(self):
+        self.marker.parent.mkdir(parents=True)
+        self.marker.touch()
+        self.assertEqual((self.answer(), self.core.core_gate(self.ws)), (True, True))
+        self.marker.unlink()
+        target = self.ws / "elsewhere"
+        target.touch()
+        self.marker.symlink_to(target)
+        self.assertEqual((self.answer(), self.core.core_gate(self.ws)), (True, True), "as the lib reads a link to a file")
+
+    def test_a_state_folder_that_cannot_be_read_is_unknown(self):
+        self.marker.parent.mkdir(parents=True)
+        for present in (False, True):
+            if present:
+                self.marker.touch()
+            with self.closed(self.ws / "state"):
+                self.assertIsNone(self.answer(), f"marker present: {present}")
+                self.assertFalse(self.core.core_gate(self.ws), "the lib says unset either way")
+        with self.closed(self.marker.parent):
+            self.assertIsNone(self.answer(), "nor the folder the marker is in")
+
+    def test_a_workspace_that_cannot_be_read_is_unknown(self):
+        for made in (False, True):
+            if made:
+                self.marker.parent.mkdir(parents=True)
+                self.marker.touch()
+            with self.closed(self.ws):
+                self.assertIsNone(self.answer(), f"marker present: {made}")
+
+    def test_a_marker_that_is_not_a_regular_file_is_unknown(self):
+        self.marker.parent.mkdir(parents=True)
+        self.marker.mkdir()
+        self.assertIsNone(self.answer(), "a folder")
+        self.marker.rmdir()
+        self.marker.symlink_to(self.ws / "nothing-here")
+        self.assertIsNone(self.answer(), "a link to nothing")
+        self.assertFalse(self.core.core_gate(self.ws), "the lib says unset")
+
+    def test_a_folder_on_the_way_that_is_not_a_folder_is_unknown(self):
+        (self.ws / "state").touch()
+        self.assertIsNone(self.answer(), "state is a file")
+        (self.ws / "state").unlink()
+        (self.ws / "state").symlink_to(self.ws / "nothing-here")
+        self.assertIsNone(self.answer(), "state is a link to nothing")
+
+    def test_a_workspace_that_is_missing_or_not_a_folder_is_unknown(self):
+        self.assertIsNone(self.core.core_gate_answer(self.ws / "no-such-workspace"))
+        (self.ws / "a-file").touch()
+        self.assertIsNone(self.core.core_gate_answer(self.ws / "a-file"))
+        self.assertIsNone(self.core.core_gate_answer("\0"), "a path that is no path")
+
+    def test_an_unknown_answer_from_the_real_folders_stops_the_restart(self):
+        self.marker.parent.mkdir(parents=True)
+        acts = []
+        with self.closed(self.ws / "state"), mock.patch.object(hc, "WORKSPACE_DIR", self.ws), \
+                mock.patch.object(hc, "_bridge_supervision", lambda name: ("absent", None)), \
+                mock.patch.object(hc, "_bridge_launch_plan", lambda name: acts.append("plan")), \
+                mock.patch.object(hc, "_launch_bridge", lambda name, plan: acts.append("spawn")):
+            ok, how = hc._restart_bridge("gateway-bridge")
+        self.assertEqual((ok, acts), (False, []))
+        self.assertIn("could not be read", how)
 
 
 if __name__ == "__main__":

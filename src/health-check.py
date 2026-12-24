@@ -4726,13 +4726,27 @@ def _evict_own_stale_bridge(name: str) -> "tuple[bool, str]":
 
 
 def _sparrowd_core_opted_in() -> "bool | None":
-    """Whether this workspace opts its core gateway bridge in to sparrowd, by sparrowd's own gate check;
-    None when that check cannot be run or gives no answer."""
+    """Whether this workspace opts its core gateway bridge in to sparrowd: False only when the gate's
+    marker is proven absent, None when that cannot be told."""
     try:
         import sparrow_core_bridge  # noqa: PLC0415
         return sparrow_core_bridge.core_gate_answer(WORKSPACE_DIR)
     except Exception:  # noqa: BLE001 - an unreadable gate is unknown, never unset
         return None
+
+
+def _sparrowd_core_refusal(name: str) -> str:
+    """Why no bridge of `name` may be evicted or spawned directly right now; empty when one may. Only a
+    proven "not opted in" lets the gateway bridge through."""
+    if name != "gateway-bridge":
+        return ""
+    opted = _sparrowd_core_opted_in()
+    if opted is False:
+        return ""
+    return (("this workspace opts its core gateway bridge in to sparrowd" if opted else
+             "whether this workspace opts its core gateway bridge in to sparrowd could not be read")
+            + " — not evicting or spawning a bridge beside it; sparrowd starts and restarts "
+            "its own core (docs/connections.md, \"The core bridge under sparrowd\")")
 
 
 def _restart_bridge(name: str, *, stale: bool = False) -> "tuple[bool, str]":
@@ -4777,24 +4791,26 @@ def _restart_bridge(name: str, *, stale: bool = False) -> "tuple[bool, str]":
                        f"could not be identified and confirmed dead — not hand-spawning "
                        f"alongside a supervisor; run "
                        f"`launchctl kickstart -k gui/$(id -u)/com.sutando.{name}` manually")
-    if name == "gateway-bridge":
-        # Read now, not from the row: with the opt-in set the core bridge is sparrowd's to start.
-        opted = _sparrowd_core_opted_in()
-        if opted is not False:
-            return False, (("this workspace opts its core gateway bridge in to sparrowd" if opted else
-                            "whether this workspace opts its core gateway bridge in to sparrowd could not be read")
-                           + " — not evicting or spawning a bridge beside it; sparrowd starts and restarts "
-                           "its own core (docs/connections.md, \"The core bridge under sparrowd\")")
+    # Read now, not from the row, and again before each act: the opt-in can be set while this runs.
+    refused = _sparrowd_core_refusal(name)
+    if refused:
+        return False, refused
     # Plan BEFORE any kill: killing a working stale bridge with no viable
     # relaunch turns a warning into an outage.
     plan = _bridge_launch_plan(name)
     if plan is None:
         return False, "no capable interpreter/env — restart skipped (see startup.sh launch requirements)"
     if stale:
+        refused = _sparrowd_core_refusal(name)
+        if refused:
+            return False, refused
         evicted, why = _evict_own_stale_bridge(name)
         if not evicted:
             return False, (f"stale pre-eviction not verified ({why}) — refusing to spawn a "
                            f"duplicate next to a possibly-live stale process")
+    refused = _sparrowd_core_refusal(name)
+    if refused:
+        return False, refused
     # _launch_bridge does real I/O (mkdir/open/Popen); a raising spawn must
     # degrade to a reported failure, never abort the whole health-check pass.
     try:

@@ -35,6 +35,7 @@ import argparse
 import hashlib
 import json
 import os
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -160,18 +161,36 @@ def decide(workspace: Path, environ: Mapping[str, str], *,
 
 def core_gate(workspace: Path, repo: Path = REPO, run: Optional[Callable] = None) -> bool:
     """Whether the opt-in gate is set, by the lib's `gateway_core_gate`; a check that cannot run is unset."""
-    return core_gate_answer(workspace, repo, run) is True
-
-
-def core_gate_answer(workspace: Path, repo: Path = REPO, run: Optional[Callable] = None) -> Optional[bool]:
-    """The same check with its unknown kept apart: True set, False unset, None when the check could not
-    run or gave neither answer. For a caller that must not act on a guess."""
     try:
-        rc = (run or subprocess.run)(["bash", str(Path(repo) / "src" / "launchd" / LIB.name), "core-gate",
-                                      str(workspace)], capture_output=True, timeout=30).returncode
+        return (run or subprocess.run)(["bash", str(Path(repo) / "src" / "launchd" / LIB.name), "core-gate",
+                                        str(workspace)], capture_output=True, timeout=30).returncode == 0
     except (OSError, subprocess.SubprocessError):
+        return False
+
+
+GATE_PARTS = ("state", "sparrowd", "core.enabled")  # the path `gateway_core_gate` tests, under the workspace
+
+
+def core_gate_answer(workspace: Path) -> Optional[bool]:
+    """The gate for a caller that must not act on a guess. True: its marker is a regular file. False: the
+    workspace is a folder and the marker, or a folder on the way to it, is proven not there. None:
+    anything else (a missing workspace, a refused or failed read, a marker that is not a regular file)."""
+    try:
+        if not stat.S_ISDIR(os.stat(workspace).st_mode):
+            return None
+        at = Path(workspace)
+        for part in GATE_PARTS:
+            at = at / part
+            try:
+                os.lstat(at)
+            except FileNotFoundError:
+                return False
+            mode = os.stat(at).st_mode
+            if not (stat.S_ISREG(mode) if part == GATE_PARTS[-1] else stat.S_ISDIR(mode)):
+                return None
+        return True
+    except (OSError, ValueError):
         return None
-    return {0: True, 1: False}.get(rc)
 
 
 def lease_free(instance: str, workspace: Path) -> bool:
