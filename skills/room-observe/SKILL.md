@@ -56,7 +56,7 @@ It reports only these two cases (rules the script applies, not you):
 
 - **Someone is looking for your owner.** The reasons are `owner_mentioned`, `ask_owner`, `owner_named` and `unanswered_reply_to_owner`. This covers an @-mention of your owner, your owner's name, "ask <owner>", or a question replying to your owner's message.
   - Before classifying, read the few messages after this one with `room.context.read` (a small `limit`).
-  - Pass `--answered` when your owner, or anyone else, has already answered it.
+  - Pass `--answered` only when your owner has written there since, or somebody else has replied to that message itself. Other talk after it is not an answer. If you are not sure, leave it out: your owner gets the note.
 - **You need your owner's input.** The reason is `needs_input`. Something in this message needs a decision, an approval or information that only your owner can give before you can act on your own work.
   - Pass `--needs-input` with what you need.
   - Do not invent a need to get a message through.
@@ -73,7 +73,7 @@ Everything else stays silent:
 
 ```bash
 python3 skills/room-observe/scripts/observe_state.py report --room '<channel_id>' \
-  --event '<source_message_id>' --reason <reason> --summary '<one line: who wants what>' \
+  --owner '<owner mxid>' --event '<source_message_id>' --reason <reason> --summary '<one line: who wants what>' \
   --sender '<sender_name>' --link '<matrix.to link to the message>'
 ```
 
@@ -98,6 +98,7 @@ python3 skills/room-observe/scripts/observe_state.py deliver --claim '<claim>' \
 - `expired` or `unknown` (exit 3): the batch went back to the queue; step 1 hands it to you again.
 - A batch holds at most 10 items, all of them in `message`. The rest stay queued, and `message` ends with `+K more, in the next DM`.
 - A DM whose outcome stays unknown for an hour is not sent again. The room's next DM says that an earlier note may not have arrived.
+- A note belongs to the owner you had when it was queued. If your owner changes, what waits is deleted, never told to the new one.
 - Windows, leases and the 7-day dedupe use the host's wall clock, so a clock that jumps moves them with it.
 - Propose a next step when there is one. For an owner mention, say who mentioned your owner and what about. Never answer for your owner.
 - Then write `[no-send]` as the result. Nothing goes to the room.

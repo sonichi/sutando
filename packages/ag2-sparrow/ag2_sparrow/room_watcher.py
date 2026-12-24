@@ -6,7 +6,8 @@ code decide whether somebody is looking for the owner (room_observe.owner_watch_
 note in their DM, with room_observe's limits. An agent's message counts only when it mentions the owner.
 
 A note is not sent when it is already answered: the first one of a room waits SETTLE_S, and an item goes when
-the owner writes in that room, or anyone replies to that message, before then.
+the owner writes in that room, or somebody else replies to that very message, before then. Nothing else is an
+answer: not other talk in its thread, not an edit, not a message seen before. If unsure, the note goes.
 
 Fails closed: `take` raises when it cannot keep an item, and the bridge then leaves the message unserved.
 """
@@ -45,12 +46,16 @@ def _is_agent(mxid: str) -> bool:
     return mxid.split(":", 1)[0].endswith(".agent")
 
 
-def answered(w: Watcher, task: dict) -> None:
+def answered(w: Watcher, task: dict, now: float) -> None:
     """Every room message passes here: what it answers is no longer waiting for the owner."""
     room, sender = str(task.get("channel_id") or ""), str(task.get("user_id") or "")
-    about = {str(task.get(k) or "") for k in ("reply_to_event", "thread_root")} - {""}
-    room_observe.drop(w.home, room, lambda item: sender == w.owner
-                      or (item["event"] in about and sender != item.get("from")))
+    event, about = (str(task.get(k) or "") for k in ("source_message_id", "reply_to_event"))
+    if not (room and sender and event) or task.get("replaces_event_id"):
+        return
+    if sender == w.owner:
+        room_observe.drop(w.home, room, lambda item: True, now, once=event)
+    elif about:
+        room_observe.drop(w.home, room, lambda item: item["event"] == about and item.get("from") not in ("", sender), now)
 
 
 def take(w: Watcher, task: dict, headers: dict, now: float) -> str:
@@ -70,7 +75,7 @@ def take(w: Watcher, task: dict, headers: dict, now: float) -> str:
     room_observe.enqueue(w.home, room, {
         "event": event, "reason": why, "summary": _excerpt(w.clean(said)), "sender": label or "Someone", "from": sender,
         "room_name": " ".join(w.clean(str(task.get("room_name") or "")).split())[:80], "link": w.link(room, event),
-        "at": now}, now)
+        "at": now, "owner": w.owner}, now)
     return why
 
 

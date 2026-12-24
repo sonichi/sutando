@@ -20,6 +20,7 @@ import io
 import json
 import sys
 import unittest
+import urllib.error
 from pathlib import Path
 from unittest import mock
 
@@ -49,13 +50,15 @@ class Gateway(fake.Gateway):
 
     def __init__(self):
         super().__init__()
-        self.results, self.down = [], False
+        self.results, self.down, self.refuse = [], False, 0
 
     def req(self, method, path, payload=None, timeout=None, **kw):
         if self.down:
             raise OSError("gateway unreachable")
         if path == "/v1/results":
             self.results.append(payload)
+            if self.refuse:
+                raise urllib.error.HTTPError("http://gw", self.refuse, "refused", {}, io.BytesIO(b""))
             return {"ok": True}
         return super().req(method, path, payload, timeout, **kw)
 
@@ -149,6 +152,43 @@ class Watching(Base):
         self.serve("I'm here, tea it is", user_id=OWNER, access_tier="owner", watch_mode=None)
         self.assertEqual(len(self.notes(after=5000)), 1, "the owner wrote there")
 
+    def owner_says(self, words, **kw):
+        self.serve(words, **{"user_id": OWNER, "access_tier": "owner", "watch_mode": None, **kw})
+
+    def test_an_owner_message_answers_what_came_before_it_once(self):
+        old = dict(source_message_id="$old", id="task-old")
+        self.owner_says("morning", **old)
+        self.serve("ask Robin about lunch")
+        for again in (("morning", old), ("morning all", {"replaces_event_id": "$old"}), ("hm", {"source_message_id": None})):
+            self.owner_says(again[0], **again[1])       # delivered again, an edit, one with no id: no answer to lunch
+        self.assertIn("lunch", self.notes(after=200)[0])
+
+    def test_an_answered_question_delivered_again_stays_answered(self):
+        for n, answer in enumerate((dict(user_id=OTHER, reply_to_event="$q0"), dict(user_id=OWNER, access_tier="owner", watch_mode=None))):
+            q = dict(source_message_id=f"$q{n}", id=f"task-q{n}")
+            self.serve("ask Robin about lunch", **q)
+            self.serve("noon", **answer)
+            self.serve("ask Robin about lunch", **q)
+        self.assertEqual(self.notes(after=5000), [])
+
+    def test_only_the_owner_or_a_reply_to_the_question_itself_is_an_answer(self):
+        self.serve("ask Robin about lunch")                 # $m1
+        for talk in (dict(thread_root="$m1"), dict(reply_to_event="$other"), dict(thread_root="$m1", reply_to_event="$x"), {},
+                     dict(user_id="@bot.agent:example.org")):
+            self.serve("noon is fine", **{"user_id": OTHER, **talk})
+        self.assertIn("lunch", self.notes(after=200)[0])
+
+    def test_a_note_never_goes_to_the_next_owner(self):
+        self.serve("ask Robin about the secret plan")
+        self.m._ROUTING.update(owner_dm="!kimdm:example.org", checked_owner="@kim:example.org")
+        with mock.patch.object(self.m, "refresh_routing"):
+            for _ in range(3):
+                self.now += 5000
+                self.m._ROOM_WATCH_NEXT["at"] = 0.0
+                self.m._send_watch_notes()
+        self.assertEqual(list(self.m.RESULTS_DIR.rglob("*owner-notice*")), [])
+        self.assertNotIn("secret plan", (self.m._STATE / "room-observe.json").read_text())
+
     def test_one_note_a_room_per_ten_minutes(self):
         self.serve("ask Robin 1")
         self.notes(after=121)
@@ -222,6 +262,31 @@ class Failing(Base):
         self.assertEqual(self.serve("ask Robin"), "dropped")
         self.assertEqual((self.task_files(), self.gw.results), ([], []), "no task, no closed turn: it is served again")
         self.assertEqual(self.serve("hi", watch_mode=None, mentions_you="true"), "queued", "an ask is not held up")
+
+    def saved(self):
+        return len(list(self.m._WITHHELD_CONTROL_DIR.glob("*.json")))
+
+    def test_each_message_posts_its_own_result_and_a_gateway_that_fails_is_asked_once_a_beat(self):
+        self.gw.refuse = 500
+        for _ in range(20):
+            self.serve("hello")
+        self.assertEqual((len(self.gw.results), self.saved()), (20, 20))
+        self.m._retry_review_control_results()
+        self.assertEqual((len(self.gw.results), self.saved()), (21, 20), "it takes nothing now: the rest wait")
+        self.gw.refuse = 0
+        self.m._retry_review_control_results()
+        self.assertEqual(self.saved(), 0)
+
+    def test_a_result_for_a_task_the_gateway_does_not_know_is_deleted(self):
+        for code, kept in ((404, 0), (410, 0), (400, 1)):
+            with self.subTest(code):
+                self.gw.refuse = code
+                self.serve("hello")
+                self.m._retry_review_control_results()
+                self.assertEqual(self.saved(), kept)
+        self.gw.refuse, self.gw.down = 0, True
+        self.serve("hello")
+        self.assertEqual(self.saved(), 2, "a gateway that cannot be reached: kept")
 
     def test_without_a_checked_owner_dm_it_is_not_announced_and_nothing_leaks(self):
         self.assertIn(CONTRACT["observe_capability"], self.m._declared_contracts())

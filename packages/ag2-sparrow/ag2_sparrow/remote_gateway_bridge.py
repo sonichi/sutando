@@ -596,7 +596,7 @@ def _watched_message(task: dict) -> "bool | None":
         if watcher is None and read_only:
             raise RuntimeError("no checked owner DM now")
         if watcher is not None and task.get("ack_first") is not True:      # a voice ask answers no message
-            room_watcher.answered(watcher, task)
+            room_watcher.answered(watcher, task, time.time())
         why = room_watcher.take(watcher, task, headers, time.time()) if read_only else ""
     except Exception as exc:  # noqa: BLE001 — a watched message never goes to the engine instead
         _log_backoff(("room-watch",), f"room watch: {diagnostics.describe(exc)}"
@@ -1852,18 +1852,28 @@ def _retry_review_control_results() -> None:
     except OSError:
         return
     for path in paths:
-        record = _read_private_json(path)
-        if not record or not record.get("id"):
-            continue
-        if not _owner_dm_command_answered(record.get(_OWNER_DM_COMMAND_KEY)):
-            continue
-        try:
-            _req("POST", "/v1/results", {
-                "id": record["id"], "body": record.get("body") or "[no-send]",
-                **_result_contract(False)})
-            path.unlink(missing_ok=True)
-        except Exception as exc:  # noqa: BLE001 — next poll retries
+        if not _post_control_result(path):
+            return
+
+
+def _post_control_result(path: Path) -> bool:
+    """Post one saved control result; it is deleted once taken, or once the gateway says it knows no such
+    task. False when the gateway took nothing at all, so the others can wait for the next poll."""
+    record = _read_private_json(path)
+    if not record or not record.get("id") or not _owner_dm_command_answered(record.get(_OWNER_DM_COMMAND_KEY)):
+        return True
+    try:
+        _req("POST", "/v1/results", {
+            "id": record["id"], "body": record.get("body") or "[no-send]",
+            **_result_contract(False)})
+    except Exception as exc:  # noqa: BLE001 — next poll retries
+        code = getattr(exc, "code", None)
+        if code not in (404, 410):
             _log(f"review control result {record.get('id')} retry deferred: {diagnostics.describe(exc)}")
+            return isinstance(code, int) and code < 500 and code not in (401, 403, 429)
+        _log(f"review control result {record.get('id')} dropped: the gateway has no such task (HTTP {code})")
+    path.unlink(missing_ok=True)
+    return True
 
 
 def _is_redelivery_control(body: str) -> bool:
@@ -9530,7 +9540,7 @@ def _settled_by_watcher(task: dict, fates: "dict | None") -> bool:
         return False
     if watched:
         _queue_review_control_result(task)
-        _retry_review_control_results()
+        _post_control_result(_control_result_path(str(task.get("id") or "")))     # its own; the poll beat has the rest
     _set_fate(fates, task, "consumed" if watched else "dropped")
     return True
 
