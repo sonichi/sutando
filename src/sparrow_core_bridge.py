@@ -392,7 +392,7 @@ def main(argv=None, *, workspace: Optional[Path] = None, environ: Optional[Mappi
             connections.record_supervised_start(inst, pid=os.getpid(), repo=REPO, workspace=ws)
         except OSError as e:
             # No decision to start reads the record: a bridge that can run is not held back for it.
-            left = "an earlier record could not be removed and is out of date" \
+            left = "an earlier record could not be removed; it names another bridge, so status and reconnect pass it over" \
                 if connections.launch_record_path(inst, ws).exists() else "status shows no launch record"
             _log(f"lane {inst}: its launch record was not written ({type(e).__name__}); {left}; starting the bridge")
         _lane_log(inst, ws)

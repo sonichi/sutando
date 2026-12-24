@@ -966,6 +966,66 @@ class ReconnectPreflight(Base):
         self.assertNotIsInstance(cm.exception, C.RelaunchPreflightFailed)
         self.assertEqual((self.killed, C.bridge_pid("beta-fixture-net", self.ws)), ([], bridge.pid))
 
+    def unrecorded_start(self, removable):
+        """A bridge running from a start whose record could not be written, over an earlier start's
+        record: a failed one that remembers an older checkout. Returns (the bridge, that checkout)."""
+        old = self.ws / "older"
+        (old / "src").mkdir(parents=True)
+        (old / "src" / "remote-gateway-bridge.py").write_text("")
+        C._record_launch("beta-fixture-net", self.ws, ok=False, reason="launch_failed", last_repo=str(old))
+        bridge = self.running()
+        held = unittest.mock.patch.object(Path, "unlink", side_effect=PermissionError("held"))
+        with unittest.mock.patch.object(C, "_atomic_text", side_effect=PermissionError("not private")), \
+                (contextlib.nullcontext() if removable else held), self.assertRaises(PermissionError):
+            C.record_supervised_start("beta-fixture-net", pid=bridge.pid, repo=self.ws / "main", workspace=self.ws)
+        self.assertEqual(C.launch_record_path("beta-fixture-net", self.ws).exists(), not removable)
+        return bridge, old
+
+    def row(self):
+        return next(r for r in self.rows() if r["instance"] == "beta-fixture-net")
+
+    def failing(self, argvs):
+        def spawn(argv, env, log_path):
+            argvs.append(Path(argv[1]).parents[1])
+            raise OSError("will not start")
+        return spawn
+
+    def test_an_earlier_record_that_could_not_be_removed_speaks_for_neither_status_nor_reconnect(self):
+        bridge, old = self.unrecorded_start(removable=False)
+        self.assertEqual(C._launch_record("beta-fixture-net", self.ws).get("last_repo"), str(old), "still on disk")
+        status = C.status_for(self.row(), self.ws)
+        self.assertEqual((status["state"] == "failed", status["reason"], status["running"]), (False, None, True),
+                         "the earlier failure is not this bridge's")
+        argvs = []
+        with self.assertRaises(C.LaunchFailed) as cm:
+            self.reconnect(self.ws / "wt", spawn=self.failing(argvs))
+        self.assertIn(f"the launch record is not the stopped bridge's (pid {bridge.pid}), so the checkout it names "
+                      "was not tried", str(cm.exception))
+        self.assertEqual(argvs, [self.ws / "wt"], "the older checkout is never started")
+
+    def test_an_earlier_record_that_was_removed_leaves_status_to_the_bridge_and_reconnect_nothing_to_bring_back(self):
+        self.unrecorded_start(removable=True)
+        status = C.status_for(self.row(), self.ws)
+        self.assertEqual((status["state"] == "failed", status["launched_at"], status["running"]), (False, None, True))
+        argvs = []
+        with self.assertRaisesRegex(C.LaunchFailed, "no previous bridge to bring back"):
+            self.reconnect(self.ws / "wt", spawn=self.failing(argvs))
+        self.assertEqual(argvs, [self.ws / "wt"])
+
+    def test_a_record_that_names_the_bridge_is_used_by_status_and_reconnect_as_before(self):
+        C._record_launch("beta-fixture-net", self.ws, ok=False, reason="launch_failed")
+        failed = C.status_for(self.row(), self.ws)
+        self.assertEqual((failed["state"], failed["reason"]), ("failed", "launch_failed"), "a start that failed, nothing running")
+        bridge = self.running()
+        C._record_launch("beta-fixture-net", self.ws, ok=False, reason="lease_timeout", pid=bridge.pid)
+        named = C.status_for(self.row(), self.ws)
+        self.assertEqual((named["state"], named["reason"]), ("failed", "lease_timeout"), "the record is this bridge's start")
+        for field in ("pid", "holder_pid"):
+            self.assertTrue(C._launch_names({field: bridge.pid}, bridge.pid))
+        for record in ({}, {"pid": bridge.pid + 1}, {"pid": None}):
+            self.assertFalse(C._launch_names(record, bridge.pid))
+        self.assertFalse(C._launch_names({"pid": 0}, 0), "no bridge is named by no record")
+
     def test_with_no_previous_bridge_the_failure_says_so(self):
         def spawn(argv, env, log_path):
             raise OSError("nothing starts")

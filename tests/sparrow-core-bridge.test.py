@@ -325,7 +325,10 @@ class Named(H.Base):
                 mock.patch.object(Path, "unlink", side_effect=PermissionError("held")):
             rc, _, err = self.run_main([f"--expect={self.inst}"])
         self.assertEqual(rc, 0)
-        self.assertIn("an earlier record could not be removed and is out of date; starting the bridge", err)
+        self.assertIn("an earlier record could not be removed; it names another bridge, so status and reconnect "
+                      "pass it over; starting the bridge", err)
+        self.assertFalse(C._launch_names(C._launch_record(self.inst, self.ws), os.getpid()),
+                         "the record left behind does not name this start")
 
     def test_main_stands_down_when_the_decision_moved_or_there_is_nothing(self):
         with mock.patch.object(C, "legacy_parked", return_value=True):
