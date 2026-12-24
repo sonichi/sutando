@@ -41,7 +41,7 @@ FILES_MAX = 50          # how many different files of one message are read
 LOCAL_MIN = 6
 _MAILBOX = frozenset("accounts admin billing contact developer hello noreply office support".split())
 _ADDRESS = re.compile(r"[^@\s,;<>()]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+")
-_ACCOUNT = re.compile(r"\baccounts?\b|\bsign(?:ed|s)?[ -]?in(?:to)?\b|\blog(?:ged|s)?[ -]?in(?:to)?\b|\bsubscriptions?\b"
+_ACCOUNT = re.compile(r"\baccounts?\b|\bsign(?:ed|s)?[ -]?in\b|\blog(?:ged|s)?[ -]?in\b|\bsubscriptions?\b"
                       r"|\bquota\b|\b(?:address|e-?mail) (?:i|we) use\b"
                       r"|账号|账户|帐号|帐户|登录|登陆|订阅", re.I)
 # Beside a name these tell too; beside an address they are everyday work ("contact … for the event plan").
@@ -63,7 +63,7 @@ _TO_ME = re.compile(r"\b(?:you|your|u|ur)\b|你|您", re.I)
 # the next one says that the account is this agent's.
 _GIT = re.compile(r"\bcommit(?:s|ted|ter)?\b|\bauthor(?:ed)?\b|-by\s*:|\bgit\b", re.I)
 _AUTHOR = re.compile(r"(?:\bauthor(?:ed)?|\bcommitt(?:er|ed by)|-by)\b[^\n@]{0,60}$", re.I)
-_OURS = re.compile(r"\b(?:my|i'm|i am|i use|(?:this|the|your) (?:agent|session|core)|agent (?:runs|uses)|runs? on|(?:signed|logged)[ -]?in)\b"
+_OURS = re.compile(r"\b(?:my|i'm|i am|i use|(?:this|the|your) (?:agent|session|core)|agent (?:runs|uses)|runs? on|(?:signed|logged)[ -]?in(?:to)?)\b"
                    r"|\b(?:claude|codex|chatgpt) (?:account|login)\b", re.I)
 _SENTENCE_END = re.compile(r"[.?!](?=\s)|[。？！\n]")
 _IN_CODE = re.compile(r"[=:(,\[]\s*[\"']$")      # OWNER = '…'
@@ -312,7 +312,8 @@ def _tells(text: str, asked: int, who: Known) -> bool:
             author = _AUTHOR.search(before)
             said = beside if not author else (_SENTENCE_END.split(before)[-1] + " | "
                                               + " ".join(_SENTENCE_END.split(plain[m.end():m.end() + NEAR])[:2]))
-            if about and _ACCOUNT.search(said) and (not author or _OURS.search(said)):
+            if about and (_ACCOUNT.search(said) if not author else any(
+                    _OURS.search(said[max(0, w.start() - 40):w.end() + 40]) for w in _ACCOUNT.finditer(said))):
                 return True
             if asked == LOGIN or (ours and not author and _SUBSCRIPTION.search(beside)):
                 return True

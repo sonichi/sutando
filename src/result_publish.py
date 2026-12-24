@@ -53,7 +53,6 @@ other nonzero (1) failed before the rename, so nothing was published.
 """
 from __future__ import annotations
 
-import contextlib
 import os
 import secrets
 import sys
@@ -430,9 +429,11 @@ def _told_before(path) -> bool:
         mark = _helpers()[3].resolve_workspace(migrate=False) / "state" / "account-egress" / Path(path).name
         mark.parent.mkdir(parents=True, exist_ok=True)
         for old in mark.parent.iterdir():
-            with contextlib.suppress(OSError):      # one that cannot go is no reason to lose the reason
+            try:
                 if old.lstat().st_mtime < time.time() - TOLD_KEPT_S:
                     old.unlink()
+            except OSError:
+                pass        # one that cannot go must not cost the agent the reason
         os.close(os.open(mark, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
     except OSError:
         return True

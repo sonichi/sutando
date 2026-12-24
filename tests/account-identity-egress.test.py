@@ -78,6 +78,7 @@ WORK = (
     "commit 0000000\nAuthor: Jordan Example <%s>\nDate:   Mon\n\n    fix the usage and account page" % MAIL,
     "OWNER = '%s'" % MAIL,
     "The agreement check never posts: that commit is authored `%s`, which maps to no account there." % MAIL,
+    "That commit is authored `%s`, which maps to no account there); the other one is behind the base branch, and my rebase waits." % MAIL,
     "Draft to the group:\n\nHello all, the plan for Thursday is below. Please send changes to %s by noon. Thanks!" % MAIL,
     "Contact %s for the event plan" % MAIL,
     "Author: Jordan Example <%s>\nCo-Authored-By: Claude Code <noreply@anthropic.com>\n\nfix the parser" % MAIL,
