@@ -14,6 +14,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -71,6 +72,12 @@ WORK = (
 )
 
 
+# Long runs a file on the delivery path may hold.
+RUNS = ("\n", " ", ".", "@", "(at)", " at ", "( at", "-", "\u200b", "\u0301", "a", "7", "account ", "-by ", "*",
+        "jordan.example", MAIL[:-1] + "#", " ".join(MAIL[:-1]) + " ", "jordan.example" + " " * 400 + "at" + " " * 400,
+        "jordan.example+" + "a " * 80, "j" + " " * 999, "example" + "\n" * 500, MAIL + " commit ")
+
+
 def task(words, tier="team", kind="room", extra=""):
     return ("id: task-abc\nsource: ag2space\nchannel_id: !r:chat.example\ntask_layout: mid\ntask: %s\n"
             "channel_kind: %s\n%saccess_tier: %s\n" % (words, kind, extra, tier))
@@ -107,6 +114,26 @@ class Check(unittest.TestCase):
             self.assertTrue(self.ai.discloses("Report attached.\n[file: %s]" % text, who=WHO))
             self.assertTrue(self.ai.discloses("", files=(wide,), who=WHO))
             self.assertFalse(self.ai.discloses("", files=(picture, Path(d, "missing.txt")), who=WHO))
+
+    def test_the_time_grows_with_the_length_and_not_its_square(self):
+        def took(text):
+            best = 9.0
+            for _ in range(3):
+                start = time.perf_counter()
+                self.ai.discloses(text, who=WHO)
+                best = min(best, time.perf_counter() - start)
+            return best
+        for lead, run, n in [("x", run, 5000) for run in RUNS] + [("&#", "7", 5000), ("", "[file: ", 12000)]:
+            small, big = (took(lead + run * (size // len(run) + 1)) for size in (n, 4 * n))
+            # Four times the text: 4 when it grows with the length, 16 with its square; the rest is noise.
+            self.assertLess(big, 8 * small + 0.25, "%r: %.3f s, then %.3f s" % (run[:20], small, big))
+        marks = [took("\u0301" * n + "\u0316" * n) for n in (10000, 40000)]
+        self.assertLess(marks[1], 8 * marks[0] + 0.25)
+
+    def test_a_pipe_is_not_waited_for(self):
+        with tempfile.TemporaryDirectory() as d:
+            os.mkfifo(Path(d, "p.txt"))
+            self.assertEqual(self.ai.file_text(Path(d, "p.txt")), "")
 
     def test_no_account_known_checks_nothing(self):
         self.assertFalse(self.ai.discloses(LEAKS[0], who=self.ai.Known()))

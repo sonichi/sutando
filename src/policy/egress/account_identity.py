@@ -15,6 +15,7 @@ from the message. Standard library only, plus the account readers present in thi
 """
 from __future__ import annotations
 
+import functools
 import html
 import importlib.util
 import os
@@ -45,10 +46,14 @@ _ASKED = re.compile(_ACCOUNT.pattern + r"|\be-?mails?\b|\baddress\b|邮箱|地�
 # A commit's author is public with the commit.
 _GIT = re.compile(r"\bcommit(?:s|ted|ter)?\b|\bauthor(?:ed)?\b|-by\s*:|\bgit\b", re.I)
 NEAR, NAME_NEAR, BARE_MAX = 120, 60, 40
-# One character, or a spelling of @ or "." with what stands around it.
-_OPEN, _CLOSE = r"\s*[(\[{<_-]\s*", r"\s*[)\]}>_-]\s*"
-_PIECE = re.compile(r"(?P<at>%40|{o}at{c}|(?<=\w)\s+at\s+(?=\w))|(?P<dot>%2e|{o}dot{c}|(?<=\w)\s+dot\s+(?=\w))|."
-                    .format(o=_OPEN, c=_CLOSE), re.I | re.S)
+# What may stand between two letters of an address without changing it, and other spellings of @ and ".".
+# Neighbours in these patterns never share a character: a long run of any one is then read once, not squared.
+_JUNK = r"[\s*`\\]*"
+_SPELLED = r"%s|[(\[{{<_-]{j}{w}{j}[)\]}}>_-]|(?<=\s){w}(?=\s)"
+_AT = "(?:%s)" % (_SPELLED % "@|%40").format(j=_JUNK, w="at")
+_DOT = "(?:%s)" % (_SPELLED % r"\.|%2e").format(j=_JUNK, w="dot")
+# html.unescape reads a reference's digits as one number, which Python refuses or squares when it is this long.
+_LONG_REFERENCE = re.compile(r"&#\d{4000,}")
 
 
 class Known(NamedTuple):
@@ -60,21 +65,30 @@ class Known(NamedTuple):
 _LOOKALIKE = str.maketrans("аеорсухіјѕԁһкмтνοαρικτ", "aeopcyxijsdhkmtvoapikt")
 
 
-def _plain(text: str) -> str:
-    """`text` with entities, look-alike letters and case folded and the characters nobody sees removed."""
-    folded = unicodedata.normalize("NFKC", html.unescape(text)).casefold().translate(_LOOKALIKE)
+def _fold(char: str) -> str:
+    folded = unicodedata.normalize("NFKC", char).casefold().translate(_LOOKALIKE)
     return "".join(c for c in folded if unicodedata.category(c) != "Cf")
 
 
-def _squeezed(plain: str) -> "tuple[str, list]":
-    """(`plain` without spaces and markdown marks, "at" and "dot" as @ and ".", where each character stood)."""
-    out, at = [], []
-    for m in _PIECE.finditer(plain):
-        c = "@" if m.group("at") else "." if m.group("dot") else m.group()
-        if not c.isspace() and c not in "*`\\":
-            out.append(c)
-            at.append((m.start(), m.end()))
-    return "".join(out), at
+def _plain(text: str) -> str:
+    """`text` with entities, look-alike letters and case folded and the characters nobody sees removed."""
+    text = html.unescape(_LONG_REFERENCE.sub(" ", text))
+    # Each different character once: normalising a whole text squares on a long run of combining marks.
+    return text.lower() if text.isascii() else text.translate({ord(c): _fold(c) for c in set(text)})
+
+
+@functools.lru_cache(maxsize=64)
+def _pattern(address: str):
+    """`address` as it may be written: spaced, marked up, with "at" and "dot" spelled out or with a plus tag."""
+    local, domain = (_JUNK.join(_DOT if c == "." else re.escape(c) for c in part) for part in address.split("@"))
+    tag = r"(?:%s\+(?:%s[\w.-]){0,64})?" % (_JUNK, _JUNK)
+    return re.compile(local + tag + _JUNK + _AT + _JUNK + domain)
+
+
+def _letters(text: str) -> int:
+    """How much `text` says: its length without spaces and markdown marks, @ and "." one letter however spelled."""
+    text = re.sub(_DOT, ".", re.sub(_AT, "@", text))
+    return len("".join(text.split()).translate({ord(c): None for c in "*`\\"}))
 
 
 def values(labels) -> Known:
@@ -217,8 +231,11 @@ def sender_asked(task_text: str) -> "tuple[dict, str]":
 
 def file_text(path) -> str:
     """The first FILE_MAX bytes of a text file; "" for one that is not text or cannot be read."""
+    path = os.path.expanduser(str(path))
     try:
-        with open(os.path.expanduser(str(path)), "rb") as f:
+        if not os.path.isfile(path):
+            return ""       # a pipe or a device would hold the message until someone writes to it
+        with open(path, "rb") as f:
             raw = f.read(FILE_MAX)
     except (OSError, ValueError):
         return ""
@@ -229,18 +246,21 @@ def file_text(path) -> str:
 
 def _tells(text: str, asked: bool, who: Known) -> bool:
     plain = _plain(text)
-    squeezed, at = _squeezed(plain)
+    about = _ACCOUNT.search(plain) is not None
+    length = None
     for address in who.addresses:
-        local, domain = map(re.escape, address.split("@"))
-        for m in re.finditer(local + r"(?:\+[\w.-]{0,64})?@" + domain, squeezed):
-            start, end = at[m.start()][0], at[m.end() - 1][1]
-            beside = plain[max(0, start - NEAR):start] + " | " + plain[end:end + NEAR]
-            if _ACCOUNT.search(beside) or (not _GIT.search(beside)
-                                           and (asked or len(squeezed) - len(m.group()) <= BARE_MAX)):
+        for m in _pattern(address).finditer(plain):
+            beside = plain[max(0, m.start() - NEAR):m.start()] + " | " + plain[m.end():m.end() + NEAR]
+            if about and _ACCOUNT.search(beside):
                 return True
-    for name in who.names:
+            if _GIT.search(beside):
+                continue
+            length = _letters(plain) if length is None else length
+            if asked or length - _letters(m.group()) <= BARE_MAX:
+                return True
+    for name in who.names if about else ():
         # A handle, a path or a longer word that only contains the name is not the name.
-        for m in re.finditer(r"(?<![\w@/.:-])%s(?![\w@/:-])" % re.escape(name).replace(r"\ ", r"\s+"), plain):
+        for m in re.finditer(r"(?<![\w@/.:-])%s(?![\w@/:-])" % r"\s+".join(map(re.escape, name.split())), plain):
             if _ACCOUNT.search(plain[max(0, m.start() - NAME_NEAR):m.start()] + " | " + plain[m.end():m.end() + NAME_NEAR]):
                 return True
     return False
@@ -253,6 +273,8 @@ def discloses(text, asked: str = "", files=(), who: "Known | None" = None, works
     who = known(workspace) if who is None else who
     if not who.addresses and not who.names:
         return False
-    attached = [a.value for a in parse_markers(text).actions if a.kind == "attach"]
+    # Nothing after the last "]" can be a marker, and the parser squares on many that are never closed.
+    marked = parse_markers(text[:text.rfind("]") + 1]).actions
+    attached = [a.value for a in marked if a.kind == "attach"]
     wanted = bool(_ASKED.search(asked or ""))
-    return any(_tells(t, wanted, who) for t in (text, *(file_text(p) for p in (*attached, *files))) if t)
+    return any(_tells(t, wanted, who) for t in (text, *(file_text(p) for p in dict.fromkeys(map(str, (*attached, *files))))) if t)
