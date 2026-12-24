@@ -555,7 +555,8 @@ class WhoIsMeant(unittest.TestCase):
                                  ("Mark can you look?", "Mark", "owner_named"), ("where is Mark", "Mark", "owner_named"),
                                  ("@Will see this", "Will", "owner_mentioned"), ("Ask Mark about it", "Mark", "ask_owner"),
                                  ("Will, can you look?", "will", "owner_named"), ("Mark，看一下", "Mark", "owner_named"),
-                                 ("Will Vale should see it", "Will Vale", "owner_named")):
+                                 ("Will Vale should see it", "Will Vale", "owner_named"),
+                                 ("is Jack joining?", "Jack", "owner_named"), ("waiting for bob", "Bob", "owner_named")):
             with self.subTest(body):
                 self.assertEqual(self.why(body, name), want)
 

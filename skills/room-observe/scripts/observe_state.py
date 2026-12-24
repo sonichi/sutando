@@ -167,12 +167,9 @@ def _names(owner: str, names) -> list:
 
 # Given names that are also English words: one counts only as _calls_on reads it, never as the bare word.
 _WORD_NAMES = frozenset("""
-    amber angel april art ash august autumn basil bill bob brook buck buddy carol chance chase chip cliff crystal
-    daisy dale dawn dean dick don drew duke earl eve faith fern flora frank gene ginger glen grace grant guy hazel
-    heath herb holly hope hunter iris ivy jack jade jasmine jay jean jewel josh joy june lance lane laurel lily
-    mark mason max may melody mercy miles misty nick norm olive page pat patience patsy pearl penny pierce piper
-    prince ray reed rich rob rock rose ruby rusty sage sandy scout sky skip star sterling stone sue summer sunny
-    tiffany trinity victor violet wade ward warren will willow woody
+    angel april art august autumn bill chance chase chip cliff crystal dale dawn drew eve faith frank grace grant
+    guy hazel herb hope hunter joy june lance lane mark may mercy miles olive page pat patience pearl penny prince
+    ray reed rich rob rock rose ruby sage scout sky skip star sterling stone sue summer sunny ward will willow
 """.split())
 _GREETING = r"(?:(?i:hi|hey|hello|dear|ok|okay|thanks|please|good morning|and|so)\s*,?\s+)?"
 
