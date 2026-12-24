@@ -175,6 +175,11 @@
       "pattern": "^(?!/)(?!(.*/)?\\.\\.(/|$))[^\\s]+\\.py$",
       "description": "A script whose refusal(question, context) or refusal(question, context, card) returns why an owner question must not be sent, or an empty string, relative to the skill directory and resolving inside it. scripts/ask-owner.py finds it by this field alone and runs every installed skill's (skills/MANIFEST.md)."
     },
+    "known_accounts": {
+      "type": "string",
+      "pattern": "^(?!/)(?!(.*/)?\\.\\.(/|$))[^\\s]+\\.py$",
+      "description": "A script whose labels(workspace) returns the names (email, or email · organisation) of the sign-ins this skill keeps, relative to the skill directory and resolving inside it. src/policy/egress/account_identity.py reads every installed skill's, to keep them out of messages for anyone but the owner (skills/MANIFEST.md)."
+    },
     "orphan_reaper": {
       "type": "string",
       "pattern": "^(?!/)(?!(.*/)?\\.\\.(/|$))[^\\s]+\\.py$",

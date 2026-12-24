@@ -64,6 +64,7 @@ Stdlib only (urllib) — no new dependencies.
 from __future__ import annotations
 
 import atexit
+import functools
 import glob
 import base64
 import contextlib
@@ -343,7 +344,7 @@ from .proactive_routing import (PROACTIVE_OUTBOX_DIRNAME, about_task, about_task
                                 is_owner_notice, owner_notice_bind, owner_notice_binding, proactive_item_id,
                                 read_attachment, resolve_attachment_path)
 from .team_guardrail import ag2space_tier_lines, owner_mention_lines
-from . import team_result_guard
+from . import account_identity, team_result_guard
 from ._gateway_timings import GatewayTimings
 from . import _intake_owner as poll_owner
 from . import health_command
@@ -2029,11 +2030,17 @@ def _guarded_result_body(tid: str, body: str, queued: bool = False):
     except Exception as exc:
         return None, f"team_result_guard unavailable: {diagnostics.describe(exc)}"
     tfile, tier, scan_sensitive_data = _guard_tier(tid, resolve, filter_enabled)
-    context = {}
+    context, asked = {}, ""
     if tfile is not None:
         try:
-            headers = local_task_protocol.parse_task_headers_trusted(
-                tfile.read_text(encoding="utf-8", errors="replace")).headers
+            headers, asked = account_identity.sender_asked(tfile.read_text(encoding="utf-8", errors="replace"))
+            # Who reads it decides, not who asked; they get one plain line, never silence.
+            told = functools.partial(account_identity.discloses, body, asked)
+            # The owner's DM is looked up over the network, so only for a body that would be stopped.
+            if not account_identity.owner_only(
+                    body, headers, lambda room: not told() or room == resolve_destination(OWNER_PRIVATE)) and told():
+                return _settle_withheld(cached, team_result_guard.TeamResultVerdict(
+                    team_result_guard.VERDICT_LEAK, account_identity.FIXED_LINE, account_identity.ACCOUNT_DETAIL))
             context = {key: headers.get(key, "") for key in (
                 "source", "channel_id", "room_name", "reply_to_event",
                 "source_message_id", "user_id")}
@@ -2047,7 +2054,7 @@ def _guarded_result_body(tid: str, body: str, queued: bool = False):
     verdict = classify(
         body, tier, None, secret_filter=filter_chat_secrets,
         scan_sensitive_data=scan_sensitive_data, attach_roots=attach_roots,
-        allow_attach=allow_attach)
+        allow_attach=allow_attach, asked=asked)
     is_leak = verdict.kind == "leak"
     agent_id = _reenroll_identity()
     owner, unverified = "", ""
