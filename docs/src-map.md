@@ -331,6 +331,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`task_envelope.py`** — Task-envelope authentication: an HMAC stamp that makes access_tier a verified claim instead of an honor-system header.
 - **`task_envelope.ts`** — task_envelope.ts — TypeScript mirror of src/task_envelope.py's stamping half, for the TS task writers (voice delegation seam, context-drop, wearable).
 - **`task_envelope_census.py`** — Soak census for HMAC task envelopes: the read-only measurement behind the "writer census reaches zero" gate.
+- **`task_handover.py`** — A task the Stop hook hands to the core inline (its text in the block reason) has been read by the core, with no Read call for the activity hook to see.
 - **`task_lifecycle.py`** — Task execution lifecycle for an adapter that serves one work dir and calls a provider per task.
 - **`task_lookup.py`** — Find a task's file or result by id wherever it lives: its current home first (`connections.task_home`), then only the ARCHIVES of the folders its worker used before switching between own and shared ones (`connections.task_other_home`).
 - **`task_priority.py`** — Task priority taxonomy + readers.
