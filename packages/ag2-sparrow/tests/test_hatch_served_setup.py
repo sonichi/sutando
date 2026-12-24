@@ -33,7 +33,7 @@ isolate_os_environ()
 PKG_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PKG_ROOT))
 from ag2_sparrow import (  # noqa: E402
-    __version__ as PKG_VERSION, diagnostics, gateway_credentials, gateway_instance, outbox, setup_fetch,
+    __version__ as PKG_VERSION, agent_actions, diagnostics, gateway_credentials, gateway_instance, outbox, setup_fetch,
     workspace_lock)
 from ag2_sparrow.adapters.hatch import (  # noqa: E402
     cli as hatch_cli, keepalive, runtime_text, self_upgrade, task_fields)
@@ -5260,6 +5260,67 @@ class KeepawakeUpgrade(Base):
         cfg = {"STATE_DIR": str(self.state), "AUTO_UPGRADE": "0"}
         line, _ = self.keepawake(cfg, setup=Upgrade.setup())
         self.assertIn("upgrade=off", line)
+
+    def over_mcp(self, answer, hint="rev-9", **cfg):
+        """The keepawake line and the upgrades spawned when only the MCP read is left; what was asked."""
+        cfg = {"STATE_DIR": str(self.state), "AGENT_MXID": AGENT, **cfg}
+        (self.state / "setup-hint.json").write_text(json.dumps({"setup_revision": hint} if hint else {}))
+        asked, spawned = [], []
+
+        class Client:
+            def tool(self, name, arguments):
+                asked.append((name, arguments))
+                if isinstance(answer, Exception):
+                    raise answer
+                return {"status": "completed", "result": answer}
+        log = self.home / "log"
+        log.unlink(missing_ok=True)
+        with mock.patch.object(agent_actions, "for_environ", lambda env, timeout: Client()), \
+                mock.patch.object(self_upgrade, "_distribution", return_value=mock.Mock(
+                    read_text=lambda _n: None, files=["x"])), \
+                mock.patch.object(keepalive, "_unit_owner", return_value=None), \
+                mock.patch.object(self_upgrade, "_spawn", lambda argv, _log: spawned.append(argv) or True), \
+                mock.patch.object(keepalive, "listener_up", return_value=True), \
+                mock.patch.object(keepalive, "unmanaged_health_problem", return_value=(None, None)), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
+            keepalive.keepawake(cfg, log, now=time.time())
+        return log.read_text(), spawned, asked, err.getvalue()
+
+    @staticmethod
+    def steps(**changed):
+        """agent.setup.steps as the server answers it: no runtime text, no tunables."""
+        return {"schema_version": 1, "reason": "steps", "agent_mxid": AGENT, "revision": "rev-9", "kind": "acp",
+                "vendor": "muse", "steps": [{"id": "install"}], "text_schema_version": 1, "runtime_text": None,
+                "tunables": None, **Upgrade.setup("99.0.0"), **changed}
+
+    def test_a_target_the_setup_route_could_not_bring_is_read_over_mcp_with_its_hash(self):
+        line, spawned, asked, _ = self.over_mcp(self.steps())
+        self.assertIn("upgrade=99.0.0:started", line)
+        self.assertEqual(asked, [("agent.setup.steps", {})])
+        self.assertEqual(json.loads(spawned[0][4]), {"ag2_sparrow-99.0.0-py3-none-any.whl": SHA_NEW})
+        self.assertFalse(runtime_text.cache_path(self.state).exists(), "it brings no text")
+        self.assertIsNone(runtime_text.current_cache(self.state))
+
+    def test_an_answer_that_is_not_this_agents_announced_setup_starts_nothing(self):
+        for name, answer in {
+                "another agent": self.steps(agent_mxid="@else:example.org"), "another app": self.steps(vendor="dot"),
+                "another revision": self.steps(revision="rev-8"), "no revision": self.steps(revision=None),
+                "no package": self.steps(package=None), "no hash": self.steps(**Upgrade.setup("99.0.0", sha={})),
+                "a bad hash": self.steps(**Upgrade.setup("99.0.0", sha={"x.whl": "zz"})), "nothing": None,
+                "a cut answer": agent_actions.ActionError("agent.setup.steps got no answer", transient=True)}.items():
+            with self.subTest(name):
+                line, spawned, asked, _ = self.over_mcp(answer)
+                self.assertEqual((spawned, len(asked)), ([], 1), line)
+
+    def test_nothing_is_asked_over_mcp_without_an_announcement_or_while_the_setup_is_held(self):
+        self.assertEqual(self.over_mcp(self.steps(), hint=None)[1:3], ([], []))
+        with mock.patch.object(runtime_text, "refresh_cache", return_value=Upgrade.setup("99.0.0")):
+            line, spawned, asked, _ = self.over_mcp(self.steps())
+        self.assertEqual((len(spawned), asked), (1, []), line)
+
+    def test_a_failed_mcp_read_is_said(self):
+        err = self.over_mcp(agent_actions.ActionError("answered http 502", code="http_502"))[3]
+        self.assertRegex(err, r"not read over MCP either: ActionError.*, http_502\n")
 
     def test_keepawake_leaves_sparrow_alone_while_an_upgrade_runs(self):
         cfg = {"STATE_DIR": str(self.state)}

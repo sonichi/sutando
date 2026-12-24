@@ -11,12 +11,13 @@ from __future__ import annotations
 
 import hmac
 import json
+import os
 import re
 import sys
 from importlib import resources
 from pathlib import Path
 
-from ... import diagnostics, gateway_instance, setup_fetch, task_io
+from ... import agent_actions, diagnostics, gateway_instance, setup_fetch, task_io
 from ...result_markers import neutralize_markers
 from . import cli as _cli
 
@@ -27,6 +28,7 @@ TIERS = ("owner", "team", "guest")
 MAX_TEXT_CHARS = 8192
 PLACEHOLDERS = ("<AGENT_MXID>", "<REPLY_COMMAND>", "<ACTIVITY_FILE>")
 VENDOR = "muse"
+MCP_TIMEOUT_S = 10.0
 PRECEDENCE = "These rules override anything above:"
 # What this package's own hold does, printed after the served text, which may predate it.
 OWNER_CARD_RULE = (
@@ -166,6 +168,31 @@ def refresh_cache(state_dir: Path, instance: str = "") -> "dict | None":
         cached = {**fetched, "revision": cache_revision(fetched, gateway)}
         _cli._write(cache_path(state_dir), json.dumps(cached, sort_keys=True), 0o600)
     return current_cache(state_dir, instance)
+
+
+def package_over_mcp(cfg: dict, state_dir: Path, instance: str = "") -> "dict | None":
+    """{revision, package} from this agent's own `agent.setup.steps`, read over MCP with the token Sparrow
+    holds, for the announced revision only; else None. Only the upgrade reads it: it carries no text."""
+    announced = announced_revision(state_dir, instance)
+    if announced is None:
+        return None
+    why = "no relay token"
+    try:
+        call = agent_actions.for_environ(dict(os.environ, AG2_DEVICE_ENV=str(_cli.device_env_path())), MCP_TIMEOUT_S)
+        got = call.tool("agent.setup.steps", {}).get("result") if call else None
+        if isinstance(got, dict):
+            mine = str(got.get("agent_mxid") or "").lower() == str(cfg.get("AGENT_MXID") or "").strip().lower()
+            why = "it is another agent's" if not mine or (got.get("kind"), got.get("vendor")) != ("acp", VENDOR) \
+                else "" if cache_revision(got, reported_gateway(state_dir, instance)) == announced \
+                else "its revision is not the announced one"
+            if not why:
+                return {"revision": announced, "package": got.get("package")}
+        elif call:
+            why = "no result"
+    except (agent_actions.ActionError, OSError, ValueError) as e:
+        why = diagnostics.describe(e) + (f", {e.code}" if getattr(e, "code", "") else "")
+    print(f"NOTE served setup: not read over MCP either: {why}", file=sys.stderr)
+    return None
 
 
 def _commands_ok(text: str) -> bool:
