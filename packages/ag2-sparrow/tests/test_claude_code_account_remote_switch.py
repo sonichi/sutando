@@ -1131,6 +1131,8 @@ class PhoneSignIn(Remote):
         self.assertNotIn("on the computer", card["text"])
         # The card says what the box is: encrypted for this agent, never in the chat.
         self.assertIn("The box is encrypted: only this agent can read the code", card["text"])
+        self.assertEqual(card["input"]["label"], "Sign-in code (encrypted)")
+        self.assertIn("encrypted", card["input"]["hint"])
         nonce = (self.sign_in_dir() / "card").read_text()
         self.assertEqual(card["buttons"][1]["command"], "card:account:agent:code." + nonce)
         self.assertEqual(oct((self.sign_in_dir() / "card").stat().st_mode & 0o777), "0o600")
