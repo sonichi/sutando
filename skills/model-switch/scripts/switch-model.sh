@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # switch-model.sh <model> [--dry-run] [--confirm] [--offline] [--accept-timeout S] [--picker-dismiss-after S] [--state-dir DIR] [--brain DIR] [--session NAME] [--target core|worker] [--socket PATH] [--launcher PATH] [--shared-folder]
 # switch-model.sh --auto-on-limit-setting: prints on|off, the owner's MODEL_SWITCH_AUTO_ON_LIMIT (env > host .env > manifest; default off).
+# switch-model.sh --choices: prints the owner's MODEL_SWITCH_CHOICES (same order of sources), `id=Title;...`.
 # Claude core: sends /model through the shared sender and records only after the CLI accepts THAT model; settings.json is the CLI's to write.
 # Codex core: records the pick core-only (src/codex_core_model.py) for the seat's next turn or the TUI's next start; pool workers keep theirs.
 # A pool worker's session: switched only while it runs in a Claude folder of its own (worker_target.py), recorded under state/workers/<id>/.
@@ -11,13 +12,16 @@ SESSION_SRC=descriptor; [ -n "$SESSION" ] && SESSION_SRC=env
 while [ $# -gt 0 ]; do case "$1" in
   --dry-run) DRY=1;; --offline) OFFLINE=1;; --state-dir) STATE_DIR="${2:?}"; shift;; --confirm) CONFIRM=1;; --accept-timeout) ACCEPT_TIMEOUT="${2:?}"; shift;;
   --picker-dismiss-after) DISMISS_AFTER="${2:?}"; shift;;
-  --shared-folder) SHARED_OK=1;; --auto-on-limit-setting) SETTING=1;;
+  --shared-folder) SHARED_OK=1;; --auto-on-limit-setting) SETTING=1;; --choices) SETTING=choices;;
   --session) SESSION="${2:?}"; SESSION_SRC=flag; shift;; --target) TARGET="${2:?}"; shift;; --launcher) LAUNCHER="${2:?}"; shift;; --socket) SOCK="${2:?}"; shift;; --brain) BRAIN="${2:?}"; shift;; --descriptor-file) DESCF="${2:?}"; shift;;
   -*) echo "switch-model: unknown flag $1" >&2; exit 2;;
   *) [ -z "$MODEL" ] && MODEL="$1" || { echo "switch-model: one model, got '$1' too" >&2; exit 2; };;
 esac; shift; done
 REPO="$(cd "$(dirname "$0")/../../.." && pwd)"
 PY="$(bash "$REPO/scripts/sutando-config.sh" python-bin)"
+if [ "$SETTING" = choices ]; then
+  "$PY" "$REPO/src/skill_config.py" value MODEL_SWITCH_CHOICES "$REPO/skills/model-switch/manifest.json" "$REPO" 2>/dev/null; exit 0
+fi
 if [ -n "$SETTING" ]; then
   AUTO="$("$PY" "$REPO/src/skill_config.py" value MODEL_SWITCH_AUTO_ON_LIMIT "$REPO/skills/model-switch/manifest.json" "$REPO" 2>/dev/null)"
   case "$(printf '%s' "$AUTO" | tr '[:upper:]' '[:lower:]')" in 1|true|yes|on) echo on;; *) echo off;; esac
@@ -267,22 +271,26 @@ elif [ "$SEND_RC" != 0 ]; then
   "$PY" "$GATE" clear --state-dir "$REC_DIR" --session "$SESSION"; echo "switch-model: send failed; nothing recorded" >&2; exit 7
 fi
 CONFIRMED=false
+# Claude Code itself said this account cannot use the model: its words are the reason, and trying again changes nothing.
+unavailable() { "$PY" "$GATE" clear --state-dir "$REC_DIR" --session "$SESSION"; echo "switch-model: Claude Code cannot use '$MODEL' here: ${VERDICT#UNAVAILABLE }; nothing recorded" >&2; exit 16; }
 VERDICT="$(bash "$OBS" "$SESSION" --socket "$SOCK" --model "$MODEL" --settings "$CFG" --wait --baseline "$BASE" --timeout "$ACCEPT_TIMEOUT" ${PANE[@]+"${PANE[@]}"})"
 case "$VERDICT" in
   CHANGED) "$PY" "$GATE" close --state-dir "$REC_DIR" --session "$SESSION"; pane_changed "while waiting for acceptance";;
   ACCEPTED) "$PY" "$GATE" clear --state-dir "$REC_DIR" --session "$SESSION";;
+  UNAVAILABLE*) unavailable;;
   DIALOG)
     if [ -n "$CONFIRM" ]; then
       same_pane || { "$PY" "$GATE" close --state-dir "$REC_DIR" --session "$SESSION"; pane_changed "before the confirming Enter; not confirmed"; }
       VERDICT="$(bash "$OBS" "$SESSION" --socket "$SOCK" --model "$MODEL" --settings "$CFG" --wait --baseline "$BASE" --timeout "$ACCEPT_TIMEOUT" --answer-enter ${PANE[@]+"${PANE[@]}"})"; ANSWER_RC=$?
       case "$ANSWER_RC" in
         13) "$PY" "$GATE" close --state-dir "$REC_DIR" --session "$SESSION"; pane_changed "while waiting for acceptance";;
-        0|11) CONFIRMED=true;;
+        0|11|16) CONFIRMED=true;;
         125) "$PY" "$GATE" close --state-dir "$REC_DIR" --session "$SESSION"
              echo "switch-model: the confirming Enter may have applied (rc=125); picker attribution retained, nothing recorded" >&2; exit 8;;
         *) "$PY" "$GATE" close --state-dir "$REC_DIR" --session "$SESSION"
            echo "switch-model: the confirming Enter was not sent (rc=$ANSWER_RC); picker attribution retained, nothing recorded" >&2; exit 8;;
       esac
+      case "$VERDICT" in UNAVAILABLE*) unavailable;; esac
       [ "$VERDICT" = ACCEPTED ] || { "$PY" "$GATE" close --state-dir "$REC_DIR" --session "$SESSION"; echo "switch-model: confirmed the dialog but no acceptance within ${ACCEPT_TIMEOUT}s; nothing recorded" >&2; exit 8; }
       "$PY" "$GATE" clear --state-dir "$REC_DIR" --session "$SESSION"
     else

@@ -11,7 +11,11 @@ The session's monitor (core-input-watch.py) calls `step` each tick its pane stan
   the monitor or a fallback model that is limited too never switches again: the normal card follows.
 - The model is the first the runtime offers (runtime_models.offer) that is neither the one in use (a
   worker's own, core_limit_hold.worker_model_in_use) nor the one that hit its limit; it is chosen on the
-  limit screen and kept across that screen's Escape. None, or a limit naming no model on a session whose
+  limit screen and kept across that screen's Escape. While no list was read off the runtime's own menu, the
+  owner's choices of the model card stand in for it (`switch-model.sh --choices`).
+- A model Claude Code says this account cannot use is left out for the window and the next one is tried; a
+  switch refused before anything was typed is tried again up to TRIES times and never spends the window. The
+  limit card says either (`memo["note"]`). None, or a limit naming no model on a session whose
   model is unknown: the card.
 - A limit menu on screen gets one Escape first (a /model cannot be typed under it); the switch runs on a
   later tick of the same session, once it is idle at its composer.
@@ -22,12 +26,15 @@ The session's monitor (core-input-watch.py) calls `step` each tick its pane stan
 Which switch a limit gets is decided here (`model_only`): a limit that names a model while the runtime
 offers another is that model's, so the shared sign-in's account is not switched for it, setting on or
 off; the account switch is for a limit naming no model, or one no other model can go on from.
+
+    python3 src/limit_auto_switch.py status    # reads only: the setting, the list, and what each session would get now
 """
 from __future__ import annotations
 
 import json
 import re
 import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import Callable, Dict, Optional
@@ -37,6 +44,12 @@ LEDGER = "limit-auto-switch.json"
 WINDOW_S = 5 * 3600.0
 SWITCH_TIMEOUT_S = 240
 SETTING_TIMEOUT_S = 20
+#: switch-model.sh's exits: 16 the CLI says the model cannot be used; the others came before a model was typed
+#: (5 text in the input box, 3, 7, 14 and 15 no session or a pane that could not be read or told).
+UNAVAILABLE_RC, OURS_RC = 16, {3: "its session was not found", 5: "its input box held unsent text",
+                               7: "its screen could not be read", 14: "its session could not be told",
+                               15: "its session changed meanwhile"}
+TRIES, RETRY_S = 5, 30.0
 #: How many lines above a limit menu may hold the refusal it opened under.
 PANE_TAIL = 30
 _CAP = re.compile(r"\breached your ([A-Za-z][\w.-]{0,24}) limit\b", re.I)
@@ -45,6 +58,7 @@ _TURN = re.compile(r"^\s*[❯>]\s+(?!\d+\.|/rate-limit-options\b)\S")
 
 #: What `step` did this tick.
 OFF, SPENT, NONE, ESCAPED, SWITCHED, FAILED = "off", "spent", "none", "escaped", "switched", "failed"
+UNAVAILABLE, HELD = "unavailable", "held"
 
 
 def _ledger_path(workspace: Path) -> Path:
@@ -67,7 +81,8 @@ def spent(workspace: Path, session: str, now: float) -> Optional[dict]:
     return row if isinstance(at, (int, float)) and now - at < WINDOW_S else None
 
 
-def _write(workspace: Path, session: str, row: dict, now: float) -> None:
+def _write(workspace: Path, session: str, row: Optional[dict], now: float) -> None:
+    """Keep `row` for the session, or with None take its row out."""
     from file_lock import locked_file
     from local_record import write_whole
     path = _ledger_path(workspace)
@@ -75,7 +90,9 @@ def _write(workspace: Path, session: str, row: dict, now: float) -> None:
     with locked_file(path.with_name(path.name + ".lock")):
         data = {k: v for k, v in _read(workspace).items()
                 if isinstance(v, dict) and isinstance(v.get("at"), (int, float)) and now - v["at"] < WINDOW_S}
-        data[session] = row
+        data.pop(session, None)
+        if row is not None:
+            data[session] = row
         write_whole(path, data)
 
 
@@ -85,11 +102,43 @@ def capped(prompt: Optional[str]) -> Optional[str]:
     return m.group(1) if m else None
 
 
-def pick(workspace: Path, runtime: Optional[str], current: Optional[str], limited: Optional[str]) -> Optional[dict]:
-    """The first model the runtime offers that is not in use and not the limited one."""
+_FAMILY = re.compile(r"\b(opus|sonnet|haiku|fable)\b", re.I)
+
+
+def card_choices(run=subprocess.run) -> list:
+    """The model card's own list (MODEL_SWITCH_CHOICES, through the skill's script) as rows of a runtime list."""
+    from claude_model_switch import MODEL_RE
+    try:
+        out = run(["bash", str(REPO / "scripts" / "switch-model.sh"), "--choices"], capture_output=True, text=True,
+                  timeout=SETTING_TIMEOUT_S, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    rows = []
+    for entry in (out.stdout or "").strip().split(";") if out.returncode == 0 else []:
+        arg, _, label = (part.strip() for part in entry.partition("="))
+        if label and arg != "default" and MODEL_RE.match(arg):
+            rows.append({"key": arg, "label": label, "model": None, "arg": arg, "current": False})
+    return rows
+
+
+def _is(arg: str, model: Optional[str]) -> bool:
+    """Whether a card choice may be `model`: the same id, or one of the two names only their family."""
+    arg, model = arg.lower().replace("[1m]", ""), (model or "").lower().replace("[1m]", "")
+    ours, theirs = _FAMILY.search(arg), _FAMILY.search(model)
+    if not ours or not theirs or ours.group(1) != theirs.group(1):
+        return False
+    return arg == model or not (re.search(r"\d", arg) and re.search(r"\d", model))
+
+
+def pick(workspace: Path, runtime: Optional[str], current: Optional[str], limited: Optional[str],
+         avoid=(), run=subprocess.run) -> Optional[dict]:
+    """The first model that is not in use, not the limited one and not in `avoid`: from the runtime's own list,
+    or from the model card's choices while there is none."""
     import runtime_models
     rows = runtime_models.offer(Path(workspace), runtime, current, limited)
-    return rows[0] if rows else None
+    if not rows and not runtime_models.entries(Path(workspace), runtime):
+        rows = [r for r in card_choices(run) if not _is(r["arg"], current) and not _is(r["arg"], limited)]
+    return next((r for r in rows if r["arg"] not in avoid), None)
 
 
 def _menu_refusal(prompt: Optional[str], pane: Optional[str]) -> Optional[str]:
@@ -177,15 +226,17 @@ def step(memo: Dict, workspace: Path, socket: str, session: str, runtime: Option
     if not memo["on"]:
         memo["settled"] = True
         return OFF
-    if spent(workspace, session, now):
+    had = spent(workspace, session, now)
+    if had and had.get("result") != UNAVAILABLE:
         memo["settled"] = True
         return SPENT
+    avoid = list((had or {}).get("unavailable") or [])
     if "choice" in memo:
         limited, choice = memo["limited"], memo["choice"]   # decided on the limit screen, before its Escape
     else:
         limited = capped(prompt)
         # A limited model nothing names is never guessed: no switch, the card.
-        choice = pick(workspace, runtime, current, limited) if (limited or current) else None
+        choice = pick(workspace, runtime, current, limited, avoid, run) if (limited or current) else None
         if choice is None:
             memo["settled"] = True
             return NONE
@@ -196,9 +247,12 @@ def step(memo: Dict, workspace: Path, socket: str, session: str, runtime: Option
         memo["escaped"] = True
         send_key("Escape")
         return ESCAPED
+    if now < memo.get("again", 0):
+        return None
     memo["settled"] = True
     arg, name = choice["arg"], choice.get("label") or choice["arg"]
-    row = {"at": now, "from": limited or current, "to": arg, "seat": seat or "", "result": "started"}
+    row = {"at": now, "from": limited or current, "to": arg, "seat": seat or "", "result": "started",
+           "unavailable": avoid}
     try:
         _write(workspace, session, row, now)
     except OSError:
@@ -210,12 +264,79 @@ def step(memo: Dict, workspace: Path, socket: str, session: str, runtime: Option
                  stdin=subprocess.DEVNULL).returncode
     except (OSError, subprocess.SubprocessError):
         rc = None
+    did = SWITCHED if rc == 0 else FAILED
     row["result"] = "switched" if rc == 0 else f"failed:{rc}"
+    if rc == UNAVAILABLE_RC:            # the next one is chosen on the next tick, until none is left
+        row.update(result=UNAVAILABLE, unavailable=avoid + [arg])
+        memo.pop("choice")
+        memo.update(settled=False, note=" ".join(filter(None, (memo.get("note"), f"I tried to switch to {name} by "
+                                                                "myself, but this account cannot use it."))))
+        did = UNAVAILABLE
+    elif rc in OURS_RC:                 # nothing reached the model: the window is not spent for it
+        row, tries = had, memo.get("tries", 0) + 1
+        memo.update(settled=tries >= TRIES, tries=tries, again=now + RETRY_S,
+                    note=f"I could not switch to {name} by myself yet: {OURS_RC[rc]}.")
+        did = HELD
     try:
         _write(workspace, session, row, now)
     except OSError:
         pass
     if rc != 0:
-        return FAILED
+        return did
+    memo.pop("note", None)
     tell_owner(workspace, owner_line(seat, limited, name), now)
     return SWITCHED
+
+
+def status(workspace: Path, run=subprocess.run, now: Optional[float] = None) -> str:
+    """What a usage limit would do now, per session, read from the same places `step` reads. Changes nothing."""
+    import core_monitor_reload
+    import recovery_actions
+    import runtime_models
+    now = time.time() if now is None else now
+    on = setting_on(run)
+    listed = len(runtime_models.entries(workspace, "claude"))
+    said = [f"automatic switch: {'on' if on else 'OFF'}",
+            f"models to pick from: {listed or len(card_choices(run))} "
+            f"({'Claude Code menu' if listed else 'model card choices'})"]
+    code = max((p.stat().st_mtime for p in core_monitor_reload.monitor_files()), default=0.0)
+    for out in sorted(Path(workspace).glob("state/core-supervisor*.json")):
+        session = out.name[len("core-supervisor."):-len(".json")] or "sutando-core"
+        seat = None if session == "sutando-core" else session
+        started = monitor_started(session, run)
+        if started is None:
+            continue
+        current = recovery_actions.session_model(workspace, seat)
+        had = spent(workspace, session, now)
+        choice = pick(workspace, "claude", current, None, (had or {}).get("unavailable") or (), run) if current else None
+        does = ("nothing, its model is not known" if not current else "nothing, no other model" if not choice
+                else f"nothing until {time.strftime('%H:%M', time.localtime(had['at'] + WINDOW_S))}, it had its one switch"
+                if had and had.get("result") != UNAVAILABLE else f"switch to {choice['arg']}")
+        said.append(f"{session} (on {current or 'unknown'}): {does}"
+                    + ("" if started >= code else "; ITS MONITOR IS OLDER THAN THE CODE, restart it"))
+    if len(said) == 2:
+        said.append("NO MONITOR RUNS")
+    return "\n".join(said)
+
+
+def monitor_started(session: str, run=subprocess.run) -> Optional[float]:
+    """When the running monitor of `session` started, or None when none runs."""
+    try:
+        out = run(["ps", "-axww", "-o", "lstart=,command="], capture_output=True, text=True, timeout=SETTING_TIMEOUT_S,
+                  env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"}).stdout or ""
+    except (OSError, subprocess.SubprocessError):
+        return None
+    at = []
+    for ln in out.splitlines():
+        words = ln.split()
+        if any(w.endswith("/core-input-watch.py") for w in words[5:8]) \
+                and re.search(rf"--session[= ]{re.escape(session)}(\s|$)", ln):
+            at.append(time.mktime(time.strptime(" ".join(words[:5]), "%a %b %d %H:%M:%S %Y")))
+    return max(at, default=None)
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] != ["status"]:
+        sys.exit("usage: limit_auto_switch.py status")
+    from workspace_default import resolve_workspace
+    print(status(resolve_workspace(migrate=False)))

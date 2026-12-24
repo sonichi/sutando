@@ -299,4 +299,12 @@ rm -f "$T/state/model-switch.json"
 rc=$(TMUX_ACCEPT_NAME="claude-opus-5-65" run claude-opus-5-6 --accept-timeout 1); [ "$rc" = 8 ] && [ ! -e "$T/state/model-switch.json" ] \
   && ok "72 a longer id's line is not this one's: exit 8, NO record" || fail "72" "rc=$rc $(cat "$T/err")"
 
-echo; [ $fails -eq 0 ] && echo "switch-model: all 72 checks pass" || { echo "switch-model: $fails FAILED"; exit 1; }
+# --- Claude Code says the model cannot be used: exit 16 with its words, NO record; an older answer for another model is not one
+GONE="❯ /model haiku\n  ⎿  Model 'haiku' is not available for your account.\n────\n❯ \n────\n"
+rc=$(TMUX_NO_ACCEPT=1 TMUX_PANE_TEXT="$GONE" run haiku --accept-timeout 1); [ "$rc" = 16 ] && [ ! -e "$T/state/model-switch.json" ] && grep -q "cannot use 'haiku' here: Model 'haiku' is not available for your account" "$T/err" \
+  && ok "73 a model this account cannot use: exit 16 with the CLI's words, NO record" || fail "73" "rc=$rc $(cat "$T/err")"
+rc=$(TMUX_NO_ACCEPT=1 TMUX_PANE_TEXT="$GONE" run opus --accept-timeout 1); [ "$rc" = 8 ] && ok "74 ...and another model's answer says nothing about this one: exit 8" || fail "74" "rc=$rc $(cat "$T/err")"
+C="$(MODEL_SWITCH_CHOICES='opus=One' "$HERE/scripts/switch-model.sh" --choices)"; D="$(env -u MODEL_SWITCH_CHOICES "$HERE/scripts/switch-model.sh" --choices)"
+[ "$C" = "opus=One" ] && case "$D" in *"default="*";"*) true;; *) false;; esac && ok "75 --choices prints the owner's list: env over manifest" || fail "75" "'$C' '$D'"
+
+echo; [ $fails -eq 0 ] && echo "switch-model: all 75 checks pass" || { echo "switch-model: $fails FAILED"; exit 1; }

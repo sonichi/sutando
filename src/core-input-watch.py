@@ -1335,7 +1335,7 @@ def auto_switch_outcome(did, now):
     """(follow-up owed, acted): a switch owes `continue` once idle; a switch or its menu's Escape is this
     tick's one action, so no other key and no card follows it."""
     follow = {"key": _FOLLOW_UP["fable-limit-refused"], "at": now} if did == "switched" else None
-    return follow, did in ("switched", "escaped")
+    return follow, did in ("switched", "escaped", "unavailable")
 
 
 def host_reports(state, kind, states=(), kinds=()):
@@ -1344,7 +1344,7 @@ def host_reports(state, kind, states=(), kinds=()):
 
 
 def escalate(manager, state, detail, kind, prompt, session, seat=None, queued=0, runtime=None,
-             workspace=None, account=None, history=None, command=None):
+             workspace=None, account=None, history=None, command=None, note=""):
     """Raise ONE requirement per episode. The Manager dedups on
     (runtime, kind, device) + guard, so the prompt IS the episode key: the same
     prompt returns the same record, a different one mints a new card. A usage
@@ -1384,6 +1384,8 @@ def escalate(manager, state, detail, kind, prompt, session, seat=None, queued=0,
             line = recovery_actions.models_line(workspace, runtime, prompt)
             if line:
                 req.message = f"{req.message}\n\n{line}"
+        if note and limit:
+            req.message = f"{note}\n\n{req.message}"
         if queued:
             req.message = f"{req.message}\n\n{core_gate_notice.card_line(queued)}"
         if seat:
@@ -1777,7 +1779,7 @@ def stuck_menu_card(hitl, workspace, seat, label, runtime, prompt, move, since=N
 
 def limit_reply_step(workspace, settled, seen, pane, runtime, now=None, repo=_REPO,
                      seat=None, label=None, retry_cmd=None, card_surface=False, quota=None,
-                     account_cmd=None, auto=None, hitl=None):
+                     account_cmd=None, auto=None, hitl=None, note=""):
     """While a live seat stands at a provider-limit screen, hold it and act on the owner's bare
     "switch to <model>" / "retry now" replies (core_limit_hold). Once its pane shows it idle or
     working again, a hold that screen caused is lifted. `settled` and `seen` are (state, kind,
@@ -1802,7 +1804,7 @@ def limit_reply_step(workspace, settled, seen, pane, runtime, now=None, repo=_RE
             print("limit hold lifted: the core is signed in to another account", file=_sys.stderr, flush=True)
         state, kind, prompt = settled
         if state == "blocked-human" and is_usage_limit(kind, prompt):
-            carded, note = False, ""
+            carded, tried = False, note
             limit = core_limit_hold.classify_text(prompt or "", time.time() if now is None else now)
             usage = limit is None or limit.kind == "usage-limit"
             if auto is not None and usage:
@@ -1815,6 +1817,7 @@ def limit_reply_step(workspace, settled, seen, pane, runtime, now=None, repo=_RE
                     held, note = auto.step(*limit_reset(prompt, now), now=now)
                     if held:
                         return []
+                note = " ".join(filter(None, (tried, note)))
             if not seat and quota is not None and usage:
                 quota_step(quota, True, prompt, now, note=note)
                 carded = card_replaces_notice(quota, kind, prompt, now)
@@ -2096,7 +2099,7 @@ def main():
                              retry_cmd=shlex.split(a.retry_cmd) if a.retry_cmd else None,
                              card_surface=a.chat_escalation, quota=quota,
                              account_cmd=shlex.split(a.account_change_cmd) if a.account_change_cmd else None,
-                             auto=auto_account, hitl=hitl)
+                             auto=auto_account, hitl=hitl, note=auto_memo.get("note", ""))
             if not a.seat:
                 signed_out_step(quota, state, kind, runtime)
 
@@ -2195,7 +2198,7 @@ def main():
                     hitl, state, detail, kind, prompt, a.session, seat=a.seat or None,
                     queued=queued, runtime=runtime, workspace=workspace, account=account_card,
                     history=lambda: capture_history(a.socket, a.session),
-                    command=lambda: hook_commands(a.socket, a.session, state_dir))
+                    command=lambda: hook_commands(a.socket, a.session, state_dir), note=auto_memo.get("note", ""))
                 if not a.seat:
                     notice_queued(hitl, req, workspace, state, kind)
             elif verdict == "resolve":
