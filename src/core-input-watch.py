@@ -415,9 +415,11 @@ def _claude_version():
 
 
 def _pane_width(socket, session):
+    """The width of the pane the screen is captured from (cli_wedge.core_target); None when unknown."""
     try:
-        out = subprocess.run(["tmux", "-S", str(socket), "display-message", "-p", "-t", f"={session}:", "#{pane_width}"],
-                             capture_output=True, text=True, timeout=5).stdout.strip()
+        target = cli_wedge.core_target(socket, session)
+        out = subprocess.run(["tmux", "-S", str(socket), "display-message", "-p", "-t", target, "#{pane_width}"],
+                             capture_output=True, text=True, timeout=5).stdout.strip() if target else ""
         return int(out) if out.isdigit() else None
     except (OSError, subprocess.SubprocessError, ValueError):
         return None
