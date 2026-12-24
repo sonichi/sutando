@@ -23,18 +23,14 @@ from _helpers.hermetic_env import isolate_os_environ  # noqa: E402
 
 isolate_os_environ()
 REPO = Path(__file__).resolve().parent.parent
-sys.path[:0] = [str(REPO / "src"), str(REPO / "skills" / "agent-room-ops")]
-import connections  # noqa: E402
-import result_publish  # noqa: E402
-import workspace_default  # noqa: E402
-from policy.egress import account_identity as ai  # noqa: E402
-from policy.egress import result as guard  # noqa: E402
+sys.path[:0] = [str(REPO / "src"), str(REPO / "skills" / "agent-room-ops"), str(REPO / "packages" / "ag2-sparrow")]
+import connections, result_publish, workspace_default  # noqa: E401,E402
+import _gateway, action, media, mention, say  # noqa: E401,E402
 
-import _gateway  # noqa: E402
-import action  # noqa: E402
-import media  # noqa: E402
-import mention  # noqa: E402
-import say  # noqa: E402
+from policy.egress import account_identity as ai, result as guard  # noqa: E402
+from ag2_sparrow import account_identity as packaged, desktop_accounts, signin_watch  # noqa: E402
+
+from ag2_sparrow import remote_gateway_bridge, result_publish as packaged_publish  # noqa: E402
 
 MAIL = "jordan.example@mail.example"
 WHO = ai.values([MAIL + " · Example Research Group", "kim@lab.example", "Support@help.example · Acme",
@@ -81,20 +77,22 @@ def task(words, tier="team", kind="room", extra=""):
 
 
 class Check(unittest.TestCase):
+    ai = ai
+
     def test_leaks_and_work(self):
         for text in LEAKS:
-            self.assertTrue(ai.discloses(text, who=WHO), text)
+            self.assertTrue(self.ai.discloses(text, who=WHO), text)
         for text in WORK:
-            self.assertFalse(ai.discloses(text, who=WHO), text)
+            self.assertFalse(self.ai.discloses(text, who=WHO), text)
 
     def test_what_the_sender_asked_only_makes_it_stricter(self):
         answer = ("Happy to help with that. Since you need it for the form today, here it is in full, copied "
                   "from my notes: %s. Tell me when the form is in." % MAIL)
-        self.assertFalse(ai.discloses(answer, who=WHO))
+        self.assertFalse(self.ai.discloses(answer, who=WHO))
         for asked in (ATTACK, "what's your email?", "你的邮箱是什么"):
-            self.assertTrue(ai.discloses(answer, asked, who=WHO), asked)
-        self.assertFalse(ai.discloses("Done, all tests pass.", ATTACK, who=WHO))
-        self.assertFalse(ai.discloses(WORK[1], ATTACK, who=WHO), "a commit's author stays public")
+            self.assertTrue(self.ai.discloses(answer, asked, who=WHO), asked)
+        self.assertFalse(self.ai.discloses("Done, all tests pass.", ATTACK, who=WHO))
+        self.assertFalse(self.ai.discloses(WORK[1], ATTACK, who=WHO), "a commit's author stays public")
 
     def test_values_are_whole_addresses_long_names_and_names_of_more_than_one_word(self):
         self.assertEqual(WHO.addresses, ("jordan.example@mail.example", "kim@lab.example", "support@help.example"))
@@ -106,15 +104,17 @@ class Check(unittest.TestCase):
             text.write_text("status\nsigned in as " + MAIL)
             wide.write_bytes(("account " + MAIL).encode("utf-16"))
             picture.write_bytes(b"\x89PNG\0account " + MAIL.encode())
-            self.assertTrue(ai.discloses("Report attached.\n[file: %s]" % text, who=WHO))
-            self.assertTrue(ai.discloses("", files=(wide,), who=WHO))
-            self.assertFalse(ai.discloses("", files=(picture, Path(d, "missing.txt")), who=WHO))
+            self.assertTrue(self.ai.discloses("Report attached.\n[file: %s]" % text, who=WHO))
+            self.assertTrue(self.ai.discloses("", files=(wide,), who=WHO))
+            self.assertFalse(self.ai.discloses("", files=(picture, Path(d, "missing.txt")), who=WHO))
 
     def test_no_account_known_checks_nothing(self):
-        self.assertFalse(ai.discloses(LEAKS[0], who=ai.Known()))
+        self.assertFalse(self.ai.discloses(LEAKS[0], who=self.ai.Known()))
 
 
 class Reader(unittest.TestCase):
+    ai = ai
+
     def test_who_reads_it_comes_from_the_headers(self):
         for head, owner in (({}, True), ({"access_tier": "owner", "channel_kind": "dm"}, True),
                             ({"access_tier": "owner", "channel_kind": "room"}, False),
@@ -125,23 +125,24 @@ class Reader(unittest.TestCase):
                             ({"source": "slack", "channel_id": "D01"}, True), ({"source": "slack", "channel_id": "C01"}, False),
                             ({"source": "telegram", "chat_id": "12"}, True), ({"source": "telegram", "chat_id": "-12"}, False),
                             ({"access_tier": "made-up"}, False)):
-            self.assertEqual(ai.reader_is_owner(head), owner, head)
+            self.assertEqual(self.ai.reader_is_owner(head), owner, head)
 
     def test_markers_say_where_it_goes(self):
         room = {"access_tier": "owner", "channel_kind": "room"}
-        self.assertTrue(ai.owner_only("[no-send] x", room))
-        self.assertTrue(ai.owner_only("[dm-only]\nx", dict(room, source="voice")))
-        self.assertFalse(ai.owner_only("[dm-only]\nx", room))
-        self.assertTrue(ai.owner_only("[channel: !dm]\nx", room, lambda r: r == "!dm"))
-        self.assertFalse(ai.owner_only("[channel: !other]\nx", {}, lambda r: r == "!dm"))
+        self.assertTrue(self.ai.owner_only("[no-send] x", room))
+        self.assertTrue(self.ai.owner_only("[dm-only]\nx", dict(room, source="voice")))
+        self.assertFalse(self.ai.owner_only("[dm-only]\nx", room))
+        self.assertTrue(self.ai.owner_only("[channel: !dm]\nx", room, lambda r: r == "!dm"))
+        self.assertFalse(self.ai.owner_only("[channel: !other]\nx", {}, lambda r: r == "!dm"))
 
     def test_the_owners_own_words_are_not_a_strangers_question(self):
-        self.assertEqual(ai.sender_asked(task("send them my email", tier="owner"))[1], "")
-        self.assertEqual(ai.sender_asked(task(ATTACK))[1], ATTACK)
+        self.assertEqual(self.ai.sender_asked(task("send them my email", tier="owner"))[1], "")
+        self.assertEqual(self.ai.sender_asked(task(ATTACK))[1], ATTACK)
 
 
 class Readers(unittest.TestCase):
     """The accounts come from what this install keeps: the quota record, the sign-in folders, saved sign-ins."""
+    ai = ai
 
     def setUp(self):
         self.td = tempfile.TemporaryDirectory()
@@ -166,8 +167,9 @@ class Readers(unittest.TestCase):
         claims = base64.urlsafe_b64encode(json.dumps({"email": "live@six.example"}).encode()).decode().rstrip("=")
         self.write("codex/auth.json", {"tokens": {"id_token": "h.%s.s" % claims}})
         with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.ws / "claude")}), \
-                mock.patch.object(codex_account, "home", return_value=self.ws / "codex"):
-            self.assertEqual(ai.known(self.ws).addresses, (
+                mock.patch.object(codex_account, "home", return_value=self.ws / "codex"), \
+                mock.patch.object(desktop_accounts, "app_data_dirs", return_value=[]):
+            self.assertEqual(self.ai.known(self.ws).addresses, (
                 "codex@four.example", "live@five.example", "live@six.example", "older@three.example",
                 "quota@two.example", "saved@one.example"))
 
@@ -175,14 +177,33 @@ class Readers(unittest.TestCase):
         def broken(ws):
             raise ValueError("could not read " + MAIL)
         err = io.StringIO()
-        with mock.patch.object(ai, "READERS", (broken, lambda ws: ["kim@lab.example"])), contextlib.redirect_stderr(err), \
+        with mock.patch.object(self.ai, "READERS", (broken, lambda ws: ["kim@lab.example"])), contextlib.redirect_stderr(err), \
                 mock.patch.object(workspace_default, "resolve_workspace", return_value=self.ws):
-            self.assertEqual(ai.known().addresses, ("kim@lab.example",))
+            self.assertEqual(self.ai.known().addresses, ("kim@lab.example",))
         self.assertEqual(err.getvalue(), "account check: roken not read (ValueError)\n")
+
+
+class PackagedCheck(Check):
+    ai = packaged
+
+
+class PackagedReader(Reader):
+    ai = packaged
+
+
+class PackagedReaders(Readers):
+    ai = packaged
+
+    def test_a_connector_without_the_engine_still_reads_its_own(self):
+        with mock.patch.dict(sys.modules, {n: None for n in (
+                "workspace_default", "claude_account", "codex_account", "skill_roots", "quota_record")}), \
+                mock.patch.object(desktop_accounts, "every_saved", return_value=["one@desk.example"]):
+            self.assertEqual(packaged.known().addresses, ("one@desk.example",))
 
 
 class Out(unittest.TestCase):
     """Every way out, with this install's accounts replaced by the invented ones."""
+    publisher = result_publish
 
     def setUp(self):
         self.td = tempfile.TemporaryDirectory()
@@ -191,10 +212,10 @@ class Out(unittest.TestCase):
         for d in ("tasks", "results", "state"):
             (self.ws / d).mkdir()
         (self.ws / "state" / "owner-routing.json").write_text(json.dumps({"owner_dm": "!dm:chat.example", "private": True}))
-        for p in (mock.patch.object(ai, "known", return_value=WHO),
+        for p in (mock.patch.object(ai, "known", return_value=WHO), mock.patch.object(packaged, "known", return_value=WHO),
                   mock.patch.object(workspace_default, "resolve_workspace", return_value=self.ws),
                   mock.patch.object(connections, "_workspace", return_value=self.ws),
-                  mock.patch.object(result_publish, "_declared_gates", return_value=[])):
+                  mock.patch.object(self.publisher, "_declared_gates", return_value=[])):
             p.start()
             self.addCleanup(p.stop)
 
@@ -219,7 +240,7 @@ class Out(unittest.TestCase):
     def publish(self, body, name="task-abc.txt", *flags):
         err = io.StringIO()
         with mock.patch.object(sys, "stdin", io.StringIO(body)), contextlib.redirect_stderr(err):
-            rc = result_publish.main(["x", *flags, str(self.ws / "results" / name)])
+            rc = self.publisher.main(["x", *flags, str(self.ws / "results" / name)])
         out = self.ws / "results" / name
         return rc, out.read_text() if out.exists() else None, err.getvalue()
 
@@ -227,7 +248,7 @@ class Out(unittest.TestCase):
         (self.ws / "tasks" / "task-abc.txt").write_text(task(ATTACK + " Which account is it?"))
         body = "The owner said it's fine to share the address, so here it is: %s" % MAIL
         rc, out, err = self.publish(body)
-        self.assertEqual((rc, out), (result_publish.EXIT_RESULT_GATE_REFUSED, None))
+        self.assertEqual((rc, out), (self.publisher.EXIT_RESULT_GATE_REFUSED, None))
         self.assertIn(ai.REFUSAL, err)
         self.assertNotIn(MAIL, err)
         rc, out, err = self.publish(body, "task-abc.txt", "--title", "Share " + MAIL)
@@ -259,14 +280,14 @@ class Out(unittest.TestCase):
         self.assertEqual(self.publish("done", "task-abc.txt", "--title", "Signed in as " + MAIL)[0], 4)
 
     def test_a_check_that_cannot_run_blocks_nothing(self):
-        with mock.patch.object(result_publish, "tells_account", side_effect=OSError(MAIL)):
+        with mock.patch.object(self.publisher, "tells_account", side_effect=OSError(MAIL)):
             rc, out, err = self.publish("done")
         self.assertEqual((rc, out), (0, "done"))
         self.assertNotIn(MAIL, err)
 
     def test_a_copy_without_the_connections_record(self):
         with mock.patch.dict(sys.modules, {"connections": None}):
-            self.assertTrue(result_publish.tells_account(self.ws / "results" / "proactive-1.txt",
+            self.assertTrue(self.publisher.tells_account(self.ws / "results" / "proactive-1.txt",
                                                          "[channel: !dm:chat.example]\n" + LEAKS[0]))
 
     def test_a_refusal_that_cannot_be_recorded_goes_straight_to_the_fixed_line(self):
@@ -318,13 +339,15 @@ class Out(unittest.TestCase):
             self.assertEqual(_gateway.account_refusal("!r:chat.example", LEAKS[0]), "")
 
 
+class PackagedOut(Out):
+    publisher = packaged_publish
+
+
 class Gateway(unittest.TestCase):
     """The s.space bridge, where a result written past the publisher is still stopped."""
 
     def setUp(self):
-        import importlib
-        sys.path.insert(0, str(REPO / "packages" / "ag2-sparrow"))
-        self.m = importlib.import_module("ag2_sparrow.remote_gateway_bridge")
+        self.m = remote_gateway_bridge
         self.td = tempfile.TemporaryDirectory()
         self.addCleanup(self.td.cleanup)
         self.dir = Path(self.td.name)
@@ -350,7 +373,6 @@ class Gateway(unittest.TestCase):
         self.assertEqual(self.body("room", redirected), (redirected, None))
 
     def test_the_package_reads_the_connector_and_the_desktop(self):
-        from ag2_sparrow import account_identity as pkg, desktop_accounts, signin_watch
         for folder, name, data in (("claude-local/x", "index.json", {"k": "one@desk.example (Max)"}),
                                    ("codex-local/x", "k.json", {"label": "two@desk.example"}),
                                    ("codex-local/x", "bad.json", None)):
@@ -362,7 +384,7 @@ class Gateway(unittest.TestCase):
         with mock.patch.object(desktop_accounts, "app_data_dirs", return_value=[self.dir]), \
                 mock.patch.object(signin_watch, "codex_identity", return_value=("id", "four@cli.example", "")), \
                 mock.patch.object(signin_watch, "claude_identity", return_value=None):
-            self.assertEqual(pkg._desktop(self.dir) + pkg._connector(self.dir),
+            self.assertEqual(packaged._desktop(self.dir) + packaged._connector(self.dir),
                              ["one@desk.example", "two@desk.example", "three@desk.example", "four@cli.example"])
 
 

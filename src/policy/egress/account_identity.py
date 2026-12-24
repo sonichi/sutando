@@ -148,10 +148,10 @@ READERS = (_quota_record, _claude, _codex, _saved, _connector, _desktop)
 def known(workspace=None) -> Known:
     """This install's accounts now. A reader that fails says so in one line, naming no value, and the
     others still count; one whose modules this copy does not carry is skipped."""
-    labels = []
+    labels, ws = [], Path(workspace) if workspace else _workspace()
     for reader in READERS:
         try:
-            labels += reader(Path(workspace) if workspace else _workspace())
+            labels += reader(ws)
         except ImportError:
             continue
         except Exception as exc:  # noqa: BLE001 - a reply never waits on an account reader
@@ -159,11 +159,12 @@ def known(workspace=None) -> Known:
     return values(labels)
 
 
-def _workspace() -> Path:
+def _workspace() -> "Path | None":
+    """The engine's workspace; None in a connector's copy, whose readers need none."""
     try:
-        from . import workspace_default
-    except ImportError:
         import workspace_default
+    except ImportError:
+        return None
     return Path(workspace_default.resolve_workspace(migrate=False))
 
 
