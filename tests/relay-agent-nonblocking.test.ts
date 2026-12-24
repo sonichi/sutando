@@ -44,7 +44,7 @@ function agent(opts: { check?: WorkRequestCheck; submit?: (args: Record<string, 
 }
 
 test('a repeat is submitted, unless its answer was said and the user has not spoken since', async () => {
-	const { relay, store, submitted, logs, notices } = agent({
+	const { relay, store, submitted } = agent({
 		// The check compares the new request with open AND recently answered tasks.
 		check: async ({ task, openTasks, answeredTasks }) => {
 			const same = [...openTasks, ...(answeredTasks ?? [])].find((t) => t.text === task);
