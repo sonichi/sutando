@@ -5,10 +5,18 @@ A card for a question is a HITL `choice` requirement with runtime `pending-quest
 records a click (`chosen_action`) and forwards it as a `hitl_click` task; `clicks` turns each
 recorded click into an actionable choice:
 
-- Every pass runs under one exclusive lock beside the HITL store, so the lock's holder is the only
-  live claimant. A pass waits LOCK_WAIT_SEC for it, the health probe not at all, and an ack does
-  not take it. A claim still marked `claiming` was left by a pass that died; it is retried with
-  the same token.
+- Two locks beside the HITL store. The clicks lock covers a change of state (lease credit, a
+  handoff) and is held for one local write at a time: never across a store call. The pass lock,
+  one per calling session, lets one pass at a time close that session's clicks; only another pass
+  of the same session waits for it. Both waits end after LOCK_WAIT_SEC, naming the holder's pid.
+- A pass is bounded: PASS_DEADLINE_SEC for all of it, a store call that never returns included, and
+  at most MAX_CLOSES closes, newest tap first. A click it does not reach keeps its state and is due
+  for the next pass; one whose close was deferred goes behind those tried less often, so a close
+  that always fails never holds up the rest.
+- A claim still marked `claiming` was left by a pass that died or ran out of time; it is retried
+  with the same token.
+- One store read tells a pass which rows are closed already. Their cards are retired from that read,
+  with no store call each and outside the cap.
 - The pass claims the click (a token, saved atomically), then the adapter closes the row as
   Answered in one guarded write that requires the owner's Status to be open and leaves the token
   beside the Closed mark. A refusal whose token is this claim's is its own earlier close;
@@ -18,7 +26,8 @@ recorded click into an actionable choice:
   lease is pending_questions_lease's elapsed-time lease: it expires once HANDED_LEASE_SEC has been
   credited across passes, each pass crediting at most LEASE_MAX_STEP_SEC and nothing for a
   backward step, so no wall-clock step can expire or stretch it. Later passes report the claim as
-  "awaiting ack"; `ack_click` with its token settles it. Once expired it is re-offered ONCE with a
+  "awaiting ack"; `ack_click` with its token settles it. Every save re-reads the claim under the HITL
+  store lock, so of two passes that closed one click only one hands it over. Once expired it is re-offered ONCE with a
   fresh token and a new lease: a choice is delivered at most twice, so a consumer re-checks current
   state before acting. After that single re-offer an expired claim is listed as needing attention,
   never offered again. An ack carrying a superseded token is refused.
@@ -32,6 +41,8 @@ from __future__ import annotations
 import json
 import os
 import inspect
+import re
+import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -50,9 +61,18 @@ HANDED_LEASE_SEC = 600
 # where it runs real and credited time agree, and no single clock jump spends the whole lease.
 LEASE_MAX_STEP_SEC = 300
 MAX_REOFFERS = 1
-# How long a pass waits for another pass's lock before giving up for this round. Unbounded, every
-# scheduled reader queues behind one hung holder and the queue never drains.
+# How long a wait for either lock lasts. Unbounded, every scheduled reader queues behind one hung
+# holder and the queue never drains.
 LOCK_WAIT_SEC = 30.0
+# The health probe's wait: long enough for one state change, short enough for a check run every pass.
+PROBE_WAIT_SEC = 2.0
+# All of one pass, its store calls included. A click it does not reach is due for the next pass.
+PASS_DEADLINE_SEC = 120.0
+# The most clicks one pass closes and hands over: each must be acted on and acked within the lease.
+MAX_CLOSES = 5
+# A pass still holding its lock this long after it started is reported: it is past its deadline.
+STUCK_PASS_SEC = 300.0
+PASS_LOCK_PREFIX = "pending-questions-clicks-pass."
 CORE = "core"
 
 
@@ -85,33 +105,109 @@ def manager_for(workspace):
     return store_manager(Path(workspace))
 
 
-def clicks_lock(manager):
-    """The pass lock; raises file_lock.LockTimeout when another pass holds it past LOCK_WAIT_SEC."""
-    from file_lock import locked_file  # noqa: PLC0415
-    return locked_file(Path(manager.store.root).parent / LOCK_NAME, create_mode=0o600, timeout=LOCK_WAIT_SEC)
+def _lock_dir(manager) -> Path:
+    return Path(manager.store.root).parent
 
 
-class ClicksBusy(TimeoutError):
-    """A clicks pass holds the lock; the probe does not wait for it."""
+def _holder(path: Path) -> dict:
+    """{pid, since} the lock's holder wrote on taking it; {} when it wrote none (an older engine)."""
+    try:
+        got = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return got if isinstance(got, dict) else {}
+
+
+def _holder_text(path: Path) -> str:
+    h = _holder(path)
+    if not h.get("pid"):
+        return "a process that did not record its pid"
+    since = h.get("since")
+    age = max(0, int(time.time() - since)) if isinstance(since, (int, float)) else None
+    return f"pid {h['pid']}" + (f", for {age // 60} min" if age is not None and age >= 60 else "")
 
 
 @contextmanager
-def clicks_lock_nowait(manager):
-    """The clicks lock, or ClicksBusy at once when a pass holds it: a pass can hold it for minutes,
-    and the health check's probe must never queue behind it."""
+def _held_lock(path: Path, timeout: float, what: str):
+    """`path` held and signed with this pid; file_lock.LockTimeout naming the holder after `timeout`."""
+    from file_lock import LockTimeout, locked_file  # noqa: PLC0415
+    lock = locked_file(path, create_mode=0o600, timeout=timeout)
+    try:
+        fd = lock.__enter__()
+    except LockTimeout:
+        raise LockTimeout(f"{what} is held by {_holder_text(path)}; gave up after {timeout:g}s") from None
+    try:
+        _sign(fd, {"pid": os.getpid(), "since": time.time()})
+        yield fd
+    finally:
+        _sign(fd, None)
+        lock.__exit__(None, None, None)
+
+
+def _sign(fd: int, holder: Optional[dict]) -> None:
+    try:
+        os.ftruncate(fd, 0)
+        if holder:
+            os.lseek(fd, 0, os.SEEK_SET)
+            os.write(fd, json.dumps(holder).encode())
+    except OSError:
+        pass  # the record only names the holder in a message; the lock is the lock
+
+
+def clicks_lock(manager, timeout: Optional[float] = None):
+    """The state lock, for local writes only: no store call is ever made while it is held."""
+    return _held_lock(_lock_dir(manager) / LOCK_NAME, LOCK_WAIT_SEC if timeout is None else timeout,
+                      "the decision-card clicks lock")
+
+
+def _pass_path(manager, caller: str) -> Path:
+    return _lock_dir(manager) / f"{PASS_LOCK_PREFIX}{re.sub(r'[^A-Za-z0-9_-]', '_', caller)[:64]}.lock"
+
+
+def pass_lock(manager, caller: str):
+    """One pass at a time per calling session."""
+    return _held_lock(_pass_path(manager, caller), LOCK_WAIT_SEC, f"another clicks pass of {caller}: its lock")
+
+
+class ClicksBusy(TimeoutError):
+    """This session's clicks pass is running, within its time: it is already doing what is owed."""
+
+
+def _is_held(path: Path) -> bool:
+    """Whether another holder has the lock now. Never waits."""
     from file_lock import try_lock_fd, unlock_fd  # noqa: PLC0415
-    path = Path(manager.store.root).parent / LOCK_NAME
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(str(path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fd = os.open(str(path), os.O_RDWR)
+    except OSError:
+        return False
     try:
         if not try_lock_fd(fd):
-            raise ClicksBusy("a decision-card clicks pass is running")
-        try:
-            yield fd
-        finally:
-            unlock_fd(fd)
+            return True
+        unlock_fd(fd)
+        return False
     finally:
         os.close(fd)
+
+
+def _overdue(path: Path) -> bool:
+    since = _holder(path).get("since")
+    return isinstance(since, (int, float)) and time.time() - since > STUCK_PASS_SEC
+
+
+def stuck_holder(manager) -> Optional[str]:
+    """Who keeps clicks from being taken: a pass far past its deadline, or a holder of the state lock
+    that one write does not explain (a pass of an older engine). None when nothing does. Read-only."""
+    root = _lock_dir(manager)
+    for path in sorted(root.glob(PASS_LOCK_PREFIX + "*.lock")):
+        if _is_held(path) and _overdue(path):
+            who = path.name[len(PASS_LOCK_PREFIX):-len(".lock")]
+            return f"the clicks pass of {who} ({_holder_text(path)}) is past its {PASS_DEADLINE_SEC:g} s limit"
+    path, until = root / LOCK_NAME, time.monotonic() + PROBE_WAIT_SEC
+    while _is_held(path):
+        if time.monotonic() >= until:
+            return f"the decision-card clicks lock is held by {_holder_text(path)}"
+        time.sleep(0.05)
+    return None
 
 
 def answered_cards(manager) -> list:
@@ -167,6 +263,20 @@ def stamp_claim(manager, hitl_id: str, claim: dict) -> bool:
     return stamp_subject(manager, hitl_id, claim=dict(claim))
 
 
+def _save_unhanded(manager, hitl_id: str, change) -> Optional[dict]:
+    """Save `change(claim)` on a click no pass has handed over, re-read under the store lock. The claim
+    saved, or None when the card is settled or handed over meanwhile: nothing is saved."""
+    with manager.store.locked():
+        req = manager.get(hitl_id)
+        if req is None or req.terminal:
+            return None
+        claim = dict((req.subject or {}).get("claim") or {})
+        if claim.get("state") == HANDED:
+            return None
+        new = change(claim)
+        return new if new == claim or stamp_claim(manager, hitl_id, new) else None
+
+
 def cancel_if_pending(manager, hitl_id: str) -> bool:
     """Cancel the card only while it is still unclicked, re-read under the store lock a click takes."""
     from hitl.schema import STATUS_PENDING  # noqa: PLC0415
@@ -211,6 +321,9 @@ def _archive_if_laneless(manager, ws: Path, c: dict, now: float) -> None:
 def _retired(manager, c: dict) -> dict:
     """The entry fields for a card whose claim save was refused: re-read, never actionable."""
     req = manager.get(c["hitl_id"])
+    if req is not None and not req.terminal and ((req.subject or {}).get("claim") or {}).get("state") == HANDED:
+        return {"actionable": False, "handed_before": True, "closed": True,
+                "close_message": "handed out by another pass"}
     status = req.status if req is not None else "gone"
     return {"actionable": False, "retired": True,
             "close_message": f"not handed over: the card was settled meanwhile ({status})"}
@@ -228,62 +341,168 @@ def _close(closer, ws: Path, c: dict, token: str) -> tuple:
                                            "room": c["room"]})
 
 
+class PassOverdue(TimeoutError):
+    """The pass ran out of time inside a store call."""
+
+
+_LEFT_BEHIND = []
+
+
+def wait_for_left_behind(seconds: float) -> None:
+    """Give a store call the pass gave up on time to end once its store is closed, so that this process
+    does not exit while that call holds the store's own write lock."""
+    until = time.monotonic() + seconds
+    while _LEFT_BEHIND:
+        _LEFT_BEHIND.pop().join(max(0.0, until - time.monotonic()))
+
+
+def _bounded(fn, deadline: float):
+    """`fn()` in a thread, given until `deadline`. A call that never returns is left behind: whatever it
+    still does carries its claim's token, so the next pass recognises it as this click's own close."""
+    box = {}
+
+    def run():
+        try:
+            box["result"] = fn()
+        except BaseException as e:  # noqa: BLE001 — raised again in the caller
+            box["error"] = e
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    t.join(max(0.0, deadline - time.monotonic()))
+    if t.is_alive():
+        _LEFT_BEHIND.append(t)
+        raise PassOverdue(f"no answer from the store within this pass's {PASS_DEADLINE_SEC:g} s")
+    if "error" in box:
+        raise box["error"]
+    return box["result"]
+
+
+def _entry(c: dict, **fields) -> dict:
+    return {**c, "actionable": False, "reoffered": False, "needs_attention": False, "stale": False,
+            "deferred": False, "handed_before": False, "closed": False, "token": None, "close_message": "", **fields}
+
+
+def _handed_entry(manager, c: dict, claim: dict, clock) -> dict:
+    """The entry for a choice handed out before: awaiting its ack, re-offered once, or needing attention."""
+    entry = _entry(c, handed_before=True, closed=True, close_message="closed earlier by this click")
+    claim = _advanced(manager, c, claim, clock())
+    if not lease_mod.expired(claim.get("lease"), HANDED_LEASE_SEC):
+        return entry
+    if int(claim.get("reoffers") or 0) >= MAX_REOFFERS:
+        entry.update(needs_attention=True, token=claim.get("token"))
+        return entry
+    claim = {**claim, "lease": lease_mod.new(clock()), "handed_at": clock(), "token": _token(),
+             "reoffers": int(claim.get("reoffers") or 0) + 1}
+    if stamp_claim(manager, c["hitl_id"], claim):
+        entry.update(actionable=True, reoffered=True, token=claim["token"])
+    else:
+        entry.update(_retired(manager, c))
+    return entry
+
+
+def _retire_stale(manager, ws: Path, c: dict, now: float) -> bool:
+    """Cancel a click whose question was closed otherwise, unless a pass handed it over meanwhile."""
+    with manager.store.locked():
+        if _save_unhanded(manager, c["hitl_id"], lambda claim: claim) is None:
+            return False
+        manager.cancel(c["hitl_id"])
+    _archive_if_laneless(manager, ws, c, now)
+    return True
+
+
+def _hand_over(manager, c: dict, token: str, clock) -> bool:
+    """Record the closed click `handed`, with a new lease, before the choice is returned."""
+    def handed(claim):
+        return {"token": token, "state": HANDED, "handed_at": clock(), "lease": lease_mod.new(clock())}
+    with clicks_lock(manager):
+        return _save_unhanded(manager, c["hitl_id"], handed) is not None
+
+
+def _take(manager, ws: Path, closer, c: dict, claim: dict, verdict: Optional[tuple], deadline: float, clock) -> tuple:
+    """(entry, go on) for one click not handed over yet: claim it, close its row, hand it over. Only
+    the handoff takes the clicks lock; `go on` is False once the store or the time has run out."""
+    entry = _entry(c)
+    claim = _save_unhanded(manager, c["hitl_id"], lambda was: {**was, "token": was.get("token") or _token(),
+                                                               "state": CLAIMING})
+    if claim is None:
+        entry.update(_retired(manager, c))
+        return entry, True
+    go_on = True
+    if verdict is None:
+        try:
+            verdict = _bounded(lambda: _close(closer, ws, c, claim["token"]), deadline)
+        except PassOverdue as e:
+            verdict, go_on = (DEFERRED, f"deferred: {e}"), False
+        except Exception as e:  # noqa: BLE001 — the choices this pass handed over must still be returned
+            verdict = DEFERRED, f"deferred: the close failed ({type(e).__name__}: {e})"
+    outcome, entry["close_message"] = verdict
+    if outcome == STALE:
+        if _retire_stale(manager, ws, c, clock()):
+            entry["stale"] = True
+        else:
+            entry.update(_retired(manager, c))
+        return entry, go_on
+    if outcome == CLOSED:
+        try:
+            if _hand_over(manager, c, claim["token"], clock):
+                entry.update(actionable=True, closed=True, token=claim["token"])
+            else:
+                entry.update({"closed": True, **_retired(manager, c)})
+            return entry, go_on
+        except TimeoutError as e:  # closed under this claim's token: the next pass hands it over
+            entry["close_message"], go_on = f"{entry['close_message']}; not handed over yet: {e}", False
+    entry["deferred"] = True  # the claim stays `claiming`, to be retried
+    if getattr(closer, "down", None):
+        return entry, False  # says nothing about this click, so it keeps its place in line
+    _save_unhanded(manager, c["hitl_id"], lambda was: {**was, "tries": int(was.get("tries") or 0) + 1})
+    return entry, go_on
+
+
 def clicks(workspace: Path, closer, manager=None, now: Optional[float] = None,
            caller: Optional[str] = None) -> list:
-    """One dict per unsettled click on `caller`'s own cards (default this session), oldest first:
-    the choice plus `actionable` (True in the pass that hands it over, and once more when a
+    """One dict per unsettled click on `caller`'s own cards (default this session) this pass reached,
+    newest tap first: the choice plus `actionable` (True in the pass that hands it over, and once more when a
     handed claim outlived its deadline unacked: `reoffered`), `needs_attention` (unacked past the deadline after that single re-offer),
     `token` (what `ack_click` must carry), `stale`, `deferred`, `handed_before`, `closed` and
-    `close_message`. `closer(ws, ask_id, token)` returns (closed | stale | deferred,
-    message)."""
+    `close_message`. A click it did not reach is still in `due_clicks`. `closer(ws, ask_id, token)`
+    returns (closed | stale | deferred, message). It may have `settled({hitl_id: (ask_id, token)})`, the
+    verdicts one store read gives by card, and `down`, truthy once the store itself does not answer."""
     ws = Path(workspace)
     manager = manager or manager_for(ws)
     caller = caller or session_asker()
     clock = time.time if now is None else (lambda: now)  # sampled at each transition, inside the lock
-    out = []
-    with clicks_lock(manager):
-        for c in answered_cards(manager):
-            if not is_callers(ws, c["asker"], caller):
-                continue
-            claim = c.pop("claim")
-            handed = claim.get("state") == HANDED
-            entry = {**c, "actionable": False, "reoffered": False, "needs_attention": False, "stale": False,
-                     "deferred": False, "handed_before": handed, "closed": handed, "token": None,
-                     "close_message": "closed earlier by this click"}
-            if handed:
-                claim = _advanced(manager, c, claim, clock())
-                if lease_mod.expired(claim.get("lease"), HANDED_LEASE_SEC):
-                    if int(claim.get("reoffers") or 0) < MAX_REOFFERS:
-                        claim = {**claim, "lease": lease_mod.new(clock()), "handed_at": clock(), "token": _token(),
-                                 "reoffers": int(claim.get("reoffers") or 0) + 1}
-                        if stamp_claim(manager, c["hitl_id"], claim):
-                            entry.update(actionable=True, reoffered=True, token=claim["token"])
-                        else:
-                            entry.update(_retired(manager, c))
-                    else:
-                        entry.update(needs_attention=True, token=claim.get("token"))
-                out.append(entry)
-                continue
-            if not claim.get("token"):
-                claim = {"token": _token(), "state": CLAIMING}
-                if not stamp_claim(manager, c["hitl_id"], claim):
-                    entry.update(_retired(manager, c))
-                    out.append(entry)
+    out, todo = [], []
+    with pass_lock(manager, caller):
+        deadline = time.monotonic() + PASS_DEADLINE_SEC
+        with clicks_lock(manager):
+            for c in sorted(answered_cards(manager), key=lambda c: -c["tapped_at"]):
+                if not is_callers(ws, c["asker"], caller):
                     continue
-            outcome, entry["close_message"] = _close(closer, ws, c, claim["token"])
-            if outcome == CLOSED:
-                if stamp_claim(manager, c["hitl_id"], {**claim, "state": HANDED, "handed_at": clock(),
-                                                       "lease": lease_mod.new(clock())}):
-                    entry.update(actionable=True, closed=True, token=claim["token"])
+                claim = c.pop("claim")
+                if claim.get("state") == HANDED:
+                    out.append(_handed_entry(manager, c, claim, clock))
                 else:
-                    entry.update(_retired(manager, c), closed=True)
-            elif outcome == STALE:
-                manager.cancel(c["hitl_id"])
-                _archive_if_laneless(manager, ws, c, clock())
-                entry["stale"] = True
-            else:
-                entry["deferred"] = True  # the claim stays `claiming`, to be retried
-            out.append(entry)
+                    todo.append((c, claim))
+        todo.sort(key=lambda t: int(t[1].get("tries") or 0))  # stable: newest first among equals
+        settled, closes, go_on = {}, 0, True
+        if todo and hasattr(closer, "settled"):
+            try:
+                settled = _bounded(lambda: closer.settled({c["hitl_id"]: (c["ask_id"], claim.get("token"))
+                                                           for c, claim in todo}), deadline)
+            except Exception:  # noqa: BLE001 — nothing was claimed: every click is due as before
+                return out
+        for c, claim in todo:
+            if time.monotonic() >= deadline:
+                break
+            verdict = settled.get(c["hitl_id"])
+            if verdict is not None and verdict[0] == STALE:
+                done = _retire_stale(manager, ws, c, clock())
+                out.append(_entry(c, stale=True, close_message=verdict[1]) if done
+                           else {**_entry(c), **_retired(manager, c)})
+            elif go_on and closes < MAX_CLOSES:
+                closes += 1
+                entry, go_on = _take(manager, ws, closer, c, claim, verdict, deadline, clock)
+                out.append(entry)
     return out
 
 
@@ -294,12 +513,16 @@ def due_clicks(workspace: Path, manager=None, now: Optional[float] = None,
     expired (to be re-offered, or listed NEEDS ATTENTION once its re-offer is used). Its only write
     is crediting this pass to each handed lease, any session's, under the clicks lock, so a host whose
     clicks pass runs only on demand still ages its leases on the health check's cadence. ClicksBusy
-    while a pass holds the lock."""
+    while `caller`'s pass runs within its time; file_lock.LockTimeout after PROBE_WAIT_SEC when the
+    clicks lock is held."""
     manager = manager or manager_for(workspace)
     caller = caller or session_asker()
     clock = time.time if now is None else (lambda: now)
     out = []
-    with clicks_lock_nowait(manager):
+    path = _pass_path(manager, caller)
+    if _is_held(path) and not _overdue(path):
+        raise ClicksBusy(f"a decision-card clicks pass is running ({_holder_text(path)})")
+    with clicks_lock(manager, PROBE_WAIT_SEC):
         for c in answered_cards(manager):
             claim = c["claim"]
             owed = claim.get("state") != HANDED or lease_mod.expired(
@@ -307,6 +530,13 @@ def due_clicks(workspace: Path, manager=None, now: Optional[float] = None,
             if owed and is_callers(workspace, c["asker"], caller):
                 out.append(c["ask_id"])
     return out
+
+
+def unhanded_clicks(workspace: Path, manager=None, caller: Optional[str] = None) -> list:
+    """Ask ids of `caller`'s own clicks no pass has handed over yet. Read-only, and it takes no lock."""
+    caller = caller or session_asker()
+    return [c["ask_id"] for c in answered_cards(manager or manager_for(workspace))
+            if c["claim"].get("state") != HANDED and is_callers(workspace, c["asker"], caller)]
 
 
 def held_clicks(workspace: Path, manager=None, now: Optional[float] = None,
@@ -350,3 +580,27 @@ def ack_click(workspace: Path, ask_id: str, token: str, manager=None) -> tuple:
             _archive_if_laneless(manager, Path(workspace), c, time.time())
             return True, f"acknowledged {ask_id} ({c['hitl_id']})"
     return False, f"no handed-out click for {ask_id} to acknowledge"
+
+
+def settle_acted(workspace: Path, ask_id: str, record, manager=None, caller: Optional[str] = None) -> tuple:
+    """(done, message): `caller` acted on this click from an ordinary message, so no pass may offer it.
+    `record(card)` -> (recorded, message) keeps the question's close locally; no store call is made and
+    no pass is waited for. Only a click of `caller`'s own card that no pass handed over: a handed one is
+    settled by `ack_click`, whose token says which consumer acted."""
+    manager = manager or manager_for(workspace)
+    caller = caller or session_asker()
+    with manager.store.locked():
+        for c in answered_cards(manager):
+            if c["ask_id"] != ask_id:
+                continue
+            if not is_callers(workspace, c["asker"], caller):
+                return False, f"{ask_id} was asked by {c['asker']}; only that session can say it acted on the answer"
+            if c["claim"].get("state") == HANDED:
+                return False, f"{ask_id} was handed out by a clicks pass: ack it with the token that pass printed"
+            ok, msg = record(c)
+            if not ok:
+                return False, msg
+            manager.resolve(c["hitl_id"])
+            _archive_if_laneless(manager, Path(workspace), c, time.time())
+            return True, f"settled {ask_id} ({c['hitl_id']}): acted on as a message; {msg}"
+    return False, f"no unsettled click for {ask_id}"

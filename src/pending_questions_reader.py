@@ -38,7 +38,8 @@ writes a core caller makes through the same contract: `resolve <ask-id> [--answe
 `hitl_click: true` task (`--due` is the probe, exit 0 when a pass is owed; its only write is the
 lease credit each pass earns, that
 health-check's `decision-card-clicks` warn uses so a deferred or expired click is retried); and
-`ack <ask-id> --token <token>` once the core has acted on a choice `clicks` handed it; and
+`ack <ask-id> --token <token>` once the core has acted on a choice `clicks` handed it, or
+`ack <ask-id> --acted` when it acted on the tap from its message instead; and
 `answered --task-file <task>` on the new turn of a task whose room question was answered, which
 closes the row of each question that task asked once the platform's own record shows it answered
 by the person it was asked of (`room_question_answered`), and prints the choice from that record;
@@ -321,6 +322,39 @@ def held_clicks(workspace, adapter=None) -> tuple:
         return None, f"adapter failed ({type(e).__name__}: {e})"
 
 
+def unhanded_clicks(workspace, adapter=None) -> list:
+    """Ask ids of this session's clicks no pass has handed over; [] when the adapter cannot say. Read-only."""
+    mod, _ = _adapter(adapter)
+    try:
+        return list(mod.unhanded_clicks(Path(workspace))) if hasattr(mod, "unhanded_clicks") else []
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def stuck_clicks(workspace, adapter=None) -> Optional[str]:
+    """What keeps clicks from being taken (a pass past its time, a lock never released), or None.
+    An adapter that cannot say, or that fails, says nothing."""
+    mod, _ = _adapter(adapter)
+    try:
+        return mod.stuck_clicks(Path(workspace)) if hasattr(mod, "stuck_clicks") else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def acted(workspace, ask_id: str, adapter=None) -> tuple:
+    """(done, message): this session acted on the tap from its message, not from `clicks`; the adapter's
+    `ack_acted` settles it so it is not offered again."""
+    mod, why = _adapter(adapter)
+    if mod is None or not hasattr(mod, "ack_acted"):
+        return False, f"not settled: {why if mod is None else f'adapter {why} cannot settle a click without its token'}"
+    try:
+        return mod.ack_acted(Path(workspace), ask_id)
+    except Exception as e:  # noqa: BLE001
+        return False, f"not settled: adapter failed ({type(e).__name__}: {e})"
+    finally:
+        forget_recent(workspace)
+
+
 def ack(workspace, ask_id: str, token: str, adapter=None) -> tuple:
     """(done, message): the core acted on that question's choice; the adapter's `ack_click`."""
     mod, why = _adapter(adapter)
@@ -470,16 +504,28 @@ def click_line(c: dict) -> str:
         return f"- [{c['ask_id']}] already answered — not a decision (a late click on {what}) — {q}"
     if c.get("actionable"):
         again = " (re-offered: the consumer it was handed to never acked)" if c.get("reoffered") else ""
-        return f"- [{c['ask_id']}] chose {what}{again} — {q} — ack with --token {c['token']}"
+        return f"- [{c['ask_id']}] chose {what}{again}{_tap_age(c.get('tapped_at'))} — {q} — ack with --token {c['token']}"
     if c.get("needs_attention"):
         return (f"- [{c['ask_id']}] NEEDS ATTENTION — handed out twice, never acknowledged ({what}); not "
                 f"a new decision: check whether it was acted on, then ack with --token {c['token']} or "
                 f"resolve the question — {q}")
     if c.get("deferred"):
         return (f"- [{c['ask_id']}] deferred — the room cannot confirm the owner has not answered "
-                f"otherwise; not a decision yet ({what}); retried next pass — {q}")
+                f"otherwise; not a decision yet ({what}); retried next pass (already acted on it from the tap's "
+                f"message? run `ack {c['ask_id']} --acted`) — {q}")
     return (f"- [{c['ask_id']}] handed out earlier, awaiting ack — not a new decision ({what}); "
             f"re-offered if no ack comes within the lease — {q}")
+
+
+def _tap_age(tapped_at, now: Optional[float] = None) -> str:
+    """Said only of a tap a day old or more: it may have been acted on since, as a message."""
+    if not isinstance(tapped_at, (int, float)):
+        return ""
+    days = int(((time.time() if now is None else now) - tapped_at) // 86400)
+    if days < 1:
+        return ""
+    return (f" (tapped {time.strftime('%Y-%m-%d', time.gmtime(tapped_at))}, {days} day{'s' if days > 1 else ''} ago: "
+            "check it was not acted on already)")
 
 
 def held_line(h: dict) -> str:
@@ -552,6 +598,9 @@ def main(argv=None) -> int:
     ap.add_argument("--how", choices=("chat", "superseded", "expired"), default=None,
                     help="resolve: how it was closed when no option button was pressed (the row's Answer says so)")
     ap.add_argument("--token", default=None, help="ack: the token `clicks` printed with the choice")
+    ap.add_argument("--acted", action="store_true",
+                    help="ack: this session acted on the tap from its message, before any `clicks` handed it out; "
+                         "settles the card and records the close here, with no token and no store call")
     ap.add_argument("--due", action="store_true",
                     help="clicks: only say whether a pass is owed (exit 0 when it is, 1 when not); "
                          "its only write is crediting this pass to each handed lease")
@@ -570,9 +619,11 @@ def main(argv=None) -> int:
     if args.command in ("resolve", "ack", "status") and not args.ask_id:
         ap.error(f"{args.command} needs an ask id")
     if args.command == "ack":
-        if not args.token:
-            ap.error("ack needs the --token `clicks` printed with the choice")
-        ok, msg = ack(args.workspace, args.ask_id, args.token, store)
+        if bool(args.token) == args.acted:
+            ap.error("ack needs the --token `clicks` printed with the choice, or --acted when you acted on the tap "
+                     "from its message")
+        ok, msg = (acted(args.workspace, args.ask_id, store) if args.acted
+                   else ack(args.workspace, args.ask_id, args.token, store))
         print(msg)
         return 0 if ok else 1
     if args.command == "answered":
@@ -639,6 +690,11 @@ def main(argv=None) -> int:
         for c in [] if args.json else done:
             print(click_line(c))
             print(f"    {c['close_message']}")
+        shown = {c["ask_id"] for c in done}
+        left = [a for a in unhanded_clicks(args.workspace, store) if a not in shown]
+        if left:
+            print(f"- {len(left)} more answered card(s) not reached in this pass — run `clicks` again",
+                  file=sys.stderr if args.json else sys.stdout)
         for h in held_clicks(args.workspace, store)[0] or []:
             print(held_line(h), file=sys.stderr if args.json else sys.stdout)
         return 0

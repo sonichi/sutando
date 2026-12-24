@@ -115,13 +115,16 @@ BOUNDED_SEC = 60  # far past a healthy run, far short of a hung suite
 
 
 @contextlib.contextmanager
-def held_clicks_lock(ws: Path):
-    """Another process holds the clicks lock, as a long pass does."""
-    lock = ws / "state" / "hitl" / cards.LOCK_NAME
+def held_clicks_lock(ws: Path, name=cards.LOCK_NAME, since=None):
+    """Another process holds a lock of the click path; with `since`, signed as a pass signs it."""
+    lock = ws / "state" / "hitl" / name
     holder = subprocess.Popen(
         [sys.executable, "-c", f"import sys\nsys.path.insert(0, {str(REPO / 'src')!r})\n"
          "from file_lock import locked_file\n"
-         f"with locked_file({str(lock)!r}):\n    print('held', flush=True)\n    sys.stdin.read()"],
+         f"import json, os\nwith locked_file({str(lock)!r}) as fd:\n"
+         f"    since = {since!r}\n"
+         "    os.write(fd, json.dumps({'pid': os.getpid(), 'since': since}).encode()) if since else None\n"
+         "    print('held', flush=True)\n    sys.stdin.read()"],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
     try:
         assert holder.stdout.readline().strip() == "held"
@@ -206,7 +209,7 @@ class HandedOnce(_Room):
                                "print(json.dumps(reader.clicks(ws, " + repr(ADAPTER) + ")))")
         done, why = json.loads(out)
         self.assertIsNone(done)
-        self.assertTrue(why.startswith("busy, try again later:"), why)
+        self.assertTrue(why.startswith("busy, try again later: the decision-card clicks lock is held by"), why)
         self.assertEqual(room_db.due_clicks(self.ws, self.m), [self.ask_id], "the lock is usable once freed")
 
     def test_an_ack_never_waits_for_a_running_pass_and_its_choice_is_not_reoffered(self):
@@ -827,17 +830,34 @@ class Wakeup(_Room):
         warn, out = self.loop_pass()
         self.assertIn(f"[{self.ask_id}] chose approve 'Approve' -> merge it", out)
 
+    def probe(self):
+        """((due, why), health warn) from a child under a deadline."""
+        return json.loads(self.bounded(HEALTH_PROBE + "print(json.dumps([reader.due_clicks(ws, " + repr(ADAPTER)
+                                       + "), HC.check_decision_card_clicks(ws)]))"))
+
     def test_the_due_probe_never_waits_for_a_running_clicks_pass(self):
-        # A pass can hold the clicks lock for minutes; the health probe must not queue behind it.
         click(self.m, self.card, "option-1")
-        with held_clicks_lock(self.ws):
-            out = self.bounded(HEALTH_PROBE + "print(json.dumps([reader.due_clicks(ws, " + repr(ADAPTER) + "), "
-                               "HC.check_decision_card_clicks(ws)]))")
-        (due, why), warn = json.loads(out)
+        with held_clicks_lock(self.ws, "pending-questions-clicks-pass.core.lock", since=time.time()) as pid:
+            (due, why), warn = self.probe()
         self.assertIsNone(due)
-        self.assertIn("a decision-card clicks pass is running", why)
-        self.assertIsNone(warn, "a running pass is not a click owed")
+        self.assertIn(f"a decision-card clicks pass is running (pid {pid})", why)
+        self.assertIsNone(warn, "a pass within its time is doing what is owed")
         self.assertEqual(room_db.due_clicks(self.ws, self.m), [self.ask_id], "free again: the probe reads it")
+
+    def test_a_pass_past_its_time_is_named_with_its_pid(self):
+        click(self.m, self.card, "option-1")
+        with held_clicks_lock(self.ws, "pending-questions-clicks-pass.core.lock", since=time.time() - 3600) as pid:
+            (due, _), warn = self.probe()
+        self.assertEqual(due, [self.ask_id], "its clicks are owed again")
+        self.assertIn(f"the clicks pass of core (pid {pid}, for 60 min) is past its 120 s limit", warn["detail"])
+        self.assertIsNone(room_db.stuck_clicks(self.ws, self.m), "nothing is stuck once it ends")
+
+    def test_a_clicks_lock_never_released_is_reported_not_silent(self):
+        with held_clicks_lock(self.ws):
+            (due, why), warn = self.probe()
+        self.assertIsNone(due)
+        self.assertIn("the decision-card clicks lock is held by a process that did not record its pid", why)
+        self.assertIn("no click can be taken until that process ends", warn["detail"])
 
     def test_an_unreadable_store_raises_no_warn(self):
         with mock.patch.object(reader, "due_clicks", side_effect=OSError("store gone")):
@@ -1008,9 +1028,11 @@ class RollbackAndClock(_Room):
         click(self.m, self.card, "option-1")
         cards.stamp_claim(self.m, self.card, {"token": "claimtok", "state": cards.CLAIMING})
         self.store.close(self.ask_id, "Answered", require_open=True, token="claimtok")
+        # A pass reads the mark with the rows; a row closed between that read and the close reads it alone.
         with mock.patch.object(type(self.store), "click_token_of", side_effect=OSError("row unreadable")):
-            [c] = self.run_clicks()
-        self.assertTrue(c["deferred"])
+            outcome, why = room_db._close_for_click(self.ws, self.ask_id, "claimtok")
+        self.assertEqual(outcome, cards.DEFERRED)
+        self.assertIn("click mark cannot be read", why)
 
     def test_the_lease_starts_when_the_handoff_is_persisted_not_before_the_lock(self):
         click(self.m, self.card, "option-1")
@@ -1061,6 +1083,338 @@ class ParentReaderNeverTextsACard(_Room):
         self.assertIsNone(ask.card_sent("**Sent:** card hitl_x for x at 2026-13-99T99:99:99Z"))
         with mock.patch("pending_questions_clicks.manager_for", side_effect=OSError("store gone")):
             self.assertEqual(ask.card_state(self.ws, "hitl_x")[0], "unknown")
+
+
+BLOCKING_ADAPTER = """
+import os, sys, time
+from pathlib import Path
+sys.path[:0] = [{src!r}, {pq!r}]
+import pending_questions_clicks as cards
+import pending_questions_room_db as rdb
+cards.PASS_DEADLINE_SEC = {limit}
+def close(ws, ask_id, token, answered=None):
+    (Path(ws) / "closing").write_text(token)
+    time.sleep(3600)
+def clicks(ws, manager=None, now=None, caller=None):
+    return cards.clicks(Path(ws), close, manager, now, caller)
+due_clicks, held_clicks, stuck_clicks, unhanded_clicks, ack_click = (
+    rdb.due_clicks, rdb.held_clicks, rdb.stuck_clicks, rdb.unhanded_clicks, rdb.ack_click)
+"""
+
+
+class PassIsBounded(_Room):
+    """One pass never runs past its time, holds nobody else up, and loses no click."""
+
+    def more(self, n, action="option-1"):
+        """`n` more questions with a row each, their cards tapped in order: the last tap is the newest."""
+        out = []
+        for i in range(n):
+            ask = room_db.ask_owner(f"Merge #{100 + i}?", urgency="durable", workspace=self.ws, host=RDBT.HOST,
+                                    store=self.store, default_action="merge it",
+                                    options=[("Hold", "wait for the CLA")])["ask_id"]
+            card = make_card(self.m, ask, f"Merge #{100 + i}?")
+            click(self.m, card, action)
+            out.append((ask, card))
+        return out
+
+    def ops(self):
+        """Every request the room answered, by kind, while the caller's block ran."""
+        seen, real = [], pq_store.ScriptDbClient._call
+
+        def call(client, req):
+            seen.append(req["op"])
+            return real(client, req)
+        return seen, mock.patch.object(pq_store.ScriptDbClient, "_call", call)
+
+    def blocked_pass(self, limit):
+        path = self.ws / "blocking_adapter.py"
+        path.write_text(BLOCKING_ADAPTER.format(src=str(REPO / "src"), pq=str(PQ), limit=limit))
+        return subprocess.Popen([sys.executable, str(REPO / "src" / "pending_questions_reader.py"), "clicks",
+                                 "--workspace", str(self.ws), "--store-adapter", str(path)], env=self.env,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+
+    def wait_closing(self):
+        until = time.monotonic() + BOUNDED_SEC
+        while not (self.ws / "closing").exists():
+            self.assertLess(time.monotonic(), until, "the pass never reached its close")
+            time.sleep(0.05)
+
+    def test_probe_and_health_check_return_while_a_pass_is_blocked_in_a_close(self):
+        click(self.m, self.card, "option-1")
+        p = self.blocked_pass(limit=600)
+        self.addCleanup(lambda: (p.kill(), p.communicate()))
+        self.wait_closing()
+        # Seconds of work beside the pass, timed inside the child so the interpreter's start is not counted.
+        got = json.loads(self.bounded(HEALTH_PROBE + "import time\nt = time.monotonic()\n"
+                                      f"due = reader.due_clicks(ws, {ADAPTER!r})\n"
+                                      "warn = HC.check_decision_card_clicks(ws)\n"
+                                      "print(json.dumps([due, warn, time.monotonic() - t]))"))
+        self.assertIsNone(p.poll(), "the pass is still blocked")
+        self.assertIn(f"pid {p.pid}", got[0][1])
+        self.assertIsNone(got[1])
+        self.assertLess(got[2], 5)
+        # The state lock is free the whole time: another session's pass is not held up either.
+        lock = self.ws / "state" / "hitl" / cards.LOCK_NAME
+        self.assertFalse(cards._is_held(lock))
+
+    def test_a_blocked_pass_ends_at_its_deadline_and_the_click_is_handed_over_once_by_the_next(self):
+        click(self.m, self.card, "option-1")
+        p = self.blocked_pass(limit=1)
+        out, _ = p.communicate(timeout=BOUNDED_SEC)
+        self.assertEqual(p.returncode, 0, out)
+        self.assertIn("deferred: no answer from the store within this pass's 1 s", out)
+        self.assertIn(f"`ack {self.ask_id} --acted`", out)
+        self.assertEqual(self.m.get(self.card).subject["claim"]["state"], cards.CLAIMING)
+        [c] = self.run_clicks()
+        self.assertEqual((c["actionable"], c["action_id"]), (True, "option-1"))
+        self.assertEqual([c["actionable"] for c in self.run_clicks()], [False])
+
+    def test_two_passes_that_both_closed_one_click_hand_it_over_once(self):
+        # Two sessions may both take a gone worker's card; here the second runs inside the first's close.
+        click(self.m, self.card, "option-1")
+        inner, real = [], room_db._close_for_click
+
+        def close(ws, ask_id, token, answered=None, opened=None):
+            got = real(ws, ask_id, token, answered)
+            if not inner:
+                inner.append(None)
+                with mock.patch.object(cards, "is_callers", return_value=True):
+                    inner[0] = room_db.clicks(self.ws, manager=self.m, caller="another-session")
+            return got
+        with mock.patch.object(room_db, "_close_for_click", close):
+            [first] = self.run_clicks()
+        [second] = inner[0]
+        self.assertEqual([first["actionable"], second["actionable"]], [False, True])
+        self.assertEqual(first["close_message"], "handed out by another pass")
+        self.assertEqual(token_of(self.m, self.card), second["token"])
+
+    def test_a_pass_takes_the_newest_taps_up_to_its_cap_and_the_next_passes_take_the_rest(self):
+        asks = self.more(4)
+        with mock.patch.object(cards, "MAX_CLOSES", 3):
+            first, second, third = self.run_clicks(), self.run_clicks(), self.run_clicks()
+        newest = [a for a, _ in reversed(asks)]
+        self.assertEqual([c["ask_id"] for c in first if c["actionable"]], newest[:3])
+        self.assertEqual([c["ask_id"] for c in second if c["actionable"]], newest[3:])
+        self.assertEqual([c["ask_id"] for c in third if c["actionable"]], [])
+        self.assertEqual(room_db.unhanded_clicks(self.ws, self.m), [])
+
+    def test_clicks_that_always_defer_do_not_starve_an_older_one(self):
+        click(self.m, self.card, "option-1")
+        for i in range(2):  # newer taps on questions that have no row and never will
+            click(self.m, make_card(self.m, f"ask-norow-{i}", f"Ghost {i}?"), "approve")
+        with mock.patch.object(cards, "MAX_CLOSES", 1):
+            handed = [[c["ask_id"] for c in self.run_clicks() if c["actionable"]] for _ in range(3)]
+        self.assertEqual(handed, [[], [], [self.ask_id]])
+
+    def test_cards_of_closed_questions_are_retired_in_bulk_from_one_read(self):
+        asks = self.more(8)
+        for ask, _ in asks:
+            self.store.close(ask, "Resolved")  # closed by code, its card left behind
+        click(self.m, self.card, "option-1")
+        seen, patch = self.ops()
+        with patch, mock.patch.object(cards, "MAX_CLOSES", 1):
+            out = self.run_clicks()
+        self.assertEqual(sorted(c["ask_id"] for c in out if c["stale"]), sorted(a for a, _ in asks))
+        self.assertEqual([c["ask_id"] for c in out if c["actionable"]], [self.ask_id], "outside the cap")
+        self.assertEqual({self.m.get(c).status for _, c in asks}, {STATUS_CANCELLED})
+        self.assertEqual((seen.count("rows"), seen.count("guarded"), len(seen)), (1, 1, 2), seen)
+
+    def test_a_question_recorded_closed_here_is_stale_with_no_close_call(self):
+        click(self.m, self.card, "option-1")
+        room_db.HeldRecords(self.ws).close(self.ask_id, "Resolved")
+        seen, patch = self.ops()
+        with patch:
+            [c] = self.run_clicks()
+        self.assertTrue(c["stale"])
+        self.assertNotIn("guarded", seen)
+
+    def test_two_tapped_cards_of_one_question_are_judged_each_by_its_own_token(self):
+        click(self.m, self.card, "option-1")
+        cards.stamp_claim(self.m, self.card, {"token": "tok-a", "state": cards.CLAIMING})
+        req = self.m.get(self.card)
+        twin = self.m.create(HumanRequirement(kind="choice", runtime=cards.CARD_RUNTIME, message=req.message,
+                                              guard="other-guard", actions=req.actions, turn_on_action=True,
+                                              subject={"ask_id": self.ask_id, "choices": {}})).id
+        click(self.m, twin, "approve")
+        self.store.close(self.ask_id, "Answered", require_open=True, token="tok-a")
+        out = {c["hitl_id"]: (c["actionable"], c["stale"]) for c in self.run_clicks()}
+        self.assertEqual(out, {self.card: (True, False), twin: (False, True)})
+
+    def test_an_outbox_backlog_is_not_replayed_for_a_click_whose_row_is_there(self):
+        click(self.m, self.card, "option-1")
+        for i in range(3):
+            room_db.Outbox(self.ws).save(pq_store.Question(f"ask-held-{i}", "Held?", None, time.time()), "**Sent:** x")
+        seen, patch = self.ops()
+        with patch:
+            [c] = self.run_clicks()
+        self.assertTrue(c["actionable"])
+        self.assertNotIn("add_row", seen)
+
+    def test_a_held_question_is_filed_for_its_own_click(self):
+        ask = "ask-held-own"
+        room_db.Outbox(self.ws).save(pq_store.Question(ask, "Held?", None, time.time()), "**Sent:** x")
+        click(self.m, make_card(self.m, ask, "Held?"), "approve")
+        self.assertEqual([(c["ask_id"], c["actionable"]) for c in self.run_clicks()], [(ask, True)])
+
+    def test_a_store_that_is_down_is_asked_once_and_keeps_every_place_in_line(self):
+        asks = self.more(3)
+        with mock.patch.object(pq_store.RoomDbStore, "entries", side_effect=pq_store.StoreError("down")) as entries:
+            [c] = self.run_clicks()
+        self.assertEqual((c["ask_id"], c["deferred"], entries.call_count), (asks[-1][0], True, 1))
+        self.assertNotIn("tries", self.m.get(asks[-1][1]).subject["claim"])
+        self.assertEqual(sorted(room_db.due_clicks(self.ws, self.m)), sorted(a for a, _ in asks))
+
+    def test_a_first_read_that_never_answers_claims_nothing(self):
+        click(self.m, self.card, "option-1")
+        with mock.patch.object(cards, "PASS_DEADLINE_SEC", 1.0), \
+                mock.patch.object(pq_store.RoomDbStore, "entries", side_effect=lambda: time.sleep(3)):
+            self.assertEqual(self.run_clicks(), [])
+        self.assertNotIn("claim", self.m.get(self.card).subject)
+        self.assertEqual(room_db.due_clicks(self.ws, self.m), [self.ask_id])
+
+    def test_a_close_that_raises_defers_its_click_and_keeps_what_was_handed_over(self):
+        [(ask, _)] = self.more(1)
+        click(self.m, self.card, "option-1")  # the newest tap: closed first
+        real = room_db._close_for_click
+
+        def close(ws, ask_id, *a):
+            if ask_id == ask:
+                raise RuntimeError("boom")
+            return real(ws, ask_id, *a)
+        with mock.patch.object(room_db, "_close_for_click", close):
+            out = {c["ask_id"]: c for c in self.run_clicks()}
+        self.assertTrue(out[self.ask_id]["actionable"], "still returned to its caller")
+        self.assertIn("the close failed (RuntimeError: boom)", out[ask]["close_message"])
+        self.assertEqual([c["ask_id"] for c in self.run_clicks() if c["actionable"]], [ask])
+
+    def test_time_running_out_between_two_clicks_leaves_the_rest_unclaimed(self):
+        [(_, card)] = self.more(1)
+        click(self.m, self.card, "option-1")
+        real = cards._take
+
+        def slow(*a):
+            got = real(*a)
+            time.sleep(1.5)
+            return got
+        with mock.patch.object(cards, "_take", slow), mock.patch.object(cards, "PASS_DEADLINE_SEC", 1.5):
+            out = self.run_clicks()
+        self.assertEqual([(c["ask_id"], c["actionable"]) for c in out], [(self.ask_id, True)])
+        self.assertNotIn("claim", self.m.get(card).subject)
+
+    def test_a_stale_verdict_never_cancels_a_click_handed_over_meanwhile(self):
+        click(self.m, self.card, "option-1")
+        for verdict in ("settled", "called"):
+            def meanwhile(*a, **k):
+                cards.stamp_claim(self.m, self.card, {"token": "other", "state": cards.HANDED, "handed_at": 1.0,
+                                                      "lease": lease_mod.new(time.time())})
+                return ({self.card: (cards.STALE, "closed")} if verdict == "settled" else (cards.STALE, "closed"))
+            closer = mock.Mock(spec=["settled"], settled=meanwhile) if verdict == "settled" else meanwhile
+            cards.stamp_claim(self.m, self.card, {})
+            with self.subTest(verdict=verdict):
+                [c] = cards.clicks(self.ws, closer, self.m)
+                self.assertEqual((c["stale"], c["handed_before"], token_of(self.m, self.card)), (False, True, "other"))
+                self.assertEqual(self.m.get(self.card).status, STATUS_IN_PROGRESS)
+
+    def test_a_handoff_that_cannot_take_the_lock_is_left_for_the_next_pass(self):
+        click(self.m, self.card, "option-1")
+        with mock.patch.object(cards, "_hand_over", side_effect=TimeoutError("the lock is held by pid 1")):
+            [c] = self.run_clicks()
+        self.assertEqual((c["actionable"], c["deferred"]), (False, True))
+        self.assertIn("not handed over yet: the lock is held by pid 1", c["close_message"])
+        [c] = self.run_clicks()
+        self.assertTrue(c["actionable"], "its row carries this claim's token")
+
+    def test_a_close_given_up_on_does_not_leave_the_stores_write_lock_behind(self):
+        click(self.m, self.card, "option-1")
+        real, held = pq_store.ScriptDbClient._call, []
+
+        def slow(client, req):
+            if req["op"] == "guarded":
+                held.append(self.store.lock.is_dir())
+                time.sleep(2)
+            return real(client, req)
+        with mock.patch.object(pq_store.ScriptDbClient, "_call", slow), mock.patch.object(cards, "PASS_DEADLINE_SEC", 1.0):
+            [c] = self.run_clicks()
+        self.assertEqual((held, c["deferred"]), ([True], True))
+        self.assertFalse(self.store.lock.exists(), "a later write would wait on it until it was removed by hand")
+
+    def test_a_closed_client_starts_no_request(self):
+        self.store.client.shut()
+        with self.assertRaisesRegex(pq_store.StoreError, "closed"):
+            self.store.entries()
+
+    def test_the_cli_says_what_it_did_not_reach_and_dates_an_old_tap(self):
+        self.more(2)
+        buf = io.StringIO()
+        with mock.patch.object(cards, "MAX_CLOSES", 1), contextlib.redirect_stdout(buf), \
+                mock.patch.object(reader, "_adapter", return_value=(room_db, "p")):
+            reader.main(["clicks", "--workspace", str(self.ws)])
+        self.assertIn("1 more answered card(s) not reached in this pass", buf.getvalue())
+        self.assertNotIn("days ago", buf.getvalue())
+        c = {"ask_id": "a", "action_id": "x", "label": "X", "question": "Q?", "actionable": True, "token": "t",
+             "tapped_at": time.time() - 42 * 86400}
+        self.assertIn("42 days ago: check it was not acted on already", reader.click_line(c))
+        self.assertNotIn("ago", reader.click_line({**c, "tapped_at": None}))
+
+
+class ActedOnAsAMessage(_Room):
+    """The session acted on the tap from its message: the card is settled here, with no store call."""
+
+    def ack(self, *more):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = reader.main(["ack", self.ask_id, "--acted", "--workspace", str(self.ws), "--store-adapter", ADAPTER,
+                              *more])
+        return rc, buf.getvalue()
+
+    def test_it_settles_the_card_and_the_next_reconcile_closes_the_row(self):
+        click(self.m, self.card, "option-1")
+        with mock.patch.object(pq_store.ScriptDbClient, "_call", side_effect=AssertionError("a store call")):
+            rc, out = self.ack()
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.m.get(self.card).status, STATUS_RESOLVED)
+        self.assertEqual((self.run_clicks(), room_db.due_clicks(self.ws, self.m)), ([], []))
+        room_db.reconcile_pass(self.ws, manager=self.m)
+        [row] = [e for e in self.store.entries() if e["ask_id"] == self.ask_id]
+        self.assertEqual(row["status"], "Answered")
+        self.assertTrue(row["answer"].startswith("Hold — answered "), row["answer"])
+
+    def test_it_never_waits_for_a_running_pass_and_that_pass_then_hands_nothing_over(self):
+        click(self.m, self.card, "option-1")
+        real, acked = room_db._close_for_click, []
+
+        def close(*a):
+            acked.append(self.ack())  # the pass holds its lock and is inside its store call
+            return real(*a)
+        with mock.patch.object(room_db, "_close_for_click", close):
+            [c] = self.run_clicks()
+        self.assertEqual(acked[0][0], 0, acked)
+        self.assertEqual((c["actionable"], c["retired"]), (False, True))
+
+    def test_what_it_refuses_stays_as_it_was(self):
+        self.assertEqual(self.ack(), (1, f"no unsettled click for {self.ask_id}\n"))
+        click(self.m, self.card, "option-1")
+        ok, why = room_db.ack_acted(self.ws, self.ask_id, self.m, caller="someone-else")
+        self.assertEqual((ok, "only that session" in why), (False, True))
+        with mock.patch.object(room_db, "_close_locally", return_value=(False, "not recorded")):
+            self.assertEqual(room_db.ack_acted(self.ws, self.ask_id, self.m), (False, "not recorded"))
+        self.assertEqual(room_db.due_clicks(self.ws, self.m), [self.ask_id])
+        [c] = self.run_clicks()
+        rc, out = self.ack()
+        self.assertEqual((rc, "with the token that pass printed" in out), (1, True), out)
+        self.assertTrue(room_db.ack_click(self.ws, self.ask_id, c["token"], self.m)[0])
+        for extra in ([], ["--acted", "--token", "t"]):
+            with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+                reader.main(["ack", self.ask_id, *extra, "--workspace", str(self.ws), "--store-adapter", ADAPTER])
+
+    def test_the_reader_with_an_adapter_that_cannot_or_fails(self):
+        with mock.patch.object(reader, "_adapter", return_value=(object(), "p")):
+            self.assertIn("cannot settle a click", reader.acted(self.ws, "a")[1])
+            self.assertEqual((reader.unhanded_clicks(self.ws), reader.stuck_clicks(self.ws)), ([], None))
+        bad = mock.Mock(**{f"{n}.side_effect": OSError("x") for n in ("ack_acted", "unhanded_clicks", "stuck_clicks")})
+        with mock.patch.object(reader, "_adapter", return_value=(bad, "p")):
+            self.assertIn("adapter failed", reader.acted(self.ws, "a")[1])
+            self.assertEqual((reader.unhanded_clicks(self.ws), reader.stuck_clicks(self.ws)), ([], None))
 
 
 class RetirementRace(_Room):
