@@ -15,7 +15,7 @@ Run: python3 tests/runtime-api-server.test.py   (stdlib only)
 """
 from __future__ import annotations
 
-from _helpers.hermetic_env import isolate_os_environ
+from _helpers.hermetic_env import isolate_os_environ, isolated_child_env
 
 # Before anything reads the environment: no outer credential selector survives.
 isolate_os_environ()
@@ -24,9 +24,12 @@ import asyncio
 import importlib.util
 import json
 import os
+import signal
+import subprocess
 import sys
 import tempfile
 import time
+from asyncio import events
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
@@ -45,6 +48,10 @@ import protocol as proto  # noqa: E402
 from ha_adapter import HumanActionAdapter, ha_action_id  # noqa: E402
 
 FAILS: list = []
+PYTHON = [sys.executable]
+if os.environ.get("SUTANDO_TEST_SUBPROCESS_COVERAGE") == "1":
+    PYTHON += ["-m", "coverage", "run", f"--rcfile={REPO / '.coveragerc'}"]
+SIGTERM_PROBE = "SIGTERM_PROBE "
 
 
 def check(cond, msg):
@@ -66,6 +73,47 @@ def _srv(tmp: Path) -> "rt.RuntimeServer":
 def _resolve_ha(srv, request_id, answers):
     aid = ha_action_id(request_id)
     srv.ha.resolve(aid, answers, "@owner:hs")
+
+
+def _sigterm_mid_callback_child() -> int:
+    state = {"armed": False, "task": None}
+    real_handle_run = events.Handle._run
+
+    def note(value):
+        print(SIGTERM_PROBE + value, flush=True)
+
+    def handle_run(handle):
+        owner = getattr(handle._callback, "__self__", None)
+        if state["armed"] and owner is state["task"]:
+            state["armed"] = False
+            note("handle-enter")
+            os.kill(os.getpid(), signal.SIGTERM)
+            note("handle-after-signal")
+        return real_handle_run(handle)
+
+    class FakeRuntime:
+        async def serve(self):
+            note("serve-start")
+            state.update(armed=True, task=asyncio.current_task())
+            try:
+                await asyncio.sleep(0)
+                note("serve-resumed")
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                note("serve-cancelled")
+                raise
+            finally:
+                note("serve-finally")
+
+        def mark_stopped(self):
+            note("marked-stopped")
+            os.kill(os.getpid(), signal.SIGTERM)
+            note("marked-stopped-after-signal")
+
+    events.Handle._run = handle_run
+    rt.build_runtime_server = lambda *_a, **_k: FakeRuntime()
+    rt.main()
+    return 0
 
 
 def main() -> int:  # noqa: PLR0915 — one linear conformance script
@@ -363,7 +411,11 @@ def main() -> int:  # noqa: PLR0915 — one linear conformance script
     os.environ["SUTANDO_RUNTIME_DB"] = str(tmp / "m.sqlite")
     os.environ["SUTANDO_HA_DIR"] = str(tmp / "ha-m")
     real_run = rt.asyncio.run
-    rt.asyncio.run = lambda *_a, **_k: None
+
+    def skip_run(coro):
+        coro.close()
+
+    rt.asyncio.run = skip_run
     try:
         rt.main()
         check(True, "main() constructs from env (run patched out)")
@@ -578,7 +630,8 @@ def main() -> int:  # noqa: PLR0915 — one linear conformance script
     os.environ["SUTANDO_HA_DIR"] = str(tmp / "ha-m2")
     real_run2 = rt.asyncio.run
 
-    def kb(*_a, **_k):
+    def kb(coro):
+        coro.close()
         raise KeyboardInterrupt
 
     rt.asyncio.run = kb
@@ -589,6 +642,81 @@ def main() -> int:  # noqa: PLR0915 — one linear conformance script
         rt.asyncio.run = real_run2
         for k in ("SUTANDO_RUNTIME_SOCKET", "SUTANDO_RUNTIME_DB", "SUTANDO_HA_DIR"):
             os.environ.pop(k, None)
+
+    class LifecycleRuntime:
+        def __init__(self):
+            self.served = False
+            self.stopped = False
+
+        async def serve(self):
+            self.served = True
+
+        def mark_stopped(self):
+            self.stopped = True
+
+    real_build = rt.build_runtime_server
+    real_signal_install = signal.signal
+    installed_handlers = {}
+
+    def capture_signal(sig, handler):
+        installed_handlers[sig] = handler
+
+    signal.signal = capture_signal
+    try:
+        early = LifecycleRuntime()
+        rt.build_runtime_server = lambda *_a, **_k: early
+
+        def signal_before_run(coro):
+            installed_handlers[signal.SIGTERM](signal.SIGTERM, None)
+            return real_run2(coro)
+
+        rt.asyncio.run = signal_before_run
+        rt.main()
+        check(not early.served and early.stopped,
+              "main(): pre-loop SIGTERM skips serve and marks stopped")
+
+        cancelled = LifecycleRuntime()
+        rt.build_runtime_server = lambda *_a, **_k: cancelled
+
+        def cancel_without_signal(coro):
+            coro.close()
+            raise asyncio.CancelledError
+
+        rt.asyncio.run = cancel_without_signal
+        propagated = False
+        try:
+            rt.main()
+        except asyncio.CancelledError:
+            propagated = True
+        check(propagated and cancelled.stopped,
+              "main(): unrelated cancellation propagates after marking stopped")
+    finally:
+        rt.asyncio.run = real_run2
+        rt.build_runtime_server = real_build
+        signal.signal = real_signal_install
+
+    child = subprocess.Popen(
+        [*PYTHON, str(Path(__file__).resolve()), "--sigterm-mid-callback-child"],
+        cwd=REPO, env=isolated_child_env(), text=True,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    forced = False
+    try:
+        output, _ = child.communicate(timeout=5)
+    except subprocess.TimeoutExpired:
+        forced = True
+        child.kill()
+        output, _ = child.communicate(timeout=5)
+    trace = [line.removeprefix(SIGTERM_PROBE)
+             for line in output.splitlines()
+             if line.startswith(SIGTERM_PROBE)]
+    required = ["serve-start", "handle-enter", "handle-after-signal",
+                "serve-resumed", "serve-cancelled", "serve-finally",
+                "marked-stopped", "marked-stopped-after-signal"]
+    positions = [trace.index(item) for item in required if item in trace]
+    check(not forced, "SIGTERM cooperatively stops an active event-loop task")
+    check(child.returncode == 0, f"SIGTERM shutdown exits zero: {output}")
+    check(len(positions) == len(required) and positions == sorted(positions),
+          f"SIGTERM preserves callback and awaits cleanup: {trace}")
 
     # ── INPUT binding (review P1): approval binds the exact effect ──────────
     rt_dispatcher.EXECUTORS["test.echo"] = lambda p2: {"executed": True, "eventId": "$x"}
@@ -656,4 +784,6 @@ def main() -> int:  # noqa: PLR0915 — one linear conformance script
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--sigterm-mid-callback-child"]:
+        raise SystemExit(_sigterm_mid_callback_child())
     raise SystemExit(main())
