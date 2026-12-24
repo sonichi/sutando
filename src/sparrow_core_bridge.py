@@ -158,13 +158,20 @@ def decide(workspace: Path, environ: Mapping[str, str], *,
     return None, "no REMOTE_TASK_TOKEN configured and no named connection is primary"
 
 
-def core_gate(workspace: Path, repo: Path = REPO, run: Callable = subprocess.run) -> bool:
+def core_gate(workspace: Path, repo: Path = REPO, run: Optional[Callable] = None) -> bool:
     """Whether the opt-in gate is set, by the lib's `gateway_core_gate`; a check that cannot run is unset."""
+    return core_gate_answer(workspace, repo, run) is True
+
+
+def core_gate_answer(workspace: Path, repo: Path = REPO, run: Optional[Callable] = None) -> Optional[bool]:
+    """The same check with its unknown kept apart: True set, False unset, None when the check could not
+    run or gave neither answer. For a caller that must not act on a guess."""
     try:
-        return run(["bash", str(Path(repo) / "src" / "launchd" / LIB.name), "core-gate", str(workspace)],
-                   capture_output=True, timeout=30).returncode == 0
+        rc = (run or subprocess.run)(["bash", str(Path(repo) / "src" / "launchd" / LIB.name), "core-gate",
+                                      str(workspace)], capture_output=True, timeout=30).returncode
     except (OSError, subprocess.SubprocessError):
-        return False
+        return None
+    return {0: True, 1: False}.get(rc)
 
 
 def lease_free(instance: str, workspace: Path) -> bool:

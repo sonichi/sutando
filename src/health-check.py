@@ -4725,6 +4725,16 @@ def _evict_own_stale_bridge(name: str) -> "tuple[bool, str]":
     return (True, "evicted + confirmed exited")
 
 
+def _sparrowd_core_opted_in() -> "bool | None":
+    """Whether this workspace opts its core gateway bridge in to sparrowd, by sparrowd's own gate check;
+    None when that check cannot be run or gives no answer."""
+    try:
+        import sparrow_core_bridge  # noqa: PLC0415
+        return sparrow_core_bridge.core_gate_answer(WORKSPACE_DIR)
+    except Exception:  # noqa: BLE001 - an unreadable gate is unknown, never unset
+        return None
+
+
 def _restart_bridge(name: str, *, stale: bool = False) -> "tuple[bool, str]":
     """Single supervision-aware owner of every bridge restart (down and stale).
 
@@ -4767,6 +4777,14 @@ def _restart_bridge(name: str, *, stale: bool = False) -> "tuple[bool, str]":
                        f"could not be identified and confirmed dead — not hand-spawning "
                        f"alongside a supervisor; run "
                        f"`launchctl kickstart -k gui/$(id -u)/com.sutando.{name}` manually")
+    if name == "gateway-bridge":
+        # Read now, not from the row: with the opt-in set the core bridge is sparrowd's to start.
+        opted = _sparrowd_core_opted_in()
+        if opted is not False:
+            return False, (("this workspace opts its core gateway bridge in to sparrowd" if opted else
+                            "whether this workspace opts its core gateway bridge in to sparrowd could not be read")
+                           + " — not evicting or spawning a bridge beside it; sparrowd starts and restarts "
+                           "its own core (docs/connections.md, \"The core bridge under sparrowd\")")
     # Plan BEFORE any kill: killing a working stale bridge with no viable
     # relaunch turns a warning into an outage.
     plan = _bridge_launch_plan(name)
@@ -7182,10 +7200,9 @@ GATEWAY_CORE_HELD_DETAIL = (
 
 GATEWAY_CORE_NOT_STARTED_DETAIL = (
     "sparrowd could not start its core gateway bridge and is retrying: its launcher ended before any "
-    "bridge ran, so this install's own bridge is not serving. The reason is the latest "
-    '"[sparrow-core-bridge] ... not started" line in the log sparrowd writes to; one that names a launch '
-    "record means the workspace's state folder cannot be written by this user (docs/connections.md, "
-    '"The core bridge under sparrowd")')
+    "bridge ran, so this install's own bridge is not serving. The launcher refuses a start for several "
+    "reasons; which one is in its latest \"[sparrow-core-bridge]\" line in the log sparrowd writes to "
+    '(docs/connections.md, "The core bridge under sparrowd")')
 
 
 def _sparrowd_core_not_started() -> bool:

@@ -1053,16 +1053,23 @@ itself. A host can move that job to sparrowd. Nothing changes until the opt-in f
 - Each restart raises the wrapper's alert, within the same deliberate-restart window and cooldown.
   There are two exceptions: a poll stall (rc 69), and a start that failed before any bridge ran
   (rc 78, for example a named primary with no recorded agent).
-- A named primary's start is refused (rc 78) when its launch record cannot be written and an earlier
-  record is still at that path (it could not be removed, or the records lock could not be taken to
-  look). The earlier record is left byte for byte, no bridge is started, and the worker retries with
-  backoff. No alert is sent. health-check's gateway-bridge check warns that sparrowd could not start
-  its core bridge, and starts none itself. The reason is the latest `[sparrow-core-bridge] lane <name>
-  not started: ...` line in the log sparrowd writes to (`logs/remote-gateway-bridge.log` when startup
-  launched it). To fix it, make `<workspace>/state` and `<workspace>/state/connections-launch` owned
-  and writable by the user the engine runs as (a folder restored from a backup or created from an
-  elevated session is the usual cause); on Windows, also close whatever holds the old record open.
-  The next retry then starts the lane. Until then `status` still shows the earlier record.
+- The worker's launcher refuses a start (rc 78) for several reasons: a named primary with no recorded
+  agent, a lane already running under an alias, a supervisor outside sparrowd, an eviction that did
+  not complete, or a launch record that could not be written while an earlier record is still at its
+  path. No bridge is started, the worker retries with backoff and no alert is sent. While it waits,
+  health-check's gateway-bridge check warns that sparrowd could not start its core bridge. The reason
+  is the launcher's latest `[sparrow-core-bridge]` line in the log sparrowd writes to
+  (`logs/remote-gateway-bridge.log` when startup launched it).
+- For the launch-record reason the line reads `lane <name> not started: the launch record <path> was
+  not written ... and the earlier one could not be removed ...` (or names the records lock). The earlier
+  record is left byte for byte. To fix it, make `<workspace>/state` and
+  `<workspace>/state/connections-launch` owned and writable by the user the engine runs as (a folder
+  restored from a backup or created from an elevated session is the usual cause); on Windows, also
+  close whatever holds the old record open. The next retry then starts the lane. Until then `status`
+  still shows the earlier record.
+- While the opt-in file is there, health-check's `--fix` does not evict or spawn a gateway bridge of
+  its own, whatever its check row said earlier, and it refuses the same way when it cannot read whether
+  the file is there. It still restarts the gateway's launchd job when this checkout owns one.
 - One supervisor per bridge. A stray bridge of this checkout whose parent is gone is evicted. A
   bridge that another live process keeps (an app's keepalive, the gate-off wrapper) is refused, and
   the worker retries until that supervisor is gone.

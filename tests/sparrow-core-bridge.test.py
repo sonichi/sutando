@@ -595,6 +595,9 @@ class TheGateAndHealth(unittest.TestCase):
         def broken(*a, **k):
             raise OSError("no bash")
         self.assertFalse(core.core_gate(Path("/ws"), run=broken))
+        self.assertIsNone(core.core_gate_answer(Path("/ws"), run=broken), "a check that cannot run is not an unset gate")
+        for rc, answer in ((0, True), (1, False), (2, None), (127, None)):
+            self.assertIs(core.core_gate_answer(Path("/ws"), run=lambda *a, rc=rc, **k: mock.Mock(returncode=rc)), answer)
 
     def test_a_held_core_reads_as_not_serving_from_sparrowd_and_health_check(self):
         from ag2_sparrow.control_socket import control_socket_path
@@ -633,7 +636,8 @@ class TheGateAndHealth(unittest.TestCase):
                 shown = HC.check_gateway_bridge()
             self.assertEqual(shown, {"name": "gateway-bridge", "status": "warn", "detail": HC.GATEWAY_CORE_NOT_STARTED_DETAIL})
             self.assertFalse(shown["detail"].startswith(HC.GATEWAY_DOWN_DETAIL), "health-check starts no bridge of its own for it")
-            self.assertIn("names a launch record", shown["detail"])
+            self.assertIn("refuses a start for several reasons", shown["detail"])
+            self.assertNotIn("state folder", shown["detail"], "one cause is not given for every refused start")
             sup.status.return_value = {"workers": {}}
             self.assertEqual((core.core_worker(ws), core.core_worker_state(ws), core.core_start_refused(ws)), ({}, None, False))
             with mock.patch.object(core, "core_start_refused", side_effect=RuntimeError("x")):
