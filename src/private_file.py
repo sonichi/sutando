@@ -224,7 +224,7 @@ class _Handle:
         self._close(self.value)
 
 
-class _Windows:
+class _Windows:  # pragma: no cover - Windows only; the Windows runtime workflow runs it
     """The Win32 calls, behind the four methods the rest of the module uses."""
 
     def __init__(self) -> None:
@@ -379,7 +379,7 @@ class _Windows:
 _LAYER: Optional[_Windows] = None
 
 
-def _windows() -> _Windows:
+def _windows() -> _Windows:  # pragma: no cover - Windows only
     global _LAYER
     if _LAYER is None:
         _LAYER = _Windows()

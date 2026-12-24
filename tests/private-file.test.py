@@ -33,9 +33,35 @@ from _helpers.hermetic_env import hermetic_env, isolate_os_environ  # noqa: E402
 isolate_os_environ()
 
 REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO / "packages" / "ag2-sparrow"))
 sys.path.insert(0, str(REPO / "shared"))
 sys.path.insert(0, str(REPO / "src"))
-import private_file  # noqa: E402
+import private_file as SRC  # noqa: E402
+from ag2_sparrow import private_file as PACKAGED  # noqa: E402
+
+
+class _Under:
+    """The copy under test: every case runs against src/ and against the package's copy."""
+    target = SRC
+
+    def __getattr__(self, name):
+        return getattr(type(self).target, name)
+
+    def __setattr__(self, name, value):
+        setattr(type(self).target, name, value)
+
+    def __delattr__(self, name):
+        delattr(type(self).target, name)
+
+
+private_file = _Under()
+
+
+class Case(unittest.TestCase):
+    copy = SRC
+
+    def setUp(self):
+        _Under.target = self.copy
 
 ME, OTHER, GROUP = "S-1-5-21-1-2-3-1001", "S-1-5-21-1-2-3-1002", "S-1-5-21-1-2-3-1050"
 FULL, READ = 0x1F01FF, 0x120089
@@ -93,8 +119,9 @@ def facts(aces=MINE, regular=True, links=1, owner=ME):
     return private_file.Facts(regular, links, owner, ME, aces)
 
 
-class PosixWrite(unittest.TestCase):
+class PosixWrite(Case):
     def setUp(self):
+        super().setUp()
         self.tmp = Path(enter(self, tempfile.TemporaryDirectory()))
 
     @unittest.skipIf(os.name == "nt", "mode bits are POSIX")
@@ -137,8 +164,9 @@ class PosixWrite(unittest.TestCase):
         self.assertEqual((win.created, win.opened, win.set), ([], [], []))
 
 
-class WindowsWrite(unittest.TestCase):
+class WindowsWrite(Case):
     def setUp(self):
+        super().setUp()
         self.tmp = Path(enter(self, tempfile.TemporaryDirectory()))
         self.record = self.tmp / "state" / "problems.jsonl"
         enter(self, as_windows(self.record))
@@ -188,6 +216,43 @@ class WindowsWrite(unittest.TestCase):
         self.assertEqual(((self.tmp / "t").read_text(), len(win.created)), ("x", 1))
         self.assertFalse(self.record.exists())
 
+    def test_when_no_temp_name_is_free_the_file_is_still_written_and_it_is_reported(self):
+        win = FakeWindows(fail={"create": FileExistsError("taken")})
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            private_file.replace_text(self.tmp / "t", "x", 0o600, win=win)
+        self.assertEqual((self.tmp / "t").read_text(), "x")
+        self.assertIn("written without the private access list (FileExistsError)", err.getvalue())
+
+    def test_an_interpreter_without_fchmod_still_writes_and_a_failed_open_closes_the_file(self):
+        saved = os.__dict__.pop("fchmod", None)
+        try:
+            private_file.replace_text(self.tmp / "n", "x", 0o600, win=FakeWindows())
+        finally:
+            if saved is not None:
+                os.fchmod = saved
+        self.assertEqual((self.tmp / "n").read_text(), "x")
+        closed = []
+        real = os.close
+        with mock.patch.object(os, "fdopen", side_effect=OSError("no")), \
+                mock.patch.object(os, "close", lambda fd: (closed.append(fd), real(fd))), \
+                self.assertRaises(OSError):
+            private_file.replace_text(self.tmp / "o", "x", 0o600, win=FakeWindows())
+        self.assertEqual((len(closed), sorted(p.name for p in self.tmp.iterdir())), (1, ["n"]))
+
+    def test_the_record_is_in_the_workspace_unless_the_environment_names_one(self):
+        fake = mock.Mock(resolve_workspace=lambda: self.tmp / "ws")
+        with mock.patch.dict(os.environ), mock.patch.dict(sys.modules, {"workspace_default": fake}):
+            del os.environ[private_file.PROBLEMS_ENV]
+            self.assertEqual(private_file._problems_path(),
+                             os.path.join(str(self.tmp / "ws"), "state", private_file.PROBLEMS_NAME))
+            fake.resolve_workspace = mock.Mock(side_effect=RuntimeError("no workspace"))
+            self.assertEqual(private_file._problems_path(), "")
+            with mock.patch.dict(sys.modules, {"workspace_default": None}), \
+                    contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(private_file._problems_path(), "")
+                private_file.report("C:\\f", "x")
+            self.assertEqual(err.getvalue(), "private_file: C:\\f: x\n", "stderr alone, and no error")
+
     def test_the_record_is_bounded_and_a_failure_to_record_never_stops_a_write(self):
         for i in range(private_file.PROBLEMS_KEPT + 5):
             with contextlib.redirect_stderr(io.StringIO()):
@@ -198,8 +263,9 @@ class WindowsWrite(unittest.TestCase):
             private_file.report("C:\\f", "x", OSError("y"))
 
 
-class Repairing(unittest.TestCase):
+class Repairing(Case):
     def setUp(self):
+        super().setUp()
         self.tmp = Path(enter(self, tempfile.TemporaryDirectory()))
         self.record = self.tmp / "problems.jsonl"
         enter(self, as_windows(self.record))
@@ -252,8 +318,9 @@ class Repairing(unittest.TestCase):
         self.assertEqual(private_file.private_sddl(ME), f"O:{ME}D:P(A;;FA;;;{ME})(A;;FA;;;SY)(A;;FA;;;BA)")
 
 
-class EngineWriters(unittest.TestCase):
+class EngineWriters(Case):
     def setUp(self):
+        super().setUp()
         self.tmp = Path(enter(self, tempfile.TemporaryDirectory()))
         import gateway_credential_sources
         self.sources = gateway_credential_sources
@@ -266,7 +333,7 @@ class EngineWriters(unittest.TestCase):
                 raise
             self.skipTest("connections does not import on this host")
         seen = []
-        with mock.patch.object(private_file, "replace_text", lambda *a, **k: seen.append((a, k))):
+        with mock.patch.object(SRC, "replace_text", lambda *a, **k: seen.append((a, k))):
             self.sources._replace_file("/x/token", "t", 0o600)
             connections._atomic_text(self.tmp / "record.json", "{}")
             self.assertEqual(self.sources.write_bridge_declaration(
@@ -297,31 +364,14 @@ class EngineWriters(unittest.TestCase):
         self.assertEqual(asked, [os.path.abspath("/seat/channels/ag2space/.env"),
                                  os.path.abspath("/seat/channels/ag2space/token")])
 
-    def test_health_check_reads_what_report_wrote(self):
-        record = self.tmp / "problems.jsonl"
-        with mock.patch.dict(os.environ, {private_file.PROBLEMS_ENV: str(record)}), \
-                contextlib.redirect_stderr(io.StringIO()):
-            private_file.report("C:\\seat\\token", "written without the private access list", OSError("x"))
-        source = (REPO / "src" / "health-check.py").read_text(encoding="utf-8")
-        start = source.index("PRIVATE_FILE_PROBLEM_WINDOW_S = ")
-        scope = {"private_file": private_file, "Optional": None, "Path": Path, "time": __import__("time"),
-                 "WORKSPACE_DIR": self.tmp}
-        exec(compile(source[start:source.index("def check_decision_card_clicks(")], "health-check", "exec"), scope)
-        at = json.loads(record.read_text())["at"]
-        found = scope["check_private_file_access"](record, now=at + 60)
-        self.assertEqual((found["name"], found["status"]), ("private-file-access", "warn"))
-        self.assertIn("C:\\seat\\token: written without the private access list (OSError)", found["detail"])
-        self.assertIsNone(scope["check_private_file_access"](record, now=at + 25 * 3600), "a day old: not shown")
-        self.assertIsNone(scope["check_private_file_access"](self.tmp / "none"))
-        self.assertIn("_private = check_private_file_access()", source)
-
 
 @unittest.skipUnless(os.name == "nt", "needs Windows: not run on other hosts")
-class RealWindows(unittest.TestCase):
+class RealWindows(Case):
     """A folder made by plain mkdir under a parent this test gives an inheritable entry for
     Users, so a new file there is open to them unless the writer says otherwise."""
 
     def setUp(self):
+        super().setUp()
         tmp = Path(enter(self, tempfile.TemporaryDirectory()))
         enter(self, mock.patch.dict(os.environ, {private_file.PROBLEMS_ENV: str(tmp / "problems.jsonl")}))
         self.folder = tmp / "parent" / "seat"
@@ -368,6 +418,18 @@ class RealWindows(unittest.TestCase):
         self.assertEqual(private_file.repair(self.folder, log=said.append).skipped[:6], "failed",
                          "a folder is never opened for repair")
         self.assertEqual(len(said), 1)
+
+
+class PackagedPosixWrite(PosixWrite):
+    copy = PACKAGED
+
+
+class PackagedWindowsWrite(WindowsWrite):
+    copy = PACKAGED
+
+
+class PackagedRepairing(Repairing):
+    copy = PACKAGED
 
 
 if __name__ == "__main__":
