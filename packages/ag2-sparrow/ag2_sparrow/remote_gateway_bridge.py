@@ -9553,6 +9553,20 @@ def _settled_by_watcher(task: dict, fates: "dict | None") -> bool:
     return True
 
 
+def _waits_for_an_owner(task: dict, fates: "dict | None") -> bool:
+    """Whether a message that is only read is left unserved, to come again: no owner is checked yet, so it is
+    not known whose it is. One whose watch_mode is unknown is told to nobody and need not wait."""
+    facts = {**agent_triggers.served_facts(task), "channel_kind": task.get("channel_kind")}
+    if not agent_triggers.observed_message(facts) or _checked_connection()[1]:
+        return False
+    refresh_routing()       # reads only when due
+    if _checked_connection()[1]:
+        return False
+    _log_backoff((str(task.get("id") or ""), "watched-for"), f"watched message {task.get('id')} left for a re-serve: no owner is checked yet")
+    _set_fate(fates, task, "dropped")
+    return True
+
+
 def _take_served_task(task: dict, inflight: "set[str]", pending_ack: list,
                       fates: "dict | None" = None, deferred: "list | None" = None) -> bool:
     """One served task that is not `ack_first`: consumed as a control, or queued and its
@@ -9578,7 +9592,7 @@ def _take_served_task(task: dict, inflight: "set[str]", pending_ack: list,
         _log(f"consumed owner DM command {task.get('id')}")
         _set_fate(fates, task, "consumed")
         return False
-    if _settled_by_watcher(task, fates):
+    if _settled_by_watcher(task, fates) or _waits_for_an_owner(task, fates):
         return False
     try:
         return _queue_served(task, inflight, pending_ack, fates)
@@ -9707,7 +9721,7 @@ def _take_ack_first(task: dict, inflight: "set[str]", fates: "dict | None" = Non
                     dropped: "list | None" = None) -> bool:
     """A task served with `ack_first`: staged, acked on its own and published only once
     the ack is accepted, so a withdrawn ask never reaches the core. True once published."""
-    if _settled_by_watcher(task, fates):
+    if _settled_by_watcher(task, fates) or _waits_for_an_owner(task, fates):
         return False
     written = _write_task(task, hold=True)
     if written is None:

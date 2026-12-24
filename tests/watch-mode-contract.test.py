@@ -238,6 +238,25 @@ class Marked(_Gateway):
                 self.assertTrue(rgb._write_task({**said, **facts, "id": tid, "source_message_id": f"$f{n}"}))
                 self.assertEqual(at._task_headers(rgb.TASKS_DIR / f"{tid}.txt").get("watched_for"), want)
 
+    def test_a_message_that_is_only_read_waits_unserved_for_a_checked_owner(self):
+        said, logs = {**MEMBER, "mentions_you": "false", "task": "ask Robin"}, []
+        only_read = ({"watch_mode": "observe"}, {"room_watch": "observe", "sender_may_ask": False})
+        with patch.dict(rgb._ROUTING, checked_owner="", owner_dm=""), patch.object(rgb, "refresh_routing") as asked, \
+                patch.object(rgb, "_log", logs.append), patch.dict(rgb._LOG_COUNTS, clear=True):
+            def take(tid, facts):
+                fates: dict = {}
+                rgb._take_served_task({**said, **facts, "id": tid, "source_message_id": f"${tid}"}, set(), [], fates)
+                return next(iter(fates.values()), "queued"), (rgb.TASKS_DIR / f"{tid}.txt").exists()
+            for n, facts in enumerate(only_read):
+                self.assertEqual(take(f"task-early-{n}", facts), ("dropped", False))
+                self.assertFalse(rgb._take_ack_first({**said, **facts, "id": "ask-5f3c9e0a1b2c"}, set(), {}))
+            self.assertEqual(len([ln for ln in logs if "task-early-0 left for a re-serve: no owner is checked yet" in ln]), 1)
+            self.assertEqual(take("task-early-loud", {"watch_mode": "loud"}), ("queued", True), "nobody is told of it")
+            self.assertEqual(take("task-early-asked", {"mentions_you": "true"}), ("queued", True), "an ask never waits")
+            asked.side_effect = lambda: rgb._ROUTING.update(checked_owner="@owner:hs.example", owner_dm=OWNER_DM)
+            self.assertEqual(take("task-early-0", only_read[0]), ("queued", True), "served again once there is one")
+            self.assertEqual(at._task_headers(rgb.TASKS_DIR / "task-early-0.txt")["watched_for"], "@owner:hs.example")
+
     def test_a_room_that_is_only_read_is_never_where_the_owner_is(self):
         """A notice that follows the owner (a blocked core, its usage limit) goes to the room recorded here."""
         relay = SourceFileLoader("core_supervisor_relay", str(REPO / "src" / "core-supervisor-relay.py")).load_module()

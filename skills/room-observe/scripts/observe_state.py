@@ -48,6 +48,7 @@ def _main(argv, workspace: Optional[Path] = None, now: Optional[float] = None) -
     sub = ap.add_subparsers(dest="cmd", required=True)
     c = sub.add_parser("classify")
     c.add_argument("--task-file", required=True)
+    c.add_argument("--owner", default="")
     c.add_argument("--owner-name", action="append", default=[])
     c.add_argument("--answered", action="store_true")
     c.add_argument("--needs-input", default=None)
@@ -84,7 +85,7 @@ def _dispatch(args, workspace: Optional[Path], now: float) -> int:
             print("[no-send]")
             return HOLD
         why = reason_to_report(workspace, text, args.owner_name, args.answered, args.needs_input,
-                               now=now)
+                               now=now, owner=args.owner, log=lambda line: print(line, file=sys.stderr))
         print("[no-send]" if why is None else f"report: {why}")
         return HOLD if why is None else 0
     elif args.cmd == "report":

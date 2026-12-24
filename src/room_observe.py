@@ -511,13 +511,25 @@ def deliver(where: Where, claim: str, title: str, now: float) -> str:
 
 
 def reason_to_report(where: Where, text: str, names=(), answered: bool = False,
-                     needs_input: Optional[str] = None, *, now: float) -> Optional[str]:
+                     needs_input: Optional[str] = None, *, now: float, owner: str = "",
+                     log=lambda _line: None) -> Optional[str]:
     """owner_watch_reason for a task file's text, when `reports` allows any. The owner is the one the gateway wrote
-    when the message arrived (`watched_for`), whoever it is by now; the note is bound to them."""
+    when the message arrived (`watched_for`), whoever it is by now; the note is bound to them. Only where that
+    line is empty (nobody was checked then) or missing (an older gateway) is it `owner`, else the one checked now."""
     headers = parse_task_headers_by_layout(text).headers
     room = str(headers.get("channel_id") or "")
     if not room or not reports(where, room, headers):
         return None
-    owner = str(headers.get("watched_for") or "").strip()
+    arrived_for = str(headers.get("watched_for") or "").strip()
+    owner = arrived_for or owner.strip() or owner_notice.home_of(where).connection()[1]
     why = owner_watch_reason(headers, sender_words(parse_task_headers(text)), owner, names, answered, needs_input)
-    return why if why and bind(where, room, str(headers.get("source_message_id") or ""), owner, now) else None
+    if not why:
+        return None
+    event = str(headers.get("source_message_id") or "")
+    if not bind(where, room, event, owner, now):
+        log(f"room-observe: {event or 'a message with no id'} is told to nobody: "
+            + ("it is for an owner this agent does not have now" if owner else "no owner is known"))
+        return None
+    if not arrived_for:
+        log(f"room-observe: {event} does not say whose it was when it arrived; it is bound to the owner of now")
+    return why
