@@ -84,6 +84,9 @@ MAP = {
     # the destined-proactive filename grammar every bridge and the voice drain read
     "src/proactive_routing.py": "proactive_routing.py",
     # task ordering (urgent > normal > low, FIFO within a tier) for every inbox consumer
+    # The notes for the owner about rooms an agent only reads, and the one way such a note is sent.
+    "src/owner_notice.py": "owner_notice.py",
+    "src/room_observe.py": "room_observe.py",
     "src/task_priority.py": "task_priority.py",
     "src/agent_turn.py": "agent_turn.py",
     # the one reader of a number from untrusted JSON
