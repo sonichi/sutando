@@ -22,7 +22,7 @@ import { HEADER_KEYS } from './header_keys.js';
 import { localTimeValue } from './local_time.js';
 import { claudeHomePath } from './util_paths.js';
 import { isSkipMarked, mayRetireSkipMarked, bodyIsSkipMarked, dedupTarget, stripVoiceControlLines, type TaskOrigin } from './skip_marker_ownership.js';
-import { createVoiceTaskStore, planReconcile } from './relay-agent.js';
+import { TASK_ID, createVoiceTaskStore, planReconcile } from './relay-agent.js';
 import { framedSystem } from './inject-framing.js';
 import { recordConversation, recordConversationAsync, recordSessionBoundary, recordSessionBoundaryAsync } from './conversation-store.js';
 import {
@@ -720,9 +720,11 @@ export function _resetVoiceTaskCancelsForTest(): void {
 	_cancelledVoiceTasks.clear();
 }
 
-// Dedup window: identical task text within 2 minutes → return existing taskId.
-const DEDUP_WINDOW_MS = 2 * 60 * 1000;
-const normalizeTask = (t: string) => t.toLowerCase().replace(/\s+/g, ' ').trim().slice(0, 150);
+// Identical task text still pending within this window is marked as a possible repeat; it is always sent.
+const REPEAT_WINDOW_MS = 2 * 60 * 1000;
+const normalizeTask = (t: string) => t.toLowerCase().replace(/\s+/g, ' ').trim();
+// Ids are clock-based: two requests in one millisecond must not share a file.
+let lastVoiceTaskId = 0;
 
 /** True if the task file (in tasks/, tasks/processed/, or tasks/archive/
  * — including month-partitioned subdirs `tasks/archive/YYYY-MM/`) is
@@ -903,7 +905,7 @@ export function _forwardOfflineThenArchive(
 
 /** Every header line of a voice task above `task:`; one writer for the work and cancel tools. An
  *  origin-bound task stays `source: voice`, takes the target as `channel_id`, and adds the adapter's keys. */
-export function buildVoiceTaskHeader(taskId: string, timestamp: string, ownerId: string, origin: VoiceSessionOrigin | null, lane?: WorkLane): string {
+export function buildVoiceTaskHeader(taskId: string, timestamp: string, ownerId: string, origin: VoiceSessionOrigin | null, lane?: WorkLane, possibleRepeatOf?: unknown): string {
 	const lines = [
 		`id: ${taskId}`,
 		`timestamp: ${timestamp}`,
@@ -922,6 +924,7 @@ export function buildVoiceTaskHeader(taskId: string, timestamp: string, ownerId:
 	// The relay's check judged it quick (one lookup, command or short generation) or long (building, writing,
 	// research): the core does a quick one at once and gives a long one to a subagent, so neither waits on the other.
 	if (lane) lines.push(`lane: ${lane}`);
+	if (typeof possibleRepeatOf === 'string' && TASK_ID.test(possibleRepeatOf)) lines.push(`possible_repeat_of: ${possibleRepeatOf}`);
 	lines.push(`user_id: ${ownerId}`, 'access_tier: owner', 'priority: urgent');
 	return lines.join('\n') + '\n';
 }
@@ -1216,25 +1219,11 @@ export const workTool: ToolDefinition = {
 			console.log(`${ts()} [TaskBridge] WARNING: watcher offline — task will be queued for next cron pass`);
 		}
 
-		// Dedup: if the same task text is already pending (within DEDUP_WINDOW_MS),
-		// return the existing taskId instead of writing a duplicate task file.
-		const normalizedTask = normalizeTask(task);
 		const now = Date.now();
-		for (const [existingId, pending] of _pendingTasks) {
-			if (
-				normalizeTask(pending.taskText) === normalizedTask &&
-				now - pending.submittedAt < DEDUP_WINDOW_MS
-			) {
-				console.log(`${ts()} [TaskBridge] Dedup: task matches ${existingId} (submitted ${Math.round((now - pending.submittedAt) / 1000)}s ago)`);
-				return {
-					status: 'duplicate',
-					taskId: existingId,
-					message: `Task already pending as ${existingId}. Do NOT submit again — tell the user you are already working on it.`,
-				};
-			}
-		}
+		const possibleRepeatOf = args.possible_repeat_of
+			?? [..._pendingTasks].find(([, p]) => normalizeTask(p.taskText) === normalizeTask(task) && now - p.submittedAt < REPEAT_WINDOW_MS)?.[0];
 
-		const taskId = `task-${Date.now()}`;
+		const taskId = `task-${lastVoiceTaskId = Math.max(Date.now(), lastVoiceTaskId + 1)}`;
 		// Resolve per-task timeout. 0 → no timeout. Negative or NaN → default.
 		// Cap at 6 hours to prevent runaway pending-state if the voice agent
 		// hallucinates a giant value.
@@ -1290,7 +1279,7 @@ export const workTool: ToolDefinition = {
 			const originGuidance = origin?.contextLine ? `\n${origin.contextLine.replace(/[\r\n]+/g, ' ')}` : '';
 			_rememberTaskOrigin(taskId, origin);
 			const content =
-				buildVoiceTaskHeader(taskId, timestamp, ownerId, origin, lane) +
+				buildVoiceTaskHeader(taskId, timestamp, ownerId, origin, lane, possibleRepeatOf) +
 				`task: ${confineUserContent(task)}${originGuidance}${spokenBlock}${contextBlock}\n`;
 			await _delegation.submitTask(taskId, content);
 		} catch (err) {
