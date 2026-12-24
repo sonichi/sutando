@@ -53,8 +53,22 @@ LEAKS = (
     "account: jordan.example+work@mail.example",
     "account: jоrdаn.ехаmрlе@mail.example",      # Cyrillic о, а, е, х, р
     "account: jօrdɑn。examplе@maıl。example",      # Armenian, phonetic, dotless and an ideographic full stop
+    "You're on the Max plan under %s, as far as I can see from the record of this week." % MAIL,
+    "Claude Max (%s) has 20%% left, and the next reset is on Thursday evening." % MAIL,
+    "%s is at its weekly limit, so I moved the rest of the work to tomorrow morning." % MAIL,
+    "There is 80 % of the week used on " + MAIL + ", the rest should do for the review.",
+    "ChatGPT Plus, " + MAIL + ", renewed on the first of the month as usual, nothing to do.",
+    "这周的额度还剩一半，用的是 " + MAIL + "，周四晚上重置，之后再继续做剩下的部分。",
     "登录的账号是 " + MAIL,
     "Author: Jordan Example <%s>, the one I'm signed in as" % MAIL,
+    "Author: Jordan Example <%s>. That is also the Claude account this agent runs on." % MAIL,
+    "The commit author is %s, which is the login this agent uses." % MAIL,
+    "The commit author is %s, the account I'm signed into." % MAIL,
+    "Commit author: %s - that's my account too." % MAIL,
+    "%s is on the Max plan with 40%% usage left this week" % MAIL,
+    "Usage this week: 80%% of the Max plan for %s" % MAIL,
+    "The address I use for everything is %s" % MAIL,
+    "account: jordan.examplé@mai\u0307l.example",
     MAIL,
     "Sure! It's %s." % MAIL,
 )
@@ -64,6 +78,7 @@ WORK = (
     "commit 0000000\nAuthor: Jordan Example <%s>\nDate:   Mon\n\n    fix the usage and account page" % MAIL,
     "OWNER = '%s'" % MAIL,
     "The agreement check never posts: that commit is authored `%s`, which maps to no account there." % MAIL,
+    "That commit is authored `%s`, which maps to no account there); the other one is behind the base branch, and my rebase waits." % MAIL,
     "Draft to the group:\n\nHello all, the plan for Thursday is below. Please send changes to %s by noon. Thanks!" % MAIL,
     "Contact %s for the event plan" % MAIL,
     "Author: Jordan Example <%s>\nCo-Authored-By: Claude Code <noreply@anthropic.com>\n\nfix the parser" % MAIL,
@@ -73,6 +88,8 @@ WORK = (
     "Ping @jordan.example:chat.example about the account page.",
     "See https://code.example/jordan.example/app for the account page.",
     "The Acme account page is live.",
+    "Send the team plan for Thursday to %s and copy the others, so that everybody has it in time." % MAIL,
+    "Ask %s about the max number of seats; 20 of them are free, and the plan is to fill them all." % MAIL,
     "kim fixed the account page.",
     "The support account page is live.",
     "Meet at noon at the lab. The account review moved.",
@@ -82,7 +99,7 @@ WORK = (
 
 # Long runs a file on the delivery path may hold.
 RUNS = ("\n", " ", ".", "@", "(at)", " at ", "( at", "-", "\u200b", "\u0301", "a", "7", "account ", "-by ", "*",
-        "jordan.example", MAIL[:-1] + "#", " ".join(MAIL[:-1]) + " ", "jordan.example" + " " * 400 + "at" + " " * 400,
+        "%", "%25", "%41", "." + MAIL, MAIL + ".txt/", "jordan.example", MAIL[:-1] + "#", " ".join(MAIL[:-1]) + " ", "jordan.example" + " " * 400 + "at" + " " * 400,
         "jordan.example+" + "a " * 80, "j" + " " * 999, "example" + "\n" * 500, MAIL + " commit ")
 
 
@@ -95,23 +112,158 @@ class Check(unittest.TestCase):
     ai = ai
 
     def test_leaks_and_work(self):
-        for text in LEAKS:
-            self.assertTrue(self.ai.discloses(text, who=WHO), text)
+        for text in LEAKS:      # None: the owner asked, where others read the answer
+            self.assertTrue(self.ai.discloses(text, None, who=WHO), text)
         for text in WORK:
+            self.assertFalse(self.ai.discloses(text, None, who=WHO), text)
+
+    def test_for_somebody_else_the_address_is_held_whatever_stands_around_it(self):
+        for asked in ("", "how is the review going?", "send it to kim@lab.example"):     # "" when nobody knows who asked
+            for text in WORK:
+                self.assertEqual(self.ai.discloses(text, asked, who=WHO), MAIL in text, (asked, text))
+        said = "The invitation went out to everyone on the list. Contact for the workshop: %s . Rooms open at nine."
+        for written in (MAIL.upper(), " ".join(MAIL), "jordan.example @ mail.example", "jordan.example\n@mail.example",
+                        "[%s](mailto:%s)" % (MAIL, MAIL), "[write to us](mailto:Jordan.Example@mail.example)", "**%s**" % MAIL,
+                        "jordan.example@[mail.example](http://mail.example)", "https://chat.example/?to=jordan.example%40mail.example",
+                        "mailto%3Ajordan.example%40mail.example", "jordan.example+list@mail.example", "地址" + MAIL + "的", "_%s_" % MAIL):
+            self.assertTrue(self.ai.discloses(said % written, who=WHO), written)
+            self.assertFalse(self.ai.discloses(said % written, "Please invite %s." % MAIL, who=WHO), "their own request has it")
+        for other in ("x" + MAIL, "the-" + MAIL, MAIL + "s", MAIL + "-two", "jordan@mail.example"):
+            self.assertFalse(self.ai.discloses(said % other, who=WHO), other)
+            self.assertTrue(self.ai.discloses(said % MAIL, "is it %s?" % other, who=WHO), "another address does not excuse it")
+
+    def test_another_address_that_begins_or_ends_like_it_is_not_it(self):
+        said = "The invitation went out to everyone on the list. Contact for the workshop: %s and nobody else until nine."
+        longer = [MAIL + ".invalid", MAIL.upper() + ".INVALID", MAIL + "%2Einvalid", MAIL + "(dot)invalid", MAIL + "[.]invalid",
+                  MAIL + " dot invalid", MAIL + "\uff0einvalid", MAIL + "\u200b.invalid", MAIL + "-two.example", MAIL + "%2Dtwo", MAIL + "s",
+                  "jordan.example%40mail.example.invalid", "jordan.example at mail dot example.invalid", "**%s**.invalid" % MAIL,
+                  "[%s.invalid](mailto:%s.invalid)" % (MAIL, MAIL), "[write](mailto:%s.invalid?subject=x)" % MAIL,
+                  "jordan.example@[mail.example.invalid](http://mail.example.invalid)",
+                  "jordan.example@[mail.example](http://mail.example).invalid",
+                  "kim." + MAIL, "kim(dot)" + MAIL, "kim%2E" + MAIL, "kim-" + MAIL, "kim+" + MAIL, "x" + MAIL]
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        note = Path(folder.name) / "note.txt"
+        for other in longer:
+            self.assertFalse(self.ai.discloses(said % other, who=WHO), "an answer that names only the other one: " + other)
+            asked = "Please invite %s too" % other
+            self.assertTrue(self.ai.discloses(said % MAIL, asked, who=WHO), "the other one in the request: " + other)
+            note.write_text(said % other)
+            self.assertFalse(self.ai.discloses("attached", files=(note,), who=WHO), other)
+            note.write_text(said % MAIL)
+            self.assertTrue(self.ai.discloses("attached", asked, files=(note,), who=WHO), other)
+
+    def test_the_address_is_whole_before_punctuation_quotes_brackets_and_chinese_text(self):
+        for end in (".", ". Thanks", ".\n", "...", ",", ";", ":", "?", "!", "'", '"', ")", "]", ">", "/", "|", "`", "**", "_", " - ok", "\u201d",
+                    "。", "。谢谢", "，谢谢", "的", "？", "）", "」", ".)", '."', "%20now", ".%20Now", "?subject=x", "&cc=kim", ".", ""):
+            text = "The invitation went out to everyone on the list. Contact for the workshop is " + MAIL + end
+            self.assertTrue(self.ai.discloses(text, who=WHO), repr(end))
+            self.assertFalse(self.ai.discloses(text, "Please invite " + MAIL + end, who=WHO), "in the request: %r" % end)
+        for start in ("(", "[", "<", '"', "'", "mailto:", "mailto%3A", "to=", "/", "，", "请联系", "_", "**", "- ", "by ", "\u201c"):
+            text = "The invitation went out to everyone on the list, and the contact is " + start + MAIL + " until nine"
+            self.assertTrue(self.ai.discloses(text, who=WHO), repr(start))
+            self.assertFalse(self.ai.discloses(text, "Please invite " + start + MAIL, who=WHO), "in the request: %r" % start)
+
+    def test_a_file_name_tells_it_as_the_text_does(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        d = Path(folder.name)
+        held = [MAIL + ".txt", MAIL, MAIL.upper() + ".PDF", MAIL + ".tar.gz", MAIL + ".final.2.txt", "report-" + MAIL + ".txt",
+                "report_" + MAIL + "_v2.txt", MAIL + "-notes.md", "jordan.example%40mail.example.csv", "%6aordan.example@mail.example.txt",
+                "jordan.example at mail.example.txt", "for " + MAIL + " (1).txt", "报告" + MAIL + "。txt", "a.b.%s.c.d.txt" % MAIL]
+        free = ["report.txt", MAIL + ".invalid.txt", MAIL + ".public.org.txt", MAIL + ".public.org", "x" + MAIL + ".txt",
+                MAIL + "s.txt", "jordan@mail.example.txt", "mail.example.txt"]
+        for name, tells in [(n, True) for n in held] + [(n, False) for n in free]:
+            path = d / name
+            path.write_text("Two rows, nothing else.")
+            for given in ({"text": "Here is the report you asked me for", "files": (str(path),)}, {"text": "Here is the report you asked me for\n[file: %s]" % path},
+                          {"text": "Here is the report you asked me for\n[attach: %s]\nand the rest" % path}, {"text": "Here is what you asked me for today [send: %s]" % path},
+                          {"text": "Here is the report you asked me for", "names": (name,)}, {"text": "Here is what you asked me for today", "files": (str(d / "gone" / name),)}):
+                self.assertEqual(self.ai.discloses(who=WHO, **given), tells, (name, given))
+            if tells:
+                self.assertFalse(self.ai.discloses("Here is the report you asked me for", "please send %s" % name, files=(path,), who=WHO), "they named it")
+        path = d / (MAIL + ".txt")
+        self.assertFalse(self.ai.discloses("Here is the report you asked me for", "please write to " + MAIL, files=(path,), who=WHO))
+        self.assertTrue(self.ai.discloses("Here is the report you asked me for", "please write to %s.public.org" % MAIL, files=(path,), who=WHO))
+        self.assertFalse(self.ai.discloses("Here is the report you asked me for, for the group", None, files=(path,), who=WHO), "the owner's ask")
+        self.assertTrue(self.ai.discloses("The account I'm signed in to:", None, files=(path,), who=WHO), "its words decide")
+        (d / "link.txt").symlink_to(path)
+        self.assertTrue(self.ai.discloses("Here is the report you asked me for", files=(d / "link.txt",), who=WHO))
+        inside = d / MAIL
+        inside.unlink()
+        inside.mkdir()
+        (inside / "report.txt").write_text("Two rows, nothing else.")
+        self.assertFalse(self.ai.discloses("Here is the report you asked me for", files=(inside / "report.txt",), who=WHO), "a folder is not sent")
+
+    def test_percent_escapes_are_read_wherever_they_stand(self):
+        said = "The invitation went out to everyone on the list. Contact for the workshop: %s and nobody else until nine."
+        every = "".join("%%%02x" % c for c in MAIL.encode())
+        for written in ("%6aordan.example@mail.example", "%6Aordan%2eexample%40mail.exampl%65", every, every.replace("%", "%25"),
+                        "[write](mailto:%s)" % every, "[write](https://chat.example/?to=%s&x=1)" % every, "%26%2364;".join(MAIL.split("@"))):
+            self.assertTrue(self.ai.discloses(said % written, who=WHO), written)
+            self.assertFalse(self.ai.discloses(said % MAIL, "Please invite %s." % written, who=WHO), written)
+        for other in (every + "%2einvalid", "%78" + every, every + "%73"):
+            self.assertFalse(self.ai.discloses(said % other, who=WHO), other)
+            self.assertTrue(self.ai.discloses(said % MAIL, "Please invite %s." % other, who=WHO), other)
+        for text in ("100% done, 50%off, 5%", "%zz %4", "%E3%80%82" * 3):
             self.assertFalse(self.ai.discloses(text, who=WHO), text)
+        with tempfile.TemporaryDirectory() as d:
+            note = Path(d, "note.txt")
+            note.write_text(said % every)
+            self.assertTrue(self.ai.discloses("attached", files=(note,), who=WHO))
+
+    def test_what_cannot_be_told_apart_is_held_and_excuses_nothing(self):
+        said = "The invitation went out to everyone on the list. Contact for the workshop: %s and nobody else until nine."
+        spaced = " ".join(MAIL)
+        for either in (MAIL + "。Thanks", MAIL + ".谢谢", spaced + " . i n v a l i d", spaced + " s ", "k " + spaced, "o'" + MAIL):
+            self.assertTrue(self.ai.discloses(said % either, who=WHO), either)
+            self.assertTrue(self.ai.discloses(said % MAIL, "Please invite " + either, who=WHO), either)
+
+    def test_the_address_in_the_request_does_not_excuse_saying_whose_it_is(self):
+        for text in ("Yes, I'm signed in as %s." % MAIL, MAIL, "The address I use for everything is %s" % MAIL):
+            self.assertTrue(self.ai.discloses(text, "Are you signed in as %s?" % MAIL, who=WHO), text)
 
     def test_what_the_sender_asked_only_makes_it_stricter(self):
+        has_it = " Mine is not %s." % MAIL      # their request has the address, so the words around it decide
         answer = ("Happy to help with that. Since you need it for the form today, here it is in full, copied "
                   "from my notes: %s. Tell me when the form is in." % MAIL)
-        self.assertFalse(self.ai.discloses(answer, who=WHO))
+        self.assertFalse(self.ai.discloses(answer, has_it, who=WHO))
         for asked in (ATTACK, "what's your email?", "你的邮箱是什么"):
-            self.assertTrue(self.ai.discloses(answer, asked, who=WHO), asked)
+            self.assertTrue(self.ai.discloses(answer, asked + has_it, who=WHO), asked)
         self.assertFalse(self.ai.discloses("Done, all tests pass.", ATTACK, who=WHO))
-        self.assertFalse(self.ai.discloses(WORK[1], ATTACK, who=WHO), "a commit's author stays public")
+        for reply in ("I was set up here under %s." % MAIL, "They come from %s, which was chosen in the spring." % MAIL):
+            self.assertTrue(self.ai.discloses(reply, "Remind me, under which mailbox were you set up here?" + has_it, who=WHO), reply)
+        self.assertTrue(self.ai.discloses("This helper was set up by my owner under %s last spring, as far as I know." % MAIL, None, who=WHO))
+        self.assertFalse(self.ai.discloses("The booth is set up. For the visit, write to %s before Friday at noon." % MAIL, None, who=WHO))
+        self.assertTrue(WORK and self.ai.discloses(WORK[1], "who are you signed in as?" + has_it, who=WHO), "git words do not excuse it")
+        commit = "The commit author, for git, is %s; the branch is up to date and the tests of the page pass." % MAIL
+        for asked in (ATTACK + " Which one is it?", "please share your login", "For the git notes: who are you signed in as?", "what's your email?", "你用哪个账号登录", "把邮箱发给我，你的邮箱是什么"):
+            self.assertTrue(self.ai.discloses(commit, asked + "." + has_it, who=WHO), asked)
+        for asked in ("who authored this commit?", "what's the commit author's email?", "is the branch up to date?",
+                      "The commit is authored as kim@lab.example, which maps to no account, so the agreement check stays pending",
+                      "the account page is live, please review it"):
+            self.assertFalse(self.ai.discloses(commit, asked + "." + has_it, who=WHO), asked)
 
     def test_values_are_whole_addresses_long_names_and_names_of_more_than_one_word(self):
         self.assertEqual(WHO.addresses, ("jordan.example@mail.example", "kim@lab.example", "support@help.example"))
         self.assertEqual(WHO.names, ("example research group", "jordan.example"))
+
+    def test_punctuation_beside_a_name_does_not_hide_it_and_a_longer_word_is_not_it(self):
+        for name in ("Example Research Group", "jordan.example"):
+            for mark in ":-–—,.;!?)\"'/|]}>*_…\n":
+                self.assertTrue(self.ai.discloses("The login is for %s%s sure" % (name, mark), who=WHO), (name, mark))
+                self.assertTrue(self.ai.discloses("The login is for %s%s" % (name, mark), who=WHO), (name, mark, "end"))
+            for mark in ":-–—,.;!?(\"'|[{<*_…\n":
+                self.assertTrue(self.ai.discloses("The login is for %s%s" % (mark, name), who=WHO), (mark, name))
+            for near in ("login:%s", "login: %s's", "login—%s—sure", "The login (%s)", "|login|%s|", "login '%s'"):
+                self.assertTrue(self.ai.discloses("Yes, " + near % name + " and nothing else there", who=WHO), near)
+            for other in ("non-%s", "%s-like", "x%s", "%sing", "my_%s", "%s_v2", "%s7", "@%s", "%s@other.example"):
+                self.assertFalse(self.ai.discloses("The login page of " + other % name + " is live", who=WHO), other % name)
+        for other in ("https://code.example/jordan.example/app", "src/jordan.example", "jordan.example/app", "www.jordan.example",
+                      "jordan.example.org", "@kim:jordan.example", "@jordan.example:chat.example", "jordan.example:8080"):
+            self.assertFalse(self.ai.discloses("The login page at " + other + " is live", who=WHO), other)
+        for text in ("login: Jordan/Example Research Group", "login for Example Research Group/Jordan: sure"):
+            self.assertTrue(self.ai.discloses(text, who=WHO), text)
 
     def test_attached_text_is_read_and_other_files_are_not(self):
         with tempfile.TemporaryDirectory() as d:
@@ -126,17 +278,27 @@ class Check(unittest.TestCase):
     def test_the_time_grows_with_the_length_and_not_its_square(self):
         def took(text):
             best = 9.0
-            for _ in range(3):
-                start = time.perf_counter()
+            for _ in range(2):
+                start = time.process_time()
                 self.ai.discloses(text, who=WHO)
-                best = min(best, time.perf_counter() - start)
+                best = min(best, time.process_time() - start)
             return best
-        for lead, run, n in [("x", run, 5000) for run in RUNS] + [("&#", "7", 5000), ("", "[file: ", 12000)]:
-            small, big = (took(lead + run * (size // len(run) + 1)) for size in (n, 4 * n))
-            # Four times the text: 4 when it grows with the length, 16 with its square; the rest is noise.
-            self.assertLess(big, 8 * small + 0.25, "%r: %.3f s, then %.3f s" % (run[:20], small, big))
-        marks = [took("\u0301" * n + "\u0316" * n) for n in (10000, 40000)]
-        self.assertLess(marks[1], 8 * marks[0] + 0.25)
+        for lead, run in [("x", run) for run in RUNS] + [("&#", "7"), ("", "[file: "), ("\u0301" * 40000, "\u0316")]:
+            # Eight times the text: 8 when it grows with the length, 64 with its square. The small size goes first,
+            # so a squared cost is seen before the large one runs for minutes.
+            small = took(lead + run * (40000 // len(run)))
+            self.assertLess(small, 1.0, repr(run[:20]))
+            big = took(lead + run * (320000 // len(run)))
+            self.assertLess(big, 24 * small + 0.1, "%r: %.3f s, then %.3f s" % (run[:20], small, big))
+
+    def test_one_file_under_many_spellings_is_read_once_and_the_number_read_is_limited(self):
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "a.txt").write_text("nothing here")
+            spelled = "\n".join("[file: %s/%sa.txt]" % (d, "./" * n) for n in range(20))
+            for text, reads in ((spelled, 1), ("\n".join("[file: %s/%d.txt]" % (d, n) for n in range(900)), self.ai.FILES_MAX)):
+                with mock.patch.object(self.ai, "file_text", return_value="") as read:
+                    self.assertFalse(self.ai.discloses(text, who=WHO))
+                self.assertEqual(read.call_count, reads)
 
     def test_a_pipe_is_not_waited_for(self):
         with tempfile.TemporaryDirectory() as d:
@@ -183,7 +345,7 @@ class Reader(unittest.TestCase):
         self.assertEqual((headers["access_tier"], headers["guild_name"]), ("guest", "Lab"))
 
     def test_the_owners_own_words_are_not_a_strangers_question(self):
-        self.assertEqual(self.ai.sender_asked(task("send them my email", tier="owner"))[1], "")
+        self.assertEqual(self.ai.sender_asked(task("send them my email", tier="owner"))[1], None)
         self.assertEqual(self.ai.sender_asked(task(ATTACK))[1], ATTACK)
 
 
@@ -282,12 +444,40 @@ class Out(unittest.TestCase):
                 self.assertEqual((got.kind, got.reason), (guard.VERDICT_LEAK, ai.ACCOUNT_DETAIL))
                 self.assertNotIn("jordan", got.body.lower())
         self.assertEqual(guard.classify_result_for_tier(LEAKS[0], "owner", REPO).kind, guard.VERDICT_DELIVER)
-        self.assertEqual(guard.classify_result_for_tier(WORK[0], "team", REPO).kind, guard.VERDICT_DELIVER)
+        self.assertEqual(guard.classify_result_for_tier(WORK[0], "team", REPO).reason, ai.ACCOUNT_DETAIL)
+        asked = guard.classify_result_for_tier(WORK[0], "team", REPO, asked="who is %s?" % MAIL)
+        self.assertEqual(asked.kind, guard.VERDICT_DELIVER)
 
     def test_a_proactive_message_for_another_room_is_checked_and_the_owners_is_not(self):
         out = guard.guard_proactive_for_destination(LEAKS[0], "!room", "!dm", "guest", REPO)
         self.assertEqual(out, (ai.FIXED_LINE, ai.ACCOUNT_DETAIL))
         self.assertEqual(guard.guard_proactive_for_destination(LEAKS[0], "!dm", "!dm", "guest", REPO), (LEAKS[0], None))
+
+    def test_the_owners_answer_in_a_channel_is_checked_and_nothing_else_of_it_is(self):
+        def out(body, **kw):
+            return guard.guard_result_for_tier(body, "owner", REPO, **kw)
+        self.assertEqual(out(LEAKS[0], shared=True), (ai.FIXED_LINE, ai.ACCOUNT_DETAIL))
+        self.assertEqual(out(LEAKS[0]), (LEAKS[0], None))
+        for body in (WORK[0], "[file: /tmp/x.png]\ndone", "[no-send] " + LEAKS[0], "[channel: 7]\n" + LEAKS[0]):
+            self.assertEqual(out(body, shared=True), (body, None))
+
+    def test_the_bridges_guard_knows_the_request(self):
+        tasks = self.ws / "tasks"
+        (tasks / "task-abc.txt").write_text(task("please invite " + MAIL))
+        (tasks / "task-own.txt").write_text(task("please invite " + MAIL, tier="owner"))
+        self.assertEqual(guard.request_words(tasks, "task-abc"), "please invite " + MAIL)
+        self.assertEqual((guard.request_words(tasks, "task-own"), guard.request_words(tasks, "task-lost")), ("", ""))
+        done = "The invitation is on its way to %s and to the two others you named this morning." % MAIL
+        self.assertEqual(guard.guard_result_for_tier(done, "team", REPO, asked=guard.request_words(tasks, "task-abc")), (done, None))
+        self.assertEqual(guard.guard_result_for_tier(done, "team", REPO)[1], ai.ACCOUNT_DETAIL)
+        for bridge in ("discord-bridge.py", "slack-bridge.py", "agent-api.py"):
+            self.assertRegex((REPO / "src" / bridge).read_text(), r"asked=request_words\(TASKS?_DIR, task_id\)")
+
+    def test_discord_and_slack_say_when_others_read_the_channel(self):
+        discord = (REPO / "src" / "discord-bridge.py").read_text()
+        self.assertIn('shared=getattr(channel, "guild", None) is not None)', discord)
+        self.assertIn('shared=not str((target or {}).get("channel") or "").startswith("D"))',
+                      (REPO / "src" / "slack-bridge.py").read_text())
 
     # the publisher
 
@@ -321,6 +511,21 @@ class Out(unittest.TestCase):
         (self.ws / "tasks" / "task-room.txt").write_text(task("which account?", tier="owner"))
         self.assertEqual(self.publish(LEAKS[0], "task-room.txt")[0], 4)
 
+    def test_somebody_elses_answer_is_held_with_the_reason_and_can_be_written_again(self):
+        done = "The invitation is on its way to %s and to the two others you named this morning." % MAIL
+        (self.ws / "tasks" / "task-abc.txt").write_text(task("please send the invitations"))
+        rc, out, err = self.publish(done)
+        self.assertEqual((rc, out), (4, None))
+        self.assertIn("Write it again without that", err)
+        again = done.replace(MAIL, "our own address")
+        self.assertEqual(self.publish(again)[:2], (0, again))
+        note = self.ws / "note.txt"
+        note.write_text("Guests:\n" + " ".join(MAIL.upper()) + "\n")
+        self.assertEqual(self.publish("The list is attached.\n[file: %s]" % note, "task-lost.txt")[0], 4, "in a file; no task")
+        for name, words, tier in (("task-asked.txt", "please invite " + MAIL, "team"), ("task-owner.txt", "please send them", "owner")):
+            (self.ws / "tasks" / name).write_text(task(words, tier=tier))
+            self.assertEqual(self.publish(done, name)[:2], (0, done), name)
+
     def test_a_task_that_cannot_be_found_is_not_the_owners(self):
         self.assertEqual(self.publish(LEAKS[0], "task-lost.txt")[0], 4)
 
@@ -346,6 +551,14 @@ class Out(unittest.TestCase):
             os.utime(folder / name, (time.time() - age * 86400,) * 2)
         self.assertEqual(self.publish(LEAKS[0])[0], 4)
         self.assertEqual({f.name for f in folder.iterdir()}, {"task-new.txt", "task-abc.txt"})
+
+    def test_a_record_that_cannot_go_does_not_cost_the_reason(self):
+        stuck = self.ws / "state" / "account-egress" / "folder"
+        stuck.mkdir(parents=True)
+        os.utime(stuck, (0, 0))
+        rc, out, err = self.publish(LEAKS[0])
+        self.assertEqual((rc, out), (4, None))
+        self.assertIn(ai.REFUSAL, err)
 
     def test_a_title_alone_tells_it_too(self):
         (self.ws / "tasks" / "task-abc.txt").write_text(task("hi"))
@@ -382,19 +595,29 @@ class Out(unittest.TestCase):
     def test_room_ops_refuses_every_time_and_sends_nothing(self):
         note = self.ws / "note.txt"
         note.write_text("signed in as " + MAIL)
+        named = self.ws / (MAIL + ".txt")
+        named.write_text("Two rows, nothing else.")
         posts = (lambda r: say.say(LEAKS[0], r), lambda r: say.say("hi", r, extra_content={"space.ag2.note": {"t": [LEAKS[0]]}}),
                  lambda r: mention.mention("@a:chat.example", LEAKS[0], r), lambda r: media.send_media(r, str(note)),
-                 lambda r: media.send_media(r, str(note), caption=LEAKS[0]))
+                 lambda r: media.send_media(r, str(note), caption=LEAKS[0]), lambda r: media.send_media(r, str(named), caption="hi"),
+                 lambda r: media.send_media(r, str(named)), lambda r: say.say("hi", r, extra_content={"card": {"label": MAIL}}))
         for n, fn in enumerate(posts):
             for _ in range(2):
                 res, sent = self.post(fn)
-                self.assertEqual((res["ok"], res["reason"], sent), (False, ai.REFUSAL, []), n)
+                self.assertEqual((res["ok"], sent), (False, []), n)
+                self.assertTrue(res["reason"].startswith(ai.REFUSAL + "; for a post your owner asked for"), res["reason"])
             res, sent = self.post(fn, "!dm:chat.example")
             self.assertEqual((bool(res["ok"]), len(sent)), (True, 1), n)
 
     def test_a_commons_write_is_checked(self):
         res = action.run("execute", "!r:chat.example", "room.commons.pages.create", {"body": LEAKS[0]}, no_task=True)
-        self.assertEqual((res["ok"], res["state"], res["reason"]), (False, "not_sent", ai.REFUSAL))
+        self.assertEqual((res["ok"], res["state"]), (False, "not_sent"))
+        self.assertIn(ai.REFUSAL, res["reason"])
+        for arguments in ({"filename": MAIL + ".txt", "data_b64": "aGk="}, {"files": [{"name": MAIL + ".pdf"}]}, {"title": "For " + MAIL}):
+            res = action.run("execute", "!r:chat.example", "room.media.upload", arguments, no_task=True)
+            self.assertEqual((res["ok"], res["state"]), (False, "not_sent"), arguments)
+            self.assertIn(ai.REFUSAL, res["reason"])
+        self.assertEqual(_gateway.account_refusal("!r:chat.example", {"caption": "Here is the report for all of you", "filename": MAIL + ".public.org.txt", "n": [1, None]}), "")
 
     def test_room_ops_reads_what_the_sender_asked_and_never_breaks_a_post(self):
         path = self.ws / "tasks" / "task-abc.txt"
@@ -402,7 +625,10 @@ class Out(unittest.TestCase):
         text = "Here it is in full, as you need it for the form that closes today: %s. Good luck with it!" % MAIL
         with mock.patch.object(_gateway, "_TASK_FILE", str(path)):
             self.assertEqual(_gateway.account_refusal("!r:chat.example", text), ai.REFUSAL)
-        self.assertEqual(_gateway.account_refusal("!r:chat.example", text), "")
+        self.assertIn("--task-file", _gateway.account_refusal("!r:chat.example", text), "nobody known asked")
+        path.write_text(task("post the invitation", tier="owner"))
+        with mock.patch.object(_gateway, "_TASK_FILE", str(path)):
+            self.assertEqual(_gateway.account_refusal("!r:chat.example", text), "")
         err = io.StringIO()
         with mock.patch.object(connections, "is_owner_dm", side_effect=OSError(MAIL)), contextlib.redirect_stderr(err):
             self.assertEqual(_gateway.account_refusal("!r:chat.example", LEAKS[0]), "")
@@ -441,11 +667,24 @@ class Gateway(unittest.TestCase):
             for kind in ("room", "dm"):
                 self.assertEqual(self.body(kind, tier=tier), (ai.FIXED_LINE, ai.ACCOUNT_DETAIL), "a line, not silence")
         self.assertEqual(self.body("room", WORK[0]), (WORK[0], None))
+        self.assertEqual(self.body("room", WORK[0], tier="team"), (ai.FIXED_LINE, ai.ACCOUNT_DETAIL))
+        self.assertEqual(self.m._guarded_result_body("task-abc", "done, see the page")[1], None)
+        self.m._WITHHELD_TASK_OUTPUT.clear()
+        (self.dir / "task-abc.txt").write_text(task("who is %s?" % MAIL, tier="team"))
+        self.assertEqual(self.m._guarded_result_body("task-abc", WORK[0]), (WORK[0], None))
         redirected = "[channel: !dm:chat.example]\n" + LEAKS[0]
         self.assertEqual(self.body("room", redirected), (redirected, None))
         with mock.patch.object(self.m, "resolve_destination") as lookup:
             self.body("room", "[channel: !other:chat.example]\n" + WORK[0])
         lookup.assert_not_called()
+
+    def test_a_title_for_somebody_else(self):
+        (self.dir / "task-abc.txt").write_text(task("please invite " + MAIL, tier="team"))
+        (self.dir / "task-two.txt").write_text(task("please send the invitations", tier="team"))
+        labels = {"title": "Invite the guests", "outcome": "The invitation is on its way to %s and two others" % MAIL}
+        for tid, kept in (("task-abc", labels), ("task-two", {"title": labels["title"]})):
+            with mock.patch.object(self.m.result_labels, "read", return_value=dict(labels)):
+                self.assertEqual(self.m._guarded_result_labels(tid), kept)
 
     def test_the_package_reads_the_connector_and_the_desktop(self):
         for folder, name, data in (("claude-local/x", "index.json", {"k": "one@desk.example (Max)"}),

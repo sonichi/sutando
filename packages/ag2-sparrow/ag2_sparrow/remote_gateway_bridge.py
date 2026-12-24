@@ -1832,11 +1832,12 @@ def _guarded_result_labels(tid: str, generation=None) -> dict:
              f"unavailable ({diagnostics.describe(exc)})")
         return {}
     _tfile, tier, scan_sensitive_data = _guard_tier(tid, resolve, filter_enabled)
+    asked = team_result_guard.request_words(TASKS_DIR, tid)
     kept = {}
     for key, text in labels.items():
         # A label is never a delivery control, so no suppression marker exempts it from the scan.
         verdict = classify(text, tier, None, secret_filter=filter_chat_secrets,
-                           scan_sensitive_data=scan_sensitive_data, honor_suppressions=False)
+                           scan_sensitive_data=scan_sensitive_data, honor_suppressions=False, asked=asked)
         if verdict.kind == team_result_guard.VERDICT_DELIVER and verdict.body == text:
             kept[key] = text
         else:

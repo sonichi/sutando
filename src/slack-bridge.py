@@ -100,7 +100,7 @@ from dedup_recovery import fresh_reask_id, plan_dedup_recovery, report_dispositi
 from message_chunking import chunk_message  # noqa: E402  (Result Router S3 — shared fence-aware chunker)
 from policy.egress.unfurl import should_unfurl  # noqa: E402
 from policy.egress.result import (attachment_notice_name, guard_proactive_for_destination,  # noqa: E402
-                                  guard_result_for_tier, redirect_destination, resolve_route_tier)
+                                  guard_result_for_tier, redirect_destination, request_words, resolve_route_tier)
 import local_task_protocol  # noqa: E402
 from task_body_guard import confine_user_content  # noqa: E402
 from util_paths import channel_access_path, claude_home_path, write_private_text  # noqa: E402
@@ -596,8 +596,9 @@ def _guard_reply(task_id: str, target, reply_text: str) -> str:
     """The body this reply leg may deliver: the shared guard's verdict for the asker's tier.
     A route without a tier re-reads it from the task file; no task file guards as guest."""
     tier = resolve_route_tier((target or {}).get("access_tier"), TASKS_DIR, task_id)
-    safe, withheld = guard_result_for_tier(reply_text, tier, REPO,
-                                           suppress_journal=(STATE_DIR, task_id))
+    safe, withheld = guard_result_for_tier(reply_text, tier, REPO, suppress_journal=(STATE_DIR, task_id),
+                                           asked=request_words(TASKS_DIR, task_id),
+                                           shared=not str((target or {}).get("channel") or "").startswith("D"))
     if withheld:
         print(f"  [team-guard] withheld result for {task_id} (tier={tier}): {withheld}", flush=True)
     return safe
