@@ -61,9 +61,11 @@ CONTINUE = "Continue"
 # owner approved (the caller's check) that names no organisation (`picks_dont_ask`).
 CHOOSE_DONT_ASK_AGAIN = True
 
+FIRST_ANSWERED = "first-answered"
 ANSWERED, NOT_SHOWN, MISMATCH = "answered", "not-shown", "other-account"
 UNVERIFIED, UNCONFIRMED = "unverified", "unconfirmed"
 MOVE_KEYS = ("Up", "Down")
+SELECT_POLLS = 6
 SETTLE_S = 0.4
 WAIT_S = 6.0
 
@@ -92,6 +94,27 @@ class Dialog:
     started_line: str = ""
 
 
+_ACCOUNT_TEXT = re.compile(r"^(\S+@[^\s()\u2026]+)(?: \((.+)\))?$")
+
+
+def account_text(text: Optional[str]) -> Optional[Tuple[str, str]]:
+    """(address, organisation) of an account line the screen draws, "" for none, only when the WHOLE text parses
+    as an address and, if anything follows, one balanced " (organisation)" and nothing else. Text that is cut
+    ("…"), wrapped (unclosed), or followed by more is None: unreadable, never "no organisation"."""
+    m = _ACCOUNT_TEXT.fullmatch((text or "").strip())
+    if not m:
+        return None
+    org = m.group(2) or ""
+    depth = 0
+    for ch in org:
+        depth += (ch == "(") - (ch == ")")
+        if depth < 0:
+            return None
+    if depth or "\u2026" in org or (m.group(2) is not None and not org.strip()):
+        return None
+    return m.group(1), org
+
+
 def _clean(line: str) -> str:
     return line.strip(_EDGES)
 
@@ -115,10 +138,8 @@ class Account:
 
 def org_of(d: "Dialog") -> Optional[str]:
     """The organisation the screen draws after the address, "" for none; None when it cannot be read."""
-    rest = d.shown[len(d.email):] if d.shown.startswith(d.email) else None
-    if rest is None or (rest and not (rest.startswith(" (") and rest.endswith(")"))):
-        return None
-    return rest[2:-1] if rest else ""
+    got = account_text(d.shown)
+    return got[1] if got and got[0] == d.email else None
 
 
 def matches(d: "Dialog", account: Account) -> bool:
@@ -185,11 +206,16 @@ def parse(text: Optional[str]) -> Optional[Dialog]:
             return None
         k, m = found[0]
         stage, shown_as, email, body, account = ACCOUNT, m.group(1), m.group(2), lines[k + 1:hint], lines[k]
-        began = [(ln, _STARTED_AS.match(_clean(ln))) for ln in lines[top + 1:k]]
+        between = [ln for ln in lines[top + 1:k] if _clean(ln)]
+        began = [(ln, _STARTED_AS.match(_clean(ln))) for ln in between]
         began = [(ln, b.group(1).strip()) for ln, b in began if b]
-        started_line, started = began[0] if len(began) == 1 else ("", "")
+        if len(between) > 1 or (between and len(began) != 1):
+            return None  # only the one "Started as" line may stand between the title and "Logged in as": a wrapped line does
+        started_line, started = began[0] if began else ("", "")
     if not _EMAIL.fullmatch(email):
         return None
+    if copy and top + 1 < hint and _clean(lines[top + 1]):
+        return None  # a second screen's title is followed by a blank line: anything else is its wrapped end
     rows = [(i, *_row(ln)) for i, ln in enumerate(body) if _clean(ln)]
     if stage in SECOND:
         # The second screens' rows are the block under their body text.
@@ -325,7 +351,8 @@ def look(read: Callable[[], Optional[Capture]]) -> Tuple[str, Optional[Dialog], 
 
 def answer(read: Callable[[], Optional[Capture]], send: Callable[[Pane, str, str, bool], str],
            account: Account, *, dont_ask: Optional[bool] = None, sleep: Callable[[float], None] = time.sleep,
-           clock: Callable[[], float] = time.monotonic, settle_s: float = SETTLE_S, wait_s: float = WAIT_S) -> str:
+           clock: Callable[[], float] = time.monotonic, settle_s: float = SETTLE_S, wait_s: float = WAIT_S,
+           lone_second: bool = False, trace: Optional[list] = None) -> str:
     """Continue the session on `account`, through both screens: every screen read must name exactly that
     account and organisation (`matches`) and the same one as drawn as the first. The first screen's "don't
     ask again" row is chosen as `picks_dont_ask` says unless `dont_ask` is False (the copy row). `read()`
@@ -339,53 +366,80 @@ def answer(read: Callable[[], Optional[Capture]], send: Callable[[Pane, str, str
     Only the uninterrupted flow is automated: this one call reads the first screen and verifies it against
     `account`, its first Enter is confirmed sent, and within `wait_s` every capture is the same pane
     incarnation until the second screen it led to is drawn. The second screens name no start account, so
-    one met on its own (read first, or after a first Enter not confirmed sent) gets no key: that
-    confirmation is the owner's."""
+    one met on its own (read first, or after a first Enter not confirmed sent) gets no key unless the
+    caller says it belongs to a flow this seat has open (`lone_second`, see `open_flow`): then it is
+    answered with the same checks. `trace` collects why an answer stopped short, for the log."""
+    def why(code: str) -> None:
+        if trace is not None:
+            trace.append(code)
     seen, d, origin = look(read)
     if seen != DIALOG:
+        why("not-drawn" if seen == GONE else "unreadable")
         return NOT_SHOWN if seen == GONE else UNCONFIRMED
-    if d.stage in SECOND:
+    if d.stage in SECOND and not lone_second:
+        why("second-screen-alone")
         return UNVERIFIED
     first = None
     while True:
         if not matches(d, account) or (first is not None and not same_account(d, first)):
+            why("other-account")
             return MISMATCH
         first = first or d
         t = target(d, dont_ask)
         fence = screen_fence(origin, d)
         if t is None or d.caret is None or fence is None:
+            why("no-target-row" if t is None else "no-selection-drawn" if d.caret is None else "no-exact-row-for-the-fence")
             return UNVERIFIED
         for key in moves(d, dont_ask):
             sent = send(origin, fence, key, False) if key in MOVE_KEYS else "not-sent"
             if sent != "sent":
+                why(f"move-{sent}")
                 return UNVERIFIED if sent == "not-sent" else UNCONFIRMED
         if d.caret != t:
             sleep(settle_s)
-        seen, now, pane = look(read)
-        if seen != DIALOG or pane != origin:
-            return UNCONFIRMED
-        if (now.stage != d.stage or now.rows != d.rows or now.caret != t or now.shown != d.shown
-                or now.started_line != d.started_line or not matches(now, account)):
+        # The selection is read again until it stands on the target row: a redraw may take a few reads.
+        polls = 0
+        while True:
+            seen, now, pane = look(read)
+            if seen != DIALOG or pane != origin:
+                why("changed-after-moves")
+                return UNCONFIRMED
+            if now.caret == t or polls >= SELECT_POLLS:
+                break
+            polls += 1
+            sleep(settle_s)
+        if now.stage != d.stage or now.rows != d.rows or now.shown != d.shown \
+                or now.started_line != d.started_line or not matches(now, account) or now.caret != t:
+            why("screen-differs-after-moves:" + ("selection" if now.caret != t else "rows-or-account"))
             return UNVERIFIED
         fence = enter_fence(origin, now, t)
         if fence is None:
+            why("no-exact-row-for-enter")
             return UNVERIFIED
         sent = send(origin, fence, "Enter", True)
         if sent != "sent":
+            why(f"enter-{sent}")
             return UNVERIFIED if sent == "not-sent" else UNCONFIRMED
+        if d.stage not in SECOND:
+            why(FIRST_ANSWERED)
         end = clock() + wait_s
         while True:
             sleep(settle_s)
             seen, nxt, pane = look(read)
             if seen == UNREAD or pane != origin:
+                why("unreadable-after-enter")
                 return UNCONFIRMED
             if seen == GONE:
+                if not ends_dialog(d, t):
+                    why("gone-before-the-second-screen")
                 return ANSWERED if ends_dialog(d, t) else UNCONFIRMED
             if nxt.stage != d.stage:
                 break
             if clock() >= end:
+                why("screen-did-not-move-on")
                 return UNCONFIRMED
         if not (d.stage == ACCOUNT and nxt.stage == next_stage(d, t)):
+            why("unexpected-next-screen")
             return UNCONFIRMED
         d = nxt
 
@@ -435,7 +489,7 @@ def told_line(label: str, seat: str) -> str:
 
 
 def note(workspace: Path, ref: str, seat: str, outcome: str, label: str = "", by: str = "monitor",
-         now: Optional[float] = None) -> dict:
+         now: Optional[float] = None, detail: str = "") -> dict:
     """Record one event for `seat` under switch `ref` ("answered", "carded" or another outcome), log it,
     and tell the owner at the switch's first answer. Returns {"told": bool, "logged": bool}."""
     from local_record import write_text_whole, write_whole
@@ -446,7 +500,8 @@ def note(workspace: Path, ref: str, seat: str, outcome: str, label: str = "", by
         log.parent.mkdir(parents=True, exist_ok=True)
         with open(log, "a", encoding="utf-8") as fh:
             fh.write(json.dumps({"at": int(now), "event": KIND, "seat": seat, "expected": label,
-                                 "outcome": outcome, "by": by, "switch": ref}, ensure_ascii=False) + "\n")
+                                 "outcome": outcome, "by": by, "switch": ref,
+                                 **({"detail": detail[:200]} if detail else {})}, ensure_ascii=False) + "\n")
         out["logged"] = True
     except OSError:
         pass
@@ -471,6 +526,96 @@ def note(workspace: Path, ref: str, seat: str, outcome: str, label: str = "", by
     except (OSError, ValueError):
         pass
     return out
+
+
+FLOW = "flow-open"
+#: A flow ends when its second screen is answered, when its seat shows a first screen the switch does not
+#: cover, when the pane's process changes, and in any case after this long.
+FLOW_TTL_S = 900.0
+
+
+def _flows(entry: dict) -> dict:
+    got = entry.get("flow")
+    return {k: v for k, v in got.items() if isinstance(k, str) and isinstance(v, dict)} if isinstance(got, dict) else {}
+
+
+def _edit_flow(workspace: Path, ref: str, seat: str, flow: Optional[dict], now: float) -> bool:
+    from local_record import write_whole
+    try:
+        with _lock(workspace):
+            switches = _read(workspace)
+            entry = dict(switches.get(ref) or {"at": int(now)})
+            flows = _flows(entry)
+            if flow is None:
+                flows.pop(seat, None)
+            else:
+                flows[seat] = flow
+            entry["flow"] = dict(sorted(flows.items())[:SEATS_MAX])
+            switches[ref] = entry
+            kept = sorted(switches.items(), key=lambda kv: kv[1].get("at") or 0)[-MAX_SWITCHES:]
+            write_whole(_record_path(workspace), {"v": 1, "switches": dict(kept)})
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def open_flow(workspace: Path, ref: str, seat: str, now: Optional[float] = None, pane: str = "") -> bool:
+    """Keep that `seat` has a first screen under switch `ref` that the switch's own consent covers (the
+    monitor verified it, or the owner answered its card): its second screen may then be answered, once, by
+    whoever finds it in the same pane process within FLOW_TTL_S, also after a monitor restart. True when kept."""
+    if not ref or not seat:
+        return False
+    now = time.time() if now is None else now
+    return _edit_flow(workspace, ref, seat, {"at": now, "pane": str(pane or "")}, now)
+
+
+def close_flow(workspace: Path, ref: str, seat: str, now: Optional[float] = None) -> bool:
+    """End `seat`'s flow under `ref`: a later second screen there is the owner's to answer."""
+    if not ref or not seat:
+        return False
+    if not flow_open(workspace, ref, seat, now=now, ignore_pane=True):
+        return True
+    return _edit_flow(workspace, ref, seat, None, time.time() if now is None else now)
+
+
+def flow_open(workspace: Path, ref: str, seat: str, pane: str = "", now: Optional[float] = None,
+              ignore_pane: bool = False) -> bool:
+    """Whether `open_flow` kept `seat` under `ref`, within FLOW_TTL_S, for this pane process (`pane`, as
+    given at the open: one that was not known then, or is not known now, ties it to nothing)."""
+    got = _flows((_read(workspace).get(ref) or {})).get(seat) if ref else None
+    if not got:
+        return False
+    now = time.time() if now is None else now
+    at = got.get("at")
+    if not isinstance(at, (int, float)) or isinstance(at, bool) or not -60.0 <= now - at <= FLOW_TTL_S:
+        return False
+    kept = str(got.get("pane") or "")
+    return ignore_pane or not (kept and pane) or kept == pane
+
+
+def answer_and_close(workspace: Path, ref: str, seat: str, run: Callable[[], str], *, second: bool,
+                     owner: bool = False, pane: str = "", now: Optional[float] = None,
+                     trace_of: Optional[Callable[[], list]] = None) -> Optional[str]:
+    """The one place a Continue is pressed for a screen the owner's yes covers: it runs `run()` (the verified
+    answer) and ends the seat's flow with it, whichever way it went; an outcome not known (UNCONFIRMED)
+    ends it too, and the owner is asked. The yes is kept only for a seat parked on a second screen on which
+    no Continue was pressed (UNVERIFIED or MISMATCH there: a retry may follow, in the same pane). A first
+    screen, or the owner's tap (`owner`), opens the flow for the duration of the call; a second screen met on
+    its own needs a flow already open for this pane, else None (nothing was pressed)."""
+    now = time.time() if now is None else now
+    if second and not owner and not flow_open(workspace, ref, seat, pane=pane, now=now):
+        return None
+    if not second or owner:
+        open_flow(workspace, ref, seat, now=now, pane=pane)
+    try:
+        got = run()
+    except BaseException:
+        close_flow(workspace, ref, seat, now=now)
+        raise
+    parked = second or FIRST_ANSWERED in (trace_of() if trace_of else [])
+    if not (parked and got in (UNVERIFIED, MISMATCH)):
+        close_flow(workspace, ref, seat, now=now)
+    return got
 
 
 def card_guard(session: str, ref: Optional[str]) -> str:

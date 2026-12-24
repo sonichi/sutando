@@ -512,6 +512,14 @@ REMEMBERED = " From now on a session started on {start} continues on {dest} with
 NOT_REMEMBERED = " This pair could not be remembered, so the next session that asks will ask you again."
 
 
+def _pane_identity(target: Target) -> str:
+    try:
+        import cli_wedge
+        return cli_wedge.pane_identity(target.socket, cli_wedge.core_target(target.socket, target.session) or target.session) or ""
+    except Exception:  # noqa: BLE001 - an unknown pane ties the flow to nothing
+        return ""
+
+
 def _continue_account(req, target: Target, now: float, always: bool = False):
     """The card's continue buttons: the same verified answer the monitor gives, for exactly the pair and
     organisation the card names. With `always` the screen's "don't ask again" row is chosen where the gate
@@ -527,9 +535,11 @@ def _continue_account(req, target: Target, now: float, always: bool = False):
     if always:
         saved = target.approve_pair is not None and target.approve_pair(account)
         kept = REMEMBERED.format(start=account.start, dest=dest) if saved else NOT_REMEMBERED
-    got = target.answer_account(account, always)
-    sag.note(target.workspace, str(subject.get("account_ref") or ""), target.seat or sag.CORE,
-             got, email, by="owner", now=now)
+    ref = str(subject.get("account_ref") or "")
+    seat = target.seat or sag.CORE
+    got = sag.answer_and_close(target.workspace, ref, seat, lambda: target.answer_account(account, always),
+                               second=not account.start, owner=True, pane=_pane_identity(target), now=now)
+    sag.note(target.workspace, ref, target.seat or sag.CORE, got, email, by="owner", now=now)
     if got == sag.ANSWERED:
         return "done", None, f"Continued the session on {dest}.{kept}", {}
     why = ACCOUNT_LINES.get(got, ACCOUNT_LINES[sag.UNCONFIRMED]) + kept
