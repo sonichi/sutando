@@ -352,15 +352,19 @@ def owner_text(text, cwd, log=None):
     resolves a relative one against its own directory); any other is neutralised and said not attached.
     Each different path is looked at once, and only the first MAX_FILES_NAMED of them: markers past that stay
     as text, and `log` is told how many.
-    Checked again by the guard: if any attach still names a file outside, the whole text is `quoted`."""
+    The working directory is resolved once, and every look uses that real folder: a link pointed elsewhere
+    meanwhile cannot widen what is sent. Checked again at the end, as things are then: if the working directory
+    is another folder by now, or an attach names a file outside, the whole text is `quoted`."""
     text = text or ""
     parts, last, seen, past = [], 0, {}, 0
     markers = issued_attachments(text)    # one shown in code is left as written
-    here = bool(markers) and not at_or_above_home(cwd)
+    root = os.path.realpath(cwd)
+    here = not at_or_above_home(root)
 
     def sendable(raw):
-        path = resolved(cwd, raw) if raw and here else None
-        return path if path and under(cwd, path) and os.path.isfile(path) else None
+        path = resolved(root, raw) if raw and here else None
+        # Against the folder as resolved above, never resolved anew.
+        return path if path and path.startswith(root.rstrip(os.sep) + os.sep) and os.path.isfile(path) else None
     for start, end, wanted in markers:
         if wanted not in seen and len(seen) < MAX_FILES_NAMED:
             seen[wanted] = sendable(wanted)
@@ -376,8 +380,10 @@ def owner_text(text, cwd, log=None):
     if past and log:
         log("%d attach markers left as text: an answer names at most %d different files" % (past, MAX_FILES_NAMED))
     out = "".join(parts) + text[last:]
-    if any(not (under(cwd, path) and os.path.isfile(path))
-           for path in {a.value for a in delivery_markers(out) if a.kind == "attach"}):
+    sent = {a.value for a in delivery_markers(out) if a.kind == "attach"}
+    # As written too: the bridge resolves a relative path against its own directory.
+    if sent and (os.path.realpath(cwd) != root or at_or_above_home(root)
+                 or any(not (sendable(path) and os.path.isfile(path)) for path in sent)):
         return quoted(text)
     return out
 
