@@ -254,7 +254,7 @@ class Base(unittest.TestCase):
             def __init__(self, args, *a, **kw):
                 super().__init__(args, *a, **kw)
                 if not isinstance(args, (str, bytes)) and Path(os.fsdecode(args[0])).name == hatch_cli.SPARROW_COMMAND:
-                    self.own_group = bool(kw.get("start_new_session"))
+                    self.detached = bool(kw.get("start_new_session"))
                     sparrows.append(self)
         patch = mock.patch.object(subprocess, "Popen", Popen)
         patch.start()
@@ -263,9 +263,10 @@ class Base(unittest.TestCase):
 
     def end_sparrows(self):
         for proc in self.sparrows:
-            if proc.poll() is None:
-                # Its group too: the helpers it runs are its children.
-                (os.killpg if proc.own_group else os.kill)(proc.pid, signal.SIGKILL)
+            # One keepalive detached has nobody else to reap it, so while poll() is None its pid is still its own.
+            # Its group too: the helpers it runs are its children. One a test started, that test kills and reaps.
+            if proc.detached and proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGKILL)
             proc.wait(10)
 
     def hook_ran(self, age_s=0, sha=None, state=None):
