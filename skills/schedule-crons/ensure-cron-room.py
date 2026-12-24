@@ -78,7 +78,12 @@ def resolve_token(repo, room=None):
     vals = {k: os.environ.get(k) for k in TOKEN_KEYS + URL_KEYS}
     envp = os.path.join(repo, ".env")
     if os.path.isfile(envp):
-        for line in open(envp):
+        try:
+            with open(envp) as fh:
+                lines = fh.read().splitlines()
+        except (OSError, UnicodeDecodeError) as e:
+            raise NoConnection(f"cannot read {envp} ({type(e).__name__})") from None
+        for line in lines:
             line = line.strip()
             if not line or line.startswith("#") or "=" not in line:
                 continue
