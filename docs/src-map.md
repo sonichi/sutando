@@ -272,6 +272,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`schedule-crons-session-hint.sh`** — SessionStart hook — reminds the core agent to run /startup at the start of every session (including post-compaction restarts).
 - **`screen-capture-server.py`** — Screen capture HTTP server — runs in a terminal (has Screen Recording permission on macOS; needs no special setup on Windows).
 - **`scroll-wheel.swift`** — scroll-wheel.swift — Send OS-level scroll wheel events to Chrome
+- **`seat_guard.py`** — Whose task this is, and whether it is still open: the one rule every answerer asks.
 - **`seat_inbox.py`** — Which seat an inbox belongs to, judged from the inbox itself and the workspace's records.
 - **`secret_compare.py`** — Constant-time equality for a presented credential string against an expected one.
 - **`secret_scanner.py`** — Library-based secret detection for inbound bridge messages.
@@ -585,6 +586,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 ## `src/policy/egress/`
 
 - **`__init__.py`** — _(no header comment)_
+- **`account_identity.py`** — Whether an outgoing text tells someone other than the owner which account this install is signed in to.
 - **`attachment.py`** — Shared file-attachment allowlist for `[file:|send:|attach:]` markers.
 - **`public_digest.py`** — Which 64-hex digests in an outgoing body have verified public provenance.
 - **`result.py`** — Final scan applied to a Team-tier result before any router reads its markers.

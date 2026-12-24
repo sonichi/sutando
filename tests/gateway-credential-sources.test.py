@@ -1252,7 +1252,7 @@ class RealSinks(unittest.TestCase):
                 f"REMOTE_TASK_\\x54OKEN={secret}", f"REMOTE_TASK_\\124OKEN={secret}"))
                 + "ExecStart=/x\n")
             self.assertNotIn(secret, shown)
-            self.assertNotIn("x54", shown)
+            self.assertNotIn("x54", self.body(shown), "in the diff's own lines: a temp folder's random name can hold it")
             self.assertEqual(shown.count("-Environment=<withheld>\n"), 8)
 
     @staticmethod

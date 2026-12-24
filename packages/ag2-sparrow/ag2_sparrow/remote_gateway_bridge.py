@@ -64,6 +64,7 @@ Stdlib only (urllib) — no new dependencies.
 from __future__ import annotations
 
 import atexit
+import functools
 import glob
 import base64
 import contextlib
@@ -344,10 +345,10 @@ from .proactive_routing import (PROACTIVE_OUTBOX_DIRNAME, about_task, about_task
                                 is_owner_notice, owner_notice_bind, owner_notice_binding, proactive_item_id,
                                 read_attachment, resolve_attachment_path)
 from .team_guardrail import ag2space_tier_lines, owner_mention_lines
-from . import team_result_guard
+from . import account_identity, team_result_guard
 from ._gateway_timings import GatewayTimings
 from . import _intake_owner as poll_owner
-from . import health_command
+from . import health_command, installed_package
 from . import __version__ as _PACKAGE_VERSION
 from . import delivery_destination as _delivery_destination
 from .outbox import dispatch_unsettled, record_provider_ref, released_by_operator
@@ -359,7 +360,7 @@ from .send_failure_policy import MAX_TRANSIENT_ATTEMPTS, ROOM_REFUSAL_ATTEMPTS
 from .delivery_core import (WITHDRAWN, Defer, DeliveryCore, DesignAClaimBackend, DrainStatus,
                             ProviderRefused, RetryPolicy)
 from .delivery_core import DeliveryOutcome as CoreDeliveryOutcome
-from .delivery_core import is_refused_for_good
+from .delivery_core import is_really_delivered, is_refused_for_good
 from .delivery_core.provider_ag2space import (AG2SpaceRoomMessageProvider, room_refused_sender,
                                               room_response_refused)
 from .delivery_core.provider_ag2space import (AG2SpaceResultProvider, RESULT_THREAD_ASK,
@@ -2030,11 +2031,17 @@ def _guarded_result_body(tid: str, body: str, queued: bool = False):
     except Exception as exc:
         return None, f"team_result_guard unavailable: {diagnostics.describe(exc)}"
     tfile, tier, scan_sensitive_data = _guard_tier(tid, resolve, filter_enabled)
-    context = {}
+    context, asked = {}, ""
     if tfile is not None:
         try:
-            headers = local_task_protocol.parse_task_headers_trusted(
-                tfile.read_text(encoding="utf-8", errors="replace")).headers
+            headers, asked = account_identity.sender_asked(tfile.read_text(encoding="utf-8", errors="replace"))
+            # Who reads it decides, not who asked; they get one plain line, never silence.
+            told = functools.partial(account_identity.discloses, body, asked)
+            # The owner's DM is looked up over the network, so only for a body that would be stopped.
+            if not account_identity.owner_only(
+                    body, headers, lambda room: not told() or room == resolve_destination(OWNER_PRIVATE)) and told():
+                return _settle_withheld(cached, team_result_guard.TeamResultVerdict(
+                    team_result_guard.VERDICT_LEAK, account_identity.FIXED_LINE, account_identity.ACCOUNT_DETAIL))
             context = {key: headers.get(key, "") for key in (
                 "source", "channel_id", "room_name", "reply_to_event",
                 "source_message_id", "user_id")}
@@ -2048,7 +2055,7 @@ def _guarded_result_body(tid: str, body: str, queued: bool = False):
     verdict = classify(
         body, tier, None, secret_filter=filter_chat_secrets,
         scan_sensitive_data=scan_sensitive_data, attach_roots=attach_roots,
-        allow_attach=allow_attach)
+        allow_attach=allow_attach, asked=asked)
     is_leak = verdict.kind == "leak"
     agent_id = _reenroll_identity()
     owner, unverified = "", ""
@@ -4129,7 +4136,8 @@ def _connect_by(addr, deadline: float, cap, source, socks) -> "socket.socket":
 def _parse_response(resp, body: bytes):
     headers = getattr(resp, "headers", None) or {}
     _RESP_META.last = {"status": getattr(resp, "status", None),
-                       "content_length": headers.get("Content-Length"),
+                       "content_length": headers.get("Content-Length"), "bytes": len(body),
+                       "chunked": "chunked" in str(headers.get("Transfer-Encoding") or "").lower(),
                        "cf_ray": headers.get("CF-Ray")}
     raw = body.decode().strip()
     _LAST_REQ_OK["at"] = time.time()
@@ -5647,6 +5655,9 @@ def _post_heartbeat(inflight: set[str], force: bool = False) -> bool:
             "capabilities": ["task-ack", "heartbeat", "result-skip-markers",
                              "core-status", "team-collaborator", VOICE_OUTCOME_CONTRACT],
         }
+        installed = installed_package.version()
+        if installed is not None:
+            payload["installed_version"] = installed
         # Only include when present so a status-less node never clobbers the
         # broker's last-known core-status (the broker only records on presence).
         if _status is not None:
@@ -6990,6 +7001,11 @@ def _record_setup_hint(reply) -> None:
 _SETUP_REFRESHER: "setup_fetch.Refresher | None" = None
 
 
+def _broken_reply() -> str:
+    meta = getattr(_RESP_META, "last", None) or {}
+    return setup_fetch.broken_reply(meta.get("bytes"), meta.get("content_length"), meta.get("chunked"))
+
+
 def _refresh_served_setup(reply) -> None:
     """Fetch the served setup when the reply announces a revision Sparrow does not hold; never
     raises, and a failed fetch keeps the last good copy (setup_fetch.Refresher)."""
@@ -6999,7 +7015,7 @@ def _refresh_served_setup(reply) -> None:
     if _SETUP_REFRESHER is None:
         _SETUP_REFRESHER = setup_fetch.Refresher(
             lambda path, t: _req("GET", path, timeout=t, deadline=time.monotonic() + t),
-            _durable_write, _STATE, GATEWAY_INSTANCE, log=_log, gateway_url=URL)
+            _durable_write, _STATE, GATEWAY_INSTANCE, log=_log, gateway_url=URL, broken=_broken_reply)
     try:
         agent = _reenroll_identity()
     except Exception as e:  # noqa: BLE001 - an unread identity only skips the agent_mxid check
@@ -7060,6 +7076,8 @@ def _emit_gateway_status(connected: bool, *, error: str | None = None,
             "gateway_binding": (gateway_instance.binding_digest(_reenroll_identity(), URL)
                                 or None) if connected else None,
             "launched_via": _LAUNCHED_VIA,
+            # The version this process loaded; an adapter compares it with the installed one.
+            "package_version": _PACKAGE_VERSION,
             # Read by an adapter's verify: which inbox this bridge actually feeds.
             "tasks_dir": os.path.realpath(TASKS_DIR),
             "results_dir": os.path.realpath(RESULTS_DIR),
@@ -11775,11 +11793,7 @@ def _committed(tid: str, broker_tid: str, claim, record):
     return _retired(tid, broker_tid, claim, delivered=_really_delivered(record))
 
 
-def _really_delivered(record) -> bool:
-    """A delivery the broker took as the answer, not one it settled by refusing it (a late generation,
-    a closed task)."""
-    return (isinstance(record, dict) and record.get("status") == "DELIVERED"
-            and not str(record.get("provider_ref") or "").startswith("settled:"))
+_really_delivered = is_really_delivered
 
 
 def _earlier_attempt(wire_tid: str, rec, earlier) -> "str | None":

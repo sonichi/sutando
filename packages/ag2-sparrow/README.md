@@ -1036,6 +1036,19 @@ and notes the second, and `keepalive status` ends with
 `flag=sparrow-no-health-command`; the health row cannot say so, since such a
 Sparrow never runs the command that prints it.
 
+New files on disk change nothing in a Sparrow that already runs. So the run, and `install`,
+restart one that is not the installed version, logged as `restarted=1 reason=restart-pending`.
+Sparrow states the version it loaded in `state/gateway-status.json` (`package_version`); one from
+before that field is judged by time: it started before the installed files were put in place. Only
+the process proven to hold Sparrow's lock (its pid and process start, through a pidfd) is stopped,
+judged again once that handle is held; the service is then only started, never restarted, so one that
+came up meanwhile is left alone. It counts as done only when the new Sparrow is connected and states
+the installed version. A service `install` did not write is left to its owner. It happens at most once per installed
+version (`STATE_DIR/hatch-listener-restart.json`). While an answer is queued, being sent or written
+by a worker it waits, `restarted=0 reason=restart-pending`, for at most 45 minutes. Messages
+wait at the relay and answers in the results dir meanwhile. `keepalive status` prints
+`running=<version> installed=<version>`, and the heartbeat sends both.
+
 A job that the scheduler stops running cannot report that it stopped, so
 Sparrow reports it. `install` puts `REMOTE_HEALTH_COMMAND=<ag2-sparrow-hatch>
 keepalive health` in the user service, and the keepawake run puts it in the
@@ -1050,14 +1063,19 @@ panel shows this agent's core instead of asking you to update:
 | none yet | timed from when install wrote the task: `unknown` for its first 30 minutes (neither red nor green), then `abnormal` / `keepawake-not-running` (a task the scheduler never runs) | | |
 | no `sparrow-keepawake` task installed | no row: the panel shows the basic status, as before | | |
 
-Three more checks turn the row `abnormal` whatever the keepawake line says, so a
+More checks turn the row `abnormal` whatever the keepawake line says, so a
 fresh keepawake line never hides a stopped hook:
 
 | Check | `reason` |
 | --- | --- |
+| a task with no result is over 90 minutes old, longer than the hook's 3 wakes (`MAX_WAKES`, 30 minutes apart) normally take. Only its age is judged: a late first wake or a gap in the hook's runs can leave it wakes to go, and the hook log's `rewake cap` line says when they ran out. Once a task that arrived later was answered and the gateway took the answer, the row is `healthy` and still gives this reason | `task-overdue` |
+| an answer has made no progress for 15 minutes: still to be sent (queued, retrying, or never handed to the outbox), or given up after a refusal. It is read from the outbox record, so it counts while its result file waits and after the task was archived. One given up is named without the alarm once a later answer was really delivered, which one the gateway closed by refusing it is not | `task-delivery-pending` |
 | the hook's last run (`STATE_DIR/hatch-hook-last-run`) is over 5 minutes old; a hook that never ran is timed from when `install` last wrote a script | `hook-not-running` |
 | Sparrow's status file says it is running but not connected (the check `verify` reports as "Sparrow is running but not connected", for example a rejected relay token), and has for over 5 minutes (`listener_disconnect_age_s`), timed from the later of its last good poll (`last_ok_ts`) and the start of the Sparrow holding the lock, so one failed poll or a start that has not connected yet is not reported; with neither known it is reported at once. `verify`'s own check and the `listener=` value report it at once. A restart does not fix this: fix the token or the connection | `listener-not-connected` |
 | a task file with no result (any `GATEWAY_INSTANCE`, the agent's own messages excepted) is over 15 minutes old | `task-not-picked-up` |
+| another version is installed than the one Sparrow runs | `restart-pending` |
+| an automatic update failed, or gave up before it installed anything (each version is tried once) | `upgrade-failed` |
+| a newer version is served and this copy cannot update itself | `unsupported-install` |
 
 A held task whose room line has not been delivered is counted too, once the hold is over 10
 minutes old. The drain's own state decides which reason applies:
@@ -1069,8 +1087,11 @@ minutes old. The drain's own state decides which reason applies:
 
 When more than one applies, `reason` names the first of
 `keepawake-not-running`, `hook-not-running`, `listener-not-connected`, `task-not-picked-up`,
-`task-held-line-undelivered`, `task-held-line-unconfirmed`, and `since`
+`task-held-line-undelivered`, `task-held-line-unconfirmed`, `restart-pending`,
+`upgrade-failed`, `unsupported-install`, and `since`
 is when that one went bad.
+
+`task-overdue` and then `task-delivery-pending` come right after `task-not-picked-up` in that order.
 
 These two reasons report a held task; nothing acts on it. Keepawake never releases or changes a
 hold, and nothing re-sends, withdraws or re-routes its line. The owner sees the row and decides.
@@ -1085,9 +1106,10 @@ the worker parked it with `hold`: a task with a whole, well-formed hold marker i
 not counted, and with nothing else wrong the row is `healthy` with reason
 `task-held-for-owner` and `since` the earliest hold. An absent, partial,
 unreadable or malformed marker (including a `since` that is not a finite number in range, or
-one more than 5 seconds in the future) is not a hold,
-and neither is one on a task the outbox already has an answer for, so that
-task still counts.
+one more than 5 seconds in the future) is not a hold. A task the outbox already has an answer
+for is neither held nor waiting: a delivered answer whose task file is still there is a cleanup
+that has not run and counts for nothing, and an undelivered one counts only as
+`task-delivery-pending`.
 
 The command prints `motion` as `unknown`, so Sparrow sends its own: `moving`
 from when it pulls a message until that message's reply (or `--no-send`) is
