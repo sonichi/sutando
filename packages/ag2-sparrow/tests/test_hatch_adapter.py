@@ -2794,7 +2794,7 @@ class Keepalive(Base):
             self.addCleanup(marker.chmod, 0o600)
             self.assertEqual(self.health()["reason"], keepalive.TASK_NOT_PICKED_UP, "chmod 000")
 
-    def test_a_hold_on_a_task_the_outbox_already_answered_reads_stuck(self):
+    def test_a_hold_on_a_task_the_outbox_already_answered_is_neither_held_nor_stuck(self):
         self.installed()
         self.keepawake_at(time.time() - 60)
         self.hook_ran()
@@ -2803,11 +2803,12 @@ class Keepalive(Base):
         task_hold.place(self.results, tid)
         self.assertEqual(self.health()["reason"], keepalive.TASK_HELD, "control")
         outbox.record_delivered(self.results / ".outbox", tid)  # delivered, archive failed
-        self.assertEqual(self.health()["reason"], keepalive.TASK_NOT_PICKED_UP)
+        row = self.health()
+        self.assertEqual((row["condition"], row["reason"]), ("healthy", None))
 
     def test_an_unlistable_task_dir_reports_neither_held_nor_stuck(self):
         with mock.patch.object(task_fields, "list_open_tasks", side_effect=OSError("gone")):
-            self.assertEqual(keepalive.open_tasks({}, time.time()), (None, None, {}))
+            self.assertEqual(keepalive.open_tasks({}, time.time()), ([], None, {}))
 
     def test_the_health_command_survives_a_path_with_a_space(self):
         command = keepalive.health_command("/opt/my tools/ag2-sparrow-hatch")

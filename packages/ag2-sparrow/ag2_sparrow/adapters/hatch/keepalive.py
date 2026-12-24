@@ -12,8 +12,9 @@ keepawake line is under two intervals old, unknown while a task that has not run
 is that young, else abnormal (`keepawake-not-running`). A fresh keepawake line does not
 mask the hook: the row is also abnormal when the hook has not run in HOOK_STALE_S
 (`hook-not-running`), Sparrow runs but its gateway connection has been down over the
-listener_disconnect_age_s tunable (`listener-not-connected`, ranked above a waiting task, which it causes), a task has waited over TASK_PICKUP_S (`task-not-picked-up`), or a held
-task's room line is still queued or parked after HELD_LINE_DELIVER_S (`task-held-line-undelivered`)
+listener_disconnect_age_s tunable (`listener-not-connected`, ranked above a waiting task, which it causes), a task has waited over TASK_PICKUP_S (`task-not-picked-up`)
+or past the hook's wake window (`task-overdue`), an answer waits in the outbox over DELIVERY_PENDING_S
+(`task-delivery-pending`), or a held task's room line is still queued or parked after HELD_LINE_DELIVER_S (`task-held-line-undelivered`)
 or left the queue with no receipt (`task-held-line-unconfirmed`).
 `keepalive report` lists the log's gaps, and reads the lines of the earlier
 watchdog-and-probe pair too."""
@@ -48,6 +49,12 @@ STALE_S = 2 * INTERVAL_MIN * 60
 NOT_RUNNING = "keepawake-not-running"
 HOOK_NOT_RUNNING, HOOK_STALE_S = "hook-not-running", 5 * 60
 TASK_NOT_PICKED_UP, TASK_PICKUP_S = "task-not-picked-up", 15 * 60
+# The hook's MAX_WAKES and REWAKE_AFTER_MS. A task open longer than their product is past the
+# window the hook's wakes span; only its age is known here, not whether its wakes ran out.
+HOOK_MAX_WAKES, HOOK_REWAKE_AFTER_S = 3, 30 * 60
+TASK_OVERDUE, TASK_OVERDUE_S = "task-overdue", HOOK_MAX_WAKES * HOOK_REWAKE_AFTER_S
+# Answered, but the outbox has not delivered the answer and its record has not moved this long.
+TASK_DELIVERY_PENDING, DELIVERY_PENDING_S = "task-delivery-pending", 15 * 60
 LISTENER_NOT_CONNECTED = "listener-not-connected"
 # Its gateway refused the relay token: a restart does not fix that, a new token does.
 TOKEN_REJECTED = "token-rejected"
@@ -76,6 +83,15 @@ REASON_HINTS = {
     TASK_NOT_PICKED_UP: f"an s.space task has been open over {TASK_PICKUP_S // 60} minutes: "
                         "the hook is not waking a worker for it, or a worker handed it off "
                         "without running hold",
+    TASK_OVERDUE: f"an s.space task has been open over {TASK_OVERDUE_S // 60} minutes, longer than "
+                  f"the hook's {HOOK_MAX_WAKES} wakes {HOOK_REWAKE_AFTER_S // 60} minutes apart "
+                  "normally take; its hook log shows whether it hit the rewake cap: check its "
+                  "thread. The row is healthy with this reason once a later task was answered",
+    TASK_DELIVERY_PENDING: f"a task was answered, but Sparrow's outbox has not delivered the answer "
+                           f"and has made no progress on it for over {DELIVERY_PENDING_S // 60} "
+                           "minutes (queued, retrying or parked): check Sparrow's log and "
+                           "RESULT_DIR/undelivered/. The row is healthy with this reason once a later "
+                           "answer was delivered. Without a time: a result or an outbox record there cannot be read",
     LISTENER_NOT_CONNECTED: "Sparrow is running but not connected to its gateway, so no task reaches "
                             "this agent; a restart does not fix a rejected token: fix the relay "
                             "token (REMOTE_TASK_TOKEN) or the connection; ag2-sparrow-hatch "
@@ -1722,41 +1738,58 @@ def hook_last_run(cfg: dict) -> "float | None":
     return run[0] if run is not None else _mtime(_cli.installed_marker_path())
 
 
-def open_tasks(cfg: dict, now: float) -> "tuple[float | None, float | None, dict]":
-    """(mtime of the oldest open task nobody holds, earliest deliberate hold, {outcome: earliest
-    hold} for holds whose room line is 'undelivered' or 'unconfirmed') across every instance,
-    the agent's own tasks excepted."""
+def open_tasks(cfg: dict, now: float) -> "tuple[list, float | None, dict]":
+    """(mtimes of the open tasks nobody holds and the outbox has no answer for, oldest first; earliest
+    deliberate hold; {outcome: earliest hold} for holds whose room line is 'undelivered' or
+    'unconfirmed') across every instance, the agent's own tasks excepted. A task the outbox has an answer
+    for is a cleanup that has not run, never a waiting task; what became of the answer is answers.undelivered's."""
+    from . import answers
     agent = (cfg.get("AGENT_MXID") or "").lower()
     result_dir = Path(cfg.get("RESULT_DIR") or _dirs.result_dir())
     try:
         items = task_fields.list_open_tasks(Path(cfg.get("TASK_DIR") or _dirs.task_dir()),
                                             result_dir, instance=None)
     except OSError:
-        return None, None, {}
-    oldest = held = None
+        return [], None, {}  # health_row reports a folder that cannot be read
+    # A task file that is there and cannot be read is still a task nobody took.
+    known = {item["task_id"] for item in items}
+    waiting: list = [at for path, at in answers.listing(Path(cfg.get("TASK_DIR") or _dirs.task_dir()), "task-", ".txt")[0]
+                     if path.stem not in known and not os.path.lexists(result_dir / path.name)]
+    held = None
     stuck: dict = {}
     for item in items:
         if (item.get("sender") or "").lower() == agent:
             continue
-        mark = task_hold.read(result_dir, item["task_id"])
         ts = _mtime(Path(item["task_file"]))
-        # A task whose answer the outbox already has is a failed cleanup, never a hold.
-        if mark is not None and not _cli.task_settled(result_dir, item["task_id"]):
+        if answers.recorded(result_dir, item["task_id"], _state_dir(cfg)):
+            continue
+        mark = task_hold.read(result_dir, item["task_id"])
+        if mark is not None:
             held = min(t for t in (held, mark["since"]) if t is not None)
             outcome = _cli.hold_line_outcome(result_dir, item["task_id"])
             # The task is open, so a line withdrawn at its send left the asker with nothing.
             outcome = "undelivered" if outcome == "withdrawn" else outcome
             if outcome != "delivered":
                 stuck[outcome] = min(t for t in (stuck.get(outcome), mark["since"]) if t is not None)
-        elif oldest is None and ts is not None:
-            oldest = ts
-    return oldest, held, stuck
+        elif ts is not None:
+            waiting.append(ts)
+    return sorted(waiting), held, stuck
+
+
+def _answered_later(cfg: dict, arrived: float) -> bool:
+    """Whether a task that arrived after `arrived` was answered and the broker took it: pickup works since."""
+    from . import answers
+    result_dir = Path(cfg.get("RESULT_DIR") or _dirs.result_dir())
+    archive = Path(cfg.get("TASK_DIR") or _dirs.task_dir()) / "archive"
+    # Archiving renames the file, so its time is still the task's arrival.
+    later = [p for p in archive.rglob("task-*.txt") if (_mtime(p) or 0) > arrived]
+    return any(answers.really_answered(result_dir, p.stem, _state_dir(cfg)) for p in later)
 
 
 def health_row(cfg: dict, log: Path, now: float | None = None) -> dict | None:
     """The core row for Sparrow's heartbeat; None while no keepawake task is installed.
     `alive` also counts the hook's activity marker."""
-    from . import runtime_text, self_upgrade
+    from . import answers, runtime_text, self_upgrade
     now = time.time() if now is None else now
     tasks = _found(cron_dir(cfg), task_name())
     if not tasks:
@@ -1787,9 +1820,27 @@ def health_row(cfg: dict, log: Path, now: float | None = None) -> dict | None:
         since = disconnected_since(cfg)
         if since is None or not _within(now, since, down_s):
             problems.append((LISTENER_NOT_CONNECTED, None if since is None else since + down_s))
-    oldest, held, stuck = open_tasks(cfg, now)
-    if oldest is not None and now - oldest > tune["stuck_task_age_s"]:
-        problems.append((TASK_NOT_PICKED_UP, oldest + tune["stuck_task_age_s"]))
+    waiting, held, stuck = open_tasks(cfg, now)
+    pickup_s = tune["stuck_task_age_s"]
+    overdue_s = max(pickup_s, TASK_OVERDUE_S)
+    # A task inside the wake window outranks an older one: it is what fails now.
+    late = [t for t in waiting if pickup_s < now - t <= overdue_s]
+    if late:
+        problems.append((TASK_NOT_PICKED_UP, late[0] + pickup_s))
+    overdue = [t for t in waiting if now - t > overdue_s]
+    # A later task answered since proves pickup works: the old one is then named, without the alarm.
+    unproven = next((t for t in overdue if not _answered_later(cfg, t)), None)
+    if unproven is not None:
+        problems.append((TASK_OVERDUE, unproven + overdue_s))
+    if answers.listing(Path(cfg.get("TASK_DIR") or _dirs.task_dir()), "task-", ".txt")[1]:
+        problems.append((TASK_NOT_PICKED_UP, None))
+    unsent, refused, parked, unreadable = answers.undelivered(
+        Path(cfg.get("RESULT_DIR") or _dirs.result_dir()), _state_dir(cfg))
+    if unreadable:
+        problems.append((TASK_DELIVERY_PENDING, None))
+    pending = min((t for t in (unsent, refused) if t is not None), default=None)
+    if pending is not None and now - pending > DELIVERY_PENDING_S:
+        problems.append((TASK_DELIVERY_PENDING, pending + DELIVERY_PENDING_S))
     for outcome, reason in (("undelivered", TASK_HELD_UNDELIVERED), ("unconfirmed", TASK_HELD_UNCONFIRMED)):
         since = stuck.get(outcome)
         if since is not None and now - since > HELD_LINE_DELIVER_S:
@@ -1810,7 +1861,9 @@ def health_row(cfg: dict, log: Path, now: float | None = None) -> dict | None:
     # Fresh but never run: no evidence either way yet.
     condition = "abnormal" if problems else "healthy" if ran is not None else "unknown"
     reason, since = (problems[0] if problems else (TASK_HELD, held) if held is not None
-                     else (None, None))
+                     else (TASK_OVERDUE, overdue[0] + overdue_s) if overdue
+                     else (TASK_DELIVERY_PENDING, parked + DELIVERY_PENDING_S)
+                     if parked is not None and now - parked > DELIVERY_PENDING_S else (None, None))
     return {"alive": alive, "motion": "unknown", "condition": condition,
             "reason": reason, "since": since}
 

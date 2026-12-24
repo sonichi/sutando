@@ -359,7 +359,7 @@ from .send_failure_policy import MAX_TRANSIENT_ATTEMPTS, ROOM_REFUSAL_ATTEMPTS
 from .delivery_core import (WITHDRAWN, Defer, DeliveryCore, DesignAClaimBackend, DrainStatus,
                             ProviderRefused, RetryPolicy)
 from .delivery_core import DeliveryOutcome as CoreDeliveryOutcome
-from .delivery_core import is_refused_for_good
+from .delivery_core import is_really_delivered, is_refused_for_good
 from .delivery_core.provider_ag2space import (AG2SpaceRoomMessageProvider, room_refused_sender,
                                               room_response_refused)
 from .delivery_core.provider_ag2space import (AG2SpaceResultProvider, RESULT_THREAD_ASK,
@@ -11613,11 +11613,7 @@ def _committed(tid: str, broker_tid: str, claim, record):
     return _retired(tid, broker_tid, claim, delivered=_really_delivered(record))
 
 
-def _really_delivered(record) -> bool:
-    """A delivery the broker took as the answer, not one it settled by refusing it (a late generation,
-    a closed task)."""
-    return (isinstance(record, dict) and record.get("status") == "DELIVERED"
-            and not str(record.get("provider_ref") or "").startswith("settled:"))
+_really_delivered = is_really_delivered
 
 
 def _earlier_attempt(wire_tid: str, rec, earlier) -> "str | None":

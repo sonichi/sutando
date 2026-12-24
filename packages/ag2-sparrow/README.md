@@ -1063,6 +1063,8 @@ fresh keepawake line never hides a stopped hook:
 
 | Check | `reason` |
 | --- | --- |
+| a task with no result is over 90 minutes old, longer than the hook's 3 wakes (`MAX_WAKES`, 30 minutes apart) normally take. Only its age is judged: a late first wake or a gap in the hook's runs can leave it wakes to go, and the hook log's `rewake cap` line says when they ran out. Once a task that arrived later was answered and the gateway took the answer, the row is `healthy` and still gives this reason | `task-overdue` |
+| an answer has made no progress for 15 minutes: still to be sent (queued, retrying, or never handed to the outbox), or given up after a refusal. It is read from the outbox record, so it counts while its result file waits and after the task was archived. One given up is named without the alarm once a later answer was really delivered, which one the gateway closed by refusing it is not | `task-delivery-pending` |
 | the hook's last run (`STATE_DIR/hatch-hook-last-run`) is over 5 minutes old; a hook that never ran is timed from when `install` last wrote a script | `hook-not-running` |
 | Sparrow's status file says it is running but not connected (the check `verify` reports as "Sparrow is running but not connected", for example a rejected relay token), and has for over 5 minutes (`listener_disconnect_age_s`), timed from the later of its last good poll (`last_ok_ts`) and the start of the Sparrow holding the lock, so one failed poll or a start that has not connected yet is not reported; with neither known it is reported at once. `verify`'s own check and the `listener=` value report it at once. A restart does not fix this: fix the token or the connection | `listener-not-connected` |
 | a task file with no result (any `GATEWAY_INSTANCE`, the agent's own messages excepted) is over 15 minutes old | `task-not-picked-up` |
@@ -1084,6 +1086,8 @@ When more than one applies, `reason` names the first of
 `upgrade-failed`, `unsupported-install`, and `since`
 is when that one went bad.
 
+`task-overdue` and then `task-delivery-pending` come right after `task-not-picked-up` in that order.
+
 These two reasons report a held task; nothing acts on it. Keepawake never releases or changes a
 hold, and nothing re-sends, withdraws or re-routes its line. The owner sees the row and decides.
 
@@ -1097,9 +1101,10 @@ the worker parked it with `hold`: a task with a whole, well-formed hold marker i
 not counted, and with nothing else wrong the row is `healthy` with reason
 `task-held-for-owner` and `since` the earliest hold. An absent, partial,
 unreadable or malformed marker (including a `since` that is not a finite number in range, or
-one more than 5 seconds in the future) is not a hold,
-and neither is one on a task the outbox already has an answer for, so that
-task still counts.
+one more than 5 seconds in the future) is not a hold. A task the outbox already has an answer
+for is neither held nor waiting: a delivered answer whose task file is still there is a cleanup
+that has not run and counts for nothing, and an undelivered one counts only as
+`task-delivery-pending`.
 
 The command prints `motion` as `unknown`, so Sparrow sends its own: `moving`
 from when it pulls a message until that message's reply (or `--no-send`) is
