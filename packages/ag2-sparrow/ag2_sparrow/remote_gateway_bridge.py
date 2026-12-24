@@ -66,6 +66,7 @@ from __future__ import annotations
 import atexit
 import glob
 import base64
+import concurrent.futures
 import contextlib
 import hashlib
 import hmac
@@ -2868,6 +2869,26 @@ STOP_INTERRUPT = False
 INTAKE_DEFER = "\0intake-defer"
 _INTAKE_MODE: dict = {"defer": False, "deadline": None}
 _INTAKE_ROUND_WAIT_S = 6.0
+# An intake slower than this logs how long each step from "served" to "queued" took.
+INTAKE_SLOW_LOG_S = 2.0
+_INTAKE_LAPS = threading.local()
+
+
+def _intake_lap(step: str) -> None:
+    laps = getattr(_INTAKE_LAPS, "laps", None)
+    if laps is not None:
+        laps.append((step, time.monotonic()))
+
+
+def _log_intake_time(key: str, laps: list) -> None:
+    end = time.monotonic()
+    if end - laps[0][1] < INTAKE_SLOW_LOG_S:
+        return
+    steps = [f"{name} {t - prev:.1f}s" for (_, prev), (name, t) in zip(laps, laps[1:])]
+    steps.append(f"rest {end - laps[-1][1]:.1f}s")
+    _log(f"intake of {key} took {end - laps[0][1]:.1f}s: {', '.join(steps)}")
+
+
 # A one-pass bridge's intake deadline (monotonic): every relay request, media download and intake
 # wait it makes ends by then. None in a long-running bridge.
 _PASS: dict = {"deadline": None, "media_deadline": None, "outbound_deadline": None}
@@ -4582,6 +4603,18 @@ ACK_DROP_RETRY_S = 0.5
 ACK_RETRY_BUDGET_S = 10.0
 
 
+# Why each task's last ack did not land, for the round's settle line; bounded, diagnostic only.
+_ACK_MISS: "dict[str, str]" = {}
+_ACK_MISS_MAX = 512
+
+
+def _ack_missed(tid: str, why: str) -> bool:
+    if len(_ACK_MISS) >= _ACK_MISS_MAX:
+        _ACK_MISS.clear()
+    _ACK_MISS[_broker_tid(tid)] = why
+    return False
+
+
 def _connection_dropped(e: BaseException) -> bool:
     """The peer closed or reset the connection: the request may never have been read."""
     reason = e.reason if isinstance(e, urllib.error.URLError) else e
@@ -4594,10 +4627,17 @@ _ACKS_POSTING: "set[str]" = set()
 _ACKS_POSTING_LOCK = threading.Lock()
 
 
-def _post_task_ack(tid: str, *args, **kwargs) -> bool:
-    """`_post_one_ack`, unless another thread is posting this task's ack right now (False)."""
+# A round's fate for a task whose ack another thread (the pending-ack retry) is posting.
+ACK_IN_PROGRESS = "ack in progress"
+
+
+def _post_task_ack(tid: str, *args, in_progress: "list | None" = None, **kwargs) -> bool:
+    """`_post_one_ack`, unless another thread is posting this task's ack right now (False, and
+    `tid` is appended to `in_progress` when given)."""
     with _ACKS_POSTING_LOCK:
         if tid in _ACKS_POSTING:
+            if in_progress is not None:
+                in_progress.append(tid)
             return False
         _ACKS_POSTING.add(tid)
     try:
@@ -4631,9 +4671,13 @@ def _post_one_ack(tid: str, durable: bool = False, lease_id: "str | None" = None
     # Validate the WIRE id (post-conversion): a named instance's LOCAL id may
     # legitimately exceed the 64-char wire bound (review P1 #1) — refusing on
     if not _valid_tid(_broker_tid(tid)):
-        return False
+        _log_backoff((tid, "ack-invalid-id"), f"task ack for {tid}: its wire id is not valid — not posted")
+        return _ack_missed(tid, "its wire id is not valid")
     if _ack_disabled_until and time.time() < _ack_disabled_until:
-        return False  # gateway recently 404'd /ack — retry after the cooldown
+        left = int(_ack_disabled_until - time.time())
+        _log_backoff((tid, "ack-cooldown"), f"task ack for {tid}: skipped — /ack is in its "
+                     f"unsupported-endpoint cooldown for {left}s more")
+        return _ack_missed(tid, "skipped in the /ack cooldown")
     claim = None
     try:
         wire_tid = _broker_tid(tid)
@@ -4643,11 +4687,11 @@ def _post_one_ack(tid: str, durable: bool = False, lease_id: "str | None" = None
             if claim == "elsewhere":
                 _forget_pending_ack(tid, lease_id)
                 _log(f"task ack for {tid}: its attempt no longer holds this serve — not posted")
-                return False
+                return _ack_missed(tid, "its attempt no longer holds this serve")
             if claim is None:
                 _log_backoff((tid, "ack-unclaimed"), f"task ack for {tid}: not claimed on disk "
                              "— the pending ack is kept and retried")
-                return False
+                return _ack_missed(tid, "not claimed on disk")
         body = {"id": wire_tid}
         if lease_id:
             body["lease_id"] = lease_id
@@ -4666,7 +4710,7 @@ def _post_one_ack(tid: str, durable: bool = False, lease_id: "str | None" = None
             if dropped is not None:
                 dropped.append((tid, durable, lease_id))
                 _log(f"task ack for {tid} lost to a dropped connection ({diagnostics.describe(e)}) — set aside for retry")
-                return False
+                return _ack_missed(tid, "lost to a dropped connection")
             # A dropped link loses the ack; one prompt retry lands it inside the delivery lease.
             time.sleep(ACK_DROP_RETRY_S)
             doc = _req("POST", f"/v1/tasks/{safe_tid}/ack", body, timeout=_ACK_TIMEOUT_S, **bound)
@@ -4676,24 +4720,25 @@ def _post_one_ack(tid: str, durable: bool = False, lease_id: "str | None" = None
             if recorded == "unrecorded":
                 _log_backoff((tid, "ack-unrecorded"), f"task ack for {tid}: accepted, but its generation "
                              "could not be recorded — the pending ack is kept and retried")
-                return False
+                return _ack_missed(tid, "accepted, but its generation could not be recorded")
             if _ack_unlanded(wire_tid, lease_id):
                 _log_backoff((tid, "ack-unlanded"), f"task ack for {tid}: accepted, but its generation has "
                              "no run here yet — the pending ack is kept and retried")
-                return False
+                return _ack_missed(tid, "accepted, but its generation has no run here yet")
         _forget_pending_ack(tid, lease_id)
+        _ACK_MISS.pop(wire_tid, None)
         return True
     except urllib.error.HTTPError as e:
         raw = _http_error_body(e) if e.code in (404, 409) else ""
         if _ack_fenced(tid, claim, raw, published=True):
-            return False
+            return _ack_missed(tid, f"fenced (HTTP {e.code})")
         if e.code == 409 and _ATTEMPTS is None and lease_id and _result_preceded_ack(raw):
             # A terminal response proves neither lease acceptance nor delivery. Retire only this lease's ACK.
             _forget_pending_ack(tid, lease_id)
             if fates is not None:
                 fates[wire_tid] = "obsolete"
             _log(f"task ack for {tid}: result already recorded (HTTP 409), late ack obsolete")
-            return False
+            return _ack_missed(tid, "obsolete: its result was already recorded (HTTP 409)")
         if e.code in (404, 405):
             # A 404/405 is ambiguous. The pre-/ack broker returns a bare no-route
             # 404/405 → the endpoint is UNSUPPORTED: back off (cooldown) and retry
@@ -4702,24 +4747,24 @@ def _post_one_ack(tid: str, durable: bool = False, lease_id: "str | None" = None
                 if claim is not None and not _ack_settled(wire_tid, claim):
                     _log_backoff((tid, "ack-unsettled"), f"task ack for {tid}: not leased, but its "
                                  "ack wait could not be ended on disk — the pending ack is kept")
-                    return False
+                    return _ack_missed(tid, "not leased, and its ack wait could not be ended on disk")
                 if "stale lease generation" in reason:
                     _log(f"task ack for {tid} named a superseded lease generation "
                          "— the broker re-serves it; not retrying")
                 _forget_pending_ack(tid, lease_id)  # terminal: the lease is gone for good
-                return False   # per-task lease gone — keep acking the rest
+                return _ack_missed(tid, "not leased")   # per-task lease gone — keep acking the rest
             _ack_disabled_until = time.time() + ACK_UNSUPPORTED_COOLDOWN
             _log(f"gateway does not support task ack — retrying in "
                  f"{ACK_UNSUPPORTED_COOLDOWN}s")
-            return False
+            return _ack_missed(tid, f"HTTP {e.code}: /ack unsupported")
         if e.code in (401, 403):
             raise
         _log(f"task ack failed for {tid}: HTTP {e.code} — gateway may redeliver")
-        return False
+        return _ack_missed(tid, f"HTTP {e.code}")
     except _NETWORK_ERRORS as e:
         # The ack may have landed: its claim stays open, and the retry reuses its operation id.
         _log(f"task ack network error for {tid}: {diagnostics.describe(e)} — gateway may redeliver")
-        return False
+        return _ack_missed(tid, "network error")
 
 
 # Times each waiting line recurred in this process, for `_log_backoff`.
@@ -7750,6 +7795,7 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
         # Decided before any local shortcut: running a wake without its answer, or closing it as a
         # redelivery, would lose the answer.
         served = _serve_attempt(broker_tid, tid, task, hold, intake_owner)
+        _intake_lap("attempt")
         if served is None:
             return None
         tid, woken, held = served
@@ -7772,6 +7818,7 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
         _log(f"dedup: {tid} already handled — not re-queued")
         return tid, durable
     duplicate = _task_intake_veto(task)
+    _intake_lap("intake gate")
     if duplicate:
         durable = _settle_as_handled(tid)
         _log(f"{duplicate} ({tid})")
@@ -7820,6 +7867,7 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
             # Resolve an inbound media marker to a local file the core can read.
             _media_refs: list = []
             _fetched = _maybe_fetch_media(_raw_task, _media_refs)
+            _intake_lap("media")
             # Intercept `vault set KEY VALUE` before ordinary redaction, owner-tier only.
             # Every path below intercepts-and-stores or falls through to a redactor — never neither.
             _cleaned = task.get(RESERVE_CLEANED)
@@ -8000,12 +8048,15 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
         if staged:
             _mark_accepted(tid, intake_owner)
         return staged
+    _intake_lap("staged")
     if not _publish_task(tid, tmp, dest):  # atomic publish: never a partial file
         tmp.unlink(missing_ok=True)
         return None
+    _intake_lap("published")
     _mark_published(tid)
     _mark_accepted(tid, intake_owner)
     _on_published(tid, dest, task_text, task, sender_tier)
+    _intake_lap("queued")
     return tid, True
 
 
@@ -9157,11 +9208,16 @@ def _retry_dropped_acks(dropped: list, received_at: float, fates: dict) -> None:
 
 
 def _settle_round(fates: dict) -> None:
-    """Every served task ends the round acked, obsolete, deferred to the ledger retry, staged, consumed or
-    dropped with a reason."""
+    """Every served task ends the round acked, obsolete, deferred to the ledger retry, in progress on
+    another worker, staged, consumed or dropped with a reason."""
     for key, fate in fates.items():
+        why = _ACK_MISS.pop(key, None)
+        if fate == ACK_IN_PROGRESS:
+            _log(f"served {key} is being posted by another worker (the pending-ack retry), which "
+                 "keeps it on the ledger until its ack lands")
         if fate is None:
-            _log(f"served {key} was not acked, staged, consumed or dropped this round "
+            why = f"its ack {why}" if why else "no ack was posted for it (its intake did not finish)"
+            _log(f"served {key} was not acked, staged, consumed or dropped this round: {why} "
                  "— the broker re-serves it when its lease expires")
 
 
@@ -9217,7 +9273,12 @@ def _take_served_task(task: dict, inflight: "set[str]", pending_ack: list,
 
 
 def _queue_served(task: dict, inflight: "set[str]", pending_ack: list, fates: "dict | None") -> bool:
-    written = _write_task(task)
+    _INTAKE_LAPS.laps = [("served", time.monotonic())]
+    try:
+        written = _write_task(task)
+    finally:
+        laps, _INTAKE_LAPS.laps = _INTAKE_LAPS.laps, None
+        _log_intake_time(_served_key(task), laps)
     if not written:
         _set_fate(fates, task, "dropped")       # _write_task logged why
         return False
@@ -9239,33 +9300,68 @@ def _commit_round_acks(pending_ack: list, inflight: "set[str]", dropped: list, f
     if pending_ack and not committed:
         _log(f"acks withheld for {len(pending_ack)} task(s): the in-flight set or "
              "ack ledger did not commit")
+    for tid, _durable, _lease in () if committed else pending_ack:
+        _ack_missed(tid, "was withheld: the in-flight set or ack ledger did not commit")
     if held is not None:
         held.extend(pending_ack if committed else ())
         return
     for tid, durable, lease in pending_ack if committed else ():
-        if _post_task_ack(tid, durable, lease, dropped=dropped, fates=fates):
+        busy: list = []
+        if _post_task_ack(tid, durable, lease, dropped=dropped, in_progress=busy, fates=fates):
             fates[_broker_tid(tid)] = "acked"
+        elif busy:
+            fates[_broker_tid(tid)] = ACK_IN_PROGRESS
+
+
+ACK_ROUND_WORKERS = 4
+
+
+def _round_ack(ack: tuple, round_end: float, dropped: list, refused: list) -> tuple:
+    """Post one committed ack of a round: (posted's result, ACK_IN_PROGRESS when another thread
+    is posting it, or "obsolete" for a late ack the broker retired, None), or (None, why not)."""
+    tid, durable, lease = ack
+    if refused:
+        return None, f"the gateway refused an earlier ack ({diagnostics.describe(refused[0])})"
+    if time.monotonic() >= round_end:
+        return None, f"the round's {ACK_RETRY_BUDGET_S:g}s ack budget is spent"
+    try:
+        busy: list = []
+        late: dict = {}
+        posted = _post_task_ack(tid, durable, lease, dropped=dropped, deadline=round_end,
+                                in_progress=busy, fates=late)
+        return (ACK_IN_PROGRESS if busy else "obsolete" if late else posted), None
+    except Exception as e:  # noqa: BLE001 — an ack never stops the round; the ledger keeps it
+        if isinstance(e, urllib.error.HTTPError) and e.code in (401, 403):
+            refused.append(e)
+        return None, diagnostics.describe(e)
 
 
 def _post_round_acks(acks: list, round_end: float, dropped: list, fates: dict,
                      refused: list) -> None:
-    """Post each committed ack within the round's budget. An ack that raises never stops the
-    round: it stays on the pending-ack ledger for its retry, and a refused bearer is kept in
-    `refused` for the caller to raise once every sibling is written."""
-    for tid, durable, lease in acks:
-        if refused:
-            why = f"the gateway refused an earlier ack ({diagnostics.describe(refused[0])})"
-        elif time.monotonic() >= round_end:
-            why = f"the round's {ACK_RETRY_BUDGET_S:g}s ack budget is spent"
-        else:
-            try:
-                if _post_task_ack(tid, durable, lease, dropped=dropped, deadline=round_end, fates=fates):
-                    fates[_broker_tid(tid)] = "acked"
-                continue
-            except Exception as e:  # noqa: BLE001 — an ack never stops the round; the ledger keeps it
-                if isinstance(e, urllib.error.HTTPError) and e.code in (401, 403):
-                    refused.append(e)
-                why = diagnostics.describe(e)
+    """Post each committed ack within the round's budget. They go one at a time until the
+    broker accepts one, so a refused bearer is known before any sibling is posted under it (an
+    ack another worker holds, or one that fails, sends no accepted request and proves nothing);
+    the rest go ACK_ROUND_WORKERS at a time and have all ended before this returns, so a burst's
+    acks share the budget instead of queueing behind each other. An ack that raises never stops
+    the round: it stays on the pending-ack ledger for its retry, and a refused bearer is kept in
+    `refused` for the caller to raise once every sibling is written. Fates and logs are written
+    on the calling thread."""
+    outcomes: list = []
+    for ack in acks:
+        outcomes.append(_round_ack(ack, round_end, dropped, refused))
+        if outcomes[-1][0] is True:
+            break
+    rest = acks[len(outcomes):]
+    if rest:
+        with concurrent.futures.ThreadPoolExecutor(min(ACK_ROUND_WORKERS, len(rest))) as pool:
+            outcomes += pool.map(lambda ack: _round_ack(ack, round_end, dropped, refused), rest)
+    for (tid, _durable, _lease), (posted, why) in zip(acks, outcomes):
+        if why is None:
+            if posted in (ACK_IN_PROGRESS, "obsolete"):
+                fates[_broker_tid(tid)] = posted
+            elif posted:
+                fates[_broker_tid(tid)] = "acked"
+            continue
         fates[_broker_tid(tid)] = "deferred"
         _log(f"ack for {tid} deferred to the pending-ack retry ({why})")
 
@@ -9347,9 +9443,12 @@ def _take_ack_first(task: dict, inflight: "set[str]", fates: "dict | None" = Non
     if not _held_entry_ok(tid, entry):
         # Already queued or handled here: acked as any redelivery is.
         lease = _lease_id_of(task)
+        busy: list = []
         if (_track_durably(tid, inflight) and _record_pending_acks([(tid, durable, lease)])
-                and _post_task_ack(tid, durable, lease, dropped=dropped, fates=fates)):
+                and _post_task_ack(tid, durable, lease, dropped=dropped, in_progress=busy, fates=fates)):
             _set_fate(fates, task, "acked")
+        elif busy:
+            _set_fate(fates, task, ACK_IN_PROGRESS)
         return False
     published = _advance_held(tid, entry, inflight)
     if published:
