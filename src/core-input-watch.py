@@ -1649,7 +1649,8 @@ def stuck_menu_card(hitl, workspace, seat, label, runtime, prompt, move, since=N
     """The one card for a worker that is still on its usage-limit menu a minute after its account moved:
     which worker stands still, since when, and that one tap on Continue makes it go on (the existing Retry now
     for a seat: Escape through the guarded sender, then continue, checked, restarted if still blocked). One per
-    seat and move (its guard), cleared when the seat leaves the menu. Never raises."""
+    seat and move (its guard), cleared when the seat leaves the menu. Never raises. True only when the card is
+    posted (or already open for this screen); False when it could not be, or another card of the seat is open."""
     try:
         import hashlib
         from hitl import recovery, tui_gate
@@ -1657,7 +1658,7 @@ def stuck_menu_card(hitl, workspace, seat, label, runtime, prompt, move, since=N
         guard = "stuck-menu-" + hashlib.sha256(f"{seat}|{move}".encode()).hexdigest()[:12]
         if any((r.device or {}).get("id") == seat and not (r.guard or "").startswith("stuck-menu-")
                for r in hitl.active()):
-            return
+            return False
         who = label or seat
         when = f" since {_clock(since)}" if since else ""
         text = (f"{who} has stood still{when}: after its account moved it is still on its usage-limit menu. "
@@ -1670,8 +1671,10 @@ def stuck_menu_card(hitl, workspace, seat, label, runtime, prompt, move, since=N
         if label:
             req = _name_seat(req, seat, label)
         hitl.create(req)
+        return True
     except Exception as exc:  # noqa: BLE001 — a card that cannot be posted never takes down the monitor
         print(f"stuck-menu card failed: {exc}", file=_sys.stderr)
+        return False
 
 
 def limit_reply_step(workspace, settled, seen, pane, runtime, now=None, repo=_REPO,
@@ -1728,9 +1731,11 @@ def limit_reply_step(workspace, settled, seen, pane, runtime, now=None, repo=_RE
                     at = time.time() if now is None else now
                     waited = core_limit_hold.note_seat_waiting(workspace, seat, owed, at)
                     if hitl is not None and at - waited >= core_limit_hold.SEAT_WAITING_CARD_S \
-                            and not core_limit_hold.seat_carded(workspace, seat):
-                        stuck_menu_card(hitl, workspace, seat, label, runtime, prompt, str(int(waited)), waited)
-                        core_limit_hold.mark_seat_carded(workspace, seat)
+                            and core_limit_hold.seat_card_due(workspace, seat, at):
+                        if stuck_menu_card(hitl, workspace, seat, label, runtime, prompt, str(int(waited)), waited):
+                            core_limit_hold.mark_seat_carded(workspace, seat)
+                        else:
+                            core_limit_hold.note_seat_card_tried(workspace, seat, at)
                 if core_limit_hold.restart_seat_on_account_change(workspace, seat, account_cmd, now):
                     print("seat restart asked: it is signed in to another account", file=_sys.stderr, flush=True)
                     return []

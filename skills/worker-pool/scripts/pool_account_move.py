@@ -274,20 +274,21 @@ def _screen(socket, session: str, runner, searches=()) -> list:
         all(x.isdigit() for x in parts[1:]) else []
 
 
-_HEADING_OK = re.compile(r"what do you want to do|^\s*❯\s*/|limit|resets", re.I)
+_HEADING_OK = re.compile(r"What do you want to do\?|❯ /rate-limit-options")
+_HINT_OK = re.compile(r"Enter to confirm · Esc to cancel")
 
 
 def _not_this_menu(text: str, rows: list, around: list) -> str:
     """Why the pane is not the limit menu holding the input, "" when it is: below its rows only blank lines and
     its key hint (an input box, a spinner or a footer there means the rows are a quote); a heading drawn
-    above the rows must be this menu's own (the rows alone count only when none is drawn)."""
+    above the rows must be exactly one this menu draws (the rows alone count only when none is drawn)."""
     lines = sup.plain_text(text or "").splitlines()
     end = (_menu_span(lines) or (0, len(lines)))[1]
     tail = [ln for ln in lines[end + 1:] if ln.strip()]
-    if any(not _KEY_HINT.search(ln) for ln in tail):
-        return "something is drawn below the menu besides its key hint"
+    if any(not _HINT_OK.fullmatch(ln.strip()) for ln in tail):
+        return "something is drawn below the menu besides its own key hint"
     above = [ln for ln in around if ln not in tail and ln.strip() and not _KEY_HINT.search(ln)]
-    if above and not _HEADING_OK.search(above[-1]):
+    if above and not _HEADING_OK.fullmatch(above[-1].strip()):
         return "the heading drawn above the menu is not its own"
     return ""
 

@@ -187,6 +187,10 @@ class RealTmux(unittest.TestCase):
             "the menu quoted with heading and hint, the input box below": [RULE, HEADING, "", *ROWS, "", HINT, "", *box],
             "an unsent draft that quotes the rows": ["Earlier output", "", *box[:2], *ROWS, *box[2:]],
             "tool output quoting the rows, a spinner below, no 'esc to interrupt'": [HEADING, *ROWS, HINT, "", "✳ Moonwalking… (15s · ↓ 1.2k tokens)"],
+            "a question about this menu that contains its words": [RULE, "  Worker 3 is stuck. What do you want to do?", "", *ROWS, "", HINT],
+            "a question that names the limit, with the select hint": [RULE, "  At the usage limit, which row should the worker choose?", "", *ROWS, "",
+                                                                     "  Enter to select · ↑/↓ to navigate · Esc to cancel"],
+            "the menu's own heading with another hint": [RULE, HEADING, "", *ROWS, "", "  Enter to select · ↑/↓ to navigate · Esc to cancel"],
             "the same with 'esc to interrupt' in the footer": [HEADING, *ROWS, HINT, "", "✳ Moonwalking… (15s · ↓ 1.2k tokens)", "  esc to interrupt"],
         }
         for name, lines in cases.items():
@@ -297,6 +301,44 @@ class StuckCard(unittest.TestCase):
         M.stuck_menu_card(self.hitl, self.ws, "sutando-worker-a", "worker a (1)", "claude", "menu text", "m2")
         self.assertEqual(len(self.cards()), 2, "another move, another card")
 
+    def test_a_card_that_failed_once_is_tried_again_at_a_bounded_pace_and_marked_only_when_posted(self):
+        real, fail = self.hitl.create, [True]
+
+        def flaky(req):
+            if fail[0]:
+                fail[0] = False
+                raise OSError("store busy")
+            return real(req)
+        self.hitl.create = flaky
+        seat = "sutando-worker-a"
+        clh.note_seat_waiting(self.ws, seat, "m1", 100.0)
+        self.assertTrue(clh.seat_card_due(self.ws, seat, 200.0))
+        self.assertFalse(M.stuck_menu_card(self.hitl, self.ws, seat, "worker a (1)", "claude", "menu text", "100"))
+        clh.note_seat_card_tried(self.ws, seat, 200.0)
+        self.assertFalse(clh.seat_carded(self.ws, seat))
+        self.assertFalse(clh.seat_card_due(self.ws, seat, 210.0), "bounded pace: not at once")
+        self.assertTrue(clh.seat_card_due(self.ws, seat, 200.0 + clh.SEAT_CARD_RETRY_S))
+        self.assertTrue(M.stuck_menu_card(self.hitl, self.ws, seat, "worker a (1)", "claude", "menu text", "100"))
+        clh.mark_seat_carded(self.ws, seat)
+        self.assertEqual(len(self.cards()), 1)
+        self.assertFalse(clh.seat_card_due(self.ws, seat, 9999.0), "made: never again for this screen")
+
+    def test_a_card_waits_for_another_open_card_of_the_worker_and_comes_when_it_closes(self):
+        from hitl import tui_gate
+        seat = "sutando-worker-a"
+        other = tui_gate.requirement_for("blocked-human", "unknown", "some other screen", seat, "awaiting user: x", "other card",
+                                         runtime="claude", guard="other-" + seat)
+        other.device = {"id": seat, "name": "worker a"}
+        self.hitl.create(other)
+        clh.note_seat_waiting(self.ws, seat, "m1", 100.0)
+        self.assertFalse(M.stuck_menu_card(self.hitl, self.ws, seat, "worker a (1)", "claude", "menu text", "100"))
+        self.assertEqual(self.cards(), [], "not posted while the other card is open")
+        clh.note_seat_card_tried(self.ws, seat, 200.0)
+        self.assertFalse(clh.seat_carded(self.ws, seat), "not marked")
+        self.hitl.cancel(other.id)
+        self.assertTrue(M.stuck_menu_card(self.hitl, self.ws, seat, "worker a (1)", "claude", "menu text", "100"))
+        self.assertEqual(len(self.cards()), 1, "this card comes once the other is closed")
+
     def test_the_continue_button_is_one_the_executor_accepts_for_that_seat(self):
         import core_recovery_state
         from hitl import recovery
@@ -316,7 +358,7 @@ class StuckCard(unittest.TestCase):
                 mock.patch.object(clh, "hold_while_wedged", lambda *a, **k: object()), \
                 mock.patch.object(clh, "restart_seat_on_account_change", lambda *a, **k: False), \
                 mock.patch.object(clh, "handle_owner_actions", lambda *a, **k: []), \
-                mock.patch.object(M, "stuck_menu_card", lambda *a, **k: calls.append(a[2:])), \
+                mock.patch.object(M, "stuck_menu_card", lambda *a, **k: calls.append(a[2:]) or True), \
                 mock.patch.object(M, "is_usage_limit", lambda kind, prompt: True):
             prompt = menu()
             for at, want in ((1000.0, 0), (1030.0, 0), (1061.0, 1), (1100.0, 1), (4000.0, 1)):

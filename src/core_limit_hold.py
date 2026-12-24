@@ -2235,6 +2235,30 @@ def seat_carded(workspace: Path, seat: str) -> bool:
     return _seat_waiting(workspace, seat).get("carded") is True
 
 
+SEAT_CARD_RETRY_S = 30.0
+
+
+def seat_card_due(workspace: Path, seat: str, now: float) -> bool:
+    """Whether the stuck-screen card should be tried now: not made yet, and the last try (a post that
+    failed, or another card for the seat then open) at least SEAT_CARD_RETRY_S ago."""
+    got = _seat_waiting(workspace, seat)
+    tried = got.get("tried")
+    if got.get("carded") is True:
+        return False
+    return not (isinstance(tried, (int, float)) and not isinstance(tried, bool) and 0 <= now - tried < SEAT_CARD_RETRY_S)
+
+
+def note_seat_card_tried(workspace: Path, seat: str, now: float) -> None:
+    """Keep when the card was last tried and not made, so the next try waits."""
+    got = _seat_waiting(workspace, seat)
+    if not got:
+        return
+    try:
+        write_status(_seat_file(SEAT_WAITING_FILE, seat), {**got, "tried": now}, workspace=Path(workspace))
+    except (OSError, ValueError):
+        pass
+
+
 def mark_seat_carded(workspace: Path, seat: str) -> None:
     """Keep that the card was made: a closed one does not come back until the seat leaves the screen."""
     got = _seat_waiting(workspace, seat)
