@@ -72,12 +72,12 @@ def choose_cadence(
     normal_cron = _normal_cron(crons)
     match = _INTERVAL_CRON.fullmatch(normal_cron)
     utilization = _utilization_7d(quota)
-    stale = quota_age_seconds is None or quota_age_seconds > STALE_AFTER_SECONDS
     repo = Path(__file__).resolve().parents[3]
     quota_scripts = repo / "skills" / "quota-tracker" / "scripts"
     sys.path.insert(0, str(quota_scripts))
-    from quota_availability import availability_decision
+    from quota_availability import availability_decision, lag_s
 
+    stale = quota_age_seconds is None or quota_age_seconds + lag_s(quota) > STALE_AFTER_SECONDS
     decision = availability_decision(quota, base_url=base_url, stale=stale)
     available = decision["available"] and utilization is not None
     over_threshold = available and utilization >= SEVEN_DAY_THRESHOLD

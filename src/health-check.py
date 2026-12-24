@@ -5884,7 +5884,7 @@ def _statusline_quota_freshness(check: dict) -> dict:
     worked more than the gate's freshness window after the record's `last_checked`."""
     from quota_availability import FRESH_SEC, read_quota_record  # src/ is on sys.path
     rec = read_quota_record(WORKSPACE_DIR)
-    age = None if rec is None else rec.age_s
+    age = None if rec is None or rec.age_s is None else rec.age_s - rec.lag_s  # whether it writes at all
     if age is None:
         check["detail"] = "quota state from the Claude status line recorder (age unknown)"
         return check
@@ -6235,7 +6235,8 @@ def check_core_quota_exhausted(fresh_sec: int = 1800) -> dict:
         # The freshness guard below gates only the exhausted branch, so the
         # REASSURING reading was stated as current at any age. Hedge, don't warn.
         try:
-            age_sec = time.time() - path.stat().st_mtime
+            from quota_availability import lag_s
+            age_sec = time.time() - path.stat().st_mtime + lag_s(data)
         except OSError:
             age_sec = None
         if age_sec is None:

@@ -14,7 +14,9 @@ last numbers it holds. A transcript with no reply in reach dates nothing, and no
 with no transcript is dated now. An entry holding a window a reply dated says so (`dated_by`), and
 `reply_dated` keeps each such window's last reply-dated figure, its reset and that reply's time. A lower
 percentage is refused against it while that same window is still open: usage only grows within a window.
-Only that window is refused: it keeps its stored figure, and a newer one read beside it is recorded.
+Only that window is refused: it keeps its stored figure and, in `checked_at`, the time that was read; a
+newer one read beside it is recorded and moves `last_checked`. A standing rejection stays then: nothing the
+status line reports names the window a request was rejected for.
 
 Per account: each write is keyed by the writing session's login (`claude_account`). The
 top level is the core's account only, so readers see the core's numbers; every account's
@@ -57,6 +59,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 SOURCE = "statusline"
 DATED_BY, DATED_BY_REPLY, REPLY_DATED = "dated_by", "reply", "reply_dated"
+CHECKED_AT = "checked_at"  # {window: when it was read}, only for one older than `last_checked`
 MAX_SUBAGENT_TRANSCRIPTS = 4
 QUOTA_FILE = "quota-state.json"
 MAX_RECENT_REJECTIONS = 20  # the proxy's MAX_RECENT_REJECTIONS
@@ -282,15 +285,6 @@ def _newer_windows(prev: dict, windows: dict, observed: float) -> dict:
     return out
 
 
-def _rejection_may_be_of(prev: dict, kept: dict) -> bool:
-    """Whether a standing rejection may be of one of the `kept` windows: it ends when one does, or
-    names no end."""
-    from core_limit_hold import RESET_SLACK_S
-    until = _number(prev.get("rejected_until"))
-    return bool(kept) and rejected_at(prev) is not None and (
-        until is None or any(abs(until - reset) <= RESET_SLACK_S for _u, reset in kept.values()))
-
-
 def record_from_statusline(prev: Any, status: Any, observed_at: float, now: Optional[float] = None,
                            bound: bool = True, by_reply: bool = False) -> Optional[dict]:
     """The record one status line observation writes, or None for no write (no usable `rate_limits`,
@@ -310,7 +304,7 @@ def record_from_statusline(prev: Any, status: Any, observed_at: float, now: Opti
         if not read:
             return None
         windows = {**kept, **read}
-    held = _rejection_holds(prev, windows, observed_at, bound) or _rejection_may_be_of(prev, kept)
+    held = _rejection_holds(prev, windows, observed_at, bound) or (bool(kept) and rejected_at(prev) is not None)
     at = iso(observed_at)
     state: dict = {
         "available": not held,
@@ -334,6 +328,9 @@ def record_from_statusline(prev: Any, status: Any, observed_at: float, now: Opti
         for k in ("exhausted_since", "rejected_by", "rejected_until", "rejected_numbers"):
             if k in prev:
                 state[k] = prev[k]
+    if kept:
+        before = prev[CHECKED_AT] if isinstance(prev.get(CHECKED_AT), dict) else {}
+        state[CHECKED_AT] = {s: before.get(s) or prev.get("last_checked") for s in kept}
     dated = {s: i for s, i in _reply_dated(prev, observed_at).items() if s in windows}
     if by_reply:
         dated.update({s: {"utilization": state[f"utilization_{s}"], "resets_at": state[f"resets_at_{s}"], "at": at}

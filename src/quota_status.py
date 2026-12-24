@@ -171,7 +171,7 @@ def project(record: Any, now: Optional[float] = None, scoped: bool = False,
     block = {"v": VERSION, **windows, "limit_state": state}
     if state != "allowed":
         block["resumes_at"] = _resumes_at(record, windows, at)
-    block["last_checked"] = _epoch(record.get("last_checked"))
+    block["last_checked"] = _epoch(qa.observed_at(record))
     lanes = scoped_lanes(record, at, since) if scoped else []
     if lanes:
         block["weekly_scoped"] = lanes

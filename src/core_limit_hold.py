@@ -292,7 +292,7 @@ def _served_after(payload, hold: dict, account: Optional[str]) -> bool:
     before, since = hold.get("released_numbers"), hold["released_at"]
     if not record or not before or _numbers(record) == before:
         return False
-    checked = qa._parse_when(record.get("last_checked"))
+    checked = qa.observed_at(record)
     refusals = [qa._parse_when(r.get("ts")) for r in qa.record_rejections(record) if r.get("status") == 429]
     last = max([since] + [at for at in refusals if at is not None and at >= since])
     headers = record.get("headers") if isinstance(record.get("headers"), dict) else {}
@@ -328,7 +328,7 @@ def record_evidence(payload, now: float, account: Optional[str] = None) -> Optio
         return None
     at, rej = newest
     state = qa.classify_limit_state(payload)
-    checked = qa._parse_when(payload.get("last_checked"))
+    checked = qa.observed_at(payload)
     if state != "rejected" and checked is not None and checked > at + SERVED_SLACK_S:
         return None
     headers = payload.get("headers") if isinstance(payload.get("headers"), dict) else {}

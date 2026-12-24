@@ -8,7 +8,7 @@ Pinned here, through the production writer:
   with none in reach files nothing;
 - against a window dated by a reply, a lower percentage is refused while that same window is open, and a
   window with another reset is another window; a reading no reply dates between the two changes nothing;
-- one refused window keeps its figure, and a newer one beside it is recorded.
+- one refused window keeps its figure, its time and any standing rejection, and a newer one beside it is recorded.
 
 Run: python3 tests/quota-statusline-reply-time.test.py
 """
@@ -18,10 +18,14 @@ from _helpers.hermetic_env import isolate_os_environ
 
 isolate_os_environ()
 
+import contextlib
+import importlib.util
+import io
 import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -32,14 +36,27 @@ sys.path.insert(0, str(ROOT / "src"))
 import claude_account as ca
 import core_limit_hold as clh
 import quota_availability as qa
+import quota_projection as qp
 import quota_record as qr
 import quota_status as qs
+import workspace_default as wd
 
 FX = json.loads((ROOT / "tests" / "fixtures" / "account-identity.parity.json").read_text())
 ACCOUNT = next(c for c in FX["cases"] if c["name"] == "org A")["oauth_account"]
 T = 1797700000.0
 R7 = T + 8.5 * 3600
 R5 = T + 3 * 3600
+
+
+def load(path, **names):
+    spec = importlib.util.spec_from_file_location("under_test", ROOT / path)
+    mod = importlib.util.module_from_spec(spec)
+    where = names.get("QUOTA_FILE")
+    with mock.patch.object(wd, "status_read_path", return_value=where) if where else contextlib.nullcontext():
+        spec.loader.exec_module(mod)
+    for name, value in names.items():
+        setattr(mod, name, value)
+    return mod
 
 
 def status(seven, transcript=None, five=10, r7=R7, r5=R5):
@@ -308,12 +325,20 @@ class OneDisputedWindow(Base):
         self.assertTrue(self.replied(98, R5 + 120, five=1, r5=self.NEW5))
         self.assertTrue(self.decision()["available"], "a week that is not refused decides it")
 
-    def test_a_rejection_of_the_ended_five_hour_window_is_lifted_beside_a_refused_week(self):
-        self.assertTrue(self.replied(98, T, five=100))
-        self.limited(T + 5)
-        self.assertEqual(self.rec()["rejected_until"], R5)
-        self.assertTrue(self.replied(61, R5 + 60, five=1, r5=self.NEW5))
-        self.assertEqual((self.rec()["limit_state"], self.rec()["utilization_7d"]), ("allowed", 0.98))
+    def test_a_rejection_of_the_ended_five_hour_window_stays_beside_a_refused_week(self):
+        for five in (99, 100):
+            with self.subTest(five=five):
+                (self.ws / "state" / "quota-state.json").unlink(missing_ok=True)
+                self.assertTrue(self.replied(98, T, five=five))
+                self.limited(T + 5)
+                self.assertEqual(self.rec()["rejected_until"], R5, "the stop was put down to the five-hour window")
+                self.assertTrue(self.replied(61, R5 + 60, five=1, r5=self.NEW5))
+                rec = self.rec()
+                self.assertEqual((rec["utilization_5h"], rec["resets_at_5h"]), (0.01, qr.iso(self.NEW5)))
+                self.assertEqual((rec["utilization_7d"], rec["limit_state"], rec["available"]), (0.98, "rejected", False))
+                self.assertFalse(self.decision()["available"])
+                self.assertTrue(self.replied(98, R5 + 120, five=1, r5=self.NEW5))
+                self.assertTrue(self.decision()["available"], "a reading with nothing refused lifts it")
 
     def test_a_rejection_that_names_no_end_is_held_only_beside_a_refused_window(self):
         self.limited(T - 5)
@@ -342,6 +367,112 @@ class OneDisputedWindow(Base):
             with self.subTest(name):
                 self.assertFalse(self.replied(61, T + 60, five=80, r5=r5))
         self.assertEqual((self.rec()["utilization_5h"], self.rec()["last_checked"]), (0.1, qr.iso(T)))
+
+
+class KeptWindowTime(Base):
+    """What readers take a window's reading time to be, once it was kept beside a newer one."""
+    NEW5 = R5 + 5 * 3600
+    AT = R5 + 60
+
+    def setUp(self):
+        super().setUp()
+        self.assertTrue(self.replied(98, T))
+        self.assertTrue(self.replied(61, self.AT, five=1, r5=self.NEW5))
+
+    def test_the_kept_window_keeps_its_time_until_it_is_read_again(self):
+        self.assertEqual((self.rec()["last_checked"], self.rec()["checked_at"]), (qr.iso(self.AT), {"7d": qr.iso(T)}))
+        self.assertTrue(self.replied(61, self.AT + 60, five=2, r5=self.NEW5))
+        self.assertEqual(self.rec()["checked_at"], {"7d": qr.iso(T)}, "kept again, no newer")
+        self.assertEqual(qa.window_lags(self.rec()), {"7d": self.AT + 60 - T})
+        self.assertTrue(self.replied(98, self.AT + 120, five=2, r5=self.NEW5))
+        self.assertNotIn("checked_at", self.rec())
+        self.assertEqual(qa.observed_at(self.rec()), self.AT + 120)
+
+    def test_a_kept_figure_no_reply_dated_keeps_its_own_time(self):
+        self.assertTrue(self.write(status(99, five=1, r5=self.NEW5), now=self.AT + 60))
+        self.assertTrue(self.write(status(61, five=2, r5=self.NEW5), now=self.AT + 120))
+        self.assertEqual((self.rec()["utilization_7d"], self.rec()["checked_at"]), (0.99, {"7d": qr.iso(self.AT + 60)}))
+
+    def test_the_record_is_as_old_as_its_oldest_window(self):
+        rec = qa.read_quota_record(self.ws, now=self.AT + 5)
+        self.assertEqual((rec.age_s, rec.lag_s, rec.fresh()), (self.AT + 5 - T, self.AT - T, False))
+        self.assertEqual(qs.project(self.rec(), now=self.AT + 5)["last_checked"], int(T))
+
+    def test_a_time_that_is_absent_or_unreadable_or_later_falls_back(self):
+        for held in (None, "x", {}, {"7d": 5}, {"7d": "soon"}, {"7d": qr.iso(self.AT + 60)}):
+            with self.subTest(held=held):
+                rec = {**self.rec(), "checked_at": held}
+                self.assertEqual((qa.window_lags(rec), qa.observed_at(rec)), ({}, self.AT))
+        self.assertIsNone(qa.observed_at({"checked_at": {"7d": qr.iso(T)}}))
+
+    def test_a_limit_after_the_kept_reading_is_not_shown_served_by_the_newer_window(self):
+        rec = {**self.rec(), "recent_rejections": [{"ts": qr.iso(T + 5), "status": 429}]}
+        self.assertTrue(qa._rejected_since_observed(rec))
+        self.assertFalse(qa._rejected_since_observed({**rec, "checked_at": None}))
+        with mock.patch.object(clh, "EVIDENCE_WINDOW_S", 86400):
+            self.assertIsNotNone(clh.record_evidence(rec, self.AT + 5, self.account))
+            self.assertIsNone(clh.record_evidence({**rec, "checked_at": None}, self.AT + 5, self.account))
+        hold = {"released_at": T + 60, "released_numbers": {"x": "1"}}
+        self.assertFalse(clh._served_after(self.rec(), hold, self.account))
+        self.assertTrue(clh._served_after({**self.rec(), "checked_at": None}, hold, self.account))
+
+    def test_the_chart_history_takes_only_the_window_that_was_read(self):
+        sample = qp._sample_from_state(self.rec(), self.AT + 5)
+        self.assertEqual(sample, {"ts": self.AT, "u5": 0.01, "r5": int(self.NEW5)})
+
+    def test_the_cadence_reads_a_long_kept_week_as_stale(self):
+        cadence = load("skills/proactive-loop/scripts/claude-quota-cadence.py")
+        crons = [{"name": "main-loop", "cron": "*/5 * * * *"}]
+        low = {**self.rec(), "utilization_7d": 0.5}
+        for held, reason in ((low["checked_at"], "quota-unavailable"), (None, "below-threshold")):
+            got = cadence.choose_cadence({**low, "checked_at": held}, crons, quota_age_seconds=5, base_url=None)
+            self.assertEqual(got["reason"], reason)
+
+    def test_the_dashboard_and_health_check_age_it_by_the_kept_window(self):
+        dash = load("src/dashboard.py")
+        fresh = dash._quota_freshness({"last_checked": qr.iso(time.time()),
+                                       "checked_at": {"7d": qr.iso(time.time() - 7 * 3600)}}, Path("/none"))
+        self.assertEqual(fresh, {"age_h": 7.0, "stale": True})
+        hc = load("src/health-check.py")
+        with mock.patch.object(hc, "WORKSPACE_DIR", self.ws):
+            self.assertIn("but the reading is 181m old", hc.check_core_quota_exhausted()["detail"])
+        now = self.AT + 30
+        with mock.patch.object(hc, "WORKSPACE_DIR", self.ws), mock.patch.object(qa.time, "time", return_value=now), \
+                mock.patch.object(hc, "_agent_activity_age", return_value=1.0):
+            self.assertEqual(hc._statusline_quota_freshness({"status": "ok"})["status"], "ok", "the recorder is writing")
+
+    def test_read_quota_marks_it_and_refuses_the_gate(self):
+        reader = load("skills/quota-tracker/scripts/read-quota.py", QUOTA_FILE=self.ws / "state" / "quota-state.json",
+                      BURN_HISTORY_FILE=self.root / "burn.json")
+
+        def run(*argv):
+            out = io.StringIO()
+            with mock.patch.object(reader, "_current_account", return_value=self.account), \
+                    mock.patch.object(reader, "core_on_api_key", return_value=False), \
+                    mock.patch.object(sys, "argv", ["read-quota.py", *argv]), contextlib.redirect_stdout(out):
+                try:
+                    reader.main()
+                except SystemExit as e:
+                    return e.code
+            return out.getvalue()
+        got = json.loads(run("--json"))
+        self.assertEqual((got["available"], got["unavailable_reason"], got["window_lag_seconds"]),
+                         (False, "stale", {"7d": int(self.AT - T)}))
+        self.assertEqual(run("--gate"), 1)
+        self.assertRegex(run(), r"7d window: 98% used, 2% remaining \(read 181m before the rest\)")
+        self.assertIn(f"7d read {qr.iso(T)}", reader._row_line("x", self.rec(), True))
+
+    def test_the_burn_rate_does_not_count_a_kept_figure_as_a_reading(self):
+        reader = load("skills/quota-tracker/scripts/read-quota.py", QUOTA_FILE=self.ws / "state" / "quota-state.json",
+                      BURN_HISTORY_FILE=self.root / "burn.json")
+        before = {"last_util_5h": 0.0, "last_util_7d": 0.98, "last_ts_5h": time.time() - 300,
+                  "last_ts_7d": time.time() - 300, "burn_rate_7d_ewma": 0.01, "burn_samples_7d": 3}
+        (self.root / "burn.json").write_text(json.dumps(before))
+        reader._update_burn_rate(0.01, 0.98, None, None, kept=("7d",))
+        after = json.loads((self.root / "burn.json").read_text())
+        for key in ("last_ts_7d", "burn_rate_7d_ewma", "burn_samples_7d"):
+            self.assertEqual(after[key], before[key])
+        self.assertEqual(after["burn_samples"], 1)
 
 
 if __name__ == "__main__":

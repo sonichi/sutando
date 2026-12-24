@@ -104,9 +104,29 @@ def trusted_record(record: Any, account: Any = _CURRENT, workspace: Any = None) 
     return record
 
 
+def window_lags(record: Any) -> dict:
+    """{"7d": seconds} for each window read earlier than the record's `last_checked`, from `checked_at`.
+    A window it does not name, or names with no earlier readable time, was read at `last_checked`."""
+    held = record.get("checked_at") if isinstance(record, dict) else None
+    last = _parse_when(record.get("last_checked")) if isinstance(held, dict) else None
+    read = {w: _parse_when(at) for w, at in held.items()} if last is not None else {}
+    return {w: last - at for w, at in read.items() if at is not None and at < last}
+
+
+def lag_s(record: Any) -> float:
+    """How much older than `last_checked` the record's oldest window is: a decision needs every window."""
+    return max(window_lags(record).values(), default=0.0)
+
+
+def observed_at(record: dict) -> Optional[float]:
+    """When every window of the record had been read (epoch), None without a readable `last_checked`."""
+    checked = _parse_when(record.get("last_checked"))
+    return None if checked is None else checked - lag_s(record)
+
+
 def _rejected_since_observed(record: dict) -> bool:
     """A 429 at or after the record's own observation: only a later observation clears it."""
-    checked = _parse_when(record.get("last_checked"))
+    checked = observed_at(record)
     ledger = record.get("recent_rejections")
     for rej in ledger if isinstance(ledger, list) else []:
         if isinstance(rej, dict) and rej.get("status") == 429:
@@ -330,7 +350,8 @@ FRESH_SEC = 10 * 60
 @dataclass(frozen=True)
 class QuotaRecord:
     payload: dict
-    age_s: Optional[float]    # None: no usable timestamp on the record
+    age_s: Optional[float]    # of its oldest window; None: no usable timestamp on the record
+    lag_s: float = 0.0        # how much of `age_s` is that window being older than the record
 
     def fresh(self, fresh_sec: float = FRESH_SEC) -> bool:
         return self.age_s is not None and 0 <= self.age_s <= fresh_sec
@@ -377,7 +398,8 @@ def read_quota_record(workspace, now: Optional[float] = None) -> Optional[QuotaR
         except OSError:
             when = None
     at = time.time() if now is None else now
-    return QuotaRecord(data, None if when is None else at - when)
+    lag = lag_s(data)
+    return QuotaRecord(data, None if when is None else at - when + lag, lag)
 
 
 # ---- the running seat's routing -------------------------------------------
