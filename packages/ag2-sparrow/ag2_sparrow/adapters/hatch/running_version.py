@@ -60,7 +60,7 @@ def behind(cfg: dict) -> "dict | None":
     return {"pid": pid, "lock": lock, "running": version, "installed": installed}
 
 
-def describe(cfg: dict) -> str:
+def versions(cfg: dict) -> str:
     """` running=<version> installed=<version>` for the status line; empty for a source tree."""
     installed = installed_package.version()
     if installed is None:

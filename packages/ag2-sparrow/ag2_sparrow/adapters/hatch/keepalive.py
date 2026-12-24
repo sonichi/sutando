@@ -1823,7 +1823,7 @@ def status_line(cfg: dict, now: float | None = None) -> "tuple[str, dict | None]
     flag = up and unmanaged_health_problem(cfg)[1] == NO_HEALTH_COMMAND
     return (f"{_utc(now)} listener={label} "
             f"last_keepawake={_utc(last) if last is not None else 'never'} health={health}"
-            + running_version.describe(cfg)
+            + running_version.versions(cfg)
             + (f" flag=sparrow-{NO_HEALTH_COMMAND}" if flag else ""), row)
 
 
