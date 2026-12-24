@@ -6,6 +6,7 @@ wheel is this tree with what older releases lacked taken out. Current: the resta
 import base64
 import contextlib
 import hashlib
+import importlib.metadata
 import io
 import json
 import os
@@ -460,6 +461,34 @@ class Current(base.StandInSparrow):
         self.assertIn("NOTE sparrow: restart pending: ", r.stdout)
         self.assertIsNone(self.old.poll())
 
+    def test_install_and_the_scheduled_check_each_report_the_restart(self):
+        with mock.patch.object(self.rv, "bring_current", return_value=(True, "it is up")):
+            r = self.install()
+            self.assertEqual((r.returncode, "started: it is up" in r.stdout), (0, True), r.stdout + r.stderr)
+            r = self.cli("keepalive", "keepawake")
+            self.assertIn("restarted: it is up", r.stdout)
+            self.assertIn("restarted=1 reason=restart-pending", r.stdout)
+        with mock.patch.object(self.rv, "bring_current", return_value=(False, "it did not start")):
+            r = self.install()
+            self.assertEqual((r.returncode, "error: Sparrow was not replaced: it did not start" in r.stderr), (1, True))
+            self.assertEqual(self.cli("keepalive", "keepawake").returncode, 1)
+
+    def test_our_service_is_not_restarted_once_another_process_holds_the_lock(self):
+        moved, lock = {"pid": self.old.pid, "acquired_at": 1}, hatch_cli._lock_record(self.state, "")
+        with mock.patch.object(keepalive, "_unit_owner", return_value="ours"), \
+                mock.patch.object(hatch_cli, "_unit_props", return_value={"MainPID": self.old.pid, "ActiveState": "active"}), \
+                mock.patch.object(self.rv, "behind", return_value={"pid": self.old.pid, "lock": lock, "running": OLD,
+                                                                  "installed": NEW}), \
+                mock.patch.object(hatch_cli, "_lock_record", return_value=moved):
+            self.left_alone(self.bring(), "the lock no longer names")
+        with mock.patch.object(keepalive, "_unit_owner", return_value="ours"), \
+                mock.patch.object(hatch_cli, "_unit_props", return_value=None):
+            self.left_alone(self.bring(), "well-formed state")
+
+    def test_one_that_does_not_exit_is_reported(self):
+        with mock.patch.object(keepalive, "stop_proven", return_value=(False, None)):
+            self.assertIn("did not stop", self.bring()[1])
+
     def row(self):
         log = self.home / "keepalive-probe.log"
         with mock.patch.object(keepalive, "hook_last_run", return_value=None):
@@ -489,6 +518,53 @@ class Current(base.StandInSparrow):
 
     def test_the_status_line_names_both_versions(self):
         self.assertIn(f"running={OLD} installed={NEW}", self.call(keepalive.status_line)[0])
+
+
+class OnDisk(unittest.TestCase):
+    """installed_package reads the install these files belong to, and nothing else's."""
+
+    def setUp(self):
+        from ag2_sparrow import installed_package
+        self.mod, self.site = installed_package, Path(tempfile.mkdtemp())
+        self.addCleanup(base.shutil.rmtree, self.site)
+        with zipfile.ZipFile(wheel(self.site, NEW)) as z:
+            z.extractall(self.site)
+        self.info = self.site / f"ag2_sparrow-{NEW}.dist-info"
+
+    def read(self, own=True):
+        here = self.site if own else PKG.parent
+        dist = importlib.metadata.PathDistribution(self.info)
+        with mock.patch.object(self.mod.importlib.metadata, "distribution", return_value=dist), \
+                mock.patch.object(self.mod, "__file__", str(here / "ag2_sparrow/installed_package.py")):
+            return self.mod.version(), self.mod.changed_at()
+
+    def test_its_version_and_when_it_was_put_in_place(self):
+        for at in (self.info / "RECORD", self.info):
+            os.utime(at, (1000, 1000))
+        self.assertEqual(self.read(), (NEW, 1000))
+        os.utime(self.info, (2000, 2000))
+        self.assertEqual(self.read(), (NEW, 2000))
+
+    def test_another_copys_install_record_is_not_this_ones(self):
+        self.assertEqual(self.read(own=False), (None, None))
+
+    def test_no_record_and_a_record_that_goes_away_are_unknown(self):
+        with mock.patch.object(self.mod, "_record", return_value=(NEW, self.site / "gone/RECORD")):
+            self.assertIsNone(self.mod.changed_at())
+        with mock.patch.object(self.mod.importlib.metadata, "distribution",
+                               side_effect=importlib.metadata.PackageNotFoundError):
+            self.assertIsNone(self.mod.version())
+
+    def test_the_heartbeat_names_the_installed_version_only_when_there_is_one(self):
+        from ag2_sparrow import remote_gateway_bridge as gw
+        for installed in (NEW, None):
+            sent = []
+            with mock.patch.object(gw.installed_package, "version", return_value=installed), \
+                    mock.patch.object(gw, "_send_heartbeat", side_effect=lambda p, b: (sent.append(p), ({}, p))[1]), \
+                    mock.patch.object(gw, "_STATE", self.site), mock.patch.object(gw, "_heartbeat_retry_at", 0):
+                gw._post_heartbeat(set(), force=True)
+            self.assertEqual(sent[0].get("installed_version"), installed)
+            self.assertEqual(sent[0]["package_version"], __version__)
 
 
 class BrokenSetupReply(unittest.TestCase):
