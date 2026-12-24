@@ -35,12 +35,12 @@ UUID = '3f9a1c7e-5b3f-4a1c-9e5b-3f9a1c7e5b3f'
 SEALED = 's1.B' + 'A' * 86 + '.' + 'A' * 16 + '.' + 'A' * 40
 # Ordinary ids whose text merely contains the start of a named credential pattern: each stays as served.
 LOOKALIKE_SENDERS = (
-    '@maxapp-1:example.org', '@xoxo-2024:example.org', '@xoxb-1:example.org',              # Slack
-    '@eyJoe.a.b:example.org',                                                             # signed web token
-    '@1234567890:' + 'a' * 40 + '.example.org',                                           # Telegram
-    '@ghp_team:example.org', '@ghs_runner-2:example.org',                                 # GitHub
-    '@AKIA2024OPS:example.org',                                                           # AWS
-    '@sk-team:example.org', '@task-sk-proj-builder:example.org',                          # sk-
+    '@maxapp-1:example.org', '@xoxo-2024:example.org', '@xoxb-1:example.org',
+    '@eyJoe.a.b:example.org',
+    '@1234567890:' + 'a' * 40 + '.example.org',
+    '@ghp_team:example.org', '@ghs_runner-2:example.org',
+    '@AKIA2024OPS:example.org',
+    '@sk-team:example.org', '@task-sk-proj-builder:example.org',
 )
 LOOKALIKE_WORKERS = ('linuxapp-1', 'boxapp-1', 'xoxo-2024', 'eyJob.v1.x', 'ghp_runner', 'AKIA-ops', 'sk-proj-builder',
                      '1234567890:' + 'a' * 40)
