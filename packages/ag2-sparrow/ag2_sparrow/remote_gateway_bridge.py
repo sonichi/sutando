@@ -7958,9 +7958,10 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
     if sender_tier == "team" and isinstance(task.get("signal"), dict):
         lines.extend(_signal_task_media_lines(str(RESULTS_DIR / tid)))
     # Every tier: the engine's one rendering of the owner_rules header written above.
+    rules_at, rules_block = len(lines), []
     if TASK_PRELUDE == "sutando":
-        lines.extend(local_task_protocol.render_owner_rules_block(next(
-            (ln[len("owner_rules: "):] for ln in lines if ln.startswith("owner_rules: ")), "")))
+        rules_block = local_task_protocol.render_owner_rules_block(next(
+            (ln[len("owner_rules: "):] for ln in lines if ln.startswith("owner_rules: ")), ""))
     # ===SKILL INSTRUCTIONS=== (owner-tier only): prose/numbered lines only, no
     # header-shaped lines, so appending after access_tier keeps it the last one.
     if sender_tier == "owner" and TASK_PRELUDE == "sutando":
@@ -7975,6 +7976,9 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
     if task.get("owner_mentioned") == "true":
         lines.extend(owner_mention_lines(f"results/{tid}.txt"))
     from .local_task_protocol import apply_task_stamper
+    # Every line, whichever field wrote it: names and quoted context are member-written too.
+    lines = [local_task_protocol.defang_owner_rules_markers(ln) for ln in lines]
+    lines[rules_at:rules_at] = rules_block
     task_text = apply_task_stamper("\n".join(lines) + "\n")
     tmp = _stage_durable(_held_dir() / dest.name if hold else dest, task_text)
     if tmp is None:
