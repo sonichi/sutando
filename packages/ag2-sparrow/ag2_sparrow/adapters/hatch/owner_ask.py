@@ -108,20 +108,30 @@ class _DmHeld(agent_actions.ActionError):
     """The owner's DM is not confirmed as this agent's and this owner's alone, so nothing was sent."""
 
 
-def _dm_hold(cfg: dict, record: dict) -> "str | None":
-    """Why nothing may go to the owner's DM now, or None: the bridge's one guard for owner-private sends."""
+def _dm_hold(cfg: dict, record: dict, call: agent_actions.Client) -> "str | None":
+    """Why nothing may go to the owner's DM now, or None: the bridge's one guard for owner-private sends. What its
+    relay reads can't say, the same two facts read over `call` may; a relay read that shows someone else stands."""
     os.environ["AG2_DEVICE_ENV"] = str(_cli.device_env_path())
     for key, name in (("STATE_DIR", "AGENT_CONNECT_STATE_DIR"), ("GATEWAY_INSTANCE", "GATEWAY_INSTANCE"),
                       ("AGENT_MXID", "AGENT_MXID")):
         if cfg.get(key):
             os.environ[name] = cfg[key]
     from ... import remote_gateway_bridge
-    return remote_gateway_bridge._owner_dm_send_hold(record["room"], {k: record[k] for k in ("agent", "owner")})
+    two, room = {k: record[k] for k in ("agent", "owner")}, record["room"]
+    why = remote_gateway_bridge._owner_dm_send_hold(room, two)
+    if why is None or (remote_gateway_bridge._room_roster(room, 5.0) or set()) - set(two.values()):
+        return why
+    try:
+        members = call.read("room.members.list", {}, room).get("members")
+        ids = sorted(m["user_id"] for m in members)
+        return None if ids == sorted(two.values()) and _who(call, cfg) == two else why
+    except (agent_actions.ActionError, NotAsked, KeyError, TypeError):
+        return why
 
 
 def _to_owner(cfg: dict, call: agent_actions.Client, record: dict, action: str, arguments: dict, suffix="") -> dict:
     """One call that writes in the owner's DM, checked right before it."""
-    if why := _dm_hold(cfg, record):
+    if why := _dm_hold(cfg, record, call):
         raise _DmHeld(why, transient=True)
     return call.execute(action, arguments, record["room"], record["operation_id"] + suffix)
 

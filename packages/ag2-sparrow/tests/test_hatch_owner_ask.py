@@ -36,6 +36,7 @@ class Space:
     def __init__(self):
         self.questions, self.operations, self.calls = {}, {}, []
         self.fail, self.owner, self.actor = [], OWNER, AGENT
+        self.members = [AGENT, OWNER]
         self.safe_refuses = self.lookup = self.no_messages = False
         space = self
 
@@ -79,6 +80,9 @@ class Space:
                 "action": "room.question.ask", "room_id": self.questions[found[1]]["room_id"],
                 "result": {"question_id": found[1]}}}) if found and self.lookup else (
                 False, {"code": "NOT_FOUND"})
+        if name == "room.action.read" and a["action"] == "room.members.list":
+            return (False, {"code": "UPSTREAM_UNAVAILABLE"}) if self.members is None else (
+                True, {"result": {"members": [{"user_id": m, "display_name": ""} for m in self.members]}})
         if name == "room.action.read":
             q = self.questions[a["arguments"]["question_id"]]
             return True, {"result": {"room_id": q["room_id"], "question": q}}
@@ -287,7 +291,7 @@ class Asking(Base):
         self.space.fail = [503]
         checks = []
         with mock.patch.object(owner_ask, "_who", return_value={"agent": AGENT, "owner": OWNER}), \
-                mock.patch.object(owner_ask, "_dm_hold", lambda _c, r: checks.append((r["agent"], r["owner"])) or (
+                mock.patch.object(owner_ask, "_dm_hold", lambda _c, r, _call: checks.append((r["agent"], r["owner"])) or (
                 "not private" if len(checks) == 2 else None)):
             self.assertEqual(self.hold()[0], cli.REPLY_POSTED)
         self.assertEqual(checks, [(AGENT, OWNER)] * 3)
@@ -303,7 +307,26 @@ class Asking(Base):
                     "members": [{"user_id": m} for m in members]}
             with self.subTest(owner=owner, members=members), mock.patch.dict(os.environ), \
                     mock.patch.object(bridge, "_req", answer):
-                self.assertEqual(REAL_HOLD(self.cfg, record) is None, free)
+                self.space.owner, self.space.members = owner, members
+                self.assertEqual(REAL_HOLD(self.cfg, record, owner_ask.client(self.cfg)) is None, free)
+
+    def test_what_the_relay_cannot_say_is_read_over_the_road_the_card_takes_and_is_as_exact(self):
+        from ag2_sparrow import remote_gateway_bridge as bridge
+        record, both, third = {"room": DM, "agent": AGENT, "owner": OWNER}, [AGENT, OWNER], [AGENT, OWNER, ASKER]
+        for broken, relay, members, owner, free in (
+                ("/v1/agents", both, both, OWNER, True), ("/v1/room", both, both, OWNER, True),
+                ("/v1/agents", both, third, OWNER, False), ("/v1/agents", both, [AGENT], OWNER, False),
+                ("/v1/agents", both, [AGENT, OWNER, OWNER], OWNER, False), ("/v1/agents", both, None, OWNER, False),
+                ("/v1/agents", both, both, ASKER, False), ("/v1/agents", third, both, OWNER, False)):
+            def answer(method, path, *a, **k):
+                if path == broken:
+                    raise ValueError("Unterminated string")
+                return {"agents": [{"id": AGENT, "owner": OWNER}]} if path == "/v1/agents" else {
+                    "members": [{"user_id": m} for m in relay]}
+            with self.subTest(broken=broken, relay=relay, members=members, owner=owner), mock.patch.dict(os.environ), \
+                    mock.patch.object(bridge, "_req", answer):
+                self.space.owner, self.space.members = owner, members
+                self.assertEqual(REAL_HOLD(self.cfg, record, owner_ask.client(self.cfg)) is None, free)
 
     def bound_to(self, prompt, room=DM):
         """A card someone else sent under this item's operation id."""
