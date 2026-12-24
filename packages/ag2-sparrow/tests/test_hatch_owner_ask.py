@@ -318,10 +318,12 @@ class Asking(Base):
                 ({**self.ROW, "owner_dm_room": "!dm:elsewhere.org"}, {**self.STEPS, **none}, broken, "names no usable room"),
                 ({"id": AGENT, "owner": OWNER}, {**self.STEPS, **none}, broken, "names no usable room"),
                 ({**self.ROW, **none}, {**self.STEPS, "owner_dm_room": 7}, broken, "over MCP: names no usable room"),
+                *(({**self.ROW, "owner_dm_room": bad}, {**self.STEPS, **none}, broken, "over the relay: names no usable room")
+                  for bad in (0, False, [], {})),
                 ({**self.ROW, "owner_dm_room": ""}, {**self.STEPS, **none}, no_chat, "over the relay: names none; over MCP: names none"),
                 ({**self.ROW, **none}, {**self.STEPS, **none}, no_chat, "over the relay: names none; over MCP: names none"))):
             with self.subTest(words, row=row, steps=steps):
-                tid = f"task-178470000030{n}"
+                tid = f"task-17847000003{n:02d}"
                 self.task(tid, ASKER, ROOM, "Do it", tier="team")
                 code, said, log = self.from_empty(row, steps, tid=tid)
                 self.assertEqual((code, self.space.asks()), (cli.REPLY_NOT_POSTED, []))
