@@ -704,6 +704,8 @@ def main(argv: Optional[List[str]] = None, workspace: Optional[Path] = None,
                             action=a.do, from_task=getattr(a, "from"), link=a.link, deadline=a.deadline,
                             summary=a.summary)
             print(rec["id"])
+            if not rec["summary"]:      # stderr: stdout is the id alone, for whoever reads it
+                print("local only: no --summary, others can't see this row", file=sys.stderr)
             _try_sync(ws, hooks)
         elif a.cmd == "list":
             for r in store.read(ws):

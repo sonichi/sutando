@@ -139,6 +139,14 @@ class RoundTrip(_Ws):
         self.assertEqual(self.cli("list")[1], "")
         self.assertEqual(len(self.cli("list", "--all")[1].splitlines()), 2)
 
+    def test_a_row_without_a_summary_says_it_stays_local(self):
+        for summary, said in ((None, "local only: no --summary, others can't see this row\n"), ("a shareable line", "")):
+            room, err = FakeRoom(), io.StringIO()
+            with redirect_stderr(err):
+                cid = self.add(h=hooks(room=room), summary=summary)
+            self.assertRegex(cid, r"^cm-[0-9a-f]{8}$", "stdout is the id alone")
+            self.assertEqual((err.getvalue(), len(room.rows)), (said, 0 if summary is None else 1))
+
     def test_bad_input_writes_nothing(self):
         for trig in ("when it ships", "pr:acme/widget#42:live", "time:tomorrow", "time:2026-12-24T09:00",
                      "reply:general/someone", "check:", "check:true", "check:file_exists /etc/hosts",
