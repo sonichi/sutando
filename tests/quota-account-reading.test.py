@@ -268,6 +268,23 @@ class Reading(base.Served):
         self.assertEqual(got["seven_day"]["used_pct"], 50.0, "the new record's number, not the captured 43")
         self.assertLessEqual(later - got["checked_at"], qs.ACCOUNT_READING_MAX_AGE_S)
 
+    def test_the_gateway_adapters_hook_returns_the_rebuilt_reading_and_none_for_a_bad_basis(self):
+        spec = importlib.util.spec_from_file_location("gw_adapter_for_reading", HERE.parent / "src" / "remote-gateway-bridge.py")
+        adapter = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(adapter)
+        self.between()
+        payload, basis = self.captured()
+        with mock.patch.object(adapter, "WS", self.ws), mock.patch.object(qs.time, "time", lambda: self.clock + 1):
+            got = adapter._SUTANDO_QUOTA_READING_CHECK(basis)
+            self.assertEqual(got["seven_day"]["used_pct"], 43.0)
+            self.assertIsNone(adapter._SUTANDO_QUOTA_READING_CHECK(("other",) + tuple(basis[1:])))
+            self.assertIsNone(adapter._SUTANDO_QUOTA_READING_CHECK(None))
+
+    def test_a_basis_that_is_not_a_basis_gives_no_reading(self):
+        self.between()
+        for bad in (None, 5, "x", (), object()):
+            self.assertIsNone(qs.reading_for_basis(self.ws, bad, self.clock + 1))
+
     def test_a_captured_reading_past_its_max_age_with_no_newer_record_is_dropped(self):
         self.between()
         payload, basis = self.captured()
