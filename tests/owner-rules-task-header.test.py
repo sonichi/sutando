@@ -55,6 +55,16 @@ class Value(unittest.TestCase):
         self.assertEqual(cleaned['rules'][0]['text'], 'End every answer with the word [x].')
         self.assertEqual(ltp.owner_rules_value({'rules': [{'text': 'gone'}]}, lambda text: ''), '')
 
+    def test_a_rule_is_cleaned_before_it_is_cut_to_length_in_both_copies(self):
+        secret = 'S3CRET-' + 'q' * 33
+        long = {'rules': [{'id': 'r', 'text': 'word ' * 198 + secret + ' and the rest.'}]}
+        for module in (ltp, importlib.import_module('ag2_sparrow.local_task_protocol')):
+            value = module.owner_rules_value(long, lambda text: text.replace(secret, '[x]'))
+            text = json.loads(value)['rules'][0]['text']
+            self.assertNotIn(secret[:10], value, 'the part of it before the cut')
+            self.assertLessEqual(len(text), module.OWNER_RULE_MAX_CHARS)
+            self.assertTrue(text.startswith('word word ') and text.endswith('[x] and th'), text[-20:])
+
 
 class Block(unittest.TestCase):
     def test_the_block_quotes_each_rule_then_gives_the_note(self):

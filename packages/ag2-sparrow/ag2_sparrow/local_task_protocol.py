@@ -1260,9 +1260,11 @@ def owner_rules_value(value, redact=None) -> str:
     rules = value.get("rules") if isinstance(value, dict) else None
     kept = []
     for rule in rules if isinstance(rules, list) else []:
-        text = _one_line_text(rule.get("text"), OWNER_RULE_MAX_CHARS) if isinstance(rule, dict) else ""
+        text = _one_line_text(rule.get("text"), None) if isinstance(rule, dict) else ""
         if redact is not None and text:
-            text = _one_line_text(redact(text), OWNER_RULE_MAX_CHARS)
+            text = _one_line_text(redact(text), None)
+        # Cut only after cleaning: a cut first can leave part of a secret that no longer reads as one.
+        text = text[:OWNER_RULE_MAX_CHARS]
         if not text:
             continue
         kept.append({"id": _one_line_text(rule.get("id"), 64), "text": text,

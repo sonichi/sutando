@@ -291,6 +291,37 @@ class Hooks(unittest.TestCase):
         self.assertEqual(kept[1], "End every answer with the word Kumquat-7731.")
         self.assertTrue(kept[0].startswith("Use ") and kept[0].endswith(" for the repo."), kept[0])
 
+    def test_a_secret_across_the_length_cap_of_a_rule_leaves_no_part_of_itself_anywhere(self):
+        token = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+        rules = {"rules": [{"id": "rule_1", "text": "word " * 198 + token + " and the rest."}]}
+        part = token[:10]                                           # what a cut at the cap would keep
+        self.assertEqual(rules["rules"][0]["text"][:gw.local_task_protocol.OWNER_RULE_MAX_CHARS][-10:], part)
+
+        def rule_in(text):
+            header = [ln for ln in text.splitlines() if ln.startswith("owner_rules: ")]
+            self.assertEqual(len(header), 1)
+            return json.loads(header[0][len("owner_rules: "):])["rules"][0]["text"]
+        self.addCleanup(self.forget, "task-or-cut", "task-or-cut-held")
+        self.assertIsNotNone(gw._write_task(_task("task-or-cut", owner_rules=rules)))
+        plain = (gw.TASKS_DIR / "task-or-cut.txt").read_text()
+        self.assertNotIn(part, plain, "the header and the block of a task published at once")
+        self.assertTrue(rule_in(plain).startswith("word word "))
+        self.assertLessEqual(len(rule_in(plain)), gw.local_task_protocol.OWNER_RULE_MAX_CHARS)
+        tid = "task-or-cut-held"
+        fake, inflight = self.served_acked(tid), {tid}
+        self.assertEqual(gw._write_task(_task(tid, lease_id="L2", source_event_id="$e", owner_rules=rules)),
+                         (tid, True), "served again under L2: held")
+        saved = self.saved(tid).read_text()
+        self.assertNotIn(part, saved, "the saved copy")
+        self.assertIn("word word ", saved)
+        fake.answers[f"/v1/tasks/{tid}/ack"] = lambda p: _ack(tid, 2)
+        self.assertTrue(gw._post_task_ack(tid, durable=True, lease_id="L2"))
+        gw._ATTEMPTS.take_ownership()                               # a restart before it runs
+        gw._post_task_beats(inflight, force=True)
+        text = (gw.TASKS_DIR / f"{gw._ATTEMPTS.get(tid)['run']}.txt").read_text()
+        self.assertNotIn(part, text, "the task file rendered from the saved copy")
+        self.assertTrue(rule_in(text).startswith("word word "))
+
     def test_a_long_question_is_capped_in_the_task_file(self):
         q = {"question_id": "rq_long", "expected_revision": 1, "prompt": "x" * 50000}
         self.assertIsNotNone(gw._write_task(_task("task-rq-long", room_question=q)))
