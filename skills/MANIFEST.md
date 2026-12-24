@@ -203,7 +203,7 @@ refuses their fields on a developer-only skill. Which directories depends on the
 - `documented_for_core` (`src/inline-tools.ts`): `<repo>/skills`, `<workspace>/skills` and
   `$SUTANDO_MEMORY_DIR/skills`;
 - `pending_questions_store`, `owner_question_gate`, `result_gate`, `on_launch`, `on_stop_requested`, `on_session_config`,
-  `on_session_route` and `platform_card_taps` (`src/skill_roots.py`): `<repo>/skills` and `<workspace>/skills`;
+  `on_session_route`, `platform_card_taps` and `known_accounts` (`src/skill_roots.py`): `<repo>/skills` and `<workspace>/skills`;
 - `hooks` (`src/skill_hooks.py`), `claude_plugin` (`src/skill-manifest-config.sh`) and
   `supervised_worker` (`src/sparrowd.py`): `<repo>/skills` only.
 
@@ -283,6 +283,13 @@ it raises), ask-owner holds the question even when another declaration works: it
 sends and records nothing, and exits 4. `skills/flaky-to-author` declares one: a flaky test goes to
 its author, not to the owner. `skills/owner-ask-gate` declares one, off until a
 computer turns it on: a lint on the shape of a pull-request card.
+
+## Known accounts (`known_accounts`)
+
+`"known_accounts": "scripts/<reader>.py"` declares a script whose `labels(workspace)` returns the names of
+the sign-ins the skill keeps ("email" or "email · organisation"). `src/policy/egress/account_identity.py`
+reads every declaration when it checks a message for anyone but the owner. It must be quick, read no
+credential and print nothing; one that fails is reported in one line and blocks no message.
 
 ## Result gate (`result_gate`)
 
