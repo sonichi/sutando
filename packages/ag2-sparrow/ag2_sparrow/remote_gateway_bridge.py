@@ -835,12 +835,18 @@ _HITL_OWNER_UNKNOWN = "hitl: card click ignored, owner unknown"
 _ROSTER_PARTIAL_KEYS = ("next", "next_batch", "next_token", "has_more", "truncated", "partial")
 
 
+# Why the last owner-DM read of each kind said nothing, for a line that must say it; "" when it did.
+_OWNER_DM_UNREAD = {"owner": "", "members": ""}
+
+
 def _room_roster(room: str, timeout: float = 10) -> "frozenset | None":
     """Every member of `room`, from one complete and well-formed read; None for a failed read, an
     answer that says it is partial, or any row that is not exactly one distinct user id."""
     try:
         answer = _req("POST", "/v1/room", {"op": "members", "room_id": room}, timeout=timeout)
-    except Exception:  # noqa: BLE001 - unreadable is undecided, never a roster
+        _OWNER_DM_UNREAD["members"] = ""
+    except Exception as e:  # noqa: BLE001 - unreadable is undecided, never a roster
+        _OWNER_DM_UNREAD["members"] = diagnostics.describe(e)
         return None
     if not isinstance(answer, dict) or answer.get("error") or not isinstance(answer.get("members"), list):
         return None
@@ -9961,8 +9967,11 @@ def _owner_read_now(timeout: float) -> str:
     """This connection's owner, read from the registry for this call; "" when it cannot be read.
     A configured owner is never an answer here: only the registry knows a relink."""
     try:
-        return _registry_owner(timeout)[0]
-    except Exception:  # noqa: BLE001 - an owner that cannot be read is unknown
+        owner = _registry_owner(timeout)[0]
+        _OWNER_DM_UNREAD["owner"] = "" if owner else "the registry answer names no owner for this agent"
+        return owner
+    except Exception as e:  # noqa: BLE001 - an owner that cannot be read is unknown
+        _OWNER_DM_UNREAD["owner"] = diagnostics.describe(e)
         return ""
 
 

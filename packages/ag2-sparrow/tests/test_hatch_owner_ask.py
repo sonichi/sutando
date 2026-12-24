@@ -310,6 +310,26 @@ class Asking(Base):
                 self.space.owner, self.space.members = owner, members
                 self.assertEqual(REAL_HOLD(self.cfg, record, owner_ask.client(self.cfg)) is None, free)
 
+    def test_the_log_says_why_the_dm_was_not_confirmed_and_names_nobody(self):
+        from ag2_sparrow import remote_gateway_bridge as bridge
+        record = {"room": DM, "agent": AGENT, "owner": OWNER}
+
+        def answer(method, path, *a, **k):
+            if path == "/v1/agents":
+                raise ValueError("Unterminated string")
+            return {"members": [{"user_id": AGENT}]}
+        log, out = self.state / "bridge.log", io.StringIO()
+        self.space.members = [AGENT]
+        with mock.patch.dict(os.environ), mock.patch.object(bridge, "_req", answer), contextlib.redirect_stdout(out), \
+                mock.patch.object(bridge, "_LOG_DIR", self.state), mock.patch.object(bridge, "_LOG_FILE", log):
+            self.assertIsNotNone(REAL_HOLD(self.cfg, record, owner_ask.client(self.cfg)))
+        line = log.read_text()
+        for words in ("owner: not read, ValueError", "room: 1 members", "over MCP: 1 members, the same agent", "; held"):
+            self.assertIn(words, line)
+        for secret in (DM, AGENT, OWNER, "relay-secret"):
+            self.assertNotIn(secret, line)
+        self.assertEqual(out.getvalue(), "", "the hook's step answers on stdout")
+
     def test_what_the_relay_cannot_say_is_read_over_the_road_the_card_takes_and_is_as_exact(self):
         from ag2_sparrow import remote_gateway_bridge as bridge
         record, both, third = {"room": DM, "agent": AGENT, "owner": OWNER}, [AGENT, OWNER], [AGENT, OWNER, ASKER]

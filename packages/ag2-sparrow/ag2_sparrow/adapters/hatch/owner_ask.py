@@ -116,17 +116,27 @@ def _dm_hold(cfg: dict, record: dict, call: agent_actions.Client) -> "str | None
                       ("AGENT_MXID", "AGENT_MXID")):
         if cfg.get(key):
             os.environ[name] = cfg[key]
-    from ... import remote_gateway_bridge
+    from ... import remote_gateway_bridge as bridge
     two, room = {k: record[k] for k in ("agent", "owner")}, record["room"]
-    why = remote_gateway_bridge._owner_dm_send_hold(room, two)
-    if why is None or (remote_gateway_bridge._room_roster(room, 5.0) or set()) - set(two.values()):
-        return why
-    try:
-        members = call.read("room.members.list", {}, room).get("members")
-        ids = sorted(m["user_id"] for m in members)
-        return None if ids == sorted(two.values()) and _who(call, cfg) == two else why
-    except (agent_actions.ActionError, NotAsked, KeyError, TypeError):
-        return why
+    why = bridge._owner_dm_send_hold(room, two)
+    if why is None:
+        return None
+    relay, over_mcp = bridge._room_roster(room, 5.0), "not asked"
+    if not (relay or set()) - set(two.values()):
+        try:
+            ids = sorted(m["user_id"] for m in call.read("room.members.list", {}, room)["members"])
+            same = _who(call, cfg) == two
+            over_mcp = "confirmed" if same and ids == sorted(two.values()) else \
+                f"{len(ids)} members, {'the same' if same else 'another'} agent and owner"
+        except (agent_actions.ActionError, NotAsked, KeyError, TypeError) as e:
+            over_mcp = f"not read ({diagnostics.describe(e)})"
+    # Only to the file: this can run in the hook's step, whose stdout is its answer. Counts, never an id.
+    owner = bridge._OWNER_DM_UNREAD["owner"]
+    members = f"{len(relay)} members" if relay is not None else bridge._OWNER_DM_UNREAD["members"] or "not a full list"
+    bridge._append_log_file("[remote-gateway-bridge] owner card: " + diagnostics.scrub(
+        f"the owner DM was not confirmed over the relay (owner: {'not read, ' + owner if owner else 'read'}; "
+        f"room: {members}); over MCP: {over_mcp}; {'sent' if over_mcp == 'confirmed' else 'held'}"))
+    return None if over_mcp == "confirmed" else why
 
 
 def _to_owner(cfg: dict, call: agent_actions.Client, record: dict, action: str, arguments: dict, suffix="") -> dict:
