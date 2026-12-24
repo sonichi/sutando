@@ -110,7 +110,7 @@ class _DmHeld(agent_actions.ActionError):
 
 def _dm_hold(cfg: dict, record: dict, call: agent_actions.Client) -> "str | None":
     """Why nothing may go to the owner's DM now, or None. It may only when the record's owner is the registered
-    owner and exactly the two are in the room. The relay is asked first, once: another owner, someone else, a
+    owner and exactly the two are in the room. The relay is asked first, once: another owner or none, someone else, a
     missing member or an unclear list there is final. Only what it could not read is asked over `call`, which must confirm both."""
     os.environ["AG2_DEVICE_ENV"] = str(_cli.device_env_path())
     for key, name in (("STATE_DIR", "AGENT_CONNECT_STATE_DIR"), ("GATEWAY_INSTANCE", "GATEWAY_INSTANCE"),

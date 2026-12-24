@@ -335,7 +335,9 @@ class Asking(Base):
             if path == "/v1/agents":
                 if relay_owner is None:
                     raise ValueError("Unterminated string")
-                return {"agents": [{"id": AGENT, "owner": relay_owner}] if relay_owner else []}
+                if isinstance(relay_owner, dict):
+                    return relay_owner
+                return {"agents": [{"id": AGENT, "owner": relay_owner}]}
             members = rooms.pop(0) if len(rooms) > 1 else rooms[0]
             if members is None:
                 raise ValueError("Unterminated string")
@@ -357,14 +359,16 @@ class Asking(Base):
         other = "@new-owner:example.org"
         sent = set()
         for owner_is, relay_owner in (("same", OWNER), ("another", other), ("another server's", "@owner:else.org"),
-                                      ("nobody", ""), ("failed", None)):
+                                      ("nobody", ""), ("null", {"agents": [{"id": AGENT, "owner": None}]}),
+                                      ("no row", {"agents": [{"id": ASKER, "owner": OWNER}]}),
+                                      ("an empty list", {"agents": []}), ("no list", {"error": "e"}), ("failed", None)):
             for room, relay_room in {**self.ROOMS, **self.UNCLEAR, **self.NO_LIST}.items():
                 for mcp_owner in (OWNER, other):
                     for mcp, mcp_room in {**self.ROOMS, **self.UNCLEAR}.items():
                         cell = (owner_is, room, "same" if mcp_owner == OWNER else "another", mcp)
                         with self.subTest(cell):
                             goes, calls, asked, _log = self.dm_hold(relay_owner, relay_room, mcp_owner, mcp_room)
-                            open_ = owner_is in ("same", "nobody", "failed") and (
+                            open_ = owner_is in ("same", "no list", "failed") and (
                                 room in ("the two", "failed", *self.NO_LIST))
                             settled = owner_is == "same" and room == "the two"
                             self.assertEqual(asked, open_ and not settled, "MCP is asked only what the relay left open")
@@ -373,12 +377,20 @@ class Asking(Base):
                             if goes:
                                 sent.add(cell)
         self.assertEqual({c for c in sent if c[2:] == ("same", "the two")},
-                         {(o, r, "same", "the two") for o in ("same", "nobody", "failed")
+                         {(o, r, "same", "the two") for o in ("same", "no list", "failed")
                           for r in ("the two", "failed", *self.NO_LIST)})
         self.assertEqual({c[:2] for c in sent if c[2:] != ("same", "the two")}, {("same", "the two")})
 
     def test_a_former_owner_gets_no_card_when_only_mcp_still_names_them(self):
         self.assertFalse(self.dm_hold("@new-owner:example.org", [AGENT, OWNER], OWNER, [AGENT, OWNER])[0])
+
+    def test_a_registry_that_names_nobody_for_this_agent_blocks_and_mcp_is_not_asked(self):
+        for name, answer in (("no row", {"agents": [{"id": ASKER, "owner": OWNER}]}), ("an empty list", {"agents": []}),
+                             ("a cleared owner", {"agents": [{"id": AGENT, "owner": ""}]})):
+            with self.subTest(name):
+                goes, _calls, asked, log = self.dm_hold(answer, [AGENT, OWNER], OWNER, [AGENT, OWNER])
+                self.assertEqual((goes, asked), (False, False))
+                self.assertIn("owner: nobody", log)
 
     def test_a_third_person_seen_once_blocks_even_if_a_later_read_fails(self):
         third = [AGENT, OWNER, self.THIRD]

@@ -757,13 +757,14 @@ def _read_private_json(path: Path) -> "dict | None":
         return None
 
 
-def _registry_row(identity: str, timeout: "float | None" = None) -> dict:
-    """The /v1/agents row of `identity`, {} for a missing or malformed reading. Raises when the request fails."""
+def _registry_row(identity: str, timeout: "float | None" = None) -> "dict | None":
+    """The /v1/agents row of `identity`: {} when the list has none, None when the answer has no list. Raises when
+    the request fails."""
     answer = (_req("GET", "/v1/agents") if timeout is None
               else _req("GET", "/v1/agents", timeout=timeout))
     agents = answer.get("agents") if isinstance(answer, dict) else None
     return next((row for row in agents if isinstance(row, dict) and row.get("id") == identity), {}) \
-        if isinstance(agents, list) else {}
+        if isinstance(agents, list) else None
 
 
 def _registry_owner(timeout: "int | None" = None) -> "tuple[str, str]":
@@ -772,7 +773,7 @@ def _registry_owner(timeout: "int | None" = None) -> "tuple[str, str]":
     identity = _reenroll_identity()
     if not identity:
         return "", ""  # no local identity to match; never fall through to a row keyed by ""
-    row = _registry_row(identity, timeout)
+    row = _registry_row(identity, timeout) or {}
     owner, hint = str(row.get("owner") or ""), str(row.get("owner_dm_room") or "")
     return gateway_instance.owner_mxid(owner, identity), gateway_instance.owner_room(hint, identity)
 
@@ -9975,7 +9976,7 @@ _OWNER_PRIVATE_KEY = "owner_private"
 
 # What one relay read says of an owner DM. Only NOT_READ leaves a question open; the others are answers.
 NOT_READ = "not read"
-OWNER_SAME, OWNER_OTHER = "the same", "another"
+OWNER_SAME, OWNER_OTHER, OWNER_NOBODY = "the same", "another", "nobody"
 ROOM_EXACT, ROOM_ELSE, ROOM_MISSING, ROOM_UNCLEAR = (
     "exactly the two", "someone else", "a member missing", "an unclear list")
 
@@ -9990,12 +9991,15 @@ def _owner_dm_facts(room: str, agent: str, owner: str = "", owner_first: bool = 
     """Whether `owner` (with none, whoever is registered) is the registered owner of `agent`, and whether only
     the two are in `room`: each read once, for this send. A name or a member that was read counts even in an
     answer that is otherwise unusable. `owner_first` leaves the members unread when the owner was not read."""
-    named, detail = "", []
+    row, detail = None, []
     try:
-        named = str(_registry_row(agent, OWNER_DM_SEND_CHECK_TIMEOUT_S).get("owner") or "") if agent else ""
-        detail += [] if named else ["the registry names no owner"]
+        row = _registry_row(agent, OWNER_DM_SEND_CHECK_TIMEOUT_S) if agent else None
+        detail += ["no agent list"] if row is None else []
     except Exception as e:  # noqa: BLE001 - an owner that cannot be read is unknown
         detail.append(diagnostics.describe(e))
+    named = str((row or {}).get("owner") or "")
+    if row is not None and not named:
+        return OwnerDmFacts(OWNER_NOBODY, NOT_READ)  # the list always holds the caller: its silence is an answer
     registered = gateway_instance.owner_mxid(named, agent) if named else ""
     owner = owner or registered
     if named and (registered != owner or not owner or owner == agent):
