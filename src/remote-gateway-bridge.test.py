@@ -2692,7 +2692,8 @@ def main() -> int:
     class _Bounce(_hs.BaseHTTPRequestHandler):
         def do_GET(self):
             if self.path == "/ok":
-                self.send_response(200); self.end_headers(); self.wfile.write(b"OK"); return
+                self.send_response(200); self.send_header("Content-Length", "2")
+                self.end_headers(); self.wfile.write(b"OK"); return
             if self.path in ("/short", "/full", "/identity"):
                 self.send_response(200); self.send_header("Content-Length", "18000")
                 if self.path == "/identity":
