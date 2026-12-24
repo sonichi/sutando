@@ -1,5 +1,5 @@
 {
-  "about": "What the platform puts on a room message's task (`watch_mode`) and whether the engine may answer it in the room. The platform and the engine each test their own half against this same file.",
+  "about": "What the platform puts on a room message's task and whether the engine may answer it in the room. `watch_mode` `observe`: read, never answer. In a room the agent watches quietly every message carries `room_watch` `observe` and `sender_may_ask`: one whose `sender_may_ask` is not true is only read, also when it names the agent. The platform and the engine each test their own half against this same file.",
   "observe_capability": "watch-observe-v1",
   "cases": [
     {
@@ -18,7 +18,9 @@
         "user_id": "@member:hs.example",
         "access_tier": "guest",
         "requested_access_tier": "team",
-        "mentions_you": "true"
+        "mentions_you": "true",
+        "room_watch": "observe",
+        "sender_may_ask": true
       },
       "answered_in_room": true
     },
@@ -37,7 +39,9 @@
         "channel_kind": "room",
         "user_id": "@owner:hs.example",
         "access_tier": "owner",
-        "mentions_you": "true"
+        "mentions_you": "true",
+        "room_watch": "observe",
+        "sender_may_ask": true
       },
       "answered_in_room": true
     },
@@ -58,7 +62,9 @@
         "access_tier": "guest",
         "requested_access_tier": "team",
         "mentions_you": "false",
-        "watch_mode": "observe"
+        "watch_mode": "observe",
+        "room_watch": "observe",
+        "sender_may_ask": true
       },
       "answered_in_room": false
     },
@@ -99,7 +105,9 @@
         "user_id": "@sibling.agent:hs.example",
         "access_tier": "guest",
         "requested_access_tier": "team",
-        "mentions_you": "true"
+        "mentions_you": "true",
+        "room_watch": "observe",
+        "sender_may_ask": true
       },
       "answered_in_room": true
     },
@@ -121,7 +129,9 @@
         "access_tier": "guest",
         "requested_access_tier": "team",
         "mentions_you": "false",
-        "replied_to_you": "true"
+        "replied_to_you": "true",
+        "room_watch": "observe",
+        "sender_may_ask": true
       },
       "answered_in_room": true
     },
@@ -143,7 +153,9 @@
         "access_tier": "guest",
         "requested_access_tier": "team",
         "mentions": "@owner:hs.example",
-        "mentions_you": "true"
+        "mentions_you": "true",
+        "room_watch": "observe",
+        "sender_may_ask": true
       },
       "answered_in_room": true
     },
@@ -165,7 +177,9 @@
         "access_tier": "guest",
         "requested_access_tier": "team",
         "mentions_you": "false",
-        "watch_mode": "observe"
+        "watch_mode": "observe",
+        "room_watch": "observe",
+        "sender_may_ask": true
       },
       "answered_in_room": false
     },
@@ -187,7 +201,9 @@
         "access_tier": "guest",
         "requested_access_tier": "team",
         "mentions_you": "false",
-        "watch_mode": "observe"
+        "watch_mode": "observe",
+        "room_watch": "observe",
+        "sender_may_ask": true
       },
       "answered_in_room": false
     },
@@ -206,7 +222,9 @@
         "channel_kind": "room",
         "user_id": "@owner:hs.example",
         "access_tier": "owner",
-        "mentions_you": "false"
+        "mentions_you": "false",
+        "room_watch": "observe",
+        "sender_may_ask": true
       },
       "answered_in_room": true,
       "playbook": "room-watch"
@@ -244,7 +262,9 @@
         "user_id": "@owner:hs.example",
         "access_tier": "owner",
         "mentions_you": "false",
-        "watch_mode": "observe"
+        "watch_mode": "observe",
+        "room_watch": "observe",
+        "sender_may_ask": true
       },
       "answered_in_room": false
     },
@@ -266,7 +286,9 @@
         "access_tier": "owner",
         "mentions": "@sibling.agent:hs.example",
         "mentions_you": "false",
-        "watch_mode": "observe"
+        "watch_mode": "observe",
+        "room_watch": "observe",
+        "sender_may_ask": true
       },
       "answered_in_room": false
     },
@@ -288,7 +310,9 @@
         "access_tier": "owner",
         "mentions_you": "false",
         "replied_to_you": "false",
-        "watch_mode": "observe"
+        "watch_mode": "observe",
+        "room_watch": "observe",
+        "sender_may_ask": true
       },
       "answered_in_room": false
     },
@@ -309,7 +333,9 @@
         "user_id": "@owner:hs.example",
         "access_tier": "owner",
         "mentions": "@sibling.agent:hs.example",
-        "mentions_you": "true"
+        "mentions_you": "true",
+        "room_watch": "observe",
+        "sender_may_ask": true
       },
       "answered_in_room": true
     },
@@ -330,7 +356,128 @@
         "user_id": "@owner:hs.example",
         "access_tier": "owner",
         "mentions_you": "true",
+        "replied_to_you": "false",
+        "room_watch": "observe",
+        "sender_may_ask": true
+      },
+      "answered_in_room": true
+    },
+    {
+      "name": "someone who may not ask writes, nobody addressed, watching for the owner",
+      "card": {
+        "visibility": "all",
+        "trigger": "always",
+        "watchMode": "observe",
+        "memberAccessTier": "none"
+      },
+      "from": "member",
+      "addressed": false,
+      "task": {
+        "source": "ag2space",
+        "channel_id": "!room:hs.example",
+        "channel_kind": "room",
+        "user_id": "@member:hs.example",
+        "access_tier": "guest",
+        "mentions_you": "false",
+        "watch_mode": "observe",
+        "room_watch": "observe",
+        "sender_may_ask": false
+      },
+      "answered_in_room": false
+    },
+    {
+      "name": "someone who may not ask mentions it, watching for the owner",
+      "card": {
+        "visibility": "all",
+        "trigger": "always",
+        "watchMode": "observe",
+        "memberAccessTier": "none"
+      },
+      "from": "member",
+      "addressed": true,
+      "how": "mention",
+      "task": {
+        "source": "ag2space",
+        "channel_id": "!room:hs.example",
+        "channel_kind": "room",
+        "user_id": "@member:hs.example",
+        "access_tier": "guest",
+        "mentions_you": "false",
+        "watch_mode": "observe",
+        "room_watch": "observe",
+        "sender_may_ask": false
+      },
+      "answered_in_room": false
+    },
+    {
+      "name": "someone who may not ask replies to its message, watching for the owner",
+      "card": {
+        "visibility": "all",
+        "trigger": "always",
+        "watchMode": "observe",
+        "memberAccessTier": "none"
+      },
+      "from": "member",
+      "addressed": true,
+      "how": "reply",
+      "task": {
+        "source": "ag2space",
+        "channel_id": "!room:hs.example",
+        "channel_kind": "room",
+        "user_id": "@member:hs.example",
+        "access_tier": "guest",
+        "mentions_you": "false",
+        "watch_mode": "observe",
+        "room_watch": "observe",
+        "sender_may_ask": false,
         "replied_to_you": "false"
+      },
+      "answered_in_room": false
+    },
+    {
+      "name": "someone not on its list of people mentions it, watching for the owner",
+      "card": {
+        "visibility": "all",
+        "trigger": "always",
+        "watchMode": "observe",
+        "audience": "specific",
+        "audienceUsers": []
+      },
+      "from": "member",
+      "addressed": true,
+      "how": "mention",
+      "task": {
+        "source": "ag2space",
+        "channel_id": "!room:hs.example",
+        "channel_kind": "room",
+        "user_id": "@member:hs.example",
+        "access_tier": "guest",
+        "mentions_you": "false",
+        "watch_mode": "observe",
+        "room_watch": "observe",
+        "sender_may_ask": false
+      },
+      "answered_in_room": false
+    },
+    {
+      "name": "the owner addresses it where only the owner may ask, watching for the owner",
+      "card": {
+        "visibility": "all",
+        "trigger": "always",
+        "watchMode": "observe",
+        "memberAccessTier": "none"
+      },
+      "from": "owner",
+      "addressed": true,
+      "task": {
+        "source": "ag2space",
+        "channel_id": "!room:hs.example",
+        "channel_kind": "room",
+        "user_id": "@owner:hs.example",
+        "access_tier": "owner",
+        "mentions_you": "true",
+        "room_watch": "observe",
+        "sender_may_ask": true
       },
       "answered_in_room": true
     }
