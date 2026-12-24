@@ -481,6 +481,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 ## `src/delivery/`
 
 - **`__init__.py`** — _(no header comment)_
+- **`account_screen_record.py`** — A local-only copy of the drawn "belongs to another account" screen, with every name replaced.
 - **`channel_key.py`** — Per-channel pull path for task-result files in `results/`.
 - **`codex_pickup.py`** — Codex idle pickup: correlate a completed parent turn and keep bounded local timing evidence.
 - **`codex_recovery.py`** — Bounded Codex liveness probes; terminal errors never acknowledge or replay an owner task.
@@ -585,6 +586,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 ## `src/policy/egress/`
 
 - **`__init__.py`** — _(no header comment)_
+- **`account_identity.py`** — Whether an outgoing text tells someone other than the owner which account this install is signed in to.
 - **`attachment.py`** — Shared file-attachment allowlist for `[file:|send:|attach:]` markers.
 - **`public_digest.py`** — Which 64-hex digests in an outgoing body have verified public provenance.
 - **`result.py`** — Final scan applied to a Team-tier result before any router reads its markers.

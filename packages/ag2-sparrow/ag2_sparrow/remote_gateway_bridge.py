@@ -64,6 +64,7 @@ Stdlib only (urllib) — no new dependencies.
 from __future__ import annotations
 
 import atexit
+import functools
 import glob
 import base64
 import contextlib
@@ -343,7 +344,7 @@ from .proactive_routing import (PROACTIVE_OUTBOX_DIRNAME, about_task, about_task
                                 is_owner_notice, owner_notice_bind, owner_notice_binding, proactive_item_id,
                                 read_attachment, resolve_attachment_path)
 from .team_guardrail import ag2space_tier_lines, owner_mention_lines
-from . import team_result_guard
+from . import account_identity, team_result_guard
 from ._gateway_timings import GatewayTimings
 from . import _intake_owner as poll_owner
 from . import health_command
@@ -2029,11 +2030,17 @@ def _guarded_result_body(tid: str, body: str, queued: bool = False):
     except Exception as exc:
         return None, f"team_result_guard unavailable: {diagnostics.describe(exc)}"
     tfile, tier, scan_sensitive_data = _guard_tier(tid, resolve, filter_enabled)
-    context = {}
+    context, asked = {}, ""
     if tfile is not None:
         try:
-            headers = local_task_protocol.parse_task_headers_trusted(
-                tfile.read_text(encoding="utf-8", errors="replace")).headers
+            headers, asked = account_identity.sender_asked(tfile.read_text(encoding="utf-8", errors="replace"))
+            # Who reads it decides, not who asked; they get one plain line, never silence.
+            told = functools.partial(account_identity.discloses, body, asked)
+            # The owner's DM is looked up over the network, so only for a body that would be stopped.
+            if not account_identity.owner_only(
+                    body, headers, lambda room: not told() or room == resolve_destination(OWNER_PRIVATE)) and told():
+                return _settle_withheld(cached, team_result_guard.TeamResultVerdict(
+                    team_result_guard.VERDICT_LEAK, account_identity.FIXED_LINE, account_identity.ACCOUNT_DETAIL))
             context = {key: headers.get(key, "") for key in (
                 "source", "channel_id", "room_name", "reply_to_event",
                 "source_message_id", "user_id")}
@@ -2047,7 +2054,7 @@ def _guarded_result_body(tid: str, body: str, queued: bool = False):
     verdict = classify(
         body, tier, None, secret_filter=filter_chat_secrets,
         scan_sensitive_data=scan_sensitive_data, attach_roots=attach_roots,
-        allow_attach=allow_attach)
+        allow_attach=allow_attach, asked=asked)
     is_leak = verdict.kind == "leak"
     agent_id = _reenroll_identity()
     owner, unverified = "", ""
@@ -7734,6 +7741,8 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
         task["room_question"], question_found = (_redacted_question(task["room_question"])
                                                  if TURN_CONTEXT else (None, ()))
         task[QUESTION_REDACTED] = list(question_found)
+    # Before any durable writer, as the question is: the task carries only the cleaned rules.
+    task = _with_cleaned_owner_rules(task)
     # One helper decides the tier, once per task, so no tier read can disagree (_sender_tier_and_collaborator).
     sender_tier, collaborator_enabled = _sender_tier_and_collaborator(task)
     # Verified once, at acceptance; a saved generation published later carries it, never a new lookup.
@@ -7812,6 +7821,9 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
             recent = _recent_tasks_value(task.get("recent_tasks")) if sender_tier == "owner" else ""
             if recent:
                 lines.append(f"recent_tasks: {recent}")
+            owner_rules = _owner_rules_line(task.get("owner_rules"))
+            if owner_rules:
+                lines.append(f"owner_rules: {owner_rules}")
             if collaborator_enabled:
                 lines.append("collaborator: true")
                 if task.get("sensitive_data_filter") is False:
@@ -7836,10 +7848,12 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
                 _secret_types = tuple(sorted(set(_secret_types) | set(_filtered.secret_types)))
                 _log(f"redacted pasted secret(s) in {tid} body: "
                      f"{', '.join(sorted(_secret_types))}")
-            lines.append(f"task: {_one_line(_filtered.text)}")
+            # Every sender, the owner included: a body may quote text that is not the sender's own.
+            _body = local_task_protocol.defang_owner_rules_markers(_filtered.text)
+            lines.append(f"task: {_one_line(_body)}")
             # Make the sanitized body authoritative everywhere, not just this task file —
             # _write_owner_activity() re-reads task["task"] independently and isn't vault-aware.
-            task["task"] = _filtered.text
+            task["task"] = _body
             # interaction-model 4D, step 1.5: if a media marker was fetched,
             # stamp structured attachments[]/content_modalities/media_form
             if _media_refs:
@@ -7970,6 +7984,11 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
     # name it here (absolute) so the marker written is the one the guard confines.
     if sender_tier == "team" and isinstance(task.get("signal"), dict):
         lines.extend(_signal_task_media_lines(str(RESULTS_DIR / tid)))
+    # Every tier: the engine's one rendering of the owner_rules header written above.
+    rules_at, rules_block = len(lines), []
+    if TASK_PRELUDE == "sutando":
+        rules_block = local_task_protocol.render_owner_rules_block(next(
+            (ln[len("owner_rules: "):] for ln in lines if ln.startswith("owner_rules: ")), ""))
     # ===SKILL INSTRUCTIONS=== (owner-tier only): prose/numbered lines only, no
     # header-shaped lines, so appending after access_tier keeps it the last one.
     if sender_tier == "owner" and TASK_PRELUDE == "sutando":
@@ -7984,6 +8003,9 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
     if task.get("owner_mentioned") == "true":
         lines.extend(owner_mention_lines(f"results/{tid}.txt"))
     from .local_task_protocol import apply_task_stamper
+    # Every line, whichever field wrote it: names and quoted context are member-written too.
+    lines = [local_task_protocol.defang_owner_rules_markers(ln) for ln in lines]
+    lines[rules_at:rules_at] = rules_block
     task_text = apply_task_stamper("\n".join(lines) + "\n")
     tmp = _stage_durable(_held_dir() / dest.name if hold else dest, task_text)
     if tmp is None:
@@ -8135,10 +8157,26 @@ def _sealed_click_only(task: dict) -> dict:
     return {**task, "card_click": {k: v for k, v in click.items() if k != "input"}}
 
 
+def _owner_rules_line(value) -> str:
+    """A served task's owner rules as the one line that may be written anywhere: bounded, each
+    rule's text with pasted secrets redacted; '' for none."""
+    return local_task_protocol.owner_rules_value(value, lambda text: filter_chat_secrets(text).text)
+
+
+def _with_cleaned_owner_rules(task: dict) -> dict:
+    """`task` with its `owner_rules` replaced by what `_owner_rules_line` keeps of them, or without
+    the field when nothing is kept, so no durable writer is handed the rules as they were served."""
+    if "owner_rules" not in task:
+        return task
+    line = _owner_rules_line(task["owner_rules"])
+    rest = {k: v for k, v in task.items() if k != "owner_rules"}
+    return {**rest, "owner_rules": json.loads(line)} if line else rest
+
+
 def _cleaned_for_reserve(task: dict) -> "tuple[dict, list]":
     """(the copy of a held serve that may be saved, what its redaction found): its body, media
-    markers included, and its wake redacted, never storing a vault command (the owner's is told to
-    resend); its room question was redacted as the task came in."""
+    markers included, its wake and its owner rules redacted, never storing a vault command (the
+    owner's is told to resend); its room question was redacted as the task came in."""
     found = {str(t) for t in task.get(QUESTION_REDACTED) or ()}
     out = {k: v for k, v in _sealed_click_only(task).items()
            if k not in (RESERVE_CLEANED, QUESTION_REDACTED, RESERVE_INTAKE_OWNER, RESERVE_OWNER_VERIFIED)}
@@ -8153,7 +8191,7 @@ def _cleaned_for_reserve(task: dict) -> "tuple[dict, list]":
         out["task"] = r.text
     if "wake" in out:
         out["wake"] = _redact_quoted(out["wake"], found)
-    return out, sorted(found)
+    return _with_cleaned_owner_rules(out), sorted(found)
 
 
 def _save_reserve(wire_tid: str, run: str, lease: "str | None", task: dict,

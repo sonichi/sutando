@@ -41,6 +41,10 @@ an earlier result answered it) refuses a new body with exit 6: nothing would del
 caller hears so instead of a silent success (bug report fb_1ab44366dd). Both fail open in a copy
 without `seat_guard`.
 
+A result read by anyone but the owner that tells which account this install is signed in to is refused once
+with the reason (exit 4); a second one for the same task is replaced by one fixed line
+(`policy/egress/account_identity`).
+
 CLI exit codes: 0 published; 2 refused or misused (nothing written); 3 published, but the
 directory could not be synced afterwards (`PublishedUnconfirmed`), so the body is visible and a
 retry under a new name would duplicate it; 4 refused by a result gate and 5 held because a declared
@@ -382,6 +386,57 @@ def apply_result_gates(path, text: str, scripts) -> "tuple[str, str]":
     return "", text
 
 
+def _account_module():
+    try:
+        from . import account_identity
+    except ImportError:
+        from policy.egress import account_identity
+    return account_identity
+
+
+def tells_account(path, text: str, extra: str = "") -> bool:
+    """Whether `text` published at `path` would tell someone other than the owner this install's account.
+    Who reads it comes from the task's headers and the room; a task that cannot be found is not the owner's."""
+    protocol, _, archive, wsd = _helpers()
+    account = _account_module()
+    workspace = wsd.resolve_workspace(migrate=False).resolve()
+    try:
+        import connections
+        to_owner = lambda room: connections.is_owner_dm(room, workspace)  # noqa: E731
+    except ImportError:
+        to_owner = lambda room: False  # noqa: E731
+    headers, asked = {"channel_kind": "dm"}, ""       # a note that names no room goes to the owner's DM
+    if is_task_result(path):
+        headers = {"access_tier": "guest"}
+        task_id = archive.task_id_from_filename(Path(path).name)
+        tasks = _task_home(task_id, workspace)["tasks"] if task_id else None
+        found = tasks and (archive.find_task_file(tasks, task_id) or protocol.find_archived_task(tasks, task_id))
+        if found:
+            headers, asked = account.sender_asked(found.read_text(encoding="utf-8", errors="replace"))
+    if account.owner_only(text, headers, to_owner):
+        return False
+    return account.discloses(f"{text}\n{extra}" if extra else text, asked, workspace=workspace)
+
+
+TOLD_KEPT_S = 7 * 86400
+
+
+def _told_before(path) -> bool:
+    """Whether this result was already refused for telling the account; records that it now was. A record
+    that cannot be kept reads as told, so the agent is never sent round twice. Records past a week go."""
+    import time
+    try:
+        mark = _helpers()[3].resolve_workspace(migrate=False) / "state" / "account-egress" / Path(path).name
+        mark.parent.mkdir(parents=True, exist_ok=True)
+        for old in mark.parent.iterdir():
+            if old.lstat().st_mtime < time.time() - TOLD_KEPT_S:
+                old.unlink(missing_ok=True)
+        os.close(os.open(mark, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+    except OSError:
+        return True
+    return False
+
+
 def _labels_module():
     try:
         from . import result_labels
@@ -527,6 +582,24 @@ def _main(argv: list[str]) -> int:
     if refusal:
         print(f"result_publish: refused, {refusal}; nothing was published", file=sys.stderr)
         return EXIT_RESULT_GATE_REFUSED
+    try:
+        tells = (is_task_result(path) or is_proactive_result(path)) and tells_account(
+            path, text, "\n".join(filter(None, (title, outcome))))
+    except Exception as exc:  # noqa: BLE001 - the bridge checks again; a reply never waits on this
+        print(f"result_publish: warning: account check not run ({type(exc).__name__})", file=sys.stderr)
+        tells = False
+    if tells:
+        account = _account_module()
+        if not _told_before(path):
+            print(f"result_publish: refused, {account.REFUSAL}; nothing was published", file=sys.stderr)
+            return EXIT_RESULT_GATE_REFUSED
+        print(f"result_publish: it still tells the account, so this was published instead: {account.FIXED_LINE}",
+              file=sys.stderr)
+        # A proactive note keeps the lines that say where it goes: the fixed line is for that room.
+        lead = [] if is_task_result(path) else [f"[{'channel' if a.kind == 'redirect' else 'thread'}: {a.value}]\n"
+                                                for a in _helpers()[1].parse_markers(text).actions
+                                                if a.kind in ("redirect", "thread")]
+        text, title, outcome = "".join(lead) + account.FIXED_LINE, None, None
     reason = None if allow else undeliverable_reason(path, text)
     if reason:
         print(f"result_publish: refused, {reason}: nothing would deliver this body; send it "

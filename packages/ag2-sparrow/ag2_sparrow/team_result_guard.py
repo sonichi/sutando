@@ -41,12 +41,14 @@ try:  # pragma: no cover - the packaged twin exercises the relative imports
     from .task_archive import find_task_file
     from .file_lock import lock_fd, unlock_fd
     from .public_digest import anonymous_fetch, configured_sources, verified_public_digests
+    from . import account_identity
 except ImportError:
     from result_markers import parse_markers  # monorepo src/ on sys.path
     from local_task_protocol import canonical_access_tier, find_archived_task, parse_task_headers
     from task_archive import find_task_file
     from file_lock import lock_fd, unlock_fd
     from policy.egress.public_digest import anonymous_fetch, configured_sources, verified_public_digests
+    from policy.egress import account_identity
 
 TEAM_LEAK_RESULT = (
     "I completed the Team task, but the response was withheld because it may "
@@ -299,7 +301,7 @@ def scan_team_result(body: str, repo: Path, secret_filter=None,
                      scan_sensitive_data: bool = True,
                      allow_attach: bool = False,
                      attach_roots=(), digest_sources=None,
-                     digest_fetch=anonymous_fetch) -> str:
+                     digest_fetch=anonymous_fetch, asked: str = "") -> str:
     """Return `body` unchanged, or raise TeamResultLeakError if it must be withheld."""
     kinds = {action.kind for action in parse_markers(body or "").actions}
     # dm-only only suppresses a redirect the guard already withholds, and a
@@ -315,7 +317,9 @@ def scan_team_result(body: str, repo: Path, secret_filter=None,
         raise TeamResultLeakError("result delivery control marker")
     # Suppression is deliberately absent: redirect and attach move data
     # somewhere the sender should not reach, a skip marker moves nothing.
-    # Marker checks stay above this narrow scanner opt-out.
+    # Marker and account checks stay above this narrow scanner opt-out.
+    if account_identity.discloses(body, asked):
+        raise TeamResultLeakError(account_identity.ACCOUNT_DETAIL)
     if not scan_sensitive_data:
         return body
     if carries_internal_error_detail(body):
@@ -1259,7 +1263,7 @@ def classify_result_for_tier(body: str, tier, repo: Path,
                              scan_sensitive_data: bool = True,
                              allow_attach: bool = False,
                              honor_suppressions: bool = True,
-                             attach_roots=()) -> TeamResultVerdict:
+                             attach_roots=(), asked: str = "") -> TeamResultVerdict:
     """The guard-owned policy verdict. Adapters apply transport mechanics only;
     re-deciding (or bypassing) this classification in a bridge is a boundary
     violation, not an implementation choice."""
@@ -1273,7 +1277,7 @@ def classify_result_for_tier(body: str, tier, repo: Path,
         return TeamResultVerdict(
             VERDICT_DELIVER,
             scan_team_result(body, repo, secret_filter, scan_sensitive_data,
-                         allow_attach=allow_attach, attach_roots=attach_roots),
+                         allow_attach=allow_attach, attach_roots=attach_roots, asked=asked),
             None)
     except TeamResultLeakError as exc:
         if str(exc) == "result delivery control marker":
@@ -1342,6 +1346,9 @@ def guard_proactive_for_destination(body: str, destination, owner_destination, d
     """
     if destination is None or destination == owner_destination:
         return body, None
+    # The whole body: a file its markers attach goes to that audience too.
+    if account_identity.discloses(body):
+        return account_identity.FIXED_LINE, account_identity.ACCOUNT_DETAIL
     safe, reason = guard_result_for_tier(parse_markers(body or "").body, destination_tier, repo,
                                          secret_filter, scan_sensitive_data, honor_suppressions=False)
     return (body, None) if reason is None else (safe, reason)

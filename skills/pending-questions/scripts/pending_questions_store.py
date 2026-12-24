@@ -235,6 +235,11 @@ class ScriptDbClient:
         self._deadline = None
         self._proc = None
         self._wanted = False
+        self._shut = False
+
+    def shut(self) -> None:
+        """No request starts after this; one in flight ends with its session."""
+        self._shut = True
 
     @contextmanager
     def operation(self):
@@ -273,6 +278,8 @@ class ScriptDbClient:
             proc.wait()
 
     def remaining_timeout(self):
+        if self._shut:
+            raise StoreError("room database: this client is closed")
         timeout = self.timeout
         if self._deadline is not None:
             timeout = min(timeout, self._deadline - time.monotonic())
@@ -588,7 +595,8 @@ class RoomDbStore:
                         "priority": cells.get("priority") or None, "stale": stale_marks(cells),
                         "incomplete": _mark(cells, "recovery") == INCOMPLETE, "answer": cells.get("answer") or None,
                         "asked_at": created / 1000 if isinstance(created, (int, float)) else None,
-                        "status": effective_status(cells)})
+                        "status": effective_status(cells), "owner_status": owner_status(cells),
+                        "click_token": click_token(cells)})
         return out
 
     def open_entries(self) -> list:

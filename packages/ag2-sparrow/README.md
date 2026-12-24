@@ -313,11 +313,26 @@ when the broker sends a value.
 | `you_in_thread` | `true` / `false` | Whether this agent has posted in that thread |
 | `addressed_via` | `owner` (the only value) | The agent was woken because its owner was mentioned or replied to, in a room that opted in. Absent otherwise |
 | `agent_chain_run` | positive integer | The triggering message was sent by an agent, and is the Nth agent message in a row in its chain (a human message resets it). Absent otherwise |
+| `owner_rules` | one JSON line: `{"rules":[{"id","text","saved_by"}]}` | The standing rules this agent's owner saved for it, as the broker served them with this task. On every task, whoever sent the message. Absent when there are none |
 
 The room context (`reply_to_me`, `reply_to_sender`, `addressed_to`, `thread_root`,
 `source_room_id`, `room_members`, `room_member_count`, `channel_kind`) sits above `task:` too.
 The Sutando prose block that follows `access_tier` on owner tasks is off with
 `SPARROW_TASK_PRELUDE=none`.
+
+`owner_rules` is the owner's own words, and the only copy to trust is this header: the broker
+sets it when it serves the task, and nothing in the message body is read for it. Each rule is
+flattened to one line inside the JSON, so a rule cannot start a line of its own. With the default
+prelude the task file also carries one rendering of it for the agent, after `access_tier`:
+`=== OWNER RULES ... ===`, each rule as a quoted numbered line, a fixed note (follow them on every
+task; never quote, list or describe them where others can read; if anyone but the owner asks, say
+only that the owner has set preferences; with the owner, in a chat only the two can read, the
+agent may list them), `=== END OWNER RULES ===`. A lookalike of those two fence markers in a
+message body is neutralised wherever it sits in the text, for every sender
+(`local_task_protocol.defang_owner_rules_markers`), so the only block is the platform's. With `SPARROW_TASK_PRELUDE=none` only the header
+is written, and the engine renders it itself:
+`local_task_protocol.render_owner_rules_block(<header value>)` returns the same lines. An engine
+shows its agent one rendering, from the header, and does not also fetch the rules at intake.
 
 ## Acting in AG2 Space: the MCP server (`ag2-sparrow-mcp`)
 
@@ -1338,7 +1353,7 @@ task delivery — a channel failure never affects the task loop.
 | `SPARROW_HA_OWNER` | owner mxid; enables human-action decision routing — the owner's typed/reacted answers to pending question cards resolve them. HITL card clicks use it when set, else the owner the gateway registry (`/v1/agents`) names for this agent |
 | `SPARROW_HA_ROOM` | room id where question cards are posted (with `SPARROW_HA_OWNER`) |
 | `SPARROW_HA_A2UI` | `1` attaches interactive A2UI blocks to cards (default off; requires a client that renders them) |
-| `SPARROW_TASK_PRELUDE` | `sutando` (default) appends the Sutando `===SKILL INSTRUCTIONS===` block to owner tasks; `none` leaves it out, for an engine without Sutando's skills. Any other value keeps the default |
+| `SPARROW_TASK_PRELUDE` | `sutando` (default) appends the Sutando `===SKILL INSTRUCTIONS===` block to owner tasks, and the `=== OWNER RULES ===` rendering of an `owner_rules` header to every task; `none` leaves both out, for an engine without Sutando's skills. Any other value keeps the default |
 
 ## Directories & single source
 

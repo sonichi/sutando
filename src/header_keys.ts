@@ -38,6 +38,7 @@ export const HEADER_KEYS: readonly string[] = [
 	'lane',
 	'wake_episode',
 	'recent_tasks',
+	'owner_rules',
 	'thread_root',
 	'source_room_id',
 	'channel_kind',

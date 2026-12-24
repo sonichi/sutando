@@ -1617,6 +1617,11 @@ def _lane_owner_dms(row: Mapping[str, object], workspace: Optional[Path]) -> set
     return {dm for dm in (_owner_dm_as(row, inst, workspace) for inst in names) if dm}
 
 
+def is_owner_dm(room: str, workspace: Optional[Path] = None) -> bool:
+    """Whether `room` is the owner's checked DM with any agent of this install; no record is no."""
+    return bool(room) and any(room in _lane_owner_dms(row, workspace) for row in [{}, *read_rows(workspace)])
+
+
 def unaddressed_owner(workspace: Optional[Path] = None) -> "tuple[Optional[dict], Optional[dict]]":
     """(the row whose bridge owns unaddressed messages, the designated row it was handed from or None).
     Designated: the primary row. A designated lane with no owner DM can only hold them, so they go
