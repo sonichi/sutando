@@ -157,9 +157,15 @@ def read_only_message(headers) -> bool:
             and headers.get("sender_may_ask") != "true")
 
 
+def owner_may_hear(headers) -> bool:
+    """False for a `watch_mode` this engine does not know, which allows no word to anyone, the owner included,
+    whatever else the message carries."""
+    return _watch_mode(headers) in ("", WATCH_ANSWER, WATCH_OBSERVE)
+
+
 def observed_message(headers) -> bool:
-    """Whether the owner may be told about it: not for a `watch_mode` this engine does not know."""
-    return read_only_message(headers) and _watch_mode(headers) in ("", WATCH_ANSWER, WATCH_OBSERVE)
+    """Whether a message that is only read may be told to the owner."""
+    return read_only_message(headers) and owner_may_hear(headers)
 
 
 def observes(skills_root: Path) -> bool:
@@ -168,11 +174,11 @@ def observes(skills_root: Path) -> bool:
 
 
 def resolve_task(headers, skills_root: Path) -> Optional[Path]:
-    """resolve_playbook for a task's own headers, then OBSERVE_PLAYBOOK for a message that is only read, then
-    UNADDRESSED_PLAYBOOK for an unaddressed message."""
-    path = resolve_playbook(headers.get("event_type"), headers.get("playbook"), skills_root)
-    if path is None and read_only_message(headers):
+    """OBSERVE_PLAYBOOK, and no other, for a message that is only read, whatever event or playbook it names; else
+    resolve_playbook for the task's own headers, then UNADDRESSED_PLAYBOOK for an unaddressed message."""
+    if read_only_message(headers):
         return _skill_file(skills_root, OBSERVE_PLAYBOOK)
+    path = resolve_playbook(headers.get("event_type"), headers.get("playbook"), skills_root)
     if path is None and unaddressed_room_message(headers):
         path = _skill_file(skills_root, UNADDRESSED_PLAYBOOK)
     return path

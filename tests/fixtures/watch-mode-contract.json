@@ -6,7 +6,7 @@
       "name": "another person addresses it, watching for the owner",
       "card": {
         "visibility": "all",
-        "trigger": "always",
+        "trigger": "mention",
         "watchMode": "observe"
       },
       "from": "member",
@@ -28,7 +28,7 @@
       "name": "the owner addresses it, watching for the owner",
       "card": {
         "visibility": "all",
-        "trigger": "always",
+        "trigger": "mention",
         "watchMode": "observe"
       },
       "from": "owner",
@@ -49,7 +49,7 @@
       "name": "nobody addresses it, watching for the owner",
       "card": {
         "visibility": "all",
-        "trigger": "always",
+        "trigger": "mention",
         "watchMode": "observe"
       },
       "from": "member",
@@ -92,7 +92,7 @@
       "name": "another of the owner's agents addresses it, watching for the owner",
       "card": {
         "visibility": "all",
-        "trigger": "always",
+        "trigger": "mention",
         "watchMode": "observe"
       },
       "from": "sibling",
@@ -115,7 +115,7 @@
       "name": "a reply to its message, with no mention, watching for the owner",
       "card": {
         "visibility": "all",
-        "trigger": "always",
+        "trigger": "mention",
         "watchMode": "observe"
       },
       "from": "member",
@@ -139,7 +139,7 @@
       "name": "a message that mentions it and its owner, watching for the owner",
       "card": {
         "visibility": "all",
-        "trigger": "always",
+        "trigger": "mention",
         "watchMode": "observe"
       },
       "from": "member",
@@ -163,7 +163,7 @@
       "name": "its name in the text without a mention, watching for the owner",
       "card": {
         "visibility": "all",
-        "trigger": "always",
+        "trigger": "mention",
         "watchMode": "observe"
       },
       "from": "member",
@@ -187,7 +187,7 @@
       "name": "its name in the text, from a client that sends no mention list, watching for the owner",
       "card": {
         "visibility": "all",
-        "trigger": "always",
+        "trigger": "mention",
         "watchMode": "observe"
       },
       "from": "member",
@@ -211,7 +211,7 @@
       "name": "the owner speaks without a mention, watching for the owner",
       "card": {
         "visibility": "all",
-        "trigger": "always",
+        "trigger": "mention",
         "watchMode": "observe"
       },
       "from": "owner",
@@ -249,7 +249,7 @@
       "name": "the owner speaks without a mention where they must mention it, watching for the owner",
       "card": {
         "visibility": "all",
-        "trigger": "always",
+        "trigger": "mention",
         "watchMode": "observe",
         "ownerTrigger": "mention"
       },
@@ -272,7 +272,7 @@
       "name": "the owner asks another agent, watching for the owner",
       "card": {
         "visibility": "all",
-        "trigger": "always",
+        "trigger": "mention",
         "watchMode": "observe"
       },
       "from": "owner",
@@ -296,7 +296,7 @@
       "name": "the owner replies to another agent, watching for the owner",
       "card": {
         "visibility": "all",
-        "trigger": "always",
+        "trigger": "mention",
         "watchMode": "observe"
       },
       "from": "owner",
@@ -320,7 +320,7 @@
       "name": "the owner asks it and another agent, watching for the owner",
       "card": {
         "visibility": "all",
-        "trigger": "always",
+        "trigger": "mention",
         "watchMode": "observe"
       },
       "from": "owner",
@@ -343,7 +343,7 @@
       "name": "the owner replies to another agent and mentions it, watching for the owner",
       "card": {
         "visibility": "all",
-        "trigger": "always",
+        "trigger": "mention",
         "watchMode": "observe"
       },
       "from": "owner",
@@ -366,7 +366,7 @@
       "name": "someone who may not ask writes, nobody addressed, watching for the owner",
       "card": {
         "visibility": "all",
-        "trigger": "always",
+        "trigger": "mention",
         "watchMode": "observe",
         "memberAccessTier": "none"
       },
@@ -389,7 +389,7 @@
       "name": "someone who may not ask mentions it, watching for the owner",
       "card": {
         "visibility": "all",
-        "trigger": "always",
+        "trigger": "mention",
         "watchMode": "observe",
         "memberAccessTier": "none"
       },
@@ -413,7 +413,7 @@
       "name": "someone who may not ask replies to its message, watching for the owner",
       "card": {
         "visibility": "all",
-        "trigger": "always",
+        "trigger": "mention",
         "watchMode": "observe",
         "memberAccessTier": "none"
       },
@@ -438,7 +438,7 @@
       "name": "someone not on its list of people mentions it, watching for the owner",
       "card": {
         "visibility": "all",
-        "trigger": "always",
+        "trigger": "mention",
         "watchMode": "observe",
         "audience": "specific",
         "audienceUsers": []
@@ -463,7 +463,7 @@
       "name": "the owner addresses it where only the owner may ask, watching for the owner",
       "card": {
         "visibility": "all",
-        "trigger": "always",
+        "trigger": "mention",
         "watchMode": "observe",
         "memberAccessTier": "none"
       },

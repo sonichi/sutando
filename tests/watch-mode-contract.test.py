@@ -43,7 +43,7 @@ from ag2_sparrow import task_io, team_result_guard as egress
 
 CONTRACT = os.environ.get("SUTANDO_TEST_WATCH_MODE_CONTRACT")
 CASES = json.loads(Path(CONTRACT or REPO / "tests" / "fixtures" / "watch-mode-contract.json").read_text())["cases"]
-CONTRACT_SHA256 = "f11fe39bb324c01400e27152bad2761ed8d20fa919800158bdd6c379285cae7b"
+CONTRACT_SHA256 = "fe92acfafbf3340671ff5a5a7f457e63b834501a7992e805e42a4b1973d8afcb"
 OWNER_DM = "!ownerdm:hs.example"
 ANSWER = "Here is what I found."
 
@@ -221,12 +221,31 @@ class Marked(_Gateway):
                     self.assertEqual((room, dm), (None, None))
                     self.assertEqual(playbook.parent.name, "room-observe")
 
-    def test_an_owner_mention_is_kept_for_the_owner_whatever_the_word(self):
-        for i, value in enumerate(("observe", "answer", "loud")):
-            _, room, dm, _ = self.run_task(f"task-watch-om{i}", {
-                **MEMBER, "mentions_you": "false", "owner_mentioned": "true", "watch_mode": value})
-            self.assertIsNone(room, value)
-            self.assertIn(ANSWER, dm, value)
+    def test_an_owner_mention_reaches_the_owner_but_not_with_an_unknown_word(self):
+        for i, (value, told) in enumerate((("observe", True), ("answer", True), ("loud", False), ("OBSERVE", False))):
+            for watched in ({}, {"room_watch": "observe", "sender_may_ask": False}):
+                _, room, dm, _ = self.run_task(f"task-watch-om{i}{len(watched)}", {
+                    **MEMBER, "mentions_you": "false", "owner_mentioned": "true", "watch_mode": value, **watched})
+                self.assertIsNone(room, value)
+                self.assertEqual(ANSWER in (dm or ""), told, value)
+
+    def test_read_only_wins_over_every_event_and_playbook(self):
+        events = [None, *at.EVENT_TYPES, "room.renamed"]
+        playbooks = [None, *sorted(p.parent.name for p in (REPO / "skills").glob("*/manifest.json")
+                                   if at.is_playbook(REPO / "skills", p.parent.name))]
+        self.assertGreater(len(playbooks), 4)
+        only_read = ({"watch_mode": "observe"}, {"watch_mode": "loud"}, {"room_watch": "observe"},
+                     {"room_watch": "observe", "sender_may_ask": "false"})
+        for facts in only_read:
+            for event in events:
+                for playbook in playbooks:
+                    headers = {"channel_kind": "room", "mentions_you": "true", **facts,
+                               **({"event_type": event} if event else {}), **({"playbook": playbook} if playbook else {})}
+                    self.assertEqual(at.resolve_task(headers, REPO / "skills").parent.name, "room-observe", headers)
+        text, room, _, playbook = self.run_task("task-watch-mixed", {
+            **MEMBER, "mentions_you": "true", "watch_mode": "observe", "event_type": "commons.app_request", "playbook": "app-request"})
+        self.assertIn("\nevent_type: commons.app_request", text)
+        self.assertEqual((room, playbook.parent.name), (None, "room-observe"))
 
     def test_the_owners_own_message_is_only_read_where_the_platform_says_so(self):
         self.assert_read_only("task-watch-own", {**MEMBER, "access_tier": "owner", "mentions_you": "false",
