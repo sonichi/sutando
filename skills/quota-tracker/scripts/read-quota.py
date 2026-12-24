@@ -53,6 +53,7 @@ from quota_availability import (  # noqa: E402
     core_current_account,
     core_on_api_key,
     points_at_credential_proxy,
+    reading_age_s,
     trusted_record,
     window_lags,
     resolve_available as _resolve_available,
@@ -324,7 +325,8 @@ def main():
     # isn't routed through it). Report it loudly — a confident 4-day-old
     # reading once drove a full day of budget decisions (2026-07-17).
     lags = window_lags(data)
-    age_s = time.time() - QUOTA_FILE.stat().st_mtime + max(lags.values(), default=0.0)
+    now = time.time()
+    age_s = reading_age_s(data, now - QUOTA_FILE.stat().st_mtime, now)
     stale = age_s > 30 * 60
 
     # Presence is not destination: the launcher honours a caller-set URL verbatim,

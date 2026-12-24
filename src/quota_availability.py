@@ -124,6 +124,13 @@ def observed_at(record: dict) -> Optional[float]:
     return None if checked is None else checked - lag_s(record)
 
 
+def reading_age_s(record: Any, file_age_s: float, now: float) -> float:
+    """The record's age for a staleness limit: that of its oldest reading or of its file, whichever is
+    more. A write moves only the file's time, so a file just written says nothing of the reading in it."""
+    seen = observed_at(record) if isinstance(record, dict) else None
+    return file_age_s if seen is None else max(now - seen, file_age_s)
+
+
 def _rejected_since_observed(record: dict) -> bool:
     """A 429 at or after the record's own observation: only a later observation clears it."""
     checked = observed_at(record)

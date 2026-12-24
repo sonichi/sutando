@@ -423,9 +423,13 @@ class KeptWindowTime(Base):
     def test_the_cadence_reads_a_long_kept_week_as_stale(self):
         cadence = load("skills/proactive-loop/scripts/claude-quota-cadence.py")
         crons = [{"name": "main-loop", "cron": "*/5 * * * *"}]
+        (self.root / "crons.json").write_text(json.dumps(crons))
+        quota = self.root / "low.json"
         low = {**self.rec(), "utilization_7d": 0.5}
         for held, reason in ((low["checked_at"], "quota-unavailable"), (None, "below-threshold")):
-            got = cadence.choose_cadence({**low, "checked_at": held}, crons, quota_age_seconds=5, base_url=None)
+            quota.write_text(json.dumps({**low, "checked_at": held}))
+            os.utime(quota, (self.AT, self.AT))
+            got = cadence.evaluate_paths(quota, self.root / "crons.json", now=self.AT + 5)
             self.assertEqual(got["reason"], reason)
 
     def test_the_dashboard_and_health_check_age_it_by_the_kept_window(self):
@@ -434,7 +438,8 @@ class KeptWindowTime(Base):
                                        "checked_at": {"7d": qr.iso(time.time() - 7 * 3600)}}, Path("/none"))
         self.assertEqual(fresh, {"age_h": 7.0, "stale": True})
         hc = load("src/health-check.py")
-        with mock.patch.object(hc, "WORKSPACE_DIR", self.ws):
+        os.utime(self.ws / "state" / "quota-state.json", (self.AT, self.AT))
+        with mock.patch.object(hc, "WORKSPACE_DIR", self.ws), mock.patch.object(hc.time, "time", return_value=self.AT):
             self.assertIn("but the reading is 181m old", hc.check_core_quota_exhausted()["detail"])
         now = self.AT + 30
         with mock.patch.object(hc, "WORKSPACE_DIR", self.ws), mock.patch.object(qa.time, "time", return_value=now), \
@@ -473,6 +478,81 @@ class KeptWindowTime(Base):
         for key in ("last_ts_7d", "burn_rate_7d_ewma", "burn_samples_7d"):
             self.assertEqual(after[key], before[key])
         self.assertEqual(after["burn_samples"], 1)
+
+
+class AgeOfAFreshlyWrittenRecord(Base):
+    """A write moves the file's time whatever the age of the reading it holds: the older of the two counts."""
+    # name: (minutes since `last_checked`, since the week's `checked_at`, since the file's write, the age)
+    CASES = {
+        "an old reply": (34, None, 0, 34),
+        "a reply 29 minutes old, the week 5 older": (29, 34, 0, 34),
+        "a recent reply": (29, None, 0, 29),
+        "a file not written since": (1, None, 40, 40),
+        "no reading time": (None, None, 5, 5),
+        "a reading time that is no time": ("soon", 34, 5, 5),
+    }
+
+    def setUp(self):
+        super().setUp()
+        self.path = self.ws / "state" / "quota-state.json"
+        self.now = time.time()
+
+    def record(self, last, week, written, seven=50):
+        ago = lambda m: qr.iso(self.now - m * 60) if isinstance(m, int) else m  # noqa: E731
+        rec = qr.record_from_statusline({}, status(seven, r7=self.now + 86400, r5=self.now + 3600), self.now)
+        rec.update({"account": self.account, "last_checked": ago(last), "checked_at": {"7d": ago(week)}})
+        self.path.write_text(json.dumps({k: v for k, v in rec.items() if v not in (None, {"7d": None})}))
+        os.utime(self.path, (self.now - written * 60,) * 2)
+
+    def test_read_quota(self):
+        self.record(0, None, 0)  # the script reads its path at import
+        reader = load("skills/quota-tracker/scripts/read-quota.py", QUOTA_FILE=self.path,
+                      BURN_HISTORY_FILE=self.root / "burn.json")
+        for name, (last, week, written, age) in self.CASES.items():
+            with self.subTest(name):
+                self.record(last, week, written)
+                out = io.StringIO()
+                with mock.patch.object(reader, "_current_account", return_value=self.account), \
+                        mock.patch.object(reader, "core_on_api_key", return_value=False), \
+                        mock.patch.object(reader.time, "time", return_value=self.now), \
+                        mock.patch.object(sys, "argv", ["read-quota.py", "--json"]), contextlib.redirect_stdout(out):
+                    reader.main()
+                got = json.loads(out.getvalue())
+                self.assertAlmostEqual(got["state_age_seconds"], age * 60, delta=1)
+                self.assertEqual((got["stale"], got["available"]), (age > 30, age <= 30))
+
+    def test_the_cadence(self):
+        cadence = load("skills/proactive-loop/scripts/claude-quota-cadence.py")
+        crons = self.root / "crons.json"
+        crons.write_text(json.dumps([{"name": "main-loop", "cron": "*/5 * * * *"}]))
+        for name, (last, week, written, age) in self.CASES.items():
+            with self.subTest(name):
+                self.record(last, week, written)
+                with mock.patch.object(cadence, "choose_cadence", wraps=cadence.choose_cadence) as chosen:
+                    got = cadence.evaluate_paths(self.path, crons, now=self.now)
+                self.assertAlmostEqual(chosen.call_args.kwargs["quota_age_seconds"], age * 60, delta=1)
+                self.assertEqual(got["reason"], "quota-unavailable" if age > 30 else "below-threshold")
+
+    def test_the_health_check_note(self):
+        hc = load("src/health-check.py")
+        for name, (last, week, written, age) in self.CASES.items():
+            with self.subTest(name):
+                self.record(last, week, written)
+                with mock.patch.object(hc, "WORKSPACE_DIR", self.ws), \
+                        mock.patch.object(hc.time, "time", return_value=self.now):
+                    detail = hc.check_core_quota_exhausted()["detail"]
+                self.assertEqual(f"but the reading is {age}m old" in detail, age > 30, detail)
+
+    def test_the_shared_record_and_the_dashboard(self):
+        dash = load("src/dashboard.py")
+        for name, (last, week, written, age) in self.CASES.items():
+            if name == "a file not written since":
+                continue  # both go by the reading's own time
+            with self.subTest(name):
+                self.record(last, week, written)
+                self.assertAlmostEqual(qa.read_quota_record(self.ws, now=self.now).age_s, age * 60, delta=1)
+                self.assertEqual(dash._quota_freshness(json.loads(self.path.read_text()), self.path)["age_h"],
+                                 round(age / 60, 1))
 
 
 if __name__ == "__main__":

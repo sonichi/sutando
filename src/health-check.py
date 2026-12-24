@@ -6235,8 +6235,9 @@ def check_core_quota_exhausted(fresh_sec: int = 1800) -> dict:
         # The freshness guard below gates only the exhausted branch, so the
         # REASSURING reading was stated as current at any age. Hedge, don't warn.
         try:
-            from quota_availability import lag_s
-            age_sec = time.time() - path.stat().st_mtime + lag_s(data)
+            from quota_availability import reading_age_s
+            now = time.time()
+            age_sec = reading_age_s(data, now - path.stat().st_mtime, now)
         except OSError:
             age_sec = None
         if age_sec is None:

@@ -75,9 +75,9 @@ def choose_cadence(
     repo = Path(__file__).resolve().parents[3]
     quota_scripts = repo / "skills" / "quota-tracker" / "scripts"
     sys.path.insert(0, str(quota_scripts))
-    from quota_availability import availability_decision, lag_s
+    from quota_availability import availability_decision
 
-    stale = quota_age_seconds is None or quota_age_seconds + lag_s(quota) > STALE_AFTER_SECONDS
+    stale = quota_age_seconds is None or quota_age_seconds > STALE_AFTER_SECONDS
     decision = availability_decision(quota, base_url=base_url, stale=stale)
     available = decision["available"] and utilization is not None
     over_threshold = available and utilization >= SEVEN_DAY_THRESHOLD
@@ -125,7 +125,9 @@ def evaluate_paths(
     now = time.time() if now is None else now
     try:
         quota = json.loads(quota_path.read_text())
-        quota_age = max(0.0, now - quota_path.stat().st_mtime)
+        sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "skills" / "quota-tracker" / "scripts"))
+        from quota_availability import reading_age_s
+        quota_age = reading_age_s(quota, max(0.0, now - quota_path.stat().st_mtime), now)
     except (OSError, TypeError, ValueError):
         quota = None
         quota_age = None

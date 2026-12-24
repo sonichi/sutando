@@ -18,6 +18,7 @@ import os
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -253,7 +254,7 @@ class Surfaces(Workspace):
     def test_read_quota_routes_the_record_of_the_core_still_on_its_launch_account(self):
         import core_limit_hold as clh
         clh.record_launch_account(self.ws, self.a)
-        self.sl(self.core)
+        self.sl(self.core, now=time.time())
         self._login(Path(self.core), ORG_B)  # the folder switches; the core has not restarted
         out = json.loads(self._read_quota(["read-quota.py", "--json"]))
         self.assertTrue(out["routed"], out)
