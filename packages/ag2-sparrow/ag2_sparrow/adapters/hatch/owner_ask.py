@@ -153,7 +153,7 @@ def _find_dm(cfg: dict, call: agent_actions.Client, agent: str, sleep, tries: in
             raise NotAsked("I have no direct chat with them", "the server names no owner DM: " + "; ".join(said))
         if left:
             sleep(RETRY_S)
-    raise NotAsked("I couldn't look up our direct chat: the answer from S.space arrived incomplete" if broken
+    raise NotAsked("I couldn't look up our direct chat: the answer arrived incomplete" if broken
                    else "I couldn't look up our direct chat just now", "the owner DM was not read: " + "; ".join(said))
 
 
