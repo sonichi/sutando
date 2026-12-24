@@ -596,8 +596,8 @@ def _guard_reply(task_id: str, target, reply_text: str) -> str:
     """The body this reply leg may deliver: the shared guard's verdict for the asker's tier.
     A route without a tier re-reads it from the task file; no task file guards as guest."""
     tier = resolve_route_tier((target or {}).get("access_tier"), TASKS_DIR, task_id)
-    safe, withheld = guard_result_for_tier(reply_text, tier, REPO,
-                                           suppress_journal=(STATE_DIR, task_id))
+    safe, withheld = guard_result_for_tier(reply_text, tier, REPO, suppress_journal=(STATE_DIR, task_id),
+                                           shared=not str((target or {}).get("channel") or "").startswith("D"))
     if withheld:
         print(f"  [team-guard] withheld result for {task_id} (tier={tier}): {withheld}", flush=True)
     return safe

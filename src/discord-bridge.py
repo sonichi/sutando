@@ -5067,7 +5067,8 @@ async def poll_results():
                     _aa_access, getattr(channel, "id", None))
                 reply_text, _withheld = guard_result_for_tier(reply_text, _guard_tier, REPO,
                                                              suppress_journal=(STATE_DIR, task_id),
-                                                             allow_attach=_allow_attach)
+                                                             allow_attach=_allow_attach,
+                                                             shared=getattr(channel, "guild", None) is not None)
                 if _withheld:
                     print(f"  [team-guard] withheld result for {task_id} "
                           f"(tier={_guard_tier}): {_withheld}", flush=True)

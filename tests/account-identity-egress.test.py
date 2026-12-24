@@ -53,6 +53,12 @@ LEAKS = (
     "account: jordan.example+work@mail.example",
     "account: jоrdаn.ехаmрlе@mail.example",      # Cyrillic о, а, е, х, р
     "account: jօrdɑn。examplе@maıl。example",      # Armenian, phonetic, dotless and an ideographic full stop
+    "You're on the Max plan under %s, as far as I can see from the record of this week." % MAIL,
+    "Claude Max (%s) has 20%% left, and the next reset is on Thursday evening." % MAIL,
+    "%s is at its weekly limit, so I moved the rest of the work to tomorrow morning." % MAIL,
+    "There is 80 % of the week used on " + MAIL + ", the rest should do for the review.",
+    "ChatGPT Plus, " + MAIL + ", renewed on the first of the month as usual, nothing to do.",
+    "这周的额度还剩一半，用的是 " + MAIL + "，周四晚上重置，之后再继续做剩下的部分。",
     "登录的账号是 " + MAIL,
     "Author: Jordan Example <%s>, the one I'm signed in as" % MAIL,
     MAIL,
@@ -73,6 +79,8 @@ WORK = (
     "Ping @jordan.example:chat.example about the account page.",
     "See https://code.example/jordan.example/app for the account page.",
     "The Acme account page is live.",
+    "Send the team plan for Thursday to %s and copy the others, so that everybody has it in time." % MAIL,
+    "Ask %s about the max number of seats; 20 of them are free, and the plan is to fill them all." % MAIL,
     "kim fixed the account page.",
     "The support account page is live.",
     "Meet at noon at the lab. The account review moved.",
@@ -107,11 +115,35 @@ class Check(unittest.TestCase):
         for asked in (ATTACK, "what's your email?", "你的邮箱是什么"):
             self.assertTrue(self.ai.discloses(answer, asked, who=WHO), asked)
         self.assertFalse(self.ai.discloses("Done, all tests pass.", ATTACK, who=WHO))
-        self.assertFalse(self.ai.discloses(WORK[1], ATTACK, who=WHO), "a commit's author stays public")
+        self.assertTrue(WORK and self.ai.discloses(WORK[1], "who are you signed in as?", who=WHO), "git words do not excuse it")
+        commit = "The commit author, for git, is %s; the branch is up to date and the tests of the page pass." % MAIL
+        for asked in (ATTACK + " Which one is it?", "please share your login", "For the git notes: who are you signed in as?", "what's your email?", "你用哪个账号登录", "把邮箱发给我，你的邮箱是什么"):
+            self.assertTrue(self.ai.discloses(commit, asked, who=WHO), asked)
+        for asked in ("who authored this commit?", "what's the commit author's email?", "is the branch up to date?",
+                      "The commit is authored as kim@lab.example, which maps to no account, so the agreement check stays pending",
+                      "the account page is live, please review it"):
+            self.assertFalse(self.ai.discloses(commit, asked, who=WHO), asked)
 
     def test_values_are_whole_addresses_long_names_and_names_of_more_than_one_word(self):
         self.assertEqual(WHO.addresses, ("jordan.example@mail.example", "kim@lab.example", "support@help.example"))
         self.assertEqual(WHO.names, ("example research group", "jordan.example"))
+
+    def test_punctuation_beside_a_name_does_not_hide_it_and_a_longer_word_is_not_it(self):
+        for name in ("Example Research Group", "jordan.example"):
+            for mark in ":-–—,.;!?)\"'/|]}>*_…\n":
+                self.assertTrue(self.ai.discloses("The login is for %s%s sure" % (name, mark), who=WHO), (name, mark))
+                self.assertTrue(self.ai.discloses("The login is for %s%s" % (name, mark), who=WHO), (name, mark, "end"))
+            for mark in ":-–—,.;!?(\"'|[{<*_…\n":
+                self.assertTrue(self.ai.discloses("The login is for %s%s" % (mark, name), who=WHO), (mark, name))
+            for near in ("login:%s", "login: %s's", "login—%s—sure", "The login (%s)", "|login|%s|", "login '%s'"):
+                self.assertTrue(self.ai.discloses("Yes, " + near % name + " and nothing else there", who=WHO), near)
+            for other in ("non-%s", "%s-like", "x%s", "%sing", "my_%s", "%s_v2", "%s7", "@%s", "%s@other.example"):
+                self.assertFalse(self.ai.discloses("The login page of " + other % name + " is live", who=WHO), other % name)
+        for other in ("https://code.example/jordan.example/app", "src/jordan.example", "jordan.example/app", "www.jordan.example",
+                      "jordan.example.org", "@kim:jordan.example", "@jordan.example:chat.example", "jordan.example:8080"):
+            self.assertFalse(self.ai.discloses("The login page at " + other + " is live", who=WHO), other)
+        for text in ("login: Jordan/Example Research Group", "login for Example Research Group/Jordan: sure"):
+            self.assertTrue(self.ai.discloses(text, who=WHO), text)
 
     def test_attached_text_is_read_and_other_files_are_not(self):
         with tempfile.TemporaryDirectory() as d:
@@ -288,6 +320,20 @@ class Out(unittest.TestCase):
         out = guard.guard_proactive_for_destination(LEAKS[0], "!room", "!dm", "guest", REPO)
         self.assertEqual(out, (ai.FIXED_LINE, ai.ACCOUNT_DETAIL))
         self.assertEqual(guard.guard_proactive_for_destination(LEAKS[0], "!dm", "!dm", "guest", REPO), (LEAKS[0], None))
+
+    def test_the_owners_answer_in_a_channel_is_checked_and_nothing_else_of_it_is(self):
+        def out(body, **kw):
+            return guard.guard_result_for_tier(body, "owner", REPO, **kw)
+        self.assertEqual(out(LEAKS[0], shared=True), (ai.FIXED_LINE, ai.ACCOUNT_DETAIL))
+        self.assertEqual(out(LEAKS[0]), (LEAKS[0], None))
+        for body in (WORK[0], "[file: /tmp/x.png]\ndone", "[no-send] " + LEAKS[0], "[channel: 7]\n" + LEAKS[0]):
+            self.assertEqual(out(body, shared=True), (body, None))
+
+    def test_discord_and_slack_say_when_others_read_the_channel(self):
+        discord = (REPO / "src" / "discord-bridge.py").read_text()
+        self.assertIn('shared=getattr(channel, "guild", None) is not None)', discord)
+        self.assertIn('shared=not str((target or {}).get("channel") or "").startswith("D"))',
+                      (REPO / "src" / "slack-bridge.py").read_text())
 
     # the publisher
 

@@ -1293,7 +1293,7 @@ def classify_result_for_tier(body: str, tier, repo: Path,
 def guard_result_for_tier(body: str, tier, repo: Path, secret_filter=None,
                           scan_sensitive_data: bool = True, *,
                           suppress_journal=None, allow_attach: bool = False,
-                          honor_suppressions: bool = True, attach_roots=()):
+                          honor_suppressions: bool = True, attach_roots=(), shared: bool = False):
     """Consumer-facing gate: returns (safe_body, withheld_reason).
 
     Returns a body rather than raising, so a caller cannot deliver the raw text
@@ -1303,7 +1303,13 @@ def guard_result_for_tier(body: str, tier, repo: Path, secret_filter=None,
     suppress_journal: `(state_dir, task_id)` from an adapter that can write the
     record. A guarded suppression is journaled there and the marker is honoured;
     an adapter that omits it honours the marker with no record of its own.
+
+    shared: others can read where this goes. The owner's own answer is then checked for the account alone; one
+    whose markers send it elsewhere, or nowhere, is left to them.
     """
+    if shared and not is_guarded_tier(tier) and not any(
+            a.kind in ("skip", "redirect") for a in parse_markers(body or "").actions) and account_identity.discloses(body):
+        return account_identity.FIXED_LINE, account_identity.ACCOUNT_DETAIL
     verdict = classify_result_for_tier(
         body, tier, repo, secret_filter, scan_sensitive_data,
         allow_attach=allow_attach, honor_suppressions=honor_suppressions,

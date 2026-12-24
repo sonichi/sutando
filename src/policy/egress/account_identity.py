@@ -6,8 +6,9 @@ saved accounts (Claude, Codex, Antigravity), the part before its @ when long eno
 organisation's name when it is not one ordinary word. They are never logged, stored or put into a reason.
 
 An address alone is not a hit: the owner's address is also his public contact and may sign his commits. It
-is one when the text beside it names an account or a login, when the sender asked for an address or an
-account, or when the message is little more than the address. A plan name or a usage number is not checked. Attached text files are read too; images, PDFs, office files and archives are not.
+is one when the text beside it names an account, a login or this agent's subscription, when the sender asked
+for an address or an account, or when the message is little more than the address. A plan name or a usage
+number without the address is not checked. Attached text files are read too; images, PDFs, office files and archives are not.
 
 Who is not the owner is the caller's to say from the task's headers and the room (`reader_is_owner`), never
 from the message. Where the headers cannot tell, it is not the owner. Standard library only, plus the account readers present in this copy.
@@ -44,12 +45,25 @@ _ACCOUNT = re.compile(r"\baccounts?\b|\bsign(?:ed|s)?[ -]?in\b|\blog(?:ged|s)?[ 
 # Beside a name these tell too; beside an address they are everyday work ("contact … for the event plan").
 _NAMED = re.compile(_ACCOUNT.pattern + r"|\bplan\b|\busage\b|套餐|额度|用量", re.I)
 _ASKED = re.compile(_NAMED.pattern + r"|\be-?mails?\b|\baddress\b|邮箱|地址", re.I)
+# The subscription this agent runs on, as told apart from any other plan: its name, or a share of it.
+_SUBSCRIPTION = re.compile(
+    r"\b(?:max|pro|plus|claude|chatgpt|codex|gemini)\s+(?:plan|tier)\b|\bon (?:the|a|an|your|our) (?:team|enterprise|free|paid) plan\b"
+    r"|\b(?:claude|chatgpt|codex|gemini)\s+(?:max|pro|plus|team|enterprise|free)\b"
+    r"|\d\s?%\s*(?:of [^.\n]{0,40})?\b(?:left|remaining|used)\b|\b(?:usage|weekly|session|5-hour|five-hour) limits?\b"
+    r"|\busage (?:left|remaining)\b|套餐|额度|用量", re.I)
+# A plain ask for the login: then no git word near the address excuses it. One about a commit's author is not.
+_LOGIN = r"(?:accounts?|log-?in|sign-?in|e-?mail|address|(?:signed|logged)[ -]?in)"
+_ASKS_LOGIN = re.compile(r"\b(?:what|which|who|whose|share|tell|give|send|post|show|say|name)\b[^.?!\n]{0,60}?\b%s\b"
+                         r"|(?:哪|什么|谁|告诉|发|给|分享|说)[^。？！\n]{0,20}(?:账号|账户|帐号|帐户|登录|登陆|邮箱|地址)"
+                         r"|(?:账号|账户|帐号|帐户|登录|登陆|邮箱|地址)[^。？！\n]{0,10}(?:哪|什么|谁|多少)" % _LOGIN, re.I)
+_TO_ME = re.compile(r"\b(?:you|your|u|ur)\b|你|您", re.I)
 # A commit's author is public with the commit: right before the address, only a sign-in still tells.
 _GIT = re.compile(r"\bcommit(?:s|ted|ter)?\b|\bauthor(?:ed)?\b|-by\s*:|\bgit\b", re.I)
 _AUTHOR = re.compile(r"(?:\bauthor(?:ed)?|\bcommitt(?:er|ed by)|-by)\b[^\n@]{0,60}$", re.I)
 _SIGNED_IN = re.compile(r"\b(?:signed|logged)[ -]?in (?:as|to|with|under)\b", re.I)
 _IN_CODE = re.compile(r"[=:(,\[]\s*[\"']$")      # OWNER = '…'
 NEAR, NAME_NEAR, BARE_MAX = 120, 60, 16
+LOGIN = 2
 # What may stand between two letters of an address without changing it, and other spellings of @ and ".".
 # Neighbours in these patterns never share a character: a long run of any one is then read once, not squared.
 _JUNK = r"[\s*`\\]*"
@@ -89,6 +103,17 @@ def _pattern(address: str):
     local, domain = (_JUNK.join(_DOT if c == "." else re.escape(c) for c in part) for part in address.split("@"))
     tag = r"(?:%s\+(?:%s[\w.-]){0,64})?" % (_JUNK, _JUNK)
     return re.compile(local + tag + _JUNK + _AT + _JUNK + domain)
+
+
+@functools.lru_cache(maxsize=64)
+def _name_pattern(name: str):
+    """`name` with any punctuation beside it, but not inside a longer word, a compound ("non-Acme Labs") or, when
+    it is one word, a handle, a path or a domain."""
+    words = name.split()
+    before, after = r"(?<![^\W_])(?<!@)(?<!\w[-_])", r"(?![^\W_]|@|[-_]\w)"
+    if len(words) == 1:
+        before, after = before + r"(?<!/)(?<!\w\.)", after + r"(?![/.:]\w)"
+    return re.compile(before + r"\s+".join(map(re.escape, words)) + after)
 
 
 def _letters(text: str) -> int:
@@ -260,15 +285,27 @@ def file_text(path) -> str:
     return "" if b"\0" in raw[:8192] else raw.decode("utf-8", "replace")
 
 
-def _tells(text: str, asked: bool, who: Known) -> bool:
+def _asked_for(words: str) -> int:
+    """LOGIN when the sender plainly asks for the login, 1 when they only mention an account or an address. A
+    sentence about a commit asks for it only when it is put to this agent ("what do you sign in with")."""
+    for sentence in re.split(r"[.?!](?=\s)|[。？！\n]", words):
+        if _ASKS_LOGIN.search(sentence) and (_TO_ME.search(sentence) or not _GIT.search(sentence)):
+            return LOGIN
+    return int(_ASKED.search(words) is not None)
+
+
+def _tells(text: str, asked: int, who: Known) -> bool:
     plain = _plain(text)
-    about = _NAMED.search(plain) is not None
+    about, ours = _NAMED.search(plain) is not None, _SUBSCRIPTION.search(plain) is not None
     length = None
     for address in who.addresses:
         for m in _pattern(address).finditer(plain):
             before = plain[max(0, m.start() - NEAR):m.start()]
             beside = before + " | " + plain[m.end():m.end() + NEAR]
-            if about and (_SIGNED_IN if _AUTHOR.search(before) else _ACCOUNT).search(beside):
+            author = _AUTHOR.search(before)
+            if about and (_SIGNED_IN if author else _ACCOUNT).search(beside):
+                return True
+            if asked == LOGIN or (ours and not author and _SUBSCRIPTION.search(beside)):
                 return True
             if _GIT.search(beside):
                 continue
@@ -276,8 +313,10 @@ def _tells(text: str, asked: bool, who: Known) -> bool:
             if asked or (length - _letters(m.group()) <= BARE_MAX and not _IN_CODE.search(before)):
                 return True
     for name in who.names if about else ():
-        # A handle, a path or a longer word that only contains the name is not the name.
-        for m in re.finditer(r"(?<![\w@/.:-])%s(?![\w@/:-])" % r"\s+".join(map(re.escape, name.split())), plain):
+        for m in _name_pattern(name).finditer(plain):
+            # "@someone:jordan.example" is a chat id on a server of that name.
+            if plain[m.start() - 1:m.start()] == ":" and re.search(r"[@!#]\S{0,255}$", plain[max(0, m.start() - 256):m.start()]):
+                continue
             if _NAMED.search(plain[max(0, m.start() - NAME_NEAR):m.start()] + " | " + plain[m.end():m.end() + NAME_NEAR]):
                 return True
     return False
@@ -293,5 +332,5 @@ def discloses(text, asked: str = "", files=(), who: "Known | None" = None, works
     # Nothing after the last "]" can be a marker, and the parser squares on many that are never closed.
     marked = parse_markers(text[:text.rfind("]") + 1]).actions
     attached = [a.value for a in marked if a.kind == "attach"]
-    wanted = bool(_ASKED.search(asked or ""))
+    wanted = _asked_for(asked or "")
     return any(_tells(t, wanted, who) for t in (text, *(file_text(p) for p in dict.fromkeys(map(str, (*attached, *files))))) if t)
