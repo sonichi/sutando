@@ -456,7 +456,11 @@ def send_card(execute: Execute, room_id: str, body: str, card: dict, *, operatio
         raise CardError(f"the card would not render: {found}")
     if not operation_id:
         raise CardError("room.message.send needs an operation_id")
-    arguments = {"body": body, "extra_content": {CARD_KEY: card}}
+    if __package__:
+        from . import room_message
+    else:
+        import room_message
+    arguments = room_message.room_message_payload({"body": body, "extra_content": {CARD_KEY: card}})
     if reply_to:
         arguments["reply_to"] = reply_to
     if thread_root:

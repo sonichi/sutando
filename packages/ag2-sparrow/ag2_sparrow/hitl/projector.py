@@ -18,8 +18,10 @@ import time
 from typing import Callable, Dict, List, NamedTuple, Optional, Tuple
 
 try:
+    from .. import room_message
     from ..send_failure_policy import ROOM_REFUSAL_ATTEMPTS, is_room_membership_refusal  # vendored
 except ImportError:
+    import room_message
     from send_failure_policy import ROOM_REFUSAL_ATTEMPTS, is_room_membership_refusal    # src/
 
 from . import renotify
@@ -121,17 +123,21 @@ def _status(exc: BaseException) -> Optional[int]:
     return code if isinstance(code, int) else None
 
 
+def _wire_payload(payload: Dict) -> Dict:
+    return room_message.room_message_payload(wire_safe(payload))
+
+
 def _send_card(send: Sender, payload: Dict, target: Optional[str]) -> Tuple[Dict, bool]:
     """Send one card revision -> (answer, created). An EDIT the relay answers 404 for has a
     target this homeserver does not hold, so the revision is sent again as a new card; a 404
     for that send is the endpoint's and propagates."""
     if target:
         try:
-            return send(wire_safe({**payload, "op": "edit", "event_id": target})), False
+            return send(_wire_payload({**payload, "op": "edit", "event_id": target})), False
         except Exception as e:  # noqa: BLE001 — only a missing target is handled here
             if _status(e) != 404:
                 raise
-    return send(wire_safe({**payload, "op": "message"})), True
+    return send(_wire_payload({**payload, "op": "message"})), True
 
 
 def _detail(describe: Optional[Callable[[BaseException], str]], exc: BaseException) -> str:
@@ -340,7 +346,7 @@ def _send_notices(manager: HitlManager, send: Sender, room_id: str, now: float,
         answer, refused = None, True  # stays True only when every room refused: stamped, never re-sent
         for room in rooms:
             try:
-                answer, refused = send(wire_safe({"room_id": room, **payload})), False
+                answer, refused = send(_wire_payload({"room_id": room, **payload})), False
                 break
             except Exception as e:  # noqa: BLE001 — only a room's refusal of the sender is settled here
                 if _room_refusal(describe, e) is None:

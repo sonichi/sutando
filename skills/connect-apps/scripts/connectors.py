@@ -101,6 +101,7 @@ from typing import Any, Callable
 SCRIPT_PATH = Path(__file__).resolve()
 REPO_ROOT = SCRIPT_PATH.parents[3]
 sys.path.insert(0, str(REPO_ROOT / "src"))
+import room_message
 import cloud_auth  # noqa: E402
 import local_task_protocol as ltp  # noqa: E402
 
@@ -1377,12 +1378,12 @@ def card_message(wait: dict, owner: str, task: str, intro: str, switch: bool) ->
     connector = {"version": 1, "for": owner, "toolkits": [{"slug": str(x["slug"])} for x in toolkits]}
     if switch:
         connector["mode"] = "switch"
-    return {
+    return room_message.room_message_payload({
         "body": f"{intro}\n\n{card_outro(names, switch)}",
         "extra_content": {"space.ag2.connector": connector},
         "reply_to": wait["reply_to"],
         "operation_id": f"{task}:{'switch' if switch else 'connect'}-card",
-    }
+    })
 
 
 CONNECTOR_KEY = "space.ag2.connector"
@@ -1518,8 +1519,10 @@ def reauth_message(wait: dict, owner: str, task: str, *, name: str, slug: str, a
         note=f"Or {INTEGRATIONS_HINT}.", note_tone="dim",
         body=f"{name} signed me out{f' ({account})' if account else ''}, so I stopped. Reconnect {name}: "
              f"tap Reconnect on the card, or {INTEGRATIONS_HINT}.")
-    return {"body": body, "extra_content": {ac.CARD_KEY: card}, "reply_to": wait["reply_to"],
-            "operation_id": f"{task}:reauth-card"}
+    return room_message.room_message_payload({
+        "body": body, "extra_content": {ac.CARD_KEY: card}, "reply_to": wait["reply_to"],
+        "operation_id": f"{task}:reauth-card",
+    })
 
 
 def owner_dms(ws: Path, owner: str) -> set[str]:

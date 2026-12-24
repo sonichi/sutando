@@ -1197,9 +1197,11 @@ def thread_post(request: Dict[str, Any], text: str, *, app_id: Optional[str] = N
     marker.update({"app": app_id} if app_id else {"page": request["page"]})
     if asks:
         marker["asks"] = True
+    import room_message
+    arguments = {"body": " ".join(text.split())[:THREAD_LINE_MAX], "thread_root": root,
+                 "extra_content": {THREAD_MARKER: marker}}
     return {"action": "room.message.send", "room_id": request["room_id"], "best_effort": True,
-            "arguments": {"body": " ".join(text.split())[:THREAD_LINE_MAX], "thread_root": root,
-                          "extra_content": {THREAD_MARKER: marker}}}
+            "arguments": room_message.room_message_payload(arguments)}
 
 
 def with_thread_start(request: Dict[str, Any], steps: List[Dict[str, Any]], line: str) -> List[Dict[str, Any]]:
