@@ -32,16 +32,18 @@ from __future__ import annotations
 import json
 import os
 import re
+import secrets
 import time
 import uuid
 from pathlib import Path
 
-from ... import account_request, account_switch, card_desk, connector_cards, desktop_accounts
+from ... import (account_request, account_switch, card_desk, card_input, card_seal, connector_cards,
+                 desktop_accounts)
 from ...bounded_file_read import read_regular
-from . import gemini_key
+from . import agy_signin, gemini_key
 
 SWITCH, KEY, UNKEY = "switch", "key", "unkey"
-LABELS = {SWITCH: "Switch account", KEY: "Use API key", UNKEY: "Stop using API key"}
+LABELS = {SWITCH: "Switch account", KEY: "Use API key", UNKEY: "Stop using API key", "add": "Add account…"}
 SHARED = ("Note: every Antigravity agent on this Mac shares one Google sign-in, so switching moves them all to "
           "the new account.")
 # The card's own words; its marker and the line for another computer are the shared account card's.
@@ -52,6 +54,40 @@ CONFIRM = ("Switch to %s? This changes the account of every Antigravity agent on
            "they all share one Google sign-in.")
 ALL_LABEL, KEEP_LABEL = "Switch all agents", "Cancel"
 KEPT = "Nothing changed."
+# Adding a Google account from any device: agy's own sign-in, run here, its code typed into the card's sealed box.
+ADD, ADD_OK, CODE = "add", "addok", "code"
+ADD_LABEL, ADD_OK_LABEL = "Add account…", "Sign in to another account"
+CODE_INPUT = "code"
+CODE_VERB_RE = re.compile(r"code\.([0-9a-f]{16})")
+SEAL_FILE = "agy-sign-in.seal"      # under state/: this sign-in's private key (card_seal), opened once
+ADD_CONFIRM = ("Sign in to another Google account? This changes the account of every Antigravity agent on this Mac, "
+               "not only this one: they all share one Google sign-in. The account in use stays saved, so you can "
+               "switch back to it.")
+ADD_KEEPING = "Saving the account in use first, so you can switch back to it… The app on this computer does that."
+ADD_TEXT = ("Open the sign-in page and sign in with the Google account you want. Then paste the code it shows into "
+            "the box below and tap Submit code. The box is encrypted: only this agent can read the code, and it "
+            "never appears in the chat. The code works once. Please don't send it as a message.")
+ADD_FALLBACK = "Sign in to another Google account for %s"
+ADD_NOT_KEPT = "The app on this computer could not save the account in use (%s), so I did not start a sign-in. Nothing was changed."
+ADD_UNCLAIMED = ("The app on this computer did not pick this up: it is not running, or it is a version that cannot "
+                 "add an Antigravity account from the phone yet. Nothing was changed.")
+ADD_NOT_STARTED = "I could not start a sign-in: %s. Nothing was changed."
+ADD_ELSEWHERE = ("Another Antigravity agent on this Mac is changing the account right now. Send /account again in a "
+                 "minute.")
+ADD_NO_LOCK = "this computer's account list could not be locked for the change"
+ADD_CHANGED = ("The account on this Mac was changed while this sign-in waited, so I ended it before it replaced "
+               "anything. Send /account to see the account in use, then start again with Add account….")
+ADD_STALE = "That sign-in is no longer the one waiting; start again with Add account…."
+ADD_NO_CODE = "Paste the code from the sign-in page into the box first."
+ADD_UNSEALED = ("That code did not come encrypted for this sign-in, so I dropped it and ended the sign-in. Update "
+                "the app you tapped from, or sign in on the computer.")
+ADD_FAILED = "The sign-in did not finish, so the account was not changed. Start again with Add account…."
+ADD_EXPIRED = "That sign-in was not finished in time, so I ended it. Nothing was changed."
+ADD_DONE = ("Signed in. Every Antigravity agent on this Mac uses the new account from its next message. The app is "
+            "saving it to the list now.")
+ADDED = "Every Antigravity agent on this Mac now uses %s."
+ADDED_UNLISTED = ("Signed in, but the app on this computer has not confirmed the new account is in its saved list. "
+                  "Send /account to see the accounts saved here.")
 SWITCH_FILE = "agy-switch.json"     # under state/: the pick waiting for the app's answer (one at a time)
 SWITCH_UNCLAIMED_S, SWITCH_GIVE_UP_S = 90.0, 600.0
 NOT_SAVED = "That account is no longer saved on this computer. Send /account for a new card."
@@ -160,7 +196,12 @@ class AgyAccount:
     CARD_ID = account_switch.CARD
 
     def __init__(self, state_dir, bridge_state, name, agent_id, publish, quoted, log, saved=None, clear=None,
-                 marker=None, root=None, app_dirs=None):
+                 marker=None, root=None, app_dirs=None, acp_argv=None, child_env=None, signin=None):
+        # The agent's own agy command and environment: its sign-in is run with them (agy_signin).
+        self.acp_argv, self.child_env, self.signin = acp_argv, child_env, signin or agy_signin.SignIn
+        # login: the sign-in running now. held: (keep nonce, card, sign-in nonce) until that card is delivered.
+        # change: the Mac-wide lock's descriptor while this agent changes agy's sign-in.
+        self.login, self.held, self.change = None, None, None
         # `root`: the agent's folder (its issued cards); the app reads a switch request in `state_dir`.
         self.root, self.app_dirs = root, app_dirs
         self.state_dir, self.bridge_state, self.name, self.agent_id = state_dir, bridge_state, name, agent_id or ""
@@ -237,9 +278,31 @@ class AgyAccount:
             switched = ""
         return "%s|%s" % (key, switched) if switched else key
 
+    def adds(self) -> bool:
+        """Whether an account can be added from this card: the agent's agy command is known, and the app here
+        keeps the account in use on request (without that it could not be switched back to)."""
+        try:
+            agy_signin.login_argv(self.acp_argv)
+        except agy_signin.Refused:
+            return False
+        try:
+            return bool(self.root) and account_request.consumer_keeps(self.state_dir, RUNTIME)
+        except Exception as e:  # noqa: BLE001 - fail closed: the card says to sign in on the computer
+            self.log("add account not checked:", type(e).__name__)
+            return False
+
+    def choice(self, state, text, actions):
+        """An account card that asks one thing: `actions` are (label, verb)."""
+        agent_card, _ = connector_cards._core()
+        buttons = [agent_card.button(label, "reply", reply=label, command=agent_card.reply("account", "agent", verb))
+                   for label, verb in actions]
+        return agent_card.build(account_switch.CARD, state, title="Antigravity account",
+                                body="Account of %s" % self.name, text=text, buttons=buttons)
+
     def card(self, state, text, menu=False, keyed=False, url="", saved=None, confirm=""):
         agent_card, _ = connector_cards._core()
         buttons, groups = [], None
+        add = ADD if menu and self.adds() else SWITCH       # "Add account…": the sign-in here, else on the computer
         if confirm:
             buttons = [agent_card.button(ALL_LABEL, "reply", reply=ALL_LABEL,
                                          command=agent_card.reply("account", "agent", ALL + confirm)),
@@ -247,12 +310,12 @@ class AgyAccount:
                                          command=agent_card.reply("account", "agent", KEEP))]
         if menu and saved:
             # The desktop's dropdown; "Add account…" is the sign-in on the computer (SWITCH).
-            groups = account_switch.account_menu(saved, self.current(saved, keyed), add_verb=SWITCH)
+            groups = account_switch.account_menu(saved, self.current(saved, keyed), add_verb=add)
             buttons = [agent_card.button(LABELS[v], "reply", reply=LABELS[v],
                                          command=agent_card.reply("account", "agent", v))
                        for v in ((KEY, UNKEY) if keyed else (KEY,))]
         elif menu:
-            verbs = (SWITCH, KEY, UNKEY) if keyed else (SWITCH, KEY)
+            verbs = (add, KEY, UNKEY) if keyed else (add, KEY)
             buttons = [agent_card.button(LABELS[v], "reply", reply=LABELS[v],
                                          command=agent_card.reply("account", "agent", v)) for v in verbs]
         if url:
@@ -342,14 +405,22 @@ class AgyAccount:
         if not email:
             self.say(room, self.card("error", NOT_SAVED), result_file, tapped)
             return "account-not-saved"
-        account_request.retire_claims(self.state_dir, SWITCH_GIVE_UP_S)
-        if account_request.request_nonce(self.state_dir) is not None or account_request.claimed_any(self.state_dir):
+        # One change at a time, this agent's own included: while its "Add account" sign-in waits for its code, or
+        # any request of its still waits for the app, a switch is refused and nothing is written.
+        if self.busy():
             self.say(room, self.card("info", SWITCH_BUSY), result_file, tapped)
+            return "account-busy"
+        # Another agent adding an account on this Mac holds the lock: a switch waits for it. Where there is
+        # nothing to lock, a switch goes on as before (the app makes it, one at a time).
+        if self.hold_change() == "busy":
+            self.say(room, self.card("info", ADD_ELSEWHERE), result_file, tapped)
             return "account-busy"
         nonce = str(uuid.uuid4())
         try:
+            self.delegate(nonce)
             account_request.write_request(self.state_dir, key, nonce, time.time())
         except OSError as e:
+            self.settle()
             self.log("switch request not written:", type(e).__name__)
             self.say(room, self.card("error", "Could not switch: the request for the app could not be written."),
                      result_file, tapped)
@@ -358,10 +429,20 @@ class AgyAccount:
         self.say(room, self.card("pending", SWITCH_ASKED % email), result_file, tapped)
         return "account-switching"
 
+    def delegate(self, nonce: str = "") -> None:
+        """Name in the lock this agent holds the one request the app may carry out for it (none without a
+        nonce). Not holding the lock, nothing is written: the app then treats the request as anyone's."""
+        if self.change is not None:
+            desktop_accounts.agy_change_delegate(self.change, self.agent_id, nonce)
+
     def keep_switch(self, rec) -> None:
         path = os.path.join(self.state_dir, SWITCH_FILE)
         if not rec:
             Path(path).unlink(missing_ok=True)
+            try:
+                self.delegate()         # that request is over: the lock, if still held, names none
+            except OSError as e:
+                self.log("lock not updated:", type(e).__name__)
             return
         with open(path + ".tmp", "w", encoding="utf-8") as f:
             json.dump(rec, f, sort_keys=True)
@@ -378,10 +459,14 @@ class AgyAccount:
     def tick(self, now=None) -> str:
         """The pick waiting for the app: its answer (the receipt in this agent's state folder), shown in place of the
         "Switching…" card; what was told, '' while it still waits. Only the receipt says the switch was made."""
+        self.end_stale_sign_in()
         rec = self.switch_waiting()
         if not rec or not self.root:
+            self.settle()
             return ""
         now = time.time() if now is None else now
+        if rec.get("op") == "keep":
+            return self.keep_tick(rec, now)
         nonce, email, at = rec["nonce"], str(rec.get("email") or ""), float(rec.get("at") or 0)
         receipt = os.path.join(self.state_dir, account_request.RESULT % nonce)
         text, _ = read_regular(receipt, account_request.FILE_MAX, follow=False)
@@ -412,12 +497,262 @@ class AgyAccount:
         if switched:
             self.keep(account=account_switch.masked(switched))      # the card said it; the next turn need not
         self.keep_switch({})
+        self.settle()
         self.log("account switch ->", said[0])
         return said[1]
+
+    # ── adding a Google account: agy's own sign-in, its code typed into the card's sealed box ──
+    def busy(self) -> bool:
+        """A request of this agent's waits for the app, or a sign-in runs: one change at a time."""
+        account_request.retire_claims(self.state_dir, SWITCH_GIVE_UP_S)
+        return bool(account_request.request_nonce(self.state_dir) is not None
+                    or account_request.claimed_any(self.state_dir) or self.switch_waiting()
+                    or (self.login and self.login["run"].alive()))
+
+    def hold_change(self) -> str:
+        """Take the Mac-wide lock for a change to agy's one sign-in: "" once held, else why not ("busy": another
+        agent holds it; "none": there is nothing to lock). Held until the change is over (`settle`)."""
+        if self.change is not None:
+            return ""
+        try:
+            self.change = desktop_accounts.agy_change_lock(self.app_dirs, self.agent_id)
+        except Exception as e:  # noqa: BLE001 - no lock is no change
+            self.log("account change lock not taken:", type(e).__name__)
+            return "none"
+        return "" if self.change is not None else "busy"
+
+    def settle(self) -> None:
+        """Let the lock go once nothing of this agent's change is left: no sign-in, no request waiting."""
+        if self.change is not None and not self.login and not self.switch_waiting():
+            desktop_accounts.agy_change_unlock(self.change)
+            self.change = None
+
+    def switch_mark(self) -> str:
+        try:
+            return desktop_accounts.agy_switch_marker(self.app_dirs)
+        except Exception:  # noqa: BLE001 - an unreadable list is its own answer
+            return "?"
+
+    def ask_keep(self, stage: str, room: str, edit: str) -> bool:
+        """Ask the app to keep the account agy is signed in with; False when the request could not be written."""
+        nonce = str(uuid.uuid4())
+        try:
+            self.delegate(nonce)
+            account_request.write_keep(self.state_dir, nonce, time.time())
+        except OSError as e:
+            self.log("keep request not written:", type(e).__name__)
+            return False
+        self.keep_switch({"nonce": nonce, "op": "keep", "stage": stage, "room": room, "edit": edit, "at": time.time()})
+        return True
+
+    def add_account(self, verb, sent, result_file) -> str:
+        """"Add account…" asks first (the sign-in moves every Antigravity agent on this Mac); its yes asks the app
+        to keep the account in use, and the sign-in starts once the app has (`keep_tick`)."""
+        room, tapped = str(sent.get("channel_id") or ""), card_desk.tapped_event(sent)
+        if not self.offered(sent, verb):
+            self.publish(result_file, self.quoted(account_switch.UNMATCHED) + "\n")
+            return "account-unknown"
+        if not self.adds():
+            self.say(room, self.card("info", "%s Never send a sign-in code in this chat. %s"
+                                     % (elsewhere(self.name), SHARED)), result_file, tapped)
+            return "account-switch-where"
+        if verb == ADD:
+            self.say(room, self.choice("pending", ADD_CONFIRM, [(ADD_OK_LABEL, ADD_OK), (KEEP_LABEL, KEEP)]),
+                     result_file, tapped)
+            return "account-add-confirm"
+        if self.busy():
+            self.say(room, self.card("info", SWITCH_BUSY), result_file, tapped)
+            return "account-busy"
+        # From here to the new account's listing, no other Antigravity agent on this Mac changes the sign-in.
+        held = self.hold_change()
+        if held:
+            self.say(room, self.card("info", ADD_ELSEWHERE) if held == "busy"
+                     else self.card("error", ADD_NOT_STARTED % ADD_NO_LOCK), result_file, tapped)
+            return "account-busy" if held == "busy" else "account-not-asked"
+        if not self.ask_keep("before", room, tapped):
+            self.settle()
+            self.say(room, self.card("error", ADD_NOT_STARTED % "the request for the app could not be written"),
+                     result_file, tapped)
+            return "account-not-asked"
+        self.say(room, self.card("pending", ADD_KEEPING), result_file, tapped)
+        return "account-add-keeping"
+
+    def keep_tick(self, rec, now) -> str:
+        """The app's answer to a keep. Before a sign-in: start it and show its page and sealed box, or say why
+        not. After one: name the account now in use."""
+        nonce, before = rec["nonce"], rec.get("stage") == "before"
+        room, at = str(rec.get("room") or ""), float(rec.get("at") or 0)
+        receipt = os.path.join(self.state_dir, account_request.RESULT % nonce)
+        text, _ = read_regular(receipt, account_request.FILE_MAX, follow=False)
+        built = None
+        if text is not None:
+            data = account_request._parsed(text, nonce)
+            kept = account_switch.shown(desktop_accounts.email_only(str(data.get("label") or ""))) if data.get("ok") else ""
+            if before:
+                built = self.sign_in_card(rec, room) if data.get("ok") else self.card(
+                    "error", ADD_NOT_KEPT % account_request.one_line(data.get("error") or "it did not say why").rstrip("."))
+            elif kept:
+                self.keep(account=account_switch.masked(kept))
+                built = self.card("done", ADDED % kept)
+            else:
+                built = self.card("info", ADDED_UNLISTED)
+        elif account_request.request_nonce(self.state_dir) == nonce and now - at >= SWITCH_UNCLAIMED_S:
+            if account_request.withdraw(self.state_dir, nonce):
+                built = self.card("error", ADD_UNCLAIMED) if before else self.card("info", ADDED_UNLISTED)
+        elif now - at >= SWITCH_GIVE_UP_S:
+            Path(self.state_dir, account_request.CLAIMED % nonce).unlink(missing_ok=True)
+            built = self.card("error", ADD_UNCLAIMED) if before else self.card("info", ADDED_UNLISTED)
+        if built is None:
+            return ""
+        # A sign-in's card keeps one delivery key however often it is sent; the word that it ended has its own,
+        # so it is shown even where that card did arrive.
+        ended = bool(rec.get("started")) and not (self.held and self.held[1] is built)
+        if not self.post(room, built, key="agy-keep%s:%s" % ("-ended" if ended else "", nonce),
+                         edit=str(rec.get("edit") or "")):
+            return ""       # told on a later look
+        if text is not None:
+            Path(receipt).unlink(missing_ok=True)
+        self.held = None
+        self.keep_switch({})
+        self.settle()
+        self.log("account keep ->", built[1].get("state") or "")
+        return built[1]["text"]
+
+    def sign_in_card(self, rec, room):
+        """The card of the one sign-in this keep's answer starts. A card that could not be delivered is sent
+        again as it is: the sign-in behind it is never started twice. Once that sign-in is over (out of time,
+        its process gone, the connector restarted), the card says so and a new tap is needed."""
+        held = self.held
+        if held and held[0] == rec["nonce"]:
+            login = self.login
+            if login and login["nonce"] == held[2] and login["run"].alive() and not login["run"].expired():
+                return held[1]
+            self.end_sign_in()
+            return self.card("error", ADD_EXPIRED)
+        if rec.get("started"):
+            return self.card("error", ADD_EXPIRED)
+        built = self.start_sign_in(room)
+        if self.login:
+            # The account list as it stands now: a change to it before the code is in ends this sign-in.
+            self.login["marker"] = self.switch_mark()
+            self.held = (rec["nonce"], built, self.login["nonce"])
+            try:
+                self.keep_switch(dict(rec, started=True))
+            except OSError as e:
+                self.log("sign-in start not recorded:", type(e).__name__)
+        return built
+
+    def start_sign_in(self, room):
+        """Run agy's sign-in and build its card: the page, and a box sealed for this sign-in alone."""
+        self.end_sign_in()
+        seal_path = os.path.join(self.state_dir, SEAL_FILE)
+        try:
+            run = self.signin(agy_signin.login_argv(self.acp_argv), env=self.child_env)
+        except (agy_signin.Refused, OSError) as e:
+            self.log("sign-in not started:", type(e).__name__)
+            return self.card("error", ADD_NOT_STARTED % (e if isinstance(e, agy_signin.Refused) else "it did not start"))
+        try:
+            card_seal.forget(seal_path)
+            seal = card_seal.new_key(seal_path)
+        except (OSError, ValueError) as e:
+            run.end()
+            self.log("sign-in key not made:", type(e).__name__)
+            return self.card("error", ADD_NOT_STARTED % "this sign-in's key could not be made")
+        nonce = secrets.token_hex(8)
+        self.login = {"run": run, "nonce": nonce, "room": room}
+        agent_card, _ = connector_cards._core()
+        return agent_card.build(
+            account_switch.NOTE, "pending", title="Antigravity account", body=ADD_FALLBACK % self.name, text=ADD_TEXT,
+            input_={"name": CODE_INPUT, "label": "Sign-in code", "hint": "The code the sign-in page shows",
+                    "pattern": "^(?:%s)$" % agy_signin.CODE_RE.pattern, "seal": seal},
+            buttons=[agent_card.button("Open sign-in page", "url", url=run.link),
+                     agent_card.button("Submit code", "reply", reply="Submit code", uses_input=True,
+                                       command=agent_card.reply("account", "agent", "%s.%s" % (CODE, nonce)))])
+
+    def forget_seal(self) -> None:
+        """Delete the sign-in key, and any claim of it a killed connector left mid-open (card_seal renames the
+        key to `<name>.taken-…` before reading it): either would still open the sealed code in the room."""
+        card_seal.forget(os.path.join(self.state_dir, SEAL_FILE))
+        try:
+            left = [n for n in os.listdir(self.state_dir) if n.startswith(SEAL_FILE + ".taken-")]
+        except OSError:
+            left = []
+        for name in left:
+            card_seal.forget(os.path.join(self.state_dir, name))
+
+    def end_sign_in(self) -> None:
+        if self.login:
+            self.login["run"].end()
+        self.login = None
+        self.forget_seal()
+
+    def end_stale_sign_in(self) -> None:
+        """A sign-in nobody finished in time, or whose process went away, is ended and said so once."""
+        login = self.login
+        if not login:
+            # No sign-in runs in this process: a key on disk is one a killed connector left, and it is deleted
+            # (past its time it would open nothing, which is not the same as being gone).
+            self.forget_seal()
+        if login and (login["run"].expired() or not login["run"].alive()):
+            undelivered = bool(self.held and self.held[2] == login["nonce"])
+            self.end_sign_in()
+            if undelivered:
+                return      # its card never arrived: the keep's own look says it ended (sign_in_card)
+            self.settle()
+            self.post(login["room"], self.card("error", ADD_EXPIRED), key="agy-signin-expired:" + login["nonce"])
+
+    def code_tapped(self, verb, sent, result_file) -> str:
+        """"Submit code": the value typed into the card, taken once from the bridge's store for this very click,
+        opened with this sign-in's key and typed into the sign-in that card was made for. A value that does not
+        open ends the sign-in; it never reaches agy."""
+        agent_card, _ = connector_cards._core()
+        room, tapped = str(sent.get("channel_id") or ""), card_desk.tapped_event(sent)
+        click = agent_card.card_click(sent) or {}
+        typed = str(card_input.take(self.bridge_state, click.get("input_ref"), click).get(CODE_INPUT) or "")
+        if agent_card.owner_may_act(sent) is not None or card_desk.in_room(sent):
+            self.publish(result_file, self.quoted(account_switch.UNMATCHED) + "\n")
+            return "account-unknown"
+        if not typed.strip():
+            self.publish(result_file, self.quoted(ADD_NO_CODE) + "\n")
+            return "account-signin-no-code"
+        bound, login = CODE_VERB_RE.fullmatch(verb), self.login
+        if not bound or not login or bound.group(1) != login["nonce"]:
+            # A card of an earlier sign-in: the value is dropped, and a sign-in waiting now is left alone.
+            self.say(room, self.card("error", ADD_STALE), result_file, tapped)
+            return "account-signin-stale"
+        code = card_seal.open_value(os.path.join(self.state_dir, SEAL_FILE), typed.strip(),
+                                    card_seal.binding(click.get("card_id", ""), click.get("action", "")))
+        if code is None:
+            self.end_sign_in()
+            self.settle()
+            self.say(room, self.card("error", ADD_UNSEALED), result_file, tapped)
+            return "account-signin-unsealed"
+        if self.change is None or self.switch_mark() != login.get("marker"):
+            # The app (or someone at the computer) changed the account since this sign-in began: agy is not
+            # given the code, so nothing is replaced.
+            self.end_sign_in()
+            self.settle()
+            self.say(room, self.card("error", ADD_CHANGED), result_file, tapped)
+            return "account-signin-changed"
+        signed_in = login["run"].give(code.strip())
+        self.end_sign_in()
+        if not signed_in:
+            self.settle()
+            self.say(room, self.card("error", ADD_FAILED), result_file, tapped)
+            return "account-signin-failed"
+        # The new account is in agy's sign-in now; the app lists it (and keeps its copy) on this second ask.
+        self.say(room, self.card("done", ADD_DONE), result_file, tapped)
+        self.ask_keep("after", room, "")
+        self.settle()
+        return "account-signed-in"
 
     def tapped(self, verb, sent, result_file) -> str:
         room = str(sent.get("channel_id") or "")
         verb = str(verb or "")
+        if verb in (ADD, ADD_OK):
+            return self.add_account(verb, sent, result_file)
+        if verb.startswith(CODE + "."):
+            return self.code_tapped(verb, sent, result_file)
         if account_switch.KEY_RE.fullmatch(verb):
             return self.pick(verb, sent, result_file)
         if verb.startswith(ALL):
