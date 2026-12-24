@@ -846,9 +846,11 @@ class DiscoveryCases:
             return {f.name for f in ast.walk(tree) if isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef))
                     for n in ast.walk(f) if isinstance(n, ast.Call) and ast.unparse(n.func) in names}
         self.assertEqual(where({"open"}), {"_declaration_owned"}, "the one read: the declaration's own check")
-        self.assertEqual(where({"os.fdopen", "tempfile.mkstemp", "os.replace", "os.makedirs", "os.chmod"}),
+        self.assertEqual(where({"private_file.replace_text", "os.makedirs", "os.chmod"}),
                          {"write_bridge_declaration", "_replace_file", "write_seat_credentials"})
-        self.assertEqual(where({"os.unlink"}), {"write_bridge_declaration", "remove_bridge_declaration", "_replace_file"})
+        self.assertEqual(where({"os.fdopen", "tempfile.mkstemp", "os.replace"}), set(),
+                         "a file is written through private_file, the one temp-and-replace writer")
+        self.assertEqual(where({"os.unlink"}), {"remove_bridge_declaration"})
 
 
 

@@ -1,0 +1,361 @@
+#!/usr/bin/env python3
+"""src/private_file.py: the one temp-and-replace writer for a private file, and its repair.
+
+Pins:
+  - on macOS and Linux a write is what it was: the mode is on the temp file before a byte is
+    written, the replace is atomic, a failed write leaves no temp file;
+  - on Windows (a fake Win32 layer here) a private file's temp is born with the protected list
+    and an open mode (0644) is not; a failure to set the list still writes the file and is
+    recorded where health-check reads it, without contents;
+  - `repair` changes only a regular, single-name file this user owns that another account can
+    open, says who lost access, and never raises;
+  - the three engine writers go through the helper, and a seat's repair names its two files only.
+The Windows-only cases at the end need a real Windows host and are skipped elsewhere.
+Hermetic: temp files, no network, no real credential.
+"""
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+REPO = Path(__file__).resolve().parent.parent
+sys.path[:0] = [str(REPO / "src"), str(REPO / "shared")]
+
+import private_file  # noqa: E402
+
+ME, OTHER, GROUP = "S-1-5-21-1-2-3-1001", "S-1-5-21-1-2-3-1002", "S-1-5-21-1-2-3-1050"
+FULL, READ = 0x1F01FF, 0x120089
+MINE = [(ME, FULL, 0, 0x10), (private_file.SYSTEM, FULL, 0, 0x10), (private_file.ADMINISTRATORS, FULL, 0, 0x10)]
+SECRET = "TOKEN=do-not-print"
+
+
+class FakeWindows:
+    """The Win32 layer's four methods, over ordinary files, recording what was asked."""
+
+    def __init__(self, facts=None, fail=None):
+        self.created, self.opened, self.set, self.closed = [], [], [], 0
+        self._facts, self._fail = facts, fail or {}
+
+    def _maybe_fail(self, step):
+        if step in self._fail:
+            raise self._fail[step]
+
+    def create_private(self, name):
+        self._maybe_fail("create")
+        self.created.append(name)
+        return os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+
+    def open_existing(self, path):
+        self._maybe_fail("open")
+        self.opened.append(path)
+        if self._facts is None:
+            return None
+        return private_file._Handle(lambda h: setattr(self, "closed", self.closed + 1), 7)
+
+    def facts(self, handle):
+        self._maybe_fail("facts")
+        return self._facts
+
+    def set_private(self, handle, me):
+        self._maybe_fail("set")
+        self.set.append((handle, me))
+
+
+@contextlib.contextmanager
+def as_windows(record):
+    with mock.patch.object(private_file, "_is_windows", lambda: True), \
+            mock.patch.dict(os.environ, {private_file.PROBLEMS_ENV: str(record)}):
+        yield
+
+
+def enter(case, manager):
+    """`TestCase.enterContext`, for the interpreters that lack it."""
+    value = manager.__enter__()
+    case.addCleanup(manager.__exit__, None, None, None)
+    return value
+
+
+def facts(aces=MINE, regular=True, links=1, owner=ME):
+    return private_file.Facts(regular, links, owner, ME, aces)
+
+
+class PosixWrite(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(enter(self, tempfile.TemporaryDirectory()))
+
+    @unittest.skipIf(os.name == "nt", "mode bits are POSIX")
+    def test_a_write_carries_its_mode_and_leaves_no_temp_file(self):
+        for mode in (0o600, 0o644):
+            path = self.tmp / f"f{mode:o}"
+            private_file.replace_text(path, "one\n", mode)
+            self.assertEqual((path.read_text(), stat.S_IMODE(path.stat().st_mode)), ("one\n", mode))
+        private_file.replace_text(self.tmp / "f600", "two\n", 0o600, fsync=True, suffix=".tmp")
+        self.assertEqual((self.tmp / "f600").read_text(), "two\n")
+        self.assertEqual(sorted(p.name for p in self.tmp.iterdir()), ["f600", "f644"])
+
+    @unittest.skipIf(os.name == "nt", "mode bits are POSIX")
+    def test_the_mode_is_on_the_temp_file_before_a_byte_is_written(self):
+        seen = []
+        real = os.fdopen
+
+        def spy(fd, *a, **k):
+            seen.append(stat.S_IMODE(os.fstat(fd).st_mode))
+            return real(fd, *a, **k)
+
+        with mock.patch.object(os, "fdopen", spy):
+            private_file.replace_text(self.tmp / "s", SECRET, 0o600)
+        self.assertEqual(seen, [0o600])
+
+    def test_a_failed_write_leaves_the_old_file_and_no_temp(self):
+        path = self.tmp / "kept"
+        path.write_text("old")
+        with mock.patch.object(os, "replace", side_effect=OSError("no")), self.assertRaises(OSError):
+            private_file.replace_text(path, "new", 0o600)
+        self.assertEqual([p.name for p in self.tmp.iterdir()], ["kept"])
+        self.assertEqual(path.read_text(), "old")
+
+    def test_off_windows_the_layer_is_never_asked_and_repair_does_nothing(self):
+        if os.name == "nt":
+            self.skipTest("this is the other platforms' rule")
+        win = FakeWindows(facts([*MINE, (GROUP, READ, 0, 0x10)]))
+        private_file.replace_text(self.tmp / "p", "x", 0o600, win=win)
+        self.assertEqual(private_file.repair(self.tmp / "p", win=win), private_file.Repair())
+        self.assertEqual((win.created, win.opened, win.set), ([], [], []))
+
+
+class WindowsWrite(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(enter(self, tempfile.TemporaryDirectory()))
+        self.record = self.tmp / "state" / "problems.jsonl"
+        enter(self, as_windows(self.record))
+
+    def test_a_private_file_is_born_with_the_protected_list_and_replaced(self):
+        win, path = FakeWindows(), self.tmp / "token"
+        path.write_text("old")
+        private_file.replace_text(path, SECRET, 0o600, suffix=".tmp", win=win)
+        self.assertEqual(path.read_text(), SECRET)
+        self.assertEqual(len(win.created), 1, "the temp file was not created through the layer")
+        made = Path(win.created[0])
+        self.assertEqual(made.parent, self.tmp, "the temp file is beside its target, so the replace keeps its list")
+        self.assertTrue(made.name.startswith(".token.") and made.name.endswith(".tmp"), made.name)
+        self.assertEqual(sorted(p.name for p in self.tmp.iterdir()), ["token"])
+        self.assertFalse(self.record.exists(), "nothing failed, so nothing is reported")
+
+    def test_a_file_others_may_read_by_design_takes_the_folders_list(self):
+        win = FakeWindows()
+        private_file.replace_text(self.tmp / "declaration.json", "{}", 0o644, win=win)
+        self.assertEqual(win.created, [], "0644 is not a private file")
+
+    def test_a_list_that_cannot_be_set_still_writes_and_is_reported_without_contents(self):
+        win, path, err = FakeWindows(fail={"create": OSError("denied")}), self.tmp / "token", io.StringIO()
+        with contextlib.redirect_stderr(err):
+            private_file.replace_text(path, SECRET, 0o600, win=win)
+        self.assertEqual(path.read_text(), SECRET, "the agent must keep working")
+        said = err.getvalue()
+        self.assertEqual(said, f"private_file: {path}: written without the private access list (OSError)\n")
+        rows = private_file.recent_problems(self.record, since=0)
+        self.assertEqual([(r["path"], r["problem"]) for r in rows],
+                         [(str(path), "written without the private access list (OSError)")])
+        self.assertNotIn("do-not-print", said + self.record.read_text())
+        self.assertEqual(private_file.recent_problems(self.record, since=rows[0]["at"] + 1), [])
+
+    def test_a_taken_temp_name_is_tried_again(self):
+        win, taken = FakeWindows(), []
+        real = win.create_private
+
+        def once(name):
+            if not taken:
+                taken.append(name)
+                raise FileExistsError(name)
+            return real(name)
+
+        win.create_private = once
+        private_file.replace_text(self.tmp / "t", "x", 0o600, win=win)
+        self.assertEqual(((self.tmp / "t").read_text(), len(win.created)), ("x", 1))
+        self.assertFalse(self.record.exists())
+
+    def test_the_record_is_bounded_and_a_failure_to_record_never_stops_a_write(self):
+        for i in range(private_file.PROBLEMS_KEPT + 5):
+            with contextlib.redirect_stderr(io.StringIO()):
+                private_file.report(f"C:\\f{i}", "x")
+        self.assertEqual(len(self.record.read_text().splitlines()), private_file.PROBLEMS_KEPT)
+        with mock.patch.dict(os.environ, {private_file.PROBLEMS_ENV: str(self.tmp)}), \
+                contextlib.redirect_stderr(io.StringIO()):
+            private_file.report("C:\\f", "x", OSError("y"))
+
+
+class Repairing(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(enter(self, tempfile.TemporaryDirectory()))
+        self.record = self.tmp / "problems.jsonl"
+        enter(self, as_windows(self.record))
+        self.path = str(self.tmp / "token")
+
+    def run_repair(self, win):
+        said = []
+        return private_file.repair(self.path, win=win, log=said.append), said
+
+    def test_a_file_another_account_can_open_is_made_private_and_the_log_says_who(self):
+        for aces, who in (([*MINE, (GROUP, READ, 0, 0x10)], (GROUP,)),
+                          ([*MINE, (GROUP, READ, 0, 0x10), (OTHER, FULL, 0, 0), (GROUP, FULL, 0, 0)], (GROUP, OTHER)),
+                          (None, ("Everyone (the file has no access list)",)),
+                          ([*MINE, ("", 0, 9, 0)], ("an entry of type 9",))):
+            win = FakeWindows(facts(aces))
+            done, said = self.run_repair(win)
+            self.assertEqual(done, private_file.Repair(removed=who))
+            self.assertEqual(win.set, [(7, ME)], "the list is set on the handle that was examined")
+            self.assertEqual(said, [f"private_file: {self.path}: access removed for {', '.join(who)}"])
+            self.assertEqual(win.closed, 1)
+
+    def test_a_file_that_is_already_private_is_left_alone_and_nothing_is_said(self):
+        for aces in (MINE, [*MINE, (private_file.OWNER_RIGHTS, FULL, 0, 0)], [*MINE, (GROUP, FULL, 1, 0)],
+                     [*MINE, (GROUP, FULL, 0, private_file.INHERIT_ONLY)], [*MINE, (GROUP, 0, 0, 0)]):
+            win = FakeWindows(facts(aces))
+            self.assertEqual(self.run_repair(win), (private_file.Repair(), []))
+            self.assertEqual(win.set, [])
+
+    def test_a_file_that_is_not_ours_to_change_is_never_changed(self):
+        open_to = [*MINE, (GROUP, FULL, 0, 0)]
+        for given, why in ((facts(open_to, owner=OTHER), "not owned by this user"),
+                           (facts(open_to, owner=""), "not owned by this user"),
+                           (facts(open_to, regular=False), "not a regular file"),
+                           (facts(open_to, links=2), "it has more than one name")):
+            win = FakeWindows(given)
+            self.assertEqual(self.run_repair(win), (private_file.Repair(skipped=why), []))
+            self.assertEqual(win.set, [], why)
+        self.assertEqual(self.run_repair(FakeWindows(None))[0], private_file.Repair(skipped="absent"))
+
+    def test_a_repair_that_fails_is_reported_and_never_raises(self):
+        for step in ("open", "facts", "set"):
+            win, err = FakeWindows(facts([*MINE, (GROUP, READ, 0, 0)]), fail={step: OSError("no")}), io.StringIO()
+            with contextlib.redirect_stderr(err):
+                done, said = self.run_repair(win)
+            self.assertEqual((done, said), (private_file.Repair(skipped="failed (OSError)"), []))
+            self.assertIn("its access list could not be made private (OSError)", err.getvalue())
+        self.assertEqual(len(private_file.recent_problems(self.record, since=0)), 3)
+
+    def test_the_protected_list_names_this_user_system_and_administrators_only(self):
+        self.assertEqual(private_file.private_sddl(ME), f"O:{ME}D:P(A;;FA;;;{ME})(A;;FA;;;SY)(A;;FA;;;BA)")
+
+
+class EngineWriters(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(enter(self, tempfile.TemporaryDirectory()))
+        import gateway_credential_sources
+        self.sources = gateway_credential_sources
+
+    def test_the_credential_writers_go_through_the_one_helper(self):
+        try:
+            import connections
+        except ImportError:
+            if os.name != "nt":
+                raise
+            self.skipTest("connections does not import on this host")
+        seen = []
+        with mock.patch.object(private_file, "replace_text", lambda *a, **k: seen.append((a, k))):
+            self.sources._replace_file("/x/token", "t", 0o600)
+            connections._atomic_text(self.tmp / "record.json", "{}")
+            self.assertEqual(self.sources.write_bridge_declaration(
+                str(self.tmp / "d" / "declaration.json"), written_by="w", host="h", name="n", module="m",
+                env={}, token_vault_key="k"), "")
+        self.assertEqual(seen[0], (("/x/token", "t", 0o600), {}))
+        self.assertEqual(seen[1], ((self.tmp / "record.json", "{}", 0o600), {"fsync": True, "suffix": ".tmp"}))
+        self.assertEqual((seen[2][0][0], seen[2][0][2]), (str(self.tmp / "d" / "declaration.json"), 0o644))
+        for name in ("src/gateway_credential_sources.py", "src/connections.py"):
+            text = (REPO / name).read_text(encoding="utf-8")
+            self.assertNotIn("mkstemp", text, f"{name} keeps its own temp-and-replace writer")
+
+    @unittest.skipIf(os.name == "nt", "mode bits are POSIX")
+    def test_a_seat_is_written_as_before(self):
+        seat = self.tmp / "seat"
+        self.assertEqual(self.sources.write_seat_credentials(
+            seat, agent_id="@a:example.org", instance="0" * 32, tier="team",
+            relay_url="https://relay.example.org/relay", bearer="b" * 8), "")
+        chan = Path(self.sources.seat_channel_dir(seat))
+        self.assertEqual(sorted(p.name for p in chan.iterdir()), [".env", "token"])
+        for name in (".env", "token"):
+            self.assertEqual(stat.S_IMODE((chan / name).stat().st_mode), 0o600)
+        self.assertEqual((chan / "token").read_text(), "https://relay.example.org/relay|bbbbbbbb\n")
+
+    def test_a_seats_repair_names_its_two_files_and_nothing_else(self):
+        asked = []
+        self.sources.repair_seat_credentials("/seat/channels/ag2space/.env", repair=asked.append)
+        self.assertEqual([os.path.normpath(p) for p in asked],
+                         [os.path.normpath("/seat/channels/ag2space/.env"),
+                          os.path.normpath("/seat/channels/ag2space/token")])
+
+    def test_health_check_reads_what_report_wrote(self):
+        record = self.tmp / "problems.jsonl"
+        with mock.patch.dict(os.environ, {private_file.PROBLEMS_ENV: str(record)}), \
+                contextlib.redirect_stderr(io.StringIO()):
+            private_file.report("C:\\seat\\token", "written without the private access list", OSError("x"))
+        source = (REPO / "src" / "health-check.py").read_text(encoding="utf-8")
+        start = source.index("PRIVATE_FILE_PROBLEM_WINDOW_S = ")
+        scope = {"private_file": private_file, "Optional": None, "Path": Path, "time": __import__("time"),
+                 "WORKSPACE_DIR": self.tmp}
+        exec(compile(source[start:source.index("def check_decision_card_clicks(")], "health-check", "exec"), scope)
+        at = json.loads(record.read_text())["at"]
+        found = scope["check_private_file_access"](record, now=at + 60)
+        self.assertEqual((found["name"], found["status"]), ("private-file-access", "warn"))
+        self.assertIn("C:\\seat\\token: written without the private access list (OSError)", found["detail"])
+        self.assertIsNone(scope["check_private_file_access"](record, now=at + 25 * 3600), "a day old: not shown")
+        self.assertIsNone(scope["check_private_file_access"](self.tmp / "none"))
+        self.assertIn("_private = check_private_file_access()", source)
+
+
+@unittest.skipUnless(os.name == "nt", "needs Windows: not run on other hosts")
+class RealWindows(unittest.TestCase):
+    """A folder made by plain mkdir under a parent this test gives an inheritable entry for
+    Users, so a new file there is open to them unless the writer says otherwise."""
+
+    def setUp(self):
+        tmp = Path(enter(self, tempfile.TemporaryDirectory()))
+        enter(self, mock.patch.dict(os.environ, {private_file.PROBLEMS_ENV: str(tmp / "problems.jsonl")}))
+        self.folder = tmp / "parent" / "seat"
+        os.mkdir(tmp / "parent")
+        self.icacls(tmp / "parent", "/grant", "*S-1-5-32-545:(OI)(CI)R")
+        os.mkdir(self.folder)
+
+    def icacls(self, path, *change):
+        done = subprocess.run(["icacls", str(path), *change], capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        return done.stdout
+
+    def others(self, path):
+        layer = private_file._windows()
+        with layer.open_existing(str(path)) as handle:
+            return private_file.others_with_access(layer.facts(handle))
+
+    def test_a_plain_write_inherits_the_entry_and_a_private_write_does_not(self):
+        plain = self.folder / "plain"
+        plain.write_text("x")
+        self.assertEqual(self.others(plain), ("S-1-5-32-545",), "the folder hands nothing down: the test proves nothing")
+        path = self.folder / "token"
+        for text in ("one\n", "two\n"):
+            private_file.replace_text(path, text, 0o600)
+            self.assertEqual(path.read_bytes().decode().replace("\r\n", "\n"), text)
+            self.assertEqual(self.others(path), ())
+        self.assertEqual(sorted(p.name for p in self.folder.iterdir()), ["plain", "token"])
+
+    def test_a_repair_closes_an_inherited_entry_and_says_who(self):
+        path, said = self.folder / "token", []
+        path.write_text("x")
+        self.assertEqual(private_file.repair(path, log=said.append), private_file.Repair(removed=("S-1-5-32-545",)))
+        self.assertEqual((self.others(path), len(said), path.read_text()), ((), 1, "x"))
+        self.assertEqual(private_file.repair(path, log=said.append), private_file.Repair())
+        self.assertEqual(private_file.repair(self.folder, log=said.append).skipped[:6], "failed",
+                         "a folder is never opened for repair")
+        self.assertEqual(len(said), 1)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

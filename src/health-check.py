@@ -86,6 +86,7 @@ from cron_loop_policy import (  # noqa: E402
 )
 from sutando_config import resolve_core_runtime, resolve_down_bridge_action  # noqa: E402
 import process_pins  # noqa: E402
+import private_file  # noqa: E402
 import pool_suspension  # noqa: E402
 import tmux_pane_keys  # noqa: E402
 import watcher_identity  # noqa: E402
@@ -1674,6 +1675,27 @@ def check_workspace_wiring() -> "dict | None":
         "name": "workspace-wiring",
         "status": status,
         "detail": f"{state}: {report['detail']} — {fix}",
+    }
+
+
+PRIVATE_FILE_PROBLEM_WINDOW_S = 24 * 3600
+
+
+def check_private_file_access(record: Optional[Path] = None, now: Optional[float] = None) -> "dict | None":
+    """A credential file written or left without its private access list in the last day: which
+    files and why, never what they hold. None when there is nothing to say."""
+    record = record or WORKSPACE_DIR / "state" / private_file.PROBLEMS_NAME
+    since = (time.time() if now is None else now) - PRIVATE_FILE_PROBLEM_WINDOW_S
+    rows = private_file.recent_problems(record, since=since)
+    if not rows:
+        return None
+    latest = {str(r.get("path")): str(r.get("problem")) for r in rows}
+    shown = "; ".join(f"{path}: {why}" for path, why in list(latest.items())[:5])
+    more = f" (+{len(latest) - 5} more)" if len(latest) > 5 else ""
+    return {
+        "name": "private-file-access",
+        "status": "warn",
+        "detail": f"{len(latest)} file(s) could not be made private to this user: {shown}{more}",
     }
 
 
@@ -13849,6 +13871,10 @@ def run_all_checks() -> list[dict]:
     _wiring = check_workspace_wiring()
     if _wiring:
         checks.append(_wiring)
+
+    _private = check_private_file_access()
+    if _private:
+        checks.append(_private)
 
     _card_clicks = check_decision_card_clicks()
     if _card_clicks:

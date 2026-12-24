@@ -77,7 +77,6 @@ import ipaddress
 import socket
 import stat
 import ssl
-import tempfile
 import threading
 import time
 import unicodedata
@@ -90,6 +89,7 @@ from typing import Callable, Iterator, Mapping, Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import private_file  # noqa: E402
 import workspace_lock  # noqa: E402
 from file_lock import locked_file  # noqa: E402
 
@@ -1154,19 +1154,7 @@ def _atomic_json(path: Path, payload: dict) -> None:
 def _atomic_text(path: Path, body: str) -> None:
     """Publish `body` at `path` by a 0600 temp file + fsync + `os.replace`."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
-    try:
-        os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            handle.write(body)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp, path)
-    finally:
-        try:
-            os.unlink(tmp)
-        except FileNotFoundError:
-            pass
+    private_file.replace_text(path, body, 0o600, fsync=True, suffix=".tmp")
 
 
 def _write(path: Path, record: dict) -> None:
