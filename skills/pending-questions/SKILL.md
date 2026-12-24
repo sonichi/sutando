@@ -243,16 +243,20 @@ adapter's `clicks` (`scripts/pending_questions_clicks.py`):
   (`PASS_DEADLINE_SEC`), a store call that never returns included, and closes at most 5 clicks
   (`MAX_CLOSES`), newest tap first; the CLI says how many it did not reach, and they are due for
   the next pass. A click whose close was deferred goes behind those tried less often, so one that
-  always fails never holds up the rest; a store that is down is asked once, and no click loses its
-  place for it. Before closing anything the pass reads the rows once: the cards of questions closed
+  always fails never holds up the rest. The second close of each pass goes to the click that has
+  waited longest since its tap or its last try, so a steady flow of newer taps never starves an older
+  one; a store that is down is asked once, and no click loses its place for it. Before closing anything the pass reads the rows once: the cards of questions closed
   already are retired from that read, all of them, outside the cap. The outbox is replayed only when
   a click's own row is missing, incomplete or carries a stale mark.
 - **Two locks** beside the HITL store. `state/hitl/pending-questions-clicks.lock` covers one local
   state change at a time and is never held across a store call.
   `state/hitl/pending-questions-clicks-pass.<session>.lock` lets one pass at a time close that
   session's clicks. Each wait ends after 30 s with `busy, try again later`, naming the holder's pid;
-  nothing was read or changed, so run it again. Every claim save re-reads the card under the HITL
-  store lock, so of two passes that closed one click only one hands it over. A claim still marked
+  nothing was handed over, so run it again. The click path waits as long, and no longer, for the HITL
+  store's own lock (`HitlStore.lock_timeout`; the store's other users still wait without a limit).
+  Every claim save re-reads the card under the HITL store lock, so of two passes that closed one click
+  only one hands it over; a stale verdict cancels a card only while its claim carries the token that
+  verdict was judged by, since another pass may have claimed it and closed the row in between. A claim still marked
   `claiming` was left by a pass that died or ran out of time; it is retried with the same token.
 - **An ack waits for no pass**: it is one write under the HITL store lock, so it lands inside the
   lease however long a pass runs, and an acked choice is never re-offered.
@@ -331,7 +335,8 @@ adapter's `clicks` (`scripts/pending_questions_clicks.py`):
   lease with this pass) and warns
   `decision-card-clicks`, naming `… clicks` to run; the core handles that output as for a
   `hitl_click` task. While a pass runs within its time the check says nothing; a pass past its limit
-  (5 minutes), or a clicks lock that is never released, is named with its pid. A host that never runs the health check retries only on the next click task.
+  (5 minutes) is named with its pid and its session, the only one it holds up; a clicks lock or a
+  store lock that is never released holds up every session, and is named too. A host that never runs the health check retries only on the next click task.
 
 A pass that dies after recording `handed` and before its caller printed the choice leaves it
 handed but unseen; it is shown as awaiting ack until the lease runs out, then re-offered.

@@ -61,7 +61,11 @@ def unlock_fd(fd: int) -> None:
     msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
 
 
-def _lock_within(fd: int, path: Path, timeout: float) -> None:
+def lock_fd_within(fd: int, path: Path, timeout: "float | None") -> None:
+    """Take the exclusive lock, waiting at most `timeout` seconds (None: indefinitely), else LockTimeout."""
+    if timeout is None:
+        lock_fd(fd)
+        return
     deadline = time.monotonic() + timeout
     while not try_lock_fd(fd):
         if time.monotonic() >= deadline:
@@ -78,10 +82,7 @@ def locked_file(path: Path, *, create_mode: int = 0o644, timeout: "float | None"
     fd = os.open(str(path), os.O_CREAT | os.O_RDWR, create_mode)
     acquired = False
     try:
-        if timeout is None:
-            lock_fd(fd)
-        else:
-            _lock_within(fd, path, timeout)
+        lock_fd_within(fd, path, timeout)
         acquired = True
         yield fd
     finally:

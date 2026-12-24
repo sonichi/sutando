@@ -1691,7 +1691,7 @@ def check_decision_card_clicks(workspace_dir: Optional[Path] = None) -> "dict | 
         stuck = pq_reader.stuck_clicks(ws, store)
     except Exception:  # noqa: BLE001 — an unreadable store is not a click owed
         return None
-    parts = [f"{stuck}: no click can be taken until that process ends"] if stuck else []
+    parts = [stuck] if stuck else []
     if due:
         parts.append(f"{len(due)} decision-card click(s) owe a pass or need attention ({', '.join(due)}) — run "
                      "`python3 src/pending_questions_reader.py clicks` and handle its output as for a "
