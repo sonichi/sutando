@@ -391,8 +391,10 @@ def main(argv=None, *, workspace: Optional[Path] = None, environ: Optional[Mappi
         try:
             connections.record_supervised_start(inst, pid=os.getpid(), repo=REPO, workspace=ws)
         except OSError as e:
-            # The record is status only: a bridge that can run is not held back for it.
-            _log(f"lane {inst}: its launch record was not written ({type(e).__name__}); starting the bridge")
+            # No decision to start reads the record: a bridge that can run is not held back for it.
+            left = "an earlier record could not be removed and is out of date" \
+                if connections.launch_record_path(inst, ws).exists() else "status shows no launch record"
+            _log(f"lane {inst}: its launch record was not written ({type(e).__name__}); {left}; starting the bridge")
         _lane_log(inst, ws)
     if not env.get(RESTART_OWNER_ENV):
         env[RESTART_OWNER_ENV] = "sparrowd"

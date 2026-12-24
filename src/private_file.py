@@ -362,7 +362,6 @@ class _Windows:  # pragma: no cover - Windows only; the Windows runtime workflow
 
     def create_private(self, name: str) -> int:
         """A file descriptor on a new file `name`, created with the protected list."""
-        import msvcrt
         c = self.c
 
         class Attributes(c.Structure):
@@ -378,10 +377,18 @@ class _Windows:  # pragma: no cover - Windows only; the Windows runtime workflow
                 raise self._failed("the file could not be created")
         finally:
             self.k32.LocalFree(descriptor)
+        return self._as_descriptor(handle, name)
+
+    def _as_descriptor(self, handle: int, name: str) -> int:
+        """A file descriptor on `handle`, the new file `name`. When none can be made the handle
+        is closed and that file, still empty, is removed."""
+        import msvcrt
         try:
             return msvcrt.open_osfhandle(handle, os.O_WRONLY)
         except BaseException:
             self.k32.CloseHandle(handle)
+            with contextlib.suppress(OSError):
+                os.unlink(name)
             raise
 
     def open_existing(self, path: str) -> Optional[_Handle]:

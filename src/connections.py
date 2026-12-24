@@ -4097,8 +4097,15 @@ def _record_launch(instance: str, workspace: Optional[Path], **fields) -> dict:
 
 def record_supervised_start(instance: str, *, pid: int, repo: Path, workspace: Optional[Path] = None) -> dict:
     """The launch record of a lane another supervisor starts in place (sparrowd's core), so its status
-    reads the start and not an earlier failed one; its lease is proven later, by the lease itself."""
-    return _record_launch(instance, workspace, ok=True, pid=pid, lease="supervised", repo=str(Path(repo).resolve()))
+    reads the start and not an earlier failed one; its lease is proven later, by the lease itself. When
+    it cannot be written the earlier record is removed, so no reader takes another start's result or
+    checkout for this one, and the OSError is raised."""
+    try:
+        return _record_launch(instance, workspace, ok=True, pid=pid, lease="supervised", repo=str(Path(repo).resolve()))
+    except OSError:
+        with contextlib.suppress(OSError):
+            launch_record_path(instance, workspace).unlink()
+        raise
 
 
 def _launch_record(instance: str, workspace: Optional[Path]) -> dict:

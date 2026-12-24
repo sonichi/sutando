@@ -262,6 +262,21 @@ class WindowsWrite(Case):
         self.assertEqual(((self.tmp / "declaration.json").read_text(), win.created), ("{}", []))
         self.assertFalse(self.record.exists(), "an open file is not a private-file problem")
 
+    def test_a_new_temp_file_that_gets_no_descriptor_is_closed_and_removed(self):
+        made, other, closed = self.tmp / ".token.new", self.tmp / "token", []
+        made.write_text("")
+        other.write_text("old")
+        layer = mock.Mock(k32=mock.Mock(CloseHandle=closed.append))
+        refused = mock.Mock(open_osfhandle=mock.Mock(side_effect=OSError("no descriptor")))
+        with mock.patch.dict(sys.modules, {"msvcrt": refused}), self.assertRaises(OSError):
+            private_file._Windows._as_descriptor(layer, 41, str(made))
+        self.assertEqual((closed, sorted(p.name for p in self.tmp.iterdir()), other.read_text()), ([41], ["token"], "old"),
+                         "that handle is closed and that file alone is removed")
+        given = mock.Mock(open_osfhandle=mock.Mock(return_value=9))
+        with mock.patch.dict(sys.modules, {"msvcrt": given}):
+            self.assertEqual(private_file._Windows._as_descriptor(layer, 42, str(other)), 9)
+        self.assertEqual((closed, other.read_text()), ([41], "old"), "a descriptor that was made keeps its file")
+
     def test_a_taken_temp_name_is_tried_again(self):
         win, taken = FakeWindows(), []
         real = win.create_private
@@ -643,6 +658,16 @@ class RealWindows(Case):
                          private_file.Repair(removed=("S-1-5-32-545",)), "where the file really is decides")
         self.assertEqual(private_file.repair(first, log=said.append, roots=[str(app).swapcase()]),
                          private_file.Repair(removed=("S-1-5-32-545",)), "the folder is known by what it is, not its spelling")
+
+    def test_a_temp_file_that_gets_no_descriptor_leaves_no_file_and_the_write_fails(self):
+        import msvcrt
+        path = self.folder / "token"
+        private_file.replace_text(path, "old\n", 0o600)
+        with mock.patch.object(msvcrt, "open_osfhandle", side_effect=OSError("no descriptor")), \
+                contextlib.redirect_stderr(io.StringIO()), self.assertRaises(private_file.NotPrivate):
+            private_file.replace_text(path, "new\n", 0o600)
+        self.assertEqual(sorted(p.name for p in self.folder.iterdir()), ["token"], "the empty temp file is removed")
+        self.assertEqual((path.read_bytes().decode().replace("\r\n", "\n"), self.others(path)), ("old\n", ()))
 
     def test_a_private_file_that_cannot_be_created_leaves_the_one_there_private_and_whole(self):
         path, layer = self.folder / "token", private_file._windows()

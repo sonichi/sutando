@@ -306,12 +306,26 @@ class Named(H.Base):
         self.assertEqual((rec["ok"], rec["lease"], rec["pid"]), (True, "supervised", os.getpid()))
 
     def test_a_launch_record_that_cannot_be_written_is_said_and_the_bridge_still_starts(self):
+        record = C.launch_record_path(self.inst, self.ws)
+        C._record_launch(self.inst, self.ws, ok=False, reason="launch_failed", last_repo="/an/older/checkout")
+        self.assertEqual(C.derive_state({"connected": True}, C._launch_record(self.inst, self.ws)),
+                         ("failed", "launch_failed"), "an earlier failed start would speak for this one")
         with mock.patch.object(C, "legacy_parked", return_value=True), \
                 mock.patch.object(C, "_atomic_text", side_effect=PermissionError("not private")):
             rc, seen, err = self.run_main([f"--expect={self.inst}"])
         self.assertEqual((rc, seen["env"]["GATEWAY_INSTANCE"]), (0, self.inst))
-        self.assertIn(f"lane {self.inst}: its launch record was not written (PermissionError)", err)
-        self.assertFalse(C.launch_record_path(self.inst, self.ws).exists())
+        self.assertIn(f"lane {self.inst}: its launch record was not written (PermissionError); "
+                      "status shows no launch record; starting the bridge", err)
+        self.assertFalse(record.exists(), "the earlier record does not stand in for a start it did not record")
+        self.assertEqual(C._launch_record(self.inst, self.ws), {}, "reconnect finds no earlier checkout to bring back")
+        self.assertEqual(C.derive_state({"connected": True}, {}), ("connected", None))
+        C._record_launch(self.inst, self.ws, ok=False, reason="launch_failed")
+        with mock.patch.object(C, "legacy_parked", return_value=True), \
+                mock.patch.object(C, "_atomic_text", side_effect=PermissionError("not private")), \
+                mock.patch.object(Path, "unlink", side_effect=PermissionError("held")):
+            rc, _, err = self.run_main([f"--expect={self.inst}"])
+        self.assertEqual(rc, 0)
+        self.assertIn("an earlier record could not be removed and is out of date; starting the bridge", err)
 
     def test_main_stands_down_when_the_decision_moved_or_there_is_nothing(self):
         with mock.patch.object(C, "legacy_parked", return_value=True):
