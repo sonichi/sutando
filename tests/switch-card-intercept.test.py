@@ -60,6 +60,11 @@ MENTIONED = (
     ("@agent-a:example.org: hi, what model are you using?", "model"),
     ("@agent-a:example.org 你在用什么账号？", "account"),
     ("@agent-a:example.org 你是什么模型", "model"),
+    ("@agent-a:example.org — what account are you on?", "account"),
+    ("@agent-a:example.org – which plan are you on?", "account"),
+    ("@agent-a:example.org - which model are you?", "model"),
+    ("@agent-a:example.org—what's your email?", "account"),
+    ("@agent-a @agent-b:example.org – 你在用什么账号？", "account"),
 )
 
 
@@ -529,6 +534,25 @@ class NotOwner(Intercept):
                 self.assertEqual(self.ask(words), said[kind][card_words.is_zh(words)])
                 self.assertEqual(self.ask(words, tier="guest"),
                                  sci.ASK_OWNER_ZH if card_words.is_zh(words) else sci.ASK_OWNER)
+
+    def test_what_our_own_mention_tool_writes_is_read_as_the_words_after_it(self):
+        sys.path.insert(0, str(REPO / "skills" / "agent-room-ops"))
+        self.addCleanup(sys.path.remove, str(REPO / "skills" / "agent-room-ops"))
+        from mention import build_body
+        agent = "@agent-a.agent:example.org"
+        for words, line in (("what account are you on?", sci.ACCOUNT_OWNER_ONLY), ("/model", sci.SWITCH_OWNER_ONLY),
+                            ("which model are you?", sci.MODEL_NAME % "Sonnet (1M context)"),
+                            ("你在用什么账号？", sci.ACCOUNT_OWNER_ONLY_ZH)):
+            with self.subTest(words=words):
+                self.assertEqual(self.ask(build_body(agent, words)), line)
+                self.assertEqual(card_words.lone_ask(build_body(agent, words)), words)
+        for words in WORK_MESSAGES:
+            with self.subTest(words=words):
+                self.assertIsNone(self.ask(build_body(agent, " ".join(words.splitlines()))))
+        full = "x" * card_words.PICK_MAX
+        self.assertEqual(card_words.lone_ask(build_body(agent, full)), full, "the limit is on the words")
+        self.assertEqual(card_words.lone_ask(build_body(agent, full + "x")), "")
+        self.assertEqual(card_words.lone_ask("— what account are you on?"), "— what account are you on?", "no mention, no dash")
 
     def test_the_quoted_message_is_never_the_sender_s_words(self):
         quote = json.dumps({"sender": "@x:example.org", "body": "which account are you on?"})

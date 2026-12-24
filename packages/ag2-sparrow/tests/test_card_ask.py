@@ -104,6 +104,11 @@ MENTIONED = (
     ("@agent-a:example.org: hi, what model are you using?", "model"),
     ("@agent-a:example.org 你在用什么账号？", "account"),
     ("@agent-a:example.org 你是什么模型", "model"),
+    ("@agent-a:example.org — what account are you on?", "account"),
+    ("@agent-a:example.org – which plan are you on?", "account"),
+    ("@agent-a:example.org - which model are you?", "model"),
+    ("@agent-a:example.org—what's your email?", "account"),
+    ("@agent-a @agent-b:example.org – 你在用什么账号？", "account"),
 )
 
 

@@ -28,14 +28,15 @@ CJK = re.compile(r"[㐀-鿿]")
 PICK_MAX = 80
 
 
-_MENTIONS = re.compile(r"(?:@[A-Za-z0-9._=/+-]+(?::[A-Za-z0-9.-]+(?::\d+)?)?[\s,:，：]*)+")
+# The leading mentions and one dash after them, as room_ops' `mention` writes it ("@agent:server — words").
+_MENTIONS = re.compile(r"(?:@[A-Za-z0-9._=/+-]+(?::[A-Za-z0-9.-]+(?::\d+)?)?[\s,:，：]*)+(?:[—–-]\s*)?")
 _SIGN_IN_REPORT = re.compile(r"(?:signed|logged)\s+in\b[^?？]*$", re.I)
 
 
 def lone_ask(text) -> str:
-    """The sender's words with the leading @mentions dropped, when they are one short line that could be an
-    ask and nothing else; '' for more than PICK_MAX characters, a second line, or a report of a sign-in
-    ("signed in as Claude"). Only what this returns may be answered in code to anyone but the owner."""
+    """The sender's words with the leading @mentions and a dash after them dropped, when they are one short line
+    that could be an ask and nothing else; '' for more than PICK_MAX characters, a second line, or a report of a
+    sign-in ("signed in as Claude"). Only what this returns may be answered in code to anyone but the owner."""
     said = (text or "").replace("’", "'").strip()
     said = said[_MENTIONS.match(said).end():].strip() if said.startswith("@") and _MENTIONS.match(said) else said
     return "" if len(said) > PICK_MAX or len(said.splitlines()) > 1 or _SIGN_IN_REPORT.match(said) else said
