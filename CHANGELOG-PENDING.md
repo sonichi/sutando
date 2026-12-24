@@ -4,7 +4,7 @@ Unreleased changes to be curated into the next `CHANGELOG.md` entry.
 
 **Instructions for contributors:** add a one-line entry under the appropriate section when your PR introduces a user-visible change. PR number in brackets at the end. Entries are curated (not auto-generated) before each release.
 
-Format: `- Brief description of what changed. ([#NNN])`
+Format: `- Brief description of what changed. ([#7579])`
 
 ---
 
@@ -92,7 +92,7 @@ Format: `- Brief description of what changed. ([#NNN])`
 
 ## Fixed
 
-- ag2-sparrow (Hatch): an agent that needs its owner's go right after an install, or whose computer can't read the agent list, looks up its direct chat with the owner at that moment instead of answering that it has none. When it can't look it up it says so, and the log says why. Who may see the card is unchanged: exactly the agent and its owner. ([#NNN])
+- ag2-sparrow (Hatch): an agent that needs its owner's go right after an install, or whose computer can't read the agent list, looks up its direct chat with the owner at that moment instead of answering that it has none. When it can't look it up it says so, and the log says why. Who may see the card is unchanged: exactly the agent and its owner. ([#7579])
 - ag2-sparrow (antigravity-local): an owner's answer that names very many files no longer holds the connector: each path is looked at once, and past 200 different ones a file marker stays as text and says so. ([#7547])
 - Core and ag2-sparrow: a result with thousands of delivery markers, or with one that is never closed, no longer holds up the bridge that sends it. What each marker does is unchanged. ([#7546])
 - ag2-sparrow (Hatch): a listener ends up running the installed version. `install` and the 15-minute check restart one that still runs older files, at most once per version and not while an answer is in progress (45 minutes at most). Until then, when an update gave up, and when a copy cannot update itself, the agent reads unhealthy with the reason (`restart-pending`, `upgrade-failed`, `unsupported-install`) instead of healthy. A setup reply that arrives broken is logged with its size. ([#7553])
