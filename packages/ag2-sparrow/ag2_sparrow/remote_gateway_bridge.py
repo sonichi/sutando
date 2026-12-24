@@ -7496,7 +7496,10 @@ def _fleet_agent_ids() -> set[str]:
 
 def _write_owner_activity(task: dict, sender_tier: str | None = None) -> None:
     """Record owner activity only for resolved owner-tier human senders.
-    Reuse the task's resolved tier so routing and presence cannot diverge."""
+    Reuse the task's resolved tier so routing and presence cannot diverge.
+    A message that is only read records nothing: a notice may be sent to the room recorded here."""
+    if agent_triggers.read_only_served(task):
+        return
     if sender_tier is None:
         sender_tier = _tier_for(task.get("user_id"), task.get("access_tier"))
     if sender_tier != "owner":
@@ -7966,12 +7969,8 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
             if (isinstance(_run, str) and 0 < len(_run) <= 6 and _run.isascii()
                     and _run.isdigit() and int(_run) > 0):
                 lines.append(f"agent_chain_run: {int(_run)}")
-        elif f == "room_watch":
-            if task.get(f) == agent_triggers.WATCH_OBSERVE:     # its one value; any other says nothing
-                lines.append(f"{f}: {agent_triggers.WATCH_OBSERVE}")
-        elif f == "sender_may_ask":
-            if f in task:       # only the JSON true is a yes: a string, a number or null is not
-                lines.append(f"{f}: {'true' if task[f] is True else 'false'}")
+        elif f in ("watch_mode", "room_watch", "sender_may_ask"):
+            lines.extend(f"{k}: {_one_line(v)}" for k, v in agent_triggers.served_facts(task).items() if k == f)
         elif f in ("mentions_you", "replied_to_you", "you_in_thread"):
             _mv = task.get(f)
             _mv = ("true" if _mv else "false") if isinstance(_mv, bool) else _mv
