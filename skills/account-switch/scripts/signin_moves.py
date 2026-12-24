@@ -294,12 +294,6 @@ def _address(text) -> str:
     return str(text or "").strip().split(" (", 1)[0].strip().lower()
 
 
-def _drawn_org(text) -> str:
-    """The organisation in parentheses after the address in a screen's account text; "" for none."""
-    t = str(text or "").strip()
-    return t.split(" (", 1)[1].rstrip(")").strip() if " (" in t and t.endswith(")") else ""
-
-
 def _same_org(drawn: str, own) -> bool:
     """Whether an organisation a screen draws is `own` (the account's saved one), in any case, the personal
     "<address>'s Organization" included; one address can sit in several organisations, so a different name
@@ -334,7 +328,8 @@ def covers(got: dict, start, dest, org) -> bool:
         return False
     if start is None:
         return True
-    left = got.get("from_email")
-    if not left or _address(start) != left:
-        return False
-    return _org_ok(_drawn_org(start), left, got.get("from_org"))
+    from delivery.session_account_gate import account_text
+    left, line = got.get("from_email"), account_text(start)
+    if not left or line is None or line[0].lower() != left:
+        return False  # a start line cut, wrapped or followed by text is unreadable, not "no organisation"
+    return _org_ok(line[1], left, got.get("from_org"))

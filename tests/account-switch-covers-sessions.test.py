@@ -140,6 +140,56 @@ class Covers(Switch):
         self.assertFalse(self.covers(START_A, "to@example.com", "Org X", unknown), "an organisation not saved matches nothing")
         self.assertFalse(self.covers(START_A, "to@example.com", "", unknown))
 
+    def test_an_account_line_that_is_cut_wrapped_or_followed_by_text_is_unreadable_never_no_organisation(self):
+        personal = {"status": "expected", "by": "tap", "confirmed": True, "email": "to@example.com",
+                    "org": "to@example.com's Organization", "from_email": "me@example.com",
+                    "from_org": "me@example.com's Organization"}
+        self.assertTrue(signin_moves.covers(personal, "me@example.com", "to@example.com", ""), "none drawn: the personal account")
+        for line in ("me@example.com (Some Very Long Te…", "me@example.com (Some Very Long Team",
+                     "me@example.com (Team X) · 2d ago", "me@example.com (Team X", "me@example.com (",
+                     "me@example.com ()", "me@exam…", "me@example.com…", "me@example.com · 2d ago",
+                     "me@example.com (Team (X)", "me@example.com (Team X))", "me@example.com (Some Very Long Te…)"):
+            with self.subTest(line=line):
+                self.assertIsNone(sag.account_text(line))
+                self.assertFalse(signin_moves.covers(personal, line, "to@example.com", ""))
+        for line, want in (("me@example.com", ("me@example.com", "")), ("me@example.com (Team (EU))", ("me@example.com", "Team (EU)"))):
+            self.assertEqual(sag.account_text(line), want)
+
+    def test_todays_real_case_still_goes_on_when_the_lines_are_whole(self):
+        got = {"status": "expected", "by": "tap", "confirmed": True, "email": "me@personal.example",
+               "org": "me@personal.example's Organization", "from_email": "me@team.example", "from_org": "AG2"}
+        self.assertTrue(signin_moves.covers(got, "me@team.example (AG2)", "me@personal.example", ""))
+
+    def test_a_long_team_name_on_a_narrow_pane_wraps_and_is_never_read_as_no_organisation(self):
+        team = "Some Very Long Team Name Incorporated International"
+        text = "\n".join(["This session belongs to another account", "",
+                          f"Started as me@example.com ({team})", "Logged in as to@example.com", "",
+                          "❯ 1. Exit Claude Code", "  2. Change login", "  3. Copy to to@example.com and continue", "",
+                          "Enter to confirm · Esc to cancel"]) + "\n"
+        for width in (80, 60, 40):
+            with self.subTest(width=width):
+                sock = os.path.join(tempfile.mkdtemp(prefix="nw", dir="/tmp"), "s")
+                self.addCleanup(shutil.rmtree, os.path.dirname(sock), ignore_errors=True)
+                self.addCleanup(lambda s=sock: subprocess.run(["tmux", "-S", s, "kill-server"], capture_output=True))
+                f = Path(os.path.dirname(sock)) / "screen.txt"
+                f.write_text(text)
+                subprocess.run(["tmux", "-u", "-f", os.devnull, "-S", sock, "new-session", "-d", "-s", "w", "-x", str(width), "-y", "30",
+                                f"cat {shlex.quote(str(f))}; sleep 30"], check=True, capture_output=True)
+                end = time.monotonic() + 8
+                seen = ""
+                while "Enter to confirm" not in seen and time.monotonic() < end:
+                    time.sleep(0.1)
+                    seen = subprocess.run(["tmux", "-S", sock, "capture-pane", "-p", "-t", "=w:0"], capture_output=True, text=True).stdout
+                line = next(ln for ln in seen.splitlines() if ln.startswith("Started as"))[len("Started as"):].strip()
+                personal = {"status": "expected", "by": "tap", "confirmed": True, "email": "to@example.com",
+                            "org": "to@example.com's Organization", "from_email": "me@example.com",
+                            "from_org": "me@example.com's Organization"}
+                if line.endswith(")"):  # the line fitted whole: its organisation is the drawn one, not the personal account's
+                    self.assertEqual(sag.account_text(line), ("me@example.com", team))
+                else:  # wrapped: the first line is unclosed
+                    self.assertIsNone(sag.account_text(line))
+                self.assertFalse(signin_moves.covers(personal, line, "to@example.com", ""), "not the personal account")
+
     def test_other_starts_other_destinations_and_unconfirmed_switches_are_not_covered(self):
         self.assertFalse(self.covers("third@example.com (Org C)", "to@example.com", ""), "a session started on a third account")
         self.assertFalse(self.covers(START_A, "third@example.com", ""), "no copying to an account other than B")

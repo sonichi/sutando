@@ -1521,6 +1521,25 @@ class ThirdAccountInTheSamePane(unittest.TestCase):
         self.assertTrue(sag.close_flow(self.ws, "f:k:1", sag.CORE), "nothing open: nothing to close")
         self.assertFalse(sag.close_flow(self.ws, "", sag.CORE))
 
+    def test_the_account_card_is_marked_made_only_once_it_is_posted(self):
+        """A post that failed (or came back as another card) is not "carded": the next look raises it again."""
+        from hitl.manager import HitlManager, HitlStore, default_store
+        manager = HitlManager(HitlStore(default_store(self.ws)))
+        real, fail = manager.create, [True]
+
+        def flaky(req):
+            if fail[0]:
+                fail[0] = False
+                raise OSError("store busy")
+            return real(req)
+        manager.create = flaky
+        card = {"info": {"label": "L"}, "ref": "f:k:1", "email": EMAIL, "why": "new-pair", "account": None, "shown": EMAIL}
+        args = (manager, "blocked-human", "d", sag.KIND, account_screen(), "sutando-core")
+        self.assertIsNone(M.escalate(*args, workspace=self.ws, account=card))
+        self.assertFalse(sag.carded(self.ws, "f:k:1", sag.CORE), "not posted: not carded")
+        self.assertIsNotNone(M.escalate(*args, workspace=self.ws, account=card))
+        self.assertTrue(sag.carded(self.ws, "f:k:1", sag.CORE), "posted: carded")
+
     def test_every_press_of_continue_goes_through_the_one_function(self):
         """sag.answer runs only inside `answer_account`; both callers of that wrap it in answer_and_close."""
         import re

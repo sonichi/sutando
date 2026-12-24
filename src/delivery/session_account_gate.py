@@ -94,6 +94,27 @@ class Dialog:
     started_line: str = ""
 
 
+_ACCOUNT_TEXT = re.compile(r"^(\S+@[^\s()\u2026]+)(?: \((.+)\))?$")
+
+
+def account_text(text: Optional[str]) -> Optional[Tuple[str, str]]:
+    """(address, organisation) of an account line the screen draws, "" for none, only when the WHOLE text parses
+    as an address and, if anything follows, one balanced " (organisation)" and nothing else. Text that is cut
+    ("…"), wrapped (unclosed), or followed by more is None: unreadable, never "no organisation"."""
+    m = _ACCOUNT_TEXT.fullmatch((text or "").strip())
+    if not m:
+        return None
+    org = m.group(2) or ""
+    depth = 0
+    for ch in org:
+        depth += (ch == "(") - (ch == ")")
+        if depth < 0:
+            return None
+    if depth or "\u2026" in org or (m.group(2) is not None and not org.strip()):
+        return None
+    return m.group(1), org
+
+
 def _clean(line: str) -> str:
     return line.strip(_EDGES)
 
@@ -117,10 +138,8 @@ class Account:
 
 def org_of(d: "Dialog") -> Optional[str]:
     """The organisation the screen draws after the address, "" for none; None when it cannot be read."""
-    rest = d.shown[len(d.email):] if d.shown.startswith(d.email) else None
-    if rest is None or (rest and not (rest.startswith(" (") and rest.endswith(")"))):
-        return None
-    return rest[2:-1] if rest else ""
+    got = account_text(d.shown)
+    return got[1] if got and got[0] == d.email else None
 
 
 def matches(d: "Dialog", account: Account) -> bool:
