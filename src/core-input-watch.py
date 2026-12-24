@@ -344,6 +344,31 @@ def read_identified(socket, session, runner=subprocess.run):
     return "\n".join(lines[1:-1]), sag.Pane(m.group(1), int(m.group(2)), m.group(3))
 
 
+_PANE_IDENT_W = _PANE_IDENT + " #{pane_width}"
+
+
+def read_with_width(socket, session, runner=subprocess.run):
+    """(plain capture, the pane incarnation, its width in columns) from one tmux command list, or None. The
+    identity and width are read before and after the capture and must match, so a resize or a split in between
+    gives None, never the width of another moment."""
+    target = cli_wedge.core_target(socket, session)
+    if not target:
+        return None
+    try:
+        r = runner(["tmux", "-S", socket, "display-message", "-p", "-t", target, _PANE_IDENT_W, ";",
+                    "capture-pane", "-p", "-t", target, ";", "display-message", "-p", "-t", target, _PANE_IDENT_W],
+                   capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    lines = (r.stdout or "").splitlines() if r.returncode == 0 else []
+    if len(lines) < 2 or lines[0] != lines[-1]:
+        return None
+    m = re.fullmatch(r"(%\d+) (\d+) (\S{1,64}) (\d{1,5})", lines[0])
+    if not m:
+        return None
+    return "\n".join(lines[1:-1]), sag.Pane(m.group(1), int(m.group(2)), m.group(3)), int(m.group(4))
+
+
 def send_fenced(socket, pane, predicate, key, answer=False):
     """`key` to the pane `pane` names, only while tmux finds `predicate` true in the same command:
     "sent", "not-sent" or "unknown". Through the shared sender's fenced mode, never a bare key. While another
@@ -414,23 +439,15 @@ def _claude_version():
     return _CLAUDE_VERSION[0]
 
 
-def _pane_width(socket, session):
-    """The width of the pane the screen is captured from (cli_wedge.core_target); None when unknown."""
-    try:
-        target = cli_wedge.core_target(socket, session)
-        out = subprocess.run(["tmux", "-S", str(socket), "display-message", "-p", "-t", target, "#{pane_width}"],
-                             capture_output=True, text=True, timeout=5).stdout.strip() if target else ""
-        return int(out) if out.isdigit() else None
-    except (OSError, subprocess.SubprocessError, ValueError):
-        return None
-
-
-def record_account_screen(workspace, socket, session, prompt, decided, now=None):
-    """Keep one masked, local-only copy of the drawn account screen (delivery.account_screen_record). Never raises."""
+def record_account_screen(workspace, seen, prompt, decided, now=None):
+    """Keep one masked, local-only copy of the drawn account screen (delivery.account_screen_record). `seen` is
+    `read_with_width` taken before the answer: its width goes with its own text, and only when that text shows the
+    screen; otherwise the width is unknown. Never raises."""
     try:
         from delivery import account_screen_record
-        account_screen_record.record(workspace, prompt, width=lambda: _pane_width(socket, session), version=_claude_version,
-                                     decided=decided, now=now)
+        same = seen is not None and sag.shown(seen[0])
+        account_screen_record.record(workspace, seen[0] if same else prompt, width=seen[2] if same else None,
+                                     version=_claude_version, decided=decided, now=now)
     except Exception:  # noqa: BLE001 - never let the record take down the monitor
         pass
 
@@ -478,6 +495,7 @@ def account_dialog_step(memo, workspace, script, socket, session, seat, runtime,
     if key in memo.get("tried", ()) and not due:
         card["retrying"] = waiting
         return False, {**memo, "prompt": prompt, "card": card}, card
+    seen = read_with_width(socket, session)  # width and text of one read, before any key is pressed
     trace: list = []
     via = info.get("via")
     if not enabled:
@@ -498,7 +516,7 @@ def account_dialog_step(memo, workspace, script, socket, session, seat, runtime,
         trace = list(LAST_TRACE)
         if why is None:
             why = LONE_SECOND
-    record_account_screen(workspace, socket, session, prompt, why if d is not None else f"{why} (not parsed)", now)
+    record_account_screen(workspace, seen, prompt, why if d is not None else f"{why} (not parsed)", now)
     label = str(info.get("label") or "")
     sag.note(workspace, ref, seat_name, why, label, now=now, detail=",".join(trace))
     card["why"] = why
