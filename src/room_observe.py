@@ -79,6 +79,9 @@ def _valid_entry(e) -> bool:
     claim = e.get("claim")
     return ((e.get("last_dm_at") is None or isinstance(e["last_dm_at"], _NUM))
             and (e.get("pending") is None or _valid_items(e["pending"]))
+            and (e.get("bound") is None or (isinstance(e["bound"], dict) and all(
+                isinstance(b, dict) and isinstance(b.get("owner"), str) and isinstance(b.get("at"), _NUM)
+                for b in e["bound"].values())))
             and (e.get("reported") is None or isinstance(e["reported"], (list, dict)))
             and (claim is None or (isinstance(claim, dict) and isinstance(claim.get("id"), str)
                                    and isinstance(claim.get("expires"), _NUM)
@@ -282,30 +285,43 @@ def _claim(room: str, entry: dict, window: float, lease: float, now: float) -> O
             "more": len(rest), "items": items, "message": _message(items, len(rest))}
 
 
-def _whose(where: Where) -> str:
-    """The owner verified now, "" when none is."""
-    return owner_notice.home_of(where).connection()[1]
+def _gone(where: Where, item: dict) -> bool:
+    return owner_notice.connection_of(where, str(item.get("owner") or "")) is None
+
+
+def bind(where: Where, room: str, event: str, owner: str, now: float) -> bool:
+    """Tie the note about `event` to the owner it is classified for, before anything else happens to it. The
+    first owner stands: False when it was tied to another, or `owner` is not the one verified now."""
+    if not event or _gone(where, {"owner": owner}):
+        return False
+    out: list = []
+
+    def change(entry):
+        kept = {e: b for e, b in (entry.get("bound") or {}).items() if now - b["at"] < REPORTED_TTL}
+        out.append(kept.setdefault(event, {"owner": owner, "at": now})["owner"] == owner)
+        entry["bound"] = kept
+        return entry
+    _update(where, room, change)
+    return out[0]
+
+
+def bound_owner(where: Where, room: str, event: str) -> str:
+    """The owner the note about `event` was classified for, "" when it never was."""
+    return str(((_entry(where, room).get("bound") or {}).get(event) or {}).get("owner") or "")
 
 
 def _leave_behind(where: Where, room: Optional[str]) -> None:
     """Delete what was kept for an owner this agent no longer has: a note is never told to the next one."""
-    owner = _whose(where)
-    if not owner:
-        return
-
-    def others(entry):
-        return [i for i in _claimed(entry) + list(entry.get("pending") or []) if i.get("owner") != owner]
-
     def change(entry):
-        if any(i.get("owner") != owner for i in _claimed(entry)):
+        if any(_gone(where, i) for i in _claimed(entry)):
             entry.pop("claim")
-        entry["pending"] = [i for i in entry.get("pending") or [] if i.get("owner") == owner]
+        entry["pending"] = [i for i in entry.get("pending") or [] if not _gone(where, i)]
         for key in ("unsure", "last_dm_at"):
             entry.pop(key, None)
         return entry
     for r, e in _load(_state(where)).items():
-        if room in (None, r) and others(e):
-            if any(i.get("owner") != owner for i in _claimed(e)):
+        if room in (None, r) and any(_gone(where, i) for i in _claimed(e) + list(e.get("pending") or [])):
+            if any(_gone(where, i) for i in _claimed(e)):
                 try:
                     owner_notice.forget(where, NOTICE_KEY, e["claim"]["id"])
                 except owner_notice.LedgerUnreadable:
@@ -315,11 +331,10 @@ def _leave_behind(where: Where, room: Optional[str]) -> None:
 
 def report(where: Where, room: str, item: dict, window: float, now: float,
            lease: float = LEASE):
-    """Queue one item for the owner of now; returns (batch claimed for sending now or None, why not)."""
+    """Queue one item for the owner it is bound to; returns (batch claimed for sending now or None, why not)."""
     out: list = []
-    item = {**item, "owner": _whose(where) or item.get("owner") or ""}
-    if not item["owner"]:
-        return None, "not queued: it is not known whose note this is (pass --owner)"
+    if _gone(where, item):
+        return None, "discarded: this note is not for the owner this agent has now"
 
     def change(entry):
         event = item["event"]
@@ -346,6 +361,7 @@ def report(where: Where, room: str, item: dict, window: float, now: float,
 def flush(where: Where, room: Optional[str], window: float, now: float,
           lease: float = LEASE) -> list:
     """Claim every due batch (one room, or all)."""
+    _leave_behind(where, room)
     path = _state(where)
     rooms = [room] if room else [r for r, e in _load(path).items()
                                  if isinstance(e, dict) and (e.get("pending") or e.get("claim"))]
@@ -392,7 +408,7 @@ def _ask_after(where: Where, room: str, now: float) -> str:
     if claim.get("handed") is None:
         return "unknown"
     home = owner_notice.home_of(where)
-    state, why = owner_notice.notify(home, NOTICE_KEY, claim["text"], claim["id"], str(claim["items"][0].get("owner")))
+    state, why = owner_notice.notify(home, NOTICE_KEY, claim["text"], claim["id"], str(claim["items"][0].get("owner") or ""))
     if state == owner_notice.SENT:
         done = _close(where, room, claim["id"], now, unsure=False)
         owner_notice.acknowledge(home, NOTICE_KEY, claim["id"])
@@ -447,10 +463,11 @@ def deliver(where: Where, claim: str, title: str, now: float) -> str:
 
 
 def reason_to_report(where: Where, text: str, owner: str, names=(), answered: bool = False,
-                     needs_input: Optional[str] = None) -> Optional[str]:
-    """owner_watch_reason for a task file's text, when `reports` allows any."""
+                     needs_input: Optional[str] = None, *, now: float) -> Optional[str]:
+    """owner_watch_reason for a task file's text, when `reports` allows any; the note is then bound to `owner`."""
     headers = parse_task_headers_by_layout(text).headers
     room = str(headers.get("channel_id") or "")
     if not room or not reports(where, room, headers):
         return None
-    return owner_watch_reason(headers, sender_words(parse_task_headers(text)), owner, names, answered, needs_input)
+    why = owner_watch_reason(headers, sender_words(parse_task_headers(text)), owner, names, answered, needs_input)
+    return why if why and bind(where, room, str(headers.get("source_message_id") or ""), owner, now) else None

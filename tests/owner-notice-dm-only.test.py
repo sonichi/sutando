@@ -206,7 +206,7 @@ def main() -> int:
     observe = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(observe)
     gw = Gateway(); ws, mod = connection(gw, AGENT_A)
-    batch, _ = observe.report(ws, SHARED, {"event": "$m1", "summary": "asks for you", "sender": "Sam"}, 600, 1000.0)
+    batch, _ = observe.report(ws, SHARED, {"event": "$m1", "summary": "asks for you", "sender": "Sam", "owner": OWNER_A}, 600, 1000.0)
     first = observe.deliver(ws, batch["claim"], "One waits", 1000.0)
     gw.registry_down = True
     mod._post_proactive()
