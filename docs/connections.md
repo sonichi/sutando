@@ -1067,13 +1067,16 @@ itself. A host can move that job to sparrowd. Nothing changes until the opt-in f
   restored from a backup or created from an elevated session is the usual cause); on Windows, also
   close whatever holds the old record open. The next retry then starts the lane. Until then `status`
   still shows the earlier record.
-- While the opt-in file is there, health-check's `--fix` does not evict or spawn a gateway bridge of
-  its own, whatever its check row said earlier. It reads the file's presence itself, before it plans,
-  before it evicts and before it spawns. Only a file proven absent under a workspace folder that
-  exists counts as "not opted in"; a workspace or `state` folder it cannot read, a missing workspace,
-  or a `core.enabled` that is a folder or a link to nothing counts as unknown, and unknown refuses.
-  It still restarts the gateway's launchd job when this checkout owns one. sparrowd's own scan and the
-  wrapper still use the wrapper library's check, which reads all of those as "not set".
+- While the opt-in file is there, health-check's `--fix` does nothing to the gateway bridge, whatever
+  its check row said earlier: it does not restart the gateway's launchd job, kill that job's child,
+  evict a bridge or spawn one. It reads the file's presence itself before each of those acts. Only a
+  file proven absent under a workspace folder that exists counts as "not opted in", and only then does
+  it restart as it did before (through launchd where this checkout owns the job, else directly). A
+  workspace or `state` folder it cannot read, a missing workspace, or a `core.enabled` that is a folder
+  or a link to nothing counts as unknown, and unknown refuses like opted in. The launchd job is
+  refused too because its wrapper reads the file with the wrapper library's check, which takes all of
+  those unknowns for "not set" and would then start a bare bridge. sparrowd's own scan uses that same
+  check. The reads are not a lock: a change between the last read and the act is not excluded.
 - One supervisor per bridge. A stray bridge of this checkout whose parent is gone is evicted. A
   bridge that another live process keeps (an app's keepalive, the gate-off wrapper) is refused, and
   the worker retries until that supervisor is gone.

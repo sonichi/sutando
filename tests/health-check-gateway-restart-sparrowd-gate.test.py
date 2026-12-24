@@ -3,8 +3,10 @@
 
 The restart helper decides from the launchd job and wrapper only. With the opt-in set and sparrowd
 started outside launchd, that reads as "no supervisor", and the helper would evict and spawn a bare
-bridge beside sparrowd's core. The helper now reads the opt-in at the moment it would spawn, and an
-answer it cannot read refuses too. A workspace that is not opted in restarts as before.
+bridge beside sparrowd's core. Where this checkout owns the gateway's launchd job, the helper would
+restart that job, whose wrapper takes an opt-in it cannot read for unset and starts a bare bridge.
+The helper now reads the opt-in before every act (launchd restart, child kill, eviction, spawn), and
+an answer it cannot read refuses too. A workspace proven not opted in restarts as before.
 
 Run: python3 tests/health-check-gateway-restart-sparrowd-gate.test.py
 """
@@ -60,14 +62,14 @@ class NoBridgeBesideSparrowd(unittest.TestCase):
             self.host(True)
             ok, how = hc._restart_bridge("gateway-bridge", stale=stale)
             self.assertEqual((ok, self.acts), (False, []), f"stale={stale}")
-            self.assertIn("this workspace opts its core gateway bridge in to sparrowd — not evicting or spawning", how)
+            self.assertIn("this workspace opts its core gateway bridge in to sparrowd — not restarting its launchd job, evicting or spawning", how)
 
     def test_an_opt_in_that_cannot_be_read_refuses_too(self):
         for stale in (False, True):
             self.host(None)
             ok, how = hc._restart_bridge("gateway-bridge", stale=stale)
             self.assertEqual((ok, self.acts), (False, []), f"stale={stale}")
-            self.assertIn("could not be read — not evicting or spawning", how)
+            self.assertIn("could not be read — not restarting its launchd job, evicting or spawning", how)
 
     def test_a_probe_that_raises_is_unknown_not_unset(self):
         import sparrow_core_bridge
@@ -83,7 +85,7 @@ class NoBridgeBesideSparrowd(unittest.TestCase):
             with mock.patch.object(hc, "_sparrowd_core_opted_in", side_effect=[False, True]):
                 ok, how = hc._restart_bridge("gateway-bridge", stale=stale)
             self.assertEqual((ok, self.acts), (False, ["plan"]), f"stale={stale}: planned, then nothing done")
-            self.assertIn("not evicting or spawning", how)
+            self.assertIn("evicting or spawning", how)
         self.host(False)
         with mock.patch.object(hc, "_sparrowd_core_opted_in", side_effect=[False, None]):
             self.assertFalse(hc._restart_bridge("gateway-bridge", stale=True)[0])
@@ -145,12 +147,76 @@ class NoBridgeBesideSparrowd(unittest.TestCase):
             self.assertTrue(hc._restart_bridge("slack-bridge")[0])
         self.assertEqual(self.acts, ["plan", "spawn"])
 
-    def test_a_launchd_job_of_this_checkout_is_still_driven_through_launchd(self):
-        self.host(True, verdict=("supervised", "com.sutando.gateway-bridge"))
-        with mock.patch.object(hc.subprocess, "run", return_value=mock.Mock(returncode=0)) as run:
-            ok, how = hc._restart_bridge("gateway-bridge")
-        self.assertEqual((ok, self.acts, run.call_args[0][0][1:3]), (True, [], ["kickstart", "-k"]))
-        self.assertIn("restarted through launchd supervisor", how)
+
+class TheLaunchdJobIsNotDrivenRoundSparrowd(unittest.TestCase):
+    """This checkout owns the gateway's launchd job: the real helper, a fake launchctl and a fake child kill."""
+
+    JOB = ("supervised", "com.sutando.gateway-bridge")
+
+    def restart(self, answers, *, kickstart_rc=0, verdict=None, name="gateway-bridge", on_verdict=None):
+        """Run the helper; `answers` are the opt-in reads in order. Returns (ok, how, calls, reads)."""
+        calls, reads, answers = [], [], list(answers)
+
+        def launchctl(argv, **kw):
+            calls.append(argv[1:3])
+            return mock.Mock(returncode=kickstart_rc)
+
+        def supervision(n):
+            if on_verdict:
+                on_verdict(answers)
+            return verdict or self.JOB
+
+        def opted():
+            reads.append(len(calls))
+            return answers.pop(0) if len(answers) > 1 else answers[0]
+        with mock.patch.object(hc, "_bridge_supervision", supervision), \
+                mock.patch.object(hc, "_sparrowd_core_opted_in", opted), \
+                mock.patch.object(hc.subprocess, "run", launchctl), \
+                mock.patch.object(hc, "_kill_supervised_child", lambda n: calls.append("kill") or True), \
+                mock.patch.object(hc, "_bridge_launch_plan", lambda n: calls.append("plan")), \
+                mock.patch.object(hc, "_launch_bridge", lambda n, plan: calls.append("spawn")):
+            ok, how = hc._restart_bridge(name)
+        return ok, how, calls, reads
+
+    def test_an_opt_in_that_cannot_be_read_is_not_kickstarted_or_killed(self):
+        ok, how, calls, reads = self.restart([None])
+        self.assertEqual((ok, calls, reads), (False, [], [0]), "one read, before anything was done")
+        self.assertIn("could not be read — not restarting its launchd job, evicting or spawning", how)
+
+    def test_an_opted_in_core_is_not_kickstarted_or_killed(self):
+        ok, how, calls, reads = self.restart([True])
+        self.assertEqual((ok, calls, reads), (False, [], [0]))
+        self.assertIn("this workspace opts its core gateway bridge in to sparrowd — not restarting its launchd job", how)
+
+    def test_a_workspace_proven_not_opted_in_is_kickstarted_as_before(self):
+        ok, how, calls, reads = self.restart([False])
+        self.assertEqual((ok, calls, reads), (True, [["kickstart", "-k"]], [0]), "the fake launchctl saw the one call")
+        self.assertIn("restarted through launchd supervisor (com.sutando.gateway-bridge, kickstart -k)", how)
+
+    def test_a_refused_kickstart_falls_to_the_child_kill_only_after_another_read(self):
+        ok, how, calls, reads = self.restart([False], kickstart_rc=1)
+        self.assertEqual((ok, calls, reads), (True, [["kickstart", "-k"], "kill"], [0, 1]))
+        for later in (True, None):
+            ok, how, calls, reads = self.restart([False, later], kickstart_rc=1)
+            self.assertEqual((ok, calls, reads), (False, [["kickstart", "-k"]], [0, 1]), f"then {later}: no kill")
+
+    def test_an_opt_in_set_or_lost_between_the_verdict_and_launchctl_stops_it(self):
+        for now in (True, None):
+            def flip(answers, now=now):
+                answers[:] = [now]
+            ok, how, calls, reads = self.restart([False], on_verdict=flip)
+            self.assertEqual((ok, calls, reads), (False, [], [0]), f"read after the verdict saw {now}")
+
+    def test_a_job_that_is_not_ours_or_cannot_be_told_refuses_as_before_whatever_the_opt_in(self):
+        for verdict, word in ((("unknown", None), "UNKNOWN"), (("foreign", None), "NOT this"), (("mixed", None), "BOTH")):
+            for answer in (False, True, None):
+                ok, how, calls, reads = self.restart([answer], verdict=verdict)
+                self.assertEqual((ok, calls, reads), (False, [], []), f"{verdict} {answer}")
+                self.assertIn(word, how)
+
+    def test_another_bridges_job_is_kickstarted_without_asking(self):
+        ok, _, calls, reads = self.restart([True], verdict=("supervised", "com.sutando.slack-bridge"), name="slack-bridge")
+        self.assertEqual((ok, calls, reads), (True, [["kickstart", "-k"]], []))
 
 
 class OnlyAProvenAbsenceIsNotOptedIn(unittest.TestCase):

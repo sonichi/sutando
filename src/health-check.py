@@ -4736,8 +4736,8 @@ def _sparrowd_core_opted_in() -> "bool | None":
 
 
 def _sparrowd_core_refusal(name: str) -> str:
-    """Why no bridge of `name` may be evicted or spawned directly right now; empty when one may. Only a
-    proven "not opted in" lets the gateway bridge through."""
+    """Why health-check may not restart, evict or spawn the bridge `name` right now, through launchd or
+    directly; empty when it may. Only a proven "not opted in" lets the gateway bridge through."""
     if name != "gateway-bridge":
         return ""
     opted = _sparrowd_core_opted_in()
@@ -4745,8 +4745,8 @@ def _sparrowd_core_refusal(name: str) -> str:
         return ""
     return (("this workspace opts its core gateway bridge in to sparrowd" if opted else
              "whether this workspace opts its core gateway bridge in to sparrowd could not be read")
-            + " — not evicting or spawning a bridge beside it; sparrowd starts and restarts "
-            "its own core (docs/connections.md, \"The core bridge under sparrowd\")")
+            + " — not restarting its launchd job, evicting or spawning a bridge beside it; sparrowd starts "
+            "and restarts its own core (docs/connections.md, \"The core bridge under sparrowd\")")
 
 
 def _restart_bridge(name: str, *, stale: bool = False) -> "tuple[bool, str]":
@@ -4774,6 +4774,11 @@ def _restart_bridge(name: str, *, stale: bool = False) -> "tuple[bool, str]":
         return False, (f"BOTH this checkout's and another install's supervision are present "
                        f"for {name} (job/wrapper mix) — refusing to kickstart, kill, or spawn "
                        f"into a contested singleton; reconcile the installs manually")
+    # Read now, not from the row, and again before each act: the opt-in can be set while this runs.
+    # The gateway job's wrapper takes an opt-in it cannot read for unset and starts a bare bridge.
+    refused = _sparrowd_core_refusal(name)
+    if refused:
+        return False, refused
     if verdict == "supervised":
         if kick_label is not None:
             try:
@@ -4784,6 +4789,9 @@ def _restart_bridge(name: str, *, stale: bool = False) -> "tuple[bool, str]":
                     return True, f"restarted through launchd supervisor ({kick_label}, kickstart -k)"
             except (subprocess.TimeoutExpired, OSError):
                 pass
+        refused = _sparrowd_core_refusal(name)
+        if refused:
+            return False, refused
         if _kill_supervised_child(name):
             return True, ("killed this checkout's supervised child (confirmed exited); "
                           "the wrapper's keepalive respawns it on current code")
@@ -4791,10 +4799,6 @@ def _restart_bridge(name: str, *, stale: bool = False) -> "tuple[bool, str]":
                        f"could not be identified and confirmed dead — not hand-spawning "
                        f"alongside a supervisor; run "
                        f"`launchctl kickstart -k gui/$(id -u)/com.sutando.{name}` manually")
-    # Read now, not from the row, and again before each act: the opt-in can be set while this runs.
-    refused = _sparrowd_core_refusal(name)
-    if refused:
-        return False, refused
     # Plan BEFORE any kill: killing a working stale bridge with no viable
     # relaunch turns a warning into an outage.
     plan = _bridge_launch_plan(name)
