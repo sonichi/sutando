@@ -178,18 +178,23 @@ def main() -> int:
             fails.append(f"leg {s_} is not ordered heaviest first")
     if sorted(leg7) != sorted(serial):
         fails.append(f"leg {SERIAL_LEG} runs {leg7}, not exactly the `serial` suites {serial}")
-    # The step's rule: shared legs take the host's core count, load legs two, the serial leg one. Checked
+    # The step's rule: shared legs run three suites per two cores, load legs two, the serial leg one. Checked
     # on a 2-core and an 8-core host so a valid 2-core value is never read as hardcoding.
     for nproc in (2, 8):
         got = legs if nproc == 8 else run_legs(fx, real, nproc)
         shared = {s: got[s][2] for s in SHARED_LEGS}
-        if set(shared.values()) != {str(nproc)}:
-            fails.append(f"on a {nproc}-core host legs 1-{SHARED_LEGS[-1]} run with {sorted(set(shared.values()))} workers, not {nproc}")
+        if set(shared.values()) != {str(nproc * 3 // 2)}:
+            fails.append(f"on a {nproc}-core host legs 1-{SHARED_LEGS[-1]} run with {sorted(set(shared.values()))} workers, not {nproc * 3 // 2}")
         for s_ in LOAD_RANGE:
             if got[s_][2] != "2":
                 fails.append(f"on a {nproc}-core host leg {s_} runs with {got[s_][2]} workers, not 2")
         if got[SERIAL_LEG][2] != "1":
             fails.append(f"on a {nproc}-core host leg {SERIAL_LEG} runs with {got[SERIAL_LEG][2]} workers, not 1")
+
+    # The real-tmux suites run on the last leg only: a matrix resized without their steps would drop them.
+    tmux_on = re.findall(r"- name: (?:Install tmux|Run the real-tmux suites)\n +if: matrix\.shard == (\d+)\n", CI.read_text())
+    if tmux_on != [str(SERIAL_LEG)] * 2:
+        fails.append(f"the two real-tmux steps run on legs {tmux_on}, not both on the last leg {SERIAL_LEG}")
 
     # A list that only partitions correctly when it is valid proves nothing about who reads
     # it: a stale or duplicate entry must stop every leg with the selector's exit 3.
