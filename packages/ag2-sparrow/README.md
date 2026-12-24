@@ -1186,6 +1186,9 @@ the snapshot are restored, and an interrupted restore resumes on the next run. E
 upgraded. A changed hook definition is not applied: the hook wakes the agent once
 with install's `REQUIRED hook:` line. `AUTO_UPGRADE=0` in the install config turns
 self-upgrade off; install keeps it.
+A copy pip installed from the index or from a local wheel file is upgraded; an editable install,
+a source tree, a repository, a web address or an sdist is left alone (`unsupported-install`).
+A failed upgrade is undone from the snapshot taken before it, never from the original file.
 
 ### Two listeners on one host
 
