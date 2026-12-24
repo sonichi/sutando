@@ -35,10 +35,11 @@ that skips them. With none declared, or in a copy without the engine's skill sca
 changes. `--result-gate <path>` adds a gate to the task results' declared ones; it never replaces them.
 
 A task's result is refused (exit 2, nothing written) when the task is another seat's: a pool worker
-holds it, or it is addressed to a pool worker's agent, and this session is not that worker
-(`seat_guard.foreign_seat`). A task already closed (its task file archived after an earlier result
-answered it) refuses a new body with exit 6: nothing would deliver it, so the caller hears so instead
-of a silent success (bug report fb_1ab44366dd). Both fail open in a copy without `seat_guard`.
+holds it, or a header its envelope verifies addresses it to a pool worker's agent, and this session
+is not that worker (`seat_guard.foreign_seat`). A task already closed (its task file archived after
+an earlier result answered it) refuses a new body with exit 6: nothing would deliver it, so the
+caller hears so instead of a silent success (bug report fb_1ab44366dd). Both fail open in a copy
+without `seat_guard`.
 
 CLI exit codes: 0 published; 2 refused or misused (nothing written); 3 published, but the
 directory could not be synced afterwards (`PublishedUnconfirmed`), so the body is visible and a

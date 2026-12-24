@@ -11,7 +11,9 @@ a closed task and went nowhere, with exit 0.
   - a worker-pool sentinel (deliveries/<worker>/<task>…, `pool_holder`) names a holder that
     is not this session's worker; or
   - the task's `receiving_instance` is the agent of a pool worker's own connection row
-    (state/connections.json) and that worker is not this session's.
+    (state/connections.json) and that worker is not this session's. The header counts only when
+    the task's envelope verifies (`task_envelope.verify_text`) and is read by
+    `attested_task_headers`: an unsigned or altered task, or a line below `task:`, refuses nothing.
 This session's worker is `SUTANDO_WORKER_ID` (`connections.SESSION_WORKER_ENV`), else
 `SUTANDO_INSTANCE_ID`; neither set is the core. Anything unreadable fails OPEN (None): a guard
 that cannot read the pool must not stop the core answering its own queue.
@@ -54,13 +56,17 @@ def _task_file(tasks_dir: Path, task_id: str) -> Optional[Path]:
         return None
 
 
-def _receiving_instance(task_file: Optional[Path]) -> str:
+def _receiving_instance(task_file: Optional[Path], workspace: Path) -> str:
+    """The agent the task is addressed to, read only from a task whose envelope verifies; else ""."""
     if task_file is None:
         return ""
     try:
-        from local_task_protocol import parse_task_headers
+        from task_envelope import attested_task_headers, verify_text
         text = task_file.read_text(encoding="utf-8", errors="replace")
-        return str(parse_task_headers(text).headers.get("receiving_instance") or "").strip()
+        # A header is anyone's text until its writer's stamp verifies; unverified, it refuses nothing.
+        if verify_text(text, workspace).get("verdict") != "verified":
+            return ""
+        return str(attested_task_headers(text, workspace).headers.get("receiving_instance") or "").strip()
     except Exception:  # noqa: BLE001 — fail open
         return ""
 
@@ -99,7 +105,7 @@ def foreign_seat(workspace, task_id: str, environ: Optional[Mapping[str, str]] =
         holder = None
     if holder and holder != me:
         return f"{task_id} was handed to pool worker {holder}; only that worker answers it"
-    said = _receiving_instance(_task_file(Path(tasks_dir) if tasks_dir else ws / "tasks", task_id))
+    said = _receiving_instance(_task_file(Path(tasks_dir) if tasks_dir else ws / "tasks", task_id), ws)
     worker = _worker_agents(ws).get(said) if said else None
     if worker and worker != me:
         return f"{task_id} is addressed to {said}, pool worker {worker}'s agent; only that worker answers it"
