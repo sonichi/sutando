@@ -132,38 +132,82 @@ _MODEL_ZH = re.compile(
     r"(?:你|您)[^。？?！!，,]{0,10}(?:什么|哪个|哪一个|啥|哪种)\s*(?:模型|model|llm)"
     r"|(?:你|您)(?:的)?\s*(?:模型|model)\s*(?:是|叫)?\s*(?:什么|哪个|啥)"
     r"|(?:在用|用的|用着)[^。？?！!，,]{0,10}(?:模型|model|llm)", re.I)
-# The only words such a question is made of; any other word makes the message more than the question.
-_WORDS = frozenset(
-    "hi hey hello ok okay so and or also please pls plz thanks thank thx ty cheers who who's what what's whats which whose how much "
-    "many tell show share give me can could would do does did are is am r you u your ur you're youre yourself the a an "
-    "this agent now right currently current just still any use using used have got run running on in with for as to of at week month "
-    "over near close out hitting signed logged sign log subscribed pay paying paid powering behind underlying base left "
-    "remaining account accounts email emails e-mail e-mails address addresses subscription subscriptions billing login "
-    "plan tier usage limit limits quota quotas credit credits rate model models llm llms pro max plus team enterprise "
-    "free claude code chatgpt codex gemini google anthropic openai antigravity".split())
-_LATIN = re.compile(r"[a-z]+(?:['-][a-z]+)*")
-_HAN = re.compile("|".join(sorted(
-    "你好 你 您 的 是不是 是 现在 目前 当前 在 用完 用 使用 着 什么 哪一个 哪个 哪种 哪 啥 谁 几 一下 个 种 多少 还有 还 剩下 剩 "
-    "有 够不够 够 能不能 能 可以 了 吗 么 呢 啊 呀 吧 嘛 和 跟 请问 请 告诉我 我想知道 麻烦 叫 登录 登陆 底层 背后 "
-    "账号 账户 帐号 帐户 邮箱 套餐 订阅 额度 用量 配额 余额 模型".split(), key=len, reverse=True)))
-_PUNCTUATION = " \t,.;:!?&/，。、；：！？~～"
-_ASKING = re.compile(r"^(?:(?:hi|hey|hello|ok|okay|so|and|please|pls|plz)[\s,!.]+)*"
-                     r"(?:what|whats|which|who|whose|how|are|r|is|do|does|did|can|could|would|tell|show|share|give)\b"
-                     r"|[?？]\s*$|什么|哪|啥|谁|几|多少|吗|么|是不是|够不够|能不能|告诉我", re.I)
+# The whole of such a message, piece by piece: courtesies around questions that are each about this agent's account
+# or model. A piece of any other shape ("Run Codex.", "用 Codex") matches nothing, so the agent reads the message.
+_BRAND = r"(?:claude(?: code)?|chatgpt|codex|gemini|google|anthropic|openai|antigravity)"
+_THING = (r"(?:(?:" + _BRAND + r"|current|paid|billing|login|subscription|pro|max|plus|team|enterprise|free|underlying|base|remaining) ){0,3}"
+          r"(?:accounts?|e-?mails?(?: address(?:es)?)?|address|subscriptions?|billing|login|plan(?: tier)?|tier|"
+          r"usage(?: limits?)?|quotas?|credits?|(?:rate )?limits?|models?|llms?)")
+_THINGS = _THING + r"(?:(?: and | or | ?& ?|/)(?:(?:what|which|the|your|ur) )?" + _THING + r")?"
+_U = r"(?:you|u|this agent)"
+_ARE_U = r"(?:(?:are|r) (?:you|u)|is this agent)"
+_U_ARE = r"(?:(?:you|u) (?:are|r)|you're|youre|this agent is)"
+_WHEN = r"(?: (?:right now|now|currently|still|left|remaining|this (?:week|month)))*"
+_DOING = r"(?: (?:on|using|running|subscribed|paying|(?:signed|logged) in))?"
+_WITH = r"(?: (?:for|on|in|to|with|as|under)(?: (?:" + _BRAND + r"|this agent))?)?" + _WHEN
+_DO = r"(?:use|have|run|pay|sign in|log in)"
+# "your plan" alone may be a plan of work, and "... and plan with Codex" may be a request.
+_YOURS = r"(?:your|ur) (?!plan\b(?! tier))(?:" + _THING + r"(?: for " + _BRAND + r")?|" + _THINGS + r")" + _WHEN
+_ASK_EN = (
+    r"(?:(?:(?:can|could|would) (?:you|u) )?(?:please |pls |plz )?(?:tell|show|give) me )?(?:"
+    r"(?:what|which|whose) " + _THINGS + r"(?: " + _ARE_U + _WHEN + _DOING + r"| " + _U_ARE + _WHEN + _DOING
+    + r"| (?:do|does|did) " + _U + _WHEN + r" " + _DO + r"| " + _U + r" " + _DO
+    + r"| is (?:powering|behind|running) " + _U + r")?" + _WITH
+    + r"|(?:what's|whats|what is|what are|which is) " + _YOURS
+    + r"|what (?:your|ur) " + _THINGS + r" (?:is|are)" + _WITH
+    + r"|who (?:" + _ARE_U + r"|" + _U_ARE + r")" + _WHEN + r" (?:signed|logged) in as" + _WHEN
+    + r"|" + _ARE_U + _WHEN + r" (?:signed|logged) in" + _WITH
+    + r"|" + _ARE_U + _WHEN + r" (?:on (?:a|an|the|your)|(?:out of|over|near|close to|at|hitting)(?: the| your)?) " + _THING + _WHEN
+    + r"|how (?:much|many) " + _THING + r"(?: (?:is|are)| (?:do|does|did) " + _U + _WHEN + r" have(?: got)?"
+    + r"| have (?:you|u)(?: got| used)?)?" + _WITH
+    + r"|do (?:you|u)(?: still)? have (?:any )?" + _THING + _WHEN
+    + r"|(?:any |your )?(?:usage|quota|credits?) (?:left|remaining))"
+    r"|(?:(?:can|could|would) (?:you|u) )?(?:please |pls |plz )?(?:(?:tell|show|give) me|share) " + _YOURS)
+_THING_ZH = (r"(?:(?:底层|背后|当前|现在|目前)的?)?(?:" + _BRAND + r"(?: (?:pro|max|plus|team))?的?)?"
+             r"(?:(?:登录|登陆)?的?(?:账号|账户|帐号|帐户|邮箱|account|email)"
+             r"|套餐|订阅|额度|用量|配额|余额|模型|plan|quota|usage|model|llm)")
+_WHICH_ZH = r"(?:什么|哪一?个|哪种|啥|谁的?|多少|几个)"
+_THINGS_ZH = _THING_ZH + r"(?:[和跟、](?:[你您]的|" + _WHICH_ZH + r"的?)?" + _THING_ZH + r")?"
+_NOW_ZH = r"(?:现在|目前|当前|还)?"
+_USING_ZH = r"(?:(?:登录|登陆)?(?:在用|在使用|用着|使用|用)|登录|登陆)的?"
+_LEFT_ZH = r"(?:还剩下?|剩下?|还有)"
+_ASK_ZH = (
+    r"(?:(?:请|麻烦)?[你您]?(?:能不能|能|可以)?告诉我(?:一下)?|我想知道)?[，,]?(?:"
+    r"[你您]?" + _NOW_ZH + r"是?(?:" + _USING_ZH + r")?(?:是|叫|有)?" + _WHICH_ZH + r"的?" + _THINGS_ZH + r"(?:(?:登录|登陆)的)?"
+    + r"|[你您]的" + _THINGS_ZH
+    + r"|(?:[你您]的?)?" + _NOW_ZH + r"(?:" + _USING_ZH + r")?" + _THINGS_ZH + _NOW_ZH + r"(?:是|叫|用的是)" + _WHICH_ZH
+    + r"|(?:[你您]的?)?" + _NOW_ZH + _THINGS_ZH + _NOW_ZH + r"(?:" + _LEFT_ZH + r"(?:多少|几个)?|够不够用?|用完)"
+    + r"|(?:[你您])?" + _LEFT_ZH + r"多少" + _THING_ZH
+    + r"|[你您]" + _NOW_ZH + r"(?:是不是" + _USING_ZH + _THINGS_ZH + r"|" + _USING_ZH + _THINGS_ZH + r"(?=[吗么]))"
+    r")[了吗么呢啊呀吧嘛]*")
+# A request to switch, or a bare name for one: whole messages of their own, never beside anything but a courtesy.
+_REQUEST = (r"(?:(?:can|could|would) (?:you|u) )?(?:switch|change)(?: to)?(?: (?:the|your|ur|my))? " + _THINGS
+            + r"|(?:(?:show|tell) me )?(?:(?:the|your|ur) )?" + _THINGS
+            + r"|(?:帮我|我要|我想|[你您]?(?:能不能|可以|能))?(?:切换|更换|换)(?:一下|一?个)?(?:[你您我]的)?" + _THINGS_ZH + r"[了吗么呢啊呀吧嘛]*"
+            + r"|(?:我说|我是说|我问|那么?)?" + _THINGS_ZH + r"[了吗么呢啊呀吧嘛]*")
+_STOP = r"[\s,.;:!?&/~，。、；：！？～]"
+_POLITE = (r"(?:(?:hi|hey|hello|ok|okay|so|and|also|please|pls|plz|thanks|thank you|thank u|thx|ty|cheers)(?=" + _STOP + r"|$)"
+           r"|你好|您好|请问|麻烦|谢谢|请)" + _STOP + r"*")
+_QUESTIONS_ONLY, _REQUEST_ONLY = (
+    re.compile(r"(?:" + _POLITE + r")*" + body + _STOP + r"*(?:" + _POLITE + r")*") for body in (
+        r"(?:" + _ASK_EN + r"|" + _ASK_ZH + r")(?:" + _STOP + r"+(?:" + _POLITE + r")*(?:" + _ASK_EN + r"|" + _ASK_ZH + r"))*",
+        r"(?:" + _REQUEST + r")"))
+_BY_HAN = re.compile(r"\s+(?=[㐀-鿿])|(?<=[㐀-鿿])\s+")
 
 
-def _only_a_question(said: str) -> bool:
-    """Whether `said` is asked as a question and has no word but those of the account or model question."""
-    rest = _LATIN.sub(lambda m: "" if m.group() in _WORDS else m.group(), said.lower())
-    return bool(_ASKING.search(said)) and not _HAN.sub("", rest).strip(_PUNCTUATION)
+def only_asks(said: str, request: bool = False) -> bool:
+    """Whether every piece of `said` is a question about this agent's account or model, or a courtesy; with
+    `request`, also whether it is one bare request for them ("switch account", "model") and nothing else."""
+    plain = _BY_HAN.sub("", " ".join((said or "").lower().split()))
+    return bool(_QUESTIONS_ONLY.fullmatch(plain) or (request and _REQUEST_ONLY.fullmatch(plain)))
 
 
 def owner_only_kinds(text) -> frozenset:
     """{"account"} / {"model"} / both, when the whole message is a short question about this agent's account
-    (signed-in user, email, plan, usage) or its model; empty for anything else: a longer message, one with
-    any other word in it ("which model is best for coding"), or a statement that only names them."""
+    (signed-in user, email, plan, usage) or its model; empty for anything else: a longer message, one that also
+    asks or tells something else ("are you signed in? Run Codex."), or a statement that only names them."""
     said = lone_ask(text)
-    if not said or not _only_a_question(said):
+    if not said or not only_asks(said):
         return frozenset()
     kinds = set()
     if (_ACCOUNT_EN.search(said) and (not _FOREIGN.search(said) or _YOUR_ACCOUNT.search(said))) \

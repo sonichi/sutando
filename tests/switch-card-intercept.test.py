@@ -12,10 +12,12 @@ Run: python3 tests/switch-card-intercept.test.py
 """
 from __future__ import annotations
 
+import itertools
 import json
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -51,6 +53,20 @@ WORK_MESSAGES = (
     "你能检查一下账号切换吗？",
     "你的账号卡片改好了，请看一下，然后告诉我还有什么问题。",
     "你用的什么模型我不关心，先把测试跑完",
+)
+# Work that only starts or ends like the question, all in the words such a question is made of.
+WORK_BESIDE_THE_QUESTION = (
+    "Are you signed in? Run Codex.", "What model are you using? Run Claude Code.", "Run Codex. Are you signed in?",
+    "are you signed in run codex", "What account are you on, and use Claude Code", "which model are you on; use Gemini",
+    "What's your plan? What model are you on?", "share your plan. what account are you on?", "what's your email and plan with Codex",
+    "你在用什么账号？用 Codex", "你是什么模型 请使用 Claude Code", "请登录 Codex，你的邮箱是什么",
+)
+# Still nothing but the question, or several of them, with courtesies.
+ONLY_QUESTIONS = (
+    ("hi! what account are you on? what model are you using? thx", {"account", "model"}),
+    ("Are you signed in? Which model do you use, please?", {"account", "model"}),
+    ("thanks, what model are you running on right now?", {"model"}),
+    ("你好，你在用什么账号？你是什么模型？谢谢", {"account", "model"}),
 )
 # The question alone, addressed to the agent by one or more leading mentions.
 MENTIONED = (
@@ -515,7 +531,7 @@ class NotOwner(Intercept):
     def test_a_message_that_is_more_than_the_question_reaches_the_core(self):
         from unittest import mock
         for tier in ("team", "guest"):
-            for words in WORK_MESSAGES + ("are you using the new account page?",):
+            for words in WORK_MESSAGES + WORK_BESIDE_THE_QUESTION + ("are you using the new account page?",):
                 with self.subTest(tier=tier, words=words):
                     (self.results / "task-abc.txt").unlink(missing_ok=True)
                     # As the gateway writes it (remote_gateway_bridge._one_line): one line above its own.
@@ -534,6 +550,23 @@ class NotOwner(Intercept):
                 self.assertEqual(self.ask(words), said[kind][card_words.is_zh(words)])
                 self.assertEqual(self.ask(words, tier="guest"),
                                  sci.ASK_OWNER_ZH if card_words.is_zh(words) else sci.ASK_OWNER)
+
+    def test_no_request_is_answered_beside_a_question(self):
+        asks = ("what account are you on", "are you signed in", "what model are you using", "你在用什么账号")
+        work = [f"{verb} {what}" for verb in ("run", "use", "close", "log in with", "pay for", "email", "limit", "give me", "用", "请使用")
+                for what in ("codex", "claude code", "the plan", "this account", "your code")]
+        for ask, do, joint in itertools.product(asks, work, (" ", ". ", "? ", ", ", " and ", "? please ", "。")):
+            for words in (ask + joint + do, do + joint + ask):
+                self.assertEqual(card_words.owner_only_kinds(words), frozenset(), words)
+
+    def test_several_questions_are_answered_and_a_long_run_of_words_costs_nothing(self):
+        for words, kinds in ONLY_QUESTIONS:
+            self.assertEqual(card_words.owner_only_kinds(words), kinds, words)
+            self.assertIsNotNone(self.ask(words))
+        began = time.process_time()
+        for word in ("hi ", "ok, ", "claude ", "what account and model ", "are you on ", "你 ", "请", "usage left "):
+            self.assertEqual(card_words.owner_only_kinds((word * 80)[:78] + "§"), frozenset())
+        self.assertLess(time.process_time() - began, 1)
 
     def test_what_our_own_mention_tool_writes_is_read_as_the_words_after_it(self):
         sys.path.insert(0, str(REPO / "skills" / "agent-room-ops"))
@@ -607,7 +640,7 @@ class CardWords(unittest.TestCase):
                       "can you email me the report", "which model is best for coding", "what model of iPhone do I have?",
                       "what's your plan for today?", "what's your account of what happened?", "how much of my quota is left",
                       "how much usage is left on the GCP project", "which model should you use for this",
-                      "我的账号余额还剩多少", "reply to the email from Bob", "", None) + WORK_MESSAGES:
+                      "我的账号余额还剩多少", "reply to the email from Bob", "", None) + WORK_MESSAGES + WORK_BESIDE_THE_QUESTION:
             self.assertEqual(card_words.owner_only_kinds(words), frozenset(), words)
 
     def test_tiers(self):

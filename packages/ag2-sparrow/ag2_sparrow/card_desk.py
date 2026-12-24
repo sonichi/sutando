@@ -187,12 +187,12 @@ class Desk:
             if (slash and ask.lower() == card.ASK) or (named and named(said)):
                 kinds.add(card.KIND)
                 switch = True
-            elif asks and asks(said):
+            elif asks and asks(said) and card_words.only_asks(said, request=True):
                 kinds.add(card.KIND)
         kinds |= card_words.owner_only_kinds(said)
         if not kinds and not switch:
             return ""
-        switch = switch or card_ask.switches(said)
+        switch = switch or (card_ask.switches(said) and card_words.only_asks(said, request=True))
         told = tier == "team" and not switch and "model" in kinds
         line = card_words.not_owner_line(tier, kinds, switch, card_words.is_zh(said), self.model_name() if told else "")
         self.say_to_non_owner(result_file, self.quoted(line) + "\n")
