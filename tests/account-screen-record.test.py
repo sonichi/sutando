@@ -1,0 +1,179 @@
+#!/usr/bin/env python3
+"""delivery/account_screen_record.py: the drawn "belongs to another account" screen is kept locally, masked.
+
+The copy keeps the wrapping (every line the same width as drawn) and which account is which, with no address or
+organisation name in it; it is written once per distinct drawing, at most KEEP files, only for this screen, and
+the monitor step writes it for a covered screen and a refused one alike. Local only: nothing here reaches a
+card, a room, the relay or a PR.
+
+Run:  python3 tests/account-screen-record.test.py
+"""
+import importlib.util
+import json
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO / "src"))
+
+from delivery import account_screen_record as rec
+from delivery import session_account_gate as sag
+
+_spec = importlib.util.spec_from_file_location("ciw_rec", str(REPO / "src" / "core-input-watch.py"))
+M = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(M)
+
+LEFT, TO = "maria.gonzalez@acme-widgets.example", "mgonzalez@personal-mail.example"
+TEAM, TEAM2 = "Acme Widgets (EU) Holdings", "Gonzalez Family Trust"
+SECRETS = ("maria", "gonzalez", "acme", "widgets", "personal-mail", "holdings", "family", "trust", "mgonzalez")
+
+
+def screen(started=f"{LEFT} ({TEAM})", shown=f"{TO} ({TEAM2})", extra=()):
+    return "\n".join(["some transcript above", "─" * 40, "  This session belongs to another account", "",
+                      f"  Started as    {started}", f"  Logged in as  {shown}", *extra, "",
+                      "  ❯ Exit Claude Code", "    Change login", f"    Copy to {shown} and continue", "",
+                      "  Enter to confirm · Esc to exit", "  ? for shortcuts"])
+
+
+class Mask(unittest.TestCase):
+    def test_no_address_or_organisation_name_is_left_and_every_line_keeps_its_width(self):
+        text = screen()
+        original = rec.block(text)
+        masked = rec.mask(text)
+        self.assertEqual([len(x) for x in masked], [len(x) for x in original], "the wrapping is kept")
+        joined = "\n".join(masked).lower()
+        for word in SECRETS:
+            self.assertNotIn(word, joined)
+        self.assertNotIn("transcript", joined, "only the block, title to key hint")
+        self.assertNotIn("shortcuts", joined)
+
+    def test_one_letter_per_distinct_name_so_two_accounts_stay_two_and_one_stays_one(self):
+        def after(masked, word):
+            return next(ln for ln in masked if word in ln).split(word)[1].replace("and continue", "").strip()
+        same = rec.mask(screen(started=f"{LEFT} ({TEAM})", shown=f"{LEFT} ({TEAM})"))
+        self.assertEqual(after(same, "Started as"), after(same, "Logged in as"), "the same account")
+        other = rec.mask(screen())
+        self.assertNotEqual(after(other, "Started as"), after(other, "Logged in as"))
+        self.assertEqual(after(other, "Logged in as"), after(other, "Copy to"), "the address on the row is the logged-in one")
+
+    def test_parentheses_inside_a_name_and_a_personal_organisation_keep_their_shape(self):
+        masked = rec.mask(screen(shown=f"{TO} ({TO}'s Organization)"))
+        self.assertIn("'s Organization)", masked[3])
+        self.assertNotIn("mgonzalez", "\n".join(masked))
+        nested = rec.mask(screen(shown=f"{TO} (Alpha (Beta (Gamma)))"))
+        self.assertEqual(nested[3].count("("), 3)
+        self.assertEqual(nested[3].count(")"), 3)
+
+    def test_a_wrapped_drawing_is_kept_wrapped_and_a_line_that_is_not_a_known_line_keeps_only_its_shape(self):
+        text = screen(started=LEFT, shown=TO, extra=("  (Gonzalez Family Trust)",))
+        masked = rec.mask(text)
+        self.assertRegex("\n".join(masked), r"\(x{8} x{6} x{5}\)")  # the stray line keeps its shape, not its words
+        self.assertEqual(len(rec.block(text)), len(masked))
+        self.assertNotIn("Family", "\n".join(masked))
+
+    def test_an_unknown_started_as_text_is_masked_but_the_plain_one_is_kept(self):
+        self.assertIn("another account", rec.mask(screen(started="another account"))[2])
+        self.assertNotIn("Priya", "\n".join(rec.mask(screen(started="Priya Raman's workspace"))))
+
+    def test_wide_characters_keep_their_display_width_and_colour_codes_are_dropped(self):
+        masked = rec.mask(screen(shown=f"{TO} (株式会社テスト)").replace("Logged", "\x1b[1mLogged"))
+        self.assertNotIn("\x1b", "\n".join(masked))
+        self.assertNotIn("テ", "\n".join(masked))
+
+    def test_other_text_has_no_block(self):
+        self.assertEqual(rec.block("✻ Worked for 3s\n❯ \n"), [])
+        self.assertEqual(rec.block(""), [])
+
+
+class Record(unittest.TestCase):
+    def setUp(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        self.ws = Path(td.name)
+
+    def files(self):
+        return sorted((self.ws / "state" / "account-screens").glob("*.json"))
+
+    def test_one_file_per_distinct_drawing_with_width_version_and_decision(self):
+        path = rec.record(self.ws, screen(), width=80, version="2.1.99", decided="answered")
+        self.assertEqual(self.files(), [path])
+        data = json.loads(path.read_text())
+        self.assertEqual((data["width"], data["claude_code"], data["decided"]), (80, "2.1.99", "answered"))
+        text = path.read_text().lower()
+        for word in SECRETS:
+            self.assertNotIn(word, text)
+        self.assertIsNone(rec.record(self.ws, screen(), width=80, version="2.1.99", decided="again"), "the same drawing: nothing new")
+        self.assertEqual(len(self.files()), 1)
+        rec.record(self.ws, screen(extra=("  more",)), width=80, version="v", decided="x")
+        self.assertEqual(len(self.files()), 2)
+
+    def test_the_same_drawing_of_other_names_is_one_drawing(self):
+        rec.record(self.ws, screen(), width=80, version="v", decided="a")
+        rec.record(self.ws, screen(started=f"{LEFT.replace('maria', 'mario')} ({TEAM.replace('Acme', 'Ecma')})",
+                                     shown=f"{TO.replace('mgonzalez', 'mgonzalaz')} ({TEAM2.replace('Family', 'Famyly')})"),
+                   width=80, version="v", decided="b")
+        self.assertEqual(len(self.files()), 1, "only the placeholders are kept, so the same shape is the same file")
+
+    def test_at_most_a_handful_are_kept_and_the_oldest_go(self):
+        for i in range(rec.KEEP + 3):
+            rec.record(self.ws, screen(extra=(f"  line {'x' * i}",)), width=80, version="v", decided=str(i), now=1000 + i)
+            time.sleep(0.01)
+        self.assertEqual(len(self.files()), rec.KEEP)
+        decided = {json.loads(p.read_text())["decided"] for p in self.files()}
+        self.assertNotIn("0", decided)
+        self.assertIn(str(rec.KEEP + 2), decided)
+
+    def test_nothing_is_written_for_other_screens_and_the_width_is_asked_only_when_writing(self):
+        asked = []
+        self.assertIsNone(rec.record(self.ws, "✻ Worked for 3s\n❯ \n", width=lambda: asked.append(1), version="v", decided="x"))
+        self.assertEqual((self.files(), asked), ([], []))
+        rec.record(self.ws, screen(), width=lambda: asked.append(1) or 80, version="v", decided="x")
+        rec.record(self.ws, screen(), width=lambda: asked.append(1) or 80, version="v", decided="x")
+        self.assertEqual(len(asked), 1, "the second look asks nobody")
+
+    def test_a_record_that_cannot_be_kept_never_raises(self):
+        with mock.patch("local_record.write_whole", side_effect=OSError("disk full")):
+            self.assertIsNone(rec.record(self.ws, screen(), width=80, version="v", decided="x"))
+        self.assertIsNone(rec.record(Path("/proc/none/x"), screen(), width=80, version="v", decided="x"))
+
+
+class Monitor(unittest.TestCase):
+    def setUp(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        self.ws = Path(td.name) / "ws"
+        for d in ("state", "tasks", "results"):
+            (self.ws / d).mkdir(parents=True)
+        M._CLAUDE_VERSION[:] = ["2.1.99"]
+        self.addCleanup(lambda: M._CLAUDE_VERSION.clear())
+
+    def step(self, prompt, kind=sag.KIND, info=None):
+        lookup = lambda script, ws, seat, account=None: info or {"status": "none", "why": "no-record"}  # noqa: E731
+        return M.account_dialog_step({}, self.ws, "x", "/tmp/none.sock", "sutando-core", "", "claude", "blocked-human", kind,
+                                     prompt, True, lookup=lookup)
+
+    def files(self):
+        return list((self.ws / "state" / "account-screens").glob("*.json"))
+
+    def test_a_refused_screen_is_recorded_with_what_was_decided_and_nothing_secret(self):
+        self.step(screen().replace("Esc to exit", "Esc to exit"))
+        [path] = self.files()
+        data = json.loads(path.read_text())
+        self.assertEqual(data["claude_code"], "2.1.99")
+        self.assertTrue(data["decided"])
+        text = path.read_text().lower()
+        for word in SECRETS:
+            self.assertNotIn(word, text)
+
+    def test_another_kind_of_screen_writes_nothing(self):
+        self.step("✻ Worked for 3s\n❯ \n", kind=None)
+        self.step(screen(), kind="unknown")
+        self.assertEqual(self.files(), [])
+
+
+if __name__ == "__main__":
+    unittest.main()
