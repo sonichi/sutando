@@ -13,7 +13,7 @@ process.env.SUTANDO_TEST_MODE = '1';
 const MONTH = new Date().toISOString().slice(0, 7);
 for (const d of ['tasks', 'results', join('tasks', 'archive', MONTH), join('results', 'archive', MONTH), join('state', 'activity')]) mkdirSync(join(TMP, d), { recursive: true });
 
-const { RelayAgent, createHandoffPacer, requestMarks, relayAgentSubagentConfig, createVoiceTaskStore, frameResult, planReconcile, NOT_PICKED_MS, MAX_REPLAYS, SAY_WHICH_ONE, SAY_WHICH_EACH, createSpeechGate } = await import('../src/relay-agent.js');
+const { RelayAgent, ACTION_WINDOW_MS, createHandoffPacer, requestMarks, relayAgentSubagentConfig, createVoiceTaskStore, frameResult, planReconcile, NOT_PICKED_MS, MAX_REPLAYS, SAY_WHICH_ONE, SAY_WHICH_EACH, createSpeechGate } = await import('../src/relay-agent.js');
 const { frameTaskResult } = await import('../src/inject-framing.js');
 const tb = await import('../src/task-bridge.js');
 const { _pendingTasksForTest, voiceTaskStore, MISSED_RESULT_NOTE, _forwardOfflineThenArchive, reconcileVoiceTasks, voiceTaskRows, voiceTasksAhead } = tb;
@@ -528,6 +528,102 @@ describe('relay agent: every finished user turn is checked, whatever tool the vo
 		assert.deepEqual(submitted, ['查一下 PR 5473 的 review']);
 	});
 
+	/** What a text model does with the actions it is told of: an action that worked is not work, whatever is left is. */
+	const seenActions = () => {
+		const seen: Array<Array<{ name: string; outcome: string }> | undefined> = [];
+		const classify = async (i: { utterance: string; actions?: Array<{ name: string; args: string; outcome: string }> }) => {
+			seen.push(i.actions);
+			const opened = i.actions?.some((a) => a.name === 'switch_app' && a.outcome === 'switched');
+			const left = i.utterance.split(' and ').filter((p) => !(opened && p.startsWith('open Slack')));
+			return left.length ? { action: 'work', task: left.join(' and ') } : { action: 'none' };
+		};
+		return { seen, ...agent(classify as never) };
+	};
+
+	it('a screen action that did all that was asked is not also sent to the core', async () => {
+		const { relay, submitted, seen } = seenActions();
+		relay.noteInlineAction('switch_app', '{"app":"Slack"}', Promise.resolve('switched'));
+		relay.onUserTurn('open Slack');
+		await tick(10);
+		assert.deepEqual(seen, [[{ name: 'switch_app', args: '{"app":"Slack"}', outcome: 'switched' }]]);
+		assert.deepEqual(submitted, []);
+	});
+
+	it('the rest of a request a screen action did one part of is sent to the core, once', async () => {
+		const { relay, submitted } = seenActions();
+		relay.noteInlineAction('switch_app', '{"app":"Slack"}', Promise.resolve('switched'));
+		relay.onUserTurn('open Slack and summarize my unread messages');
+		await tick(10);
+		assert.deepEqual(submitted, ['summarize my unread messages']);
+	});
+
+	it('a screen action that failed still leaves the request to the core', async () => {
+		const { relay, submitted } = seenActions();
+		relay.noteInlineAction('switch_app', '{"app":"Slack"}', Promise.resolve('failed: not installed'));
+		relay.onUserTurn('open Slack');
+		await tick(10);
+		assert.deepEqual(submitted, ['open Slack']);
+	});
+
+	it('a screen action that starts while the turn is being checked is counted before anything is sent', async () => {
+		let release!: () => void;
+		const gate = new Promise<void>((r) => { release = r; });
+		let asked = 0;
+		const { relay, submitted } = agent(async (i) => { asked++; await gate; return (i as { actions?: unknown[] }).actions ? { action: 'none' } : { action: 'work', task: 'open Slack' }; });
+		relay.onUserTurn('open Slack');
+		await tick(1);
+		relay.noteInlineAction('switch_app', '{"app":"Slack"}', Promise.resolve('switched'));
+		release();
+		await tick(10);
+		assert.equal(asked, 2, 'looked again');
+		assert.deepEqual(submitted, []);
+	});
+
+	it('an action is told to one turn only, and never to one it came long before', async () => {
+		const { relay, seen } = seenActions();
+		relay.noteInlineAction('switch_app', '{"app":"Slack"}', Promise.resolve('switched'));
+		relay.onUserTurn('open Slack');
+		await tick(10);
+		relay.onUserTurn('open Slack again');
+		await tick(10);
+		relay.noteInlineAction('switch_app', '{"app":"Slack"}', Promise.resolve('switched'));
+		relay.onUserTurn('open Slack once more', Date.now() + ACTION_WINDOW_MS + 1_000);
+		await tick(10);
+		assert.deepEqual(seen.map((a) => a?.length ?? 0), [1, 0, 0]);
+	});
+
+	it('an action in a turn sent with work is not carried into the next turn', async () => {
+		const { relay, seen } = seenActions();
+		relay.noteInlineAction('switch_app', '{"app":"Slack"}', Promise.resolve('switched'));
+		void relay.invoke('w', { task: 'summarize my unread messages' });
+		relay.onUserTurn('open Slack and summarize my unread messages', Date.now() + 1);
+		await tick(10);
+		relay.onUserTurn('open Slack', Date.now() + 5);
+		await tick(10);
+		assert.deepEqual(seen, [undefined]);
+	});
+
+	it('a screen action that never finishes does not hold the turn check', async () => {
+		const seen: unknown[] = [];
+		const relay = new RelayAgent({ store: createVoiceTaskStore(), actionWaitMs: 5, submit: async () => ({}), classify: async (i) => { seen.push(i.actions); return { action: 'none' }; } });
+		relay.noteInlineAction('scroll', '{}', new Promise(() => {}));
+		relay.onUserTurn('scroll down');
+		await tick(30);
+		assert.deepEqual(seen, [[{ name: 'scroll', args: '{}', outcome: 'still running' }]]);
+	});
+
+	it('the turn check prompt lists the actions and their outcomes, and is unchanged when there are none', async () => {
+		const { turnClassifierPrompt, checkRequestBody } = await import('../src/work-request-check.js');
+		const plain = turnClassifierPrompt({ utterance: 'open Slack', recentConversation: '' });
+		assert.equal(turnClassifierPrompt({ utterance: 'open Slack', recentConversation: '', actions: [] }), plain);
+		assert.doesNotMatch(plain, /on this computer/);
+		const told = turnClassifierPrompt({ utterance: 'open Slack', recentConversation: '', actions: [{ name: 'switch_app', args: '{"app":"Slack"}', outcome: 'failed: not installed' }] });
+		assert.match(told, /write only that remaining part/);
+		const body = checkRequestBody(told) as { systemInstruction: { parts: Array<{ text: string }> }; contents: Array<{ parts: Array<{ text: string }> }> };
+		assert.match(body.contents[0].parts[0].text, /switch_app \{"app":"Slack"\}: failed: not installed/, 'what was done goes with the turn, not with the rules');
+		assert.doesNotMatch(body.systemInstruction.parts[0].text, /not installed/);
+	});
+
 	it('chit-chat and task-list questions send nothing; an ask is put to the user; a repeat is not sent', async () => {
 		const verdicts = [{ action: 'none' }, { action: 'ask', question: '你说的是哪个 PR？' }, { action: 'duplicate', of: 'task-t9' }];
 		const { relay, submitted, notices, logs } = agent(async () => verdicts.shift());
@@ -610,8 +706,8 @@ describe('relay agent: every finished user turn is checked, whatever tool the vo
 		const agentSrc = readFileSync(join(import.meta.dirname ?? '.', '..', 'src', 'voice-agent.ts'), 'utf-8');
 		assert.match(agentSrc, /relayAgent\.onUserTurn\(item\.content\)/);
 		assert.match(agentSrc, /if \(answeringTools\.has\(e\.toolName\)\) relayAgent\.noteAnsweringTool\(e\.toolName\)/);
-		// "cancel that task" is answered by cancel_task alone; a status call is not an answering tool, so the turn check still sees the request.
-		assert.match(agentSrc, /const answeringTools = new Set\(\[\.\.\.personalVoiceSurface\.answeringTools, 'cancel_task'\]\)/);
+		// cancel_task answers the turn alone; a status call does not, and a screen action only reports what it did.
+		assert.match(agentSrc, /const answeringTools = answeringToolNames\(personalVoiceSurface\.answeringTools\)/);
 		assert.match(agentSrc, /classify: RELAY_CHECK \? createGeminiTurnClassifier\(/);
 		// After a barge-in the model may stop ending the user's turns; the in-place replay must be on so a stall does
 		// not go straight to a reconnect, which ends the open work calls.

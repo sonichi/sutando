@@ -10,6 +10,8 @@
  * Any failure or delay lets the request through: the check never blocks work.
  */
 
+import type { InlineAction } from './voice-answering-tools.js';
+
 /** How long the core will take: a quick task is one lookup, command or message; a long one builds, writes, researches or generates a picture. */
 export type WorkLane = 'quick' | 'long';
 export type WorkCheck = { action: 'submit'; lane?: WorkLane } | { action: 'ask'; question: string } | { action: 'duplicate'; of: string };
@@ -113,9 +115,18 @@ export interface TurnInput {
 	utterance: string;
 	recentConversation: string;
 	openTasks?: OpenTask[];
+	/** What the voice model already did on this computer for this turn, with each tool's own outcome. */
+	actions?: InlineAction[];
 }
 
 export type TurnClassifier = (input: TurnInput, signal?: AbortSignal) => Promise<TurnVerdict>;
+
+/** Added only when the voice model acted on this computer in the turn; without that the prompt is unchanged. */
+const ACTION_RULES: readonly string[] = [
+	'- The assistant can also act on this computer. What it already did for this turn is listed below. Never ask the core to do a listed action that worked. If the listed actions that worked are all the user asked for, decide none.',
+	'- If the user also asked for something the listed actions did not do, decide work, and write only that remaining part, complete and self-contained.',
+	'- A listed action whose outcome says it failed or found nothing did not do its part: that part is still to be done, unless the assistant is asking the user about it.',
+];
 
 /** @param extraRules rule lines from the voice surface: what the voice model answers itself (a skill's tools), so the core is not asked too. */
 export function turnClassifierPrompt(i: TurnInput, extraRules: readonly string[] = []): string {
@@ -134,6 +145,7 @@ export function turnClassifierPrompt(i: TurnInput, extraRules: readonly string[]
 		'- duplicate: the same request as one of the open tasks below (same thing, same ask, worded differently or misheard).',
 		'- ask: it is a request for the core but a specific thing is missing and the recent words do not supply it, or you cannot tell whether they want the core to act. One short question in the user\'s language.',
 		...extraRules,
+		...(i.actions?.length ? ACTION_RULES : []),
 		'Reply with JSON only, one of:',
 		'{"action":"work","task":"..."}',
 		'{"action":"none"}',
@@ -145,6 +157,7 @@ export function turnClassifierPrompt(i: TurnInput, extraRules: readonly string[]
 		'',
 		'Open tasks (sent, not answered yet):',
 		openTasksBlock(i.openTasks),
+		...(i.actions?.length ? ['', 'Already done by the assistant on this computer for this turn (tool, arguments: outcome):', ...i.actions.map((a) => `${a.name} ${a.args}: ${a.outcome}`)] : []),
 		'',
 		'What the user just said:',
 		i.utterance.trim(),

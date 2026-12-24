@@ -5,7 +5,9 @@ import { z } from 'zod';
 import type { ToolDefinition } from 'bodhi-realtime-agent';
 import type { VoiceSurfaceContribution } from '../../src/skill-setup-runner.js';
 import { isMacOS, macOSOnlyError } from '../../src/platform.js';
+import { keystrokeOutcome } from '../../src/osascript-setup-hint.js';
 import { makeFolder, type Place } from './actions.js';
+import { focusWindow, type OsascriptRunner } from './window.js';
 
 const ts = () => new Date().toLocaleTimeString('en-US', { hour12: false });
 
@@ -30,10 +32,38 @@ export const makeFolderTool: ToolDefinition = {
 	},
 };
 
+export function createFocusWindowTool(run?: OsascriptRunner): ToolDefinition {
+	return {
+		name: 'focus_window',
+		description:
+			'Bring one open window to the front by its title, with no screenshot. Use for: "switch to the Budget ' +
+			'window", "go to the window called Inbox", "show the Terminal window with the build". Instant: do NOT use ' +
+			'work for this. It only raises the window; it clicks, types and closes nothing. To switch to an app as a ' +
+			'whole, use switch_app. Results: ambiguous means several windows match: ask which one. not_found: say so.',
+		parameters: z.object({
+			title: z.string().describe('Words from the window\'s title, e.g. "Budget". The app name works when the user names only the app.'),
+			app: z.string().optional().describe('Only look in this app, e.g. "Google Chrome", when the user names it.'),
+		}),
+		execution: 'inline',
+		async execute(args) {
+			const { title, app = '' } = args as { title: string; app?: string };
+			if (!isMacOS()) return macOSOnlyError('focus_window');
+			const r = await focusWindow(title, app, run);
+			console.log(`${ts()} [QuickActions] focus_window "${title}"${app ? ` in ${app}` : ''} → ${r.status} scanned=${r.scanned ?? '?'} ${r.ms ?? '?'}ms`);
+			if (r.status === 'failed') return keystrokeOutcome('focus_window', r.error ?? 'failed');
+			return r;
+		},
+	};
+}
+
+export const focusWindowTool = createFocusWindowTool();
+
 /** Nothing goes on the shared tool table, which the phone agent also gets. */
 export const tools: ToolDefinition[] = [];
 
 /** The desk voice session only, and only on a Mac. */
 export function voiceSurface(): VoiceSurfaceContribution {
-	return { tools: isMacOS() ? [makeFolderTool] : [] };
+	const offered = isMacOS() ? [makeFolderTool, focusWindowTool] : [];
+	// Each one reports what it did, so the relay's turn check sends the core only what is left of the request.
+	return { tools: offered, actionTools: offered.map(t => t.name) };
 }

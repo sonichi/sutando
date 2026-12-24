@@ -8,6 +8,7 @@
 
 import type { PersistentSubagentInstance, SubagentConfig } from 'bodhi-realtime-agent';
 import { frameTaskResult, framedSystem } from './inject-framing.js';
+import type { InlineAction } from './voice-answering-tools.js';
 import type { OpenTask, TurnClassifier, WorkCheck, WorkLane, WorkRequestCheck } from './work-request-check.js';
 
 /** How a voice task's result reached the user. `injected`: handed to the model, turn never confirmed. */
@@ -506,6 +507,8 @@ export interface RelayAgentDeps<O = unknown> {
 	notice?: (text: string) => void;
 	/** Holds each call until the user has finished speaking. Without it, calls are submitted at once. */
 	speech?: SpeechGate;
+	/** Overrides ACTION_WAIT_MS. */
+	actionWaitMs?: number;
 	/** Decides, before a request is submitted, whether the user must first be asked for a missing piece. */
 	check?: WorkRequestCheck;
 	/** The recent conversation the check reads. */
@@ -530,6 +533,11 @@ export const WORK_ACKNOWLEDGE = 'The request was sent to the core and is being w
 
 /** A request sent this long ago and still unanswered is compared with new ones (a repeat is not sent twice). */
 export const OPEN_TASK_WINDOW_MS = 30 * 60_000;
+
+/** An action this long before a turn ended is not part of it: a turn's transcript can trail its tool call by several seconds. */
+export const ACTION_WINDOW_MS = 30_000;
+/** How long the turn check waits for a running action to say how it went. */
+export const ACTION_WAIT_MS = 3_000;
 
 /** A task answered this recently is still compared with a new request: the model may re-issue a
  *  call seconds after its result, and that orphan is closed quietly instead of resent. */
@@ -573,6 +581,8 @@ export class RelayAgent<O = unknown> implements PersistentSubagentInstance {
 	/** User turns waiting for the turn check (several when the user went on speaking). */
 	private turns: Array<{ text: string; at: number; origin: O | undefined }> = [];
 	private turnsRunning = false;
+	/** Actions the voice model took on this computer that no turn check has read yet. */
+	private actions: Array<{ name: string; args: string; at: number; outcome: Promise<string> }> = [];
 	/** When the last turn the turn check took ended: a `work` call after it belongs to the next turn. */
 	private lastTurnAt = 0;
 
@@ -629,13 +639,19 @@ export class RelayAgent<O = unknown> implements PersistentSubagentInstance {
 				const taken = this.turns.splice(0);
 				const since = this.lastTurnAt;
 				this.lastTurnAt = taken[taken.length - 1].at;
-				if (this.lastTakenAt > since) continue; // the voice model took it itself
-				const openTasks = this.openTasks();
-				const verdict = await this.deps.classify!({
-					utterance: taken.map((x) => x.text).join(' '),
-					recentConversation: this.deps.recentConversation?.() ?? '',
-					openTasks,
-				}).catch(() => ({ action: 'none' as const }));
+				if (this.lastTakenAt > since) { this.actions = []; continue; } // the voice model took it itself
+				const actions: InlineAction[] = [];
+				let verdict: Awaited<ReturnType<TurnClassifier>>;
+				do {
+					actions.push(...await this.takeActions(taken[0].at));
+					verdict = await this.deps.classify!({
+						utterance: taken.map((x) => x.text).join(' '),
+						recentConversation: this.deps.recentConversation?.() ?? '',
+						openTasks: this.openTasks(),
+						...(actions.length ? { actions } : {}),
+					}).catch(() => ({ action: 'none' as const }));
+					// An action that started during the check changes what is left: look again. A turn waiting behind this one may own it.
+				} while (this.actions.length && !this.turns.length && this.lastTakenAt <= since);
 				if (this.lastTakenAt > since) continue; // the voice model's own call came in while the check ran
 				await this.actOnTurn(verdict, taken[0].origin);
 			}
@@ -679,6 +695,24 @@ export class RelayAgent<O = unknown> implements PersistentSubagentInstance {
 	noteAnsweringTool(name: string): void {
 		this.lastTakenAt = Date.now();
 		this.deps.log?.(`[RelayAgent] ${name} answers this turn; the turn check sends nothing`);
+	}
+
+	/** The voice model acted on this computer: the next turn check is told what was done and sends only the rest. */
+	noteInlineAction(name: string, args: string, outcome: Promise<string>): void {
+		if (!this.deps.classify) return;
+		this.actions.push({ name, args, at: Date.now(), outcome });
+		this.deps.log?.(`[RelayAgent] ${name} ran on this computer; the turn check is told how it went`);
+	}
+
+	/** The unread actions of a turn that ended at `turnAt`, each with its outcome. Older ones belong to no turn being checked. */
+	private async takeActions(turnAt: number): Promise<InlineAction[]> {
+		const taken = this.actions.splice(0).filter((a) => a.at > turnAt - ACTION_WINDOW_MS);
+		if (!taken.length) return [];
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const late = new Promise<string>((r) => { timer = setTimeout(() => r('still running'), this.deps.actionWaitMs ?? ACTION_WAIT_MS); });
+		const read = await Promise.all(taken.map(async ({ name, args, outcome }) => ({ name, args, outcome: await Promise.race([outcome, late]) })));
+		clearTimeout(timer);
+		return read;
 	}
 
 	async invoke(task: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<string> {
