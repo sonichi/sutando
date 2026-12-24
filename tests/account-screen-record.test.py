@@ -116,12 +116,36 @@ class FollowUps(unittest.TestCase):
         self.assertNotIn("\u0e34", masked)
         self.assertIn("★", masked)
 
-    def test_the_pane_width_is_asked_of_the_pane_that_is_shown_not_of_window_zero(self):
-        run = mock.Mock(return_value=mock.Mock(stdout="80\n"))
-        with mock.patch.object(M.subprocess, "run", run):
-            self.assertEqual(M._pane_width("/tmp/none.sock", "sutando-core"), 80)
-        target = run.call_args[0][0][run.call_args[0][0].index("-t") + 1]
-        self.assertEqual(target, "=sutando-core:")
+    def test_the_pane_width_is_the_core_panes_on_a_real_tmux_with_a_split_second_window(self):
+        import shutil
+        import subprocess
+        for base in (0, 1):
+            d = Path(tempfile.mkdtemp(prefix="pw", dir="/tmp"))
+            sock = str(d / "s")
+            self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+            self.addCleanup(lambda s=sock: subprocess.run(["tmux", "-S", s, "kill-server"], capture_output=True))
+            tmux = lambda *a: subprocess.run(["tmux", "-f", "/dev/null", "-S", sock, *a], capture_output=True, text=True, timeout=10)  # noqa: E731
+            for _ in range(20):
+                made = tmux("start-server", ";", "set", "-g", "base-index", str(base), ";", "new-session", "-d", "-s", "sutando-core",
+                            "-x", "80", "-y", "24", "sleep 60")
+                if made.returncode == 0:
+                    break
+                time.sleep(0.2)
+            self.assertEqual(made.returncode, 0, made.stderr)
+            tmux("new-window", "-t", "=sutando-core:", "sleep 60")  # the second window is now the current one
+            tmux("split-window", "-h", "-t", "=sutando-core:", "sleep 60")  # and its active pane is narrower
+            current = tmux("display-message", "-p", "-t", "=sutando-core:", "#{pane_width}").stdout.strip()
+            self.assertLess(int(current), 80, "the current window's active pane is not the core pane")
+            self.assertEqual(M._pane_width(sock, "sutando-core"), 80, f"base-index {base}")
+
+    def test_an_unknown_pane_is_an_unknown_width(self):
+        with mock.patch.object(M.cli_wedge, "core_target", return_value=None):
+            self.assertIsNone(M._pane_width("/tmp/none.sock", "sutando-core"))
+
+    def test_enclosed_letters_and_flags_are_masked_as_letters(self):
+        masked = rec.mask_line("  Started as \u24b6\u24d1 \U0001f1e8\U0001f1ed \U0001f130 \u249c", rec._Names())
+        for ch in "\u24b6\u24d1\U0001f1e8\U0001f1ed\U0001f130\u249c":
+            self.assertNotIn(ch, masked)
 
 
 class DefaultIsMasked(unittest.TestCase):
@@ -259,13 +283,16 @@ class Monitor(unittest.TestCase):
         with mock.patch.object(M.subprocess, "run", run):
             self.assertEqual((M._claude_version(), M._claude_version()), ("2.1.99 (Claude Code)",) * 2)
             self.assertEqual(run.call_count, 1, "asked once per monitor process")
-            self.assertEqual(M._pane_width("/tmp/none.sock", "s"), None, "an answer that is not a number")
-        with mock.patch.object(M.subprocess, "run", mock.Mock(return_value=mock.Mock(stdout="80\n"))):
+            with mock.patch.object(M.cli_wedge, "core_target", return_value="=s:0"):
+                self.assertEqual(M._pane_width("/tmp/none.sock", "s"), None, "an answer that is not a number")
+        with mock.patch.object(M.subprocess, "run", mock.Mock(return_value=mock.Mock(stdout="80\n"))), \
+                mock.patch.object(M.cli_wedge, "core_target", return_value="=s:0"):
             self.assertEqual(M._pane_width("/tmp/none.sock", "s"), 80)
         M._CLAUDE_VERSION.clear()
         with mock.patch.object(M.subprocess, "run", side_effect=OSError("no claude, no tmux")):
             self.assertIsNone(M._claude_version())
-            self.assertIsNone(M._pane_width("/tmp/none.sock", "s"))
+            with mock.patch.object(M.cli_wedge, "core_target", return_value="=s:0"):
+                self.assertIsNone(M._pane_width("/tmp/none.sock", "s"))
         M._CLAUDE_VERSION[:] = ["2.1.99"]
 
     def test_a_screen_seen_with_an_unknown_version_and_width_is_still_recorded(self):

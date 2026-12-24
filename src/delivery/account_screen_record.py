@@ -5,8 +5,8 @@ refused, one copy of the drawn block (title down to the key hint) is kept under
 the workspace's `account-screens` state folder, with the pane width, the Claude Code version and what the parser
 decided. Addresses and organisation names become letters of the same width (one letter per distinct name, so
 two accounts stay two), spaces and punctuation stay, so the wrapping is kept. A line that is not a known line
-of the screen keeps only its shape. One file per distinct drawing, at most KEEP of them, the oldest dropped.
-It is never put in a card, a room, the relay or a PR. Never raises.
+of the screen keeps only its shape. One file per distinct drawing (the row marker is ignored when deciding that), at
+most KEEP of them, the oldest dropped. Accents and vowel signs are dropped, their base letters masked. It is never put in a card, a room, the relay or a PR. Never raises.
 """
 import hashlib
 import json
@@ -21,6 +21,8 @@ from delivery import session_account_gate as sag
 
 KEEP = 6
 FOLDER = "account-screens"
+# Enclosed letters (circled, parenthesised, squared, negative) and regional indicators (flags) spell letters: masked too.
+_ENCLOSED = re.compile("[\u249c-\u24e9\U0001f110-\U0001f189\U0001f1e6-\U0001f1ff]")
 _ADDRESS = re.compile(r"[^\s()@?,…]+@[^\s()?,…]*")
 _PERSONAL = "'s Organization"
 # The screen's own fixed text, and nothing else: everything not in this list is masked, on every line.
@@ -42,7 +44,7 @@ def _letters(text: str, letter: str) -> str:
     for ch in text:
         if unicodedata.category(ch)[0] == "M":
             continue  # an accent or a vowel sign has no width of its own: dropped, the base letter is masked
-        if ch.isalnum():
+        if ch.isalnum() or _ENCLOSED.match(ch):
             out.append(letter * (2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1))
         else:
             out.append(ch)

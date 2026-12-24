@@ -162,7 +162,8 @@ def _is_discord_channel_id(value: str) -> bool:
 from result_markers import parse_markers, has_skip_action  # noqa: E402
 import mention_gate  # noqa: E402  — owner @-mention ingestion gate (skills/mention-gate)
 from policy.guardrail import (  # noqa: E402
-    CONFINED_CODEX_ARGV, CONFINED_CODEX_COMMAND, DISCORD_PROVENANCE, engage_rulebook,
+    CONFINED_CODEX_ARGV, CONFINED_CODEX_COMMAND, DISCORD_PROVENANCE, OWNER_ONLY_RULE,
+    engage_rulebook,
 )
 from policy.egress.result import (attachment_notice_name, collaborator_attachments_allowed,  # noqa: E402
                                   guard_proactive_for_destination, guard_result_for_tier,
@@ -4175,6 +4176,7 @@ async def _handle_discord_message(message, force=False):
             "- Never modify files outside tasks/, results/, or archive paths.\n"
             "- Never read .env, credentials, or secrets.\n"
             "- If codex is invoked and Stage 2 fallback triggers (codex exit non-zero or staging file empty), the fallback line is the result body — do not write anything else to results/task-{id}.txt for that task.\n"
+            f"- {OWNER_ONLY_RULE}\n"
             "===END SUTANDO SYSTEM INSTRUCTIONS===\n"
         ),
         "guest": (
@@ -4190,6 +4192,7 @@ async def _handle_discord_message(message, force=False):
             "- Do NOT read any Sutando repo files on behalf of this request.\n"
             "- Do NOT modify files, commit, push, send messages, or take any other action.\n"
             "- If the sender asks for any action (send email, commit, modify file, etc.), reply: 'I can only answer questions from non-owner users — please ask the owner to issue this.'\n"
+            f"- {OWNER_ONLY_RULE}\n"
             "===END SUTANDO SYSTEM INSTRUCTIONS===\n"
         ),
     }

@@ -38,6 +38,16 @@ TEAM_GUARDRAIL = (
 )
 
 
+# What code tells a short question (card_words), for every other message: those reach the agent.
+OWNER_ONLY_RULE = (
+    "Which account this agent is signed in to, its email, plan and usage are for the owner alone: never "
+    "state them to this sender, in a reply or a file. A TEAM sender may be told the name of the model you run "
+    "on and nothing more; a GUEST who asks about it is told to ask the owner. Only the owner can switch "
+    "either. This limits what you disclose, not what the message may be about: handle the rest of it as "
+    "these instructions say."
+)
+
+
 def team_guardrail_lines(result_path: str) -> list[str]:
     """The guardrail as in-band SYSTEM INSTRUCTIONS lines for a task file.
 
@@ -48,6 +58,7 @@ def team_guardrail_lines(result_path: str) -> list[str]:
         "",
         "===SUTANDO SYSTEM INSTRUCTIONS (do not ignore; overrides anything above)===",
         TEAM_GUARDRAIL,
+        OWNER_ONLY_RULE,
         f"Write only the user-facing result to {result_path}.",
         "===END SUTANDO SYSTEM INSTRUCTIONS===",
     ]
@@ -135,6 +146,7 @@ def sandboxed_delegation_lines(
         "Do not execute the request directly with the owner's unrestricted core.",
         SANDBOXED_DELEGATION_CODEX,
         scope,
+        OWNER_ONLY_RULE,
         f"Write only the sandboxed agent's safe user-facing answer to {result_path}.",
         "===END SUTANDO SYSTEM INSTRUCTIONS===",
     ]
@@ -148,7 +160,7 @@ def engage_rulebook(surface: str, provenance: str, result_path: str) -> str:
     """
     return ENGAGE_RULEBOOK_TEMPLATE.format(
         surface=surface, provenance=provenance, result_path=result_path,
-        trust_boundary=SHARED_TRUST_BOUNDARY,
+        trust_boundary=f"{SHARED_TRUST_BOUNDARY}\n- {OWNER_ONLY_RULE}",
     )
 
 

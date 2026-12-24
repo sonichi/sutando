@@ -399,16 +399,84 @@ def _redeliver_now(ws: Path, store, out: dict) -> None:
         out["db_error"] = f"row delivery record not rewritten yet ({type(e).__name__}: {e}); held for reconcile"
 
 
-def _close_for_click(ws: Path, ask_id: str, token: str, answered=None) -> tuple:
+class _PassCloser:
+    """The store side of one clicks pass: one connection and one read of the rows for all its clicks.
+    `settled` gives the verdict of every click whose question is closed already; a call closes one row.
+    The reconcile (outbox replay, stale marks) runs at most once, and only for a click whose row needs
+    it: a backlog held in the outbox does not stand between a tap and its close."""
+
+    def __init__(self, ws: Path):
+        self.ws, self.store, self.where, self.rows = ws, None, "", {}
+        self.down, self.reconciled, self._op = None, False, None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        op, self._op = self._op, None
+        shut = getattr(getattr(self.store, "client", None), "shut", None)
+        if shut is not None:
+            shut()  # first: a call the pass gave up on must not start another request
+        if op is not None:
+            op.__exit__(None, None, None)
+        cards.wait_for_left_behind(5)
+
+    def settled(self, claims: dict) -> dict:
+        """{hitl_id: (stale | closed, message)} for {hitl_id: (ask_id, claim token)}, from local close
+        records and one read of the rows; a click whose question is open or unknown is left out."""
+        closed = HeldRecords(self.ws).closes()
+        out = {h: (cards.STALE, f"{REFUSED_PREFIX} — recorded here as {closed[a]['status']} already")
+               for h, (a, _) in claims.items() if a in closed}
+        # Under the pass's own limit, so the store gives up by itself before the pass gives up on it.
+        self.store, self.where = room_store(self.ws, timeout=cards.PASS_DEADLINE_SEC * 0.8)
+        if self.store is None:
+            self.down = f"room database not used ({self.where}); the owner's Status cannot be checked"
+            return out
+        try:
+            op = getattr(self.store, "operation", nullcontext)()
+            op.__enter__()
+            self._op = op
+            self.rows = {e["ask_id"]: e for e in self.store.entries()}
+        except Exception as e:  # noqa: BLE001
+            self.down = f"room database unreachable ({type(e).__name__}: {e})"
+            return out
+        for hitl_id, (ask_id, token) in claims.items():
+            row = self.rows.get(ask_id)
+            if hitl_id not in out and row and row["status"] in TERMINAL:
+                current = {"status": row["owner_status"] or "Open", "closed": row["status"]}
+                out[hitl_id] = refused_click(ask_id, current, lambda row=row: row["click_token"], token,
+                                            f"its row is closed ({row['status']})")
+        return out
+
+    def _reconcile(self) -> None:
+        from util_paths import host_label
+        self.reconciled = True
+        try:
+            reconcile_pending(self.store, self.ws, host_label())
+        except Exception as e:  # noqa: BLE001 — the close below says what the store answers
+            print(f"pending-questions clicks: reconcile failed ({type(e).__name__}: {e})", file=sys.stderr)
+
+    def __call__(self, ws: Path, ask_id: str, token: str, answered=None) -> tuple:
+        if self.down:
+            return cards.DEFERRED, f"deferred: {self.down}"
+        row = self.rows.get(ask_id)
+        if not self.reconciled and (row is None or row["stale"] or row["incomplete"]):
+            self._reconcile()
+        return _close_for_click(ws, ask_id, token, answered, (self.store, self.where))
+
+
+def _close_for_click(ws: Path, ask_id: str, token: str, answered=None, opened=None) -> tuple:
     """(closed | stale | deferred, message) for a click claim. Only the room itself can say the
-    owner's Status is open, so there is no local fallback: anything it cannot verify defers."""
+    owner's Status is open, so there is no local fallback: anything it cannot verify defers.
+    `opened`: the pass's own (store, where), already read; without it one is opened and reconciled."""
     from util_paths import host_label
-    store, where = room_store(ws)
+    store, where = opened or room_store(ws)
     if store is None:
         return cards.DEFERRED, f"deferred: room database not used ({where}); the owner's Status cannot be checked"
     try:
         with getattr(store, "operation", nullcontext)():
-            reconcile_pending(store, ws, host_label())
+            if opened is None:
+                reconcile_pending(store, ws, host_label())
             if not store_history(ws) and store.status_of(ask_id) is not None:
                 Outbox(ws).commit_history(ask_id)
             store.close(ask_id, "Answered", require_open=True, token=token,
@@ -440,7 +508,8 @@ def refused_click(ask_id: str, current: dict, row_token, token: Optional[str], w
 def clicks(workspace: Path, manager=None, now=None, caller=None) -> list:
     """The owner's clicks on the calling session's own decision cards, each handed over as an actionable
     choice once, and again only after an unacked lease (pending_questions_clicks); the row closes through this adapter."""
-    return cards.clicks(Path(workspace), _close_for_click, manager, now, caller)
+    with _PassCloser(Path(workspace)) as closer:
+        return cards.clicks(Path(workspace), closer, manager, now, caller)
 
 
 def due_clicks(workspace: Path, manager=None, now=None, caller=None) -> list:
@@ -451,8 +520,27 @@ def held_clicks(workspace: Path, manager=None, now=None, caller=None) -> list:
     return cards.held_clicks(Path(workspace), manager, now, caller)
 
 
+def unhanded_clicks(workspace: Path, manager=None, caller=None) -> list:
+    return cards.unhanded_clicks(Path(workspace), manager, caller)
+
+
+def stuck_clicks(workspace: Path, manager=None) -> Optional[str]:
+    return cards.stuck_holder(manager or cards.manager_for(Path(workspace)))
+
+
 def ack_click(workspace: Path, ask_id: str, token: str, manager=None) -> tuple:
     return cards.ack_click(Path(workspace), ask_id, token, manager)
+
+
+def ack_acted(workspace: Path, ask_id: str, manager=None, caller=None) -> tuple:
+    """(done, message): this session acted on the tap from its message. The card is settled and the row's
+    close is recorded here, with no store call; the next reconcile writes it to the row."""
+    ws = Path(workspace)
+
+    def record(c: dict) -> tuple:
+        text = answer_text({"label": c["label"], "at": c["tapped_at"], "words": c["words"], "room": c["room"]})
+        return _close_locally(ws, ask_id, "Answered", "acted on as a message", answer=text)
+    return cards.settle_acted(ws, ask_id, record, manager, caller)
 
 
 # ---- the ask ----------------------------------------------------------------------
