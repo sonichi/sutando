@@ -2195,6 +2195,44 @@ def restart_seat_on_account_change(workspace: Path, seat: str, command: Optional
     return bool((spawn or _spawn_relaunch)(workspace, {"command": list(command)}, None))
 
 
+SEAT_WAITING_FILE = "core-seat-menu-waiting.json"
+#: A held seat still on its usage-limit menu this long after its account moved gets one card (note_seat_waiting).
+SEAT_WAITING_CARD_S = 60.0
+
+
+def seat_move_due(workspace: Path, seat: str, now: Optional[float] = None) -> Optional[str]:
+    """What the held worker `seat` is owed a move for: the key of the switch (seat_switch_due) or the account
+    its folder is signed in to now (seat_account_change); None when neither. Read-only."""
+    return (seat_switch_due(workspace, seat, now) or seat_account_change(workspace, seat, now)) if seat else None
+
+
+def note_seat_waiting(workspace: Path, seat: str, to: str, now: Optional[float] = None) -> float:
+    """When `seat` was first found waiting on its limit screen for the move `to`, kept once per move: a
+    seat that is moved on another switch starts afresh. A record that cannot be kept gives `now`."""
+    now = time.time() if now is None else now
+    try:
+        got = json.loads(status_read_path(_seat_file(SEAT_WAITING_FILE, seat), Path(workspace)).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        got = {}
+    since = got.get("since") if isinstance(got, dict) and got.get("to") == to else None
+    if isinstance(since, (int, float)) and not isinstance(since, bool) and since <= now + 60:
+        return float(since)
+    try:
+        write_status(_seat_file(SEAT_WAITING_FILE, seat), {"to": to, "since": now}, workspace=Path(workspace))
+    except (OSError, ValueError):
+        pass
+    return now
+
+
+def clear_seat_waiting(workspace: Path, seat: str) -> None:
+    """The seat is off its limit screen: nothing is waiting any more. Never raises."""
+    try:
+        from workspace_default import status_path
+        status_path(_seat_file(SEAT_WAITING_FILE, seat), Path(workspace)).unlink(missing_ok=True)
+    except (OSError, ValueError):
+        pass
+
+
 def refund_seat_restart(workspace: Path, seat: str) -> None:
     """A try the seat's pool skipped before touching anything is not spent; its wait still stands,
     so the next one is no sooner. Never raises."""
