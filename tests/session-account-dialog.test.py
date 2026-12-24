@@ -1509,6 +1509,73 @@ class WrappedDrawings(unittest.TestCase):
         self.assertIsNone(sag.parse("\n".join([cont[0], cont[1], "  (Another Team)", *cont[2:]])))
 
 
+class OrganisationNamesWithParentheses(WrappedDrawings):
+    """An account line is covered only when the whole line is exactly `<address> (<saved organisation>)`, however
+    many parentheses the organisation holds; every cut, doubled, trailing or unbalanced shape is refused."""
+    SAVED = ("Acme (EU)", "(EU) Team", "A (B (C))", "Acme")
+    ADDR = "to@example.com"
+
+    def shapes(self, saved):
+        a = self.ADDR
+        return {
+            "exact": f"{a} ({saved})",
+            "organisation in other case": f"{a} ({saved.upper()})",
+            "unclosed": f"{a} ({saved}",
+            "one closing too many": f"{a} ({saved}))",
+            "trailing text": f"{a} ({saved}) · 2d ago",
+            "cut inside": f"{a} ({saved[:-1]}…)",
+            "cut at the end": f"{a} ({saved}…",
+            "empty": f"{a} ()",
+            "none drawn": a,
+            "another organisation": f"{a} (Other Org)",
+            "a second group": f"{a} ({saved}) (X)",
+            "two spaces": f"{a}  ({saved})",
+            "no outer parentheses": f"{a} {saved}",
+            "outer parenthesis missing at the front": f"{a} {saved})",
+            "text glued on": f"{a} ({saved})x",
+            "prefix of the name": f"{a} ({saved.split(' ')[0]})",
+            "inner part alone": f"{a} ({saved[saved.find('(') + 1:saved.rfind(')')]})" if "(" in saved else f"{a} (x)",
+        }
+
+    def render(self, kind, line):
+        if kind == "login":
+            text = account_screen(email=self.TO, started=self.LEFT)
+            return text.replace(f"Logged in as  {self.TO}", f"Logged in as  {line}").replace(f"Copy to {self.TO} and", f"Copy to {line} and")
+        if kind == "copy":
+            return copy_screen(email=self.TO).replace(f"Copy this session to {self.TO}?", f"Copy this session to {line}?")
+        if kind == "continue":
+            return continue_screen(email=self.TO).replace(f"Continue this session as {self.TO}\n", f"Continue this session as {line}\n")
+        return account_screen(email=self.TO, started=line.replace(self.TO, self.LEFT))
+
+    def covered(self, kind, text, saved):
+        if kind == "started":
+            got = self.got(saved, self.TO, f"{self.TO}'s Organization")
+            return self.covered_first(text, got)
+        got = self.got(f"{self.LEFT}'s Organization", self.TO, saved)
+        return self.covered_first(text, got) if kind == "login" else self.covered_second(text, got)
+
+    def test_every_shape_on_every_line_is_covered_only_when_it_is_exactly_the_saved_account(self):
+        count = 0
+        for saved in self.SAVED:
+            for kind in ("login", "copy", "continue", "started"):
+                for name, line in self.shapes(saved).items():
+                    drawn = line if kind != "started" else line.replace(self.TO, self.LEFT)
+                    want = drawn.lower() == (f"{self.LEFT if kind == 'started' else self.TO} ({saved})").lower()
+                    with self.subTest(saved=saved, kind=kind, shape=name):
+                        self.assertEqual(self.covered(kind, self.render(kind, line), saved), want, line)
+                    count += 1
+        self.assertGreaterEqual(count, 200)
+
+    def test_an_organisation_with_parentheses_inside_is_read_whole(self):
+        for saved in self.SAVED[:3]:
+            d = sag.parse(self.render("login", f"{self.TO} ({saved})"))
+            self.assertEqual((d.shown, sag.org_of(d)), (f"{self.TO} ({saved})", saved))
+            d = sag.parse(self.render("copy", f"{self.TO} ({saved})"))
+            self.assertEqual(sag.org_of(d), saved)
+            d = sag.parse(self.render("continue", f"{self.TO} ({saved})"))
+            self.assertEqual(sag.org_of(d), saved)
+
+
 class ThirdAccountInTheSamePane(unittest.TestCase):
     """The yes is used up when the second screen is answered, on every path; a third account's session
     drawn in the same pane process afterwards gets no key, and a legitimate second session still goes on."""

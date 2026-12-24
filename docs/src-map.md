@@ -480,6 +480,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 ## `src/delivery/`
 
 - **`__init__.py`** — _(no header comment)_
+- **`account_screen_record.py`** — A local-only copy of the drawn "belongs to another account" screen, with every name replaced.
 - **`channel_key.py`** — Per-channel pull path for task-result files in `results/`.
 - **`codex_pickup.py`** — Codex idle pickup: correlate a completed parent turn and keep bounded local timing evidence.
 - **`codex_recovery.py`** — Bounded Codex liveness probes; terminal errors never acknowledge or replay an owner task.

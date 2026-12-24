@@ -401,6 +401,38 @@ RETRY_S, MAX_TRIES, CARD_AFTER_S = 8.0, 6, 60.0
 _RETRYABLE = (sag.UNVERIFIED, sag.UNCONFIRMED)
 
 
+_CLAUDE_VERSION: list = []
+
+
+def _claude_version():
+    if not _CLAUDE_VERSION:
+        try:
+            out = subprocess.run([shutil.which("claude") or "claude", "--version"], capture_output=True, text=True, timeout=5).stdout
+            _CLAUDE_VERSION.append(out.strip()[:60] or None)
+        except (OSError, subprocess.SubprocessError, ValueError):
+            _CLAUDE_VERSION.append(None)
+    return _CLAUDE_VERSION[0]
+
+
+def _pane_width(socket, session):
+    try:
+        out = subprocess.run(["tmux", "-S", str(socket), "display-message", "-p", "-t", f"={session}:0", "#{pane_width}"],
+                             capture_output=True, text=True, timeout=5).stdout.strip()
+        return int(out) if out.isdigit() else None
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+
+def record_account_screen(workspace, socket, session, prompt, decided, now=None):
+    """Keep one masked, local-only copy of the drawn account screen (delivery.account_screen_record). Never raises."""
+    try:
+        from delivery import account_screen_record
+        account_screen_record.record(workspace, prompt, width=lambda: _pane_width(socket, session), version=_claude_version,
+                                     decided=decided, now=now)
+    except Exception:  # noqa: BLE001 - never let the record take down the monitor
+        pass
+
+
 def account_dialog_step(memo, workspace, script, socket, session, seat, runtime, state, kind, prompt,
                         enabled=True, lookup=None, answer=None, now=None, readable=True):
     """(answered this tick, memo, what a card for it needs or None). On a settled session-account
@@ -464,6 +496,7 @@ def account_dialog_step(memo, workspace, script, socket, session, seat, runtime,
         trace = list(LAST_TRACE)
         if why is None:
             why = LONE_SECOND
+    record_account_screen(workspace, socket, session, prompt, why if d is not None else f"{why} (not parsed)", now)
     label = str(info.get("label") or "")
     sag.note(workspace, ref, seat_name, why, label, now=now, detail=",".join(trace))
     card["why"] = why

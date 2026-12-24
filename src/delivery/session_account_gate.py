@@ -50,9 +50,10 @@ _MARKS = ("❯", "›")
 _HINT = re.compile(r"Enter to confirm", re.I)
 _ACCOUNT_TITLE = re.compile(ACCOUNT_SCREEN_TITLES[0])
 # The account as the screen shows it: the address, then the organisation in parentheses when it has one.
-_COPY_TITLE = re.compile(r"^[^A-Za-z0-9]*Copy this session to ((\S+@[^\s?]+)(?: \([^)]*\))?)\?[^A-Za-z0-9]*$")
-_CONTINUE_TITLE = re.compile(r"^[^A-Za-z0-9]*Continue this session as ((\S+@[^\s?]+)(?: \([^)]*\))?)[^A-Za-z0-9]*$")
-_LOGGED_IN = re.compile(r"^Logged in as\s+((\S+@\S+)(?: \([^)]*\))?)$")
+# The organisation may hold parentheses itself; `account_text` reads the whole text or none of it.
+_COPY_TITLE = re.compile(r"^[^A-Za-z0-9]*Copy this session to ((\S+@[^\s?]+)(?: \(.*\))?)\?[^A-Za-z0-9]*$")
+_CONTINUE_TITLE = re.compile(r"^[^A-Za-z0-9]*Continue this session as ((\S+@[^\s?]+)(?: \(.*\))?)[^A-Za-z0-9]*$")
+_LOGGED_IN = re.compile(r"^Logged in as\s+((\S+@\S+)(?: \(.*\))?)$")
 _STARTED_AS = re.compile(r"^Started as\s+(\S.*)$")
 _EMAIL = re.compile(r"[^\s@]{1,64}@[^\s@]{1,190}")
 COPY_ROWS = ("Continue", "Go Back")
