@@ -763,7 +763,7 @@ class Connector:
                 return "[no-send] %s chose not to post\n" % self.name
             if said:
                 if headers.get("access_tier") == "owner":
-                    return acp_host.owner_text(said, self.args.cwd) + "\n"
+                    return acp_host.owner_text(said, self.args.cwd, log) + "\n"
                 return quoted(said) + "\n"
             if not message:
                 return "[no-send] %s handled the event without posting\n" % self.name
