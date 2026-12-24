@@ -1129,6 +1129,11 @@ The served tunables (`keepawake_interval_s`, `stuck_task_age_s`,
 sets. Until a setup is fetched and cached, the built-in text and defaults
 apply.
 
+When a revision is announced and no usable copy of it arrived, the keepawake run reads the
+`package` pin (target version and wheel sha256) from the agent's own `agent.setup.steps` over
+MCP, for that revision only. It is used for the upgrade alone and never cached; the wording
+stays the built-in one.
+
 When the served `target_version` is above the installed version, the keepawake
 run starts one detached upgrade per target and logs its decision on its line
 (`upgrade=off`, `current`, `no-hashes`, `hand-made-service`, `0.6.0:started`, ...).

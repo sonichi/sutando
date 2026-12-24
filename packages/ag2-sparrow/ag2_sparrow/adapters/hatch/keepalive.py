@@ -1625,6 +1625,8 @@ def _served_setup(cfg: dict, settled: "str | None" = None,
         setup = runtime_text.refresh_cache(_state_dir(cfg), _instance(cfg))
         if blocked:
             return settled or "recovery-blocked"
+        if setup is None and not settled:
+            setup = runtime_text.package_over_mcp(cfg, _state_dir(cfg), _instance(cfg))
         return settled or self_upgrade.maybe_start(cfg, setup)
     except Exception as e:  # noqa: BLE001 - keepawake's own job must still be logged
         print(f"NOTE served setup: {diagnostics.describe(e)}", file=sys.stderr)
