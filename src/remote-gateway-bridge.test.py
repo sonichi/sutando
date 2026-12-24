@@ -2894,7 +2894,8 @@ def main() -> int:
             stored=["MY_KEY"])
 
     def _fake_redact(text):
-        _vault_calls["redact"] += 1
+        # Counted for the vault command only: every other text field passes through the redactor too.
+        _vault_calls["redact"] += "vault set" in text
         return text.replace("hunter2", "[VAULT-SET-REDACTED]")
 
     # TASK's own access_tier field is the broker-attested wire value now (2-arg

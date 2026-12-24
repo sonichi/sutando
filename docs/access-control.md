@@ -211,17 +211,22 @@ another tool is not checked: the hosted MCP's `room.message.send` is the main wa
 GitHub comments and uploads. For those the instruction in the task is what holds.
 
 It looks for the email address of the signed-in and saved accounts (spelled out, spaced, tagged, or with hidden
-or look-alike characters too), the part before the @ from six letters on, and an organisation's name of more
-than one word, in the text and in attached text files. Who reads it comes from the task's headers and the room,
+or common look-alike characters too), the part before the @ from six letters on, and an organisation's name of more
+than one word, in the text, in an attached file's name and in attached text files. Who reads it comes from the task's headers and the room,
 never from the message. Only the owner's own DM is not checked; a room or channel he asks in is, and so is a task
 that does not say its reader, unless its room is the owner's checked DM. Nobody else's permission changes that.
 
-The owner's address is also a public contact and may sign his commits, so an address counts only beside words
-about an account or a login, when the sender asked for an address or account, or when the message is little more
+When somebody else asked, a known address is held whatever stands around it, unless their own request has it; the
+agent is told why and writes it again. A result with no task file, a note for another room and a room_ops post without
+`--task-file` count as asked by somebody else. For what the owner asks in a room, and for an address the request has,
+the words decide: his address is also a public contact and may sign his commits, so it then counts only beside words
+about an account, a login or the agent's own subscription ("on the Max plan", "20% left"), when the sender asked for an address or account, or when the message is little more
 than the address. The publisher refuses the first try with the reason and replaces a second one with one fixed
-line, sent where the first was going; room_ops refuses each try. Not checked: plan names and usage numbers, login
+line, sent where the first was going; room_ops refuses each try. Not checked: plan names and usage numbers on their own, an owner's
+answer in a Discord or Slack channel that a `[channel:]` line sends elsewhere past the publisher, login
 words in languages other than English and Chinese, images, PDFs, office files and archives, a text file past its
-first 1 MiB, and an address split over two messages, encoded, reversed, or given by its domain alone.
+first 1 MiB, a message's files past the first 50, look-alikes from rarer sets (Coptic, small capitals, Latin
+iota, palochka), and an address split over two messages, encoded, reversed, or given by its domain alone.
 
 ## A non-owner asking which account or model
 
