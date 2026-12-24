@@ -3505,6 +3505,13 @@ TASK_PRELUDE = "none" if _TASK_PRELUDE_RAW == "none" else "sutando"
 # A card click's bounds: the card id as the backend forwards it, the action as the client caps a reply.
 _CARD_CLICK_MAX = {"card_id": 200, "action": 1000}
 
+
+def _click_usable(click) -> bool:
+    """Whether a served card click has the shape and bounds the task file passes on."""
+    return isinstance(click, dict) and all(isinstance(click.get(k), str) and click[k].strip()
+                                           and len(click[k]) <= limit for k, limit in _CARD_CLICK_MAX.items())
+
+
 # platform_card passes through with exactly these subkeys — a signed pointer
 # {card_url, card_sha256, sig, key_id, alg} to the platform's canonical agent
 _PLATFORM_CARD_KEYS = ("card_url", "card_sha256", "sig", "key_id", "alg")
@@ -7871,8 +7878,7 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
         elif f == "card_click":
             card_input.sweep(_STATE)        # a value nobody took goes within TTL, clicks or not
             click = task.get(f)
-            if isinstance(click, dict) and all(isinstance(click.get(k), str) and click[k].strip()
-                                               and len(click[k]) <= limit for k, limit in _CARD_CLICK_MAX.items()):
+            if _click_usable(click):
                 passed = {"card_id": click["card_id"], "action": click["action"]}
                 typed = agent_card.click_input(click.get("input"))
                 if typed and not all(card_seal.sealed(v) for v in typed.values()):
@@ -8181,6 +8187,9 @@ def _cleaned_served_fields(task: dict) -> "tuple[dict, list]":
     found: set = set()
     out = {k: v if k in _SERVED_OWN_CLEANING or _served_as_is(k) else _cleaned_text(v, found)
            for k, v in task.items()}
+    # A click is judged as served: cleaning that shortens its action must not make it usable.
+    if _click_usable(out.get("card_click")) and not _click_usable(task.get("card_click")):
+        out["card_click"] = "invalid"
     return out, sorted(found)
 
 

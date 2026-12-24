@@ -81,7 +81,7 @@ class Entry(unittest.TestCase):
     def test_what_is_found_is_named_once_for_the_agent_as_for_a_body(self):
         from_field = self.written('task-clean-note', room_name=f'Ops {TOKEN} room')
         from_body = self.written('task-clean-body', task=f'Use {TOKEN} now')
-        notice = [ln for ln in from_body.splitlines() if 'GitHub Token' in ln and TOKEN not in ln]
+        notice = [ln for ln in from_body.splitlines() if ln.startswith('The bridge detected') and 'GitHub Token' in ln]
         self.assertTrue(notice, 'a body names what was redacted')
         for line in notice:
             self.assertIn(line, from_field.splitlines())
@@ -131,6 +131,13 @@ class Entry(unittest.TestCase):
         click = card.card_click(parsed.headers)
         self.assertEqual(click['card_id'], CARD)
         self.assertEqual(click['action'], ltp.sender_words(parsed), 'the click and the words are cleaned alike')
+
+    def test_a_click_over_its_bound_stays_unusable_when_cleaning_would_shorten_it(self):
+        over = {'card_click': {'card_id': CARD, 'action': 'ghp_' + 'A' * 1000}}
+        self.assertEqual(gw._cleaned_served_fields(over)[0], {'card_click': 'invalid'})
+        text = self.written('task-click-over', **over)
+        self.assertIn('\ncard_click: invalid\n', text)
+        self.assertEqual(gw._cleaned_for_reserve({'id': 'task-click-over', **BASE, **over})[0]['card_click'], 'invalid')
 
     def test_the_fields_with_a_step_of_their_own_are_left_to_it(self):
         for field in gw._SERVED_OWN_CLEANING:
