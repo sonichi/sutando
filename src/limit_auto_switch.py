@@ -4,8 +4,8 @@ turned that on (the model-switch skill's MODEL_SWITCH_AUTO_ON_LIMIT, read by scr
 
 The session's monitor (core-input-watch.py) calls `step` each tick its pane stands at a usage limit:
 
-- The setting is asked once per limit episode (`switch-model.sh --auto-on-limit-setting`); off, nothing
-  is done and the limit card follows as before.
+- The setting is asked when a limit episode starts and before each switch (`switch-model.sh
+  --auto-on-limit-setting`); off, nothing is done and the limit card follows as before.
 - At most one automatic switch per session per limit window (WINDOW_S, the provider's usage window),
   kept in `<workspace>/state/limit-auto-switch.json` before the switch starts, so a crash, a restart of
   the monitor or a fallback model that is limited too never switches again: the normal card follows.
@@ -15,7 +15,8 @@ The session's monitor (core-input-watch.py) calls `step` each tick its pane stan
   owner's choices of the model card stand in for it (`switch-model.sh --choices`).
 - A model Claude Code says this account cannot use is left out for the window and the next one is tried; a
   switch refused before anything was typed is tried again up to TRIES times and never spends the window. The
-  limit card says either (`memo["note"]`). None, or a limit naming no model on a session whose
+  limit card says either (`memo["note"]`). Before every try the setting is asked again and the session's model
+  compared: turned off, or another model picked by the person, ends it. None, or a limit naming no model on a session whose
   model is unknown: the card.
 - A limit menu on screen gets one Escape first (a /model cannot be typed under it); the switch runs on a
   later tick of the same session, once it is idle at its composer.
@@ -32,6 +33,7 @@ off; the account switch is for a limit naming no model, or one no other model ca
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import sys
@@ -44,15 +46,15 @@ LEDGER = "limit-auto-switch.json"
 WINDOW_S = 5 * 3600.0
 SWITCH_TIMEOUT_S = 240
 SETTING_TIMEOUT_S = 20
-#: switch-model.sh's exits: 16 the CLI says the model cannot be used; the others came before a model was typed
-#: (5 text in the input box, 3, 7, 14 and 15 no session or a pane that could not be read or told).
+#: switch-model.sh's exits: 16 the CLI says the model cannot be used; the others prove nothing was typed
+#: (17 is --tell-unsent's), so only they may be tried again.
 UNAVAILABLE_RC, OURS_RC = 16, {3: "its session was not found", 5: "its input box held unsent text",
-                               7: "its screen could not be read", 14: "its session could not be told",
-                               15: "its session changed meanwhile"}
+                               14: "its session could not be told", 17: "its screen could not be read"}
 TRIES, RETRY_S = 5, 30.0
+NOTHING_LEFT = "No other model is left that costs nothing extra, so I changed nothing."
 #: How many lines above a limit menu may hold the refusal it opened under.
 PANE_TAIL = 30
-_CAP = re.compile(r"\breached your ([A-Za-z][\w.-]{0,24}) limit\b", re.I)
+_CAP = re.compile(r"\b(?:reached your ([A-Za-z][\w.-]{0,24})|hit your (Fable|Opus|Sonnet|Haiku)(?: [\d.]+)?) limit\b", re.I)
 #: A turn the owner or core typed; the limit menu's own command is not one.
 _TURN = re.compile(r"^\s*[❯>]\s+(?!\d+\.|/rate-limit-options\b)\S")
 
@@ -99,24 +101,25 @@ def _write(workspace: Path, session: str, row: Optional[dict], now: float) -> No
 def capped(prompt: Optional[str]) -> Optional[str]:
     """The model the limit names ("Fable"), when the screen names one."""
     m = _CAP.search(prompt or "")
-    return m.group(1) if m else None
+    return m.group(1) or m.group(2) if m else None
 
 
 _FAMILY = re.compile(r"\b(opus|sonnet|haiku|fable)\b", re.I)
 
 
 def card_choices(run=subprocess.run) -> list:
-    """The model card's own list (MODEL_SWITCH_CHOICES, through the skill's script) as rows of a runtime list."""
+    """The model card's own list (MODEL_SWITCH_CHOICES, through the skill's script) as rows of a runtime list, but
+    the 1M-context ones, which can be billed apart."""
     from claude_model_switch import MODEL_RE
     try:
         out = run(["bash", str(REPO / "scripts" / "switch-model.sh"), "--choices"], capture_output=True, text=True,
-                  timeout=SETTING_TIMEOUT_S, stdin=subprocess.DEVNULL)
+                  timeout=SETTING_TIMEOUT_S, env=_live_env(), stdin=subprocess.DEVNULL)
     except (OSError, subprocess.SubprocessError):
         return []
     rows = []
     for entry in (out.stdout or "").strip().split(";") if out.returncode == 0 else []:
         arg, _, label = (part.strip() for part in entry.partition("="))
-        if label and arg != "default" and MODEL_RE.match(arg):
+        if label and arg != "default" and not arg.endswith("[1m]") and MODEL_RE.match(arg):
             rows.append({"key": arg, "label": label, "model": None, "arg": arg, "current": False})
     return rows
 
@@ -138,7 +141,8 @@ def pick(workspace: Path, runtime: Optional[str], current: Optional[str], limite
     rows = runtime_models.offer(Path(workspace), runtime, current, limited)
     if not rows and not runtime_models.entries(Path(workspace), runtime):
         rows = [r for r in card_choices(run) if not _is(r["arg"], current) and not _is(r["arg"], limited)]
-    return next((r for r in rows if r["arg"] not in avoid), None)
+    # Never one that can cost extra: no 1M context, and the rows a menu marks as billed apart are never in its list.
+    return next((r for r in rows if r["arg"] not in avoid and not r["arg"].endswith("[1m]")), None)
 
 
 def _menu_refusal(prompt: Optional[str], pane: Optional[str]) -> Optional[str]:
@@ -156,7 +160,7 @@ def _menu_refusal(prompt: Optional[str], pane: Optional[str]) -> Optional[str]:
         if _TURN.match(ln):
             break
         turn.append(ln)
-    found = [m.group(1) for ln in turn for m in _CAP.finditer(ln)]
+    found = [m.group(1) or m.group(2) for ln in turn for m in _CAP.finditer(ln)]
     return found[0] if found else None
 
 
@@ -182,11 +186,17 @@ def model_only_note(limited: str) -> str:
     return f"Only {limited} is at its limit, so I did not switch accounts; another model can go on now."
 
 
+def _live_env() -> dict:
+    """This process's environment without the skill's own settings: the launcher copied those in when the session
+    started, so they would hide what the owner set in the host's .env, or a newer manifest, since."""
+    return {k: v for k, v in os.environ.items() if not k.startswith("MODEL_SWITCH_")}
+
+
 def setting_on(run=subprocess.run) -> bool:
-    """The owner's setting, as the skill reads it; anything unread is off."""
+    """The owner's setting now, as the skill reads it (host .env, then manifest); anything unread is off."""
     try:
         out = run(["bash", str(REPO / "scripts" / "switch-model.sh"), "--auto-on-limit-setting"],
-                  capture_output=True, text=True, timeout=SETTING_TIMEOUT_S, stdin=subprocess.DEVNULL)
+                  capture_output=True, text=True, timeout=SETTING_TIMEOUT_S, env=_live_env(), stdin=subprocess.DEVNULL)
     except (OSError, subprocess.SubprocessError):
         return False
     return out.returncode == 0 and (out.stdout or "").strip() == "on"
@@ -239,8 +249,13 @@ def step(memo: Dict, workspace: Path, socket: str, session: str, runtime: Option
         choice = pick(workspace, runtime, current, limited, avoid, run) if (limited or current) else None
         if choice is None:
             memo["settled"] = True
+            if limited or current:
+                memo["note"] = " ".join(filter(None, (memo.get("note"), NOTHING_LEFT)))
             return NONE
         memo["limited"], memo["choice"] = limited, choice
+    if memo.setdefault("current", current) != current:
+        memo["settled"] = True      # the person picked a model meanwhile: theirs stands
+        return NONE
     if menu:
         if memo.get("escaped"):
             return None         # the menu outlived its Escape: the card, once the caller's episode settles
@@ -250,6 +265,8 @@ def step(memo: Dict, workspace: Path, socket: str, session: str, runtime: Option
     if now < memo.get("again", 0):
         return None
     memo["settled"] = True
+    if not setting_on(run):         # asked again before every try: turned off since, nothing is switched
+        return OFF
     arg, name = choice["arg"], choice.get("label") or choice["arg"]
     row = {"at": now, "from": limited or current, "to": arg, "seat": seat or "", "result": "started",
            "unavailable": avoid}
@@ -258,7 +275,7 @@ def step(memo: Dict, workspace: Path, socket: str, session: str, runtime: Option
     except OSError:
         return FAILED           # unrecorded, a switch could repeat: none is made
     argv = ["bash", str(REPO / "scripts" / "switch-model.sh"), arg, "--confirm", "--socket", socket,
-            "--session", session] + (["--target", "worker", "--shared-folder"] if seat else [])
+            "--session", session, "--tell-unsent"] + (["--target", "worker", "--shared-folder"] if seat else [])
     try:
         rc = run(argv, capture_output=True, text=True, timeout=SWITCH_TIMEOUT_S, env=env,
                  stdin=subprocess.DEVNULL).returncode

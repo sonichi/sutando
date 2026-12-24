@@ -307,4 +307,11 @@ rc=$(TMUX_NO_ACCEPT=1 TMUX_PANE_TEXT="$GONE" run opus --accept-timeout 1); [ "$r
 C="$(MODEL_SWITCH_CHOICES='opus=One' "$HERE/scripts/switch-model.sh" --choices)"; D="$(env -u MODEL_SWITCH_CHOICES "$HERE/scripts/switch-model.sh" --choices)"
 [ "$C" = "opus=One" ] && case "$D" in *"default="*";"*) true;; *) false;; esac && ok "75 --choices prints the owner's list: env over manifest" || fail "75" "'$C' '$D'"
 
-echo; [ $fails -eq 0 ] && echo "switch-model: all 75 checks pass" || { echo "switch-model: $fails FAILED"; exit 1; }
+# --- --tell-unsent: 17 only while nothing of the switch was typed
+rc=$(TMUX_FAIL_CAPTURE_N=3 run opus --tell-unsent); [ "$rc" = 17 ] && ! grep -q send-keys "$TMUX_LOG" && ok "76 --tell-unsent: a pane that could not be read before the send: exit 17, nothing typed" || fail "76" "rc=$rc $(cat "$T/err")"
+rc=$(TMUX_FAIL_CAPTURE_N=3 run opus); [ "$rc" = 7 ] && ok "77 ...and without it the exit is 7 as before" || fail "77" "rc=$rc"
+rc=$(TMUX_NO_ACCEPT=1 run opus --tell-unsent --accept-timeout 1); [ "$rc" = 8 ] && grep -q -- "-l /model opus" "$TMUX_LOG" && ok "78 a switch typed and not accepted keeps its exit" || fail "78" "rc=$rc"
+rc=$(TMUX_PANE_TEXT='────\n❯ half-typed message\n────\n' run opus --tell-unsent); [ "$rc" = 5 ] && ok "79 text in the input box stays exit 5" || fail "79" "rc=$rc"
+rc=$(SUTANDO_TMUX_SOCKET="$T/enter2.sock" TMUX_HANG_ENTER=1 run opus --tell-unsent); [ "$rc" = 7 ] && grep -q -- "-l /model opus" "$TMUX_LOG" && ok "80 typed, then its Enter cannot be confirmed: exit 7, never 17" || fail "80" "rc=$rc $(cat "$T/err")"
+
+echo; [ $fails -eq 0 ] && echo "switch-model: all 80 checks pass" || { echo "switch-model: $fails FAILED"; exit 1; }

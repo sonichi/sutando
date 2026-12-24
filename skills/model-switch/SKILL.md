@@ -238,18 +238,24 @@ detached, then `settle --worker <id>`. Its records are under `<workspace>/state/
 
 ## Automatic switch on a usage limit (`MODEL_SWITCH_AUTO_ON_LIMIT`, off by default)
 
-When on (`on`/`off`; an env or host `.env` value overrides the manifest), a core or worker that stands at a usage
+When on (`on`/`off`; a host `.env` value overrides the manifest), a core or worker that stands at a usage
 limit is switched once to the next model its runtime offers that is neither in use nor limited
 (`src/limit_auto_switch.py`, run by the session's monitor; the capped model and the choice are fixed on the
 limit screen and kept across its Escape, and the switch waits for that session to be idle at its composer), and the owner gets one line saying so and how to
 switch back. At most one automatic switch per session per five hours (`state/limit-auto-switch.json`): a
 fallback that is limited too, or a switch that fails, gets the usual limit card. A limit menu on screen
-gets one Escape first. While no list was read off Claude Code's own `/model` menu
-(`state/runtime-models.claude.json`), the model card's choices stand in for it (`switch-model.sh --choices`). A
-model Claude Code says this account cannot use (exit 16) is skipped for the window and the next one tried; a
-switch refused before anything was typed (text in the input box, a pane that could not be read) is tried again
-up to five times, 30 seconds apart, and does not use up the window; the limit card says either.
-`python3 src/limit_auto_switch.py status` reads, and only reads, what a limit would do now for each session.
-`switch-model.sh --auto-on-limit-setting` prints the setting. A limit that is one
+gets one Escape first. `switch-model.sh --auto-on-limit-setting` prints the setting. A limit that is one
 model's own, while another model is offered, never moves the shared sign-in to another account
 (`model_only`), whether this setting is on or off.
+
+**Which model.** The first one Claude Code's own `/model` menu listed (`state/runtime-models.claude.json`). While that
+menu was never read, the model card's choices stand in for it (`switch-model.sh --choices`). Never one that can cost
+extra: no 1M-context model, and none the menu marks as billed apart; when no other is left, nothing is changed and the
+limit card says so. A model Claude Code says this account cannot use (exit
+16) is skipped for the window and the next one tried. The monitor reads the setting and the choices from the host's
+`.env`, then the manifest, never from its own environment: the launcher copied those in when the session started, so
+a later change would not show. Before every try the setting is asked again and the session's
+model compared: turned off, or another model picked meanwhile, ends it. A switch refused before anything was typed
+(exits 3, 5, 14, and 17 with `--tell-unsent`) is tried again up to five times, 30 seconds apart, and does not use up
+the window; any other failure does. The limit card says what was tried. `python3 src/limit_auto_switch.py status`
+reads, and only reads, what a limit would do now for each session.

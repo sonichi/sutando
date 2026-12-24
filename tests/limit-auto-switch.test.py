@@ -94,7 +94,7 @@ class Policy(Base):
         self.assertEqual(self.step(memo, run), las.SWITCHED)
         switch, = run.switches
         self.assertEqual(switch[1:], [str(REPO / "scripts" / "switch-model.sh"), "opus", "--confirm",
-                                      "--socket", "/s.sock", "--session", "sutando-core"])
+                                      "--socket", "/s.sock", "--session", "sutando-core", "--tell-unsent"])
         self.assertEqual(self.offered, [("fable", "Fable")], "the limited model and the one in use are avoided")
         line, = self.lines()
         said = line.read_text()
@@ -227,10 +227,11 @@ class NoList(unittest.TestCase):
 
     def test_neither_the_model_in_use_nor_the_limited_one_is_chosen(self):
         run = Runner(choices="claude-opus-5-6=Opus 5.6;" + CHOICES)
-        for current, limited, want in (("claude-opus-5-5", "Fable", "claude-opus-5-6"), ("opus", None, "sonnet[1m]"),
-                                       ("claude-opus-5-6", None, "sonnet[1m]"), ("claude-fable-5-2", "Opus", "sonnet[1m]"),
-                                       ("claude-sonnet-5-5[1m]", "Opus", "haiku"), (None, "Fable", "claude-opus-5-6")):
+        for current, limited, want in (("claude-opus-5-5", "Fable", "claude-opus-5-6"), ("opus", None, "haiku"),
+                                       ("claude-opus-5-6", None, "haiku"), ("claude-fable-5-2", "Opus", "haiku"), (None, "Fable", "claude-opus-5-6")):
             self.assertEqual(las.pick(self.ws, "claude", current, limited, run=run)["arg"], want, (current, limited))
+        only_1m = Runner(choices="opus=Opus;sonnet[1m]=Sonnet (1M context);claude-fable-5-2[1m]=Fable")
+        self.assertIsNone(las.pick(self.ws, "claude", "opus", None, run=only_1m), "a 1M model may cost extra: never on its own")
         self.assertIsNone(las.pick(self.ws, "claude", "opus", None, run=mock.Mock(side_effect=OSError())))
 
     def test_a_model_the_account_cannot_use_is_skipped_and_told(self):
@@ -238,15 +239,16 @@ class NoList(unittest.TestCase):
         self.assertEqual(self.step(memo, run), las.UNAVAILABLE)
         self.assertIn("I tried to switch to Opus by myself, but this account cannot use it.", memo["note"])
         self.assertEqual(self.step(memo, run, now=1001.0), las.SWITCHED)
-        self.assertEqual([s[2] for s in run.switches], ["opus", "sonnet[1m]"])
+        self.assertEqual([s[2] for s in run.switches], ["opus", "haiku"])
         self.assertNotIn("note", memo)
         # All of them: each is tried once in the window, then the card.
         self.ws = Path(tempfile.mkdtemp(dir=self.ws))
         run, memo = Runner(choices=CHOICES, rc=16), {}
-        self.assertEqual([self.step(memo, run, now=1000.0 + i) for i in range(5)],
-                         [las.UNAVAILABLE] * 3 + [las.NONE, None])
+        self.assertEqual([self.step(memo, run, now=1000.0 + i) for i in range(4)],
+                         [las.UNAVAILABLE] * 2 + [las.NONE, None])
+        self.assertTrue(memo["note"].endswith(las.NOTHING_LEFT), memo["note"])
         self.assertEqual(self.step({}, run, now=2000.0), las.NONE)
-        self.assertEqual([s[2] for s in run.switches], ["opus", "sonnet[1m]", "haiku"])
+        self.assertEqual([s[2] for s in run.switches], ["opus", "haiku"])
 
     def test_a_refusal_of_ours_is_tried_again_and_spends_nothing(self):
         for rc, why in las.OURS_RC.items():
@@ -263,6 +265,50 @@ class NoList(unittest.TestCase):
             self.step(memo, run, now=1000.0 + i * las.RETRY_S)
         self.assertEqual(len(run.switches), las.TRIES, "bounded")
         self.assertIsNone(las.spent(self.ws, "sutando-core", 1200.0), "the next limit may try again")
+
+    def test_a_menu_that_was_read_never_gives_a_1m_model_or_one_billed_extra(self):
+        entries = runtime_models.parse_picker(
+            "  Select model\n  1. Fable 5.2  Most capable\n  2. Sonnet (1M context)  Sonnet 5.5 with 1M\n"
+            "  3. Opus 5.5  Billed as extra usage\n  Enter to confirm · Esc to cancel\n", "claude")
+        self.assertEqual([e["key"] for e in entries], ["fable-5-2", "sonnet-1m-context"], "the billed row is never listed")
+        self.record(json.dumps({"v": 1, "runtime": "claude", "at": 1, "entries": entries}))
+        run, memo = Runner(choices=CHOICES), {}
+        self.assertEqual(self.step(memo, run), las.NONE)
+        self.assertEqual((run.switches, memo["note"]), ([], las.NOTHING_LEFT))
+        self.assertIsNone(las.spent(self.ws, "sutando-core", 1000.0))
+
+    def test_a_later_try_looks_again_at_the_setting_and_the_model_in_use(self):
+        """The first try is held back; meanwhile the person turns the setting off, or picks a model."""
+        run, memo = Runner(choices=CHOICES, rc=[5, 0]), {}
+        self.assertEqual(self.step(memo, run), las.HELD)
+        run.setting = "off"
+        self.assertEqual(self.step(memo, run, now=1000.0 + las.RETRY_S), las.OFF)
+        run.setting = "on"
+        self.assertIsNone(self.step(memo, run, now=1000.0 + 2 * las.RETRY_S), "the episode is over")
+        run2, memo = Runner(choices=CHOICES, rc=[5, 0]), {}
+        self.assertEqual(self.step(memo, run2), las.HELD)
+        self.assertEqual(self.step(memo, run2, now=1001.0, current="haiku"), las.NONE)
+        self.assertIsNone(self.step(memo, run2, now=1000.0 + las.RETRY_S))
+        # The same between the limit menu's Escape and the switch.
+        run3, memo = Runner(choices=CHOICES), {}
+        self.assertEqual(self.step(memo, run3, menu=True), las.ESCAPED)
+        self.assertEqual(self.step(memo, run3, prompt=None, current="haiku"), las.NONE)
+        self.assertEqual([len(r.switches) for r in (run, run2, run3)], [1, 1, 0])
+
+    def test_only_an_exit_that_proves_nothing_was_typed_is_tried_again(self):
+        for rc in (1, 2, 4, 6, 7, 8, 15, 125):
+            with self.subTest(rc=rc):
+                run, memo = Runner(choices=CHOICES, rc=rc), {}
+                self.assertEqual(self.step(memo, run), las.FAILED)
+                self.assertIsNone(self.step(memo, run, now=1000.0 + las.RETRY_S))
+                self.assertEqual((len(run.switches), las.spent(self.ws, "sutando-core", 1001.0)["result"]), (1, f"failed:{rc}"))
+                las._write(self.ws, "sutando-core", None, 1000.0)
+
+    def test_the_words_claude_code_uses_for_a_models_limit_name_it(self):
+        for said, model in (("You've hit your Fable limit · resets Dec 26 at 10:59pm", "Fable"), ("You've hit your Opus 5.6 limit", "Opus"),
+                            ("You've reached your Fable limit. Run /usage-credits", "Fable"), ("You've hit your usage limit", None),
+                            ("You've hit your 5-hour limit", None)):
+            self.assertEqual(las.capped(said), model, said)
 
     def test_status_reads_and_changes_nothing(self):
         state = self.ws / "state"
@@ -281,10 +327,10 @@ class NoList(unittest.TestCase):
         with mock.patch("recovery_actions.session_model", lambda ws, seat=None: models[seat]):
             said = las.status(self.ws, both).splitlines()
             self.assertEqual(sorted(p.name for p in self.ws.rglob("*")), before)
-            self.assertEqual(said[:2], ["automatic switch: on", "models to pick from: 4 (model card choices)"])
+            self.assertEqual(said[:2], ["automatic switch: on", "models to pick from: 2 (model card choices)"])
             self.assertEqual(said[2], "sutando-core (on claude-fable-5-2): switch to opus; "
                                       "ITS MONITOR IS OLDER THAN THE CODE, restart it")
-            self.assertEqual(said[3:], ["sutando-worker-a (on opus): switch to sonnet[1m]"])
+            self.assertEqual(said[3:], ["sutando-worker-a (on opus): switch to haiku"])
             las._write(self.ws, "sutando-worker-a", {"at": M.time.time(), "result": "switched"}, M.time.time())
             self.assertIn("nothing until", las.status(self.ws, both))
             models["sutando-worker-a"] = None
@@ -293,9 +339,24 @@ class NoList(unittest.TestCase):
         got = subprocess.run([sys.executable, str(REPO / "src" / "limit_auto_switch.py")], capture_output=True, text=True)
         self.assertIn("usage: limit_auto_switch.py status", got.stderr)
 
+    def test_a_setting_copied_in_at_launch_never_hides_what_the_owner_set_since(self):
+        """The launcher exports each manifest setting into the session, and so into the monitor it starts."""
+        got = []
+
+        def run(argv, **k):
+            got.append(k["env"])
+            return subprocess.run(argv, **k)
+        old = {"MODEL_SWITCH_AUTO_ON_LIMIT": "on", "MODEL_SWITCH_CHOICES": "claude-opus-1=Old"}
+        with mock.patch.dict("os.environ", {**old, "KEPT": "1"}):
+            self.assertNotIn("claude-opus-1", [r["arg"] for r in las.card_choices(run)])
+            las.setting_on(run)
+        self.assertTrue(all("KEPT" in e and not any(k.startswith("MODEL_SWITCH_") for k in e) for e in got), got)
+        self.assertEqual(len(got), 2)
+
     def test_the_choices_are_the_skills_own(self):
         rows = las.card_choices()
-        self.assertGreaterEqual(len(rows), 3)
+        self.assertGreaterEqual(len(rows), 2)
+        self.assertFalse([r for r in rows if "[1m]" in r["arg"]])
         self.assertNotIn("default", [r["arg"] for r in rows])
 
 
