@@ -5433,6 +5433,46 @@ class Health(Base):
         self.assertEqual((row["reason"], row["since"]),
                          (keepalive.TASK_NOT_PICKED_UP, late + keepalive.TASK_PICKUP_S))
 
+    def test_a_task_running_again_under_its_id_still_waits_after_its_first_answer(self):
+        now, tid = time.time(), "task-1784700000005"
+        root = hatch_cli.gateway_instance.outbox_root(self.home / "r", "")
+        outbox.record_delivered(root, tid)
+        ledger = hatch_cli.task_attempts
+        for name, run in (("a run of its own", f"{tid}.wake-2"), ("an unreadable ledger", ledger.UNKNOWN)):
+            with self.subTest(name), mock.patch.object(ledger.TaskAttempts, "run_item", return_value=run):
+                row = self.task_row(now, [(tid, now - 3 * 3600)])
+                self.assertEqual((row["condition"], row["reason"]), ("abnormal", keepalive.TASK_OVERDUE))
+        with mock.patch.object(ledger.TaskAttempts, "run_item", return_value=f"{tid}.wake-2"):
+            outbox.record_delivered(root, f"{tid}.wake-2")
+            self.assertIsNone(self.task_row(now)["reason"], "its own answer went out")
+
+    def test_one_task_never_answered_is_named_without_an_alarm_once_a_later_one_was_answered(self):
+        now = time.time()
+        old, root = now - 30 * 3600, hatch_cli.gateway_instance.outbox_root(self.home / "r", "")
+        archive = self.home / "t" / "archive" / "2026-01"
+        archive.mkdir(parents=True)
+
+        def archived(tid, arrived, answer):
+            (archive / f"{tid}.txt").write_text("id: x\n")
+            os.utime(archive / f"{tid}.txt", (arrived, arrived))
+            answer(root, tid)
+        for name, tid, arrived, answer, condition in (
+                ("nothing else came", None, 0, None, "abnormal"),
+                ("an earlier one was answered, however late", "task-1784700000001", old - 60, outbox.record_delivered, "abnormal"),
+                ("a later one's answer is parked", "task-1784700000002", old + 60,
+                 lambda r, t: outbox.park_item(r, t, "retry-window-exhausted"), "abnormal"),
+                ("a later one ended with no answer", "task-1784700000003", old + 60, lambda r, t: None, "abnormal"),
+                ("a later one was answered", "task-1784700000004", old + 60, outbox.record_delivered, "healthy")):
+            with self.subTest(name):
+                if tid:
+                    archived(tid, arrived, answer)
+                row = self.task_row(now, [("task-1784700000005", old)])
+                self.assertEqual((row["condition"], row["reason"], row["since"]),
+                                 (condition, keepalive.TASK_OVERDUE, old + keepalive.TASK_OVERDUE_S))
+        # A second one that arrived after the last answer raises the alarm again, dated by itself.
+        row = self.task_row(now, [("task-1784700000006", old + 120)])
+        self.assertEqual((row["condition"], row["since"]), ("abnormal", old + 120 + keepalive.TASK_OVERDUE_S))
+
     def test_the_overdue_age_is_the_hooks_wake_window(self):
         text = (PKG_ROOT / "ag2_sparrow" / "adapters" / "hatch" / "ag2-sparrow-hatch.sh").read_text()
         wakes = int(re.search(r"^MAX_WAKES=(\d+)$", text, re.M).group(1))
@@ -5444,38 +5484,6 @@ class Health(Base):
     def test_an_unlistable_task_dir_reports_nothing_open(self):
         with mock.patch.object(task_fields, "list_open_tasks", side_effect=OSError("gone")):
             self.assertEqual(keepalive.open_tasks({}, time.time()), ([], None, {}, None))
-
-    def failed_upgrade_row(self, now: float, attempt: "dict | None" = None) -> dict:
-        """The row at `now`, keepawake fresh then, after an upgrade to 9.9 rolled back at 1005."""
-        cron = self.home / "cron"
-        cron.mkdir(exist_ok=True)
-        (cron / keepalive.task_file()).write_text(keepalive.TASK_MARKER)
-        cfg = {"STATE_DIR": str(self.state), "CRON_DIR": str(cron),
-               "TASK_DIR": str(self.home / "t"), "RESULT_DIR": str(self.home / "r")}
-        log = self.home / "log"
-        log.write_text(f"{keepalive._utc(now - 10)} keepawake listener=up restarted=0\n")
-        self_upgrade.save_state(self.state, {"attempted": {"9.9": attempt or {
-            "at": 1000, "from": PKG_VERSION, "outcome": "rolled-back", "phase": "rolled-back"}},
-            "failed": {"target": "9.9", "from": PKG_VERSION, "installed": PKG_VERSION, "why": "w",
-                       "at": 1005, "outcome": "rolled-back", "problems": []}})
-        return keepalive.health_row(cfg, log, now=now)
-
-    def test_a_failed_upgrade_the_agent_has_run_past_for_a_day_stops_turning_the_row_abnormal(self):
-        clear = 1005 + keepalive.UPGRADE_FAILED_CLEAR_S
-        row = self.failed_upgrade_row(clear - 60)
-        self.assertEqual((row["condition"], row["reason"]), ("abnormal", self_upgrade.UPGRADE_FAILED))
-        journal = self_upgrade.state_path(self.state).read_text()
-        row = self.failed_upgrade_row(clear + 60)
-        self.assertEqual((row["condition"], row["reason"], row["since"]), ("healthy", None, None))
-        self.assertEqual(self_upgrade.state_path(self.state).read_text(), journal,
-                         "the failure stays recorded for diagnosis")
-        self.assertIsNotNone(self_upgrade.failed_since(self.state))
-
-    def test_a_held_recovery_keeps_an_old_failed_upgrade_abnormal(self):
-        row = self.failed_upgrade_row(1005 + keepalive.UPGRADE_FAILED_CLEAR_S + 60, attempt={
-            "at": 1000, "from": PKG_VERSION, "outcome": "restore-failed", "phase": "restore-failed"})
-        self.assertIsNotNone(self_upgrade.recovery_blocked(self.state))
-        self.assertEqual((row["condition"], row["reason"]), ("abnormal", self_upgrade.UPGRADE_FAILED))
 
     def test_the_row_uses_the_served_stuck_task_age(self):
         cfg = {"STATE_DIR": str(self.state)}

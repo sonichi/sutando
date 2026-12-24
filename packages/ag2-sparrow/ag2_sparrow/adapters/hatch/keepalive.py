@@ -66,9 +66,6 @@ TASK_HELD = "task-held-for-owner"
 TASK_HELD_UNDELIVERED, HELD_LINE_DELIVER_S = "task-held-line-undelivered", 10 * 60
 TASK_HELD_UNCONFIRMED = "task-held-line-unconfirmed"
 UPGRADE_FAILED = "upgrade-failed"
-# A failed upgrade this old, with no recovery held and nothing else wrong, no longer turns the row
-# abnormal: the agent has run on the version it has since. hatch-upgrade.json keeps the record.
-UPGRADE_FAILED_CLEAR_S = 24 * 3600
 NO_HEALTH_COMMAND, UNKNOWN_ENV = "no-health-command", "unknown-env"
 # A running Sparrow from before the send lock: hold refuses for it and keepawake restarts it.
 OLD_DRAIN = "drain-predates-send-lock"
@@ -87,7 +84,7 @@ REASON_HINTS = {
     TASK_OVERDUE: f"an s.space task has been open over {TASK_OVERDUE_S // 60} minutes, longer than "
                   f"the hook's {HOOK_MAX_WAKES} wakes {HOOK_REWAKE_AFTER_S // 60} minutes apart "
                   "normally take; its hook log shows whether it hit the rewake cap: check its "
-                  "thread",
+                  "thread. The row is healthy with this reason once a later task was answered",
     TASK_DELIVERY_PENDING: f"a task was answered, but Sparrow's outbox has not delivered the answer "
                            f"and has made no progress on it for over {DELIVERY_PENDING_S // 60} "
                            "minutes (queued, retrying or parked): check Sparrow's log and "
@@ -112,8 +109,7 @@ REASON_HINTS = {
                            "receipt): check the room and Sparrow's log",
     UPGRADE_FAILED: "an automatic ag2-sparrow upgrade failed; its outcome and the version "
                     "installed now are in hatch-upgrade.json and hatch-upgrade.log in the "
-                    f"state dir; reported for {UPGRADE_FAILED_CLEAR_S // 3600} hours, then only "
-                    "while a recovery is held or something else is wrong",
+                    "state dir",
 }
 RUN_TIMEOUT_S = 120
 GAP_MINUTES = 16
@@ -1717,7 +1713,7 @@ def open_tasks(cfg: dict, now: float) -> "tuple[list, float | None, dict, float 
         if (item.get("sender") or "").lower() == agent:
             continue
         ts = _mtime(Path(item["task_file"]))
-        answer = _cli.task_outbox_answer(result_dir, item["task_id"])
+        answer = _cli.task_outbox_answer(result_dir, item["task_id"], _state_dir(cfg))
         if answer is not None:
             status, changed = answer
             since = changed if changed is not None else ts
@@ -1737,10 +1733,13 @@ def open_tasks(cfg: dict, now: float) -> "tuple[list, float | None, dict, float 
     return waiting, held, stuck, pending
 
 
-def _upgrade_failure_outlived(cfg: dict, failed: float, now: float) -> bool:
-    """A failed upgrade over UPGRADE_FAILED_CLEAR_S old whose journal reads and holds no recovery."""
-    from . import self_upgrade
-    return now - failed > UPGRADE_FAILED_CLEAR_S and self_upgrade.recovery_blocked(_state_dir(cfg)) is None
+def _answered_later(cfg: dict, arrived: float) -> bool:
+    """Whether a task that arrived after `arrived` was answered and its answer delivered: pickup works since."""
+    result_dir = Path(cfg.get("RESULT_DIR") or _dirs.result_dir())
+    archive = Path(cfg.get("TASK_DIR") or _dirs.task_dir()) / "archive"
+    # Archiving renames the file, so its time is still the task's arrival.
+    later = [p for p in archive.rglob("task-*.txt") if (_mtime(p) or 0) > arrived]
+    return any((_cli.task_outbox_answer(result_dir, p.stem) or ("",))[0] == "DELIVERED" for p in later)
 
 
 def health_row(cfg: dict, log: Path, now: float | None = None) -> dict | None:
@@ -1785,8 +1784,10 @@ def health_row(cfg: dict, log: Path, now: float | None = None) -> dict | None:
     if late:
         problems.append((TASK_NOT_PICKED_UP, late[0] + pickup_s))
     overdue = [t for t in waiting if now - t > overdue_s]
-    if overdue:
-        problems.append((TASK_OVERDUE, overdue[0] + overdue_s))
+    # A later task answered since proves pickup works: the old one is then named, without the alarm.
+    unproven = next((t for t in overdue if not _answered_later(cfg, t)), None)
+    if unproven is not None:
+        problems.append((TASK_OVERDUE, unproven + overdue_s))
     if pending is not None and now - pending > DELIVERY_PENDING_S:
         problems.append((TASK_DELIVERY_PENDING, pending + DELIVERY_PENDING_S))
     for outcome, reason in (("undelivered", TASK_HELD_UNDELIVERED), ("unconfirmed", TASK_HELD_UNCONFIRMED)):
@@ -1794,12 +1795,12 @@ def health_row(cfg: dict, log: Path, now: float | None = None) -> dict | None:
         if since is not None and now - since > HELD_LINE_DELIVER_S:
             problems.append((reason, since + HELD_LINE_DELIVER_S))
     failed = self_upgrade.failed_since(_state_dir(cfg))
-    if failed is not None and (problems or not _upgrade_failure_outlived(cfg, failed, now)):
+    if failed is not None:
         problems.append((UPGRADE_FAILED, failed))
     # Fresh but never run: no evidence either way yet.
     condition = "abnormal" if problems else "healthy" if ran is not None else "unknown"
     reason, since = (problems[0] if problems else (TASK_HELD, held) if held is not None
-                     else (None, None))
+                     else (TASK_OVERDUE, overdue[0] + overdue_s) if overdue else (None, None))
     return {"alive": alive, "motion": "unknown", "condition": condition,
             "reason": reason, "since": since}
 
