@@ -192,6 +192,23 @@ does not raise any tier: an unaddressed message carries its sender's `access_tie
 `collaborator: true` only when the broker attests it), and is handled under that tier exactly as
 a mention from the same sender would be. `skills/room-watch/` is the playbook for such messages.
 
+## This install's account, on the way out
+
+Which account the agent is signed in to is the owner's alone. `src/policy/egress/account_identity.py` checks
+every message this repo sends to anyone else: the result guard all bridges share, a proactive message for
+another room, `result_publish.py`, and room_ops `say`, `mention`, `send` and `action execute`. It looks for
+the email address of the signed-in and saved accounts (spelled out, spaced or with hidden characters too), the
+part before the @ from six letters on, and an organisation's name of more than one word, in the text and in
+attached text files. Who reads it comes from the task's headers and the room, never from the message; the
+owner's own DM is not checked, and nobody else's permission changes the answer.
+
+The owner's address is also a public contact and may sign his commits, so an address counts only beside
+words about an account, login, plan or usage, when the sender asked for an address or account, or when the
+message is little more than the address. The publisher refuses the first try with the reason and replaces a
+second one with one fixed line; room_ops refuses each try. Not checked: plan names and usage numbers, images,
+PDFs, office files and archives, an owner's question in a Discord, Slack or Telegram channel (their tasks do
+not say the reader is a room), and posts made with another tool, such as the hosted MCP.
+
 ## A non-owner asking to report a bug
 
 Filing a bug or feature report (`skills/report-feedback/`) is owner-tier: it files under the owner's
