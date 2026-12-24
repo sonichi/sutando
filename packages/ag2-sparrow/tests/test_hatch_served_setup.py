@@ -3720,7 +3720,7 @@ class Upgrade(Base):
         with mock.patch.object(keepalive, "_found", return_value=[self.home]), \
                 mock.patch.object(keepalive, "last_keepawake", return_value=5000.0), \
                 mock.patch.object(keepalive, "hook_last_run", return_value=None), \
-                mock.patch.object(keepalive, "open_tasks", return_value=(None, None, {})):
+                mock.patch.object(keepalive, "open_tasks", return_value=([], None, {}, None)):
             row = keepalive.health_row(self.cfg, self.home / "log", now=5000.0)
         self.assertEqual((row["condition"], row["reason"]),
                          ("abnormal", self_upgrade.UPGRADE_FAILED), label)
@@ -5351,12 +5351,138 @@ class Health(Base):
         self.assertEqual((row["condition"], row["reason"], row["since"]),
                          ("abnormal", self_upgrade.UPGRADE_FAILED, 1005.0))
 
+    def task_row(self, now: float, tasks=(), instance: str = "") -> dict:
+        """The row at `now`, keepawake fresh then, with `tasks` ((task id, mtime) pairs) open."""
+        cron, tasks_dir, results = self.home / "cron", self.home / "t", self.home / "r"
+        for d in (cron, tasks_dir, results):
+            d.mkdir(exist_ok=True)
+        (cron / keepalive.task_file()).write_text(keepalive.TASK_MARKER)
+        for tid, mtime in tasks:
+            path = tasks_dir / f"{tid}.txt"
+            path.write_text("\n".join([
+                f"id: {tid}", "source: ag2space", "channel_id: !room:ag2.space", "task: hi",
+                "source_room_id: !room:ag2.space", f"source_message_id: ${tid[-4:]}",
+                "user_id: @bob:ag2.space", "access_tier: owner"]) + "\n")
+            os.utime(path, (mtime, mtime))
+        log = self.home / "log"
+        log.write_text(f"{keepalive._utc(now - 10)} keepawake listener=up restarted=0\n")
+        cfg = {"STATE_DIR": str(self.state), "CRON_DIR": str(cron), "AGENT_MXID": AGENT,
+               "TASK_DIR": str(tasks_dir), "RESULT_DIR": str(results)}
+        with mock.patch.object(keepalive, "hook_last_run", return_value=None):
+            return keepalive.health_row(cfg, log, now=now)
+
+    def test_a_delivered_answer_whose_task_file_lingers_is_not_waiting(self):
+        now, tid = time.time(), "task-1784700000005"
+        row = self.task_row(now, [(tid, now - 3 * 3600)])
+        self.assertEqual((row["condition"], row["reason"]), ("abnormal", keepalive.TASK_OVERDUE),
+                         "control: no answer")
+        outbox.record_delivered(hatch_cli.gateway_instance.outbox_root(self.home / "r", ""), tid)
+        row = self.task_row(now)
+        self.assertEqual((row["condition"], row["reason"]), ("healthy", None))
+
+    def test_an_answer_the_outbox_has_not_delivered_reads_delivery_pending(self):
+        now, tid = time.time(), "task-blue~task-1784700000005"
+        root = hatch_cli.gateway_instance.outbox_root(self.home / "r", "blue")
+        outbox.park_item(root, hatch_cli.item_id(tid, "blue"), "retry-window-exhausted")
+        row = self.task_row(now, [(tid, now - 3 * 3600)])
+        self.assertEqual(row["condition"], "healthy",
+                         "an answer the outbox moved recently is in its retry window, not stuck")
+        changed = now - keepalive.DELIVERY_PENDING_S - 120
+        record = next((root / outbox.ITEMS_DIR).iterdir())
+        os.utime(record, (changed, changed))
+        row = self.task_row(now)
+        self.assertEqual((row["condition"], row["reason"], row["since"]),
+                         ("abnormal", keepalive.TASK_DELIVERY_PENDING,
+                          changed + keepalive.DELIVERY_PENDING_S))
+        self.assertIn("a task was answered", keepalive.REASON_HINTS[row["reason"]])
+
+    def test_task_outbox_answer_reads_the_items_status_and_age(self):
+        results, tid = self.home / "r", "task-1784700000005"
+        self.assertIsNone(hatch_cli.task_outbox_answer(results, tid), "no record")
+        self.assertIsNone(hatch_cli.task_outbox_answer(results, "task-not a task"), "no item id")
+        root = hatch_cli.gateway_instance.outbox_root(results, "")
+        outbox.record_delivered(root, tid)
+        status, changed = hatch_cli.task_outbox_answer(results, tid)
+        self.assertEqual(status, "DELIVERED")
+        self.assertAlmostEqual(changed, time.time(), delta=60)
+        self.assertTrue(hatch_cli.task_settled(results, tid))
+        # A record that goes between the status read and its stat has no age.
+        with mock.patch.object(outbox, "item_status", return_value="QUEUED"):
+            self.assertEqual(hatch_cli.task_outbox_answer(results, "task-1784700000006"),
+                             ("QUEUED", None))
+
+    def test_an_undelivered_answer_with_no_record_time_ages_from_its_task_file(self):
+        now, tid = time.time(), "task-1784700000005"
+        with mock.patch.object(hatch_cli, "task_outbox_answer", return_value=("PARKED", None)):
+            row = self.task_row(now, [(tid, now - 3600)])
+        self.assertEqual((row["reason"], row["since"]),
+                         (keepalive.TASK_DELIVERY_PENDING, now - 3600 + keepalive.DELIVERY_PENDING_S))
+
+    def test_a_task_past_the_hooks_wake_window_reads_overdue_and_a_newer_stuck_one_outranks_it(self):
+        now = time.time()
+        old = now - keepalive.TASK_OVERDUE_S - 120
+        row = self.task_row(now, [("task-1784700000005", old)])
+        self.assertEqual((row["condition"], row["reason"], row["since"]),
+                         ("abnormal", keepalive.TASK_OVERDUE, old + keepalive.TASK_OVERDUE_S))
+        # Age alone: a delayed first wake can leave this task wakes to go, so the hint claims none.
+        hint = keepalive.REASON_HINTS[row["reason"]]
+        self.assertIn("longer than the hook's 3 wakes 30 minutes apart", hint)
+        self.assertNotIn("nothing wakes", hint)
+        late = now - 20 * 60
+        row = self.task_row(now, [("task-1784700000006", late)])
+        self.assertEqual((row["reason"], row["since"]),
+                         (keepalive.TASK_NOT_PICKED_UP, late + keepalive.TASK_PICKUP_S))
+
+    def test_the_overdue_age_is_the_hooks_wake_window(self):
+        text = (PKG_ROOT / "ag2_sparrow" / "adapters" / "hatch" / "ag2-sparrow-hatch.sh").read_text()
+        wakes = int(re.search(r"^MAX_WAKES=(\d+)$", text, re.M).group(1))
+        after_ms = int(re.search(r"^REWAKE_AFTER_MS=(\d+)$", text, re.M).group(1))
+        self.assertEqual((keepalive.HOOK_MAX_WAKES, keepalive.HOOK_REWAKE_AFTER_S * 1000),
+                         (wakes, after_ms))
+        self.assertEqual(keepalive.TASK_OVERDUE_S, wakes * after_ms // 1000)
+
+    def test_an_unlistable_task_dir_reports_nothing_open(self):
+        with mock.patch.object(task_fields, "list_open_tasks", side_effect=OSError("gone")):
+            self.assertEqual(keepalive.open_tasks({}, time.time()), ([], None, {}, None))
+
+    def failed_upgrade_row(self, now: float, attempt: "dict | None" = None) -> dict:
+        """The row at `now`, keepawake fresh then, after an upgrade to 9.9 rolled back at 1005."""
+        cron = self.home / "cron"
+        cron.mkdir(exist_ok=True)
+        (cron / keepalive.task_file()).write_text(keepalive.TASK_MARKER)
+        cfg = {"STATE_DIR": str(self.state), "CRON_DIR": str(cron),
+               "TASK_DIR": str(self.home / "t"), "RESULT_DIR": str(self.home / "r")}
+        log = self.home / "log"
+        log.write_text(f"{keepalive._utc(now - 10)} keepawake listener=up restarted=0\n")
+        self_upgrade.save_state(self.state, {"attempted": {"9.9": attempt or {
+            "at": 1000, "from": PKG_VERSION, "outcome": "rolled-back", "phase": "rolled-back"}},
+            "failed": {"target": "9.9", "from": PKG_VERSION, "installed": PKG_VERSION, "why": "w",
+                       "at": 1005, "outcome": "rolled-back", "problems": []}})
+        return keepalive.health_row(cfg, log, now=now)
+
+    def test_a_failed_upgrade_the_agent_has_run_past_for_a_day_stops_turning_the_row_abnormal(self):
+        clear = 1005 + keepalive.UPGRADE_FAILED_CLEAR_S
+        row = self.failed_upgrade_row(clear - 60)
+        self.assertEqual((row["condition"], row["reason"]), ("abnormal", self_upgrade.UPGRADE_FAILED))
+        journal = self_upgrade.state_path(self.state).read_text()
+        row = self.failed_upgrade_row(clear + 60)
+        self.assertEqual((row["condition"], row["reason"], row["since"]), ("healthy", None, None))
+        self.assertEqual(self_upgrade.state_path(self.state).read_text(), journal,
+                         "the failure stays recorded for diagnosis")
+        self.assertIsNotNone(self_upgrade.failed_since(self.state))
+
+    def test_a_held_recovery_keeps_an_old_failed_upgrade_abnormal(self):
+        row = self.failed_upgrade_row(1005 + keepalive.UPGRADE_FAILED_CLEAR_S + 60, attempt={
+            "at": 1000, "from": PKG_VERSION, "outcome": "restore-failed", "phase": "restore-failed"})
+        self.assertIsNotNone(self_upgrade.recovery_blocked(self.state))
+        self.assertEqual((row["condition"], row["reason"]), ("abnormal", self_upgrade.UPGRADE_FAILED))
+
     def test_the_row_uses_the_served_stuck_task_age(self):
         cfg = {"STATE_DIR": str(self.state)}
         with mock.patch.object(keepalive, "_found", return_value=[self.home]), \
                 mock.patch.object(keepalive, "last_keepawake", return_value=1000.0), \
                 mock.patch.object(keepalive, "hook_last_run", return_value=None), \
-                mock.patch.object(keepalive, "open_tasks", return_value=(1000.0 - 1000, None, {})):
+                mock.patch.object(keepalive, "open_tasks", return_value=([1000.0 - 1000], None, {}, None)):
             row = keepalive.health_row(cfg, self.home, now=1000.0)
             self.assertEqual((row["reason"], row["since"]), (keepalive.TASK_NOT_PICKED_UP, 900.0))
             # A cache applies only with a revision that normalises; a tunables-only cache is no cache.
@@ -5375,7 +5501,7 @@ class Health(Base):
         with mock.patch.object(keepalive, "_found", return_value=[self.home]), \
                 mock.patch.object(keepalive, "last_keepawake", return_value=1000.0), \
                 mock.patch.object(keepalive, "hook_last_run", return_value=None), \
-                mock.patch.object(keepalive, "open_tasks", return_value=(None, None, {})):
+                mock.patch.object(keepalive, "open_tasks", return_value=([], None, {}, None)):
             self.assertEqual(keepalive.health_row(cfg, self.home, now=1000.0 + 11 * 60)
                              ["condition"], "healthy")
             self.assertEqual(keepalive.health_row(cfg, self.home, now=1000.0 + 31 * 60)
