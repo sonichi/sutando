@@ -213,7 +213,7 @@ class HostRules(unittest.TestCase):
         which = {"sed": "/usr/bin/sed", "base64": "/usr/bin/base64"}.get
         with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(stg.sys, "platform", "darwin"), \
                 mock.patch.object(stg.shutil, "which", which):
-            self.assertEqual(stg.host_rules(), set(stg.ALL_RULES))
+            self.assertEqual(stg.host_rules(), set(stg.ALL_RULES) - {"live_checkout_git"}, "that rule needs a configured --repo")
 
     def test_gnu_tools_first_on_macos_path_are_not_blocked(self):
         env = no_shell_probe_env()

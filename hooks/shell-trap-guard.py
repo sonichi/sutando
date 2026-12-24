@@ -10,6 +10,9 @@ Blocks (exit 2, the fix on stderr), each only where the host tool is the BSD one
   zsh_expansion     `${(f)x}`-style flagged zsh expansions, which Claude Code's own safety check cannot read
   rm_recursive_var  `rm -r` on an unquoted variable operand, same reason
                     (these two: SHELL_TRAP_GUARD_UNREADABLE=0 turns them off)
+  live_checkout_git `git merge|commit|rebase|checkout|switch|reset --hard` whose effective repository is the
+                    configured repo (--repo) on its main branch: the checkout the running programs load.
+                    Use a worktree; `git pull --ff-only` and reads stay allowed (hooks/_live_checkout.py)
 Warns (exit 0, JSON ``additionalContext``; the call still runs):
   pgrep_self        `pgrep -f pat` with no self-exclusion in its own pipeline
                     (`[p]at`, `$$`, or `| grep -v`): it also matches the invoking shell
@@ -55,10 +58,14 @@ try:
     import _shell_scan  # noqa: E402  (sibling module; path set above)
 except Exception:
     _shell_scan = None  # decide() then allows everything
+try:
+    import _live_checkout  # noqa: E402
+except Exception:
+    _live_checkout = None  # the live-checkout rule is then off
 
 BLOCK, WARN = "blocked", "warned"
 UNREADABLE_RULES = ("zsh_expansion", "rm_recursive_var")
-ALL_RULES = ("timeout", "sed_inplace", "base64_file", "pgrep_self", "for_unquoted_var") + UNREADABLE_RULES
+ALL_RULES = ("timeout", "sed_inplace", "base64_file", "pgrep_self", "for_unquoted_var", "live_checkout_git") + UNREADABLE_RULES
 LOG_CMD_CHARS = 2000
 SHELL_PATH_TTL = 600
 SHELL_PROBE_TIMEOUT = 2
@@ -112,6 +119,8 @@ def host_rules(argv=(), need_timeout=True):
     if override is not None:
         return {r.strip() for r in override.split(",") if r.strip() in ALL_RULES}
     rules = {"pgrep_self"}
+    if _repo_root(argv):
+        rules.add("live_checkout_git")
     if os.environ.get("SHELL_TRAP_GUARD_UNREADABLE") != "0":
         rules.update(UNREADABLE_RULES)
     darwin = sys.platform == "darwin"
@@ -464,7 +473,7 @@ SEGMENT_RULES = (("timeout", check_timeout), ("sed_inplace", check_sed), ("base6
 RAW_SEGMENT_RULES = (("rm_recursive_var", check_rm_recursive_var),)
 
 
-def analyze(cmd, rules=None, argv=()):
+def analyze(cmd, rules=None, argv=(), cwd=None):
     """[(rule, action, message), ...] for the rules enabled (default: this host's)."""
     body = strip_heredocs(cmd)
     rules = host_rules(argv, need_timeout="timeout" in body) if rules is None else set(rules)
@@ -492,6 +501,10 @@ def analyze(cmd, rules=None, argv=()):
             if msg:
                 seen.add("pgrep_self")
                 hits.append(("pgrep_self", WARN, msg))
+    if "live_checkout_git" in rules and _live_checkout is not None and _repo_root(argv):
+        msg = _live_checkout.refusal(_shell_scan.words(body), cwd or os.getcwd(), _repo_root(argv))
+        if msg:
+            hits.append(("live_checkout_git", BLOCK, msg))
     if "zsh_expansion" in rules:
         msg = check_zsh_expansion(body)
         if msg:
@@ -563,7 +576,7 @@ def decide(raw, argv=()):
     cmd = (data.get("tool_input") or {}).get("command") or ""
     if not isinstance(cmd, str) or not cmd.strip():
         return 0, "", ""
-    hits = analyze(cmd, argv=list(argv))
+    hits = analyze(cmd, argv=list(argv), cwd=data.get("cwd") if isinstance(data.get("cwd"), str) else None)
     if not hits:
         return 0, "", ""
     log_hits(hits, cmd, list(argv))
