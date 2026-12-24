@@ -1332,23 +1332,27 @@ if [ -n "$HANDLER_CONFIG_DIR" ]; then
   mkdir -p "$HANDLER_CONFIG_DIR"
   fswatch_paths+=("$HANDLER_CONFIG_DIR")
 fi
-# fswatch's open of the FIFO blocks until fd 3's reader exists, opened once and kept for
-# life (a relaunch writes at once). 0: still up half a second later; 1: it was not.
+# The watcher opens both ends of the FIFO itself and hands fswatch the write end: waiting for fswatch to open
+# it would never end if fswatch died first. fd 3, the reader, is opened once and kept for life; no write end
+# is kept, so fswatch's death still reads as EOF. 0: still up half a second later; 1: it was not.
 FSWATCH_READER_OPEN=""
 FSWATCH_STARTED_AT=0
 launch_fswatch() {
+  if [ -z "$FSWATCH_READER_OPEN" ]; then
+    exec 4<> "$WATCH_RUNTIME_DIR/events"  # read-write never waits, and lets the next open through
+    exec 3< "$WATCH_RUNTIME_DIR/events"
+    FSWATCH_READER_OPEN=1
+  fi
+  exec 4> "$WATCH_RUNTIME_DIR/events"
   fswatch \
     -l 0.5 \
     --event Created \
     --event Renamed \
     --event Updated \
-    "${fswatch_paths[@]}" > "$WATCH_RUNTIME_DIR/events" 2>/dev/null &
+    "${fswatch_paths[@]}" >&4 2>/dev/null 3<&- 4>&- &
   FSWATCH_PID=$!
+  exec 4>&-
   FSWATCH_STARTED_AT="$(date +%s)"
-  if [ -z "$FSWATCH_READER_OPEN" ]; then
-    exec 3< "$WATCH_RUNTIME_DIR/events"
-    FSWATCH_READER_OPEN=1
-  fi
   local _
   for _ in 1 2 3 4 5; do
     kill -0 "$FSWATCH_PID" 2>/dev/null || return 1
