@@ -142,6 +142,36 @@ class Live(unittest.TestCase):
         with mock.patch.object(stg, "_live_checkout", None):
             self.allowed("git merge x")
 
+    def test_separate_argument_forms_a_bare_git_and_assignment_only_words(self):
+        self.allowed(f"git --git-dir {self.tree}/.git --work-tree {self.tree} merge x")
+        self.refused(f"git --git-dir {self.live}/.git --work-tree {self.live} merge x", cwd=self.other)
+        self.refused(f"git --git-dir {self.live}/.git merge x", cwd=self.other)
+        self.allowed("git")
+        self.allowed("git --no-pager")
+        self.allowed("X=1; git status")
+        self.refused("X=1\ngit merge x")
+
+    def test_an_error_while_looking_is_never_a_refusal(self):
+        """Intended: the guard fails open. A command it cannot analyse passes; it never blocks on a guess."""
+        from unittest import mock
+        sys.path.insert(0, str(REPO / "hooks"))
+        import _live_checkout as live
+        with mock.patch.object(live, "git_calls", side_effect=RuntimeError("boom")):
+            self.allowed("git merge x")
+
+    def test_a_guard_whose_live_module_is_missing_still_runs_and_allows(self):
+        """Intended: without the module the rule is off and every other rule keeps working."""
+        import shutil
+        d = self.root / "hook"
+        d.mkdir()
+        for name in ("shell-trap-guard.py", "_shell_scan.py"):
+            shutil.copy(REPO / "hooks" / name, d / name)
+        done = subprocess.run([sys.executable, str(d / "shell-trap-guard.py"), *self.argv], capture_output=True, text=True,
+                              input=json.dumps({"tool_name": "Bash", "cwd": str(self.live), "tool_input": {"command": "git merge x"}}),
+                              env={**os.environ, "SHELL_TRAP_GUARD_LOG": str(self.root / "hits.jsonl"),
+                                   "SHELL_TRAP_GUARD_RULES": "live_checkout_git"})
+        self.assertEqual((done.returncode, done.stderr), (0, ""))
+
     def test_the_host_rule_set_has_the_rule_only_with_a_configured_repo(self):
         self.assertIn("live_checkout_git", stg.host_rules(self.argv, need_timeout=False))
         self.assertNotIn("live_checkout_git", stg.host_rules([], need_timeout=False))
