@@ -34,6 +34,13 @@ body too (exit 5). A gate sees only the results its manifest's `result_gate_resu
 that skips them. With none declared, or in a copy without the engine's skill scan, nothing
 changes. `--result-gate <path>` adds a gate to the task results' declared ones; it never replaces them.
 
+A task's result is refused (exit 2, nothing written) when the task is another seat's: a pool worker
+holds it, or a header its envelope verifies addresses it to a pool worker's agent, and this session
+is not that worker (`seat_guard.foreign_seat`). A task already closed (its task file archived after
+an earlier result answered it) refuses a new body with exit 6: nothing would deliver it, so the
+caller hears so instead of a silent success (bug report fb_1ab44366dd). Both fail open in a copy
+without `seat_guard`.
+
 A result read by anyone but the owner that tells which account this install is signed in to is refused once
 with the reason (exit 4); a second one for the same task is replaced by one fixed line
 (`policy/egress/account_identity`).
@@ -41,8 +48,8 @@ with the reason (exit 4); a second one for the same task is replaced by one fixe
 CLI exit codes: 0 published; 2 refused or misused (nothing written); 3 published, but the
 directory could not be synced afterwards (`PublishedUnconfirmed`), so the body is visible and a
 retry under a new name would duplicate it; 4 refused by a result gate and 5 held because a declared
-gate cannot run (nothing written either way); any other nonzero (1) failed before the rename, so
-nothing was published.
+gate cannot run (nothing written either way); 6 the task is already closed (nothing written); any
+other nonzero (1) failed before the rename, so nothing was published.
 """
 from __future__ import annotations
 
@@ -52,9 +59,9 @@ import sys
 from pathlib import Path
 
 __all__ = ["STAGED_SUFFIX", "PublishedUnconfirmed", "EXIT_PUBLISHED_UNCONFIRMED", "RESULT_GATE",
-           "EXIT_RESULT_GATE_REFUSED", "EXIT_RESULT_GATE_UNAVAILABLE", "ResultGateUnavailable",
-           "result_gates", "proactive_result_gates", "apply_result_gates", "is_task_result",
-           "is_proactive_result", "stage_text",
+           "EXIT_RESULT_GATE_REFUSED", "EXIT_RESULT_GATE_UNAVAILABLE", "EXIT_TASK_CLOSED",
+           "ResultGateUnavailable", "result_gates", "proactive_result_gates", "apply_result_gates",
+           "is_task_result", "is_proactive_result", "stage_text",
            "is_staged_for", "publish_staged", "publish_text", "undeliverable_reason", "retired_path",
            "result_labels_for", "main"]
 
@@ -62,6 +69,7 @@ STAGED_SUFFIX = ".tmp"
 EXIT_PUBLISHED_UNCONFIRMED = 3
 EXIT_RESULT_GATE_REFUSED = 4
 EXIT_RESULT_GATE_UNAVAILABLE = 5
+EXIT_TASK_CLOSED = 6
 RESULT_GATE = "result_gate"
 RESULT_GATE_RESULTS = "result_gate_results"
 
@@ -490,6 +498,39 @@ def _parse(args: list[str]):
             flags.get("--result-gate"), machine)
 
 
+def _seat_refusal(path: Path) -> "tuple[str | None, int]":
+    """(why this session may not answer the task `path` is the result of, exit code), or (None, 0).
+
+    Another seat's task refuses with 2; an already-closed task with EXIT_TASK_CLOSED. A copy without
+    `seat_guard` (the vendored bundle) or a workspace it cannot read publishes as before."""
+    try:
+        try:
+            from . import seat_guard, workspace_default
+        except ImportError:
+            import seat_guard
+            import workspace_default
+    except ImportError:
+        return None, 0
+    try:
+        ws = workspace_default.resolve_workspace(migrate=False)
+    except Exception:  # noqa: BLE001 — fail open
+        return None, 0
+    task_id = path.stem
+    tasks_dir = ws / "tasks"
+    try:
+        import connections
+        tasks_dir = connections.task_home(task_id, ws)["tasks"]
+    except Exception:  # noqa: BLE001 — the shared tasks/ when the home cannot be read
+        pass
+    foreign = seat_guard.foreign_seat(ws, task_id, tasks_dir=tasks_dir)
+    if foreign:
+        return foreign, 2
+    closed = seat_guard.closed_reason(path.parent, tasks_dir, task_id)
+    if closed:
+        return (f"{closed}; post any follow-up in the room directly", EXIT_TASK_CLOSED)
+    return None, 0
+
+
 def main(argv: list[str]) -> int:
     try:
         return _main(argv)
@@ -522,6 +563,11 @@ def _main(argv: list[str]) -> int:
         print(f"result_publish: publishing into {stamped.parent}: the results folder of its task's home or of "
               "this pool worker, whose lane delivers it", file=sys.stderr)
     path = str(stamped)
+    if is_task_result(path):
+        refusal, code = _seat_refusal(Path(path))
+        if refusal:
+            print(f"result_publish: refused, {refusal}; nothing was published", file=sys.stderr)
+            return code
     text = sys.stdin.read()
     try:
         if is_task_result(path):
