@@ -416,7 +416,7 @@ def _claude_version():
 
 def _pane_width(socket, session):
     try:
-        out = subprocess.run(["tmux", "-S", str(socket), "display-message", "-p", "-t", f"={session}:0", "#{pane_width}"],
+        out = subprocess.run(["tmux", "-S", str(socket), "display-message", "-p", "-t", f"={session}:", "#{pane_width}"],
                              capture_output=True, text=True, timeout=5).stdout.strip()
         return int(out) if out.isdigit() else None
     except (OSError, subprocess.SubprocessError, ValueError):

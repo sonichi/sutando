@@ -89,6 +89,41 @@ class Mask(unittest.TestCase):
         self.assertEqual(rec.block(""), [])
 
 
+class FollowUps(unittest.TestCase):
+    def test_an_organisation_that_holds_an_address_is_masked_once_and_the_width_is_kept(self):
+        for shown in (f"{TO} ({TO}'s Organization)", f"{TO} (Dev@Home)", f"{TO} (Dev@Home Continue Go Back)"):
+            text = screen(shown=shown)
+            original, masked = rec.block(text), rec.mask(text)
+            with self.subTest(shown=shown):
+                self.assertEqual([len(x) for x in masked], [len(x) for x in original])
+                self.assertNotIn("Dev", "\n".join(masked))
+                self.assertNotIn("Continue", masked[3], "the organisation is masked whole, screen words in it included")
+
+    def test_the_selection_marker_is_not_a_new_drawing(self):
+        ws = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__("shutil").rmtree(ws, ignore_errors=True))
+        base = screen()
+        for row in ("Exit Claude Code", "Change login"):
+            moved = base.replace("  ❯ Exit Claude Code\n    Change login", "    Exit Claude Code\n  ❯ Change login") if row == "Change login" else base
+            rec.record(ws, moved, width=80, version="v", decided="x")
+        self.assertEqual(len(list((ws / "state" / "account-screens").glob("*.json"))), 1)
+
+    def test_accents_and_vowel_signs_are_masked_and_symbols_may_stay(self):
+        masked = rec.mask_line("  Started as José Müller e\u0301 \u0e01\u0e34 ★", rec._Names())
+        self.assertNotIn("é", masked)
+        self.assertNotIn("ü", masked)
+        self.assertNotIn("\u0301", masked)
+        self.assertNotIn("\u0e34", masked)
+        self.assertIn("★", masked)
+
+    def test_the_pane_width_is_asked_of_the_pane_that_is_shown_not_of_window_zero(self):
+        run = mock.Mock(return_value=mock.Mock(stdout="80\n"))
+        with mock.patch.object(M.subprocess, "run", run):
+            self.assertEqual(M._pane_width("/tmp/none.sock", "sutando-core"), 80)
+        target = run.call_args[0][0][run.call_args[0][0].index("-t") + 1]
+        self.assertEqual(target, "=sutando-core:")
+
+
 class DefaultIsMasked(unittest.TestCase):
     """Everything is masked unless it is an exact known phrase of the screen, on every line."""
     NAMES = ("priya.raman@initech-global.example", "priya.raman@initech-global.example (Initech Global Holdings)",

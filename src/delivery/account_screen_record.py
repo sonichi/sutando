@@ -40,6 +40,8 @@ def _letters(text: str, letter: str) -> str:
     """`text` with each letter or digit replaced by `letter` (two for a wide character), everything else kept."""
     out = []
     for ch in text:
+        if unicodedata.category(ch)[0] == "M":
+            continue  # an accent or a vowel sign has no width of its own: dropped, the base letter is masked
         if ch.isalnum():
             out.append(letter * (2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1))
         else:
@@ -86,7 +88,10 @@ def mask_line(line: str, names: _Names) -> str:
     """One line with every address and organisation masked by name and everything else masked unless it is
     an exact known phrase of the screen, so a line nobody foresaw keeps only its shape."""
     out, pos = [], 0
-    for m in _ADDRESS.finditer(line):
+    while True:
+        m = _ADDRESS.search(line, pos)  # from where the last name ended: an address inside an organisation is not asked twice
+        if m is None:
+            break
         out += [_readable(line[pos:m.start()]), names.address(m.group(0))]
         pos = m.end()
         if line.startswith(" (", pos):
@@ -121,7 +126,7 @@ def record(workspace, text: str, *, width, version, decided: str, now: Optional[
         lines = mask(text)
         if not lines:
             return None
-        key = hashlib.sha256(json.dumps(lines).encode()).hexdigest()[:16]
+        key = hashlib.sha256(json.dumps([re.sub(r"[❯›]", " ", ln) for ln in lines]).encode()).hexdigest()[:16]  # the selection marker is not a new drawing
         from workspace_default import status_path, write_status
         folder = status_path(FOLDER, Path(workspace))
         path = folder / f"{key}.json"
