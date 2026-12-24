@@ -9,7 +9,7 @@ right before the send, that the room holds exactly that agent and its owner.
 
 One ledger entry per key and episode keeps the notice's one identity from the first run to
 the caller's acknowledgement. It counts as sent only on an outbox receipt for the room it
-was bound to, and stays `sent` until `--ack`. An entry that is not acknowledged is never
+was bound to that names the posted message, and stays `sent` until `--ack`. An entry that is not acknowledged is never
 dropped, and nothing is ever queued for a key and episode the ledger already holds: a
 missing receipt is not read as unsent. A ledger that cannot be read queues nothing.
 
@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import sys
 import time
 from pathlib import Path
@@ -42,6 +43,10 @@ QUEUED, DELIVERED, ACKED = "queued", "delivered", "acked"
 # Park reasons that state the message never left; any other reason leaves the send in doubt.
 NOT_DELIVERED_REASONS = ("permanent-refusal",)
 NOT_DELIVERED_PREFIXES = ("withdrawn:",)
+
+
+# A room message's id, which only a message that was posted has.
+_EVENT_ID = re.compile(r"\$\S{1,254}")
 
 
 class LedgerUnreadable(Exception):
@@ -170,6 +175,9 @@ def _settle(workspace: Path, eid: str, key: str, message: str, ledger: dict) -> 
     if receipt.get("destination") != entry.get("room"):
         return _hold(workspace, entry, ledger,
                      "its receipt does not name the owner DM it was queued for; not counted as sent")
+    if not (isinstance(receipt.get("provider_ref"), str) and _EVENT_ID.fullmatch(receipt["provider_ref"])):
+        return _hold(workspace, entry, ledger,
+                     "its receipt names no message in the owner DM; held, not queued again and not counted as sent")
     entry.update(state=DELIVERED)
     entry.pop("text", None)
     entry.pop("held", None)

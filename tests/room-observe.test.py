@@ -337,12 +337,21 @@ class OwnerWatch(unittest.TestCase):
         code, out = self.cli(["flush"], now=20601.0)
         self.assertEqual(json.loads(out)["count"], 3, "then what was collected meanwhile")
 
-    def test_a_receipt_for_another_room_or_none_is_not_delivery(self):
-        batch = self.handle("ask Robin", now=1000.0, send=False)
-        self.deliver(batch, now=1000.0)
-        self.land(destination="!other:hs.example")
-        self.assertEqual(self.deliver(batch, now=1001.0)[1].split(":")[0], "queued")
-        self.assertEqual(self.state()[ROOM]["reported"], {})
+    def test_a_receipt_that_does_not_name_a_message_in_the_owner_dm_is_not_delivery(self):
+        bad = [{"provider_ref": r} for r in (None, "", "$", "evt1", "true", "$a b", "$evt1\n", " $evt1", 7, ["$evt1"])]
+        for i, receipt in enumerate(bad + [{"destination": "!other:hs.example"}, {"destination": None}]):
+            with self.subTest(receipt):
+                room = f"!r{i}:hs.example"
+                batch = self.handle("ask Robin", now=1000.0, room=room, send=False)
+                self.deliver(batch, now=1000.0)
+                self.assertEqual(len(self.land(**receipt)), 1)
+                for now in (1001.0, 4599.0):
+                    self.assertEqual(self.deliver(batch, now=now)[1].split(":")[0], "queued")
+                    self.assertEqual(self.cli(["flush", "--room", room], now=now), (3, ""))
+                entry = self.state()[room]
+                self.assertEqual((entry["reported"], "claim" in entry, "last_dm_at" in entry), ({}, True, False))
+                self.assertEqual(self.deliver(batch, now=4600.0)[1].split(":")[0], "set aside", "the one-hour rule")
+                self.assertEqual((self.state()[room]["unsure"], self.files()), (True, []), "never sent again")
 
     def test_a_dm_with_an_unknown_outcome_is_set_aside_and_said_not_repeated(self):
         batch = self.handle("ask Robin about the venue", now=1000.0, send=False)
