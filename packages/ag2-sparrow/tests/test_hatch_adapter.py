@@ -217,6 +217,7 @@ class Base(unittest.TestCase):
     def setUp(self):
         self.home = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.home)
+        self.track_sparrows()
         self.tasks = self.home / "task_dir"
         self.results = self.home / "result_dir"
         self.tasks.mkdir()
@@ -243,6 +244,30 @@ class Base(unittest.TestCase):
         ensure = mock.patch.object(keepalive, "ensure_sparrow", return_value=0)
         ensure.start()
         self.addCleanup(ensure.stop)
+
+    def track_sparrows(self):
+        """Keep every Sparrow stand-in started in this process, and end them before the folder is removed: one
+        writes its lock and status into `state` after the line a test waits for, and outlives the test."""
+        self.sparrows = sparrows = []
+
+        class Popen(subprocess.Popen):
+            def __init__(self, args, *a, **kw):
+                super().__init__(args, *a, **kw)
+                if not isinstance(args, (str, bytes)) and Path(os.fsdecode(args[0])).name == hatch_cli.SPARROW_COMMAND:
+                    self.detached = bool(kw.get("start_new_session"))
+                    sparrows.append(self)
+        patch = mock.patch.object(subprocess, "Popen", Popen)
+        patch.start()
+        self.addCleanup(self.end_sparrows)
+        self.addCleanup(patch.stop)
+
+    def end_sparrows(self):
+        for proc in self.sparrows:
+            # One keepalive detached has nobody else to reap it, so while poll() is None its pid is still its own.
+            # Its group too: the helpers it runs are its children. One a test started, that test kills and reaps.
+            if proc.detached and proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait(10)
 
     def hook_ran(self, age_s=0, sha=None, state=None):
         """The stamp the hook script writes each run, `age_s` old, for script `sha`."""
