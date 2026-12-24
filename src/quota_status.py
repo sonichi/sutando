@@ -233,14 +233,21 @@ def account_reading(workspace: Path, now: Optional[float] = None) -> Optional[di
     return _reading_with_basis(workspace, now)[0]
 
 
-def reading_basis_current(workspace: Path, basis: Any, now: Optional[float] = None) -> bool:
-    """Whether the folder's account and its change generation are still what a reading was taken for
-    (`basis`, from `unknown(with_basis=True)`), and the reading is still there. Checked at the moment of sending."""
+def reading_for_basis(workspace: Path, basis: Any, now: Optional[float] = None) -> Optional[dict]:
+    """The reading as it stands now for the folder's account and change generation a reading was taken
+    for (`basis`, from `unknown(with_basis=True)`): rebuilt from the record, so its own date and windows
+    are checked now, not carried over from when it was captured. None when the basis changed or no
+    current reading exists. Called at the moment of sending."""
     try:
-        change = _folder_basis(workspace)
-        return change is not None and tuple(basis) == change and _reading_with_basis(workspace, now)[0] is not None
+        reading, current = _reading_with_basis(workspace, now)
+        return reading if reading is not None and current is not None and tuple(basis) == current else None
     except Exception:  # noqa: BLE001 - unsure is not current
-        return False
+        return None
+
+
+def reading_basis_current(workspace: Path, basis: Any, now: Optional[float] = None) -> bool:
+    """Whether `reading_for_basis` has a reading now."""
+    return reading_for_basis(workspace, basis, now) is not None
 
 
 def _folder_basis(workspace: Path) -> Optional[tuple]:
