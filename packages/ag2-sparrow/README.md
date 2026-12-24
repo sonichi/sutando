@@ -143,6 +143,11 @@ Inbound message text is scanned for pasted secrets (tokens, keys, PEM
 blocks) before anything is persisted; detected values are replaced with
 placeholders and the task carries an in-band notice so downstream agents
 don't reproduce them.
+The same scan runs once on every other text field a task is served with
+(names, context objects, a field this version does not know), where the task
+comes in, so the task file and the saved copy of a held serve carry the same
+cleaned text. Ids, flags and signed or sealed values are not text and are
+left as served.
 
 A result's files (`[file: …]`, `[send: …]` or `[attach: …]` in the result body) are uploaded
 to the room the task came from. A result whose leading `[channel: <room>]` line sends its

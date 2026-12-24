@@ -326,7 +326,8 @@ socket.getaddrinfo = _getaddrinfo_prefer_v4
 # resolve_workspace lives alongside this file in src/ — put THIS directory on
 # the path (no repo-walking; the old triple-parent form predated the move into
 from ._dirs import task_dir as _task_dir, result_dir as _result_dir, state_dir as _state_dir
-from .chat_secret_filter import filter_chat_secrets, secret_handling_instruction
+from .chat_secret_filter import _FALLBACK_PATTERNS, filter_chat_secrets, secret_handling_instruction
+from . import vault_set_grammar
 from .task_archive import archive_month_dir, find_task_file, partition_flat_archive
 from .local_task_protocol import find_archived_task
 from . import (agent_card, agent_identity, card_input, card_seal, agent_triggers, diagnostics, gateway_credential_io, gateway_credential_sources,
@@ -2752,11 +2753,14 @@ def _vault_intercept_fns():
     return _VAULT_INTERCEPT_FNS
 
 
+_VAULT_UNAVAILABLE = "[VAULT-SET-REDACTED: interceptor unavailable]"
+
+
 def _local_redact_vault_set(text: str) -> str:
     """Last-resort redaction when no monorepo `vault_intercept.py` is found.
     Delegates to this package's own vendored `vault_set_grammar`, not a hand-copied regex."""
     from .vault_set_grammar import redact_vault_commands as _grammar_redact
-    return _grammar_redact(text, placeholder="[VAULT-SET-REDACTED: interceptor unavailable]")
+    return _grammar_redact(text, placeholder=_VAULT_UNAVAILABLE)
 
 
 def _read_text(path: str) -> str:
@@ -3511,6 +3515,13 @@ TASK_PRELUDE = "none" if _TASK_PRELUDE_RAW == "none" else "sutando"
 
 # A card click's bounds: the card id as the backend forwards it, the action as the client caps a reply.
 _CARD_CLICK_MAX = {"card_id": 200, "action": 1000}
+
+
+def _click_usable(click) -> bool:
+    """Whether a served card click has the shape and bounds the task file passes on."""
+    return isinstance(click, dict) and all(isinstance(click.get(k), str) and click[k].strip()
+                                           and len(click[k]) <= limit for k, limit in _CARD_CLICK_MAX.items())
+
 
 # platform_card passes through with exactly these subkeys — a signed pointer
 # {card_url, card_sha256, sig, key_id, alg} to the platform's canonical agent
@@ -7752,10 +7763,19 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
         task["room_question"], question_found = (_redacted_question(task["room_question"])
                                                  if TURN_CONTEXT else (None, ()))
         task[QUESTION_REDACTED] = list(question_found)
+    # One helper decides the tier, once per task, so no tier read can disagree (_sender_tier_and_collaborator).
+    # From the values as served: cleaning below must never change who the sender is taken to be.
+    sender_tier, collaborator_enabled = _sender_tier_and_collaborator(task)
+    served_sender = task.get("user_id")
     # Before any durable writer, as the question is: the task carries only the cleaned rules.
     task = _with_cleaned_owner_rules(task)
-    # One helper decides the tier, once per task, so no tier read can disagree (_sender_tier_and_collaborator).
-    sender_tier, collaborator_enabled = _sender_tier_and_collaborator(task)
+    # Every other text field, before the task file and the saved copy part ways.
+    task, served_found = _cleaned_served_fields(task)
+    if task.get("user_id") != served_sender:
+        # Every later reader has only the cleaned id, which names no one: the lowest tier, here too.
+        sender_tier, collaborator_enabled = "guest", False
+    if served_found:
+        task[QUESTION_REDACTED] = sorted({*(task.get(QUESTION_REDACTED) or ()), *served_found})
     # Verified once, at acceptance; a saved generation published later carries it, never a new lookup.
     intake_owner = (_intake_owner(sender_tier, None if hold else proof)
                     if run is None else (intake_owner or ""))
@@ -7802,7 +7822,9 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
     # Which instance took delivery (shared-room fan-out: each Sutando writes its own
     # task file). Emitted just after id: below; KNOWN_HEADER_KEYS defangs a forged body copy.
     _recv = _reenroll_identity()
-    _secret_types: tuple = ()
+    _secret_types: tuple = tuple(served_found)
+    if served_found:
+        _log(f"redacted pasted secret(s) in {tid} fields: {', '.join(served_found)}")
     for f in _TASK_FIELDS:
         if f == "session_scope":
             if task.get(f) == "room":
@@ -7883,8 +7905,7 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
         elif f == "card_click":
             card_input.sweep(_STATE)        # a value nobody took goes within TTL, clicks or not
             click = task.get(f)
-            if isinstance(click, dict) and all(isinstance(click.get(k), str) and click[k].strip()
-                                               and len(click[k]) <= limit for k, limit in _CARD_CLICK_MAX.items()):
+            if _click_usable(click):
                 passed = {"card_id": click["card_id"], "action": click["action"]}
                 typed = agent_card.click_input(click.get("input"))
                 if typed and not all(card_seal.sealed(v) for v in typed.values()):
@@ -8147,8 +8168,178 @@ RESERVE_OWNER_VERIFIED = "reserve_owner_verified"
 _RESERVE_FORMAT = 2
 # The envelope's copy of that mark; earlier readers ignore both, so a rollback still reads every copy.
 _RESERVE_OWNER_FLAG = "owner_verified"
-# What the question's one redaction found, carried to the saved copy's `cleaned`; never rendered.
+# What the cleaning where a task comes in found, in its question and its other text fields; carried
+# to the saved copy's `cleaned`, never rendered.
 QUESTION_REDACTED = "room_question_redacted"
+
+# The shapes a value that is not text may have. A value at a listed place that is not of its
+# shape is text, and is cleaned like any other.
+_SHAPE_ID = re.compile(r"[A-Za-z0-9_.:@!$#+=/~%-]{1,256}").fullmatch
+_SHAPE_EVENT = re.compile(r"\$[A-Za-z0-9_-]{43}|\$[^\s:]{1,200}:[^\s:]{1,200}(?::\d{1,5})?").fullmatch
+_ADDRESS = r"[A-Za-z0-9._=/+-]{1,255}:[A-Za-z0-9.-]{1,255}(?::\d{1,5})?"
+_SHAPE_ROOM = re.compile(rf"!{_ADDRESS}|![A-Za-z0-9_-]{{43}}").fullmatch
+_SHAPE_ACCOUNT = re.compile(rf"@{_ADDRESS}").fullmatch
+_SHAPE_ROSTER = re.compile(rf"@{_ADDRESS}(?:, @{_ADDRESS})*(?: \(\+\d{{1,9}} more\))?").fullmatch
+# A whole, well-formed account id, room id or roster is a name people chose: kept as it is, and
+# never searched for a credential, which an ordinary name can resemble at any length.
+_SHAPES_UNSEARCHED = frozenset({_SHAPE_ROOM, _SHAPE_ACCOUNT, _SHAPE_ROSTER})
+_SHAPE_WORD = re.compile(r"[A-Za-z0-9_.:-]{1,64}").fullmatch
+_SHAPE_COUNT = re.compile(r"\d{1,6}").fullmatch
+_SHAPE_URL = re.compile(r"https?://\S{1,2000}").fullmatch
+_SHAPE_SIGNED = re.compile(r"[A-Za-z0-9+/=_.:-]{1,2048}").fullmatch
+_SHAPE_FLAG = frozenset({"true", "false"}).__contains__
+_SHAPE_TIER = frozenset({"owner", "team", "guest", "other", "ambient"}).__contains__
+# The event ids, and the two values that are random by nature: none is tested against the named
+# credential patterns, because a random run can spell such a pattern's prefix by chance.
+_SERVED_EVENTS = ("event_id", "source_event_id", "source_message_id", "reply_to_event",
+                  "replaces_event_id", "edit_of", "thread_root")
+_SERVED_EVENT_PLACES = frozenset({*((k,) for k in _SERVED_EVENTS), ("signal", "source_root")})
+_SERVED_OPAQUE = _SERVED_EVENT_PLACES | {("lease_id",), ("platform_card", "sig")}
+_SHAPE_EVENT_RANDOM = re.compile(r"\$[A-Za-z0-9_-]{43}").fullmatch
+# Where in a served task a string is not text, by its exact place (the names from the top; a list
+# does not add one) and the shape or the exact words it must have there. Every other string is cleaned.
+_SERVED_AS_IS = {
+    **{(k,): _SHAPE_ID for k in ("id", "task_id", "channel_id", "lease_id", "requested_worker", "ui_origin",
+                                 "timestamp")},
+    **{(k,): _SHAPE_EVENT for k in _SERVED_EVENTS},
+    **{(k,): _SHAPE_ACCOUNT for k in ("user_id", "asked_by", "addressed_to", "reply_to_sender", "replied_to",
+                                      "thread_starter", "mentions", RESERVE_INTAKE_OWNER)},
+    **{(k,): _SHAPE_ROSTER for k in ("room_members", "room_agent_members")},
+    **{(k,): _SHAPE_WORD for k in ("source", "channel_kind", "source_kind", "picker_command")},
+    **{(k,): _SHAPE_FLAG for k in ("mentions_you", "replied_to_you", "you_in_thread", "reply_to_me")},
+    **{(k,): _SHAPE_TIER for k in ("access_tier", "requested_access_tier")},
+    ("session_scope",): frozenset({"room"}).__contains__,
+    ("priority",): frozenset({"urgent", "normal", "low"}).__contains__,
+    ("task_layout",): frozenset({"mid"}).__contains__,
+    ("addressed_via",): frozenset({"owner"}).__contains__,
+    ("owner_mentioned",): frozenset({"true"}).__contains__,
+    ("interaction_type",): _INTERACTION_TYPES.__contains__,
+    ("agent_chain_run",): _SHAPE_COUNT,
+    **{(k,): (lambda v, ok=ok: ok(v) == v) for k, ok in _TRIGGER_SANITIZERS.items()},
+    ("source_room_id",): _SHAPE_ROOM,
+    ("mentions", "id"): _SHAPE_ACCOUNT,
+    ("recent_tasks", "task_id"): _SHAPE_ID,
+    **{("hook", k): _SHAPE_ID for k in ("hook_id", "fire_id", "caused_by")},
+    **{("summon", k): _SHAPE_ID for k in ("task_id", "caused_by", "room_id", "database", "row_id")},
+    ("onboarding", "run_id"): _SHAPE_ID,
+    ("agent_setup", "agent_id"): _SHAPE_ID,
+    ("card_click", "card_id"): _SHAPE_ID,
+    ("platform_card", "card_url"): _SHAPE_URL,
+    ("platform_card", "card_sha256"): _SHAPE_ID,
+    ("platform_card", "sig"): _SHAPE_SIGNED,
+    ("platform_card", "key_id"): _SHAPE_ID,
+    ("platform_card", "alg"): _SHAPE_WORD,
+    ("signal", "cid"): _SHAPE_ID,
+    ("signal", "source_root"): _SHAPE_EVENT,
+    ("signal", "source_room"): _SHAPE_ROOM,
+}
+# Places listed under an id's shape that often hold an account or a room id: one is kept unsearched too.
+_SERVED_ADDRESS_TOO = {("channel_id",): _SHAPE_ROOM, ("summon", "room_id"): _SHAPE_ROOM,
+                       ("hook", "caused_by"): _SHAPE_ACCOUNT, ("summon", "caused_by"): _SHAPE_ACCOUNT}
+# The one object kept whole: a card click's typed values, and only while every one is sealed.
+_SERVED_SEALED_INPUT = ("card_click", "input")
+# Text with a cleaning step of its own: the body (the only place a vault command is stored from),
+# the wake rendered into it, the question and the owner's rules.
+_SERVED_OWN_CLEANING = frozenset({"task", "wake", "room_question", "owner_rules"})
+# A whole value of one of these shapes names a thing (a commit, a digest, an id): not a pasted secret.
+_WHOLE_ID_RE = re.compile(r"[0-9a-fA-F]{32}|[0-9a-fA-F]{40}|[0-9a-fA-F]{64}"
+                          r"|[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
+# No served task nests this deep; a value that does is not walked, so cleaning never fails on depth.
+_SERVED_DEPTH_MAX = 100
+_TOO_DEEP = "[not kept: nested too deep]"
+
+
+# What the vault redactor leaves in place of a value. Text around one is cleaned; it is kept, so
+# cleaning a cleaned text again changes nothing.
+_VAULT_PLACEHOLDER_RE = re.compile("(" + "|".join(re.escape(p) for p in (
+    _VAULT_UNAVAILABLE, vault_set_grammar.redact_vault_commands.__kwdefaults__["placeholder"])) + ")")
+
+
+# The shortest credential a named pattern describes in full; a shorter match is a prefix in an id.
+_CREDENTIAL_MIN = 20
+_PERCENT_ESCAPE = re.compile(r"%[0-9A-Fa-f]{2}").fullmatch
+
+
+def _named_credential(text: str) -> bool:
+    """Whether a credential a named pattern knows (a prefixed token, a signed web token and the
+    like) sits in `text`: a match of at least _CREDENTIAL_MIN characters with no letter or digit
+    against either end, so an id that only contains a pattern's prefix is not one."""
+    for _name, pattern in _FALLBACK_PATTERNS:
+        for m in pattern.finditer(text):
+            before = text[max(m.start() - 3, 0):m.start()]
+            # A percent-escape ends in a letter or digit and is still a separator.
+            glued = before[-1:].isalnum() and not _PERCENT_ESCAPE(before)
+            if m.end() - m.start() >= _CREDENTIAL_MIN and not glued and not text[m.end():m.end() + 1].isalnum():
+                return True
+    return False
+
+
+def _opaque(path: tuple, text: str) -> bool:
+    """Whether the value at `path` is random by nature, so never tested against the named patterns:
+    a lease, a signature, and an event id only in its fixed-length random form."""
+    return path in _SERVED_OPAQUE and (path not in _SERVED_EVENT_PLACES or bool(_SHAPE_EVENT_RANDOM(text)))
+
+
+def _cleaned_string(text: str, found: set, path: tuple = ()) -> str:
+    """`text` redacted (_redact_quoted), unless it has the shape listed for its place and is no
+    named credential, or the whole of it is one id, commit or digest shape."""
+    shape, address = _SERVED_AS_IS.get(path), _SERVED_ADDRESS_TOO.get(path)
+    if address is not None and address(text):
+        return text
+    if shape is not None and shape(text) and (shape in _SHAPES_UNSEARCHED or _opaque(path, text)
+                                              or not _named_credential(text)):
+        return text
+    if _WHOLE_ID_RE.fullmatch(text):
+        return text
+    parts = _VAULT_PLACEHOLDER_RE.split(text)
+    return "".join(part if n % 2 or not part else _redact_quoted(part, found) for n, part in enumerate(parts))
+
+
+def _cleaned_entries(entries: dict, found: set, path: tuple, depth: int, own=frozenset()) -> dict:
+    """`entries` with each name and value cleaned, but for the fields in `own`. Two names that
+    clean to the same text are both kept, the later one numbered."""
+    out: dict = {}
+    for key, value in entries.items():
+        if key in own:
+            out[key] = value
+            continue
+        name = base = _cleaned_string(key, found) if isinstance(key, str) else key
+        n = 1
+        while name in out:
+            n += 1
+            name = f"{base} ({n})"
+        out[name] = _cleaned_text(value, found, (*path, key), depth + 1)
+    return out
+
+
+def _cleaned_text(value, found: set, path: tuple = (), depth: int = 0):
+    """`value` with every string in it cleaned, names included, to _SERVED_DEPTH_MAX levels. `path`
+    is where it sits in the served task; only a string of the shape listed for that place is kept."""
+    if isinstance(value, (dict, list)) and depth >= _SERVED_DEPTH_MAX:
+        return _TOO_DEEP
+    if isinstance(value, dict):
+        if path == _SERVED_SEALED_INPUT and value and all(card_seal.sealed(v) for v in value.values()):
+            return value
+        return _cleaned_entries(value, found, path, depth)
+    if isinstance(value, list):
+        return [_cleaned_text(v, found, path, depth + 1) for v in value]
+    return _cleaned_string(value, found, path) if isinstance(value, str) else value
+
+
+def _cleaned_served_fields(task: dict) -> "tuple[dict, list]":
+    """(`task` with the text of every field cleaned, the secret types found). A string is text
+    unless it sits at a place listed in _SERVED_AS_IS with the shape listed for it, or its field has
+    a cleaning step of its own. A task with nothing to redact comes back equal to what was served."""
+    found: set = set()
+    out = _cleaned_entries(task, found, (), 0, own=_SERVED_OWN_CLEANING)
+    # A click is judged as served: cleaning that shortens its action must not make it usable.
+    if _click_usable(out.get("card_click")) and not _click_usable(task.get("card_click")):
+        out["card_click"] = "invalid"
+    # A sender id that cleaning changed names no one: a later read of this copy gives the lowest tier.
+    if out.get("user_id") != task.get("user_id"):
+        out = {k: v for k, v in out.items() if k not in ("requested_access_tier", "collaborator")}
+        out["access_tier"] = "guest"
+    return out, sorted(found)
 
 
 # A re-sent copy never stores: a late store could put an old value over a newer one.
@@ -8186,8 +8377,9 @@ def _with_cleaned_owner_rules(task: dict) -> dict:
 
 def _cleaned_for_reserve(task: dict) -> "tuple[dict, list]":
     """(the copy of a held serve that may be saved, what its redaction found): its body, media
-    markers included, its wake and its owner rules redacted, never storing a vault command (the
-    owner's is told to resend); its room question was redacted as the task came in."""
+    markers included, its wake, its owner rules and every other text field redacted, never storing
+    a vault command (the owner's is told to resend); its room question was redacted as the task
+    came in."""
     found = {str(t) for t in task.get(QUESTION_REDACTED) or ()}
     out = {k: v for k, v in _sealed_click_only(task).items()
            if k not in (RESERVE_CLEANED, QUESTION_REDACTED, RESERVE_INTAKE_OWNER, RESERVE_OWNER_VERIFIED)}
@@ -8202,7 +8394,8 @@ def _cleaned_for_reserve(task: dict) -> "tuple[dict, list]":
         out["task"] = r.text
     if "wake" in out:
         out["wake"] = _redact_quoted(out["wake"], found)
-    return _with_cleaned_owner_rules(out), sorted(found)
+    out, served_found = _cleaned_served_fields(_with_cleaned_owner_rules(out))
+    return out, sorted(found | set(served_found))
 
 
 def _save_reserve(wire_tid: str, run: str, lease: "str | None", task: dict,
