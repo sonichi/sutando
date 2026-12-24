@@ -367,6 +367,31 @@ class Current(base.StandInSparrow):
         self.assertEqual(self.old.wait(5), -signal.SIGTERM)
         self.assertEqual(self.journal()["restarted"], [NEW])
 
+    def test_a_host_without_ps_or_a_readable_environment_restarts_too(self):
+        """Neither is needed: the command line, the exact start and a process handle are."""
+        self.status(None)
+        self.on_disk(NEW, time.time() + 2)
+        with mock.patch.object(keepalive.agent_identity, "start_time", return_value=None), \
+                mock.patch.object(keepalive, "sparrow_env", return_value=None), \
+                mock.patch.object(self.rv, "_await_current", return_value=(True, "it is up")):
+            r = self.install()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.old.wait(5), -signal.SIGTERM)
+        self.assertIn("started: ", r.stdout)
+        self.assertNotIn("left running", r.stdout, "it was replaced")
+
+    def test_an_unreadable_environment_is_noted_when_the_listener_is_really_left(self):
+        self.status(NEW)
+        with mock.patch.object(keepalive, "sparrow_env", return_value=None):
+            r = self.install()
+        self.assertIn("so it was left running as it is", r.stdout)
+        self.assertIsNone(self.old.poll())
+
+    def test_install_makes_the_folder_the_hook_reads_from_its_first_poll(self):
+        self.tasks.rmdir()
+        self.install("--no-start")
+        self.assertTrue(self.tasks.is_dir())
+
     def test_a_second_restart_for_the_same_version_never_happens(self):
         (self.state / self.rv.JOURNAL).write_text(json.dumps({"restarted": [NEW], "version": NEW, "since": 1}))
         self.left_alone(self.bring(), "already restarted once")
@@ -381,7 +406,7 @@ class Current(base.StandInSparrow):
         self.assertIsNone(self.old.poll())
 
     def test_a_sparrow_that_states_no_version_is_judged_by_when_it_started(self):
-        for changed, late in ((time.time() - 60, False), (time.time(), True), (None, False)):
+        for changed, late in ((time.time() - 60, False), (time.time() + 2, True), (None, False)):
             with self.subTest(changed=changed):
                 self.status(None)
                 self.on_disk(NEW, changed)
@@ -389,7 +414,7 @@ class Current(base.StandInSparrow):
 
     def test_a_version_another_process_wrote_is_not_its_own(self):
         self.status(NEW, pid=self.old.pid + 1)
-        self.on_disk(NEW, time.time())
+        self.on_disk(NEW, time.time() + 2)
         self.assertEqual(self.rv.behind(self.full())["running"], None)
 
     def test_a_source_tree_is_never_behind(self):
@@ -397,9 +422,14 @@ class Current(base.StandInSparrow):
         self.assertIsNone(self.bring())
 
     def test_a_pid_now_running_something_else_is_never_signalled(self):
-        with mock.patch.object(keepalive, "proven_sparrow", return_value=False):
-            self.assertIsNone(self.bring())
         with mock.patch.object(keepalive, "process_start", return_value="linux:other"):
+            self.assertIsNone(self.bring())
+        real, reads = keepalive.process_start, []
+
+        def start(pid):  # another process has the pid by the time the handle is held
+            reads.append(pid)
+            return real(pid) if len(reads) < 2 else "linux:other"
+        with mock.patch.object(keepalive, "process_start", side_effect=start):
             self.left_alone(self.bring(), "not proven")
         self.assertEqual(self.journal()["restarted"], [], "nothing was signalled, so nothing is counted")
 

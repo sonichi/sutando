@@ -6,12 +6,11 @@ an answer is in progress, for at most DEFER_S. The journal (JOURNAL) is written 
 never adds a second restart. Messages wait on disk and at the relay while Sparrow is stopped."""
 from __future__ import annotations
 
-import calendar
 import json
 import time
 from pathlib import Path
 
-from ... import _dirs, agent_identity, diagnostics, gateway_instance, installed_package, outbox, workspace_lock
+from ... import _dirs, diagnostics, gateway_instance, installed_package, outbox, workspace_lock
 from ...persisted_number import bounded_number
 from . import cli as _cli, liveness
 
@@ -26,23 +25,24 @@ UNIT_RESTART_S = 15
 
 
 def _began(pid: int) -> "float | None":
-    try:
-        return calendar.timegm(time.strptime(agent_identity.start_time(pid) or "", "%Y-%m-%dT%H:%M:%SZ"))
-    except ValueError:
-        return None
+    """When `pid` started, read from the system itself: a small host may have no `ps`."""
+    started = outbox.process_identity(pid).start_usec
+    return started / 1e6 if started else None
 
 
-def running(cfg: dict) -> "tuple[int, str | None, dict] | None":
-    """(pid, version, lock) of the proven Sparrow holding the lock; the version None when it wrote none."""
+def running(cfg: dict) -> "tuple[int, str | None, dict, dict] | None":
+    """(pid, version, lock, status) of the Sparrow proven to hold the lock by its command line and exact process
+    start; the version None and the status empty when that process wrote none."""
     from . import keepalive
-    lock = _cli._lock_record(liveness.state_dir(cfg), liveness.instance(cfg))
+    state, instance = liveness.state_dir(cfg), liveness.instance(cfg)
+    lock = _cli._lock_record(state, instance)
     pid = _cli.live_lock_holder(lock)
-    if pid is None or not keepalive.proven_sparrow(cfg, pid, lock):
+    if pid is None or not _cli.canonical_lock(lock, state, instance) or keepalive.unproven_holder(lock, pid):
         return None
-    status = liveness.read_status(liveness.state_dir(cfg), liveness.instance(cfg)) or {}
-    own = status.get("pid") == pid and workspace_lock.same_start(lock.get("proc_start"), status.get("proc_start"))
-    version = diagnostics.version_field(status.get("package_version")) if own else None
-    return pid, version, lock
+    status = liveness.read_status(state, instance) or {}
+    if status.get("pid") != pid or not workspace_lock.same_start(lock.get("proc_start"), status.get("proc_start")):
+        status = {}
+    return pid, diagnostics.version_field(status.get("package_version")), lock, status
 
 
 def behind(cfg: dict) -> "dict | None":
@@ -51,10 +51,10 @@ def behind(cfg: dict) -> "dict | None":
     installed, found = installed_package.version(), running(cfg)
     if installed is None or found is None:
         return None
-    pid, version, lock = found
+    pid, version, lock, _status = found
     if version is None:
         began, changed = _began(pid), installed_package.changed_at()
-        # The start is whole seconds, so only a change a full second after it is later.
+        # Some clocks give whole seconds, so only a change a full second after the start is later.
         if began is None or changed is None or changed < began + 1:
             return None
     elif version == installed:
@@ -118,20 +118,24 @@ def pending_since(cfg: dict, installed: str, now: float) -> "float | None":
     return since if changed is None else min(now, changed)
 
 
-def _await_current(cfg: dict, old: "tuple[int, str | None]", since: float, installed: str,
-                   wait_s: float) -> "tuple[bool, str]":
-    """True once a successor of `old` is connected and itself states the installed version; else what is missing
-    after `wait_s`. Connected alone is not enough: a service may start another copy."""
-    from . import keepalive
+def _await_current(cfg: dict, old: dict, since: float, installed: str, wait_s: float) -> "tuple[bool, str]":
+    """True once another Sparrow than the one that wrote lock `old` holds the lock, is connected after `since` and
+    itself states the installed version; else what is missing after `wait_s`. Connected alone is not enough: a
+    service may start another copy."""
     deadline = time.monotonic() + wait_s
     while True:
-        pid, detail = keepalive._successor(cfg, old, since)
-        if pid is not None:
-            now = running(cfg)
-            if now is not None and now[:2] == (pid, installed):
-                return True, detail
-            said = now[1] if now is not None and now[0] == pid else None
-            detail = f"Sparrow pid {pid} is connected but runs {said or 'an unstated version'}, not {installed}"
+        now = running(cfg)
+        if now is None or now[2].get("proc_start") == old.get("proc_start"):
+            detail = "no other Sparrow holds the lock"
+        else:
+            pid, version, _lock, status = now
+            at = bounded_number(status.get("written_at"), 0, 1e11)
+            if status.get("connected") is not True or at is None or at <= since:
+                detail = f"Sparrow pid {pid} is running but not connected"
+            elif version != installed:
+                detail = f"Sparrow pid {pid} is connected but runs {version or 'an unstated version'}, not {installed}"
+            else:
+                return True, f"Sparrow pid {pid} now holds the lock, is connected and runs {installed}"
         if time.monotonic() >= deadline:
             return False, f"{installed} is not running {wait_s:g}s later ({detail})"
         time.sleep(0.5)
@@ -184,7 +188,7 @@ def bring_current(cfg: dict, now: float) -> "tuple[bool | None, str] | None":
         return None, f"{what}; systemctl --user show {_cli.service_name()} did not give a well-formed state"
     if owner is None and not _cli._find_console_script(_cli.SPARROW_COMMAND):
         return None, f"{what}; {_cli.SPARROW_COMMAND} is not found, so nothing could be started in its place"
-    identity, began = (pid, agent_identity.start_time(pid)), time.time()
+    began = time.time()
     stopped, unproven = keepalive.stop_proven(lock, pid, refuse)
     if unproven:
         by_hand = "" if refused else f". Stop it with: kill -TERM {pid} ; keepawake then starts {installed}"
@@ -195,6 +199,6 @@ def bring_current(cfg: dict, now: float) -> "tuple[bool | None, str] | None":
     ok, how = keepalive.restart_listener(cfg, bound=("stopped", pid) if owner == "ours" else None)
     # One that came up by itself meanwhile is left as it is and judged like the one started here.
     wait_s = keepalive.START_WAIT_S + (UNIT_RESTART_S if owner == "ours" else 0)
-    current, detail = _await_current(cfg, identity, began, installed, wait_s)
+    current, detail = _await_current(cfg, lock, began, installed, wait_s)
     return current, f"{how}; {detail}" + ("" if ok is not False or current else
                                           f"; the old Sparrow (pid {pid}) was stopped")

@@ -1311,7 +1311,7 @@ def ensure_sparrow(cfg: dict, health: bool) -> int:
         print(f"NOTE sparrow: {_cli.service_path()} was not written by install, so install "
               "neither starts nor replaces the Sparrow it runs; run ag2-sparrow-hatch verify")
         return 0
-    start, stopped, since = False, None, None
+    start, stopped, since, unreadable = False, None, None, False
     stale = stale_listener(cfg, alive) if owner is None and alive is not None else None
     if owner == "ours":
         props = _cli._unit_props()
@@ -1357,9 +1357,8 @@ def ensure_sparrow(cfg: dict, health: bool) -> int:
         return _await_connected(state, instance, started)
     elif holder is not None:
         problem = health_env_problem(cfg, holder)
-        if problem == UNKNOWN_ENV:
-            _left_running(holder)
-        elif health and problem == NO_HEALTH_COMMAND:
+        unreadable = problem == UNKNOWN_ENV
+        if health and problem == NO_HEALTH_COMMAND:
             ok, how = replace_sparrow(cfg, holder)
             if not ok:
                 print(f"error: Sparrow was not replaced: {how}", file=sys.stderr)
@@ -1370,6 +1369,8 @@ def ensure_sparrow(cfg: dict, health: bool) -> int:
         start = not listener_up(cfg, started)
     if not start and (rc := _install_current(cfg, started)) is not None:
         return rc
+    if unreadable:
+        _left_running(holder)
     if start:
         ok, how = restart_listener(cfg)
         if not ok:
