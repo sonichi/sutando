@@ -275,7 +275,7 @@ def _screen(socket, session: str, runner, searches=()) -> list:
 
 
 _HEADING_OK = re.compile(r"What do you want to do\?|❯ /rate-limit-options")
-_HINT_OK = re.compile(r"Enter to confirm · Esc to cancel")
+_HINT_OK = re.compile(r"enter to confirm · esc to cancel", re.I | re.ASCII)  # drawn in both cases; no lookalikes
 
 
 def _not_this_menu(text: str, rows: list, around: list) -> str:
