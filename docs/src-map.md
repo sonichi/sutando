@@ -572,6 +572,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 ## `src/policy/`
 
 - **`__init__.py`** — _(no header comment)_
+- **`confined_codex.py`** — Run one non-owner codex turn that can read its own folder and nothing of the owner's, or refuse.
 - **`guardrail.py`** — The Team-tier guardrail prose, shared by every surface that admits Team work.
 
 ## `src/policy/context/`
@@ -615,6 +616,6 @@ One entry per agent-facing module. 5 without a usable header comment.
 
 ## `src/sandbox/`
 
-- **`codex-argv.sh`** — The start of every non-owner codex command, for bash callers.
 - **`codex-bounded.sh`** — Bounded runner for sandboxed codex (or any) delegation.
 - **`review-pr.sh`** — review-pr <pr-number> [--max secs] [--stall secs] — read-only Codex review of a PR.
+- **`review_pr_files.py`** — Fill a folder with what a confined PR review may read: the PR's diff and its changed files, nothing else.

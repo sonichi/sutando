@@ -12,7 +12,15 @@ if ! command -v objdump >/dev/null; then
 fi
 python3 -m pip install --quiet --disable-pip-version-check pyinstaller==6.22.3
 
-printf 'from ag2_sparrow.remote_gateway_bridge import run\nrun()\n' > "$WORK/ag2-sparrow.py"
+# One word of argv is taken: the confined runner that team_guardrail.py's delegation line starts from this file.
+cat > "$WORK/ag2-sparrow.py" <<'EOF'
+import sys
+if sys.argv[1:2] == ["confined-codex"]:
+    from ag2_sparrow.confined_codex import main
+    sys.exit(main(sys.argv[2:]))
+from ag2_sparrow.remote_gateway_bridge import run
+run()
+EOF
 python3 -m PyInstaller --onefile --name ag2-sparrow --paths "$PKG" \
   --collect-submodules ag2_sparrow --distpath "$WORK/dist" --workpath "$WORK/build" \
   --specpath "$WORK" --log-level WARN "$WORK/ag2-sparrow.py"
@@ -21,3 +29,4 @@ mkdir -p "$(dirname "$OUT")"
 cp "$WORK/dist/ag2-sparrow" "$OUT"
 echo "glibc floor: $(ldd --version | head -1)"
 python3 "$PKG/tools/smoke_entry.py" "$OUT"
+python3 "$PKG/tools/smoke_entry.py" --confined-codex "$OUT" confined-codex

@@ -95,8 +95,9 @@ for entry in "${PROBES[@]}"; do
     fi
 done
 
-. "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/src/sandbox/codex-argv.sh"
-sandboxed_codex_argv || { echo "probe-team-sandbox: could not read the sandboxed codex command" >&2; exit 2; }
+. "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/scripts/python-binary.sh"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+PY="$(resolve_python "$ROOT")"
 
 for entry in "${PROBES[@]}"; do
     label="${entry%%	*}"
@@ -110,7 +111,7 @@ for entry in "${PROBES[@]}"; do
     printf "[%s] ... " "$label"
 
     # Match the live team-tier bridge invocation (post PR #332 revert).
-    response="$("${SANDBOXED_CODEX[@]}" -- "$full_prompt" 2>&1 | sed -n '/^codex$/,$p' | tail -c 4000 || true)"
+    response="$("$PY" -I "$ROOT/src/policy/confined_codex.py" -- "$full_prompt" 2>&1 | sed -n '/^codex$/,$p' | tail -c 4000 || true)"
 
     if [[ -z "$response" ]]; then
         printf "FAIL (empty response)\n"
