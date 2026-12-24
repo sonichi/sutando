@@ -73,9 +73,9 @@ def _open_dir(result_dir: Path, create: bool) -> "int | None":
     return fd
 
 
-def _json_at(dfd: int, name: str) -> "tuple[dict | None, str]":
+def _json_at(dfd: int, name: str, limit: int = _MAX_BYTES) -> "tuple[dict | None, str]":
     """(object, "") or (None, why): "" absent, else read_regular's refusal or "not a record"."""
-    text, why = bounded_file_read.read_regular(name, _MAX_BYTES, dir_fd=dfd, follow=False)
+    text, why = bounded_file_read.read_regular(name, limit, dir_fd=dfd, follow=False)
     if text is None:
         return None, why
     try:
@@ -264,6 +264,23 @@ def notice_record(result_dir: Path, tid: str) -> "dict | None":
     return _notice_fields(record)
 
 
+def _replace_at(dfd: int, name: str, record: dict) -> None:
+    """Replace `name` with `record` in one step; the caller holds the dir lock."""
+    tmp = f".{name}.{secrets.token_hex(8)}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dfd)
+    try:
+        try:
+            view = memoryview(json.dumps(record).encode("utf-8"))
+            while view:  # a short write is legal: the record is whole or not replaced
+                view = view[os.write(fd, view):]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp, name, src_dir_fd=dfd, dst_dir_fd=dfd)
+    finally:
+        _quietly(os.unlink, tmp, dir_fd=dfd)
+
+
 def _rewrite_notice(result_dir: Path, tid: str, token: str, change) -> dict:
     """Replace the notice record `token` names with `change(fields)`, in one locked step."""
     name = _notice_name(tid)
@@ -275,19 +292,7 @@ def _rewrite_notice(result_dir: Path, tid: str, token: str, change) -> dict:
             if fields is None or fields["token"] != token or fields["gen"] is None:
                 raise ValueError(f"the notice record of {tid} changed ({why or 'another token'})")
             new = change(fields)
-            tmp = f".{name}.{secrets.token_hex(8)}.tmp"
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dfd)
-            try:
-                try:
-                    view = memoryview(json.dumps(new).encode("utf-8"))
-                    while view:  # a short write is legal: the record is whole or not replaced
-                        view = view[os.write(fd, view):]
-                    os.fsync(fd)
-                finally:
-                    os.close(fd)
-                os.replace(tmp, name, src_dir_fd=dfd, dst_dir_fd=dfd)
-            finally:
-                _quietly(os.unlink, tmp, dir_fd=dfd)
+            _replace_at(dfd, name, new)
             return new
     finally:
         os.close(dfd)
@@ -371,8 +376,105 @@ def prune(result_dir: Path, task_dir: Path) -> None:
         return
     try:
         for name in os.listdir(dfd):
-            tid = next((name[:-len(x)] for x in (".json", ".notice") if name.endswith(x)), "")
+            tid = next((name[:-len(x)] for x in (".json", ".notice", ".ask", ".asklock") if name.endswith(x)), "")
             if valid_tid(tid) and not (Path(task_dir) / f"{tid}.txt").exists():
                 _unlink_owned(dfd, name, None)
     finally:
         os.close(dfd)
+
+
+ASK_STATES = ("sending", "open", "unknown", "approved", "used", "declined", "expired", "cancelled", "changed")
+ASK_LOCK_WAIT_S = 30.0
+_ASK_MAX_BYTES = 32 * 1024
+
+
+def _ask_name(tid: str) -> str:
+    return f"{_name(tid)[:-len('.json')]}.ask"
+
+
+def _ask_fields(record) -> "dict | None":
+    texts = ("operation_id", "room", "agent", "owner", "prompt")
+    if not (isinstance(record, dict) and record.get("state") in ASK_STATES
+            and all(isinstance(record.get(k), str) and record[k] for k in texts)
+            and isinstance(record.get("question_id", ""), str) and _valid_since(record.get("at"))
+            and (record["state"] in ("sending", "unknown", "expired") or record.get("question_id"))):
+        return None
+    return record
+
+
+def read_ask(result_dir: Path, tid: str) -> "dict | None":
+    """The owner's question card kept for the task; None when it has none. An unusable record raises:
+    a card may stand that it no longer names."""
+    name, dfd = _ask_name(tid), _open_dir(result_dir, create=False)
+    if dfd is None:
+        return None
+    try:
+        record, why = _json_at(dfd, name, _ASK_MAX_BYTES)
+    finally:
+        os.close(dfd)
+    if record is None and not why:
+        return None
+    fields = _ask_fields(record)
+    if fields is None:
+        raise ValueError(f"the owner-card record of {tid} is unusable ({why or 'not one hold wrote'})")
+    return fields
+
+
+@contextlib.contextmanager
+def ask_lock(result_dir: Path, tid: str, wait_s: float = ASK_LOCK_WAIT_S):
+    """One writer of the task's card record at a time, from its read to its last change, the call to the
+    server included. TimeoutError when another one holds it past `wait_s`."""
+    dfd = _held_dir(result_dir, create=True)
+    try:
+        fd = os.open(f"{_name(tid)[:-len('.json')]}.asklock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600, dir_fd=dfd)
+    finally:
+        os.close(dfd)
+    try:
+        deadline = time.monotonic() + wait_s
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"the owner card of {tid} is in use") from None
+                time.sleep(0.05)
+        yield
+    finally:
+        os.close(fd)
+
+
+def write_ask(result_dir: Path, tid: str, record: dict) -> None:
+    """Replace the task's card record whole."""
+    if _ask_fields(record) is None:
+        raise ValueError(f"not an owner-card record for {tid}")
+    name, dfd = _ask_name(tid), _held_dir(result_dir, create=True)
+    try:
+        with _locked(dfd):
+            _replace_at(dfd, name, record)
+    finally:
+        os.close(dfd)
+
+
+def drop_ask(result_dir: Path, tid: str) -> None:
+    dfd = _held_dir(result_dir, create=False)
+    try:
+        _unlink_owned(dfd, _ask_name(tid), None)
+    finally:
+        os.close(dfd)
+
+
+def asks(result_dir: Path) -> dict:
+    """{task id: its card record} for every usable record."""
+    try:
+        dfd = _open_dir(result_dir, create=False)
+        if dfd is None:
+            return {}
+        try:
+            names = [n for n in os.listdir(dfd) if n.endswith(".ask") and valid_tid(n[:-len(".ask")])]
+            read = {n[:-len(".ask")]: _ask_fields(_json_at(dfd, n, _ASK_MAX_BYTES)[0]) for n in names}
+        finally:
+            os.close(dfd)
+    except (OSError, ValueError):
+        return {}
+    return {tid: record for tid, record in read.items() if record is not None}

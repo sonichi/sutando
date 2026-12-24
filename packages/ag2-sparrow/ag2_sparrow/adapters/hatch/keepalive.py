@@ -1516,6 +1516,8 @@ def keepawake(cfg: dict, log: Path, now: float | None = None) -> int:
         print(f"error: Sparrow is not restarted: {fence}", file=sys.stderr)
     upgrade = _served_setup(cfg, settled, blocked) if free and not fence else (
         "running" if not free else "env-held")
+    if free and not blocked and not fence:
+        _end_lapsed_asks(cfg)
     line = f"{_utc(now)} keepawake listener={up} restarted={restarted}" \
         + (f" reason={reason}" if reason else "") + (f" upgrade={upgrade}" if upgrade else "")
     _log_line(log, line)
@@ -1623,10 +1625,22 @@ def _served_setup(cfg: dict, settled: "str | None" = None,
         setup = runtime_text.refresh_cache(_state_dir(cfg), _instance(cfg))
         if blocked:
             return settled or "recovery-blocked"
+        if setup is None and not settled:
+            setup = runtime_text.package_over_mcp(cfg, _state_dir(cfg), _instance(cfg))
         return settled or self_upgrade.maybe_start(cfg, setup)
     except Exception as e:  # noqa: BLE001 - keepawake's own job must still be logged
         print(f"NOTE served setup: {diagnostics.describe(e)}", file=sys.stderr)
         return settled
+
+
+def _end_lapsed_asks(cfg: dict) -> None:
+    """Read the owner cards still open, so a lapsed one ends its item; never fails the run."""
+    from . import owner_ask
+    try:
+        owner_ask.sweep(cfg, Path(cfg.get("RESULT_DIR") or _dirs.result_dir()),
+                        Path(cfg.get("TASK_DIR") or _dirs.task_dir()), _instance(cfg))
+    except Exception as e:  # noqa: BLE001 - keepawake's own job must still be logged
+        print(f"NOTE hold: {diagnostics.describe(e)}", file=sys.stderr)
 
 
 def last_keepawake(log: Path) -> float | None:

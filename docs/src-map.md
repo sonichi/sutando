@@ -123,6 +123,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`dedup_soundness.py`** — Is a `[deduped: X]` sound?
 - **`detached_action.py`** — Run an action that can kill its caller (a restart of the session the caller lives in) in its own session, and know its outcome by a deadline.
 - **`detached_login.py`** — The process side of a sign-in that outlives the call that started it: a CLI's own sign-in run by a small detached supervisor, recorded by pid AND start time so that only that very process is ever signalled, and one lock over its state dir.
+- **`dialog_command.py`** — The command a Claude Code permission dialog asks about, read from a pane capture.
 - **`discord-bridge.py`** — Discord bridge for Sutando — listens for DMs, writes to tasks/, sends replies from results/.
 - **`discord-read.py`** — Read recent messages from a Discord channel via REST API.
 - **`discord_access.py`** — Shared Discord collaborator policy and verified task admission.
@@ -171,6 +172,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`install-health-check-launchd.sh`** — Install / uninstall the launchd-supervised health-check FALLBACK job.
 - **`install-sutando-app-launchd.sh`** — Install / uninstall / check the launchd-supervised Sutando.app job.
 - **`issued_cards.py`** — The agent panel cards this agent itself posted, so a card click counts only as an answer to one of them.
+- **`keychain_service.py`** — Shared macOS Keychain resolution for Claude Code CLI credentials.
 - **`lane_dedupe.py`** — Cross-lane duplicate guard: one room message becomes one task per agent, answered by its owner lane when known.
 - **`launch_hooks.py`** — Launch hooks: the scripts installed skills declare with the manifest field `on_launch`, each started once per core launch, detached, so no launch waits on or fails because of one.
 - **`limit_auto_switch.py`** — On a usage limit, switch the session to the next model that has quota, once, when the owner has turned that on (the model-switch skill's MODEL_SWITCH_AUTO_ON_LIMIT, read by scripts/switch-model.sh).
@@ -207,6 +209,8 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`overlay-manager-ui.ts`** — Overlay Manager view for the Sutando web UI.
 - **`owner_activity.py`** — Atomic publication of the owner's most recent messaging activity.
 - **`owner_channel.py`** — May the core speak in this channel?
+- **`owner_notice.py`** — A notice for the owner alone goes to the owner's DM through the proactive outbox, or nowhere.
+- **`owner_private_holds.py`** — Every owner-private message, card and notice that is held unsent, and why.
 - **`owner_room_access.py`** — How a room-database adapter reaches the owner's room: capability lookup, owner DM, agent identity and credentials.
 - **`pane_composer.py`** — The one reader of a CLI's input box (its composer) from a captured tmux pane: the prompt row, the text typed in it, and whether the box's frame is on screen.
 - **`pane_key_policy.py`** — Which pane keys may confirm or cancel a dialog, and Claude Code's account screen that must never get one.
@@ -305,6 +309,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`startup.sh`** — Sutando startup — starts available services + the selected core CLI.
 - **`station_stamp.py`** — The desktop's station stamp: what the running core's sutando-station server was started with.
 - **`status_ack_policy.py`** — Whether to send one task's initial status acknowledgement, what it says, and where it goes.
+- **`stop-child.sh`** — shellcheck shell=bash Stop a process that may miss a TERM: ask again, each time only while it is provably the same process.
 - **`stop.sh`** — Stop all Sutando services (shortcut for restart.sh --stop-only)
 - **`stop_hook_repeat.py`** — The Stop hook's same-queue repeat counter, per runtime instance.
 - **`stop_hook_unwatched.py`** — The Stop hook's consecutive-unwatched-turn-end counter, per runtime instance.
@@ -344,6 +349,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`tmux_pane_keys.py`** — Shared tmux pane-key argv and crash-safe send guard.
 - **`tmux_probe.py`** — Tri-state tmux session probe shared by every core-liveness reader.
 - **`toml_fallback.py`** — A strict TOML reader for interpreters older than 3.11, which have no tomllib.
+- **`transcript_pending.py`** — The Bash call a Claude Code session is waiting on, from its own transcripts.
 - **`turn-start.sh`** — UserPromptSubmit hook: a new turn is starting, so re-arm the Stop reminder.
 - **`turn_ledger.py`** — The turn ledger — a record that the agent's turn produced an outbound message.
 - **`undelivered_quarantine.py`** — Naming and moves for `results/undelivered/` — the delivery quarantine.
@@ -567,6 +573,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 ## `src/policy/`
 
 - **`__init__.py`** — _(no header comment)_
+- **`confined_codex.py`** — Run one non-owner codex turn that can read its own folder and nothing of the owner's, or refuse.
 - **`guardrail.py`** — The Team-tier guardrail prose, shared by every surface that admits Team work.
 
 ## `src/policy/context/`
@@ -610,6 +617,6 @@ One entry per agent-facing module. 5 without a usable header comment.
 
 ## `src/sandbox/`
 
-- **`codex-argv.sh`** — The start of every non-owner codex command, for bash callers.
 - **`codex-bounded.sh`** — Bounded runner for sandboxed codex (or any) delegation.
 - **`review-pr.sh`** — review-pr <pr-number> [--max secs] [--stall secs] — read-only Codex review of a PR.
+- **`review_pr_files.py`** — Fill a folder with what a confined PR review may read: the PR's diff and its changed files, nothing else.

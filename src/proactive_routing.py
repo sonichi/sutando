@@ -130,6 +130,35 @@ def proactive_filename(ts, channel: "str | None" = None, worker: "str | None" = 
     return f"proactive-{ts}{by}.to-{channel}.txt"
 
 
+OWNER_NOTICE_PREFIX = "proactive-owner-notice-"
+OWNER_NOTICE_BRIDGE = "ag2space"
+_OWNER_NOTICE_RE = re.compile(r"\Aproactive-owner-notice-[a-z0-9][a-z0-9-]{0,63}-b([0-9a-f]{16})\.to-ag2space\.txt\Z")
+
+
+def owner_notice_bind(agent: str, owner: str, room: str) -> str:
+    """What ties an owner notice to one connection's agent, its owner and that owner's DM."""
+    return hashlib.sha256(f"{agent}\0{owner}\0{room}".encode("utf-8")).hexdigest()[:16]
+
+
+def owner_notice_filename(token: str, agent: str, owner: str, room: str) -> str:
+    """The name of a notice for the owner alone, bound to `agent`, its `owner` and the owner DM
+    `room`, and destined to the one bridge that can check them; its readers are below."""
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,45}", token or "") or not (agent and owner and room):
+        raise ValueError(f"not an owner-notice token and binding: {token!r}")
+    return proactive_filename(f"owner-notice-{token}-b{owner_notice_bind(agent, owner, room)}", OWNER_NOTICE_BRIDGE)
+
+
+def is_owner_notice(name) -> bool:
+    """Whether a proactive name claims to be an owner notice, well formed or not."""
+    return Path(name).name.startswith(OWNER_NOTICE_PREFIX)
+
+
+def owner_notice_binding(name) -> str:
+    """The binding owner_notice_filename() wrote into `name`; "" for any other name."""
+    m = _OWNER_NOTICE_RE.match(Path(name).name)
+    return m.group(1) if m else ""
+
+
 def proactive_worker(name) -> "str | None":
     """The pool worker whose session wrote the proactive file `name` (its `.by-<worker>` tag), or
     None for a file the core's session wrote."""
