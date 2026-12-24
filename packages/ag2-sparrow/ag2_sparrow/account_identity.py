@@ -65,7 +65,7 @@ class Known(NamedTuple):
 _LOOKALIKE = str.maketrans("аеорсухіјѕԁһкмтνοαρικτ", "aeopcyxijsdhkmtvoapikt")
 
 
-def _fold(char: str) -> str:
+def _same_letters(char: str) -> str:
     folded = unicodedata.normalize("NFKC", char).casefold().translate(_LOOKALIKE)
     return "".join(c for c in folded if unicodedata.category(c) != "Cf")
 
@@ -74,7 +74,7 @@ def _plain(text: str) -> str:
     """`text` with entities, look-alike letters and case folded and the characters nobody sees removed."""
     text = html.unescape(_LONG_REFERENCE.sub(" ", text))
     # Each different character once: normalising a whole text squares on a long run of combining marks.
-    return text.lower() if text.isascii() else text.translate({ord(c): _fold(c) for c in set(text)})
+    return text.lower() if text.isascii() else text.translate({ord(c): _same_letters(c) for c in set(text)})
 
 
 @functools.lru_cache(maxsize=64)
