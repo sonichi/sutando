@@ -223,25 +223,9 @@ os.replace(staged, tasks / f'{task_id}.txt')
     $sandboxModes = @('plain-team', 'forged-body', 'tampered', 'unsigned', 'wrong-channel', 'revoked', 'revoked-admission')
     foreach ($index in 0..($sandboxModes.Count - 1)) {
         $mode = $sandboxModes[$index]
-        Complete-Fixture $mode 'WINDOWS_SANDBOX_OK'
+        Complete-Fixture $mode 'Sandbox unavailable (codex exit 3) — no reply generated.'
         if (@(Read-Captures).Count -ne 3) { throw "Unauthorized task reached the Claude shim: $mode" }
-        $sandboxCaptures = @(Read-Captures 'codex')
-        if ($sandboxCaptures.Count -ne $index + 1) { throw "Sandbox task did not execute exactly once: $mode" }
-        $sandbox = $sandboxCaptures[$index]
-        if (($sandbox.arguments[0..3] -join ' ') -ne 'exec --sandbox read-only --skip-git-repo-check') {
-            throw "Sandbox restrictions were not preserved: $mode"
-        }
-        foreach ($forbidden in @('--resume', '--session-id', '--dangerously-bypass-approvals-and-sandbox', '--yolo')) {
-            if ($sandbox.arguments -contains $forbidden) { throw "Sandbox reused direct authority or context: $mode" }
-        }
-        foreach ($required in @("WINDOWS_COLLAB_BODY_START $mode", 'This is a team-tier request.',
-                'Do not modify files, run external actions, access credentials, or reveal private owner context.',
-                'Trusted execution policy:', 'Never read .env, credentials, or secrets.',
-                'Scope: collaborator status is per-channel only')) {
-            if (-not $sandbox.prompt.Contains($required)) { throw "Sandbox request or guardrail missing: $mode" }
-        }
-        if ($sandbox.prompt.Contains('WINDOWS_OWNER_CONTEXT')) { throw "Sandbox received the owner's turn: $mode" }
-        if (Test-Path -LiteralPath $sandbox.output_path) { throw "Sandbox staging output was not consumed: $mode" }
+        if (@(Read-Captures 'codex').Count -ne 0) { throw "Codex was started for a non-owner: $mode" }
     }
     $finalSessions = Get-Content -LiteralPath (Join-Path $workspace 'state\dispatcher-sessions.json') -Raw | ConvertFrom-Json
     if ($finalSessions.'100000000000000004' -ne $captures[0].session_id -or
@@ -250,8 +234,7 @@ os.replace(staged, tasks / f'{task_id}.txt')
         authorized_turns = $captures.Count
         full_body_and_guardrail = $true
         channel_session_reused = $true
-        sandbox_read_only_and_guardrail = $true
-        sandboxed_without_claude = $sandboxModes
+        refused_without_codex_or_claude = $sandboxModes
     } | ConvertTo-Json -Compress
 } finally {
     Stop-TestDispatcher

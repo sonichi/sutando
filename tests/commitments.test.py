@@ -778,6 +778,7 @@ class OwnerQuestion(_Ws):
                                               "Keep waiting=Leave it open",
                                               "Escalate=Ping Pro Dev again now, marked urgent"])
         self.assertIn("--unless-open", argv)
+        self.assertEqual(argv[argv.index("--acts-on-answer") + 1], "self", "the click comes back to this loop")
 
     @staticmethod
     def options(argv):
@@ -1133,9 +1134,9 @@ class PublishThroughTheGate(_Ws):
         self.assertEqual(path.read_text(), "Done.\n")
 
     def test_unrelated_results_unchanged(self):
-        proc = self.publish(self.ws / "results" / "proactive-9.txt", "FYI: CI is green.\n")
+        proc = self.publish(self.ws / "results" / "proactive-9.to-telegram.txt", "FYI: CI is green.\n")
         self.assertEqual((proc.returncode, proc.stderr), (0, ""))
-        self.assertEqual((self.ws / "results" / "proactive-9.txt").read_text(), "FYI: CI is green.\n")
+        self.assertEqual((self.ws / "results" / "proactive-9.to-telegram.txt").read_text(), "FYI: CI is green.\n")
 
     def test_a_gate_that_cannot_run_holds_a_task_result(self):
         broken = self.ws / "broken_gate.py"
@@ -1149,7 +1150,7 @@ class PublishThroughTheGate(_Ws):
         half = self.ws / "skills" / "half"
         half.mkdir(parents=True)
         (half / "manifest.json").write_text(json.dumps({"name": "half", "result_gate": "scripts/gone.py"}))
-        path = self.ws / "results" / "proactive-7.txt"
+        path = self.ws / "results" / "proactive-7.to-telegram.txt"
         proc = self.publish(path, "Alert: the watcher is down.\n")
         self.assertEqual((proc.returncode, proc.stderr), (0, ""))
         self.assertEqual(path.read_text(), "Alert: the watcher is down.\n")
@@ -1200,7 +1201,7 @@ class PublisherInProcess(_Ws):
         boom = self.gate("boom.py", "def check(path, text):\n    raise ValueError('x')\n")
         for mod in self.MODULES:
             path = self.ws / "results" / "task-20.txt"
-            with mock.patch.object(mod, "_declared_gates", lambda: []):
+            with mock.patch.object(mod, "_declared_gates", lambda kind="task": []):
                 rc, err = self.main(mod, path, "x\n", "--result-gate", str(refuse))
                 self.assertEqual(rc, mod.EXIT_RESULT_GATE_REFUSED, err)
                 self.assertIn("not yet", err)

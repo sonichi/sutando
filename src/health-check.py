@@ -101,6 +101,7 @@ from gateway_serving import (  # noqa: E402
 from task_archive import find_task_file  # noqa: E402
 from sutando_config import config_get  # noqa: E402
 import skill_roots  # noqa: E402
+from policy.guardrail import CONFINED_CODEX_ARGV, CONFINED_CODEX_COMMAND  # noqa: E402
 import system_load  # noqa: E402
 # Workspace = runtime-state root (tasks/, results/, state/). REPO_DIR stays the
 # source-code root (src/, skills/, logs/, .env, build_log.md). Before PR #762's
@@ -920,6 +921,11 @@ def check_pane_key_fence(socket: "str | None" = None) -> dict:
         return {"name": "pane-key-fence", "status": "fail", "detail": (
             f"automated sends blocked on {', '.join(fenced)}; stop the old server and reconcile "
             "delivery before explicit recovery (docs/codex-core.md)")}
+    stuck = sorted(f"{pane} on {path}" for path in sockets for pane in tmux_pane_keys.stuck_panes(path, tmux=_resolve_tmux_bin()))
+    if stuck:
+        return {"name": "pane-key-fence", "status": "fail", "detail": (
+            f"automated sends blocked in pane {', '.join(stuck)}: a person's turn there ended and its input "
+            "line still holds text or cannot be read; open the pane, close any dialog and clear it there (Enter would send it)")}
     return {"name": "pane-key-fence", "status": "ok",
             "detail": "busy" if "busy" in states.values() else "clear"}
 
@@ -1673,19 +1679,26 @@ def check_workspace_wiring() -> "dict | None":
 
 def check_decision_card_clicks(workspace_dir: Optional[Path] = None) -> "dict | None":
     """The periodic wakeup for decision-card clicks: a deferred click, or a handoff whose lease ran
-    out unacked, has no task left to trigger its retry, so this warns until a `clicks` pass runs."""
+    out unacked, has no task left to trigger its retry, so this warns until a `clicks` pass runs. A click
+    another session has left waiting too long is named with that session, since only it can take it."""
     import pending_questions_reader as pq_reader  # noqa: PLC0415 — the core contract, adapter injected
     ws = Path(workspace_dir) if workspace_dir else WORKSPACE_DIR
     try:
-        due, _ = pq_reader.due_clicks(ws, skill_roots.declared(pq_reader.DECLARATION, ws))
+        store = skill_roots.declared(pq_reader.DECLARATION, ws)
+        due, _ = pq_reader.due_clicks(ws, store)
+        held, _ = pq_reader.held_clicks(ws, store)
     except Exception:  # noqa: BLE001 — an unreadable store is not a click owed
         return None
-    if not due:
-        return None
-    return {"name": "decision-card-clicks", "status": "warn",
-            "detail": (f"{len(due)} decision-card click(s) owe a pass or need attention ({', '.join(due)}) — run "
-                       "`python3 src/pending_questions_reader.py clicks` and handle its output as for a "
-                       "`hitl_click: true` task (CLAUDE.md, Pending decisions)")}
+    parts = []
+    if due:
+        parts.append(f"{len(due)} decision-card click(s) owe a pass or need attention ({', '.join(due)}) — run "
+                     "`python3 src/pending_questions_reader.py clicks` and handle its output as for a "
+                     "`hitl_click: true` task (CLAUDE.md, Pending decisions)")
+    late = [f"{h['ask_id']} for {h['asker']}" for h in held or [] if h["overdue"]]
+    if late:
+        parts.append(f"{len(late)} answered card(s) wait for the session that sent them ({', '.join(late)}) — have "
+                     "that session run its own `clicks`; a retired worker's answers come to the core")
+    return {"name": "decision-card-clicks", "status": "warn", "detail": "; ".join(parts)} if parts else None
 
 
 def check_task_event_handler(workspace_dir: Optional[Path] = None) -> "dict | None":
@@ -5871,7 +5884,7 @@ def _statusline_quota_freshness(check: dict) -> dict:
     worked more than the gate's freshness window after the record's `last_checked`."""
     from quota_availability import FRESH_SEC, read_quota_record  # src/ is on sys.path
     rec = read_quota_record(WORKSPACE_DIR)
-    age = None if rec is None else rec.age_s
+    age = None if rec is None or rec.age_s is None else rec.age_s - rec.lag_s  # whether it writes at all
     if age is None:
         check["detail"] = "quota state from the Claude status line recorder (age unknown)"
         return check
@@ -6222,7 +6235,9 @@ def check_core_quota_exhausted(fresh_sec: int = 1800) -> dict:
         # The freshness guard below gates only the exhausted branch, so the
         # REASSURING reading was stated as current at any age. Hedge, don't warn.
         try:
-            age_sec = time.time() - path.stat().st_mtime
+            from quota_availability import reading_age_s
+            now = time.time()
+            age_sec = reading_age_s(data, now - path.stat().st_mtime, now)
         except OSError:
             age_sec = None
         if age_sec is None:
@@ -6304,20 +6319,11 @@ def _window_summary(windows: dict) -> str:
     return ", ".join(parts)
 
 
-def _scoped_keychain_service(config_dir: Optional[str]) -> Optional[str]:
-    """Mirror of credential-proxy.ts `scopedKeychainService`; the rule is claude_account's."""
-    from claude_account import keychain_service
-    return keychain_service(config_dir)
-
-
-def _keychain_service_exists(service: str) -> bool:
-    try:
-        return subprocess.run(
-            ["security", "find-generic-password", "-s", service],
-            capture_output=True, timeout=5,
-        ).returncode == 0
-    except (OSError, subprocess.SubprocessError):
-        return False
+# Centralized: auth_preflight.py needs this exact resolution too.
+from keychain_service import (  # noqa: E402
+    scoped_keychain_service as _scoped_keychain_service,
+    keychain_service_exists as _keychain_service_exists,
+)
 
 
 # Distinct from None and from "": the environment could not be READ at all.
@@ -9543,7 +9549,8 @@ def check_stale_proactive_backlog(threshold_age_sec: int = 3600,
             continue
         bucket.append((path.name, int(age)))
     partial = f" ({unreadable} entr{'y' if unreadable == 1 else 'ies'} unreadable)" if unreadable else ""
-    if not stale and not abandoned:
+    reasons, held = _owner_private_holds(now, threshold_age_sec)
+    if not stale and not abandoned and not held:
         status = "warn" if unreadable else "ok"
         # Name the window, not an absolute absence: a body younger than the
         # threshold is skipped above and is still undelivered.
@@ -9555,8 +9562,9 @@ def check_stale_proactive_backlog(threshold_age_sec: int = 3600,
     if stale:
         stale.sort(key=lambda item: -item[1])
         oldest_name, oldest_age = stale[0]
+        why = f", held: {reasons[oldest_name]}" if oldest_name in reasons else ""
         parts.append(f"{len(stale)} proactive body(ies) nobody has delivered; "
-                     f"oldest {oldest_name} ({_age_hm(oldest_age)}); "
+                     f"oldest {oldest_name} ({_age_hm(oldest_age)}{why}); "
                      f"deliver or remove them — nothing clears these on its own")
     if abandoned:
         abandoned.sort(key=lambda item: -item[1])
@@ -9564,7 +9572,33 @@ def check_stale_proactive_backlog(threshold_age_sec: int = 3600,
         parts.append(f"{len(abandoned)} claimed body(ies) abandoned mid-send; "
                      f"oldest {oldest_name} ({_age_hm(oldest_age)}); "
                      f"restart a consumer to run its startup .sending sweep")
+    if held:
+        held.sort(key=lambda item: -item[1])
+        what, age, why = held[0]
+        more = owner_private_holds_omitted()
+        parts.append(f"{len(held)} owner-private item(s) held unsent"
+                     + (f" (and {more} more held now, not listed)" if more else "")
+                     + f"; oldest {what} ({_age_hm(age)}): {why}")
     return {"name": name, "status": "warn", "detail": "; ".join(parts) + partial}
+
+
+def owner_private_holds_omitted() -> int:
+    import owner_private_holds  # noqa: PLC0415
+    return owner_private_holds.omitted(WORKSPACE_DIR)
+
+
+def _owner_private_holds(now: float, threshold_age_sec: int) -> tuple:
+    """({held proactive file: reason}, [(card or notice, age, reason)] held past the threshold),
+    from owner_private_holds. A proactive file is reported by its own age above, so only its
+    reason is taken here; the unreadable ledger is reported at any age."""
+    import owner_private_holds  # noqa: PLC0415
+    reasons, held = {}, []
+    for what, age, why in owner_private_holds.held(WORKSPACE_DIR, now):
+        if what.startswith("proactive-"):
+            reasons[what] = why
+        elif age >= threshold_age_sec or what == "the owner-notice ledger":
+            held.append((what, age, why))
+    return reasons, held
 
 
 def _is_watcher_argv(argv: str, pid: "int | None" = None) -> "bool | None":
@@ -10920,7 +10954,11 @@ def _codex_delegation_consumer(tasks_dir=None, channels_dir=None, scan_cap: int 
     """
     if _codex_runtime_selected():
         return "core runtime is codex"
+    return _non_owner_consumer(tasks_dir, channels_dir, scan_cap)
 
+
+def _non_owner_consumer(tasks_dir=None, channels_dir=None, scan_cap: int = 500):
+    """The non-owner half of `_codex_delegation_consumer`: why someone else's task could arrive, or None."""
     try:
         import itertools
 
@@ -11040,6 +11078,25 @@ def check_codex_presence(which=shutil.which, consumer=None) -> dict:
 SANDBOX_UNAVAILABLE_MARK = "Sandbox unavailable"
 
 
+def check_confined_codex(which=shutil.which, consumer=None, run=subprocess.run) -> dict:
+    """Whether a non-owner codex run could be confined here, asked before a sender finds out."""
+    name = "confined-codex"
+    if not which("codex"):
+        return {"name": name, "status": "ok", "detail": "codex is not on PATH (see codex-presence)"}
+    if not (_non_owner_consumer if consumer is None else consumer)():
+        return {"name": name, "status": "ok", "detail": "no non-owner ingress on this host; not checked"}
+    try:
+        proc = run([*CONFINED_CODEX_ARGV, "--check"], capture_output=True, text=True,
+                   stdin=subprocess.DEVNULL, timeout=60)
+        why = "" if proc.returncode == 0 else ((proc.stderr or "").strip().splitlines() or [f"exit {proc.returncode}"])[-1]
+    except (OSError, subprocess.SubprocessError) as exc:
+        why = f"the check did not finish ({type(exc).__name__})"
+    if not why:
+        return {"name": name, "status": "ok", "detail": "a non-owner codex run is confined on this host"}
+    return {"name": name, "status": "warn",
+            "detail": f"non-owner tasks are refused on this host, not answered: {why}"}
+
+
 def check_sandbox_delegation(window_sec: int = 86400) -> dict:
     """Report guest/team tasks that got the fallback sentinel instead of an answer.
 
@@ -11111,7 +11168,7 @@ def check_sandbox_delegation(window_sec: int = 86400) -> dict:
         f"{', …' if len(hits) > 3 else ''}). The sandbox is the ONLY permitted path "
         "for a non-owner task, so those senders were answered by nobody. "
         "Isolation held; the capability behind it did not. Run "
-        "`codex exec --sandbox read-only -C /tmp -- 'reply OK'` to see the reason, "
+        f"`{CONFINED_CODEX_COMMAND} -- 'reply OK'` to see the reason, "
         "and report it to the owner: Codex provider and model settings are theirs to change."
     )
     if unreadable:
@@ -14249,6 +14306,7 @@ def run_all_checks() -> list[dict]:
     checks.append(check_codex_task_notifier())
     checks.append(check_claude_task_notifier())
     checks.append(check_codex_presence())
+    checks.append(check_confined_codex())
     checks.append(check_sandbox_delegation())
     checks.append(check_skill_symlinks())
     checks.append(check_core_model_pin())

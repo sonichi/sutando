@@ -272,6 +272,51 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn("did not resolve to a commit sha", err)
 
+    def test_a_shell_check_is_filed_and_cited_under_the_title_the_file_gives_it(self):
+        text = ("#!/usr/bin/env bash\n"
+                'check() { if [ "$1" = 0 ]; then echo "  ok  $2"; else echo "  FAIL $2"; fi; }\n\n'
+                'out="$(launch)"\ncheck $? "skips the wait (${s}s elapsed)"\n\ncheck $? "keeps the URL"\n')
+        argv = ["--repo", "o/r", "--test-file", "tests/t.test.sh", "--run", RUN, "--scenario"]
+        title = "skips the wait (…s elapsed)"
+        for name in ("skips the wait (6s elapsed)", title):
+            gh = FakeGh(ranges=[(1, 3, "alice-gh"), (4, 5, "bob"), (6, 9, "alice-gh")])
+            gh.text = text
+            rc, out, err = run([*argv, name], gh, roster={"bob": {**ROSTER["alice"], "github": "bob"}})
+            self.assertIn("scenario: tests/t.test.sh:4-5 on main", out, err)
+            self.assertIn("author: bob (2 of 2 lines", out)
+            self.assertIn(f"cite: flaky: o/r#77 tests/t.test.sh::{title}\n", out)
+            body = dict(a.split("=", 1) for a in gh.writes[0] if "=" in a)["body"]
+            self.assertTrue(fta.key_matches(fta.read_key(body), "o/r", "tests/t.test.sh", title))
+        gh = FakeGh(ranges=[(1, 9, "bob")])
+        gh.text = text
+        rc, _, err = run([*argv, "skips the wait"], gh)
+        self.assertEqual((rc, gh.writes), (3, []), "part of a title names no check")
+        self.assertIn("no scenario 'skips the wait'", err)
+
+    CHECK_PY = ("def check(name: str, cond: bool, detail: str = '') -> None:\n"
+                "    print(('  ok   ' if cond else '  FAIL ') + name + (f' — {detail}' if detail else ''))\n\n\n"
+                "def scenario(h):\n"
+                "    pid = claim(h)\n"
+                '    check("the claim still names the dead watcher",\n'
+                "          pid == str(h.pid), pid)\n\n"
+                '    check(f"stops within {limit}s of the signal", stopped(h))\n')
+
+    def test_a_python_check_is_filed_and_cited_by_its_title(self):
+        argv = ["--repo", "o/r", "--test-file", "tests/t.test.py", "--run", RUN, "--scenario"]
+        for name, title, lines, count in (
+                ("the claim still names the dead watcher",) * 2 + ("5-8", 4),
+                ("stops within 15s of the signal", "stops within …s of the signal", "10-10", 1)):
+            gh = FakeGh(ranges=[(1, 4, "alice-gh"), (5, 10, "bob")])
+            gh.text = self.CHECK_PY
+            rc, out, err = run([*argv, name], gh, roster={"bob": {**ROSTER["alice"], "github": "bob"}})
+            self.assertIn(f"scenario: tests/t.test.py:{lines} on main", out, err)
+            self.assertIn(f"author: bob ({count} of {count} lines", out)
+            self.assertIn(f"cite: flaky: o/r#77 tests/t.test.py::{title}\n", out)
+        gh = FakeGh(ranges=[(1, 9, "bob")])
+        gh.text = self.CHECK_PY
+        rc, _, err = run([*argv, "the claim still names"], gh)
+        self.assertEqual((rc, gh.writes), (3, []), "part of a title names no check")
+
     def test_dry_run_writes_nothing(self):
         gh = FakeGh(ranges=[(1, 20, "alice-gh")])
         rc, out, _ = run(BASE + ["--dry-run"], gh)

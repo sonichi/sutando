@@ -39,25 +39,25 @@ probe() {  # extra KEY=VAL pairs override the plan's env
 }
 
 out="$(probe)"
-echo "$out" | grep -q "SUTANDO_CORE_RUNTIME=claude"
+grep -q "SUTANDO_CORE_RUNTIME=claude" <<<"$out"
 check $? "control: the --print-env probe returned the assembled allowlist"
-! echo "$out" | grep -q "^ANTHROPIC_BASE_URL="
+! grep -q "^ANTHROPIC_BASE_URL=" <<<"$out"
 check $? "recorder on (manifest default): a live proxy is not forwarded"
 
 out="$(probe ANTHROPIC_BASE_URL=http://localhost:7846)"
-! echo "$out" | grep -q "^ANTHROPIC_BASE_URL="
+! grep -q "^ANTHROPIC_BASE_URL=" <<<"$out"
 check $? "recorder on: an inherited local proxy URL is dropped"
 
 out="$(probe ANTHROPIC_BASE_URL=http://example.test:1)"
-echo "$out" | grep -qx "ANTHROPIC_BASE_URL=http://example.test:1"
+grep -qx "ANTHROPIC_BASE_URL=http://example.test:1" <<<"$out"
 check $? "recorder on: a custom base URL is kept"
 
 out="$(probe QUOTA_STATUSLINE_ENABLED=false)"
-echo "$out" | grep -qx "ANTHROPIC_BASE_URL=http://localhost:7846"
+grep -qx "ANTHROPIC_BASE_URL=http://localhost:7846" <<<"$out"
 check $? "recorder off: the live proxy is forwarded again"
 
 out="$(probe QUOTA_STATUSLINE_ENABLED=false ANTHROPIC_BASE_URL=http://example.test:1)"
-echo "$out" | grep -qx "ANTHROPIC_BASE_URL=http://example.test:1"
+grep -qx "ANTHROPIC_BASE_URL=http://example.test:1" <<<"$out"
 check $? "recorder off: a custom base URL is still kept"
 
 echo

@@ -41,6 +41,12 @@ class PaneKeyFence(unittest.TestCase):
             self.assertIn(sock, out["detail"])
             self.assertIn("docs/codex-core.md", out["detail"])
 
+    def test_text_that_holds_senders_back_fails_and_names_the_pane_only(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(
+                hc.tmux_pane_keys, "stuck_panes", return_value=["%3"]):
+            out = hc.check_pane_key_fence(str(Path(d) / "s"))
+        self.assertEqual((out["status"], "%3" in out["detail"], "clear it" in out["detail"]), ("fail", True, True))
+
     def test_a_fenced_worker_socket_beside_the_core_socket_fails_too(self):
         with tempfile.TemporaryDirectory() as d:
             core = str(Path(d) / "core.sock")

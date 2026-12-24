@@ -217,6 +217,7 @@ class Base(unittest.TestCase):
     def setUp(self):
         self.home = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.home)
+        self.track_sparrows()
         self.tasks = self.home / "task_dir"
         self.results = self.home / "result_dir"
         self.tasks.mkdir()
@@ -243,6 +244,30 @@ class Base(unittest.TestCase):
         ensure = mock.patch.object(keepalive, "ensure_sparrow", return_value=0)
         ensure.start()
         self.addCleanup(ensure.stop)
+
+    def track_sparrows(self):
+        """Keep every Sparrow stand-in started in this process, and end them before the folder is removed: one
+        writes its lock and status into `state` after the line a test waits for, and outlives the test."""
+        self.sparrows = sparrows = []
+
+        class Popen(subprocess.Popen):
+            def __init__(self, args, *a, **kw):
+                super().__init__(args, *a, **kw)
+                if not isinstance(args, (str, bytes)) and Path(os.fsdecode(args[0])).name == hatch_cli.SPARROW_COMMAND:
+                    self.detached = bool(kw.get("start_new_session"))
+                    sparrows.append(self)
+        patch = mock.patch.object(subprocess, "Popen", Popen)
+        patch.start()
+        self.addCleanup(self.end_sparrows)
+        self.addCleanup(patch.stop)
+
+    def end_sparrows(self):
+        for proc in self.sparrows:
+            # One keepalive detached has nobody else to reap it, so while poll() is None its pid is still its own.
+            # Its group too: the helpers it runs are its children. One a test started, that test kills and reaps.
+            if proc.detached and proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait(10)
 
     def hook_ran(self, age_s=0, sha=None, state=None):
         """The stamp the hook script writes each run, `age_s` old, for script `sha`."""
@@ -5476,6 +5501,10 @@ class Hold(Base):
         self.mxid = AGENT
         self.lane_record = True  # the drain has published its lane, as self.mxid
         self.send_lock = True  # and declares the send-lock protocol
+        # The owner's card has its own suite (test_hatch_owner_ask.py): here it always stands.
+        card = mock.patch.object(hatch_cli.owner_ask, "ensure", return_value={"state": "open", "operation_id": "hold-x"})
+        card.start()
+        self.addCleanup(card.stop)
 
     def env(self):
         env = py_env(self.home)
@@ -7931,7 +7960,7 @@ class DeliveryDestination(unittest.TestCase):
                 mock.patch.object(gb, "_STATE", state), \
                 mock.patch.object(gb, "_reenroll_identity", return_value="@a:ag2.space"):
             self.assertFalse(gb._room_is_deliverable_here("!r:ag2.space"))
-        d.assert_called_once_with("!r:ag2.space", "ag2.space")
+        d.assert_called_once_with("!r:ag2.space", "ag2.space", gb._serves_bare_room)
         with mock.patch.object(delivery_destination, "route", return_value=("x", None, "")) as r:
             self.assertEqual(gb._proactive_route("b"), ("x", None, ""))
         r.assert_called_once_with("b", skip_after_channel=gb.DELIVERY_SKIP_AFTER_CHANNEL)

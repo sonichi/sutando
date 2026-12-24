@@ -234,6 +234,8 @@ class Lifecycle(unittest.TestCase):
         outbox = self.bridges.ws / "results" / ".outbox"
         self.assertTrue(any(outbox.rglob(f"*{TID}.wake-ep1*")), "the woken result rides its own item")
 
+        # The relay has the result before the bridge has its answer; until then the run still counts as executing.
+        self.bridges.wait_logged(proc, f"archived result for {WOKEN}")
         acks = len(self.relay.acks)
         self.relay.queue.append(_task(wake=self.WAKE, lease_id="lease-3"))
         self.bridges.wait_logged(proc, f"wake for {TID}: not run here")

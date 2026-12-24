@@ -28,9 +28,11 @@ An installed skill may declare a `result_gate` (skills/MANIFEST.md): for a task'
 (`task-*.txt`) the CLI runs each gate's `check(path, text)` on the body before publishing, and
 publishes the text it returns. A gate's refusal publishes nothing (exit 4). A gate that is declared
 but cannot run (its script missing or outside its skill, a load failure, or it raises) holds the
-body too (exit 5). Any other result (a proactive alert included) never loads a gate; with none
-declared, or in a copy without the engine's skill scan, nothing changes. `--result-gate <path>`
-adds a gate to the declared ones; it never replaces them.
+body too (exit 5). A gate sees only the results its manifest's `result_gate_results` lists
+(default: task results only). A proactive result (`proactive-*.txt`) loads only the gates that list
+`proactive`, with the same refusal and hold outcomes; `--machine-notice` is a script's own opt-out
+that skips them. With none declared, or in a copy without the engine's skill scan, nothing
+changes. `--result-gate <path>` adds a gate to the task results' declared ones; it never replaces them.
 
 CLI exit codes: 0 published; 2 refused or misused (nothing written); 3 published, but the
 directory could not be synced afterwards (`PublishedUnconfirmed`), so the body is visible and a
@@ -47,7 +49,8 @@ from pathlib import Path
 
 __all__ = ["STAGED_SUFFIX", "PublishedUnconfirmed", "EXIT_PUBLISHED_UNCONFIRMED", "RESULT_GATE",
            "EXIT_RESULT_GATE_REFUSED", "EXIT_RESULT_GATE_UNAVAILABLE", "ResultGateUnavailable",
-           "result_gates", "apply_result_gates", "is_task_result", "stage_text",
+           "result_gates", "proactive_result_gates", "apply_result_gates", "is_task_result",
+           "is_proactive_result", "stage_text",
            "is_staged_for", "publish_staged", "publish_text", "undeliverable_reason", "retired_path",
            "result_labels_for", "main"]
 
@@ -56,6 +59,7 @@ EXIT_PUBLISHED_UNCONFIRMED = 3
 EXIT_RESULT_GATE_REFUSED = 4
 EXIT_RESULT_GATE_UNAVAILABLE = 5
 RESULT_GATE = "result_gate"
+RESULT_GATE_RESULTS = "result_gate_results"
 
 
 class PublishedUnconfirmed(OSError):
@@ -309,6 +313,17 @@ def is_task_result(path) -> bool:
     return name.startswith("task-") and name.endswith(".txt")
 
 
+def is_proactive_result(path) -> bool:
+    """True for a proactive result file, which loads only the gates that ask for it."""
+    name = Path(path).name
+    return name.startswith("proactive-") and name.endswith(".txt")
+
+
+def proactive_result_gates() -> list:
+    """The declared gate scripts whose manifest lists `proactive` in `result_gate_results`; [] when none."""
+    return _declared_gates("proactive")
+
+
 def result_gates(extra=None) -> list:
     """The declared result-gate scripts, then `extra` when given; [] when none is declared and this
     copy has no skill scan. A declaration whose script is missing or outside its skill, or an `extra`
@@ -318,7 +333,7 @@ def result_gates(extra=None) -> list:
     return _declared_gates() + ([Path(extra)] if extra else [])
 
 
-def _declared_gates() -> list:
+def _declared_gates(kind: str = "task") -> list:
     try:
         try:
             from . import skill_roots
@@ -327,8 +342,15 @@ def _declared_gates() -> list:
     except ImportError:
         return []
     roots = skill_roots.skill_roots(_helpers()[3].resolve_workspace(migrate=False))
-    usable = skill_roots.declared_scripts(RESULT_GATE, roots, (".py",))
-    broken = sorted({n for n, _ in skill_roots.declared_values(RESULT_GATE, roots)} - {n for n, _ in usable})
+    scopes = {n: v for n, v in skill_roots.declared_values(RESULT_GATE_RESULTS, roots)}
+
+    def wants(name):
+        listed = scopes.get(name)
+        return kind in (listed if isinstance(listed, list) else ["task"])
+
+    usable = [(n, s) for n, s in skill_roots.declared_scripts(RESULT_GATE, roots, (".py",)) if wants(n)]
+    declared = {n for n, _ in skill_roots.declared_values(RESULT_GATE, roots) if wants(n)}
+    broken = sorted(declared - {n for n, _ in usable})
     if broken:
         raise ResultGateUnavailable(f"{', '.join(broken)} declares {RESULT_GATE} but its script is "
                                     "missing or outside the skill (an incomplete install)")
@@ -385,17 +407,19 @@ def result_labels_for(text: str, title=None, outcome=None, parent=None) -> "tupl
 
 
 _USAGE = ("usage: result_publish.py [--allow-undeliverable] [--title TEXT] [--outcome TEXT]"
-          " [--parent TASK_ID] [--result-gate PATH] <path>"
+          " [--parent TASK_ID] [--result-gate PATH] [--machine-notice] <path>"
           "   (body on stdin)")
 
 
 def _parse(args: list[str]):
-    """(path, allow, title, outcome, parent, gate), or None for a malformed command line."""
-    allow, flags, paths = False, {}, []
+    """(path, allow, title, outcome, parent, gate, machine), or None for a malformed command line."""
+    allow, machine, flags, paths = False, False, {}, []
     it = iter(args)
     for a in it:
         if a == "--allow-undeliverable":
             allow = True
+        elif a == "--machine-notice":
+            machine = True
         elif a in ("--title", "--outcome", "--parent", "--result-gate"):
             value = next(it, None)
             if value is None or a in flags:
@@ -408,7 +432,7 @@ def _parse(args: list[str]):
     if len(paths) != 1:
         return None
     return (paths[0], allow, flags.get("--title"), flags.get("--outcome"), flags.get("--parent"),
-            flags.get("--result-gate"))
+            flags.get("--result-gate"), machine)
 
 
 def main(argv: list[str]) -> int:
@@ -424,7 +448,7 @@ def _main(argv: list[str]) -> int:
     if parsed is None:
         print(_USAGE, file=sys.stderr)
         return 2
-    path, allow, title, outcome, parent, gate = parsed
+    path, allow, title, outcome, parent, gate, machine = parsed
     rel = Path(path)
     if not rel.is_absolute() and (len(rel.parts) != 2 or rel.parts[0] != "results" or rel.parts[1] in (".", "..")):
         # A relative path is anchored to the workspace; anything but results/<name> lands where no lane reads.
@@ -445,7 +469,10 @@ def _main(argv: list[str]) -> int:
     path = str(stamped)
     text = sys.stdin.read()
     try:
-        gates = result_gates(gate) if is_task_result(path) else []
+        if is_task_result(path):
+            gates = result_gates(gate)
+        else:
+            gates = proactive_result_gates() if is_proactive_result(path) and not machine else []
         refusal, text = apply_result_gates(path, text, gates)
     except ResultGateUnavailable as exc:
         print(f"result_publish: held, a result gate cannot run: {exc}; nothing was published; "

@@ -514,6 +514,9 @@ assert m._acquire_singleton()
 def term(*_):
     time.sleep(linger)                    # still alive, still holding, for a while after SIGTERM
     open(os.environ["HOLDER_EXITING"], "w").close()
+    go = os.environ.get("HOLDER_MAY_EXIT")
+    while go and not os.path.exists(go):  # still holding, until the test says its last probe is over
+        time.sleep(0.01)
     os._exit(0)
 
 
@@ -551,9 +554,11 @@ class Wedged(ha.Base):
         stop.start()
         self.addCleanup(stop.stop)
 
-    def holder(self, linger=0.0, error="network: connection reset", age=keepalive.WEDGED_AFTER_S + 60):
+    def holder(self, linger=0.0, error="network: connection reset", age=keepalive.WEDGED_AFTER_S + 60, may_exit=None):
         self.exiting = self.base / f"exiting-{time.monotonic_ns()}"
         env = dict(ha.py_env(self.base), **bridge_env(self.base, once=""), HOLDER_EXITING=str(self.exiting))
+        if may_exit:
+            env["HOLDER_MAY_EXIT"] = str(may_exit)
         proc = subprocess.Popen([sys.executable, "-c", WEDGED_HOLDER, str(linger), error, TID, str(age)],
                                 env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
         self.addCleanup(lambda: proc.returncode is None and proc.kill())
@@ -572,25 +577,31 @@ class Wedged(ha.Base):
         self.assertEqual(label, "up-not-connected")
 
     def test_the_holder_is_gone_before_any_pass_can_take_the_lock(self):
-        proc = self.holder(linger=1.5)
+        may_exit = self.base / "may-exit"
+        proc = self.holder(linger=1.5, may_exit=may_exit)
         self.assertEqual(keepalive.wedged_holder(self.cfg, time.time()), proc.pid)
         m = load_bridge(self.base)
         self.addCleanup(m._release_singleton)
         out = {}
         stopper = threading.Thread(target=lambda: out.update(r=keepalive._keep_listener(self.cfg, time.time())))
         stopper.start()
-        overlaps, got = [], False
-        while stopper.is_alive():
-            alive = not self.exiting.exists()     # written by the holder only as it exits
+        overlaps, probes = [], 0
+        # Probe only while the holder waits for `may_exit`: a probe that took the freed lock would
+        # read to keepalive as a new holder.
+        while stopper.is_alive() and not self.exiting.exists():
             state = hook_fetch.bridge_state(self.cfg)
             got = m._acquire_singleton()
-            if alive and (got or state == hook_fetch.NONE):
+            if got or state == hook_fetch.NONE:
                 overlaps.append((state, got))
             if got:
                 m._release_singleton()
+            probes += 1
             time.sleep(0.05)
+        self.assertTrue(self.exiting.exists(), "the holder ended without its own exit")
+        may_exit.touch()
         stopper.join()
         self.assertEqual(overlaps, [], "a pass could poll beside the holder")
+        self.assertGreater(probes, 0, "the holder was never probed while it was stopping")
         self.assertIsNotNone(proc.returncode)
         self.assertEqual(out["r"][1:], (0, 0, keepalive.LISTENER_WEDGED), "left stopped: the hook takes over")
         self.assertEqual(hook_fetch.bridge_state(self.cfg), hook_fetch.NONE)
@@ -1597,7 +1608,7 @@ class OutboundOwnership(unittest.TestCase):
         def blocked(method, path, body=None, **k):
             if path == "/v1/results":
                 succ["proc"] = subprocess.Popen([sys.executable, "-c", BLOCKED_OUTBOUND_SUCCESSOR], env=env,
-                                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+                                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
                 self.assertTrue(read_until(succ["proc"].stdout, "waiting"))
                 time.sleep(1.5)                    # the send is stuck; the successor is trying the locks
                 succ["early"] = succ["proc"].poll()
@@ -1605,12 +1616,41 @@ class OutboundOwnership(unittest.TestCase):
         m._req = blocked
         m._serve_once(5)
         m._release_singleton()
-        out, _ = succ["proc"].communicate(timeout=30)
-        report = json.loads([ln for ln in out.splitlines() if ln.startswith("{")][-1])
+        out, err = succ["proc"].communicate(timeout=30)
+        reports = [ln for ln in out.splitlines() if ln.startswith("{")]
+        self.assertTrue(reports, f"the successor printed no report (exit {succ['proc'].returncode})"
+                                 f"\nstderr: {err[-2000:]}")
+        report = json.loads(reports[-1])
         self.assertIsNone(succ["early"], "the successor did not get the locks during the send")
         self.assertGreaterEqual(report["waited"], 1.4)
         self.assertEqual(report["inflight"], [], "it starts from the set the pass saved after delivering")
         self.assertEqual([b["body"] for b in relay.posts("/v1/results")], ["hello back"])
+
+    def test_a_pass_that_lets_go_between_a_refused_take_and_the_holder_read_is_followed(self):
+        base = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, base, True)
+        m = load_bridge(base, once="")
+        takes = iter([False, True])
+        with mock.patch.object(m, "_acquire_singleton", lambda: next(takes)), \
+                mock.patch.object(m, "_hook_pass_holds", return_value=False):
+            self.assertTrue(m._take_locks(5), "the lock the pass freed is taken, not stood down from")
+        with mock.patch.object(m, "_acquire_singleton", return_value=False), \
+                mock.patch.object(m, "_hook_pass_holds", return_value=False):
+            self.assertFalse(m._take_locks(5), "a bridge that is not a pass still stands it down")
+
+    def test_the_identity_lock_alone_freed_between_a_refused_take_and_the_holder_read_is_taken(self):
+        base = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, base, True)
+        m = load_bridge(base, once="")
+        takes = iter([False, True])
+        with mock.patch.object(m, "_acquire_singleton", return_value=True), \
+                mock.patch.object(m, "_acquire_identity", lambda: next(takes)), \
+                mock.patch.object(m, "_hook_pass_holds", return_value=False):
+            self.assertTrue(m._take_locks(5), "the identity lock the pass freed is taken, not stood down from")
+        with mock.patch.object(m, "_acquire_singleton", return_value=True), \
+                mock.patch.object(m, "_acquire_identity", return_value=False), \
+                mock.patch.object(m, "_hook_pass_holds", return_value=False):
+            self.assertFalse(m._take_locks(5), "an identity another bridge holds still stands it down")
 
 
 class Liveness(unittest.TestCase):

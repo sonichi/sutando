@@ -229,6 +229,61 @@ class ShimTest(unittest.TestCase):
             self.assertEqual(shim.to_server(json.dumps({"jsonrpc": "2.0", "method": method}) + "\n", names, pending),
                              (None, None), "a notification of another method is dropped")
 
+    def test_non_string_methods_are_refused_without_interrupting_a_batch(self):
+        names, pending = shim.Names({"room.list"}), set()
+        for method in (None, False, True, 7, 1.5, [], ["ping"], {}, {"name": "ping"}):
+            with self.subTest(method=method):
+                request = {"jsonrpc": "2.0", "id": "bad", "method": method}
+                forward, reply = shim.to_server(json.dumps(request) + "\n", names, pending)
+                self.assertIsNone(forward)
+                self.assertEqual(json.loads(reply)["error"]["code"], shim.NOT_GRANTED)
+                del request["id"]
+                self.assertEqual(shim.to_server(json.dumps(request) + "\n", names, pending), (None, None))
+                batch = [dict(request, id="bad"), request, {"jsonrpc": "2.0", "id": "ok", "method": "ping"}]
+                forward, reply = shim.to_server(json.dumps(batch) + "\n", names, pending)
+                self.assertEqual(json.loads(forward), [batch[-1]])
+                self.assertEqual([r["id"] for r in json.loads(reply)], ["bad"])
+        self.assertEqual(pending, set())
+
+    def test_non_string_server_tool_names_are_omitted_without_losing_the_granted_tools(self):
+        names, pending = shim.Names({"room.list", "ag2.whoami"}), set()
+        shim.to_server('{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n', names, pending)
+        bad = [None, False, 7, [], ["room.list"], {}, {"name": "room.list"}]
+        tools = [{"name": "room.list"}] + [{"name": v} for v in bad] + [{"name": "ag2.whoami"}]
+        reply = shim.to_client(json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"tools": tools}}) + "\n",
+                               names, pending)
+        self.assertEqual([t["name"] for t in json.loads(reply)["result"]["tools"]], ["room_list", "ag2_whoami"])
+        self.assertEqual(names.server_name("room_list"), "room.list")
+        self.assertEqual(names.server_name("ag2_whoami"), "ag2.whoami")
+        self.assertEqual(pending, set())
+
+    def test_stdio_connection_keeps_serving_after_malformed_method_and_tool_names(self):
+        messages = [{"jsonrpc": "2.0", "id": 1, "method": []},
+                    {"jsonrpc": "2.0", "id": 2, "method": {}},
+                    {"jsonrpc": "2.0", "method": {"name": "ping"}},
+                    {"jsonrpc": "2.0", "id": 3, "method": "initialize", "params": {}},
+                    {"jsonrpc": "2.0", "id": 4, "method": "tools/list"},
+                    {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "room.list"}},
+                    {"jsonrpc": "2.0", "id": 6, "method": "ping"}]
+        with tempfile.TemporaryDirectory() as d:
+            server, seen = Path(d) / "server.py", Path(d) / "seen.jsonl"
+            server.write_text(FAKE_SERVER)
+            names = ["room.list", [], {}, "ag2.whoami"]
+            result = subprocess.run([sys.executable, "-m", "ag2_sparrow.mcp_name_shim", "--",
+                                     sys.executable, str(server), json.dumps(names), str(seen)],
+                                    input="".join(json.dumps(m) + "\n" for m in messages),
+                                    capture_output=True, text=True, timeout=30, cwd=str(PKG_ROOT),
+                                    env=hermetic_env(**OWNER_GRANT))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            replies = {r["id"]: r for r in map(json.loads, result.stdout.splitlines())}
+            self.assertEqual(set(replies), {1, 2, 3, 4, 5, 6})
+            self.assertEqual([replies[i]["error"]["code"] for i in (1, 2)], [shim.NOT_GRANTED] * 2)
+            self.assertEqual([t["name"] for t in replies[4]["result"]["tools"]], ["room_list", "ag2_whoami"])
+            self.assertEqual(replies[5]["result"]["content"][0]["text"], "room.list")
+            self.assertEqual(replies[6]["result"], {})
+            self.assertEqual([m["method"] for m in map(json.loads, seen.read_text().splitlines())],
+                             ["initialize", "tools/list", "tools/call", "ping"])
+
     def test_events_subscribe_and_a_garbage_line_never_reach_the_server_and_allowed_methods_still_work(self):
         sess = Session()
         init = sess.ask({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})

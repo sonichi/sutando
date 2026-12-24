@@ -358,6 +358,10 @@ or the vault, because the proxy mints from that file alone.
 Check it with `ag2.whoami`: it answers `Authenticated as @<agent> (agent)`. Agents
 whose kind is `sutando` or `acp` can make the exchange; others get a 401 naming the reason.
 
+The stdio name shim used by Sparrow's MCP clients refuses non-string method names and drops
+non-string tool names from a server's list without ending the connection. This applies to every
+engine using the shim; valid calls still require the same tool and turn grants.
+
 ## Meta Hatch agents (`ag2-sparrow[hatch]`)
 
 A Meta Hatch agent (for example Muse) can let Sparrow do the receiving and keep
@@ -398,8 +402,34 @@ outside the wake (no worker_note) ends it with `ag2-sparrow-hatch no-reply
 like `reply`: exit 0 once Sparrow has settled the task with the gateway, 1 when
 it was not, 3 when it is queued but not confirmed. Work that needs
 GitHub, connectors, credentials or a browser ends in a `HANDOFF` block for the
-main session. An item that waits for the owner's go is parked with
-`ag2-sparrow-hatch hold <result_file>` before its `HANDOFF` block: it queues one
+main session. An item that needs the owner's go is parked with
+`ag2-sparrow-hatch hold --ask <result_file>`, with the agent's recommendation and exact
+proposal on stdin (at most 1,200 characters; without `--ask` the card says only who asked
+for what). It asks the owner first: one `room.question.ask` card in the agent's DM with its
+owner, Approve or Decline, answerable by the owner alone and open for 7 days, sent with the
+relay token Sparrow already holds. The proposal, the operation id (`hold-<task id>`) and the
+question's id are kept in `RESULT_DIR/.task-holds/<task id>.ask`, written before the call, so
+a repeat asks with the same words and never makes a second card. An id already used for other
+words is looked up: that card counts only when its question, DM, owner and words are these;
+otherwise the item is held, no replacement is sent, the owner is told once in their DM, and the
+item ends after 7 days like any other. (The server finds an earlier question by its operation
+id only when the ask named a task.) If the owner cannot be asked (no owner
+DM, no token, a refusal), `hold` tells the asker so and closes the item; if nobody can say
+whether the card arrived, the room gets one line that says so instead of "I've asked my
+owner.", the item is held, and the keepawake run sends the same card again under the same id. The answer is read back from
+S.space, never from quoted text: only the owner's own `approve` on that card frees the item,
+which the wake then lists with `owner_approved` (the proposal and the `result_file` to answer).
+Right before acting, the agent runs `ag2-sparrow-hatch approved <result_file>`, which reads the
+card once more and gives one go: exit 0 to the one caller that may act, 1 when the approval was
+used, withdrawn or never given, 3 when it could not be read. A no, or a card that was changed,
+withdrawn or lapsed (read on the keepawake run, so within about 15 minutes; one that cannot be
+read is skipped, and ends after its 7 days), ends the item with one line to the asker. One lock
+per task covers reading, sending and changing its card record, so two workers send one card and
+get one go. Before the card or the notice is sent, the bridge's own guard must confirm that the
+DM holds exactly the agent and its registered owner now.
+What its relay reads can't say is read over MCP by the same rule; someone else in either read
+stops the send, and the listener's log says why. A yes counts only while the one who gave
+it is still that owner. `approved` guarantees one go, not what the agent does with it. Once the card stands, `hold` queues one
 line to the item's room (in its thread when it has one), then records a hold marker
 (`RESULT_DIR/.task-holds/<task id>.json`). The line is the served `runtime_text.held_line` from the
 setup cache `wake-context` reads, when that cache is usable and the line is one plain
@@ -407,7 +437,7 @@ printable line of at most 300 characters with no backtick, no leading `[` or spa
 delivery marker anywhere in it (judged by `result_markers.neutralize_markers`, so a mid-line
 `[dm-only]`, `[attach: …]` or `[channel: …]` is refused) and no `@`, so it cannot mention
 anyone (`@room` or `@user:server`). Markdown or HTML in it is posted as plain text;
-otherwise it is the built-in "Waiting for my owner's go on this.". The line is never queued twice: a
+otherwise it is the built-in "I've asked my owner.". The line is never queued twice: a
 durable record (`<task id>.notice` beside the marker) is written before it is
 queued, and only the caller that wrote it queues the line. A hold is recorded
 only once the line is proven queued, being sent, or delivered per the drain's
@@ -1101,6 +1131,11 @@ The served tunables (`keepawake_interval_s`, `stuck_task_age_s`,
 sets. Until a setup is fetched and cached, the built-in text and defaults
 apply.
 
+When a revision is announced and no usable copy of it arrived, the keepawake run reads the
+`package` pin (target version and wheel sha256) from the agent's own `agent.setup.steps` over
+MCP, for that revision only. It is used for the upgrade alone and never cached; the wording
+stays the built-in one.
+
 When the served `target_version` is above the installed version, the keepawake
 run starts one detached upgrade per target and logs its decision on its line
 (`upgrade=off`, `current`, `no-hashes`, `hand-made-service`, `0.6.0:started`, ...).
@@ -1158,6 +1193,9 @@ the snapshot are restored, and an interrupted restore resumes on the next run. E
 upgraded. A changed hook definition is not applied: the hook wakes the agent once
 with install's `REQUIRED hook:` line. `AUTO_UPGRADE=0` in the install config turns
 self-upgrade off; install keeps it.
+A copy pip installed from the index or from a local wheel file is upgraded; an editable install,
+a source tree, a repository, a web address or an sdist is left alone (`unsupported-install`).
+A failed upgrade is undone from the snapshot taken before it, never from the original file.
 
 ### Two listeners on one host
 

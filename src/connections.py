@@ -1793,6 +1793,21 @@ def connection_for_room(room_id: Optional[str], workspace: Optional[Path] = None
     return dict(_server_row(rows, server))
 
 
+def serves_bare_room(instance: str, room_id: str, workspace: Optional[Path] = None) -> bool:
+    """Whether the core lane `instance` serves `room_id`, an id that names no server: the row
+    `connection_for_room` acts through there, else the only row; with neither, the unsuffixed bridge."""
+    row = connection_for_room(room_id, workspace, environ={})
+    if row is None:
+        try:
+            rows = _core_rows(_read(record_path(workspace)))
+        except (SchemaError, OSError):
+            rows = []
+        if len(rows) != 1:
+            return not instance
+        row = rows[0]
+    return instance in [str(row["instance"])] + alias_instances(row)
+
+
 def _server_row(rows: list, server: str) -> dict:
     """The row serving `server` among `rows`; NoConnectionForRoom when none does or it is disconnected."""
     row = next((r for r in rows if server in _row_servers(r)), None)
