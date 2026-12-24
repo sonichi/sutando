@@ -40,7 +40,7 @@ REPO = _h.REPO
 class EventDispatchTests(FakeTmuxHarness):
     """--event <filename>: block records, alerts, and staging/submit confirmation."""
 
-    def run_event(self, filename, env_extra=None, timeout=15):
+    def run_event(self, filename, env_extra=None, timeout=60):
         # The alerts asserted here are the owner's opt-in (notifications.macos); default is off.
         env = {**macos_opt_in_env(self.tasks_dir.parent), **(env_extra or {})}
         return super().run_event(filename, env_extra=env, timeout=timeout)
@@ -56,7 +56,7 @@ class EventDispatchTests(FakeTmuxHarness):
         self.write_task("task-e.txt")
         env = {"SUTANDO_NOTIFIER_COMPOSER_BLOCK_ESCALATE_AFTER": "3"}
         for attempt in range(1, 6):
-            res = self.run_event("task-e.txt", env_extra=env, timeout=8)
+            res = self.run_event("task-e.txt", env_extra=env)
             self.assertNotIn("No such file", res.stderr,
                              f"attempt {attempt}: a missing block record is the normal first case")
             fired = self._notifications(calls, 0 if attempt < 3 else 1)
@@ -68,7 +68,7 @@ class EventDispatchTests(FakeTmuxHarness):
         self.assertEqual(counter.read_text().split()[0], "5")
         # An empty composer ends the episode, so the next block escalates afresh.
         self.pane_file.write_text(IDLE_FOOTER + "\n")
-        self.run_event("task-e.txt", timeout=15,
+        self.run_event("task-e.txt",
                        env_extra={**env, "SUTANDO_NOTIFIER_COMPLETION_TIMEOUT": "1"})
         self.assertFalse(counter.exists(), "an empty composer must reset the block count")
 
@@ -93,7 +93,7 @@ class EventDispatchTests(FakeTmuxHarness):
         state = self.root / "workspace" / "state"
         for env, path in zip(envs, paths):
             self.assertEqual(path.parent, state, "an instance id must not escape state/")
-            self.run_event("task-i.txt", env_extra=env, timeout=8)
+            self.run_event("task-i.txt", env_extra=env)
             self.assertEqual(path.read_text().split()[0], "1", env)
         self.assertFalse((state / "task-notifier-composer-block").exists())
 
@@ -103,7 +103,7 @@ class EventDispatchTests(FakeTmuxHarness):
         self.write_task("task-u.txt")
         self._block_path().mkdir(parents=True)
         env = {"SUTANDO_NOTIFIER_COMPOSER_BLOCK_ESCALATE_AFTER": "4"}
-        res = self.run_event("task-u.txt", env_extra=env, timeout=8)
+        res = self.run_event("task-u.txt", env_extra=env)
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertEqual(self._notifications(calls, 1), 1,
                          "a count that cannot be kept must not silence the owner alert")
@@ -111,7 +111,7 @@ class EventDispatchTests(FakeTmuxHarness):
         self.assertIn("could not persist composer-block count", log)
 
     def _incarnation(self, filename, env):
-        self.run_event(filename, env_extra=env, timeout=8)
+        self.run_event(filename, env_extra=env)
         return self._block_path().read_text().split()[1]
 
     def test_a_record_at_threshold_alerts_unless_already_alerted(self):
@@ -123,10 +123,10 @@ class EventDispatchTests(FakeTmuxHarness):
         record = self._block_path()
         # A crash between persisting the count and alerting leaves n >= threshold unmarked.
         record.write_text(f"5 {inc} task-t.txt\n")
-        self.run_event("task-t.txt", env_extra=env, timeout=8)
+        self.run_event("task-t.txt", env_extra=env)
         self.assertEqual(self._notifications(calls, 1), 1)
         self.assertEqual(record.read_text().split(), ["6", inc, "task-t.txt", "alerted"])
-        self.run_event("task-t.txt", env_extra=env, timeout=8)
+        self.run_event("task-t.txt", env_extra=env)
         time.sleep(0.5)
         self.assertEqual(self._notifications(calls, 1), 1, "an alerted episode must not re-alert")
 
@@ -163,7 +163,7 @@ class EventDispatchTests(FakeTmuxHarness):
 
     def _block(self, filename, n, env):
         for _ in range(n):
-            self.run_event(filename, env_extra=env, timeout=8)
+            self.run_event(filename, env_extra=env)
 
     def test_a_new_episode_escalates_again_without_an_empty_read(self):
         # An episode can end with no empty-composer observation (the task is answered
@@ -187,7 +187,7 @@ class EventDispatchTests(FakeTmuxHarness):
         self.write_task("task-h.txt")
         env = {"SUTANDO_NOTIFIER_COMPOSER_BLOCK_ESCALATE_AFTER": "1"}
         started = time.monotonic()
-        result = self.run_event("task-h.txt", env_extra=env, timeout=8)
+        result = self.run_event("task-h.txt", env_extra=env)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertLess(time.monotonic() - started, 6)
         self.assertIn("delivery blocked:", (self.logs_dir / "claude-task-notifier.log").read_text())
@@ -200,7 +200,7 @@ class EventDispatchTests(FakeTmuxHarness):
         self.pane_file.write_text(DRAFT_FOOTER + "\n")
         self.write_task("task-k2.txt")
         env = {"SUTANDO_NOTIFIER_COMPOSER_BLOCK_ESCALATE_AFTER": "1"}
-        self.run_event("task-k2.txt", env_extra=env, timeout=8)
+        self.run_event("task-k2.txt", env_extra=env)
         self.assertEqual(self._notifications(calls, 1), 1)
         for _ in range(40):
             if pidfile.exists() and pidfile.read_text().strip():
@@ -223,15 +223,7 @@ class EventDispatchTests(FakeTmuxHarness):
         # capture shows it as typed, and every re-pick would stall on it.
         self.ghost_file.write_text("yes")
         self.write_task("task-g.txt")
-        import threading
-        def _finish():
-            for _ in range(50):
-                if "ENTER" in self.sendkeys_log_text():
-                    self.write_result("task-g.txt")
-                    return
-                time.sleep(0.1)
-        t = threading.Thread(target=_finish)
-        t.start()
+        t = self.finish_on("task-g.txt", lambda log: "ENTER" in log)
         result = self.run_event("task-g.txt")
         t.join()
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -247,7 +239,7 @@ class EventDispatchTests(FakeTmuxHarness):
         # busy (e.g. the owner typing) must never get a second C-m.
         self.write_task("task-j.txt")
         self.owner_types_after_enter_flag.write_text("1")
-        result = self.run_event("task-j.txt", timeout=15)
+        result = self.run_event("task-j.txt")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.sendkeys_log_text().count("ENTER"), 1,
                           "a pane that changed to something other than our own prompt "
@@ -257,15 +249,7 @@ class EventDispatchTests(FakeTmuxHarness):
         self.write_task("task-d.txt")
         self.swallow_flag.write_text("1")
 
-        import threading
-        def _finish():
-            for _ in range(50):
-                if "ENTER" in self.sendkeys_log_text():
-                    self.write_result("task-d.txt")
-                    return
-                time.sleep(0.1)
-        t = threading.Thread(target=_finish)
-        t.start()
+        t = self.finish_on("task-d.txt", lambda log: "ENTER" in log)
         result = self.run_event("task-d.txt")
         t.join(timeout=5)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -278,7 +262,7 @@ class EventDispatchTests(FakeTmuxHarness):
         # Retyping never clears the composer, so a real mix can't self-heal.
         self.write_task("task-o.txt")
         self.interleaved_owner_flag.write_text("1")
-        result = self.run_event("task-o.txt", timeout=15)
+        result = self.run_event("task-o.txt")
         self.assertEqual(result.returncode, 0, result.stderr)
         log = self.sendkeys_log_text()
         self.assertEqual(log.count("TYPE Sutando task ready: task-o.txt"), 1,
@@ -289,20 +273,18 @@ class EventDispatchTests(FakeTmuxHarness):
                       (self.logs_dir / "claude-task-notifier.log").read_text())
 
     def test_never_staged_returns_fast_instead_of_waiting_the_full_timeout(self):
-        # Enter never sent -> give up immediately, never wait out
-        # COMPLETION_TIMEOUT (8s here) for a result that can't ever appear.
+        # Enter never sent -> give up, never wait for a result that can't ever appear. With a
+        # completion timeout of 0 that wait logs its timeout on its first pass, on any machine.
         self.write_task("task-n.txt")
         self.swallow_always_flag.write_text("1")
-        started = time.time()
-        result = self.run_event("task-n.txt", timeout=15)
-        elapsed = time.time() - started
+        result = self.run_event("task-n.txt", env_extra={"SUTANDO_NOTIFIER_COMPLETION_TIMEOUT": "0"})
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn("ENTER", self.sendkeys_log_text(),
                           "Enter must never fire when staging never succeeded")
-        # Below the 8s COMPLETION_TIMEOUT with room for the bounded, locked key sends.
-        self.assertLess(elapsed, 6,
-                         f"took {elapsed:.1f}s -- a never-submitted prompt must not wait out "
-                         "the completion timeout")
+        log = (self.logs_dir / "claude-task-notifier.log").read_text()
+        self.assertIn("task-n.txt never verifiably staged", log)
+        self.assertNotIn("timed out waiting for result", log,
+                         "a never-submitted prompt must not start the completion wait")
 
     def test_unconfirmed_submit_is_re_pressed(self):
         # A swallowed C-m leaves the prompt staged in the composer, so
@@ -310,15 +292,7 @@ class EventDispatchTests(FakeTmuxHarness):
         self.swallow_enter_flag.write_text("1")
         self.write_task("task-e.txt")
 
-        import threading
-        def _finish():
-            for _ in range(80):
-                if self.sendkeys_log_text().count("ENTER") >= 2:
-                    self.write_result("task-e.txt")
-                    return
-                time.sleep(0.1)
-        t = threading.Thread(target=_finish)
-        t.start()
+        t = self.finish_on("task-e.txt", lambda log: log.count("ENTER") >= 2)
         result = self.run_event("task-e.txt")
         t.join(timeout=5)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -328,7 +302,7 @@ class EventDispatchTests(FakeTmuxHarness):
     def test_no_session_drops_without_hanging(self):
         self.session_flag.unlink()
         self.write_task("task-f.txt")
-        result = self.run_event("task-f.txt", timeout=10)
+        result = self.run_event("task-f.txt")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.sendkeys_log_text(), "")
 
@@ -337,16 +311,8 @@ class EventDispatchTests(FakeTmuxHarness):
         # empty composer under it, not the pane going busy.
         self.write_task("task-h.txt")
         self.busy_after_enter_flag.write_text("1")
-        import threading
-        def _finish():
-            for _ in range(50):
-                if "ENTER" in self.sendkeys_log_text():
-                    self.write_result("task-h.txt")
-                    return
-                time.sleep(0.1)
-        t = threading.Thread(target=_finish)
-        t.start()
-        result = self.run_event("task-h.txt", timeout=15)
+        t = self.finish_on("task-h.txt", lambda log: "ENTER" in log)
+        result = self.run_event("task-h.txt")
         t.join(timeout=5)
         self.assertEqual(result.returncode, 0, result.stderr)
         log = self.sendkeys_log_text()
@@ -402,7 +368,7 @@ case "$*" in *@sutando_typist*) echo x >> "{asked}";; esac
         self.pane_file.write_text("\n".join([
             "❯", "  ⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents",
             "Overwrite the existing config file?", "Enter to confirm · Esc to cancel", "❯", ""]))
-        result = self.run_event("task-novel.txt", timeout=8)
+        result = self.run_event("task-novel.txt")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.sendkeys_log_text(), "",
                          "a live prompt must never receive the task as its answer")

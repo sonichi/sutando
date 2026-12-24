@@ -332,6 +332,15 @@ def valid_local_task_id(tid) -> bool:
             and valid_broker_id(broker))
 
 
+def instance_local_id(task_id, other) -> "str | None":
+    """`other` as the named gateway instance that owns `task_id` stores it; None when `task_id`
+    has no instance prefix or `other` is not a bare broker id."""
+    if not valid_local_task_id(task_id) or not valid_broker_id(other):
+        return None
+    prefix, sep, _broker = split_run_id(task_id)[0].partition("~")
+    return f"{prefix}~{other}" if sep else None
+
+
 # A later local run of one served task (published again, or woken): `<local id>~~<n>`, n >= 2.
 # No local id contains `~~` (broker ids and instance names exclude `~`), so the split is exact.
 RUN_SEPARATOR = "~~"

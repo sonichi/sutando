@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import json
 import os
+import inspect
 import time
 from pathlib import Path
 from typing import Optional
@@ -97,6 +98,9 @@ def answered_cards(manager) -> list:
                     "action_id": req.chosen_action, "label": label,
                     "consequence": (subject.get("choices") or {}).get(req.chosen_action, ""),
                     "question": req.message, "tapped_at": req.updated_at,
+                    "words": req.answer if isinstance(req.answer, str) else (req.answer or {}).get("text")
+                    if isinstance(req.answer, dict) else None,
+                    "room": req.room or None,
                     "asker": subject.get("asker") or subject.get("by_worker") or CORE,
                     "claim": dict(subject.get("claim") or {})})
     return out
@@ -183,6 +187,18 @@ def _retired(manager, c: dict) -> dict:
             "close_message": f"not handed over: the card was settled meanwhile ({status})"}
 
 
+def _close(closer, ws: Path, c: dict, token: str) -> tuple:
+    """`closer(ws, ask_id, token[, answered])`: the pressed option goes along to a closer that takes it."""
+    try:
+        takes = len(inspect.signature(closer).parameters) >= 4
+    except (TypeError, ValueError):
+        takes = False
+    if not takes:
+        return closer(ws, c["ask_id"], token)
+    return closer(ws, c["ask_id"], token, {"label": c["label"], "at": c["tapped_at"], "words": c["words"],
+                                           "room": c["room"]})
+
+
 def clicks(workspace: Path, closer, manager=None, now: Optional[float] = None,
            caller: Optional[str] = None) -> list:
     """One dict per unsettled click on `caller`'s own cards (default this session), oldest first:
@@ -225,7 +241,7 @@ def clicks(workspace: Path, closer, manager=None, now: Optional[float] = None,
                     entry.update(_retired(manager, c))
                     out.append(entry)
                     continue
-            outcome, entry["close_message"] = closer(ws, c["ask_id"], claim["token"])
+            outcome, entry["close_message"] = _close(closer, ws, c, claim["token"])
             if outcome == CLOSED:
                 if stamp_claim(manager, c["hitl_id"], {**claim, "state": HANDED, "handed_at": clock(),
                                                        "lease": lease_mod.new(clock())}):

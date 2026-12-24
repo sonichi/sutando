@@ -551,6 +551,32 @@ block and no capability. With the skill's `QUOTA_SCOPED_WEEKLY_PUBLISH` on (the 
 report (`{"model", "used_pct", "resets_at"}`, most used first; absent when none is current); example in
 `contracts/quota_status.v1/heartbeat-scoped.json`.
 
+`health.quota_state` (`quota_state.v1`) says why a lane sends no `health.quota`, when that is known,
+and is only ever sent in its place, never beside it: `{"v": 1, "state": "unconfirmed", "reason":
+"account_changed"}` while the agent's Claude folder is signed in to another account than the one its
+session is known to make requests on. It carries no account name. It may also carry `account_reading`,
+the current reading of the account the folder is signed in to, which is that account's and not this
+session's: `{"scope": "account", "checked_at": <epoch>, "five_hour"?: {"used_pct", "resets_at"},
+"seven_day"?: {"used_pct", "resets_at"}}`, at least one window, from that account's own quota record
+entry, read within the last 10 minutes, its windows not yet reset. It has no limit state and no resume
+time, and is never a reason to hold, resume or switch anything. A client that does not know it shows
+what it shows for a missing block; one that does may show the numbers as the account's and say "Usage
+isn't known for this agent's session yet" (a later reading or a restart can confirm it; neither is
+promised by this object). The field is sent only while the last heartbeat answer lists `quota_state.account_reading` in its
+`accepts` (a list of strings): an answer without `accepts`, or without that entry, stops it at once
+(also right after a start, and when an older server answers again), and a later answer that lists it
+turns it on again. A broker that checks `quota_state` strictly drops the whole state on an extra key
+while still answering 200, so a refusal alone would never tell the sender. It is left out at the
+moment of sending when the folder's account or its switch generation is no longer the one the reading
+was taken for. A broker that refuses the field with 400 or 422 gets the same state without it, and
+beats without the field for the next hour. The broker takes exact keys, `scope` "account", at least
+one window, `used_pct` a number, and at most 768 bytes; one malformed reading is dropped alone.
+New states or reasons are added as new values; a client ignores one it does not
+know. A broker that answers `400` or `422` gets the same beat at once without it, before any other
+part is dropped, and beats without it for the next hour. Examples:
+`contracts/quota_state.v1/heartbeat-unconfirmed.json`,
+`contracts/quota_state.v1/heartbeat-unconfirmed-with-reading.json`.
+
 ### Task lifecycle *(opt-in: `REMOTE_TASK_LIFECYCLE_V2=1`)*
 
 - **Ack** adds `worker_id` (one lease-holder id per install, `state/relay-lease-worker-id`) and
@@ -675,8 +701,10 @@ report (`{"model", "used_pct", "resets_at"}`, most used first; absent when none 
   60 s per attachment upload). A reply that is still in flight after its turn (a deferred upload,
   an unreadable alias ledger, a held result, an unconfirmed post) holds its room's later replies
   until its outbox item is terminal (delivered or parked) or its task is settled; past
-  `ROOM_ORDER_MAX_WAIT_S` (120 s from the reply's write) it stops holding them, and a log line
-  says so. A result that posts nothing (`[no-send]`, `[REPLIED]`, `[deduped:]`) and one with no
+  `ROOM_ORDER_MAX_WAIT_S` (120 s from the reply's first send attempt, stamped once under the
+  outbox's `.first-attempts/` so a restart keeps it) it stops holding them, and a log line
+  says so. A room worker that fails mid-run logs once and hands its remaining replies back, so the
+  next pass offers them again in order. A result that posts nothing (`[no-send]`, `[REPLIED]`, `[deduped:]`) and one with no
   recorded room are delivered on a worker of their own. Right after an upgrade the map was
   written sorted, so the first pass may order the tasks already in flight by id.
 - Earlier ledgers (`relay-task-attempts.json`, `relay-task-attempts-v2.json`) are not read or
@@ -1041,6 +1069,13 @@ stays claimed; a restart's orphan recovery may then return it to its live name, 
 DELIVERED item is archived without a resend. Every handback to a live name uses a
 no-replace rename, so a newer file a producer wrote there is never overwritten.
 
+A `[channel: ]` room id may name no server: room version 12 ids are `!` and 43 characters of
+`[A-Za-z0-9_-]`, nothing looser. Such a file is posted by the only connection or, with several,
+by the primary (`connections.serves_bare_room`, the rule room tools act by); a room only a
+secondary connection can read refuses the post, which parks as any room refusal does. One whose
+send was never tried 24 hours after it was written parks `too-old` instead, with the logged
+requeue command; an outbox record with no attempt, dispatch mark or requeue on it is not a try.
+
 The file is still claimed by rename (`.sending.<pid>`, recovered by `_recover_orphan_proactive`
 when its owner dies): that is what keeps the other bridges polling `results/proactive-*.txt`
 off it. It does not decide delivery; the outbox item's claim and dispatch mark do, so a file
@@ -1251,13 +1286,20 @@ not promise downstream Matrix delivery.
   the first colon) decides, not membership: for a room on a server this install
   has no connection to, no bridge answers, the voice client gives up after 6 s and
   the session stays on the owner DM, even if a connected agent is a member of that
-  room. The same verdict gates the claim of a
+  room. A room id that names no server (room version 12) is answered for by the
+  connection that posts to it: the only one, else the primary. Which one that is can
+  change, so the voice agent asks for such a room every time and reuses no saved verdict. The same verdict gates the claim of a
   voice result, and only this shape: a file named
   `results/proactive-result-*.to-ag2space.txt` whose body's `[channel: !room]`
   redirect names a Matrix room. An unverified room's file is left in place,
   logged once per hold, and re-checked on every scan; it is released when the
-  room verifies and is never posted or rerouted to the owner DM before that,
-  with no age limit. Nothing else is ever held by this check: an untagged
+  room verifies. After 10 minutes of refusals in a row it goes to the owner's DM
+  instead, under one line saying why: the bridge claims the file and rewrites it to
+  the `[dm-only]` shape, so from then on it names no room and is sent once, to the DM.
+  The time counts while the bridge runs and the machine is awake; a restart starts it
+  again. It stays held, for its room, while there is no usable owner DM, when the
+  result guard withholds its body from that room, or when an earlier send to the room
+  may have gone through (the last two are logged once). Nothing else is ever held by this check: an untagged
   `proactive-result-*.txt` (whatever its body opens with), a tagged file with
   no room line or a skip marker, and any other `proactive-*.txt` follow the
   ordinary claim rules. Verdicts are cached 60 s per room on both sides;

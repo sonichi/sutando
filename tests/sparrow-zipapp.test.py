@@ -87,6 +87,13 @@ def test_smoke_cli(pyz):
     else:
         raise AssertionError("smoke_entry with no command did not exit")
     print("PASS smoke_entry CLI passes the pyz and refuses an empty command")
+    env = dict(smoke_entry.minimal_env(str(pyz.parent)), PYTHONPATH=str(pyz))
+    argv = subprocess.run([sys.executable, "-c", "from ag2_sparrow.team_guardrail import CONFINED_CODEX_ARGV as a;"
+                           "print('\\0'.join(a))"], capture_output=True, text=True, env=env, check=True).stdout.strip()
+    with contextlib.redirect_stdout(out):
+        assert smoke_entry.main(["--confined-codex", *argv.split("\0")]) == 0
+    assert "starts" in out.getvalue(), out.getvalue()
+    print("PASS the confined runner starts from inside the pyz")
 
 
 if __name__ == "__main__":

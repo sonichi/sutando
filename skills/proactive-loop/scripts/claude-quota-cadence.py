@@ -16,6 +16,9 @@ from typing import Any, Optional
 SEVEN_DAY_THRESHOLD = 0.80
 THROTTLED_MINUTES = 30
 STALE_AFTER_SECONDS = 30 * 60
+# Longer than the slow interval: a pass reads the record before its own reply is in it, so after a
+# slow interval a shorter limit would find it stale and keep the loop slow.
+READING_STALE_AFTER_SECONDS = THROTTLED_MINUTES * 60 * 3 // 2
 FALLBACK_NORMAL_CRON = "*/10 * * * *"
 _INTERVAL_CRON = re.compile(r"^\*/([1-9][0-9]*) \* \* \* \*$")
 
@@ -68,16 +71,18 @@ def choose_cadence(
     *,
     quota_age_seconds: Optional[float],
     base_url: Optional[str],
+    reading_age_seconds: Optional[float] = None,
 ) -> dict[str, Any]:
     normal_cron = _normal_cron(crons)
     match = _INTERVAL_CRON.fullmatch(normal_cron)
     utilization = _utilization_7d(quota)
-    stale = quota_age_seconds is None or quota_age_seconds > STALE_AFTER_SECONDS
     repo = Path(__file__).resolve().parents[3]
     quota_scripts = repo / "skills" / "quota-tracker" / "scripts"
     sys.path.insert(0, str(quota_scripts))
     from quota_availability import availability_decision
 
+    stale = quota_age_seconds is None or quota_age_seconds > STALE_AFTER_SECONDS or (
+        reading_age_seconds is not None and reading_age_seconds > READING_STALE_AFTER_SECONDS)
     decision = availability_decision(quota, base_url=base_url, stale=stale)
     available = decision["available"] and utilization is not None
     over_threshold = available and utilization >= SEVEN_DAY_THRESHOLD
@@ -123,9 +128,14 @@ def evaluate_paths(
     base_url: Optional[str] = None,
 ) -> dict[str, Any]:
     now = time.time() if now is None else now
+    reading_age = None
     try:
         quota = json.loads(quota_path.read_text())
+        sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "skills" / "quota-tracker" / "scripts"))
+        from quota_availability import observed_at
         quota_age = max(0.0, now - quota_path.stat().st_mtime)
+        seen = observed_at(quota) if isinstance(quota, dict) else None
+        reading_age = None if seen is None else now - seen
     except (OSError, TypeError, ValueError):
         quota = None
         quota_age = None
@@ -137,6 +147,7 @@ def evaluate_paths(
         quota,
         crons,
         quota_age_seconds=quota_age,
+        reading_age_seconds=reading_age,
         base_url=base_url,
     )
 

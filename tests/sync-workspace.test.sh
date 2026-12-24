@@ -620,7 +620,7 @@ esac
 # .env value must NOT be the resolved vault (flag wins). Check that the
 # OTHER_VAULT path doesn't appear in the VAULT_URL line specifically — it may
 # appear elsewhere in status output but not as the resolved value.
-if printf '%s' "$out_pri" | grep -E "^VAULT_URL:" | grep -qF "$OTHER_VAULT"; then
+if grep -qF "$OTHER_VAULT" <<<"$(grep -E "^VAULT_URL:" <<<"$out_pri")"; then
   echo "  FAIL: .env value used as VAULT_URL despite --vault-url flag"; fail=$((fail+1))
 else
   echo "  OK: .env legacy value NOT picked when --vault-url present"; pass=$((pass+1))
@@ -1104,7 +1104,7 @@ rm -rf "$FIXTURE_VAULT" && git init -q --bare "$FIXTURE_VAULT"
 run_sync --init 2>&1 | head -3 >/dev/null || true
 
 status_out=$(run_sync --status 2>&1 || true)
-if echo "$status_out" | grep -E '^WS_ID:' | grep -q "$FIXTURE_WS"; then
+if grep -q "$FIXTURE_WS" <<<"$(grep -E '^WS_ID:' <<<"$status_out")"; then
   echo "  OK: --status WS_ID line pairs the wsId with its local workspace path"; pass=$((pass+1))
 else
   echo "  FAIL: --status WS_ID line missing local workspace path; output: $status_out"; fail=$((fail+1))

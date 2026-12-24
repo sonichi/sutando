@@ -37,7 +37,7 @@ from . import agent_triggers
 from .acp_client import AUTH_REQUIRED, AcpError, AcpGone, AcpTimeout
 from .file_lock import locked_file
 from .local_task_protocol import parse_attachments
-from .result_markers import _ATTACH_RE, _SPAN_RE, _code_lines, neutralize_markers, parse_markers
+from .result_markers import issued_attachments, neutralize_markers, parse_markers
 from .task_io import AUDIENCE_RULE, NON_OWNER_NOTE
 
 SESSIONS_NAME = "sessions.json"
@@ -348,16 +348,16 @@ def owner_text(text, cwd):
     resolves a relative one against its own directory); any other is neutralised and said not attached.
     Checked again by the guard: if any attach still names a file outside, the whole text is `quoted`."""
     text = text or ""
-    code, spans = _code_lines(text), [(m.start(), m.end()) for m in _SPAN_RE.finditer(text)]
-
-    def attach(m):
-        if text.count("\n", 0, m.start()) in code or any(a <= m.start() < b for a, b in spans):
-            return m.group(0)   # shown in code, never issued: left as written
-        path = resolved(cwd, m.group(1).strip()) if m.group(1).strip() else None
+    parts, last = [], 0
+    for start, end, wanted in issued_attachments(text):    # one shown in code is left as written
+        path = resolved(cwd, wanted) if wanted else None
+        parts.append(text[last:start])
         if path and not at_or_above_home(cwd) and under(cwd, path) and os.path.isfile(path):
-            return "[file: %s]" % path
-        return neutralize_markers(m.group(0)) + " (not attached: only a file under the working directory is sent)"
-    out = _ATTACH_RE.sub(attach, text)
+            parts.append("[file: %s]" % path)
+        else:
+            parts.append(neutralize_markers(text[start:end]) + " (not attached: only a file under the working directory is sent)")
+        last = end
+    out = "".join(parts) + text[last:]
     if any(a.kind == "attach" and not (under(cwd, a.value) and os.path.isfile(a.value))
            for a in delivery_markers(out)):
         return quoted(text)

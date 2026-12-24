@@ -72,7 +72,7 @@ if lsof -i :"$LIVE_PORT" >/dev/null 2>&1; then
   for _ in 1 2 3 4; do
     python3 -c "import time;f=time.time()%1;time.sleep(max(0.0,0.985-f) if f<0.985 else 1.985-f)" 2>/dev/null
     out=$(VERIFY_PORTS="59731:dead $LIVE_PORT:ready" VERIFY_SETTLE_S=3 LOGS_DIR=/tmp bash -c "$BLOCK" 2>&1)
-    printf '%s' "$out" | grep -qE "ready \(port $LIVE_PORT, after [1-9]" && phantom="$out"
+    grep -qE "ready \(port $LIVE_PORT, after [1-9]" <<<"$out" && phantom="$out"
   done
   if [ -z "$phantom" ]; then
     ok "a ready port behind a dead one reports no wait"
@@ -87,10 +87,10 @@ kill "$listener" 2>/dev/null; wait "$listener" 2>/dev/null
 
 # The timing arm cannot fail reliably, so assert the structural fact instead:
 # the wait must count sleeps, never subtract two 1s-granularity `date` samples.
-if printf '%s' "$BLOCK" | grep -qE 'waited=\$\(\( *\$\(date \+%s\) *- *[a-z_]+ *\)\)'; then
+if grep -qE 'waited=\$\(\( *\$\(date \+%s\) *- *[a-z_]+ *\)\)' <<<"$BLOCK"; then
   bad "the reported wait counts sleeps, not two date samples" \
       "found a two-sample subtraction; it reports 1s across a second rollover"
-elif printf '%s' "$BLOCK" | grep -q 'waited=$((waited + 1))'; then
+elif grep -q 'waited=$((waited + 1))' <<<"$BLOCK"; then
   ok "the reported wait counts sleeps, not two date samples"
 else
   bad "the reported wait counts sleeps, not two date samples" "neither form found"

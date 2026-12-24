@@ -135,25 +135,25 @@ class ParseResult:
     actions: list[Action] = field(default_factory=list)
 
 
+# The patterns below are used with `.match(body, pos)`, which anchors at `pos`; a leading `^` would not.
+# None has `\s*` beside a group that also takes spaces: on an unclosed marker that pair reads the text squared.
+
 # Recognized skip markers + the canonical reason name we emit.
 _SKIP_PATTERNS: list[tuple[re.Pattern[str], str]] = [
-    (re.compile(r"^\s*\[no-send\]\s*", re.IGNORECASE), "no-send"),
-    (re.compile(r"^\s*\[REPLIED\]\s*"), "REPLIED"),
+    (re.compile(r"\s*\[no-send\]\s*", re.IGNORECASE), "no-send"),
+    (re.compile(r"\s*\[REPLIED\]\s*"), "REPLIED"),
     # `*` not `+`: `[deduped:]` and `[deduped: ]` differ only by a space and
     # must parse alike, or one is audited and the other ships its own marker.
-    (re.compile(r"^\s*\[deduped:\s*([^\]]*)\]\s*", re.IGNORECASE), "deduped"),
+    (re.compile(r"\s*\[deduped:([^\]]*)\]\s*", re.IGNORECASE), "deduped"),
     # A body that is only one of the two connector card marks asks the connector for that card. Written as
     # a result by the runtime itself, it is closed silently. Any other bracketed word is an ordinary reply.
-    (re.compile(r"^\s*\[(?:model|account)-card\]\s*\Z"), "no-send"),
+    (re.compile(r"\s*\[(?:model|account)-card\]\s*\Z"), "no-send"),
 ]
 
 # Redirect marker — Discord channel IDs are 17-20 digits; Slack channel IDs
 # match `[CDG][A-Z0-9]+`. Accept both via a permissive group; the bridge
 # validates the id format for its platform when applying.
-# Note: used with `.match()` below, which always anchors at string start —
-# no MULTILINE flag needed (re.MULTILINE only affects `^`/`$` in scan-style
-# methods like `.search()` / `.finditer()`).
-_REDIRECT_RE = re.compile(r"^\s*\[channel:\s*([^\]]*)\]\s*\n?")
+_REDIRECT_RE = re.compile(r"\s*\[channel:([^\]]*)\]\s*\n?")
 
 # D7 reply-header pattern (owner directive 2026-05-19) — pool cores prepend
 # `**[core: N]**` plus an optional italic `_(...)_` sub-line to every
@@ -163,18 +163,55 @@ _REDIRECT_RE = re.compile(r"^\s*\[channel:\s*([^\]]*)\]\s*\n?")
 # marker parsing and stitch it back onto the returned body so the human
 # reader still sees it.
 _D7_HEADER_RE = re.compile(
-    r"\A\*\*\[core:\s*[^\]]+\]\*\*\s*\n(?:_[^\n]*_\s*\n)?\s*"
+    r"\A\*\*\[core:[^\]]+\]\*\*\s*\n(?:_[^\n]*_\s*\n)?\s*"
 )
 
 # Attach markers — file/send/attach aliases. A marker inside markdown code is
-# being SHOWN, not issued; _code_lines and _SPAN_RE below mask those regions.
-_ATTACH_RE = re.compile(r"(?<!`)\[(?:file|send|attach):\s*([^\]]*)\](?!`)")
+# being SHOWN, not issued; _code_lines and _code_spans below mask those regions.
+_ATTACH_OPEN_RE = re.compile(r"(?<!`)\[(?:file|send|attach):")
 
 _FENCE_RE = re.compile(r"^\s{0,3}(?:```|~~~)")
 
-# A run of N backticks closed by the same run. Matching the SPAN, not the
-# characters beside a marker, is what catches one mid-span.
-_SPAN_RE = re.compile(r"(?<!`)(`+)(?!`)(?:(?!\1).)+?\1(?!`)", re.DOTALL)
+_BACKTICKS_RE = re.compile(r"`+")
+
+
+def _attach_markers(text: str) -> list:
+    """(start, end, path) of each `[file: path]` marker, in order. One closed right before a backtick is
+    shown, not issued; the search then goes on inside it."""
+    out, at, close = [], 0, -1
+    while m := _ATTACH_OPEN_RE.search(text, at):
+        if close < m.end():
+            close = text.find("]", m.end())
+            if close < 0:
+                break
+        if text.startswith("`", close + 1):
+            at = m.end()
+            continue
+        at = close + 1
+        out.append((m.start(), at, text[m.end():close].strip()))
+    return out
+
+
+def _code_spans(text: str) -> list:
+    """(start, end) of each inline code span: a run of N backticks closed by the next run of N or more,
+    when that one is N long. The SPAN, not the characters beside a marker, is what catches one mid-span."""
+    runs = [m.span() for m in _BACKTICKS_RE.finditer(text)]
+    closer, longer = [-1] * len(runs), []
+    for i in range(len(runs) - 1, -1, -1):
+        size = runs[i][1] - runs[i][0]
+        while longer and runs[longer[-1]][1] - runs[longer[-1]][0] < size:
+            longer.pop()
+        if longer and runs[longer[-1]][1] - runs[longer[-1]][0] == size:
+            closer[i] = longer[-1]
+        longer.append(i)
+    out, i = [], 0
+    while i < len(runs):
+        if closer[i] < 0:
+            i += 1
+            continue
+        out.append((runs[i][0], runs[closer[i]][1]))
+        i = closer[i] + 1
+    return out
 
 
 def _code_lines(text: str) -> set:
@@ -193,6 +230,21 @@ def _code_lines(text: str) -> set:
             out.add(i)
     return out
 
+
+def issued_attachments(text: str) -> list:
+    """(start, end, path) of each attach marker that is issued, in order: not one shown in a code block or span."""
+    code, spans = _code_lines(text), _code_spans(text)
+    out, line, seen, n = [], 0, 0, 0
+    for start, end, path in _attach_markers(text):
+        line += text.count("\n", seen, start)
+        seen = start
+        while n < len(spans) and spans[n][1] <= start:
+            n += 1
+        if line not in code and not (n < len(spans) and spans[n][0] <= start):
+            out.append((start, end, path))
+    return out
+
+
 # DM-only privacy marker — matched ANYWHERE in the body (not anchored) so it
 # suppresses a [channel:] redirect regardless of which came first. All
 # occurrences are DETECTED anywhere; only STANDALONE ones are stripped.
@@ -200,15 +252,15 @@ _DMONLY_RE = re.compile(r"\[dm-only\]\s*\n?", re.IGNORECASE)
 
 # [reply: <message-id>] — deliver this body as a reply to that message. 17-20
 # digits is a Discord snowflake; anything else is left in place, never eaten.
-_REPLY_RE = re.compile(r"^\s*\[reply:\s*(\d{17,20})\]\s*\n?")
+_REPLY_RE = re.compile(r"\s*\[reply:\s*(\d{17,20})\]\s*\n?")
 
 # [thread: <root event id>] — any value is consumed so the marker never leaks;
 # only a whitespace-free `$...` id is a thread target.
-_THREAD_RE = re.compile(r"^\s*\[thread:\s*([^\]]*)\]\s*\n?", re.IGNORECASE)
+_THREAD_RE = re.compile(r"\s*\[thread:([^\]]*)\]\s*\n?", re.IGNORECASE)
 _THREAD_ROOT_RE = re.compile(r"\$\S+")
 # Bare [thread] — a task result asks for a thread on its own ask; no id is read.
 # Only a line of its own: "[thread]ing ..." or "[thread] text" is prose.
-_THREAD_ASK_RE = re.compile(r"^\s*\[thread\][ \t]*(?:\r?\n|\Z)", re.IGNORECASE)
+_THREAD_ASK_RE = re.compile(r"\s*\[thread\][ \t]*(?:\r?\n|\Z)", re.IGNORECASE)
 
 #: STRIPPING is narrower than DETECTION, deliberately. Detection stays
 #: `search()`-anywhere so the privacy guard cannot be defeated by marker
@@ -294,11 +346,12 @@ def parse_markers(text: str, skip_after_channel: bool = False) -> ParseResult:
     glued: set[int] = set()
     if dm_only:
         actions.append(Action(kind="dm-only", value=""))
-        parts, last = [], 0
+        parts, last, kept = [], 0, 0
         for m in _DMONLY_STRIP_RE.finditer(body):
             parts.append(body[last:m.start()])
+            kept += m.start() - last
             if not m.group(0).endswith("\n") and m.end() < len(body):
-                glued.add(sum(map(len, parts)))
+                glued.add(kept)
             last = m.end()
         body = "".join(parts) + body[last:]
 
@@ -309,9 +362,9 @@ def parse_markers(text: str, skip_after_channel: bool = False) -> ParseResult:
     # 2. LEADING MARKERS — [channel:], [thread:] and [reply:] in any order; order
     # independence keeps an unparsed marker from reaching the user as text.
     named: set[str] = set()
-    lead = body
+    pos, asked = 0, False       # where the leading markers read so far end
     while True:
-        redirect_match = _REDIRECT_RE.match(body)
+        redirect_match = _REDIRECT_RE.match(body, pos)
         if redirect_match:
             channel = redirect_match.group(1).strip()
             if channel:
@@ -320,29 +373,33 @@ def parse_markers(text: str, skip_after_channel: bool = False) -> ParseResult:
                 # Empty target = no action: "" release-loops at the default
                 # sink and raises in Discord's int() conversion.
                 actions.append(Action(kind="redirect", value=channel))
-            body = body[redirect_match.end():]
+            pos = redirect_match.end()
             continue
-        thread_match = _THREAD_RE.match(body)
+        thread_match = _THREAD_RE.match(body, pos)
         if thread_match:
             root = thread_match.group(1).strip()
             ok = _THREAD_ROOT_RE.fullmatch(root) is not None
             actions.append(Action(kind="thread" if ok else "thread-invalid", value=root))
-            body = body[thread_match.end():]
+            pos = thread_match.end()
             continue
-        ask_match = _THREAD_ASK_RE.match(body)
-        at = len(lead) - len(body) + (ask_match.group(0).index("[") if ask_match else 0)
-        start = len(lead[:at].rstrip(" \t"))  # indentation from the physical line start is allowed
-        if ask_match and (start == 0 or lead[start - 1] == "\n") and not glued & {at, start}:
-            if not any(a.kind == "thread-ask" for a in actions):
-                actions.append(Action(kind="thread-ask", value=""))
-            body = body[ask_match.end():]
-            continue
-        reply_match = _REPLY_RE.match(body)
+        ask_match = _THREAD_ASK_RE.match(body, pos)
+        if ask_match:
+            at = start = body.index("[", pos)
+            while start and body[start - 1] in " \t":  # indentation from the physical line start is allowed
+                start -= 1
+            if (start == 0 or body[start - 1] == "\n") and not glued & {at, start}:
+                if not asked:
+                    actions.append(Action(kind="thread-ask", value=""))
+                asked = True
+                pos = ask_match.end()
+                continue
+        reply_match = _REPLY_RE.match(body, pos)
         if reply_match:
             actions.append(Action(kind="reply", value=reply_match.group(1)))
-            body = body[reply_match.end():]
+            pos = reply_match.end()
             continue
         break
+    body = body[pos:]
 
     # A skip right after the leading markers is a skip, as the broker reads the body it is sent.
     # After [channel:] only on request: the guard withholds a redirect plus skip for owner review.
@@ -365,23 +422,14 @@ def parse_markers(text: str, skip_after_channel: bool = False) -> ParseResult:
 
     # 3. ATTACH — scan everywhere in the (possibly already-redirected) body.
     # Document-order paths.
-    code = _code_lines(body)
-    spans = [(m.start(), m.end()) for m in _SPAN_RE.finditer(body)]
-
-    def _in_code(pos: int) -> bool:
-        if body.count("\n", 0, pos) in code:
-            return True
-        return any(a <= pos < b for a, b in spans)
-
-    for m in _ATTACH_RE.finditer(body):
-        if _in_code(m.start()):
-            continue
-        actions.append(Action(kind="attach", value=m.group(1).strip()))
-
-    # Strip only the markers we acted on — one shown in a code block stays
+    # Strip only the markers we act on — one shown in a code block stays
     # visible, which is the whole point of showing it.
-    body = _ATTACH_RE.sub(
-        lambda m: "" if not _in_code(m.start()) else m.group(0), body).strip()
+    parts, last = [], 0
+    for start, end, path in issued_attachments(body):
+        actions.append(Action(kind="attach", value=path))
+        parts.append(body[last:start])
+        last = end
+    body = ("".join(parts) + body[last:]).strip()
 
     return ParseResult(body=body, actions=actions)
 

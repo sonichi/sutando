@@ -1608,7 +1608,7 @@ class OutboundOwnership(unittest.TestCase):
         def blocked(method, path, body=None, **k):
             if path == "/v1/results":
                 succ["proc"] = subprocess.Popen([sys.executable, "-c", BLOCKED_OUTBOUND_SUCCESSOR], env=env,
-                                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+                                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
                 self.assertTrue(read_until(succ["proc"].stdout, "waiting"))
                 time.sleep(1.5)                    # the send is stuck; the successor is trying the locks
                 succ["early"] = succ["proc"].poll()
@@ -1616,12 +1616,41 @@ class OutboundOwnership(unittest.TestCase):
         m._req = blocked
         m._serve_once(5)
         m._release_singleton()
-        out, _ = succ["proc"].communicate(timeout=30)
-        report = json.loads([ln for ln in out.splitlines() if ln.startswith("{")][-1])
+        out, err = succ["proc"].communicate(timeout=30)
+        reports = [ln for ln in out.splitlines() if ln.startswith("{")]
+        self.assertTrue(reports, f"the successor printed no report (exit {succ['proc'].returncode})"
+                                 f"\nstderr: {err[-2000:]}")
+        report = json.loads(reports[-1])
         self.assertIsNone(succ["early"], "the successor did not get the locks during the send")
         self.assertGreaterEqual(report["waited"], 1.4)
         self.assertEqual(report["inflight"], [], "it starts from the set the pass saved after delivering")
         self.assertEqual([b["body"] for b in relay.posts("/v1/results")], ["hello back"])
+
+    def test_a_pass_that_lets_go_between_a_refused_take_and_the_holder_read_is_followed(self):
+        base = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, base, True)
+        m = load_bridge(base, once="")
+        takes = iter([False, True])
+        with mock.patch.object(m, "_acquire_singleton", lambda: next(takes)), \
+                mock.patch.object(m, "_hook_pass_holds", return_value=False):
+            self.assertTrue(m._take_locks(5), "the lock the pass freed is taken, not stood down from")
+        with mock.patch.object(m, "_acquire_singleton", return_value=False), \
+                mock.patch.object(m, "_hook_pass_holds", return_value=False):
+            self.assertFalse(m._take_locks(5), "a bridge that is not a pass still stands it down")
+
+    def test_the_identity_lock_alone_freed_between_a_refused_take_and_the_holder_read_is_taken(self):
+        base = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, base, True)
+        m = load_bridge(base, once="")
+        takes = iter([False, True])
+        with mock.patch.object(m, "_acquire_singleton", return_value=True), \
+                mock.patch.object(m, "_acquire_identity", lambda: next(takes)), \
+                mock.patch.object(m, "_hook_pass_holds", return_value=False):
+            self.assertTrue(m._take_locks(5), "the identity lock the pass freed is taken, not stood down from")
+        with mock.patch.object(m, "_acquire_singleton", return_value=True), \
+                mock.patch.object(m, "_acquire_identity", return_value=False), \
+                mock.patch.object(m, "_hook_pass_holds", return_value=False):
+            self.assertFalse(m._take_locks(5), "an identity another bridge holds still stands it down")
 
 
 class Liveness(unittest.TestCase):
