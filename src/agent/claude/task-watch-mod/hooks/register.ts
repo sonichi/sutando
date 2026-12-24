@@ -19,6 +19,8 @@ export const SUBMIT_TIMEOUT_MS = 30_000
 /** How long after a submit resolves a main turn may take to start before the submit counts as not delivered. */
 export const TURN_START_WAIT_MS = 15_000
 const RESEND_MAX_MS = 60_000
+/** How long a submit may stay open before it is given up and what is pending is announced again. */
+const OPEN_SUBMIT_MAX_MS = 600_000
 // task_disposition.py is asked about each held task right before a submit: this long per answer, this many at once.
 const DISPOSITION_TIMEOUT_MS = 10_000
 const DISPOSITION_AT_ONCE = 4
@@ -670,8 +672,9 @@ export class TaskWatch {
   /**
    * Submits what is ready, one message at a time, in order. A submit that is refused keeps its text: it goes
    * back to the front after a wait and is sent again. One that has not settled within the timeout is still
-   * open (the engine holds it until the session is idle): nothing else is sent until it settles, so a session
-   * that cannot start a turn is not given the same notice again and again.
+   * open (the engine holds it until the session is idle): nothing else is sent until it settles or
+   * OPEN_SUBMIT_MAX_MS pass, so a session that cannot start a turn is not given the same notice again and again;
+   * after that the text goes back to be checked and sent, and the old submit's late settle changes nothing.
    *
    * Submits are only issued while no main turn runs, and the timeout only counts idle time: the engine holds
    * a submitted prompt until the session is idle, so one overtaken by a main turn is waiting, not stuck.
@@ -741,9 +744,19 @@ export class TaskWatch {
           timedOut = true
           this.note(`submit #${id} timeout after ${this.submitTimeoutMs}ms; still open, not sent again`)
           await this.host.log(`a turn did not start within ${this.submitTimeoutMs / 1000}s (submit #${id}); waiting for it, not sending again`)
-          while (!result) {
-            result = await Promise.race([settled, this.host.sleep(backoffMs(++timeouts)).then(() => null)])
+          let waited = this.submitTimeoutMs
+          while (!result && waited < OPEN_SUBMIT_MAX_MS) {
+            const step = Math.min(backoffMs(++timeouts), OPEN_SUBMIT_MAX_MS - waited)
+            result = await Promise.race([settled, this.host.sleep(step).then(() => null)])
+            waited += step
             if (this.stopped) return
+          }
+          if (!result) {
+            timeouts = 0
+            this.note(`submit #${id} gave up after ${waited / 1000}s; announcing what is still pending again`)
+            await this.host.log(`submit #${id} never settled in ${waited / 1000}s; announcing again what is still pending`)
+            this.ann.unshift(text)
+            continue
           }
         }
         if (result.error === null) {

@@ -269,18 +269,55 @@ test('a submit that has not settled in its timeout is not sent again: it is stil
   expect(h.submitted).toEqual([first, second])
 })
 
-test('a submit that times out three times over is still one submit, and only what is pending is announced when it settles', async () => {
-  const h = setup({ submitDelays: [700_000], dispositions: { 'task-2.txt': 'answered' } })
+test('a submit that never settles is given up after 10 minutes: the task still pending is announced again, and a task announced meanwhile follows', async () => {
+  const h = setup({ submitDelays: [Infinity] })
   const first = 'TASK_FILE: task-1.txt\nQUEUE: 1 pending after this'
   const second = 'TASK_FILE: task-2.txt\nQUEUE: 0 pending after this'
   await h.clock.advance(0)
   h.children[0].out(`${first}\n`)
   await h.clock.advance(0)
   h.children[0].out(`${second}\n`)
-  await h.clock.advance(600_000)
+  await h.clock.advance(590_000)
   expect(h.attempts).toEqual([first])
-  expect(h.trail.filter((l) => l.includes('timeout after 30000ms')).length).toBe(1)
-  await h.clock.advance(100_000)
+  await h.clock.advance(20_000)
+  expect(h.attempts.length).toBeGreaterThan(1)
+  expect(h.submitted.join('\n')).toContain('task-1.txt')
+  expect(h.submitted.join('\n')).toContain('task-2.txt')
+  expect(h.trail.filter((l) => l.includes('gave up after 600s')).length).toBe(1)
+})
+
+test('a task answered while its submit was open is not announced again when the submit is given up', async () => {
+  const h = setup({ submitDelays: [Infinity] })
+  const first = 'TASK_FILE: task-1.txt\nQUEUE: 0 pending after this'
+  await h.clock.advance(0)
+  h.children[0].out(`${first}\n`)
+  await h.clock.advance(0)
+  h.dispositions['task-1.txt'] = 'answered'
+  await h.clock.advance(700_000)
+  expect(h.attempts).toEqual([first])
+  expect(h.submitted).toEqual([])
+})
+
+test('a submit given up that settles late changes nothing: no third notice', async () => {
+  const h = setup({ submitDelays: [700_000] })
+  const first = 'TASK_FILE: task-1.txt\nQUEUE: 0 pending after this'
+  await h.clock.advance(0)
+  h.children[0].out(`${first}\n`)
+  await h.clock.advance(0)
+  await h.clock.advance(610_000)
+  expect(h.attempts).toEqual([first, first])
+  await h.clock.advance(300_000)
+  expect(h.attempts).toEqual([first, first])
+  expect(h.submitted.length).toBe(2)
+})
+
+test('a slow submit that settles within the limit is one notice', async () => {
+  const h = setup({ submitDelays: [400_000] })
+  const first = 'TASK_FILE: task-1.txt\nQUEUE: 0 pending after this'
+  await h.clock.advance(0)
+  h.children[0].out(`${first}\n`)
+  await h.clock.advance(0)
+  await h.clock.advance(700_000)
   expect(h.attempts).toEqual([first])
   expect(h.submitted).toEqual([first])
 })
