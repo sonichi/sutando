@@ -3205,7 +3205,7 @@ def main() -> int:
         node for node in ast.walk(ast.parse(_loop))
         if isinstance(node, ast.Try)
         and isinstance(node.body[0], ast.Assign)
-        and '"GET", f"/v1/tasks?wait=' in ast.get_source_segment(_loop, node.body[0])
+        and '"GET", _poll_path(' in ast.get_source_segment(_loop, node.body[0])
     )
     _poll_call = ast.get_source_segment(_loop, _poll_try)
     check("_poll_timeout_is_empty" in _poll_call,
