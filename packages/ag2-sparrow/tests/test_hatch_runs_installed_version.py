@@ -318,6 +318,12 @@ class Current(base.StandInSparrow):
         self.status(OLD)
         self.cli("install", "--mxid", base.AGENT, "--no-service")
 
+    def setUp_again(self):
+        """A second old Sparrow for the next case, with nothing journalled."""
+        (self.state / self.rv.JOURNAL).unlink(missing_ok=True)
+        self.successor(OLD)
+        self.old = self.next
+
     def on_disk(self, version, changed=None):
         for attr, value in (("version", version), ("changed_at", changed)):
             p = mock.patch.object(self.rv.installed_package, attr, return_value=value)
@@ -355,7 +361,7 @@ class Current(base.StandInSparrow):
         self.assertIsNone(self.old.poll(), "nothing was signalled")
 
     def test_another_version_is_restarted_once_and_the_new_one_is_not(self):
-        with mock.patch.object(keepalive, "_await_successor", return_value=(True, "up")):
+        with mock.patch.object(self.rv, "_await_current", return_value=(True, "up")):
             done = self.bring()
         self.assertIs(done[0], True, done)
         self.assertEqual(self.old.wait(5), -signal.SIGTERM)
@@ -417,7 +423,7 @@ class Current(base.StandInSparrow):
         queued.write_text("hi")
         since = self.journal()["since"]
         self.left_alone(self.bring(since + self.rv.DEFER_S - 1), "so the restart waits")
-        with mock.patch.object(keepalive, "_await_successor", return_value=(True, "up")):
+        with mock.patch.object(self.rv, "_await_current", return_value=(True, "up")):
             self.assertIs(self.bring(since + self.rv.DEFER_S)[0], True)
 
     def test_nothing_is_stopped_when_nothing_could_be_started(self):
@@ -437,21 +443,112 @@ class Current(base.StandInSparrow):
             with self.subTest(owner), mock.patch.object(keepalive, "_unit_owner", return_value=owner):
                 self.left_alone(self.bring(), "restart that service")
 
-    def test_our_service_is_restarted_by_its_manager_only_while_it_runs_that_process(self):
-        with mock.patch.object(keepalive, "_unit_owner", return_value="ours"), \
-                mock.patch.object(hatch_cli, "_unit_props", return_value={"MainPID": self.old.pid, "ActiveState": "active"}), \
-                mock.patch.object(keepalive, "_await_successor", return_value=(True, "up")), \
-                mock.patch.object(keepalive, "restart_listener", return_value=(True, "unit")) as restart, \
-                mock.patch.object(keepalive, "stop_proven") as stop:
+    def unit(self, *states):
+        """Our service, reading `states` ((ActiveState, MainPID)) in turn, the last one from then on."""
+        left, calls = list(states), []
+
+        def props():
+            state, pid = left.pop(0) if len(left) > 1 else left[0]
+            return {"ActiveState": state, "MainPID": pid, "ExecMainStartTimestampMonotonic": 1}
+
+        def systemctl(args, unit=None, locate=False):
+            calls.append(" ".join(args))
+            return subprocess.CompletedProcess(args, 0, "", "")
+        for obj, attr, fn in ((keepalive, "_unit_owner", lambda: "ours"), (hatch_cli, "_unit_props", props),
+                              (hatch_cli, "_systemctl", systemctl)):
+            p = mock.patch.object(obj, attr, fn)
+            p.start()
+            self.addCleanup(p.stop)
+        return calls
+
+    def successor(self, version, inside=True):
+        """Another Sparrow takes the lock, stating `version`; its pid."""
+        first, self.old = self.old, self.old_sparrow()
+        lock, gen = self.state / "locks" / "gateway-bridge.lock", keepalive.process_start(self.old.pid)
+        lock.write_text(json.dumps({**json.loads(lock.read_text()), "proc_start": gen,
+                                    "send_lock": keepalive.delivery_destination.SEND_LOCK_PROTOCOL}))
+        self.gen = gen
+        self.status(version, start=keepalive.agent_identity.start_time(self.old.pid), written_at=time.time() + 1)
+        self.next, self.old = self.old, first
+        return self.next.pid
+
+    def test_our_service_ends_its_old_sparrow_and_is_only_started_never_restarted(self):
+        calls = self.unit(("active", self.old.pid), ("inactive", 0))
+        with mock.patch.object(self.rv, "_await_current", return_value=(True, "up")):
             self.assertIs(self.bring()[0], True)
-        restart.assert_called_once()
-        stop.assert_not_called()
+        self.assertEqual(self.old.wait(5), -signal.SIGTERM)
+        self.assertEqual(calls, ["--user start"])
+
+    def test_a_listener_that_took_over_between_the_checks_is_never_stopped(self):
+        """The holder changes after it was judged and before the signal, inside our service and outside it."""
+        for name, inside in (("with no service", None), ("inside the service", True), ("outside the service", False)):
+            with self.subTest(name):
+                self.setUp_again()
+                calls = [] if inside is None else self.unit(("active", self.old.pid if inside else 4321))
+                real = keepalive._pidfd_open
+
+                def opened(pid):
+                    handle = real(pid)
+                    self.successor(NEW)  # it takes the lock while the handle on the old one is opened
+                    return handle
+                with mock.patch.object(keepalive, "_pidfd_open", side_effect=opened):
+                    done = self.bring()
+                self.assertIsNone(done[0], done)
+                self.assertIn("no longer the outdated Sparrow", done[1])
+                self.assertEqual((self.old.poll(), self.next.poll()), (None, None), "neither was signalled")
+                self.assertEqual(self.journal()["restarted"], [], "nothing was stopped, so nothing is counted")
+                self.assertFalse([c for c in calls if "restart" in c or "start" in c], calls)
+
+    def test_one_that_comes_up_while_the_old_one_stops_is_left_running(self):
+        """The service, or a hand, starts the new one before our start: it is judged, never restarted."""
+        for name, states in (("inside the service", lambda new: ("active", new)), ("outside the service", lambda new: ("inactive", 0))):
+            with self.subTest(name):
+                self.setUp_again()
+                real, seen = keepalive._stop, []
+
+                def stop(pid, handle=None):
+                    ok = real(pid, handle)
+                    seen.append(self.successor(NEW))
+                    state["now"] = states(seen[0])
+                    return ok
+                state, calls = {"now": ("active", self.old.pid)}, self.unit(("active", self.old.pid))
+                with mock.patch.object(hatch_cli, "_unit_props", side_effect=lambda: {
+                        "ActiveState": state["now"][0], "MainPID": state["now"][1], "ExecMainStartTimestampMonotonic": 1}), \
+                        mock.patch.object(keepalive, "_stop", side_effect=stop):
+                    done = self.bring()
+                self.assertIs(done[0], True, done)
+                self.assertIsNone(self.next.poll(), "the new one was not stopped")
+                self.assertEqual(calls, [], "nothing was started or restarted beside it")
+
+    def test_an_answer_that_begins_between_the_checks_holds_the_restart_back(self):
+        real = keepalive._pidfd_open
+
+        def opened(pid):
+            (self.results / "task-1.txt").write_text("hi")
+            return real(pid)
+        with mock.patch.object(keepalive, "_pidfd_open", side_effect=opened):
+            self.left_alone(self.bring(), "so the restart waits")
+        self.assertEqual(self.journal()["restarted"], [])
+
+    def test_a_successor_that_runs_another_copy_is_no_success(self):
+        real = keepalive._stop
+
+        def stop(pid, handle=None):
+            ok = real(pid, handle)
+            self.successor(OLD)
+            return ok
+        self.unit(("active", self.old.pid), ("inactive", 0))
+        with mock.patch.object(keepalive, "_stop", side_effect=stop), mock.patch.object(keepalive, "START_WAIT_S", 0.5), \
+                mock.patch.object(self.rv, "UNIT_RESTART_S", 0, create=True):
+            done = self.bring()
+        self.assertIs(done[0], False, done)
+        self.assertIn(f"runs {OLD}, not {NEW}", done[1])
 
     def test_a_restart_that_fails_is_reported_and_not_repeated(self):
         with mock.patch.object(keepalive, "restart_listener", return_value=(False, "no console script")):
             done = self.bring()
         self.assertIs(done[0], False)
-        self.assertIn("none is running now", done[1])
+        self.assertIn("was stopped", done[1])
         self.assertEqual(self.journal()["restarted"], [NEW])
 
     def test_install_says_a_restart_that_waits_and_leaves_the_old_one_connected(self):
@@ -473,14 +570,7 @@ class Current(base.StandInSparrow):
             self.assertEqual((r.returncode, "error: Sparrow was not replaced: it did not start" in r.stderr), (1, True))
             self.assertEqual(self.cli("keepalive", "keepawake").returncode, 1)
 
-    def test_our_service_is_not_restarted_once_another_process_holds_the_lock(self):
-        moved, lock = {"pid": self.old.pid, "acquired_at": 1}, hatch_cli._lock_record(self.state, "")
-        with mock.patch.object(keepalive, "_unit_owner", return_value="ours"), \
-                mock.patch.object(hatch_cli, "_unit_props", return_value={"MainPID": self.old.pid, "ActiveState": "active"}), \
-                mock.patch.object(self.rv, "behind", return_value={"pid": self.old.pid, "lock": lock, "running": OLD,
-                                                                  "installed": NEW}), \
-                mock.patch.object(hatch_cli, "_lock_record", return_value=moved):
-            self.left_alone(self.bring(), "the lock no longer names")
+    def test_a_service_whose_state_cannot_be_read_is_left_alone(self):
         with mock.patch.object(keepalive, "_unit_owner", return_value="ours"), \
                 mock.patch.object(hatch_cli, "_unit_props", return_value=None):
             self.left_alone(self.bring(), "well-formed state")

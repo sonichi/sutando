@@ -21,6 +21,8 @@ JOURNAL = "hatch-listener-restart.json"
 DEFER_S = 45 * 60
 ACTIVITY_FRESH_S = 5 * 60
 KEPT_VERSIONS = 50
+# A unit whose Sparrow ended starts the next one by itself after its RestartSec, with some room.
+UNIT_RESTART_S = 15
 
 
 def _began(pid: int) -> "float | None":
@@ -116,15 +118,36 @@ def pending_since(cfg: dict, installed: str, now: float) -> "float | None":
     return since if changed is None else min(now, changed)
 
 
+def _await_current(cfg: dict, old: "tuple[int, str | None]", since: float, installed: str,
+                   wait_s: float) -> "tuple[bool, str]":
+    """True once a successor of `old` is connected and itself states the installed version; else what is missing
+    after `wait_s`. Connected alone is not enough: a service may start another copy."""
+    from . import keepalive
+    deadline = time.monotonic() + wait_s
+    while True:
+        pid, detail = keepalive._successor(cfg, old, since)
+        if pid is not None:
+            now = running(cfg)
+            if now is not None and now[:2] == (pid, installed):
+                return True, detail
+            said = now[1] if now is not None and now[0] == pid else None
+            detail = f"Sparrow pid {pid} is connected but runs {said or 'an unstated version'}, not {installed}"
+        if time.monotonic() >= deadline:
+            return False, f"{installed} is not running {wait_s:g}s later ({detail})"
+        time.sleep(0.5)
+
+
 def bring_current(cfg: dict, now: float) -> "tuple[bool | None, str] | None":
     """Restart a Sparrow that is not the installed version: None when it is, (True, how) once the installed one is
-    connected, (False, why) when a restart failed, (None, why) when nothing was touched and it stays pending."""
+    connected, (False, why) when a restart failed, (None, why) when nothing was touched and it stays pending.
+    Only the process judged here is stopped, through its own handle, and everything is judged again once that
+    handle is held; then a start that does nothing to a Sparrow that came up meanwhile (never a unit restart)."""
     from . import keepalive, self_upgrade
     late = behind(cfg)
     if late is None:
         return None
-    installed, journal = late["installed"], _journal(cfg)
-    what = f"Sparrow (pid {late['pid']}) runs {late['running'] or 'an older version'}, {installed} is installed"
+    installed, journal, pid, lock = late["installed"], _journal(cfg), late["pid"], late["lock"]
+    what = f"Sparrow (pid {pid}) runs {late['running'] or 'an older version'}, {installed} is installed"
     if journal is None:
         return None, f"{what}; {_journal_path(cfg)} cannot be read, so it is not restarted"
     if installed in journal["restarted"]:
@@ -132,38 +155,46 @@ def bring_current(cfg: dict, now: float) -> "tuple[bool | None, str] | None":
     if journal.get("version") != installed or bounded_number(journal.get("since"), 0, now) is None:
         journal.update(version=installed, since=now)
         _save(cfg, journal)
-    since = journal["since"]
-    held = self_upgrade.recovery_blocked(liveness.state_dir(cfg)) or self_upgrade.env_hold(liveness.state_dir(cfg))
-    if held:
-        return None, f"{what}; {held}"
-    busy = answer_in_progress(cfg, now)
-    if busy and now - since < DEFER_S:
-        return None, f"{what}; {busy}, so the restart waits (at most {DEFER_S // 60} minutes)"
-    owner, pid, lock = keepalive._unit_owner(), late["pid"], late["lock"]
+    since, refused = journal["since"], []
+
+    def waits() -> "str | None":
+        held = self_upgrade.recovery_blocked(liveness.state_dir(cfg)) or self_upgrade.env_hold(liveness.state_dir(cfg))
+        busy = None if held or now - since >= DEFER_S else answer_in_progress(cfg, now)
+        return held or (f"{busy}, so the restart waits (at most {DEFER_S // 60} minutes)" if busy else None)
+
+    def refuse() -> "str | None":
+        """Judged with the handle on `pid` held, right before its signal; the journal is the last thing written."""
+        refused.append(True)
+        again = behind(cfg)
+        if again is None or again["installed"] != installed \
+                or any(again["lock"].get(k) != lock.get(k) for k in keepalive._IDENTITY):
+            return f"pid {pid} is no longer the outdated Sparrow holding the lock"
+        why = waits()
+        if why is None:
+            refused.clear()
+            _save(cfg, {**journal, "restarted": [*journal["restarted"], installed][-KEPT_VERSIONS:]})
+        return why
+    why = waits()
+    if why:
+        return None, f"{what}; {why}"
+    owner = keepalive._unit_owner()
     if owner in ("other", keepalive.UNIT_UNREACHABLE):
         return None, f"{what}; {_cli.service_path()} runs it, so restart that service"
-    props = _cli._unit_props() if owner == "ours" else None
-    if owner == "ours" and props is None:
+    if owner == "ours" and _cli._unit_props() is None:
         return None, f"{what}; systemctl --user show {_cli.service_name()} did not give a well-formed state"
     if owner is None and not _cli._find_console_script(_cli.SPARROW_COMMAND):
         return None, f"{what}; {_cli.SPARROW_COMMAND} is not found, so nothing could be started in its place"
     identity, began = (pid, agent_identity.start_time(pid)), time.time()
-    _save(cfg, {**journal, "restarted": [*journal["restarted"], installed][-KEPT_VERSIONS:]})
-    if props is not None and props["MainPID"] == pid:
-        again = _cli._lock_record(liveness.state_dir(cfg), liveness.instance(cfg)) or {}
-        unproven = None if all(again.get(k) == lock.get(k) for k in keepalive._IDENTITY) \
-            else f"the lock no longer names pid {pid}"
-        stopped = unproven is None  # the restart below stops it
-    else:
-        stopped, unproven = keepalive.stop_proven(lock, pid)
+    stopped, unproven = keepalive.stop_proven(lock, pid, refuse)
     if unproven:
-        _save(cfg, journal)  # nothing was signalled, so this was no restart
-        return None, f"{what}; {unproven}. Stop it with: kill -TERM {pid} ; keepawake then starts {installed}"
+        by_hand = "" if refused else f". Stop it with: kill -TERM {pid} ; keepawake then starts {installed}"
+        return None, f"{what}; {unproven}{by_hand}"
     print(f"replacing: {what}")
     if not stopped:
         return False, f"{what}; it did not stop"
-    ok, how = keepalive.restart_listener(cfg)
-    if not ok:
-        return False, f"{how}; the old Sparrow (pid {pid}) was stopped, so none is running now"
-    ok, detail = keepalive._await_successor(cfg, identity, began)
-    return ok, f"{how}; {detail}"
+    ok, how = keepalive.restart_listener(cfg, bound=("stopped", pid) if owner == "ours" else None)
+    # One that came up by itself meanwhile is left as it is and judged like the one started here.
+    wait_s = keepalive.START_WAIT_S + (UNIT_RESTART_S if owner == "ours" else 0)
+    current, detail = _await_current(cfg, identity, began, installed, wait_s)
+    return current, f"{how}; {detail}" + ("" if ok is not False or current else
+                                          f"; the old Sparrow (pid {pid}) was stopped")

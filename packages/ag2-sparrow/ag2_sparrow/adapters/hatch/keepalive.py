@@ -32,6 +32,7 @@ import signal
 import subprocess
 import sys
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 from ... import (_dirs, agent_identity, delivery_destination, diagnostics, gateway_instance, task_hold,
@@ -1209,11 +1210,12 @@ def unproven_holder(record: "dict | None", pid: int) -> "str | None":
     return f"pid {pid} is not proven to be the process that wrote Sparrow's lock: {why}"
 
 
-def stop_proven(record: "dict | None", pid: int) -> "tuple[bool, str | None]":
+def stop_proven(record: "dict | None", pid: int,
+                refuse: "Callable[[], str | None] | None" = None) -> "tuple[bool, str | None]":
     """SIGTERM the lock holder `pid` and wait: (stopped, why it was not signalled). The
-    proof (unproven_holder) is read after a pidfd is opened and the signal goes through
-    that pidfd, so it reaches the proven process or none. With no pidfd (macOS, or one
-    that could not be opened) nothing is signalled: a bare pid is never trusted."""
+    proof (unproven_holder), and the caller's own `refuse`, are read after a pidfd is opened and
+    the signal goes through that pidfd, so it reaches the proven process or none. With no pidfd
+    (macOS, or one that could not be opened) nothing is signalled: a bare pid is never trusted."""
     try:
         handle = _pidfd_open(pid)
     except ProcessLookupError:
@@ -1225,7 +1227,7 @@ def stop_proven(record: "dict | None", pid: int) -> "tuple[bool, str | None]":
         return False, (f"no stable process handle for pid {pid} on this platform (no pidfd); "
                        "stop Sparrow by hand to upgrade")
     try:
-        why = unproven_holder(record, pid)
+        why = unproven_holder(record, pid) or (refuse() if refuse is not None else None)
         return (False, why) if why else (_stop(pid, handle), None)
     finally:
         if isinstance(handle, int):

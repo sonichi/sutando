@@ -1021,7 +1021,9 @@ restart one that is not the installed version, logged as `restarted=1 reason=res
 Sparrow states the version it loaded in `state/gateway-status.json` (`package_version`); one from
 before that field is judged by time: it started before the installed files were put in place. Only
 the process proven to hold Sparrow's lock (its pid and process start, through a pidfd) is stopped,
-and a service `install` did not write is left to its owner. It happens at most once per installed
+judged again once that handle is held; the service is then only started, never restarted, so one that
+came up meanwhile is left alone. It counts as done only when the new Sparrow is connected and states
+the installed version. A service `install` did not write is left to its owner. It happens at most once per installed
 version (`STATE_DIR/hatch-listener-restart.json`). While an answer is queued, being sent or written
 by a worker it waits, `restarted=0 reason=restart-pending`, for at most 45 minutes. Messages
 wait at the relay and answers in the results dir meanwhile. `keepalive status` prints
