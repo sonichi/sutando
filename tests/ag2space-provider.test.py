@@ -334,6 +334,15 @@ def main() -> int:
     check("IncompleteRead on the delivery read -> unreadable -> CONFIRMED on the accept",
           r.outcome is DeliveryOutcome.CONFIRMED and r.provider_ref == "accepted"
           and "unconfirmed" in r.detail)
+    gw = ScriptedGateway({"ok": True}, {})
+    p = AG2SpaceResultProvider(gw)
+    p.deliver("task-1", json.dumps({"id": "task-1", "body": "x"}).encode(), "task-1#0")
+    try:
+        lost = p.deliver("task-2", json.dumps({"id": "task-2", "body": "x"}).encode(), "task-2#0")
+    except ProviderIndeterminate as e:
+        lost = e
+    check("an empty 200 from a gateway that has answered with an object -> Indeterminate, not accepted",
+          isinstance(lost, ProviderIndeterminate), repr(lost))
     r, gw = outcome_of(json.JSONDecodeError("cut", "{", 1))
     check("an answer that is no JSON -> Indeterminate: the reply may be stored, and is sent again",
           isinstance(r, ProviderIndeterminate), repr(r))

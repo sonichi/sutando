@@ -7278,6 +7278,7 @@ def _download_bytes(url: str, headers: dict, cap: int) -> bytes:
                 status = getattr(resp, "status", 200)
                 if 300 <= status < 400:
                     raise ValueError(f"authenticated media fetch got a redirect ({status})")
+                _refuse_unbounded(resp)
                 data = resp.read(cap + 1)
                 announced = _announced_length(resp)
         else:
@@ -7287,7 +7288,15 @@ def _download_bytes(url: str, headers: dict, cap: int) -> bytes:
     # read(amt) returns a short body without raising when the connection ends early.
     if announced is not None and len(data) < announced:
         raise ValueError(f"media body is short: {len(data)} of {announced} bytes")
+    if not data:
+        raise ValueError("media body is empty")
     return data
+
+
+def _refuse_unbounded(resp) -> None:
+    """A body with neither a length nor chunks ends wherever the connection does: a cut one looks whole."""
+    if not getattr(resp, "chunked", False) and _announced_length(resp) is None:
+        raise ValueError("media answer says no length, so a cut would not show")
 
 
 def _announced_length(resp) -> "int | None":
@@ -7313,6 +7322,7 @@ def _download_by(req, no_redirect, timeout: float, end: float, limit: int) -> by
                 status = getattr(resp, "status", 200)
                 if 300 <= status < 400:
                     raise ValueError(f"authenticated media fetch got a redirect ({status})")
+                _refuse_unbounded(resp)
                 return _read_by(resp, end, limit=limit)
         except (OSError, http.client.HTTPException) as e:
             if time.monotonic() >= end and not isinstance(e, urllib.error.HTTPError):
@@ -9734,6 +9744,11 @@ def _attachment_refusal(reason: str) -> str:
     return reason if reason == "path not allowlisted" else f"read failed: {reason}"
 
 
+# The upload got through and its answer did not: sent again on every pass, it would arrive again each time.
+_BROKEN_ANSWER = (http.client.HTTPException, ConnectionError, ValueError)
+_MAYBE_SENT = "it may have been sent: the answer to the upload did not arrive whole"
+
+
 def _upload_attachment(room: str, path_str: str) -> tuple[bool, str]:
     """Upload one allowlisted local file to the task's room via the gateway
     media endpoint. Returns (ok, reason)."""
@@ -9748,6 +9763,8 @@ def _upload_attachment(room: str, path_str: str) -> tuple[bool, str]:
         return False, f"HTTP {e.code}"
     except (urllib.error.URLError, TimeoutError) as e:
         return False, f"network error: {e}"
+    except _BROKEN_ANSWER:
+        return False, _MAYBE_SENT
     return True, ""
 
 
@@ -9778,6 +9795,8 @@ def _upload_task_attachment(wire_id: str, ordinal: int, path_str: str,
         return "note", f"HTTP {e.code}"
     except (urllib.error.URLError, TimeoutError) as e:
         return "defer", f"network error: {e}"
+    except _BROKEN_ANSWER:
+        return "note", _MAYBE_SENT
     return "ok", ""
 
 

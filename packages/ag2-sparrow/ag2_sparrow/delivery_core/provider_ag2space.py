@@ -99,6 +99,7 @@ class AG2SpaceResultProvider:
         # rid -> reason for each readable send failure seen here, newest last, capped:
         # an unreadable later poll must not turn a known dead-letter into a delivery.
         self._dead: OrderedDict = OrderedDict()
+        self._says_something = False
 
     def _settled(self, rid: str) -> Optional[dict]:
         """The broker's terminal delivery state for `rid`, or None when it
@@ -147,6 +148,12 @@ class AG2SpaceResultProvider:
             # (a ValueError: no JSON) may follow a stored result; the idempotent re-send resolves the ambiguity.
             raise ProviderIndeterminate(
                 f"transport failure for {item_id}: {e}") from e
+        if resp:
+            self._says_something = True
+        elif self._says_something:
+            # A gateway that has answered with an object lost this one's body on the way; one that
+            # never says anything means its empty 200 as the accept.
+            raise ProviderIndeterminate(f"empty answer for {item_id}")
         # A 2xx is the broker RECORDING the result, not its Matrix send; only an
         # explicit decline envelope on it is a refusal.
         if resp.get("ok") is False or resp.get("error") or resp.get("errcode"):
