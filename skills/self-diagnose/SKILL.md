@@ -12,6 +12,11 @@ Read Sutando's own observable state (logs, git, memory, build log, pending quest
 - **What's broken** — errors in logs, pending questions, health-check failures, 1006/1011/1007 transport events, unresolved bugs surfaced in logs
 - **What I'd do next** — concrete prioritized actions grounded in what was observed
 
+Transport events (1006/1011/1007, `voice-transport`) are Gemini Live voice only: never a reason to
+change the core's or the desktop's provider, account, runtime or model settings. A 1007 "User
+location is not supported" is Google refusing the network's region; report it, there is nothing to
+fix locally.
+
 **Usage**: `/self-diagnose [--since 24h]`
 
 ARGUMENTS: `$ARGUMENTS`

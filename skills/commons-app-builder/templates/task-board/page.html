@@ -114,13 +114,21 @@
 
   const save = async (call) => {
     const until = Date.now() + 120000;
+    let opt, left = 3, maybe = false;                // opt: the retry token, once the host sends one
     for (;;) {
-      const r = await call();
+      const r = await (opt ? call(opt) : call());
       // agent.list() answers [] when the page is not allowed. The question usually comes as the page
       // opens; if it did not, a landed write means the page is allowed now: read the agents again.
       if (r.ok && !agents.length) refreshAgents();
-      if (r.ok || !/waiting for the viewer|rate limit|too many/i.test(r.reason || '') || Date.now() > until) return r;
-      hint('Allow this page to edit data in this room, and it will save.');
+      if (r.ok) return r;
+      if (r.unknown) {
+        // It may have been saved: the same call again with the token is applied once.
+        maybe = true;
+        if (!r.retry || !left--) return r;             // no token, or 3 retries used: the caller watches for the row
+        opt = { retry: r.retry };
+      } else if (!/waiting for the viewer|rate limit|too many/i.test(r.reason || '') || Date.now() > until) {
+        return maybe ? Object.assign({}, r, { unknown: true }) : r;
+      } else hint('Allow this page to edit data in this room, and it will save.');
       await new Promise((ok) => setTimeout(ok, 1500));
     }
   };
@@ -128,6 +136,10 @@
   const GROUP = Object.assign(Object.create(null),
     { Requested: 'todo', Working: 'doing', Blocked: 'doing', Done: 'done' });
   let titleProp = null, statusOpts = [], busy = false, snapshot = null, generation = 0;
+  // A create that answered "unknown" and whose row never showed up: creating stays off, since
+  // a second one could add the row twice. watch: render hands it each snapshot onChange brings.
+  let unsure = false, watch = null;
+  const UNSURE = "We couldn't confirm the task was saved. Reload to check.";
 
   // ---- your own agents. userId is present only when the agent is a member of this room.
   let agents = [], agentsShown = false;
@@ -202,7 +214,8 @@
     titleProp = (snap.props.find((p) => p.type === 'title') || {}).name;
     const status = snap.props.find((p) => p.name === 'Status');
     statusOpts = (status && status.options) || [];
-    $('add').disabled = !titleProp || busy;
+    $('add').disabled = !titleProp || busy || unsure;
+    if (unsure) show('bad', UNSURE);
     if (!titleProp) show('bad', 'This database has no title column, so tasks cannot be named.');
     $('sub').textContent = snap.rows.length + (snap.rows.length === 1 ? ' task' : ' tasks');
 
@@ -270,8 +283,12 @@
         if (miss) {
           const note = document.createElement('div');
           note.className = 'meta blocked';
-          note.textContent = 'Not sent to ' + miss.agent.name + ': ' + miss.reason;
+          note.textContent = miss.maybeSent
+            ? 'May already be sent to ' + miss.agent.name + ': look in your private DM with it.'
+            : 'Not sent to ' + miss.agent.name + ': ' + miss.reason;
           li.appendChild(note);
+        }
+        if (miss && !miss.maybeSent) {
           const again = document.createElement('button');
           again.type = 'button';
           again.textContent = 'Send to ' + miss.agent.name + ' again';
@@ -290,6 +307,7 @@
   const render = async (snap) => {
     const gen = ++generation;
     snapshot = snap;
+    if (watch) watch(snap);
     if (!snap) { clearNotes(); $('cols').textContent = ''; $('sub').textContent = ''; show('bad', 'The Task Board database was removed from this room.'); $('add').disabled = true; return; }
     let members = null;
     try { members = new Map((await art.members()).map((m) => [m.id, m])); } catch (e) { members = null; }
@@ -308,7 +326,7 @@
     busy = true;
     let r = { ok: false, reason: '' };
     try {
-      r = await save(() => db.write(id, row.id, 'Status', value));
+      r = await save((...opt) => db.write(id, row.id, 'Status', value, ...opt));
     } catch (e) {
       r = { ok: false, reason: e.message || 'The change was refused.' };
     } finally {
@@ -320,6 +338,37 @@
 
   db.onChange(id, render);                 // subscribe, then read: no edit is missed between them
   try { await render(await db.read(id)); } catch (e) { $('sub').textContent = ''; show('bad', e.message); }
+
+  // After an "unknown" answer the row may have been saved. db.read answers from this viewer's
+  // copy, which a saved row can reach late: wait for onChange to bring it. null after 20 s.
+  // The watch stays on after that: a row that comes later is on screen, so it is confirmed.
+  function arrived(before, same, late) {
+    return new Promise((done) => {
+      let waiting = true;
+      const end = (row) => {
+        clearTimeout(timer);
+        watch = null;
+        if (waiting) return done(row);
+        if (!row) return;
+        unsure = false;
+        if (late) late(row);
+        if (snapshot) render(snapshot);
+      };
+      const timer = setTimeout(() => { waiting = false; unsure = true; done(null); }, 20000);
+      const look = async (snap) => {
+        if (!snap) return end(null);
+        for (const row of snap.rows) {
+          if (before.has(row.id) || !same(row)) continue;
+          try {
+            const who = await art.personId(row.cells['Created by']);
+            if (who && art.me && who === art.me.id) return end(row);
+          } catch (e) { return; }
+        }
+      };
+      watch = look;
+      db.read(id).then(look, () => {});
+    });
+  }
   await fillAgents();
   $('who').addEventListener('focus', refreshAgents);
   $('who').addEventListener('pointerdown', refreshAgents);
@@ -347,13 +396,19 @@
     }
     const reason = (sent && sent.reason) || 'unknown reason';
     const unknown = /outcome unknown|timed out|unknown reason/i.test(reason);
-    unsent.set(rowId, { agent, text, key: unknown ? key : null, reason });
+    // 'send outcome unknown' may have been sent, so the row offers no "Send again".
+    const maybeSent = /send outcome unknown/i.test(reason);
+    unsent.set(rowId, { agent, text, key: unknown ? key : null, reason, maybeSent });
     if (snapshot) await render(snapshot);
+    if (maybeSent) {
+      show('warn', 'The task was added. It may already have been sent to ' + agent.name + ': look for it in your private DM with ' + agent.name + '.');
+      return;
+    }
     show('bad', 'The task was added, but not sent to ' + agent.name + ': ' + ((sent && sent.reason) || 'unknown reason') + '. Use "Send to ' + agent.name + ' again" on its row.');
   };
 
   $('add').onclick = async () => {
-    if (busy) return;
+    if (busy || unsure) return;
     const text = $('title').value.trim();
     if (!text || !titleProp) return;
     const agent = agents.find((a) => a.id === $('who').value) || null;
@@ -361,19 +416,30 @@
     values[titleProp] = text;
     // An agent in the room is named on the row: the row summons it, and it reports here.
     if (agent && agent.userId) values.Actor = [agent.userId];
+    const before = new Set(snapshot ? snapshot.rows.map((row) => row.id) : []);
     busy = true;
     $('add').disabled = true;
     let r = { ok: false, reason: '' };
     try {
-      r = await save(() => db.createRow(id, values));
+      r = await save((...opt) => db.createRow(id, values, ...opt));
+      // Maybe saved: nothing is offered while the page waits for the row to show up.
+      if (!r.ok && r.unknown) {
+        // A task that shows up late was not sent to an agent outside the room: its row offers that.
+        const came = await arrived(before, (x) => x.cells[titleProp] === text, (row) => {
+          if ($('title').value.trim() === text) $('title').value = '';
+          if (agent && !agent.userId) unsent.set(row.id, { agent, text, key: null, reason: 'the task showed up late', maybeSent: false });
+        });
+        if (came) r = { ok: true, rowId: came.id };
+      }
+      // Cleared before Add comes back, and only if the reader has not typed something new.
+      if (r.ok && $('title').value.trim() === text) $('title').value = '';
     } catch (e) {
       r = { ok: false, reason: e.message || 'The task was not saved.' };
     } finally {
       busy = false;
       if (snapshot) await render(snapshot);
     }
-    if (!r.ok) { show('bad', r.reason || 'The task was not saved.'); return; }
-    if ($('title').value.trim() === text) $('title').value = '';
+    if (!r.ok) { if (!unsure) show('bad', r.reason || 'The task was not saved.'); return; }
     if (!agent || agent.userId) return;
     await askInDm(r.rowId, agent, text);
   };

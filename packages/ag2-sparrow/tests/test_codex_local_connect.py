@@ -534,6 +534,60 @@ class Install(Base):
         self.assertEqual(rc, 0, err)
         self.assertEqual(cm.read_config(cli.config_path())["RESUME_THREAD"], thread, "matched and kept lowercase")
 
+    def test_an_install_that_serves_anyone_but_the_owner_is_told_it_gets_no_tools(self):
+        engine = self.home / "Application Support" / "engine"   # a space in the path, as the desktop's
+        engine.mkdir(parents=True)
+        node = engine / "node"
+        node.write_text("#!/bin/sh\n")
+        node.chmod(0o755)
+        proxy = shlex.join([str(node), str(engine / "ag2-mcp-proxy.mjs")])
+        runner = self.runner()
+        for flags in ((), ("--no-allow-collaborator",), ("--allow-collaborator", "--no-allow-non-owner"),
+                      ("--sandbox", "workspace-write")):
+            rc, out, err = self.install_with(runner, False, "--mcp-proxy-command", proxy, *flags)
+            self.assertEqual(rc, 0, out + err)
+            self.assertIn("NOTE mcp: turns get no AG2 Space tools while anyone but the owner is served", out, flags)
+        rc, out, err = self.install_with(runner, False, "--mcp-proxy-command", proxy, "--no-allow-collaborator",
+                                         "--no-allow-non-owner")
+        self.assertEqual(rc, 0, out + err)
+        self.assertNotIn("while anyone but the owner is served", out)
+
+    def test_mcp_proxy_command_is_checked_recorded_listed_and_handed_on_with_the_token_file(self):
+        engine = self.home / "Application Support" / "engine"   # a space in the path, as the desktop's
+        engine.mkdir(parents=True)
+        node = engine / "node"
+        node.write_text("#!/bin/sh\n")
+        node.chmod(0o755)
+        proxy = shlex.join([str(node), str(engine / "ag2-mcp-proxy.mjs")])
+        with contextlib.redirect_stdout(io.StringIO()) as helped, self.assertRaises(SystemExit):
+            cli.main(["install", "--help"])
+        self.assertIn("--mcp-proxy-command", helped.getvalue(), "the desktop checks help before passing it")
+        for bad in ("%s %s" % (node, engine / "ag2-mcp-proxy.mjs"), "'unterminated", "/no/such/node x.mjs", str(node)):
+            rc, _, err = self.install_with(self.runner(), False, "--mcp-proxy-command", bad)
+            self.assertEqual(rc, 2, bad)
+            self.assertIn("--mcp-proxy-command", err)
+            self.assertFalse(cli.config_path().exists(), "refused before anything is written")
+        runner = self.runner()
+        rc, out, err = self.install_with(runner, False, "--mcp-proxy-command", proxy)
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("NOTE mcp:", out, "--work has no token file of the agent's own")
+        cfg = cm.read_config(cli.config_path())
+        self.assertEqual(shlex.split(cfg["MCP_PROXY_COMMAND"]), shlex.split(proxy))
+        self.assertNotIn("--mcp-proxy-command", cli.connector_argv(cfg, str(self.work), 7), "no token file: no tools")
+        argv = cli.connector_argv(dict(cfg, TOKEN_ENV_FILE="/a/agent.env", AGENT_ID="@cx:s.space"), str(self.work), 7)
+        got = cc.build_parser().parse_args(argv[argv.index("--work"):])
+        self.assertEqual((got.token_env_file, got.agent_id, shlex.split(got.mcp_proxy_command)),
+                         ("/a/agent.env", "@cx:s.space", shlex.split(proxy)))
+        # A repair reinstall from the record keeps it; a conf written before the option stays valid, with no tools.
+        rc, out, err = self.install_with(runner, False)
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(cm.read_config(cli.config_path())["MCP_PROXY_COMMAND"], cfg["MCP_PROXY_COMMAND"])
+        self.assertIn(("MCP_PROXY_COMMAND", "mcp_proxy_command", str), cli.RECORDED)
+        old = {k: v for k, v in cfg.items() if k != "MCP_PROXY_COMMAND"}
+        self.assertNotIn("--mcp-proxy-command", cli.connector_argv(dict(old, TOKEN_ENV_FILE="/a/agent.env"),
+                                                                   str(self.work), 7))
+        self.assertIsNone(cc.build_parser().parse_args(["--work", "w"]).mcp_proxy_command)
+
     def test_install_refuses_an_old_codex_before_writing_anything(self):
         (self.home / "codex-version").write_text("0.157.0")
         rc, _, err = self.install()
@@ -1052,14 +1106,16 @@ class VerifyUninstall(Base):
             rc, out, err = self.main("uninstall")
         self.assertEqual(rc, 0, err)
         self.assertFalse(unit.exists() or cli.config_path().exists())
-        self.assertIn(f"kept: {self.relay} (Sparrow's token) and the Codex login (CODEX_HOME) and the work root with state/threads", out)
+        self.assertIn(f"kept: {self.relay} (Sparrow's token) and the Codex login (CODEX_HOME) and the work root with state/thread, the shared thread's id", out)
         self.assertEqual(self.relay.read_text(), f"REMOTE_TASK_TOKEN={TOKEN}\n")
         self.assertTrue(self.codex_home.is_dir() and (self.work / "tasks").is_dir())
         self.assertEqual(task_io.lock_held(str(self.work)), "free")
         mac = self.runner()
         self.assertEqual(self.install_with(mac, True)[0], 0)
         plist = cm.plist_path(L)
-        with mock.patch.object(cm, "is_macos", return_value=True):
+        now = [0.0]                                    # the settle window runs on a fake clock: sleeps advance it
+        with mock.patch.object(cm, "is_macos", return_value=True), mock.patch.object(cm, "_settle_clock", lambda: now[0]), \
+                mock.patch.object(cm, "_settle_sleep", lambda s: now.__setitem__(0, now[0] + s)):
             with mock.patch.object(sm, "_run", side_effect=self.runner({("launchctl", "bootout"): 3, ("launchctl", "print"): 0})):
                 self.assertEqual(self.main("uninstall")[0], 1)
             self.assertTrue(plist.exists())
@@ -1271,6 +1327,32 @@ class ConnectCode(UndoSeams, Base):
             if path.is_file() and not path.is_symlink() and BEARER.encode() in path.read_bytes():
                 found.append(path)
         return found
+
+    def test_connect_device_writes_the_approved_token_to_the_seat_and_installs(self):
+        self.relay.unlink()
+        device, link = "rot.device-VVVV2222", "/api/connect-page?code=v.verify-WWWW3333"
+        calls = []
+
+        def backend(req, timeout=None):
+            path, body = urllib.request.urlparse(req.full_url).path, json.loads(req.data.decode())
+            calls.append(path)
+            if path.endswith("/connect/rotate-start"):
+                return _Resp(200, json.dumps({"device_code": device, "verify_url": link, "interval": 3,
+                                              "expires_in": 900, "intent": "rotate", "agent_id": AGENT}).encode())
+            assert body == {"device_code": device}
+            return _Resp(200, json.dumps({"relay_url": RELAY, "bearer": BEARER, "agent_id": AGENT}).encode())
+        with mock.patch.object(cm, "device_collect", side_effect=functools.partial(
+                cm.device_collect, sleep=lambda s: None)):
+            rc, out, err = self.connect(backend, code_args=("--device",))
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(calls, ["/api/connect/rotate-start", "/api/connect/poll"])
+        self.assertIn("https://backend.example" + link, out)
+        self.assertEqual((self.seat() / "token").read_text(), f"{RELAY}|{BEARER}\n")
+        self.assertFalse((self.seat() / cm.DEVICE_PENDING).exists())
+        self.assertEqual(cm.read_config(cli.config_path(LA))["TOKEN_ENV_FILE"], str(self.seat() / ".env"))
+        for text in (out, err):
+            self.assertNotIn(BEARER, text)
+            self.assertNotIn(device, text)
 
     def test_a_code_is_redeemed_once_and_the_seat_feeds_the_bridge_install_wires(self):
         self.relay.unlink()     # a fresh host: nothing but the code
@@ -1870,6 +1952,41 @@ class ConnectCode(UndoSeams, Base):
             for p in late:
                 unhold(p)
         self.assertEqual(len(late), 1)
+
+    def test_the_collaborator_opt_out_survives_repair_and_reinstall_until_turned_back_on(self):
+        seed_seat(cb.bridge_home(self.root), BEARER)
+        seat, fake = ("--token-env-file", cb.seat_file(self.root), "--codex-home", str(self.codex_home)), self.fake()
+
+        def recorded(*argv):
+            rc, out, err = self._main_with(fake, "install", *argv)
+            self.assertEqual(rc, 0, out + err)
+            cfg = cm.read_config(cli.config_path(LA))
+            flagged = "--no-allow-collaborator" in cli.connector_argv(cfg, str(self.root), 7)
+            self.assertEqual(flagged, cfg["ALLOW_COLLABORATOR"] == "0")
+            return cfg["ALLOW_COLLABORATOR"]
+        self.assertEqual(recorded(*seat), "1", "shared by default")
+        self.assertEqual(recorded(*seat, "--no-allow-collaborator"), "0")
+        # The desktop's move after an update (install --agent [--replace-install]), and a reinstall with the
+        # agent's own token, as its setup and a printed repair line run it: neither names the flag.
+        self.assertEqual(recorded("--agent", AGENT, "--replace-install"), "0", "the selector repair keeps it")
+        self.assertEqual(recorded(*seat), "0", "a full reinstall keeps it")
+        self.assertEqual(recorded(*seat, "--allow-collaborator"), "1", "only the explicit flag turns it back on")
+        self.assertEqual(recorded("--agent", AGENT), "1")
+
+    def test_install_help_lists_the_collaborator_flags(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(SystemExit):
+            cli.main(["install", "--help"])
+        for flag in ("--allow-collaborator", "--no-allow-collaborator"):
+            self.assertIn(flag, out.getvalue())
+        self.assertEqual(cb.session_flags(argparse.Namespace(parser=self.parsed_install(), collaborator="0")),
+                         ["--no-allow-collaborator"], "a repair line carries the one flag set, with no value")
+
+    def parsed_install(self):
+        with mock.patch.object(cli, "install", side_effect=lambda a: got.append(a.parser) or 0):
+            got = []
+            cli.main(["install", "--work", str(self.root)])
+        return got[0]
 
     def test_a_failed_install_after_the_seat_says_the_seat_recovers_the_spent_code(self):
         a = self.home / "agent-a"

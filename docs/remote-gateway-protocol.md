@@ -28,6 +28,7 @@ lower-precedence candidate.
 | `REMOTE_TASK_URL` | yes | — | Relay base URL (e.g. `https://relay.example.com`). |
 | `REMOTE_TASK_TOKEN` | yes | — | Bearer token sent on every request. |
 | `REMOTE_TASK_PROVIDER` | no | `remote` | Label written as a task's `source:` when the task omits one. |
+| `REMOTE_INTAKE_OWNER` | no | `auto` | Set to `off` to omit the HTTPS poll's optional owner verification request and use direct registry lookups. |
 | `REMOTE_TASK_POLL_WAIT` | no | `25` | Long-poll seconds requested per `/v1/tasks` call. |
 | `REMOTE_TASK_ON_TASK` | no | — | Wake command run once per newly queued task file. Split with `shlex` and run without a shell, the file path appended as the last argument; `SPARROW_TASK_ID` and `SPARROW_TASK_FILE` are set and every relay credential is removed from its environment. Sparrow does not wait for it, kill it, or retry it; a non-zero exit or a start failure is logged once. |
 | `REMOTE_TASK_POLL_STALL_EXIT_S` | no | `600` | Seconds without a completed poll after which a live-but-stalled bridge stops its outbound worker, waits for any send it has in flight to finish (without polling meanwhile), and exits with code `69` so its restart owner relaunches it (`0` disables). Measured on the monotonic clock, so time the host spends asleep never counts, and re-anchored when an auth wait on a human ends, so a re-link never counts either. The launchd wrapper relaunches on `69` without an owner alert. |
@@ -89,6 +90,43 @@ A task object **must** carry a unique `"id"`. Recognized string fields
 and written into the local task file the core consumes. For s.space, the
 broker also supplies its room-policy `access_tier` attestation.
 
+**Optional owner verification.** A bounded HTTPS poll may include
+`X-Sparrow-Intake-Nonce` with 32 fresh lowercase hexadecimal characters. A
+broker that authenticates the agent's own registry bearer and rechecks the
+registry after the wait may answer with one task and a top-level sibling
+`intake_owner_v1`. An example for a single lease follows.
+
+```json
+{
+  "tasks": [{"id": "t123", "lease_id": "lease-0123456789ab", "access_tier": "team", "task": "hello"}],
+  "intake_owner_v1": {
+    "nonce": "0123456789abcdef0123456789abcdef",
+    "agent_mxid": "@bot:example.org",
+    "owner_mxid": "@alice:example.org",
+    "task_id": "t123",
+    "lease_id": "lease-0123456789ab",
+    "issued_at_ms": 1800000000000
+  }
+}
+```
+
+The broker supplies the field from its own registry. The nonce binds a
+response to its request. The authenticated HTTPS connection supplies the
+trust boundary. The bridge accepts only the exact response fields above on
+HTTP 200 from the requested URL. It requires the original credential, the
+local agent identity, a valid same-server owner, and matching task and lease
+IDs (`lease-` followed by 12 lowercase hexadecimal characters). The integer
+Unix timestamp must fall between the start and end of this poll and be at
+most 10 seconds old at intake. Time spent waiting before the broker's check
+does not age that check.
+
+The bridge can use the verification once for a new guarded task. Missing,
+invalid or expired evidence, batches, `ack_first`, wakes, prior attempts and
+deferred retries retain the previous intake path. A previously reserved
+generation retains the owner recorded at its acceptance. Task fields cannot
+supply the verification. It never becomes a task header or a reusable owner
+cache. Result review, room membership and delivery checks are unchanged.
+
 Owner replies to runtime action cards are interpreted before local task-file
 newline confinement. The action text excludes a well-formed broker reply-context
 envelope and the leading quote lines of a legacy Matrix rich-reply fallback
@@ -132,8 +170,11 @@ trusted pre-body headers. The core runs `skills/<playbook>/SKILL.md` only for an
 allowed playbook (a skill whose `manifest.json` sets `"playbook": true`; a
 registry id needs the same opt-in), else the registry default for the event under
 that rule (`room.joined` → `room-onboard`; `commons.summon` → `summon`;
-`commons.app_request` → `app-request`; `email.received` → `email`; `room.mention` → `reply`, today's answer),
-else handles the task
+`commons.app_request` → `app-request`; `email.received` → `email`; `onboarding.welcome` and
+`onboarding.step` → `guided-setup`; `room.mention` → `reply`, today's answer),
+else, for a room message whose mention facts say it addresses neither the agent nor its owner
+(`mentions_you: false`, as a watched room delivers), the `room-watch` playbook under the same
+opt-in (`resolve --task-file`), else handles the task
 as a message that follows its body. An event type with no registry entry has no
 default, so it resolves to none; a playbook string is never trusted to pick a
 skill. An event body may quote member-written text; the agent treats that text as
@@ -142,6 +183,30 @@ the inviter in `user_id` (its `access_tier` is the inviter's) and has no
 `source_message_id`, so its result posts top level. A broker that sends no
 `event_type` keeps today's task: the self-describing body still reads as a
 system event.
+An onboarding trigger may carry an `"onboarding"` object (`run_id`, and `step` on a
+`onboarding.step` task); it is passed as one compact JSON `onboarding:` header above the
+body only when `run_id` is a non-empty string, else dropped whole.
+An `agent_setup.linked` trigger may carry an `"agent_setup"` object (`agent_id`, `vendor`,
+`room_id`, `question_id`: the agent that was linked and the setup question it answers); it is
+passed the same way, as one compact JSON `agent_setup:` header above the body, only when
+`agent_id` is a non-empty string, else dropped whole.
+
+**`replaces_event_id` (an edited message).** When a sender edits a message whose
+task this agent already took, the broker serves the edit as a second task: its
+own id, the edited text, `source_message_id` still the original message, and
+`replaces_event_id` naming that original. The gateway writes it as the trusted
+pre-body header `edit_of: <original event id>` (dropped unless it is one event
+id) and adds one prose line under the headers: this is an edit of a message the
+agent was already given; if it has answered the earlier version it replies only
+to what the edit changes, or with `[no-send]` when nothing material changed,
+and otherwise it answers this version. The line is the same for every runtime
+and tier and says nothing about the earlier task's state. The broker's `edit_ts`
+(the edit's time in ms, which orders two edits of one message) is written beside
+it as `edit_ts:`, a trusted pre-body header too. The bridge never closes or
+folds the earlier task: a real supersede needs an atomic claim and result check
+in the runtime, at dispatch or settlement, so an original and its edit that are
+both still queued can each be answered. A task without `replaces_event_id` is
+written as before.
 
 **`capabilities` (the poll's proof).** Every poll carries
 `&capabilities=voice-outcome-v1`, the voice-outcome contract the heartbeat also
@@ -243,7 +308,20 @@ Claim/acknowledge a task so the server stops redelivering it.
 body: { "id": "task-123", "lease_id": "<the served task's lease_id>", "durable": true }
 ```
 
-The client acks each task as it is accepted. A server with at-least-once
+For an ordinary leased task outside the attempt protocol, a result can
+reach the broker before the post-publication ACK. Only an HTTP 409 with
+`error_code: task_already_terminal`, `execution_phase: responded` or
+`suppressed`, and explicit `terminal_reason: null` retires that pending
+ACK as obsolete. This does not confirm acceptance or result delivery.
+A newer lease keeps its own ACK. The staged `ack_first` handshake and
+attempt fencing keep their existing rules.
+
+The client acks each task as it is accepted. In a served batch, the tasks with no media and no
+media task ahead of them in their own conversation (`channel_id`) are written first and then
+acked; the rest are then written and acked one at a time in their served order. A media download
+therefore holds no other conversation, while a conversation's own messages keep their order. Acks are posted within 10 s of the poll's answer, intake-gated tasks included (they are all written first, then acked under the same deadline); one that raises, or would
+start later, never stops a write: it is logged as deferred and stays on the pending-ack ledger
+for its retry. A server with at-least-once
 delivery should treat ack as "stop redelivering"; the client is idempotent and
 will not re-queue a task it already claimed or archived.
 
@@ -416,12 +494,27 @@ heartbeat at once. A broker that answers `400` or `422` to a beat carrying the b
 same beat again without it at once, and beats without it for the next hour.
 
 On the core's own lanes the heartbeat also carries a top-level `runtime_profile`, with the
-`runtime_profile.v1` capability: the core's model, the models it can switch to and its plan's
-name (schema and literal bodies in `contracts/runtime_profile.v1/`). It carries no usage and no
+`runtime_profile.v1` capability: the core's model, the models it can switch to, its plan's
+name and, as `identity`, the email and organisation of the account it is signed in to (a Claude
+core only: a Codex core's sign-in file is a cache that can outlive a refused session, so it sends
+none; the key is absent when neither is known; the broker serves it only to the
+agent's owner). Schema and literal bodies are in `contracts/runtime_profile.v1/`. It carries no usage and no
 limit state: `health.quota` (`quota_status.v1`) is the heartbeat's one source of both.
 `src/runtime_profile.py` builds it from the seat's model, the runtime's own model list and the
-CLI's signed-in account; the adapter injects its reader, so a standalone Sparrow and a pool
-worker's lane send none. Unknown is null: a Codex core reports no plan, `workers` is `[]` until
+CLI's signed-in account; the core's start script injects that reader. A standalone Sparrow bridge serving a
+claude-local agent reads the agent's own instead (`packages/ag2-sparrow/ag2_sparrow/claude_local_profile.py`): its
+session's model, and the plan and `identity` of its Claude folder, or the model alone when the session runs through
+the credential proxy or on an API key; a bridge serving any other adapter sends none. A
+pool worker's own lane sends its worker's block for the worker's own agent (`read_worker`): the
+model and folder its current run was launched on (the seat's launch record, which the pool writes
+at each start), no switch options, and the plan and `identity` of that folder while it is still
+signed in to the account the worker's quota is read for; on the core's folder those are the core's
+and the block carries `shared_with_core: true`; on its own account it carries `shared_with_core: false`,
+so a worker's block always says which (the core's own block never carries the key). Only such a worker versions a bare alias from the
+core's model list and session; one on its own account sends the alias by its family alone
+(`{"id": "sonnet", "display_name": "Claude Sonnet"}`). A run on the core's sign-in whose record names no
+model (started before models were recorded) sends the core's plan and identity, marked shared,
+with `model: null`, unless the core runs another runtime; one on its own account sends none. Unknown is null: a Codex core reports no plan, `workers` is `[]` until
 workers report their own model, and a core whose model is unknown sends no block at all. A
 Codex core's model counts only when its picker was read during the launch `core-runtime.json`
 records. A model alias with no row in the runtime's list is given its version by the quota
@@ -440,8 +533,45 @@ model the row runs, and the plan name must be a few plain words. `plan.account` 
 hex digits of the signed-in account's digest, never a name or address. Between beats the block is
 re-read every 15 seconds and a change other than `reported_at` sends the beat at once. It never
 exceeds 8192 bytes and is omitted when it cannot be built. A broker that answers `400` or `422` to
-a beat carrying it gets the same beat at once without it, and beats without it for the next hour;
-only if that beat is refused too are `health.recovery` and `health.quota` dropped.
+a beat gets the same beat again at once with one optional part fewer, in this order, and beats
+without that part for the next hour: `health.quota`'s `weekly_scoped` lanes (the rest of the quota
+block stays), then the profile, and only if that beat is refused too `health.recovery` and
+`health.quota`. After the hour the part is sent again.
+
+`health.quota` (`quota_status.v1`, block in `skills/quota-tracker/SKILL.md`) is the Claude quota of
+the account the lane's agent runs on: on the core's lanes the core's; on a pool worker's own lane
+the core's when the worker shares the core's Claude folder, else the account its current run was
+launched on. A worker lane whose account is unknown or has no reading, or a Codex worker's, sends no
+block and no capability. With the skill's `QUOTA_SCOPED_WEEKLY_PUBLISH` on (the default), the block may also carry
+`weekly_scoped`, a list of the account's model-scoped weekly limits read from Claude Code's `/usage`
+report (`{"model", "used_pct", "resets_at"}`, most used first; absent when none is current); example in
+`contracts/quota_status.v1/heartbeat-scoped.json`.
+
+`health.quota_state` (`quota_state.v1`) says why a lane sends no `health.quota`, when that is known,
+and is only ever sent in its place, never beside it: `{"v": 1, "state": "unconfirmed", "reason":
+"account_changed"}` while the agent's Claude folder is signed in to another account than the one its
+session is known to make requests on. It carries no account name. It may also carry `account_reading`,
+the current reading of the account the folder is signed in to, which is that account's and not this
+session's: `{"scope": "account", "checked_at": <epoch>, "five_hour"?: {"used_pct", "resets_at"},
+"seven_day"?: {"used_pct", "resets_at"}}`, at least one window, from that account's own quota record
+entry, read within the last 10 minutes, its windows not yet reset. It has no limit state and no resume
+time, and is never a reason to hold, resume or switch anything. A client that does not know it shows
+what it shows for a missing block; one that does may show the numbers as the account's and say "Usage
+isn't known for this agent's session yet" (a later reading or a restart can confirm it; neither is
+promised by this object). The field is sent only while the last heartbeat answer lists `quota_state.account_reading` in its
+`accepts` (a list of strings): an answer without `accepts`, or without that entry, stops it at once
+(also right after a start, and when an older server answers again), and a later answer that lists it
+turns it on again. A broker that checks `quota_state` strictly drops the whole state on an extra key
+while still answering 200, so a refusal alone would never tell the sender. It is left out at the
+moment of sending when the folder's account or its switch generation is no longer the one the reading
+was taken for. A broker that refuses the field with 400 or 422 gets the same state without it, and
+beats without the field for the next hour. The broker takes exact keys, `scope` "account", at least
+one window, `used_pct` a number, and at most 768 bytes; one malformed reading is dropped alone.
+New states or reasons are added as new values; a client ignores one it does not
+know. A broker that answers `400` or `422` gets the same beat at once without it, before any other
+part is dropped, and beats without it for the next hour. Examples:
+`contracts/quota_state.v1/heartbeat-unconfirmed.json`,
+`contracts/quota_state.v1/heartbeat-unconfirmed-with-reading.json`.
 
 ### Task lifecycle *(opt-in: `REMOTE_TASK_LIFECYCLE_V2=1`)*
 
@@ -567,8 +697,10 @@ only if that beat is refused too are `health.recovery` and `health.quota` droppe
   60 s per attachment upload). A reply that is still in flight after its turn (a deferred upload,
   an unreadable alias ledger, a held result, an unconfirmed post) holds its room's later replies
   until its outbox item is terminal (delivered or parked) or its task is settled; past
-  `ROOM_ORDER_MAX_WAIT_S` (120 s from the reply's write) it stops holding them, and a log line
-  says so. A result that posts nothing (`[no-send]`, `[REPLIED]`, `[deduped:]`) and one with no
+  `ROOM_ORDER_MAX_WAIT_S` (120 s from the reply's first send attempt, stamped once under the
+  outbox's `.first-attempts/` so a restart keeps it) it stops holding them, and a log line
+  says so. A room worker that fails mid-run logs once and hands its remaining replies back, so the
+  next pass offers them again in order. A result that posts nothing (`[no-send]`, `[REPLIED]`, `[deduped:]`) and one with no
   recorded room are delivered on a worker of their own. Right after an upgrade the map was
   written sorted, so the first pass may order the tasks already in flight by id.
 - Earlier ledgers (`relay-task-attempts.json`, `relay-task-attempts-v2.json`) are not read or
@@ -806,7 +938,18 @@ credentials are sent to the configured gateway, never to the supplied link.
 Selecting a channel environment does not supply room context for a bare MXC
 ref: without `--room`, the client reports the missing argument before HTTP.
 
-Outbound `[file: …]` markers upload through `POST /v1/rooms/<room>/media`. A
+Outbound `[file: …]` markers upload through `POST /v1/rooms/<room>/media`, into
+the room the task came from, before the result is posted. A result that redirects
+its text with `[channel:]` to any other room uploads nothing on this route: where
+that text lands is the broker's decision, made after the result is accepted, so a
+file uploaded ahead of it would be posted in a room its reply was sent away from.
+Each file is reported in the text instead, by file name only:
+`[attachment not sent: <file name> (a redirected reply carries no files; ask for it
+in this room)]`. Every other `[attachment not sent: …]` note on such a result names the
+file only as well, including when no origin room is recorded for the task, because the
+text is read in another room. A redirect that names the task's own room uploads as before;
+the comparison is on the room id as written, so a redirect that names that room any other
+way (by an alias, say) counts as another room and its files are held back too. A
 task the server marked with a `signal` object instead uploads against its own
 lease, `POST /v1/tasks/<id>/media` with `{ "ordinal": 0..9, "filename":
 "<name>", "content_b64": "…" }`, where `<id>` is the id the result is delivered
@@ -921,6 +1064,13 @@ is never unlinked and never put back under its live name. If even the hidden ren
 stays claimed; a restart's orphan recovery may then return it to its live name, where its
 DELIVERED item is archived without a resend. Every handback to a live name uses a
 no-replace rename, so a newer file a producer wrote there is never overwritten.
+
+A `[channel: ]` room id may name no server: room version 12 ids are `!` and 43 characters of
+`[A-Za-z0-9_-]`, nothing looser. Such a file is posted by the only connection or, with several,
+by the primary (`connections.serves_bare_room`, the rule room tools act by); a room only a
+secondary connection can read refuses the post, which parks as any room refusal does. One whose
+send was never tried 24 hours after it was written parks `too-old` instead, with the logged
+requeue command; an outbox record with no attempt, dispatch mark or requeue on it is not a try.
 
 The file is still claimed by rename (`.sending.<pid>`, recovered by `_recover_orphan_proactive`
 when its owner dies): that is what keeps the other bridges polling `results/proactive-*.txt`
@@ -1121,18 +1271,31 @@ not promise downstream Matrix delivery.
 - **A room named by the voice client is a claim, not a destination.** The
   desktop's in-room voice session announces its room with a `session.context`
   frame (handled by the optional `skills/ag2space-voice/` plugin, which writes the
-  request), but only the gateway can prove membership. The bridge answers
+  request), but only the gateway can prove membership. The core's bridge for the
+  room's own server (never one connected to another server, nor a pool worker's,
+  whose agent is another one) answers
   `state/voice-room-checks/<key>.request.json` with `<key>.verdict.json`
   (`src/voice_room_membership.py`): `verified` only when `/v1/room`
   `{"op": "members"}` lists BOTH the agent and the owner from `GET /v1/agents`;
-  an unreadable room, a missing identity or no bridge at all is a refusal and
-  the session stays on the owner DM. The same verdict gates the claim of a
+  an unreadable room, a missing identity or no bridge for that server is a refusal and
+  the session stays on the owner DM. The room's server (the part of its id after
+  the first colon) decides, not membership: for a room on a server this install
+  has no connection to, no bridge answers, the voice client gives up after 6 s and
+  the session stays on the owner DM, even if a connected agent is a member of that
+  room. A room id that names no server (room version 12) is answered for by the
+  connection that posts to it: the only one, else the primary. Which one that is can
+  change, so the voice agent asks for such a room every time and reuses no saved verdict. The same verdict gates the claim of a
   voice result, and only this shape: a file named
   `results/proactive-result-*.to-ag2space.txt` whose body's `[channel: !room]`
   redirect names a Matrix room. An unverified room's file is left in place,
   logged once per hold, and re-checked on every scan; it is released when the
-  room verifies and is never posted or rerouted to the owner DM before that,
-  with no age limit. Nothing else is ever held by this check: an untagged
+  room verifies. After 10 minutes of refusals in a row it goes to the owner's DM
+  instead, under one line saying why: the bridge claims the file and rewrites it to
+  the `[dm-only]` shape, so from then on it names no room and is sent once, to the DM.
+  The time counts while the bridge runs and the machine is awake; a restart starts it
+  again. It stays held, for its room, while there is no usable owner DM, when the
+  result guard withholds its body from that room, or when an earlier send to the room
+  may have gone through (the last two are logged once). Nothing else is ever held by this check: an untagged
   `proactive-result-*.txt` (whatever its body opens with), a tagged file with
   no room line or a skip marker, and any other `proactive-*.txt` follow the
   ordinary claim rules. Verdicts are cached 60 s per room on both sides;

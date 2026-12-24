@@ -627,9 +627,9 @@ class TwoServers(Base):
         (self.ws / "state" / C.MCP_DESCRIPTOR_NAME).write_text(
             json.dumps({"lane": "primary", "relay": "https://chat.alpha-fixture.net"}))
         with unittest.mock.patch.object(C, "mcp_descriptor_path", lambda ws, *a: ws / "state" / C.MCP_DESCRIPTOR_NAME):
-            cred = C.worker_mcp_credential(W, workspace=self.ws, vault=self.vault, environ={})
-        self.assertEqual(cred, {"worker": W, "acts_as": "core", "reason": "no_identity"},
-                         "the beta token is never handed to a proxy minting on alpha")
+            with self.assertRaises(C.NoWorkerCredential, msg="the beta token is never handed to a proxy minting on alpha") as e:
+                C.worker_mcp_credential(W, workspace=self.ws, vault=self.vault, environ={})
+        self.assertEqual(e.exception.reason, "no_identity")
 
     def test_proactive_notes_go_from_the_primarys_server_only(self):
         self.assertEqual(C.worker_home_identity(W, self.ws)["instance"], self.alpha["instance"])
@@ -870,8 +870,9 @@ class TwoServers(Base):
                 with self.assertRaises(C.NoWorkerCredential, msg=(primary, desc)) as e:
                     self._seat(desc)
                 self.assertEqual(e.exception.reason, "no_token", desc)
-            cred = self._seat({"agent_id": "@sutando:gamma-fixture.net"})
-            self.assertEqual(cred, {"worker": W, "acts_as": "core", "reason": "no_identity"})
+            with self.assertRaises(C.NoWorkerCredential) as e:
+                self._seat({"agent_id": "@sutando:gamma-fixture.net"})
+            self.assertEqual(e.exception.reason, "no_identity")
 
     def test_a_task_result_publishes_whatever_the_proactive_home(self):
         import result_publish
@@ -900,6 +901,15 @@ class TwoServers(Base):
         self.assertEqual((worker_lane.is_worker_note_lane(a, W, BETA_ROOM, self.ws), worker_lane.is_worker_note_lane(b, W, BETA_ROOM, self.ws)),
                          (False, False), "the room's server's identity is disabled: unclaimed, never the home lane")
         self.assertEqual(worker_lane.is_worker_note_lane(a, W, "", self.ws), True)
+
+    def test_a_note_for_a_room_id_that_names_no_server_goes_from_one_lane(self):
+        a, b, bare = self.alpha["instance"], self.beta["instance"], "!" + "A" * 43
+        lanes = lambda room: [i for i in (a, b) if worker_lane.is_worker_note_lane(i, W, room, self.ws)]  # noqa: E731
+        self.assertEqual(lanes(bare), [a], "the home lane")
+        with unittest.mock.patch.object(C, "_stop_row", lambda row, ws, kill: 0):
+            C.disconnect(b, workspace=self.ws, kill=lambda *_a: None)
+        with unittest.mock.patch.object(C, "primary_row", lambda ws=None: None):
+            self.assertEqual((lanes(bare), lanes("")), ([a], []), "its only lane, on the primary's server or not")
 
     def test_the_bridges_worker_gate_picks_one_lane_per_note(self):
         """Through the gate the gateway bridge installs as each lane: each note has at most one claiming lane."""

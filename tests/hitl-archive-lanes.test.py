@@ -3,7 +3,7 @@
 
 - A lane's report counts toward archive health while it names failures; a stale lane report that
   names failures marks health stale; one with none is ignored. A malformed scope is refused.
-- Withdrawing a worker's cards skips a card answered meanwhile, and leaves other workers' cards alone.
+- Withdrawing a worker's cards skips a card answered before or meanwhile, and leaves other workers' cards alone.
 """
 # ruff: noqa: E402
 from __future__ import annotations
@@ -82,6 +82,13 @@ class WithdrawWorkerCards(unittest.TestCase):
         self.assertEqual(self.manager.store.load(answered.id).status, hs.STATUS_RESOLVED)
         self.assertEqual(self.manager.store.load(open_.id).status, hs.STATUS_CANCELLED)
         self.assertEqual(self.manager.store.load(other.id).status, hs.STATUS_PENDING)
+
+    def test_a_card_the_owner_already_answered_is_kept(self):
+        card = self.card("g1", "w1")
+        self.manager.apply_action(hs.ActionReply(hitl_id=card.id, expected_revision=card.revision,
+                                                 action_id="ok", guard=card.guard))
+        self.assertEqual(hc.withdraw_worker_cards("w1", self.ws, manager=self.manager), [])
+        self.assertEqual(self.manager.store.load(card.id).status, hs.STATUS_IN_PROGRESS)
 
 
 if __name__ == "__main__":

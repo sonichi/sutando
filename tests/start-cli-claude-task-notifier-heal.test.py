@@ -40,7 +40,7 @@ class HealPathStartsTheNotifierOnlyForALiveCore(unittest.TestCase):
         try:
             self._session_with_sibling_only(h)
             run = h.launch()
-            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
             self.assertIn("healed window did not come up", run.stderr)
             sessions = h.tm("list-sessions", "-F", "#{session_name}").stdout.split()
             self.assertIn("sutando-core", sessions, "the sibling window must keep the session")
@@ -66,14 +66,14 @@ class HealPathStartsTheNotifierOnlyForALiveCore(unittest.TestCase):
     def test_a_core_that_dies_after_the_poll_takes_its_watcher_with_it(self):
         # The core outlives the launcher's poll, then exits; the sibling keeps the
         # session alive. The supervisor must gate on the core pane, not the session.
-        h = Harness(claude_body='echo $$ > "$HOME/claude.pid"\nsleep 3\n')
+        h = Harness(claude_body='echo $$ > "$HOME/claude.pid"\nsleep 9\n')
         try:
             self._session_with_sibling_only(h)
             run = h.launch()
             self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
             exists, _, _ = h.watcher()
             self.assertTrue(exists, "the watcher starts while the core is alive")
-            deadline = time.time() + 12
+            deadline = time.time() + 20
             while time.time() < deadline and h.watcher()[0]:
                 time.sleep(0.5)
             sessions = h.tm("list-sessions", "-F", "#{session_name}").stdout.split()

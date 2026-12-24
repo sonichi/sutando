@@ -1994,7 +1994,7 @@ class LauncherTmux(ConnectBase):
 
         def fenced(gen, title, action):
             rc = real(gen, title, action)
-            if action.startswith("send-keys"):
+            if "/exit" in action:   # copy-mode -q, then the keys, in the one fenced command
                 seen.append((rc, self.tmux("capture-pane", "-p", "-t", gen["pane_id"]).stdout))
             return rc
         with mock.patch.object(lc, "fenced", fenced):
@@ -2005,6 +2005,23 @@ class LauncherTmux(ConnectBase):
         self.assertTrue(wait_for(lambda: task_io.occupancy(str(self.work)) == "free", 15), "hold released the root")
         self.assertEqual(launcher.classify(lc.tm, lc.record(), self.cfg, str(self.work))[0], "create",
                          "the next start creates and resumes by id")
+
+    def test_a_stop_while_a_person_types_ends_the_session_and_never_sends_their_draft(self):
+        lc, rec = self.created()
+        gen, seen, real = rec["generation"], [], lc.fenced
+        self.tmux("set-option", "-p", "-t", gen["pane_id"], tmux_pane_keys.TYPIST_OPTION,
+                  "%s:%d" % ("a" * 32, time.time() + 60))
+
+        def fenced(gen, title, action):
+            if action.startswith("kill-session"):
+                seen.append(self.tmux("capture-pane", "-p", "-t", gen["pane_id"]).stdout)
+            return real(gen, title, action)
+        started = time.monotonic()
+        with mock.patch.object(lc, "fenced", fenced), mock.patch.object(launcher, "CLAUDE_GRACE_S", 60):
+            self.assertEqual(lc.stop_session(rec, "test"), "stopped")
+        self.assertLess(time.monotonic() - started, 60, "no wait for an /exit that was not sent")
+        self.assertNotIn("/exit", seen[0])
+        self.assertIs(lc.tm.has_session(), False)
 
     def test_the_model_is_switched_by_typing_claude_codes_own_command_and_only_a_reported_switch_counts(self):
         (self.home / "claude-exit-on-exit").write_text("1")
@@ -2046,6 +2063,17 @@ class LauncherTmux(ConnectBase):
         self.assertNotIn("Set model to", self.tmux("capture-pane", "-p", "-t", pane).stdout)
         (self.home / "claude-model-asked").unlink()
         self.assertEqual(lc.switch_model(rec, "sonnet", confirm=True), (True, "switched to sonnet"))
+
+    def test_exit_reaches_a_pane_a_viewer_left_in_copy_mode(self):
+        """2026-11-26 (review of ag2-space/ag2space-cinny-desktop#1317): the app's terminal tab now takes
+        typing, and a scroll there leaves the agent's pane in copy mode. /exit still ends claude."""
+        (self.home / "claude-exit-on-exit").write_text("1")
+        lc, rec = self.created()
+        pane = rec["generation"]["pane_id"]
+        self.tmux("copy-mode", "-t", pane)
+        self.assertEqual(self.tmux("display-message", "-p", "-t", pane, "#{pane_in_mode}").stdout.strip(), "1")
+        self.assertEqual(lc.stop_session(rec, "test"), "stopped")
+        self.assertIs(lc.tm.has_session(), False, "claude took /exit: the server went with it")
 
     def test_a_claude_that_exits_on_exit_is_stopped_for_the_manager_uninstall_and_the_card(self):
         """The real stop path: /exit ends claude, hold and the server, so the fenced kill-session finds no
@@ -2652,7 +2680,8 @@ class TmuxClientUtf8(unittest.TestCase):
             for argv in (tmux_pane_keys.argv(sock, "%1", "Enter", tmux=str(fake)),
                          tmux_pane_keys.fence_argv(sock, "%1", pred, "send-keys -t %1 Enter", tmux=str(fake))):
                 subprocess.run(argv, capture_output=True, timeout=30)
-            self.assertEqual(log.read_text().split(), ["-u", "-u"])
+            # Each send asks who is typing, then sends.
+            self.assertEqual(log.read_text().split(), ["-u"] * 4)
 
 
 class LocalCommands(ConnectBase):

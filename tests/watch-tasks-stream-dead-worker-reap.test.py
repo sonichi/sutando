@@ -130,14 +130,20 @@ class Harness:
 
     def stop(self, graceful: bool = False) -> None:
         """SIGKILL by default — fast and certain. `graceful` sends TERM to the
-        watcher so its trap runs, which is the only way to observe teardown."""
+        watcher so its trap runs, which is the only way to observe teardown.
+        Repeated, as the watcher's own stoppers do: bash 5.2 can drop one (src/stop-child.sh)."""
         if self.proc is None:
             return
         if graceful:
             try:
-                self.proc.send_signal(signal.SIGTERM)
-                self.proc.wait(timeout=15)
-            except (ProcessLookupError, subprocess.TimeoutExpired):
+                for _ in range(15):
+                    self.proc.send_signal(signal.SIGTERM)
+                    try:
+                        self.proc.wait(timeout=1)
+                        break
+                    except subprocess.TimeoutExpired:
+                        continue
+            except ProcessLookupError:
                 pass
         try:
             os.killpg(os.getpgid(self.proc.pid), signal.SIGKILL)

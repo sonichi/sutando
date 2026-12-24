@@ -32,6 +32,7 @@ CLI:
     python3 src/delivery/pane_gate.py deliver <session> <line> --runtime codex
         [--socket PATH] [--refuse-if-pending] [--skip-if-queued WORD] [--require-limit] [--dry-run]
     python3 src/delivery/pane_gate.py limit-holds --runtime claude < capture.txt   # exit 0 = limit alone
+    (--or-sign-in-stop: or the CLI's stopped-continue line at an empty composer)
 """
 
 from __future__ import annotations
@@ -54,13 +55,15 @@ from cli_wedge import (PROVIDER_LIMIT_PATTERNS, FrameAbnormal, capture_pane,  # 
                        core_target, frame_abnormal, frame_working, needs_login_line, normalize,
                        state_id)
 from file_lock import locked_file  # noqa: E402  (cross-platform; never fcntl directly)
+from limit_wording import HIT_LIMIT, LIMIT_NOUN as _LIMIT_NOUN  # noqa: E402
 # The input-box parse is src/pane_composer.py's (bundled for claude-local); re-exported for importers.
 import pane_composer  # noqa: E402
-from pane_composer import (BORDER_LINE, CLAUDE_COMPOSER, CLAUDE_IDLE, COMPOSER_PLACEHOLDER,  # noqa: E402,F401
+from pane_composer import (BORDER_LINE, CLAUDE_COMPOSER, CLAUDE_IDLE, CODEX_IDLE, COMPOSER_PLACEHOLDER,  # noqa: E402,F401
                            SGR_STRIP, TIP_ROW, PromptLine, _GHOST, _SGR, _prompt_glyph, after_prompt,
                            composer_boxed, composer_frame_visible, composer_text, frame_plain,
                            pending_text, prompt_line)
 from quota_availability import provider_allows_now  # noqa: E402
+from delivery.session_account_gate import KIND as SESSION_ACCOUNT, SIGNATURE as SESSION_ACCOUNT_TITLE  # noqa: E402
 from workspace_default import resolve_workspace  # noqa: E402
 # The completed-turn grammar (TURN_DONE) is the sign-in reading's: one copy for both.
 from worker_auth_state import (TURN_DONE, VERB_MARKS, VERB_START, TurnPattern,  # noqa: E402,F401
@@ -90,11 +93,10 @@ FABLE_TEXT = re.compile(r"reached your Fable limit|included Fable usage for this
 # The CLI's wait-for-the-reset banner ("Usage limit reached · …", "Continuing automatically at …"); near
 # the reset its second row reads "Continuing shortly · Esc to cancel", often captured without the first.
 LIMIT_WAIT = re.compile(r"Continuing automatically (?:at\b|shortly\b)|Continuing shortly\s*·\s*Esc to cancel"
-                        r"|\b(?:session|usage|weekly) limit reached\b"
+                        rf"|\b{_LIMIT_NOUN} reached\b"
                         # The limit's own title row, "Weekly limit · resets Nov 28 at 1pm": at the row's start,
                         # so a sentence that names a limit and a reset elsewhere is not one.
-                        r"|^[ \t⎿⚠]*(?:session|usage|weekly) limit\s*·\s*resets?\b", re.I | re.M)
-_LIMIT_NOUN = r"(?:session|usage|weekly) limit"
+                        rf"|^[ \t⎿⚠]*{_LIMIT_NOUN}\s*·\s*resets?\b", re.I | re.M)
 _LIMIT_TITLE = re.compile(
     rf"^[ \t⎿⚠]*(?:You(?:'ve| have) (?:hit|reached|used|exceeded) (?:all of )?your {_LIMIT_NOUN}"
     rf"|{_LIMIT_NOUN} reached)[ \t]*(?:[.!]?[ \t]*$|·[ \t]*(?:limit )?resets?\b)"
@@ -106,10 +108,10 @@ TURN_SHORT = re.compile(r"[01]s")
 # A turn the CLI refuses outright is a FINISHED turn: the reason is its `⎿` result and the
 # pane returns to the idle footer, so no gate is on screen. Explicit list, extended by hand.
 LIMIT_REFUSAL = re.compile(
-    r"out of usage credits|/usage-credits|hit your (?:session|usage|weekly) limit"
+    rf"out of usage credits|/usage-credits|{HIT_LIMIT}"
     # The CLI's own line: "You've used your weekly limit · resets …" opening its row and ending its clause.
     r"|(?:\A|(?<=\n)|(?<=⎿))[ \t⎿⚠]*You(?:'ve| have) (?:reached|used|exceeded) (?:all of )?your"
-    r" (?:session|usage|weekly) limit(?=[ \t]*(?:[·.!\n]|\Z))", re.I)
+    rf" {_LIMIT_NOUN}(?=[ \t]*(?:[·.!\n]|\Z))", re.I)
 REFUSAL = re.compile(
     LIMIT_REFUSAL.pattern
     # A bare "not logged in" is a refusal only as the CLI's own line-start `⎿` row.
@@ -123,12 +125,13 @@ def refusal_line(line: str) -> bool:
 CLAUDE_GATE_SIGNATURES: List[Tuple[str, "re.Pattern[str]"]] = [
     ("fable-limit", re.compile(r"❯\s*Switch to .{1,80}? and continue", re.I)),
     ("fable-limit-unfocused", FABLE_TEXT),
-    ("session-limit", re.compile(r"hit your (?:session|usage|weekly) limit", re.I)),
+    ("session-limit", re.compile(HIT_LIMIT, re.I)),
     ("usage-limit", LIMIT_WAIT),
     # Codex 0.160 asks "Trust this folder?"; Claude Code, "Do you trust the files in this folder?".
     ("folder-trust", re.compile(r"trust the files in this folder|Do you trust|Trust this folder\?", re.I)),
     ("bypass-permissions", re.compile(r"Bypass Permissions mode|Yes, I accept", re.I)),
     ("login", re.compile(r"Select login method|Paste code here|Browser didn'?t open", re.I)),
+    (SESSION_ACCOUNT, SESSION_ACCOUNT_TITLE),
     ("press-enter", re.compile(r"Press Enter to continue", re.I)),
     ("selection", re.compile(r"(❯\s*\d+\.|\bSelect\b).*", re.S)),
     ("permission", re.compile(r"Do you want to (proceed|allow)|Allow this action|permission to", re.I)),
@@ -249,11 +252,6 @@ class RuntimeAdapter:
 CLAUDE = RuntimeAdapter(
     name="claude", glyph=CLAUDE_COMPOSER.glyph, idle_ready=CLAUDE_IDLE,
     gate_signatures=tuple(CLAUDE_GATE_SIGNATURES), spinner_turns=True,
-)
-# Codex's composer glyph varies by CLI version; its model row is the idle footer.
-CODEX_IDLE = re.compile(
-    rf"{CLAUDE_IDLE.pattern}|^[ \t]*(?:gpt-[\w.-]+|codex[\w.-]*|o[1-9][\w.-]*)\b[^\n]*[·•]",
-    re.I | re.M,
 )
 CODEX_PICKER_ROW = re.compile(r"[›»]\s*\d+\.")
 CODEX = RuntimeAdapter(
@@ -702,6 +700,43 @@ def limit_holds(capture: Optional[str], adapter: RuntimeAdapter) -> bool:
     return abn is not None and abn.kind == "provider-limit"
 
 
+# Claude Code's line when a sign-in change cancels the automatic continue it set at a usage limit.
+SIGN_IN_STOPPED = re.compile(r"Automatic continue stopped\s*·\s*your login changed or ended", re.I)
+
+
+def stopped_by_sign_in(capture: Optional[str], adapter: RuntimeAdapter = CLAUDE) -> bool:
+    """The CLI says a sign-in change stopped its automatic continue, below the last turn row, and
+    the pane is at an empty composer with no turn running."""
+    if not capture or not capture.strip():
+        return False
+    lines = _tail_lines(capture)
+    tail = "\n".join(_SGR.sub("", ln) for ln in lines)
+    if frame_working(tail) or turn_running(capture, adapter, waits=False):
+        return False
+    line = prompt_line(capture, adapter)
+    if line is None or line.text:
+        return False
+    return bool(SIGN_IN_STOPPED.search("\n".join(_SGR.sub("", ln) for ln in live_tail(lines))))
+
+
+def staged_stop_holds(capture: Optional[str], adapter: RuntimeAdapter, staged: str,
+                      or_sign_in_stop: bool = True, width: int = 0) -> bool:
+    """After a sender typed `staged`: the composer holds exactly that text, and with it taken out the
+    pane still waits on the limit alone (or, with `or_sign_in_stop`, shows the stopped-continue line)."""
+    line = prompt_line(capture, adapter, width) if capture else None
+    if line is None or line.text != staged:
+        return False
+    rows = capture.splitlines()
+    i = max(n for n, raw in enumerate(rows) if _prompt_glyph(raw, adapter))
+    glyph = _prompt_glyph(rows[i], adapter)
+    rows[i] = rows[i][:rows[i].find(glyph) + len(glyph)] + " "
+    # A line longer than the pane wraps onto rows of its own, which go with it.
+    while width > 0 and i + 1 < len(rows) and staged and rows[i + 1].strip() and _SGR.sub("", rows[i + 1]).strip() in staged:
+        del rows[i + 1]
+    blank = "\n".join(rows)
+    return limit_holds(blank, adapter) or (or_sign_in_stop and stopped_by_sign_in(blank, adapter))
+
+
 def observe(socket_path: str, session: str, adapter: RuntimeAdapter, tmux_bin: str = "tmux",
             runner: Callable = subprocess.run, env: Optional[dict] = None, workspace=None,
             probe=False) -> Verdict:
@@ -717,13 +752,34 @@ def observe(socket_path: str, session: str, adapter: RuntimeAdapter, tmux_bin: s
 
 # tmux-send-line.sh's contract; 2 is its own argument rejection.
 EXIT_STATUS = {0: "sent", 2: "rejected", 3: "no-session", 4: "no-tmux", 5: "pending", 6: "queued", 7: "unknown",
-               8: "not-limited"}
+               8: "not-limited", 9: "typed-not-sent"}
+
+
+# The only exits after which tmux-send-line.sh typed nothing: every check it makes before the first
+# key. Codex re-reads the pane after the write and withholds Enter with 5 or 7, so those are not.
+REFUSED_BEFORE_TYPING = {"claude": frozenset({2, 3, 4, 5, 6, 7, 8}), "codex": frozenset({2, 3, 4, 6, 8})}
+
+
+def prompt_row(capture: Optional[str], adapter: RuntimeAdapter) -> Optional[int]:
+    """Row of the current prompt line in a visible-pane capture (the last row with the runtime's glyph),
+    the row tmux's cursor_y counts; None when there is none."""
+    rows = [i for i, raw in enumerate((capture or "").splitlines()) if _prompt_glyph(raw, adapter) is not None]
+    return rows[-1] if rows else None
+
+
+def send_verdict(code: Optional[int], runtime: str = "claude") -> str:
+    """"sent" for exit 0; "refused" only for an exit the sender gives before it types anything;
+    "unknown" for every other outcome (9: typed, Enter withheld; 1, 75, 124, 125; an exit no one
+    documented; a sender that did not finish: `code` None), since keys may have reached the pane."""
+    if code == 0:
+        return "sent"
+    return "refused" if code in REFUSED_BEFORE_TYPING.get(runtime, frozenset()) else "unknown"
 
 
 def deliver(line: str, session: str, runtime: str, socket_path: Optional[str] = None,
             refuse_if_pending: bool = False, skip_if_queued: Optional[str] = None, dry_run: bool = False,
             runner: Callable = subprocess.run, script: Path = SEND_LINE,
-            require_limit: bool = False) -> Outcome:
+            require_limit: bool = False, require_stopped: bool = False) -> Outcome:
     """Type one line + Enter into the core pane via the ONE sender, scripts/tmux-send-line.sh.
     The prompt read, the queued-input policy and the lock are its; this only maps its exit code."""
     if runtime not in ADAPTERS:
@@ -737,6 +793,8 @@ def deliver(line: str, session: str, runtime: str, socket_path: Optional[str] = 
         argv += ["--skip-if-queued", skip_if_queued]
     if require_limit:
         argv.append("--require-limit")
+    if require_stopped:
+        argv.append("--require-stopped")
     if dry_run:
         argv.append("--dry-run")
     proc = runner(argv, capture_output=True, text=True, timeout=60)
@@ -877,6 +935,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     lo.add_argument("--workspace", default=None, help="where state/quota-state.json lives")
     lo.add_argument("--socket", default=os.environ.get("SUTANDO_TMUX_SOCKET"))
     lo.add_argument("--session", default=None, help="the seat the record must vouch for")
+    pr = sub.add_parser("prompt-row")
+    pr.add_argument("--runtime", required=True, choices=sorted(ADAPTERS))
     ct = sub.add_parser("composer-text")
     ct.add_argument("--runtime", required=True, choices=sorted(ADAPTERS))
     cf = sub.add_parser("composer-frame")
@@ -889,6 +949,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     hp.add_argument("--probe", action="store_true", help="refresh a stale record through the proxy first")
     lh = sub.add_parser("limit-holds")
     lh.add_argument("--runtime", required=True, choices=sorted(ADAPTERS))
+    lh.add_argument("--or-sign-in-stop", action="store_true",
+                    help="also accept the CLI's stopped-continue line at an empty composer")
+    lh.add_argument("--staged", default=None,
+                    help="after a write: the composer must hold exactly this text (staged_stop_holds)")
+    lh.add_argument("--width", type=int, default=0, help="pane width, to rejoin a wrapped staged line")
     sf = sub.add_parser("save-frame")
     sf.add_argument("--workspace", required=True)
     sf.add_argument("--seat", required=True)
@@ -959,6 +1024,13 @@ def main(argv: Optional[List[str]] = None) -> int:
             return 1
         print(text)
         return 0
+    if a.cmd == "prompt-row":
+        row = prompt_row(_read_stdin(), adapter)
+        if row is None:
+            print("pane_gate: no prompt line found — prompt unknown", file=sys.stderr)
+            return EXIT_UNSAFE
+        print(row)
+        return 0
     if a.cmd == "composer-text":
         # Same None/"" contract as "pending", via the frame-stripping parser
         # Claude's indented word-wrap needs instead of a terminal-wrap width.
@@ -988,7 +1060,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(after_prompt(_read_stdin(), adapter, getattr(a, "width", 0)))
         return 0
     if a.cmd == "limit-holds":
-        if not limit_holds(_read_stdin(), adapter):
+        text = _read_stdin()
+        if a.staged is not None:
+            held = staged_stop_holds(text, adapter, a.staged, a.or_sign_in_stop, a.width)
+        else:
+            held = limit_holds(text, adapter) or (a.or_sign_in_stop and stopped_by_sign_in(text, adapter))
+        if not held:
             print("pane_gate: the pane does not wait on a usage limit alone", file=sys.stderr)
             return EXIT_UNSAFE
         return 0

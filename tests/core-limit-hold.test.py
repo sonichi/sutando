@@ -45,14 +45,16 @@ def iso(epoch: float) -> str:
 
 
 def limited_record(now: float, *, reset_in: float = 3600, rejected: bool = True,
-                   model: str = "claude-opus-5-5", ago: float = 30) -> dict:
-    """The proxy's record after the CLI's request was refused."""
+                   model: str = "claude-opus-5-5", ago: float = 30, lane: str = "7d_oi") -> dict:
+    """The proxy's record after the CLI's request was refused. `lane` is the window that ran out:
+    by default one model's own weekly lane, which another model can go on from; `7d` and `5h`
+    are the account-wide windows."""
     status = "rejected" if rejected else "allowed"
     headers = {
         "anthropic-ratelimit-unified-status": status,
-        "anthropic-ratelimit-unified-7d-status": status,
-        "anthropic-ratelimit-unified-7d-utilization": "1.0",
-        "anthropic-ratelimit-unified-7d-reset": str(int(now + reset_in)),
+        f"anthropic-ratelimit-unified-{lane}-status": status,
+        f"anthropic-ratelimit-unified-{lane}-utilization": "1.0",
+        f"anthropic-ratelimit-unified-{lane}-reset": str(int(now + reset_in)),
     }
     return {
         "available": not rejected,
@@ -136,7 +138,7 @@ class Decide(unittest.TestCase):
         self.assertEqual(hold["kind"], "usage-limit")
         self.assertEqual(hold["model"], "claude-opus-5-5")
         self.assertEqual(hold["reset_at"], now + 3600)
-        self.assertIn("core paused: usage limit on claude-opus-5-5, resets", hold["reason"])
+        self.assertIn("core paused: weekly usage limit on claude-opus-5-5, resets", hold["reason"])
         status = json.loads((self.ws / "state" / "core-status.json").read_text())
         self.assertEqual((status["status"], status["step"]), ("paused", hold["reason"]))
         # Revives every two minutes until the reset: none launches.
@@ -205,6 +207,103 @@ class Decide(unittest.TestCase):
         self.assertFalse(clh.decide(self.ws, now, quota=rec).launch)
         clh.clear(self.ws, now + 1)
         self.assertTrue(clh.decide(self.ws, now + 2, quota=rec).launch)
+
+    def test_a_checked_clear_lifts_only_the_pause_it_was_given_while_it_binds(self):
+        now = 1_800_000_000.0
+        later = limited_record(now + 30)
+        for case in ("same", "newer pause", "released", "another account", "unknown account", "expired",
+                     "expired, no launch named"):
+            with self.subTest(case):
+                (self.ws / "state" / clh.HOLD_FILE).unlink(missing_ok=True)
+                clh.decide(self.ws, now, quota=limited_record(now), launch_account="acct-a")
+                checked = clh.read_hold(self.ws)
+                identity = (None, "acct-a")
+                if case == "newer pause":
+                    clh.clear(self.ws, now + 20, by="retry")
+                    clh.decide(self.ws, now + 30, quota=later, launch_account="acct-a")
+                    self.assertEqual(clh.read_hold(self.ws)["status"], "held")
+                elif case == "released":
+                    clh.clear(self.ws, now + 30, by="account-change")
+                elif case == "another account":
+                    identity = (None, "acct-b")
+                elif case == "unknown account":
+                    identity = (None, None)
+                at = checked["until"] + 1 if case.startswith("expired") else now + 60
+                if case == "expired, no launch named":
+                    identity = None  # an account change or the screen: a held record is theirs to lift
+                before = clh.read_hold(self.ws)
+                got = clh.clear(self.ws, at, by="switch", expect=checked, identity=identity)
+                if case in ("same", "unknown account", "expired, no launch named"):
+                    self.assertEqual((got["status"], got["cleared_by"]), ("cleared", "switch"))
+                else:
+                    self.assertIsNone(got)
+                    self.assertEqual(clh.read_hold(self.ws), before, "nothing written")
+
+    def test_reinstate_puts_back_only_the_clear_made_in_its_name(self):
+        # A put-back must not undo a clear someone else made, such as the owner's own "retry now".
+        now = 1_800_000_000.0
+        clh.decide(self.ws, now, quota=limited_record(now))
+        clh.clear(self.ws, now + 1, by="owner-retry", mirror=False)
+        cleared = clh.read_hold(self.ws)
+        for by in ("runtime-switch:other", None):
+            with self.subTest(by=by):
+                self.assertEqual(clh.reinstate(self.ws, now + 2, by=by, mirror=False), cleared)
+                self.assertEqual(clh.read_hold(self.ws), cleared, "another's clear stands")
+        back = clh.reinstate(self.ws, now + 3, by="owner-retry", mirror=False)
+        self.assertEqual((back["status"], back["reinstated_at"]), ("held", now + 3))
+        self.assertNotIn("cleared_by", clh.read_hold(self.ws))
+
+    def test_hold_writers_wait_for_the_guard(self):
+        import threading
+        now = 1_800_000_000.0
+        clh.decide(self.ws, now, quota=limited_record(now))
+        for name, write in (("clear", lambda: clh.clear(self.ws, now + 1, by="x")),
+                            ("reinstate", lambda: clh.reinstate(self.ws, now + 2, by="x")),
+                            ("decide", lambda: clh.decide(self.ws, now + 7200, quota={}))):
+            with self.subTest(name):
+                before = clh.read_hold(self.ws)
+                with clh._hold_guard(self.ws):
+                    worker = threading.Thread(target=write)
+                    worker.start()
+                    worker.join(0.3)
+                    self.assertTrue(worker.is_alive(), "blocked while another process holds the guard")
+                    self.assertEqual(clh.read_hold(self.ws), before)
+                worker.join(5)
+                self.assertFalse(worker.is_alive())
+                self.assertNotEqual(clh.read_hold(self.ws), before)
+
+    def test_a_recorded_action_step_waits_for_the_guard_and_keeps_the_status_it_finds(self):
+        import threading
+        now = 1_800_000_000.0
+        clh.decide(self.ws, now, quota=limited_record(now))
+        clh._write_hold(self.ws, dict(clh.read_hold(self.ws), actions=[{"task": "task-a"}]))
+        with clh._hold_guard(self.ws):
+            worker = threading.Thread(target=clh._mark, args=(self.ws, "task-a", "answered"))
+            worker.start()
+            worker.join(0.3)
+            self.assertTrue(worker.is_alive(), "blocked while another writer holds the guard")
+            clh._write_hold(self.ws, dict(clh.read_hold(self.ws), status="cleared"))
+        worker.join(5)
+        hold = clh.read_hold(self.ws)
+        self.assertEqual((hold["status"], hold["actions"][0].get("answered")), ("cleared", True))
+
+    def test_an_owner_action_pass_never_writes_back_a_hold_cleared_meanwhile(self):
+        # A write amends the record as it stands, so a hold cleared since the pass's read stays cleared.
+        from unittest import mock
+        now = 1_800_000_000.0
+        clh.decide(self.ws, now, quota=limited_record(now))
+        (self.ws / "tasks").mkdir(exist_ok=True)
+        (self.ws / "tasks" / "task-a.txt").write_text(f"id: task-a\ntimestamp: {iso(now + 60)}\ntask: retry now\n")
+
+        def refusal(path, workspace, hold, sole):
+            clh.clear(self.ws, now + 61, by="runtime-switch:x")
+            return "not-owner"
+        with mock.patch.object(clh, "_owner_action", return_value=None), mock.patch.object(clh, "_refusal", refusal), \
+                mock.patch.object(clh, "_audit"):
+            clh.handle_owner_actions(self.ws, now + 61)
+        hold = clh.read_hold(self.ws)
+        self.assertEqual((hold["status"], hold.get("cleared_by")), ("cleared", "runtime-switch:x"))
+        self.assertEqual(hold["refused"], ["task-a"])
 
     def test_cli_transcript_evidence(self):
         now = time.time()
@@ -358,7 +457,7 @@ class Launcher(unittest.TestCase):
             rc, out, healed = self.revive()
             self.assertEqual(rc, 75, out[-600:])
             self.assertFalse(healed, "a held core was relaunched")
-            self.assertIn("core paused: usage limit on claude-opus-5-5, resets", out)
+            self.assertIn("core paused: weekly usage limit on claude-opus-5-5, resets", out)
         hold = json.loads((self.ws / "state" / clh.HOLD_FILE).read_text())
         # The reset passes: move the hold's end into the past, nothing else.
         hold["until"] = time.time() - 1
@@ -467,7 +566,7 @@ class StatusSurfaces(unittest.TestCase):
         self.assertEqual(d["health"], "paused")
         self.assertEqual(rh.severity_of("paused"), "warn")
         self.assertEqual(rh.severity_gate({"health": "paused", "confirm": 9}), "report")
-        self.assertIn("core paused: usage limit on claude-opus-5-5", d["detail"])
+        self.assertIn("core paused: weekly usage limit on claude-opus-5-5", d["detail"])
 
     def test_health_check_recovery_holds(self):
         hc = self._load("hc_limit", "src/health-check.py")
@@ -586,7 +685,7 @@ class EdgePaths(unittest.TestCase):
             self.assertEqual(clh.main(["clear"]), 0)
             self.assertEqual(clh.main(["gate"]), 0)
         text = out.getvalue()
-        self.assertIn("core paused: usage limit", text)
+        self.assertIn("core paused: weekly usage limit", text)
         self.assertIn("hold lifted", text)
         self.assertIn("no hold in force", text)
 
@@ -629,10 +728,15 @@ class ReviewFixes(unittest.TestCase):
 
     def test_far_reset_is_rechecked(self):
         now = 1_800_000_000.0
-        far = clh.Limit("usage-limit", now, now + 5 * 86400, None, "provider-record")
+        far = clh.Limit("rate-limit", now, now + 5 * 86400, None, "provider-record")
         self.assertEqual(clh._hold_until(far, 1, now), now + 6 * 3600)
         near = clh.Limit("usage-limit", now, now + 7200, None, "provider-record")
         self.assertEqual(clh._hold_until(near, 1, now), now + 7200 + clh.RESET_GRACE_S)
+
+    def test_a_usage_limit_waits_for_its_own_far_reset(self):
+        now = 1_800_000_000.0
+        weekly = clh.Limit("usage-limit", now, now + 5 * 86400, None, "provider-record")
+        self.assertEqual(clh._hold_until(weekly, 1, now), now + 5 * 86400 + clh.RESET_GRACE_S)
 
     def test_429_must_be_a_status(self):
         now = time.time()
@@ -804,6 +908,29 @@ class AccountChange(unittest.TestCase):
             self.sign_in("acct-b", "b@example.com")
             released = clh.release_on_account_change(self.ws, self.now + 2)
         self.assertEqual((released["status"], released["cleared_by"]), ("cleared", "account-change"))
+
+    def test_a_pause_for_the_account_signed_in_meanwhile_is_not_released_in_the_old_ones_name(self):
+        # The release clears only A's hold it read: a pause for B written while it resolved the
+        # account in use is not lifted as an account change.
+        import os
+        from unittest import mock
+        self.sign_in("acct-a", "a@example.com")
+        real = clh.launch_identity
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.cfg)}):
+            clh.hold_while_wedged(self.ws, "You've hit your usage limit · resets 3pm", self.now)
+            self.sign_in("acct-b", "b@example.com")
+            b = real(self.ws)[1]
+            newer = dict(clh.read_hold(self.ws), account=b, started_at=self.now + 1, set_at=self.now + 1,
+                         evidence_at=self.now + 1)
+
+            def launch_identity(*a, **kw):
+                clh._write_hold(self.ws, newer)
+                return real(*a, **kw)
+            with mock.patch.object(clh, "launch_identity", launch_identity):
+                released = clh.release_on_account_change(self.ws, self.now + 2)
+        hold = clh.read_hold(self.ws)
+        self.assertIsNone(released)
+        self.assertEqual((hold["status"], hold["account"], hold["set_at"]), ("held", b, self.now + 1))
 
     def test_a_limit_on_screen_is_the_running_cores_account_not_the_config_switched_to(self):
         """VM 2026-11-24: the desktop wrote account B into the config (no restart yet); the core still
@@ -1325,7 +1452,9 @@ class ModelSwitchWayOut(unittest.TestCase):
             self.assertEqual(argv[1:4], [str(entry), "present", "core-model"])
             self.assertIn("usage limit on claude-opus-5-5", argv[5])
             self.assertEqual(argv[5].count("resets"), 1, argv[5])
-            self.assertEqual(argv[6:], ["--ttl", str(clh.LONG_RESET_RECHECK_S)])
+            # The card lasts as long as the hold, which waits for the usage limit's own reset.
+            self.assertEqual(argv[6], "--ttl")
+            self.assertAlmostEqual(int(argv[7]), 3 * 86400 + clh.RESET_GRACE_S, delta=2)
             self.assertTrue(kw["start_new_session"])
             self.assertTrue(clh.read_hold(ws)["card_presented"])
         with tempfile.TemporaryDirectory() as td:

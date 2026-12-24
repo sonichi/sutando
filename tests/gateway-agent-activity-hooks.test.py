@@ -3907,6 +3907,10 @@ class Hooks(unittest.TestCase):
         finally:
             release.set()
         drain.join(60)
+        # The pass stopped waiting after DELIVERY_PASS_WAIT_S; A's send finishes on its own thread.
+        deadline = time.monotonic() + 60
+        while gw._delivering(a) and time.monotonic() < deadline:
+            time.sleep(0.01)
         self.assertEqual(gw._ATTEMPTS.get(a), {}, "A settles once its send returns")
         del fakes
 

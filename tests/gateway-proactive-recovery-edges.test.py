@@ -318,7 +318,13 @@ def park_races_a_delivery() -> None:
             fired.append(True)
             core = gb._delivery_core("proactive")
             saved = gb.RESULTS_DIR, gb._req
-            gb.RESULTS_DIR, gb._req = lane.results, lane._req
+
+            def stored_room_still_named(method, path, payload=None, timeout=None, **kw):
+                # The racing drainer sends while the registry still names the stored room as the owner DM.
+                if method == "GET" and path == "/v1/agents":
+                    return pl.registry_reply(gb, method, path, payload, pl.OWNER_DM)
+                return lane._req(method, path, payload, timeout, **kw)
+            gb.RESULTS_DIR, gb._req = lane.results, stored_room_still_named
             try:
                 core.deliver_one(item_id, vendored.read_item(root, item_id)["payload"].encode())
             finally:
@@ -379,7 +385,7 @@ def delivered_archive_fails() -> None:
     failed = []
 
     def rename(self, target):
-        if ".sending." in self.name and Path(target).parent.name == "archive" and not failed:
+        if ".sending." in self.name and Path(target).parent.parent.name == "archive" and not failed:
             failed.append(True)
             raise OSError("archive unavailable")
         return real(self, target)
@@ -402,7 +408,7 @@ def delivered_cannot_be_hidden() -> None:
     real = Path.rename
 
     def rename(self, target):
-        if ".sending." in self.name and (Path(target).parent.name == "archive"
+        if ".sending." in self.name and (Path(target).parent.parent.name == "archive"
                                          or Path(target).name.startswith(".proactive-9h")):
             raise OSError("read-only")
         return real(self, target)
@@ -425,7 +431,7 @@ def newer_body_survives_archive_failure() -> None:
     failed = []
 
     def rename(self, target):
-        if ".sending." in self.name and Path(target).parent.name == "archive" and not failed:
+        if ".sending." in self.name and Path(target).parent.parent.name == "archive" and not failed:
             failed.append(True)
             (lane.results / "proactive-10.txt").write_text("body B\n", encoding="utf-8")
             raise OSError("archive unavailable")
@@ -582,7 +588,7 @@ def recovered_delivered_claim_not_resent() -> None:
     real = Path.rename
 
     def rename(self, target):
-        if ".sending." in self.name and (Path(target).parent.name == "archive"
+        if ".sending." in self.name and (Path(target).parent.parent.name == "archive"
                                          or Path(target).name.startswith(".proactive-17")):
             raise OSError("read-only")
         return real(self, target)

@@ -27,6 +27,23 @@ mkws() {  # fresh workspace with a live heartbeat + idle status
   printf '{"status":"idle","ts":%s}\n' "$(date +%s)" > "$ws/state/core-status.json"
 }
 
+keep_busy() {  # $1 workspace, $2 file that turns it idle: a live, busy core until killed
+  # Renamed into place: a slow run can read a truncated status as "not busy".
+  local st
+  while kill -0 $$ 2>/dev/null; do
+    st=running; [ -f "$2" ] && st=idle
+    touch "$1/state/cores/$HOST.alive"
+    printf '{"status":"%s","ts":%s}\n' "$st" "$(date +%s)" > "$1/state/.busy.tmp"
+    mv "$1/state/.busy.tmp" "$1/state/core-status.json"
+    sleep 1
+  done
+}
+wait_for() {  # $1 = condition, up to 60 s; a condition that never holds returns 1
+  local _
+  for _ in $(seq 1 600); do eval "$1" && return 0; sleep 0.1; done
+  return 1
+}
+
 echo "0. CONCURRENT double-click → EXACTLY ONE restart decision"
 # Asserts the INVARIANT (exactly one decision), not timing. Iterated: one pair
 # can pass against the broken script by luck, so a 1-shot check proves nothing.
@@ -126,6 +143,13 @@ out="$(GR_WS="$WS4" GR_SYNC_CMD="false" GR_POLL_S=1 bash "$GR" --dry-run 2>&1)";
 [ "$rc" = 3 ] && say ok "exit 3" || say FAIL "exit 3 (got $rc): $out"
 echo "$out" | grep -q "DRY-RUN — would exec" && say FAIL "must NOT restart" || say ok "did not restart"
 [ -f "$WS4/state/restart-prep-failed.json" ] && say ok "failed sentinel written" || say FAIL "failed sentinel written"
+
+echo "4a. a sync that pushed but could not finish its pull (exit 4) → the restart goes ahead"
+WS4A="$TMP/ws4a"; mkws "$WS4A"
+out="$(GR_WS="$WS4A" GR_SYNC_CMD="exit 4" GR_POLL_S=1 bash "$GR" --dry-run 2>&1)"; rc=$?
+[ "$rc" = "$DRY_OK" ] && say ok "exit $DRY_OK (dry run)" || say FAIL "exit $DRY_OK (got $rc): $out"
+echo "$out" | grep -q "DRY-RUN — would exec" && say ok "restarted despite the incomplete pull" || say FAIL "restarted despite the incomplete pull: $out"
+[ -f "$WS4A/state/restart-prep-failed.json" ] && say FAIL "no failed sentinel" || say ok "no failed sentinel"
 
 echo "4b. prep sync FAILURE is diagnosable: nonzero exit vs timeout, with command output"
 WS4B="$TMP/ws4b"; mkws "$WS4B"
@@ -271,83 +295,74 @@ echo "$out" | grep -qiE 'integer expression|unbound variable|File:' \
 [ "$rc" = "$DRY_OK" ] && say ok "exit $DRY_OK under GNU-style stat" || say FAIL "exit $DRY_OK under GNU-style stat (got $rc): $out"
 
 echo "9. A LIVE holder waiting longer than LOCK_STALE_S must NOT be reaped"
-# The gate is unbounded but `mkdir` stamps $LOCKDIR's mtime ONCE, so a holder
-# waiting past LOCK_STALE_S can be reaped alive. Wait (5s) exceeds it (2s).
-WS9="$TMP/ws9"; mkws "$WS9"
+# The lock is aged by hand once the holder is in the gate; only the holder's own
+# renewal can make it fresh again, so machine speed decides nothing here.
+WS9="$TMP/ws9"; mkws "$WS9"; LOCK9="$WS9/state/locks/graceful-restart.lock"
 printf '{"status":"running","ts":%s}\n' "$(date +%s)" > "$WS9/state/core-status.json"
-# Keep the core convincingly ALIVE and BUSY so the holder never exits the gate.
-( for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do
-    touch "$WS9/state/cores/$HOST.alive"
-    printf '{"status":"running","ts":%s}\n' "$(date +%s)" > "$WS9/state/core-status.json"
-    sleep 1
-  done ) >/dev/null 2>&1 &
+keep_busy "$WS9" "$TMP/ws9_never" >/dev/null 2>&1 &
 keeper=$!
-( GR_WS="$WS9" GR_SYNC_CMD="true" GR_POLL_S=1 GR_LOCK_STALE_S=2 bash "$GR" --dry-run \
-    >"$TMP/ws9_holder.out" 2>&1 ) &
+GR_WS="$WS9" GR_SYNC_CMD="true" GR_POLL_S=1 GR_LOCK_STALE_S=300 bash "$GR" --dry-run >"$TMP/ws9_holder.out" 2>&1 &
 holder=$!
-sleep 5   # >> LOCK_STALE_S: an un-renewed lock now reads as abandoned
-b_out="$(GR_WS="$WS9" GR_SYNC_CMD="true" GR_POLL_S=1 GR_LOCK_STALE_S=2 bash "$GR" --dry-run 2>&1)"
-b_rc=$?
+if ! wait_for 'grep -q "quiet gate" "$TMP/ws9_holder.out"'; then
+  say FAIL "case 9 SETUP: the holder never reached the gate (not a concurrency bug)"
+fi
+rid_9="$(cat "$LOCK9/rid" 2>/dev/null)"
+touch -t 202001010000 "$LOCK9"
+wait_for '[ -n "$(find "$LOCK9" -maxdepth 0 -mmin -4)" ]' \
+  && say ok "the waiting holder renewed a lock older than LOCK_STALE_S" || say FAIL "the waiting holder never renewed its lock"
+GR_WS="$WS9" GR_SYNC_CMD="true" GR_POLL_S=1 GR_LOCK_STALE_S=300 bash "$GR" --dry-run >"$TMP/ws9_peer.out" 2>&1 &
+peer=$!
+# A peer that wrongly took the lock waits in the gate for good, so end it there.
+wait_for '! kill -0 "$peer" 2>/dev/null || grep -q "quiet gate" "$TMP/ws9_peer.out"'
+kill "$peer" 2>/dev/null || true
+b_rc=0; wait "$peer" 2>/dev/null || b_rc=$?
+b_out="$(cat "$TMP/ws9_peer.out")"
+if [ "$b_rc" = 4 ] && printf '%s' "$b_out" | grep -q 'deferring' && [ "$(cat "$LOCK9/rid" 2>/dev/null)" = "$rid_9" ] && kill -0 "$holder" 2>/dev/null; then
+  say ok "live holder waiting past LOCK_STALE_S was NOT reaped (peer deferred, rc=4)"
+else
+  say FAIL "peer did not defer to a live holder (rc=$b_rc): $(printf '%s' "$b_out" | tail -1) | holder: $(tail -1 "$TMP/ws9_holder.out")"
+fi
 kill "$holder" "$keeper" 2>/dev/null || true
 wait "$holder" "$keeper" 2>/dev/null || true
-if [ "$b_rc" = 4 ] && printf '%s' "$b_out" | grep -q 'deferring'; then
-  say ok "live holder waiting 5s > LOCK_STALE_S=2s was NOT reaped (peer deferred, rc=4)"
-else
-  say FAIL "peer REAPED a live holder's lock (rc=$b_rc) — concurrent destructive restart: $(printf '%s' "$b_out" | grep -i 'reap\|deferr' | tail -1)"
-fi
 
 echo "10. A holder that LOSES its lease must defer, not restart alongside the reaper"
-# A stalls past LOCK_STALE_S (SIGSTOP models a scheduler stall), B reaps and
-# acquires, A resumes. Exactly one may decide.
-WS10="$TMP/ws10"; mkws "$WS10"
+# A is held at its own pause between polls and its lock aged, B reaps and acquires,
+# A resumes. Exactly one may decide.
+WS10="$TMP/ws10"; mkws "$WS10"; LOCK10="$WS10/state/locks/graceful-restart.lock"
 printf '{"status":"running","ts":%s}\n' "$(date +%s)" > "$WS10/state/core-status.json"
-( for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14; do
-    touch "$WS10/state/cores/$HOST.alive"
-    [ -f "$TMP/ws10_goidle" ] \
-      && printf '{"status":"idle","ts":%s}\n' "$(date +%s)" > "$WS10/state/core-status.json" \
-      || printf '{"status":"running","ts":%s}\n' "$(date +%s)" > "$WS10/state/core-status.json"
-    sleep 1
-  done ) >/dev/null 2>&1 &
+keep_busy "$WS10" "$TMP/ws10_goidle" >/dev/null 2>&1 &
 keeper10=$!
-( GR_WS="$WS10" GR_SYNC_CMD="true" GR_POLL_S=1 GR_LOCK_STALE_S=2 bash "$GR" --dry-run \
-    >"$TMP/ws10_A.out" 2>&1 ) &
+# Not SIGSTOP: that can freeze A while a helper takes the kernel lock for it, and then
+# B can never get in. A's 1 s poll sleep is always outside the guarded step.
+mkdir -p "$TMP/bin10"
+printf '#!/bin/bash\n[ "$1" = 1 ] || exec /bin/sleep "$@"\ntouch "%s/ws10_held"\nwhile [ ! -e "%s/ws10_go" ]; do /bin/sleep 0.05; done\nexec /bin/sleep "$@"\n' "$TMP" "$TMP" > "$TMP/bin10/sleep"
+chmod +x "$TMP/bin10/sleep"
+PATH="$TMP/bin10:$PATH" GR_WS="$WS10" GR_SYNC_CMD="true" GR_POLL_S=1 GR_LOCK_STALE_S=300 bash "$GR" --dry-run >"$TMP/ws10_A.out" 2>&1 &
 A=$!
-# Barriers on $LOCKDIR/rid — the value own_lock() compares — not fixed sleeps.
-# Unverified sleeps made this case UNDECIDABLE: if A had not yet acquired, or B
-# had not yet reaped, the lease-loss scenario never occurred and the assertion
-# still printed "N restart decisions", identical to a real concurrent restart.
-LOCK10="$WS10/state/locks/graceful-restart.lock"
 B=""   # set -u: the setup-failure path still reaches `wait "$B"`
-rid_A=""
-for _ in $(seq 1 100); do
-  rid_A="$(cat "$LOCK10/rid" 2>/dev/null || echo '')"
-  [ -n "$rid_A" ] && break
-  sleep 0.1
-done
-if [ -z "$rid_A" ]; then
-  say FAIL "case 10 SETUP: A never acquired the lease — scenario not exercised (not a concurrency bug)"
+# Every step waits for its effect: a step that never happened must not read as
+# a concurrent restart.
+if ! wait_for '[ -e "$TMP/ws10_held" ]'; then
+  say FAIL "case 10 SETUP: A never reached the gate — scenario not exercised (not a concurrency bug)"
 else
-  kill -STOP "$A" 2>/dev/null  # stall A past the stale threshold
-  sleep 4                      # real wait: must exceed GR_LOCK_STALE_S=2 so B reaps
-  ( GR_WS="$WS10" GR_SYNC_CMD="true" GR_POLL_S=1 GR_LOCK_STALE_S=2 bash "$GR" --dry-run \
-      >"$TMP/ws10_B.out" 2>&1 ) &
+  rid_A="$(cat "$LOCK10/rid" 2>/dev/null)"
+  touch -t 202001010000 "$LOCK10"
+  GR_WS="$WS10" GR_SYNC_CMD="true" GR_POLL_S=1 GR_LOCK_STALE_S=300 bash "$GR" --dry-run >"$TMP/ws10_B.out" 2>&1 &
   B=$!
-  rid_B=""
-  for _ in $(seq 1 100); do
-    rid_B="$(cat "$LOCK10/rid" 2>/dev/null || echo '')"
-    [ -n "$rid_B" ] && [ "$rid_B" != "$rid_A" ] && break
-    sleep 0.1
-  done
-  [ -n "$rid_B" ] && [ "$rid_B" != "$rid_A" ] \
+  wait_for 'grep -q "quiet gate" "$TMP/ws10_B.out"' && [ "$(cat "$LOCK10/rid" 2>/dev/null)" != "$rid_A" ] \
     || say FAIL "case 10 SETUP: B never took the lease from A — scenario not exercised (not a concurrency bug)"
-  kill -CONT "$A" 2>/dev/null  # A resumes holding a lease it no longer owns
 fi
+touch "$TMP/ws10_go"         # A resumes holding a lease it no longer owns
 touch "$TMP/ws10_goidle"     # release both from the busy gate
-wait "$A" 2>/dev/null; wait "$B" 2>/dev/null
+ra10=0; rb10=0; wait "$A" 2>/dev/null || ra10=$?; wait "$B" 2>/dev/null || rb10=$?
 kill "$keeper10" 2>/dev/null || true; wait "$keeper10" 2>/dev/null || true
 decisions=$(cat "$TMP/ws10_A.out" "$TMP/ws10_B.out" 2>/dev/null | grep -c "would exec" || true)
 if [ "$decisions" = 1 ]; then
   say ok "exactly ONE restart decision after a lease loss (the resumed holder deferred)"
+  # A crashed holder also decides nothing, so its exit code and reason are checked too.
+  [ "$ra10:$rb10" = "4:$DRY_OK" ] && grep -q "lost the restart lease" "$TMP/ws10_A.out" && grep -q "would exec" "$TMP/ws10_B.out" \
+    && say ok "the resumed holder exited 4 for the lost lease; the reaper made the decision" \
+    || say FAIL "case 10: A rc=$ra10, B rc=$rb10: $(tail -1 "$TMP/ws10_A.out")"
 else
   say FAIL "$decisions restart decisions after a lease loss — concurrent destructive restart: $(grep -h 'would exec\|lost the restart lease' "$TMP/ws10_A.out" "$TMP/ws10_B.out" 2>/dev/null | tr '\n' ' ' | cut -c1-160)"
 fi
@@ -636,10 +651,10 @@ grep -q "restart" "$TMP/ws20.argv" 2>/dev/null \
 [ -f "$WS20/tasks/archive/task-restart-prep-$rid20.txt" ] && [ ! -f "$WS20/tasks/task-restart-prep-$rid20.txt" ] \
   && say ok "the drain task was retired to tasks/archive/ before the exec (no orphan for the next boot)" \
   || say FAIL "drain task not retired: live=$(ls "$WS20"/tasks/task-restart-prep-* 2>/dev/null) archive=$(ls "$WS20"/tasks/archive/ 2>/dev/null)"
-[ -f "$WS20/results/archive/task-restart-prep-$rid20.txt" ] && [ ! -f "$WS20/results/task-restart-prep-$rid20.txt" ] \
+[ -f "$WS20/results/archive/$(date +%Y-%m)/task-restart-prep-$rid20.txt" ] && [ ! -f "$WS20/results/task-restart-prep-$rid20.txt" ] \
   && grep -q "drain result: nothing in flight (test)" "$TMP/ws20.out" \
   && say ok "the core's drain RESULT is logged and archived with the task (no bridge would ever collect it)" \
-  || say FAIL "drain result stranded: live=$(ls "$WS20"/results/task-restart-prep-* 2>/dev/null) archive=$(ls "$WS20"/results/archive/ 2>/dev/null) logged=$(grep -c 'drain result:' "$TMP/ws20.out")"
+  || say FAIL "drain result stranded: live=$(ls "$WS20"/results/task-restart-prep-* 2>/dev/null) archive=$(ls -R "$WS20"/results/archive/ 2>/dev/null) logged=$(grep -c 'drain result:' "$TMP/ws20.out")"
 
 WS20b="$TMP/ws20b"; mkws "$WS20b"; rm -f "$WS20b/state/cores/$HOST.alive"   # DEAD core
 STUB_ARGV_OUT="$TMP/ws20b.argv" GR_START_CLI="$stub20" GR_WS="$WS20b" GR_SYNC_CMD="true" \
@@ -686,6 +701,133 @@ sleep 0.3; kill -TERM "$gr20e" 2>/dev/null; wait "$gr20e" 2>/dev/null; rc20e=$?
 [ "$rc20e" = 143 ] && ! grep -q "command not found" "$TMP/ws20e.out" \
   && say ok "TERM 0.3s in -> exit 143, no 'command not found'" \
   || say FAIL "early TERM -> exit $rc20e: $(grep -i 'not found' "$TMP/ws20e.out" | head -1)"
+
+echo "21. a run held up past the lock's age never restarts beside another"
+# REAL restarts into a stub launcher. Run A is parked at a named step until released,
+# and the lock is aged by hand, so no step depends on how fast the machine is.
+cat > "$TMP/launch21.sh" <<'LAUNCH'
+#!/bin/bash
+echo "$GR_RID" >> "$RESTARTS21"
+LAUNCH
+park21='touch "$PARK21/held"; while [ ! -e "$PARK21/go" ]; do sleep 0.05; done'
+mkdir -p "$TMP/bin21"
+for tool in mv rm; do
+  { echo '#!/bin/bash'; echo 'case "$*" in *"$PARK_AT21"*) '"$park21"' ;; esac'; echo "exec /bin/$tool "'"$@"'; } > "$TMP/bin21/$tool"
+  chmod +x "$TMP/bin21/$tool"
+done
+{ echo '#!/bin/bash'; echo '/bin/mkdir "$@" || exit 1'; echo 'case "$*" in *"$PARK_AT21") '"$park21"' ;; esac'; } > "$TMP/bin21/mkdir"
+chmod +x "$TMP/bin21/mkdir"
+run21() {  # $1 workspace, $2 sync command, $3 PATH prefix; output on stdout
+  GR_WS="$1" GR_SYNC_CMD="$2" GR_POLL_S=1 GR_GUARD_WAIT_S="${GUARD21:-60}" GR_START_CLI="$TMP/launch21.sh" PATH="$3$PATH" bash "$GR" 2>&1
+}
+case21() {  # $1 label, $2 live|dead core, $3 sync command of A, $4 step A parks at ("" = in its sync), $5 before|after: when the lock is aged, $6 who restarts
+  local ws="$TMP/ws21-$1" a_rc=0 b_rc=0 a_pid lock n b_rid
+  mkws "$ws"; lock="$ws/state/locks/graceful-restart.lock"
+  [ "$2" = dead ] && rm -f "$ws/state/cores/$HOST.alive"
+  export PARK21="$TMP/park21-$1" RESTARTS21="$TMP/restarts21-$1" PARK_AT21="$4"
+  mkdir -p "$PARK21"; : > "$RESTARTS21"
+  if [ "$5" = before ]; then mkdir -p "$lock"; echo crashed-run > "$lock/rid"; touch -t 202001010000 "$lock"; fi
+  run21 "$ws" "$3" "${4:+$TMP/bin21:}" > "$TMP/a21-$1.out" & a_pid=$!
+  while [ ! -e "$PARK21/held" ] && kill -0 "$a_pid" 2>/dev/null; do sleep 0.05; done
+  [ -e "$PARK21/held" ] || { say FAIL "$1 SETUP: A never reached the step it parks at"; return; }
+  [ "$5" = after ] && touch -t 202001010000 "$lock"
+  GUARD21=1 run21 "$ws" true "" > "$TMP/b21-$1.out" || b_rc=$?
+  touch "$PARK21/go"; wait "$a_pid" || a_rc=$?
+  n="$(wc -l < "$RESTARTS21" | tr -d ' ')"
+  [ "$n:$a_rc:$b_rc" = "$( [ "$6" = A ] && echo 1:0:4 || echo 1:4:0 )" ] \
+    && say ok "$1: one restart, by $6; the other run deferred (4)" \
+    || say FAIL "$1: $n restarts (A rc=$a_rc, B rc=$b_rc), want one by $6: $(tail -1 "$TMP/a21-$1.out")"
+  [ -s "$RESTARTS21" ] && [ "$(cat "$lock/rid" 2>/dev/null)" = "$(cat "$RESTARTS21")" ] \
+    && say ok "$1: the lock names the run that restarted" || say FAIL "$1: the lock does not name the run that restarted"
+  [ "$(cat "$TMP/a21-$1.out" "$TMP/b21-$1.out" | grep -c "restarting core (")" = 1 ] \
+    && say ok "$1: only that run announced a restart" || say FAIL "$1: both runs announced a restart"
+}
+case21 in-prep dead "$park21" "" after B
+case21 just-before-the-restart live true tasks/archive after B
+case21 while-taking-a-stale-lock dead true graceful-restart.lock before A
+case21 before-naming-its-lock dead true graceful-restart.lock after A
+
+# A holder reaching its last check while a peer is halfway through reaping its lock.
+WS21M="$TMP/ws21-mid"; mkws "$WS21M"; rm -f "$WS21M/state/cores/$HOST.alive"; LOCK21M="$WS21M/state/locks/graceful-restart.lock"
+export RESTARTS21="$TMP/restarts21-mid" PARK_AT21=graceful-restart.lock; : > "$RESTARTS21"; mkdir -p "$TMP/park21-midA" "$TMP/park21-midB"
+PARK21="$TMP/park21-midA" run21 "$WS21M" "$park21" "" > "$TMP/a21-mid.out" & a21=$!
+wait_for '[ -e "$TMP/park21-midA/held" ]' || say FAIL "mid-reap SETUP: A never reached prep"
+touch -t 202001010000 "$LOCK21M"
+PARK21="$TMP/park21-midB" run21 "$WS21M" true "$TMP/bin21:" > "$TMP/b21-mid.out" & b21=$!
+wait_for '[ -e "$TMP/park21-midB/held" ]' || say FAIL "mid-reap SETUP: B never began to reap"
+touch "$TMP/park21-midA/go"
+wait_for 'grep -q "prep READY" "$TMP/a21-mid.out"' || say FAIL "mid-reap SETUP: A never got to its last check"
+sleep 1; [ ! -s "$RESTARTS21" ] && kill -0 "$a21" 2>/dev/null \
+  && say ok "mid-reap: the holder's last check waits for the reap to finish" || say FAIL "mid-reap: the holder did not wait"
+touch "$TMP/park21-midB/go"; ra21=0; rb21=0; wait "$a21" || ra21=$?; wait "$b21" || rb21=$?
+[ "$ra21:$rb21:$(wc -l < "$RESTARTS21" | tr -d ' ')" = 4:0:1 ] \
+  && say ok "mid-reap: one restart, by the reaper; the old holder deferred (4)" || say FAIL "mid-reap: A rc=$ra21 B rc=$rb21, $(wc -l < "$RESTARTS21" | tr -d ' ') restarts"
+
+# A run killed inside the guarded step must not block restarts for good.
+WS21K="$TMP/ws21-killed"; mkws "$WS21K"; export PARK21="$TMP/park21-killed" RESTARTS21="$TMP/restarts21-killed"; : > "$RESTARTS21"; mkdir -p "$PARK21"
+GR_WS="$WS21K" GR_SYNC_CMD=true PATH="$TMP/bin21:$PATH" bash "$GR" >/dev/null 2>&1 & k21=$!
+wait_for '[ -e "$PARK21/held" ]' || say FAIL "killed SETUP: the run never reached the guarded step"
+kill -KILL "$k21"; wait "$k21" 2>/dev/null; touch "$PARK21/go"
+touch -t 202001010000 "$WS21K/state/locks/graceful-restart.lock"
+run21 "$WS21K" true "" > "$TMP/killed21.out"; rc21=$?
+[ "$rc21" = 0 ] && [ "$(wc -l < "$RESTARTS21" | tr -d ' ')" = 1 ] \
+  && say ok "after a run is killed inside the guarded step, the next one can restart" || say FAIL "after a kill: rc=$rc21: $(tail -1 "$TMP/killed21.out")"
+
+# A launcher held up halfway through releasing its lock: nobody may take that lock meanwhile.
+WS21L="$TMP/ws21-launcher"; mkws "$WS21L"; LOCK21L="$WS21L/state/locks/graceful-restart.lock"; mkdir -p "$LOCK21L"
+echo launched-run > "$LOCK21L/rid"; touch -t 202001010000 "$LOCK21L"
+export PARK21="$TMP/park21-launcher" RESTARTS21="$TMP/restarts21-launcher"; mkdir -p "$PARK21"; : > "$RESTARTS21"
+PATH="$TMP/bin21:$PATH" bash -c 'REPO="$1"; . "$REPO/src/agent/restart-lock.sh"; release_restart_lock "$2" launched-run' _ "$REPO" "$LOCK21L" & l21=$!
+wait_for '[ -e "$PARK21/held" ]' || say FAIL "launcher SETUP: the release never began"
+rb21=0; GUARD21=1 run21 "$WS21L" true "" >/dev/null || rb21=$?
+[ "$rb21" = 4 ] && [ ! -s "$RESTARTS21" ] && say ok "launcher release: a run arriving meanwhile deferred (4)" || say FAIL "launcher release: peer rc=$rb21"
+touch "$PARK21/go"; wait "$l21"; rb21=0; run21 "$WS21L" true "" >/dev/null || rb21=$?
+[ "$rb21" = 0 ] && say ok "launcher release: the next run restarts" || say FAIL "launcher release: next run rc=$rb21"
+( . "$REPO/src/agent/restart-lock.sh"; release_restart_lock "$LOCK21L" launched-run )
+[ "$(cat "$LOCK21L/rid" 2>/dev/null)" = "$(cat "$RESTARTS21")" ] \
+  && say ok "launcher release: another run's lock is left alone" || say FAIL "launcher release: another run's lock was removed"
+
+# The other side: a run held up just as long whose lock nobody took still restarts.
+WS21="$TMP/ws21-kept"; mkws "$WS21"
+export PARK21="$TMP/park21-kept" RESTARTS21="$TMP/restarts21-kept"; : > "$RESTARTS21"; mkdir -p "$PARK21"; touch "$PARK21/go"
+run21 "$WS21" "touch -t 202001010000 '$WS21/state/locks/graceful-restart.lock'" "" > "$TMP/a21-kept.out"; rc21=$?
+[ "$rc21" = 0 ] && [ "$(wc -l < "$RESTARTS21" | tr -d ' ')" = 1 ] \
+  && say ok "an old lock that is still ours does not stop the restart" || say FAIL "own aged lock: rc=$rc21"
+[ -n "$(find "$WS21/state/locks/graceful-restart.lock" -maxdepth 0 -mmin -5)" ] \
+  && say ok "the lock is renewed before the hand-off, so the launcher starts with a fresh one" || say FAIL "the lock was handed over stale"
+
+# A lock that still names us but cannot be renewed may expire during the restart.
+mkdir -p "$TMP/bin21-touch"
+printf '#!/bin/bash\ncase "$*" in *graceful-restart.lock) exit 1;; esac\nexec "%s" "$@"\n' "$(command -v touch)" > "$TMP/bin21-touch/touch"
+chmod +x "$TMP/bin21-touch/touch"
+WS21R="$TMP/ws21-norenew"; mkws "$WS21R"; : > "$RESTARTS21"
+run21 "$WS21R" true "$TMP/bin21-touch:" > "$TMP/a21-norenew.out"; rc21=$?
+[ "$rc21" = 4 ] && [ ! -s "$RESTARTS21" ] && grep -q "could not renew" "$TMP/a21-norenew.out" \
+  && say ok "a lock that cannot be renewed stops the restart (4)" || say FAIL "failed renewal: rc=$rc21, $(wc -l < "$RESTARTS21" | tr -d ' ') restarts"
+
+echo "22. the desktop bundle on a Mac without developer tools: the bundled Python is used"
+# engine/sutando beside engine/runtime/python, and a PATH python3 that is Apple's stub.
+ENG="$TMP/bundle dir/engine"; mkdir -p "$ENG/sutando" "$ENG/runtime/python/bin" "$TMP/bin22"
+ln -s "$REPO/src" "$REPO/scripts" "$REPO"/*.json "$ENG/sutando/"
+printf '#!/bin/bash\necho bundled >> "$USED22"\nexec "%s" "$@"\n' "$(python3 -c 'import sys; print(sys.executable)')" > "$ENG/runtime/python/bin/python3"
+printf '#!/bin/bash\necho STUB >> "$USED22"\nexit 1\n' > "$TMP/bin22/python3"
+chmod +x "$ENG/runtime/python/bin/python3" "$TMP/bin22/python3"
+run22() {  # $1 workspace name, $2 SUTANDO_PY
+  mkws "$TMP/$1"; export USED22="$TMP/used-$1" RESTARTS21="$TMP/restarts-$1"; : > "$USED22"; : > "$RESTARTS21"
+  env ${2:+SUTANDO_PY="$2"} PATH="$TMP/bin22:/usr/bin:/bin" GR_WS="$TMP/$1" GR_SYNC_CMD=true GR_POLL_S=1 \
+    GR_START_CLI="$TMP/launch21.sh" bash "$ENG/sutando/src/agent/graceful-restart.sh" 2>"$TMP/err-$1"
+}
+for case22 in "unset:" "stale:/gone/python3" "set:$ENG/runtime/python/bin/python3"; do
+  rc22=0; run22 "ws22-${case22%%:*}" "${case22#*:}" > "$TMP/out22" || rc22=$?
+  [ "$rc22" = 0 ] && [ "$(wc -l < "$RESTARTS21" | tr -d ' ')" = 1 ] && grep -q bundled "$USED22" && ! grep -q STUB "$USED22" \
+    && say ok "SUTANDO_PY ${case22%%:*}: restarted with the bundled Python, never the stub" \
+    || say FAIL "SUTANDO_PY ${case22%%:*}: rc=$rc22, used: $(sort -u "$USED22" | tr '\n' ' '): $(tail -1 "$TMP/out22")"
+done
+printf '#!/bin/bash\ncase "$*" in *fcntl*) exit 1 ;; esac\nexec "%s" "$@"\n' "$ENG/runtime/python/bin/python3" > "$TMP/bin22/nolock"
+chmod +x "$TMP/bin22/nolock"
+rc22=0; run22 ws22-nolock "$TMP/bin22/nolock" > "$TMP/out22" || rc22=$?
+[ "$rc22" = 3 ] && [ ! -s "$RESTARTS21" ] && grep -q "Python could not take" "$TMP/err-ws22-nolock" && ! grep -q "another restart" "$TMP/out22" \
+  && say ok "a Python that cannot lock: no restart, exit 3, and the reason is not 'another restart'" || say FAIL "no-lock Python: rc=$rc22: $(tail -1 "$TMP/out22")"
 
 if [ "$fails" = 0 ]; then
   echo "ALL PASS"

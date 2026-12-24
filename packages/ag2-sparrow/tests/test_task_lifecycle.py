@@ -2162,7 +2162,26 @@ class BoundaryGuardTest(SpyMixin, unittest.TestCase):
         self.assertEqual(self.by_module(seen, os.path.join("codex", "codex_connector.py")) - LOCK_FILES,
                          {"state", "results", "tasks", "results/<task>.txt",
                           "results/.<task>.txt.<tmp>", "state/done", "state/.done.<tmp>", "state/threads",
-                          "state/threads/<key>", "state/threads/.<key>.<tmp>", "state/metrics.jsonl",
+                          "state/thread", "state/.thread.<tmp>", "state/metrics.jsonl",
+                          "state/app-server-stub.stderr", "state/live-view.log",
+                          # The per-turn room-tools grant (mcp_stdio.GRANT_NAME), retired at start and each turn's end.
+                          "state/ag2-mcp-grant.json"})
+
+    def test_the_codex_owner_dm_writes_its_owner_only_thread(self):
+        with tempfile.TemporaryDirectory() as d:
+            work = Path(d) / "work"
+            self.write_task(work, "task-a")
+            dm = work / "tasks" / "task-a.txt"
+            dm.write_text(dm.read_text().replace("priority:", "channel_kind: dm\npriority:"))
+            argv = ["--server", "stub", "--work", str(work), "--once", "1", "--poll", "0.01", "--resume-thread", "o1"]
+            with self.write_spy(work) as seen, contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(cc.main(argv), 0)
+        self.assertEqual(self.by_module(seen, os.path.join("codex", "codex_connector.py")) - LOCK_FILES,
+                         {"state", "results", "tasks", "results/<task>.txt",
+                          "results/.<task>.txt.<tmp>", "state/done", "state/.done.<tmp>", "state/threads",
+                          "state/owner-thread", "state/.owner-thread.<tmp>", "state/resume-thread-taken",
+                          "state/.resume-thread-taken.<tmp>", "state/metrics.jsonl", "state/quota-room.json",
+                          "state/quota-room.json.tmp", "state/ag2-mcp-grant.json",
                           "state/app-server-stub.stderr", "state/live-view.log"})
 
     def strings(self, tree):
@@ -3264,6 +3283,107 @@ class LocalClaimTest(Base):
         (self.work / "state" / "claims.lock").mkdir()
         self.assertIn("not a plain file", self.lc.prepare_work_dir(str(self.work)))
 
+    # A name each two-step writer in state/ uses there: the marker's upgrade, and the startup rename probe.
+    KILLED = (".format.123.abcdef12.tmp", ".probe-123-abcdef12", ".probe-123-abcdef12.link",
+              ".probe-123-abcdef12.moved", ".probe-123-abcdef12.final")
+
+    def killed_at_every_step(self, write):
+        """What `write(work)` leaves in a prepared state/ when it is killed before or after each file-system call."""
+        left, step = set(), 0
+        while True:
+            work = Path(tempfile.mkdtemp(dir=self.tmp.name))
+            self.assertIsNone(self.lc.prepare_work_dir(str(work)))
+            pid = os.fork()
+            if pid == 0:    # pragma: no cover - the child ends by SIGKILL or _exit, so nothing is recorded
+                calls = [0]
+
+                def killing(real):
+                    def call(*a, **kw):
+                        for part in (None, real):
+                            if part is not None:
+                                got = part(*a, **kw)
+                            if calls[0] == step:
+                                os.kill(os.getpid(), signal.SIGKILL)
+                            calls[0] += 1
+                        return got
+                    return call
+                for name in ("replace", "rename", "link", "unlink", "fsync"):
+                    setattr(os, name, killing(getattr(os, name)))
+                try:
+                    write(str(work))
+                finally:
+                    os._exit(0)
+            if not os.WIFSIGNALED(os.waitpid(pid, 0)[1]):
+                return left, step
+            names = [n for n in os.listdir(work / "state") if n.startswith(".")]
+            left.update(re.sub(r"[0-9]+([.-])[0-9a-f]{8}", r"N\1HEX", n) for n in names)
+            with self.subTest(killed_at=step, left=names):
+                self.assertIsNone(self.lc.prepare_work_dir(str(work)), "it starts again at once")
+                self.assertEqual([n for n in os.listdir(work / "state") if n.startswith(".")], names,
+                                 "a fresh one may be a live writer's")
+                old = time.time() - self.lc.TEMP_SWEEP_AFTER - 5
+                for n in names:
+                    os.utime(work / "state" / n, (old, old))
+                self.assertIsNone(self.lc.prepare_work_dir(str(work), check_only=True))
+                self.assertEqual([n for n in os.listdir(work / "state") if n.startswith(".")], names, "check_only writes nothing")
+                self.assertIsNone(self.lc.prepare_work_dir(str(work)))
+                self.assertEqual([n for n in os.listdir(work / "state") if n.startswith(".")], [])
+            step += 1
+
+    def test_a_kill_while_the_marker_is_upgraded_never_blocks_the_next_start(self):
+        left, steps = self.killed_at_every_step(self.lc.enable_local_format)
+        self.assertEqual(left, {".format.N.HEX.tmp"}, "the kill between the write and the rename was reached")
+        self.assertGreater(steps, 4)
+
+    def test_a_kill_during_the_startup_probe_never_blocks_the_next_start(self):
+        left, _ = self.killed_at_every_step(lambda work: self.lc.probe_moves(os.path.join(work, "state")))
+        self.assertLessEqual({".probe-N-HEX", ".probe-N-HEX.final"}, left)
+
+    def test_a_killed_writers_leftover_is_a_plain_file_of_exactly_its_name_and_never_read(self):
+        self.assertIsNone(self.lc.prepare_work_dir(str(self.work)))
+        state, advice = self.work / "state", "move it out of that folder, then start again"
+        old = time.time() - self.lc.TEMP_SWEEP_AFTER - 5
+        for name in self.KILLED:
+            p = state / name
+            with self.subTest(name=name):
+                for make in (p.mkdir, lambda p=p: os.symlink(state / "settled-ids", p)):
+                    make()
+                    line = self.lc.prepare_work_dir(str(self.work))
+                    self.assertIn("state/%s in %s is not a plain file" % (name, state), line)
+                    self.assertIn(advice, line)
+                    self.assertTrue(os.path.lexists(p))
+                    (p.unlink if p.is_symlink() else p.rmdir)()
+                os.mkfifo(p)
+                self.assertIn("not a plain file", self.lc.prepare_work_dir(str(self.work)))
+                p.unlink()
+                p.write_text("not a marker")
+                p.chmod(0)
+                os.utime(p, (old, old))
+                opened, real = [], open
+                with mock.patch("builtins.open", lambda f, *a, **k: (opened.append(str(f)), real(f, *a, **k))[1]):
+                    self.assertIsNone(self.lc.prepare_work_dir(str(self.work)))
+                self.assertEqual(opened, [str(state / "format")], "only the marker is opened")
+                self.assertFalse(p.exists())
+        for name in (".format.123.abcdef.tmp", ".format.123.abcdef123.tmp", ".format.123.ABCDEF12.tmp", ".format.x.abcdef12.tmp",
+                     ".format.123.abcdef12.tmp.bak", "format.123.abcdef12.tmp", ".format.tmp", "format.tmp",
+                     ".probe-123-abcdef", ".probe-123-abcdef12.other", ".probe-", "probe-123-abcdef12"):
+            with self.subTest(refused=name):
+                (state / name).write_text("x")
+                os.utime(state / name, (old, old))
+                line = self.lc.prepare_work_dir(str(self.work))
+                self.assertIn("state/%s is not this adapter's state (in %s)" % (name, self.work), line)
+                self.assertIn(advice, line)
+                (state / name).unlink()
+
+    def test_a_wrong_marker_refuses_before_any_leftover_is_looked_at(self):
+        self.assertIsNone(self.lc.prepare_work_dir(str(self.work)))
+        leftover = self.work / "state" / self.KILLED[0]
+        leftover.write_text("claude-local/1\n")
+        os.utime(leftover, (1, 1))
+        (self.work / "state" / "format").write_text("somebody-else/9\n")
+        self.assertIn("says 'somebody-else/9'", self.lc.prepare_work_dir(str(self.work)))
+        self.assertTrue(leftover.exists())
+
     def test_a_work_dir_that_used_model_or_a_card_restarts(self):
         # Live 2026-11-22: a claude-local root that had used `model` and the cards refused to start
         # ("state/agent-cards is not this adapter's state").
@@ -3272,7 +3392,7 @@ class LocalClaimTest(Base):
         for name in ("isolated-turns.json", "model-switch.json", "model-switch.lock", "model.json", "account.json",
                      "model-apply.log", "model-apply.lock"):
             (state / name).write_text("{}")
-        for name in ("agent-cards", "card-marks"):
+        for name in ("agent-cards", "card-marks", "room-tools"):     # room-tools: hold.ROOM_TOOLS_DIR
             (state / name).mkdir()
             (state / name / "anything.json").write_text("{}")
         (state / "model.json.tmp").write_text("{}")             # a record's own temp, mid-replace
@@ -3293,6 +3413,10 @@ class LocalClaimTest(Base):
         (state / "card-marks").write_text("")
         self.assertIn("not a plain directory", self.lc.prepare_work_dir(str(self.work)))
         (state / "card-marks").unlink()
+        shutil.rmtree(state / "room-tools")
+        (state / "room-tools").write_text("")
+        self.assertIn("not a plain directory", self.lc.prepare_work_dir(str(self.work)))
+        (state / "room-tools").unlink()
         (state / "somebody-elses.json").write_text("{}")
         self.assertIn("not this adapter's state", self.lc.prepare_work_dir(str(self.work)))
 

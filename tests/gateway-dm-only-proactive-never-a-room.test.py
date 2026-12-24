@@ -49,6 +49,8 @@ os.environ.update({
 
 from ag2_sparrow import remote_gateway_bridge as gb  # noqa: E402
 
+from _helpers.proactive_lane import known_owner, registry_reply  # noqa: E402
+
 _spec = importlib.util.spec_from_file_location(
     "seed_crons", REPO / "skills" / "schedule-crons" / "scripts" / "seed_crons.py")
 seed_crons = importlib.util.module_from_spec(_spec)
@@ -79,9 +81,10 @@ def drain(ws: Path, owner_dm: str = OWNER_DM, about=None, envelopes=None):
     posts: list[dict] = []
 
     def _fake_req(method, path, payload=None, timeout=None, **_kw):
-        if method == "POST":
+        reply = registry_reply(gb, method, path, payload, owner_dm)
+        if reply is None and method == "POST":
             posts.append(payload)
-        return {"ok": True, "event_id": "$evt"}
+        return reply or {"ok": True, "event_id": "$evt"}
 
     saved = (gb.RESULTS_DIR, gb.ARCHIVE_RESULTS_DIR, gb.OWNER_ACTIVITY_FILE, gb.PROACTIVE_ROOM,
              gb._req, gb.PROACTIVE_CLAIM_GATE, gb._log, gb._about_task_headers,
@@ -98,7 +101,8 @@ def drain(ws: Path, owner_dm: str = OWNER_DM, about=None, envelopes=None):
         gb._about_task_headers = lambda tid: about
     gb._ROUTING.update(owner_dm=owner_dm, loaded=True, next=gb.time.time() + 3600)
     try:
-        gb._post_proactive()
+        with known_owner(gb):
+            gb._post_proactive()
     finally:
         (gb.RESULTS_DIR, gb.ARCHIVE_RESULTS_DIR, gb.OWNER_ACTIVITY_FILE, gb.PROACTIVE_ROOM,
          gb._req, gb.PROACTIVE_CLAIM_GATE, gb._log, gb._about_task_headers,

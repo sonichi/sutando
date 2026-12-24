@@ -13,7 +13,10 @@ The card is sent by a command the adapter injects (the account card's `post --ow
 posts it to the owner's checked DM only. A card that could not be posted is tried again no sooner
 than RETRY_S, unless the caller tells the limit with a notice of its own instead (`yield_to_notice`):
 the Claude Code monitor's card replaces its paused notice, so the owner gets one message per limit.
-Nothing here changes an account. English only.
+
+Before its card, a monitor may ask the same injected command to switch accounts by itself (`AutoSwitch`,
+the command's `auto-switch`): whether and to which account is that command's to decide. While its answer
+says the limit is being dealt with, no card is sent, for at most AUTO_SETTLE_S. English only.
 """
 from __future__ import annotations
 
@@ -27,8 +30,9 @@ from typing import Callable, Optional, Sequence
 FILE = ("state", "core-quota-card.json")
 RETRY_S = 60.0
 CARDED_KEEP = 100   # the owner messages already answered with the card, this episode
+ROOMED_KEEP = 200   # the room messages already told the limit, this episode
 SEND_TIMEOUT_S = 90.0
-AGAIN_TRIES = 5     # a follow-up card that failed is tried this many times in all, RETRY_S doubling between
+AGAIN_TRIES = 5     # a follow-up card that failed is tried again, RETRY_S doubling this many times, then at that pace
 
 # The runtime's own words for when the limit ends ("try again at 3:05 PM", "resets in 2 hours"); only
 # time-like characters of them are kept, so nothing else of the error reaches the DM.
@@ -91,12 +95,136 @@ def credits_offered(pane: str = "", workspace=None) -> bool:
     return "overage" in [p.strip().lower() for p in paths.split(",")]
 
 
-def words(name: str, reset: str, why: str = "quota", credits: bool = False) -> str:
+def words(name: str, reset: str, why: str = "quota", credits: bool = False, note: str = "") -> str:
     if why == SIGNED_OUT:
         return "%s is signed out, so I can't answer until it's signed in again. Sign in or pick an account below." % name
     said = "%s has reached its usage limit%s, so I can't answer until then. Switch to another account to go on now." % (
         name, " (resets %s)" % reset if reset else " (it does not say when that resets)")
-    return said + (" " + CREDITS_LINE if credits else "")
+    return said + (" " + note if note else "") + (" " + CREDITS_LINE if credits else "")
+
+
+# How long an automatic switch gets to move the stopped session before its limit is carded after all.
+AUTO_SETTLE_S = 180.0
+# A switch that could not be tried yet (another is under way) is asked for again this much later.
+AUTO_RETRY_S = 20.0
+AUTO_TIMEOUT_S = 150.0
+AUTO_HANDLED, AUTO_WAIT = ("switched", "already"), "busy"
+NOTE_MAX = 240
+
+
+def auto_asker(argv: Sequence[str], workspace, seat: str = "", log: Callable[..., None] = print,
+               run=subprocess.run) -> Callable[..., dict]:
+    """ask(reset, reset_at) -> the injected account command's answer to `auto-switch` for the limit of
+    the core, or of the worker session `seat`; {} when it gave none."""
+    def ask(reset: str = "", reset_at=None) -> dict:
+        cmd = [*argv, "--workspace", str(workspace), "auto-switch"]
+        cmd += (["--seat", seat] if seat else []) + (["--reset", reset] if reset else [])
+        cmd += ["--reset-at", str(float(reset_at))] if reset_at else []
+        try:
+            r = run(cmd, capture_output=True, text=True, timeout=AUTO_TIMEOUT_S, stdin=subprocess.DEVNULL)
+            out = json.loads((r.stdout or "").strip().splitlines()[-1])
+        except (OSError, subprocess.SubprocessError, ValueError, IndexError) as e:
+            log("account auto-switch not asked:", type(e).__name__)
+            return {}
+        return out if isinstance(out, dict) else {}
+    return ask
+
+
+class AutoSwitch:
+    """One limit episode's ask to switch accounts without the owner: asked once (again while the answer
+    is AUTO_WAIT), kept until `clear`. `ask(reset, reset_at) -> {"status", "note"}`."""
+
+    def __init__(self, ask: Callable[..., dict], log: Callable[..., None] = print):
+        self.ask, self.log, self.memo = ask, log, {}
+
+    def step(self, reset: str = "", reset_at=None, now: Optional[float] = None) -> tuple:
+        """(held, note): `held` while the limit is being dealt with and its card must wait; `note` leads
+        the card that follows otherwise. Never raises."""
+        now = time.time() if now is None else now
+        memo = self.memo
+        first, status = memo.setdefault("first", now), memo.get("status")
+        waiting = status == AUTO_WAIT and now - first < AUTO_SETTLE_S and now - memo.get("at", now) >= AUTO_RETRY_S
+        if status is None or waiting:
+            try:
+                out = self.ask(reset, reset_at) or {}
+            except Exception as e:  # noqa: BLE001 - the card follows as before
+                self.log("account auto-switch failed:", type(e).__name__)
+                out = {}
+            memo.update(status=str(out.get("status") or "none"), at=now, note=str(out.get("note") or "")[:NOTE_MAX])
+            self.log("account auto-switch:", memo["status"])
+        return self.held(now), memo.get("note", "")
+
+    def held(self, now: Optional[float] = None) -> bool:
+        """Whether this episode's card waits: a switch was made for it (or one is under way) and has
+        had less than AUTO_SETTLE_S."""
+        now = time.time() if now is None else now
+        status = self.memo.get("status")
+        since = self.memo.get("at") if status in AUTO_HANDLED else self.memo.get("first") if status == AUTO_WAIT else None
+        return since is not None and now - since < AUTO_SETTLE_S
+
+    def clear(self) -> None:
+        """The limit screen is gone: a later limit is a new episode."""
+        self.memo = {}
+
+
+NO_RESET_S = 900.0  # a limit that named no reset time is over this long after it was last seen
+
+
+def room_words(name: str, reset: str) -> str:
+    """The limit as told under a message in a shared room: no account named, nothing that switches one.
+    The same words the local agents use (ag2_sparrow.quota_notice.room_words); a test holds them equal."""
+    return ("%s has reached its usage limit%s, so I can't answer until then. To switch account, message me in our "
+            "direct message." % (name, " (resets %s)" % reset if reset else " (it does not say when that resets)"))
+
+
+def in_force(rec: dict, now: float) -> bool:
+    """Whether the limit `rec` records still stands: not past its reset time, or, when it named none,
+    seen within NO_RESET_S (nothing else would ever end it for a caller that runs no turn)."""
+    if not isinstance(rec, dict) or not rec.get("since") or (rec.get("why") or "quota") != "quota":
+        return False
+    until = rec.get("reset_at")
+    if until is not None:
+        return now < float(until)
+    return now - float(rec.get("seen") or rec.get("since") or 0) <= NO_RESET_S
+
+
+def _room_task(path, workspace) -> bool:
+    """Whether the task at `path` was sent in a shared room by someone the core answers there: the owner
+    or a collaborator. Read from its attested headers, never from its words."""
+    import task_envelope
+    try:
+        text = Path(path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    h = task_envelope.attested_task_headers(text, Path(workspace)).headers
+    kind = (h.get("channel_kind") or "").strip()
+    answered = (h.get("access_tier") or "").strip() == "owner" or (h.get("collaborator") or "").strip().lower() == "true"
+    return bool(kind) and kind != "dm" and answered
+
+
+def room_tasks(workspace) -> dict:
+    """{task id: its file} for the tasks waiting in the core's queue that were sent in a shared room and
+    that the core itself would answer. A room message it would not have replied to, or one routed to a
+    worker, is told nothing."""
+    out = {}
+    try:
+        import task_queue
+        files = task_queue.pending_files(Path(workspace))
+    except Exception:  # noqa: BLE001 - no queue read: nobody to tell
+        return out
+    from delivery import task_dispatch
+    deliveries = Path(workspace) / "deliveries"
+    for p in files:
+        try:
+            # A task a worker holds is that worker's to answer, as the core's own dispatch reads it: the
+            # core's limit does not hold it, and one whose owner cannot be told is told nothing.
+            if task_dispatch.worker_holds(deliveries, p.name):
+                continue
+        except task_dispatch.WorkerHoldUnreadable:
+            continue
+        if _room_task(p, workspace):
+            out[p.name[:-4] if p.name.endswith(".txt") else p.name] = p
+    return out
 
 
 def card_sender(argv: Sequence[str], workspace, log: Callable[..., None] = print,
@@ -186,11 +314,11 @@ class QuotaNotice:
 
     def _send(self, rec: dict) -> bool:
         why = rec.get("why") or "quota"
-        text = words(self.name, str(rec.get("reset") or ""), why, bool(rec.get("credits")))
+        text = words(self.name, str(rec.get("reset") or ""), why, bool(rec.get("credits")), str(rec.get("note") or ""))
         return bool(self.send(text, signed_out=True) if why == SIGNED_OUT else self.send(text))
 
     def hit(self, reset: str = "", reset_at=None, tasks: Sequence[str] = (), why: str = "quota",
-            credits: bool = False) -> str:
+            credits: bool = False, note: str = "") -> str:
         """The runtime said it is out of usage (`why` SIGNED_OUT: it is signed out, told the same way). 'quota-card' (posted to the owner's DM), 'quota-not-posted'
         (tried again later), or '' (told already this episode, or tried too recently). `tasks`: the
         owner's messages now waiting on the limit; each gets the card once ('quota-card-again')."""
@@ -206,13 +334,18 @@ class QuotaNotice:
             rec = {"since": at}
         rec["name"] = self.name
         rec["why"] = why
+        rec["seen"] = at                 # a limit with no reset time is dated from when it was last seen
         if reset_at is not None:
             rec["reset_at"] = float(reset_at)
         if reset and not rec.get("reset"):
             rec["reset"] = reset[:60]
         if credits:
             rec["credits"] = True        # the account can go on with usage credits: the card says how
+        if note and why != SIGNED_OUT:
+            rec["note"] = note[:NOTE_MAX]
         self.health(SIGNED_OUT if why == SIGNED_OUT else "quota", rec.get("reset_at"))
+        if why != SIGNED_OUT:
+            rec = self.tell_rooms(rec)
         if rec.get("told"):
             return self.again(rec, [str(t) for t in tasks if t])
         if at - float(rec.get("tried") or 0) < RETRY_S:
@@ -233,12 +366,34 @@ class QuotaNotice:
         self.save(dict(rec, told=True, via="card", carded=[str(t) for t in tasks if t][-CARDED_KEEP:]))
         return "quota-card"
 
+    def tell_rooms(self, rec: dict) -> dict:
+        """Each message waiting from a shared room is told the limit there, once, under itself: the card
+        goes to the owner's DM only, and a room used to hear nothing. Returns `rec` with those it told."""
+        try:
+            import activity_rows
+            told = [t for t in rec.get("roomed") or [] if isinstance(t, str)]
+            line = room_words(self.name, str(rec.get("reset") or ""))
+            for tid, path in room_tasks(self.workspace).items():
+                if tid in told:
+                    continue
+                task, room = activity_rows.task_from_file(path)
+                if not room:
+                    continue
+                activity_rows.append(line, kind="notice", room=room, task=task, audience="room",
+                                     projection="TASK_STATUS", pid="quota:%s:%s:on-hold" % (int(rec["since"]), tid),
+                                     workspace=self.workspace)
+                told.append(tid)
+            return dict(rec, roomed=told[-ROOMED_KEEP:]) if told else rec
+        except Exception as e:  # noqa: BLE001 - the card in the DM stands without it
+            self.log("room not told the limit:", type(e).__name__)
+            return rec
+
     def again(self, rec: dict, tasks: list) -> str:
         """The card once more for each owner message that arrived since: told, never left to wait."""
         carded = [t for t in rec.get("carded") or [] if isinstance(t, str)]
         fresh = [t for t in tasks if t not in carded]
         failed = rec.get("again_failed") if isinstance(rec.get("again_failed"), dict) else {}
-        if rec.get("via") == "notice" or not fresh or self.now() < float(failed.get("next") or 0):
+        if not fresh or self.now() < float(failed.get("next") or 0):
             self.save(rec)
             return ""
         # Recorded before the send: a stop mid-send never posts it twice for the same message.
@@ -252,14 +407,15 @@ class QuotaNotice:
             posted = False
         if posted:
             return "quota-card-again"
-        tries = int(failed.get("n") or 0) + 1
-        if tries < AGAIN_TRIES:   # a confirmed failure: the messages stay uncarded and are tried again later
-            self.save(dict(rec, again_failed={"n": tries, "next": self.now() + RETRY_S * 2 ** (tries - 1)}))
+        # A confirmed failure: the messages stay uncarded and are tried again, ever later up to a ceiling.
+        tries = min(int(failed.get("n") or 0) + 1, AGAIN_TRIES)
+        self.save(dict(rec, again_failed={"n": tries, "next": self.now() + RETRY_S * 2 ** (tries - 1)}))
         return "quota-not-posted"
 
 
 def owner_waiting(workspace) -> list:
-    """Ids of the owner's messages waiting in the core's queue (`access_tier: owner`)."""
+    """Ids of the owner's messages waiting in the core's queue (`access_tier: owner`). A tap on a card
+    is not one: it answers that card, and a new card would replace the one tapped before the tap acts."""
     out = []
     try:
         import task_queue
@@ -267,18 +423,27 @@ def owner_waiting(workspace) -> list:
     except Exception:  # noqa: BLE001 - no queue read: nobody to card
         return out
     for p in files:
-        if is_owner_task(p):
+        if is_owner_task(p) and not is_card_tap(p):
             out.append(p.name[:-4] if p.name.endswith(".txt") else p.name)
     return out
 
 
-def is_owner_task(path) -> bool:
-    """The task's own header says the owner sent it."""
+def _header(path, name: str) -> str:
     try:
         with open(path, encoding="utf-8") as f:
             for _, line in zip(range(80), f):
-                if line.startswith("access_tier:"):
-                    return line.split(":", 1)[1].strip() == "owner"
+                if line.startswith(name + ":"):
+                    return line.split(":", 1)[1].strip()
     except OSError:
         pass
-    return False
+    return ""
+
+
+def is_owner_task(path) -> bool:
+    """The task's own header says the owner sent it."""
+    return _header(path, "access_tier") == "owner"
+
+
+def is_card_tap(path) -> bool:
+    """The task is a tap on a card's button (it carries a `card_click` header)."""
+    return bool(_header(path, "card_click"))

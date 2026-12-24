@@ -45,6 +45,7 @@ import core_limit_hold
 import worker_auth_state
 import quota_availability as qa
 from delivery.pane_gate import is_usage_limit
+from delivery.session_account_gate import KIND as SESSION_ACCOUNT
 from workspace_default import resolve_workspace, status_path, status_read_path, write_status
 
 RECORD_FILE = "core-recovery.json"
@@ -52,13 +53,15 @@ CAPABILITY = "core_recovery.v1"
 VERSION = 1
 
 STATES = ("running", "idle", "paused_limit", "out_of_credits", "signed_out",
-          "blocked_prompt", "crash_loop", "starting", "unknown")
+          "blocked_prompt", "crash_loop", "starting", "disconnected", "unknown")
 #: The core runtimes the launcher runs (src/agent/start-cli.sh), each with the CLI it is named for.
 RUNTIMES = ("claude", "codex")
 ACTIONS = ("retry_now", "switch_model", "switch_runtime", "restart_core", "escape_prompt", "refresh_options")
 #: A stored-account switch: never offered before such a store exists, and confirmed by the owner.
 STEP_UP_ACTIONS = frozenset({"switch_account"})
-CLICK_VERBS = ACTIONS + tuple(sorted(STEP_UP_ACTIONS))
+#: A card's own buttons, run on its tap and never published in the record.
+CARD_ONLY_ACTIONS = ("continue_account", "continue_account_always", "leave_account")
+CLICK_VERBS = ACTIONS + CARD_ONLY_ACTIONS + tuple(sorted(STEP_UP_ACTIONS))
 #: Per runtime, what its host side carries out; Codex has no model switch or relaunch hold yet.
 RUNTIME_ACTIONS = {"claude": frozenset(CLICK_VERBS),
                    "codex": frozenset({"switch_runtime", "restart_core", "escape_prompt", "refresh_options"})}
@@ -258,6 +261,8 @@ def _state(supervisor: dict, hold_active: bool, supervisor_status: Any, quota: A
         return "blocked_prompt"
     if sup == "blocked-known":
         return "idle"  # a gate the monitor answers by itself
+    if sup == "gateway-down":
+        return "disconnected"  # a network path problem: restarting the core cannot fix it
     if sup == "crashed":
         if (restarts or 0) >= CRASH_LOOP_RESTARTS or _terminal_failure(supervisor_status):
             return "crash_loop"
@@ -323,6 +328,9 @@ def derive(supervisor: Optional[dict], hold: Optional[dict], supervisor_status: 
         record["restarts_10m"] = restarts_10m
     can = RUNTIME_ACTIONS.get(runtime, NEUTRAL_ACTIONS)
     actions = [a for a in _ACTIONS_FOR.get(state, ()) if a in can]
+    if supervisor.get("kind") == SESSION_ACCOUNT:
+        # Escape on that screen exits the CLI.
+        actions = [a for a in actions if a != "escape_prompt"]
     if "switch_model" in actions:
         record["switch_models"] = list(models_offered or [])
         if model_labels and len(model_labels) == len(record["switch_models"]):
@@ -510,7 +518,8 @@ def gather(workspace: Path, supervisor: Optional[dict], *, now: float, runtime: 
     return derive(
         supervisor, hold,
         _read_json(status_read_path("supervisor-status.json", workspace)),
-        qa.record_for_account(qa.trusted_record(_read_json(status_read_path("quota-state.json", workspace))), account),
+        qa.record_for_account(qa.trusted_record(_read_json(status_read_path("quota-state.json", workspace)),
+                                                workspace=workspace), account, workspace),
         cli_wedge.frame_abnormal(pane) if pane else None,
         now=now, prev=read(workspace, now), runtime=runtime, model=model,
         waiting_tasks=core_gate_notice.queued_count(workspace),

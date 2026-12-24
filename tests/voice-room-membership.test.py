@@ -13,8 +13,10 @@ import os
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "src"))
@@ -121,6 +123,88 @@ class VerifierTests(unittest.TestCase):
         self.assertEqual(gw.reads, 2)
         self.assertEqual(v.verdict(ROOM)["reason"], "owner not joined")
 
+    def _asked_while_first_reads(self, room, second_room):
+        """The first ask stays inside its gateway read until the second is waiting on it or has answered."""
+        gw = FakeGateway({ROOM: [AGENT, OWNER], "!other:example.org": [AGENT, OWNER]})
+        entered, release = threading.Event(), threading.Event()
+        read = gw.members
+
+        def held(room_id):
+            first = not entered.is_set()
+            entered.set()
+            got = read(room_id)
+            if first:
+                self.assertTrue(release.wait(30))
+            return got
+        gw.members = held
+        v = self.make(gw)
+        answers = {}
+        ask = lambda name, r: threading.Thread(target=lambda: answers.__setitem__(name, v.verified(r)), daemon=True)
+        first, second = ask("first", room), ask("second", second_room)
+        first.start()
+        self.assertTrue(entered.wait(30))
+        second.start()
+        deadline = time.monotonic() + 30
+        while "second" not in answers and time.monotonic() < deadline:
+            if any(callers == 2 for _, callers in getattr(v, "_reading", {}).values()):
+                break
+            time.sleep(0.005)
+        second_answered_first = "second" in answers
+        release.set()
+        for t in (first, second):
+            t.join(30)
+        self.assertEqual(answers, {"first": True, "second": True})
+        self.assertEqual(getattr(v, "_reading", {}), {}, "nothing is left behind once both have answered")
+        return gw.reads, second_answered_first
+
+    def test_two_threads_asking_about_one_room_share_one_read(self):
+        self.assertEqual(self._asked_while_first_reads(ROOM, ROOM), (1, False))
+
+    def test_a_caller_that_waited_past_the_lifetime_reads_again(self):
+        gw = FakeGateway({ROOM: [AGENT, OWNER]})
+        entered, release = threading.Event(), threading.Event()
+        read = gw.members
+
+        def held(room_id):
+            if entered.is_set():
+                return read(room_id)
+            entered.set()
+            got = read(room_id)
+            self.assertTrue(release.wait(30))
+            return got
+        gw.members = held
+        v = self.make(gw)
+        answers = {}
+        first, second = (threading.Thread(target=lambda n=n: answers.__setitem__(n, v.verdict(ROOM)), daemon=True)
+                         for n in ("first", "second"))
+        first.start()
+        self.assertTrue(entered.wait(30))
+        second.start()
+        deadline = time.monotonic() + 30
+        while not any(callers == 2 for _, callers in v._reading.values()):
+            self.assertLess(time.monotonic(), deadline, "the second caller never waited")
+            time.sleep(0.005)
+        gw.rosters[ROOM] = [AGENT]  # the owner leaves while the first read is still open
+        self.now[0] += vrm.VERDICT_TTL_S + 1
+        release.set()
+        for t in (first, second):
+            t.join(30)
+        self.assertTrue(answers["first"]["verified"])
+        self.assertEqual((gw.reads, answers["second"]["reason"]), (2, "owner not joined"))
+        self.assertEqual(answers["second"]["checked_at"], self.now[0])
+        self.assertEqual([e["checked_at"] for e in v._cache.values()], [self.now[0]])
+
+    def test_a_slow_read_of_one_room_does_not_hold_another_room(self):
+        self.assertEqual(self._asked_while_first_reads(ROOM, "!other:example.org"), (2, True))
+
+    def test_a_reader_that_raises_leaves_the_room_askable(self):
+        gw = FakeGateway({ROOM: [AGENT, OWNER]})
+        v = self.make(gw)
+        with mock.patch.object(v, "_read_members", side_effect=MemoryError):
+            self.assertRaises(MemoryError, v.verified, ROOM)
+        self.assertEqual(v._reading, {})
+        self.assertTrue(v.verified(ROOM))
+
     def test_cache_is_keyed_on_room_agent_and_owner(self):
         gw = FakeGateway({ROOM: [AGENT, OWNER]})
         v = self.make(gw)
@@ -205,6 +289,37 @@ class VerifierTests(unittest.TestCase):
         self.assertTrue(any("REFUSED" in line for line in self.logs))
         self.assertTrue(any("verified" in line and ROOM in line for line in self.logs))
         self.assertEqual(v.service_once(), 0)
+
+    def test_a_question_about_a_room_it_does_not_serve_is_left_then_dropped_when_stale(self):
+        other = "!theirs:other.example"
+        gw = FakeGateway({ROOM: [AGENT, OWNER], other: [AGENT, OWNER]})
+        v = vrm.RoomMembershipVerifier(self.tmp, gw.members, gw.agent_mxid, gw.owner_mxid, log=self.logs.append,
+                                       clock=lambda: self.now[0], serves=lambda room: room == ROOM)
+        mine, theirs = self._request("mine", {"room_id": ROOM}), self._request("theirs", {"room_id": other})
+        os.utime(theirs, (self.now[0], self.now[0]))
+        self.assertEqual(v.service_once(), 1)
+        self.assertFalse(mine.exists())
+        self.assertTrue(theirs.exists(), "left for the connection that serves it")
+        self.now[0] += vrm.VERDICT_TTL_S
+        self.assertEqual(v.service_once(), 0)
+        self.assertFalse(theirs.exists(), "nobody waits for it any more")
+        self.assertFalse((self.tmp / f"theirs{vrm.VERDICT_SUFFIX}").exists())
+        self.assertEqual(gw.reads, 1)
+        v._drop_if_stale(theirs)  # answered and removed by the other connection meanwhile
+
+    def test_a_question_whose_room_moved_to_another_connection_during_the_read_is_left_for_it(self):
+        gw, serving = FakeGateway({ROOM: [AGENT, OWNER]}), [True]
+        read = gw.members
+
+        def moves_meanwhile(room):
+            serving[0] = False
+            return read(room)
+        v = vrm.RoomMembershipVerifier(self.tmp, moves_meanwhile, gw.agent_mxid, gw.owner_mxid,
+                                       log=self.logs.append, serves=lambda room: serving[0])
+        request = self._request("mine", {"room_id": ROOM})
+        self.assertEqual(v.service_once(), 0)
+        self.assertTrue(request.exists())
+        self.assertFalse((self.tmp / f"mine{vrm.VERDICT_SUFFIX}").exists())
 
     def test_malformed_requests_are_dropped_not_answered(self):
         gw = FakeGateway({ROOM: [AGENT, OWNER]})

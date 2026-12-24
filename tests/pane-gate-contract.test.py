@@ -274,6 +274,59 @@ class CodexSingleLineComposer(unittest.TestCase):
         self.assertEqual(pg.composer_text(f"› {text}\n{self.FOOTER}\n", pg.CODEX), text)
 
 
+class CodexBoxedComposer(unittest.TestCase):
+    """Codex 0.179 draws its composer between two rules, with the model footer and a hint row
+    under the lower one. Rows are the CLI's own, with the path shortened."""
+    PROMPT = "Reply exactly READY. Do not use tools."
+    RULE = "\x1b[38;5;244m" + "─" * 80
+    FOOTER = "\x1b[39m  \x1b[38;5;223mGPT-6.3-Astra default\x1b[39m · \x1b[38;5;151m/tmp/wd\x1b[39m"
+    WARNING = "\x1b[39m" + " " * 55 + "⚠ \x1b[38;5;179m1 warning\x1b[39m · \x1b[1mf2\x1b[0m to view"
+    FULL_FOOTER = FOOTER.replace("/tmp/wd", "/" + "d" * 51 + "/")
+    HINTS = "  \x1b[1m←\x1b[0m for agents · \x1b[1m?\x1b[0m for shortcuts"
+
+    def pane(self, *body, below=(FOOTER, WARNING), top=RULE):
+        return "\n".join(["• Done.", "", top, "\x1b[1m\x1b[39m›\x1b[0m " + body[0], *body[1:],
+                          self.RULE, *below]) + "\n\n"
+
+    def test_an_empty_box_is_empty(self):
+        for below in ((self.FOOTER, self.HINTS), (self.FOOTER, self.WARNING), (self.FOOTER,)):
+            with self.subTest(below=below):
+                pane = self.pane("\x1b[2mAsk Codex to do anything\x1b[0m", below=below)
+                self.assertEqual(pg.composer_text(pane, pg.CODEX), "")
+                self.assertEqual(state(pane, "codex"), "idle-ready")
+
+    def test_a_typed_line_is_read_exactly(self):
+        for below in ((self.FOOTER, self.WARNING), (self.FOOTER,), (self.FOOTER, "  \x1b[1mtab\x1b[0m to queue message"),
+                      (self.FOOTER, "  \x1b[1m←\x1b[0m for agents ⚠ \x1b[38;5;179m2 warnings\x1b[39m · \x1b[1mf2\x1b[0m to view"),
+                      (self.FULL_FOOTER, "  \x1b[38;5;151mwd\x1b[39m · \x1b[38;5;111msay hi\x1b[39m")):
+            for text in (self.PROMPT, "/startup", "half typed"):
+                with self.subTest(text=text, below=below):
+                    self.assertEqual(pg.composer_text(self.pane(text, below=below), pg.CODEX), text)
+
+    def test_a_draft_of_more_than_one_row_is_never_its_first_row(self):
+        for rows in (("  my own words",), ("  " + "─" * 20, "  my own words"),
+                     ("  " + "─" * 77, "  ───", "  my own words"), ("",), ("", "")):
+            with self.subTest(rows=rows):
+                pane = self.pane("/startup", *rows)
+                self.assertIsNone(pg.composer_text(pane, pg.CODEX))
+                self.assertIsNone(pg.automation_leftover(pane, pg.CODEX))
+
+    def test_a_box_that_is_cut_or_has_something_else_under_it_is_not_read(self):
+        cases = {"no rule above": self.pane(self.PROMPT, top="  text"),
+                 "no lower rule": f"{self.RULE}\n› {self.PROMPT}\n",
+                 "no footer": self.pane(self.PROMPT, below=()),
+                 "another row first": self.pane(self.PROMPT, below=("  Trust this folder?", self.FOOTER)),
+                 "an unknown second row": self.pane(self.PROMPT, below=(self.FOOTER, "  Continue? y/n")),
+                 "a hint with more after it": self.pane(self.PROMPT, below=(self.FOOTER, self.HINTS + "  Continue?")),
+                 "a coloured row the footer had room for": self.pane(
+                     self.PROMPT, below=(self.FOOTER, "  \x1b[38;5;151mContinue?\x1b[39m")),
+                 "a plain row under a full footer": self.pane(self.PROMPT, below=(self.FULL_FOOTER, "  Continue?")),
+                 "a third row": self.pane(self.PROMPT, below=(self.FOOTER, self.WARNING, "  more"))}
+        for name, pane in cases.items():
+            with self.subTest(name):
+                self.assertIsNone(pg.composer_text(pane, pg.CODEX))
+
+
 class CodexClassification(unittest.TestCase):
     def test_model_footer_without_a_composer_is_not_permission_to_type(self):
         self.assertEqual(pg.classify_pane(CODEX_157_FOOTER, pg.CODEX).state, "unknown")
@@ -1850,6 +1903,28 @@ class WeeklyLimit(unittest.TestCase):
         self.assertFalse(pg.limit_line(line))
         self.assertFalse(pg.is_usage_limit("turn-rejected", line))
         self.assertTrue(pg.is_usage_limit("turn-rejected", "  ⎿  You've used your weekly limit\n❯ "))
+
+
+
+class HourWindowLimitWording(unittest.TestCase):
+    """The limit grammar reads "N-hour limit" as it reads "session limit", and nothing more."""
+
+    def test_the_hour_window_reads_as_a_limit_everywhere_a_window_does(self):
+        for line in ("You've hit your 5-hour limit · resets 8:50pm (Australia/Sydney)",
+                     "  ⎿  You've hit your 5-hour limit", "You've used your 24-hour limit · resets 9am"):
+            with self.subTest(line=line):
+                self.assertTrue(pg.refusal_line(line))
+                self.assertTrue(pg.limit_line(line))
+        self.assertTrue(pg.LIMIT_WAIT.search("  ⚠ 5-hour limit reached · resets 8:50pm"))
+        self.assertTrue(pg.LIMIT_WAIT.search("5-hour limit · resets 8:50pm"))
+        self.assertTrue(pg.is_usage_limit("turn-rejected", "You've hit your 5-hour limit · resets 8:50pm"))
+
+    def test_hours_that_name_no_limit_are_not_one(self):
+        for line in ("Booked a 5-hour slot; the limit is fine.", "hit your 5-hour target",
+                     "You've hit your hour limit"):
+            with self.subTest(line=line):
+                self.assertFalse(pg.refusal_line(line))
+                self.assertFalse(pg.limit_line(line))
 
 
 if __name__ == "__main__":

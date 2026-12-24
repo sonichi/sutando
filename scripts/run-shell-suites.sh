@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# usage: run-shell-suites.sh all | lanes|tail [<shards> <shard>] — lanes = the parallel pool, tail = the
-# process-table suites one at a time; <shards> <shard> runs one cost-balanced leg of either. One copy for every job.
+# usage: run-shell-suites.sh all | lanes|tail [<shards> <shard>] — lanes = the parallel pool, tail = the process-table
+# suites, each in its own PID namespace (one at a time without one); <shards> <shard> runs one cost-balanced leg of either.
 set -euo pipefail
 PART="${1:-all}"
 usage() { echo "usage: $0 all | lanes|tail [<shards> <shard>]" >&2; exit 2; }
@@ -30,11 +30,10 @@ while IFS= read -r _f; do
   case "$_g" in 0) echo "$_f" >> "$RECDIR/serial" ;; 1) ;; *) exit "$_g" ;; esac
 done < "$RECDIR/all"
 comm -23 "$RECDIR/all" "$RECDIR/serial" > "$RECDIR/files"
-# One leg of the tail: the sharder balances by measured cost; the leg is re-sorted
-# because the suites run one at a time, where order buys nothing.
+# One leg of the tail, balanced by measured cost and kept heaviest first for the pool.
 if [ -n "$SHARDS" ] && [ "$PART" = tail ]; then
   bash scripts/shard-by-cost.sh "$SHARDS" "$SHARD" tests/shell-suite-costs.txt \
-    < "$RECDIR/serial" | sort > "$RECDIR/serial.leg"
+    < "$RECDIR/serial" > "$RECDIR/serial.leg"
   mv "$RECDIR/serial.leg" "$RECDIR/serial"
 fi
 # One leg of the lanes keeps the sharder's heaviest-first order, so the pool starts the long suites first.
@@ -61,13 +60,23 @@ if [ "$PART" != tail ]; then
   bash scripts/parallel-suite-lane.sh "$WORKERS" "$RECDIR/files" "$RECDIR" \
     timeout -k 5 300 bash
 fi
+# In a PID namespace of its own a suite sees only its own processes, so the tail runs as a pool too.
+# The `exit` keeps bash as PID 1, which reaps orphans: an unreaped one still answers `kill -0`.
+# shellcheck disable=SC2016  # $@ and $? are the inner shell's
+PIDNS=(unshare --user --map-current-user --pid --fork --kill-child --mount-proc bash -c '"$@"; exit "$?"' pidns)
+if [ "$PART" = tail ] && [ "$("${PIDNS[@]}" sh -c 'echo "$PPID"' 2>/dev/null)" = 1 ]; then
+  echo "tail: $(wc -l < "$RECDIR/serial" | tr -d ' ') suite(s), each in its own PID namespace"
+  # Fewer than the cores: most of these start real launchers, and several hold them to a time.
+  bash scripts/parallel-suite-lane.sh "$((WORKERS > 1 ? WORKERS - 1 : 1))" "$RECDIR/serial" "$RECDIR/serial-rec" \
+    "${PIDNS[@]}" timeout -k 5 300 bash
+  TAIL_DONE=1
+fi
 # Each part replays only what it ran; the other list is emptied, not skipped.
 [ "$PART" = tail ] && : > "$RECDIR/files"
-# The tail runs in the checkout itself, one suite at a time in sorted
-# order: the environment these suites had before lanes existed.
+# No PID namespace here: the tail runs in the checkout itself, one suite at a time.
 _s=0
 [ "$PART" = lanes ] && : > "$RECDIR/serial"
-while IFS= read -r f; do
+[ -n "${TAIL_DONE:-}" ] || while IFS= read -r f; do
   _s=$((_s + 1)); _t0=$SECONDS
   # </dev/null: a suite that reads stdin must not eat the rest of the list.
   if timeout -k 5 300 bash "$f" < /dev/null > "$RECDIR/serial-rec/$_s.out" 2>&1; then

@@ -69,9 +69,6 @@ class UndoSeams:
     def _done(self, fake):
         """The test's own cleanup: every run it spawned gone, so one manager cannot leak into the next."""
         r = fake.runner
-        gen = records.load_supervisor(str(self.root)).get("generation") or {}
-        if gen.get("server_pid") and task_io.verify_lineage(gen["server_pid"], gen.get("server_start")) is True:
-            os.killpg(gen["server_pid"], signal.SIGKILL)       # a tree's server is no descendant of its launcher
         for p in r.spawned:
             try:
                 os.killpg(p.pid, signal.SIGKILL)    # the group too: a shim's child can outlive the shim
@@ -80,7 +77,14 @@ class UndoSeams:
             if p.poll() is None:
                 p.kill()
             p.wait(timeout=30)
+        # Read only now, when no launcher is left to write it.
+        gen = records.load_supervisor(str(self.root)).get("generation") or {}
+        if gen.get("server_pid") and task_io.verify_lineage(gen["server_pid"], gen.get("server_start")) is True:
+            with contextlib.suppress(ProcessLookupError):       # it may end by itself after the check
+                os.killpg(gen["server_pid"], signal.SIGKILL)   # a tree's server is no descendant of its launcher
         r.session = None
+        self.assertTrue(_until(lambda: task_io.lock_held(str(self.root)) != "held" and not cm.agent_lock_busy(str(self.root))),
+                        "nothing this fake started still holds the root or the agent lock")
 
     def _reaped(self, fake, sig=None):
         """The old run, exited after a signal (repeated: one sent before its handler is lost), reaped as its
@@ -100,11 +104,12 @@ class UndoSeams:
             with mock.patch.object(cb, "wire_bridge", return_value="the bridge was refused"):
                 return self.connect(self.backend(), fake)
         with mock.patch.object(cb, "wire_bridge", side_effect=OSError("bridge write failed")):
+            got = (None, "", "")
             try:
-                self.install_seat(fake)
+                got = self.install_seat(fake)
             except OSError:
                 refused.append("raised")
-        return None, "", ""
+        return None, *got[1:]       # what an install that never reached its bridge write said
 
     def test_seam_an_external_start_between_the_probe_and_the_start_call_is_never_ours(self):
         for name, mac in MANAGERS:
@@ -222,7 +227,7 @@ class UndoSeams:
                     verbs = after_start(fake)
                     try:
                         self.assertTrue(rc or refused, out + err)
-                        self.assertTrue(successor)
+                        self.assertTrue(successor, out + err)
                         self.assertIsNone(successor[0].poll(), "the successor is alive")
                         self.assertFalse(STOPS & set(verbs), "the job was not stopped by name over it")
                         if how == "connect":
@@ -375,11 +380,11 @@ class UndoSeams:
                             try:
                                 rc, out, err = self.connect(self.backend(), fake) if how == "connect" else \
                                     self.install_seat(fake)
-                            except OSError:
-                                rc, out, err = 1, "", ""
+                            except OSError as e:
+                                rc, out, err = 1, "", f"raised {e!r}"
                             by_hand = cm.stop_command(self.local)
                         try:
-                            self.assertTrue(ended, "the run ended before the undo")
+                            self.assertTrue(ended, f"the bridge wiring was never reached: rc={rc} out={out!r} err={err!r}")
                             self.assertEqual(r.respawns, 1 if due else 0, "restarted only once its policy allows")
                             self.assertNotEqual(rc, 0, out + err)
                             if how == "connect":

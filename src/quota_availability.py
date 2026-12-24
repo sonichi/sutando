@@ -57,31 +57,83 @@ STATUSLINE_SOURCE = "statusline"
 _CURRENT = object()
 
 
-def from_statusline(record: Any, account: Any = _CURRENT) -> bool:
+def core_on_api_key() -> bool:
+    """Whether the core's config dir runs on an API key: no 5-hour or 7-day window speaks for it."""
+    try:
+        from claude_account import core_uses_api_key
+        return core_uses_api_key()
+    except Exception:  # noqa: BLE001 -- unreadable settings: the sign-in decides, as before
+        return False
+
+
+def core_current_account(workspace: Any = None) -> Optional[str]:
+    """The digest of the account the core runs on (core_limit_hold.account_in_use, from `workspace`),
+    else the one its config dir is signed in to now; None on an API key. Digests only."""
+    if core_on_api_key():
+        return None
+    if workspace is not None:
+        try:
+            from core_limit_hold import account_in_use
+            launched = account_in_use(Path(workspace))
+        except Exception:  # noqa: BLE001 -- unread is unknown, and then the folder decides
+            launched = None
+        if launched:  # its launch account, until it restarts or moves in place
+            return launched
+    from claude_account import core_account
+    return core_account()
+
+
+def from_statusline(record: Any, account: Any = _CURRENT, workspace: Any = None) -> bool:
     """Whether the record was written by Claude Code's own status line (src/quota_record.py) for
-    the account the core is signed in to now (`account`; default: read from its config dir).
+    the account the core runs on (`account`; default: `core_current_account(workspace)`).
     Only then does it speak for the core whatever the seat's routing; otherwise it is advisory."""
     if not isinstance(record, dict) or record.get("source") != STATUSLINE_SOURCE:
         return False
     if account is _CURRENT:
-        from claude_account import core_account
-        account = core_account()
+        account = core_current_account(workspace)
     return isinstance(account, str) and bool(account) and record.get("account") == account
 
 
-def trusted_record(record: Any, account: Any = _CURRENT) -> Optional[dict]:
+def trusted_record(record: Any, account: Any = _CURRENT, workspace: Any = None) -> Optional[dict]:
     """The record a decision may use: a proxy record as before; a status line record only
-    when it is the core's current login's (`from_statusline`); else None."""
-    if not isinstance(record, dict):
+    when it is the core's current login's (`from_statusline`); else None. None for the core on an API key."""
+    if not isinstance(record, dict) or (account is _CURRENT and core_on_api_key()):
         return None
-    if record.get("source") == STATUSLINE_SOURCE and not from_statusline(record, account):
+    if record.get("source") == STATUSLINE_SOURCE and not from_statusline(record, account, workspace):
         return None
     return record
 
 
+def window_lags(record: Any) -> dict:
+    """{"7d": seconds} for each window read earlier than the record's `last_checked`, from `checked_at`.
+    A window it does not name, or names with no earlier readable time, was read at `last_checked`."""
+    held = record.get("checked_at") if isinstance(record, dict) else None
+    last = _parse_when(record.get("last_checked")) if isinstance(held, dict) else None
+    read = {w: _parse_when(at) for w, at in held.items()} if last is not None else {}
+    return {w: last - at for w, at in read.items() if at is not None and at < last}
+
+
+def lag_s(record: Any) -> float:
+    """How much older than `last_checked` the record's oldest window is: a decision needs every window."""
+    return max(window_lags(record).values(), default=0.0)
+
+
+def observed_at(record: dict) -> Optional[float]:
+    """When every window of the record had been read (epoch), None without a readable `last_checked`."""
+    checked = _parse_when(record.get("last_checked"))
+    return None if checked is None else checked - lag_s(record)
+
+
+def reading_age_s(record: Any, file_age_s: float, now: float) -> float:
+    """The record's age for a staleness limit: that of its oldest reading or of its file, whichever is
+    more. A write moves only the file's time, so a file just written says nothing of the reading in it."""
+    seen = observed_at(record) if isinstance(record, dict) else None
+    return file_age_s if seen is None else max(now - seen, file_age_s)
+
+
 def _rejected_since_observed(record: dict) -> bool:
     """A 429 at or after the record's own observation: only a later observation clears it."""
-    checked = _parse_when(record.get("last_checked"))
+    checked = observed_at(record)
     ledger = record.get("recent_rejections")
     for rej in ledger if isinstance(ledger, list) else []:
         if isinstance(rej, dict) and rej.get("status") == 429:
@@ -128,21 +180,57 @@ def limit_windows(headers: dict) -> dict:
 
 OVERAGE_STATUS = "anthropic-ratelimit-unified-overage-status"
 OVERAGE_OK = ("allowed", "allowed_warning")
-_DIGEST = re.compile(r"^[0-9a-f]{6,64}$")
 
 
 def account_label(digest: Any) -> Optional[str]:
     """The `acct_` label of an account digest, as the proxy stamps a reading's account; else None."""
-    return f"acct_{digest[:6]}" if isinstance(digest, str) and _DIGEST.fullmatch(digest) else None
+    from claude_signin_rules import account_label as label
+    return label(digest)
 
 
-def record_for_account(payload: Any, digest: Any) -> Optional[dict]:
-    """The proxy record when it may drive a decision for the core signed in as `digest`: labeled
-    with that account. With the account unknown, only an unlabeled record, as before labels existed."""
+_LABEL = re.compile(r"^acct_[0-9a-f]{6}$")
+UNNAMED = "unnamed"
+
+
+def account_tag(record: Any, key: Any = None) -> Optional[str]:
+    """The opaque `acct_` label of a record's account (`key` is its `accounts` key), else None."""
+    own = record.get("account") if isinstance(record, dict) else None
+    return next((t for t in (account_label(key), own if isinstance(own, str) and _LABEL.fullmatch(own) else None,
+                             account_label(own)) if t), None)
+
+
+def account_display(record: Any, key: Any = None) -> str:
+    """How a record's account reads to a person: its stored identity label beside the `acct_`
+    label. `unnamed` for a record with no identity; `key` is its `accounts` key when it has one."""
+    from claude_account import stored_identity
+    named = stored_identity(record)
+    tag = account_tag(record, key)
+    name = named["label"] if named else UNNAMED
+    return f"{name} ({tag})" if tag else name
+
+
+def account_rows(payload: Any, current: Any = None) -> list:
+    """Every account the record holds, the top-level one first, as (display, entry, is current).
+    Current is the row of the `current` login's digest only; a former login's row is never it."""
     if not isinstance(payload, dict):
+        return []
+    top = payload.get("account")
+    held = payload.get("accounts") if isinstance(payload.get("accounts"), dict) else {}
+    mine = (current, account_label(current)) if isinstance(current, str) and current else ()
+    rows = [(account_display(payload, top if top in held else None), payload, top in mine)] if top or not held else []
+    rows += [(account_display(entry, key), entry, key in mine)
+             for key, entry in sorted(held.items()) if key != top and isinstance(entry, dict)]
+    return rows
+
+
+def record_for_account(payload: Any, digest: Any, workspace: Any = None) -> Optional[dict]:
+    """The proxy record when it may drive a decision for the core signed in as `digest`: labeled
+    with that account. With the account unknown, only an unlabeled record, as before labels existed.
+    None while the core runs on an API key."""
+    if not isinstance(payload, dict) or core_on_api_key():
         return None
     if payload.get("source") == STATUSLINE_SOURCE:  # bound to the core's login by its own rule
-        return trusted_record(payload)
+        return trusted_record(payload, workspace=workspace)
     label = account_label(digest)
     return payload if payload.get("account") == label or (label is None and not payload.get("account")) else None
 
@@ -213,11 +301,13 @@ def availability_decision(
     *,
     base_url: "str | None",
     stale: bool,
+    account: Any = _CURRENT,
 ) -> dict[str, Any]:
-    """Return the one authoritative routed/fresh/accepted quota decision."""
+    """Return the one authoritative routed/fresh/accepted quota decision. `account` is the core's
+    account a status line record must be (default: its config dir's)."""
     payload = quota if isinstance(quota, dict) else {}
     statusline = payload.get("source") == STATUSLINE_SOURCE
-    verified = statusline and from_statusline(payload)
+    verified = statusline and from_statusline(payload, account)
     headers = payload.get("headers")
     headers = headers if isinstance(headers, dict) else {}
     status = headers.get("anthropic-ratelimit-unified-status", "unknown")
@@ -267,13 +357,14 @@ FRESH_SEC = 10 * 60
 @dataclass(frozen=True)
 class QuotaRecord:
     payload: dict
-    age_s: Optional[float]    # None: no usable timestamp on the record
+    age_s: Optional[float]    # of its oldest window; None: no usable timestamp on the record
+    lag_s: float = 0.0        # how much of `age_s` is that window being older than the record
 
     def fresh(self, fresh_sec: float = FRESH_SEC) -> bool:
         return self.age_s is not None and 0 <= self.age_s <= fresh_sec
 
 
-def _parse_when(value) -> Optional[float]:
+def parse_when(value) -> Optional[float]:
     """An ISO-8601 timestamp (the proxy writes `...Z`) as epoch seconds, else None."""
     if not isinstance(value, str) or not value:
         return None
@@ -294,6 +385,9 @@ def _parse_when(value) -> Optional[float]:
     return dt.timestamp()
 
 
+_parse_when = parse_when  # the name the authority's own callers used
+
+
 def read_quota_record(workspace, now: Optional[float] = None) -> Optional[QuotaRecord]:
     """The record at `<workspace>/state/quota-state.json`, or None when absent or
     unreadable. Never raises: every caller is on a path that must fail closed."""
@@ -311,7 +405,8 @@ def read_quota_record(workspace, now: Optional[float] = None) -> Optional[QuotaR
         except OSError:
             when = None
     at = time.time() if now is None else now
-    return QuotaRecord(data, None if when is None else at - when)
+    lag = lag_s(data)
+    return QuotaRecord(data, None if when is None else at - when + lag, lag)
 
 
 # ---- the running seat's routing -------------------------------------------
