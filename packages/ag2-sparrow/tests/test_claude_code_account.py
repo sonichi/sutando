@@ -274,6 +274,38 @@ class TwoSteps(Base):
         self.assertTrue(account.sweep(self.wait, 600))
         self.assertFalse(self.wait.exists())
 
+    def test_everything_a_phone_sign_in_leaves_in_state_is_state_the_launcher_starts_with(self):
+        # Live 2026-11-30: the sign-in's 0-byte lock, left in state/, made the launcher refuse to start
+        # ("state/account-sign-in.lock is not this adapter's state"): two agents stayed down.
+        from ag2_sparrow import card_seal, task_lifecycle
+        work = self.tmp / "work"
+        work.mkdir()
+        self.assertIsNone(task_lifecycle.prepare_work_dir(str(work)))
+        wait = work / "state" / "account-sign-in"
+        self.addCleanup(account.cancel, wait)
+
+        def ready(link, d):
+            card_seal.new_key(d / account.SEAL_FILE)
+            (d / "card").write_text("nonce")
+        account.start(self.cfg, self.env, wait, ready=ready)
+        self.assertIsNone(task_lifecycle.prepare_work_dir(str(work)), "while a sign-in waits")
+        # A key claimed and not yet destroyed (a connector killed mid-open) is inside that folder too.
+        (wait / (account.SEAL_FILE + ".taken-1-0a1b2c")).write_bytes(b"k" * 32)
+        self.assertIsNone(task_lifecycle.prepare_work_dir(str(work)))
+        self.assertEqual(account.give_code(wait, "good-code#s1"), (True, ""))
+        self.assertFalse(wait.exists())
+        left = sorted(p.name for p in (work / "state").iterdir() if "sign-in" in p.name)
+        self.assertEqual(left, ["account-sign-in.lock"], "what a finished sign-in leaves behind")
+        self.assertIsNone(task_lifecycle.prepare_work_dir(str(work)), "after it has ended")
+        # Each is held to its kind: the lock a plain file, the sign-in a plain folder.
+        (work / "state" / "account-sign-in").write_text("")
+        self.assertIn("not a plain directory", task_lifecycle.prepare_work_dir(str(work)))
+        (work / "state" / "account-sign-in").unlink()
+        (work / "state" / "account-sign-in.lock").unlink()
+        (work / "state" / "account-sign-in.lock").mkdir()
+        self.assertIn("not a plain file", task_lifecycle.prepare_work_dir(str(work)))
+        (work / "state" / "account-sign-in.lock").rmdir()
+
     def test_a_second_start_replaces_the_first_and_cancel_ends_it(self):
         account.start(self.cfg, self.env, self.wait)
         first = json.loads((self.wait / "pids.json").read_text())
