@@ -289,6 +289,48 @@ class Monitor(Base):
                                            "Usage limit reached", 1.0, True, step=broken)
         self.assertEqual((did, memo["settled"]), (None, True))
 
+    def test_our_own_unsent_continue_is_taken_out_from_over_a_limit_and_nothing_else_is(self):
+        import core_limit_hold
+        line = "─" * 40
+        pane = ("❯ check the inbox\n  ⎿  {said}\n✻ Cooked for 0s · done 1:53 PM\n" + line + "\n❯ {box}\n" + line
+                + "\n  ⏵⏵ bypass permissions on\n")
+        limit, fable = "You've hit your usage limit · resets 3am", ("You've reached your Fable limit. Run /usage-credits "
+                                                                   "to continue or switch models with /model.")
+        sent = []
+
+        def deliver(word, session, runtime, code=0, **k):
+            sent.append((word, session, k))
+            return mock.Mock(code=code)
+
+        def step(said=limit, box="continue", seat=None, **k):
+            return M.left_continue_step(self.ws, "/s.sock", "sutando-core", pane.format(said=said, box=box),
+                                        k.pop("runtime", "claude"), seat, **k)
+        kept = self.ws / "state" / core_limit_hold.ACCOUNT_CONTINUE_FILE
+        kept.parent.mkdir(exist_ok=True)
+
+        def record(**k):
+            kept.write_text(json.dumps({"key": "k:1", "at": M.time.time() - 480, "state": "unknown", **k}))
+        with mock.patch.object(M, "_pg_deliver", side_effect=deliver):
+            self.assertFalse(step(), "a word nobody recorded is not ours")
+            record()
+            for other in ({"said": "Interrupted"}, {"box": "continue please"}, {"box": ""}, {"seat": "Worker one"},
+                          {"enabled": False}, {"runtime": "codex"}):
+                self.assertFalse(step(**other), other)
+            self.assertFalse(M.left_continue_step(self.ws, "/s.sock", "sutando-core", None, "claude", None))
+            self.assertEqual(sent, [])
+            for said in (limit, fable):
+                record()
+                self.assertTrue(step(said))
+                self.assertFalse(step(said), "once")
+            self.assertEqual(sent, [("continue", "sutando-core", {"socket_path": "/s.sock", "clear_own": True})] * 2)
+            record()
+        for bad in (OSError("no bash"), subprocess.TimeoutExpired("x", 60)):
+            with mock.patch.object(M, "_pg_deliver", side_effect=bad):
+                self.assertFalse(step())
+        with mock.patch.object(M, "_pg_deliver", side_effect=lambda *a, **k: deliver(*a, code=5, **k)):
+            self.assertFalse(step(), "the box no longer held exactly it")
+        self.assertTrue(core_limit_hold.left_continue(self.ws))
+
 
 class WorkerWatcher(unittest.TestCase):
     """The watcher as a worker's monitor: no `current` handed in, the runtime's real offer, and the

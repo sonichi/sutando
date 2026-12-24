@@ -292,6 +292,35 @@ def send_account_continue(socket, session) -> str:
     return send_verdict(out.code)
 
 
+def limit_under_left_continue(pane):
+    """Whether `pane` stands at a turn refused for a limit with exactly our own unsent "continue" in its input
+    box, which hides the refusal from every reading that needs an empty composer."""
+    word = CONTINUE_AFTER_ACCOUNT_CHANGE[0]
+    lines = (pane or "").splitlines()
+    at = next((i for i in range(len(lines) - 1, -1, -1) if _PROMPT_LINE.match(lines[i])), None)
+    if at is None or lines[at].strip().lstrip("❯").strip() != word:
+        return False
+    bare = "\n".join(lines[:at] + ["❯ "] + lines[at + 1:])
+    refused = refused_turn(bare)
+    return bool(fable_refusal(bare) or (refused and is_usage_limit(*refused)))
+
+
+def left_continue_step(workspace, socket, session, pane, runtime, seat, enabled=True):
+    """Take the account switch's own "continue", recorded as never seen taken, out of the box of a session that
+    stands at a limit (the sender removes it only from a box that holds exactly it). True when it was removed: the
+    limit is then read, switched or carded as on any other session."""
+    if not enabled or runtime not in (None, "claude") or not limit_under_left_continue(pane):
+        return False
+    record = session if seat else None
+    if not core_limit_hold.left_continue(workspace, record) or _held("removing the unsent continue"):
+        return False
+    try:
+        out = _pg_deliver(CONTINUE_AFTER_ACCOUNT_CHANGE[0], session, "claude", socket_path=socket, clear_own=True)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return out.code == 0 and core_limit_hold.left_continue(workspace, record, removed=True)
+
+
 ACCOUNT_LOOKUP_TIMEOUT_S = 20
 
 
@@ -2033,6 +2062,8 @@ def main():
         owes = owes_work(a.seat, workspace, owes_cmd, owes_memo) if limit_banner(pane or "") else None
         if owes_memo.get("asked") != asked:
             continue  # the query took time: act only on a frame captured after it, with its answer cached
+        if left_continue_step(workspace, a.socket, a.session, pane, runtime, a.seat, a.auto_answer):
+            continue  # read again without the word
         limit_stale, banner_baseline = limit_step(pane, banner_baseline, workspace, a.socket, a.session,
                                                    owes_work=owes)
         still, still_s = still_step(pane, still, time.monotonic())

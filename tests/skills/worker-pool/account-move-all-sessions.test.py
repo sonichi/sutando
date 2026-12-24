@@ -1102,6 +1102,33 @@ class AdoptionEdges(Pool):
                 self.cycle()
                 self.assertEqual(self.row(W1), "Mars: will use the new account from its next request")
 
+    def test_an_enter_that_was_never_taken_is_said_as_that_and_not_typed_again(self):
+        self.panes[self.session(W1)] = BANNER
+        self.sign_in("B")
+        self.send_code = 10
+        self.cycle()
+        self.send_code = None
+        self.cycle()
+        self.assertEqual(len(self.typed), 1)
+        self.assertIn("continue was typed, but its Enter was not taken, so it was removed again", self.row(W1))
+
+    def test_the_record_a_model_switch_reads_is_the_one_written_here(self):
+        self.assertEqual(clh.SEAT_CONTINUE_FILE, pam.CONTINUE_FILE)
+        self.panes[self.session(W1)] = BANNER
+        self.sign_in("B")
+        seat = self.session(W1)
+        self.assertFalse(clh.left_continue(self.ws, seat))
+        self.send_code = 9
+        self.assertEqual(self.go()["result"], "unknown")
+        at = pam.continued_for(self.ws, W1)["at"]
+        self.assertTrue(clh.left_continue(self.ws, seat, now=at + 480))
+        self.assertFalse(clh.left_continue(self.ws, None, now=at + 480), "the core's is its own")
+        self.assertFalse(clh.left_continue(self.ws, seat, now=at + 7 * 3600))
+        self.assertTrue(clh.left_continue(self.ws, seat, removed=True, now=at + 480))
+        self.assertFalse(clh.left_continue(self.ws, seat, now=at + 480))
+        self.assertEqual(clh.main(["left-continue", "--workspace", str(self.ws), "--seat", seat]), 1)
+        self.assertEqual(self.go()["result"], "already", "its one continue stays spent")
+
     def test_an_unconfirmed_send_whose_record_cannot_be_kept_still_reports_unknown(self):
         self.panes[self.session(W1)] = BANNER
         self.sign_in("B")

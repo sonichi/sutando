@@ -659,9 +659,11 @@ jobs:
         if: matrix.shard == 15
         run: |
           set -euo pipefail
+          python3 tests/tmux-send-line-late-draw.test.py > late-draw.log 2>&1 & late=$!
           python3 tests/tmux-pane-keys.test.py
           python3 tests/tmux-pane-keys-hold.test.py
           python3 tests/start-cli-tmux-tui-features.test.py
+          wait "$late" || { cat late-draw.log; exit 1; }
 
   coverage-gate:
     name: diff coverage >= 95% (python)

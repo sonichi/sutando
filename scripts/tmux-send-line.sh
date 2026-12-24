@@ -1,21 +1,23 @@
 #!/usr/bin/env bash
-# tmux-send-line.sh <session> <line> [--socket PATH] [--runtime claude|codex] [--refuse-if-pending] [--skip-if-queued WORD] [--require-limit|--require-stopped] [--expected-pid PID] [--dry-run]
+# tmux-send-line.sh <session> <line> [--socket PATH] [--runtime claude|codex] [--refuse-if-pending] [--skip-if-queued WORD] [--require-limit|--require-stopped] [--expected-pid PID] [--clear-own] [--dry-run]
 # The ONE sender for a line typed into a Sutando core pane: has-session, read
 # the current prompt line, apply the queued-input policy, then send-keys -l + Enter.
 # Exit: 0 sent · 3 no session · 4 no tmux · 5 pending text · 6 WORD already queued · 7 inspection failed (refused)
 # · 8 pane no longer waits on a usage limit (--require-limit), or on it or a sign-in stop (--require-stopped)
 # · 9 line typed, Enter withheld: after the write the composer no longer holds exactly it, or the pane
 #   no longer waits on the limit (or the sign-in stop) with it (--require-limit/--require-stopped, claude)
+# · 10 line typed, Enter pressed ENTERS times and not taken, the line removed again (same flags, claude)
+# --clear-own types nothing: it removes the line when the composer holds exactly it (0), else leaves all (5).
 # · 75 another sender busy, or a person's remote turn left text unsent there: retry; once it has not changed
 #   for LEFT_S (src/tmux_pane_keys.py) it is cut and the line sent · 124 send timed out and revoked (both: before the line was typed)
 # · 125 send may have applied (fenced), or any failure after the line was typed (Enter not taken).
 set -u -o pipefail
 SESSION="${1:?session}"; LINE="${2:?line}"; shift 2; RUNTIME=claude
-SOCK="${SUTANDO_TMUX_SOCKET:-/tmp/sutando-tmux.sock}"; REFUSE=""; SKIPWORD=""; DRY=""; NEEDLIMIT=""; ORSTOP=(); EXPECT=()
+SOCK="${SUTANDO_TMUX_SOCKET:-/tmp/sutando-tmux.sock}"; REFUSE=""; SKIPWORD=""; DRY=""; NEEDLIMIT=""; ORSTOP=(); EXPECT=(); CLEAROWN=""
 while [ $# -gt 0 ]; do case "$1" in
   --socket) SOCK="${2:?}"; shift;; --refuse-if-pending) REFUSE=1;; --skip-if-queued) SKIPWORD="${2:?}"; shift;;
   --require-limit) NEEDLIMIT=1;; --require-stopped) NEEDLIMIT=1; ORSTOP=(--or-sign-in-stop);; --expected-pid) EXPECT=(--expected-pid "${2:?}"); shift;;
-  --runtime) RUNTIME="${2:?}"; shift;; --dry-run) DRY=1;; *) echo "tmux-send-line: unknown flag $1" >&2; exit 2;; esac; shift; done
+  --runtime) RUNTIME="${2:?}"; shift;; --dry-run) DRY=1;; --clear-own) CLEAROWN=1;; *) echo "tmux-send-line: unknown flag $1" >&2; exit 2;; esac; shift; done
 case "$RUNTIME" in claude|codex) ;; *) echo "tmux-send-line: unknown --runtime '$RUNTIME' (claude|codex)" >&2; exit 2;; esac
 # A launchd-launched caller (the menu-bar app) has a bare PATH; path_helper
 # restores /etc/paths.d, where Homebrew registers itself — no literal prefix.
@@ -63,7 +65,8 @@ elif [ "$PRC" != 0 ]; then
 fi
 AFTER_BASELINE="$(printf '%s\n' "$CAP" | "$PY" "$REPO/src/delivery/pane_gate.py" after --runtime "$RUNTIME" --width "${WIDTH:-0}")" || { echo "tmux-send-line: prompt unknown or unparseable — not sending" >&2; exit 7; }
 if [ -n "$SKIPWORD" ] && [ "$PENDING" = "$SKIPWORD" ]; then echo "tmux-send-line: '$SKIPWORD' already queued at the prompt — not sent" >&2; exit 6; fi
-if [ -n "$REFUSE" ] && [ -n "$PENDING" ]; then echo "tmux-send-line: prompt carries pending text (${PENDING:0:60}) — not sent" >&2; exit 5; fi
+if [ -n "$CLEAROWN" ] && [ "$PENDING" != "$LINE" ]; then echo "tmux-send-line: the composer does not hold exactly '$LINE' — nothing removed" >&2; exit 5; fi
+if [ -z "$CLEAROWN" ] && [ -n "$REFUSE" ] && [ -n "$PENDING" ]; then echo "tmux-send-line: prompt carries pending text (${PENDING:0:60}) — not sent" >&2; exit 5; fi
 # Under the lock, from the same capture: the pane must still wait on the limit alone.
 if [ -n "$NEEDLIMIT" ] && ! printf '%s\n' "$CAP" | "$PY" "$REPO/src/delivery/pane_gate.py" limit-holds --runtime "$RUNTIME" ${ORSTOP[@]+"${ORSTOP[@]}"} >/dev/null 2>&1; then
   echo "tmux-send-line: pane no longer waits on the usage limit alone — not sent" >&2; exit 8
@@ -104,6 +107,30 @@ keys() { pane_keys "$@"; local rc=$?
   unstage
   [ "$rc" = 125 ] && exit 125; exit 1; }
 PANE0="$("$TMUX" -S "$SOCK" display-message -p -t "$SESSION" '#{pane_id}' 2>/dev/null)"
+DRAW_S=10  # how long Claude Code may take to draw a key it was given
+# What the composer shows of the line this run typed: staged (exactly it, on a pane that still waits), full (exactly
+# it, but the pane waits no more), part (nothing or a beginning of it: still being drawn), other, or unread.
+composer() {
+  local cap now
+  cap="$(_capture)" || { echo unread; return; }
+  if printf '%s\n' "$cap" | "$PY" "$REPO/src/delivery/pane_gate.py" limit-holds --runtime "$RUNTIME" ${ORSTOP[@]+"${ORSTOP[@]}"} --staged "$LINE" --width "${WIDTH:-0}" >/dev/null 2>&1; then echo staged; return; fi
+  now="$(printf '%s\n' "$cap" | "$PY" "$REPO/src/delivery/pane_gate.py" pending --runtime "$RUNTIME" --width "${WIDTH:-0}")" || { echo unread; return; }
+  if [ "$now" = "$LINE" ]; then echo full; elif [ "${LINE#"$now"}" != "$LINE" ] || [ -z "$now" ]; then echo part; else echo other; fi
+}
+# Removes the line from a composer that holds exactly it; 0 only once the composer is seen empty.
+clear_own() {
+  local t0=$SECONDS cap
+  PRC=0; PENDING=""; unstage
+  while [ $((SECONDS - t0)) -lt "$DRAW_S" ]; do
+    cap="$(_capture)" && [ -z "$(printf '%s\n' "$cap" | "$PY" "$REPO/src/delivery/pane_gate.py" pending --runtime "$RUNTIME" --width "${WIDTH:-0}" || echo unread)" ] && return 0
+    sleep 0.25
+  done
+  return 1
+}
+if [ -n "$CLEAROWN" ]; then
+  clear_own && { echo "removed '$LINE' from $SESSION"; exit 0; }
+  echo "tmux-send-line: '$LINE' is still in the composer" >&2; exit 5
+fi
 keys -l "$LINE"; TYPED=1
 # Codex reads an Enter within 120ms of a typed burst as a pasted newline (PASTE_ENTER_SUPPRESS_WINDOW), not a submit.
 [ "$RUNTIME" = codex ] && sleep 0.25
@@ -119,13 +146,39 @@ if [ "$RUNTIME" = codex ]; then
   AFTER_NOW="$(printf '%s\n' "$RECAP" | "$PY" "$REPO/src/delivery/pane_gate.py" after --runtime "$RUNTIME" --width "${WIDTH:-0}")" || { echo "tmux-send-line: prompt unknown or unparseable — Enter withheld" >&2; exit 7; }
   if [ "$AFTER_NOW" != "$AFTER_BASELINE" ]; then echo "tmux-send-line: pane state changed below the prompt during the delay (was '${AFTER_BASELINE:0:60}', now '${AFTER_NOW:0:60}') — Enter withheld" >&2; exit 5; fi
 fi
-# Claude has no paste delay, but the lock does not exclude the operator either: re-read after the
-# write, and press Enter only onto exactly this line on a pane that still waits on the limit.
+# Claude has no paste delay, but the lock does not exclude the operator either: press Enter only onto
+# exactly this line on a pane that still waits on the limit. Claude Code draws what was typed in its own
+# time, late on a busy computer, so it is read again in steps before giving up.
 if [ "$RUNTIME" = claude ] && [ -n "$NEEDLIMIT" ]; then
-  RECAP="$(_capture)" || { echo "tmux-send-line: capture-pane failed after the write — Enter withheld" >&2; exit 9; }
-  if ! printf '%s\n' "$RECAP" | "$PY" "$REPO/src/delivery/pane_gate.py" limit-holds --runtime "$RUNTIME" ${ORSTOP[@]+"${ORSTOP[@]}"} --staged "$LINE" --width "${WIDTH:-0}" >/dev/null 2>&1; then
-    echo "tmux-send-line: pane changed after the write (composer or limit) — '$LINE' typed, Enter withheld" >&2; exit 9
+  # Seconds by the clock, not by count: together they stay inside a caller's 60 s however slow a look is.
+  STEP=0.25; TAKE_S=3; ENTERS=3; T0=$SECONDS
+  while :; do
+    SEEN="$(composer)"
+    case "$SEEN" in staged|other) break ;; esac
+    [ $((SECONDS - T0)) -lt "$DRAW_S" ] || break
+    sleep "$STEP"
+  done
+  if [ "$SEEN" != staged ]; then
+    [ "$SEEN" != full ] || clear_own || true
+    echo "tmux-send-line: pane changed after the write (composer or limit: $SEEN) — '$LINE' typed, Enter withheld" >&2; exit 9
   fi
+  # A repeated Enter goes only where the line still stands: the server checks the cursor, right behind it, too.
+  AT="$("$TMUX" -S "$SOCK" display-message -p -t "$SESSION" '#{cursor_x}' 2>/dev/null | tr -dc '0-9')"
+  ROW="$(_capture | "$PY" "$REPO/src/delivery/pane_gate.py" prompt-row --runtime "$RUNTIME")" || ROW=""
+  STANDS="#{&&:#{&&:#{==:#{pane_id},$PANE0},#{==:#{cursor_x},$AT}},#{&&:#{==:#{cursor_y},$ROW},#{==:#{pane_in_mode},0}}}"
+  [ -n "${EXPECT[1]:-}" ] && STANDS="#{&&:$STANDS,#{==:#{pane_pid},${EXPECT[1]}}}"
+  keys Enter
+  for ((e = 1; ; e++)); do
+    T0=$SECONDS
+    while [ $((SECONDS - T0)) -lt "$TAKE_S" ]; do
+      [ "$(composer)" = staged ] || { echo "sent '$LINE' to $SESSION"; exit 0; }
+      sleep "$STEP"
+    done
+    [ "$e" -lt "$ENTERS" ] && [ -n "$AT" ] && [ -n "$ROW" ] || break
+    pane_keys --fence-keys "$STANDS" Enter || true  # not sent or not known: the next look decides
+  done
+  if clear_own; then echo "tmux-send-line: Enter was not taken; '$LINE' was removed again" >&2; exit 10; fi
+  echo "tmux-send-line: Enter was not taken; '$LINE' may still be in the composer" >&2; exit 125
 fi
 keys Enter
 echo "sent '$LINE' to $SESSION"

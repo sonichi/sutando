@@ -244,6 +244,8 @@ limit is switched once to the next model its runtime offers that is neither in u
 limit screen and kept across its Escape, and the switch waits for that session to be idle at its composer), and the owner gets one line saying so and how to
 switch back. At most one automatic switch per session per five hours (`state/limit-auto-switch.json`): a
 fallback that is limited too, or a switch that fails, gets the usual limit card. A limit menu on screen
-gets one Escape first. `switch-model.sh --auto-on-limit-setting` prints the setting. A limit that is one
+gets one Escape first. An account switch's own unsent `continue` (recorded, never seen taken, at most six hours
+old) is taken out of the input box first, on this path and on a tapped or typed switch; any other text refuses
+the switch as before. `switch-model.sh --auto-on-limit-setting` prints the setting. A limit that is one
 model's own, while another model is offered, never moves the shared sign-in to another account
 (`model_only`), whether this setting is on or off.
