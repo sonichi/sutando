@@ -759,14 +759,16 @@ def _read_private_json(path: Path) -> "dict | None":
         return None
 
 
-def _registry_row(identity: str, timeout: "float | None" = None) -> "dict | None":
-    """The /v1/agents row of `identity`: {} when the list has none, None when the answer has no list. Raises when
-    the request fails."""
+def _registry_row(identity: str, timeout: "float | None" = None) -> dict:
+    """The /v1/agents row of `identity`, {} when the list has none. Raises when the request fails, and when the
+    answer holds no list: an empty answer says nothing about who the owner is."""
+    # For a Muse the server shortens this list: only its own row has an owner and a DM, the others only an id.
     answer = (_req("GET", "/v1/agents") if timeout is None
               else _req("GET", "/v1/agents", timeout=timeout))
     agents = answer.get("agents") if isinstance(answer, dict) else None
-    return next((row for row in agents if isinstance(row, dict) and row.get("id") == identity), {}) \
-        if isinstance(agents, list) else None
+    if not isinstance(agents, list):
+        raise http.client.IncompleteRead(b"")
+    return next((row for row in agents if isinstance(row, dict) and row.get("id") == identity), {})
 
 
 def _registry_owner(timeout: "int | None" = None) -> "tuple[str, str]":
@@ -775,7 +777,7 @@ def _registry_owner(timeout: "int | None" = None) -> "tuple[str, str]":
     identity = _reenroll_identity()
     if not identity:
         return "", ""  # no local identity to match; never fall through to a row keyed by ""
-    row = _registry_row(identity, timeout) or {}
+    row = _registry_row(identity, timeout)
     owner, hint = str(row.get("owner") or ""), str(row.get("owner_dm_room") or "")
     return gateway_instance.owner_mxid(owner, identity), gateway_instance.owner_room(hint, identity)
 
@@ -4007,7 +4009,7 @@ def _req(method: str, path: str, payload: dict | None = None, timeout: int = _RE
             req.add_header("Content-Type", "application/json")
         if deadline is None:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return _parse_response(resp, resp.read())
+                return _whole_reply(path, resp, resp.read)
         challenge = None
         if (POLL_INTAKE_OWNER and method == "GET" and path.startswith("/v1/tasks?wait=")
                 and not origin and req.type == "https"):
@@ -4033,7 +4035,7 @@ def _req(method: str, path: str, payload: dict | None = None, timeout: int = _RE
                     e.close()  # its body is buffered: the connection is released now, not at GC
                 raise
             with opened as resp:
-                reply = _parse_response(resp, _read_by(resp, deadline))
+                reply = _whole_reply(path, resp, lambda: _read_by(resp, deadline))
                 return challenge.bind(resp, reply) if challenge else reply
         except (OSError, http.client.HTTPException) as e:
             if time.monotonic() >= deadline and not isinstance(e, urllib.error.HTTPError):
@@ -4041,6 +4043,19 @@ def _req(method: str, path: str, payload: dict | None = None, timeout: int = _RE
             raise
         finally:
             cut.cancel()
+
+
+def _whole_reply(path: str, resp, read):
+    """The parsed body `read` returns. One cut on its way or not JSON raises, after one line with its size: a proxy
+    that cuts long answers is told by where they end."""
+    try:
+        return _parse_response(resp, read())
+    except (http.client.IncompleteRead, ValueError) as e:
+        got = len(e.partial) if isinstance(e, http.client.IncompleteRead) else _RESP_META.last["bytes"]
+        length = (getattr(resp, "headers", None) or {}).get("Content-Length")
+        _log(f"broken answer to {'/'.join(path.partition('?')[0].split('/')[:3])}: {got} bytes arrived, "
+             f"{f'{int(length)} announced' if str(length or '').isdecimal() else 'no length announced'}")
+        raise
 
 
 def _deadline_handlers(deadline: float, timeout: float, socks: list, plain, tls) -> tuple:
@@ -10239,7 +10254,6 @@ def _owner_dm_facts(room: str, agent: str, owner: str = "", owner_first: bool = 
     row, detail = None, []
     try:
         row = _registry_row(agent, OWNER_DM_SEND_CHECK_TIMEOUT_S) if agent else None
-        detail += ["no agent list"] if row is None else []
     except Exception as e:  # noqa: BLE001 - an owner that cannot be read is unknown
         detail.append(diagnostics.describe(e))
     named = str((row or {}).get("owner") or "")
