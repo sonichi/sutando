@@ -184,6 +184,9 @@ ALLOWLIST = {
     "src/issued_cards.py",
     # card_tap_outcome, likewise: its records sit under the workspace its caller passes.
     "src/card_tap_outcome.py",
+    # core_hold writes state/core-holds under the root its caller (the watcher, the router)
+    # resolved, and runs with -I -S, where the resolver is not importable.
+    "src/core_hold.py",
     # task_dispatch never resolves the workspace: worker_committed(workspace, …) reads the
     # attribution record under the root its caller (the watcher) resolved.
     "src/delivery/task_dispatch.py",

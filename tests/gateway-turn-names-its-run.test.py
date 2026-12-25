@@ -9,11 +9,12 @@ import sys
 import unittest
 from pathlib import Path
 
-REPO = Path(__file__).resolve().parent.parent
-sys.path[:0] = [str(REPO / "tests"), str(REPO / "skills" / "worker-pool" / "scripts"), str(REPO / "src")]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _helpers.hermetic_gateway import isolate_then_import  # noqa: E402
 
-gw, _ = isolate_then_import(env={"REMOTE_TASK_LIFECYCLE_V2": "1", "REMOTE_TASK_TURN_CONTEXT": "1"})
+gw, _READS = isolate_then_import(env={"REMOTE_TASK_LIFECYCLE_V2": "1", "REMOTE_TASK_TURN_CONTEXT": "1"})
+REPO = Path(__file__).resolve().parent.parent
+sys.path[:0] = [str(REPO / "skills" / "worker-pool" / "scripts"), str(REPO / "src")]
 import core_hold  # noqa: E402
 import pool_attribution  # noqa: E402
 
