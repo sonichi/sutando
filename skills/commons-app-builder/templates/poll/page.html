@@ -145,25 +145,51 @@
     }
     return { myRow: mine, consentKnown: true };
   };
-  // Nothing tells the page it was allowed, so it asks again for two minutes and stops at a no.
-  // stopped: '' (still asking), 'no' (refused) or 'late' (no answer). The note's button restarts it.
-  let asking = false, stopped = '';
-  const keepAsking = async () => {
-    if (asking || stopped) return;
-    asking = true;
-    try {
-      for (let tries = 0; snapshot && !consentKnown; tries += 1) {
-        const who = await findMine(snapshot);
-        if (who.consentKnown) { if (!busy) { asking = false; await render(snapshot); } return; }
-        if (who.no || tries >= 80) {
-          stopped = who.no ? 'no' : 'late';
-          if (snapshot && !busy) draw(snapshot);
-          return;
-        }
-        await new Promise((ok) => setTimeout(ok, 1500));
-      }
-    } finally { asking = false; }
+  // The page's one question, "may it see who is who". Nothing tells the page it was allowed, and a
+  // host may hold the call until the person answers, so drawing and saving never wait for it.
+  // stopped: '' (asking), 'no' (refused) or 'late' (no answer in two minutes; a later yes counts).
+  let allowed = false, asking = false, stopped = '', round = 0, pending = null, opened = false;
+  const pause = (ms) => new Promise((ok) => setTimeout(ok, ms));
+  const redraw = () => { if (snapshot && !busy) render(snapshot); };
+  // One call at a time: everyone who needs the answer shares the call in flight.
+  const probe = () => {
+    if (pending) return pending;
+    const call = (async () => {
+      try {
+        await art.personId(snapshot.rows[0].cells['Created by']);
+        allowed = true;
+        stopped = '';
+        return 'yes';
+      } catch (e) { return /not allowed/i.test(String((e && e.message) || e)) ? 'no' : ''; }
+    })();
+    pending = call;
+    call.then((a) => { if (pending === call) pending = null; if (a === 'yes' && !asking) redraw(); });
+    return call;
   };
+  const ask = async () => {
+    if (allowed || asking || stopped) return;
+    asking = true;
+    const mine = ++round;
+    const finish = (how) => {
+      if (mine !== round || !asking) return;
+      clearTimeout(end);
+      asking = false;
+      stopped = how === 'yes' ? '' : how;
+      if (how) redraw();
+    };
+    const end = setTimeout(() => finish('late'), 120000);
+    while (asking && mine === round) {
+      if (!allowed && !(snapshot && snapshot.rows.length)) return finish('');   // nobody to ask about
+      const a = allowed ? 'yes' : await probe();
+      if (a) return finish(a);
+      await pause(1500);
+    }
+  };
+  // A pressed button starts a new call: the held one may be lost.
+  const askAgain = () => { stopped = ''; pending = null; ask(); redraw(); };
+  // What a save could not do. It stays through redraws until the next press.
+  let failure = null;
+  const fail = (cls, text) => { failure = [cls, text]; show(cls, text); };
   let generation = 0;
 
   // One place that writes the comment, to ONE row fixed when it was submitted. Each retry checks
@@ -232,12 +258,13 @@
         const again = document.createElement('button');
         again.type = 'button';
         again.textContent = 'Show my vote';
-        again.onclick = () => { stopped = ''; if (snapshot) draw(snapshot); keepAsking(); };
+        again.onclick = askAgain;
         note.appendChild(document.createElement('br'));
         note.appendChild(again);
       }
     }
     if (unsure) show('bad', UNSURE);
+    if (failure) show(failure[0], failure[1]);
     if (ignored > 0) show('warn', ignored + (ignored === 1 ? ' extra row' : ' extra rows') + ' from someone who already voted are not counted.');
 
     const res = $('results');
@@ -295,6 +322,7 @@
         if (busy || unsure) return;                        // one vote in flight at a time
         const before = new Set(snapshot ? snapshot.rows.map((row) => row.id) : []);
         busy = true;
+        failure = null;
         lockChoices();
         const comment = $('comment').value.trim();
         let r = { ok: false, reason: '' };
@@ -311,7 +339,9 @@
             // With a retry token the same call is made again, not decided again.
             if (!opt.length) {
               if (snapshot) {
-                const who = await findMine(snapshot);
+                // Bounded: a vote is not held up while the question stays open.
+                if (!allowed && snapshot.rows.length) await Promise.race([probe(), pause(400)]);
+                const who = allowed || !snapshot.rows.length ? await findMine(snapshot) : { myRow: null, consentKnown: false };
                 myRow = who.myRow;
                 consentKnown = who.consentKnown;
               }
@@ -348,9 +378,9 @@
           if (snapshot) await render(snapshot);
           else unlockChoices();
         }
-        if (!r.ok) { if (!unsure) show('bad', r.reason || 'Your vote was not saved.'); }
+        if (!r.ok) { if (!unsure) fail('bad', r.reason || 'Your vote was not saved.'); }
         else if (commentResult && !commentResult.ok) {
-          show('warn', 'Your vote was saved, but the comment was not: ' +
+          fail('warn', 'Your vote was saved, but the comment was not: ' +
             (commentResult.reason || 'refused') + '. Your text is still in the box.');
         } else if (comment && $('comment').value.trim() === comment) $('comment').value = '';
       };
@@ -363,16 +393,20 @@
     snapshot = snap;
     if (watch) watch(snap);
     if (!snap) { clearNotes(); $('results').textContent = ''; $('choices').textContent = ''; $('sub').textContent = ''; show('bad', 'The Poll database was removed from this room.'); return; }
-    // The question can stay open for minutes: draw without ownership meanwhile.
-    const early = setTimeout(() => { if (gen === generation && !consentKnown) draw(snap); }, 400);
-    const who = await findMine(snap);
-    clearTimeout(early);
+    if (snap.rows.length && !allowed && !stopped) {
+      ask();
+      // An answer already given comes at once: wait a moment so "yours" does not flash as "?".
+      if (!opened) await Promise.race([probe(), pause(400)]);
+      if (gen !== generation) return;
+    }
+    opened = true;
+    const known = allowed || !snap.rows.length;
+    const who = known ? await findMine(snap) : { myRow: null, consentKnown: false };
     if (gen !== generation) return;                    // superseded while resolving ownership
+    if (known && !who.consentKnown) { allowed = false; stopped = who.no ? 'no' : 'late'; }
     myRow = who.myRow;
     consentKnown = who.consentKnown;
-    stopped = consentKnown ? '' : (who.no ? 'no' : stopped);
     draw(snap);
-    if (!consentKnown) keepAsking();
   };
 
   db.onChange(id, render);
@@ -416,6 +450,7 @@
     if (!text) return;
     const target = myRow ? myRow.id : null;          // fixed now; a retry never moves it
     busy = true;
+    failure = null;
     refreshSaveComment();
     let res = { ok: false, reason: '' };
     try {
@@ -427,7 +462,7 @@
       if (snapshot) await render(snapshot);
       else refreshSaveComment();
     }
-    if (!res.ok) show('bad', 'The comment was not saved: ' + (res.reason || 'refused') + '. Your text is still in the box.');
+    if (!res.ok) fail('bad', 'The comment was not saved: ' + (res.reason || 'refused') + '. Your text is still in the box.');
     else if ($('comment').value.trim() === text) { $('comment').value = ''; refreshSaveComment(); }
   };
 })();

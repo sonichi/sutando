@@ -154,25 +154,51 @@
     }
     return { mineById: mine, consentKnown: true };
   };
-  // Nothing tells the page it was allowed, so it asks again for two minutes and stops at a no.
-  // stopped: '' (still asking), 'no' (refused) or 'late' (no answer). The note's button restarts it.
-  let asking = false, stopped = '';
-  const keepAsking = async () => {
-    if (asking || stopped) return;
-    asking = true;
-    try {
-      for (let tries = 0; snapshot && !consentKnown; tries += 1) {
-        const who = await whose(snapshot);
-        if (who.consentKnown) { if (!busy) { asking = false; await render(snapshot); } return; }
-        if (who.no || tries >= 80) {
-          stopped = who.no ? 'no' : 'late';
-          if (snapshot && !busy) draw(snapshot);
-          return;
-        }
-        await new Promise((ok) => setTimeout(ok, 1500));
-      }
-    } finally { asking = false; }
+  // The page's one question, "may it see who is who". Nothing tells the page it was allowed, and a
+  // host may hold the call until the person answers, so drawing and saving never wait for it.
+  // stopped: '' (asking), 'no' (refused) or 'late' (no answer in two minutes; a later yes counts).
+  let allowed = false, asking = false, stopped = '', round = 0, pending = null, opened = false;
+  const pause = (ms) => new Promise((ok) => setTimeout(ok, ms));
+  const redraw = () => { if (snapshot && !busy) render(snapshot); };
+  // One call at a time: everyone who needs the answer shares the call in flight.
+  const probe = () => {
+    if (pending) return pending;
+    const call = (async () => {
+      try {
+        await art.personId(snapshot.rows[0].cells['Created by']);
+        allowed = true;
+        stopped = '';
+        return 'yes';
+      } catch (e) { return /not allowed/i.test(String((e && e.message) || e)) ? 'no' : ''; }
+    })();
+    pending = call;
+    call.then((a) => { if (pending === call) pending = null; if (a === 'yes' && !asking) redraw(); });
+    return call;
   };
+  const ask = async () => {
+    if (allowed || asking || stopped) return;
+    asking = true;
+    const mine = ++round;
+    const finish = (how) => {
+      if (mine !== round || !asking) return;
+      clearTimeout(end);
+      asking = false;
+      stopped = how === 'yes' ? '' : how;
+      if (how) redraw();
+    };
+    const end = setTimeout(() => finish('late'), 120000);
+    while (asking && mine === round) {
+      if (!allowed && !(snapshot && snapshot.rows.length)) return finish('');   // nobody to ask about
+      const a = allowed ? 'yes' : await probe();
+      if (a) return finish(a);
+      await pause(1500);
+    }
+  };
+  // A pressed button starts a new call: the held one may be lost.
+  const askAgain = () => { stopped = ''; pending = null; ask(); redraw(); };
+  // What a save could not do. It stays through redraws until the next press.
+  let failure = null;
+  const fail = (cls, text) => { failure = [cls, text]; show(cls, text); };
   let generation = 0;
 
   const draw = (snap) => {
@@ -195,6 +221,7 @@
       : (statusOpts[0] ? statusOpts[0].name : '');
     $('add').disabled = !titleProp || busy || unsure;
     if (unsure) show('bad', UNSURE);
+    if (failure) show(failure[0], failure[1]);
     if (!titleProp) show('bad', 'This database has no title column, so items cannot be named.');
     if (!consentKnown) {
       const note = show('warn', stopped === 'no'
@@ -204,7 +231,7 @@
         const again = document.createElement('button');
         again.type = 'button';
         again.textContent = 'Show which are mine';
-        again.onclick = () => { stopped = ''; if (snapshot) draw(snapshot); keepAsking(); };
+        again.onclick = askAgain;
         note.appendChild(document.createElement('br'));
         note.appendChild(again);
       }
@@ -270,6 +297,7 @@
         b.onclick = async () => {
           if (busy) return;
           busy = true;
+          failure = null;
           b.disabled = true;
           // try/finally: a rejected write must still clear busy, or every control stays dead.
           let r = { ok: false, reason: '' };
@@ -282,7 +310,7 @@
             if (snapshot) await render(snapshot);
             else b.disabled = false;
           }
-          if (!r.ok) show('bad', r.reason || 'The change was refused.');
+          if (!r.ok) fail('bad', r.reason || 'The change was refused.');
         };
         actions.appendChild(b);
       });
@@ -296,16 +324,20 @@
     snapshot = snap;
     if (watch) watch(snap);
     if (!snap) { clearNotes(); $('list').textContent = ''; $('sub').textContent = ''; show('bad', 'The Tracker database was removed from this room.'); $('add').disabled = true; return; }
-    // The question can stay open for minutes: draw without ownership meanwhile.
-    const early = setTimeout(() => { if (gen === generation && !consentKnown) draw(snap); }, 400);
-    const who = await whose(snap);
-    clearTimeout(early);
+    if (snap.rows.length && !allowed && !stopped) {
+      ask();
+      // An answer already given comes at once: wait a moment so "yours" does not flash as "?".
+      if (!opened) await Promise.race([probe(), pause(400)]);
+      if (gen !== generation) return;
+    }
+    opened = true;
+    const known = allowed || !snap.rows.length;
+    const who = known ? await whose(snap) : { mineById: new Map(), consentKnown: false };
     if (gen !== generation) return;                    // superseded while resolving ownership
+    if (known && !who.consentKnown) { allowed = false; stopped = who.no ? 'no' : 'late'; }
     mineById = who.mineById;
     consentKnown = who.consentKnown;
-    stopped = consentKnown ? '' : (who.no ? 'no' : stopped);
     draw(snap);
-    if (!consentKnown) keepAsking();
   };
 
   db.onChange(id, render);                 // subscribe, then read: no edit is missed between them
@@ -353,6 +385,7 @@
     if (due) values.Due = due;
     const before = new Set(snapshot ? snapshot.rows.map((row) => row.id) : []);
     busy = true;
+    failure = null;
     $('add').disabled = true;
     let r = { ok: false, reason: '' };
     try {
@@ -375,7 +408,7 @@
       // is gone, so Add stays disabled.
       if (snapshot) await render(snapshot);
     }
-    if (!r.ok && !unsure) show('bad', r.reason || 'The item was not saved.');
+    if (!r.ok && !unsure) fail('bad', r.reason || 'The item was not saved.');
   };
   $('title').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('add').click(); });
 })();

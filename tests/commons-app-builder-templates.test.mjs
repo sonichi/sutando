@@ -2472,13 +2472,17 @@ const mountAsking = async (template, opts, waits) => {
   const r = await run(template, { bridge: b, setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout });
   return { b, r, st, timers };
 };
+const tap = (r, box, label) => { const x = r.byId.get(box).buttons().find((y) => y.textContent === label); return !!x && x.click(); };
 const ASKING = [
   { t: 'poll', opts: () => pollOpts({ rows: [own('r1', 'Tea')] }),
     known: /you voted Tea/, unknown: /1 vote .*your vote: \?/, button: 'Show my vote',
-    more: () => ({ id: 'r9', cells: { Voter: 'Other', Choice: 'Coffee', 'Created by': ['@other:x'] } }), grown: /2 votes/ },
+    more: () => ({ id: 'r9', cells: { Voter: 'Other', Choice: 'Coffee', 'Created by': ['@other:x'] } }), grown: /2 votes/,
+    press1: (r) => tap(r, 'choices', 'Coffee'), press2: (r) => tap(r, 'choices', 'Coffee') },
   { t: 'tracker', opts: () => trackerOpts({ rows: [{ id: 'r1', cells: { Item: 'Mend fence', Status: 'Requested', 'Created by': ['@me:x'] } }] }),
     known: /Added by you/, unknown: /1 item.*Added by \?/s, button: 'Show which are mine',
-    more: () => ({ id: 'r9', cells: { Item: 'Paint door', Status: 'Requested', 'Created by': ['@other:x'] } }), grown: /Paint door/ },
+    more: () => ({ id: 'r9', cells: { Item: 'Paint door', Status: 'Requested', 'Created by': ['@other:x'] } }), grown: /Paint door/,
+    press1: (r) => tap(r, 'list', 'Done'),
+    press2: (r) => { r.byId.get('title').value = 'New item'; return r.byId.get('add').click(); } },
 ];
 for (const a of ASKING) {
   const press = (r) => { const x = r.byId.get('notes').buttons().find((y) => y.textContent === a.button); return !!x && x.click(); };
@@ -2517,16 +2521,81 @@ for (const a of ASKING) {
       check(`${a.t}/${how}-the-button-asks-again-after-a-no`, () => { assert.ok(pressed); assert.match(r.text(), a.known); });
     }
   }
-  const { r, st, timers } = await mountAsking(a.t, a.opts(), false);
-  const end = await timers.drain(() => {});
-  check(`${a.t}/no-answer-stops-after-two-minutes`, () => {
-    assert.ok(end >= 110000 && end <= 130000, `stopped at ${end} ms`);
-    assert.match(r.text(), /Allow the page to see who is who, then press/);
-  });
-  st.say('yes');
-  const pressed = press(r);
-  await timers.drain(() => {});
-  check(`${a.t}/the-button-asks-again-after-two-minutes`, () => { assert.ok(pressed); assert.match(r.text(), a.known); });
+  for (const waits of [false, true]) {
+    const how = waits ? 'held-call' : 'refused-call';
+    {
+      const { r, st, timers } = await mountAsking(a.t, a.opts(), waits);
+      const mid = {};
+      timers.at(119000, () => { mid.before = r.text(); });
+      timers.at(121000, () => { mid.after = r.text(); });
+      await timers.drain(() => {});
+      const calls = st.calls;
+      check(`${a.t}/${how}-no-answer-stops-at-two-minutes`, () => {
+        assert.ok(!/who is who, then press/.test(mid.before), mid.before);
+        assert.match(mid.after, /Allow the page to see who is who, then press/);
+        if (waits) assert.equal(calls, 1, 'one call is held, not one per redraw');
+      });
+      const pressed = press(r);
+      await settle();
+      st.say('yes');
+      await timers.drain(() => {});
+      check(`${a.t}/${how}-the-button-asks-again-after-two-minutes`, () => { assert.ok(pressed); assert.match(r.text(), a.known); });
+    }
+  }
+  {
+    const { r, st, timers } = await mountAsking(a.t, a.opts(), true);
+    await timers.drain(() => {});
+    st.say('yes');
+    await timers.drain(() => {});
+    check(`${a.t}/held-call-allowed-after-two-minutes-still-counts`, () => assert.match(r.text(), a.known));
+  }
+  {
+    // A room change while the call is held, and after a no, asks nothing new.
+    const { b, r, st, timers } = await mountAsking(a.t, a.opts(), true);
+    timers.at(1000, () => { b.fire(); });
+    timers.at(2000, () => { b.fire(); });
+    timers.at(3000, () => { st.held.n = st.calls; st.say('no'); });
+    await timers.drain(() => {});
+    const calls = st.calls;
+    b.fire(); await settle(); b.fire();
+    await timers.drain(() => {});
+    check(`${a.t}/room-changes-do-not-ask-again`, () => {
+      assert.equal(st.held.n, 1, 'while held');
+      assert.equal(st.calls, calls, 'after a no');
+      assert.match(r.text(), /You said no/);
+    });
+  }
+  {
+    // A refused save shows its reason while the question is still open, once, and keeps it.
+    const { b, r, st, timers } = await mountAsking(a.t, a.opts(), true);
+    let writes = 0;
+    const refuse = async () => { writes += 1; return { ok: false, reason: 'the room is read-only' }; };
+    b.art.db.write = refuse;
+    b.art.db.createRow = refuse;
+    const mid = {};
+    timers.at(1000, () => { mid.pressed = a.press1(r); });
+    timers.at(2000, () => { mid.first = r.text(); mid.writes = writes; });
+    timers.at(3000, () => { b.fire(); });
+    timers.at(4000, () => { mid.redrawn = r.text(); mid.free = a.press2(r); });
+    timers.at(5000, () => { mid.second = r.text(); mid.total = writes; });
+    timers.at(6000, () => { st.say('yes'); });
+    await timers.drain(() => {});
+    const times = (t) => (t.match(/the room is read-only/g) || []).length;
+    check(`${a.t}/a-refused-save-shows-while-the-question-is-open`, () => {
+      assert.ok(mid.pressed, 'the control was usable');
+      assert.equal(mid.writes, 1);
+      assert.equal(times(mid.first), 1, mid.first);
+      assert.equal(times(mid.redrawn), 1, 'a room change keeps it');
+      assert.ok(mid.free, 'the next control is usable');
+      assert.equal(times(mid.second), 1, mid.second);
+      assert.equal(mid.total, 2);
+    });
+    check(`${a.t}/a-late-allow-writes-nothing-and-keeps-the-reason`, () => {
+      assert.equal(writes, 2);
+      assert.match(r.text(), a.known);
+      assert.equal(times(r.text()), 1, r.text());
+    });
+  }
 }
 
 if (unhandled.length) {
