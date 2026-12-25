@@ -123,7 +123,7 @@ class OwnMessage(unittest.TestCase):
         return None
 
     def item(self):
-        (item,) = self.lane.items()
+        (item,) = [i for i in self.lane.items() if "owner-notice" not in i["item_id"]]
         return item
 
     def test_a_message_that_may_have_arrived_is_sent_once_and_told_once(self):
@@ -415,7 +415,8 @@ class OwnMessage(unittest.TestCase):
         "surely not in the room": ([PROVED] * 2, False), "may be there": ([("posted", KNOWN[403])], True),
         "stopped in the middle": ([("posted", Stopped())], True), "queued by the older version": ([("posted", KNOWN[403])], True)}
     # What happens next -> how it ends from each state, in the order above. D: delivered. N: told as not delivered.
-    # U: told as not confirmed. After it the room accepts; the homeserver forgets its keys whenever minutes pass.
+    # U: told as not confirmed. H: it had ended, and a person chose another copy: a second one is there, of their own.
+    # After it the room accepts; the homeserver forgets its keys whenever minutes pass.
     NEXT = {
         "it is taken": ("ok", "DDDDDUD"), "sign-in refused": (401, "DDDDDUD"), "not in the room": (KNOWN[403], "DDDDDUD"),
         "surely not in the room": (PROVED, "DDDDDUD"), "may not write there": (MAY_NOT, "NNNNUUU"),
@@ -426,14 +427,12 @@ class OwnMessage(unittest.TestCase):
         "a restart": ("restart", "DDDDDUD"), "the bridge off for hours": ("off", "DDDDUUU"),
         "the clock set back": ("back", "DDDDUUU"), "the clock set forward": ("forward", "DDDDUUU"),
         "the first refusal lasts": ("for good", "UUUUUUU"), "sign-in refused for days": ("signed out", "NNNNUUU"),
-        "sent again by hand": ("by hand", "-----D-")}
+        "sent again by hand": ("by hand", "DDDDHHH")}
 
     def test_every_state_meets_whatever_comes_next(self):
         """Never two copies, never silence, never "not delivered" for one that is there."""
         for column, (state, (before, there)) in enumerate(self.STATES.items()):
             for name, (event, ends) in self.NEXT.items():
-                if ends[column] == "-":
-                    continue
                 with self.subTest(state=state, next=name):
                     self.setUp()
                     self.meets(state, before, there, event, ends[column])
@@ -497,27 +496,50 @@ class OwnMessage(unittest.TestCase):
         elif event == "signed out":
             left[:] = [401] * 9999
         elif event == "by hand":
-            drain(400)                      # the claim of a stopped process is taken over after five minutes
-            (kept,) = (self.lane.results / "undelivered").glob("proactive-1*")
-            self.assertTrue(outbox.requeue_item_with_epoch(self.lane.backend().root, self.item()["item_id"], reset_attempts=True)[1])
-            kept.rename(self.lane.results / NAME)
-            there, self.hand = False, True
-            self.room.clear()
+            root, item_id = self.lane.backend().root, (self.item_or_none() or {"item_id": "none yet"})["item_id"]
+            if there:                       # it ends once the five minutes are over
+                self.now += 600
+                drain(400)
+            asked = outbox.requeue_item_with_epoch(root, item_id, reset_attempts=True)[1]
+            self.assertEqual(asked is not None, there, "only what has ended can be sent again")
+            if there:
+                self.hand, self.first = True, self.told()
+                (kept,) = (self.lane.results / "undelivered").glob("proactive-1*")
+                kept.rename(self.lane.results / NAME)
         elif event != "ok":
             left[:] = [event]
         with mock.patch.object(outbox, "_running_clock", lambda: running() + moved):
-            drain(330)
+            drain(330, 10)
             drain(900, 60)
             if event == "signed out":
-                drain(30 * 3600, 600)
+                drain(30 * 3600, 900)
             if event == "back":
                 drain(2 * 3600, 60)         # a claim of the stopped process counts as fresh until then
             ended, note = self.item(), None if self.hand else self.told()
-        self.assertEqual({"DELIVERED": "D"}.get(ended["status"], {"outcome-unknown": "U"}.get(ended.get("reason"), "N")), end, ended)
+        self.assertEqual({"DELIVERED": "H" if self.hand else "D"}.get(ended["status"], {"outcome-unknown": "U"}.get(ended.get("reason"), "N")), end, ended)
+        if end == "H":
+            self.assertEqual((ended["status"], len([b for b in self.room if b.endswith(BODY)])), ("DELIVERED", 2))
+            self.assertTrue(self.first.startswith("I couldn't confirm"))
+            return
         self.assertLessEqual(len(self.room), 1, self.room)
         self.assertEqual("" if note is None else note[:18], {"D": "", "N": "I couldn't get one", "U": "I couldn't confirm"}[end])
         if end != "U":
             self.assertEqual(len(self.room), int(end == "D"))
+
+    def test_an_older_item_sent_again_by_hand_goes_out(self):
+        self.answers = ["offline", "lost after"]
+        self.write()
+        self.drain(60)
+        root, item = self.lane.backend().root, self.item()
+        self.assertEqual((len(self.lane.posts), item["reason"]), (2, "outcome-unknown"))
+        item.pop("refusals")                                            # parked by the older version
+        outbox._write_item(root, item["item_id"], item)
+        self.now += 3 * 3600
+        self.assertTrue(outbox.requeue_item_with_epoch(root, item["item_id"])[1])     # as its log line said: no reset
+        (kept,) = (self.lane.results / "undelivered").glob("proactive-1*")
+        kept.rename(self.lane.results / NAME)
+        self.drain(60)
+        self.assertEqual((len(self.lane.posts), self.item()["status"]), (3, "DELIVERED"))
 
     def test_an_item_of_the_older_version_counts_from_its_first_try(self):
         for hours, posts in ((0, 2), (3, 1)):

@@ -1478,6 +1478,7 @@ def requeue_item_with_epoch(root: Path, item_id: str, *, reset_attempts: bool = 
             d["attempts"] = 0
             d.pop("retry", None)
             d["refusals"] = 0
+        d.setdefault("refusals", 0)     # a person asked: not an older item whose tries are dated
         d.pop("dispatching", None)  # the operator's resend is deliberate
         d.pop("maybe_posted", None)     # and goes under a key of its own
         d.pop("ended_by", None)
