@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# tmux-send-line.sh <session> <line> [--socket PATH] [--runtime claude|codex] [--refuse-if-pending] [--skip-if-queued WORD] [--require-limit|--require-stopped] [--expected-pid PID] [--clear-own] [--dry-run]
+# tmux-send-line.sh <session> <line> [--socket PATH] [--runtime claude|codex] [--refuse-if-pending] [--skip-if-queued WORD] [--require-limit|--require-stopped] [--expected-pid PID] [--clear-own] [--only-while CMD] [--dry-run]
+# --only-while CMD: under the lock, right before each key, CMD is run (bash -c, 5 s at most); once it fails, or cannot answer, no
+#   key goes, a line already typed is taken out again, and the exit is 12 (125 when it may still stand there).
 # The ONE sender for a line typed into a Sutando core pane: has-session, read
 # the current prompt line, apply the queued-input policy, then send-keys -l + Enter.
 # Exit: 0 sent · 3 no session · 4 no tmux · 5 pending text · 6 WORD already queued · 7 inspection failed (refused)
@@ -15,11 +17,11 @@
 # · 125 send may have applied (fenced), or any failure after the line was typed (Enter not taken).
 set -u -o pipefail
 SESSION="${1:?session}"; LINE="${2:?line}"; shift 2; RUNTIME=claude
-SOCK="${SUTANDO_TMUX_SOCKET:-/tmp/sutando-tmux.sock}"; REFUSE=""; SKIPWORD=""; DRY=""; NEEDLIMIT=""; ORSTOP=(); EXPECT=(); CLEAROWN=""
+SOCK="${SUTANDO_TMUX_SOCKET:-/tmp/sutando-tmux.sock}"; REFUSE=""; SKIPWORD=""; DRY=""; NEEDLIMIT=""; ORSTOP=(); EXPECT=(); CLEAROWN=""; ONLY_WHILE=""
 while [ $# -gt 0 ]; do case "$1" in
   --socket) SOCK="${2:?}"; shift;; --refuse-if-pending) REFUSE=1;; --skip-if-queued) SKIPWORD="${2:?}"; shift;;
   --require-limit) NEEDLIMIT=1;; --require-stopped) NEEDLIMIT=1; ORSTOP=(--or-sign-in-stop);; --expected-pid) EXPECT=(--expected-pid "${2:?}"); shift;;
-  --runtime) RUNTIME="${2:?}"; shift;; --dry-run) DRY=1;; --clear-own) CLEAROWN=1;; *) echo "tmux-send-line: unknown flag $1" >&2; exit 2;; esac; shift; done
+  --runtime) RUNTIME="${2:?}"; shift;; --dry-run) DRY=1;; --only-while) ONLY_WHILE="${2:?}"; shift;; --clear-own) CLEAROWN=1;; *) echo "tmux-send-line: unknown flag $1" >&2; exit 2;; esac; shift; done
 case "$RUNTIME" in claude|codex) ;; *) echo "tmux-send-line: unknown --runtime '$RUNTIME' (claude|codex)" >&2; exit 2;; esac
 # A launchd-launched caller (the menu-bar app) has a bare PATH; path_helper
 # restores /etc/paths.d, where Homebrew registers itself — no literal prefix.
@@ -86,7 +88,13 @@ if [ -n "$NEEDLIMIT" ] && [ "$RUNTIME" = claude ]; then
 fi
 [ -n "$DRY" ] && { echo "dry-run: would send '$LINE' + Enter to $SESSION on $SOCK (pending: '${PENDING}')"; exit 0; }
 TYPED=""
-pane_keys() { local g=(${EXPECT[@]+"${EXPECT[@]}"}); [ "$1" = --fence-keys ] && { g=(--fence-keys "$2"); shift 2; }
+source "$REPO/src/bounded-wait.sh"
+# The lock's descriptor is closed for it: a check that hangs must not keep the line from everybody.
+still() { [ -z "$ONLY_WHILE" ] || run_bounded 5 -- bash -c "$ONLY_WHILE" > /dev/null 2>&1 8>&- 9>&-; }
+no_longer() { ONLY_WHILE=""; echo "tmux-send-line: no key sent: the caller's condition no longer holds, or could not be checked" >&2
+  [ -n "$TYPED" ] || exit 12
+  clear_own && exit 12; echo "tmux-send-line: '$LINE' may still be in the composer" >&2; exit 125; }
+pane_keys() { still || no_longer; local g=(${EXPECT[@]+"${EXPECT[@]}"}); [ "$1" = --fence-keys ] && { g=(--fence-keys "$2"); shift 2; }
   bash "$REPO/src/tmux-pane-keys.sh" --tmux "$TMUX" --python "$PY" -S "$SOCK" -t "$SESSION" ${g[@]+"${g[@]}"} -- "$@"; }
 # Removes the line from the composer still in focus, else leaves it and says why (1). `unstage part`, only right after this
 # run's own write failed part-way in a composer that was empty, takes a beginning of it too; else it must be the whole line.

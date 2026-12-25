@@ -146,7 +146,8 @@ class Policy(Base):
         self.assertEqual(self.step(memo, run), las.SWITCHED)
         switch, = run.switches
         self.assertEqual(switch[1:], [str(REPO / "scripts" / "switch-model.sh"), "claude-opus-5-5", "--confirm",
-                                      "--socket", "/s.sock", "--session", "sutando-core", "--tell-unsent"])
+                                      "--socket", "/s.sock", "--session", "sutando-core", "--tell-unsent",
+                                      "--expect-account", "none"])
         self.assertEqual([a[2:] for a in run.asked], [["sutando-core", "/model", "--socket", "/s.sock", "--refuse-if-pending"]],
                          "Claude Code's menu is opened once, only in an empty box")
         self.assertEqual(self.keys, PICKED, "gone round once, on to its choice, and closed; nothing is chosen in it")
@@ -294,6 +295,24 @@ class Free(Base):
                 self.assertIsNone(runtime_models.free_models((MENUS / f"{version}-{width}-columns.txt").read_text()))
         self.assertEqual(las.card_order(), ["claude-opus-5-6", "sonnet", "sonnet", "haiku", "fable"])
         self.assertIsNone(las.choose(rows, "claude-opus-5-6", None, ("claude-sonnet-5-6", "claude-haiku-5-5", "claude-fable-5-2"), order))
+
+    def test_the_model_in_use_under_its_bare_id_is_known_and_never_a_target(self):
+        """"claude-opus-5-6 ✔  Custom model": as Claude Code draws it for a session started with that id."""
+        menu = (MENUS / "2.1.353-by-id" / "120-columns.txt").read_text()
+        rows = runtime_models.entries_of(runtime_models.menu_frame(menu)["rows"])
+        self.assertEqual((runtime_models.unknown_in_menu(menu), len(rows), rows[-1]["unclear"], rows[-1]["arg"]), ("", 6, True, None))
+        self.assertEqual([e["label"] for e in runtime_models.free_models(menu)],
+                         ["Default (Sonnet 5.5)", "Sonnet 5.5", "Fable 5.2", "Opus 5.5", "Haiku 5.5"])
+        order = las.card_order(Runner(choices="claude-opus-5-6=Opus 5.6;sonnet=Sonnet;haiku=Haiku"))
+        self.assertEqual(las.choose(rows, "claude-opus-5-6", "Opus", (), order)["arg"], "claude-sonnet-5-5")
+        self.picker = menu
+        run = Runner()
+        self.assertEqual(self.step({}, run, prompt="You've hit your Opus limit · resets 9pm", current="claude-opus-5-6"), las.SWITCHED)
+        self.assertEqual((run.switches[0][2], set(self.keys)), ("claude-sonnet-5-5", {"Down", "Escape"}))
+        row = "claude-opus-5-6 ✔      Custom model"
+        for other in (row.replace(" ✔", "  "), row + " · Billed as extra usage", row + " (claude-opus-5-6)", row.replace("Custom", "Your"),
+                      row.replace("opus-5-6", "opus-5-6[1m]"), row.replace("claude-opus-5-6", "my-model")):
+            self.assertEqual(runtime_models.unknown_in_menu(menu.replace(row, other)), " ".join(other.split()))
 
     def test_an_older_version_that_is_free_is_taken_before_a_newer_one_billed_extra(self):
         row = "    5. Haiku                  Haiku 5.5 · Fastest for quick answers"
@@ -1164,6 +1183,440 @@ class Scope(Base):
             self.assertIsNone(las.model_only(self.ws, "claude", REFUSED, "fable"))
 
 
+class AccountChange(Base):
+    """A usage limit and a change of the account it was hit on, in either order: real sign-in, launch and continue records."""
+
+    SEAT = "sutando-worker-x"
+    LIMIT = "❯ go on\n  ⎿ \u00a0You've hit your weekly limit · resets 9pm\n\n"
+
+    def setUp(self):
+        super().setUp()
+        import core_limit_hold
+        self.clh, self.t = core_limit_hold, 1_000_000.0
+        self.ran, self.clock_off = self.t - 9000, 0.0       # the monitor's own running time, and how far the wall clock is off it
+        running = mock.patch.object(core_limit_hold, "_monotonic", lambda: self.ran)
+        running.start()
+        self.addCleanup(running.stop)
+        self.folder = self.ws / "claude"
+        self.folder.mkdir()
+        self.sign_in("a")
+        self.clh.record_launch_account(self.ws, self.clh.account_fingerprint(str(self.folder)), self.t - 9000, self.SEAT, str(self.folder))
+        self.clh.observe_session_switch(self.ws, self.SEAT, self.t - 9000)
+        self.memo, self.run = {}, Runner()
+        self.screen = self.LIMIT + BOX
+
+    def sign_in(self, who, seen_at=None):
+        (self.folder / ".claude.json").write_text(json.dumps({"oauthAccount": {
+            "accountUuid": f"uuid-{who}", "emailAddress": f"{who}@example.test", "organizationUuid": f"org-{who}"}}))
+        if seen_at is not None:
+            self.clh.observe_session_switch(self.ws, self.SEAT, seen_at)
+
+    def continued(self, at, state="sent", **more):
+        switch = self.clh.observe_session_switch(self.ws, self.SEAT, at)
+        self.clh.write_status(self.clh._seat_file(self.clh.SEAT_CONTINUE_FILE, self.SEAT),
+                              {"key": switch["key"], "at": at, "state": state, **more}, workspace=self.ws)
+
+    def tick(self, at, pane=None, state="blocked-human", moving=False, look=None):
+        """One tick of the monitor's own step for the worker."""
+        self.ran, at = at, at + self.clock_off
+        def press(key):
+            self.keys.append(key)
+            self.shut, self.steps = self.shut or key == "Escape", self.steps + (key == "Down")
+            return True
+        if not self.memo.get("asked_at"):
+            self.shut, self.steps = False, 0
+        step = lambda memo, *a, **k: las.step(memo, *a, run=self.run, **k)  # noqa: E731
+        with mock.patch.object(M, "session_model", lambda ws, seat: "claude-opus-5-6"):
+            did, self.memo = M.auto_switch_step(
+                self.memo, self.ws, "/s.sock", self.SEAT, "claude", "Worker one", state, "usage-limit" if state == "blocked-human" else None,
+                "You've hit your weekly limit · resets 9pm" if state == "blocked-human" else None, at, step=step, send=self.keys.append,
+                pane=self.screen if pane is None else pane, press=press, moving=moving,
+                look=look or (lambda: KEPT if self.shut else marked(pane, self.steps) or IDLE))
+        return did
+
+    def quiet(self):
+        self.assertEqual((self.lines(), self.run.switches), ([], []))
+
+    def goes_the_normal_way(self, at):
+        self.assertEqual(self.tick(at), las.ASKED)
+        self.assertEqual(self.tick(at + 1, PICKER, state="running"), las.READ)
+        self.assertEqual(self.tick(at + 2, state="idle-ready"), las.SWITCHED)
+
+    def test_the_account_first_then_the_limit_still_on_screen(self):
+        """As it happened: switched, seconds later the monitor looks at the old limit, and continue is on its way."""
+        self.sign_in("b", self.t)
+        for at in (4, 5, 60, 119):
+            self.assertEqual(self.tick(self.t + at), las.WAITS, at)
+        self.continued(self.t + 119)
+        for at in (120, 180, 238):
+            self.assertEqual(self.tick(self.t + at), las.WAITS, at)
+        self.assertEqual(M.auto_switch_outcome(las.WAITS, 5.0), (None, True), "and no card and no notice for it either")
+        self.assertEqual((self.run.asked, self.keys), ([], []), "no menu is opened either")
+        self.quiet()
+        self.goes_the_normal_way(self.t + 240)      # still at a limit two minutes after its continue: the new account's
+
+    def test_a_change_nobody_recorded_yet_counts(self):
+        self.sign_in("b")
+        self.assertEqual((self.tick(self.t), self.run.asked), (las.WAITS, []))
+        (self.folder / ".credentials.json").write_text("{}")
+        self.assertIsNone(self.tick(self.t), "its restart for the new sign-in is not held up")
+
+    def unrecorded(self, *ticks, who=None):
+        """What each tick did at these seconds, the sign-in being `who` from the first on and never put on record."""
+        if who:
+            self.sign_in(who)
+        return [self.tick(self.t + at) for at in ticks]
+
+    def test_a_change_that_is_never_recorded_is_quiet_for_two_minutes_and_not_for_good(self):
+        """Whether its record cannot be written or nobody writes it: the usual card, then the usual switch follow."""
+        self.assertEqual(self.unrecorded(0, 60, 119, who="b"), [las.WAITS] * 3)
+        self.assertEqual(self.unrecorded(120, 600, 1799), [None] * 3, "no action and no hold: the card follows")
+        self.assertEqual(M.auto_switch_outcome(None, 5.0), (None, False))
+        self.quiet()
+        self.assertEqual(self.unrecorded(1801), [las.ASKED])
+        for later in (3 * 3600, 30 * 3600):
+            change = self.change(self.t + later)
+            self.assertEqual((change["quiet"], change["waits"]), (False, False), "it never starts again")
+
+    def change(self, at):
+        self.ran = at
+        return self.clh.account_change(self.ws, self.SEAT, at + self.clock_off)
+
+    def test_a_clock_that_is_set_neither_prolongs_nor_ends_the_quiet_time(self):
+        for off in (-3600.0, 3600.0, -86400.0):
+            for recorded in (True, False):
+                with self.subTest(off=off, recorded=recorded):
+                    self.ws = Path(tempfile.mkdtemp(dir=self.ws))
+                    self.setUpHere()
+                    self.clock_off = 0.0
+                    self.sign_in("b", self.t if recorded else None)
+                    self.assertEqual(self.unrecorded(0, 30), [las.WAITS] * 2)
+                    self.clock_off = off
+                    self.assertEqual(self.unrecorded(31, 119, 120), [las.WAITS, las.WAITS, None], "two minutes, whatever the clock says")
+                    self.assertEqual(self.unrecorded(1799, 1801), [None, las.ASKED], "and half an hour for the model")
+
+    def test_a_change_dated_in_the_future_counts_as_now(self):
+        self.sign_in("b", self.t + 7200)        # recorded before the clock was set back
+        self.assertEqual(self.unrecorded(0, 119, 120, 900), [las.WAITS, las.WAITS, None, None])
+        self.memo = {}
+        self.clh._AGES.clear()                  # a restarted monitor: two minutes more at most
+        self.assertEqual(self.unrecorded(1000, 1119, 1120), [las.WAITS, las.WAITS, None])
+
+    def test_a_restarted_monitor_does_not_start_the_two_minutes_again(self):
+        def restart():
+            self.memo = {}
+            self.clh._UNRECORDED.clear()
+            self.clh._AGES.clear()
+        self.assertEqual(self.unrecorded(0, 60, who="b"), [las.WAITS] * 2)
+        restart()
+        self.assertEqual(self.unrecorded(61, 119, 120), [las.WAITS, las.WAITS, None])
+        # Where the time cannot be kept: counted in this process, and after a restart two minutes more, once.
+        self.ws = Path(tempfile.mkdtemp(dir=self.ws))
+        self.setUpHere()
+        with mock.patch.object(self.clh, "write_status", side_effect=OSError("disk full")):
+            self.assertEqual(self.unrecorded(200, 319, 320, 900, who="c"), [las.WAITS, las.WAITS, None, None])
+            restart()
+            self.assertEqual(self.unrecorded(1000, 1119, 1120, 1500), [las.WAITS, las.WAITS, None, None])
+
+    def test_another_change_starts_the_two_minutes_again_but_a_flapping_one_not_for_ever(self):
+        self.assertEqual(self.unrecorded(0, 100, who="b"), [las.WAITS] * 2)
+        self.assertEqual(self.unrecorded(110, 200, 229, 230, who="c"), [las.WAITS] * 3 + [None])
+        self.ws = Path(tempfile.mkdtemp(dir=self.ws))
+        self.setUpHere()
+        quiet = [at for at in range(0, 7200, 50) if self.unrecorded(at, who="bcda"[at // 50 % 4]) == [las.WAITS]]
+        self.assertEqual((max(quiet), self.clh.UNRECORDED_QUIET_S), (500, 600.0), "ten minutes together, also with the recorded one in between")
+        self.sign_in("a")
+        self.memo = {}
+        self.assertFalse(self.change(self.t + 9200))
+        self.assertEqual(self.unrecorded(9300, 9419, 9420, who="b"), [las.WAITS, las.WAITS, None], "long after, a change is news again")
+
+    def test_a_record_that_comes_late_takes_over_and_nothing_is_said_twice(self):
+        self.assertEqual(self.unrecorded(0, 119, 120, who="b"), [las.WAITS, las.WAITS, None])
+        self.clh.observe_session_switch(self.ws, self.SEAT, self.t + 300)
+        self.assertEqual(self.unrecorded(301, 419), [None, None], "its two minutes were over: no second quiet over the card")
+        self.continued(self.t + 430)
+        self.assertEqual(self.unrecorded(431, 549), [las.WAITS] * 2, "the new account gets its moment to answer")
+        self.goes_the_normal_way(self.t + 551)
+        self.assertEqual(len(self.lines()), 1)
+        # Recorded only after the switch: what was done and said for this limit is not done again.
+        self.ws = Path(tempfile.mkdtemp(dir=self.ws))
+        self.setUpHere()
+        self.assertEqual(self.unrecorded(0, who="b"), [las.WAITS])
+        self.goes_the_normal_way(self.t + 1801)
+        self.clh.observe_session_switch(self.ws, self.SEAT, self.t + 1900)
+        self.memo = {}
+        self.assertEqual(self.unrecorded(4000), [las.SPENT])
+        self.assertEqual((len(self.lines()), len(self.run.switches)), (1, 1))
+
+    def test_an_older_unrecorded_sight_of_an_account_says_nothing_about_a_later_change_to_it(self):
+        self.assertEqual(self.unrecorded(0, who="b"), [las.WAITS])
+        for at, who in ((60, "b"), (4000, "c"), (8000, "b")):
+            self.sign_in(who, self.t + at)
+        self.assertEqual(self.unrecorded(8001, 8119, 8121), [las.WAITS, las.WAITS, None])
+
+    def worker_step(self, at, cards, text="You've hit your weekly limit · resets 9pm"):
+        """What the worker's own monitor does at its limit once the automatic model switch had its say."""
+        did = self.tick(at)
+        wall = at + self.clock_off
+        if did not in (None, las.WAITS):
+            return did
+        with mock.patch.object(self.clh, "seat_move_due", lambda ws, seat, now: "m1"), \
+                mock.patch.object(self.clh, "hold_while_wedged", lambda *a, **k: object()), \
+                mock.patch.object(self.clh, "restart_seat_on_account_change", lambda *a, **k: False), \
+                mock.patch.object(self.clh, "handle_owner_actions", lambda *a, **k: []):
+            limit = ("blocked-human", "usage-limit", text)
+            M.limit_reply_step(self.ws, limit, limit, self.screen, "claude", now=wall, seat=self.SEAT, label="Worker one",
+                               retry_cmd=["x"], account_cmd=["y"], hitl=cards)
+        return did
+
+    def test_a_worker_asks_nothing_in_the_two_minutes_and_then_names_the_right_reason(self):
+        from hitl.manager import HitlManager, HitlStore, default_store
+        def new():
+            self.ws = Path(tempfile.mkdtemp(dir=self.ws))
+            self.setUpHere()
+            hitl = HitlManager(HitlStore(default_store(self.ws)))
+            return hitl, lambda: [r.message for r in hitl.active()]
+        cards, said = new()
+        self.sign_in("b", self.t)
+        self.continued(self.t + 5)
+        for at in (6, 61, 70, 124):
+            self.worker_step(self.t + at, cards)
+            self.assertEqual(said(), [], at)
+        self.assertEqual(self.worker_step(self.t + 126, cards), las.ASKED, "refused on the new account too")
+        self.memo = {"settled": True}               # no model is free there
+        self.worker_step(self.t + 127, cards)
+        self.assertIn("the account it moved to is at its usage limit too", said()[0])
+        self.assertNotIn("makes it go on", said()[0])
+        cards, said = new()
+        self.sign_in("b")                           # never recorded, no continue: nobody knows whose limit it is
+        for at in (0, 61, 119):
+            self.worker_step(self.t + at, cards)
+            self.assertEqual(said(), [], at)
+        self.worker_step(self.t + 121, cards)
+        self.assertIn("which may be the previous account's", said()[0])
+        self.assertEqual(len(said()), 1)
+
+    def about_to_switch(self, during, rc=0):
+        """The menu is read, and the account changes to b while the switch runs, before (rc 18) or after its key."""
+        outer = self
+
+        class Racing(Runner):
+            def __call__(self, argv, **kw):
+                if "--expect-account" in argv:
+                    outer.expected = argv[argv.index("--expect-account") + 1]
+                    if during:
+                        outer.sign_in("b")
+                return super().__call__(argv, **kw)
+        self.ws = Path(tempfile.mkdtemp(dir=self.ws))
+        self.setUpHere()
+        self.run, was = Racing(rc=rc), self.clh.signed_in(self.ws, self.SEAT)
+        self.assertEqual([self.tick(self.t), self.tick(self.t + 1, PICKER, state="running")], [las.ASKED, las.READ])
+        did = self.tick(self.t + 2, state="idle-ready")
+        self.assertEqual((self.expected, len(self.expected) > 8), (was, True), "the account it began on goes with the switch")
+        return did
+
+    def test_an_account_that_changes_right_before_the_key_stops_the_switch_without_a_word(self):
+        self.assertEqual(self.about_to_switch(True, rc=las.ACCOUNT_RC), las.MOVED, "continue is owed: its menu took the refusal off")
+        self.assertEqual((self.lines(), las.spent(self.ws, self.SEAT, self.t + 3)), ([], None), "nothing told, nothing recorded")
+        self.assertEqual(self.unrecorded(3, 121), [las.WAITS] * 2, "the new account gets its quiet time")
+        self.assertEqual(len(self.run.switches), 1)
+
+    def test_readings_that_differ_with_no_change_of_the_account_are_a_try_that_counts_and_the_owner_hears(self):
+        """The script reads another sign-in than the monitor, for good: never repeated in silence."""
+        self.assertEqual(self.about_to_switch(False, rc=las.ACCOUNT_RC), las.HELD)
+        at = self.t + 2
+        while len(self.run.switches) < 20 and at < self.t + 3600 and not self.lines():
+            at += 5
+            menu = self.memo.get("asked_at") and "rows" not in self.memo
+            self.tick(at, PICKER if menu else None, state="running" if menu else "idle-ready")
+        self.assertEqual((len(self.run.switches), len(self.lines())), (las.TRIES, 1))
+        self.assertIn("the account it is signed in to could not be confirmed. The session waits for you.", self.lines()[0].read_text())
+        self.assertLessEqual(at - self.t, 300, "within minutes")
+
+    def retried(self, tries, until=300):
+        """Ticks from the first refused switch until `tries` were made or the owner heard; the second it ended at."""
+        at = 2
+        while at < until and not self.lines() and len(self.run.switches) < tries:
+            at += 3
+            menu = self.memo.get("asked_at") and "rows" not in self.memo
+            self.tick(self.t + at, PICKER if menu else None, state="running" if menu else "idle-ready")
+        return at
+
+    def test_the_tries_end_although_unreadable_moments_and_good_readings_alternate(self):
+        self.about_to_switch(False, rc=las.ACCOUNT_RC)
+        real, looks = self.clh.signed_in, []
+
+        def now_and_then(ws, seat=None):
+            looks.append(1)
+            return "none" if len(looks) % 2 else real(ws, seat)
+        with mock.patch.object(self.clh, "signed_in", now_and_then):
+            self.assertLess(self.retried(99), 300)
+        self.assertEqual((len(self.run.switches), len(self.lines())), (las.TRIES, 1))
+        self.assertEqual(self.about_to_switch(False), las.SWITCHED)
+        with mock.patch.object(self.clh, "signed_in", return_value="none"):
+            self.assertFalse(las._another("a1", las.signed_in(self.ws, self.SEAT, "x")), "and an unread account is not told as a changed one")
+
+    def test_an_account_file_unreadable_for_one_moment_costs_one_try_and_no_more(self):
+        """Whether the script or the monitor met the moment, before the switch or right after it was refused."""
+        for monitor_reads in ((), (1,), (2,), (1, 2)):
+            with self.subTest(monitor_reads=monitor_reads):
+                real, looks = self.clh.signed_in, []
+
+                def once(ws, seat=None):
+                    looks.append(1)
+                    return "none" if len(looks) in monitor_reads else real(ws, seat)
+                self.ws = Path(tempfile.mkdtemp(dir=self.ws))
+                self.setUpHere()
+                self.run = Runner(rc=[las.ACCOUNT_RC, 0])
+                self.assertEqual([self.tick(self.t), self.tick(self.t + 1, PICKER, state="running")], [las.ASKED, las.READ])
+                with mock.patch.object(self.clh, "signed_in", once):
+                    self.assertEqual(self.tick(self.t + 2, state="idle-ready"), las.HELD)
+                self.assertEqual((self.memo["tries"], self.lines()), (1, []))
+                self.assertLess(self.retried(2), 60)
+                [said] = [p.read_text() for p in self.lines()]
+                self.assertIn("so I switched it to", said, "the next good reading goes on, and says so as ever")
+
+    def test_a_real_change_after_three_refused_tries_starts_fresh_for_the_new_account(self):
+        self.about_to_switch(False, rc=las.ACCOUNT_RC)
+        at = self.retried(3)
+        self.assertEqual((self.memo["tries"], self.lines()), (3, []))
+        self.sign_in("b")
+        self.assertEqual(self.unrecorded(at + 1, at + 2, at + 120), [las.MOVED, las.WAITS, las.WAITS])
+        self.continued(self.t + at + 121)
+        self.run = Runner()
+        self.goes_the_normal_way(self.t + at + 242)
+        self.assertEqual((len(self.run.switches), len(self.lines())), (1, 1), "its own switch, its own word")
+
+    def test_an_account_that_changes_after_the_key_is_said_as_that(self):
+        self.assertEqual(self.about_to_switch(True), las.SWITCHED)
+        [said] = [p.read_text() for p in self.lines()]
+        self.assertIn("for the previous account's limit; the account was changed meanwhile", said)
+        self.assertNotIn("automatically", said)
+        self.assertEqual(self.about_to_switch(False), las.SWITCHED)
+        self.assertIn("so I switched it to", self.lines()[0].read_text(), "unchanged: as ever")
+        self.assertIn("I hit my Fable limit, and my model was switched to Opus for the previous", las.owner_line(None, "Fable", "Opus", moved=True))
+        with mock.patch.object(self.clh, "launch_folder", side_effect=OSError("unread")):
+            self.assertEqual(self.clh.signed_in(self.ws, self.SEAT), "none")
+
+    def test_the_limit_first_then_the_account_at_every_step(self):
+        def asked():
+            self.assertEqual(self.tick(self.t), las.ASKED)
+
+        def read():
+            asked()
+            self.assertEqual(self.tick(self.t + 1, PICKER, state="running"), las.READ)
+        for name, before, pane, keys in (("its menu open", asked, PICKER, ["Escape"]), ("its menu not up yet", asked, IDLE, []),
+                                         ("read, about to switch", read, IDLE, [])):
+            for continued in (False, True):
+                with self.subTest(name, continued=continued):
+                    self.ws = Path(tempfile.mkdtemp(dir=self.ws))
+                    self.setUpHere()
+                    before()
+                    self.keys = []
+                    self.sign_in("b", self.t + 2)
+                    if continued:
+                        self.continued(self.t + 2)
+                    did = self.tick(self.t + 2, pane, state="idle-ready" if pane == IDLE else "running")
+                    self.assertEqual((did, self.keys, self.memo), (las.WAITS if continued else las.MOVED, keys, {}))
+                    self.assertIsNone(las.spent(self.ws, self.SEAT, self.t + 2), "the old account's try is forgotten")
+                    self.quiet()
+        self.assertEqual(M.auto_switch_outcome(las.MOVED, 5.0), ({"key": ("continue", "Enter"), "at": 5.0}, True),
+                         "its menu took the limit off the screen, so nobody else would send that continue")
+
+    def setUpHere(self):
+        ws = self.ws
+        with mock.patch.object(Base, "setUp", lambda s: None):
+            type(self).setUp(self)
+        self.assertEqual(self.ws, ws)
+
+    def test_the_account_changes_while_the_menu_is_read(self):
+        """The reading ends in words nobody knows, or in a refused switch, and still the owner hears nothing."""
+        self.assertEqual(self.tick(self.t), las.ASKED)
+        odd = PICKER.replace("Fastest for", "Swiftest for")
+
+        def look():
+            if self.shut:
+                self.sign_in("b", self.t + 1)
+            return KEPT if self.shut else marked(odd, self.steps)
+        self.assertEqual(self.tick(self.t + 1, odd, state="running", look=look), las.MOVED)
+        self.quiet()
+        for rc in (8, 5):
+            with self.subTest(rc=rc):
+                self.ws = Path(tempfile.mkdtemp(dir=self.ws))
+                self.setUpHere()
+
+                class Changes(Runner):
+                    def __call__(runner, argv, **kw):
+                        if argv[1].endswith("switch-model.sh") and argv[2].startswith("claude-"):
+                            self.sign_in("b", self.t + 3)
+                        return Runner.__call__(runner, argv, **kw)
+                self.run = Changes(rc=rc)
+                self.assertEqual(self.tick(self.t), las.ASKED)
+                self.assertEqual(self.tick(self.t + 1, PICKER, state="running"), las.READ)
+                self.assertEqual(self.tick(self.t + 2, IDLE, state="idle-ready"), las.MOVED)
+                self.assertEqual((self.lines(), len(self.run.switches)), ([], 1))
+
+    def test_an_old_limit_with_no_continue_waits_for_half_an_hour_at_most(self):
+        for state in (None, "unknown", "claimed"):
+            with self.subTest(state=state):
+                self.ws = Path(tempfile.mkdtemp(dir=self.ws))
+                self.setUpHere()
+                self.sign_in("b", self.t)
+                if state:
+                    self.continued(self.t + 5, state)
+                for at in (130, 600, 1799):
+                    self.assertIsNone(self.tick(self.t + at), "it may be the old account's")
+                self.quiet()
+                self.goes_the_normal_way(self.t + 1801)
+
+    def test_requests_on_the_new_account_since_make_the_limit_its_own(self):
+        self.sign_in("b", self.t)
+        with mock.patch.object(self.clh, "_signin_use", return_value=("a", "b", self.clh.LIKELY)):
+            self.assertEqual([self.tick(self.t + at) for at in (60, 121)], [las.WAITS, las.ASKED])
+
+    def test_what_became_of_the_old_accounts_limit_does_not_hold_back_the_new_one(self):
+        for result in (las.SWITCHED, las.ASKED, las.HELD):
+            for told in (True, False):
+                with self.subTest(result=result, told=told):
+                    self.ws = Path(tempfile.mkdtemp(dir=self.ws))
+                    self.setUpHere()
+                    las._write(self.ws, self.SEAT, {"at": self.t - 60, "from": "claude-opus-5-6", "result": result, "told": told, "unavailable": []}, self.t)
+                    self.sign_in("b", self.t)
+                    self.continued(self.t)
+                    self.goes_the_normal_way(self.t + 121)
+
+    def test_a_settled_episode_starts_anew_after_the_change(self):
+        self.memo = {"settled": True, "seen": self.t, "note": las.UNREAD}
+        self.assertIsNone(self.tick(self.t))
+        self.sign_in("b", self.t + 5)
+        self.continued(self.t + 5)
+        self.assertEqual([self.tick(self.t + at) for at in (6, 126)], [las.WAITS, las.ASKED])
+
+    def test_it_waits_while_the_monitor_itself_is_having_the_account_switched(self):
+        self.assertIsNone(self.tick(self.t, moving=True))
+        self.assertEqual(self.run.asked, [])
+        self.assertEqual(self.tick(self.t + 1), las.ASKED)
+
+    def test_a_session_whose_account_did_not_change_is_not_held_up(self):
+        self.goes_the_normal_way(self.t)
+        with mock.patch.object(self.clh, "last_signin_change", side_effect=OSError("unread")):
+            self.assertEqual(self.clh.account_change(self.ws, self.SEAT, self.t), {})
+        with mock.patch.object(self.clh, "_signin_use", side_effect=self.clh.Unread("launch record")):
+            self.sign_in("b", self.t)
+            self.assertTrue(self.clh.account_change(self.ws, self.SEAT, self.t + 600)["waits"])
+
+    def test_a_monitor_that_starts_during_the_change_says_nothing_until_it_is_over(self):
+        las._write(self.ws, self.SEAT, {"at": self.t, "from": "Fable", "seat": "Worker one", "result": las.ASKED, "unavailable": []}, self.t)
+        self.sign_in("b", self.t + 1)
+        idle = "❯ /model\n  ⎿ \u00a0Kept model as Fable 5.2\n" + BOX
+
+        def start(at):
+            self.ran = at
+            return M.cut_short_step(True, self.ws, self.SEAT, "Worker one", "idle-ready", None, None, idle, at)
+        self.assertEqual((start(self.t + 10), self.lines()), (True, []), "it looks again later")
+        self.assertEqual((start(self.t + 1900), len(self.lines())), (False, 1))
+
+
 class CutShort(Base):
     """A monitor that stops in the middle of a switch leaves the refusal off the screen, so no card follows: the next one
     tells the owner once that the session waits, and only while nobody went on there."""
@@ -1400,7 +1853,7 @@ class Monitor(Base):
             self.assertEqual(M.auto_switch_outcome(did, 5.0), (None, False), did)
         src = (REPO / "src" / "core-input-watch.py").read_text()
         self.assertIn('elif verdict == "escalate" and not auto_acted:', src)
-        self.assertIn("if a.auto_answer and not auto_acted:", src)
+        self.assertIn("if a.auto_answer and (not auto_acted or (a.seat and auto_did == \"waits\")):", src)
 
     def test_the_limit_card_leads_with_what_the_automatic_switch_tried(self):
         cards, notes = [], []

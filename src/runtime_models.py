@@ -151,6 +151,8 @@ def _rows_in(words, default=()) -> "re.Pattern":
 _FREE_ROW, _PAID_ROW = _rows_in(_FREE_WORDS, _DEFAULT_WORDS), _rows_in(_PAID_WORDS)
 #: The row Claude Code adds for a model picked by its id: known in exactly this form, and never free by itself.
 _BY_ID_ROW = re.compile(r"(Opus|Sonnet|Haiku|Fable) (\d+(?:\.\d+)*)(?: ✔)?\s{2,}Efficient for routine tasks \((claude-[a-z0-9-]+)\)")
+#: The row of the model in use when it was picked by its id and Claude Code has no name for it: no price, and never a target.
+_CUSTOM_ROW = re.compile(r"claude-(?:opus|sonnet|haiku|fable)-\d+(?:-\d+)* ✔\s{2,}Custom model")
 #: In a low window the list scrolls and says how much is out of view; its last row, which has no number, opens more.
 _SCROLL = re.compile(r"^\s*([↑↓]) (\d+) more\s*$")
 _MORE_ROW = re.compile(r"^\s*(?:[❯›»>]\s*)?▸\s+More models\s*$")
@@ -179,7 +181,7 @@ def _by_id_row(text: str) -> bool:
 
 
 def _known_row(text: str) -> bool:
-    return bool(_FREE_ROW.fullmatch(text.strip()) or _PAID_ROW.fullmatch(text.strip())) or _by_id_row(text)
+    return any(p.fullmatch(text.strip()) for p in (_FREE_ROW, _PAID_ROW, _CUSTOM_ROW)) or _by_id_row(text)
 
 
 def menu_open(pane: Optional[str]) -> bool:

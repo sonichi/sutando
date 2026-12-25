@@ -176,8 +176,8 @@ def limit_lead(workspace: Path, now=time.time) -> str:
     for any card is answered by the limit's card first."""
     import core_quota_notice
     rec = _limit(workspace, now)
-    return core_quota_notice.words(str(rec.get("name") or "The core"), str(rec.get("reset") or ""),
-                                   credits=bool(rec.get("credits"))) if rec else ""
+    return core_quota_notice.words(str(rec.get("name") or "The core"), str(rec.get("reset") or ""), credits=bool(rec.get("credits")),
+                                   switched=bool(rec.get("switched"))) if rec else ""
 
 
 def limit_in_room(workspace: Path, now=time.time) -> str:
