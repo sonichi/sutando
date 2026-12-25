@@ -148,9 +148,11 @@ def quota_resets(ws: Path, keys: list, now: float) -> tuple:
         until += [float(resumes)] if isinstance(resumes, int) and resumes > now else []
         old = ((stored.get(key) or {}).get("seven_day")) or {}
         shown = (block or {}).get("seven_day") or {}
-        if (old.get("used_pct") or 0) >= 100 and isinstance(old.get("resets_at"), int) and old["resets_at"] > now \
-                and (shown.get("used_pct") or 0) > REPORT_CLEARS_WEEK_PCT:
-            until.append(float(old["resets_at"]))
+        held = (stored.get(key) or {}).get("resumes_at") if (stored.get(key) or {}).get("limit_state") == "rejected" \
+            else None
+        for end in (old.get("resets_at") if (old.get("used_pct") or 0) >= 100 else None, held):
+            if isinstance(end, int) and end > now and (shown.get("used_pct") or 0) > REPORT_CLEARS_WEEK_PCT:
+                until.append(float(end))
         if until:
             full[key] = max(until)
     return soonest, full

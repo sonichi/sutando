@@ -243,6 +243,9 @@ def project(record: Any, now: Optional[float] = None, scoped: bool = False,
         replaced = week is not own and week["used_pct"] < 100 and _report_clears_limit(record, at, since)
         block["resumes_at"] = _resumes_at(record, {k: w for k, w in windows.items() if not (
             replaced and k == "seven_day")}, at, own["resets_at"] if replaced and own else None)
+        sess = report_window(record, "session", at, since) if replaced else None
+        if sess and sess["used_pct"] >= 100 and sess["resets_at"] is not None:  # a used-up 5-hour row ends it
+            block["resumes_at"] = max(block["resumes_at"] or 0, int(sess["resets_at"]))
     block["last_checked"] = _epoch(qa.observed_at(record))
     lanes = scoped_lanes(record, at, since) if scoped else []
     if lanes:

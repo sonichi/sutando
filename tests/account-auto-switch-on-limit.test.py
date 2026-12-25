@@ -503,6 +503,13 @@ class NearestReset(Base):
         self.quota("C", weekly=3 * 86400)
         self.assertEqual(self.run_limit()["to"], key("C"))
 
+    def test_a_refused_account_needs_the_same_clear_gap(self):
+        self.save("A", "B", "C")
+        self.quota("B", weekly=86400, used=96.0, refused_at=-45)
+        self.report("B", 99, -30)
+        self.quota("C", weekly=3 * 86400)
+        self.assertEqual(self.run_limit()["to"], key("C"))
+
     def test_the_weekly_reset_decides_before_the_five_hour_one(self):
         self.save("A", "B", "C")
         self.quota("B", weekly=4 * 86400, session=600)
