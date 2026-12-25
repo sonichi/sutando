@@ -18,11 +18,13 @@ from __future__ import annotations
 
 try:
     from _gateway import degrade_reason_from, gateway, http_json, HTTPError
+    from receipt import classify
 except ImportError:  # pragma: no cover - path shim when imported by basename
     import os
     import sys
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     from _gateway import degrade_reason_from, gateway, http_json, HTTPError
+    from receipt import classify
 
 POLICY_TYPE = "space.ag2.policy"
 VALID_TIERS = ("owner", "guest")
@@ -42,7 +44,9 @@ def current_policy(events: "list | None") -> dict:
 
 def _says_the_policy(got) -> bool:
     """Whether an op:get_state reply shows the policy, or that there is none: writing on anything less loses it."""
-    events = got.get("events") if isinstance(got, dict) else None
+    if not isinstance(got, dict) or got.get("ok") is False or got.get("errcode"):
+        return False
+    events = got.get("events")
     return isinstance(events, list) and all(
         isinstance(ev, dict) and (ev.get("type") != POLICY_TYPE or str(ev.get("state_key") or "") != ""
                                   or isinstance(ev.get("content"), dict)) for ev in events)
@@ -108,8 +112,12 @@ def grant_room(room_id: str, *, tiers: "dict | None" = None,
         return {"ok": False, "reason": f"policy write failed: {e}"}
     if isinstance(res, dict) and res.get("error"):
         return {"ok": False, "reason": res["error"], "content": content}
-    return {"ok": True, "room_id": room_id, "content": content,
-            "event_id": (res or {}).get("event_id") if isinstance(res, dict) else None}
+    if isinstance(res, dict) and (res.get("ok") is False or res.get("errcode")):
+        return {"ok": False, "reason": f"policy write failed: {res.get('errcode') or 'the server declined it'}",
+                "content": content}
+    _state, event_id, unconfirmed = classify(res)
+    return {"ok": True, "room_id": room_id, "content": content, "event_id": event_id,
+            **({"reason": unconfirmed} if unconfirmed else {})}
 
 
 def parse_tier_pairs(pairs: "list | None") -> dict:
