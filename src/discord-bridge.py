@@ -4911,6 +4911,14 @@ def _answer_send(task_id: str, channel, result_file: Path, token=None, tier: str
             to_owner = line
         else:
             to_owner = unsent_message.about_an_answer(what, whose)
+        if what is None and tier != "owner":
+            # Somebody else asked: one line for them, only there.
+            words = unsent_message.for_asker(line if send.a_file and unsent_message.too_big(send.error)
+                                             else unsent_message.NOT_HERE, TASKS_DIR, task_id)
+            place = str(getattr(send.place, "id", ""))
+            if place and not send.once("asker", lambda: unsent_message.note_as_message(
+                    RESULTS_DIR, "discord", f"{task_id}-asker", words, place)):
+                return False
         if what is None or tier == "owner" and isinstance(send.place, discord.DMChannel):
             return unsent_message.note_as_message(RESULTS_DIR, "discord", task_id, to_owner)
         return send.once("line", lambda: unsent_message.note_as_message(

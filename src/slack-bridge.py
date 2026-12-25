@@ -1792,13 +1792,19 @@ def _send_reply(channel: str, thread_ts: str | None, text: str, task_id: str | N
 
 def _answer_send(task_id: str, target: dict, result_file: Path, token=None) -> "unsent_message.Send":
     """An answer as `unsent_message.Send` sees it: where its line goes, and how the pair leaves the queue."""
-    def tell(line: str) -> bool:
-        if line not in unsent_message.SAID.values():
-            return unsent_message.note_as_message(RESULTS_DIR, "slack", task_id, line)
+    def there(line: str) -> bool:
         # Its route first: a line without one would never go out, and one that is out must not be written again.
         note = unsent_message.note_id(task_id)
         return _set_pending_reply(note, {**target, "submitted_at": time.time(), "timed_out": True}) \
             and unsent_message.note_as_answer(RESULTS_DIR, note, line)
+
+    def tell(line: str) -> bool:
+        if line in unsent_message.SAID.values():
+            return there(line)
+        # The owner hears it in his own DM; somebody else, only where they asked.
+        return (target.get("access_tier", "owner") == "owner" or send.once("asker", lambda: there(
+                    unsent_message.for_asker(unsent_message.NOT_HERE, TASKS_DIR, task_id)))) \
+            and unsent_message.note_as_message(RESULTS_DIR, "slack", task_id, line)
 
     def stop(what) -> None:
         print(f"[Slack] reply {task_id}: {what.value}, not sent again", flush=True)
@@ -1812,8 +1818,9 @@ def _answer_send(task_id: str, target: dict, result_file: Path, token=None) -> "
     def let_go() -> None:
         if token is not None:
             _srd.release(RESULTS_DIR, token)
-    return unsent_message.Send(result_file, RESULTS_DIR, "slack", _srd.TRIES, again=let_go, busy=let_go, stop=stop, say=tell,
+    send = unsent_message.Send(result_file, RESULTS_DIR, "slack", _srd.TRIES, again=let_go, busy=let_go, stop=stop, say=tell,
                                about=task_id)
+    return send
 
 
 def _put_delivered_away(task_id: str, target: dict, result_file: Path) -> None:

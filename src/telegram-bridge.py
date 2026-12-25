@@ -290,6 +290,15 @@ def _owner_reads_alone(chat_id) -> bool:
         return False
 
 
+def _own_messages_go_to(chat_id) -> bool:
+    """Whether this is the chat the owner's messages from here go to, a guess at the owner included."""
+    try:
+        access = json.loads(ACCESS_FILE.read_text())
+        return str(chat_id) == str(_resolve_proactive_owner_id(config_get_env_first("SUTANDO_DM_OWNER_ID", ""), access))
+    except (OSError, ValueError, AttributeError, TypeError):
+        return _owner_reads_alone(chat_id)
+
+
 def tofu_onboard(sender_id, username):
     """First-time auto-onboard: write access.json with this sender as owner.
 
@@ -509,9 +518,14 @@ def _answer_send(task_id: str, chat_id, result_file: Path, routes: dict) -> "uns
     """An answer as `unsent_message.Send` sees it: where its line goes, and how the pair leaves the queue. `routes`
     is the bridge's list of answers it waits for; the chat of one that is tried again goes back into it."""
     def say(line: str) -> bool:
+        def there(words: str) -> bool:
+            return unsent_message.note_as_answer(RESULTS_DIR, unsent_message.note_id(task_id, chat_id), words)
         if line in unsent_message.SAID.values():
-            return unsent_message.note_as_answer(RESULTS_DIR, unsent_message.note_id(task_id, chat_id), line)
-        return unsent_message.note_as_message(RESULTS_DIR, "telegram", task_id, line)
+            return there(line)
+        # Never two lines in one chat: whoever asked in another one than the owner's messages go to hears it there.
+        return (_own_messages_go_to(chat_id) or send.once("asker", lambda: there(
+                    unsent_message.for_asker(unsent_message.NOT_HERE, TASKS_DIR, task_id)))) \
+            and unsent_message.note_as_message(RESULTS_DIR, "telegram", task_id, line)
 
     def stop(what) -> None:
         print(f"[Telegram] reply {task_id}: {what.value}, not sent again", flush=True)
@@ -521,7 +535,8 @@ def _answer_send(task_id: str, chat_id, result_file: Path, routes: dict) -> "uns
 
     def wait() -> None:
         routes[task_id] = chat_id
-    return unsent_message.Send(result_file, RESULTS_DIR, "telegram", _TRIES, again=wait, busy=wait, stop=stop, say=say, about=task_id)
+    send = unsent_message.Send(result_file, RESULTS_DIR, "telegram", _TRIES, again=wait, busy=wait, stop=stop, say=say, about=task_id)
+    return send
 
 
 def _recover_orphan_sending_files() -> int:

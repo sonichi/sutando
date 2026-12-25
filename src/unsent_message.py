@@ -37,6 +37,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Callable, Optional
 
+import dedup_recovery
 import proactive_recovery
 import undelivered_quarantine
 from proactive_routing import proactive_filename
@@ -61,11 +62,21 @@ SAID = {
     Fate.UNCONFIRMED: "I couldn't confirm that my last message arrived. If you don't see it, ask me for it again.",
 }
 
+# For whoever asked, where they asked, when an answer was refused or never left. It is a line like the others: where the
+# place itself refuses the bridge, it does not arrive either, and nothing more is said.
+NOT_HERE = "I couldn't send my answer here. Please ask me again."
+
 # Only connecting ends this way. "No route" does too, but it can also come after the message was written.
 _NOT_CONNECTED = frozenset({errno.ECONNREFUSED, errno.EADDRNOTAVAIL})
 # By name, so that no bridge's library is imported here: aiohttp's connect errors, and refusals without a status.
 _NEVER_CONNECTED = frozenset({"ClientConnectorError", "ConnectionTimeoutError"})
 _SAID_NO = frozenset({"ProviderSendFailed", "RateLimited"})
+
+
+def for_asker(line: str, tasks_dir: Path, task_id: str) -> str:
+    """One of our lines, for whoever asked. An agent would ask again at once, for an answer that is refused here again:
+    it reads the first sentence, what happened, and not the request after it."""
+    return line.split(". ")[0].removesuffix(".") + "." if dedup_recovery.asked_by_agent(tasks_dir, task_id) else line
 
 
 def given_up(bridge: str) -> str:

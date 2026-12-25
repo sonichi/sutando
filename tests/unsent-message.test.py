@@ -310,6 +310,11 @@ class Slack:
         sb.pending_replies[tid] = {"channel": self.where[0], "thread_ts": self.where[1], "submitted_at": self.now,
                                    "access_tier": "owner"}
 
+    def somebody_else_asks(self, tid, text):
+        self.answer(tid, text)
+        sb.pending_replies[tid]["access_tier"] = "team"
+        return self.where
+
     def run_for(self, seconds):
         self.end, self.pace = self.now + seconds, min(60.0, max(1.0, seconds / 400))      # a day in some hundred passes
         with self.assertRaises(Stop):
@@ -350,9 +355,19 @@ class Telegram:
             p.start()
             self.addCleanup(p.stop)
 
-    def answer(self, tid, text):
-        (self.tasks / f"{tid}.txt").write_text(f"id: {tid}\nsource: telegram\nchat_id: 4242\naccess_tier: owner\ntask: hi\n")
+    def answer(self, tid, text, chat=4242):
+        (self.tasks / f"{tid}.txt").write_text(f"id: {tid}\nsource: telegram\nchat_id: {chat}\naccess_tier: owner\ntask: hi\n")
         (self.results / f"{tid}.txt").write_text(text)
+
+    def somebody_else_asks(self, tid, text):
+        self.answer(tid, text, 77)
+        return 77, None
+
+    def test_an_access_file_that_cannot_be_read_names_the_owner_by_the_setting_only(self):
+        with mock.patch.object(tb, "ACCESS_FILE", self.ws / "gone.json"):
+            self.assertFalse(tb._own_messages_go_to(4242))
+            with mock.patch.object(tb, "config_get_env_first", lambda *a: "4242"):
+                self.assertTrue(tb._own_messages_go_to(4242))
 
     def run_for(self, seconds):
         self.end, self.pace = self.now + seconds, min(60.0, max(1.0, seconds / 400))      # a day in some hundred passes
@@ -475,6 +490,35 @@ class Chat:
                 self.assertEqual([(p, w) for p, _, w in self.chat], [(self.owner[0], um.given_up(self.name))])
                 self.assertIn("The answer", self.kept()[0])
                 self.assertEqual(self.left(), [])
+
+    def test_somebody_else_whose_answer_did_not_go_out_hears_it_once_where_they_asked(self):
+        for error, waits in ((self.refusal(), um.REFUSED_FOR_S), (OFFLINE, um.RETRY_FOR_S)):
+            for the_place_too in (False, True):
+                for owner_line_waits in (False, True):
+                    with self.subTest(error=repr(error), the_place_too=the_place_too, owner_line_waits=owner_line_waits):
+                        self.setUp()
+                        there = self.somebody_else_asks("task-1", "The answer")
+                        never = ("The answer", um.NOT_HERE) if the_place_too else ("The answer",)
+                        self.broken = lambda kind, what, error=error, never=never: error if what in never else None
+                        real, asked = um._write_once, []
+
+                        def write(target, words, real=real, asked=asked, waits=owner_line_waits):
+                            asked.append(words)
+                            return real(target, words) if not waits or words == um.NOT_HERE or len(asked) > 4 else False
+                        with mock.patch.object(um, "_write_once", write):
+                            self.run_for(2 * waits + 3600)
+                        self.assertEqual(sorted(self.chat, key=str), sorted(
+                            ([] if the_place_too else [(*there, um.NOT_HERE)]) + [(*self.owner, um.given_up(self.name))], key=str))
+                        self.assertEqual((asked.count(um.NOT_HERE), self.left()), (1, []))
+
+    def test_an_agent_whose_answer_did_not_go_out_is_not_asked_to_ask_again(self):
+        there = self.somebody_else_asks("task-1", "The answer")
+        task = self.tasks / "task-1.txt"
+        before = task.read_text() if task.exists() else "id: task-1\ntask: hi\n"
+        task.write_text(before.replace("task: hi", "sender_kind: agent\ntask: hi"))
+        self.broken = lambda kind, what: self.refusal() if what == "The answer" else None
+        self.run_for(um.REFUSED_FOR_S * 2 + 3600)
+        self.assertEqual([m for m in self.chat if m[:2] == there], [(*there, "I couldn't send my answer here.")])
 
     def cut_off(self, text, own):
         """A send, then the bridge ends before it put the message away, then a restart."""
