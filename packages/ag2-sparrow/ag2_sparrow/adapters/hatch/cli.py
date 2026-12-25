@@ -1561,6 +1561,28 @@ def _lane_homeserver(cfg: dict, instance: str) -> str:
     return snap[1] if snap else ""
 
 
+def wait(args) -> int:
+    """Say once in the item's room that it needs a step outside this run. It stays open."""
+    from . import still_open
+    cfg = _installed_config()
+    found = _wake_item(cfg, Path(args.result_file).expanduser())
+    if found is None:
+        return 2
+    result_dir, task_dir, tid, _item, instance = found
+    if task_settled(result_dir, tid) or task_hold.read(result_dir, tid) is not None:
+        print(f"nothing posted: {tid} is answered or already waits for your owner", file=sys.stderr)
+        return REPLY_NOT_POSTED
+    fields = task_fields(task_dir / f"{tid}.txt", result_dir, instance) or {}
+    try:
+        new = still_open.say(result_dir, tid, fields, still_open.WAIT_LINE)
+    except (OSError, ValueError) as e:
+        print(f"NOT confirmed: the line was not queued ({diagnostics.describe(e)}); run it again", file=sys.stderr)
+        return REPLY_UNCONFIRMED
+    print(f"{'queued one line in the room' if new else 'its room was told before'}: {tid} stays open; answer it with "
+          "reply when the work is done")
+    return REPLY_POSTED
+
+
 def _held_line(cfg: dict, instance: str) -> str:
     """The served held line when the setup cache wake-context reads has a usable one, else
     HOLD_NOTICE."""
@@ -2159,6 +2181,10 @@ def main(argv=None) -> int:
     h.add_argument("--ask", action="store_true", help="read the card's words on stdin: your recommendation, then "
                    f"exactly what you would do or post (at most {owner_ask.ASK_TEXT_MAX} characters)")
     h.set_defaults(func=hold)
+    w = add("wait", help="before handing an item to your main session: say once in its room that it needs another "
+                         "step; the item stays open and your owner is not asked")
+    w.add_argument("result_file", help="the item's result_file from the wake payload")
+    w.set_defaults(func=wait)
     ok = add("approved", help=f"right before acting on an item with owner_approved: read the owner's answer once "
                               f"more and use it up (exit {REPLY_POSTED} go, {REPLY_NOT_POSTED} no go, "
                               f"{REPLY_UNCONFIRMED} could not be read)")

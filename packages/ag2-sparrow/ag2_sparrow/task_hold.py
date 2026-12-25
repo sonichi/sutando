@@ -238,6 +238,26 @@ def mark_notice(result_dir: Path, tid: str) -> "str | None":
     return token if _create_at(result_dir, _notice_name(tid), body) else None
 
 
+def mark_said(result_dir: Path, tid: str) -> bool:
+    """Record, durably and once, that the item's one still-open line is being queued; False when it was before."""
+    return _create_at(result_dir, _said_name(tid), b"{}")
+
+
+def unmark_said(result_dir: Path, tid: str) -> None:
+    dfd = _open_dir(result_dir, create=False)
+    if dfd is not None:
+        try:
+            _unlink_owned(dfd, _said_name(tid), None)
+        finally:
+            os.close(dfd)
+
+
+def _said_name(tid: str) -> str:
+    if not valid_tid(tid):
+        raise ValueError(f"not a task id: {tid!r}")
+    return f"{tid}.said"
+
+
 def _notice_fields(record: dict) -> dict:
     gen = record.get("gen")
     if not (isinstance(record.get("token"), str) and isinstance(record.get("armed", False), bool)
@@ -376,7 +396,7 @@ def prune(result_dir: Path, task_dir: Path) -> None:
         return
     try:
         for name in os.listdir(dfd):
-            tid = next((name[:-len(x)] for x in (".json", ".notice", ".ask", ".asklock") if name.endswith(x)), "")
+            tid = next((name[:-len(x)] for x in (".json", ".notice", ".ask", ".asklock", ".said") if name.endswith(x)), "")
             if valid_tid(tid) and not (Path(task_dir) / f"{tid}.txt").exists():
                 _unlink_owned(dfd, name, None)
     finally:
