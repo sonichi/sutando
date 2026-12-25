@@ -105,6 +105,10 @@ class ModelSwitch:
         """The models a card offers: what the runtime listed, within the allowlist."""
         return [m for m in state.get("available") or [] if isinstance(m, dict) and self.ok(m.get("id"))]
 
+    def earlier(self) -> list:
+        """Choices of an earlier menu, no longer offered: a card posted with one still picks exactly it."""
+        return []
+
     def pending(self, state: dict) -> str:
         """A pick no turn has applied yet ('' when none): it is coming, not in use, and may yet be refused."""
         wanted = str(state.get("wanted") or "")
@@ -257,7 +261,7 @@ class ModelSwitch:
             return "model-unlisted"
         keys = (lambda m: (m["id"].lower(), m["name"].lower())) if by_name else (
             (lambda m: (model_verb(m["id"]),)) if by_verb else (lambda m: (m["id"],)))
-        ids = [m["id"] for m in self.offered(state) if picked in keys(m)]
+        ids = [m["id"] for m in self.offered(state) + (self.earlier() if by_verb else []) if picked in keys(m)]
         # One model per button: a verb that names none, or more than one, picks nothing.
         if len(ids) != 1 and (by_verb or not ids):
             self.publish(result_file, self.quoted(NOT_USABLE) + "\n")
