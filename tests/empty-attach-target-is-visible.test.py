@@ -76,7 +76,7 @@ def main() -> int:
     tblock = telegram[telegram.find("# Send files (allowlist-gated"):][:1500]
     check("elif not fpath:" in tblock,
           "3) telegram-bridge branches on an empty target too")
-    check("say(" in tblock.split("elif not fpath:")[1][:400] and 'api("sendMessage", chat_id=chat_id, text=words)' in telegram,
+    check("say(" in tblock.split("elif not fpath:")[1][:400] and 'api("sendMessage", chat_id=chat_id, text=words' in telegram,
           "3) and that branch sends a message, not just print()")
 
     # 4) The quiet branch still exists for what it was FOR — a prose-quoted

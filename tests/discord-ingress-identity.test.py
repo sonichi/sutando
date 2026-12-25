@@ -248,6 +248,16 @@ class HandlerReplaySkip(unittest.TestCase):
                 asyncio.run(db._handle_discord_message(_Msg2()))
             self.assertEqual(len(list(tasks.glob("task-*.txt"))), 1,
                              "a new event after the archived replay did not mint")
+            self.assertNotIn("sender_kind", next(tasks.glob("task-*.txt")).read_text(), "a person")
+
+            class _FromBot(_Msg):
+                def __init__(self):
+                    super().__init__(); self.id = 424244
+                    self.author = _User("U_OWNER", bot=True); self.mentions = [db.client.user]
+            with contextlib.redirect_stdout(buf):
+                asyncio.run(db._handle_discord_message(_FromBot()))
+            headers = [p.read_text().split("\ntask:")[0].split("\n") for p in tasks.glob("task-*.txt")]
+            self.assertEqual(sorted("sender_kind: agent" in h for h in headers), [False, True], "Discord says who is a bot")
 
 
 class ArchiveProbeAllMonths(unittest.TestCase):

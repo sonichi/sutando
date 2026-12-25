@@ -375,7 +375,7 @@ from .result_ready import (identity_of, read_ready_result, read_ready_result_wit
 from . import result_disposal as disposal
 from .result_publish import (is_staged_for as _is_staged_for, publish_staged as _publish_staged_whole,
                              stage_text as _stage_text)
-from .dedup_recovery import plan_dedup_recovery, classify_holder_delivery, resolve_holder_id
+from .dedup_recovery import plan_dedup_recovery, classify_holder_delivery, resolve_holder_id, shown_holder
 from . import pool_record
 from . import task_attempts
 from . import task_step_publisher
@@ -13668,12 +13668,7 @@ def _deliver_ready(tid: str, rfile: Path, raw: str, generation, inflight: "set[s
                 if delivered == "kept":
                     _retire_superseded(tid, generation)
                     return changed
-            _holder = (skip.extra or "").strip()
-            # An out-of-grammar holder is sender-controlled; name its shape,
-            # never its bytes.
-            _shown = (_holder if local_task_protocol.valid_archive_lookup_id(_holder)
-                      else f"<malformed, {len(_holder)} chars>")
-            _log(f"dedup {action} for {tid} (holder {_shown} is not a valid delivery for this task)")
+            _log(f"dedup {action} for {tid} (holder {shown_holder(skip.extra)} is not a valid delivery for this task)")
             with _retiring(tid):  # the archive and the id's retirement are one step to a wake
                 if not _archive_result(rfile, tid, generation):
                     return changed

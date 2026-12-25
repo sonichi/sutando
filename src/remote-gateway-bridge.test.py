@@ -1481,7 +1481,7 @@ def main() -> int:
         rtc._log = _real_log
     _posted = STATE["results"][_before:]
     _body = (_posted[0].get("body") or "") if _posted else ""
-    check(bool(_posted) and _dr.MALFORMED_TEMPLATE in _body,
+    check(bool(_posted) and _dr.NO_ANSWER_FOUND in _body,
           "malformed dedup holder REPORTS via the shared plan, not a silent close")
     check(_body.strip() != "[no-send]",
           "malformed holder is not retired as an ordinary skip")
