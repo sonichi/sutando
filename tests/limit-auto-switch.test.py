@@ -722,9 +722,9 @@ class Scrolled(Base):
         typed, marked = [], []
 
         def run(argv, **k):
-            if argv[0] == "tmux" and "if-shell" in argv:
-                self.assertIn("#{C:Select model}", argv[-2], "tmux itself looks before it sends")
-                self.press(argv[-1].split()[-1])
+            if argv[1].endswith("tmux-pane-keys.sh"):
+                self.assertEqual(argv[argv.index("--fence-keys") + 1], "#{C:Select model}", "tmux itself looks before it sends")
+                self.press(argv[-1])
                 return subprocess.CompletedProcess(argv, 0)
             if argv[0] == "tmux":
                 return subprocess.CompletedProcess(argv, 0, stdout=self.look())
@@ -762,8 +762,6 @@ class Scrolled(Base):
         self.assertFalse(las.press_in_menu("/s", "s", "Down", run=mock.Mock(side_effect=OSError())))
         self.assertTrue(las.press_in_menu("/s", "s", "Down", run=lambda *a, **k: subprocess.CompletedProcess(a, 0)))
         never = mock.Mock(side_effect=AssertionError("no key"))
-        with mock.patch.object(las.tmux_pane_keys, "hold_gate", lambda: contextlib.nullcontext(False)):
-            self.assertFalse(las.press_in_menu("/s", "s", "Down", run=never), "a launcher holds the input")
         for key in ("Enter", "Left", "Right", "Up", "1"):
             with self.assertRaises(ValueError):
                 las.press_in_menu("/s", "s", key, run=never)

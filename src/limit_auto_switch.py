@@ -413,25 +413,16 @@ def _mark_opened(state_dir: str, session: str) -> None:
     self_opened_gate.record(state_dir, session, "limit-auto-switch", 5.0, model_menu.OPEN_S, attended_s=model_menu.OPEN_S)
 
 
-#: The menu is on screen, the pane is in no mode, and no person's typing lease stands on it.
-_IN_MENU = "#{&&:#{C:Select model},#{&&:#{==:#{pane_in_mode},0},#{==:#{%s},}}}" % tmux_pane_keys.TYPIST_OPTION
-
-
 def press_in_menu(socket: str, session: str, key: str, run=subprocess.run) -> bool:
-    """Down or Escape to the model menu, only while the pane shows it: tmux looks and sends in one step. Not through
-    src/tmux-pane-keys.sh, whose claim takes seconds on a busy computer and would leave the menu standing there: neither
-    key chooses or types anything, and `read` looks after each. A launcher's hold (hold_gate) stands."""
+    """Down or Escape to the model menu through the one key sender, fenced: tmux checks that the pane shows the menu and
+    sends in one step. True once it went."""
     if key not in ("Down", "Escape"):
         raise ValueError(f"no key for reading a menu: {key}")
-    pane = f"={session}:"
-    with tmux_pane_keys.hold_gate() as may:
-        if not may:
-            return False
-        try:
-            return run(["tmux", "-S", socket, "if-shell", "-F", "-t", pane, _IN_MENU, f"send-keys -t '{pane}' {key}"],
-                       capture_output=True, text=True, timeout=10, stdin=subprocess.DEVNULL).returncode == 0
-        except (OSError, subprocess.SubprocessError):
-            return False
+    try:
+        return run(tmux_pane_keys.fence_keys_argv(socket, f"={session}:", "#{C:Select model}", key), capture_output=True,
+                   text=True, timeout=tmux_pane_keys.TIMEOUT_S, stdin=subprocess.DEVNULL).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
 
 
 def step(memo: Dict, workspace: Path, socket: str, session: str, runtime: Optional[str], prompt: Optional[str],
