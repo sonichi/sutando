@@ -269,7 +269,7 @@ class OutageTest(unittest.TestCase):
     def test_a_lost_reply_is_noted_without_its_payload_or_its_question(self):
         self.reply()
         with patch.object(gw, "find_task_file", lambda *_a: self.tasks):       # reading a folder is an OSError
-            gw._note_lost_reply(TID, {"payload": "{", "retry": {"started_at": START}}, None)
+            gw._note_lost_reply(TID, {"payload": "{", "retry": {"started_at": START}, "made_for": {"agent": AGENT, "owner": OWNER}}, None)
         (entry,) = gw._load_lost_replies().values()
         self.assertEqual(gw._lost_reply_line(entry, self.now), "one of my answers")
 
@@ -399,12 +399,33 @@ class OutageTest(unittest.TestCase):
         self.assertEqual(len(self.server.dms), 1)
         self.assertEqual(self.state_of(), "told")
 
-    def test_a_reply_lost_with_no_verified_owner_is_held(self):
+    def test_an_owner_who_came_before_the_giving_up_never_gets_the_old_one_s_question(self):
+        self.reply()
+        self.server.down = 503
+        self.run_for(HOUR, step=300.0)
+        self.owner = self.server.owner = NEXT_OWNER
+        self.server.members = {AGENT, NEXT_OWNER}
+        self.restart()
+        self.run_for(25 * HOUR, step=900.0)
+        self.polled()
+        self.drain(3)
+        self.assertEqual((self.server.dms, self.notices(), self.state_of()), ([], [], None))
+        self.owner = self.server.owner = OWNER
+        self.server.members = {AGENT, OWNER}
+        self.drain(3)
+        self.assertIn("What is the plan?", self.server.dms[0][1])
+
+    def test_a_reply_that_entered_delivery_with_no_verified_owner_is_held_without_its_words(self):
         self.owner = ""
-        self.lose()
+        self.reply()
+        self.server.down = 503
+        self.run_for(MINUTE)
         self.owner = OWNER
+        self.run_for(25 * HOUR, step=900.0)
+        self.polled()
         self.drain(3)
         self.assertEqual((self.server.dms, self.state_of()), ([], None))
+        self.assertNotIn("What is the plan?", gw.LOST_REPLIES_FILE.read_text())
 
     def test_a_refused_notice_is_owed_again_and_only_a_confirmed_one_is_told(self):
         self.lose()

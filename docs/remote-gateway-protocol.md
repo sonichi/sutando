@@ -1042,7 +1042,8 @@ A reply that goes out more than an hour after it was written starts with
 `(written at 7:50 PM)`, in the bridge machine's local time, with the date when that is not
 today. The stored payload stays as published; only the request carries the note. When the
 window closes without an accept, the reply's question, room and time are kept in
-`state/remote-lost-replies[.<instance>].json` with the agent and owner verified then, and once a
+`state/remote-lost-replies[.<instance>].json` with the agent and owner that were verified when
+the reply first entered delivery (with neither question nor room when they were not), and once a
 task poll is answered again the owner gets one direct message naming the replies that could not be
 delivered. It is an owner notice, bound to that agent, owner and DM and checked again right before
 its send; with no verified owner, or another one, it is held. An entry is `queued` once the message

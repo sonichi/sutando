@@ -45,6 +45,7 @@ class DesignAClaimBackend:
     persists_provider_ref = True       # ...and the provider's reference (an event id)
     records_source_digest = True       # publish(source_ready_sha256=) persists the source
     records_lifecycle = True           # publish(lifecycle=) persists the claim the item was published under
+    records_made_for = True            # publish(made_for=) persists the agent and owner the item was first for
 
     capabilities = BackendCapabilities(supports_force_release=True)
 
@@ -64,7 +65,8 @@ class DesignAClaimBackend:
     def publish(self, item_id: str, payload: bytes, *,
                 republish_delivered: Optional[bool] = None,
                 source_ready_sha256: Optional[str] = None,
-                lifecycle: Optional[dict] = None) -> bool:
+                lifecycle: Optional[dict] = None,
+                made_for: Optional[dict] = None) -> bool:
         allow_republish = (self.republish_delivered if republish_delivered is None
                            else republish_delivered)
         with outbox._item_lock(self.root, item_id):
@@ -86,6 +88,8 @@ class DesignAClaimBackend:
             }
             if lifecycle is not None:
                 record["lifecycle"] = dict(lifecycle)
+            if made_for is not None:
+                record["made_for"] = dict(made_for)     # whose it was when it first entered delivery
             outbox._write_item(self.root, item_id, record)
             return True
 

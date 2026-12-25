@@ -11894,6 +11894,8 @@ def _deliver_result_payload(tid: str, broker_tid: str, body: str,
             return False
         claim = noted
         extra["lifecycle"] = _lifecycle_of(broker_tid, claim)
+    if getattr(core.backend, "records_made_for", False) and read_item(core.backend.root, item_id) is None:
+        extra["made_for"] = dict(zip(("agent", "owner"), _verified_connection()))
     if item_id != broker_tid and not woken_item:
         # A wake's item is its episode's own, so a delivered one is this result: re-offered, not re-sent.
         core.backend.publish(item_id, payload, republish_delivered=True, **extra)
@@ -12201,8 +12203,8 @@ def _change_lost_replies(entries: "dict[str, dict]") -> bool:
 
 def _note_lost_reply(tid: str, record: dict, generation) -> bool:
     """Keep what the owner is told about a reply given up on: which question, where, when it was written,
-    and the agent and owner it was for, as verified now. False when it could not be kept. A lease
-    close or a fold had nothing to show, so nothing was lost."""
+    and the agent and owner it was for when it first entered delivery. False when it could not be kept.
+    A lease close or a fold had nothing to show, so nothing was lost."""
     try:
         doc = json.loads(record.get("payload") or "")
     except (TypeError, ValueError):
@@ -12214,9 +12216,11 @@ def _note_lost_reply(tid: str, record: dict, generation) -> bool:
     lost = _load_lost_replies()
     if lost is not None and tid in lost and lost[tid].get("run") == run:
         return True
+    made_for = record.get("made_for") if isinstance(record.get("made_for"), dict) else {}
+    agent, owner = (str(made_for.get(k) or "") for k in ("agent", "owner"))
     asked = room = ""
     tfile = find_task_file(TASKS_DIR, tid) or find_archived_task(TASKS_DIR, tid)
-    if tfile is not None:
+    if tfile is not None and agent and owner:       # nobody it is known to be for: kept without its words
         try:
             task = local_task_protocol.parse_task_headers_trusted(
                 tfile.read_text(encoding="utf-8", errors="replace"))
@@ -12224,7 +12228,6 @@ def _note_lost_reply(tid: str, record: dict, generation) -> bool:
             room = str(task.headers.get("room_name") or "")
         except OSError:
             pass
-    agent, owner = _verified_connection()
     if lost is None or not _change_lost_replies({tid: {
             "asked": _short(asked), "room": _short(room), "gave_up_at": time.time(), "run": run,
             "agent": agent, "owner": owner,
@@ -12233,7 +12236,7 @@ def _note_lost_reply(tid: str, record: dict, generation) -> bool:
                      f"result {tid}: given up on, and the owner's notice about it could not be saved")
         return False
     if not (agent and owner):
-        _log(f"result {tid}: given up on with no verified owner to tell; the notice is held")
+        _log(f"result {tid}: given up on, and whose it was is not known; the notice is held")
     return True
 
 
