@@ -536,7 +536,7 @@ class EngineWriters(Case):
 class RealWindows(Case):
     """A folder made by plain mkdir under a parent this test gives an inheritable entry for
     Users, so a new file there is open to them unless the writer says otherwise. The linked-file
-    cases need an ordinary temp folder: a packaged app's virtualised one refuses to list names."""
+    cases keep their names in sign-in folders, so they hold where Windows will not list names too."""
 
     def setUp(self):
         super().setUp()
@@ -597,9 +597,9 @@ class RealWindows(Case):
     def linked(self):
         """An open file under app/, the trusted folder, reached here through an 8.3 or plain path."""
         app, other = self.folder / "app", self.folder / "app-other"
-        for made in (app / "channels", app / "workspace" / "channels", app / "engine", other):
+        for made in (app / "channels" / "ag2space", self.second(app).parent, app / "engine", other):
             os.makedirs(made)
-        first = app / "channels" / ".env"
+        first = app / "channels" / "ag2space" / ".env"
         first.write_text("x")
         layer = private_file._windows()
         with layer.open_existing(str(first)) as handle:
@@ -609,9 +609,23 @@ class RealWindows(Case):
         self.assertEqual(self.others(first), ("S-1-5-32-545",), "the folder hands nothing down: the test proves nothing")
         return app, other, first
 
+    @staticmethod
+    def second(app):
+        return app / "workspace" / ".claude-sutando" / "channels" / "ag2space" / ".env"
+
+    def lists_names(self, path):
+        """Whether Windows lists the names of this file, which must have more than one."""
+        layer = private_file._windows()
+        with layer.open_existing(str(path)) as handle:
+            try:
+                layer.names(handle, layer.facts(handle).links)
+            except private_file.NamesUnlisted:
+                return False
+        return True
+
     def test_a_file_with_every_name_under_the_trusted_folder_is_repaired_for_all_of_them(self):
         app, _, first = self.linked()
-        second, said = app / "workspace" / "channels" / ".env", []
+        second, said = self.second(app), []
         os.link(first, second)
         self.assertEqual(private_file.repair(first, log=said.append).skipped, NO_ROOT)
         self.assertEqual(private_file.repair(first, log=said.append, roots=[str(app).upper()]),
@@ -622,16 +636,29 @@ class RealWindows(Case):
         app, other, first = self.linked()
         outside, said = other / ".env", []
         os.link(first, outside)
-        self.assertEqual(private_file.repair(first, log=said.append, roots=[str(app)]).skipped, OUTSIDE)
+        why = OUTSIDE if self.lists_names(first) else private_file.UNLISTED
+        self.assertEqual(private_file.repair(first, log=said.append, roots=[str(app)]).skipped, why)
         self.assertEqual((self.others(first), self.others(outside), said), (("S-1-5-32-545",),) * 2 + ([],))
+
+    def test_a_name_in_an_app_folder_that_holds_no_sign_ins_is_repaired_only_where_names_are_listed(self):
+        app, _, first = self.linked()
+        copy, said = app / "engine" / "copy.env", []
+        os.link(first, copy)
+        done = private_file.repair(first, log=said.append, roots=[str(app)])
+        if self.lists_names(first):
+            self.assertEqual(done, private_file.Repair(removed=("S-1-5-32-545",)))
+            self.assertEqual((self.others(first), self.others(copy), len(said)), ((), (), 1))
+        else:
+            self.assertEqual(done.skipped, private_file.UNLISTED)
+            self.assertEqual((self.others(first), self.others(copy), said), (("S-1-5-32-545",),) * 2 + ([],))
 
     def test_a_path_through_a_junction_is_judged_by_the_files_real_names(self):
         app, other, first = self.linked()
-        second, said = app / "workspace" / "channels" / ".env", []
+        second, said = self.second(app), []
         os.link(first, second)
         for target, link in ((app / "workspace", app / "engine" / "workspace"), (app, other / "app")):
             self.junction(link, target)
-        through = app / "engine" / "workspace" / "channels" / ".env"
+        through = app / "engine" / "workspace" / ".claude-sutando" / "channels" / "ag2space" / ".env"
         self.assertEqual(private_file.repair(through, log=said.append, roots=[str(other / "app")]),
                          private_file.Repair(removed=("S-1-5-32-545",)), "the trusted folder is resolved through its link")
         self.assertEqual((self.others(first), self.others(second), len(said)), ((), (), 1))

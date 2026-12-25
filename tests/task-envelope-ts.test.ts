@@ -100,6 +100,14 @@ describe('task_envelope.ts', () => {
 });
 
 /** Runs `body` as a Windows process would see itself, in a workspace with no key yet. */
+const HOST_IS_WINDOWS = process.platform === 'win32';
+
+/** How many accounts besides the owner, SYSTEM and Administrators can open the file (Windows). */
+function othersWithAccess(path: string): string {
+	const py = ['import sys', `sys.path.insert(0, ${JSON.stringify(join(REPO, 'src'))})`, 'import private_file as p', 'layer = p._windows()', 'with layer.open_existing(sys.argv[1]) as handle:', '    print(len(p.others_with_access(layer.facts(handle))))'].join('\n');
+	return execFileSync('python3', ['-c', py, path], { encoding: 'utf-8' }).trim();
+}
+
 function onWindows(body: (ws: string) => void): void {
 	const ws = mkdtempSync(join(tmpdir(), 'envelope-ts-win-'));
 	const real = Object.getOwnPropertyDescriptor(process, 'platform')!;
@@ -142,7 +150,8 @@ describe('task_envelope.ts on Windows, where a file mode protects nothing', () =
 		onWindows((ws) => {
 			const stamped = stampText(BODY, ws);
 			assert.ok(existsSync(keyPath(ws)));
-			assert.equal(statSync(keyPath(ws)).mode & 0o777, 0o600);
+			if (HOST_IS_WINDOWS) assert.equal(othersWithAccess(keyPath(ws)), '0');
+			else assert.equal(statSync(keyPath(ws)).mode & 0o777, 0o600);
 			const py = ['import sys', `sys.path.insert(0, ${JSON.stringify(join(REPO, 'src'))})`, 'from pathlib import Path', 'from task_envelope import verify_text', 'print(verify_text(sys.stdin.read(), Path(sys.argv[1]))["verdict"])'].join('\n');
 			assert.equal(execFileSync('python3', ['-c', py, ws], { input: stamped, encoding: 'utf-8' }).trim(), 'verified');
 		});

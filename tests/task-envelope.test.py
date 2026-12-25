@@ -177,7 +177,13 @@ class EnvelopeContract(unittest.TestCase):
                              capture_output=True, text=True)
         self.assertEqual((run.returncode, run.stdout, run.stderr), (0, "", ""))
         key = E.key_path(self.ws)
-        self.assertEqual(key.stat().st_mode & 0o777, 0o600)
+        if os.name == "nt":
+            import private_file
+            layer = private_file._windows()
+            with layer.open_existing(str(key)) as handle:
+                self.assertEqual(private_file.others_with_access(layer.facts(handle)), ())
+        else:
+            self.assertEqual(key.stat().st_mode & 0o777, 0o600)
         self.assertEqual(E.load_key(self.ws), bytes.fromhex(key.read_text().strip()))
 
     def test_displaced_stamp_reads_unsigned_not_invalid(self):
