@@ -13202,7 +13202,7 @@ def _settle_proactive_room() -> None:
 
 
 # Told of every poll by the loop; the 👀 receipt reads it, so it leaves no mark in a room watched quietly.
-_WATCHED_ROOMS = default_observer.RoomWatch()
+_WATCHED_ROOMS = default_observer.RoomWatch(_STATE / f"watched-rooms{_INST_SUFFIX}.json")
 
 
 def _react_sender(timeout: int = 10):
@@ -13898,7 +13898,8 @@ def main() -> int | None:
             _RESP_META.last = None
             try:
                 # The whole poll is bounded, not each socket read: a body that drips held it open.
-                resp = _req("GET", _poll_path(_poll_wait(inflight)),
+                path = _poll_path(_poll_wait(inflight))
+                resp = _req("GET", path,
                             timeout=POLL_READ_TIMEOUT_S,
                             deadline=time.monotonic() + POLL_READ_TIMEOUT_S)
                 last_poll_ok = poll_grace_since = time.time()
@@ -13933,7 +13934,7 @@ def main() -> int | None:
             added = False
             pending_ack = []
             tasks, fates = _receive_round(poll_owner.tasks(resp, _poll_task_list(resp)))
-            _WATCHED_ROOMS.heard(tasks, answered)
+            _WATCHED_ROOMS.heard(tasks, answered and "max_tasks=" not in path)
             # Every task's first ack goes before any retry, so one bad link delays no sibling.
             dropped: list = []
             # First and on its own, so a slow task ahead cannot hold it past its delivery lease.

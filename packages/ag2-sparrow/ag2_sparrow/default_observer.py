@@ -3,10 +3,12 @@ messages. OPT-IN (SPARROW_OBSERVE_REACT=1) — it scopes by room_id alone, less 
 rooms the agent watches quietly (`RoomWatch`), where nothing of it may be seen."""
 from __future__ import annotations
 
+import json
 import os
 import queue
 import threading
 import time
+from pathlib import Path
 
 from . import agent_triggers, diagnostics
 
@@ -36,16 +38,48 @@ _UNKNOWN_MAX_S = 300.0
 
 class RoomWatch:
     """Which rooms the agent watches quietly. An event does not say; the tasks do: in such a room the platform
-    serves every message as a task that carries its watch words (`agent_triggers.served_facts`)."""
+    serves every message as a task that carries its watch words (`agent_triggers.served_facts`).
 
-    def __init__(self):
+    The list is kept in `path`, as a restart must not forget it: the task that named a room is not served again.
+    With no list to load, or one that cannot be read or written, nothing is known for a while, or at all."""
+
+    def __init__(self, path: "Path | None" = None):
+        self._path = path
         self._quiet: set = set()
-        self._empty_at = float("-inf")
+        self._empty_at = self._known_from = float("-inf")
         self._told = threading.Condition()
+        self._load()
 
-    def heard(self, tasks, answered: bool = True) -> None:
-        """One poll's tasks. `answered` False: the poll timed out, so an empty list proves nothing."""
+    def _load(self) -> None:
+        if self._path is None:
+            return
+        try:
+            rooms = json.loads(self._path.read_text(encoding="utf-8"))
+            if not isinstance(rooms, list) or not all(isinstance(r, str) for r in rooms):
+                raise ValueError("not a list of rooms")
+            self._quiet = set(rooms)
+        except FileNotFoundError:       # a first run: no message from before it may still get a receipt
+            self._known_from = time.monotonic() + _UNKNOWN_MAX_S
+            self._keep()
+        except (OSError, ValueError):
+            self._known_from = float("inf")
+
+    def _keep(self) -> None:
+        if self._path is None:
+            return
+        tmp = self._path.with_name(f".{self._path.name}.{os.getpid()}.tmp")
+        try:
+            self._path.parent.mkdir(parents=True, exist_ok=True)
+            tmp.write_text(json.dumps(sorted(self._quiet)), encoding="utf-8")
+            os.replace(tmp, self._path)
+        except OSError:
+            self._known_from = float("inf")
+
+    def heard(self, tasks, whole: bool = True) -> None:
+        """One poll's tasks. `whole` False: it timed out or asked for one task only, so an empty list does not
+        say that nothing is waiting."""
         with self._told:
+            before = set(self._quiet)
             for task in tasks:
                 room = str(task.get("channel_id") or "")
                 if not room or task.get("channel_kind") == "dm":
@@ -55,7 +89,9 @@ class RoomWatch:
                     self._quiet.add(room)
                 elif "mentions_you" in task:        # a room message with no such word: not watched, or no longer
                     self._quiet.discard(room)
-            if answered and not tasks:
+            if self._quiet != before:
+                self._keep()
+            if whole and not tasks:
                 self._empty_at = time.monotonic()
             self._told.notify_all()
 
@@ -63,7 +99,9 @@ class RoomWatch:
         """Whether nothing may be shown in `room` for a message that came at `since`. None: not known yet, as no
         poll has come back empty since, so its task may still be on its way."""
         with self._told:
-            return True if room in self._quiet else False if self._empty_at >= since + _SETTLE_S else None
+            if room in self._quiet:
+                return True
+            return False if self._empty_at >= max(since + _SETTLE_S, self._known_from) else None
 
     def wait(self, timeout: float) -> None:
         with self._told:

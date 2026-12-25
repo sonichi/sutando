@@ -344,8 +344,8 @@ marked `watch_mode: observe`, and only to an engine that says `watch-observe-v1`
 heartbeat. Sparrow says it only when its host sets `OBSERVE_PLAYBOOK_INSTALLED` (a `() -> bool`,
 asked each time) and that answers `True`: the host has a playbook that decides what is worth
 telling the owner. A standalone Sparrow, or any engine without such a playbook, never says it,
-so the platform starts no watch for that agent and sends it no such message. With
-`SPARROW_OBSERVE_REACT` on, no receipt is put on any message of a room the agent watches this way.
+so the platform starts no watch for that agent and sends it no such message. Leave
+`SPARROW_OBSERVE_REACT` off for an agent that watches: that receipt goes by room, not by message.
 
 ## Acting in AG2 Space: the MCP server (`ag2-sparrow-mcp`)
 
@@ -1384,7 +1384,7 @@ task delivery — a channel failure never affects the task loop.
 | Env | Meaning |
 |---|---|
 | `SPARROW_EVENTS` | `1` enables the event channel + consumer (default off) |
-| `SPARROW_OBSERVE_REACT` | `1` enables the built-in 👀 observed-receipt (default off). Off by default because the receipt is scoped by room id alone — no owner/DM scope, allowlist, or mention test — so it must not react in shared rooms without an explicit choice. Never in a room the agent watches quietly: a receipt waits until a poll shows whether it does, so it comes a little after the message |
+| `SPARROW_OBSERVE_REACT` | `1` enables the built-in 👀 observed-receipt (default off). Off by default because the receipt is scoped by room id alone — no owner/DM scope, allowlist, or mention test — so it must not react in shared rooms without an explicit choice. Leave it off for an agent that watches rooms quietly: a receipt is held back where the agent knows it does, which is not always in time |
 | `SPARROW_HA_OWNER` | owner mxid; enables human-action decision routing — the owner's typed/reacted answers to pending question cards resolve them. HITL card clicks use it when set, else the owner the gateway registry (`/v1/agents`) names for this agent |
 | `SPARROW_HA_ROOM` | room id where question cards are posted (with `SPARROW_HA_OWNER`) |
 | `SPARROW_HA_A2UI` | `1` attaches interactive A2UI blocks to cards (default off; requires a client that renders them) |
