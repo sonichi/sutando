@@ -33,7 +33,7 @@ import threading
 import time
 import uuid
 
-from ... import (account_request, account_switch, card_desk, connector_cards, desktop_accounts, held_start, live_view,
+from ... import (account_request, account_switch, card_desk, claude_signin_rules, connector_cards, desktop_accounts, held_start, live_view,
                  mcp_auth, mcp_stdio, model_switch, quota_notice, runtime_report, signin_watch, turn_error)
 from ...acp_host import quoted
 from ...bounded_file_read import read_regular
@@ -276,7 +276,7 @@ def limit_windows(limits: dict) -> list:
     out = []
     for lid in sorted(limits, key=lambda i: (i != MAIN_LIMIT, i)):
         snap = limits[lid]
-        lead = "" if lid == MAIN_LIMIT else "%s \u00b7 " % (snap.get("limitName") or lid)
+        lead = "" if lid == MAIN_LIMIT else "%s \u00b7 " % (claude_signin_rules.plan_label(snap.get("limitName")) or "Another limit")
         for key in ("primary", "secondary"):
             w = snap.get(key)
             row = runtime_report.window(lead + (runtime_report.span(w.get("windowDurationMins")) or key + " limit"),
@@ -782,7 +782,7 @@ class Connector:
             self.saw_usage(answer)
             return usage_state(answer)
         except Exception as e:  # noqa: BLE001 - advisory: the card asked for is shown as before
-            log("usage not read:", "%s: %s" % (type(e).__name__, str(e)[:120]))
+            log("usage not read:", type(e).__name__)
             return None
 
     # ── the report its heartbeat carries (runtime_report): nothing here starts a sign-in or a turn ──

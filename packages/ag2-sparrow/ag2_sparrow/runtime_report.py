@@ -7,7 +7,7 @@ which keeps no full address); the bridge only reads it, so a beat never waits on
 
     <bridge state dir>/runtime-report.json (0600, written whole then renamed in)
     {"v": 1, "runtime": "<the runtime's own name>", "at": <epoch s>,
-     "model": {"id", "name"} | null, "plan": str | null, "email": str | null,
+     "model": {"id", "name"} | null, "plan": str | null, "email": str | null, "signin_at": <epoch s> | null,
      "quota": {"status": "ok" | "not_logged_in" | "token_expired", "checked_at": <epoch s>,
                "windows": [{"label", "used_pct", "resets_at": <epoch s> | null}]} | null,
      "scope": "<hash of all the runtime names of the account>" | null}
@@ -39,7 +39,7 @@ STATUSES = (OK, NOT_LOGGED_IN, TOKEN_EXPIRED)
 MAX_WINDOWS, LABEL_MAX = 12, 64
 MAX_BYTES = 64 * 1024
 REFRESH_S = 60.0                    # the same facts told again move the report's time no sooner than this
-QUOTA_MAX_AGE_S = 86400.0           # usage learned longer ago than this is not reported
+QUOTA_MAX_AGE_S = 86400.0           # usage, and the address, last confirmed longer ago than this is not reported
 _EPOCH_MIN, _EPOCH_MAX = 1_500_000_000, 4_102_444_800
 _RUNTIME = re.compile(r"[a-z0-9][a-z0-9_-]{0,31}")
 _MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]*(?:\[[A-Za-z0-9._-]+\])?")
@@ -86,18 +86,21 @@ class Report:
     def __init__(self, bridge_state, runtime: str, log: Callable = lambda *a: None, clock: Callable[[], float] = time.time):
         self.path = Path(str(bridge_state)) / FILE if bridge_state else None
         self.runtime, self._log, self._clock = runtime, log, clock
-        self.held = {"model": None, "plan": None, "email": None, "quota": None, "scope": None}
+        self.held = {"model": None, "plan": None, "email": None, "quota": None, "scope": None, "signin_at": None}
         kept = _load(self.path) if self.path else {}
         if kept.get("runtime") == runtime:
             self.held.update({k: kept[k] for k in self.held if k in kept})
         self._at = 0.0
 
-    def _tell(self, **changes) -> None:
-        """Keep `changes` (model, plan, email, quota) and write the report when they differ from it, or it is REFRESH_S old."""
+    def _tell(self, confirm: bool = False, **changes) -> None:
+        """Keep `changes` (model, plan, email, quota) and write the report when they differ from it, or it is REFRESH_S old.
+        `confirm`: the sign-in itself was just told, which dates the address (`signin_at`)."""
         now = self._clock()
         if all(self.held.get(k) == v for k, v in changes.items()) and 0 <= now - self._at < REFRESH_S:
             return
         self.held.update(changes)
+        if confirm:
+            self.held["signin_at"] = int(now) if changes.get("email") else None
         if not self.path or not self.path.parent.is_dir():
             return
         try:
@@ -121,7 +124,7 @@ class Report:
         same = self.in_scope(scope) and email == self.held.get("email") and isinstance(quota, dict) and quota.get("status") == status
         if windows is not None or not same:
             quota = self._quota(status, windows or ())
-        self._tell(email=email, plan=plan, quota=quota, scope=scope)
+        self._tell(confirm=True, email=email, plan=plan, quota=quota, scope=scope)
 
     def in_scope(self, scope: Optional[str]) -> bool:
         """Whether what is reported was learned on the sign-in `scope`; False when either is not known."""
@@ -141,7 +144,7 @@ class Report:
             self.tell_signin(status, windows=())
 
     def forget_signin(self) -> None:
-        self._tell(email=None, plan=None, quota=None, scope=None)
+        self._tell(email=None, plan=None, quota=None, scope=None, signin_at=None)
 
     def _quota(self, status: str, windows) -> dict:
         """A quota part told now; one that replaces windows is dated after them even within the same second."""
@@ -161,17 +164,28 @@ def _load(path) -> dict:
     return got if isinstance(got, dict) and got.get("v") == VERSION and _RUNTIME.fullmatch(str(got.get("runtime"))) else {}
 
 
-def profile(report: dict) -> Optional[dict]:
-    """The report's runtime_profile.v1 block; None without a usable model, which the block must name."""
+def _model_id(value: Any) -> Optional[str]:
+    """The model's id as the block's pattern allows it: other characters (a vendor path, a tag) become `-`."""
+    if not isinstance(value, str):
+        return None
+    mid = re.sub(r"[^A-Za-z0-9._+\[\]-]+", "-", value.strip())
+    mid = re.sub(r"^[^A-Za-z0-9]+", "", mid)[:64]
+    return mid if mid and _MODEL_ID.fullmatch(mid) else None
+
+
+def profile(report: dict, now: float) -> Optional[dict]:
+    """The report's runtime_profile.v1 block; None without a usable model, which the block must name. The
+    address goes out only while its sign-in was told within QUOTA_MAX_AGE_S."""
     model, at = report.get("model"), _epoch(report.get("at"))
-    mid = model.get("id") if isinstance(model, dict) else None
-    if at is None or not isinstance(mid, str) or len(mid) > 64 or not _MODEL_ID.fullmatch(mid):
+    mid = _model_id(model.get("id")) if isinstance(model, dict) else None
+    if at is None or mid is None:
         return None
     plan = report.get("plan")
     block = {"v": 1, "reported_at": at,
              "model": {"id": mid, "display_name": _label(model.get("name")) or mid, "runtime": report["runtime"]},
              "switch_options": [], "plan": rules.plan(plan, None), "workers": []}
-    who = rules.identity(report.get("email"), None)
+    confirmed = _epoch(report.get("signin_at")) or at
+    who = rules.identity(report.get("email"), None) if now - confirmed < QUOTA_MAX_AGE_S else None
     return {**block, "identity": who} if who else block
 
 
@@ -203,6 +217,7 @@ class Reader:
         lands meanwhile is in both or in neither."""
         try:
             report = _load(os.path.join(str(self._state()), FILE))
-            return profile(report), quota(report, self._clock())
+            now = self._clock()
+            return profile(report, now), quota(report, now)
         except Exception:  # noqa: BLE001 -- advisory; the beat goes out without them
             return None, None

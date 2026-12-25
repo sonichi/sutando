@@ -183,6 +183,32 @@ class Reading(Base):
         self.assertEqual([rr.span(m) for m in (300, 10080, 1440, 90, 0, -5, None, True, 2.5)],
                          ["5-hour", "7-day", "1-day", "90-minute", None, None, None, None, None])
 
+    def test_an_address_nobody_confirmed_for_a_month_is_not_sent(self):
+        self.write(model=self.MODEL, email="owner@example.com", plan="ChatGPT Pro", at=int(self.now - 30 * 86400))
+        self.assertNotIn("identity", self.blocks()[0] or {})
+
+    def test_an_address_other_facts_refreshed_but_nobody_confirmed_is_not_sent(self):
+        report = rr.Report(self.state, "codex", clock=lambda: self.now)
+        report.tell_model("gpt-5.5")
+        report.tell_signin(rr.OK, email="owner@example.com")
+        self.assertEqual(self.blocks()[0]["identity"], {"email": "owner@example.com"})
+        self.now += 2 * 86400
+        report.tell_model("gpt-5.4")                                    # the file is written again, the sign-in is not told
+        self.assertNotIn("identity", self.blocks()[0])
+        report.tell_signin(rr.OK, email="owner@example.com")            # the next confirmation
+        self.assertEqual(self.blocks()[0]["identity"], {"email": "owner@example.com"})
+
+    def test_an_account_that_is_gone_is_taken_back_whatever_the_model_is_called(self):
+        report = rr.Report(self.state, "codex")
+        report.tell_model("gpt-5.5")
+        report.tell_signin(rr.OK, email="owner@example.com")
+        self.assertEqual(self.blocks()[0]["identity"], {"email": "owner@example.com"})
+        report.tell_model("openai/gpt-oss:20b")
+        report.switched(rr.NOT_LOGGED_IN)
+        self.assertIsNotNone(self.blocks()[0], "no block: a server that keeps the last one keeps the address")
+        self.assertNotIn("identity", self.blocks()[0])
+        validate("runtime_profile.v1", self.blocks()[0])
+
 
 class Bridge(Base):
     def setUp(self):
@@ -209,7 +235,7 @@ class Bridge(Base):
             return self.sent[-1] if rgb._post_heartbeat(set(), force=force) else None
 
     def report(self, used=40.0):
-        self.write(model=Reading.MODEL, email="owner@example.com", quota={
+        self.write(model=Reading.MODEL, email="owner@example.com", at=int(time.time()), quota={
             "status": "ok", "checked_at": time.time(), "windows": [{"label": "7-day", "used_pct": used, "resets_at": None}]})
 
     def test_the_beat_carries_both_blocks_and_leaves_v1_alone(self):
@@ -720,6 +746,29 @@ class CodexReports(Base):
         return c
 
     ACCOUNT = {"account": {"type": "chatgpt", "email": "owner@example.com", "planType": "plus"}, "requiresOpenaiAuth": True}
+
+    def test_a_limits_label_names_no_account(self):
+        for name, limit in (("an id", {}), ("an address", {"limitName": "owner@example.com"})):
+            with self.subTest(name):
+                c = self.connector(self.ACCOUNT, {"rateLimitsByLimitId": {
+                    "acct-1f2e3d4c5b6a7988": {**limit, "primary": {"usedPercent": 5, "windowDurationMins": 300}}}})
+                c.report_server()
+                labels = " ".join(w["label"] for w in self.blocks()[1]["windows"])
+                self.assertFalse("1f2e3d4c5b6a7988" in labels or "@" in labels, labels)
+                self.assertIn("Another limit", labels)
+
+    def test_an_error_about_the_account_is_not_copied_into_the_log(self):
+        c, err = self.connector(self.ACCOUNT), io.StringIO()
+        real = self.rpc.request
+
+        def request(method, params=None, timeout=120):
+            if method == "account/rateLimits/read":
+                raise RuntimeError("401: owner@example.com is not in workspace Acme")
+            return real(method, params, timeout)
+        with mock.patch.object(self.rpc, "request", request), contextlib.redirect_stderr(err):
+            c.report_server()
+        self.assertIn("usage not read", err.getvalue())
+        self.assertNotIn("owner@example.com", err.getvalue())
 
     def test_an_update_is_merged_and_another_limit_is_named(self):
         at = int(self.now) + 3600
