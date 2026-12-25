@@ -212,8 +212,12 @@ def keep(path: Path, results_dir: Path, *, move: bool = False) -> bool:
                 return True
             copy = home / f".{stem}.{os.getpid()}.{time.time_ns()}"
             shutil.copyfile(path, copy)
-            with open(copy, "rb+") as fh:
-                os.fsync(fh.fileno())
+            try:
+                with open(copy, "rb+") as fh:
+                    os.fsync(fh.fileno())
+            except OSError:
+                copy.unlink(missing_ok=True)
+                raise
             path = copy
         names = (undelivered_quarantine.quarantine_name(stem, time.time_ns() + n) for n in range(64))
         undelivered_quarantine.place_as(Path(path), home, names)
@@ -337,7 +341,8 @@ class Send:
         if what not in (Fate.NO_CONNECTION, Fate.REFUSED, Fate.PARTLY):
             what = Fate.UNCONFIRMED if self.begun else Fate.NO_CONNECTION
         if what in (Fate.NO_CONNECTION, Fate.REFUSED) and not self.tries.over(self.message, what, now, due):
-            proactive_recovery.clear_send(self.message)
+            if self.begun:
+                proactive_recovery.clear_send(self.message)     # its own only; a script that placed one takes it away itself
             self.again()
             return True
         self.end(what)
@@ -351,6 +356,13 @@ class Send:
         only the line is tried again (`tell_rest`, or the next start)."""
         with contextlib.suppress(ValueError):
             what = Fate(proactive_recovery.ended_as(self.message) or what)
+        if what in (Fate.NO_CONNECTION, Fate.REFUSED) and not proactive_recovery.ended_as(self.message):
+            # What came of the tries here says nothing about a send another mark tells of.
+            standing = proactive_recovery.not_ours(self.message)
+            if standing == proactive_recovery.BUSY:
+                self.busy()
+                return False
+            what = Fate.UNCONFIRMED if standing else what
         owed = not is_note(self.about) and not proactive_recovery.was_told(self.message)
         # One that was delivered, and could not be put away, is told without having ended.
         if self.stop is not None and (owed or not is_note(self.about) and proactive_recovery.ended_as(self.message)):

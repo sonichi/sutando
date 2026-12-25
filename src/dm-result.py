@@ -366,6 +366,8 @@ def main():
     # Still honor the two conventional help flags before any voice/network
     # checks: otherwise `--help` is interpreted as message text and delivered
     # to the owner's DM.
+    marked: list = []
+
     def begin():
         return None
     if len(sys.argv) == 2 and sys.argv[1] in ("-h", "--help"):
@@ -383,6 +385,8 @@ def main():
 
             def begin():
                 state = proactive_recovery.begin(path, "discord")
+                if state == proactive_recovery.SENDING:
+                    marked.append(path)
                 return {proactive_recovery.SENDING: None, proactive_recovery.NO_MARK: NOT_OFFERED}.get(state, NOT_MINE)
     else:
         text = " ".join(sys.argv[1:])
@@ -412,6 +416,10 @@ def main():
     if send_dm(text, ended, begin):
         sys.exit(0)
     else:
+        if marked and ended and ended[0] in (REFUSED, NOT_OFFERED):
+            # Nothing arrived, so it may be tried again; the mark is this process's own, so nobody else takes it away.
+            import proactive_recovery
+            proactive_recovery.clear_send(marked[0])
         sys.exit(ended[0] if ended else UNCONFIRMED)
 
 
