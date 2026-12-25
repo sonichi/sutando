@@ -118,7 +118,7 @@ class OutageTest(unittest.TestCase):
         if trouble == "no id":
             return {"ok": True}
         if trouble:
-            raise urllib.error.HTTPError("https://gateway.invalid", trouble, "x", {}, io.BytesIO(b"{}"))
+            raise urllib.error.HTTPError("https://gateway.invalid", trouble, "x", {}, io.BytesIO(b'{"error": "refused"}'))
         return {"event_id": f"$event{len(self.server.dms)}"}
 
     def room_seen(self, room, _timeout):

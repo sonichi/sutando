@@ -365,7 +365,7 @@ class WhatAnAnswerProves(unittest.TestCase):
         except provider.ProviderBoundedRefused:
             return SIGN_IN
         except provider.ProviderRefused:
-            return NEVER_LEFT if provider._never_connected(error) else PASSING
+            return PASSING if isinstance(error, urllib.error.HTTPError) else NEVER_LEFT
         return "delivered"
 
     def test_every_status(self):

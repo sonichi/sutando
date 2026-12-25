@@ -139,7 +139,8 @@ class Handler(BaseHTTPRequestHandler):
             if STATE["force_room_502"]:
                 self.send_response(502); self.end_headers(); return
             if STATE["force_room_429"]:  # pragma: no cover - the server thread is outside the gate's trace
-                self.send_response(429); self.end_headers(); return
+                self.send_response(429); self.end_headers()
+                self.wfile.write(b'{"error": "too many"}'); return
             STATE["room_posts"].append(post)
             if STATE["force_room_400_body"] is not None:  # pragma: no cover - the server thread is outside the gate's trace
                 body = json.dumps(STATE["force_room_400_body"]).encode()
