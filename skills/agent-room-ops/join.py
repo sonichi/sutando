@@ -38,7 +38,7 @@ def join_room(room_id, agent_mxid=None, *, gate=None):
     try:
         http_json("POST", url, headers, {})
     except HTTPError as e:
-        return _result(False, room_id=room_id, reason=degrade_reason_from(e))
+        return _result(False, room_id=room_id, reason=degrade_reason_from(e, write=True))
     except (URLError, TimeoutError) as e:
         return _result(False, room_id=room_id, reason=f"network error: {e}")
     return _result(True, room_id=room_id)

@@ -421,29 +421,30 @@ def error_answer(err):
         pass
     if _CLOUDFLARE.search(raw) or headers.get("cf-mitigated"):
         ray = _RAY.fullmatch((headers.get("cf-ray") or "").strip())
-        sender = "Cloudflare" + (f", Ray ID {ray.group(0)}" if ray else "")
+        sender = "from Cloudflare" + (f", Ray ID {ray.group(0)}" if ray else "")
     elif raw.startswith("<") or "html" in (headers.get("Content-Type") or "").lower():
-        sender = "something in between"
+        sender = "with a web page"
     else:
         return None, ""
-    try:
-        server = urllib.parse.urlsplit(err.url or "").hostname or "the server"
-    except ValueError:
-        server = "the server"
-    if err.code == 403:
-        return None, (f"blocked before it reached {server} (403 from {sender}); the text may contain something its "
-                      "filter refuses, such as a command")
-    return None, f"HTTP {err.code} from {sender}, not an answer from {server}"
+    verb = "refused" if err.code < 500 else "answered"
+    return None, f"{verb} by something in between ({err.code} {sender})"
 
 
-def degrade_reason_from(err):
-    """degrade_reason() plus what the server actually said (`{"error": ...}`).
+# A page says who answered, never whether the server had already done the work: also a filter's own
+# block page can stand in for the answer to a write that went through.
+MAY_HAVE_ARRIVED = "; it is not certain whether it arrived"
+
+
+def degrade_reason_from(err, write=False):
+    """degrade_reason() plus what the server actually said (`{"error": ...}`); for a `write`, a page in the
+    answer's place says that the outcome is unknown.
 
     CONSUMES the response body: `err.read()` is single-shot, so a caller that
     also wants the parsed body must read it first and use degrade_reason_parsed.
     Measured 2026-09-02: a 403 that read "not a joined member" was really
     "platform grant events.subscribe missing" — a different subsystem entirely."""
-    return degrade_reason_parsed(err.code, *error_answer(err))
+    parsed, page = error_answer(err)
+    return degrade_reason_parsed(err.code, parsed, page + MAY_HAVE_ARRIVED if page and write else page)
 
 
 def quote(s):

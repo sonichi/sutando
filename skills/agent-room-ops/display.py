@@ -36,7 +36,7 @@ import urllib.parse
 import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from _gateway import error_answer, gate_allows, load_gate  # noqa: E402
+from _gateway import MAY_HAVE_ARRIVED, error_answer, gate_allows, load_gate  # noqa: E402
 
 HEX = re.compile(r"^#[0-9a-fA-F]{6}$")
 
@@ -47,10 +47,26 @@ def _req(url: str, token: str, method: str = "GET", body=None):
         "Authorization": f"Bearer {token}", "Content-Type": "application/json"})
     try:
         with urllib.request.urlopen(r, timeout=15) as resp:
-            return resp.status, json.loads(resp.read().decode() or "{}")
+            status, raw = resp.status, resp.read()
     except urllib.error.HTTPError as e:
         parsed, page = error_answer(e)
-        return e.code, {"error": page} if page else parsed or {}
+        return e.code, {"error": page + (MAY_HAVE_ARRIVED if method != "GET" else "")} if page else parsed or {}
+    except (urllib.error.URLError, OSError) as e:
+        return 0, {"error": f"network error: {e}" + (MAY_HAVE_ARRIVED if method != "GET" else "")}
+    try:
+        return status, json.loads(raw.decode() or "{}")
+    except ValueError:
+        return status, None
+
+
+def _settings(status, cur, profile):
+    """The settings a read shows, {} when the server says there are none, None when the read shows neither."""
+    if status == 404 and isinstance(cur, dict) and cur.get("errcode") == "M_NOT_FOUND":
+        return {}
+    if status != 200 or not isinstance(cur, dict):
+        return None
+    found = cur.get("space.ag2.identity", {}) if profile else cur
+    return found if isinstance(found, dict) else None
 
 
 def main(argv=None) -> int:
@@ -111,11 +127,11 @@ def main(argv=None) -> int:
     content = {}
     if not a.clear:
         st, cur = _req(f"{base}?user_id={uid}", token)
-        if a.profile and st == 200 and isinstance(cur, dict):
-            inner = cur.get("space.ag2.identity")
-            content = inner if isinstance(inner, dict) else {}
-        elif st == 200 and isinstance(cur, dict):
-            content = cur
+        content = _settings(st, cur, a.profile)
+        if content is None:
+            print(json.dumps({"ok": False, "status": st, "resp": cur, "reason":
+                              "the current settings could not be read, so nothing was written; --clear starts from none"}))
+            return 1
     if a.stripe:
         content["stripe"] = a.stripe == "on"
     if a.base_color:

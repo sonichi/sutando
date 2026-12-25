@@ -323,7 +323,8 @@ def op_unsupported(code: int, parsed, reason: str) -> bool:
     — so a 404 is not "no such verb" by status alone. Every 404 used to read
     as unsupported, which skipped the caller's `slug_handle` retry on every
     real miss and misreported the broker. The op is missing when a 404/405
-    carries no JSON body at all (a router with no route answers bare), or
+    carries no JSON body at all (a router with no route answers bare; a web
+    page is somebody else's answer, and the caller keeps it from here), or
     when the server names it: an "unknown op" error at 400, 404 or 405. Any
     other 404/405 with a JSON body is the op answering, and reads as a miss.
     """
@@ -361,7 +362,7 @@ def resolve_in_room(query: str, room_id: str) -> dict:
         # Read once: the parsed body feeds the reason and `op_unsupported`; an empty one is None, not `{}`.
         parsed, page = error_answer(e)
         reason = degrade_reason_parsed(e.code, parsed, page)
-        if op_unsupported(e.code, parsed, reason):
+        if not page and op_unsupported(e.code, parsed, reason):
             return {**out, "reason": reason, "unsupported": True}
         if e.code in (404, 405) and parsed is not None:
             answer = parse_resolve_user_response(parsed)
