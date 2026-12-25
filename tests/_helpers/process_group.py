@@ -37,25 +37,43 @@ def group_members(pgid: int) -> list[int]:
 
 def has_exited(pid: int) -> bool:
     """True once `pid` has exited, a zombie its parent has not reaped yet included.
-    A pid reused by another user's process reads as exited too."""
+    A pid reused by another user's process reads as exited too. Raises RuntimeError when
+    `ps` does not say what a pid that still answers is: that is no exit."""
+    def answers() -> bool:
+        try:
+            os.kill(pid, 0)
+        except (ProcessLookupError, PermissionError):
+            return False
+        return True
+    if not answers():
+        return True
     try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return True
-    except PermissionError:
-        return True
-    r = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True)
-    return r.stdout.strip().startswith("Z") or not r.stdout.strip()
+        r = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True)
+        stat, why = r.stdout.strip(), f"rc={r.returncode}: {r.stderr.strip()}"
+    except OSError as e:
+        stat, why = "", str(e)
+    if stat:
+        return stat.startswith("Z")
+    if answers():       # not a process that went between the two questions
+        raise RuntimeError(f"ps gave no state for pid {pid}, which still answers ({why})")
+    return True
 
 
 def wait_exited(pid: int, wait_s: float = 10.0) -> bool:
-    """`has_exited`, asked again until it is true or `wait_s` is over: a kill is not seen at once."""
+    """`has_exited`, asked again until it is true or `wait_s` is over: a kill is not seen at once.
+    A `ps` that fails is asked again too, and raises only if it still fails then."""
     deadline = time.monotonic() + wait_s
-    while not has_exited(pid):
-        if time.monotonic() >= deadline:
+    while True:
+        over = time.monotonic() >= deadline
+        try:
+            if has_exited(pid):
+                return True
+        except RuntimeError:
+            if over:
+                raise
+        if over:
             return False
         time.sleep(0.05)
-    return True
 
 
 def kill_group(pgid: int, wait_s: float = 2.0) -> None:
