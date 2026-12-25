@@ -2140,12 +2140,14 @@ class Rule(unittest.TestCase):
 
     def test_two_processes_race_for_one_mark_without_links(self):
         rounds = 150
-        racer = ("import os, sys\nsys.path[:0] = sys.argv[3:]\nimport errno, proactive_recovery as pr\nfrom pathlib import Path\n"
+        racer = ("import os, sys, time\nsys.path[:0] = sys.argv[3:]\nimport errno, proactive_recovery as pr\nfrom pathlib import Path\n"
                  "def no(*a, **k): raise OSError(errno.ENOTSUP, 'no links')\nos.link = no\n"
                  "root, rounds = Path(sys.argv[1]), int(sys.argv[2])\nprint('ready', flush=True)\nsys.stdin.readline()\n"
                  "for n in range(rounds):\n"
                  "    (root / f'here-{n}-{os.getpid()}').touch()\n"
-                 "    while len(list(root.glob(f'here-{n}-*'))) < 2: pass\n"
+                 "    end = time.monotonic() + 30\n"
+                 "    while len(list(root.glob(f'here-{n}-*'))) < 2:\n"
+                 "        if time.monotonic() > end: sys.exit(print('the other process did not come within 30 s', flush=True))\n"
                  "    print(pr.begin(root / f'task-{n}.txt', 'slack'), flush=True)\nsys.stdin.readline()\n")
         with tempfile.TemporaryDirectory() as d:
             for n in range(rounds):
@@ -2153,11 +2155,22 @@ class Rule(unittest.TestCase):
             racers = [subprocess.Popen([sys.executable, "-c", racer, d, str(rounds), str(REPO / "src"), str(REPO / "packages" / "ag2-sparrow")],
                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) for _ in range(2)]
             for r in racers:
+                self.addCleanup(lambda r=r: (r.kill(), r.communicate()))
                 self.assertEqual(r.stdout.readline(), "ready\n")
+
+            def turn(r, n):
+                """What it says of this round; anything else ends the test here, not in a wait."""
+                line = r.stdout.readline().strip()
+                if line not in (pr.BUSY, pr.SENDING):
+                    for other in racers:        # neither writes into the folder that goes now
+                        other.kill()
+                        other.wait()
+                    self.fail(f"round {n}: {line or 'one of the two processes has ended'}")
+                return line
             for r in racers:
                 r.stdin.write("go\n")
                 r.stdin.flush()
-            said = [[r.stdout.readline().strip() for _ in range(rounds)] for r in racers]
+            said = [[turn(r, n) for n in range(rounds)] for r in racers]
             for r in racers:
                 r.communicate("end\n", timeout=30)
         self.assertEqual({tuple(sorted(pair)) for pair in zip(*said)}, {(pr.BUSY, pr.SENDING)}, "one posts it, the other leaves it alone")
@@ -2319,4 +2332,5 @@ class Rule(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    from _helpers import suite_parts
+    suite_parts.main(__file__)
