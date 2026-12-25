@@ -18,6 +18,7 @@ prints yes, no or unknown for each name, in order.
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import json
 import os
@@ -71,13 +72,64 @@ def carry(state_dir: Path, task_id: str) -> None:
     os.replace(tmp, path)
 
 
+def _folders(tasks_dir: Path):
+    """Every folder a task's file may be in, each opened first. Raises OSError for one that is there and cannot be
+    looked into: the lookups themselves take such a folder for an empty one."""
+    archive = Path(tasks_dir) / "archive"
+    for folder in (Path(tasks_dir), Path(tasks_dir) / "processed", archive):
+        try:
+            with os.scandir(folder) as entries:
+                next(entries, None)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        yield folder
+    for month in local_task_protocol.archive_subdirs(archive):
+        try:
+            with os.scandir(archive / month) as entries:
+                next(entries, None)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        yield archive / month
+
+
+def folder_unreadable(tasks_dir: Path) -> bool:
+    """Whether a folder of tasks cannot be looked into, so that no task is known to have no file."""
+    try:
+        for folder in _folders(tasks_dir):
+            try:
+                os.lstat(folder / "task-none.txt")      # a folder may list its names and still not be entered
+            except FileNotFoundError:
+                pass
+    except OSError:
+        return True
+    return False
+
+
+def _look_up(tasks_dir: Path, task_id: str) -> "Path | None":
+    """The task's file, None when every folder was looked into and none has it; OSError when one could not be."""
+    path = find_task_file(tasks_dir, task_id) or local_task_protocol.find_archived_task(tasks_dir, task_id)
+    if path is not None or not local_task_protocol.valid_archive_lookup_id(task_id):
+        return path
+    for folder in _folders(tasks_dir):
+        try:
+            os.lstat(folder / f"{task_id}.txt")
+            return folder / f"{task_id}.txt"
+        except FileNotFoundError:
+            continue
+        except OSError as e:
+            if e.errno != errno.ENAMETOOLONG:
+                raise
+    return None
+
+
 PARENTS_MAX = 16
 
 
 def only_read(state_dir: Path, tasks_dir: Path, task_id: str, path: "Path | None" = None,
               parents: int = PARENTS_MAX) -> "bool | None":
-    """Whether the task is of a message that was only read; None when it has no mark and its own file (`path`, else
-    the one found) is there and cannot be read. No such file is False. A sender goes on only at False."""
+    """Whether the task is of a message that was only read. None when it has no mark, and its own file (`path`, else
+    the one found) is there and cannot be read, or a folder it may be in cannot be looked into. Every folder looked
+    into and no such file is False. A sender goes on only at False."""
     try:
         os.lstat(mark_path(state_dir, task_id))
         return True
@@ -87,9 +139,9 @@ def only_read(state_dir: Path, tasks_dir: Path, task_id: str, path: "Path | None
         return True
     try:
         if path is None or not path.exists():       # archived since it was named
-            path = find_task_file(tasks_dir, task_id) or local_task_protocol.find_archived_task(tasks_dir, task_id)
-    except OSError:         # a folder's fault, not this task's: as where no such file is found
-        path = None
+            path = _look_up(tasks_dir, task_id)
+    except OSError:
+        return None
     if path is None:
         return False
     try:
@@ -100,7 +152,8 @@ def only_read(state_dir: Path, tasks_dir: Path, task_id: str, path: "Path | None
         return None
     if agent_triggers.read_only_message(headers) or headers.get("only_read") == "true":
         return True
-    # A parent that cannot be read is no fault of this task's: only one known to be watched counts.
+    # A parent that cannot be read or looked up is no fault of this task's: only one known to be watched counts. A
+    # task made from a watched one has its own header and mark; holding here would keep ordinary answers back.
     parent = headers.get("parent_task") or ""
     return bool(parents and local_task_protocol.valid_archive_lookup_id(parent) and parent != task_id
                 and only_read(state_dir, tasks_dir, parent, parents=parents - 1) is True)

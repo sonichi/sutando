@@ -230,6 +230,14 @@ class StaleProactiveBacklogTest(unittest.TestCase):
         self.assertIn("1 owner-private item(s) held unsent; oldest hitl:card-1", verdict["detail"])
         self.assertIn("no stored owner and room record", verdict["detail"])
 
+    def test_a_task_folder_that_cannot_be_read_is_said_once_and_at_any_age(self) -> None:
+        for n in range(3):
+            self._write(f"results/proactive-about-task-{n}.txt", TWO_HOURS)
+        self._holds({"the task folder": {"reason": "it cannot be read", "since": time.time() - 60, "seen": time.time()}})
+        verdict = hc.check_stale_proactive_backlog()
+        self.assertEqual((verdict["status"], verdict["detail"].count("the task folder can't be read")), ("warn", 1))
+        self.assertNotIn("owner-private item(s)", verdict["detail"])
+
     def test_the_list_command_names_each_held_item_and_exits_non_zero(self) -> None:
         import contextlib
         import io

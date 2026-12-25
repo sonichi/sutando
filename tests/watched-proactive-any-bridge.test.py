@@ -20,6 +20,8 @@ import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 
+from _helpers import dark_folder
+
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
@@ -111,6 +113,23 @@ class AnyBridge(unittest.TestCase):
             for bridge in ADDRESS:
                 with self.subTest(bridge=bridge, name=name):
                     self.assertFalse(self.claimed(name, "hi", bridge))
+
+    def test_while_a_folder_of_tasks_cannot_be_looked_into_only_what_names_no_task_is_claimed(self):
+        """Discord, Slack, Telegram, and the command the voice agent asks."""
+        self.task("task-live")
+        self.task("task-old", where="archive/2026-12")
+        for where, way in ((w, y) for w in (".", "archive", "archive/2026-12") for y in ("stand-in", *dark_folder.WAYS[1:2])):
+            with self.subTest(folder=where, way=way), dark_folder.dark(self.tasks / where, way):
+                for bridge, address in ADDRESS.items():
+                    for tid in ("task-old", "task-never"):
+                        self.assertFalse(self.claimed(self.pr.about_task_filename(tid, 1700, bridge), "words", bridge), (bridge, tid))
+                    self.assertTrue(self.claimed(f"proactive-brief.to-{bridge}.txt", "words", bridge), bridge)
+                self.assertIsNone(self.wt.withheld("task-old.txt", self.state, self.tasks, "voice"))
+                self.assertIs(self.wt.withheld("proactive-brief.txt", self.state, self.tasks, "voice"), False)
+        for bridge in ADDRESS:
+            for tid in ("task-old", "task-never", "task-live"):
+                self.assertTrue(self.claimed(self.pr.about_task_filename(tid, 1700, bridge), "words", bridge), "readable again")
+        self.assertIs(self.wt.withheld("task-old.txt", self.state, self.tasks, "voice"), False)
 
     def test_a_mark_that_cannot_be_looked_up_counts(self):
         self.mark("task-x").parent.chmod(0)

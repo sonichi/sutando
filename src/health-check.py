@@ -9653,6 +9653,11 @@ def check_stale_proactive_backlog(threshold_age_sec: int = 3600,
         parts.append(f"{len(abandoned)} claimed body(ies) abandoned mid-send; "
                      f"oldest {oldest_name} ({_age_hm(oldest_age)}); "
                      f"restart a consumer to run its startup .sending sweep")
+    folder = next((h for h in held if h[0] == "the task folder"), None)
+    if folder:
+        held.remove(folder)
+        parts.insert(0, f"the task folder can't be read (for {_age_hm(folder[1])}): answers wait and go out once it can; "
+                        "check the rights of tasks/ and tasks/archive/")
     if held:
         held.sort(key=lambda item: -item[1])
         what, age, why = held[0]
@@ -9677,7 +9682,7 @@ def _owner_private_holds(now: float, threshold_age_sec: int) -> tuple:
     for what, age, why in owner_private_holds.held(WORKSPACE_DIR, now):
         if what.startswith("proactive-"):
             reasons[what] = why
-        elif age >= threshold_age_sec or what == "the owner-notice ledger":
+        elif age >= threshold_age_sec or what in ("the owner-notice ledger", "the task folder"):
             held.append((what, age, why))
     return reasons, held
 

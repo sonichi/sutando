@@ -21,6 +21,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from _helpers import dark_folder
+
 ROOT = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(ROOT / "src"), str(ROOT / "skills" / "agent-room-ops"), str(ROOT / "packages" / "ag2-sparrow")]
 
@@ -97,6 +99,39 @@ class TheCheck(Base):
             with mock.patch.object(wt.os, "lstat", side_effect=PermissionError):
                 self.assertIs(read("task-never"), True)
             self.assertIs(wt.file_only_read(self.task("ask-7", where="requests")), True, "a task kept elsewhere")
+
+
+class DarkFolder(Base):
+    def test_no_such_file_is_an_answer_only_when_every_folder_was_looked_into(self):
+        for wt in (watched_tasks, packaged):
+            read = lambda tid: wt.only_read(self.ws / "state", self.ws / "tasks", tid)  # noqa: B023,E731
+            self.setUp()
+            self.assertEqual((read("task-none"), wt.folder_unreadable(self.ws / "tasks")), (False, False), "no archive is no fault")
+            self.task("task-live", "")
+            self.task("task-old", "", where="tasks/archive/2026-12")
+            self.task("task-older", "", where="tasks/archive")
+            (self.ws / "tasks" / "processed").mkdir(exist_ok=True)
+            self.assertEqual([read(f"task-{t}") for t in ("live", "old", "older", "none")], [False] * 4)
+            self.assertFalse(wt.folder_unreadable(self.ws / "tasks"))
+            for where, way in ((w, y) for w in (".", "processed", "archive", "archive/2026-12") for y in dark_folder.WAYS):
+                with self.subTest(folder=where, way=way):
+                    with dark_folder.dark(self.ws / "tasks" / where, way):
+                        self.assertEqual((read("task-none"), wt.folder_unreadable(self.ws / "tasks")), (None, True))
+                        for tid, home in (("task-old", "archive/2026-12"), ("task-older", "archive"), ("task-live", ".")):
+                            if way == "no names":       # a file whose name is known can still be found and read
+                                self.assertIn(read(tid), (None, False))
+                            elif where in (".", home) or home.startswith(f"{where}/"):
+                                self.assertIsNone(read(tid))
+                            elif tid == "task-live":
+                                self.assertIs(read(tid), False)
+                        self.assertIs(read("not/an id"), False)
+                    self.assertEqual((read("task-none"), read("task-old")), (False, False), "readable again")
+
+    def test_a_task_whose_parent_cannot_be_looked_up_is_an_ordinary_one(self):
+        """Only a parent known to be watched counts: a task made from a watched one has a header and a mark of its own."""
+        self.task("task-child", "parent_task: task-gone\n")
+        with dark_folder.dark(self.ws / "tasks" / "archive", "stand-in"):
+            self.assertIs(watched_tasks.only_read(self.ws / "state", self.ws / "tasks", "task-child"), False)
 
 
 class HandedOn(Base):
