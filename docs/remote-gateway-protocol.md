@@ -1180,6 +1180,10 @@ again, and no read the bridge may use returns a mark it could put into the event
   - the 403 `{"error": "send failed: sender is not in this room or may not write in it (HTTP 403)", "posted": false,
     "reason": "send_not_allowed"}`: given up as not delivered at once, since a join changes nothing;
   - the 400 with `reason: room_upgraded`, given before the send.
+- **The five minutes hold for every repeat of a send without an outcome.** A still-open line, whose loss would leave
+  somebody waiting, is repeated after any uncertain answer, but only so long. They are checked when the item is claimed
+  and again right before the request, so a sleep in between counts. An item that an older version already tried
+  (it has no `refusals`) counts from its first try, since what those tries met is not known.
 - **A 429 is uncertain, a known cost.** The gateway gives none for a room message, and a limit of the homeserver
   reaches the bridge as a 502, so only a hop in between can send one. If one ever did under a burst, each message
   would be sent once and set aside, and the notice about them could be too; the health check (`outbox-parked`)

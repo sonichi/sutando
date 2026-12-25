@@ -47,7 +47,7 @@ from ..send_failure_policy import (ROOM_REFUSAL_ATTEMPTS, is_retryable_http_stat
 
 from .contract import (DeliveryAttempt, DeliveryOutcome, DeliveryReceipt, ProviderBoundedRefused,
                        ProviderCapabilities, ProviderIndeterminate,
-                       ProviderRefused, ProviderPermanentRefused)
+                       ProviderRefused, ProviderPermanentRefused, ProviderRepeatSoon)
 
 RESULTS_PATH = "/v1/results"
 # Optional result field (docs/remote-gateway-protocol.md): only this value is sent;
@@ -347,7 +347,7 @@ class AG2SpaceRoomMessageProvider:
         except ProviderIndeterminate as e:
             if self._repeats_dropped is None or not self._repeats_dropped(item_id):
                 raise
-            raise ProviderRefused(f"{e}; sent again under the same key") from e
+            raise ProviderRepeatSoon(f"{e}; sent again under the same key") from e
 
     def _deliver(self, item_id: str, payload: bytes, idempotency_key: str) -> DeliveryReceipt:
         try:

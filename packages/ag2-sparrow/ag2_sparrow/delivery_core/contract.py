@@ -89,6 +89,11 @@ class ProviderRefused(Exception):
     rejection, refusal before dispatch). Maps to NOT_DELIVERED."""
 
 
+class ProviderRepeatSoon(ProviderRefused):
+    """No outcome is known, and a repeat is safe while the server still knows its key: tried again only so long,
+    and the item can only end as unknown from here."""
+
+
 class ProviderPermanentRefused(ProviderRefused):
     """A definitive refusal which another automatic send cannot repair. `reason` is what the item is parked as."""
 

@@ -1343,8 +1343,10 @@ REPEAT_WITHIN_S = 300.0
 
 
 def _running_clock() -> float:
-    """Seconds no clock change moves; they go on while the computer sleeps, and start again when it does."""
-    return time.clock_gettime(time.CLOCK_MONOTONIC) if hasattr(time, "clock_gettime") else time.monotonic()
+    """Seconds no clock change moves; they go on while the computer sleeps, and start again when it does.
+    On Linux only CLOCK_BOOTTIME counts the sleep, on a Mac CLOCK_MONOTONIC does."""
+    clock = getattr(time, "CLOCK_BOOTTIME", getattr(time, "CLOCK_MONOTONIC", None))
+    return time.monotonic() if clock is None else time.clock_gettime(clock)
 
 
 def repeat_mark(now: float) -> dict:
@@ -1352,13 +1354,24 @@ def repeat_mark(now: float) -> dict:
     return {"at": now, "running": _running_clock()}
 
 
-def note_refusal(root: Path, item_id: str, now: float, maybe_posted: bool) -> int:
-    """How often this item was refused by now, tries that never connected apart; `maybe_posted`: this refusal leaves
-    open whether it was posted. The first such one is dated, and its date stays."""
+def date_older_tries(d: dict) -> bool:
+    """For an item written before unclear answers were dated, which `refusals` tells: what its failed tries met is not
+    known, so it may have been posted at the first. Whether `d` was changed."""
+    if "refusals" in d:
+        return False
+    d["refusals"], retry = 0, d.get("retry")
+    if isinstance(retry, dict) and retry.get("failures") and "maybe_posted" not in d:
+        d["maybe_posted"] = repeat_mark(retry.get("started_at"))
+    return True
+
+
+def note_refusal(root: Path, item_id: str, now: float, maybe_posted: bool, counted: bool = True) -> int:
+    """How often this item was refused by now, tries that never connected apart; `maybe_posted`: this answer leaves
+    open whether it was posted. The first such one is dated, and its date stays. Not `counted`: no refusal."""
     with _item_lock(Path(root), item_id):
         d = _read_item(Path(root), item_id)
-        count = d["refusals"] = int(d.get("refusals", 0)) + 1
-        if count == 1 and isinstance(d.get("retry"), dict):
+        count = d["refusals"] = int(d.get("refusals", 0)) + counted
+        if counted and count == 1 and isinstance(d.get("retry"), dict):
             d["retry"]["failures"] = 0      # somebody answers now: the pauses are short again
         if maybe_posted:
             d.setdefault("maybe_posted", repeat_mark(now))
@@ -1464,7 +1477,7 @@ def requeue_item_with_epoch(root: Path, item_id: str, *, reset_attempts: bool = 
         if reset_attempts:
             d["attempts"] = 0
             d.pop("retry", None)
-            d.pop("refusals", None)
+            d["refusals"] = 0
         d.pop("dispatching", None)  # the operator's resend is deliberate
         d.pop("maybe_posted", None)     # and goes under a key of its own
         d.pop("ended_by", None)

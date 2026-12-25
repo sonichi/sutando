@@ -10923,10 +10923,6 @@ def _owner_private_send_hold(room, bound=None) -> "str | None":
     return _owner_dm_send_hold(room, bound)
 
 
-# How long after its first try a line may be sent again: the homeserver forgets a key after 30 to 60 minutes.
-REPEAT_DROPPED_S = 20 * 60
-
-
 def _about_ts(item_id: str) -> "int | None":
     return about_task_ts(item_id.rsplit("~", 1)[0] + ".txt")
 
@@ -10963,10 +10959,6 @@ def _proactive_dispatch_veto(item_id: str, payload: bytes) -> "str | None":
     held = task_hold.line_veto(RESULTS_DIR, tid, _about_ts(item_id))
     if held is not None:
         return held
-    retry = (read_item(_proactive_outbox_root(), item_id) or {}).get("retry") or {}
-    if (_repeats_dropped(item_id) and retry.get("failures")
-            and time.time() - retry["started_at"] > REPEAT_DROPPED_S):
-        return "its first try may have gone out, too long ago for the server to know a repeat"
     try:
         veto = PROACTIVE_DISPATCH_GATE(tid) if PROACTIVE_DISPATCH_GATE is not None else None
         if veto is None and PROACTIVE_ACK_GATE is not None:
@@ -11463,7 +11455,7 @@ def _send_proactive(claim: Path, f: Path, envelope: dict, owner_dm: bool, notice
         retired = _retire_proactive(claim, f, UNDELIVERABLE_RESULTS_DIR)
         # No digest, no command: an unfiltered restore can install another generation's body.
         # A refusal spent its whole budget: a requeue that keeps the count gets one try.
-        how = (f"{_proactive_requeue_command(core.backend.root, item_id, body_sha256, reason == 'permanent-refusal')}"
+        how = (f"{_proactive_requeue_command(core.backend.root, item_id, body_sha256, reason == 'permanent-refusal' or bool(item.get('refusals')))}"
                if body_sha256
                else f"NO recovery command: its body could not be read to pin which parked copy "
                     f"is its own; requeue {item_id} by hand with --body-sha256 of that copy")
@@ -11970,7 +11962,7 @@ def _delivery_core(lane: str = "result") -> DeliveryCore:
                                 else RetrySchedule() if withheld else REPLY_RETRY,
                                 republish_delivered=False,
                                 replace_refused=(_relay_in_place_of if relay else None if withheld or proactive or file
-                                                 else _blocked_in_place_of), marks_refused=relay),
+                                                 else _blocked_in_place_of), marks_refused=relay, dates_unclear=withheld or proactive),
             provider,
             policy=RetryPolicy(max_attempts=MAX_TRANSIENT_ATTEMPTS,
                                defer_idempotent_resend=not (withheld or proactive or file),

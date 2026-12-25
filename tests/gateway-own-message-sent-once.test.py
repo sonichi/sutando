@@ -294,7 +294,7 @@ class OwnMessage(unittest.TestCase):
         self.assertEqual((self.item()["reason"], self.item()["ended_by"]),
                          ("outcome-unknown", "withdrawn:the task has been answered"))
         self.assertTrue(outbox.requeue_item_with_epoch(root, item_id, reset_attempts=True)[1])
-        self.assertFalse({"maybe_posted", "refusals", "ended_by"} & set(self.item()))
+        self.assertFalse({"maybe_posted", "ended_by"} & set(self.item()) or self.item()["refusals"])
         outbox._write_item(root, item_id, {**self.item(), "maybe_posted": "damaged"})
         self.drain(5)
         self.assertEqual((len(self.lane.posts), self.item()["reason"]), (1, "outcome-unknown"))
@@ -318,6 +318,235 @@ class OwnMessage(unittest.TestCase):
             module.park_item(root, "i", "permanent-refusal")
             self.assertEqual([module.read_item(root, "i")[k] for k in ("reason", "ended_by")],
                              ["outcome-unknown", "permanent-refusal"])
+
+    def test_no_connection_then_a_connection_around_the_five_minutes(self):
+        for before, back, restart in ((b, s, r) for b in (0, 10 * 3600) for s in (60, 240, 290, 305, 7200) for r in (False, True)):
+            with self.subTest(offline_before=before, back_after=back, restart=restart):
+                self.setUp()
+                self.forgets, mode, sent = False, ["offline"], []
+
+                def respond(payload, mode=mode, sent=sent):
+                    if mode[0] == "offline":
+                        raise OFFLINE
+                    sent.append(self.now)
+                    answer = self.homeserver(payload)
+                    if mode[0] == "refuses":
+                        raise http(403)
+                    return answer
+                self.lane.respond = respond
+                self.write()
+                self.drain(before, 60)
+                mode[0] = "refuses"
+                while not sent and self.now < 1_800_000_000 + before + 3600:
+                    self.drain(5)
+                mode[0] = "offline"
+                while self.now < sent[0] + back:
+                    self.drain(5)
+                if restart:
+                    self.restart()
+                if back > 300:
+                    self.keys.clear()
+                mode[0] = "ok"
+                self.drain(3600)
+                self.assertEqual(len(self.room), 1, self.room)
+                self.assertLessEqual(sent[-1] - sent[0], 300)
+
+    def test_a_sleep_between_the_check_and_the_request(self):
+        self.forgets = False
+        self.script(("posted", KNOWN[403]))
+        self.write()
+        self.drain(5)
+        real = gb._proactive_dispatch_veto
+
+        def lid_closed(*a):
+            veto = real(*a)
+            self.now += 3 * 3600
+            self.keys.clear()
+            return veto
+        with mock.patch.object(gb, "_proactive_dispatch_veto", lid_closed):
+            self.drain(100)
+        self.assertEqual(len(self.room), 1, self.room)
+        self.assertEqual(self.item()["reason"], "outcome-unknown")
+
+    def test_a_still_open_line_keeps_to_the_same_rule(self):
+        self.forgets = False
+        self.answers = ["lost after"]
+        with mock.patch.object(gb, "_repeats_dropped", lambda _i: True):
+            self.write()
+            self.drain(5)
+            self.now -= 2 * 3600                    # the wall clock is set back
+            self.keys.clear()
+            late = outbox._running_clock() + 3 * 3600
+            with mock.patch.object(outbox, "_running_clock", lambda: late):
+                self.drain(3 * 3600, 60)
+        self.assertEqual(len(self.room), 1, self.room)
+
+    def test_a_still_open_line_that_never_left_is_not_dropped_after_twenty_minutes(self):
+        item = {"retry": {"failures": 9, "started_at": self.now - 1500}}      # nine tries, no connection
+        with mock.patch.object(gb, "_repeats_dropped", lambda _i: True), \
+                mock.patch.object(gb, "read_item", lambda *_a: item), \
+                mock.patch.object(gb, "_owner_private_send_hold", lambda *_a: None), \
+                mock.patch.object(gb, "_delivered_copy_exists", lambda _t: False), \
+                mock.patch.object(gb.task_hold, "line_veto", lambda *_a: None):
+            self.assertIsNone(gb._proactive_dispatch_veto("i", b'{"task_id": "task-1", "room_id": "!r:x"}'))
+
+    def test_the_running_clock_counts_sleep_on_linux_too(self):
+        clocks = {1: 10.0, 7: 10_810.0}
+        with mock.patch.object(outbox.time, "clock_gettime", clocks.__getitem__, create=True), \
+                mock.patch.object(outbox.time, "CLOCK_MONOTONIC", 1, create=True):
+            if hasattr(time, "CLOCK_BOOTTIME"):
+                clocks[time.CLOCK_BOOTTIME] = 10_810.0
+            else:
+                self.assertEqual(outbox._running_clock(), 10.0)
+            with mock.patch.object(outbox.time, "CLOCK_BOOTTIME", 7, create=True):
+                self.assertEqual(outbox._running_clock(), 10_810.0)
+
+    def test_the_command_after_five_unclear_refusals_gives_five_new_tries(self):
+        self.answers = [403] * 5
+        self.write()
+        self.drain(600)
+        self.assertEqual(self.item()["reason"], "outcome-unknown")
+        (line,) = [x for x in self.lane.logs if "may have reached" in x]
+        self.assertIn("--reset-attempts", line)
+
+    # What may have happened to a message before the next thing does. `there`: a first copy is in the room.
+    STATES = {
+        "never tried": ([], False), "no connection so far": (["offline"] * 3, False), "sign-in refused": ([401] * 2, False),
+        "surely not in the room": ([PROVED] * 2, False), "may be there": ([("posted", KNOWN[403])], True),
+        "stopped in the middle": ([("posted", Stopped())], True), "queued by the older version": ([("posted", KNOWN[403])], True)}
+    # What happens next -> how it ends from each state, in the order above. D: delivered. N: told as not delivered.
+    # U: told as not confirmed. After it the room accepts; the homeserver forgets its keys whenever minutes pass.
+    NEXT = {
+        "it is taken": ("ok", "DDDDDUD"), "sign-in refused": (401, "DDDDDUD"), "not in the room": (KNOWN[403], "DDDDDUD"),
+        "surely not in the room": (PROVED, "DDDDDUD"), "may not write there": (MAY_NOT, "NNNNUUU"),
+        "no answer": ("lost before", "UUUUUUU"), "no answer, but it is there": ("lost after", "UUUUUUU"),
+        "too many requests": ("429 after", "UUUUUUU"), "taken without an id": ("no id", "UUUUUUU"),
+        "no connection": ("offline", "DDDDDUD"), "stopped in the middle": (("posted", Stopped()), "UUUUUUU"),
+        "no connection for hours": (3 * 3600, "DDDDUUU"), "asleep for hours": ("sleep", "DDDDUUU"),
+        "a restart": ("restart", "DDDDDUD"), "the bridge off for hours": ("off", "DDDDUUU"),
+        "the clock set back": ("back", "DDDDUUU"), "the clock set forward": ("forward", "DDDDUUU"),
+        "the first refusal lasts": ("for good", "UUUUUUU"), "sign-in refused for days": ("signed out", "NNNNUUU"),
+        "sent again by hand": ("by hand", "-----D-")}
+
+    def test_every_state_meets_whatever_comes_next(self):
+        """Never two copies, never silence, never "not delivered" for one that is there."""
+        for column, (state, (before, there)) in enumerate(self.STATES.items()):
+            for name, (event, ends) in self.NEXT.items():
+                if ends[column] == "-":
+                    continue
+                with self.subTest(state=state, next=name):
+                    self.setUp()
+                    self.meets(state, before, there, event, ends[column])
+
+    def meets(self, state, before, there, event, end):
+        self.forgets, left, self.hand = False, list(before), False
+
+        def respond(payload):
+            answer = left.pop(0) if left else "ok"
+            if isinstance(answer, tuple):
+                self.homeserver(payload)
+                answer = answer[1]
+            if isinstance(answer, BaseException):
+                raise answer
+            if isinstance(answer, dict):
+                raise http(403, json.dumps(answer).encode())
+            self.answers = [answer]
+            return self.homeserver(payload)
+        self.lane.respond = respond
+
+        def drain(seconds, step=5):
+            for _ in range(int(seconds / step)):
+                try:
+                    self.drain(step, step)
+                except urllib.error.HTTPError:          # a refused sign-in wakes the recovery
+                    self.now += step
+                except Stopped:
+                    self.restart()
+
+        def drain_until_spent():
+            while left:
+                drain(2, 2)
+        self.write()
+        drain_until_spent()
+        if state == "queued by the older version":
+            root, item = self.lane.backend().root, self.item()
+            for new in ("refusals", "maybe_posted"):
+                item.pop(new)
+            outbox._write_item(root, item["item_id"], item)
+        self.assertEqual(len(self.room), int(there))
+        running = outbox._running_clock
+        moved = 0.0
+        if event in ("sleep", "off", "back", "forward") or isinstance(event, int) and event > 1000:
+            if event in ("sleep", "off") or isinstance(event, int):
+                if isinstance(event, int):
+                    left[:] = ["offline"] * 9999
+                    drain(event, 60)
+                    left.clear()
+                else:
+                    self.now += 3 * 3600
+                moved = 3 * 3600.0
+                self.keys.clear()
+            else:
+                self.now += -2 * 3600 if event == "back" else 2 * 3600
+            if event == "off":
+                self.restart()
+        elif event == "restart":
+            self.restart()
+        elif event == "for good":
+            left[:] = [KNOWN[403]] * 9999
+        elif event == "signed out":
+            left[:] = [401] * 9999
+        elif event == "by hand":
+            drain(400)                      # the claim of a stopped process is taken over after five minutes
+            (kept,) = (self.lane.results / "undelivered").glob("proactive-1*")
+            self.assertTrue(outbox.requeue_item_with_epoch(self.lane.backend().root, self.item()["item_id"], reset_attempts=True)[1])
+            kept.rename(self.lane.results / NAME)
+            there, self.hand = False, True
+            self.room.clear()
+        elif event != "ok":
+            left[:] = [event]
+        with mock.patch.object(outbox, "_running_clock", lambda: running() + moved):
+            drain(330)
+            drain(900, 60)
+            if event == "signed out":
+                drain(30 * 3600, 600)
+            if event == "back":
+                drain(2 * 3600, 60)         # a claim of the stopped process counts as fresh until then
+            ended, note = self.item(), None if self.hand else self.told()
+        self.assertEqual({"DELIVERED": "D"}.get(ended["status"], {"outcome-unknown": "U"}.get(ended.get("reason"), "N")), end, ended)
+        self.assertLessEqual(len(self.room), 1, self.room)
+        self.assertEqual("" if note is None else note[:18], {"D": "", "N": "I couldn't get one", "U": "I couldn't confirm"}[end])
+        if end != "U":
+            self.assertEqual(len(self.room), int(end == "D"))
+
+    def test_an_item_of_the_older_version_counts_from_its_first_try(self):
+        for hours, posts in ((0, 2), (3, 1)):
+            with self.subTest(hours=hours):
+                self.setUp()
+                self.script("offline")
+                self.write()
+                self.drain(5)
+                root, item = self.lane.backend().root, self.item()
+                item.pop("refusals")
+                outbox._write_item(root, item["item_id"], item)
+                self.now += hours * 3600
+                self.restart()
+                self.drain(600)
+                self.assertEqual((len(self.lane.posts), self.item().get("reason")), (posts, "outcome-unknown" if hours else None))
+
+    def test_a_new_item_without_a_connection_for_three_hours_still_goes_out(self):
+        self.answers = ["offline"] * 9999
+        self.write()
+        self.assertIsNone(self.item_or_none())
+        self.drain(3 * 3600, 60)
+        self.assertEqual((self.item()["refusals"], "maybe_posted" in self.item()), (0, False))
+        self.restart()
+        self.answers = []
+        self.drain(1200)
+        self.assertEqual((len(self.room), self.item()["status"]), (1, "DELIVERED"))
+
+    def item_or_none(self):
+        return next(iter(self.lane.items()), None)
 
     def test_a_message_sent_again_by_hand_is_told_again_when_it_is_unclear_again(self):
         self.answers = ["lost after"]
