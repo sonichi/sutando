@@ -9434,6 +9434,22 @@ def _park_reason_tally(kept) -> str:
     return ", ".join(f"{n} {r}" for r, n in sorted(counts.items()))
 
 
+def check_message_marks() -> dict:
+    """The Slack, Telegram and Discord bridges note each send on disk, flushed, before they post it. Where that fails they
+    hold every message back, for up to a day, and only then say that they could not deliver it."""
+    results = WORKSPACE_DIR / "results"
+    if not results.is_dir():
+        return {"name": "message-marks", "status": "ok", "detail": "no results folder yet"}
+    from proactive_recovery import why_no_mark
+    why = why_no_mark(results)
+    if not why:
+        return {"name": "message-marks", "status": "ok", "detail": "sends can be noted before they are made"}
+    return {"name": "message-marks", "status": "warn",
+            "detail": f"the bridges send nothing: a send cannot be noted safely in {results} ({why}). A full disk, or a "
+                      "network folder that cannot link files or flush folders; each message waits up to a day and is "
+                      "then kept in results/undelivered/"}
+
+
 def check_proactive_quarantine() -> dict:
     """Report proactive bodies that were SAVED from deletion and then forgotten.
 
@@ -14404,6 +14420,7 @@ def run_all_checks() -> list[dict]:
     checks.append(check_orphaned_results())
     checks.append(check_held_no_consumer())
     checks.append(check_proactive_quarantine())
+    checks.append(check_message_marks())
     checks.append(check_stranded_destined_proactive())
     checks.append(check_stale_proactive_backlog())
     checks.append(check_task_watcher())

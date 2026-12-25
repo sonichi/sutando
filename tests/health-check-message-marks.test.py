@@ -1,0 +1,43 @@
+#!/usr/bin/env python3
+"""The health check names a folder in which the chat bridges cannot note a send, and so send nothing.
+
+Run: python3 tests/health-check-message-marks.test.py
+"""
+from _helpers.hermetic_env import isolate_os_environ
+
+isolate_os_environ()
+
+import errno
+import importlib.util
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+SRC = Path(__file__).resolve().parent.parent / "src"
+sys.path.insert(0, str(SRC))
+spec = importlib.util.spec_from_file_location("health_check_marks", SRC / "health-check.py")
+hc = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(hc)
+import proactive_recovery  # noqa: E402
+
+
+class MessageMarks(unittest.TestCase):
+    def test_each_state(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(hc, "WORKSPACE_DIR", Path(d)):
+            self.assertEqual(hc.check_message_marks()["status"], "ok", "no results folder")
+            (Path(d) / "results").mkdir()
+            self.assertEqual((hc.check_message_marks()["status"], list((Path(d) / "results").iterdir())), ("ok", []))
+            with mock.patch.object(proactive_recovery, "flush_folder", side_effect=OSError(errno.EINVAL, "Invalid argument")):
+                row = hc.check_message_marks()
+            self.assertEqual((row["name"], row["status"]), ("message-marks", "warn"))
+            for words in ("Invalid argument", "up to a day", "undelivered"):
+                self.assertIn(words, row["detail"])
+
+    def test_it_is_one_of_the_checks(self):
+        self.assertIn("checks.append(check_message_marks())", (SRC / "health-check.py").read_text())
+
+
+if __name__ == "__main__":
+    unittest.main()

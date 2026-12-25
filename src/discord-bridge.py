@@ -4879,7 +4879,7 @@ def _answer_send(task_id: str, channel, result_file: Path, token=None, tier: str
         pending_replies[task_id] = channel
         save_pending_replies()
     send = unsent_message.Send(result_file, RESULTS_DIR, "discord", _TRIES, again=busy, busy=busy, stop=stop, say=say,
-                               about=task_id, remembered=token is not None)
+                               about=task_id)
     send.error, send.place, send.why = None, channel, None
     return send
 
@@ -5123,6 +5123,7 @@ async def poll_results():
                 if _drd.is_delivered(RESULTS_DIR, task_id, DELIVERED_DIR):
                     print(f"  Skipped (already delivered per outbox/sentinel): {task_id}", flush=True)
                     _archive_delivered_pair(result_file, task_id)
+                    proactive_recovery.settle(result_file)
                     continue
                 if _drd.is_parked(RESULTS_DIR, task_id):
                     # terminal park recorded but a crash preceded the archive:
@@ -5332,15 +5333,15 @@ async def poll_results():
                 except Exception as e:
                     print(f"  Reply failed: {e}", flush=True)
                     if _drd.is_delivered(RESULTS_DIR, task_id, DELIVERED_DIR):
-                        send.done()             # it is there; what broke came after it
-                        _archive_delivered_pair(result_file, task_id)
+                        _archive_delivered_pair(result_file, task_id)       # it is there; what broke came after it
+                        send.done()
                         continue
                     send.error, send.place = e, channel
                     send.failed(unsent_message.fate(_shown, e))
                     continue
-                send.done()
                 # Archive (not delete) so we can mine patterns later.
                 _archive_delivered_pair(result_file, task_id)
+                send.done()
             else:
                 # CONSECUTIVE means consecutive: an absent file breaks the run, or a
                 # writer that retries accumulates counts across separate appearances.

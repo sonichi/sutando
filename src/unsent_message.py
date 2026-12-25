@@ -212,10 +212,12 @@ def keep(path: Path, results_dir: Path, *, move: bool = False) -> bool:
                 return True
             copy = home / f".{stem}.{os.getpid()}.{time.time_ns()}"
             shutil.copyfile(path, copy)
+            with open(copy, "rb+") as fh:
+                os.fsync(fh.fileno())
             path = copy
         names = (undelivered_quarantine.quarantine_name(stem, time.time_ns() + n) for n in range(64))
         undelivered_quarantine.place_as(Path(path), home, names)
-        return True
+        return True         # its folder is flushed by `settle`, before the mark goes
     except OSError as e:
         print(f"  [unsent] {Path(path).name} could not be kept in undelivered/: {e}", flush=True)
         return False
@@ -229,30 +231,37 @@ def is_note(name) -> bool:
     return Path(name).name.startswith((_NOTE, _PROACTIVE_NOTE))
 
 
+# Lines that are there, while their folder could not be flushed.
+_NOT_FLUSHED: set = set()
+
+
 def _write_once(target: Path, words: str) -> bool:
     """Whether the line is on disk now, flushed, so that "told" never outlives it. One that is there already counts once
-    it is flushed too. One whose folder cannot be flushed is taken back, or it would come twice."""
-    placed = []
+    it is flushed too. One whose folder cannot be flushed does not count, but it can go out: once its bridge has taken it,
+    it counts. So a disk that cannot flush folders at all does not end in silence."""
+    if str(target) in _NOT_FLUSHED and not os.path.lexists(target):
+        _NOT_FLUSHED.discard(str(target))
+        return True
 
     def place(tmp, at):
         os.link(tmp, at)
-        placed.append(at)
+        _NOT_FLUSHED.add(str(at))
     try:
         proactive_recovery.write_flushed(target, words + "\n", place)
+        _NOT_FLUSHED.discard(str(target))
         return True
     except FileExistsError:
         try:
             proactive_recovery.flush_existing(target)
+            _NOT_FLUSHED.discard(str(target))
             return True
         except FileNotFoundError:
             return True         # it is on its way to the person
         except OSError as e:
+            _NOT_FLUSHED.add(str(target))
             error = e
     except OSError as e:
         error = e
-        for at in placed:
-            with contextlib.suppress(OSError):
-                at.unlink(missing_ok=True)
     print(f"  [unsent] {target.name} not written: {error}", flush=True)
     return False
 
@@ -293,21 +302,20 @@ class Send:
     - `closed(what)` is told that a claim was moved there;
     - `busy()` lets go of a message that another running bridge is sending;
     - `say(line)` queues the line where an answer was asked for, and answers whether it is on disk, its route included.
-      Without it, it goes to `channel`, else to the owner;
-    - `remembered`: the bridge's outbox knows of a delivery by itself."""
+      Without it, it goes to `channel`, else to the owner."""
 
     def __init__(self, message: Path, results_dir: Path, bridge: str, tries: Tries, *, again: Callable = lambda: None,
                  stop: Optional[Callable] = None, closed: Callable = lambda _what: None, busy: Callable = lambda: None,
-                 say: Optional[Callable] = None, channel: Optional[str] = None, about: Optional[str] = None, remembered: bool = False):
+                 say: Optional[Callable] = None, channel: Optional[str] = None, about: Optional[str] = None):
         self.message, self.results_dir, self.bridge, self.tries = Path(message), Path(results_dir), bridge, tries
         self.again, self.stop, self.closed, self.busy, self.say = again, stop, closed, busy, say
-        self.channel, self.about, self.remembered, self.begun = channel, about or Path(message).name, remembered, False
+        self.channel, self.about, self.begun = channel, about or Path(message).name, False
         self._said: list = []
 
-    def start(self, marks_itself: bool = False) -> bool:
+    def start(self, marks_itself: bool = False, due: Optional[float] = None) -> bool:
         """Ask before the first byte: True to go on and post it. Else it was dealt with here. `marks_itself`: whoever is
         about to post it, another process, places the mark. The line about another message goes out without one if it
-        must: twice does no harm, silence does."""
+        must: twice does no harm, silence does. `due` as in `failed`."""
         if marks_itself:
             state = proactive_recovery.begun_by_another(self.message) or proactive_recovery.SENDING
         else:
@@ -318,7 +326,7 @@ class Send:
         if state == proactive_recovery.CUT_OFF:
             self.end(Fate.UNCONFIRMED)
         elif state == proactive_recovery.NO_MARK:
-            self.failed(Fate.NO_CONNECTION)
+            self.failed(Fate.NO_CONNECTION, due=due)
         elif state in (proactive_recovery.BUSY, proactive_recovery.GONE):
             self.busy()
         return self.begun
@@ -343,9 +351,11 @@ class Send:
         only the line is tried again (`tell_rest`, or the next start)."""
         with contextlib.suppress(ValueError):
             what = Fate(proactive_recovery.ended_as(self.message) or what)
-        if self.stop is not None and not is_note(self.about):
+        owed = not is_note(self.about) and not proactive_recovery.was_told(self.message)
+        # One that was delivered, and could not be put away, is told without having ended.
+        if self.stop is not None and (owed or not is_note(self.about) and proactive_recovery.ended_as(self.message)):
             keep(self.message, self.results_dir)
-        if not is_note(self.about) and not proactive_recovery.was_told(self.message):
+        if owed:
             proactive_recovery.note_ended(self.message, what.value)
             if not self._tell(what):
                 print(f"  [unsent] {self.message.name}: ended, and the line about it is not written yet", flush=True)
@@ -389,16 +399,17 @@ class Send:
         return True
 
     def done(self) -> None:
-        """It was delivered, and the bridge has put it away. One that is still in the queue is never sent again."""
+        """It was delivered, and the bridge has put it away. One that is still in the queue is never sent again: its mark
+        stays, and the next start puts it away."""
         self.tries.forget(self.message)
-        if os.path.lexists(self.message) and not self.remembered:
-            proactive_recovery.hold(self.message)
-        else:
-            proactive_recovery.clear_send(self.message)
+        if proactive_recovery.settle(self.message) or not os.path.lexists(self.message):
+            return
+        proactive_recovery.note_told(self.message)      # nothing is owed to anybody
+        proactive_recovery.hold(self.message)
 
     def _forget(self) -> None:
         self.tries.forget(self.message)
-        proactive_recovery.clear_send(self.message)
+        proactive_recovery.settle(self.message)
 
 
 # Ended here, and the line about it could not be written yet.
@@ -406,7 +417,9 @@ _UNTOLD: dict = {}
 
 
 def tell_rest() -> None:
-    """Called on every pass of a bridge's loop: the lines that are still owed, each after its pause."""
+    """Called on every pass of a bridge's loop: the lines that are still owed, each after its pause, and the marks that
+    could not go yet."""
+    proactive_recovery.settle_rest()
     for name, (send, what) in list(_UNTOLD.items()):
         if not os.path.lexists(send.message):
             del _UNTOLD[name]

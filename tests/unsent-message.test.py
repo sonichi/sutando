@@ -140,7 +140,7 @@ class Base(unittest.TestCase):
         self.chat, self.tried = [], 0       # what a person sees, as (place, thread, text or "file name")
         self.broken = lambda kind, what: None
         self.route_is_kept = True   # whether Slack's list of routes can be written
-        um._UNTOLD.clear()
+        um._UNTOLD.clear(), um._NOT_FLUSHED.clear(), pr._UNSETTLED.clear()
         self.dies_after = None      # the bridge ends right after this text was taken by the service
         pr._HELD.clear()
         for name, fn in (("time", lambda: self.now), ("sleep", self.sleep)):
@@ -194,7 +194,7 @@ class Base(unittest.TestCase):
         if self.gone is None:
             Base.gone = subprocess.Popen([sys.executable, "-c", ""])
             self.gone.wait()
-        um._UNTOLD.clear(), pr._HELD.clear()        # it knew these only itself
+        um._UNTOLD.clear(), pr._HELD.clear(), um._NOT_FLUSHED.clear(), pr._UNSETTLED.clear()        # it knew these only itself
         for mark in self.marks():
             mark.write_text(json.dumps({**json.loads(mark.read_text()), "pid": self.gone.pid}))
         for claim in self.results.glob(".outbox*/.claims/*.claim"):
@@ -243,6 +243,17 @@ class Base(unittest.TestCase):
                 raise OSError(errno.EIO, "folder not flushed")
             real_folder(path)
         with mock.patch.object(os, "fsync", sync), mock.patch.object(os, "link", link), mock.patch.object(pr, "flush_folder", folder):
+            yield
+
+    @contextlib.contextmanager
+    def no_folder_is_flushed_after_the_send(self, tries):
+        real = pr.flush_folder
+
+        def flush(folder):
+            if tries:
+                raise OSError(errno.EIO, "folder not flushed")
+            real(folder)
+        with mock.patch.object(pr, "flush_folder", flush):
             yield
 
     def said(self):
@@ -669,12 +680,74 @@ class Chat:
                     tries = []
                     self.broken = lambda kind, what, tries=tries: tries.append(1) or TIMEOUT if what == "The answer" else None
                     self.answer("task-1", "The answer") if not own else (self.results / f"proactive-brief.to-{self.name}.txt").write_text("The answer")
-                    with self.lines_fail_at(step):
+                    with self.no_folder_is_flushed_after_the_send(tries) if step == "folder" else self.lines_fail_at(step):
                         self.run_for(200)
-                        self.assertEqual((self.said(), len(self.marks()), [f for f in self.left() if "not" in f]), ([], 1, []))
-                        self.assertIsNone(pr.read_note(self.marks()[0]).get("told"))
+                        if step == "folder":        # it is there, so it goes out; it counts once it is taken
+                            self.assertEqual(self.said(), [UNSURE])
+                        else:
+                            self.assertEqual((self.said(), len(self.marks()), [f for f in self.left() if "not" in f]), ([], 1, []))
+                            self.assertIsNone(pr.read_note(self.marks()[0]).get("told"))
                     self.run_for(900)
                     self.assertEqual((self.said(), len(tries), self.marks()), ([UNSURE], 1, []))
+
+    def test_a_send_whose_mark_is_not_flushed_is_not_made(self):
+        """The mark's own folder, or the one above, where the marks' folder and the claim's name are new."""
+        for own in (False, True):
+            for below in (True, False):
+                with self.subTest(own_message=own, marks_folder=below):
+                    self.setUp()
+                    real = pr.flush_folder
+
+                    def flush(folder, real=real, below=below):
+                        if (Path(folder).name == pr._MARKS) is below:
+                            raise OSError(errno.EIO, "folder not flushed")
+                        real(folder)
+                    self.answer("task-1", "The answer") if not own else (self.results / f"proactive-brief.to-{self.name}.txt").write_text("The answer")
+                    with mock.patch.object(pr, "flush_folder", flush):
+                        self.run_for(300)
+                        self.assertEqual((self.tried, self.marks(), self.kept()), (0, [], []), "no request, and no mark that could be taken for one")
+                    self.run_for(600)
+                    self.assertEqual((self.said(), self.tried, self.left(), self.marks()), (["The answer"], 1, [], []))
+
+    def test_a_power_cut_never_finds_a_sent_message_without_its_mark(self):
+        """What the disk surely holds is what was there at the last flush of its folder. Whenever a mark goes after a
+        send, the message must be gone from there already, and what it left behind must be there."""
+        for own in (False, True):
+            for error in (None, TIMEOUT, self.refusal()):
+                with self.subTest(own_message=own, error=repr(error)):
+                    self.setUp()
+                    held, gone, real_flush, real_clear = {}, [], pr.flush_folder, pr.clear_send
+
+                    def flush(folder, held=held):
+                        real_flush(folder)
+                        held[Path(folder).name] = set(os.listdir(folder))
+
+                    def clear(path, held=held, gone=gone):
+                        name = Path(path).name.split(".sending")[0].removesuffix(".txt")
+                        there = [f for f in os.listdir(self.results) if f.startswith(name)]
+                        if not there and "not" not in name and pr.note_beside(path, ".json").exists() and self.tried:
+                            self.assertEqual([f for f in held.get(self.results.name, ["never"]) if f.startswith(name)], [], "a power cut would bring it back")
+                            kept = [f for f in held.get("undelivered", ()) if f.startswith(name)]
+                            self.assertEqual(len(kept), 0 if error is None else 1, "nor would it take the text")
+                            gone.append(name)
+                        return real_clear(path)
+                    self.broken = lambda kind, what, error=error: error if what == "The answer" else None
+                    self.answer("task-1", "The answer") if not own else (self.results / f"proactive-brief.to-{self.name}.txt").write_text("The answer")
+                    with mock.patch.object(pr, "flush_folder", flush), mock.patch.object(pr, "clear_send", clear):
+                        self.run_for(1500)
+                    self.assertIn("task-1" if not own else f"proactive-brief.to-{self.name}", gone)
+                    self.assertEqual((self.marks(), self.said()), ([], ["The answer"] if error is None else [UNSURE if error is TIMEOUT else um.given_up(self.name)]))
+
+    def test_where_no_folder_can_ever_be_flushed_the_person_hears_of_it_after_a_day(self):
+        for own in (False, True):
+            with self.subTest(own_message=own), mock.patch.object(pr, "flush_folder", side_effect=OSError(errno.EINVAL, "Invalid argument")):
+                self.setUp()
+                self.answer("task-1", "The answer") if not own else (self.results / f"proactive-brief.to-{self.name}.txt").write_text("The answer")
+                self.run_for(um.RETRY_FOR_S - 600)
+                self.assertEqual((self.tried, self.kept()), (0, []), "it waits")
+                self.run_for(3600)
+                self.assertEqual((self.said(), self.tried, [k for k in self.kept() if "The answer" in k]), ([um.given_up(self.name)], 1, ["The answer"]))
+                self.assertIn("Invalid argument", pr.why_no_mark(self.results))
 
     def test_the_line_about_a_dedup_report_is_owed_too(self):
         self.answer("task-1", "[deduped: task-2]")
@@ -1053,7 +1126,7 @@ class Discord(Base):
         for step in ("content", "name", "folder"):
             with self.lines_fail_at(step):
                 self.life("script", 3)
-                self.assertEqual((self.said(), self.kept(), self.left()), ([], [], ["task-1.txt", "task-2.txt"]), step)
+                self.assertEqual((self.said(), self.kept(), [f for f in self.left() if f.startswith("task")]), ([], [], ["task-1.txt", "task-2.txt"]), step)
         self.life("script", 3)
         self.assertEqual((self.said(), len(self.kept()), len(self.told())), ([], 2, 1))
         self.setUp()
@@ -1768,15 +1841,83 @@ class Rule(unittest.TestCase):
                 self.assertIs(sb._atomic_write_pending_replies({"note-task-1": {}}), True)
             self.assertEqual(([p.name for p in Path(d).iterdir()], json.loads(routes.read_text())), (["routes.json"], {"note-task-1": {}}))
 
-    def test_a_mark_that_is_there_counts_even_if_its_folder_was_not_flushed(self):
+    def test_only_a_flushed_first_mark_counts_and_later_facts_may_be_lost(self):
         with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()):
             message = Path(d) / "task-1.txt"
             message.write_text("The answer")
-            with mock.patch.object(pr, "flush_folder", side_effect=OSError(errno.EIO, "x")):
+            mark = pr.note_beside(message, ".json")
+            for step in ((pr, "flush_folder"), (os, "fsync"), (os, "link")):
+                with self.subTest(step=step[1]), mock.patch.object(*step, side_effect=OSError(errno.EIO, "x")):
+                    self.assertEqual((pr.begin(message, "slack"), mark.exists()), (pr.NO_MARK, False))
+            flushed, real = [], pr.flush_folder
+            with mock.patch.object(pr, "flush_folder", lambda folder: flushed.append(Path(folder)) or real(folder)):
                 self.assertEqual(pr.begin(message, "slack"), pr.SENDING)
-            pr.clear_send(message)
-            with mock.patch.object(os, "fsync", side_effect=OSError(errno.EIO, "x")):
-                self.assertEqual(pr.begin(message, "slack"), pr.NO_MARK)
+            self.assertEqual(flushed, [mark.parent, Path(d)], "the mark's folder, then the one it may be new in")
+            with mock.patch.object(pr, "flush_folder", side_effect=OSError(errno.EIO, "x")):
+                pr.note_ended(message, "unconfirmed")
+                pr.note_told(message)
+            self.assertEqual((pr.ended_as(message), pr.was_told(message)), ("unconfirmed", True))
+
+    def test_a_mark_goes_only_after_the_message_left_for_good(self):
+        with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()):
+            message = Path(d) / "task-1.txt"
+            message.write_text("The answer")
+            mark = pr.note_beside(message, ".json")
+            self.assertEqual((pr.begin(message, "slack"), pr.settle(message), mark.exists()), (pr.SENDING, False, True))
+            message.unlink()
+            with mock.patch.object(pr, "flush_folder", side_effect=OSError(errno.EIO, "x")):
+                self.assertFalse(pr.settle(message))
+                um.tell_rest()
+                self.assertTrue(mark.exists())
+                message.write_text("A later one of this name")
+                self.assertEqual(pr.begin(message, "slack"), pr.NO_MARK, "it waits, and is not taken for the first")
+            self.assertEqual(pr.begin(message, "slack"), pr.SENDING)
+            message.unlink()
+            um.tell_rest()
+            self.assertEqual((pr.settle(message), mark.exists(), pr._UNSETTLED), (True, False, {}))
+
+    def test_what_was_put_away_is_flushed_before_the_mark_goes(self):
+        """Where it went, new folders included, and where it left; and the mark can be asked to go again."""
+        with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()):
+            root, real = Path(d), pr.flush_folder
+            message = root / "proactive-x.to-slack.sending"
+            for bad in ("undelivered", "2026-12", "archive", root.name, "the mark"):
+                with self.subTest(fails=bad):
+                    message.write_text("The answer")
+                    self.assertEqual(pr.begin(message, "slack"), pr.SENDING)
+                    mark = pr.note_beside(message, ".json")
+                    (root / "archive" / "2026-12").mkdir(parents=True, exist_ok=True)
+                    self.assertTrue(um.keep(message, root, move=True))
+
+                    def flush(folder, bad=bad):
+                        if Path(folder).name == bad:
+                            raise OSError(errno.EIO, "x")
+                        real(folder)
+                    unlink = mock.patch.object(Path, "unlink", side_effect=PermissionError) if bad == "the mark" else contextlib.nullcontext()
+                    with mock.patch.object(pr, "flush_folder", flush), unlink:
+                        self.assertEqual((pr.settle(message), mark.exists()), (False, True))
+                    pr.settle_rest()
+                    self.assertEqual((mark.exists(), pr._UNSETTLED), (False, {}))
+
+    def test_a_mark_left_behind_by_a_message_that_is_gone_says_nothing(self):
+        for fails in (False, True):
+            with self.subTest(flush_fails=fails), tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()):
+                for name in ("task-1.txt", "proactive-x.to-slack.sending", "briefing-x.sending"):
+                    mark = pr.note_beside(Path(d) / name, ".json")
+                    mark.parent.mkdir(exist_ok=True)
+                    mark.write_text(json.dumps({"bridge": "slack", "pid": 1, "start": 5}))
+                with mock.patch.object(pr, "flush_folder", side_effect=OSError(errno.EIO, "x")) if fails else contextlib.nullcontext():
+                    pr.recover_orphan_sending_files(Path(d), "slack")
+                self.assertEqual(len(list((Path(d) / pr._MARKS).iterdir())), 3 if fails else 0)
+                pr.settle_rest()
+                self.assertEqual(([p.name for p in Path(d).iterdir()], list((Path(d) / pr._MARKS).iterdir())), ([pr._MARKS], []))
+
+    def test_why_no_mark_leaves_nothing_behind(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual((pr.why_no_mark(d), os.listdir(d)), ("", []))
+            with mock.patch.object(os, "link", side_effect=OSError(errno.ENOTSUP, "Operation not supported")):
+                self.assertIn("Operation not supported", pr.why_no_mark(d))
+            self.assertEqual(os.listdir(d), [])
 
     def test_whether_the_next_part_may_go(self):
         for error, on in ((None, True), (http(413), True), (http(502), False), (OFFLINE, False), (ODD, False)):

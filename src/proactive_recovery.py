@@ -53,17 +53,31 @@ def begin(path: Path, bridge: str) -> str:
     """Before the first byte of a send, for a message (a claim, or an answer's file) this process is about to post.
 
     SENDING: its mark is on disk; post it. BUSY: another running bridge is posting it; leave it alone. CUT_OFF: a send
-    of it began, and its end is not known. GONE: another took it meanwhile. NO_MARK: the mark could not be written, or
-    looked at; do not post, since a crash would post it twice."""
+    of it began, and its end is not known. GONE: another took it meanwhile. NO_MARK: the mark could not be written,
+    flushed or looked at; do not post, since a crash would post it twice. That a mark can be read is not enough: only a
+    flushed one is there after a power cut."""
     mark = _mark_of(path)
-    me = process_identity(os.getpid())
+    record = {"bridge": bridge, "pid": os.getpid(), "start": process_identity(os.getpid()).start_usec}
+    placed = []
+
+    def place(tmp, at):
+        os.link(tmp, at)
+        placed.append(at)
     try:
-        _write_note(mark, {"bridge": bridge, "pid": os.getpid(), "start": me.start_usec}, os.link)
+        if str(mark) in _UNSETTLED:         # of an earlier message of this name
+            _flush_put_away(Path(path).parent)
+            mark.unlink(missing_ok=True)
+            del _UNSETTLED[str(mark)]
+        _marks_folder(mark)
+        write_flushed(mark, json.dumps(record), place)
+        flush_folder(Path(path).parent)     # the folder of the marks is new in it, or the claim's name is
     except FileExistsError:
         record = read_note(mark)
         return BUSY if _sender_is_live(mark, record) and record.get("pid") != os.getpid() else CUT_OFF
     except OSError as exc:
         print(f"  [unsent] {Path(path).name}: its send could not be noted, so it waits: {exc}", flush=True)
+        if placed:
+            clear_send(path)
         return NO_MARK
     if not os.path.lexists(path):
         clear_send(path)
@@ -121,27 +135,78 @@ def flush_existing(path: Path) -> None:
     flush_folder(path.parent)
 
 
-def _write_note(note: Path, record: dict, place) -> None:
-    if not note.parent.is_dir():
+def _marks_folder(mark: Path) -> None:
+    if not mark.parent.is_dir():
         try:
-            note.parent.mkdir(exist_ok=True)
+            mark.parent.mkdir(exist_ok=True)
         except FileExistsError as exc:      # something else has its name; not to be taken for a mark that is there
             raise NotADirectoryError(str(exc)) from None
+
+
+# Messages that left the queue, while that could not be flushed yet: their marks stay.
+_UNSETTLED: dict = {}
+
+
+def _flush_put_away(results: Path) -> None:
+    """The folders a message goes to, then the one it left, in which those folders may be new. Raises OSError."""
+    archive = results / "archive"
+    months = sorted(archive.glob("[0-9][0-9][0-9][0-9]-[0-9][0-9]")) if archive.is_dir() else []
+    for folder in (results / "undelivered", *months[-1:], archive):
+        if folder.is_dir():
+            flush_folder(folder)
+    flush_folder(results)
+
+
+def settle(path: Path) -> bool:
+    """This message left the queue for good. That is flushed before its mark goes, or a power cut could bring it back
+    without one, to be sent again. False while it is still there, or could not be flushed: `settle_rest` tries again."""
+    if os.path.lexists(path):
+        return False
+    mark = str(_mark_of(path))
     try:
-        write_flushed(note, json.dumps(record), place)
-    except FileExistsError:
-        raise
-    except OSError:
-        # Only its outliving a power cut may be less sure: then it is there, and says what it should.
-        if read_note(note) != record:
-            raise
+        _flush_put_away(Path(path).parent)
+        gone = clear_send(path)
+    except FileNotFoundError:       # the whole folder is gone, and the mark with it
+        gone = True
+    except OSError as exc:
+        print(f"  [unsent] {Path(path).name}: its mark stays until its folder is flushed: {exc}", flush=True)
+        gone = False
+    if gone:
+        _UNSETTLED.pop(mark, None)
+    else:
+        _UNSETTLED[mark] = Path(path)
+    return gone
 
 
-def clear_send(path: Path) -> None:
+def settle_rest() -> None:
+    for path in list(_UNSETTLED.values()):
+        settle(path)
+
+
+def why_no_mark(results_dir: Path) -> str:
+    """For the health check: why no send can be noted here, tried on a file of its own; "" when one can."""
+    folder = Path(results_dir) / _MARKS
+    probe = (folder if folder.is_dir() else Path(results_dir)) / f".probe-{os.getpid()}"
+    try:
+        write_flushed(probe, "", os.link)
+        flush_folder(Path(results_dir))
+        return ""
+    except OSError as exc:
+        return f"{type(exc).__name__}: {exc.strerror or exc}"
+    finally:
+        with contextlib.suppress(OSError):
+            probe.unlink(missing_ok=True)
+
+
+def clear_send(path: Path) -> bool:
+    """Take the mark away, for a message of which surely nothing was sent: it may go out again. Not flushed: a mark that
+    is back after a power cut only keeps the message from being sent. One that is put away goes through `settle`."""
     try:
         _mark_of(path).unlink(missing_ok=True)
+        return True
     except OSError as exc:
         print(f"  [unsent] {Path(path).name}: the mark of its send was not removed: {exc}", flush=True)
+        return False
 
 
 def was_told(path: Path) -> bool:
@@ -173,11 +238,12 @@ def note_said(path: Path, lines: list) -> None:
 
 
 def _add_to_mark(path: Path, **facts) -> None:
-    """Without them on disk the message is still never sent again; only a line may come twice."""
+    """Without them on disk the message is still never sent again, as the mark itself is; only a line may come twice."""
     mark = _mark_of(path)
     record = read_note(mark) or {"pid": os.getpid(), "start": process_identity(os.getpid()).start_usec}
     with contextlib.suppress(OSError):
-        _write_note(mark, {**record, **facts}, os.replace)
+        _marks_folder(mark)
+        write_flushed(mark, json.dumps({**record, **facts}), os.replace)
 
 
 def hold(path: Path) -> None:
@@ -317,7 +383,7 @@ def _sweep_marks(results_dir: Path) -> None:
         claimed = any(n.startswith(f"{mark.stem}.sending") for n in names)
         answer = not mark.stem.startswith("proactive-") and f"{mark.stem}.txt" in names
         if not claimed and not answer and not _sender_is_live(mark, read_note(mark)):
-            mark.unlink(missing_ok=True)
+            settle(results_dir / f"{mark.stem}.sending")        # nothing is said: the message was put away
 
 
 def recover_orphan_sending_files(results_dir: Path, bridge: str = "discord") -> int:

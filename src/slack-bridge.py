@@ -1805,7 +1805,16 @@ def _answer_send(task_id: str, target: dict, result_file: Path, token=None) -> "
         if token is not None:
             _srd.release(RESULTS_DIR, token)
     return unsent_message.Send(result_file, RESULTS_DIR, "slack", _srd.TRIES, again=let_go, busy=let_go, stop=stop, say=tell,
-                               about=task_id, remembered=token is not None)
+                               about=task_id)
+
+
+def _put_delivered_away(task_id: str, target: dict, result_file: Path) -> None:
+    """Its route goes last: while the answer cannot be archived it is left alone, and the next start finds it again."""
+    archive_file(result_file, "results", task_id)
+    archive_file(find_task_file(TASKS_DIR, task_id) or TASKS_DIR / f"{task_id}.txt", "tasks", task_id)
+    if not os.path.lexists(result_file):
+        _pop_pending_reply(task_id)
+    _answer_send(task_id, target, result_file).done()
 
 
 def _record_skip_audit(task_id: str, skip_value: str) -> None:
@@ -1899,10 +1908,7 @@ def result_watcher():
                 # landed but the archive never ran — finish it, never re-send.
                 if _srd.is_delivered(RESULTS_DIR, task_id):
                     print(f"  Skipped (already delivered per outbox): {task_id}", flush=True)
-                    _pop_pending_reply(task_id)
-                    archive_file(result_file, "results", task_id)
-                    archive_file(find_task_file(TASKS_DIR, task_id) or TASKS_DIR / f"{task_id}.txt", "tasks", task_id)
-                    proactive_recovery.clear_send(result_file)
+                    _put_delivered_away(task_id, target, result_file)
                     continue
                 if _srd.is_parked(RESULTS_DIR, task_id):
                     # terminal disposition already durable in the outbox:
@@ -1936,10 +1942,10 @@ def result_watcher():
                         # another incarnation holds the claim right now
                         continue
                     send = _answer_send(task_id, target, result_file, _send_tok)
-                    if not send.start():
+                    due = _srd.due_at(RESULTS_DIR, task_id)
+                    if not send.start(due=due):
                         continue
                     _rcpt: list = []
-                    due = _srd.due_at(RESULTS_DIR, task_id)
                     try:
                         delivered = _send_reply(target["channel"], target.get("thread_ts"), reply_text, task_id=task_id, access_tier=target.get("access_tier", "unknown"), receipt_out=_rcpt)
                         what = _srd.fate(_rcpt[0] if _rcpt else _srd.receipt_for_send(delivered))
@@ -1951,13 +1957,9 @@ def result_watcher():
                         send.failed(what, due=due)
                         continue
                     _srd.confirm(RESULTS_DIR, _send_tok, str(target["channel"]))
-                    send.done()
                     print(f"  Replied to {target['channel']}: {reply_text[:80]}...", flush=True)
 
-                _pop_pending_reply(task_id)
-                archive_file(result_file, "results", task_id)
-                archive_file(find_task_file(TASKS_DIR, task_id) or TASKS_DIR / f"{task_id}.txt", "tasks", task_id)
-                proactive_recovery.clear_send(result_file)      # after a dedup report; an answer's is gone already
+                _put_delivered_away(task_id, target, result_file)
 
             # Proactive messages (sent to owner DM)
             if not presenter_mode_active(REPO):
