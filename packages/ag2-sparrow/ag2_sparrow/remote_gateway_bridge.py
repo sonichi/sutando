@@ -5714,14 +5714,25 @@ QUOTA_V2_MAX_BYTES = 8192
 _quota_v2_refused_until = 0.0
 
 
+def _serves_claude_local() -> bool:
+    """Whether this bridge serves a claude-local job: its own reader answers for it, and a connector's report left in
+    the state dir by another runtime is never read for it. A reader that cannot say is taken as not."""
+    try:
+        config = getattr(_RUNTIME_PROFILE_READER, "config", None)
+        return callable(config) and config() is not None
+    except Exception:  # noqa: BLE001 -- advisory
+        return False
+
+
 def _runtime_blocks() -> "tuple[dict | None, dict | None]":
     """(runtime_profile, quota_status) for one beat, each None when there is none, it is over its bound or the broker
     refused it lately. Both come from one read of the connector's report, so they are always of one account; an agent
-    whose profile another reader gave carries no usage from a report. Never raises."""
+    whose profile another reader gave, or that serves a claude-local job, carries no usage from a report. Never raises."""
     now, profile, quota = time.time(), None, None
     if now >= _runtime_profile_refused_until:
         profile = _runtime_profile()
-    if profile is None and callable(_RUNTIME_PROFILE_READER) and _RUNTIME_REPORT_READER is not None:
+    if profile is None and callable(_RUNTIME_PROFILE_READER) and _RUNTIME_REPORT_READER is not None \
+            and not _serves_claude_local():
         try:
             profile, quota = _RUNTIME_REPORT_READER.blocks()
             profile, quota = _bounded(profile, RUNTIME_PROFILE_MAX_BYTES), _bounded(quota, QUOTA_V2_MAX_BYTES)

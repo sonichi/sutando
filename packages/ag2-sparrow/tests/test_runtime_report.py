@@ -301,6 +301,41 @@ class Bridge(Base):
         self.assertFalse({"runtime_profile", "quota_status"} & set(body))
         self.assertFalse({"runtime_profile.v1", "quota_status.v2"} & set(body["capabilities"]))
 
+    class ClaudeLocal:
+        """The reader of a bridge that serves a claude-local job: `config()` names the job, the call its profile."""
+
+        def __init__(self, profile=None):
+            self.profile = profile
+
+        def config(self):
+            return {"job": "claude-local"}
+
+        def __call__(self):
+            return self.profile
+
+    def test_a_report_left_by_another_runtime_is_never_read_by_a_bridge_that_serves_a_claude_local_agent(self):
+        self.report()                                       # a Codex connector's file, left in the state dir
+        for name, reader in (("its own reader gives nothing", self.ClaudeLocal()),
+                             ("its own reader gives a profile", self.ClaudeLocal({"v": 1, "model": {"id": "claude-x"}}))):
+            with self.subTest(name), mock.patch.object(rgb, "_RUNTIME_PROFILE_READER", reader):
+                profile, quota = rgb._runtime_blocks()
+                self.assertIsNone(quota)
+                self.assertNotEqual((profile or {}).get("model", {}).get("id"), "gpt-5.5")
+                self.assertNotIn("identity", profile or {})
+
+    def test_a_claude_local_agent_is_not_turned_into_a_report_reader_while_its_profile_is_refused(self):
+        self.report()
+        with mock.patch.object(rgb, "_RUNTIME_PROFILE_READER", self.ClaudeLocal()), \
+                mock.patch.object(rgb, "_runtime_profile_refused_until", time.time() + 600):
+            self.assertEqual(rgb._runtime_blocks(), (None, None))
+
+    def test_a_codex_agent_still_carries_its_usage_while_its_profile_is_refused(self):
+        self.report()
+        with mock.patch.object(rgb, "_runtime_profile_refused_until", time.time() + 600):
+            profile, quota = rgb._runtime_blocks()
+        self.assertIsNone(profile)
+        self.assertEqual(quota["windows"][0]["used_pct"], 40.0)
+
     def test_an_injected_core_reader_reads_no_connector_report(self):
         self.assertIsNone(rgb._runtime_report_reader({"_SUTANDO_RUNTIME_PROFILE_READER": None}))
         self.assertIsInstance(rgb._runtime_report_reader({}), rr.Reader)
