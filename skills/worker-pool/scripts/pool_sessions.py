@@ -29,19 +29,17 @@ import pool_roster  # noqa: E402
 import spawn_worker  # noqa: E402
 
 import worker_identity as wi  # noqa: E402
+import worker_terminals  # noqa: E402
 
 from workspace_default import resolve_workspace  # noqa: E402
 
 
 def live_incarnation(workspace, worker_id: str) -> "dict | None":
-    """The open run, or None. `ended_at is None` is what open means here; the
-    newest such row wins, because a crash can leave an older one unclosed."""
+    """The open run (worker_terminals.open_run), or None."""
     try:
-        rows = wi.incarnations(workspace, worker_id)
+        return worker_terminals.open_run(wi.incarnations(workspace, worker_id))
     except Exception:
         return None
-    open_rows = [r for r in rows if isinstance(r, dict) and r.get("ended_at") is None]
-    return open_rows[-1] if open_rows else None
 
 
 def agent_mxid(workspace, worker_id: str) -> str:
@@ -168,18 +166,39 @@ def sessions(workspace, probe=None) -> list:
     return rows
 
 
+def as_setting(rows: list, socket: str, token: str, first=()) -> dict:
+    """The workers whose session is on `socket`, as the terminal-view skill's TERMINAL_VIEW_SESSIONS value:
+    shown together with the `first` (session, name) pairs, on the connection of the credential in `token`.
+    A Codex seat's pane is its log, not a terminal, and is left out."""
+    named = {name: {"token": token, "name": label} for name, label in first}
+    for row in rows:
+        if row["tmux_socket"] == socket and not row["seat"]:
+            named.setdefault(row["session_name"], {"token": token, "name": row["label"]})
+    return named
+
+
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("verb", choices=["list"])
+    p.add_argument("verb", choices=["list", "terminal-view"],
+                   help="terminal-view: print a TERMINAL_VIEW_SESSIONS value; needs --socket and --token")
     p.add_argument("--workspace", default=None)
     p.add_argument("--json", action="store_true", help="machine-readable (the default for `list`)")
     p.add_argument("--room", default=None, help="only the worker bound to this room id")
+    p.add_argument("--socket", help="terminal-view: only sessions on this tmux socket")
+    p.add_argument("--token", help="terminal-view: the token file of the agent they are shown under")
+    p.add_argument("--first", action="append", default=[], metavar="SESSION=NAME",
+                   help="terminal-view: a session to put before the workers, such as the agent's own")
     args = p.parse_args(argv)
+    if args.verb == "terminal-view" and not (args.socket and args.token and all("=" in f for f in args.first)):
+        p.error("terminal-view needs --socket and --token, and each --first as SESSION=NAME")
 
     workspace = Path(args.workspace) if args.workspace else resolve_workspace()
     rows = sessions(workspace)
     if args.room:
         rows = [r for r in rows if args.room in r["bound_rooms"]]
+    if args.verb == "terminal-view":
+        print(json.dumps(as_setting(rows, args.socket, args.token, [f.split("=", 1) for f in args.first])))
+        return 0
     print(json.dumps({"workspace": str(workspace), "sessions": rows}, indent=2))
     return 0
 

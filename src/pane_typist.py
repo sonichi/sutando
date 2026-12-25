@@ -17,6 +17,7 @@ import time
 import unicodedata
 
 import tmux_pane_keys as pane_keys
+from terminal_session import IDENTITY
 
 LEASE_S, RENEW_S = 30, 10
 # A command may take COMMAND_S, so none starts with less than that left on the lease.
@@ -109,9 +110,12 @@ class Typist:
 
     def _take(self) -> bool:
         r = self._session._run("display-message", "-p", "-t", self._session.pane_target,
-                               "#{pane_id} #{pane_pid} #{pane_tty}", timeout=COMMAND_S)
-        pane, pid, tty = (r.stdout.split() if r is not None and r.returncode == 0 else ("", "", ""))
+                               "#{pane_id} #{pane_pid} #{pane_tty} " + IDENTITY, timeout=COMMAND_S)
+        pane, pid, tty, *run = r.stdout.split() if r is not None and r.returncode == 0 else ("", "", "")
         if not (pane.startswith("%") and pid.isdigit()):
+            return False
+        # Each key then goes only to this pane and process, which no other session or server can have.
+        if self._session.pins and not self._session.is_running(" ".join(run)):
             return False
         self._pane, self._pid, self._programs = pane, pid, programs(int(pid), tty)
         if not self._programs:

@@ -13,6 +13,7 @@ Dependency-light: stdlib plus `tmux_probe`.
 from __future__ import annotations
 
 import os
+import secrets
 import subprocess
 import time
 from pathlib import Path
@@ -23,6 +24,8 @@ import tmux_probe
 SEND_LINE = Path(__file__).resolve().parent.parent / "scripts" / "tmux-send-line.sh"  # lint-workspace-resolution: allow-repo-root
 
 SETTLE_S = 2.0
+# Which run of a session: its id is given out again by a server started later on the same socket.
+IDENTITY = "#{session_id} #{session_created} #{pid} #{start_time}"
 STARTED, EXISTS, STOPPED, ABSENT, UNKNOWN = "started", "exists", "stopped", "absent", "unknown"
 
 
@@ -43,10 +46,29 @@ class TerminalSession:
             raise ValueError(f"not a session name: {name!r}")
         self.socket, self.name = str(socket), name
         self._tmux, self._runner = tmux, runner
+        self._running: tuple[str, ...] = ()
+
+    def sibling(self, name: str) -> "TerminalSession":
+        """The session of that name on the same server."""
+        return TerminalSession(self.socket, name, tmux=self._tmux, runner=self._runner)
+
+    def pinned(self, *identity: str) -> "TerminalSession":
+        """This session as it runs now: a later one that takes the same name is not it."""
+        one = self.sibling(self.name)
+        one._running = identity
+        return one
+
+    @property
+    def pins(self) -> bool:
+        return bool(self._running)
+
+    @property
+    def key(self) -> tuple:
+        return (self.socket, self.name, *self._running)
 
     @property
     def target(self) -> str:
-        return "=" + self.name
+        return self._running[0] if self._running else "=" + self.name
 
     @property
     def pane_target(self) -> str:
@@ -127,6 +149,18 @@ class TerminalSession:
         except ValueError:
             return None
 
+    def is_running(self, identity: str) -> bool:
+        """Whether an IDENTITY tmux printed is the one this session is pinned to."""
+        return bool(self._running) and tuple(identity.split()) == self._running
+
+    def shown_by(self, pid: int, timeout: float = 2) -> Optional[bool]:
+        """True when the client with this pid shows this very session and never showed another, so all it has
+        drawn so far is this session's. False when it does not; None when tmux did not say."""
+        r = self._run("list-clients", "-F", "#{client_pid} " + IDENTITY + " #{client_last_session}", timeout=timeout)
+        rows = [line.split(" ", 5) for line in r.stdout.splitlines()] if r is not None and r.returncode == 0 else []
+        mine = [row for row in rows if len(row) == 6 and row[0] == str(pid)]
+        return (self.is_running(" ".join(mine[0][1:5])) and not mine[0][5]) if len(mine) == 1 else None
+
     def attach_argv(self, *, read_only: bool = False) -> list[str]:
         """The command that shows this session in a terminal. Bare `tmux` unless one was given."""
         return [self._tmux or "tmux", "-S", self.socket, "attach-session", "-t", self.target,
@@ -142,3 +176,46 @@ class TerminalSession:
         while (seen := self.status(timeout)) is None and time.monotonic() < give_up:
             time.sleep(0.05)
         return STOPPED if seen is False else UNKNOWN
+
+
+def live(sessions: Sequence[TerminalSession], timeout: float = 5) -> "Optional[dict[str, TerminalSession]]":
+    """{name: that session, pinned} for those of one server that run now; None when it could not be seen."""
+    if not sessions:
+        return {}
+    r = sessions[0]._run("list-sessions", "-F", IDENTITY + " #{session_name}", timeout=timeout)
+    if r is None or r.returncode != 0:
+        return {} if r is not None and tmux_probe.classify(r.returncode, r.stderr) is False else None
+    rows = {name: identity for *identity, name in
+            (line.split(" ", 4) for line in r.stdout.splitlines() if line.count(" ") >= 4)}
+    return {s.name: s.pinned(*rows[s.name]) for s in sessions if s.name in rows}
+
+
+def panes(sessions: Sequence[TerminalSession], timeout: float = 5) -> "Optional[list[tuple[TerminalSession, str, str, bool]]]":
+    """(session, pane id, its tty, whether the session shows it) for each pane of these pinned sessions of one
+    server; None when it could not be seen."""
+    if not sessions:
+        return []
+    r = sessions[0]._run("list-panes", "-a", "-F", "#{pane_id} #{pane_tty} #{window_active}#{pane_active} " + IDENTITY,
+                         timeout=timeout)
+    if r is None or r.returncode != 0:
+        return [] if r is not None and tmux_probe.classify(r.returncode, r.stderr) is False else None
+    rows = [line.split(" ", 3) for line in r.stdout.splitlines() if line.count(" ") >= 3]
+    return [(s, pane, tty.removeprefix("/dev/"), front == "11") for pane, tty, front, identity in rows
+            for s in sessions if s.is_running(identity)]
+
+
+def screens(sessions: Sequence[TerminalSession], timeout: float = 5) -> Optional[list[str]]:
+    """The styled screen of each pinned session, read in one command; None when any could not be read."""
+    if not sessions:
+        return []
+    mark = secrets.token_hex(16)
+    args = [a for s in sessions for a in ("capture-pane", "-e", "-p", "-t", s.pane_target, ";", "display-message",
+                                          "-p", "-t", s.pane_target, f"{mark} {IDENTITY}", ";")]
+    r = sessions[0]._run(*args[:-1], timeout=timeout)
+    parts = r.stdout.split(mark + " ") if r is not None and r.returncode == 0 else []
+    if len(parts) != len(sessions) + 1:
+        return None
+    ends = [part.partition("\n") for part in parts[1:]]
+    if not all(s.is_running(identity) for s, (identity, _, _) in zip(sessions, ends)):
+        return None
+    return [parts[0], *(rest for _, _, rest in ends[:-1])]
