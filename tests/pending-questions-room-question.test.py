@@ -1225,6 +1225,39 @@ class TheServerAnswersNotFoundToOperationInspectForACard(Cli):
         self.assertEqual((got["closed"], got["receipt"]["option_id"], got["receipt"]["option_label"]),
                          (True, "option-1", "Hold: wait for the CLA"))
 
+    def test_the_choice_is_verified_by_its_name_after_the_ask_is_closed_too(self):
+        self.put(self.call, "rq_1")
+        self.assertEqual(self.run_cli("--asked", self.ask_id, "--question-id", "rq_1")[0], 0)
+        sent = self.call["arguments"]["options"][1]["id"]
+        self.platform.answer("rq_1", option=sent)
+
+        def verified(option, qid="rq_1"):
+            return room_db.room_question_receipt(self.ws, qid, DM, option)["ok"]
+        other = sent[:-1] + ("0" if sent[-1] != "0" else "1")
+        wanted = {"option-1": True, sent: True, "approve": False, "option-0": False, "option": False, other: False, None: True}
+        self.assertEqual({o: verified(o) for o in wanted}, wanted, "while it is open")
+        self.assertTrue(room_db.room_question_answered(self.ws, WAKE)[0]["closed"])
+        self.assertIsNone(pqa.RoomAsks(self.ws).get(self.ask_id))
+        self.assertEqual({o: verified(o) for o in wanted}, wanted, "and once the woken task's pass has closed it")
+        again = self.ask(self.task(name="task-2.txt"))
+        self.put(again["room_question"], "rq_2")
+        self.platform.answer("rq_2", option=again["room_question"]["arguments"]["options"][1]["id"])
+        self.platform.questions["rq_1"]["question"]["accepted_answer"]["option_id"] = other
+        self.assertFalse(verified("option-1"), "another ask's id is not this one's choice")
+        room_db.reconcile_room_asks(self.ws, now=time.time() + room_db.ROOM_ASK_KEEP_SEC - 60)
+        self.assertEqual(len(room_db.RoomChoices(self.ws).entries()), 1)
+        room_db.reconcile_room_asks(self.ws, now=time.time() + room_db.ROOM_ASK_KEEP_SEC + 60)
+        self.assertEqual(room_db.RoomChoices(self.ws).entries(), [], "bounded like the other records")
+
+    def test_a_close_that_stops_before_its_ask_is_deleted_loses_no_name(self):
+        self.put(self.call, "rq_1")
+        self.assertEqual(self.run_cli("--asked", self.ask_id, "--question-id", "rq_1")[0], 0)
+        self.platform.answer("rq_1", option=self.call["arguments"]["options"][1]["id"])
+        with mock.patch.object(pqa.RoomAsks, "delete", side_effect=OSError("stopped")), self.assertRaises(OSError):
+            room_db.room_question_answered(self.ws, WAKE)
+        self.assertEqual(len(room_db.RoomChoices(self.ws).entries()), 1)
+        self.assertTrue(room_db.room_question_receipt(self.ws, "rq_1", DM, "option-1")["ok"])
+
     def test_an_ask_without_a_mark_is_text_only_and_a_tap_on_its_card_sends_it_at_once(self):
         self.put(self.call, "rq_1")
         self.unmark(self.ask_id)

@@ -159,8 +159,8 @@ is a room question, for the core and every pool worker alike:
   `room.question.inspect`: question id, room, status, who created it, when it expires, its target
   members, the respondent, the selected option id and label, and when it was accepted. It exits 0
   only when the question is answered, the respondent is one of its target members and, with
-  `--expect-option` (the choice as asked, `approve` or `option-1`, while the ask is open), that option was
-  the one selected. It reads no table cell and changes nothing.
+  `--expect-option` (the choice as asked, `approve` or `option-1`; also after the ask is closed, for 8 days, and
+  by its full id always), that option was the one selected. It reads no table cell and changes nothing.
   The record does not carry an immutable subject (the action, repository, change, commit or acting
   agent the answer approves), a revoked or superseded state, or a receipt scoped to the owner and
   the acting agent: an agent that needs those must not infer them from a receipt.

@@ -56,7 +56,7 @@ for _p in (REPO / "src", HERE):
 import pending_questions_ask as core_ask
 import pending_questions_clicks as cards
 import pending_questions_room_question as room_q
-from pending_questions_outbox import RoomAnswers, RoomAsks
+from pending_questions_outbox import RoomAnswers, RoomAsks, RoomChoices
 from pending_questions_outbox import (Outbox as HeldRecords, local_closes, mark_room_introduced,
                                       mark_store_used, room_introduced, store_history)
 from pending_questions_store import (DB_SCHEMA, INCOMPLETE, OPEN_RAW, TERMINAL, GuardFailed, Outbox, Question,
@@ -817,6 +817,9 @@ def reconcile_room_asks(workspace: Path, now: Optional[float] = None, task_id: O
     ws = Path(workspace)
     now = time.time() if now is None else now
     asks, out = RoomAsks(ws), []
+    for ask_id, rec in RoomChoices(ws).entries():
+        if now - _epoch(rec.get("saved_at")) > ROOM_ASK_KEEP_SEC:
+            RoomChoices(ws).delete(ask_id)
     for ask_id, rec in asks.entries():
         saved = _epoch(rec.get("saved_at"))
         if now - saved > ROOM_ASK_KEEP_SEC:
@@ -854,6 +857,9 @@ def _apply_answer(ws: Path, ask_id: str, rcpt: dict) -> dict:
     except Exception as e:  # noqa: BLE001 — the answer stays held for the next pass
         ok, msg = False, f"not closed ({type(e).__name__}: {e})"
     if ok or msg.startswith(REFUSED_PREFIX):
+        asked = RoomAsks(ws).get(ask_id) or {}
+        if asked.get("question_id") and isinstance(asked.get("choices"), dict):
+            RoomChoices(ws).save(ask_id, asked["question_id"], asked["choices"])     # before the ask's own record goes
         RoomAnswers(ws).delete(ask_id)
         RoomAsks(ws).delete(ask_id)
     else:
@@ -952,7 +958,7 @@ def room_question_receipt(workspace: Path, question_id: str, room: Optional[str]
         return {"ok": False, "room": room, "receipt": None, "refusals": [NOT_A_QUESTION_ID]}
     if not core_ask.QUESTION_ID_RE.match(question_id or ""):
         return {"ok": False, "room": room, "receipt": None, "refusals": ["that is not a question id"]}
-    held = next((r for _, r in RoomAsks(ws).entries() if r.get("question_id") == question_id), None)
+    held = next((r for _, r in RoomAsks(ws).entries() + RoomChoices(ws).entries() if r.get("question_id") == question_id), None)
     room = room or (held or {}).get("room") or owner_dm(owner_routing(ws))
     if not room:
         return {"ok": False, "room": None, "receipt": None, "refusals": ["no room given and no owner DM is known"]}
@@ -961,6 +967,7 @@ def room_question_receipt(workspace: Path, question_id: str, room: Optional[str]
         return {"ok": False, "room": room, "receipt": None,
                 "refusals": [f"the platform's record could not be read ({why})"]}
     rcpt = _plain_choice(held or {}, rcpt)
+    expect_option = _plain_choice(held or {}, {"option_id": expect_option})["option_id"]     # its full id will do too
     bad = room_q.refusals(rcpt, room=room, option=expect_option)
     return {"ok": not bad, "room": room, "receipt": rcpt, "refusals": bad}
 
