@@ -103,7 +103,7 @@ def _look_up(tasks_dir: Path, task_id: str) -> "Path | None":
     return None
 
 
-_VANISHED = object()
+_VANISHED, _DARK = object(), object()
 
 
 def _words_of(tasks_dir: Path, task_id: str, path: "Path | None"):
@@ -135,11 +135,12 @@ def only_read(state_dir: Path, tasks_dir: Path, task_id: str, path: "Path | None
     the one found) is there and cannot be read, is empty, or went away while it was read, or a folder it may be in
     cannot be looked into. Every folder looked into and no such file is False. A sender goes on only at False."""
     said = _only_read(Path(state_dir), Path(tasks_dir), task_id, path, PARENTS_MAX)
-    return None if said is _VANISHED else said
+    return None if said in (_VANISHED, _DARK) else said
 
 
 def _only_read(state_dir: Path, tasks_dir: Path, task_id: str, path: "Path | None", parents: int):
-    """`only_read`, with _VANISHED told apart from the other unknowns: the next pass decides it."""
+    """`only_read`, with two of the unknowns told apart: _VANISHED, which the next pass decides, and _DARK, a folder
+    that cannot be looked into."""
     try:
         os.lstat(mark_path(state_dir, task_id))
         return True
@@ -150,7 +151,7 @@ def _only_read(state_dir: Path, tasks_dir: Path, task_id: str, path: "Path | Non
     try:
         text = _words_of(tasks_dir, task_id, path)
     except OSError:
-        return None
+        return _DARK if folder_unreadable(tasks_dir) else None
     if text is None:
         return False
     if text is _VANISHED:
@@ -160,13 +161,13 @@ def _only_read(state_dir: Path, tasks_dir: Path, task_id: str, path: "Path | Non
     headers = local_task_protocol.parse_task_headers(text).headers
     if agent_triggers.read_only_message(headers) or headers.get("only_read") == "true":
         return True
-    # A parent that cannot be read or looked up is no fault of this task's: only one known to be watched counts. A
-    # task made from a watched one has its own header and mark; holding here would keep ordinary answers back.
+    # A parent whose file is lost or cannot be read is no fault of this task's: holding for it would keep an ordinary
+    # answer back for good. A folder that cannot be looked into is waited out, as for the task itself.
     parent = headers.get("parent_task") or ""
     if not parents or not local_task_protocol.valid_archive_lookup_id(parent) or parent == task_id:
         return False
     said = _only_read(state_dir, tasks_dir, parent, None, parents - 1)
-    return said if said is True or said is _VANISHED else False
+    return said if said is True or said in (_VANISHED, _DARK) else False
 
 
 def file_only_read(task_file, state_dir: "Path | None" = None) -> "bool | None":

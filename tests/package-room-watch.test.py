@@ -820,6 +820,27 @@ class HostResults(Base):
     def test_a_result_is_refused_by_no_room_and_given_to_none_while_that_cannot_be_told(self):
         with dark_folder.dark(self.m.TASKS_DIR, "stand-in"):
             self.assertIsNone(self.m._owner_mention_refused("task-any", "words"))
+            with mock.patch.object(self.m, "find_task_file", return_value=None), mock.patch.object(self.m, "find_archived_task", return_value=None):
+                self.assertIsNone(self.m._owner_mention_refused("task-any", "words"), "though the lookups say that there is none")
+
+    def test_an_old_child_of_a_watched_task_waits_while_its_parents_folder_is_dark(self):
+        self.answered("task-top", OWNER).unlink()
+        self.m.watched_tasks.mark_path(self.m._STATE, "task-top").unlink()
+        home = self.m.TASKS_DIR / "archive" / "2026-12"
+        home.mkdir(parents=True)
+        (self.m.TASKS_DIR / "task-top.txt").rename(home / "task-top.txt")
+        child = self.plain("task-old")
+        child.write_text(child.read_text().replace("task: ", "parent_task: task-top\ntask: ", 1))
+        result = self.m.RESULTS_DIR / "task-old.txt"
+        result.write_text(self.SAID)
+        with dark_folder.dark(home, "stand-in"):
+            for _ in range(30):
+                self.now += 3000
+                self.drain("task-old", result)
+            self.assertEqual((self.gw.results, result.exists(), self.folder_held()), ([], True, [self.m.TASK_FOLDER]))
+        self.drain("task-old", result)
+        self.assertNotIn("secret plan", json.dumps(self.gw.results))
+        self.assertFalse(result.exists())
 
     def test_a_day_counts_from_when_the_task_could_not_be_read(self):
         """Held for another reason before, or long ago: that time does not count."""

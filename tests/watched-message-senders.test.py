@@ -183,11 +183,30 @@ class DarkFolder(Base):
             self.task("task-empty").write_text("")
             self.assertIsNone(read("task-empty"), "an empty file says nothing")
 
-    def test_a_task_whose_parent_cannot_be_looked_up_is_an_ordinary_one(self):
-        """Only a parent known to be watched counts: a task made from a watched one has a header and a mark of its own."""
-        self.task("task-child", "parent_task: task-gone\n")
-        with dark_folder.dark(self.ws / "tasks" / "archive", "stand-in"):
-            self.assertIs(watched_tasks.only_read(self.ws / "state", self.ws / "tasks", "task-child"), False)
+    def test_a_task_whose_parent_is_lost_is_an_ordinary_one_and_waits_while_a_folder_is_dark(self):
+        """From an old chain, so without a header or a mark of its own. A parent's file that is lost, or cannot be read
+        by itself, holds nothing; a folder that cannot be looked into does, however deep in the chain."""
+        for wt in (watched_tasks, packaged):
+            read = lambda tid: wt.only_read(self.ws / "state", self.ws / "tasks", tid)  # noqa: B023,E731
+            self.setUp()
+            dark = self.task("task-top", where="tasks/archive/2026-12")
+            self.task("task-middle", "parent_task: task-top\n", where="tasks/archive")
+            self.task("task-child", "parent_task: task-middle\n")
+            self.task("task-orphan", "parent_task: task-gone\n")
+            self.assertEqual((read("task-child"), read("task-orphan")), (True, False))
+            for where, way in ((w, y) for w in ("archive", "archive/2026-12") for y in dark_folder.WAYS if y != "no names"):
+                with self.subTest(module=wt.__name__, folder=where, way=way), dark_folder.dark(self.ws / "tasks" / where, way):
+                    self.assertEqual((read("task-child"), read("task-orphan")), (None, None))
+            real = Path.read_text
+
+            def unreadable(path, *a, **k):
+                if path == dark:                                            # noqa: B023
+                    raise PermissionError
+                return real(path, *a, **k)                                  # noqa: B023
+            with mock.patch.object(Path, "read_text", unreadable):
+                self.assertIs(read("task-child"), False, "its file alone cannot be read")
+            dark.unlink()
+            self.assertIs(read("task-child"), False, "or is lost")
 
 
 class HandedOn(Base):
