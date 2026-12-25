@@ -232,6 +232,59 @@ class Staleness(unittest.TestCase):
         self.assertEqual(qs.scoped_lanes(None, now=T0), [])
 
 
+class LastScoped(unittest.TestCase):
+    """An old report: shown with its age, never beside or as a current one."""
+
+    def test_an_old_report_is_shown_with_its_age(self):
+        self.assertIsNone(qs.last_scoped(_record(), now=T0 + 60))
+        got = qs.last_scoped(_record(), now=T0 + 7200)
+        self.assertEqual((got["read_at"], got["age_s"]), (int(T0), 7200))
+        self.assertEqual([r["model"] for r in got["lanes"]], ["Opus", "Fable"])
+
+    def test_what_makes_a_report_someone_elses_or_over_still_drops_it(self):
+        self.assertIsNone(qs.last_scoped(_record(), now=T0 + 7200, since=T0 + 1))
+        self.assertIsNone(qs.last_scoped(_record(reset=T0 + 3600), now=T0 + 7200))
+        self.assertIsNone(qs.last_scoped(_record(read_at=T0 + 9999), now=T0))
+        self.assertIsNone(qs.last_scoped(None, now=T0))
+        with mock.patch.object(qr, "report_of_another_account", return_value=True):
+            self.assertIsNone(qs.last_scoped(_record(), now=T0 + 7200))
+
+    def test_no_decision_and_no_heartbeat_block_sees_it(self):
+        rec = _record(five=False)
+        self.assertEqual(qs.scoped_lanes(rec, now=T0 + 7200), [])
+        self.assertIsNone(qs.report_window(rec, "session", now=T0 + 7200))
+        block = qs.project(rec, now=T0 + 7200, scoped=True)
+        self.assertFalse({"weekly_scoped", "weekly_scoped_last", "five_hour"} & set(block))
+
+    def test_show_adds_it_only_with_scoped_and_only_beside_a_block(self):
+        import core_recovery_state
+        last = {"read_at": 1, "age_s": 2, "lanes": [{"model": "Fable", "used_pct": 3.0, "resets_at": None}]}
+
+        def show(args, block):
+            out = io.StringIO()
+            with mock.patch.object(qs, "read", return_value=block), \
+                    mock.patch.object(qs, "unknown", return_value=None), \
+                    mock.patch.object(qs, "read_last_scoped", return_value=last), \
+                    mock.patch.object(core_recovery_state, "recorded_runtime", return_value="claude"), \
+                    mock.patch.object(qs, "resolve_workspace", return_value="/nonexistent"), redirect_stdout(out):
+                self.assertEqual(qs.main(args), 0)
+            return json.loads(out.getvalue())
+        self.assertEqual(show(["show", "--scoped"], {"v": 1}), {"v": 1, "weekly_scoped_last": last})
+        self.assertEqual(show(["show"], {"v": 1}), {"v": 1})
+        self.assertIsNone(show(["show", "--scoped"], None))
+
+    def test_it_is_read_for_the_core_login_only(self):
+        with mock.patch.object(qs, "_quota_record", return_value={"any": 1}), \
+                mock.patch.object(qs, "_core_account", return_value="A"), \
+                mock.patch.object(qs.qa, "record_for_account", return_value=_record()):
+            for between, runtime, shown in ((False, None, True), (True, None, False), (None, None, False),
+                                            (False, "codex", False)):
+                with self.subTest(between=between, runtime=runtime), \
+                        mock.patch.object(qs, "_core_move", return_value=(between, None)):
+                    got = qs.read_last_scoped(Path("/nonexistent"), runtime=runtime, now=T0 + 7200)
+                    self.assertEqual(got is not None, shown)
+
+
 class Projection(unittest.TestCase):
     def test_scoped_lanes_are_sent_only_when_asked(self):
         block = qs.project(_record(), now=T0 + 60, scoped=True)
@@ -382,10 +435,23 @@ class Fetcher(unittest.TestCase):
         self.assertEqual(self._run(T0, ok=False), "failed")
         self.assertEqual(self._state()["next_at"], T0 + 600)
         self.assertEqual(self._run(T0 + 600, ok=False), "failed")
-        self.assertEqual(self._state(), {"next_at": T0 + 600 + 1200, "failures": 2})
+        self.assertEqual(self._state(), {"next_at": T0 + 600 + 1200, "failures": 2, "last_failure": {
+            "at": qr.iso(T0 + 600), "attempts": [{"reason": "no_usable_row"}]}})
         self.assertEqual(ur.backoff(600, 20), ur.MAX_BACKOFF_S)
         self.assertEqual(self._run(T0 + 1800), "recorded")
-        self.assertEqual(self._state()["failures"], 0)
+        self.assertEqual(self._state(), {"next_at": T0 + 2400, "failures": 0})
+
+    def test_why_a_fetch_failed_is_kept(self):
+        attempts = [{"request": "get_usage", "reason": "timeout", "timeout_s": 60}]
+
+        def fetcher(*_):
+            raise ur.FetchFailed(attempts)
+        self.assertEqual(ur.run_once(self.ws, str(self.cd), "/bin/claude-test", now=T0, fetcher=fetcher,
+                                     environ=NOENV), "failed")
+        self.assertEqual(self._state(), {"next_at": T0 + 600, "failures": 1,
+                                         "last_failure": {"at": qr.iso(T0), "attempts": attempts}})
+        self.assertEqual(ur.run_once(self.ws, str(self.cd), None, now=T0 + 600, environ=NOENV), "failed")
+        self.assertEqual(self._state()["last_failure"]["attempts"], [{"reason": "no_binary"}])
 
     def test_a_report_with_no_usable_row_is_a_failure_and_keeps_the_last_good_block(self):
         self.assertEqual(self._run(T0), "recorded")
@@ -393,7 +459,8 @@ class Fetcher(unittest.TestCase):
         self.assertEqual(self._run(T0 + 600, report=_report([])), "failed")
         self.assertEqual(self._run(T0 + 1200, report=_report([{"kind": "weekly_scoped", "percent": -1}])),
                          "failed")
-        self.assertEqual(self._state(), {"next_at": T0 + 1200 + 1200, "failures": 2})
+        self.assertEqual({k: self._state()[k] for k in ("next_at", "failures")},
+                         {"next_at": T0 + 1200 + 1200, "failures": 2})
         self.assertEqual(json.loads((self.ws / "state" / "quota-state.json").read_text())["usage_report"], held)
 
     def test_a_malformed_report_is_a_failure_and_changes_no_record(self):
@@ -475,12 +542,12 @@ class Fetcher(unittest.TestCase):
         self.assertEqual(run.call_args.args[:3], (self.ws, str(self.cd), "/bin/claude-test"))
         self.assertEqual(out.getvalue().strip(), "not_due")
 
-    def test_fetch_runs_isolated_and_reads_the_stream(self):
+    def test_fetch_runs_isolated_and_asks_for_the_plan_rows_only(self):
         seen = {}
 
         def fake_run(cmd, **kw):
             seen.update(cmd=cmd, **kw)
-            return mock.Mock(returncode=0, stdout=_stream(_report()).encode())
+            return mock.Mock(returncode=0, stdout=_answer(_report()).encode(), stderr=b"")
         with mock.patch.object(ur.subprocess, "run", side_effect=fake_run):
             self.assertEqual(ur.fetch("/bin/claude-test", str(self.cd)), _report())
         self.assertEqual(seen["env"]["CLAUDE_CONFIG_DIR"], str(self.cd))
@@ -488,10 +555,102 @@ class Fetcher(unittest.TestCase):
         self.assertNotEqual(seen["cwd"], os.getcwd())
         for flag in ("--tools", "--no-session-persistence", "--setting-sources", "--max-turns"):
             self.assertIn(flag, seen["cmd"])
-        with mock.patch.object(ur.subprocess, "run", side_effect=OSError("gone")):
-            self.assertIsNone(ur.fetch("/bin/claude-test", str(self.cd)))
-        with mock.patch.object(ur.subprocess, "run", return_value=mock.Mock(returncode=1, stdout=b"")):
-            self.assertIsNone(ur.fetch("/bin/claude-test", str(self.cd)))
+        self.assertNotIn("/usage", seen["cmd"])
+        self.assertEqual(json.loads(seen["input"])["request"], {"subtype": "get_usage", "skip_behaviors": True})
+
+
+def _answer(report, **over):
+    return json.dumps({"type": "control_response", "response": {
+        "subtype": "success", "request_id": ur.REQUEST_ID, "response": report, **over}}) + "\n"
+
+
+class RealProcess(unittest.TestCase):
+    """`fetch` against a stand-in CLI run as a real process, which logs each request it gets."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.asked = self.root / "asked"
+
+    def _cli(self, light, slash="exit 9"):
+        cli = self.root / "claude-test"
+        (self.root / "light.out").write_text(_answer(_report()))
+        (self.root / "refused.out").write_text(_answer(None, subtype="error", error="Unsupported subtype: get_usage"))
+        (self.root / "slash.out").write_text(_stream(_report()))
+        cli.write_text(f"""#!/bin/sh
+cd '{self.root}'
+if [ "$2" = /usage ]; then echo slash >> asked; {slash}; fi
+echo light >> asked; read line; {light}
+""")
+        cli.chmod(0o755)
+        return str(cli)
+
+    def _why(self, light, slash="exit 9", timeout=20):
+        with self.assertRaises(ur.FetchFailed) as got:
+            ur.fetch(self._cli(light, slash), str(self.root), timeout=timeout)
+        return got.exception.attempts
+
+    def test_the_light_request_is_enough(self):
+        self.assertEqual(ur.fetch(self._cli("cat light.out"), str(self.root)), _report())
+        self.assertEqual(self.asked.read_text().split(), ["light"])
+
+    def test_a_cli_that_refuses_it_is_asked_the_old_way(self):
+        for light in ("cat refused.out", "echo unknown option >&2; exit 1", "true"):
+            with self.subTest(light=light):
+                self.asked.unlink(missing_ok=True)
+                self.assertEqual(ur.fetch(self._cli(light, "cat slash.out; exit 0"), str(self.root)), _report())
+                self.assertEqual(self.asked.read_text().split(), ["light", "slash"])
+
+    def test_each_request_keeps_its_own_reason(self):
+        self.assertEqual(self._why("cat refused.out", "echo; echo not signed in >&2; exit 3"), [
+            {"request": "get_usage", "reason": "refused", "error": "Unsupported subtype: get_usage"},
+            {"request": "/usage", "reason": "exit", "exit_code": 3, "stderr": "not signed in"}])
+        self.assertEqual([a["reason"] for a in self._why("true", "exit 0")], ["no_answer", "no_answer"])
+
+    def test_a_timeout_says_so_and_does_not_start_the_heavier_request(self):
+        self.assertEqual(self._why("echo waiting >&2; exec sleep 30", timeout=1),
+                         [{"request": "get_usage", "reason": "timeout", "timeout_s": 1, "stderr": "waiting"}])
+        self.assertEqual(self.asked.read_text().split(), ["light"])
+
+    def test_an_answer_printed_before_a_slow_exit_counts(self):
+        self.assertEqual(ur.fetch(self._cli("cat light.out; exec sleep 30"), str(self.root), timeout=2), _report())
+
+    def test_a_binary_that_cannot_start(self):
+        with self.assertRaises(ur.FetchFailed) as got:
+            ur.fetch(str(self.root / "gone"), str(self.root))
+        self.assertEqual(got.exception.attempts,
+                         [{"request": "get_usage", "reason": "not_started", "error": "FileNotFoundError"}])
+
+
+class SafeLine(unittest.TestCase):
+    def test_only_the_first_line_is_kept_and_it_is_short(self):
+        self.assertEqual(ur.safe_line("\n  \x1b[31mfirst\x1b[0m \nsecond"), "first")
+        self.assertEqual(len(ur.safe_line("ab " * 200)), ur.STDERR_MAX)
+        self.assertEqual(ur.safe_line(None), "")
+
+    def test_nothing_that_names_or_opens_an_account_survives(self):
+        for text, secret in (
+                ("refresh failed for sam@example.com", "sam"),
+                ("error for <sam.o+x@example.com>: no", "sam"),
+                ("key invented-0123456789abcdefghij rejected", "0123456789"),
+                ("Authorization: Bearer shortone", "shortone"),
+                ("authorization: Basic c2FtOng=", "c2Ft"),
+                ('{"access_token":"short1","x":1}', "short1"),
+                ("CLAUDE_TOKEN=abc123 refused", "abc123"),
+                ("password: hunter2", "hunter2"),
+                ("api key = k-12", "k-12"),
+                ("cannot read /home/sam/.config/x.json", "sam"),
+                ("cannot read ~/sam/x", "sam"),
+                ("cannot read C:\\Users\\sam\\x", "sam"),
+                ("GET https://user:pw@example.com/a?b=c failed", "pw"),
+                ("account 01234567-89ab-cdef-0123-456789abcdef", "89ab")):
+            with self.subTest(text=text):
+                self.assertNotIn(secret, ur.safe_line(text))
+
+    def test_a_plain_reason_is_readable(self):
+        for text in ("error: unknown option '--input-format'", "Request failed with status 429", "ETIMEDOUT"):
+            self.assertEqual(ur.safe_line(text), text)
 
 
 class StatusLineHook(unittest.TestCase):
