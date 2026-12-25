@@ -630,6 +630,18 @@ confirm_core() {
   return "$rc"
 }
 
+# Ends a failed start with the line $1 and exit 1. A core that quit at start ends as a refusal:
+# one "start-cli: refusing to launch:" line and exit 11, the socket guard's code, which the desktop shows that line for.
+fail_core_start() {
+  case "$CLAUDE_LAUNCH_FAILURE" in
+    "core quit at start: "*)
+      echo "start-cli: refusing to launch: $CLAUDE_LAUNCH_FAILURE" >&2
+      exit 11 ;;
+  esac
+  echo "$1" >&2
+  exit 1
+}
+
 launch_core_session() {
   # In one request with the launch, so even an instant exit leaves its pane to read.
   create_claude_session ';' set-option -w -t "=$SESSION:" remain-on-exit on || return 1
@@ -687,10 +699,9 @@ if claude_named_tmux_session_exists; then
     CORE_WINDOW="$healed_idx"
     ensure_task_notifier
   else
-    echo "  ⚠ healed window did not come up${CLAUDE_LAUNCH_FAILURE:+ ($CLAUDE_LAUNCH_FAILURE)} — sentinel NOT cleared, no core is serving." >&2
     # A surviving sibling window keeps the session alive; a watcher would type into it.
     tmux -S "$TMUX_SOCKET" kill-session -t "=$WATCHER_SESSION" 2>/dev/null || true
-    exit 1
+    fail_core_start "  ⚠ healed window did not come up${CLAUDE_LAUNCH_FAILURE:+ ($CLAUDE_LAUNCH_FAILURE)} — sentinel NOT cleared, no core is serving."
   fi
   if [ -t 1 ]; then
     echo "Attaching to healed $SESSION (Ctrl-b d to detach)..."
@@ -777,9 +788,8 @@ apply_claude_tmux_defaults
 if [ -t 1 ]; then
   ensure_core_monitor   # backgrounded child survives the exec below
   if ! launch_core_session; then
-    echo "  ⚠ $SESSION ${CLAUDE_LAUNCH_FAILURE:-did not come up within ~5s of launch} — start FAILED." >&2
     [ -n "$RESTART_REQUESTED" ] && log_restart_attempt "FAILED: ${CLAUDE_LAUNCH_FAILURE:-core did not come up within ~5s}"
-    exit 1
+    fail_core_start "  ⚠ $SESSION ${CLAUDE_LAUNCH_FAILURE:-did not come up within ~5s of launch} — start FAILED."
   fi
   record_confirmed_core_runtime claude "$PY"
   clear_shutdown_sentinel
@@ -794,9 +804,8 @@ else
   # exits 0 and Sutando.app reports "Core restarted" while nothing is serving —
   # the same false-success class as the --restart kill race above.
   if ! launch_core_session; then
-    echo "  ⚠ $SESSION ${CLAUDE_LAUNCH_FAILURE:-did not come up within ~5s of launch} — start FAILED." >&2
     [ -n "$RESTART_REQUESTED" ] && log_restart_attempt "FAILED: ${CLAUDE_LAUNCH_FAILURE:-core did not come up within ~5s}"
-    exit 1
+    fail_core_start "  ⚠ $SESSION ${CLAUDE_LAUNCH_FAILURE:-did not come up within ~5s of launch} — start FAILED."
   fi
   # Verified live above, so this is the first point at which clearing the
   # intentional-stop gate cannot open intake with nothing serving.
