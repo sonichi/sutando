@@ -253,7 +253,8 @@ python3 skills/agent-room-ops/room_ops.py capabilities
 #   flags this copy supports, so a caller choosing between installed copies picks a capable one.
 python3 skills/agent-room-ops/room_ops.py mention "Bassil's Sutando" 'please review #149' '!room:hs' --agent '@a:hs'
 #   -> {"ok":true,"mxid":"@bassil-bassil-s-sutando.agent:ag2.space","resolved_by":"directory|directory+room|broker|room",...}
-#   and the room gets `<mxid> — please review #149` with `mentions:[mxid]`. Two matches ->
+#   and the room gets `<mxid> — please review #149` with `mentions:[mxid]`. A text that already starts with
+#   that address (plain, or as a Markdown link to it) goes out as written, with the same `mentions`. Two matches ->
 #   {"ok":false,"candidates":[...],"resolved_by":"<the source that found too many>"} and
 #   NOTHING is posted: pick one from `members` and retry
 #   with its mxid — never guess one.

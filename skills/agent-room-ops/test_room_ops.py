@@ -916,6 +916,30 @@ class MentionBodyTests(EnvCase):
     def test_empty_message_is_bare_mxid(self):
         self.assertEqual(mn.build_body("@x:hs", ""), "@x:hs")
 
+    def test_a_message_that_already_starts_with_the_member_is_not_tagged_twice(self):
+        me, other = "@dot.agent:hs.example", "@ann:hs.example"
+        to = "https://matrix.to/" + f"#/{me}"
+        for text in (f"{me} please look", f"{me}: please look", f"{me}, please look", f"{me} \u2014 please look", f"{me} \u2013 please look",
+                     f"{me} - please look", f"{me}\uff0cplease look", me, f"{me}:", f"  {me}\nplease look", f"{me.upper()} please look",
+                     f"[Dot]({to}) please look", f"[Dot]({to}): please look", f"[Dot]({me}), please look",
+                     f"[Dot]({to.replace('@', '%40')}) \u2014 please look", f"[Dot]({to}?via=hs.example) please look",
+                     f"{me} {other} please look", f"{other}, {me} please look", "[Ann](https://matrix.to/" + f"#/{other}) {me}: please look"):
+            with self.subTest(text):
+                self.assertEqual(mn.build_body(me, text), text.strip(), "as written")
+        for text in ("please look", f"{other} please look", f"[Dot]({to.replace(me, other)}) please look", f"please ask {me}",
+                     f"{me}.org please look", f"{me}:8448 please look", f"{me}-2 please look", f"x{me} please look", "@dot.agent please look",
+                     f"[{me}](https://example.org/x) please look", f"[Dot](https://example.org/{me}) please look", f"({me}) please look"):
+            with self.subTest(text):
+                self.assertEqual(mn.build_body(me, text), f"{me} \u2014 {text}")
+
+    def test_a_message_kept_as_written_still_names_the_member_in_the_mention_data(self):
+        for text, body in (("@peer:hs review it", "@peer:hs review it"), ("@other:hs review it", "@peer:hs \u2014 @other:hs review it")):
+            sent = []
+            with mock.patch.object(mn, "http_json", lambda m, u, h, p=None, **k: sent.append(p) or (200, {"ok": True, "event_id": "$e"})), \
+                    mock.patch.object(mn, "gateway", lambda *a, **k: ("https://gw.example", {})), mock.patch.object(mn, "account_refusal", lambda *a: None):
+                self.assertTrue(mn.mention("@peer:hs", text, "!r:hs", "@me:hs", agents=[])["ok"])
+            self.assertEqual([(p["body"], p["mentions"]) for p in sent], [(body, ["@peer:hs"])])
+
     def test_ambiguous_handle_does_not_post(self):
         # mention() must refuse to post on an ambiguous handle (never mention the
         # wrong agent) — returns ok:false + candidates, no network touched.
