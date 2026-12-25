@@ -1494,6 +1494,8 @@
 0 tests/sutando-platform.test.py
 1 tests/switch-card-intercept-worker.test.py
 5 tests/switch-card-intercept.test.py
+50 tests/switch-model-account-race.test.py
+1 tests/switch-question.test.py
 0 tests/switch-worker-note-best-effort.test.py
 0 tests/sync-conflicts-report-distinct-count.test.py
 1 tests/sync-conflicts-report-incremental.test.py
@@ -1559,7 +1561,12 @@
 3 tests/tmux-pane-keys-hold.test.py
 87 tests/tmux-pane-keys.test.py
 1 tests/tmux-probe.test.py
-108 tests/tmux-send-line-late-draw.test.py
+50 tests/tmux-send-line-after-account-switch.test.py
+60 tests/tmux-send-line-below-box.test.py
+50 tests/tmux-send-line-known-rows.test.py
+60 tests/tmux-send-line-late-draw.test.py
+50 tests/tmux-send-line-on-cue.test.py
+60 tests/tmux-send-line-own-word.test.py
 1 tests/tmux-session-targets-are-exact.test.py
 0 tests/toml-fallback.test.py
 0 tests/tool-suites-freshness-live-state.test.py
