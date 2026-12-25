@@ -299,14 +299,15 @@ class Asking(Base):
     STEPS = {"agent_mxid": AGENT, "owner_dm_room": DM}
 
     def test_with_nothing_read_yet_the_dm_is_looked_up_and_the_card_goes_there(self):
-        for name, row, steps, road in (("the relay names it", self.ROW, None, "over the relay: found"),
-                                       ("the relay cannot be read", None, self.STEPS, "over MCP: found"),
-                                       ("its list has no row for this agent", {**self.ROW, "id": ASKER}, self.STEPS, None)):
+        for n, (name, row, steps, road) in enumerate((
+                ("the relay names it", self.ROW, None, "over the relay: found"),
+                ("the relay cannot be read", None, self.STEPS, "over MCP: found"),
+                ("its list has no row for this agent", {**self.ROW, "id": ASKER}, self.STEPS, None))):
             with self.subTest(name):
                 self.space.questions.clear()
                 self.space.operations.clear()
                 self.space.calls.clear()
-                tid = f"task-1784700000{abs(hash(name)) % 900 + 100}"
+                tid = f"task-178470000010{n}"
                 self.task(tid, ASKER, ROOM, "Do it", tier="team")
                 code, said, log = self.from_empty(row, steps, tid=tid)
                 if road is None:  # found over MCP, but a registry that names nobody for this agent holds the card
