@@ -119,6 +119,7 @@ class CodexCoreLauncherTests(unittest.TestCase):
             "src/bounded-wait.sh",
             "src/line-lock.sh",
             "src/stop-child.sh",
+            "src/read-event.sh",
             "src/agent/codex/cli/codex-observer.mjs",
             "src/agent/start-cli.sh",
             "src/agent/restart-guard.sh",
