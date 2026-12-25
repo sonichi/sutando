@@ -2689,6 +2689,26 @@ def _handle_claude_local(task: dict):
     return out
 
 
+_CARD_ID_RE = re.compile(r"\bhitl_[A-Za-z0-9_-]+")
+_CARD_REASONS = (
+    (("illegal transition", "guard mismatch", "action against revision"), "it has changed since you saw it"),
+    (("already ", "is terminal"), "it is already closed"),
+    (("another room",), "it belongs to another room"),
+    (("unknown action", "no requirement", "action for "), "that button is not on this card"),
+)
+
+
+def _plain_card_reason(reason: str) -> str:
+    """The reason a card click was rejected, in words an owner can read: the store's own wording
+    (transitions, revisions, ids) is never shown. A reason it has no words for keeps its text with
+    any card id taken out."""
+    low = reason.lower()
+    for needles, words in _CARD_REASONS:
+        if any(n in low for n in needles):
+            return words
+    return _CARD_ID_RE.sub("the card", reason)
+
+
 def _hitl_control_body(hitl_out) -> str:
     """The control result closing a consumed click: a refusal or cancellation is the owner's to hear;
     applied and commit-unknown (consumed, reconciled by the launcher) send nothing."""
@@ -2697,11 +2717,14 @@ def _hitl_control_body(hitl_out) -> str:
         return (f"Recorded: keep waiting. The new card could not be raised yet ({out[len(REARM_PENDING):]}); "
                 "the launcher completes it at its next reconcile.")
     if out.startswith("refused:"):
-        return f"That click did not apply: {out[8:]}."
+        return f"That click did not apply: {_plain_card_reason(out[8:])}."
     if out.startswith("rejected:"):
-        return f"That click did not apply: the card had already moved ({out[9:]}). Please use the current card."
+        why = out[9:]
+        if why.startswith("You already chose "):
+            return why
+        return f"That click did not apply: the card had already moved ({_plain_card_reason(why)}). Please use the current card."
     if out.startswith("cancelled:"):
-        return f"Cancelled: {out[10:]}"
+        return f"Cancelled: {_plain_card_reason(out[10:])}"
     return "[no-send]"
 
 

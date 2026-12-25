@@ -207,6 +207,22 @@ class Clicks(Base):
             self.assertIn("did not apply", rgb._hitl_control_body(out))
         self.assertEqual(tree(self.store_root), before)
 
+    def test_the_owner_never_reads_the_stores_own_words_in_a_refused_click(self):
+        for reason in ("illegal transition in_progress -> in_progress for hitl_ab12cd",
+                       "hitl_ab12cd: action against revision 1, now 3", "hitl_ab12cd: guard mismatch (interaction changed)",
+                       "hitl_ab12cd already resolved", "hitl_ab12cd is terminal (cancelled)",
+                       "hitl_ab12cd: reply from another room", "hitl_ab12cd: unknown action id 'x'",
+                       "no requirement hitl_ab12cd", "hitl_ab12cd vanished"):
+            with self.subTest(reason):
+                for out in (f"rejected:{reason}", f"refused:{reason}", f"cancelled:{reason}"):
+                    body = rgb._hitl_control_body(out)
+                    self.assertNotIn("hitl_", body)
+                    self.assertNotIn("transition", body)
+                    self.assertNotIn("revision", body)
+                    self.assertNotIn("guard", body)
+        self.assertEqual(rgb._hitl_control_body("rejected:You already chose Approve on this card."),
+                         "You already chose Approve on this card.")
+
     def test_a_keep_waiting_whose_rearm_fails_after_the_commit_tells_the_owner_it_is_recorded(self):
         click = self.click()
         click["hitl_action"]["action_id"] = card.ACTION_KEEP

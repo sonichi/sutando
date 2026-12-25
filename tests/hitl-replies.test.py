@@ -334,6 +334,16 @@ class ReplyHandlerTests(unittest.TestCase):
                 self.assertEqual(self.h.last_reason, "")
         self.assertFalse(any("rejected" in l for l in self.logs))
 
+    def test_another_button_on_a_card_that_took_a_tap_says_which_was_chosen_in_plain_words(self):
+        self.h.offer(event(reply_for(self.req, "allow"), eid="$e1"))
+        self.h.offer(event(reply_for(self.req, "deny"), eid="$e2"))
+        self.assertEqual(self.h.last_outcome, "rejected")
+        self.assertEqual(self.h.last_reason, "You already chose Allow on this card.")
+        self.assertNotIn("transition", self.h.last_reason)
+        self.mgr.resolve(self.req.id)
+        self.h.offer(event(reply_for(self.req, "deny"), eid="$e3"))
+        self.assertEqual(self.h.last_reason, "You already chose Allow on this card.")
+
     def test_another_button_after_the_agent_acted_or_a_cancelled_card_is_still_a_refusal(self):
         self.h.offer(event(reply_for(self.req, "allow"), eid="$e1"))
         self.h.offer(event(reply_for(self.req, "deny"), eid="$e2"))

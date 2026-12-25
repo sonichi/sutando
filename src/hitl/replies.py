@@ -236,6 +236,14 @@ class HitlReplyHandler:
                 self.last_outcome = "duplicate"
                 self._log(f"hitl: {reply.hitl_id} -> {reply.action_id} again; already applied, nothing said")
                 return claimed
+            if (redo is None and not words and card is not None and card.chosen_action
+                    and card.chosen_action != reply.action_id
+                    and card.status in (STATUS_IN_PROGRESS, STATUS_RESOLVED)):
+                label = next((a.label for a in card.actions if a.id == card.chosen_action), card.chosen_action)
+                self._log(f"hitl: {reply.hitl_id} -> {reply.action_id} after {card.chosen_action}; rejected — {e}")
+                self.last_outcome = "rejected"
+                self.last_reason = f"You already chose {label} on this card."
+                return claimed
             if redo is None:
                 self._log(f"hitl: reply for {reply.hitl_id} rejected — {e}")
                 self.last_outcome = "rejected"
