@@ -59,6 +59,23 @@ stub("discord", Intents=type("I", (), {"default": staticmethod(lambda: types.Sim
      File=lambda path: ("file", path), Message=type("M", (), {}), DMChannel=type("D", (), {}))
 
 
+def once(function):
+    """The skills of this checkout do not change meanwhile; asking for them again on each of some thousand passes takes
+    most of the time here."""
+    answers = {}
+
+    def ask(field, roots, *more):
+        key = (field, str(roots), str(more))
+        if key not in answers:
+            answers[key] = function(field, roots, *more)
+        return answers[key]
+    return ask
+
+
+skill_roots = importlib.import_module("skill_roots")
+skill_roots.declared_scripts, skill_roots.declared_values = once(skill_roots.declared_scripts), once(skill_roots.declared_values)
+
+
 def load(name):
     spec = importlib.util.spec_from_file_location(name.replace("-", "_") + "_unsent", REPO / "src" / f"{name}.py")
     module = importlib.util.module_from_spec(spec)
@@ -110,6 +127,8 @@ class Stop(BaseException):
 
 
 class Base(unittest.TestCase):
+    gone = None         # a process that has ended
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -151,6 +170,7 @@ class Base(unittest.TestCase):
         self.tried += 1
         error = self.broken(kind, what)
         if error is not None:
+            error.__traceback__ = None      # one error for some thousand tries: else it grows with each
             raise error
         self.chat.append((place, thread, what))
         if self.dies_after == what:
@@ -171,13 +191,14 @@ class Base(unittest.TestCase):
 
     def bridge_died(self):
         """The process that sent is gone: its marks name one that has ended."""
-        gone = subprocess.Popen([sys.executable, "-c", ""])
-        gone.wait()
+        if self.gone is None:
+            Base.gone = subprocess.Popen([sys.executable, "-c", ""])
+            self.gone.wait()
         um._UNTOLD.clear(), pr._HELD.clear()        # it knew these only itself
         for mark in self.marks():
-            mark.write_text(json.dumps({**json.loads(mark.read_text()), "pid": gone.pid}))
+            mark.write_text(json.dumps({**json.loads(mark.read_text()), "pid": self.gone.pid}))
         for claim in self.results.glob(".outbox*/.claims/*.claim"):
-            claim.write_text(json.dumps({**json.loads(claim.read_text()), "pid": gone.pid}))
+            claim.write_text(json.dumps({**json.loads(claim.read_text()), "pid": self.gone.pid}))
         pr._HELD.clear()
 
     def another_bridge_sends(self, message):
