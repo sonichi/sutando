@@ -68,7 +68,7 @@
 6 tests/ag2-sparrow-cloud-session-contract.test.py
 89 tests/ag2-sparrow-codex-connector.test.py
 89 tests/ag2-sparrow-codex-device-login.test.py
-85 tests/ag2-sparrow-codex-local-connect-2.test.py
+85 tests/ag2-sparrow-codex-local-connect-part2.test.py
 85 tests/ag2-sparrow-codex-local-connect.test.py
 8 tests/ag2-sparrow-codex-room-tools.test.py
 80 tests/ag2-sparrow-connect-device.test.py
@@ -586,8 +586,8 @@
 1 tests/gateway-proactive-unknown-parks.test.py
 6 tests/gateway-redirected-result-attachments.test.py
 5 tests/gateway-relay-fold-asked-by.test.py
-75 tests/gateway-relay-result-no-ceiling-2.test.py
-75 tests/gateway-relay-result-no-ceiling-3.test.py
+75 tests/gateway-relay-result-no-ceiling-part2.test.py
+75 tests/gateway-relay-result-no-ceiling-part3.test.py
 75 tests/gateway-relay-result-no-ceiling.test.py
 6 tests/gateway-result-worker-attribution.test.py
 1 tests/gateway-results-archive-month-folders.test.py
