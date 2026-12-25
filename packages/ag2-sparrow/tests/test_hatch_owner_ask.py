@@ -1440,8 +1440,124 @@ class NoPlace(Base):
         with self.assertRaises(agent_actions.ActionError):    # stopped before the room heard anything
             owner_ask.ensure(self.cfg, self.results, TID, fields, DM, PROPOSAL, sleep=lambda _s: None)
         self.space.full, self.space.fail = False, [503] * owner_ask.TRIES
-        self.hold()
+        with mock.patch.object(owner_ask, "NO_PLACE_WAIT_S", 0.0):      # its turn has come
+            self.hold()
         self.assertIn(cli.HOLD_UNCONFIRMED, next(self.results.glob("proactive-about-*")).read_text())
+
+
+class EveryState(Base):
+    """The cells of the table in the PR text that no other test holds."""
+    sweep_at, only_the_question_is, answer_task = NoPlace.sweep_at, NoPlace.only_the_question_is, Base.answer_task
+
+    def wait_for_room(self, *tids):
+        self.space.full = True
+        for tid in tids:
+            self.task(tid, ASKER, ROOM, "Do it", tier="team") if tid != TID else None
+            self.assertEqual(self.hold(tid=tid)[0], cli.REPLY_POSTED)
+
+    def test_no_room_and_the_clock_set_back(self):
+        self.wait_for_room(TID)
+        task_hold.write_ask(self.results, TID, {**self.record(), "not_before": time.time() + 30 * 24 * 3600})
+        self.space.full = False
+        self.sweep_at(owner_ask.NO_PLACE_WAIT_S + 1)
+        self.assertEqual(self.record()["state"], "open", "a wait is never longer than a quarter of an hour")
+
+    def test_any_state_and_the_clock_set_back_by_an_hour(self):
+        for name in ("no room", "may stand", "open"):
+            with self.subTest(name):
+                self.setUp()
+                if name == "no room":
+                    self.wait_for_room(TID)
+                    self.space.full = False
+                elif name == "may stand":
+                    self.space.after_post = [(503, {})] * owner_ask.TRIES
+                    self.hold()
+                else:
+                    self.hold()
+                asked = len(self.space.asks())
+                self.space.answer("approve") if name == "open" else None
+                self.sweep_at(-3600)
+                self.assertEqual((len(self.space.asks()), self.said()), (asked, None), "a record from the future is left alone")
+                self.sweep_at(owner_ask.NO_PLACE_WAIT_S + 61)
+                self.assertEqual((self.record()["state"], self.space.posted), ("approved" if name == "open" else "open", ["q_1"]))
+
+    def test_no_room_and_another_owner(self):
+        self.wait_for_room(TID)
+        self.space.full, self.held = False, "the owner is another"
+        for day in range(1, 7):
+            self.sweep_at(day * 24 * 3600)
+        self.assertEqual((self.space.posted, self.said()), ([], None))
+        self.sweep_at(owner_ask.EXPIRES_S + 1)
+        self.assertEqual(self.said(), f"{ASKER} {owner_ask.NEVER_ASKED}\n")
+
+    def test_may_stand_and_a_card_that_ended_meanwhile(self):
+        for status in ("expired", "cancelled"):
+            with self.subTest(status):
+                self.setUp()
+                self.space.after_post = [(503, {})] * owner_ask.TRIES
+                self.hold()
+                self.space.questions["q_1"]["status"] = status
+                self.sweep_at(owner_ask.RETRY_AFTER_S + 1)
+                self.assertEqual(self.said(), f"{ASKER} {owner_ask.ENDED[status]}\n")
+
+    def test_may_stand_after_the_last_try_and_the_owners_late_yes(self):
+        self.only_the_question_is(lambda name, a: (Space.tool(self.space, name, a), (False, {"code": "UPSTREAM_UNAVAILABLE"}))[1])
+        self.hold()
+        self.sweep_at(3 * 24 * 3600)
+        asked = len(self.space.asks())
+        self.sweep_at(owner_ask.EXPIRES_S + 1)
+        self.assertEqual((len(self.space.asks()), self.said()), (asked, None))
+        del self.space.tool
+        self.space.answer("approve")
+        self.answer_task()
+        now = time.time()
+        with mock.patch("time.time", lambda: now + owner_ask.EXPIRES_S + 60):
+            self.assertIn("owner_approved", self.items()[TID])
+
+    def test_a_record_of_the_release_before(self):
+        old = {"state": "sending", "operation_id": f"hold-{TID}", "room": DM, "agent": AGENT, "owner": OWNER, "at": time.time() - 100, "tried": True,
+               "prompt": owner_ask.prompt_for(task_fields.task_fields(self.tasks / f"{TID}.txt", self.results), PROPOSAL)}
+        for name, record, answer, state in (("sending", old, None, "open"), ("sending, refused", old, "FORBIDDEN", "unknown")):
+            with self.subTest(name):
+                self.setUp()
+                task_hold.write_ask(self.results, TID, record)
+                task_hold.place(self.results, TID)
+                if answer:
+                    self.only_the_question_is(lambda name, a: (False, {"code": answer}))
+                self.sweep_at(1)
+                self.assertEqual(self.record()["state"], state)
+
+    def test_no_room_and_a_worker_that_stopped_before_the_room_heard_anything(self):
+        old, new = "task-1784700000900", TID
+        self.wait_for_room(old)
+        fields = task_fields.task_fields(self.tasks / f"{new}.txt", self.results, "")
+        with self.assertRaises(agent_actions.ActionError):
+            owner_ask.ensure(self.cfg, self.results, new, fields, DM, PROPOSAL, sleep=lambda _s: None)
+        before = {p.name for p in self.results.glob("proactive-about-*")}
+        task_hold.write_ask(self.results, new, {**self.record(), "not_before": 1.0})
+        self.sweep_at(owner_ask.RETRY_AFTER_S + 1)
+        lines = [p.read_text() for p in self.results.glob("proactive-about-*") if p.name not in before]
+        self.assertEqual(len(lines), 1, "the room hears it although it is not this question's turn")
+        self.assertIn(cli.HOLD_LATER, lines[0])
+        self.assertEqual(len(self.space.asks()), 1, "and nobody is asked out of turn")
+
+    def test_an_item_that_got_its_answer_sends_no_card_any_more(self):
+        for name in ("no room", "may stand"):
+            with self.subTest(name):
+                self.setUp()
+                if name == "no room":
+                    self.wait_for_room(TID)
+                    self.space.full = False
+                else:
+                    self.only_the_question_is(lambda name, a: (False, {"code": "UPSTREAM_UNAVAILABLE"}))
+                    self.hold()
+                    del self.space.tool
+                (self.results / f"{TID}.txt").write_text("Done already.\n")
+                asked = len(self.space.asks())
+                self.sweep_at(owner_ask.NO_PLACE_WAIT_S + 1)
+                self.answer_task(qid="q_unknown")
+                self.items()
+                self.assertEqual((len(self.space.asks()), self.space.posted, self.said()), (asked, [], "Done already.\n"))
 
 
 class Answers(Base):

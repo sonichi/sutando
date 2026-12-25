@@ -349,6 +349,8 @@ def _ensure(cfg: dict, result_dir: Path, tid: str, fields: dict, dm: str, propos
             raise
         task_hold.write_ask(result_dir, tid, _seen(record, e))  # an earlier card may stand: no "not asked"
         raise agent_actions.ActionError(str(e), code=agent_actions.NO_SIGN_IN, transient=True) from None
+    if record is not None and record.get("card") == NO_ROOM and (_waits(record) or _waits_ahead(result_dir, tid, record["at"])):
+        raise agent_actions.ActionError("it isn't this question's turn yet", code=NO_PLACE, transient=True)
     try:
         if record is None:
             two = _who_first(call, cfg, sleep)
@@ -382,11 +384,17 @@ def _ensure(cfg: dict, result_dir: Path, tid: str, fields: dict, dm: str, propos
     return record if question_id or record.get("told") else _tell_owner(cfg, call, result_dir, tid, record)
 
 
-def _waits_ahead(result_dir: Path, tid: str) -> float:
-    """When the oldest question that waits for a place is asked again, 0.0 when none waits: a new one goes behind it."""
+def _waits(record: dict) -> bool:
+    """Whether the server said to come back later. A longer wait than it can say means that the clock was set back."""
+    return 0 < record.get("not_before", 0) - time.time() <= NO_PLACE_WAIT_S
+
+
+def _waits_ahead(result_dir: Path, tid: str, at: float = float("inf")) -> float:
+    """When the oldest question from before `at` that waits for a place is asked again, 0.0 when none waits: a younger
+    one goes behind it."""
     now = time.time()
     return min((r["not_before"] for t, r in task_hold.asks(result_dir).items() if t != tid and r["state"] == "sending"
-                and r.get("card") == NO_ROOM and r.get("not_before") and now - r["at"] < EXPIRES_S), default=0.0)
+                and r.get("card") == NO_ROOM and r.get("not_before") and r["at"] < at and now - r["at"] < EXPIRES_S), default=0.0)
 
 
 def _still_no_room(result_dir: Path, tid: str) -> bool:
@@ -395,7 +403,7 @@ def _still_no_room(result_dir: Path, tid: str) -> bool:
         record = task_hold.read_ask(result_dir, tid) or {}
         if record.get("card") != NO_ROOM:
             return False
-        if record.get("not_before", 0) > time.time():
+        if _waits(record):
             return True
         record.pop("not_before", None)
         task_hold.write_ask(result_dir, tid, record)
@@ -556,10 +564,15 @@ def _grant(record: dict, tid: str, task_dir: Path, result_dir: Path) -> dict:
             "result_file": str(result_dir / f"{tid}.txt")}
 
 
+def _unclear_open(result_dir: Path, asks: dict) -> list:
+    """The unanswered tasks whose card may stand unknown to us."""
+    return [t for t, r in asks.items() if may_stand(r) and not _cli.task_settled(result_dir, t)]
+
+
 def _replay(cfg: dict, result_dir: Path, task_dir: Path, instance: str, asks: dict) -> None:
     """Ask the server once, by its own operation id, which question an unconfirmed send made. Only that names it:
     another card may say the same. A failed try is not made again within RETRY_AFTER_S, so it can't stall the hook."""
-    tid = min((r.get("replayed_at", 0), t) for t, r in asks.items() if may_stand(r))[1]
+    tid = min((asks[t].get("replayed_at", 0), t) for t in _unclear_open(result_dir, asks))[1]
     if time.time() - asks[tid].get("replayed_at", 0) < RETRY_AFTER_S:
         return
     with task_hold.ask_lock(result_dir, tid, 0.0):
@@ -581,7 +594,7 @@ def apply(items: list, cfg: dict, task_dir: Path, result_dir: Path, instance: st
         return items
     by_question = {r["question_id"]: tid for tid, r in asks.items() if r.get("question_id")}
     unknown = any((q := answered_question(Path(i["task_file"]))) and q not in by_question for i in items)
-    if unknown and any(may_stand(r) for r in asks.values()):
+    if unknown and _unclear_open(result_dir, asks):
         try:
             _replay(cfg, result_dir, task_dir, instance, asks)
             by_question = {r["question_id"]: tid for tid, r in asks.items() if r.get("question_id")}
@@ -673,12 +686,14 @@ def sweep(cfg: dict, result_dir: Path, task_dir: Path, instance: str = "", clock
         if clock() >= until:
             break
         try:
+            if before in UNCONFIRMED and _cli.task_settled(result_dir, tid):
+                continue        # answered meanwhile: its owner is not asked any more
             if before in UNCONFIRMED:
                 record = task_hold.read_ask(result_dir, tid) or {}
                 if record.get("card") == NO_ROOM:
-                    no_room = no_room or time.time() < record.get("not_before", 0)
-                    if no_room:
-                        continue
+                    no_room = no_room or _waits(record)
+                    if no_room and task_hold.read(result_dir, tid) is not None:
+                        continue        # one whose room heard nothing yet is held below, unasked
                 try:
                     _retry(cfg, result_dir, task_dir, tid, instance)
                 finally:
