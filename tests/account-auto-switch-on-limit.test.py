@@ -423,6 +423,19 @@ class NearestReset(Base):
         self.assertEqual(self.tried(), [label("D"), label("C"), label("B")])
         self.assertEqual(self.run_limit()["to"], key("D"))
 
+    def test_a_fresh_usage_report_clears_an_account_its_older_figure_shows_used_up(self):
+        import quota_record as qr
+        self.save("A", "B")
+        self.quota("B", weekly=86400, used=100.0)
+        _full = ls.quota_resets(self.ws, [key("B")], T0)[1]
+        self.assertIn(key("B"), _full)
+        week = qr.lanes_from_usage_report({"rate_limits": {"limits": [{
+            "kind": "weekly_all", "percent": 36, "resets_at": qr.iso(T0 + 86400)}]}})
+        path = qr.quota_path(self.ws)
+        qr.write_atomic(path, qr.route(qr.read(path), key("B"), False,
+                                       lambda e: qr.record_from_usage_report(e, week, T0, 1800), identity=None))
+        self.assertEqual(ls.quota_resets(self.ws, [key("B")], T0 + 60)[1], {})
+
     def test_the_weekly_reset_decides_before_the_five_hour_one(self):
         self.save("A", "B", "C")
         self.quota("B", weekly=4 * 86400, session=600)

@@ -168,21 +168,25 @@ def report_window(record: Any, kind: str, now: Optional[float] = None,
 
 
 def _week_read_at(record: dict) -> Optional[float]:
-    """When the record's 7-day figure was read: its reply's time when a reply dated it, else its check."""
-    item = (record.get(quota_record.REPLY_DATED) or {}).get("7d") \
-        if record.get(quota_record.DATED_BY) == quota_record.DATED_BY_REPLY else None
-    at = qa.parse_when(item.get("at")) if isinstance(item, dict) else None
+    """When the record's 7-day figure was last read: its `checked_at` when it was kept past a refused
+    reading, else the record's last check."""
+    kept = record.get(quota_record.CHECKED_AT)
+    at = qa.parse_when(kept.get("7d")) if isinstance(kept, dict) else None
     return at if at is not None else qa.parse_when(record.get("last_checked"))
 
 
 def _fresher_week(record: dict, win: Optional[dict], at: float, since: Optional[float]) -> Optional[dict]:
-    """The 7-day window: the fresh usage report's all-model week when it was read after the record's own
-    figure, else that figure."""
+    """The 7-day window: the fresh usage report's all-model week when it names its reset (or the figure has
+    none) and was read after the record's figure, else that figure."""
     rep = report_window(record, "weekly_all", at, since)
     read = _own_report(record, at)[1] if rep is not None else None
     if rep is None or read is None:
         return win
-    held = _week_read_at(record) if win is not None else None
+    if win is None:
+        return rep
+    held = _week_read_at(record)
+    if rep["resets_at"] is None and win["resets_at"] is not None:
+        return win
     return rep if held is None or read > held else win
 
 
@@ -191,9 +195,9 @@ def _limit_state(record: dict) -> str:
     return state if state in LIMIT_STATES else qa.classify_limit_state(record)
 
 
-def _resumes_at(record: dict, windows: dict, now: float) -> Optional[int]:
+def _resumes_at(record: dict, windows: dict, now: float, not_until: Optional[int] = None) -> Optional[int]:
     until = _epoch(record.get("rejected_until"))
-    if until is not None and until > now:
+    if until is not None and until > now and until != not_until:
         return until
     ahead = [(w["used_pct"], w["resets_at"]) for w in windows.values()
              if w.get("resets_at") is not None and w["resets_at"] > now]
@@ -213,7 +217,9 @@ def project(record: Any, now: Optional[float] = None, scoped: bool = False,
         win = _window(record, short)
         if win is not None:
             windows[name] = win
-    if (week := _fresher_week(record, windows.get("seven_day"), at, since)) is not None:
+    own = windows.get("seven_day")
+    week = _fresher_week(record, own, at, since)
+    if week is not None:
         windows["seven_day"] = week
     if "five_hour" not in windows and (session := report_window(record, "session", at, since)) is not None:
         windows["five_hour"] = session
@@ -222,7 +228,9 @@ def project(record: Any, now: Optional[float] = None, scoped: bool = False,
     state = _limit_state(record)
     block = {"v": VERSION, **windows, "limit_state": state}
     if state != "allowed":
-        block["resumes_at"] = _resumes_at(record, windows, at)
+        replaced = week is not own and week["used_pct"] < 100  # a limit stored for the figure it replaced
+        block["resumes_at"] = _resumes_at(record, {k: w for k, w in windows.items() if not (
+            replaced and k == "seven_day")}, at, own["resets_at"] if replaced and own else None)
     block["last_checked"] = _epoch(qa.observed_at(record))
     lanes = scoped_lanes(record, at, since) if scoped else []
     if lanes:

@@ -340,6 +340,58 @@ class MissingModelLine(unittest.TestCase):
         self.assertEqual(qs.last_scoped(moved, now=T0 + 7200, since=T0 + 300), [])
 
 
+WEEK = T0 + 86400
+
+
+def _line(week, five=None, five_reset=T0 + 3600, reset=WEEK):
+    limits = {"seven_day": {"used_percentage": week, "resets_at": reset}}
+    if five is not None:
+        limits["five_hour"] = {"used_percentage": five, "resets_at": five_reset}
+    return {"rate_limits": limits}
+
+
+def _week(percent, reset=WEEK):
+    return qr.lanes_from_usage_report(_report([
+        {"kind": "weekly_all", "percent": percent, "resets_at": None if reset is None else _iso(reset)}]))
+
+
+class TwoReadingsOfTheWeek(unittest.TestCase):
+    def test_a_newer_figure_no_reply_dated_is_not_replaced_by_an_older_report(self):
+        rec = qr.record_from_statusline({}, _line(50), T0 - 1000, by_reply=True)
+        rec = qr.record_from_usage_report(rec, _week(52), T0, 1800)
+        rec = qr.record_from_statusline(rec, _line(60), T0 + 30)
+        self.assertEqual(qs.project(rec, now=T0 + 60)["seven_day"]["used_pct"], 60.0)
+
+    def test_a_report_with_no_reset_time_does_not_replace_a_figure_that_has_one(self):
+        rec = qr.record_from_statusline({}, _line(100), T0 - 1000, by_reply=True)
+        rec = qr.record_from_usage_report(rec, _week(100, None), T0, 1800)
+        self.assertEqual(qs.project(rec, now=T0 + 60)["seven_day"], {"used_pct": 100.0, "resets_at": int(WEEK)})
+
+    def test_a_limit_is_not_said_to_last_until_the_end_of_a_week_shown_half_used(self):
+        rec = qr.record_from_statusline({}, _line(99, five=97), T0 - 7200, by_reply=True)
+        rec = qr.record_with_rate_limit(rec, T0 - 7000)
+        rec = qr.record_from_statusline(rec, _line(53, five=3, five_reset=T0 + 22000), T0 + 4000, by_reply=True)
+        rec = qr.record_from_usage_report(rec, _week(53), T0 + 4010, 1800)
+        block = qs.project(rec, now=T0 + 4060)
+        self.assertEqual((block["five_hour"]["used_pct"], block["seven_day"]["used_pct"]), (3.0, 53.0))
+        self.assertNotEqual(block.get("resumes_at"), int(WEEK))
+
+    def test_two_accounts_with_one_reset_time_each_keep_their_own(self):
+        rec = {}
+        for key, is_core, line, report in (("a" * 12, True, 20, 52), ("b" * 12, False, 70, 90)):
+            rec = qr.route(rec, key, is_core, lambda e: qr.record_from_statusline(e, _line(line), T0 - 600, by_reply=True))
+            rec = qr.route(rec, key, is_core, lambda e: qr.record_from_usage_report(e, _week(report), T0, 1800))
+        for key, want in (("a" * 12, 52.0), ("b" * 12, 90.0)):
+            with self.subTest(key=key[0]):
+                self.assertEqual(qs.project(qs.record_for_seat(rec, key), now=T0 + 60)["seven_day"]["used_pct"], want)
+
+    def test_after_the_week_resets_the_new_weeks_report_is_shown(self):
+        rec = qr.record_from_statusline({}, _line(99, reset=T0 + 100), T0 - 1000, by_reply=True)
+        rec = qr.record_from_usage_report(rec, _week(2, T0 + 100 + 7 * 86400), T0 + 200, 1800)
+        self.assertEqual(qs.project(rec, now=T0 + 260)["seven_day"],
+                         {"used_pct": 2.0, "resets_at": int(T0 + 100 + 7 * 86400)})
+
+
 class Projection(unittest.TestCase):
     def test_scoped_lanes_are_sent_only_when_asked(self):
         block = qs.project(_record(), now=T0 + 60, scoped=True)
@@ -360,9 +412,9 @@ class Projection(unittest.TestCase):
         rec.update(utilization_7d=0.99, dated_by="reply", last_checked=qr.iso(T0 - 45000))
         rec["reply_dated"] = {"7d": {"utilization": 0.99, "resets_at": qr.iso(T0 + 86400), "at": qr.iso(T0 - 45000)}}
         self.assertEqual(qs.project(rec, now=T0 + 60)["seven_day"], {"used_pct": 36.0, "resets_at": int(T0 + 86400)})
-        rec["reply_dated"]["7d"]["at"] = qr.iso(T0 + 30)
+        rec["last_checked"] = qr.iso(T0 + 30)
         self.assertEqual(qs.project(rec, now=T0 + 60)["seven_day"]["used_pct"], 99.0)
-        rec["reply_dated"]["7d"]["at"] = qr.iso(T0 - 45000)
+        rec["last_checked"] = qr.iso(T0 - 45000)
         self.assertEqual(qs.project(rec, now=T0 + 1801)["seven_day"]["used_pct"], 99.0, "a stale report is not shown")
         self.assertEqual(qs.project(rec, now=T0 + 60, since=T0 + 30)["seven_day"]["used_pct"], 99.0)
 
