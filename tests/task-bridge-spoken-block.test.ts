@@ -156,6 +156,18 @@ describe('the spoken block', () => {
 		assert.doesNotMatch(taskFile(one.taskId), /possible_repeat_of/);
 	});
 
+	it('two tasks in the same millisecond get two ids', async () => {
+		setVoiceTurnsProvider(null);
+		const real = Date.now; const frozen = real() + 60_000;
+		Date.now = () => frozen;
+		try {
+			// eslint-disable-next-line @typescript-eslint/no-explicit-any
+			const call = (task: string) => (workTool.execute as any)({ task }, null) as Promise<{ taskId: string }>;
+			const [a, b] = await Promise.all([call('water the plants'), call('feed the cat')]);
+			assert.notEqual(a.taskId, b.taskId);
+		} finally { Date.now = real; }
+	});
+
 	it('a task that could not be written releases its reservation, so a retry is not a duplicate', async () => {
 		setVoiceTurnsProvider(null);
 		const text = 'retry after the inbox refused the write';

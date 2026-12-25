@@ -43,7 +43,7 @@ function agent(opts: { check?: WorkRequestCheck; submit?: (args: Record<string, 
 	return { relay, store, submitted, logs, notices };
 }
 
-test('a repeat is submitted, unless its answer was said and the user has not spoken since', async () => {
+test('a repeat is submitted, also after its answer was said', async () => {
 	const { relay, store, submitted } = agent({
 		// The check compares the new request with open AND recently answered tasks.
 		check: async ({ task, openTasks, answeredTasks }) => {
@@ -67,9 +67,6 @@ test('a repeat is submitted, unless its answer was said and the user has not spo
 	relay.endAllCalls('continuing');
 	await again;
 	for (const id of ['task-1', 'task-2']) store.set(id, 'spoken');
-	const orphan = await relay.invoke('work', { task: 'find the apple' });
-	assert.match(orphan, /Stay silent/);
-	relay.onUserTurn('find the apple again', Date.now() + 1);
 	const repeat = relay.invoke('work', { task: 'find the apple' });
 	await new Promise((r) => setImmediate(r));
 	assert.equal(submitted.length, 3);

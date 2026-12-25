@@ -530,7 +530,7 @@ export const WORK_ACKNOWLEDGE = 'The request was sent to the core and is being w
 export const OPEN_TASK_WINDOW_MS = 30 * 60_000;
 
 /** A task answered this recently is still compared with a new request: the model may re-issue a
- *  call seconds after its result, and that orphan is closed quietly instead of resent. */
+ *  call seconds after its result. That request is sent too, marked as a possible repeat. */
 export const RECENT_ANSWER_WINDOW_MS = 60_000;
 
 interface Waiter {
@@ -539,9 +539,8 @@ interface Waiter {
 }
 
 /** How a waiting call ends without its result. bodhi reads a rejection out as a failure, so none rejects. */
-const ENDED: Record<'cancelled' | 'continuing' | 'delivered_separately' | 'continued_in_next' | 'not_sent' | 'already_answered', string> = {
+const ENDED: Record<'cancelled' | 'continuing' | 'delivered_separately' | 'continued_in_next' | 'not_sent', string> = {
 	not_sent: 'This call was cancelled before the request was sent; nothing was submitted.',
-	already_answered: 'This request was answered a moment ago; nothing new to say. Stay silent about it.',
 	continued_in_next: 'The user was not finished: this request was sent together with what they said next. Say nothing about it.',
 	cancelled: 'The user cancelled this task and was already told. Do not mention it again.',
 	continuing: 'The task is still running; its result will come in a separate message.',
@@ -562,8 +561,6 @@ export class RelayAgent<O = unknown> implements PersistentSubagentInstance {
 	/** When the voice model last took a turn itself (`work`, or a tool that fetches the answer): the turn check does not send it again. */
 	private lastTakenAt = 0;
 	/** When the work check last had the user asked: the next call's answer is sent as it is. */
-	/** When the user last finished a turn: a re-issued call before any user turn is an orphan, after one it is a repeat. */
-	private lastUserTurnAt = 0;
 	/** Fresh dials so far; a call compares it with the count when it began. */
 	private boundaries = 0;
 	private askedAt = 0;
@@ -582,7 +579,7 @@ export class RelayAgent<O = unknown> implements PersistentSubagentInstance {
 			.map(([id, r]) => ({ id, text: r.text as string }));
 	}
 
-	/** Tasks answered in this session within RECENT_ANSWER_WINDOW_MS (not DM'd): a re-issued call for one is an orphan. */
+	/** Tasks answered in this session within RECENT_ANSWER_WINDOW_MS (not DM'd): a re-issued call for one is a possible repeat. */
 	recentlyAnswered(now = Date.now()): OpenTask[] {
 		return this.deps.store.list()
 			.filter(([, r]) => !!r.text && (r.delivery === 'injected' || r.delivery === 'spoken') && r.at > now - RECENT_ANSWER_WINDOW_MS)
@@ -611,7 +608,6 @@ export class RelayAgent<O = unknown> implements PersistentSubagentInstance {
 	 */
 	onUserTurn(text: string, at = Date.now()): void {
 		const t = text.trim();
-		if (t && !t.startsWith('[System:')) this.lastUserTurnAt = at;
 		if (!this.deps.classify || !t || t.startsWith('[System:')) return;
 		this.turns.push({ text: t, at, origin: this.deps.captureOrigin?.() });
 		if (!this.turnsRunning) void this.drainTurns();
@@ -728,12 +724,7 @@ export class RelayAgent<O = unknown> implements PersistentSubagentInstance {
 				return framedSystem(`Nothing was submitted: the request does not say what it is about. Ask the user now, in their language, exactly: "${verdict.question.replace(/"/g, "'")}" Then, with their answer, call work again.`);
 			}
 			if (verdict.action === 'duplicate') {
-				const row = this.deps.store.get(verdict.of);
-				// Said already and no user turn since: the model re-issued its own call, an orphan. Closed quietly.
-				if (row?.delivery === 'spoken' && row.at > this.lastUserTurnAt) {
-					this.deps.log?.(`[RelayAgent] ${verdict.of}: asked again after its result was said; closed without resending`);
-					return framedSystem(ENDED.already_answered);
-				}
+				// Marked, never dropped: the user's turn is reported only after this call, so silence since the answer cannot be shown here.
 				possibleRepeatOf = verdict.of;
 			}
 		}

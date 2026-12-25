@@ -1,6 +1,7 @@
 // The relay agent: the work subagent whose async call returns its task's result, and the voice task
 // table (how each result reached the user, which result answered it) with the reconcile rule over it.
 // Run: npx tsx --test --test-force-exit tests/relay-agent.test.ts
+import { createRuleWorkCheck } from '../src/work-request-rules.js';
 import { describe, it, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -1289,20 +1290,26 @@ describe('suspected repeats', () => {
 		}
 	});
 
-	it('only closes a spoken repeat when no user turn has followed it', async () => {
-		const store = createVoiceTaskStore();
-		store.add('task-123', 'Turn on the lights');
-		store.set('task-123', 'spoken');
-		const calls: Record<string, unknown>[] = [];
-		const relay = new RelayAgent({ store, check: async () => ({ action: 'duplicate', of: 'task-123' }), submit: async (args) => { calls.push(args); return { status: 'pending', taskId: 'task-456' }; } });
-		assert.match(await relay.invoke('work', { task: 'Turn on the lights' }), /Stay silent/);
-		assert.equal(calls.length, 0);
-		relay.onUserTurn('Turn off the lights', Date.now() + 1000);
-		void relay.invoke('work', { task: 'Turn off the lights' });
-		await tick(5);
-		assert.deepEqual(calls, [{ task: 'Turn off the lights', possible_repeat_of: 'task-123' }]);
-		relay.endAllCalls('continuing');
-	});
+	// The live order: the work call arrives first, the finished user turn is reported at turn.end.
+	for (const [said, next] of [
+		['Check PR 5302', 'check PR 5302 again'],
+		['Check PR 5302', 'Check PR 5302'],
+		['Set the thermostat to -5', 'Set the thermostat to 5'],
+	]) {
+		it(`after "${said}" was answered aloud, "${next}" still reaches the core`, async () => {
+			const store = createVoiceTaskStore();
+			store.add('task-123', said);
+			const calls: Record<string, unknown>[] = [];
+			const relay = new RelayAgent({ store, check: createRuleWorkCheck(), submit: async (args) => { calls.push(args); return { status: 'pending', taskId: 'task-456' }; } });
+			relay.onUserTurn(said, Date.now() - 5_000);
+			store.set('task-123', 'spoken');
+			void relay.invoke('work', { task: next });
+			await tick(5);
+			relay.onUserTurn(next);
+			assert.deepEqual(calls.map((c) => c.task), [next]);
+			relay.endAllCalls('continuing');
+		});
+	}
 
 	it('validates repeat headers before writing them', () => {
 		assert.match(tb.buildVoiceTaskHeader('task-1', 'now', 'owner', null, 'quick', 'task-123'), /lane: quick\npossible_repeat_of: task-123\n/);

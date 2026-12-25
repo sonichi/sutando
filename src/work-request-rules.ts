@@ -25,6 +25,8 @@ const EN_THE = /\b(?:the|that|this)\s+/gi;
 const EN_WHICH = /^(?:from|by|with|about|on|for|in|at|called|named|titled|regarding|that|which|who|where|i|you|we|he|she|they)\b/i;
 /** A selector picks one by itself: "the latest PR", "the first issue". */
 const EN_SELECTOR = /\b(?:the|that|this)\s+(?:latest|last|newest|most recent|previous|first|next|oldest|current|only|same)\b/i;
+/** The noun right after the determiner, compiled once: a long dictation tests it at every "the". */
+const EN_NOUNS = EN_TYPES.map(([en, zh]) => ({ en, zh, at: new RegExp(`^${en.replace(' ', '\\s+')}(?:'s)?(?:\\s+(?:notes|minutes|status|summary|diff))?\\b`, 'i') }));
 const TYPE_WORDS = new Set(EN_TYPES.flatMap(([t]) => t.split(' ')));
 
 /** A number, a quoted title, a path, file name or repo slug, or a proper name. */
@@ -46,8 +48,8 @@ function unidentified(task: string): { en: string; zh: string } | null {
 	if (z) { const w = z[1].toLowerCase() === 'pr' ? 'PR' : z[1]; return { en: w, zh: w }; }
 	for (const d of task.matchAll(EN_THE)) {
 		const rest = task.slice((d.index ?? 0) + d[0].length);
-		for (const [t, zh] of EN_TYPES) {
-			const m = new RegExp(`^${t.replace(' ', '\\s+')}(?:'s)?(?:\\s+(?:notes|minutes|status|summary|diff))?\\b`, 'i').exec(rest);
+		for (const { en: t, zh, at } of EN_NOUNS) {
+			const m = at.exec(rest);
 			if (!m) continue;
 			if (EN_WHICH.test(rest.slice(m[0].length).trimStart())) return null;
 			return { en: t === 'pr' || t === 'pull request' ? 'PR' : t, zh };
@@ -61,16 +63,15 @@ function question(kind: { en: string; zh: string }, lang: string): string {
 	return kind.en === 'person' || kind.en === 'contact' ? 'Who do you mean?' : `Which ${kind.en} do you mean?`;
 }
 
-const FILLER = new Set(['the', 'a', 'an', 'of', 'to', 'for', 'please', 'can', 'could', 'you', 'me', 'my', 'i', 'it', 'is', 'whats', 'on', 'in', 'and', 'up', 'just', 'again', '帮', '我', '一', '下', '的', '了', '吗', '请', '个']);
-/** Latin words and numbers, single CJK characters, without filler, in the order spoken. */
+/** Politeness before a request, and words that say it again: the only words two askings may differ in. */
+const POLITE = /^(?:\s*(?:(?:please|just|hey|(?:can|could|would|will) you)\b|请|麻烦你?|帮我)[\s,，]*)+/;
+const REPEAT_WORDS = new Set(['the', 'please', 'again', '再']);
+/** Latin words, numbers with a leading minus, and single CJK characters, in the order spoken. */
 function words(text: string): string[] {
-	const out: string[] = [];
-	for (const m of text.toLowerCase().replace(/['’]/g, '').matchAll(/[a-z0-9]+|[㐀-鿿豈-﫿]/g)) {
-		if (!FILLER.has(m[0])) out.push(m[0]);
-	}
-	return out;
+	const t = text.toLowerCase().replace(/['’]/g, '').replace(POLITE, '').replace(/一下|[吗了]/g, '');
+	return (t.match(/(?<![a-z0-9])-\d[a-z0-9]*|[a-z0-9]+|[㐀-鿿豈-﫿]/g) ?? []).filter((w) => !REPEAT_WORDS.has(w));
 }
-/** The same request again: after filler is dropped, the same words in the same order. Any other difference is a new request. */
+/** The same request again: without politeness, the same words in the same order. Any other difference is a new request. */
 export function sameRequest(a: string, b: string): boolean {
 	const la = words(a); const lb = words(b);
 	// "including" vs "excluding", "Drafts to Archive" vs "Archive to Drafts": one changed or moved word is a correction.

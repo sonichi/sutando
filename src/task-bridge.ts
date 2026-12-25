@@ -1233,7 +1233,7 @@ export const workTool: ToolDefinition = {
 			else if (timeout_minutes > 0) timeoutMs = Math.min(timeout_minutes, 360) * 60 * 1000;
 		}
 		// Reserved before the first await: an identical call during the spoken-turn wait
-		// must meet this entry in the dedup check above, not write a second task file.
+		// must meet this entry in the repeat check above, so its task is marked.
 		const lane: WorkLane | undefined = (args as { lane?: unknown }).lane === 'quick' ? 'quick' : (args as { lane?: unknown }).lane === 'long' ? 'long' : undefined;
 		const pendingEntry = () => ({ submittedAt: Date.now(), timeoutMs, dmOnTimeout: dm_on_timeout === true, taskText: task, lane });
 		_pendingTasks.set(taskId, pendingEntry());
@@ -1283,7 +1283,7 @@ export const workTool: ToolDefinition = {
 				`task: ${confineUserContent(task)}${originGuidance}${spokenBlock}${contextBlock}\n`;
 			await _delegation.submitTask(taskId, content);
 		} catch (err) {
-			_pendingTasks.delete(taskId);   // nothing was written: the reservation must not dedup a retry
+			_pendingTasks.delete(taskId);   // nothing was written: a retry must not be marked as a repeat of it
 			throw err;
 		}
 		// Default FALSE (Susan PR #578 silent-timeout contract restored after

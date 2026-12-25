@@ -114,6 +114,23 @@ describe('rules: duplicate only for the same request again', () => {
 		assert.equal(check(fix, '', { openTasks: [{ id: 'task-8', text: ask }] }).action, 'submit');
 		assert.equal(sameRequest('Do not merge PR 5333', 'Do merge PR 5333'), false);
 	});
+	it('prepositions, single letters and a leading minus make another request', () => {
+		for (const [a, b] of [
+			['Copy file A to B', 'Copy file B to A'],
+			['Set the thermostat to -5', 'Set the thermostat to 5'],
+			['Turn it up', 'Turn it'],
+			['Add Alice to the team', 'Add Alice and the team'],
+			['Reply to Bob for Alice', 'Reply for Bob to Alice'],
+			['Turn on the lights', 'Turn the lights'],
+		]) assert.equal(sameRequest(a, b), false, `${a} / ${b}`);
+	});
+	it('politeness around the same request changes nothing', () => {
+		for (const [a, b] of [
+			['Check PR 5333', 'check PR 5333 again'],
+			['Check PR 5333', 'Could you please check PR 5333?'],
+			['查一下 5334 的状态', '请帮我再查一下 5334 的状态'],
+		]) assert.equal(sameRequest(a, b), true, `${a} / ${b}`);
+	});
 	it('empty texts never match', () => {
 		assert.equal(sameRequest('', ''), false);
 		assert.equal(sameRequest('???', '!!!'), false);
