@@ -12,6 +12,7 @@ isolate_os_environ()
 
 import importlib.util
 import os
+import subprocess
 import tempfile
 from pathlib import Path
 from unittest import mock
@@ -58,8 +59,8 @@ src = (REPO / "src" / "health-check.py").read_text()
 check(held_row["detail"] in src, "the probe emits exactly this held detail")
 
 
-def slack_row(held: bool) -> dict:
-    """The real run_all_checks() slack row with no bridge process found."""
+def slack_row(held: bool, refused_by: int = 0, seen: tuple = ()) -> dict:
+    """The real run_all_checks() slack row, with these bridge processes `seen` on the host."""
     with tempfile.TemporaryDirectory() as td:
         ws = Path(td)
         (ws / "logs").mkdir()
@@ -67,8 +68,12 @@ def slack_row(held: bool) -> dict:
         sup.mkdir(parents=True)
         if held:
             (sup / "slack.auth-held").write_text(f"1700000000\n{os.getpid()}\n")
+        if refused_by:
+            (ws / "login.lock").write_text(f"{refused_by}\n/other/install\n")
+            (ws / "state" / "locks").mkdir()
+            (ws / "state" / "locks" / "slack-bridge.refused").write_text(f"{ws / 'login.lock'}\n")
         with mock.patch.object(hc, "WORKSPACE_DIR", ws), \
-                mock.patch.object(hc, "probe_pids", return_value=([], True)):
+                mock.patch.object(hc, "probe_pids", return_value=(list(seen), True)):
             checks = hc.run_all_checks()
     return next(c for c in checks if c.get("name") == "slack-bridge")
 
@@ -79,6 +84,15 @@ check(row["status"] == "fail" and row["detail"] == held_row["detail"],
 row = slack_row(held=False)
 check(row["detail"].startswith("configured but not running"),
       f"run_all_checks without a stamp still reports the bridge down (got {row})")
+
+row = slack_row(held=False, refused_by=os.getpid(), seen=("4242",))
+check(row["status"] == "warn" and f"already uses this login (pid {os.getpid()}, from /other/install)" in row["detail"],
+      f"a refused bridge says why, though the other one's process is seen (got {row})")
+check(not row["detail"].startswith(hc.DOWN_BRIDGE_DETAILS["slack-bridge"]), "and --fix does not start it beside the other one")
+gone = subprocess.Popen(["true"])
+gone.wait()
+row = slack_row(held=False, refused_by=gone.pid)
+check(row["detail"].startswith("configured but not running"), f"once the other one is gone it is an ordinary down bridge (got {row})")
 
 print("PASS" if FAILS == 0 else f"{FAILS} FAILED")
 raise SystemExit(1 if FAILS else 0)

@@ -46,7 +46,7 @@ import json
 import re
 import unicodedata
 
-from _gateway import (gateway, http_request, http_json, degrade_reason, degrade_reason_parsed,
+from _gateway import (gateway, http_request, http_json, cut_words, degrade_reason_from, degrade_reason_parsed, error_answer,
                       HTTPError, URLError)
 
 # Apostrophe look-alikes folded to U+0027 — the twin of `normalizeMentionText` in the
@@ -248,7 +248,7 @@ def list_agents() -> dict:
     try:
         _, body, _h = http_request("GET", f"{base}/v1/agents", headers)
     except HTTPError as e:
-        return {"ok": False, "agents": [], "reason": degrade_reason(e.code)}
+        return {"ok": False, "agents": [], "reason": degrade_reason_from(e)}
     except (URLError, TimeoutError) as e:
         return {"ok": False, "agents": [], "reason": f"network error: {e}"}
     try:
@@ -298,7 +298,7 @@ def parse_resolve_user_response(res) -> dict:
     if isinstance(err, str) and err.strip():
         text = err.strip()
         cands = _MXID_RE.findall(text) if text.lower().startswith("ambiguous") else []
-        return {**empty, "candidates": list(dict.fromkeys(cands)), "reason": text}
+        return {**empty, "candidates": list(dict.fromkeys(cands)), "reason": cut_words(text)}
     return {**empty, "reason": "malformed gateway response"}
 
 
@@ -315,20 +315,6 @@ def is_ambiguous(res: dict) -> bool:
 _UNKNOWN_OP_RE = re.compile(r"unknown\s+op", re.IGNORECASE)
 
 
-def _error_body(err):
-    """The JSON an HTTPError's body carries; None when it is empty or not JSON.
-
-    The body is single-shot, so it is read here once and the parsed value
-    feeds both the reason and `op_unsupported` — an empty body must stay
-    distinguishable from a JSON `{}`, which is why "" is None and not `{}`.
-    """
-    try:
-        raw = err.read().decode("utf-8").strip()
-        return json.loads(raw) if raw else None
-    except Exception:
-        return None
-
-
 def op_unsupported(code: int, parsed, reason: str) -> bool:
     """True only when the gateway has no `resolve_user` op at all.
 
@@ -337,7 +323,8 @@ def op_unsupported(code: int, parsed, reason: str) -> bool:
     — so a 404 is not "no such verb" by status alone. Every 404 used to read
     as unsupported, which skipped the caller's `slug_handle` retry on every
     real miss and misreported the broker. The op is missing when a 404/405
-    carries no JSON body at all (a router with no route answers bare), or
+    carries no JSON body at all (a router with no route answers bare; a web
+    page is somebody else's answer, and the caller keeps it from here), or
     when the server names it: an "unknown op" error at 400, 404 or 405. Any
     other 404/405 with a JSON body is the op answering, and reads as a miss.
     """
@@ -372,9 +359,10 @@ def resolve_in_room(query: str, room_id: str) -> dict:
         _status, parsed = http_json("POST", f"{base}/v1/room", headers,
                                     {"op": "resolve_user", "room_id": room_id, "query": q})
     except HTTPError as e:
-        parsed = _error_body(e)
-        reason = degrade_reason_parsed(e.code, parsed)
-        if op_unsupported(e.code, parsed, reason):
+        # Read once: the parsed body feeds the reason and `op_unsupported`; an empty one is None, not `{}`.
+        parsed, page = error_answer(e)
+        reason = degrade_reason_parsed(e.code, parsed, page)
+        if not page and op_unsupported(e.code, parsed, str(parsed.get("error") or "") if isinstance(parsed, dict) else ""):
             return {**out, "reason": reason, "unsupported": True}
         if e.code in (404, 405) and parsed is not None:
             answer = parse_resolve_user_response(parsed)

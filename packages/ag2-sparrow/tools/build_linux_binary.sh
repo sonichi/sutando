@@ -18,8 +18,8 @@ import sys
 if sys.argv[1:2] == ["confined-codex"]:
     from ag2_sparrow.confined_codex import main
     sys.exit(main(sys.argv[2:]))
-from ag2_sparrow.remote_gateway_bridge import run
-run()
+from ag2_sparrow.command import main
+main()
 EOF
 python3 -m PyInstaller --onefile --name ag2-sparrow --paths "$PKG" \
   --collect-submodules ag2_sparrow --distpath "$WORK/dist" --workpath "$WORK/build" \

@@ -605,7 +605,7 @@ class Verify(_Ws):
         self.platform.answer("rq_2", option="option-1")
         rc, out = self.run_reader("--question-id", "rq_2", "--expect-option", "approve")
         self.assertEqual(rc, 1)
-        self.assertIn("the selected option is 'option-1', not 'approve'", out)
+        self.assertIn("the selected option is 'option-1', not '(what was given)'", out)
         self.platform.answer("rq_2", by="@other:alpha-fixture.test")
         rc, out = self.run_reader("--question-id", "rq_2", "--json")
         self.assertEqual(rc, 1)

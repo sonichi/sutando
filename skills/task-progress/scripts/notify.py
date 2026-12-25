@@ -599,10 +599,10 @@ def _derive_from_task_file(path: str) -> dict:
 def _only_read(task_file: str) -> bool:
     """Whether the task is a room message this agent only reads, so its room gets no word from it."""
     try:
-        from agent_triggers import read_only_task
+        from watched_tasks import file_only_read
     except ImportError:     # skill running without the core tree
         return False
-    return read_only_task(Path(task_file))
+    return file_only_read(task_file) is not False
 
 
 def main() -> int:

@@ -3004,6 +3004,8 @@ class QuotaCardTest(CardWorld, unittest.TestCase):
                                           lambda text: (first["body"], first["card"]), lambda: "", lambda *a: None,
                                           now=lambda: clock[0])
         mine = "id: task-2\nchannel_id: !room:s.space\nuser_id: @alice:s.space\naccess_tier: owner\ntask: again\n"
+        read = mine.replace("access_tier", "channel_kind: room\nwatch_mode: observe\naccess_tier").replace("task-2", "task-w")
+        self.assertEqual((notice._tell_task("task-w", read, ""), notice.owed()), ("", []), "only read: its room gets no card")
         with mock.patch.object(connector_cards, "queue", side_effect=OSError("disk full")):
             self.assertEqual(notice.hit(task="task-2", task_text=mine), "quota-card-posted quota-not-posted")
             self.assertEqual((notice.owed(), notice.answered("task-2")), (["task-2"], False))
