@@ -33,6 +33,7 @@ from ag2_sparrow import watched_tasks as packaged  # noqa: E402
 
 OWNER, ROOM = "@owner:s.space", "!room:s.space"
 OBSERVE = "watch_mode: observe\n"
+WORKER = "ab" * 16
 
 
 def load(path):
@@ -95,6 +96,82 @@ class TheCheck(Base):
             with mock.patch.object(wt.os, "lstat", side_effect=PermissionError):
                 self.assertIs(read("task-never"), True)
             self.assertIs(wt.file_only_read(self.task("ask-7", where="requests")), True, "a task kept elsewhere")
+
+
+class HandedOn(Base):
+    """A task made from a watched one with --parent-task is one as well, for the seat that gets it and for every sender."""
+
+    def setUp(self):
+        super().setUp()
+        self.pa = load("skills/worker-pool/scripts/pool_ask.py")
+        self.pa.pr.register_worker(self.ws, WORKER, "helper")
+        for var in ("SUTANDO_INSTANCE_ID",):
+            os.environ.pop(var, None)
+
+    def hand_on(self, parent, **kw):
+        with mock.patch.object(self.pa.rt, "route", lambda *a, **k: {}):
+            out = self.pa.ask(self.ws, "helper", "What do they want?", parent_task=parent, **kw)
+        return Path(out["task_file"])
+
+    def test_the_child_is_marked_told_and_refused_everywhere(self):
+        notify = load("skills/task-progress/scripts/notify.py")
+        for path, only_read in self.watched():
+            child = self.hand_on(path.stem)
+            grandchild = self.hand_on(child.stem)
+            for made in (child, grandchild):
+                with self.subTest(parent=path.name, made=made.name):
+                    text = made.read_text()
+                    self.assertEqual(("\nonly_read: true\n" in text, "make no other task from it" in text), (only_read,) * 2)
+                    self.assertEqual(watched_tasks.mark_path(self.ws / "state", made.stem).exists(), only_read)
+                    self.assertIs(watched_tasks.file_only_read(made), only_read)
+                    posts, out = [], io.StringIO()
+                    with mock.patch.object(room_ops._say, "say", lambda *a, **k: posts.append(a) or {"ok": True}), \
+                            mock.patch.object(notify, "send_remote_gateway", lambda *a, **k: posts.append(a) or True), \
+                            mock.patch.object(notify, "_delivery_route", lambda *a: "gateway"), \
+                            mock.patch.object(sys, "argv", ["notify.py", "--task-file", str(made), "--source", "ag2space",
+                                                            "--channel-id", ROOM, "--message", "On it"]), \
+                            contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                        room_ops._main(["say", ROOM, "hello", "--task-file", str(made)])
+                        notify.main()
+                    self.assertEqual(len(posts), 0 if only_read else 2)
+
+    def test_any_one_of_the_three_words_is_enough(self):
+        parent = self.task("task-p")
+        child = self.hand_on("task-p")
+        mark, text = watched_tasks.mark_path(self.ws / "state", child.stem), child.read_text()
+        read = lambda: watched_tasks.file_only_read(child)  # noqa: E731
+        child.write_text(text.replace("only_read: true\n", "").replace("parent_task: task-p\n", ""))
+        self.assertIs(read(), True, "its mark")
+        mark.unlink()
+        self.assertIs(read(), False)
+        child.write_text(text.replace("parent_task: task-p\n", ""))
+        self.assertIs(read(), True, "its header")
+        child.write_text(text.replace("only_read: true\n", ""))
+        self.assertIs(read(), True, "its parent, as for one made before this")
+        parent.unlink()
+        self.assertIs(read(), False)
+        child.write_text(text.replace("only_read: true\n", "").replace("task: ", f"parent_task: {child.stem}\ntask: ", 1))
+        self.assertIs(read(), False, "a task that names itself ends")
+
+    def test_a_parent_that_cannot_be_read_is_carried_and_one_that_cannot_be_marked_is_not_handed_on(self):
+        self.task("task-dark", "").chmod(0)
+        self.addCleanup((self.ws / "tasks" / "task-dark.txt").chmod, 0o600)
+        self.assertIs(watched_tasks.file_only_read(self.hand_on("task-dark")), True)
+        self.assertIs(watched_tasks.file_only_read(self.hand_on("task-no-such-one")), False)
+        self.task("task-p")
+        with mock.patch.object(watched_tasks, "carry", side_effect=OSError("disk full")):
+            before = sorted((self.ws / "tasks").iterdir())
+            with self.assertRaises(OSError):
+                self.hand_on("task-p")
+        self.assertEqual(sorted((self.ws / "tasks").iterdir()), before, "no task file without its mark")
+
+    def test_a_parent_in_the_asking_workers_own_folder(self):
+        own = self.ws / "own"
+        self.task("task-mine", where="own/tasks")
+        ph = self.pa._sibling("pool_handoff")
+        with mock.patch.object(ph, "own_dirs", lambda ws, w: (own / "tasks", own / "results") if w == "seat-1" else None), \
+                mock.patch.object(self.pa, "whoami", lambda: "seat-1"):
+            self.assertIs(watched_tasks.file_only_read(self.hand_on("task-mine")), True)
 
 
 class Senders(Base):

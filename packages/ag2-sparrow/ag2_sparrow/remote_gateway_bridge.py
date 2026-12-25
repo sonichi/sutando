@@ -11258,6 +11258,9 @@ def _dedup_plan(tid: str, holder_id: str | None, inflight: "set[str] | None" = N
     `inflight`, the re-ask is durably in flight before it is published.
     """
     room = _load_task_rooms().get(tid, "")
+    known = _only_read(tid)
+    if known is not False:              # only read: nobody waits for an answer, so none is asked for again
+        return "honour" if known else "defer", None, room
 
     def _commit(new_id: str) -> bool:
         """Persist routing for the re-ask before it becomes visible."""
