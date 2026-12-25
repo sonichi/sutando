@@ -204,8 +204,7 @@ python3 skills/agent-room-ops/room_ops.py action execute  '!room:hs' room.common
   approval in s.space: do not run it again, it runs once approved); `unknown` (no answer to an
   `execute`, or one too large to read: check `operation.inspect`, and send it again only with
   the same `--operation-id`);
-  `not_sent` (refused here, stopped by a filter in front of the server, or the sign-in before
-  the call failed; `reason` says why).
+  `not_sent` (refused here, or the sign-in before the call failed; `reason` says why).
 - **What became of an execute (`action operation <room> <operation-id>`).** Read-only: it asks
   the server (`operation.inspect`) about an operation this agent sent in that room and prints
   its record under `result.operation` (status, dispatch state, the Action's own result when it
@@ -386,9 +385,10 @@ layer (its CLAUDE.md equivalent) at connect time.
 
 **Errors & retries**
 - `403` = a gate said no (tier, grant, membership, contextNotFrom). Don't retry —
-  surface the reason, which carries the server's own words. "Blocked before it
-  reached …" means a filter in front of the server sent a web page: nothing in the
-  room refused you. Reword the text, or give whoever runs Cloudflare the Ray ID.
+  surface the reason, which carries the server's own words. "Refused by something in
+  between" means a web page came in place of the server's answer. After a write, check
+  in the room whether it arrived before anything else; whoever runs Cloudflare finds
+  the event by the Ray ID.
 - `502`/timeouts **on a read or other zero-effect op** are transient
   broker/gateway conditions: retry with backoff (~3 tries over ~10s), then
   report the outage instead of spinning. Task intake (`/v1/tasks`) and room ops

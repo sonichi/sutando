@@ -245,7 +245,7 @@ def mention(handle: str, message: str, room_id: str, agent_mxid: str | None = No
         )
     except HTTPError as e:
         return _result(False, room_id=room_id, mxid=mxid, resolved_by=source,
-                       reason=degrade_reason_from(e))
+                       reason=degrade_reason_from(e, write=True))
     except (URLError, TimeoutError) as e:
         return _result(False, room_id=room_id, mxid=mxid, resolved_by=source,
                        reason=f"network error: {e}")

@@ -74,14 +74,6 @@ class TransportError(ProvisionError):
     """The server gave no HTTP answer."""
 
 
-class PageInstead(ProvisionError):
-    """Something in front of the server answered. `unsent`: the request surely never reached the server."""
-
-    def __init__(self, why: str, unsent: bool):
-        super().__init__(why)
-        self.unsent = unsent
-
-
 class NotRetired(ProvisionError):
     """The server has not been seen to retire the agent, so nothing local was removed."""
 
@@ -94,11 +86,11 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 def http_json(method: str, url: str, *, bearer: str = "", payload: Optional[dict] = None,
               headers: Optional[Mapping[str, str]] = None, timeout: float = HTTP_TIMEOUT_S,
-              max_bytes: int = REPLY_MAX, page: Optional[Callable[..., Tuple[str, bool]]] = None) -> Reply:
+              max_bytes: int = REPLY_MAX, page: Optional[Callable[..., str]] = None) -> Reply:
     """One JSON request and its answer, whatever the status. Only https, or plain http to this
     machine; a redirect is never followed. A body that is not a JSON object, or is longer than
-    `max_bytes`, reads as {}. `page(status, headers, raw, url)` may name an error answer that is not
-    the server's own as (why, unsent): PageInstead; a 401 stays an answer, since callers sign in again on it."""
+    `max_bytes`, reads as {}. `page(status, headers, raw)` may say that an error answer is not
+    the server's own, which is then raised; a 401 stays an answer, since callers sign in again on it."""
     parts = urllib.parse.urlsplit(url)
     host = parts.hostname or ""
     if not (parts.scheme == "https" and host) and not (parts.scheme == "http" and host in _LOOPBACK):
@@ -117,9 +109,9 @@ def http_json(method: str, url: str, *, bearer: str = "", payload: Optional[dict
     except urllib.error.HTTPError as exc:
         status, raw, got = exc.code, exc.read(max_bytes), exc.headers
         exc.close()
-        why, unsent = page(status, got, raw, url) if page and status != 401 else ("", False)
+        why = page(status, got, raw) if page and status != 401 else ""
         if why:
-            raise PageInstead(why, unsent) from None
+            raise ProvisionError(why) from None
     except (urllib.error.URLError, OSError) as exc:
         raise TransportError(type(getattr(exc, "reason", exc)).__name__) from None
     try:

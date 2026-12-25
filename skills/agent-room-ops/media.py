@@ -245,7 +245,7 @@ def send_media(room_id, path, agent_mxid=None, *, gate=None, caption=None, threa
     try:
         _, body, _ = http_request("POST", url, headers, data=payload)
     except HTTPError as e:
-        return _result(False, room_id=room_id, path=path, reason=degrade_reason_from(e))
+        return _result(False, room_id=room_id, path=path, reason=degrade_reason_from(e, write=True))
     except (URLError, TimeoutError) as e:
         return _result(False, room_id=room_id, path=path, reason=f"network error: {e}")
     try:

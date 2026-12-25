@@ -263,8 +263,8 @@ def run(verb: str, room_id: str, action: str, arguments: Optional[dict] = None, 
             client = session.client(pp, room_id, acting, relay, bearer, send)
             env = client.tool(TOOLS[verb], payload)
         except pp.ProvisionError as e:
-            # An execute that got no answer may still have run, unless its call never left or was stopped on the way.
-            if verb == "execute" and (not client.sent or getattr(e, "unsent", False)):
+            # An execute that got no answer may still have run, unless the sign-in before its call failed.
+            if verb == "execute" and not client.sent:
                 out["reason"] = f"{e}; nothing was sent"
             elif verb == "execute":
                 out.update(state="unknown", reason=f"{e}; it may have run: check it with operation.inspect, "

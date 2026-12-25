@@ -359,16 +359,16 @@ class StoppedOnTheWay(Base):
 
     PAGE = b"<html><title>Attention Required! | Cloudflare</title>secret-looking-words</html>"
     RAY = {"cf-ray": "8f1c2d3e4a5b6c7d-SFO", "Content-Type": "text/html"}
-    BLOCKED = ("blocked before it reached {} (403 from Cloudflare, Ray ID 8f1c2d3e4a5b6c7d-SFO); the text may contain "
-               "something its filter refuses, such as a command")
+    BLOCKED = "refused by something in between (403 from Cloudflare, Ray ID 8f1c2d3e4a5b6c7d-SFO)"
 
     def ask(self, at, code, body, headers, verb="execute", session=None, act=WRITE):
-        """`act` with `code`, `body` and `headers` answered at the URL `at`, the fake server elsewhere."""
+        """`act` with `code`, `body` and `headers` answered at the URLs `at`, the fake server elsewhere."""
         _, pp = action._owners()
+        at = (at,) if isinstance(at, str) else at
 
         def opened(req, timeout=None):
-            if req.full_url == at:
-                raise pp.urllib.error.HTTPError(at, code, "x", headers, io.BytesIO(body))
+            if req.full_url in at:
+                raise pp.urllib.error.HTTPError(req.full_url, code, "x", headers, io.BytesIO(body))
             payload = json.loads(req.data) if req.data else None
             _s, _h, answer = self.server(req.get_method(), req.full_url, payload=payload,
                                          bearer=req.get_header("Authorization").partition(" ")[2])
@@ -380,17 +380,17 @@ class StoppedOnTheWay(Base):
             return action.run(verb, ROOM, act, {}, workspace=self.ws, environ={C.SESSION_WORKER_ENV: W}, vault=FakeVault(),
                               session=session, **({"no_task": True, "operation_id": "op-1"} if verb == "execute" else {}))
 
-    def test_a_block_page_is_named_and_nothing_was_sent_wherever_it_came(self):
-        for at in (RELAY + "/v1/mcp/discovery", MINT, MCP):
+    def test_a_page_at_the_sign_in_means_nothing_was_sent(self):
+        for at in (RELAY + "/v1/mcp/discovery", MINT):
             with self.subTest(at):
                 res = self.ask(at, 403, self.PAGE, self.RAY)
-                self.assertEqual((res["ok"], res["state"]), (False, "not_sent"))
-                self.assertEqual(res["reason"], self.BLOCKED.format(at.split("/")[2]) + "; nothing was sent")
+                self.assertEqual((res["ok"], res["state"], res["reason"]), (False, "not_sent", self.BLOCKED + "; nothing was sent"))
+                self.assertEqual(self.server.sent("room.action.execute"), [])
 
-    def test_what_may_have_reached_the_server_may_have_run(self):
+    def test_whatever_answers_the_call_itself_it_may_have_run(self):
         for code, body, headers, says in (
-                (502, self.PAGE, self.RAY, "HTTP 502 from Cloudflare, Ray ID 8f1c2d3e4a5b6c7d-SFO, not an answer from"),
-                (403, b"<html>nginx</html>", {}, "(403 from something in between)"),
+                (403, self.PAGE, self.RAY, self.BLOCKED), (502, self.PAGE, {}, "answered by something in between (502 from Cloudflare)"),
+                (403, b"", {"cf-mitigated": "challenge"}, "(403 from Cloudflare)"), (403, b"<html>nginx</html>", {}, "(403 with a web page)"),
                 (500, b"", {}, "the MCP endpoint answered http 500"), (403, b'{"error": "no"}', {}, "answered http 403")):
             with self.subTest(says):
                 res = self.ask(MCP, code, body, headers)
@@ -410,8 +410,8 @@ class StoppedOnTheWay(Base):
         session = action.Session()
         self.assertTrue(self.ask("", 0, b"", {}, session=session)["ok"])
         self.assertEqual(self.ask(MCP, 502, self.PAGE, {}, session=session)["state"], "unknown")
-        self.assertEqual(self.ask(MCP, 429, b"error code: 1015", {}, session=session)["state"], "not_sent")
-        self.assertEqual(self.ask(MCP, 503, b"", {"cf-mitigated": "challenge"}, session=session)["state"], "not_sent")
+        # The call was turned away with a 401, so it did not run, and the new sign-in fails.
+        self.assertEqual(self.ask((MCP, MINT), 401, b"", {}, session=session)["state"], "not_sent")
 
     def test_a_401_page_still_signs_in_again(self):
         res = self.ask(MCP, 401, self.PAGE, self.RAY)
@@ -419,7 +419,7 @@ class StoppedOnTheWay(Base):
 
     def test_a_read_names_the_page_too(self):
         res = self.ask(MCP, 403, self.PAGE, self.RAY, verb="read", act="room.commons.pages.list")
-        self.assertEqual((res["state"], res["reason"]), ("failed", self.BLOCKED.format(MCP.split("/")[2])))
+        self.assertEqual((res["state"], res["reason"]), ("failed", self.BLOCKED))
 
 
 class RefusedHere(Base):

@@ -40,6 +40,14 @@ def current_policy(events: "list | None") -> dict:
     return {}
 
 
+def _says_the_policy(got) -> bool:
+    """Whether an op:get_state reply shows the policy, or that there is none: writing on anything less loses it."""
+    events = got.get("events") if isinstance(got, dict) else None
+    return isinstance(events, list) and all(
+        isinstance(ev, dict) and (ev.get("type") != POLICY_TYPE or str(ev.get("state_key") or "") != ""
+                                  or isinstance(ev.get("content"), dict)) for ev in events)
+
+
 def build_grant_content(current: "dict | None", *, tiers: "dict | None" = None,
                         default_tier: "str | None" = None,
                         authoritative: bool = True, revoke: bool = False) -> dict:
@@ -82,7 +90,10 @@ def grant_room(room_id: str, *, tiers: "dict | None" = None,
         return {"ok": False, "reason": f"read current policy failed: {e}"}
     if isinstance(got, dict) and got.get("error"):
         return {"ok": False, "reason": got["error"]}
-    cur = current_policy((got or {}).get("events"))
+    if not _says_the_policy(got):
+        return {"ok": False, "reason": "read current policy failed: the answer does not say what the policy is; "
+                                       "nothing was written"}
+    cur = current_policy(got["events"])
     content = build_grant_content(cur, tiers=tiers, default_tier=default_tier,
                                   authoritative=authoritative, revoke=revoke)
     write_payload = {"op": "state", "room_id": room_id, "type": POLICY_TYPE,
@@ -92,7 +103,7 @@ def grant_room(room_id: str, *, tiers: "dict | None" = None,
     try:
         _s, res = http_json("POST", f"{base}/v1/room", headers, write_payload)
     except HTTPError as e:
-        return {"ok": False, "reason": f"policy write failed: {degrade_reason_from(e)}"}
+        return {"ok": False, "reason": f"policy write failed: {degrade_reason_from(e, write=True)}"}
     except Exception as e:  # noqa: BLE001 - degrade, don't raise
         return {"ok": False, "reason": f"policy write failed: {e}"}
     if isinstance(res, dict) and res.get("error"):
