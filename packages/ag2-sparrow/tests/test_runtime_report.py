@@ -209,6 +209,19 @@ class Reading(Base):
         self.assertNotIn("identity", self.blocks()[0])
         validate("runtime_profile.v1", self.blocks()[0])
 
+    def test_an_address_dated_ahead_of_the_clock_is_not_sent(self):
+        self.write(model=self.MODEL, email="owner@example.com", at=int(self.now), signin_at=int(self.now + 30 * 86400))
+        self.assertNotIn("identity", self.blocks()[0])
+
+    def test_usage_dated_ahead_of_the_clock_is_not_sent(self):
+        self.write(model=self.MODEL, at=int(self.now), quota={"status": "ok", "checked_at": int(self.now + 30 * 86400),
+                                                            "windows": [{"label": "7-day", "used_pct": 5, "resets_at": None}]})
+        self.assertIsNone(self.blocks()[1])
+
+    def test_an_address_dated_a_few_seconds_ahead_is_still_sent(self):
+        self.write(model=self.MODEL, email="owner@example.com", at=int(self.now), signin_at=int(self.now + 20))
+        self.assertEqual(self.blocks()[0]["identity"], {"email": "owner@example.com"})
+
     def test_an_address_confirmed_at_every_turn_is_still_sent_on_the_second_day(self):
         report = rr.Report(self.state, "antigravity", clock=lambda: self.now)
         for turn in range(4):                       # one turn every 20 hours, told as report_turn does

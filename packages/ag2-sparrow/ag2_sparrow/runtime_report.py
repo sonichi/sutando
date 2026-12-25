@@ -39,6 +39,7 @@ STATUSES = (OK, NOT_LOGGED_IN, TOKEN_EXPIRED)
 MAX_WINDOWS, LABEL_MAX = 12, 64
 MAX_BYTES = 64 * 1024
 UNKNOWN_MODEL = "unknown"
+AHEAD_S = 60.0
 REFRESH_S = 60.0                    # the same facts told again move the report's time no sooner than this
 QUOTA_MAX_AGE_S = 86400.0           # usage, and the address, last confirmed longer ago than this is not reported
 _EPOCH_MIN, _EPOCH_MAX = 1_500_000_000, 4_102_444_800
@@ -56,6 +57,14 @@ def _epoch(value: Any) -> Optional[int]:
 def _label(value: Any) -> Optional[str]:
     text = value.strip() if isinstance(value, str) else ""
     return text if 1 <= len(text) <= LABEL_MAX and text.isprintable() else None
+
+
+def limit_label(value: Any) -> Optional[str]:
+    """A limit's name a client may show (a model's name included): one printable line, no address, no id-like run."""
+    if isinstance(value, str) and 1 <= len(value) <= 32 and value == value.strip() and value.isprintable() \
+            and "@" not in value and not rules._ID_RUN.search(value):
+        return value
+    return None
 
 
 def span(minutes: Any) -> Optional[str]:
@@ -177,7 +186,8 @@ def _model_id(value: Any) -> Optional[str]:
 
 def profile(report: dict, now: float) -> Optional[dict]:
     """The report's runtime_profile.v1 block; None without a usable model, which the block must name. The
-    address goes out only while its sign-in was told within QUOTA_MAX_AGE_S."""
+    address goes out only while its sign-in was told within QUOTA_MAX_AGE_S, and not when that date is
+    more than AHEAD_S ahead of the clock."""
     model, at = report.get("model"), _epoch(report.get("at"))
     mid = (_model_id(model.get("id")) or UNKNOWN_MODEL) if isinstance(model, dict) and isinstance(model.get("id"), str) \
         else None
@@ -188,7 +198,7 @@ def profile(report: dict, now: float) -> Optional[dict]:
              "model": {"id": mid, "display_name": _label(model.get("name")) or mid, "runtime": report["runtime"]},
              "switch_options": [], "plan": rules.plan(plan, None), "workers": []}
     confirmed = _epoch(report.get("signin_at")) or at
-    who = rules.identity(report.get("email"), None) if now - confirmed < QUOTA_MAX_AGE_S else None
+    who = rules.identity(report.get("email"), None) if -AHEAD_S <= now - confirmed < QUOTA_MAX_AGE_S else None
     return {**block, "identity": who} if who else block
 
 
@@ -198,7 +208,7 @@ def quota(report: dict, now: float) -> Optional[dict]:
     kept = report.get("quota")
     kept = kept if isinstance(kept, dict) else {}
     at, status = _epoch(kept.get("checked_at")), kept.get("status")
-    if at is None or now - at >= QUOTA_MAX_AGE_S or status not in STATUSES:
+    if at is None or not -AHEAD_S <= now - at < QUOTA_MAX_AGE_S or status not in STATUSES:
         return None
     rows = {}
     for w in kept.get("windows") if status == OK and isinstance(kept.get("windows"), list) else []:

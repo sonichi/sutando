@@ -33,7 +33,7 @@ import threading
 import time
 import uuid
 
-from ... import (account_request, account_switch, card_desk, claude_signin_rules, connector_cards, desktop_accounts, held_start, live_view,
+from ... import (account_request, account_switch, card_desk, connector_cards, desktop_accounts, held_start, live_view,
                  mcp_auth, mcp_stdio, model_switch, quota_notice, runtime_report, signin_watch, turn_error)
 from ...acp_host import quoted
 from ...bounded_file_read import read_regular
@@ -276,7 +276,7 @@ def limit_windows(limits: dict) -> list:
     out, unnamed = [], 0
     for lid in sorted(limits, key=lambda i: (i != MAIN_LIMIT, i)):
         snap = limits[lid]
-        name = claude_signin_rules.limit_label(snap.get("limitName")) if lid != MAIN_LIMIT else None
+        name = runtime_report.limit_label(snap.get("limitName")) if lid != MAIN_LIMIT else None
         if lid != MAIN_LIMIT and not name:
             unnamed += 1        # a limit's own id is never a label: unnamed ones are numbered in id order
             name = "Another limit" if unnamed == 1 else "Another limit %d" % unnamed
