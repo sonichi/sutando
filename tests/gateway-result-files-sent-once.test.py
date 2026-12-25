@@ -4,6 +4,7 @@ is known about it by its name alone, never by a path of this machine."""
 from __future__ import annotations
 
 import contextlib
+import errno
 import http.client
 import io
 import json
@@ -25,6 +26,7 @@ isolate_os_environ()
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "packages" / "ag2-sparrow"))
 from ag2_sparrow import outbox, remote_gateway_bridge as gw  # noqa: E402
+import ssl  # noqa: E402
 
 ROOM, TID = "!room:example.org", "task-1"
 START = 1_800_013_800.0
@@ -129,6 +131,8 @@ class SentOnce(unittest.TestCase):
     def test_an_upload_in_doubt_is_never_repeated_and_the_reply_says_so(self):
         doubts = [http_error(403), http_error(403, b'{"error": "forbidden"}'), http_error(401, b"<html>x"), http_error(500), http_error(503), http_error(408), TimeoutError("cut"), {},
                   urllib.error.URLError(TimeoutError("cut")), ConnectionResetError(),
+                  OSError(errno.ENETDOWN, "network is down"), OSError(errno.EHOSTUNREACH, "no route"),
+                  ssl.SSLError("bad record"), RuntimeError("anything else"),
                   http.client.IncompleteRead(b""), json.JSONDecodeError("x", "", 0)]
         for n, doubt in enumerate(doubts):
             for lands in (True, False):
@@ -267,6 +271,77 @@ class SentOnce(unittest.TestCase):
     def file_item(self, tid=TID):
         (item,) = outbox.items_of(gw._delivery_core("file").backend.root, f"file~{tid}~")
         return item
+
+    def test_a_broken_answer_to_the_upload_never_holds_a_text_that_is_stored_later(self):
+        for n, broken in enumerate((OSError(errno.ENETDOWN, "network is down"), ssl.SSLError("bad record"))):
+            with self.subTest(repr(broken)):
+                tid = f"task-later{n}"
+                self.server.files, self.server.tries, self.server.lands = [], 0, True
+                self.reply(tid=tid)
+                self.server.upload = broken
+                with patch.object(gw, "_deliver_result_payload", return_value=False):
+                    self.passes(3, tid=tid)                     # held: its text is not stored yet
+                self.server.upload = None
+                self.passes(2, tid=tid)
+                self.assertEqual((self.server.tries, self.server.replies[tid]), (1, f"Here it is\n{UNSURE}"))
+
+    def test_an_outcome_that_cannot_be_recorded_is_unclear_and_leaves_no_claim(self):
+        self.reply()
+        backend = gw._delivery_core("file").backend
+        with patch.object(backend, "complete", side_effect=OSError("disk full")):
+            self.passes(1)
+        self.assertEqual((self.server.files, self.server.replies), (["plan.txt"], {}))
+        self.passes(2)
+        self.assertEqual((self.server.files, self.server.replies[TID]), (["plan.txt"], f"Here it is\n{UNSURE}"))
+
+    def test_a_freshly_made_file_with_the_same_words_goes_out_once_the_first_answer_is_finished(self):
+        self.reply()
+        self.passes(1)
+        for made, files in (("the plan", 1), ("a newer plan", 2), ("a newer plan", 2)):
+            self.server.replies.clear()
+            self.now += 60
+            self.reply()
+            self.file.write_text(made)
+            outbox._item_path(gw._delivery_core().backend.root, TID).unlink()       # a woken run has an item of its own
+            self.passes(1)
+            self.assertEqual((len(self.server.files), self.server.replies), (files, {TID: "Here it is"}))
+
+    def test_a_file_changed_while_its_first_try_is_unclear_is_never_sent_again(self):
+        for case in ("same process", "restart", "set aside and requeued"):
+            with self.subTest(case):
+                tid = f"task-changed-{case.split()[0]}"
+                self.server.files, self.server.tries, self.server.lands = [], 0, True
+                self.reply(tid=tid)
+                self.server.upload = TimeoutError("cut")
+                with patch.object(gw, "_deliver_result_payload", return_value=False):
+                    self.passes(1, tid=tid)
+                self.server.upload = None
+                self.file.write_text("another plan")
+                if case == "restart":
+                    self.restart()
+                if case.startswith("set aside"):
+                    path = self.results / f"{tid}.txt"
+                    words = path.read_text()
+                    gw._quarantine_undelivered(path, tid, "given up")
+                    path.write_text(words)
+                    os.utime(path, (self.now, self.now))
+                self.passes(2, tid=tid)
+                self.assertEqual((self.server.tries, self.server.replies[tid]), (1, f"Here it is\n{UNSURE}"))
+
+    def test_closing_an_older_answer_leaves_the_files_of_the_newer_one_open(self):
+        self.reply(body="Old")
+        self.server.upload = urllib.error.URLError(ConnectionRefusedError())
+        self.passes(1)
+        self.reply(body="New")
+        self.passes(1)
+        gw._retire_superseded(TID, None)
+        items = outbox.items_of(gw._delivery_core("file").backend.root, f"file~{TID}~")
+        self.assertEqual(sorted(i["status"] for i in items), ["PARKED", "READY"])
+        with patch.object(gw, "read_ready_result_with_identity", return_value=None):
+            gw._close_result_files(TID)                     # which answer is live cannot be told: nothing is closed
+        self.server.upload = None
+        self.passes(3)
+        self.assertEqual((self.server.files, self.server.replies), (["plan.txt"], {TID: "New"}))
 
     def test_what_became_of_a_file_is_there_after_a_restart_in_every_state(self):
         for n, (state, upload, status, note) in enumerate((

@@ -979,7 +979,9 @@ trying. After a 5xx, a `403`, a timeout, a broken or empty answer or a stop duri
 `[attachment <file name>: I couldn't confirm that the file arrived. If you don't see it, ask me for it again]`; a `413`,
 a `429` and the gateway's own refusals are named with their status, and a content filter's page as a block. A record
 that cannot be written or read holds no text. When the result is archived or set aside, a file of it that never left is
-closed with it and never sent later. Requeueing a result does not send its files again.
+closed with it and never sent later; a newer answer under the same id keeps its own. A file is told apart by its
+result's words, its path and its content; until the result is finished the first try of a path is the one that counts,
+also when the file changed on disk. Requeueing a result does not send its files again.
 A redirect that names the task's own room uploads as before;
 the comparison is on the room id as written, so a redirect that names that room any other
 way (by an alias, say) counts as another room and its files are held back too. A

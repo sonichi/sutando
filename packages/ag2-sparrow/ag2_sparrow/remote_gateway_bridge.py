@@ -357,7 +357,7 @@ from . import delivery_destination as _delivery_destination
 from .outbox import dispatch_unsettled, record_provider_ref, released_by_operator
 from .outbox import REPLY_RETRY, RetrySchedule, late_reply_note, written_at, delivered_body_differs, effective_item_id, read_item, source_digest
 from .outbox import list_items, requeue_item_with_epoch, RequeueOutcome, withdraw_unsent
-from .outbox import RESULT_FILES_ROOT, forget_first_attempt, items_of, note_block, note_first_attempt
+from .outbox import RESULT_FILES_ROOT, forget_first_attempt, items_of, note_block, note_done, note_first_attempt
 from .proactive_recovery import claim_owner_may_be_alive as _pid_alive
 from .send_failure_policy import MAX_TRANSIENT_ATTEMPTS, ROOM_REFUSAL_ATTEMPTS
 from .delivery_core import (WITHDRAWN, Defer, DeliveryCore, DesignAClaimBackend, DrainStatus,
@@ -10032,7 +10032,7 @@ def _archive_result(path: Path, tid: str, generation) -> bool:
                              f"result {tid}: sent, but could not be archived ({done.cause})")
         return False
     _archive_result_labels(tid)
-    _close_result_files(tid)
+    _close_result_files(tid, finished=True)
     if not _archive_task_file(tid):
         _task_left_executable(tid)
         return False
@@ -10046,7 +10046,7 @@ def _retire_superseded(tid: str, generation) -> None:
     if generation is not None:
         disposal.retire_generation(RESULTS_DIR, RESULTS_DIR / f"{tid}.txt", generation, _log,
                                    _archive_dir(), _names(f"{tid}-{int(time.time())}-superseded"))
-    _close_result_files(tid)
+    _close_result_files(tid, finished=True)
     _log(f"result {tid}: settled for an earlier attempt; the task stays with the attempt that holds it now")
 
 
@@ -11179,24 +11179,49 @@ _WAITING, _ANSWER_CLOSED = "it waits for its next try", "answer-closed"
 _BLOCKED_BY_FILTER = "it was blocked by a filter in front of s.space"
 
 
-def _file_item(tid: str, digest: str, path: str) -> str:
-    """One file of one answer: another text under the same id is another answer, whose files are its own."""
-    return f"file~{tid}~{digest[:16]}~{hashlib.sha256(path.encode('utf-8', 'surrogatepass')).hexdigest()[:16]}"
+def _file_prefix(tid: str, digest: str = "") -> str:
+    return f"file~{tid}~" + (f"{digest[:16]}~" if digest else "")
+
+
+def _file_item(tid: str, digest: str, path: str, kept: "list[dict]") -> str:
+    """One file of one answer, told apart by the answer's words, the path and what is in the file. While an answer
+    is not finished, the first item made for that path is the one, whatever the file holds by now: one that may have
+    arrived is never followed by another. `kept`: the items there are for the path."""
+    prefix = _file_path_prefix(tid, digest, path)
+    first = next((i for i in kept if not i.get("done_at")), None)
+    if first is not None:
+        return first["item_id"]
+    _name, content, _reason = _read_attachment(path)
+    return prefix + hashlib.sha256(content.encode("ascii", "replace")).hexdigest()[:16]
+
+
+def _file_path_prefix(tid: str, digest: str, path: str) -> str:
+    return _file_prefix(tid, digest) + hashlib.sha256(path.encode("utf-8", "surrogatepass")).hexdigest()[:16] + "~"
 
 
 def _upload_result_file(tid: str, digest: str, room: str, path: str) -> "tuple[str, str]":
     """("ok"|"note"|"defer", reason) for one file of a result, an item of the outbox of its own: sent to the room at
     most once, tried again only when nothing was sent, and what became of it is there after a restart."""
-    core, item_id = _delivery_core("file"), _file_item(tid, digest, path)
-    payload = json.dumps({"room_id": room, "path": path}).encode("utf-8")
+    core = _delivery_core("file")
+    kept = items_of(core.backend.root, _file_path_prefix(tid, digest, path))
+    if any("item_id" not in i for i in kept):
+        return "note", _MAYBE_SENT                      # a record that cannot be read may be of a file that left
+    item_id, payload = _file_item(tid, digest, path, kept), json.dumps({"room_id": room, "path": path}).encode("utf-8")
     try:
         core.backend.publish(item_id, payload)
-        core.deliver_one(item_id, payload)
-        item = read_item(core.backend.root, item_id) or {}
     except (OSError, ValueError) as e:
         # Without its record a file could go out twice, and waiting for the disk would hold the text for nothing.
         _log(f"attachment for {tid}: its upload could not be recorded ({diagnostics.describe(e)}) — not sent")
         return "note", "its upload could not be recorded first"
+    try:
+        core.deliver_one(item_id, payload)
+        item = read_item(core.backend.root, item_id) or {}
+    except (OSError, ValueError) as e:
+        # Its mark is on disk: the next claim settles it as unclear, so this process must not keep the claim.
+        _log(f"attachment for {tid}: what became of its upload could not be recorded ({diagnostics.describe(e)})")
+        with contextlib.suppress(OSError, ValueError):
+            core.backend.force_release(item_id)
+        return "defer", _WAITING
     if item.get("status") == "DELIVERED":
         return "ok", ""
     if item.get("status") != "PARKED":
@@ -11208,15 +11233,29 @@ def _upload_result_file(tid: str, digest: str, room: str, path: str) -> "tuple[s
                     _ANSWER_CLOSED: "the answer was closed before it was sent"}.get(reason, _MAYBE_SENT)
 
 
-def _close_result_files(tid: str) -> None:
-    """The answer is archived or set aside: a file of it that never left is not to go out without it."""
+def _close_result_files(tid: str, finished: bool = False) -> None:
+    """An answer is archived or set aside: a file that never left is not to go out without it. The files of an
+    answer that is live under the same id by now stay open. `finished`: the answer is not coming back."""
     try:
+        newer = read_ready_result_with_identity(RESULTS_DIR / f"{tid}.txt")
+        if newer is None and os.path.lexists(RESULTS_DIR / f"{tid}.txt"):
+            return                              # which answer that is cannot be told now, and nothing sends the files
+        keep = _file_prefix(tid, _answer_digest(newer.body)) if newer is not None else None
         backend = _delivery_core("file").backend
-        for item in items_of(backend.root, f"file~{tid}~"):
+        for item in items_of(backend.root, _file_prefix(tid)):
+            item_id = str(item.get("item_id") or "")
+            if not item_id or keep is not None and item_id.startswith(keep):
+                continue
             if item.get("status") not in backend.TERMINAL:
-                backend.park_unclaimed(item["item_id"], _ANSWER_CLOSED)
+                backend.park_unclaimed(item_id, _ANSWER_CLOSED)
+            if finished:
+                note_done(backend.root, item_id, time.time())
     except (OSError, ValueError) as e:
         _log(f"result {tid}: its open files could not be closed ({diagnostics.describe(e)}); nothing sends them")
+
+
+def _answer_digest(raw: str) -> str:
+    return hashlib.sha256(raw.encode("utf-8", "surrogatepass")).hexdigest()
 
 
 def _attachment_note(path: str, reason: str) -> str:
@@ -13201,7 +13240,7 @@ def _deliver_ready(tid: str, rfile: Path, raw: str, generation, inflight: "set[s
         # A redirect not proven to name the task's own room: the text, and any note in it,
         # is read in another room.
         away = redirect is not None and redirect.value != room
-        digest = hashlib.sha256(raw.encode("utf-8", "surrogatepass")).hexdigest()
+        digest = _answer_digest(raw)
         sent = 0
         deferred = False
         for ordinal, fp in enumerate(attaches):

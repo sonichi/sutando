@@ -268,7 +268,10 @@ class AG2SpaceRoomFileProvider:
             room, path = file["room_id"], file["path"]
         except (UnicodeDecodeError, ValueError, KeyError, TypeError) as e:
             raise ProviderPermanentRefused(f"malformed file item {item_id}: {e}") from e
-        ok, reason = self._upload(room, path)
+        try:
+            ok, reason = self._upload(room, path)
+        except Exception as e:  # noqa: BLE001 — the request may have left, whatever broke while its answer was read
+            raise ProviderIndeterminate(f"upload of {item_id} broke: {type(e).__name__}") from e
         if ok:
             return DeliveryReceipt(outcome=DeliveryOutcome.CONFIRMED, destination=room)
         if reason in self._nothing_sent:

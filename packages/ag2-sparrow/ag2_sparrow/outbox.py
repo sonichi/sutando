@@ -1290,15 +1290,29 @@ RESULT_FILES_ROOT = ".outbox-result-files"
 
 
 def items_of(root: Path, prefix: str) -> list[dict]:
-    """The readable item records whose id starts with `prefix`, without reading the others."""
+    """The item records whose id starts with `prefix`, without reading the others. One that cannot be parsed is
+    listed as PARKED `unreadable-item`, without its id."""
     readable = _safe_key(prefix).rsplit(".", 1)[0]
     found = []
     for p in _items_dir(Path(root)).glob(f"{glob.escape(readable)}*.json"):
-        with contextlib.suppress(OSError, ValueError):
+        try:
             d = json.loads(p.read_text(encoding="utf-8"))
-            if isinstance(d, dict) and str(d.get("item_id") or "").startswith(prefix):
-                found.append(d)
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError):
+            d = None
+        if not isinstance(d, dict):
+            found.append({"status": "PARKED", "reason": UNREADABLE_ITEM})
+        elif str(d.get("item_id") or "").startswith(prefix):
+            found.append(d)
     return found
+
+
+def note_done(root: Path, item_id: str, now: float) -> None:
+    """The work this item belonged to is finished: the same work done again is not this item's."""
+    with _item_lock(Path(root), item_id):
+        d = _read_item(Path(root), item_id)
+        _write_item(Path(root), item_id, {**d, "done_at": now})
 
 
 def note_block(root: Path, item_id: str, now: float) -> "tuple[int, float]":
