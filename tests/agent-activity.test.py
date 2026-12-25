@@ -14,6 +14,8 @@ import unittest
 from unittest import mock
 from pathlib import Path
 
+import _helpers  # noqa: F401  (removes this run's temp folders)
+
 REPO = Path(__file__).parent.parent
 SCRIPTS = REPO / "skills" / "agent-activity" / "scripts"
 

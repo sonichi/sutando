@@ -204,8 +204,43 @@ class Clicks(Base):
                      self.click(access_tier="guest")):
             out = rgb._handle_hitl_action(task)
             self.assertTrue(str(out).startswith("rejected:"), out)
-            self.assertIn("did not apply", rgb._hitl_control_body(out))
+            body = rgb._hitl_control_body(out)
+            self.assertTrue("did not apply" in body or body == "Only the owner can answer this card.", body)
         self.assertEqual(tree(self.store_root), before)
+
+    def test_the_owner_never_reads_the_stores_own_words_in_a_refused_click(self):
+        for reason in ("illegal transition in_progress -> in_progress for hitl_ab12cd",
+                       "hitl_ab12cd: action against revision 1, now 3", "hitl_ab12cd: guard mismatch (interaction changed)",
+                       "hitl_ab12cd already resolved", "hitl_ab12cd is terminal (cancelled)",
+                       "hitl_ab12cd: reply from another room", "hitl_ab12cd: unknown action id 'x'",
+                       "no requirement hitl_ab12cd", "hitl_ab12cd vanished"):
+            with self.subTest(reason):
+                for out in (f"rejected:{reason}", f"refused:{reason}", f"cancelled:{reason}"):
+                    body = rgb._hitl_control_body(out)
+                    self.assertNotIn("hitl_", body)
+                    self.assertNotIn("transition", body)
+                    self.assertNotIn("revision", body)
+                    self.assertNotIn("guard", body)
+        self.assertEqual(rgb._hitl_control_body("rejected:You already chose Approve on this card."),
+                         "You already chose Approve on this card.")
+
+    def test_the_four_wordings_an_owner_reads_for_a_press_the_card_did_not_take(self):
+        said = rgb._hitl_control_body
+        for out in ("rejected:malformed action payload", "refused:malformed action payload"):
+            self.assertEqual(said(out), "That press didn't come through whole. Please press it again.")
+        for reason in ("the click is not at owner tier", "only the owner may act on this card",
+                       "no owner is configured, so no card click is the owner's"):
+            for kind in ("rejected", "refused"):
+                self.assertEqual(said(f"{kind}:{reason}"), "Only the owner can answer this card.")
+        for reason in ("no requirement hitl_ab12cd", "hitl_ab12cd: unknown action id 'x'",
+                       "hitl_ab12cd vanished"):
+            self.assertEqual(said(f"rejected:{reason}"), "I no longer have this card.")
+        for reason in ("hitl_ab12cd already resolved", "hitl_ab12cd is terminal (cancelled)"):
+            body = said(f"rejected:{reason}")
+            self.assertEqual(body, "That click did not apply: it is already closed.")
+            self.assertNotIn("current card", body)
+        # A card that moved on, but is not closed, still points to the current one.
+        self.assertIn("Please use the current card.", said("rejected:hitl_ab12cd: action against revision 1, now 3"))
 
     def test_a_keep_waiting_whose_rearm_fails_after_the_commit_tells_the_owner_it_is_recorded(self):
         click = self.click()

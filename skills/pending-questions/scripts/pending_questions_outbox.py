@@ -37,6 +37,7 @@ OUTBOX_DIR = "pending-questions-outbox"
 CLOSED_DIR = "closed"
 ROOM_ASKS_DIR = "room-asks"
 ROOM_ANSWERS_DIR = "room-answers"
+ROOM_CHOICES_DIR = "room-choices"
 ROOM_INTRODUCED = "pending-questions-db-introduced"
 STORE_HISTORY = "pending-questions-store-history"
 ASK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$")
@@ -158,7 +159,8 @@ class Outbox:
 class RoomAsks:
     """Questions handed to the asking agent to post as room questions, kept until the ask is closed
     or falls back to text. Record: {"question": {...}, "room", "operation_id", "link", "saved_at",
-    "owner", "task_id", "prompt", "options", "question_id", "linked_operation", "created_by"};
+    "owner", "task_id", "prompt", "options", "mark", "choices", "question_id", "linked_operation",
+    "created_by"}; `mark` is this ask's own, in the ids of its options, and `choices` turns each id back;
     `question_id` is None until linked, and then `linked_operation` is the operation the server
     says posted it. The file stem is the ask id. Not a held question: nothing counts it."""
 
@@ -168,11 +170,13 @@ class RoomAsks:
 
     def save(self, question: dict, room: str, operation_id: str, link: Optional[str] = None,
              now: Optional[float] = None, owner: Optional[str] = None, task_id: Optional[str] = None,
-             prompt: Optional[str] = None, options=None) -> Path:
+             prompt: Optional[str] = None, options=None, mark: Optional[str] = None,
+             choices: Optional[dict] = None) -> Path:
         ask_id = safe_ask_id((question or {}).get("ask_id"))
         return self._recs.write(ask_id, {
             "question": dict(question), "room": room, "operation_id": operation_id, "link": link,
             "owner": owner, "task_id": task_id, "prompt": prompt, "options": list(options or []),
+            "mark": mark, "choices": dict(choices or {}),
             "question_id": None, "linked_operation": None, "created_by": None,
             "saved_at": _iso(datetime.now(timezone.utc).timestamp() if now is None else now)})
 
@@ -198,6 +202,14 @@ class RoomAsks:
             rec["checked_at"] = _iso(now)
             self._recs.write(safe_ask_id(ask_id), rec)
 
+    def texted(self, ask_id: str, now: float) -> None:
+        """The ask went out as text. The record stays, so a tap on the question that did post can
+        still be linked and read, until the record would be dropped as older than any question."""
+        rec = self.get(ask_id)
+        if rec is not None:
+            rec["texted_at"] = _iso(now)
+            self._recs.write(safe_ask_id(ask_id), rec)
+
     def entries(self) -> list:
         """(ask id, record) per readable record, by ask id."""
         return [(name, rec) for name, rec, _ in self._recs.entries()]
@@ -218,6 +230,28 @@ class RoomAnswers:
         ask_id = safe_ask_id(ask_id)
         return self._recs.write(ask_id, {
             "ask_id": ask_id, "receipt": dict(receipt),
+            "saved_at": _iso(datetime.now(timezone.utc).timestamp() if now is None else now)})
+
+    def entries(self) -> list:
+        return [(name, rec) for name, rec, _ in self._recs.entries()]
+
+    def delete(self, ask_id: str) -> None:
+        self._recs.delete(safe_ask_id(ask_id))
+
+
+class RoomChoices:
+    """What each choice of a closed ask was called by its asker, so its answer can still be verified by that name.
+    Record: {"ask_id", "question_id", "choices": {id as sent: name}, "saved_at"}; the file stem is the ask id.
+    Dropped with the other room records once older than any question could be."""
+
+    def __init__(self, workspace):
+        self.dir = status_path(OUTBOX_DIR, Path(workspace)) / ROOM_CHOICES_DIR
+        self._recs = RecordDir(self.dir, lambda d: d.get("ask_id"))
+
+    def save(self, ask_id: str, question_id: str, choices: dict, now: Optional[float] = None) -> Path:
+        ask_id = safe_ask_id(ask_id)
+        return self._recs.write(ask_id, {
+            "ask_id": ask_id, "question_id": question_id, "choices": dict(choices),
             "saved_at": _iso(datetime.now(timezone.utc).timestamp() if now is None else now)})
 
     def entries(self) -> list:

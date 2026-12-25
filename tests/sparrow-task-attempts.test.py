@@ -18,6 +18,8 @@ import unittest.mock
 import urllib.error
 from pathlib import Path
 
+import _helpers  # noqa: F401  (removes this run's temp folders)
+
 PKG_ROOT = Path(__file__).resolve().parents[1] / "packages" / "ag2-sparrow"
 sys.path.insert(0, str(PKG_ROOT))
 

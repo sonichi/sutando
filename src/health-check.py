@@ -8518,6 +8518,16 @@ def _is_skill_link(path: Path) -> bool:
         return False
 
 
+def _is_retired_skill_link(entry: Path, skills_src: Path) -> bool:
+    """A dangling symlink straight into this checkout's skills/: the skill was removed here."""
+    if not entry.is_symlink() or entry.exists():
+        return False
+    target = Path(os.path.join(entry.parent, os.readlink(entry)))
+    if os.path.lexists(target):  # the entry is still here: a link to an unmounted place
+        return False
+    return target.name == entry.name and target.parent.resolve() == skills_src.resolve()
+
+
 def check_skill_symlinks() -> dict:
     """Detect skills in the OSS repo checkout that are not symlinked into
     the Claude home's skills/ dir. A missing symlink means Claude Code never
@@ -8597,24 +8607,21 @@ def check_skill_symlinks() -> dict:
             # is self-consistent, and another DURABLE clone is a supported layout.
             misdirected.append((skill_name, os.path.realpath(dst)))
 
-    # Dangling links whose skill is NOT in this repo are missed by the loop
-    # above, which only walks repo skills. They are still dead entries that make
-    # a skill silently unloadable, so sweep the destination too. Reported, never
-    # auto-removed: the target may belong to another checkout that is simply
-    # not mounted right now, and deleting someone else's link is not this
-    # check's call.
+    # Dead links the repo walk above cannot see. Only one into this checkout is ours to
+    # remove: another target may be a checkout that is just not mounted right now.
     orphaned: list[str] = []
+    retired: list[str] = []
     try:
         repo_names = {d.name for d in skills_src.iterdir() if d.is_dir()}
         for entry in sorted(skills_dst.iterdir()):
             if entry.name in repo_names:
                 continue
             if _is_skill_link(entry) and not entry.exists():
-                orphaned.append(entry.name)
+                (retired if _is_retired_skill_link(entry, skills_src) else orphaned).append(entry.name)
     except OSError:
         pass
 
-    if not unlinked and not broken and not orphaned and not shadowed and not misdirected:
+    if not unlinked and not broken and not retired and not orphaned and not shadowed and not misdirected:
         return {"name": name, "status": "ok", "detail": f"all {sum(1 for d in skills_src.iterdir() if d.is_dir())} skills linked"}
 
     parts = []
@@ -8622,6 +8629,8 @@ def check_skill_symlinks() -> dict:
         parts.append(f"{len(broken)} dangling: {', '.join(broken[:4])}{'...' if len(broken) > 4 else ''}")
     if unlinked:
         parts.append(f"{len(unlinked)} unlinked: {', '.join(unlinked[:4])}{'...' if len(unlinked) > 4 else ''}")
+    if retired:
+        parts.append(f"{len(retired)} left by a removed skill: {', '.join(retired[:4])}{'...' if len(retired) > 4 else ''}")
     if orphaned:
         parts.append(f"{len(orphaned)} dangling not in this repo: {', '.join(orphaned[:4])}{'...' if len(orphaned) > 4 else ''}")
     if misdirected:
@@ -8669,6 +8678,7 @@ def check_skill_symlinks() -> dict:
         "_unlinked": unlinked,
         "_broken": broken,
         "_orphaned": orphaned,
+        "_retired": retired,
         # Deliberately NOT consumed by fix_skill_symlinks(): a real directory may
         # be an intentional local install someone is editing, and replacing it
         # with a symlink would discard that work silently. Reported only --
@@ -8680,7 +8690,7 @@ def check_skill_symlinks() -> dict:
 
 
 def fix_skill_symlinks(check: dict) -> dict:
-    """Create missing symlinks for unlinked skills (--fix handler)."""
+    """Create missing symlinks and remove those of retired skills (--fix handler)."""
     unlinked = check.get("_unlinked", [])
     broken = check.get("_broken", [])
     skills_src = Path(check.get("_skills_src", ""))
@@ -8701,9 +8711,20 @@ def fix_skill_symlinks(check: dict) -> dict:
             created.append(skill_name)
         except Exception as e:
             errors.append(f"{skill_name}: {e}")
+    removed: list[str] = []
+    for skill_name in check.get("_retired", []):
+        link = skills_dst / skill_name
+        try:
+            if _is_retired_skill_link(link, skills_src):
+                link.unlink()
+                removed.append(skill_name)
+        except OSError as e:
+            errors.append(f"{skill_name}: {e}")
     result = f"linked {len(created)}"
     if created:
         result += f" ({', '.join(created)})"
+    if removed:
+        result += f"; removed {len(removed)} left by a removed skill ({', '.join(removed)})"
     if errors:
         result += f"; errors: {'; '.join(errors)}"
     return {"name": "skill-symlinks", "status": "ok" if not errors else "warn", "detail": result}
@@ -8727,11 +8748,11 @@ def apply_skill_symlink_fixes(checks: list, stream=None) -> None:
     """
     out = stream if stream is not None else sys.stdout
     for c in checks:
-        if c["name"] == "skill-symlinks" and (c.get("_unlinked") or c.get("_broken")):
+        if c["name"] == "skill-symlinks" and (c.get("_unlinked") or c.get("_broken") or c.get("_retired")):
             result = fix_skill_symlinks(c)
             print(f"  {c['name']}: {result['detail']}", file=out)
             # RE-RUN the check instead of adopting the fixer's own verdict.
-            # `fix_skill_symlinks` repairs only `_unlinked`/`_broken`, and its
+            # `fix_skill_symlinks` repairs `_unlinked`/`_broken`/`_retired`, and its
             # status is computed solely from what it repaired — it is blind to
             # `_orphaned`, which it deliberately does not remove. Copying that
             # status over the check reported `ok` while a dangling link

@@ -27,6 +27,8 @@ Do NOT delegate tightly coupled work, concurrent edits to the same files, irreve
 tasks whose coordination overhead exceeds the benefit. Subagents never bypass quota, presenter/pause,
 or self-development gates.
 
+`possible_repeat_of: <id>` is a hint and may be wrong: read both tasks. If they ask for the same thing and the earlier one is still open, answer that one and give this one the result `[deduped: <id>]`; if anything differs or you are unsure, answer both. If the earlier one is already answered and the `spoken` block shows no new words from the user, do not repeat an action with side effects (a message, a booking, a merge): give this one a short pointer to that answer. If the user did ask again, do it.
+
 ## Bounded scope and checkpoint
 
 A spawned worker gets a bounded brief: scope (one question or deliverable), the files it may touch,
