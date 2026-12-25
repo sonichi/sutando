@@ -220,10 +220,20 @@ def test_on_windows_the_token_is_born_private_or_not_written() -> None:
                token is None and os.listdir(os.path.dirname(tok_path)) == [], f"got {token!r}")
 
 
+def _modes_are_honoured() -> bool:
+    """False where a file mode says nothing of who can read the file, as on Windows."""
+    with tempfile.NamedTemporaryFile() as f:
+        os.chmod(f.name, 0o644)
+        return os.name != "nt" and (os.stat(f.name).st_mode & 0o777) == 0o644
+
+
 def test_a_start_that_loses_the_race_takes_the_winners_token() -> None:
     """Another start publishes its token between this one's check and its own publication."""
     real_open_temp = sc.private_file.open_temp
     for winner_mode, kept in ((0o600, True), (0o644, False)):
+        if not kept and not _modes_are_honoured():
+            print("  SKIP: a winner made readable by mode: modes are not honoured here")
+            continue
         with tempfile.TemporaryDirectory() as td:
             tok_path = os.path.join(td, "cfg", "screen-capture-token")
 
@@ -249,6 +259,9 @@ def test_a_start_that_loses_the_race_takes_the_winners_token() -> None:
 def test_removing_an_invalid_old_file_never_removes_another_starts_token() -> None:
     """Two starts judge the same old file invalid; the other removes it and publishes first."""
     real_stored = sc._stored_capture_token
+    if not _modes_are_honoured():
+        print("  SKIP: an old file made invalid by mode: modes are not honoured here")
+        return
     with tempfile.TemporaryDirectory() as td:
         tok_path = os.path.join(td, "screen-capture-token")
         with open(tok_path, "w") as f:
@@ -278,6 +291,9 @@ def test_removing_an_invalid_old_file_never_removes_another_starts_token() -> No
 
 
 def test_an_invalid_old_file_alone_is_replaced() -> None:
+    if not _modes_are_honoured():
+        print("  SKIP: an old file made invalid by mode: modes are not honoured here")
+        return
     with tempfile.TemporaryDirectory() as td:
         tok_path = os.path.join(td, "screen-capture-token")
         with open(tok_path, "w") as f:
