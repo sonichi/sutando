@@ -31,7 +31,7 @@ def _plain(text: str) -> str:
     return " ".join(text.split()).casefold()
 
 
-_A_LINE = re.compile(r"(?:@\S{1,255}\s)?(?:" + "|".join(
+_A_LINE = re.compile(r"(?:@\S{1,255}\s)?(" + "|".join(
     re.escape(_plain(line)) for line in (WAIT_LINE, OVERDUE_LINE, OWNER_OVERDUE_LINE, LATE_LINE)) + ")")
 OVERDUE_S, LATE_S = 20 * 60, 30 * 60
 # Older than this, an overdue line would only surprise the room: an update must not speak up for a backlog.
@@ -71,30 +71,58 @@ def _traces(result_dir: Path) -> "dict[str, tuple[float, bool]] | None":
     return found
 
 
-def say(result_dir: Path, tid: str, fields: dict, line: str, ts: int) -> "bool | None":
-    """Queue `line` in the item's room and thread, to its sender. None when it has no room, or is answered or held by
-    now; False when it had its line. Under the send lock, so no answer lands between that check and the line."""
+# What came of `say`: queued now; this item had its line; it has no room, or is answered or held by now; it is
+# itself one of these lines, and its sender had the one line that is said back to it there.
+QUEUED, TOLD, CLOSED, REPEATED = "queued", "told", "closed", "repeated"
+
+
+def say(result_dir: Path, tid: str, fields: dict, line: str, ts: int) -> str:
+    """Queue `line` in the item's room and thread, to its sender. Under the send lock, so no answer lands between the
+    checks and the line."""
     from . import cli
     room, sender = fields.get("room_id") or "", fields.get("sender") or ""
     if not room:
-        return None
+        return CLOSED
     lead = [f"[channel: {room}]"] + ([f"[thread: {fields['thread_root']}]"] if fields.get("thread_root") else [])
     body = "\n".join(lead) + "\n" + (f"{sender} " if valid_mxid(sender) else "") + line + "\n"
     first = (task_hold.LATE_TS,) if ts == task_hold.LATE_TS else (task_hold.WAIT_TS, task_hold.OVERDUE_TS)
     with delivery_destination.send_lock(result_dir):
         if cli.task_settled(result_dir, tid) or task_hold.read(result_dir, tid) is not None:
-            return None
+            return CLOSED
         if any(_was_said(result_dir, _notice(result_dir, tid, t)) for t in first):
-            return False
-        return cli._publish_once(_notice(result_dir, tid, ts), body)
+            return TOLD
+        same = _line_in(Path(fields.get("task_file") or ""))
+        if same and (ts == task_hold.LATE_TS or not task_hold.first_for(
+                result_dir, "\n".join((room, fields.get("thread_root") or "", sender.lower(), same)), tid)):
+            return REPEATED
+        return QUEUED if cli._publish_once(_notice(result_dir, tid, ts), body) else TOLD
+
+
+def _line_in(task_file: Path) -> str:
+    """The one of these lines a message is, when it is nothing else; "" for any other. Words of the sender's own
+    beside it make it another message."""
+    words = re.sub(r"[*_~`]", "", own_words(task_file))
+    lead = _LEAD_LINK.match(words)
+    found = (_A_LINE.fullmatch(_plain(w)) for w in (words, words[lead.end() if lead else 0:]))
+    return next((m.group(1) for m in found if m), "")
+
+
+def _from_an_agent(task_file: Path) -> bool:
+    """The server's word on the sender where the task has it (its list of the room's agents, or a count of agent
+    messages in a row), else the name its agents end in. An older agent's name says nothing: it reads as a person."""
+    try:
+        h = task_io.attested_headers(task_file.read_text(encoding="utf-8", errors="replace")).headers
+    except OSError:
+        return False
+    sender = (h.get("user_id") or "").strip().lower()
+    listed = [m.strip().lower() for m in (h.get("room_agent_members") or "").split(",")]
+    return bool(sender) and (sender.split(":", 1)[0].endswith(".agent") or sender in listed or bool(h.get("agent_chain_run")))
 
 
 def is_a_line(task_file: Path) -> bool:
-    """Whether the message is nothing but one of these lines, to whomever: another agent's. It asks for nothing, and
-    a line back would have two agents answer each other for good. Words of the sender's own beside it make it a message."""
-    words = re.sub(r"[*_~`]", "", own_words(task_file))
-    lead = _LEAD_LINK.match(words)
-    return any(_A_LINE.fullmatch(_plain(w)) for w in (words, words[lead.end() if lead else 0:]))
+    """Whether the message is nothing but one of these lines, from another agent. It asks for nothing, and a line
+    back would have two agents answer each other for good. From anyone else it is a message like any other."""
+    return bool(_line_in(task_file)) and _from_an_agent(task_file)
 
 
 def is_message(item: dict) -> bool:
@@ -136,7 +164,7 @@ def sweep(cfg: dict, result_dir: Path, task_dir: Path, instance: str = "", now: 
             continue
         words = (LATE_LINE if ts == task_hold.LATE_TS
                  else OWNER_OVERDUE_LINE if task_io.turn_policy(item).kind == task_io.OWNER else OVERDUE_LINE)
-        if say(result_dir, tid, task_fields(Path(item["task_file"]), result_dir, instance) or {}, words, ts):
+        if say(result_dir, tid, task_fields(Path(item["task_file"]), result_dir, instance) or {}, words, ts) == QUEUED:
             traces[_notice(result_dir, tid, ts).stem] = (now, True)
             said += 1
     return said

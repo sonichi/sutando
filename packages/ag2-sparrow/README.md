@@ -451,8 +451,11 @@ most one of the two. When half an hour after `wait` there is still no answer, on
 the person to write again if they still need it. The keepawake run says one line per person and room, which
 speaks for every open message they had written there by then. On a DotSpace a line whose send had no clear
 outcome is sent again under the same key, for 10 minutes and 5 tries; elsewhere it is not.
-`wait` exits 0 only when the room was told. A message that is nothing but such a line, another agent's, gets
-none back: the keepawake run skips it, and `wait` closes it with `[no-send]` and exits 1. An item that needs the owner's go is parked with
+`wait` exits 0 only when the room was told. A message that is nothing but such a line gets
+none back when an agent sent it: the keepawake run skips it, and `wait` closes it with `[no-send]` and exits 1.
+An agent is one whose name ends in `.agent`, or one the server lists or marks as an agent in the task. Anyone
+else counts as a person: they get a line, and exactly that line again from them in the same thread gets none,
+so two agents nobody can tell from people stop too. Such an item stays open. An item that needs the owner's go is parked with
 `ag2-sparrow-hatch hold --ask <result_file>`, with the agent's recommendation and exact
 proposal on stdin (at most 1,200 characters; without `--ask` the card says only who asked
 for what). It asks the owner first: one `room.question.ask` card in the agent's DM with its

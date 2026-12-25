@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -152,6 +153,19 @@ def _create_at(result_dir: Path, name: str, body: bytes) -> bool:
     finally:
         _quietly(os.unlink, tmp, dir_fd=dfd)  # a leftover dot-temp never reads as a record
         _quietly(os.close, dfd)
+
+
+def first_for(result_dir: Path, key: str, tid: str) -> bool:
+    """Whether `tid` is the first task to claim `key` in this results dir, for good. The same task may ask again, so
+    one that stopped between its claim and its line is not refused."""
+    name = f"{hashlib.sha256(key.encode('utf-8')).hexdigest()}.line"
+    if _create_at(result_dir, name, json.dumps({"task": tid}).encode("utf-8")):
+        return True
+    dfd = _held_dir(result_dir, create=False)
+    try:
+        return (_json_at(dfd, name)[0] or {}).get("task") == tid
+    finally:
+        os.close(dfd)
 
 
 def _quietly(op, *args, **kwargs) -> None:

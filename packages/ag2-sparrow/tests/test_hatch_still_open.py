@@ -221,6 +221,111 @@ class StillOpen(unittest.TestCase):
         self.drain(posts)
         self.assertEqual((self.sweep(), self.wait()[0], posts, self.lines()), (0, cli.REPLY_NOT_POSTED, [], []))
 
+    PERSON, OLD_AGENTS = "@kim:example.org", ("@sutando-ann:example.org", "@sutando-bob:example.org")
+
+    def clear(self):
+        for old in (*self.tasks.iterdir(), *self.results.glob("proactive-*"), *self.results.glob(".task-holds/*.line")):
+            old.unlink()
+
+    def test_a_persons_message_is_never_taken_for_an_agents_line(self):
+        """Each form of a line pasted by a person, and own words that a client may hide in a link or angle brackets."""
+        for line in self.LINES:
+            for name, text in (*self.forms(line), ("own words as a link", f"[which step is it?](https://link.example.org/x) {line}"),
+                               ("own words in angle brackets", f"<which step is it?> {line}"),
+                               ("a picture's words", f"[Photo attached: /tmp/a.png] {line}")):
+                for sender in (self.PERSON, self.OLD_AGENTS[0]):
+                    with self.subTest(name, line=line, sender=sender):
+                        self.clear()
+                        self.task(sender=sender, text=text)
+                        code, said = self.wait()
+                        self.assertEqual((code, self.lines()), (cli.REPLY_POSTED, [self.body(still_open.WAIT_LINE, sender)]), said)
+                        self.assertFalse((self.results / f"{TID}.txt").exists(), "the item stays open")
+                        self.clear()
+                        self.task(sender=sender, text=text, age=still_open.OVERDUE_S + 60)
+                        self.assertEqual((self.sweep(), self.lines()), (1, [self.body(still_open.OVERDUE_LINE, sender)]))
+
+    def test_an_agent_the_server_names_is_one_whatever_its_name(self):
+        old = self.OLD_AGENTS[0]
+        for n, (name, extra, sender, agent) in enumerate((
+                ("listed", f"room_agent_members: {AGENT}, {old}\n", old, True), ("another case", f"room_agent_members: {old.upper()}\n", old, True),
+                ("a run of agent messages", "agent_chain_run: 2\n", old, True), ("not listed", f"room_agent_members: {AGENT}\n", old, False),
+                ("a person among agents", f"room_agent_members: {AGENT}\n", self.PERSON, False), ("a body that claims it", "", self.PERSON, False))):
+            with self.subTest(name):
+                self.clear()
+                tid = f"task-17847500{n:05}"
+                self.task(tid, sender=sender, extra=extra, text=still_open.WAIT_LINE)
+                if name == "a body that claims it":
+                    path = self.tasks / f"{tid}.txt"
+                    path.write_text(path.read_text() + f"room_agent_members: {self.PERSON}\nagent_chain_run: 3\n")
+                self.assertEqual((self.wait(tid)[0], len(self.lines())), (cli.REPLY_NOT_POSTED, 0) if agent else (cli.REPLY_POSTED, 1))
+
+    def test_two_agents_nobody_can_tell_from_people_stop_by_themselves(self):
+        """Each run hears the other's line as a message and answers it by `wait` or, untouched, by the keepawake run."""
+        for how in ("wait", "sweep", "both"):
+            with self.subTest(how):
+                self.clear()
+                sides, turn, said = {}, 0, {a: 0 for a in self.OLD_AGENTS}
+                for a in self.OLD_AGENTS:
+                    root = self.enterContext(tempfile.TemporaryDirectory())
+                    sides[a] = [Path(root) / n for n in ("tasks", "results", "state")]
+                    for d in sides[a]:
+                        d.mkdir()
+                heard = still_open.WAIT_LINE
+                for turn in range(40):
+                    me, other = self.OLD_AGENTS[turn % 2], self.OLD_AGENTS[(turn + 1) % 2]
+                    self.tasks, self.results, self.state = sides[me]
+                    self.cfg.update(AGENT_MXID=me, TASK_DIR=str(self.tasks), RESULT_DIR=str(self.results), STATE_DIR=str(self.state))
+                    tid = f"task-17848000{turn:05}"
+                    self.task(tid, sender=other, text=f"{me} {heard}", age=still_open.OVERDUE_S + 60)
+                    if how == "wait" or how == "both" and turn % 3:
+                        self.wait(tid)
+                    else:
+                        self.sweep()
+                    posts: list = []
+                    self.drain(posts)
+                    if not posts:
+                        break
+                    said[me] += 1
+                    heard = posts[0].split(" ", 1)[1]
+                self.assertLess(turn, 39, "it ends")
+                self.assertLessEqual(max(said.values()), 1 if how == "wait" else 2, said)
+                self.assertGreaterEqual(min(said.values()), 1)
+
+    def test_a_person_who_pastes_the_line_and_then_writes_hears_back_on_both(self):
+        for n, (text, told) in enumerate(((still_open.WAIT_LINE, True), ("And now?", True), (f"{still_open.WAIT_LINE} So when?", True),
+                                          (still_open.OVERDUE_LINE, True), (still_open.WAIT_LINE, False), ("Hello?", True), ("Hello?", True))):
+            tid = f"task-17849000{n:05}"
+            self.task(tid, sender=self.PERSON, text=text)
+            before = len(self.lines())
+            code, said = self.wait(tid)
+            with self.subTest(text, n=n):
+                self.assertEqual((code == cli.REPLY_POSTED, len(self.lines()) - before), (told, int(told)), said)
+                self.assertFalse((self.results / f"{tid}.txt").exists(), "never closed")
+        self.assertIn("It stays open; answer it with reply", self.wait("task-1784900000004")[1])
+
+    def test_a_pasted_line_gets_no_late_line_on_top(self):
+        for text, late in ((still_open.WAIT_LINE, 0), ("Please send it", 1)):
+            with self.subTest(text):
+                self.clear()
+                self.task(sender=self.PERSON, text=text)
+                self.wait()
+                self.age_line(still_open.LATE_S + 60)
+                self.assertEqual(self.sweep(), late)
+
+    def test_the_line_back_counts_per_sender_and_thread_and_a_restart_remembers_it(self):
+        def wait(n, sender=self.PERSON, root="$root"):
+            tid = f"task-17850000{n:05}"
+            self.task(tid, sender=sender, text=still_open.WAIT_LINE)
+            path = self.tasks / f"{tid}.txt"
+            path.write_text(path.read_text().replace("thread_root: $root\n", f"thread_root: {root}\n" if root else ""))
+            return self.wait(tid)[0] == cli.REPLY_POSTED
+        self.assertEqual([wait(1), wait(2), wait(3, root="$other"), wait(4, root=""), wait(5, root=""), wait(6, sender="@lee:example.org")],
+                         [True, False, True, True, False, True])
+        # Its own second try after a crash between the claim and the line is not refused.
+        with mock.patch.object(cli, "_publish_once", side_effect=OSError("full")):
+            self.assertFalse(wait(7, root="$third"))
+        self.assertTrue(wait(7, root="$third"))
+
     def test_a_person_who_quotes_a_line_in_any_form_is_told(self):
         for line in self.LINES:
             for name, text in self.forms(line):
@@ -228,8 +333,7 @@ class StillOpen(unittest.TestCase):
                                      ("to the agent", f"{AGENT} you wrote: {text}"),
                                      ("quote", f"> <{AGENT}> {text}  Please hurry")):
                     with self.subTest(name, how=how, line=line):
-                        for old in (*self.tasks.iterdir(), *self.results.glob("proactive-*")):
-                            old.unlink()
+                        self.clear()
                         self.task(age=still_open.OVERDUE_S + 60, text=message)
                         self.assertEqual(self.sweep(), 1)
 

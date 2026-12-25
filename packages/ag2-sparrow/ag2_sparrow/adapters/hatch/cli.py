@@ -1594,14 +1594,18 @@ def wait(args) -> int:
               file=sys.stderr)
         return REPLY_NOT_POSTED
     try:
-        new = still_open.say(result_dir, tid, fields, still_open.WAIT_LINE, task_hold.WAIT_TS)
+        came = still_open.say(result_dir, tid, fields, still_open.WAIT_LINE, task_hold.WAIT_TS)
     except (OSError, ValueError, delivery_destination.SendLockUnavailable) as e:
         print(f"NOT confirmed: the line was not queued ({diagnostics.describe(e)}); run it again", file=sys.stderr)
         return REPLY_UNCONFIRMED
-    if new is None:
+    if came == still_open.CLOSED:
         print(f"nothing posted: {tid} is answered or already waits for your owner", file=sys.stderr)
         return REPLY_NOT_POSTED
-    print(f"{'queued one line in the room' if new else 'its room was told before'}: {tid} stays open; answer it with "
+    if came == still_open.REPEATED:
+        print(f"nothing posted: {tid} says only what an agent says while it works, and its sender had a line back for that "
+              "before. It stays open; answer it with reply", file=sys.stderr)
+        return REPLY_NOT_POSTED
+    print(f"{'queued one line in the room' if came == still_open.QUEUED else 'its room was told before'}: {tid} stays open; answer it with "
           "reply when the work is done")
     return REPLY_POSTED
 
