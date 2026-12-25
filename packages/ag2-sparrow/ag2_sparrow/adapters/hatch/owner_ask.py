@@ -149,7 +149,8 @@ def _who_first(call: agent_actions.Client, cfg: dict, sleep) -> dict:
 
 
 def _arguments(record: dict) -> dict:
-    return {"prompt": record["prompt"], "options": OPTIONS, "target_members": [record["owner"]],
+    """What the card is asked with, kept from its first try: the server refuses a repeat whose arguments differ in anything."""
+    return record.get("arguments") or {"prompt": record["prompt"], "options": OPTIONS, "target_members": [record["owner"]],
             **ANSWERED_BY, "expires_in_seconds": EXPIRES_S}
 
 
@@ -160,10 +161,11 @@ def _question(call: agent_actions.Client, question_id: str, room: str) -> dict:
 
 
 def _same_card(question: dict, record: dict) -> bool:
+    asked = _arguments(record)
     options = [{k: o.get(k) for k in ("id", "label")} for o in question.get("options") or [] if isinstance(o, dict)]
     want = {"room_id": record["room"], "question_id": record["question_id"], "created_by": record["agent"],
-            "prompt": record["prompt"], "target_members": [record["owner"]], **ANSWERED_BY}
-    return options == OPTIONS and all(question.get(k) == v for k, v in want.items())
+            **{k: asked[k] for k in ("prompt", "target_members", *ANSWERED_BY)}}
+    return options == asked["options"] and all(question.get(k) == v for k, v in want.items())
 
 
 DM_INCOMPLETE = "I couldn't look up our direct chat: the answer arrived incomplete"
@@ -251,10 +253,12 @@ def _dm_hold(cfg: dict, record: dict, call: agent_actions.Client) -> "str | None
     return None if over_mcp == "confirmed" else f"the owner DM is not confirmed: {said}"
 
 
-def _to_owner(cfg: dict, call: agent_actions.Client, record: dict, action: str, arguments: dict, suffix="") -> dict:
-    """One call that writes in the owner's DM, checked right before it."""
+def _to_owner(cfg: dict, call: agent_actions.Client, record: dict, action: str, arguments: dict, suffix="",
+              before=lambda: None) -> dict:
+    """One call that writes in the owner's DM, checked right before it. `before` runs when nothing but the call is left."""
     if why := _dm_hold(cfg, record, call):
         raise _DmHeld(why, transient=True)
+    before()
     return call.execute(action, arguments, record["room"], record["operation_id"] + suffix)
 
 
@@ -271,30 +275,43 @@ def _earlier(call: agent_actions.Client, record: dict) -> "str | None":
         return None
 
 
-def _send(cfg: dict, call: agent_actions.Client, record: dict, sleep, tries: int, first: bool = False) -> "str | None":
+def _found(record: dict, question_id: str) -> str:
+    """The card is known to stand now: its seven days count from here, and what was unclear no longer matters."""
+    record.update(sent_at=time.time(), repeated=record.pop("card") == MAY_STAND)
+    for note in ("not_before", "unclear_from", "unclear_at"):
+        record.pop(note, None)
+    return question_id
+
+
+def _unclear(record: dict) -> dict:
+    """`record` after a try that may have left a card: when the first of these was, and when the last."""
+    now = time.time()
+    return {**record, "card": MAY_STAND, "unclear_from": record.get("unclear_from", now), "unclear_at": now}
+
+
+def _send(cfg: dict, call: agent_actions.Client, record: dict, sleep, tries: int, first: bool = False,
+          before=lambda: None) -> "str | None":
     """The card's question id; None when a card may stand under this id that is not known to be this one.
     After any failure the same call is made again: under its operation id the server answers with the card that
-    stands and posts no second one. It looks that card up before it counts places, so the limit says that none stands;
-    a flat refusal comes before the lookup and says so only when no try was unclear. `first`: nobody waits for it yet."""
+    stands and posts no second one. It looks that card up before it counts places, so the limit says that none stands
+    (assumed: the server keeps an operation id for the fourteen days an item may be tried; it deletes none today). A flat
+    refusal comes before the lookup and says so only when no try was unclear. `first`: nobody waits for it yet."""
     for left in range(tries - 1, -1, -1):
         try:
-            got = _to_owner(cfg, call, record, "room.question.ask", _arguments(record))
+            got = _to_owner(cfg, call, record, "room.question.ask", _arguments(record), before=before)
             if isinstance(got.get("question_id"), str) and got["question_id"]:
-                record.update(sent_at=time.time(), repeated=record.pop("card") == MAY_STAND)
-                record.pop("not_before", None)
-                return got["question_id"]
+                return _found(record, got["question_id"])
             raise agent_actions.ActionError("room.question.ask named no question", transient=True)
         except agent_actions.ActionError as e:
             if e.code == NO_PLACE:
                 record.update(card=NO_ROOM, not_before=_next_place(e))
-                record.pop("unclear_at", None)
+                record.pop("unclear_from", None), record.pop("unclear_at", None)
                 raise
             if e.transient and not isinstance(e, _DmHeld) and e.sent:
-                record.setdefault("unclear_at", time.time())
-                record["card"] = MAY_STAND
+                record.update(_unclear(record))
             taken = e.code in ("CONFLICT", "conflict", "http_409")  # by other words, or by this send still under way
             if taken and (found := _earlier(call, record)):
-                return found
+                return _found(record, found)
             record.update(_seen(record, e))
             if not left:
                 if isinstance(e, _DmHeld) and first and record["card"] == NEVER_SENT:
@@ -338,13 +355,15 @@ def _ensure(cfg: dict, result_dir: Path, tid: str, fields: dict, dm: str, propos
             dm = dm or _find_dm(cfg, call, two["agent"], sleep, tries or TRIES)
             record = {"state": "sending", "operation_id": f"hold-{tid}", "room": dm, **two,
                       "prompt": prompt_for(fields, proposal), "at": time.time(), "card": NEVER_SENT}
+            record["arguments"] = _arguments(record)
             if ahead := _waits_ahead(result_dir, tid):
                 record.update(card=NO_ROOM, not_before=ahead)
                 raise agent_actions.ActionError("an older question waits for a place", code=NO_PLACE, transient=True)
         record.setdefault("card", MAY_STAND)
-        # Written before the call as one that may stand: this process may stop before it hears the answer.
-        task_hold.write_ask(result_dir, tid, {**record, "unclear_at": time.time(), **record, "card": MAY_STAND})
-        question_id = _send(cfg, call, record, sleep, tries or TRIES, first)
+        task_hold.write_ask(result_dir, tid, record)
+        # Written right before each call as one that may stand: this process may stop before it hears the answer.
+        question_id = _send(cfg, call, record, sleep, tries or TRIES, first,
+                            lambda: task_hold.write_ask(result_dir, tid, _unclear(record)))
     except NotAsked:
         task_hold.drop_ask(result_dir, tid)
         raise
@@ -368,6 +387,19 @@ def _waits_ahead(result_dir: Path, tid: str) -> float:
     now = time.time()
     return min((r["not_before"] for t, r in task_hold.asks(result_dir).items() if t != tid and r["state"] == "sending"
                 and r.get("card") == NO_ROOM and r.get("not_before") and now - r["at"] < EXPIRES_S), default=0.0)
+
+
+def _still_no_room(result_dir: Path, tid: str) -> bool:
+    """Whether the try just made was refused for want of room. One that failed otherwise leaves the queue's head."""
+    with task_hold.ask_lock(result_dir, tid):
+        record = task_hold.read_ask(result_dir, tid) or {}
+        if record.get("card") != NO_ROOM:
+            return False
+        if record.get("not_before", 0) > time.time():
+            return True
+        record.pop("not_before", None)
+        task_hold.write_ask(result_dir, tid, record)
+        return False
 
 
 def _next_place(e: agent_actions.ActionError) -> float:
@@ -598,9 +630,14 @@ def _mtime(path: Path, default: float) -> float:
 
 
 def _lapsed(record: dict) -> bool:
-    """Whether an unconfirmed card's seven days are over: from the first unclear try when one may stand."""
+    """Whether an unconfirmed card's seven days are over: from the last unclear try when one may stand."""
     since = record.get("unclear_at", record["at"]) if may_stand(record) else record["at"]
     return time.time() - since >= EXPIRES_S
+
+
+def _tried_enough(record: dict) -> bool:
+    """After seven unclear days no new try is made, so that the last one's card can run out."""
+    return may_stand(record) and time.time() - record.get("unclear_from", record["at"]) >= EXPIRES_S
 
 
 def _retry(cfg: dict, result_dir: Path, task_dir: Path, tid: str, instance: str) -> None:
@@ -610,6 +647,8 @@ def _retry(cfg: dict, result_dir: Path, task_dir: Path, tid: str, instance: str)
     if record.get("state") in UNCONFIRMED and _lapsed(record):
         with task_hold.ask_lock(result_dir, tid):
             _end(result_dir, task_dir, tid, {**record, "state": "expired"}, instance)
+    elif record.get("state") in UNCONFIRMED and _tried_enough(record):
+        return
     elif task_hold.read(result_dir, tid) is None:
         _cli.hold(argparse.Namespace(result_file=str(result_dir / f"{tid}.txt"), ask=False))
     else:
@@ -623,7 +662,8 @@ def _retry(cfg: dict, result_dir: Path, task_dir: Path, tid: str, instance: str)
 def sweep(cfg: dict, result_dir: Path, task_dir: Path, instance: str = "", clock=time.monotonic) -> int:
     """Read the open cards, the longest unread first, so one that lapsed or whose answer never arrived still
     ends. One that cannot be read is skipped, never waited for. A send not confirmed is first made again under
-    its own operation id, the oldest first: while one waits for a place, no younger one is tried for it."""
+    its own operation id, the oldest first: after the server said "no room" no younger one is tried for a place, while one
+    that can't be tried for another reason holds nobody back."""
     no_room = False
     done, until = 0, clock() + SWEEP_BUDGET_S
     waiting = sorted((r.get("read_at", 0), r["at"], tid, r["state"]) for tid, r in task_hold.asks(result_dir).items()
@@ -642,7 +682,7 @@ def sweep(cfg: dict, result_dir: Path, task_dir: Path, instance: str = "", clock
                 try:
                     _retry(cfg, result_dir, task_dir, tid, instance)
                 finally:
-                    no_room = no_room or (task_hold.read_ask(result_dir, tid) or {}).get("card") == NO_ROOM
+                    no_room = no_room or _still_no_room(result_dir, tid)
             done += check(cfg, result_dir, task_dir, tid, instance)["state"] != before
         except (agent_actions.ActionError, NotAsked, OSError, ValueError) as e:
             print(f"NOTE hold: the card of {tid} could not be read ({diagnostics.describe(e)})", file=sys.stderr)
