@@ -66,7 +66,7 @@ class Files(unittest.TestCase):
 
     def test_help_and_an_unknown_argument_start_nothing(self):
         for name, file in self.bridges():
-            for words, code in ((("--help",), 0), (("-h",), 0), (("--hlep",), 64), (("--version",), 64)):
+            for words, code in ((("--help",), 0), (("-h",), 0), (("--hlep",), 64), (("--version",), 64), *([(("start",), 64)] if name == "ag2-sparrow" else [])):
                 with self.subTest(bridge=name, words=words):
                     done = self.run_file(*file, *words)
                     said = done.stdout if code == 0 else done.stderr
@@ -74,6 +74,15 @@ class Files(unittest.TestCase):
                     self.assertNotIn(LOGIN, done.stdout + done.stderr)
                     if name.endswith("bridge"):
                         self.assertEqual(list((self.root / "ws").rglob("*")), [], "nothing was written either")
+
+    def test_a_workers_launcher_starts_the_bridge_with_its_own_words_still_there(self):
+        """As sparrow_agent_bridge starts them: the lane loader by path, the packaged bridge as a module."""
+        for start in (f"runpy.run_path({str(REPO / 'src' / 'remote-gateway-bridge.py')!r}, run_name='__main__')",
+                      "runpy.run_module('ag2_sparrow.remote_gateway_bridge', run_name='__main__', alter_sys=True)"):
+            for words, begins in ((["/w/agents/a.bridge/worker.json"], True), (["--help"], False)):
+                with self.subTest(start=start, words=words):
+                    done = self.run_file("-c", f"import runpy, sys; sys.argv[0] = 'sparrow_agent_bridge.py'; {start}", *words)
+                    self.assertEqual((done.returncode, "BREACH" in done.stderr), (BREACH, True) if begins else (0, False), done.stderr[-400:])
 
     def test_a_word_is_no_bridge_start_either(self):
         for name in ("discord-bridge", "slack-bridge", "telegram-bridge"):
@@ -96,6 +105,17 @@ class Check(unittest.TestCase):
             with self.assertRaises(SystemExit) as ended, mock.patch("sys.stderr"), mock.patch("sys.stdout"):
                 bridge_args.check(argv, "Usage: b.py", commands={"send": 2})
             self.assertEqual(ended.exception.code, code, argv)
+
+    def test_the_packaged_command(self):
+        from ag2_sparrow import command, remote_gateway_bridge as gateway
+        for words, code in ((["--help"], 0), (["--hlep"], 64), (["start"], 64), ([], None)):
+            with mock.patch.object(gateway, "run", return_value=None) as run, mock.patch("sys.stdout"), mock.patch("sys.stderr"), \
+                    mock.patch.object(sys, "argv", ["ag2-sparrow", *words]):
+                try:
+                    ended = command.main()
+                except SystemExit as e:
+                    ended = e.code
+            self.assertEqual((ended, run.called), (code, code is None), words)
 
     def test_the_packaged_bridge(self):
         with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, AGENT_CONNECT_STATE_DIR=d):

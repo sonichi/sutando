@@ -349,7 +349,7 @@ from .team_guardrail import ag2space_tier_lines, owner_mention_lines, read_only_
 from . import account_identity, team_result_guard
 from ._gateway_timings import GatewayTimings
 from . import _intake_owner as poll_owner
-from . import health_command, installed_package
+from . import bridge_args, health_command, installed_package
 from . import __version__ as _PACKAGE_VERSION
 from . import delivery_destination as _delivery_destination
 from .outbox import dispatch_unsettled, record_provider_ref, released_by_operator
@@ -14038,13 +14038,8 @@ def main() -> int | None:
 def run() -> None:
     """Process entry: main(), then a bounded exit with the code it returned. A flag never starts the bridge, which
     has none; a plain word is another launcher's, whose command line this process still carries."""
-    flags = [a for a in sys.argv[1:] if a.startswith("-")]
-    if flags:
-        help_asked = flags[0] in ("-h", "--help")
-        print(("" if help_asked else f"not started: unknown argument {flags[0][:100]}\n\n")
-              + "Usage: ag2-sparrow\n\nStarts the listener for one agent. It takes no arguments; its settings are environment "
-              "variables, listed in the package's README.", file=sys.stdout if help_asked else sys.stderr)
-        raise SystemExit(0 if help_asked else 64)
+    bridge_args.check(sys.argv, "Usage: python3 -m ag2_sparrow.remote_gateway_bridge\n\nStarts the listener for one agent; "
+                      "the command for it is ag2-sparrow.", flags_only=True)
     code = main()
     if code:
         _exit_bounded(code)
