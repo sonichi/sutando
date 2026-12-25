@@ -142,11 +142,26 @@ class SecondTap(unittest.TestCase):
             with self.subTest(**kw):
                 self.said.clear()
                 _req, (one, two) = self.card(**kw)
-                got = [self.tap(one, words="use the big one"), self.tap(two, words=" Use the big one "),
+                got = [self.tap(one, words="use the big one"), self.tap(two, words=" use the big one "),
                        self.tap(two, "no", words="use the big one"), self.tap(two, words="no, wait")]
                 self.assertEqual(got, [WOKEN, QUIET, CHOSEN, WOKEN])
                 self.assertEqual(sum("use the big one" in s for s in self.said), 1)
                 self.assertIn("no, wait", self.said[-1])
+
+    def test_a_correction_of_capitals_only_is_answered(self):
+        for kw in ({"turn_on_action": False, "subject": {"session": "s1"}}, {"turn_on_action": True}):
+            for copies in ((0, 0), (0, 1)):
+                with self.subTest(copies=copies, **kw):
+                    self.said.clear()
+                    _req, shown = self.card(**kw)
+                    first, second = (shown[c] for c in copies)
+                    first_words = "use branch ReleaseA"
+                    got = [self.tap(first, words=first_words, event=f"$first-{first['id']}"),
+                           self.tap(second, words=first_words),
+                           self.tap(first, words=first_words, event=f"$first-{first['id']}"),
+                           self.tap(second, words="use branch releasea")]
+                    self.assertEqual(got, [WOKEN, QUIET, WOKEN, WOKEN])
+                    self.assertIn("use branch releasea", self.said[-1])
 
     def test_words_taken_before_a_stop_are_delivered_again_for_that_very_tap(self):
         _req, (one, two) = self.card(turn_on_action=False, subject={"session": "s1"})

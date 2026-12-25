@@ -230,7 +230,7 @@ class HitlReplyHandler:
             redo = self._same_click_redelivered(reply)
             card = self._manager.get(reply.hitl_id) or card     # another tap may have been taken meanwhile
             typed = typed_words(card, reply) if card is not None else ""
-            if typed and self._taken_words(card, eid) == typed.casefold():
+            if typed and self._taken_words(card, eid) == typed.strip():
                 words = typed = ""              # the words of the tap that was taken: the agent has them already
             if (redo is None and not words and card is not None and not typed
                     and card.chosen_action == reply.action_id
@@ -370,7 +370,7 @@ class HitlReplyHandler:
         when which tap it took was not kept."""
         if not card.accepted_event or card.accepted_event == eid or not isinstance(card.answer, str):
             return ""
-        return card.answer.strip().casefold()
+        return card.answer.strip()
 
     def _same_click_redelivered(self, reply: ActionReply):
         """The Action when `reply` is the very tap already applied to a turn-requesting requirement (in
