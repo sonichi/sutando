@@ -207,7 +207,8 @@ def _resumes_at(record: dict, windows: dict, now: float, not_until: Optional[int
 def project(record: Any, now: Optional[float] = None, scoped: bool = False,
             since: Optional[float] = None) -> Optional[dict]:
     """The `quota_status.v1` block for a trusted record, or None when it names no window. A 5-hour
-    window the status line did not report comes from a fresh usage report's session row. With `since`
+    window the status line did not report comes from a fresh usage report's session row; the 7-day window
+    is the report's all-model week when that was read after the record's own figure. With `since`
     (when the session moved to the record's account), a usage report read before it gives nothing."""
     if not isinstance(record, dict):
         return None

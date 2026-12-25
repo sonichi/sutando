@@ -348,7 +348,7 @@ On a self-run Claude core, a usage limit no longer waits for a tap. The monitor 
   sent its one "continue" by the monitor, as after a tap.
 - **Which account.** `ACCOUNT_SWITCH_AUTO_ORDER` (comma-separated starts of account labels) first,
   then the account whose usage window resets soonest, so quota about to expire is spent first: its
-  weekly reset as the quota record last kept it for that login, else its 5-hour one, and only a
+  weekly reset as the quota record last kept it for that login (the week of a fresh usage report when it was read after the stored figure), else its 5-hour one, and only a
   reset still ahead. An account with no known reset comes after those with one; ties go to the most
   recently used. Never the account in use, one marked "(sign in again)", one whose own limit is
   remembered as still standing, or one the quota record shows refused or used up until a reset still
