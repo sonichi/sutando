@@ -73,7 +73,7 @@ REPLY_POSTED, REPLY_NOT_POSTED, REPLY_UNCONFIRMED = 0, 1, 3
 HOLD_NOTICE = "I've asked my owner."
 HOLD_UNCONFIRMED = ("I tried to ask my owner, but I can't confirm that the question arrived. "
                     "Please ask them directly too.")
-HOLD_FULL = "My owner already has too many open questions from me. I'll ask as soon as there is room for one more."
+HOLD_FULL = "I can't put this to my owner right now. I'll ask as soon as I can."
 REPLY_WAIT_S, REPLY_WAIT_MAX_S, REPLY_MAX_BYTES = 30.0, 300.0, 64 * 1024
 NO_REPLY_REASON_MAX = 200
 SPARROW_COMMAND = "ag2-sparrow"
@@ -1712,7 +1712,8 @@ def _ask_owner(cfg: dict, result_dir: Path, task_dir: Path, tid: str, instance: 
             return REPLY_UNCONFIRMED
         if e.code == owner_ask.NO_PLACE:
             print("NOTE: no card was sent yet: your owner has as many unanswered cards from you as the server allows. "
-                  "The room is told so, and Sparrow sends this card once there is room", file=sys.stderr)
+                  "The room hears only that you can't ask right now; don't say why there. Sparrow sends this card once "
+                  "there is room", file=sys.stderr)
             return None
         print(f"NOTE: whether your owner got the card is unknown ({diagnostics.describe(e)}). The room is told so, and "
               "Sparrow sends the same card again, never a second one", file=sys.stderr)

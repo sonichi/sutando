@@ -14,6 +14,7 @@ import os
 import re
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 from ... import _dirs, agent_actions, delivery_destination, diagnostics, gateway_instance, proactive_routing, task_hold
@@ -32,6 +33,8 @@ RETRY_AFTER_S = 60.0
 UNCONFIRMED = ("sending", "unknown")
 # The server refused a new question before storing anything: the owner has as many open cards from this agent as it allows.
 NO_PLACE = "open_question_limit"
+# The server says when the next place opens; an answer may open one sooner, so a try waits no longer than this.
+NO_PLACE_WAIT_S = 15 * 60.0
 SWEEP_BUDGET_S = 45.0
 # This long refused, and the asker and the owner are told; a slip or a new token being set ends sooner. Time counts
 # between two refusals in a row, at most REFUSED_GAP_S of it, and the last must be at most REFUSED_FRESH_S old.
@@ -50,7 +53,7 @@ ENDED = {"declined": "My owner said no to this.",
          "expired": "My owner didn't answer within 7 days, so I haven't done this. Ask again if you still need it.",
          "cancelled": "The question to my owner was closed without an answer, so I haven't done this.",
          "changed": "The question I put to my owner no longer stands, so I haven't done this."}
-NEVER_ASKED = "My owner had too many open questions from me for 7 days, so I couldn't ask and haven't done this."
+NEVER_ASKED = "I wasn't able to ask my owner within 7 days, so I haven't done this. Ask again if you still need it."
 
 
 class NotAsked(Exception):
@@ -262,13 +265,16 @@ def _send(cfg: dict, call: agent_actions.Client, record: dict, sleep, tries: int
         try:
             got = _to_owner(cfg, call, record, "room.question.ask", _arguments(record))
             if isinstance(got.get("question_id"), str) and got["question_id"]:
-                record.pop("full", None)
+                for note in ("full", "unclear", "not_before"):
+                    record.pop(note, None)
                 return got["question_id"]
             raise agent_actions.ActionError("room.question.ask named no question", transient=True)
         except agent_actions.ActionError as e:
-            record["full"] = e.code == NO_PLACE
-            if record["full"]:
+            if e.code == NO_PLACE:
+                record.update(full=True, not_before=_next_place(e))
                 raise
+            if e.transient and not isinstance(e, _DmHeld) and e.code not in agent_actions.NEVER_SENT:
+                record["unclear"] = True  # the card may have gone out
             taken = e.code in ("CONFLICT", "conflict", "http_409")  # by other words, or by this send still under way
             if taken and (found := _earlier(call, record)):
                 return found
@@ -330,6 +336,16 @@ def _ensure(cfg: dict, result_dir: Path, tid: str, fields: dict, dm: str, propos
               "question_id": question_id or ""}
     task_hold.write_ask(result_dir, tid, record)
     return record if question_id or record.get("told") else _tell_owner(cfg, call, result_dir, tid, record)
+
+
+def _next_place(e: agent_actions.ActionError) -> float:
+    """When to ask again after a refusal for no place."""
+    latest = time.time() + NO_PLACE_WAIT_S
+    try:
+        said = datetime.fromisoformat(str(e.details.get("next_place_at")).replace("Z", "+00:00"))
+        return min(said.replace(tzinfo=said.tzinfo or timezone.utc).timestamp(), latest)
+    except (ValueError, OverflowError):
+        return 0.0
 
 
 def _tell_owner(cfg: dict, call: agent_actions.Client, result_dir: Path, tid: str, record: dict) -> dict:
@@ -436,7 +452,7 @@ def _end(result_dir: Path, task_dir: Path, tid: str, record: dict, instance: str
     sender = (task_fields(task_dir / f"{tid}.txt", result_dir, instance) or {}).get("sender") or ""
     _cli.answer_now(result_dir, task_dir, tid, instance,
                     (f"{sender} " if valid_mxid(sender) else "") + (
-                        NEVER_ASKED if record["state"] == "expired" and record.get("full") else ENDED[record["state"]]) + "\n")
+                        NEVER_ASKED if record["state"] == "expired" and record.get("full") and not record.get("unclear") else ENDED[record["state"]]) + "\n")
     task_hold.write_ask(result_dir, tid, record)
     return record
 
@@ -543,10 +559,10 @@ def sweep(cfg: dict, result_dir: Path, task_dir: Path, instance: str = "", clock
     ends. One that cannot be read is skipped, never waited for. A send not confirmed is first made again under
     its own operation id."""
     done, until = 0, clock() + SWEEP_BUDGET_S
-    waiting = sorted((r.get("read_at", 0), tid, r["state"]) for tid, r in task_hold.asks(result_dir).items()
+    waiting = sorted((r.get("read_at", 0), r["at"], tid, r["state"]) for tid, r in task_hold.asks(result_dir).items()
                      if (r["state"] == "open" or r["state"] in UNCONFIRMED
-                         and time.time() - r["at"] > RETRY_AFTER_S) and (task_dir / f"{tid}.txt").exists())
-    for _read_at, tid, before in waiting:
+                         and time.time() - r["at"] > RETRY_AFTER_S and time.time() >= r.get("not_before", 0)) and (task_dir / f"{tid}.txt").exists())
+    for _read_at, _at, tid, before in waiting:
         if clock() >= until:
             break
         try:

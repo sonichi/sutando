@@ -126,7 +126,9 @@ class Space:
         if known and known[0] != words:
             return False, {"code": "CONFLICT", "message": "operation_id is already bound to another request"}
         if not known and self.full:
-            return False, {"code": "RATE_LIMITED", "error_code": "open_question_limit", "details": {"reason": "open_question_limit"}}
+            return False, {"code": "RATE_LIMITED", "error_code": "open_question_limit", "status": 429, "details": {
+                "reason": "open_question_limit", "limit": 10, "next_place_at": self.full if isinstance(self.full, str) else None,
+                "open_questions": [{"question_id": "q_x", "room_id": DM}]}}
         if not known:
             qid = f"q_{len(self.questions) + 1}"
             self.questions[qid] = {**a["arguments"], "question_id": qid, "room_id": a["room_id"], "status": "pending",
@@ -1131,6 +1133,47 @@ class NoPlace(Base):
         with contextlib.redirect_stderr(io.StringIO()):
             owner_ask.sweep(self.cfg, self.results, self.tasks)
         self.assertIn(owner_ask.NEVER_ASKED, self.said())
+
+    def sweep_at(self, later):
+        """A pass `later` seconds from now."""
+        now = time.time()
+        with contextlib.redirect_stderr(io.StringIO()), mock.patch.object(owner_ask.time, "time", lambda: now + later):
+            owner_ask.sweep(self.cfg, self.results, self.tasks)
+
+    def test_a_passing_failure_after_the_limit_changes_the_end_only_when_a_card_may_have_gone_out(self):
+        for code, said in ((agent_actions.NOT_SIGNED_IN, owner_ask.NEVER_ASKED), ("", owner_ask.ENDED["expired"])):
+            with self.subTest(code=code):
+                self.setUp()
+                self.space.full = True
+                self.hold()
+                with mock.patch.object(owner_ask, "_to_owner", side_effect=agent_actions.ActionError("down", code=code, transient=True)):
+                    self.sweep_at(owner_ask.RETRY_AFTER_S + 1)
+                self.assertTrue(self.record()["full"])
+                self.sweep_at(owner_ask.EXPIRES_S + 1)
+                self.assertEqual(self.said(), f"{ASKER} {said}\n")
+
+    def test_the_server_is_asked_again_when_it_says_a_place_opens_and_at_least_every_quarter_of_an_hour(self):
+        soon = owner_ask.datetime.fromtimestamp(time.time() + 300, owner_ask.timezone.utc)
+        for full, waits in ((soon.isoformat().replace("+00:00", "Z"), 300), ("2999-01-01T00:00:00+00:00", owner_ask.NO_PLACE_WAIT_S), ("?", 60)):
+            with self.subTest(full=full):
+                self.setUp()
+                self.space.full = full
+                self.hold()
+                self.sweep_at(waits - 5)
+                self.assertEqual(len(self.space.asks()), 1)
+                self.sweep_at(waits + 5)
+                self.assertEqual(len(self.space.asks()), 2)
+
+    def test_the_oldest_waiting_question_goes_first(self):
+        old, new = "task-1784700000900", "task-1784700000100"
+        self.space.full = True
+        for tid in (old, new):
+            self.task(tid, ASKER, ROOM, "Do it", tier="team")
+            self.hold(tid=tid)
+        task_hold.write_ask(self.results, old, {**task_hold.read_ask(self.results, old), "at": time.time() - 500})
+        self.space.full = False
+        self.sweep_at(owner_ask.RETRY_AFTER_S + 1)
+        self.assertEqual([a["operation_id"] for a in self.space.asks()[-2:]], [f"hold-{old}", f"hold-{new}"])
 
 
 class Answers(Base):
