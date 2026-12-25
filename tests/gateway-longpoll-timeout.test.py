@@ -475,6 +475,42 @@ class QuickEmptyAnswerTest(unittest.TestCase):
         at = self.polls_at([(0.0, [])] * 6 + [(0.0, task), (0.0, [])], until=200.0)
         self.assertEqual([round(b - a) for a, b in zip(at, at[1:])][:12], [1, 2, 4, 8, 16, 25, 0, 1, 2, 4, 5, 5])
 
+    def test_a_task_that_only_keeps_coming_back_is_nothing_new(self):
+        task = {"id": "task-1", "task": "x", "channel_id": "!r:x", "user_id": "@u:x", "execution_generation": 1}
+        at = self.polls_at([(0.0, [task])])
+        self.assertEqual([round(b - a) for a, b in zip(at, at[1:])][:6], [0, 1, 2, 4, 5, 5])
+        self.assertLessEqual(len(at), 65, "300 seconds; without the pause it is thousands")
+        # The same task to be run again, and another one beside it, are both news.
+        for name, tasks in (("a new run", [{**task, "execution_generation": 2}]), ("another task", [task, {**task, "id": "task-2"}])):
+            with self.subTest(name):
+                at = self.polls_at([(0.0, [task])] * 4 + [(0.0, tasks), (0.0, [task])], until=60.0)
+                self.assertEqual([round(b - a) for a, b in zip(at, at[1:])][:7], [0, 1, 2, 4, 0, 1, 2])
+
+    def test_the_status_says_so_after_ten_in_a_row_and_the_health_check_with_it(self):
+        from ag2_sparrow.adapters.hatch import cli
+        with _StatusLoop(self.gw) as loop:
+            self.gw.URL = "https://chat.s.space/relay"
+            self.gw._quick_empty_pause = loop._saved["_quick_empty_pause"]
+            loop.run([(0.001, {"tasks": []})] * 13 + [(float(self.gw.POLL_WAIT), {"tasks": []})] + [(0.001, {"tasks": []})] * 2)
+            told = [r.get("quick_polls") for r in loop.records]
+            path = self.gw.GATEWAY_STATUS_FILE
+            health = {}
+            for name, more in (("told", {"quick_polls": {"count": 12, "since": 1}}), ("quiet", {})):
+                path.write_text(json.dumps({"connected": True, "ts": 100, **more}))
+                with patch.object(cli, "sparrow_status_path", lambda *a: path):
+                    health[name] = cli.check_sparrow(path.parent, now=100, instance="")
+        self.assertEqual([t["count"] for t in told if t], [10, 11, 12, 13])
+        self.assertIsNone(told[-1], "a held poll ends it")
+        self.assertEqual({code for code, _ in health.values()}, {cli.SPARROW_OK})
+        self.assertIn("answers at once with nothing new, 12 times in a row", health["told"][1])
+        self.assertNotIn("nothing new", health["quiet"][1])
+
+    def test_a_relay_that_may_answer_at_once_is_not_reported(self):
+        with patch.dict(self.gw._QUICK_POLLS, {"count": 99, "since": 1}):
+            for url, told in (("https://relay.example.org", None), ("https://chat.s.space", {"count": 99, "since": 1})):
+                with patch.object(self.gw, "URL", url):
+                    self.assertEqual(self.gw._quick_polls_told(), told)
+
     def test_a_relay_that_may_answer_at_once_is_asked_every_two_seconds(self):
         at = self.polls_at([(0.0, [])], url="https://relay.example.org")
         self.assertEqual([round(b - a) for a, b in zip(at, at[1:])][:4], [1, 2, 2, 2])
@@ -482,7 +518,7 @@ class QuickEmptyAnswerTest(unittest.TestCase):
     def test_a_held_poll_and_one_that_brought_a_task_are_followed_by_the_next_at_once(self):
         held = float(self.gw.POLL_WAIT)
         task = [{"id": "task-1", "task": "x", "channel_id": "!r:x", "user_id": "@u:x"}]
-        at = self.polls_at([(held, []), (3.0, task), (0.0, task), (held, [])], until=held + 5)
+        at = self.polls_at([(held, []), (3.0, task), (0.0, [{**task[0], "id": "task-2"}]), (held, [])], until=held + 5)
         self.assertEqual([round(t) for t in at[:4]], [0, held, held + 3, held + 3])
 
     def test_the_pause_starts_over_after_a_task_or_a_held_poll(self):

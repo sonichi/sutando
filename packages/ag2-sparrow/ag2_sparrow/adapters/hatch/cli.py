@@ -1090,6 +1090,11 @@ def check_sparrow(state_dir: Path, now: float | None = None,
         return SPARROW_OK, (f"running, but only short answers get through: {int(cut['count'])} task answers did not arrive "
                             "whole, so a long message may not reach this agent. A proxy between this computer and "
                             f"the relay may cut them ({path} written {max(age, 0)}s ago)")
+    quick = status.get("quick_polls")
+    if isinstance(quick, dict) and bounded_number(quick.get("count"), 1, _STATUS_TS_MAX) is not None:
+        return SPARROW_OK, (f"running and connected, but the relay answers at once with nothing new, {int(quick['count'])} "
+                            "times in a row, where it should wait for a message. Sparrow asks more rarely meanwhile, so a "
+                            f"message can come up to half a minute late ({path} written {max(age, 0)}s ago)")
     return SPARROW_OK, f"running and connected ({path} written {max(age, 0)}s ago)"
 
 
