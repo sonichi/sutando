@@ -148,15 +148,16 @@
   // one. personId rejects until the viewer allows the page: show "?" rather than "not yours".
   const whose = async (snap) => {
     const mine = new Map();
-    let mark = epoch;
+    let mark = epoch, answers = 0;
     for (const [n, row] of snap.rows.entries()) {
       try {
-        if (!n) { await recheck(row.cells['Created by']); mark = epoch; }
+        if (!n) { await recheck(snap); mark = epoch; }
         const who = await identify(row.cells['Created by']);
+        if (who !== undefined) answers += 1;
         mine.set(row.id, !!(who && art.me && who === art.me.id));
       } catch (e) { return { mineById: new Map(), consentKnown: false, no: /not allowed/i.test(String((e && e.message) || e)) }; }
     }
-    return { mineById: mine, consentKnown: mark === epoch };
+    return { mineById: mine, consentKnown: mark === epoch && (answers > 0 || !snap.rows.length) };
   };
   // The page's one question, "may it see who is who". Nothing tells the page it was allowed, and a
   // host may hold the call until the person answers, so drawing and saving never wait for it.
@@ -174,7 +175,7 @@
   let epoch = 0;
   const forget = () => { epoch += 1; ids.clear(); asked.clear(); };
   // Asked too fast, wait and go on; anything else that is not about permission concerns that one
-  // row, which is nobody's for this draw.
+  // row, which is nobody's for this draw. undefined: no answer, which is not the same as null.
   const lookUp = async (cell, key, mine) => {
     for (let left = 30; mine === epoch; left -= 1) {
       try {
@@ -184,11 +185,11 @@
       } catch (e) {
         const why = String((e && e.message) || e);
         if (/permission|not allowed|waiting for the viewer/i.test(why)) throw e;
-        if (!left || !/too many|rate limit/i.test(why)) return null;
+        if (!left || !/too many|rate limit/i.test(why)) return undefined;
         await pause(1000);
       }
     }
-    return null;
+    return undefined;
   };
   // One call per person at a time, whoever asks. fresh: ask the host even if the name is known.
   const identify = (cell, fresh) => {
@@ -202,13 +203,23 @@
     }
     return asked.get(key);
   };
-  // One real call before known names are used: the permission may be gone, or the viewer may have
-  // left the room and come back.
-  const recheck = async (cell) => {
-    const key = String(cell), known = ids.has(key), had = ids.get(key);
-    try { await identify(cell, true); } catch (e) { forget(); throw e; }
-    const now = ids.get(key);
-    if (known && now !== had) { forget(); ids.set(key, now); }
+  // One real answer before known names are used: the permission may be gone, or the viewer may
+  // have left the room and come back. Without an answer nobody is known.
+  const recheck = async (snap) => {
+    const tried = new Set();
+    for (const row of snap.rows) {
+      const cell = row.cells['Created by'], key = String(cell);
+      if (!ids.has(key) || tried.has(key)) continue;
+      if (tried.size === 3) break;
+      tried.add(key);
+      const had = ids.get(key);
+      let now;
+      try { now = await identify(cell, true); } catch (e) { forget(); throw e; }
+      if (now === undefined) continue;
+      if (now !== had) { forget(); ids.set(key, now); }
+      return;
+    }
+    if (tried.size) { forget(); throw new Error('the room did not answer'); }
   };
   // Waits a second for a scan, and on for at most `more` seconds while names keep coming in.
   const scan = async (run, more) => {
@@ -233,7 +244,7 @@
       return answer;
     })();
     pending = call;
-    call.then((a) => { if (pending === call) pending = null; if (a !== 'yes') return; if (failure && failure.no) { failure = null; place(); } if (watch && snapshot) watch(snapshot); if (!asking) redraw(); });
+    call.then((a) => { if (pending === call) pending = null; if (a !== 'yes') return; if (failure && failure.no) { failure.text = failure.text.replace(SAID_NO, 'you said no. You can try it again'); failure.no = false; place(); } if (watch && snapshot) watch(snapshot); if (!asking) redraw(); });
     return call;
   };
   const ask = async (wait) => {
@@ -259,7 +270,7 @@
   // A pressed button starts a new call: the held one may be lost.
   const askAgain = () => { stopped = ''; pending = null; attempt += 1; asking = false; forget(); ask(); redraw(); };
   // What a save could not do, beside the control that was pressed. It stays through redraws until
-  // the next press; one the person refused goes once the page is allowed.
+  // the next press. Allowed later, only its advice changes: what was refused is still not saved.
   let failure = null;
   const rowEls = new Map();                          // row id -> its element, for a failure on that row
   const place = () => {

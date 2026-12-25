@@ -2753,11 +2753,12 @@ for (const a of ASKING) {
     });
   }
   {
-    // "Don't allow" on the save itself: plain words by the control, gone once the page is allowed.
+    // Names and saving are allowed separately. "Don't allow" on the save: plain words by the
+    // control, and it stays not saved when only the names are allowed later.
     const { b, r, st, timers } = await mountAsking(a.t, a.opts(), false);
+    const { write, createRow } = b.art.db;
     const refuse = async () => ({ ok: false, reason: 'not allowed by the viewer' });
-    b.art.db.write = refuse;
-    b.art.db.createRow = refuse;
+    Object.assign(b.art.db, { write: refuse, createRow: refuse });
     const mid = {};
     timers.at(1000, () => { st.say('no'); });
     timers.at(4000, () => { mid.pressed = a.press1(r); });
@@ -2768,15 +2769,57 @@ for (const a of ASKING) {
     st.say('yes');
     press(r);
     await timers.drain(() => {});
+    mid.named = r.text();
+    a.press1(r);
+    await timers.drain(() => {});
+    mid.again = r.text();
+    Object.assign(b.art.db, { write, createRow });
+    a.press1(r);
+    await timers.drain(() => {});
     check(`${a.t}/a-save-the-person-refused-says-so-in-plain-words`, () => {
       assert.ok(mid.pressed);
       assert.match(mid.near, /Not saved: you said no\. To be asked again, press Allow above the app, then try again\./);
       assert.doesNotMatch(mid.text, /not allowed by the viewer/);
       assert.doesNotMatch(mid.notes, /Not saved/);
     });
-    check(`${a.t}/and-that-goes-once-the-page-is-allowed`, () => {
-      assert.match(r.text(), a.known);
+    check(`${a.t}/allowing-names-does-not-hide-a-refused-save`, () => {
+      assert.match(mid.named, a.known);
+      assert.match(mid.named, /Not saved: you said no\. You can try it again\./);
+      assert.doesNotMatch(mid.named, /press Allow above/);
+      assert.match(mid.again, /Not saved: you said no\. To be asked again/);
+    });
+    check(`${a.t}/a-save-that-works-clears-it`, () => assert.doesNotMatch(r.text(), /Not saved/));
+  }
+  {
+    // Saving allowed, names refused: the save works and nothing says otherwise.
+    const { b, r, st, timers } = await mountAsking(a.t, a.opts(), false);
+    st.say('no');
+    await timers.drain(() => {});
+    const before = b.calls.length;
+    a.press1(r);
+    await timers.drain(() => {});
+    check(`${a.t}/names-refused-does-not-refuse-a-save`, () => {
+      assert.ok(b.calls.length > before);
       assert.doesNotMatch(r.text(), /Not saved/);
+    });
+  }
+  for (const why of ['room members unavailable', 'too many member requests']) {
+    // Names known, then the room stops answering: they are not used until it answers again.
+    const { b, r, st, timers } = await mountAsking(a.t, a.opts(), false);
+    st.say('yes');
+    await timers.drain(() => {});
+    const before = r.text(), named = b.art.personId;
+    b.art.personId = async () => { throw new Error(why); };
+    b.fire();
+    const mid = {}, t0 = timers.now();
+    timers.at(t0 + 5000, () => { mid.out = r.text(); });
+    timers.at(t0 + 45000, () => { mid.later = r.text(); b.art.personId = named; });
+    await timers.drain(() => {});
+    check(`${a.t}/names-are-not-trusted-while-${why.replaceAll(' ', '-')}`, () => {
+      assert.match(before, a.known);
+      assert.doesNotMatch(mid.out, a.known);
+      assert.doesNotMatch(mid.later, a.known);
+      assert.match(r.text(), a.known, 'and they come back');
     });
   }
 }
