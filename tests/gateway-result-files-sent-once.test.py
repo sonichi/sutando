@@ -159,6 +159,18 @@ class SentOnce(unittest.TestCase):
                 self.assertIn("Here it is", self.server.replies[tid])
                 self.assertNotIn("attachment", self.server.replies[tid])
 
+    def test_the_reply_waits_for_its_file_through_days_asleep(self):
+        self.reply()
+        self.server.upload = self.server.result = urllib.error.URLError(ConnectionRefusedError())
+        self.passes(300, step=1.0)
+        self.now += 3 * 86400
+        self.passes(60, step=1.0)
+        self.server.upload = self.server.result = None
+        self.passes(960, step=1.0)
+        self.assertEqual(self.server.files, ["plan.txt"])
+        self.assertIn("Here it is", self.server.replies[TID])
+        self.assertNotIn("attachment", self.server.replies[TID])
+
     def test_a_file_the_server_could_not_be_reached_for_all_day_does_not_hold_the_text(self):
         self.reply()
         self.server.upload = urllib.error.URLError(ConnectionRefusedError())
@@ -234,7 +246,7 @@ class SentOnce(unittest.TestCase):
                 self.reply(tid=tid)
                 self.passes(3, tid=tid)
                 self.assertNotIn(tid, self.server.replies)
-                self.now += gw.REPLY_RETRY.window_s + 60
+                self.passes(1450, step=60.0, tid=tid)
                 self.passes(3, tid=tid)
                 self.assertIn("plan.txt", self.server.replies[tid])
                 self.assertEqual(self.server.tries, 0)
@@ -270,7 +282,7 @@ class SentOnce(unittest.TestCase):
                 self.reply(tid=f"{tid}-new")                            # one first tried afterwards is not held up
                 self.passes(2, tid=f"{tid}-new")
                 self.assertEqual(self.server.replies[f"{tid}-new"], "Here it is")
-                self.now += gw.REPLY_RETRY.window_s
+                self.passes(1450, step=60.0, tid=tid)
                 self.passes(3, tid=tid)
                 self.assertEqual(self.server.tries, 2)
                 self.assertTrue(self.server.replies[tid].endswith(f"\n\nHere it is\n{UNSURE}"))
@@ -303,7 +315,7 @@ class SentOnce(unittest.TestCase):
         self.assertEqual(gw._load_result_files(), doc)
         self.passes(3, tid="task-oldest")
         self.assertEqual((self.server.files, self.server.tries), (["plan.txt"], 1))
-        self.now += gw.REPLY_RETRY.window_s
+        self.passes(1450, step=60.0, tid="task-late")
         self.passes(3, tid="task-late")
         self.assertIn("[attachment not sent: plan.txt (", self.server.replies["task-late"])
         self.assertEqual(self.server.tries, 1)

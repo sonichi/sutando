@@ -358,6 +358,7 @@ from .outbox import dispatch_unsettled, record_provider_ref, released_by_operato
 from .outbox import REPLY_RETRY, RetrySchedule, late_reply_note, written_at, delivered_body_differs, effective_item_id, read_item, source_digest
 from .outbox import list_items, requeue_item_with_epoch, RequeueOutcome, withdraw_unsent
 from .outbox import forget_first_attempt, note_first_attempt
+from .tried_time import counted_gap
 from .proactive_recovery import claim_owner_may_be_alive as _pid_alive
 from .send_failure_policy import MAX_TRANSIENT_ATTEMPTS, ROOM_REFUSAL_ATTEMPTS
 from .delivery_core import (WITHDRAWN, Defer, DeliveryCore, DesignAClaimBackend, DrainStatus,
@@ -11072,8 +11073,9 @@ _FILE_STARTED, _FILE_SENT = "started", "sent"
 _RESULT_FILES_MUTEX = threading.Lock()
 _RESULT_FILES_KEPT_S = 30 * 86400.0
 _RESULT_FILES_KEPT = 1000
-# tid -> (failed connections, when the next upload may be tried)
-_UPLOAD_WAITS: "dict[str, tuple[int, float]]" = {}
+# tid -> (failed connections, when the next upload may be tried, time spent trying, when that was counted).
+# In memory: a restart counts anew, which can only lead to more tries.
+_UPLOAD_WAITS: "dict[str, tuple[int, float, float, float]]" = {}
 
 
 def _load_result_files() -> "dict | None":
@@ -11156,8 +11158,13 @@ def _forget_result_files(tid: str) -> None:
 def _upload_result_file(tid: str, digest: str, rfile: Path, room: str, path: str) -> "tuple[str, str]":
     """("ok"|"note"|"defer", reason) for one file of a result, sent to the room at most once. The
     mark goes to disk before the upload, so a crash in between reads as "may have been sent"."""
-    first = _first_send_attempt(tid, rfile)
-    waits = first is None or time.time() - first < REPLY_RETRY.window_s     # else the text goes without the file
+    now, first = time.time(), _first_send_attempt(tid, rfile)
+    failures, due, spent, counted = _UPLOAD_WAITS.get(tid, (0, now, 0.0, now))
+    if now < due and due - now <= REPLY_RETRY.max_delay_s:
+        return "defer", _NOT_CONNECTED
+    spent += counted_gap(counted, now, due - counted)
+    waits = spent < REPLY_RETRY.window_s                # else the text goes without the file
+    _UPLOAD_WAITS[tid] = (failures, now, spent, now)
     files = _result_files(tid, digest, first)
     if files is None:
         return ("defer", "what became of it could not be read") if waits else ("note", _MAYBE_SENT)
@@ -11166,17 +11173,14 @@ def _upload_result_file(tid: str, digest: str, rfile: Path, room: str, path: str
         return "ok", ""
     if known is not None:
         return "note", _MAYBE_SENT if known == _FILE_STARTED else known
-    failures, due = _UPLOAD_WAITS.get(tid, (0, 0.0))
-    if time.time() < due:
-        return "defer", _NOT_CONNECTED
     if not _note_result_file(tid, digest, path, _FILE_STARTED):
         return "defer" if waits else "note", "its upload could not be recorded first"
     ok, reason = _upload_attachment(room, path)
     if not ok and reason == _NOT_CONNECTED:
         _note_result_file(tid, digest, path, None)
         if waits:
-            _UPLOAD_WAITS[tid] = (failures + 1, time.time() + min(
-                REPLY_RETRY.max_delay_s, REPLY_RETRY.initial_delay_s * 2 ** min(failures, 30)))
+            _UPLOAD_WAITS[tid] = (failures + 1, now + min(
+                REPLY_RETRY.max_delay_s, REPLY_RETRY.initial_delay_s * 2 ** min(failures, 30)), spent, now)
             return "defer", reason
     _UPLOAD_WAITS.pop(tid, None)
     _note_result_file(tid, digest, path, _FILE_SENT if ok else reason)
