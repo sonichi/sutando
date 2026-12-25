@@ -264,13 +264,16 @@ and 2.1.358). One line of the menu that is not recognized, wherever it stands, a
 exact version if listed, else the version of that family the menu lists. In a low window the list scrolls: it is read
 once round with Down, one look per key, and put together by its numbers (`src/model_menu.py`); only Down and Escape are ever
 pressed there, and Claude Code must say afterwards that it kept the model. A gap, a number with two texts or a changed
-window makes it unclear. A row for a model picked by its id is known only in the exact form seen, and never free by
-itself. While the menu is read it is marked as Sutando's own (`src/self_opened_gate.py`), so nobody is asked about it. A
+window makes it unclear. A row for a model picked by its id, also the bare one ("claude-opus-5-6 ✔ Custom model"), is known only in the exact
+form seen, and never free by itself. While the menu is read it is marked as Sutando's own (`src/self_opened_gate.py`), so nobody is asked about it. A
 menu that cannot be read (a window under about 80 columns leaves the words out), or one with no free model left: nothing is changed and the owner is told that the
 session waits. When Claude Code words a row anew, its fixture and words are added; until then the switch waits for the
 owner. A model Claude Code says this account cannot use (exit 16) is skipped for the window and the next free one tried.
 A switch that is refused five times, for example because of unsent text in the input box, is told to the owner once per
 limit, since no card follows once the menu has taken the refusal off the screen.
+Right after a change of the account the limit on screen may be the old account's: for two minutes after the change, or after
+the "continue" sent for it, nothing is switched, asked or said. Then it goes on only when that continue went out or the
+session made requests since, else half an hour after the change. A change in the middle of a switch ends it without a word.
 Claude Code's own Fable refusal ("switch models with /model") goes the same way, unless the owner said off.
 
 The monitor reads the setting and the choices from the host's `.env`, then the manifest, never from its own environment:

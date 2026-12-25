@@ -1524,6 +1524,45 @@ def _current_switch(workspace: Path, key: str) -> bool:
         return False
 
 
+# A limit seen this soon after an account change, or after the continue sent for it, may still be the old account's.
+ACCOUNT_SETTLE_S = 120.0
+
+
+def account_change(workspace: Path, seat: Optional[str] = None, now: Optional[float] = None) -> dict:
+    """What the last change of the sign-in the core (or worker `seat`) runs on means for a usage limit it shows:
+    {} with none on record, else {"since", "continued": it was sent continue for it, "waits": the limit may be the
+    old account's, so nothing is decided from it, "quiet": so soon after it that nobody is asked or told}. It is taken for the new account's ACCOUNT_SETTLE_S after the
+    change or its continue, and only when that continue went out or the session made requests since; without
+    either, SWITCH_FRESH_S after the change. Read only: a change nobody recorded yet is one of this moment. Never raises."""
+    now = time.time() if now is None else now
+    try:
+        folder = launch_folder(workspace, seat)
+        switch = last_signin_change(workspace, folder) if folder else None
+        account = account_fingerprint(str(folder)) if switch else None
+        if account and account != switch.get("account"):
+            return {"since": now, "continued": False, "waits": True, "quiet": not stored_signin(folder)}
+        if not switch or int(switch.get("gen") or 0) < 1:
+            return {}
+        try:
+            name = _seat_file(SEAT_CONTINUE_FILE, seat) if seat else ACCOUNT_CONTINUE_FILE
+            rec = json.loads(status_read_path(name, Path(workspace)).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            rec = {}
+        rec = rec if isinstance(rec, dict) and rec.get("key") == f"{_folder_key(folder)}:{switch['gen']}" and not rec.get("removed") else {}
+        state = rec.get("state") or ("sent" if rec else "")
+        since, continued = float(switch.get("since") or 0), state in ("claimed", "sent")
+        try:
+            used = state == "sent" or _signin_use(workspace, seat)[2] in (None, LIKELY)
+        except Unread:
+            used = False
+        last = max(since, _number(rec.get("at")) or 0.0)
+        fresh, settling = now - since <= SWITCH_FRESH_S, now - last < ACCOUNT_SETTLE_S
+        return {"since": since, "continued": continued, "waits": fresh and (settling or not used),
+                "quiet": fresh and settling and not stored_signin(folder)}      # with that file its restart is on its way
+    except Exception:  # noqa: BLE001 - a reading only; the monitor goes on
+        return {}
+
+
 def _newer_switch(held, key: str) -> bool:
     """Whether claim key `held` names a later switch of the same folder than `key` ("<folder>:<gen>"):
     an observation made before another monitor's newer claim never replaces it."""
