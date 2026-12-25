@@ -152,6 +152,8 @@ def report_of_another_account(report: Any, reset_7d: Any, now: float) -> bool:
 
 USAGE_REPORT = "usage_report"
 MAX_SCOPED_LANES = 4
+SCOPED_KEPT = "weekly_scoped_kept"
+KEEP_LANE_S = 7 * 86400
 
 
 def _row_window(row: dict) -> Optional[dict]:
@@ -190,6 +192,40 @@ def lanes_from_usage_report(report: Any) -> Optional[dict]:
     return out if out["weekly_scoped"] or len(out) > 1 else None
 
 
+def _kept_lanes(held: dict, lanes: dict, at: float) -> list:
+    """The held lanes of models the new report has no usable line for, each with its own `read_at`, while
+    their window is open: a missing line is no reading. None from a report of another account."""
+    week = lanes.get("weekly_all")
+    if report_of_another_account(held, week.get("resets_at") if isinstance(week, dict) else None, at):
+        return []
+    seen, out = {r["model"] for r in lanes["weekly_scoped"]}, []
+    for rows, read_at in ((held.get("weekly_scoped"), held.get("read_at")), (held.get(SCOPED_KEPT), None)):
+        for row in rows if isinstance(rows, list) else []:
+            if not isinstance(row, dict) or not isinstance(row.get("model"), str) or row["model"] in seen:
+                continue
+            read, reset = _parse_iso(read_at or row.get("read_at")), _parse_iso(row.get("resets_at"))
+            if read is None or at - read > KEEP_LANE_S or (reset is not None and reset <= at):
+                continue
+            seen.add(row["model"])
+            out.append({**row, "read_at": iso(read)})
+    return out[:MAX_SCOPED_LANES]
+
+
+def model_row_missing(workspace, key: str, report: Any) -> bool:
+    """Whether a usable `report` had no usable model line, or lacked one for a model account `key` still
+    has a lane of."""
+    lanes = lanes_from_usage_report(report)
+    if not lanes or not lanes["weekly_scoped"]:
+        return True
+    from workspace_default import status_read_path
+    try:
+        data = json.loads(status_read_path("quota-state.json", Path(workspace)).read_text(encoding="utf-8"))
+        entry = data if data.get("account") == key else data["accounts"][key]
+        return bool(entry[USAGE_REPORT].get(SCOPED_KEPT))
+    except (OSError, ValueError, AttributeError, KeyError, TypeError):
+        return False
+
+
 def record_from_usage_report(prev: Any, lanes: dict, observed_at: float, stale_after_s: float) -> Optional[dict]:
     """The entry with its `usage_report` block replaced by `lanes`, read at `observed_at`; None (no
     write) when the entry already holds a later report. Every other field is left as it is."""
@@ -200,7 +236,8 @@ def record_from_usage_report(prev: Any, lanes: dict, observed_at: float, stale_a
         return None
     if report_of_another_account(lanes, prev.get("resets_at_7d"), observed_at):
         return None
-    state = {**prev, USAGE_REPORT: {**lanes, "read_at": iso(observed_at),
+    kept = _kept_lanes(held, lanes, observed_at)
+    state = {**prev, USAGE_REPORT: {**lanes, **({SCOPED_KEPT: kept} if kept else {}), "read_at": iso(observed_at),
                                     "stale_after_s": int(stale_after_s)}}
     state.setdefault("source", SOURCE)
     return state
