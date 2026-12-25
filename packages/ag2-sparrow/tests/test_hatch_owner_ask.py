@@ -52,6 +52,7 @@ class Space:
         self.safe_refuses = self.lookup = self.no_messages = False
         self.cut_questions, self.cut_action = False, ""
         self.steps = None  # agent.setup.steps' result, or None while it cannot be read
+        self.full = False  # the owner has no place left for one more card
         self.posted, self.after_post = [], []  # the cards in the DM; what the next asks are answered with once done
         space = self
 
@@ -124,6 +125,8 @@ class Space:
         known = self.operations.get(a["operation_id"])
         if known and known[0] != words:
             return False, {"code": "CONFLICT", "message": "operation_id is already bound to another request"}
+        if not known and self.full:
+            return False, {"code": "RATE_LIMITED", "error_code": "open_question_limit", "details": {"reason": "open_question_limit"}}
         if not known:
             qid = f"q_{len(self.questions) + 1}"
             self.questions[qid] = {**a["arguments"], "question_id": qid, "room_id": a["room_id"], "status": "pending",
@@ -1106,6 +1109,28 @@ class Asking(Base):
         self.later(owner_ask.RETRY_AFTER_S + 1)
         self.assertEqual(self.record()["state"], "approved")
         self.assertIn("owner_approved", self.items()[TID])
+
+
+class NoPlace(Base):
+    """The owner has as many unanswered cards from this agent as the server allows."""
+
+    def test_the_asker_is_told_and_the_card_goes_out_once_there_is_room(self):
+        self.space.full = True
+        code, said = self.hold()
+        self.assertEqual((code, len(self.space.asks())), (cli.REPLY_POSTED, 1), said)
+        self.assertIn(cli.HOLD_FULL, next(self.results.glob("proactive-about-*")).read_text())
+        self.space.full = False
+        with contextlib.redirect_stderr(io.StringIO()), mock.patch.object(owner_ask, "RETRY_AFTER_S", 0.0):
+            owner_ask.sweep(self.cfg, self.results, self.tasks)
+        self.assertEqual((self.space.posted, self.record()["state"], self.record().get("full")), (["q_1"], "open", None))
+
+    def test_with_no_room_for_seven_days_the_asker_hears_that_the_owner_was_not_asked(self):
+        self.space.full = True
+        self.hold()
+        task_hold.write_ask(self.results, TID, {**self.record(), "at": time.time() - owner_ask.EXPIRES_S - 1})
+        with contextlib.redirect_stderr(io.StringIO()):
+            owner_ask.sweep(self.cfg, self.results, self.tasks)
+        self.assertIn(owner_ask.NEVER_ASKED, self.said())
 
 
 class Answers(Base):

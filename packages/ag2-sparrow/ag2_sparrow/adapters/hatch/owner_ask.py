@@ -30,6 +30,8 @@ USED_QUIET_S = 3600.0
 # `sweep` leaves a send not confirmed alone this long: its own hold may still be running.
 RETRY_AFTER_S = 60.0
 UNCONFIRMED = ("sending", "unknown")
+# The server refused a new question before storing anything: the owner has as many open cards from this agent as it allows.
+NO_PLACE = "open_question_limit"
 SWEEP_BUDGET_S = 45.0
 # This long refused, and the asker and the owner are told; a slip or a new token being set ends sooner. Time counts
 # between two refusals in a row, at most REFUSED_GAP_S of it, and the last must be at most REFUSED_FRESH_S old.
@@ -48,6 +50,7 @@ ENDED = {"declined": "My owner said no to this.",
          "expired": "My owner didn't answer within 7 days, so I haven't done this. Ask again if you still need it.",
          "cancelled": "The question to my owner was closed without an answer, so I haven't done this.",
          "changed": "The question I put to my owner no longer stands, so I haven't done this."}
+NEVER_ASKED = "My owner had too many open questions from me for 7 days, so I couldn't ask and haven't done this."
 
 
 class NotAsked(Exception):
@@ -259,9 +262,13 @@ def _send(cfg: dict, call: agent_actions.Client, record: dict, sleep, tries: int
         try:
             got = _to_owner(cfg, call, record, "room.question.ask", _arguments(record))
             if isinstance(got.get("question_id"), str) and got["question_id"]:
+                record.pop("full", None)
                 return got["question_id"]
             raise agent_actions.ActionError("room.question.ask named no question", transient=True)
         except agent_actions.ActionError as e:
+            record["full"] = e.code == NO_PLACE
+            if record["full"]:
+                raise
             taken = e.code in ("CONFLICT", "conflict", "http_409")  # by other words, or by this send still under way
             if taken and (found := _earlier(call, record)):
                 return found
@@ -428,7 +435,8 @@ def _end(result_dir: Path, task_dir: Path, tid: str, record: dict, instance: str
     """Tell the asker how it ended and close the item."""
     sender = (task_fields(task_dir / f"{tid}.txt", result_dir, instance) or {}).get("sender") or ""
     _cli.answer_now(result_dir, task_dir, tid, instance,
-                    (f"{sender} " if valid_mxid(sender) else "") + ENDED[record["state"]] + "\n")
+                    (f"{sender} " if valid_mxid(sender) else "") + (
+                        NEVER_ASKED if record["state"] == "expired" and record.get("full") else ENDED[record["state"]]) + "\n")
     task_hold.write_ask(result_dir, tid, record)
     return record
 
