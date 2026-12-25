@@ -14,16 +14,22 @@ import urllib.parse
 from pathlib import Path
 
 from ... import delivery_destination, outbox, proactive_routing, task_hold, task_io
-from .task_fields import list_open_tasks, own_words, task_fields, valid_mxid
+from .task_fields import MXID_RE, list_open_tasks, own_words, task_fields, valid_mxid
 
 WAIT_LINE = "I've got this. It needs a step I can't do in this run; I'll answer here."
 OVERDUE_LINE = "I got this, but it isn't done yet. Please ask my owner if it's urgent."
 OWNER_OVERDUE_LINE = "I got this, but it isn't done yet. If it's urgent, please write to me again here."
 LATE_LINE = "I haven't finished this yet. If you still need it, please write to me again here."
-# Marks and tags that only shape text, as a server or a client adds them; none carries a word.
-_SHAPING = re.compile(r"[*_~`]|</?(?:b|i|u|s|p|em|del|br|code|span|strong|mx-reply)\s*/?>", re.I)
+# Tags and marks that only shape text, as a server or a client adds them; none carries a word. "_" may be part of an
+# address or a name too, so those are read before anything is taken out.
+_MARK = r"[*~`]|</?(?:b|i|u|s|p|em|del|br|code|span|strong|mx-reply)\s*/?>"
+_SHAPING = re.compile(rf"_|{_MARK}", re.I)
 _LEAD_LINK = re.compile(r"\[(?P<text>[^\[\]]{1,255})\]\((?P<to>[^()\s]{1,2048})\)"
-                        r"|<a\s+href=[\"'](?P<href>[^\"'<>\s]{1,2048})[\"']\s*>(?P<label>[^<>]{1,255})</a>", re.I)
+                        r"|<a\s+href=[\"'](?P<href>[^\"'<>\s]{1,2048})[\"']\s*>"
+                        rf"(?P<label>(?:[^<>]|{_MARK}){{1,255}})</a>", re.I)
+_BEFORE_MENTION = re.compile(rf"(?:[\s_]|{_MARK})*", re.I)
+# What a mention may be followed by; none of it is a word.
+_AFTER_MENTION = re.compile(rf"(?:[\s:,\u2013\u2014_-]|{_MARK})*", re.I)
 
 
 def _member(target: str) -> str:
@@ -35,38 +41,59 @@ def _member(target: str) -> str:
     return target if valid_mxid(target) else ""
 
 
+def _same_id(who: str) -> str:
+    """The form in which two spellings are one member: only the server name's letter case says nothing."""
+    local, _, server = who.partition(":")
+    return f"{local}:{server.lower()}"
+
+
 def _called(name: str) -> str:
-    """A name or address as a mention's label is compared: without a leading @, a trailing colon or comma, or marks."""
-    return _plain(_SHAPING.sub("", name)).strip(" :,").removeprefix("@").strip()
+    """A display name as a mention's label is compared: without a leading @, a trailing colon or comma, or marks."""
+    return _plain(re.sub(_MARK, "", name, flags=re.I)).strip(" :,").removeprefix("@").strip()
 
 
-# What a mention may be followed by; none of it is a word.
-_AFTER_MENTION = " \t\u00a0:,\u2013\u2014-"
+def _address_at(text: str, at: int) -> "tuple[str, int]":
+    """(the member's address that stands at `at`, where what follows it begins); ("", `at`) when none does."""
+    found = MXID_RE.match(text, at)
+    if not found or not valid_mxid(found[0]):
+        return "", at
+    end = _AFTER_MENTION.match(text, found.end()).end()
+    return (found[0], end) if end > found.end() or end == len(text) else ("", at)
 
 
-def _one_mention(text: str, names: dict) -> "tuple[str, str, bool]":
-    """(the member's address `text` starts with, the text after it, whether that is only a mention); ("", `text`,
-    True) when it starts with none. A link is only a mention when its label is that member's address, its local part,
-    or the display name `names` has for that very address; any other label may hold the sender's own words."""
-    link = _LEAD_LINK.match(text)
+def _names_only(label: str, who: str, name: str) -> bool:
+    """Whether a link's label is nothing but `who`'s address, its local part, or `name`, the display name known for it."""
+    at = _BEFORE_MENTION.match(label).end()
+    address, end = _address_at(label, at)
+    if address:
+        return end == len(label) and _same_id(address) == _same_id(who)
+    local = re.sub(_MARK, "", label, flags=re.I).strip().rstrip(" :,").removeprefix("@")
+    return local == who[1:].split(":", 1)[0] or bool(name) and _called(label) == _called(name)
+
+
+def _one_mention(text: str, at: int, names: dict) -> "tuple[str, int, bool]":
+    """(the member's address `text` names at `at`, where what follows begins, whether that is only a mention); ("",
+    `at`, True) when it names none. A link is only a mention when its label says no more than whom it leads to; any
+    other label may hold the sender's own words."""
+    start = _BEFORE_MENTION.match(text, at).end()
+    link = _LEAD_LINK.match(text, start)
     who = _member(link["to"] or link["href"]) if link else ""
     if who:
-        known = {who, who[1:].split(":", 1)[0], names.get(_called(who)) or who}
-        return who, text[link.end():].lstrip(_AFTER_MENTION), _called(link["text"] or link["label"]) in map(_called, known)
-    first, _, rest = text.partition(" ")
-    who = first.strip(_AFTER_MENTION)
-    return (who, rest.lstrip(_AFTER_MENTION), True) if valid_mxid(who) else ("", text, True)
+        label = link["text"] or link["label"]
+        return who, _AFTER_MENTION.match(text, link.end()).end(), _names_only(label, who, names.get(_same_id(who)) or "")
+    who, end = _address_at(text, start)
+    return (who, end, True) if who else ("", at, True)
 
 
-def _lead_mention(text: str, names: dict) -> "tuple[str, bool]":
-    """(`text` after the one member it starts by naming, once or several times in a row; whether each was only a
-    mention). A second member, and any word in between, stays the sender's own."""
-    named, only = "", True
+def _lead_mention(text: str, names: dict) -> "tuple[str, str, bool]":
+    """(the one member `text` starts by naming, once or several times in a row; the text after that; whether each was
+    only a mention). A second member, and any word in between, stays the sender's own."""
+    named, at, only = "", 0, True
     while True:
-        who, rest, mention = _one_mention(text, names)
-        if not who or named and _called(who) != named:
-            return text, only
-        named, text, only = _called(who), rest, only and mention
+        who, end, mention = _one_mention(text, at, names)
+        if not who or named and _same_id(who) != named:
+            return named, text[at:], only
+        named, at, only = _same_id(who), end, only and mention
 
 
 def _plain(text: str) -> str:
@@ -148,14 +175,14 @@ def _line_in(task_file: Path, result_dir: Path) -> "tuple[str, bool]":
     name is the sender's own words: then (the whole message, False), so that two agents whose names nobody here knows
     stop repeating it too."""
     try:
-        words = " ".join(_SHAPING.sub("", html.unescape(own_words(task_file))).split())
+        words = html.unescape(own_words(task_file))
         h = task_io.attested_headers(task_file.read_text(encoding="utf-8", errors="replace")).headers
         names = {**task_hold.agent_name(result_dir), h.get("user_id") or "": h.get("sender_name") or ""}
-        rest, mention = _lead_mention(words, {_called(who): name for who, name in names.items()})
+        who, rest, mention = _lead_mention(words, {_same_id(who): name for who, name in names.items()})
     except (OSError, ValueError):  # a link or a character number nobody can read
         return "", False
-    line = _plain(rest)
-    return ("", False) if line not in _LINES else (line, True) if mention else (_plain(words), False)
+    line = _plain(_SHAPING.sub("", rest))
+    return ("", False) if line not in _LINES else (line, True) if mention else (f"{who} {_plain(words)}", False)
 
 
 def _from_an_agent(task_file: Path) -> bool:

@@ -209,7 +209,10 @@ class StillOpen(unittest.TestCase):
                     ("linked, then tagged", f"[Muse Agent]({MEMBER}): {said}"), ("tagged with a dash", f"{AGENT} \u2014 {line}"),
                     ("a link labelled with the address", f"[{AGENT}]({MEMBER}) {line}"),
                     ("the server's own HTML mention", f'<a href="{MEMBER}">{AGENT}</a> {line}'),
-                    ("a link labelled with the local part", f"[@{AGENT[1:].split(':')[0].upper()}]({MEMBER}), {line}"))
+                    ("a link labelled with the local part", f"[@{AGENT[1:].split(':')[0]}]({MEMBER}), {line}"),
+                    ("tagged, then in emphasis", f"{AGENT} **{AGENT}** _{AGENT}_: {line}"), ("in emphasis, then tagged", f"_{AGENT}:_ {said}"),
+                    ("a server name in capitals", f"{AGENT} {AGENT.replace('example', 'EXAMPLE')} {line}"),
+                    ("a label in emphasis", f"[**{AGENT}**]({MEMBER}) {line}"), ("a tag in the label", f'<a href="{MEMBER}"><b>Muse Agent</b></a> {line}'))
 
     def own_words(self, line):
         """The line beside words of the sender's own that a client or a reader may take for wrapping."""
@@ -248,6 +251,62 @@ class StillOpen(unittest.TestCase):
                         code, said = self.wait(tid)
                         self.assertEqual((code, self.lines()), (cli.REPLY_POSTED, [self.body(still_open.WAIT_LINE, sender)]), said)
                         self.assertFalse((self.results / f"{tid}.txt").exists(), "the item stays open")
+
+    # Two members each, whose addresses differ in one character that Markdown, or a careless reading, drops or folds.
+    LOOK_ALIKES = [(f"@a{c}b:example.org", "@ab:example.org") for c in "._=-/+"] + [
+        ("@_ab_:example.org", "@ab:example.org"), ("@a__b:example.org", "@a_b:example.org"), ("@Ab:example.org", "@ab:example.org"),
+        ("@ab:ex-ample.org", "@ab:example.org"), ("@ab:example.org:8448", "@ab:example.org")]
+
+    @staticmethod
+    def named(who):
+        """A member as a sender or a client writes them, each no more than a mention."""
+        to, local = "https://matrix.to/" + f"#/{who}", who[1:].split(":")[0]
+        coded = "https://matrix.to/" + "#/" + "".join(c if c.isalnum() else f"%{ord(c):02X}" for c in who)
+        return (who, f"**{who}**", f"_{who}_", f"[{who}]({to})", f"[{local}]({coded})", f"[@{local}]({who})", f'<a href="{to}">{who}</a>',
+                f'<strong><a href="{coded}">{local}</a></strong>')
+
+    def is_line(self, text, extra=""):
+        self.clear()
+        self.task(text=text, extra=extra)
+        return still_open.is_a_line(self.tasks / f"{TID}.txt", self.results)
+
+    def test_two_members_with_look_alike_addresses_are_two(self):
+        for pair in self.LOOK_ALIKES:
+            for one, two in (pair, pair[::-1]):
+                for a in self.named(one):
+                    for b in self.named(two):
+                        with self.subTest(a=a, b=b):
+                            self.assertFalse(self.is_line(f"{a} {b} {still_open.WAIT_LINE}"))
+        self.clear()
+        self.task(text=f"@a_b:example.org @ab:example.org {still_open.WAIT_LINE}")
+        self.assertEqual((self.wait()[0], len(self.lines())), (cli.REPLY_POSTED, 1))
+        self.assertFalse((self.results / f"{TID}.txt").exists(), "not closed")
+
+    def test_the_same_member_in_two_forms_is_one(self):
+        for who in sorted({who for pair in self.LOOK_ALIKES for who in pair}):
+            for a in self.named(who):
+                for b in self.named(who):
+                    with self.subTest(a=a, b=b):
+                        self.assertTrue(self.is_line(f"{a} \u2014 {b}: {still_open.WAIT_LINE}"))
+
+    def test_a_label_that_names_a_look_alike_is_the_senders_own(self):
+        for pair in self.LOOK_ALIKES:
+            for one, two in (pair, pair[::-1]):
+                labels = [two] + [two[1:].split(":")[0]] * (two.split(":")[0] != one.split(":")[0])
+                for label in labels:
+                    with self.subTest(to=one, label=label):
+                        self.assertFalse(self.is_line(f"[{label}](https://matrix.to/" + f"#/{one}) {still_open.WAIT_LINE}"))
+        # The sender's name counts for the sender alone.
+        ab, a_b = "@ab.agent:example.org", "@a_b.agent:example.org"
+        for to, bare in ((ab, True), (a_b, False)):
+            self.clear()
+            self.task(sender=ab, extra="sender_name: Dot\n", text="[Dot](https://matrix.to/" + f"#/{to}) {still_open.WAIT_LINE}")
+            self.assertEqual(still_open.is_a_line(self.tasks / f"{TID}.txt", self.results), bare)
+
+    def test_an_address_that_goes_on_is_no_mention(self):
+        for text in ("@ab:example.org/x", "@ab:example.org.", "@ab:example.org?x", "@ab:example.org:99999", "[ab](@ab:example.org?x)", "@ab"):
+            with self.subTest(text):
+                self.assertFalse(self.is_line(f"{text} {still_open.WAIT_LINE}"))
 
     def test_a_message_nobody_can_parse_stays_open_and_stops_nobody_elses_line(self):
         deep = "[" * 60000

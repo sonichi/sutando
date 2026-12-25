@@ -452,7 +452,7 @@ the person to write again if they still need it. The keepawake run says one line
 speaks for every open message they had written there by then. On a DotSpace a line whose send had no clear
 outcome is sent again under the same key, for 10 minutes and 5 tries; elsewhere it is not.
 `wait` exits 0 only when the room was told. A message that is nothing but such a line, the mention of one member before it aside (also
-several times in a row), gets none back when an agent sent it: the keepawake run skips it, and `wait` closes it with `[no-send]` and exits 1.
+several times in a row; two spellings are one member only when the address is the same, letter for letter), gets none back when an agent sent it: the keepawake run skips it, and `wait` closes it with `[no-send]` and exits 1.
 A link to a member counts as a mention only when its label is their address, its local part or the display name
 known here for that address: the sender's from the task, this agent's own from the last `hold --ask`. Any other
 label is the sender's own words, and such a message gets a line. An agent is one whose name ends in `.agent`, or one the server lists or marks as an agent in the task. Anyone
