@@ -56,7 +56,7 @@ class _Loop:
               "_heartbeat_singleton", "_post_heartbeat", "_req", "_write_task",
               "_post_task_ack", "_post_ready_results", "_post_proactive",
               "_reconcile_abandoned", "_reconcile_orphan_results", "_emit_gateway_status",
-              "_save_inflight", "_log", "RESULTS_DIR")
+              "_save_inflight", "_log", "RESULTS_DIR", "_quick_empty_pause")
 
     def __init__(self, gw, poll_raises=None, advance=0.0):
         self.gw, self.poll_raises, self.advance = gw, poll_raises, advance
@@ -91,6 +91,8 @@ class _Loop:
         gw._acquire_singleton = lambda *a, **k: True
         gw._load_inflight = lambda *a, **k: set()
         gw._heartbeat_singleton = lambda *a, **k: self._alive.pop(0) if self._alive else False
+        # An empty poll here stands for one the relay held, whatever the fake clock says of it.
+        gw._quick_empty_pause = lambda *a: 0
         for noop in ("_recover_orphan_proactive", "_maybe_start_event_channel",
                      "_post_heartbeat", "_post_task_ack", "_post_ready_results",
                      "_post_proactive", "_reconcile_orphan_results"):
@@ -425,6 +427,58 @@ class LongPollTimeoutTest(unittest.TestCase):
                         self.gw._serve_once(9.0)
                     polls = [p for p in asked if p.startswith("/v1/tasks?")]
                     self.assertEqual([p.partition("&")[2] for p in polls], [(words + tail)[1:]])
+
+
+class QuickEmptyAnswerTest(unittest.TestCase):
+    """A relay that answers "nothing" at once must not be asked again and again, and a held poll is never followed
+    by a pause, so a message that arrives as usual is not late."""
+
+    def setUp(self):
+        self.gw = _GW
+
+    def polls_at(self, answers, url="https://chat.s.space/relay", until=300.0):
+        """When each poll was made: `answers` gives (seconds it took, tasks) per poll, the last one for good."""
+        at, answers = [], list(answers)
+        with _Loop(self.gw, poll_raises=None) as loop:
+            clock, start = loop.clock, loop.clock.now
+
+            def req(method, path, *a, **k):
+                if not path.startswith("/v1/tasks?wait="):
+                    return {}
+                at.append(clock.now - start)
+                took, tasks = answers.pop(0) if len(answers) > 1 else answers[0]
+                clock.now += took + 0.001        # no answer takes no time at all
+                return {"tasks": tasks}
+            self.gw._req, self.gw.URL = req, url
+            self.gw._quick_empty_pause = loop._saved["_quick_empty_pause"]
+            self.gw._heartbeat_singleton = lambda *a, **k: clock.now - start < until and len(at) < 5000
+            loop.run()
+        return at
+
+    def test_answers_that_come_at_once_are_asked_for_ever_more_rarely(self):
+        at = self.polls_at([(0.0, [])])
+        gaps = [round(b - a) for a, b in zip(at, at[1:])]
+        self.assertEqual(gaps[:6], [1, 2, 4, 8, 16, self.gw.POLL_WAIT])
+        self.assertLessEqual(len(at), 17, "300 seconds; without the pause it is thousands")
+
+    def test_a_relay_that_may_answer_at_once_is_asked_every_two_seconds(self):
+        at = self.polls_at([(0.0, [])], url="https://relay.example.org")
+        self.assertEqual([round(b - a) for a, b in zip(at, at[1:])][:4], [1, 2, 2, 2])
+
+    def test_a_held_poll_and_one_that_brought_a_task_are_followed_by_the_next_at_once(self):
+        held = float(self.gw.POLL_WAIT)
+        task = [{"id": "task-1", "task": "x", "channel_id": "!r:x", "user_id": "@u:x"}]
+        at = self.polls_at([(held, []), (3.0, task), (0.0, task), (held, [])], until=held + 5)
+        self.assertEqual([round(t) for t in at[:4]], [0, held, held + 3, held + 3])
+
+    def test_the_pause_starts_over_after_a_task_or_a_held_poll(self):
+        held = float(self.gw.POLL_WAIT)
+        task = [{"id": "task-1", "task": "x", "channel_id": "!r:x", "user_id": "@u:x"}]
+        for name, ends in (("a task", (0.0, task)), ("a held poll", (held, []))):
+            with self.subTest(name):
+                at = self.polls_at([(0.0, []), (0.0, []), ends, (0.0, [])], until=held + 20)
+                gaps = [round(b - a) for a, b in zip(at, at[1:])]
+                self.assertEqual(gaps[:5], [1, 2, ends[0], 1, 2])
 
 
 class AckFirstInTheLoopTest(unittest.TestCase):

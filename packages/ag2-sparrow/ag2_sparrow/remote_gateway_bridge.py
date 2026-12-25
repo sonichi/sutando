@@ -12968,6 +12968,17 @@ _LOCK_STALE_S = _WS_STALE_SECONDS
 _LOCK_LOST = threading.Event()
 _LOCK_HB_MUTEX = threading.Lock()
 _POLL_BACKOFF_MAX_S = 60
+# A relay that answers "nothing" at once would be asked again without a pause. AG2's own hold a poll, so there it is a
+# fault and the pause may grow; the protocol lets any other relay answer at once, so there it stays short.
+QUICK_EMPTY_MAX_S, QUICK_EMPTY_MAX_ELSEWHERE_S = 30, 2
+
+
+def _quick_empty_pause(pause: float, elapsed: float, asked: float) -> float:
+    """The pause after an empty answer that took `elapsed` of the `asked` seconds, given the last one; 0 when the
+    relay held the poll, as it does whenever nothing is wrong."""
+    if elapsed >= asked / 2:
+        return 0
+    return min(pause * 2 or 1, QUICK_EMPTY_MAX_S if _empty_is_lost() else QUICK_EMPTY_MAX_ELSEWHERE_S)
 # Typical worst case for one pass (a queued retry backlog can exceed it): the
 # long poll at its timeout, the largest backoff and two requests, doubled.
 _LOCK_PASS_MAX_S = 2 * (POLL_READ_TIMEOUT_S + _POLL_BACKOFF_MAX_S + 2 * _REQ_TIMEOUT_S)
@@ -13846,6 +13857,7 @@ def main() -> int | None:
     poll_ok_awake = time.monotonic()  # poll_grace_since on the clock a host sleep does not advance
     last_poll_ok: float | None = None
     poll_failures = 0  # consecutive network failures; the next good poll resets it
+    quick_empty: float = 0  # the pause after the last empty answer that came at once
     stall_anchor = time.monotonic()  # excludes system sleep on macOS, unlike time.time()
     _emit_gateway_status(False, error="starting — not yet connected")
     refresh_routing(force=True)  # the owner's DM comes from the gateway at connect, not from a pin
@@ -13891,9 +13903,10 @@ def main() -> int | None:
                 wake_outbound()
             prev_ok, prev_ok_awake = poll_grace_since, poll_ok_awake
             _RESP_META.last = None
+            asked, asked_at = _poll_wait(inflight), time.monotonic()
             try:
                 # The whole poll is bounded, not each socket read: a body that drips held it open.
-                resp = _req("GET", _poll_path(_poll_wait(inflight)),
+                resp = _req("GET", _poll_path(asked),
                             timeout=POLL_READ_TIMEOUT_S,
                             deadline=time.monotonic() + POLL_READ_TIMEOUT_S)
                 last_poll_ok = poll_grace_since = time.time()
@@ -13954,6 +13967,9 @@ def main() -> int | None:
             # A timed-out poll claims nothing: not connected, last_ok_ts stays at the last answer.
             _emit_gateway_status(answered and last_poll_ok is not None, poll_ok_ts=last_poll_ok,
                                  error=None if answered else _POLL_TIMED_OUT)
+            quick_empty = 0 if tasks or not answered else _quick_empty_pause(quick_empty, received_at - asked_at, asked)
+            if quick_empty:
+                time.sleep(min(quick_empty, _poll_wait(inflight)))  # never past a held task's next beat
         except urllib.error.HTTPError as e:
             if e.code in (401, 403):
                 if _recover_auth(e.code):
