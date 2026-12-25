@@ -1969,7 +1969,7 @@ class DialogBelow(unittest.TestCase):
                  bypass + "\n\n  ↑ 3 more\n  ◯ general-purpose  waiting on 2 shells\n  ↓ 2 more\n", "  Other 9 · 5h 12.5% · 7d 3%\n" + bypass + "\n",
                  "  ⎿  Automatic continue stopped · your login changed or ended · send a prompt to continue\n" + bypass + "\n",
                  "  ⚠ Usage limit reached · Continuing shortly · esc to cancel\n" + bypass + "\n",
-                 *(p.read_text() for p in sorted((REPO / "tests/fixtures/claude-below-box").glob("*.txt")))]
+                 *(p.read_text().replace("\\x1b", "\x1b") for p in sorted((REPO / "tests/fixtures/claude-below-box").glob("*.txt")))]
         for below in known:
             self.assertIsNone(pg.unknown_below(self.BOX + below, pg.CLAUDE, 100), below)
         for row in ("Delete it? (yes/no)", "◉ Opus", "Opus", "Opus Sonnet Haiku", "Sonnet · Opus · Haiku", "Really? · 7d 3%", "◯ general-purpose  a helper with no list above it",
