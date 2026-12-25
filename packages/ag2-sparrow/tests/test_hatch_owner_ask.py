@@ -52,6 +52,7 @@ class Space:
         self.safe_refuses = self.lookup = self.no_messages = False
         self.cut_questions, self.cut_action = False, ""
         self.steps = None  # agent.setup.steps' result, or None while it cannot be read
+        self.one_copy, self.unposted = False, set()  # refuse a card equal to one still open, as a newer server does
         self.full = False  # the owner has no place left for one more card
         self.posted, self.after_post = [], []  # the cards in the DM; what the next asks are answered with once done
         space = self
@@ -125,6 +126,14 @@ class Space:
         known = self.operations.get(a["operation_id"])
         if known and known[0] != words:
             return False, {"code": "CONFLICT", "message": "operation_id is already bound to another request"}
+        if not known and self.one_copy:
+            card = ("prompt", "options", "target_members")
+            for (_w, other), op in zip(self.operations.values(), self.operations):
+                q = self.questions[other]
+                if q["status"] == "pending" and all(q[k] == a["arguments"][k] for k in card):
+                    lost = other in self.unposted
+                    return False, {"code": "CONFLICT", "error_code": "open_question_exists", "details": {
+                        "reason": "open_question_exists", "same_question_id": other, "posted": not lost, **({"operation_id": op} if lost else {})}}
         if not known and self.full:
             return False, {"code": "RATE_LIMITED", "error_code": "open_question_limit", "status": 429, "details": {
                 "reason": "open_question_limit", "limit": 10, "next_place_at": self.full if isinstance(self.full, str) else None,
@@ -1296,6 +1305,112 @@ class AnotherAdapter(Base):
         with mock.patch.object(owner_question, "RETRY_AFTER_S", 0.0):
             owner_question.sweep(own)
         self.assertEqual(own.held, [TID])
+
+
+class SameQuestion(Base):
+    """A server that refuses a card word for word like one still open."""
+    SECOND = "task-1784700000002"
+
+    def setUp(self):
+        super().setUp()
+        self.space.one_copy = True
+        self.task(self.SECOND, ASKER, ROOM, "Post our launch date in Design for your owner", name="Design", tier="team")
+
+    def test_the_second_asker_is_told_at_once_and_the_first_card_stands(self):
+        self.assertEqual(self.hold()[0], cli.REPLY_POSTED)
+        code, said = self.hold(tid=self.SECOND)
+        self.assertEqual((code, self.said(self.SECOND)), (cli.REPLY_NOT_POSTED, f"{ASKER} {owner_question.ALREADY_ASKED}\n"), said)
+        self.assertEqual((len(self.space.asks()), self.space.posted, task_hold.read_ask(self.results, self.SECOND)), (2, ["q_1"], None))
+        self.space.answer("decline")
+        self.assertEqual(owner_ask.sweep(self.cfg, self.results, self.tasks), 1)
+        self.assertEqual(self.said(), f"{ASKER} {owner_question.ENDED['declined']}\n", "the first message gets the outcome")
+
+    def test_so_it_is_when_the_first_card_is_not_confirmed(self):
+        self.space.unposted = {"q_1"}
+        self.space.after_post = [(503, {})] * owner_question.TRIES
+        self.assertEqual((self.hold()[0], self.record()["card"]), (cli.REPLY_POSTED, owner_question.MAY_STAND))
+        self.hold(tid=self.SECOND)
+        self.assertEqual(self.said(self.SECOND), f"{ASKER} {owner_question.ALREADY_ASKED}\n")
+
+    def test_a_card_whose_answer_got_lost_is_known_though_the_server_names_only_its_own_id(self):
+        self.space.after_post = [(503, {})] * owner_question.TRIES
+        self.hold()
+        self.assertEqual(self.record()["card"], owner_question.MAY_STAND)
+        self.hold(tid=self.SECOND)
+        self.assertEqual(self.said(self.SECOND), f"{ASKER} {owner_question.ALREADY_ASKED}\n")
+
+    def test_the_outcome_is_promised_only_to_who_asked_first_and_only_while_it_can_come(self):
+        def by_another():
+            self.task(self.SECOND, "@dot.two:example.org", ROOM, "Post our launch date in Design for your owner", name="Design", tier="team")
+        for name, change in (("another person of that name", by_another), ("the first has its answer", lambda: (self.results / f"{TID}.txt").write_text("Done.\n"))):
+            for lost in (False, True):
+                with self.subTest(name, lost=lost):
+                    self.space.after_post = [(503, {})] * (owner_question.TRIES if lost else 0)
+                    self.hold()
+                    change()
+                    self.hold(tid=self.SECOND)
+                    self.assertIn("I couldn't ask them: the same question is already with them. Please ask them directly.", self.said(self.SECOND))
+                    self.assertNotIn("your first message", self.said(self.SECOND))
+                    self.assertEqual(self.space.posted, ["q_1"])
+                self.doCleanups()
+                self.setUp()
+
+    def test_an_equal_card_nobody_here_waits_on_promises_no_outcome(self):
+        self.hold()
+        task_hold.drop_ask(self.results, TID)
+        self.hold(tid=self.SECOND)
+        self.assertIn("I couldn't ask them: the same question is already with them. Please ask them directly.", self.said(self.SECOND))
+
+    def test_a_later_try_that_meets_an_equal_card_ends_the_same_way(self):
+        self.space.full = True
+        self.hold(tid=self.SECOND)
+        self.space.full = False
+        task_hold.write_ask(self.results, self.SECOND, {**task_hold.read_ask(self.results, self.SECOND), "not_before": 0.0})
+        with mock.patch.object(owner_question, "_waits_ahead", return_value=0.0):
+            self.hold()
+        with contextlib.redirect_stderr(io.StringIO()), mock.patch.object(owner_question, "RETRY_AFTER_S", 0.0):
+            owner_ask.sweep(self.cfg, self.results, self.tasks)
+        self.assertEqual(self.said(self.SECOND), f"{ASKER} {owner_question.ALREADY_ASKED}\n")
+
+    def test_after_the_answer_the_same_can_be_asked_again(self):
+        self.hold()
+        self.space.answer("decline")
+        self.assertEqual(self.hold(tid=self.SECOND)[0], cli.REPLY_POSTED)
+        self.assertEqual(self.space.posted, ["q_1", "q_2"])
+
+
+class LockFile(Base):
+    def test_a_lock_that_another_one_makes_at_the_same_moment_is_tried_again(self):
+        real, missed = os.open, []
+
+        def busy(path, flags, *a, **k):
+            if str(path).endswith((".asklock", task_hold.LOCK_NAME)) and len(missed) < 3:
+                missed.append(path)
+                raise FileNotFoundError(2, "No such file or directory", path)
+            return real(path, flags, *a, **k)
+        with mock.patch.object(task_hold.os, "open", busy):
+            self.assertEqual(self.hold()[0], cli.REPLY_POSTED)
+        self.assertEqual((len(missed), self.space.posted), (3, ["q_1"]))
+
+    def test_a_lock_that_never_can_be_made_is_an_error(self):
+        with mock.patch.object(task_hold.os, "open", side_effect=FileNotFoundError(2, "gone")), \
+                mock.patch.object(task_hold.time, "sleep"), self.assertRaises(FileNotFoundError):
+            task_hold._lock_file("x.asklock", 0)
+
+    def test_many_at_once_all_get_it(self):
+        failed = []
+
+        def take(n):
+            try:
+                with task_hold.ask_lock(self.results, f"task-55{n}"):
+                    pass
+            except OSError as e:
+                failed.append(e)
+        for n in range(20):
+            workers = [threading.Thread(target=take, args=(n,)) for _ in range(4)]
+            [w.start() for w in workers]
+            [w.join() for w in workers]
+        self.assertEqual(failed, [])
 
 
 class NoPlace(Base):
