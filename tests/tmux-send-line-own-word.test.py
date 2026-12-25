@@ -50,7 +50,7 @@ class OwnWord(OnTmux):
                           ("continue", {"below": "picker", "helpers": True}, "a dialog stands below it"),
                           ("continue the report", {"helpers": True}, "does not hold exactly 'continue'"),
                           ("Continue", {"helpers": True}, "does not hold exactly 'continue'"),
-                          ("continue", {"copy": True}, "it is not in focus")))
+                          ("continue", {"copy": True}, "the pane is being scrolled")))
 
     def test_an_empty_box_is_done_at_once(self):
         self.pane()

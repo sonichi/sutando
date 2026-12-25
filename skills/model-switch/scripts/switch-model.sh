@@ -300,7 +300,7 @@ GATE="$REPO/src/self_opened_gate.py"
 TYPED=typed
 bash "$SENDER" "$SESSION" "/model $MODEL" --socket "$SOCK" --refuse-if-pending ${EXPECT[@]+"${EXPECT[@]}"} ${STILL[@]+"${STILL[@]}"} > /dev/null; SEND_RC=$?
 # The sender's own exits for "refused before typing" (pane_gate.REFUSED_BEFORE_TYPING).
-case "$SEND_RC" in 3|4|5|6|8) TYPED="";; esac
+case "$SEND_RC" in 3|4|5|6|8|10|11) TYPED="";; esac
 if [ "$SEND_RC" = 12 ]; then
   "$PY" "$GATE" clear --state-dir "$REC_DIR" --session "$SESSION"; account_changed "while its turn to type was awaited; nothing sent"
 elif [ "$SEND_RC" = 125 ]; then

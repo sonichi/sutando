@@ -45,10 +45,11 @@ def draw():
         sys.stdout.write("\x1b[H\x1b[2J" + "\r\n".join(rows)); sys.stdout.flush(); return
     if menu:
         sys.stdout.write("\x1b[H\x1b[2J" + "\r\n".join(MENU)); sys.stdout.flush(); return
+    go_on = turn or os.path.exists(d + "/go_on")       # a turn that something else started
     top = ["● done.", "✻ Worked for 27s · done 6:54 PM"]
-    top += ["✳ Thinking… (2s · esc to interrupt)"] if turn else [
+    top += ["✳ Thinking… (2s · esc to interrupt)"] if go_on else [
         "  ⎿  Automatic continue stopped · your login changed or ended · send a prompt to continue"]
-    if say.get("limit"): top = [r if say["limit"] != "Fable" or i != 1 else FABLE for i, r in enumerate(REFUSED)] + (["✳ Thinking… (2s · esc to interrupt)"] if turn else [])
+    if say.get("limit"): top = [r if say["limit"] != "Fable" or i != 1 else FABLE for i, r in enumerate(REFUSED)] + (["✳ Thinking… (2s · esc to interrupt)"] if go_on else [])
     rows = top + model + ["  a line of work"] * (int((time.time() - began) / 2 + 1).bit_length() % 3 if say.get("moves") else 0) + [RULE, "❯ " + text, RULE, "  ⏵⏵ bypass permissions on"]
     prompt = len(rows) - 2
     if say.get("helpers"):          # as with running helpers: clocks, token counts and the length of the list change all the time

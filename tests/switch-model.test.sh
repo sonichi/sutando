@@ -41,7 +41,13 @@ case " $* " in *" capture-pane "*)
     acc="$acc  ⎿  Set model to $name and saved as your default\n"
     [ -n "${TMUX_PERSIST_SETTINGS:-}" ] && printf '{"model":"%s"}\n' "${TMUX_ACCEPT_AS:-$sent}" > "$TMUX_PERSIST_SETTINGS"
   done
-  printf '%b' "$acc$dlg${TMUX_PANE_TEXT:-────\n❯ \n────\n}";; esac
+  text="$acc$dlg${TMUX_PANE_TEXT:-────\n❯ \n────\n}"
+  # A look of the sender's: the line stands in the box until its Enter, and the pane, its process and its cursor lead the screen.
+  case " $* " in *" display-message "*)
+    [ "$M" -le "$E" ] || { sent="$(grep -- "-l /model" "$TMUX_LOG" | tail -1 | sed 's/.*-l \/model //')"; text="${text/❯ \\n/❯ /model $sent\\n}"; }
+    printf '%%1 4242 5 %s 0\n' "$(( $(printf '%b' "$text" | grep -n '^❯' | tail -1 | cut -d: -f1) - 1 ))";; esac
+  printf '%b' "$text";; esac
+case " $* " in *" capture-pane "*) ;; *" display-message "*"#{pane_id}"*) echo %1; exit 0;; esac
 case " $* " in *" send-keys "*" Escape "*) [ -n "${TMUX_HANG_ESCAPE:-}" ] && exec sleep 60;; esac
 case " $* " in *" send-keys "*" Enter ") [ -n "${TMUX_HANG_ENTER:-}" ] && exec sleep 60;; esac
 exit 0

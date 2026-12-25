@@ -812,6 +812,36 @@ def _unstaged(capture: Optional[str], adapter: RuntimeAdapter, staged: str, widt
     return "\n".join(rows)
 
 
+#: What may_key answers when a key may go; every other word is a state no key goes in.
+MAY = "may"
+
+
+def may_key(capture: str, adapter: RuntimeAdapter = CLAUDE, holds: str = "", width: int = 0, limit: bool = False,
+            or_sign_in_stop: bool = False, below: str = "known", cursor: Optional[tuple] = None) -> tuple:
+    """(state, why, row, text): the one answer to whether a sender's key may go to the composer now, off one screen.
+    MAY: it holds exactly `holds`, the pane still waits on the limit (asked with `limit`), below it stands only what
+    Claude Code is known to draw (`below` "known"; "dialog": no dialog) and the `cursor` (x, y) is in it. Else "unread",
+    "empty", "part" (a beginning of `holds`), "more" (`holds` and letters behind it), "other", "ended" (the pane waits no
+    more), "away" (the cursor is elsewhere) or "below"."""
+    line, row = prompt_line(capture, adapter, width), prompt_row(capture, adapter)
+    if line is None or row is None:
+        return "unread", "no input box is seen", None, ""
+    text = line.text
+    if text != holds:
+        state = ("other" if not holds else "empty" if not text else "more" if text.startswith(holds)
+                 else "part" if holds.startswith(text) else "other")
+        return state, "the input box holds other text" if text else "the input box is empty", row, text
+    if limit and not (staged_stop_holds(capture, adapter, holds, or_sign_in_stop, width) if holds else
+                      limit_holds(capture, adapter) or (or_sign_in_stop and stopped_by_sign_in(capture, adapter))):
+        return "ended", "the pane no longer waits on the usage limit alone", row, text
+    why = unknown_below(capture, adapter, width, holds) if below == "known" else dialog_below(capture, adapter, width)
+    if why:
+        return "below", why, row, text
+    if cursor is not None and cursor[1] != row:
+        return "away", "the cursor is not in the input box", row, text
+    return MAY, "", row, text
+
+
 def observe(socket_path: str, session: str, adapter: RuntimeAdapter, tmux_bin: str = "tmux",
             runner: Callable = subprocess.run, env: Optional[dict] = None, workspace=None,
             probe=False) -> Verdict:
@@ -1035,6 +1065,13 @@ def main(argv: Optional[List[str]] = None) -> int:
     lh.add_argument("--staged", default=None,
                     help="after a write: the composer must hold exactly this text (staged_stop_holds)")
     lh.add_argument("--width", type=int, default=0, help="pane width, to rejoin a wrapped staged line")
+    mk = sub.add_parser("may-key", help="one screen (stdin) with its first line '<pane id> <pid> <x> <y> <mode>': may a key go?")
+    mk.add_argument("--runtime", required=True, choices=sorted(ADAPTERS))
+    mk.add_argument("--holds", default="", help="what the composer must hold, exactly")
+    mk.add_argument("--width", type=int, default=0)
+    mk.add_argument("--limit", action="store_true", help="the pane must still wait on a usage limit")
+    mk.add_argument("--or-sign-in-stop", action="store_true")
+    mk.add_argument("--below", choices=("known", "dialog"), default="known")
     sf = sub.add_parser("save-frame")
     sf.add_argument("--workspace", required=True)
     sf.add_argument("--seat", required=True)
@@ -1146,6 +1183,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         if why:
             print(why)
         return EXIT_UNSAFE if why else 0
+    if a.cmd == "may-key":
+        at, _, text = _read_stdin().partition("\n")
+        at = at.split()
+        cursor = (int(at[2]), int(at[3])) if len(at) == 5 and at[2].isdigit() and at[3].isdigit() else None
+        state, why, _, held = (("unread", "the pane did not answer", None, "") if cursor is None else
+                               may_key(text, adapter, a.holds, a.width, a.limit, a.or_sign_in_stop, a.below, cursor))
+        print(state, len(held), why)
+        return 0 if state == MAY else EXIT_UNSAFE
     if a.cmd == "limit-holds":
         text = _read_stdin()
         if a.staged is not None:
