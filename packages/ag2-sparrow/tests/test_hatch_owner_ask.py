@@ -451,8 +451,8 @@ class Asking(Base):
     def refused_for(self, seconds, connected=True):
         """One keepawake run after the sign-in was refused for `seconds`."""
         record = self.record()
-        if "refused_since" in record:
-            task_hold.write_ask(self.results, TID, {**record, "refused_since": time.time() - seconds, "replayed_at": 0})
+        if "refused_at" in record:
+            task_hold.write_ask(self.results, TID, {**record, "refused_s": seconds, "refused_at": time.time(), "replayed_at": 0})
         code = cli.SPARROW_OK if connected else cli.SPARROW_OK + 1
         with mock.patch.object(cli, "check_sparrow", lambda *a, **k: (code, "")):
             return self.later(owner_ask.RETRY_AFTER_S + 1)
@@ -471,12 +471,12 @@ class Asking(Base):
                     self.assertEqual(self.hold()[0], cli.REPLY_POSTED)
                     self.later(owner_ask.RETRY_AFTER_S + 1)
                 self.assertEqual((self.record()["state"], self.said()), ("sending", None))
-                self.assertIn("refused_since", self.record())
+                self.assertIn("refused_at", self.record())
                 self.assertIsNotNone(task_hold.read(self.results, TID))
                 self.space.answer("approve")
                 self.later(owner_ask.RETRY_AFTER_S + 1)
                 self.assertEqual((self.record()["state"], self.space.posted), ("approved", ["q_1"]))
-                self.assertNotIn("refused_since", self.record())
+                self.assertNotIn("refused_at", self.record())
 
     def test_a_lasting_refusal_is_told_once_to_the_asker_and_once_to_the_owner_and_nothing_closes(self):
         for how in self.SIGNED_OUT:
@@ -503,17 +503,17 @@ class Asking(Base):
         for tid in (TID, second):
             self.assertEqual(self.hold(tid=tid)[0], cli.REPLY_POSTED)
 
-        def refused_run(since):
+        def refused_run(seconds):
             with self.signed_out("401"), mock.patch.object(cli, "check_sparrow", lambda *a, **k: (cli.SPARROW_OK, "")):
                 owner_ask.sweep(self.cfg, self.results, self.tasks)
                 for tid in (TID, second):
-                    task_hold.write_ask(self.results, tid, {**task_hold.read_ask(self.results, tid), "refused_since": since})
+                    task_hold.write_ask(self.results, tid, {**task_hold.read_ask(self.results, tid), "refused_s": seconds})
                 owner_ask.sweep(self.cfg, self.results, self.tasks)
-        refused_run(time.time() - 4000)
-        refused_run(time.time() - 4000)
+        refused_run(4000)
+        refused_run(4000)
         self.assertEqual((len(self.lines_about(owner_ask.OWNER_REFUSED)), len(self.lines_about(still_open.OVERDUE_LINE))), (1, 2))
         owner_ask.sweep(self.cfg, self.results, self.tasks)
-        refused_run(time.time() - 3700)
+        refused_run(3700)
         self.assertEqual((len(self.lines_about(owner_ask.OWNER_REFUSED)), len(self.lines_about(still_open.OVERDUE_LINE))), (2, 2))
 
     def test_the_owners_line_waits_for_a_listener_that_can_send_it(self):
@@ -538,8 +538,46 @@ class Asking(Base):
         with self.signed_out("503"):
             self.refused_for(0)
             self.refused_for(owner_ask.REFUSED_TOLD_S + 60)
-        self.assertNotIn("refused_since", self.record())
+        self.assertNotIn("refused_at", self.record())
         self.assertEqual((self.lines_about(still_open.OVERDUE_LINE), self.lines_about(owner_ask.OWNER_REFUSED)), ([], []))
+
+    def runs(self, *answers, every=15 * 60):
+        """Keepawake runs `every` seconds apart, each meeting one answer of the server; (asker told, owner told) after each."""
+        told, clock = [], time.time()
+        for how in answers:
+            clock += every
+            with mock.patch("time.time", lambda now=clock: now), mock.patch.object(cli, "check_sparrow", lambda *a, **k: (cli.SPARROW_OK, "")), \
+                    (self.signed_out(how) if how else contextlib.nullcontext()):
+                owner_ask.sweep(self.cfg, self.results, self.tasks)
+            told.append((len(self.lines_about(still_open.OVERDUE_LINE)), len(self.lines_about(owner_ask.OWNER_REFUSED))))
+        return told
+
+    def test_only_a_server_that_goes_on_refusing_is_told(self):
+        no, yes = (0, 0), (1, 1)
+        for name, answers, want in (
+                ("an hour of refusals", ["401"] * 6, [no] * 4 + [yes] * 2),
+                ("one refusal, then away", ["401"] + ["503"] * 8, [no] * 9),
+                ("one refusal, away, then one more", ["401"] + ["503"] * 8 + ["401"], [no] * 10),
+                ("away in between does not feed the hour", ["401", "401", "503", "401", "401", "503", "403", "403", "401"], [no] * 8 + [yes]),
+                ("a long hour, but the last answer is no refusal", ["401"] * 4 + ["503"], [no] * 5),
+                ("it worked in between", ["401"] * 3 + [""] + ["401"] * 4, [no] * 8)):
+            with self.subTest(name):
+                self.setUp()
+                self.assertEqual(self.hold()[0], cli.REPLY_POSTED)
+                self.assertEqual(self.runs(*answers), want)
+                self.assertIsNone(self.said(), "nothing closes")
+
+    def test_a_computer_that_slept_counts_no_more_than_half_an_hour_of_it(self):
+        self.assertEqual(self.hold()[0], cli.REPLY_POSTED)
+        self.assertEqual(self.runs("401", "401", "401", every=9 * 3600), [(0, 0), (0, 0), (1, 1)])
+
+    def test_an_old_refusal_is_not_told(self):
+        self.assertEqual(self.hold()[0], cli.REPLY_POSTED)
+        for age, told in ((owner_ask.REFUSED_FRESH_S + 60, 0), (owner_ask.REFUSED_FRESH_S - 60, 1)):
+            task_hold.write_ask(self.results, TID, {**self.record(), "refused_s": 4000.0, "refused_at": time.time() - age, "refused_last": True})
+            with mock.patch.object(cli, "check_sparrow", lambda *a, **k: (cli.SPARROW_OK, "")):
+                owner_ask._tell_refused(self.cfg, self.results, self.tasks, "")
+            self.assertEqual(len(self.lines_about(owner_ask.OWNER_REFUSED)), told)
 
     def test_only_these_four_words_say_that_there_is_no_card(self):
         self.assertEqual(set(agent_actions.REFUSALS), {"INVALID_INPUT", "UNAUTHORIZED", "FORBIDDEN", "NOT_FOUND"})

@@ -31,8 +31,10 @@ USED_QUIET_S = 3600.0
 RETRY_AFTER_S = 60.0
 UNCONFIRMED = ("sending", "unknown")
 SWEEP_BUDGET_S = 45.0
-# This long only refused sign-ins, and the asker and the owner are told; a slip or a new token being set ends sooner.
-REFUSED_TOLD_S = 3600.0
+# This long refused, and the asker and the owner are told; a slip or a new token being set ends sooner. Time counts
+# between two refusals in a row, at most REFUSED_GAP_S of it, and the last must be at most REFUSED_FRESH_S old.
+REFUSED_TOLD_S, REFUSED_GAP_S, REFUSED_FRESH_S = 3600.0, 30 * 60.0, 10 * 60.0
+_REFUSED = ("refused_s", "refused_at", "refused_last", "owner_told")
 OWNER_REFUSED = ("The server doesn't accept my sign-in for question cards. I can't confirm that my cards reach you, or read "
                  "your answers to them. Please give me a new sign-in. Your answers count once it works.")
 OPTIONS = [{"id": "approve", "label": "Approve"}, {"id": "decline", "label": "Decline"}]
@@ -68,13 +70,17 @@ def client(cfg: dict) -> agent_actions.Client:
 
 
 def _seen(record: dict, e: "Exception | None" = None) -> dict:
-    """`record` with since when the server has only refused this agent's sign-in; an answer (no `e`) ends that,
-    another failure says nothing about it."""
+    """`record` with how long the server has refused this agent's sign-in (`refused_s`) and when it last did
+    (`refused_at`). An answer (no `e`) ends that; another failure says nothing about the sign-in, so the time around
+    it does not count (`refused_last`: whether the last try was a refusal)."""
     if e is None:
-        return {k: v for k, v in record.items() if k not in ("refused_since", "owner_told")}
-    if isinstance(e, NoSignIn) or getattr(e, "code", "") in agent_actions.SIGN_IN_REFUSED:
-        return {"refused_since": time.time(), **record}
-    return record
+        return {k: v for k, v in record.items() if k not in _REFUSED}
+    if not (isinstance(e, NoSignIn) or getattr(e, "code", "") in agent_actions.SIGN_IN_REFUSED):
+        return {**record, "refused_last": False} if "refused_at" in record else record
+    now, gap = time.time(), 0.0
+    if record.get("refused_last"):
+        gap = min(max(now - record["refused_at"], 0.0), REFUSED_GAP_S)
+    return {**record, "refused_s": record.get("refused_s", 0.0) + gap, "refused_at": now, "refused_last": True}
 
 
 def _plain(text: str, limit: int) -> str:
@@ -389,7 +395,7 @@ def _check(cfg: dict, result_dir: Path, task_dir: Path, tid: str, record: dict, 
     try:
         call = client(cfg)
         now = verdict(_question(call, record["question_id"], record["room"]), record)
-        if "refused_since" in record:
+        if "refused_at" in record:
             record = _seen(record)
             task_hold.write_ask(result_dir, tid, record)
     except (agent_actions.ActionError, NotAsked):
@@ -537,21 +543,26 @@ def sweep(cfg: dict, result_dir: Path, task_dir: Path, instance: str = "", clock
     return done
 
 
+def _refused_long(record: dict) -> bool:
+    return (record.get("refused_s", 0.0) >= REFUSED_TOLD_S and record.get("refused_last") is True
+            and 0 <= time.time() - record["refused_at"] <= REFUSED_FRESH_S)
+
+
 def _tell_refused(cfg: dict, result_dir: Path, task_dir: Path, instance: str) -> None:
-    """Once the sign-in was refused for REFUSED_TOLD_S: one still-open line to each asker, and one line to the owner
+    """Once the sign-in was refused for REFUSED_TOLD_S, and just now again: one still-open line to each asker, and one line to the owner
     for all of it. The items stay open, since a card may stand and its answer counts once the sign-in works."""
     late = {tid: r for tid, r in task_hold.asks(result_dir).items()
             if (r["state"] == "open" or r["state"] in UNCONFIRMED) and (task_dir / f"{tid}.txt").exists()
-            and not _cli.task_settled(result_dir, tid) and time.time() - r.get("refused_since", time.time()) >= REFUSED_TOLD_S}
+            and not _cli.task_settled(result_dir, tid) and _refused_long(r)}
     # A listener that is not connected can't send the line; the health check already says why.
     up = late and _cli.check_sparrow(Path(cfg.get("STATE_DIR") or _dirs.state_dir()), instance=instance)[0] == _cli.SPARROW_OK
     if up and not any(r.get("owner_told") for r in late.values()):
-        since = int(min(r["refused_since"] for r in late.values()))
-        _cli._publish_once(result_dir / proactive_routing.proactive_filename(f"sign-in-refused-{since}"), OWNER_REFUSED + "\n")
-    for tid, seen in late.items():
+        _cli._publish_once(result_dir / proactive_routing.proactive_filename(f"sign-in-refused-{int(time.time() * 1000)}"),
+                           OWNER_REFUSED + "\n")
+    for tid in late:
         with task_hold.ask_lock(result_dir, tid):
             record = task_hold.read_ask(result_dir, tid)
-            if record is None or record.get("refused_since") != seen["refused_since"]:
+            if record is None or not _refused_long(record):
                 continue
             if not record.get("asker_told"):
                 _tell_asker(result_dir, task_dir, tid, record, instance)
@@ -567,4 +578,4 @@ def _tell_asker(result_dir: Path, task_dir: Path, tid: str, record: dict, instan
             + (f"{sender} " if valid_mxid(sender) else "") + still_open.OVERDUE_LINE + "\n")
     with delivery_destination.send_lock(result_dir):
         if not _cli.task_settled(result_dir, tid):
-            _cli._publish_once(result_dir / proactive_routing.about_task_filename(tid, int(record["refused_since"])), body)
+            _cli._publish_once(result_dir / proactive_routing.about_task_filename(tid, int(record["refused_at"])), body)

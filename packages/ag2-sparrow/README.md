@@ -460,7 +460,7 @@ so two agents nobody can tell from people stop too. Such an item stays open. An 
 proposal on stdin (at most 1,200 characters; without `--ask` the card says only who asked
 for what). It asks the owner first: one `room.question.ask` card in the agent's DM with its
 owner, Approve or Decline, answerable by the owner alone and open for 7 days, sent with the
-relay token Sparrow already holds. When the server has refused that sign-in for an hour, the asker gets one
+relay token Sparrow already holds. When the server has refused that sign-in for an hour, and still does (time in which it was only away does not count), the asker gets one
 "it isn't done yet" line and the owner one line that a new sign-in is needed; the item stays open, and an answer
 the owner gave meanwhile counts once the sign-in works. The proposal, the operation id (`hold-<task id>`) and the
 question's id are kept in `RESULT_DIR/.task-holds/<task id>.ask`, written before the call, so
