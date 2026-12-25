@@ -658,6 +658,9 @@ def main() -> int:
     check(len(gw2.posts) == n and sum(e["state"] == "acked" for e in kept.values()) == owner_notice.ACKED_KEPT
           and owner_notice.entry_id("still-open", "") in kept,
           f"g) only acknowledged entries age out, the newest {owner_notice.ACKED_KEPT} kept: {len(kept)}")
+    acked = {k for k, e in kept.items() if e["state"] == "acked"}
+    check(acked == {owner_notice.entry_id(f"q{i}", "") for i in range(8, n)},
+          "g) and those are the last acknowledged, not the last by name")
 
     print("g) a ledger that cannot be read, and two runs at once")
     for label, text in (("corrupt", "{not json"), ("of the wrong shape", '["a"]'),

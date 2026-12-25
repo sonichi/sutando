@@ -219,6 +219,17 @@ def set_task_file(path):
     _TASK_FILE = path
 
 
+def task_only_read(path):
+    """Why a post for this task is refused: its message was only read (`watched_tasks`); "" when it may go."""
+    if not path or not _core_src_on_path():
+        return ""
+    try:
+        import watched_tasks
+    except ImportError:         # an older core: its tasks carry no such words
+        return ""
+    return watched_tasks.REFUSED if watched_tasks.file_only_read(path) is not False else ""
+
+
 def _room_credential(room_id):
     """(gateway_url, token) the core's `connections.room_credential` names for `room_id`, or None
     to keep the single-connection chain below. Raises RoomConnectionError on its refusal."""
