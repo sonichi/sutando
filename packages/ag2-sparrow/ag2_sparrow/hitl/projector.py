@@ -135,6 +135,11 @@ class _Unclear(Exception):
     """A send of this card whose result cannot be told: it may be on screen, so nothing new is posted."""
 
 
+class _Held(Exception):
+    """The sender sent nothing (it answered `{}`): the old key is tried again first, and the wait
+    counts for nothing toward PROJECTION_UNCLEAR_MAX_S."""
+
+
 def _first_card(manager: HitlManager, send: Sender, req: HumanRequirement, payload: Dict,
                 target: Optional[str]) -> Optional[str]:
     """The event id to edit for `req`, which may be one this process never heard of; None to post.
@@ -155,7 +160,14 @@ def _first_card(manager: HitlManager, send: Sender, req: HumanRequirement, paylo
         return None
     if tried >= req.revision:
         return None
-    first = send(wire_safe({**payload, "dedupe_key": f"hitl:{req.id}:{tried}", "op": "message"}))
+    try:
+        first = send(wire_safe({**payload, "dedupe_key": f"hitl:{req.id}:{tried}", "op": "message"}))
+    except Exception as e:  # noqa: BLE001 — a clear refusal of a repeat is unclear, not "never posted"
+        if _refusal_code(e) is not None:
+            raise _Unclear() from e
+        raise
+    if first is None or first == {}:
+        raise _Held()
     event_id = str(first.get("event_id") or "") if isinstance(first, dict) else ""
     if event_id:
         manager.record_projection(req.id, tried, event_id, {"room_id": payload["room_id"], **_CLEAR_UNCLEAR})
@@ -163,10 +175,24 @@ def _first_card(manager: HitlManager, send: Sender, req: HumanRequirement, paylo
     raise _Unclear()                             # a refusal too: it may come before the key is looked at
 
 
-def _forget_refused(manager: HitlManager, req: HumanRequirement, target: Optional[str]) -> None:
-    """A first post the relay clearly refused used no key: the card counts as never tried."""
-    if not target and isinstance(manager.store.projection(req.id).get("posted_revision"), int):
+def _forget_refused(manager: HitlManager, req: HumanRequirement, target: Optional[str],
+                    tried_before: bool) -> None:
+    """The very first post of a card, clearly refused, used no key: the card counts as never tried.
+    A refusal of anything after an earlier try says nothing about whether that try went out."""
+    if not target and not tried_before and isinstance(
+            manager.store.projection(req.id).get("posted_revision"), int):
         manager.record_notice(req.id, {"posted_revision": None})
+
+
+def _held(manager: HitlManager, req: HumanRequirement, now: float) -> None:
+    """Time the sender held the repeat back is not time the card was unclear: the clock moves on."""
+    ledger = manager.store.projection(req.id)
+    since = ledger.get("unclear_since")
+    if not isinstance(since, (int, float)):
+        return
+    last = ledger.get("unclear_last")
+    last = last if isinstance(last, (int, float)) else now
+    manager.record_notice(req.id, {"unclear_since": since + max(0.0, now - last), "unclear_last": now})
 
 
 def _unclear(manager: HitlManager, req: HumanRequirement, now: float) -> None:
@@ -178,10 +204,11 @@ def _unclear(manager: HitlManager, req: HumanRequirement, now: float) -> None:
     tries = int(ledger.get("unclear_tries") or 0) + 1
     pause = min(PROJECTION_UNCLEAR_PAUSE_S * 2 ** (tries - 1), PROJECTION_UNCLEAR_PAUSE_MAX_S)
     manager.record_notice(req.id, {"unclear_since": since, "unclear_tries": tries,
-                                   "unclear_next_at": now + pause})
+                                   "unclear_next_at": now + pause, "unclear_last": now})
 
 
-_CLEAR_UNCLEAR = {"unclear_since": None, "unclear_tries": None, "unclear_next_at": None}
+_CLEAR_UNCLEAR = {"unclear_since": None, "unclear_tries": None, "unclear_next_at": None,
+                  "unclear_last": None}
 
 
 def _send_card(send: Sender, payload: Dict, target: Optional[str]) -> Tuple[Dict, bool]:
@@ -318,6 +345,7 @@ def project_pass(manager: HitlManager, send: Sender, room_id: str, clock: Option
             "extra_content": {WIRE_FIELD: req.to_wire()},
         }
         led = manager.store.projection(req.id)
+        tried_before = isinstance(led.get("posted_revision"), int)
         since, fresh = led.get("unclear_since"), False
         if isinstance(since, (int, float)) and not target:
             if now - since >= PROJECTION_UNCLEAR_MAX_S:
@@ -331,6 +359,9 @@ def project_pass(manager: HitlManager, send: Sender, room_id: str, clock: Option
         except _Unclear:
             _unclear(manager, req, now)
             continue
+        except _Held:
+            _held(manager, req, now)
+            continue
         except Exception as e:  # noqa: BLE001 — classified; anything not this card's re-raises
             code = _refusal_code(e)
             if code is None:
@@ -339,12 +370,12 @@ def project_pass(manager: HitlManager, send: Sender, room_id: str, clock: Option
                     raise
                 _refuse(manager, req, 403, refused, now, mono, out, max_refusals=ROOM_REFUSAL_ATTEMPTS)
                 continue
-            _forget_refused(manager, req, target)
+            _forget_refused(manager, req, target, tried_before)
             held.append((req, code, _detail(describe, e), e))
             continue
         if not isinstance(answer, dict) or not (answer.get("ok") or answer.get("event_id")):
             if isinstance(answer, dict) and answer.get("ok") is False:
-                _forget_refused(manager, req, target)
+                _forget_refused(manager, req, target, tried_before)
             continue
         event_id = str(answer.get("event_id") or "") or None
         if created and event_id is None and not fresh:

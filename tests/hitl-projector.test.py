@@ -255,6 +255,100 @@ class ProjectorTests(unittest.TestCase):
         self.assertEqual(done, [(req.id, "$fresh")])
         self.assertEqual(sent[0]["dedupe_key"], f"hitl:{req.id}:2")
 
+    def _answer_table(self):
+        def http(code):
+            class Refused(Exception):
+                pass
+            e = Refused(f"http {code}")
+            e.code = code
+            return lambda eid: (_ for _ in ()).throw(e)
+
+        def raising(exc):
+            return lambda eid: (_ for _ in ()).throw(exc)
+        return [
+            ("ok with event id", lambda eid: {"ok": True, "event_id": eid}, None),
+            ("ok without event id", lambda eid: {"ok": True}, None),
+            ("ok false", lambda eid: {"ok": False}, None),
+            ("empty (held back)", lambda eid: {}, None),
+            ("HTTP 400", http(400), 400), ("HTTP 413", http(413), 413), ("HTTP 422", http(422), 422),
+            ("HTTP 500", http(500), 500),
+            ("timeout", raising(TimeoutError("slow")), "raises"),
+            ("no connection", raising(ConnectionError("down")), "raises"),
+        ]
+
+    def _drive(self, relay, at):
+        try:
+            return project(self.mgr, relay, ROOM, clock=lambda: at)
+        except Exception:  # noqa: BLE001 — a refusal or a transport fault reaches the caller
+            return None
+
+    def test_every_answer_the_sender_can_give_to_the_first_post_and_to_a_repeat(self):
+        clear_refusals = {"ok false", "HTTP 400", "HTTP 413", "HTTP 422"}
+
+        def cut(eid):
+            raise ConnectionError("cut")
+        for phase in ("first post", "repeat"):
+            for name, answer, _ in self._answer_table():
+                with self.subTest(phase=phase, answer=name):
+                    self.tmp.cleanup()
+                    self.tmp = tempfile.TemporaryDirectory()
+                    self.mgr = HitlManager(HitlStore(Path(self.tmp.name)))
+                    # first post: answered by `answer`; repeat: the post went out and its answer
+                    # was lost, then the card moved on and its repeat is answered by `answer`.
+                    relay = self._unclear_relay([answer] if phase == "first post" else [cut, answer])
+                    req = self.mgr.create(make_req())
+                    self._drive(relay, 1000.0)
+                    self.mgr.cancel(req.id)
+                    if phase == "repeat":
+                        self._drive(relay, 1001.0)
+                    led = self.mgr.store.projection(req.id)
+                    if phase == "repeat" or name not in clear_refusals:
+                        self.assertEqual(led.get("posted_revision"), 1, "an earlier try is never forgotten")
+                    else:
+                        self.assertIsNone(led.get("posted_revision"), "a clearly refused first post used no key")
+                    self._drive(relay, 1200.0)
+                    keys = {p["dedupe_key"] for p in relay.sent if p["op"] == "message"}
+                    if phase == "first post" and name in clear_refusals:
+                        self.assertEqual(keys, {f"hitl:{req.id}:1", f"hitl:{req.id}:2"}, "posted afresh")
+                    else:
+                        self.assertEqual(keys, {f"hitl:{req.id}:1"}, "the old key only: no second card")
+
+    def test_a_repeat_refused_clearly_then_the_card_cancelled_never_posts_a_second_card(self):
+        class Refused(Exception):
+            code = 422
+        posted, sends = {}, []
+
+        def relay(payload):
+            if payload["op"] == "edit":
+                return {"ok": True, "event_id": payload["event_id"]}
+            sends.append(payload["dedupe_key"])
+            posted.setdefault(payload["dedupe_key"], f"$m{len(posted) + 1}")
+            if len(sends) == 1:
+                raise ConnectionError("it arrived, its answer was lost")
+            raise Refused("unprocessable")
+        req = self.mgr.create(make_req())
+        self._drive(relay, 1000.0)
+        self.mgr.cancel(req.id)
+        self._drive(relay, 1001.0)                  # the repeat is clearly refused
+        self.assertEqual(self.mgr.store.projection(req.id).get("posted_revision"), 1)
+        self._drive(relay, 1200.0)
+        self.assertEqual(set(sends), {f"hitl:{req.id}:1"}, "no second card")
+
+    def test_time_the_sender_held_the_repeat_back_does_not_count_toward_the_ten_minutes(self):
+        def cut(eid):
+            raise ConnectionError("cut")
+        relay = self._unclear_relay([cut, lambda eid: {"ok": True}] + [lambda eid: {}] * 12
+                                    + [lambda eid: {"ok": True, "event_id": eid}] * 5)
+        req = self._card_cut_then_moved_on(relay)
+        self.assertEqual(project(self.mgr, relay, ROOM, clock=lambda: 1005.0), [])   # unclear, 5 s
+        for at in range(1100, 1700, 50):                                              # held back
+            self.assertEqual(project(self.mgr, relay, ROOM, clock=lambda at=float(at): at), [])
+        with mock.patch("builtins.print") as said:
+            done = project(self.mgr, relay, ROOM, clock=lambda: 1700.0)
+        self.assertFalse(any("second card may be on screen" in str(c) for c in said.call_args_list))
+        self.assertEqual({p["dedupe_key"] for p in relay.sent if p["op"] == "message"}, {f"hitl:{req.id}:1"})
+        self.assertEqual(done, [(req.id, "$m1")], "the old key was used first once sending worked")
+
     def test_a_first_post_that_was_clearly_refused_is_posted_afresh_at_once_later(self):
         refused = [{"ok": False}]
         sent = []

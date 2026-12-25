@@ -334,6 +334,12 @@ class ReplyHandlerTests(unittest.TestCase):
                 self.assertEqual(self.h.last_reason, "")
         self.assertFalse(any("rejected" in l for l in self.logs))
 
+    def test_a_repeated_tap_with_a_wrong_guard_is_refused_not_passed_quietly_as_a_repeat(self):
+        self.h.offer(event(reply_for(self.req, "allow"), eid="$e1"))
+        self.h.offer(event(reply_for(self.req, "allow", guard="hook:other"), eid="$e2"))
+        self.assertEqual(self.h.last_outcome, "rejected")
+        self.assertEqual(self.mgr.get(self.req.id).status, "in_progress")
+
     def test_another_button_on_a_card_that_took_a_tap_says_which_was_chosen_in_plain_words(self):
         self.h.offer(event(reply_for(self.req, "allow"), eid="$e1"))
         self.h.offer(event(reply_for(self.req, "deny"), eid="$e2"))
