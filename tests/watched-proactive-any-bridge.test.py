@@ -71,7 +71,7 @@ class AnyBridge(unittest.TestCase):
             yield bridge, self.pr.about_task_filename(tid, 1700, bridge), "words of the room"
             yield bridge, self.pr.about_task_filename(tid, 1700), "words of the room"
             yield bridge, self.pr.about_task_filename(tid, 1700), f"[channel: {address}]\nwords of the room"
-            for form in ("owner-mention-{}", "result-{}-1700", "timeout-{}-1700", "note-{}"):
+            for form in ("owner-mention-{}", "result-{}-1784700000", "timeout-{}-1784700000", "note-{}"):
                 yield bridge, f"proactive-{form.format(tid)}.txt", "words of the room"
 
     def test_a_file_about_a_watched_message_is_claimed_by_no_bridge(self):
@@ -94,10 +94,9 @@ class AnyBridge(unittest.TestCase):
     def test_any_other_file_goes_as_before(self):
         self.task("task-live")
         self.mark("task-1")
-        for tid in ("task-live", "task-gone", "task-1-2", "task-12"):
+        self.task("task-12").chmod(0)       # neither its mark nor its fault is another task's
+        for tid in ("task-live", "task-gone", "task-1-2", "task-12-3", "task-123"):
             for bridge, name, body in self.routes(tid):
-                if tid == "task-1-2" and "about" not in name and "owner-mention" not in name and "1700" not in name:
-                    continue        # its number may be a time stamp: read as the watched task's
                 if bridge == "telegram" and "channel:" in body:
                     continue
                 with self.subTest(bridge=bridge, name=name, body=body):

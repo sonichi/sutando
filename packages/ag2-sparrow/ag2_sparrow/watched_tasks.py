@@ -58,8 +58,8 @@ def remove_mark(state_dir: Path, task_id: str) -> None:
 
 
 def only_read(state_dir: Path, tasks_dir: Path, task_id: str, path: "Path | None" = None) -> "bool | None":
-    """Whether the task is of a message that was only read; None when it has no mark and its file (`path`, else the
-    one found) cannot be read. A sender goes on only at False."""
+    """Whether the task is of a message that was only read; None when it has no mark and its own file (`path`, else
+    the one found) is there and cannot be read. No such file is False. A sender goes on only at False."""
     try:
         os.lstat(mark_path(state_dir, task_id))
         return True
@@ -67,8 +67,11 @@ def only_read(state_dir: Path, tasks_dir: Path, task_id: str, path: "Path | None
         pass
     except (OSError, ValueError):
         return True
-    if path is None or not path.exists():       # archived since it was named
-        path = find_task_file(tasks_dir, task_id) or local_task_protocol.find_archived_task(tasks_dir, task_id)
+    try:
+        if path is None or not path.exists():       # archived since it was named
+            path = find_task_file(tasks_dir, task_id) or local_task_protocol.find_archived_task(tasks_dir, task_id)
+    except OSError:         # a folder's fault, not this task's: as where no such file is found
+        path = None
     if path is None:
         return False
     try:
@@ -90,7 +93,8 @@ def file_only_read(task_file, state_dir: "Path | None" = None) -> "bool | None":
 
 def _named_tasks(name: str) -> list:
     """The tasks a file's name may say it is about: a result's own, or a proactive message's; without the shared
-    grammar, with and without a trailing number, as either may be the id."""
+    grammar, with and without a trailing time stamp. A shorter number belongs to the id: without it the name would
+    be another task's."""
     if name.startswith("task-"):
         return [name.removesuffix(".txt")]
     about = proactive_routing.about_task(name)
@@ -100,7 +104,7 @@ def _named_tasks(name: str) -> list:
     if stem.startswith(OWNER_MENTION_PREFIX):
         return [stem[len(OWNER_MENTION_PREFIX):]]
     at = stem.find("task-")
-    return [stem[at:], re.sub(r"-{1,2}\d+\Z", "", stem[at:])] if at >= 0 else []
+    return [stem[at:], re.sub(r"-{1,2}\d{10,}\Z", "", stem[at:])] if at >= 0 else []
 
 
 def names_watched_task(name, state_dir: Path, tasks_dir: Path) -> "bool | None":

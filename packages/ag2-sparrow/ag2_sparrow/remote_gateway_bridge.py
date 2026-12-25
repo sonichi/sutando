@@ -1947,7 +1947,7 @@ def _guarded_result_labels(tid: str, generation=None) -> dict:
     labels.pop(result_labels.PARENT_KEY, None)
     if not labels:
         return {}
-    if _is_only_read(tid):
+    if _only_read(tid) is not False:
         _log(f"result {tid}: its title and outcome are left out: they are of a message that is only read")
         return {}
     try:
@@ -6073,7 +6073,7 @@ def _publish_task_steps_snapshot(inflight: set[str], live: "set[str] | None" = N
             continue
         if _ATTEMPTS is not None and isinstance(rec, dict) and rec.get("execution_generation") != gen:
             continue
-        if headers.get("task_id") != wire or headers.get("id") != tid or _is_only_read(tid):
+        if headers.get("task_id") != wire or headers.get("id") != tid or _only_read(tid) is not False:
             continue
         tasks[tid] = {"task_id": wire, "execution_generation": gen,
                       "room_id": headers.get("source_room_id") or headers.get("channel_id")}
@@ -10847,16 +10847,14 @@ def _post_proactive() -> None:
     for f in sorted(RESULTS_DIR.glob("proactive-*.txt")):
         if _outbound_spent():
             break                       # a one-pass bridge's budget is spent: the rest waits, unclaimed
-        if watched_tasks.names_watched_task(f.name, _STATE, TASKS_DIR) is True:
-            # Its room gets nothing, its result goes only as a notice bound to its owner, and no other bridge
-            # claims it, whatever address it has.
+        home = _home_of_unsent(f.name)  # asked before anything of the file is read or claimed
+        if home is not False:
             aside = f.with_suffix(f".sending.{os.getpid()}.{time.time_ns()}")
-            try:
-                f.rename(aside)
-            except OSError:
-                continue
-            _log(f"proactive {f.name}: it is about a message that is only read; it goes nowhere")
-            _retire_proactive(aside, f, _archive_dir())
+            with contextlib.suppress(OSError):      # another process took it: it is theirs
+                if home is not None:
+                    f.rename(aside)
+                    _retire_proactive(aside, f, home)
+                    _no_longer_unreadable(f.name)
             continue
         # PEEK before claiming: a file explicitly routed to a non-Matrix
         # destination ([channel: <discord/slack id>]) belongs to that bridge —
@@ -12393,9 +12391,73 @@ def _marked_for(token: str) -> str:
     return owner if isinstance(owner, str) else ""
 
 
+def _only_read(tid: str) -> "bool | None":
+    """Whether this task is of a message that is only read, by its mark or its headers; None when its file is there
+    and cannot be read."""
+    return watched_tasks.only_read(_STATE, TASKS_DIR, tid)
+
+
 def _is_only_read(tid: str) -> bool:
-    """Whether this task is of a message that is only read, by its mark or its headers."""
-    return watched_tasks.only_read(_STATE, TASKS_DIR, tid) is True
+    """Known to be one. Where nothing may go out while that is not known, ask `_only_read(tid) is not False`."""
+    return _only_read(tid) is True
+
+
+TASK_UNREADABLE = "its task file cannot be read, so whether the message was only read is not known"
+UNREADABLE_ASIDE_S = 86400.0
+_UNREADABLE_HELD: "set[str]" = set()
+
+
+def _held_as_unreadable(what: str) -> bool:
+    """Record that `what` waits for its task file (the health check lists it); True once it has for a day."""
+    now = time.time()
+    entry = (_read_private_json(_private_holds_file()) or {}).get(what)
+    if not (isinstance(entry, dict) and entry.get("reason") == TASK_UNREADABLE
+            and now - float(entry.get("seen") or 0) <= _PRIVATE_HOLD_EXPIRES_S):
+        _clear_private_hold(what)       # held for something else, or long ago: its day starts now
+        entry = {}
+    _UNREADABLE_HELD.add(what)
+    _note_private_hold(what, TASK_UNREADABLE)
+    return now - float(entry.get("since") or now) >= UNREADABLE_ASIDE_S
+
+
+def _no_longer_unreadable(what: str) -> None:
+    if what in _UNREADABLE_HELD:
+        _UNREADABLE_HELD.discard(what)
+        _clear_private_hold(what)
+
+
+def _about_only_read(name: str) -> "bool | None":
+    """_only_read for the task a proactive file's name says it is about, whatever address it has; False when it names none."""
+    return watched_tasks.names_watched_task(name, _STATE, TASKS_DIR)
+
+
+def _home_of_unsent(name: str) -> "Path | bool | None":
+    """Where the drain puts this proactive file instead of sending it; False to go on with it. One about a message
+    that is only read goes to the archive: its room gets nothing, and its result goes only as a notice bound to its
+    owner. While that is not known: None, it waits as it is, and after a day it goes to undelivered/."""
+    told = _about_only_read(name)
+    if told is False:
+        _no_longer_unreadable(name)
+        return False
+    if told:
+        _log(f"proactive {name}: it is about a message that is only read; it goes nowhere")
+        return _archive_dir()
+    if not _held_as_unreadable(name):
+        return None
+    _log(f"proactive {name}: {TASK_UNREADABLE}, for a day now; set aside in {UNDELIVERABLE_RESULTS_DIR.name}/")
+    return UNDELIVERABLE_RESULTS_DIR
+
+
+def _result_held_for_its_task(tid: str, rfile: Path) -> bool:
+    """Whether a written result waits because its task file cannot be read; after a day it goes to undelivered/."""
+    if not os.path.lexists(rfile) or _only_read(tid) is not None:
+        _no_longer_unreadable(f"result {tid}")
+        return False
+    if _held_as_unreadable(f"result {tid}"):
+        _quarantine_undelivered(rfile, tid, f"{TASK_UNREADABLE}, for a day now", requeueable=False,
+                                not_requeueable_because="it was not sent; read it there")
+        _no_longer_unreadable(f"result {tid}")
+    return True
 
 
 def _connection_for(tid: str) -> tuple:
@@ -12665,6 +12727,8 @@ def _post_ready_results(inflight: set[str]) -> None:
             inflight.discard(tid); changed = True
             continue
         rfile = RESULTS_DIR / f"{tid}.txt"
+        if _result_held_for_its_task(tid, rfile):
+            continue                            # and no later reply of its room waits for it
         reply_room = _reply_room(tid, rfile, rooms)
         if reply_room and (reply_room in held or _room_busy(reply_room)):
             held.add(reply_room)
@@ -13134,6 +13198,7 @@ def _reconcile_orphan_results(inflight: "set[str]") -> None:
                 headers = local_task_protocol.parse_task_headers(
                     task.read_text(encoding="utf-8", errors="replace")).headers
             except OSError:
+                _result_held_for_its_task(tid, rfile)
                 continue
             # Cron completions belong to the local scheduler, not a gateway lease.
             # Leave their delivery and retirement to the local consumers.
