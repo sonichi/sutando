@@ -1535,6 +1535,8 @@ def replace_old_drain(cfg: dict, old: int) -> "tuple[bool | None, str]":
 def keepawake(cfg: dict, log: Path, now: float | None = None) -> int:
     from . import self_upgrade
     now = time.time() if now is None else now
+    # Read before the decision is made, so one an installer overtakes is never put down to the new install.
+    inspected = installed_package.identity()
     settled, blocked, fence = None, None, None
     # Held across the probe and the restart, so an upgrade cannot start in between.
     with self_upgrade.upgrade_lock(_state_dir(cfg)) as free:
@@ -1544,6 +1546,8 @@ def keepawake(cfg: dict, log: Path, now: float | None = None) -> int:
             # A dead upgrade is settled next: a restart must never run its unverified target.
             settled, blocked = (None, self_upgrade.recovery_blocked(_state_dir(cfg))) if fence \
                 else _settle_upgrade(cfg, now)
+            if settled:
+                inspected = installed_package.identity()  # it may have put the version before back
         if free and not blocked and not fence:
             up, restarted, rc, reason = _keep_listener(cfg, now)
         else:
@@ -1563,7 +1567,8 @@ def keepawake(cfg: dict, log: Path, now: float | None = None) -> int:
     if free and not blocked and not fence:
         _end_lapsed_asks(cfg)
     line = f"{_utc(now)} keepawake listener={up} restarted={restarted}" \
-        + (f" reason={reason}" if reason else "") + (f" upgrade={upgrade}" if upgrade else "")
+        + (f" reason={reason}" if reason else "") + (f" upgrade={upgrade}" if upgrade else "") \
+        + (f" install={inspected}" if upgrade and inspected else "")
     _log_line(log, line)
     return rc
 
@@ -1700,8 +1705,17 @@ def last_keepawake(log: Path) -> float | None:
 
 
 def last_upgrade_decision(log: Path) -> "str | None":
-    """What the last keepawake run decided about the served version (its `upgrade=` word), or None."""
-    return next((w[len("upgrade="):] for w in _last_line(log)[1] if w.startswith("upgrade=")), None)
+    """What the last keepawake run decided about the served version (its `upgrade=` word), or None when it decided
+    nothing or looked at another install than the one here now (its `install=` word)."""
+    ran, said = _last_line(log)
+    words = dict(w.split("=", 1) for w in said if "=" in w)
+    decision, inspected = words.get("upgrade"), words.get("install")
+    if decision is None or inspected is not None:
+        return decision if inspected == installed_package.identity() else None
+    # Unnamed: written by 0.12.23 or older, or by an install without a record. It counts only in a later second
+    # than the files here; the next run by this version names its install.
+    changed = installed_package.changed_at()
+    return decision if changed is None or ran >= int(changed) + 1 else None
 
 
 def _last_line(log: Path) -> "tuple[float | None, list[str]]":
@@ -1849,9 +1863,7 @@ def health_row(cfg: dict, log: Path, now: float | None = None) -> dict | None:
     if late is not None:
         problems.append((RESTART_PENDING, running_version.pending_since(cfg, late["installed"], now)))
     failed = self_upgrade.failed_since(_state_dir(cfg))
-    # A decision written before the installed files changed was another version's, about itself.
-    changed = installed_package.changed_at()
-    decision = last_upgrade_decision(log) if ran is not None and (changed is None or ran >= int(changed)) else None
+    decision = last_upgrade_decision(log)
     if failed is None and decision is not None:
         failed = self_upgrade.unfinished_since(_state_dir(cfg), decision)
     if failed is not None:
