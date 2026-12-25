@@ -20,8 +20,8 @@ flipped; otherwise the held block is refreshed at most every five minutes.
 
     quota_status.py show     the block as it would be sent now, else why there is none (read-only);
                              that reason is a `quota_state.v1` object, never a quota block
-    quota_status.py show --scoped    the same with the model-scoped weekly lanes; when the last usage
-                             report is too old to send, `weekly_scoped_last` shows it with its age
+    quota_status.py show --scoped    the same with the model-scoped weekly lanes; `weekly_scoped_last`
+                             lists those too old to send, each with its age
 
 `unknown()` says why no block is served, when that is known, as the `quota_state.v1` object the bridge
 sends as `health.quota_state` in place of the block: `{"v": 1, "state": "unconfirmed", "reason":
@@ -94,19 +94,25 @@ def _window(record: dict, short: str) -> Optional[dict]:
     return {"used_pct": round(frac * 100.0, 1), "resets_at": reset}
 
 
-def _report(record: dict, now: float, since: Optional[float] = None, aged: bool = False) -> Optional[dict]:
-    """The record's usage report block while it is fresh (read within its own `stale_after_s`), else None;
-    with `aged`, only one past that. Never one read before `since` (when the session moved to this account), nor one whose all-model
-    week is another account's than the record's own 7-day window."""
-    rep = record.get("usage_report") if isinstance(record.get("usage_report"), dict) else None
-    read_at = qa.parse_when(rep.get("read_at")) if rep else None
-    ttl = _num(rep.get("stale_after_s")) if rep else None
-    if read_at is None or ttl is None or not read_at <= now + 60 or (now - read_at > ttl) is not aged:
-        return None
-    if since is not None and read_at < since:
+def _own_report(record: Any, now: float) -> Optional[tuple]:
+    """(the record's usage report block, when it was read, its freshness bound in seconds), whatever its age;
+    None when undated, or when its all-model week is another account's than the record's own 7-day window."""
+    rep = record.get("usage_report") if isinstance(record, dict) else None
+    read_at = qa.parse_when(rep.get("read_at")) if isinstance(rep, dict) else None
+    ttl = _num(rep.get("stale_after_s")) if isinstance(rep, dict) else None
+    if read_at is None or ttl is None or read_at > now + 60:
         return None
     week = _window(record, "7d")
     if quota_record.report_of_another_account(rep, week["resets_at"] if week else None, now):
+        return None
+    return rep, read_at, ttl
+
+
+def _report(record: Any, now: float, since: Optional[float] = None) -> Optional[dict]:
+    """The record's usage report block while it is fresh (read within its own `stale_after_s`), else None.
+    Never one read before `since` (when the session moved to this account)."""
+    rep, read_at, ttl = _own_report(record, now) or (None, 0.0, 0.0)
+    if rep is None or now - read_at > ttl or (since is not None and read_at < since):
         return None
     return rep
 
@@ -121,33 +127,36 @@ def _lane(win: Any, now: float) -> Optional[dict]:
     return {"used_pct": round(min(used, 100.0), 1), "resets_at": reset}
 
 
+def _model_lanes(record: Any, now: float, since: Optional[float]) -> list:
+    """(lane, when it was read, whether that is fresh) for each model of the usage report, and each one
+    kept from an earlier report; most used first. Nothing read before `since` or whose window has reset."""
+    rep, report_at, ttl = _own_report(record, now) or ({}, 0.0, 0.0)
+    out = []
+    for key, own in (("weekly_scoped", False), (quota_record.SCOPED_KEPT, True)):
+        for row in rep[key] if isinstance(rep.get(key), list) else []:
+            lane = _lane(row, now)
+            if lane is None or not isinstance(row.get("model"), str) or not row["model"]:
+                continue
+            read_at = qa.parse_when(row.get("read_at")) if own else report_at
+            if read_at is None or read_at > now + 60 or (since is not None and read_at < since):
+                continue
+            out.append(({"model": row["model"], **lane}, read_at, now - read_at <= ttl))
+    return sorted(out, key=lambda r: -r[0]["used_pct"])
+
+
 def scoped_lanes(record: Any, now: Optional[float] = None, since: Optional[float] = None) -> list:
-    """Each model-scoped weekly lane of a fresh usage report whose window has not reset:
+    """Each model-scoped weekly lane read within the usage report's bound, whose window has not reset:
     [{"model": <the report's display name>, "used_pct", "resets_at"}], most used first."""
     at = time.time() if now is None else now
-    return _scoped(_report(record, at, since) if isinstance(record, dict) else None, at)
+    return [lane for lane, _read_at, fresh in _model_lanes(record, at, since) if fresh]
 
 
-def last_scoped(record: Any, now: Optional[float] = None, since: Optional[float] = None) -> Optional[dict]:
-    """The lanes of a usage report past its freshness bound, with when it was read: {"read_at", "age_s",
-    "lanes"}; None while a fresh one exists or no lane is still in its window. Only to be shown with its
-    age: never in the block (which has no field for it), and no decision may use it."""
+def last_scoped(record: Any, now: Optional[float] = None, since: Optional[float] = None) -> list:
+    """The lanes too old for `scoped_lanes`, each with its own `read_at` and `age_s`. Only to be shown with
+    that age: never in the block (which has no field for it), and no decision may use it."""
     at = time.time() if now is None else now
-    rep = _report(record, at, since, aged=True) if isinstance(record, dict) else None
-    lanes = _scoped(rep, at)
-    if not lanes:
-        return None
-    read_at = qa.parse_when(rep["read_at"])
-    return {"read_at": int(read_at), "age_s": int(at - read_at), "lanes": lanes}
-
-
-def _scoped(rep: Optional[dict], at: float) -> list:
-    out = []
-    for row in (rep.get("weekly_scoped") if rep and isinstance(rep.get("weekly_scoped"), list) else []):
-        lane = _lane(row, at)
-        if lane is not None and isinstance(row.get("model"), str) and row["model"]:
-            out.append({"model": row["model"], **lane})
-    return sorted(out, key=lambda r: -r["used_pct"])
+    return [{**lane, "read_at": int(read_at), "age_s": int(at - read_at)}
+            for lane, read_at, fresh in _model_lanes(record, at, since) if not fresh]
 
 
 def report_window(record: Any, kind: str, now: Optional[float] = None,
@@ -223,10 +232,10 @@ def _core_record(workspace: Path) -> tuple:
     return qa.record_for_account(raw, _core_account(workspace), workspace), since
 
 
-def read_last_scoped(workspace: Path, runtime: Optional[str] = None, now: Optional[float] = None) -> Optional[dict]:
-    """`last_scoped` for the core's current login; None when unknown or Codex."""
+def read_last_scoped(workspace: Path, runtime: Optional[str] = None, now: Optional[float] = None) -> list:
+    """`last_scoped` for the core's current login; [] when unknown or Codex."""
     if runtime == "codex":
-        return None
+        return []
     record, since = _core_record(workspace)
     return last_scoped(record, now, since)
 
@@ -494,7 +503,7 @@ def main(argv=None) -> int:
     block = read(workspace, runtime=runtime, scoped="--scoped" in args)
     out = block or unknown(workspace, runtime=runtime)
     last = read_last_scoped(workspace, runtime=runtime) if block and "--scoped" in args else None
-    if last is not None:
+    if last:
         out = {**block, "weekly_scoped_last": last}
     print(json.dumps(out, indent=2))
     return 0

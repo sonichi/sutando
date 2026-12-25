@@ -6,7 +6,8 @@ rows include model-scoped weekly limits the status line does not report. src/quo
 - `get_usage` with `skip_behaviors`, a control request on stdin: the plan rows only.
 - `/usage` as a prompt, only when the CLI does not know that request: it also reads every transcript of
   the last seven days, which can outlast the time limit on a busy machine.
-A failed fetch keeps why in the account's state file as `last_failure`, one entry per request tried.
+A failed fetch keeps why in the account's state file as `last_failure`, one entry per request tried, in fixed
+words only; an answer without a model's line keeps that as `note`, and the model's last value stays recorded.
 
 The status line recorder calls `maybe_spawn`: a cheap due check, then a detached fetch, so a render or
 a turn never waits. The fetch runs from an empty temporary folder with a minimal environment and the
@@ -47,7 +48,19 @@ FETCH_TIMEOUT_S = 60
 STALE_FACTOR = 3
 STATE_DIR = "quota-usage-report"
 ENV_KEEP = ("PATH", "HOME", "USER", "LOGNAME", "LANG", "TMPDIR")
-STDERR_MAX = 160
+# What a failure may be recorded as: the word is stored, never the text it was recognised in.
+ERRORS = (
+    ("request not supported", r"unsupported control request|unknown option"),
+    ("rate limited", r"\brate.?limit|\btoo many requests\b|\bstatus(?: code)? 429\b"),
+    ("not signed in", r"\bnot logged in\b|\blogin expired\b|/login\b|\boauth token (?:revoked|expired|has expired)"
+                      r"|\bauthentication_error\b|\bstatus(?: code)? 401\b"),
+    ("server error", r"\boverloaded|\binternal server error\b|\bstatus(?: code)? 5\d\d\b"),
+    ("network error", r"\b(?:ENOTFOUND|ECONNREFUSED|ECONNRESET|ETIMEDOUT|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH)\b"
+                      r"|\bfetch failed\b|\bconnection error\b"),
+    ("no disk space", r"\bENOSPC\b|\bno space left on device\b"),
+    ("out of memory", r"\bENOMEM\b|\bout of memory\b"),
+    ("permission denied", r"\bEACCES\b|\bEPERM\b|\bpermission denied\b"),
+)
 GET_USAGE, SLASH_USAGE = "get_usage", "/usage"
 REQUEST_ID = "usage"
 CLI_FLAGS = ("--output-format", "stream-json", "--verbose", "--max-turns", "1", "--tools", "",
@@ -129,19 +142,13 @@ class FetchFailed(Exception):
         self.attempts = attempts
 
 
-def safe_line(text: Any) -> str:
-    """The first non-empty line of `text`, short, with addresses, secrets, ids and paths taken out."""
-    line = next((ln.strip() for ln in str(text or "").splitlines() if ln.strip()), "")
-    line = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", line)
-    line = re.sub(r"[a-z][a-z0-9+.\-]*://\S+", "<url>", line, flags=re.I)
-    line = re.sub(r"[^\s<>\"'=:,;()]+@[^\s<>\"',;()]+", "<address>", line)
-    line = re.sub(r"\b(bearer|basic)\s+\S+", r"\1 <removed>", line, flags=re.I)
-    line = re.sub(r"([\w\-]*(?:token|secret|password|passwd|api[_\- ]?key|credential|cookie|authorization)[\w\-]*"
-                  r"[\"']?\s*[=:]\s*)(?!(?:bearer|basic) <removed>)(\"[^\"]*\"|'[^']*'|\S+)", r"\1<removed>", line, flags=re.I)
-    line = re.sub(r"(?<![\w<])(?:~|[A-Za-z]:)?[/\\][^\s\"',;:()]+", "<path>", line)
-    line = re.sub(r"[A-Za-z0-9_\-+/=.]{20,}", "<removed>", line)
-    line = "".join(c for c in line if c.isprintable())
-    return line if len(line) <= STDERR_MAX else line[:STDERR_MAX - 3] + "..."
+def known_error(text: Any) -> str:
+    """The fixed word for an error text (ERRORS), else only its length: the text itself is never kept."""
+    text = str(text or "").strip()
+    if not text:
+        return ""
+    return next((word for word, pattern in ERRORS if re.search(pattern, text, re.I)),
+                f"unknown error ({len(text)} characters)")
 
 
 def _messages(text: str):
@@ -171,13 +178,13 @@ def parse_control(text: str) -> tuple:
             continue
         if answer.get("subtype") == "success" and isinstance(answer.get("response"), dict):
             return answer["response"], None
-        return None, safe_line(answer.get("error")) or "no error text"
+        return None, known_error(answer.get("error")) or "no error text"
     return None, None
 
 
 def _attempt(request: str, binary: str, config_dir: str, timeout: float) -> tuple:
     """(report, why it failed) of one request: no tools, no turns, no saved session, no setting source but
-    the empty folder's own, so no user hook or MCP server runs. An answer printed before the time ran out counts."""
+    the empty folder's own, so no user hook or MCP server runs. An answer with usable rows counts however the CLI ended."""
     env = {k: os.environ[k] for k in ENV_KEEP if os.environ.get(k)}
     env["CLAUDE_CONFIG_DIR"] = config_dir
     if request == GET_USAGE:
@@ -186,6 +193,7 @@ def _attempt(request: str, binary: str, config_dir: str, timeout: float) -> tupl
                             "request": {"subtype": GET_USAGE, "skip_behaviors": True}}).encode() + b"\n"
     else:
         cmd, asked = [binary, "-p", SLASH_USAGE, *CLI_FLAGS], b""
+    from quota_record import lanes_from_usage_report
     why: dict = {"request": request}
     with tempfile.TemporaryDirectory(prefix="sutando-usage-") as cwd:
         try:
@@ -198,7 +206,7 @@ def _attempt(request: str, binary: str, config_dir: str, timeout: float) -> tupl
             return None, {**why, "reason": "not_started", "error": type(exc).__name__}
     text = (stdout or b"").decode("utf-8", "replace")
     report, error = parse_control(text) if request == GET_USAGE else (parse_stream(text), None)
-    if report is not None and code in (0, None):
+    if lanes_from_usage_report(report) is not None:
         return report, None
     if code is None:
         why.update(reason="timeout", timeout_s=timeout)
@@ -206,13 +214,15 @@ def _attempt(request: str, binary: str, config_dir: str, timeout: float) -> tupl
         why.update(reason="exit", exit_code=code)
     elif error is not None:
         why.update(reason="refused")
+    elif report is not None:
+        why.update(reason="no_usable_row")
     else:
         why.update(reason="no_answer")
     if error is not None:
         why["error"] = error
-    first = safe_line((stderr or b"").decode("utf-8", "replace"))
-    if first:
-        why["stderr"] = first
+    said = known_error((stderr or b"").decode("utf-8", "replace"))
+    if said:
+        why["stderr"] = said
     return None, why
 
 
@@ -272,7 +282,10 @@ def run_once(workspace: Path, config_dir: str, binary: Optional[str], now: Optio
                 return "failed"
             wrote = quota_record.record_usage_report(workspace, report, every * STALE_FACTOR, now=at,
                                                      config_dir=config_dir, probed=probed)
-            _write_state(path, {**mark, "next_at": at + every, "failures": 0})
+            state = {**mark, "next_at": at + every, "failures": 0}
+            if quota_record.model_row_missing(workspace, probed, report):
+                state["note"] = {"at": quota_record.iso(at), "reason": "no_model_row"}
+            _write_state(path, state)
             return "recorded" if wrote else "unchanged"
         finally:
             unlock_fd(fd)

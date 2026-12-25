@@ -236,18 +236,19 @@ class LastScoped(unittest.TestCase):
     """An old report: shown with its age, never beside or as a current one."""
 
     def test_an_old_report_is_shown_with_its_age(self):
-        self.assertIsNone(qs.last_scoped(_record(), now=T0 + 60))
+        self.assertEqual(qs.last_scoped(_record(), now=T0 + 60), [])
         got = qs.last_scoped(_record(), now=T0 + 7200)
-        self.assertEqual((got["read_at"], got["age_s"]), (int(T0), 7200))
-        self.assertEqual([r["model"] for r in got["lanes"]], ["Opus", "Fable"])
+        self.assertEqual(got[0], {"model": "Opus", "used_pct": 61.0, "resets_at": int(T0 + 86400),
+                                  "read_at": int(T0), "age_s": 7200})
+        self.assertEqual([r["model"] for r in got], ["Opus", "Fable"])
 
     def test_what_makes_a_report_someone_elses_or_over_still_drops_it(self):
-        self.assertIsNone(qs.last_scoped(_record(), now=T0 + 7200, since=T0 + 1))
-        self.assertIsNone(qs.last_scoped(_record(reset=T0 + 3600), now=T0 + 7200))
-        self.assertIsNone(qs.last_scoped(_record(read_at=T0 + 9999), now=T0))
-        self.assertIsNone(qs.last_scoped(None, now=T0))
+        self.assertEqual(qs.last_scoped(_record(), now=T0 + 7200, since=T0 + 1), [])
+        self.assertEqual(qs.last_scoped(_record(reset=T0 + 3600), now=T0 + 7200), [])
+        self.assertEqual(qs.last_scoped(_record(read_at=T0 + 9999), now=T0), [])
+        self.assertEqual(qs.last_scoped(None, now=T0), [])
         with mock.patch.object(qr, "report_of_another_account", return_value=True):
-            self.assertIsNone(qs.last_scoped(_record(), now=T0 + 7200))
+            self.assertEqual(qs.last_scoped(_record(), now=T0 + 7200), [])
 
     def test_no_decision_and_no_heartbeat_block_sees_it(self):
         rec = _record(five=False)
@@ -258,7 +259,7 @@ class LastScoped(unittest.TestCase):
 
     def test_show_adds_it_only_with_scoped_and_only_beside_a_block(self):
         import core_recovery_state
-        last = {"read_at": 1, "age_s": 2, "lanes": [{"model": "Fable", "used_pct": 3.0, "resets_at": None}]}
+        last = [{"model": "Fable", "used_pct": 3.0, "resets_at": None, "read_at": 1, "age_s": 2}]
 
         def show(args, block):
             out = io.StringIO()
@@ -282,7 +283,61 @@ class LastScoped(unittest.TestCase):
                 with self.subTest(between=between, runtime=runtime), \
                         mock.patch.object(qs, "_core_move", return_value=(between, None)):
                     got = qs.read_last_scoped(Path("/nonexistent"), runtime=runtime, now=T0 + 7200)
-                    self.assertEqual(got is not None, shown)
+                    self.assertEqual(bool(got), shown)
+
+
+def _only(*rows):
+    return qr.lanes_from_usage_report(_report([
+        {"kind": "weekly_all", "percent": 53, "resets_at": _iso(T0 + 86400)}, *rows]))
+
+
+def _model(name, percent, reset=T0 + 86400):
+    return {"kind": "weekly_scoped", "percent": percent, "resets_at": _iso(reset),
+            "scope": {"model": {"display_name": name}}}
+
+
+class MissingModelLine(unittest.TestCase):
+    """An answer that lacks a model's line, or gives it no number, is no reading of that model."""
+
+    def _held(self, *rows):
+        rec = {"source": "statusline", "utilization_7d": 0.52, "resets_at_7d": qr.iso(T0 + 86400)}
+        return qr.record_from_usage_report(rec, _only(*rows), T0, 1800)
+
+    def test_the_last_value_stays_with_its_own_age_across_reads(self):
+        rec = self._held(_model("Fable", 37))
+        for n, rows in enumerate(((), (_model("Fable", None),), (_model("Fable", "x"),)), 1):
+            rec = qr.record_from_usage_report(rec, _only(*rows), T0 + n * 600, 1800)
+            self.assertEqual(rec["usage_report"]["weekly_scoped"], [])
+        self.assertEqual(rec["usage_report"]["weekly_all"]["used_pct"], 53.0)
+        self.assertEqual(qs.scoped_lanes(rec, now=T0 + 1800)[0]["used_pct"], 37.0)
+        self.assertEqual(qs.scoped_lanes(rec, now=T0 + 1801), [], "fresh by its own reading, not the later one's")
+        self.assertEqual(qs.last_scoped(rec, now=T0 + 1801), [{
+            "model": "Fable", "used_pct": 37.0, "resets_at": int(T0 + 86400), "read_at": int(T0), "age_s": 1801}])
+
+    def test_only_the_missing_model_is_kept_and_a_new_reading_replaces_it(self):
+        rec = qr.record_from_usage_report(self._held(_model("Fable", 37), _model("Opus", 5)),
+                                          _only(_model("Opus", 6)), T0 + 3600, 1800)
+        self.assertEqual([r["model"] for r in rec["usage_report"][qr.SCOPED_KEPT]], ["Fable"])
+        self.assertEqual([(r["model"], r["used_pct"]) for r in qs.scoped_lanes(rec, now=T0 + 3600)], [("Opus", 6.0)])
+        self.assertEqual([r["model"] for r in qs.last_scoped(rec, now=T0 + 3600)], ["Fable"])
+        rec = qr.record_from_usage_report(rec, _only(_model("Fable", 40), _model("Opus", 6)), T0 + 4200, 1800)
+        self.assertNotIn(qr.SCOPED_KEPT, rec["usage_report"])
+        self.assertEqual(qs.last_scoped(rec, now=T0 + 4200), [])
+
+    def test_a_kept_value_ends_with_its_window_its_week_or_its_account(self):
+        short = self._held(_model("Fable", 37, T0 + 3000))
+        self.assertNotIn(qr.SCOPED_KEPT, qr.record_from_usage_report(short, _only(), T0 + 3600, 1800)["usage_report"])
+        undated = self._held({**_model("Fable", 37), "resets_at": None})
+        undated["usage_report"].pop("weekly_all")
+        week = qr.lanes_from_usage_report(_report([{"kind": "session", "percent": 1}]))
+        self.assertNotIn(qr.SCOPED_KEPT,
+                         qr.record_from_usage_report(undated, week, T0 + 8 * 86400, 1800)["usage_report"])
+        held = {"usage_report": self._held(_model("Fable", 37))["usage_report"]}
+        other = {**_only(), "weekly_all": {"used_pct": 5.0, "resets_at": qr.iso(T0 + 300000)}}
+        self.assertNotIn(qr.SCOPED_KEPT, qr.record_from_usage_report(held, other, T0 + 600, 1800)["usage_report"])
+        moved = qr.record_from_usage_report(self._held(_model("Fable", 37)), _only(), T0 + 600, 1800)
+        self.assertEqual(qs.scoped_lanes(moved, now=T0 + 700, since=T0 + 300), [])
+        self.assertEqual(qs.last_scoped(moved, now=T0 + 7200, since=T0 + 300), [])
 
 
 class Projection(unittest.TestCase):
@@ -441,6 +496,21 @@ class Fetcher(unittest.TestCase):
         self.assertEqual(self._run(T0 + 1800), "recorded")
         self.assertEqual(self._state(), {"next_at": T0 + 2400, "failures": 0})
 
+    def test_an_answer_without_a_model_line_says_so_and_keeps_the_last_value(self):
+        week = {"kind": "weekly_all", "percent": 53, "resets_at": _iso(T0 + 86400)}
+        self.assertEqual(self._run(T0), "recorded")
+        for n, rows in enumerate(([week], [week, _model("Fable", None)], [week, _model("Opus", 5)]), 1):
+            at = T0 + 600 * n
+            self.assertEqual(self._run(at, report=_report(rows)), "recorded")
+            self.assertEqual(self._state(), {"next_at": at + 600, "failures": 0,
+                                             "note": {"at": qr.iso(at), "reason": "no_model_row"}})
+            rec = json.loads((self.ws / "state" / "quota-state.json").read_text())
+            self.assertEqual(rec["usage_report"][qr.SCOPED_KEPT][0]["used_pct"], 37.0)
+        self.assertEqual(self._run(T0 + 2400), "recorded")
+        self.assertIn("note", self._state(), "Opus is missing now")
+        self.assertEqual(self._run(T0 + 90000, report=_report([_model("Fable", 1, T0 + 99999)])), "recorded")
+        self.assertNotIn("note", self._state())
+
     def test_why_a_fetch_failed_is_kept(self):
         attempts = [{"request": "get_usage", "reason": "timeout", "timeout_s": 60}]
 
@@ -576,7 +646,8 @@ class RealProcess(unittest.TestCase):
     def _cli(self, light, slash="exit 9"):
         cli = self.root / "claude-test"
         (self.root / "light.out").write_text(_answer(_report()))
-        (self.root / "refused.out").write_text(_answer(None, subtype="error", error="Unsupported subtype: get_usage"))
+        (self.root / "refused.out").write_text(_answer(None, subtype="error", error="Unsupported control request subtype: get_usage"))
+        (self.root / "rowless.out").write_text(_answer({"rate_limits": None}))
         (self.root / "slash.out").write_text(_stream(_report()))
         cli.write_text(f"""#!/bin/sh
 cd '{self.root}'
@@ -596,22 +667,28 @@ echo light >> asked; read line; {light}
         self.assertEqual(self.asked.read_text().split(), ["light"])
 
     def test_a_cli_that_refuses_it_is_asked_the_old_way(self):
-        for light in ("cat refused.out", "echo unknown option >&2; exit 1", "true"):
+        for light in ("cat refused.out", "echo unknown option >&2; exit 1", "true", "cat rowless.out"):
             with self.subTest(light=light):
                 self.asked.unlink(missing_ok=True)
                 self.assertEqual(ur.fetch(self._cli(light, "cat slash.out; exit 0"), str(self.root)), _report())
                 self.assertEqual(self.asked.read_text().split(), ["light", "slash"])
 
     def test_each_request_keeps_its_own_reason(self):
-        self.assertEqual(self._why("cat refused.out", "echo; echo not signed in >&2; exit 3"), [
-            {"request": "get_usage", "reason": "refused", "error": "Unsupported subtype: get_usage"},
+        self.assertEqual(self._why("cat refused.out", "echo; echo Not logged in >&2; exit 3"), [
+            {"request": "get_usage", "reason": "refused", "error": "request not supported"},
             {"request": "/usage", "reason": "exit", "exit_code": 3, "stderr": "not signed in"}])
+        self.assertEqual(self._why("cat rowless.out", "exit 0"), [
+            {"request": "get_usage", "reason": "no_usable_row"}, {"request": "/usage", "reason": "no_answer"}])
         self.assertEqual([a["reason"] for a in self._why("true", "exit 0")], ["no_answer", "no_answer"])
 
     def test_a_timeout_says_so_and_does_not_start_the_heavier_request(self):
         self.assertEqual(self._why("echo waiting >&2; exec sleep 30", timeout=1),
-                         [{"request": "get_usage", "reason": "timeout", "timeout_s": 1, "stderr": "waiting"}])
+                         [{"request": "get_usage", "reason": "timeout", "timeout_s": 1, "stderr": "unknown error (7 characters)"}])
         self.assertEqual(self.asked.read_text().split(), ["light"])
+
+    def test_a_complete_answer_counts_whatever_the_exit_code(self):
+        self.assertEqual(ur.fetch(self._cli("cat light.out; exit 1"), str(self.root)), _report())
+        self.assertEqual(ur.fetch(self._cli("true", "cat slash.out; exit 1"), str(self.root)), _report())
 
     def test_an_answer_printed_before_a_slow_exit_counts(self):
         self.assertEqual(ur.fetch(self._cli("cat light.out; exec sleep 30"), str(self.root), timeout=2), _report())
@@ -623,34 +700,30 @@ echo light >> asked; read line; {light}
                          [{"request": "get_usage", "reason": "not_started", "error": "FileNotFoundError"}])
 
 
-class SafeLine(unittest.TestCase):
-    def test_only_the_first_line_is_kept_and_it_is_short(self):
-        self.assertEqual(ur.safe_line("\n  \x1b[31mfirst\x1b[0m \nsecond"), "first")
-        self.assertEqual(len(ur.safe_line("ab " * 200)), ur.STDERR_MAX)
-        self.assertEqual(ur.safe_line(None), "")
+class KnownError(unittest.TestCase):
+    WORDS = {word for word, _pattern in ur.ERRORS}
 
-    def test_nothing_that_names_or_opens_an_account_survives(self):
-        for text, secret in (
-                ("refresh failed for sam@example.com", "sam"),
-                ("error for <sam.o+x@example.com>: no", "sam"),
-                ("key invented-0123456789abcdefghij rejected", "0123456789"),
-                ("Authorization: Bearer shortone", "shortone"),
-                ("authorization: Basic c2FtOng=", "c2Ft"),
-                ('{"access_token":"short1","x":1}', "short1"),
-                ("CLAUDE_TOKEN=abc123 refused", "abc123"),
-                ("password: hunter2", "hunter2"),
-                ("api key = k-12", "k-12"),
-                ("cannot read /home/sam/.config/x.json", "sam"),
-                ("cannot read ~/sam/x", "sam"),
-                ("cannot read C:\\Users\\sam\\x", "sam"),
-                ("GET https://user:pw@example.com/a?b=c failed", "pw"),
-                ("account 01234567-89ab-cdef-0123-456789abcdef", "89ab")):
+    def test_known_errors_are_stored_as_their_word(self):
+        for text, word in (("Unsupported control request subtype: get_usage", "request not supported"),
+                           ("error: unknown option '--input-format'", "request not supported"),
+                           ("Request failed with status code 429", "rate limited"),
+                           ("Not logged in. Please run /login", "not signed in"),
+                           ("status 503", "server error"),
+                           ("connect ECONNREFUSED", "network error"),
+                           ("ENOSPC: no space left on device", "no disk space"),
+                           ("EACCES: permission denied, open 'x'", "permission denied")):
             with self.subTest(text=text):
-                self.assertNotIn(secret, ur.safe_line(text))
+                self.assertEqual(ur.known_error(text), word)
+        self.assertEqual(ur.known_error("  \n"), "")
+        self.assertEqual(ur.known_error(None), "")
 
-    def test_a_plain_reason_is_readable(self):
-        for text in ("error: unknown option '--input-format'", "Request failed with status 429", "ETIMEDOUT"):
-            self.assertEqual(ur.safe_line(text), text)
+    def test_no_part_of_the_text_is_ever_stored(self):
+        for private in ("sam@example.com", "Sam Example", "AB12-CD34", "/home/sam/My Files/x.json", "203.0.113.9",
+                        "+1 555 0100", "inv\u200bented-0123456789abcdef", "2001:db8::1"):
+            for text in (private, f"Not logged in: {private}", f"{private}\nstatus 503"):
+                with self.subTest(text=text):
+                    got = ur.known_error(text)
+                    self.assertTrue(got in self.WORDS or got == f"unknown error ({len(text)} characters)", got)
 
 
 class StatusLineHook(unittest.TestCase):
