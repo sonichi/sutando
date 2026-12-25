@@ -11065,8 +11065,8 @@ def _save_inflight(inflight: set[str]) -> bool:
 # (tid, path) pairs of Signal tasks already uploaded this process: their route recognises a repeat.
 _uploaded_attachments: set[tuple[str, str]] = set()
 
-# A result's room uploads, kept from before each one until the result is delivered. One given up on
-# keeps its entry until it ages out: a person may still requeue that result.
+# A result's room uploads, kept from before each one until the result is delivered, and for one given up
+# on as long as its parked copy is there to be requeued.
 _FILE_STARTED, _FILE_SENT = "started", "sent"
 _RESULT_FILES_MUTEX = threading.Lock()
 _RESULT_FILES_KEPT_S = 30 * 86400.0
@@ -11095,9 +11095,20 @@ def _result_files(tid: str, digest: str, first: "float | None") -> "dict[str, st
     return dict(entry["files"]) if entry and entry.get("result") == digest else {}
 
 
-def _result_open(tid: str) -> bool:
+def _parked_results() -> "set[str] | None":
+    """The ids of the results given up on that a requeue can still restore; None when that cannot be read."""
+    try:
+        names = os.listdir(UNDELIVERABLE_RESULTS_DIR)
+    except FileNotFoundError:
+        return set()
+    except OSError:
+        return None
+    return {m[1] for m in (re.fullmatch(r"(.+)-\d+\.txt", name) for name in names) if m}
+
+
+def _result_open(tid: str, parked: "set[str] | None") -> bool:
     """Whether this result may still be sent, so its files' record must stay."""
-    return (tid == _DAMAGED or os.path.lexists(RESULTS_DIR / f"{tid}.txt")
+    return (tid == _DAMAGED or parked is None or tid in parked or os.path.lexists(RESULTS_DIR / f"{tid}.txt")
             or os.path.lexists(disposal.pin_path(RESULTS_DIR, tid)))
 
 
@@ -11105,7 +11116,8 @@ def _pruned_result_files(doc: dict, now: float, tid: str) -> dict:
     """`doc` with room for `tid`: closed results' entries go when too old or too many. An open one always stays."""
     if (tid in doc or len(doc) < _RESULT_FILES_KEPT) and all(now - v["at"] < _RESULT_FILES_KEPT_S for v in doc.values()):
         return doc
-    live = {k: v for k, v in doc.items() if _result_open(k)}
+    parked = _parked_results()
+    live = {k: v for k, v in doc.items() if _result_open(k, parked)}
     closed = sorted(((k, v) for k, v in doc.items() if k not in live and now - v["at"] < _RESULT_FILES_KEPT_S),
                     key=lambda e: e[1]["at"], reverse=True)
     return {**live, **dict(closed[:max(0, _RESULT_FILES_KEPT - 1 - len(live))])}

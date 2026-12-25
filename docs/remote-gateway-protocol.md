@@ -973,12 +973,11 @@ Each file is reported in the text instead, by file name only:
 in this room)]`. Every `[attachment not sent: …]` note names the file only, never where it lies on
 the machine. An upload has no id the server recognises, so a file is sent to its room at most once:
 what became of it goes to `state/remote-result-files[.<instance>].json` from before the upload until
-the result is delivered, and a restart does not repeat it. The entry of a result that was given up on stays for
-30 days, so requeueing that result does not send its files again; at most 1000 entries are kept,
-and one of an answer that may still be sent is never dropped: while the list is full of those, new files are not
-uploaded. A damaged list is kept as `<name>.damaged-<time>`, and the files of answers first tried before that count
-as unknown.
-In each of these cases, and while the list cannot be read or written, the answer waits, for up to 24 hours; then its
+the result is delivered, and a restart does not repeat it. The entry of a result that was given up on stays
+while its copy is in `results/undelivered/`, so requeueing that result does not send its files again. At most 1000
+entries are kept, and one of an answer that may still be sent or requeued is never dropped: while the list is full of
+those, new files are not uploaded. A damaged list is kept as `<name>.damaged-<time>`, and the files of answers first
+tried before that count as unknown. In each of these cases, and while the list cannot be read or written, the answer waits, for up to 24 hours; then its
 text goes without the file. After a 5xx, a `408`, a timeout, a broken
 or empty answer or a crash during the upload, the text says
 `[attachment <file name>: I couldn't confirm that the file arrived]`. Only when no connection was made

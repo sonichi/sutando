@@ -201,6 +201,10 @@ class SentOnce(unittest.TestCase):
         self.passes(300, step=300.0)
         root = gw._delivery_core().backend.root
         self.assertEqual(outbox.item_status(root, TID), "PARKED")
+        for n in range(gw._RESULT_FILES_KEPT):          # as many others come and go meanwhile, for 29 days
+            self.now += 29 * 86400 / gw._RESULT_FILES_KEPT
+            self.assertTrue(gw._note_result_file(f"task-other{n}", "d", "/x", "sent"))
+        self.assertIn(TID, gw._load_result_files())
         (kept,) = (self.results / "undelivered").glob(f"{TID}-*.txt")
         kept.rename(self.results / f"{TID}.txt")
         outbox.requeue_item_with_epoch(root, TID, reset_attempts=True, operator="t", reason="asked")
@@ -286,7 +290,9 @@ class SentOnce(unittest.TestCase):
             self.passes(1, tid="task-oldest")
         doc = gw._load_result_files()
         for n in range(gw._RESULT_FILES_KEPT + 20):
-            (self.results / f"task-open{n}.txt").write_text("x")
+            parked = n % 2                              # one that is parked can still be requeued
+            (self.results / "undelivered").mkdir(exist_ok=True)
+            (self.results / (f"undelivered/task-open{n}-17.txt" if parked else f"task-open{n}.txt")).write_text("x")
             doc[f"task-open{n}"] = {"result": "d", "at": self.now + n, "files": {"/x": "sent"}}
         gw.RESULT_FILES_FILE.write_text(json.dumps(doc))
         self.now += 40 * 86400
@@ -301,6 +307,14 @@ class SentOnce(unittest.TestCase):
         self.passes(3, tid="task-late")
         self.assertIn("[attachment not sent: plan.txt (", self.server.replies["task-late"])
         self.assertEqual(self.server.tries, 1)
+
+    def test_with_the_parked_answers_unreadable_no_entry_is_dropped(self):
+        (self.results / "undelivered").write_text("not a folder")
+        doc = {f"task-gone{n}": {"result": "d", "at": self.now, "files": {"/x": "sent"}}
+               for n in range(gw._RESULT_FILES_KEPT)}
+        gw.RESULT_FILES_FILE.write_text(json.dumps(doc))
+        self.assertFalse(gw._note_result_file(TID, "d", "/x", "sent"))
+        self.assertEqual(gw._load_result_files(), doc)
 
     def test_closed_answers_make_room_for_an_open_one(self):
         gw.RESULT_FILES_FILE.write_text(json.dumps({f"task-gone{n}": {
