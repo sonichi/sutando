@@ -9482,10 +9482,14 @@ def _cut_polls_lately() -> "dict | None":
     return {"count": _CUT_POLLS["count"], "since": int(_CUT_POLLS["since"]), "last_at": int(at)}
 
 
-def _poll_path(wait: int) -> str:
+def _polls_for_one() -> bool:
+    """Whether a poll now asks for one task only. An empty answer to it does not say that nothing is waiting."""
     _recall_cut_polls()
-    one = 0 < _CUT_POLLS["until"] - time.time() <= CUT_POLL_HOLD_S
-    return f"/v1/tasks?wait={wait}{_poll_proof()}{'&max_tasks=1' if one else ''}"
+    return 0 < _CUT_POLLS["until"] - time.time() <= CUT_POLL_HOLD_S
+
+
+def _poll_path(wait: int) -> str:
+    return f"/v1/tasks?wait={wait}{_poll_proof()}{'&max_tasks=1' if _polls_for_one() else ''}"
 
 
 _POLL_ANOMALIES = 0
@@ -13896,10 +13900,10 @@ def main() -> int | None:
                 wake_outbound()
             prev_ok, prev_ok_awake = poll_grace_since, poll_ok_awake
             _RESP_META.last = None
+            one = _polls_for_one()
             try:
                 # The whole poll is bounded, not each socket read: a body that drips held it open.
-                path = _poll_path(_poll_wait(inflight))
-                resp = _req("GET", path,
+                resp = _req("GET", _poll_path(_poll_wait(inflight)),
                             timeout=POLL_READ_TIMEOUT_S,
                             deadline=time.monotonic() + POLL_READ_TIMEOUT_S)
                 last_poll_ok = poll_grace_since = time.time()
@@ -13934,7 +13938,7 @@ def main() -> int | None:
             added = False
             pending_ack = []
             tasks, fates = _receive_round(poll_owner.tasks(resp, _poll_task_list(resp)))
-            _WATCHED_ROOMS.heard(tasks, answered and "max_tasks=" not in path)
+            _WATCHED_ROOMS.heard(tasks, answered and not one)
             # Every task's first ack goes before any retry, so one bad link delays no sibling.
             dropped: list = []
             # First and on its own, so a slow task ahead cannot hold it past its delivery lease.
