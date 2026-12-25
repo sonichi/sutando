@@ -191,10 +191,10 @@ class StillOpen(unittest.TestCase):
         said = f"{AGENT} {line}"
         yield from (("as sent", said), ("alone", line), ("curly", said.replace("'", "\u2019")), ("bold", f"**{said}**"),
                     ("bold words", f"{AGENT} **{line}**"), ("odd spaces", said.replace(" ", "\u00a0 ")), ("escaped", said.replace("'", "&#39;")),
-                    ("a mention link", f"[@Muse Agent](https://matrix.to/#/{AGENT}) {line}"),
-                    ("a mention link by name", f"**[Muse Agent](https://matrix.to/#/{AGENT})**: {line}"),
-                    ("an HTML mention", f'<a href="https://matrix.to/#/{AGENT}">Muse Agent</a>: {line}'),
-                    ("all of it", f"[Muse Agent](https://matrix.to/#/{AGENT}) *{line}*".replace("'", "\u2019")),
+                    ("a mention link", f"[@Muse Agent](https://link.example.org/{AGENT}) {line}"),
+                    ("a mention link by name", f"**[Muse Agent](https://link.example.org/{AGENT})**: {line}"),
+                    ("an HTML mention", f'<a href="https://link.example.org/{AGENT}">Muse Agent</a>: {line}'),
+                    ("all of it", f"[Muse Agent](https://link.example.org/{AGENT}) *{line}*".replace("'", "\u2019")),
                     ("a prefix", f"[AG2Space {ASKER}] {said}"))
 
     def test_another_agents_line_gets_none_back_whatever_became_of_its_characters(self):
