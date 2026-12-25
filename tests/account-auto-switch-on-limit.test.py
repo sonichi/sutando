@@ -510,6 +510,16 @@ class NearestReset(Base):
         self.quota("C", weekly=3 * 86400)
         self.assertEqual(self.run_limit()["to"], key("C"))
 
+    def test_a_used_up_account_of_unknown_read_time_is_not_cleared_by_a_report(self):
+        import quota_record as qr
+        self.save("A", "B", "C")
+        path = qr.quota_path(self.ws)
+        qr.write_atomic(path, qr.route(qr.read(path), key("B"), False, lambda e: {
+            "source": "statusline", "utilization_7d": 1.0, "resets_at_7d": qr.iso(T0 + 86400)}, identity=None))
+        self.report("B", 60, -30)
+        self.quota("C", weekly=3 * 86400)
+        self.assertEqual(self.run_limit()["to"], key("C"))
+
     def test_the_weekly_reset_decides_before_the_five_hour_one(self):
         self.save("A", "B", "C")
         self.quota("B", weekly=4 * 86400, session=600)

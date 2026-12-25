@@ -187,7 +187,9 @@ def _fresher_week(record: dict, win: Optional[dict], at: float, since: Optional[
     held = _week_read_at(record)
     if rep["resets_at"] is None and win["resets_at"] is not None:
         return win
-    return rep if held is None or read > held else win
+    if held is None:  # a used-up figure of unknown time stands
+        return win if win["used_pct"] >= 100 else rep
+    return rep if read > held else win
 
 
 def _report_clears_limit(record: dict, at: float, since: Optional[float]) -> bool:

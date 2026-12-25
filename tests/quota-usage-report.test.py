@@ -408,6 +408,11 @@ class TwoReadingsOfTheWeek(unittest.TestCase):
         rec = qr.record_from_usage_report(rec, lanes, T0, 1800)
         self.assertEqual(qs.project(rec, now=T0 + 60)["resumes_at"], int(T0 + 14400))
 
+    def test_a_used_up_week_with_no_known_read_time_is_not_replaced_by_a_report(self):
+        rec = {"source": "statusline", "utilization_7d": 1.0, "resets_at_7d": _iso(WEEK)}
+        rec = qr.record_from_usage_report(rec, _week(60), T0, 1800)
+        self.assertEqual(qs.project(rec, now=T0 + 60)["seven_day"], {"used_pct": 100.0, "resets_at": int(WEEK)})
+
     def test_after_the_week_resets_the_new_weeks_report_is_shown(self):
         rec = qr.record_from_statusline({}, _line(99, reset=T0 + 100), T0 - 1000, by_reply=True)
         rec = qr.record_from_usage_report(rec, _week(2, T0 + 100 + 7 * 86400), T0 + 200, 1800)
