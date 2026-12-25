@@ -44,7 +44,7 @@ with tempfile.TemporaryDirectory() as td:
     calls = []
     review_events = []
 
-    def fake_req(method, path, payload=None, timeout=35):
+    def fake_req(method, path, payload=None, timeout=35, **_kw):
         calls.append((method, path, payload))
         if (method, path) == ("GET", "/v1/agents"):
             return {"agents": [{"id": "@agent:ag2.space", "owner": "@owner:ag2.space",
@@ -174,7 +174,7 @@ with tempfile.TemporaryDirectory() as td:
           "redelivery before result acceptance must not publish twice")
     control_failures = [0]
 
-    def fail_first_control(method, path, payload=None, timeout=35):
+    def fail_first_control(method, path, payload=None, timeout=35, **_kw):
         if path == "/v1/results" and control_failures[0] == 0:
             control_failures[0] += 1
             raise OSError("relay unavailable")
@@ -253,7 +253,7 @@ with tempfile.TemporaryDirectory() as td:
     }
     edit_failures = [0]
 
-    def fail_first_edit(method, path, payload=None, timeout=35):
+    def fail_first_edit(method, path, payload=None, timeout=35, **_kw):
         if path == "/v1/room" and payload.get("op") == "edit" and edit_failures[0] == 0:
             edit_failures[0] += 1
             raise TimeoutError("card edit unavailable")

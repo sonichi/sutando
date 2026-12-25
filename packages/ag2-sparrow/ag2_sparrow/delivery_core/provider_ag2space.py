@@ -47,7 +47,7 @@ from ..send_failure_policy import (ROOM_REFUSAL_ATTEMPTS, is_retryable_http_stat
 
 from .contract import (DeliveryAttempt, DeliveryOutcome, DeliveryReceipt, ProviderBoundedRefused,
                        ProviderCapabilities, ProviderIndeterminate,
-                       ProviderRefused, ProviderPermanentRefused)
+                       ProviderRefused, ProviderPermanentRefused, ProviderRepeatSoon)
 
 RESULTS_PATH = "/v1/results"
 # Optional result field (docs/remote-gateway-protocol.md): only this value is sent;
@@ -62,6 +62,16 @@ CONFIRM_WAITS = (0.25, 0.5, 1.0, 2.0, 2.0)
 # How often a result whose room send the broker gave up on is offered again, about ten minutes: a
 # resend is recognised by its id and posts nothing, so the long outage schedule is not for it.
 DEAD_LETTER_ATTEMPTS = 9
+
+# The refusals of a room send this reads, word for word. The gateway gives the 401 before it reads the message.
+SIGN_IN_REFUSED = (401, {"error": "unauthorized"})
+# This 403 may answer a repeat that the gateway's own client made after the message was posted, so it proves
+# nothing. A few tries soon after are safe (outbox.REPEAT_WITHIN_S): the homeserver knows a repeat by its key.
+NOT_IN_ROOM = (403, {"error": "send failed: sender is not in this room (HTTP 403)"})
+# With `posted: false` it proves that nothing was posted; the second is no join's business, so it ends at once.
+PROVED_NOT_IN_ROOM = (403, {**NOT_IN_ROOM[1], "posted": False, "reason": "not_in_room"})
+PROVED_MAY_NOT_WRITE = (403, {"error": "send failed: sender is not in this room or may not write in it (HTTP 403)",
+                              "posted": False, "reason": "send_not_allowed"})
 
 # Readable send failures remembered per process; older rids are parked by then.
 DEAD_MEMORY_LIMIT = 512
@@ -234,9 +244,8 @@ def room_response_refused(resp) -> bool:
                                            or resp.get("errcode"))
 
 
-def room_refused_sender(e: urllib.error.HTTPError) -> bool:
-    """The room, not the bearer, refused this send: the 403's own body says so. The body is
-    read once and kept on the error, so every later reader of it sees the same bytes."""
+def _error_body(e: urllib.error.HTTPError) -> bytes:
+    """The error's body, read once and kept on the error, so every later reader of it sees the same bytes."""
     buffered = getattr(e, "sparrow_body", None)
     if buffered is None:
         try:
@@ -244,7 +253,26 @@ def room_refused_sender(e: urllib.error.HTTPError) -> bool:
         except Exception:  # noqa: BLE001 - an unreadable body names no room refusal
             buffered = io.BytesIO()
         e.sparrow_body = buffered
-    return is_room_membership_refusal(e.code, buffered.getvalue())
+    return buffered.getvalue()
+
+
+def room_refused_sender(e: urllib.error.HTTPError) -> bool:
+    """The room, not the bearer, refused this send: the 403's own body says so."""
+    return is_room_membership_refusal(e.code, _error_body(e))
+
+
+def _answer(e: urllib.error.HTTPError) -> tuple:
+    """(status, parsed body), the body None when it is no JSON. The gateway signs nothing, so a hop that writes
+    a refusal word for word like it passes for it."""
+    try:
+        return e.code, json.loads(_error_body(e))
+    except (ValueError, RecursionError):
+        return e.code, None
+
+
+def _same(answer: tuple, known: tuple) -> bool:
+    """Whether it is that refusal exactly; 0 equals False, and is no such word."""
+    return answer == known and answer[1].get("posted") is known[1].get("posted")
 
 
 def never_connected(exc: BaseException) -> bool:
@@ -284,6 +312,19 @@ class AG2SpaceRoomFileProvider:
         return None
 
 
+def surely_not_posted(exc: BaseException) -> bool:
+    """Whether a room send that broke with `exc` certainly put nothing in the room."""
+    if isinstance(exc, urllib.error.HTTPError):
+        answer = _answer(exc)
+        return any(_same(answer, known) for known in (SIGN_IN_REFUSED, PROVED_NOT_IN_ROOM, PROVED_MAY_NOT_WRITE))
+    return never_connected(exc)
+
+
+def may_not_write(exc: urllib.error.HTTPError) -> bool:
+    """The sender is in the room and may not write there: no join changes that."""
+    return _same(_answer(exc), PROVED_MAY_NOT_WRITE)
+
+
 class AG2SpaceRoomMessageProvider:
     """Sends one message to an AG2 Space room, optionally inside a thread (`thread_root`), through
     the injected room sender. Only a Matrix event id proves delivery, and it is durably recorded
@@ -306,7 +347,7 @@ class AG2SpaceRoomMessageProvider:
         except ProviderIndeterminate as e:
             if self._repeats_dropped is None or not self._repeats_dropped(item_id):
                 raise
-            raise ProviderRefused(f"{e}; sent again under the same key") from e
+            raise ProviderRepeatSoon(f"{e}; sent again under the same key") from e
 
     def _deliver(self, item_id: str, payload: bytes, idempotency_key: str) -> DeliveryReceipt:
         try:
@@ -322,22 +363,24 @@ class AG2SpaceRoomMessageProvider:
             resp = (self._send(room, body, idempotency_key, thread_root) if thread_root
                     else self._send(room, body, idempotency_key))
         except urllib.error.HTTPError as e:
-            if 500 <= e.code <= 599:
-                raise ProviderIndeterminate(f"gateway error for {item_id}: HTTP {e.code}") from e
-            if room_refused_sender(e):
-                # Membership is not a credential; a few sends cover a join still landing.
+            answer = _answer(e)
+            if answer == SIGN_IN_REFUSED:
+                raise ProviderRefused(f"gateway refused {item_id}'s sign-in: HTTP {e.code}") from e
+            if _same(answer, NOT_IN_ROOM) or _same(answer, PROVED_NOT_IN_ROOM):
                 raise ProviderBoundedRefused(
-                    f"room {room} refused {item_id}: the sender is not in it (HTTP 403)",
-                    ROOM_REFUSAL_ATTEMPTS) from e
-            if is_retryable_http_status(e.code, auth_recoverable=True):
-                raise ProviderRefused(f"gateway refused {item_id} for now: HTTP {e.code}") from e
-            raise ProviderPermanentRefused(f"gateway refused {item_id}: HTTP {e.code}") from e
+                    f"room {room} refused {item_id}: the sender is not in it (HTTP 403)", ROOM_REFUSAL_ATTEMPTS,
+                    maybe_posted=_same(answer, NOT_IN_ROOM)) from e
+            if _same(answer, PROVED_MAY_NOT_WRITE):
+                raise ProviderPermanentRefused(
+                    f"room {room} refused {item_id}: the sender may not write in it (HTTP 403)") from e
+            # Any other answer can come from a hop in between after the message went on.
+            raise ProviderIndeterminate(f"unclear answer for {item_id}: HTTP {e.code}") from e
         except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError, ValueError) as e:
             if never_connected(e):
                 raise ProviderRefused(f"gateway unreachable for {item_id}: {e}") from e
             raise ProviderIndeterminate(f"transport failure for {item_id}: {e}") from e
         if room_response_refused(resp):
-            raise ProviderPermanentRefused(f"gateway declined {item_id}: {str(resp)[:200]}")
+            raise ProviderIndeterminate(f"accepted with an error for {item_id}: {str(resp)[:200]}")
         receipt = classify_response(200, resp, id_keys=("event_id",))
         event_id = resp.get("event_id") if isinstance(resp, dict) else None
         if not (receipt.outcome is OutboxOutcome.CONFIRMED and isinstance(event_id, str)

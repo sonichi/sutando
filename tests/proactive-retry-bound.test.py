@@ -6,13 +6,14 @@ generator. The gateway's proactive send now keeps no attempt count of its own: t
 decides from the provider's outcome, and the count lives on the outbox item, so a restart
 cannot reset it.
 
-  1. a definite refusal (429) is retried on the outbox's backoff, then parked
+  1. a send that never connected is retried on the outbox's backoff, then parked
      retry-window-exhausted; every POST is counted on the item
   2. a send that never connected (refused, DNS) is retried, not parked at attempt 1
   3. a timeout after connecting may have posted: parked at once, never resent
-  4. a permanent 4xx parks on the first attempt
+  4. a 404 of whoever answered proves nothing: parked at once, never resent
   5. the vendored resolve_failed_send still runs (other bridges use it)
 """
+import io
 import socket
 import sys
 import tempfile
@@ -37,7 +38,7 @@ def raising(exc):
 
 
 def http(code):
-    return urllib.error.HTTPError("https://gw.example/relay/v1/room", code, "err", {}, None)
+    return urllib.error.HTTPError("https://gw.example/relay/v1/room", code, "err", {}, io.BytesIO(b'{"error": "refused"}'))
 
 
 def one(exc, stem):
@@ -49,7 +50,7 @@ def one(exc, stem):
 
 
 def main() -> int:
-    lane = pl.Lane(gb, ISO, raising(http(429)))
+    lane = pl.Lane(gb, ISO, raising(urllib.error.URLError(ConnectionRefusedError(61, "refused"))))
     lane.write("proactive-1.txt", "nudge\n")
     backend = lane.backend()
     now = [time.time()]
@@ -58,11 +59,11 @@ def main() -> int:
         lane.drain()
         if lane.where("proactive-1") != "pending":
             break
-        now[0] += 31
+        now[0] += 901
     item = lane.items()[0]
     check(lane.where("proactive-1") == "undelivered" and item.get("reason") == "retry-window-exhausted",
-          f"1. a refusal is retried on the backoff, then parked ({lane.where('proactive-1')}, {item.get('reason')})")
-    check(5 <= len(lane.posts) <= 30 and item.get("attempts") == len(lane.posts),
+          f"1. a send that never connected is retried on the backoff, then parked ({lane.where('proactive-1')}, {item.get('reason')})")
+    check(5 <= len(lane.posts) <= 130 and item.get("attempts") == len(lane.posts),
           f"1. bounded, and every attempt is counted on the item ({len(lane.posts)} POSTs, {item.get('attempts')} counted)")
 
     for reason, label in ((ConnectionRefusedError(61, "refused"), "refused"),
@@ -77,8 +78,8 @@ def main() -> int:
           f"3. a timeout parks at once and is never resent ({item.get('reason')}, {len(lane.posts)} POSTs)")
 
     lane, item = one(http(404), "proactive-4xx")
-    check(item.get("reason") == "permanent-refusal" and lane.where("proactive-4xx") == "undelivered",
-          f"4. a permanent 4xx parks on the first attempt ({item.get('reason')})")
+    check(item.get("reason") == "outcome-unknown" and len(lane.posts) == 1 and lane.where("proactive-4xx") == "undelivered",
+          f"4. a 404 parks at once and is never resent ({item.get('reason')})")
 
     from ag2_sparrow.send_failure_policy import UnconfirmedDelivery, resolve_failed_send
     with tempfile.TemporaryDirectory() as tmp:

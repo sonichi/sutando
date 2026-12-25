@@ -7,11 +7,10 @@ The room-message provider used to read every 403 as a recoverable auth failure: 
 was sent again on the outbox's schedule until its retry window closed, and each attempt was
 raised to the worker as an auth rejection.
 
-Now that 403 gets a small bounded budget (`ROOM_REFUSAL_ATTEMPTS` sends on the outbox's own
-backoff, so a join still landing delivers), then the item parks as `permanent-refusal`, the file
-moves to undelivered/ with a log line, and nothing reaches the auth path. A 403 that names no
-room refusal (an edge page, a bare status) keeps today's handling, and stays bounded by the
-retry window.
+So the send gets a small budget (ROOM_REFUSAL_ATTEMPTS, enough for a join still landing), then its
+item parks as `permanent-refusal`, the file moves to undelivered/ with a log line, and nothing
+reaches the auth path. The refusal is read word for word. Without `posted: false` it
+has the same budget and parks as `outcome-unknown`; any other 403 is sent once and parks so too.
 
 Run: python3 tests/gateway-room-refusal-ends-the-send.test.py
 """
@@ -31,7 +30,7 @@ from _helpers.hermetic_env import isolated_child_env
 gb, _IMPORT_READS = isolate_then_import(env={"REMOTE_PROACTIVE_ROOM": ""})
 
 from _helpers import proactive_lane as pl
-from ag2_sparrow.delivery_core import ProviderBoundedRefused, ProviderPermanentRefused, ProviderRefused
+from ag2_sparrow.delivery_core import ProviderBoundedRefused, ProviderIndeterminate, ProviderPermanentRefused, ProviderRefused
 from ag2_sparrow.delivery_core.provider_ag2space import AG2SpaceRoomMessageProvider
 import importlib.util
 import shlex
@@ -39,8 +38,8 @@ import subprocess
 
 
 from ag2_sparrow import send_failure_policy
-from ag2_sparrow.delivery_core.provider_ag2space import room_refused_sender
 from ag2_sparrow.send_failure_policy import ROOM_REFUSAL_ATTEMPTS
+from ag2_sparrow.delivery_core.provider_ag2space import room_refused_sender
 
 # By file path: the src copy is canonical, the package one is vendored from it.
 _SPEC = importlib.util.spec_from_file_location(
@@ -51,7 +50,7 @@ _SPEC.loader.exec_module(src_send_failure_policy)
 ISO = pl.scratch("gw-room-refusal-")
 check = pl.Checks()
 
-NOT_IN_ROOM = {"error": "send failed: sender is not in this room (HTTP 403)"}
+NOT_IN_ROOM = {"error": "send failed: sender is not in this room (HTTP 403)", "posted": False, "reason": "not_in_room"}
 REPO = Path(__file__).resolve().parents[1]
 # What the Sutando adapter injects: logged commands name the workspace through it.
 RESOLVER = "bash scripts/sutando-config.sh workspace"
@@ -144,20 +143,20 @@ def provider() -> None:
         prov = AG2SpaceRoomMessageProvider(send, lambda *a: None)
         try:
             prov.deliver("i1", b'{"room_id": "!gone:s", "body": "b"}', "k1")
-        except ProviderRefused as e:
+        except (ProviderRefused, ProviderIndeterminate) as e:
             return e
         return None
 
+    got = deliver(refuse(401, {"error": "unauthorized"}))
+    check(type(got) is ProviderRefused,
+          f"a refused sign-in is tried again ({type(got).__name__}: {got})")
     got = deliver(refuse(403, NOT_IN_ROOM))
     check(isinstance(got, ProviderBoundedRefused) and not isinstance(got, ProviderPermanentRefused)
           and got.attempts == ROOM_REFUSAL_ATTEMPTS and "!gone:s" in str(got),
           f"the provider gives a room refusal a bounded budget, naming the room ({type(got).__name__}: {got})")
-    got = deliver(refuse(403))
-    check(isinstance(got, ProviderRefused) and not isinstance(got, ProviderPermanentRefused),
-          f"a 403 that names no room refusal is still refused for now ({type(got).__name__})")
-    got = deliver(refuse(401, NOT_IN_ROOM))
-    check(isinstance(got, ProviderRefused) and not isinstance(got, ProviderPermanentRefused),
-          f"a 401 is the bearer's whatever its body says ({type(got).__name__})")
+    for code, body in ((403, {**NOT_IN_ROOM, "x": 1}), (403, {"error": "unauthorized"}), (401, NOT_IN_ROOM), (403, {"error": "not a room member"})):
+        got = deliver(refuse(code, body))
+        check(isinstance(got, ProviderIndeterminate), f"HTTP {code} {body} proves nothing ({type(got).__name__})")
 
 
 def a_room_refusal_parks_after_its_budget() -> None:
@@ -260,17 +259,23 @@ def a_join_landing_on_the_third_send_delivers() -> None:
           f"the message is delivered and archived ({lane.where('proactive-joinrace')})")
 
 
-def another_403_keeps_its_handling_and_stays_bounded() -> None:
-    lane = pl.Lane(gb, ISO, refuse(403))
+def a_refused_sign_in_reaches_the_auth_path_and_is_spaced_out() -> None:
+    lane = pl.Lane(gb, ISO, refuse(401, {"error": "unauthorized"}))
     lane.write("proactive-bare403.txt", "nudge\n")
     raised, parked = scan_for_an_hour(lane, "proactive-bare403")
     check(raised == len(lane.posts) >= 1,
-          f"a 403 that names no room refusal still reaches the auth path on each send ({raised}/{len(lane.posts)})")
-    check(5 <= len(lane.posts) <= 40,
-          f"and is bounded by the retry window ({len(lane.posts)} sends in an hour of scans)")
-    check(lane.where("proactive-bare403") == "undelivered"
-          and [p.get("reason") for p in parked] == ["retry-window-exhausted"],
-          f"then parks ({lane.where('proactive-bare403')}, {[p.get('reason') for p in parked]})")
+          f"a refused sign-in reaches the auth path on each send ({raised}/{len(lane.posts)})")
+    check(len(lane.posts) <= 12, f"and is spaced out ({len(lane.posts)} sends in an hour of scans)")
+    check(lane.where("proactive-bare403") == "pending" and not parked,
+          f"and waits for a renewed sign-in ({lane.where('proactive-bare403')}, {[p.get('reason') for p in parked]})")
+
+
+def another_403_is_sent_once() -> None:
+    lane = pl.Lane(gb, ISO, refuse(403, {"error": "forbidden"}))
+    lane.write("proactive-other403.txt", "nudge\n")
+    _raised, parked = scan_for_an_hour(lane, "proactive-other403")
+    check(len(lane.posts) == 1 and [p.get("reason") for p in parked] == ["outcome-unknown"],
+          f"a 403 in other words is unclear ({len(lane.posts)} sends, {[p.get('reason') for p in parked]})")
 
 
 def main() -> int:
@@ -281,7 +286,8 @@ def main() -> int:
     a_logged_command_names_no_home_path()
     a_quarantined_result_names_no_workspace_path()
     a_join_landing_on_the_third_send_delivers()
-    another_403_keeps_its_handling_and_stays_bounded()
+    a_refused_sign_in_reaches_the_auth_path_and_is_spaced_out()
+    another_403_is_sent_once()
     return check.exit_code()
 
 

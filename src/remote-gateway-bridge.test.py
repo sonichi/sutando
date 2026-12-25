@@ -48,7 +48,7 @@ def check(cond: bool, msg: str) -> None:
 # ── mock gateway ────────────────────────────────────────────────────────────
 STATE = {"tasks_served": 0, "results": [], "acks": [], "heartbeats": [],
          "auth_seen": [], "force_401": False, "force_ack_404": False,
-         "room_posts": [], "force_room_502": False, "force_room_429": False, "force_room_empty_200": False,
+         "room_posts": [], "force_room_502": False, "force_room_refused": False, "force_room_empty_200": False,
          "force_room_ok_only": False, "force_room_400_body": None,
          "force_heartbeat_404": False, "force_media_redirect": False,
          "force_results_502_once": False, "force_results_503": False,
@@ -138,8 +138,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.end_headers(); self.wfile.write(body); return
             if STATE["force_room_502"]:
                 self.send_response(502); self.end_headers(); return
-            if STATE["force_room_429"]:  # pragma: no cover - the server thread is outside the gate's trace
-                self.send_response(429); self.end_headers(); return
+            if STATE["force_room_refused"]:  # pragma: no cover - the server thread is outside the gate's trace
+                self.send_response(401); self.end_headers()
+                self.wfile.write(b'{"error": "unauthorized"}'); return
             STATE["room_posts"].append(post)
             if STATE["force_room_400_body"] is not None:  # pragma: no cover - the server thread is outside the gate's trace
                 body = json.dumps(STATE["force_room_400_body"]).encode()
@@ -1698,13 +1699,16 @@ def main() -> int:
           and not (rtc.RESULTS_DIR / "proactive-t1.txt").exists()
           and any(rtc.ARCHIVE_RESULTS_DIR.glob("*/proactive-t1-*")),
           "proactive file delivered via /v1/room and archived")
-    # A definite refusal (429) → claim restored to .txt; the outbox retries it once its
+    # A definite refusal → claim restored to .txt; the outbox retries it once its
     # backoff is due, and nothing is archived meanwhile.
     _lane = rtc._delivery_core("proactive").backend
     (rtc.RESULTS_DIR / "proactive-t2.txt").write_text("nudge two")
-    STATE["force_room_429"] = True
-    rtc._post_proactive()
-    STATE["force_room_429"] = False
+    STATE["force_room_refused"] = True
+    try:
+        rtc._post_proactive()
+    except OSError:
+        pass                            # a refused sign-in goes on to the poll loop
+    STATE["force_room_refused"] = False
     check((rtc.RESULTS_DIR / "proactive-t2.txt").exists()
           and len(STATE["room_posts"]) == 1,
           "a refused proactive POST restores the file for retry")
@@ -1922,9 +1926,12 @@ def main() -> int:
     # A failed POST must record NOTHING — a receipt is proof of delivery,
     # never of an attempt.
     (rtc.RESULTS_DIR / "proactive-r3.txt").write_text("failing nudge\n")
-    STATE["force_room_429"] = True
-    rtc._post_proactive()
-    STATE["force_room_429"] = False
+    STATE["force_room_refused"] = True
+    try:
+        rtc._post_proactive()
+    except OSError:
+        pass                            # a refused sign-in goes on to the poll loop
+    STATE["force_room_refused"] = False
     _it3 = _receipt("proactive-r3")
     check(_it3.get("status") != "DELIVERED" and "destination" not in _it3
           and "provider_ref" not in _it3,

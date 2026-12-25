@@ -965,7 +965,7 @@ for label in ("other-outcome", "gone"):
     path, rid = new_review(f"task-post-{label}")
     claimed = dict(guard.claim_withheld_decision(path, dict(NO)))
 
-    def post_then_change(method, url, payload=None, timeout=35, _path=path, _label=label):
+    def post_then_change(method, url, payload=None, timeout=35, _path=path, _label=label, **_kw):
         answer = fake_req(method, url, payload, timeout)
         if url == "/v1/room" and payload.get("room_id") == SHARED and not stage.get(_label):
             current = json.loads(_path.read_text())
@@ -1187,17 +1187,17 @@ check(first is True and len(shared_posts()) - before == 1 and record["status"] =
 
 def http_error(code):
     def raise_it():
-        raise urllib.error.HTTPError("http://relay.invalid/v1/room", code, "refused", {}, None)
+        raise urllib.error.HTTPError("http://relay.invalid/v1/room", code, "refused", {},
+                                     io.BytesIO(b'{"error": "unauthorized"}'))
     return raise_it
 
 
 path, rid, claimed, room_req = release("refused", http_error(400))
 before = len(shared_posts())
 run_publish(path, claimed, room_req)
-_live, record = final_record(path)
-check(len(shared_posts()) - before == 1 and record["status"] == "publish_failed"
-      and record["publish_error"] == "permanent-refusal",
-      f"a definite refusal is publish_failed after one POST ({record['status']})")
+check(len(shared_posts()) - before == 1 and json.loads(path.read_text())["status"] == "publish_pending"
+      and outbox_item(path, rid, claimed).get("reason") == "outcome-unknown",
+      "a 400 may come from a hop after the post: parked unknown, never re-sent, still pending")
 
 path, rid, claimed, room_req = release("server-error", http_error(503))
 before = len(shared_posts())
@@ -1233,9 +1233,9 @@ check(len(shared_posts()) - before == 1 and json.loads(path.read_text())["status
 path, rid, claimed, room_req = release("declined", lambda: {"ok": False, "error": "no such room"})
 before = len(shared_posts())
 run_publish(path, claimed, room_req)
-_live, record = final_record(path)
-check(len(shared_posts()) - before == 1 and record["status"] == "publish_failed",
-      f"an explicit decline is a definite refusal: publish_failed ({record['status']})")
+check(len(shared_posts()) - before == 1 and json.loads(path.read_text())["status"] == "publish_pending"
+      and outbox_item(path, rid, claimed).get("reason") == "outcome-unknown",
+      "a 200 that names an error proves nothing either: parked unknown, never re-sent")
 check(bridge._withheld_outbox().provider.reconcile(None) is None,
       "the room provider has no read-back to reconcile from")
 
@@ -1252,7 +1252,7 @@ def unreadable_once(candidate, _path=path):
     return real_read(candidate)
 
 
-def confirm_then_bump(method, url, payload=None, timeout=35, _path=path, _room_req=room_req):
+def confirm_then_bump(method, url, payload=None, timeout=35, _path=path, _room_req=room_req, **_kw):
     answer = _room_req(method, url, payload, timeout)
     if url == "/v1/room" and (payload or {}).get("room_id") == SHARED:
         bridge._resolve_review_card(_path, json.loads(_path.read_text()))
@@ -1290,12 +1290,12 @@ def owner_died(path, rid, claimed, age=3600):
                                       "claimed_at": data["claimed_at"] - age}))
 
 
-for stage, expected_posts in (("before-claim", 1), ("before-post", 1), ("after-post", 2),
-                              ("after-delivered", 1)):
+for stage, expected_posts, ends in (("before-claim", 1, "published"), ("before-post", 0, "publish_pending"),
+                                    ("after-post", 1, "publish_pending"), ("after-delivered", 1, "published")):
     path, rid, claimed, room_req = release(f"crash-{stage}", lambda: {"event_id": "$c"})
     crashed = []
 
-    def crashing_req(method, url, payload=None, timeout=35, _stage=stage, _room_req=room_req):
+    def crashing_req(method, url, payload=None, timeout=35, _stage=stage, _room_req=room_req, **_kw):
         if url == "/v1/room" and (payload or {}).get("room_id") == SHARED and not crashed:
             if _stage == "before-post":
                 crashed.append(True)
@@ -1328,16 +1328,16 @@ for stage, expected_posts in (("before-claim", 1), ("before-post", 1), ("after-p
     bridge._WITHHELD_OUTBOX = None  # the restart builds a fresh outbox and provider
     run_publish(path, claimed, room_req)
     _live, record = final_record(path)
-    check(len(shared_posts()) - before == expected_posts and record["status"] == "published"
-          and record.get("published_event_id") == "$c",
+    check(len(shared_posts()) - before == expected_posts and record["status"] == ends
+          and record.get("published_event_id") == ("$c" if ends == "published" else None),
           f"crash {stage}: {len(shared_posts()) - before} POSTs (outbox bound {expected_posts}), "
           f"{record['status']}, event id {record.get('published_event_id')!r}")
 
-# 24c. A refusal wins over an event id in the same response, and only a Matrix event id
+# 24c. An error named beside an event id wins over it in the same response, and only a Matrix event id
 # confirms: an integer or another string is unconfirmed and parks.
 for label, answer, expected in (
         ("refusal-with-id", {"ok": False, "error": "refused", "event_id": "$error-context"},
-         "publish_failed"),
+         "publish_pending"),
         ("integer-id", {"ok": True, "event_id": 17}, "publish_pending"),
         ("not-matrix-id", {"ok": True, "event_id": "msg-17"}, "publish_pending")):
     path, rid, claimed, room_req = release(label, lambda _a=answer: dict(_a))
@@ -1737,7 +1737,7 @@ live = directory / "wr_0000000000000000.json"
 live.write_text(json.dumps({**base_record, **NO, "dm_event_id": "$card-refused"}))
 
 
-def refused_edit(method, url, payload=None, timeout=35):
+def refused_edit(method, url, payload=None, timeout=35, **_kw):
     if url == "/v1/room" and (payload or {}).get("op") == "edit":
         return {"ok": False, "error": "refused", "event_id": "$diagnostic"}
     return fake_req(method, url, payload, timeout)

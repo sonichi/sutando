@@ -160,7 +160,10 @@ private; **No** records a false positive and republishes the exact result to the
 originating room. A bare Yes/No is accepted only as a reply to that review
 message; the explicit `Yes wr_…` / `No wr_…` form is also accepted in the same
 owner DM. Sender tier, owner MXID, DM room, and review id/reply event must all
-match. Review DMs, publication retries, and decision-result acknowledgements
+match. A review whose arrival could not be confirmed is told to the owner once, with its id: when the owner
+asks for it, show the record's `withheld_body` in the owner's DM only, where `Yes wr_…` / `No wr_…` then
+decides it. A release that may have been published, also one a crash interrupted, is not sent a second time: it
+stays `publish_pending`, and the log names the command to send it again. Review DMs, publication retries, and decision-result acknowledgements
 are durable and idempotent, so a retry neither spams the owner nor publishes the
 result twice.
 

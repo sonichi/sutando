@@ -359,14 +359,14 @@ from . import delivery_destination as _delivery_destination
 from .outbox import dispatch_unsettled, record_provider_ref, released_by_operator
 from .outbox import REPLY_RETRY, RetrySchedule, late_reply_note, written_at, delivered_body_differs, effective_item_id, read_item, source_digest
 from .outbox import list_items, requeue_item_with_epoch, RequeueOutcome, withdraw_unsent
-from .outbox import ITEMS_DIR, RESULT_FILES_ROOT, forget_first_attempt, items_of, note_block, note_done, note_first_attempt
+from .outbox import ITEMS_DIR, RESULT_FILES_ROOT, forget_first_attempt, items_of, note_block, note_done, note_first_attempt, repeat_mark, too_late_to_repeat
 from .proactive_recovery import claim_owner_may_be_alive as _pid_alive
 from .send_failure_policy import MAX_TRANSIENT_ATTEMPTS, ROOM_REFUSAL_ATTEMPTS
 from .delivery_core import (WITHDRAWN, Defer, DeliveryCore, DesignAClaimBackend, DrainStatus,
                             ProviderRefused, RetryPolicy)
 from .delivery_core import DeliveryOutcome as CoreDeliveryOutcome
 from .delivery_core import is_really_delivered, is_refused_for_good
-from .delivery_core.provider_ag2space import (AG2SpaceRoomFileProvider, AG2SpaceRoomMessageProvider, filter_page, never_connected, room_refused_sender,
+from .delivery_core.provider_ag2space import (AG2SpaceRoomFileProvider, AG2SpaceRoomMessageProvider, filter_page, may_not_write, never_connected, room_refused_sender, surely_not_posted,
                                               room_response_refused)
 from .delivery_core.provider_ag2space import (AG2SpaceResultProvider, RESULT_THREAD_ASK,
                                               RESULT_THREAD_FIELD)
@@ -1028,8 +1028,8 @@ def _cache_review_room(owner: str, room: str, cached: dict) -> None:
     _atomic_private_json(_WITHHELD_DM_CACHE, data)
 
 
-def _owner_review_dm(owner: str) -> str:
-    """The owner's private review room, never one that refused a review send."""
+def _known_review_dm(owner: str) -> str:
+    """The private room reviews go to now, "" while there is none; it opens none."""
     cached = _read_private_json(_WITHHELD_DM_CACHE) or {}
     refused = set(_refused_review_rooms(cached))
     if (_GATEWAY_OWNER_DM_HINT and _GATEWAY_OWNER_DM_HINT not in refused
@@ -1039,6 +1039,16 @@ def _owner_review_dm(owner: str) -> str:
     room = gateway_instance.owner_room(cached.get("room_id"), _reenroll_identity())
     if cached.get("owner") == owner and room and room not in refused and cached.get("private") is True:
         return room  # an unmarked cache predates the membership check and may name a shared room
+    return ""
+
+
+def _owner_review_dm(owner: str) -> str:
+    """The owner's private review room, never one that refused a review send."""
+    room = _known_review_dm(owner)
+    if room:
+        return room
+    cached = _read_private_json(_WITHHELD_DM_CACHE) or {}
+    refused = set(_refused_review_rooms(cached))
     delay, due = _REVIEW_ROOM_CREATE_BACKOFF.get(owner, (0.0, 0.0))
     if time.monotonic() < due:
         raise RuntimeError("a new private review room is not due yet")
@@ -1078,9 +1088,9 @@ def _review_room_upgraded(exc: BaseException) -> bool:
 
 
 def _reroute_refused_review(artifact: Path, verdict, refused: int, upgraded: bool = False):
-    """After the review room refused the agent ROOM_REFUSAL_ATTEMPTS times, or was upgraded, send the
-    same review once to a new private room. -> the verdict to settle on, or None to leave the result
-    for the next pass."""
+    """After the review room refused the agent ROOM_REFUSAL_ATTEMPTS times, or was upgraded, the next review
+    goes to a new private room, and so does this one when it surely is not in the old one.
+    -> the verdict to settle on, or None to leave the result for the next pass."""
     why = ("was upgraded (HTTP 400, room upgraded)" if upgraded
            else f"refused the agent {refused} times (HTTP 403, not in the room)")
     try:
@@ -1089,6 +1099,8 @@ def _reroute_refused_review(artifact: Path, verdict, refused: int, upgraded: boo
             _log(f"withheld review {artifact.stem}: the review room {why}; sent to a new private review room")
             return verdict
         return None
+    except ReviewUnconfirmed:
+        return _review_unconfirmed(artifact, verdict, f"the review room {why}")
     except ReviewOwnerChanged:
         return _hold_review(artifact, verdict, f"the review room {why} and the agent's owner changed")
     except Exception as exc:  # noqa: BLE001 - runs inside the caller's except clause, past its catch-all
@@ -1098,11 +1110,36 @@ def _reroute_refused_review(artifact: Path, verdict, refused: int, upgraded: boo
             _log(f"withheld review {artifact.stem}: the re-route to a new private review room failed: "
                  f"{diagnostics.describe(exc)}; retried on the next pass")
             return None
-    _log(f"withheld review {artifact.stem}: DROPPED, not delivered to the owner: the review room {why} "
-         f"and the next one refused the send too; the record stays at {artifact}")
+    if "maybe_in_room" in (_read_review_json(artifact) or {}):
+        return _review_unconfirmed(artifact, verdict, "its new private room refused the agent too")
+    return _review_unconfirmed(artifact, verdict, f"the review room {why} and the next one surely refused the agent", True)
+
+
+class ReviewUnconfirmed(Exception):
+    """A review that may stand in the room it was sent to, and is sent nowhere again."""
+
+
+def _review_unconfirmed(artifact: Path, verdict, why: str, surely_not: bool = False):
+    """Settle such a review, or one that is `surely_not` in any room: the owner is told once, and can still see it
+    and decide. None when that could not be recorded, so that the next pass does it."""
+    record = _read_review_json(artifact) or {}
+    review_id, owner = str(record.get("review_id") or artifact.stem), str(record.get("review_owner") or "")
+    version, tried = team_result_guard.record_version(record), record.get("maybe_in_room")
+    if not _kept_lost(review_id, review_id):
+        _keep_lost(review_id, {
+            "own": True, "review": review_id, "sure": surely_not, "room_id": "", "event_id": "", "gave_up_at": time.time(),
+            "run": review_id, "agent": _reenroll_identity(), "owner": owner, "written": None},
+            f"withheld review {review_id}: may not have arrived")
+    record.update({"status": "awaiting_owner", "owner": owner, "dm_event_id": "", "dm_unconfirmed": True,
+                   "dm_room_id": str(tried.get("room") or "") if isinstance(tried, dict) else ""})
+    if not team_result_guard.update_record(artifact, record, expect=version):
+        return None
+    says, ended = (("DROPPED, not delivered to the owner", "dropped") if surely_not
+                   else ("whether it reached the owner is not known", "not confirmed"))
+    _log(f"withheld review {review_id}: {says}: {why}; it is sent to no other room, the owner is told once, and the "
+         f"record stays at {artifact}")
     return verdict._replace(reason=(
-        f"{verdict.reason}; owner review {artifact.stem} dropped: every private review room refused "
-        f"the agent; the record stays at {artifact}"))
+        f"{verdict.reason}; owner review {review_id} {ended}; the record stays at {artifact}"))
 
 
 def _hold_review(artifact: Path, verdict, why: str):
@@ -1184,7 +1221,23 @@ def _route_withheld_review(path: Path) -> bool:
         raise RuntimeError("gateway returned no registered owner")
     if owner != recorded:
         raise ReviewOwnerChanged("the agent's owner changed since the review was withheld")
-    room = _owner_review_dm(owner)
+    tried = record.get("maybe_in_room")
+    if not record.get("names_its_room"):    # an older version may have tried it, in any room
+        record["maybe_in_room"] = {"room": _known_review_dm(owner)}
+        if not team_result_guard.update_record(path, record, expect=version):
+            return False
+        raise ReviewUnconfirmed("an older version may have sent it")
+    if tried is not None:       # a second room would hold the same review again
+        room = _known_review_dm(owner)
+        if not isinstance(tried, dict) or room != tried.get("room"):
+            raise ReviewUnconfirmed("the room for private reviews is another one now")
+    else:
+        room = _owner_review_dm(owner)
+        # Before the first byte: a stop in the middle of a send leaves it, and every later try counts from here.
+        record["maybe_in_room"] = {"room": room, **repeat_mark(time.time())}
+        if not team_result_guard.update_record(path, record, expect=version):
+            return False
+        version = team_result_guard.record_version(record)
     answer = None
     messages = _review_messages(record)
     for index, message in enumerate(messages, 1):
@@ -1198,7 +1251,16 @@ def _route_withheld_review(path: Path) -> bool:
             # Non-AG2 clients ignore it and retain the typed Yes/No fallback.
             payload["extra_content"] = {
                 "space.ag2.a2ui": _review_buttons(str(record["review_id"]))}
-        answer = _req("POST", "/v1/room", payload, timeout=_ROOM_POST_TIMEOUT_S)
+        if too_late_to_repeat({"maybe_posted": record["maybe_in_room"]}, time.time()):
+            raise ReviewUnconfirmed("the server may not know a repeat of an earlier try any more")
+        try:
+            answer = _req("POST", "/v1/room", payload, timeout=_ROOM_POST_TIMEOUT_S,
+                          deadline=time.monotonic() + _ROOM_POST_TIMEOUT_S)     # follows no redirect
+        except Exception as exc:
+            if index == 1 and tried is None and (surely_not_posted(exc) or _review_room_upgraded(exc)):
+                del record["maybe_in_room"]
+                team_result_guard.update_record(path, record, expect=version)
+            raise
         if not isinstance(answer, dict) or not answer.get("ok"):
             raise RuntimeError(f"private review DM part {index}/{len(messages)} was not accepted")
     record.update({"status": "awaiting_owner", "owner": owner, "dm_room_id": room,
@@ -1295,6 +1357,14 @@ def _check_reviews_readable(directory: Path) -> None:
         raise _ReviewsUnreadable(f"{name}: {reason}", name, reason)
 
 
+def _review_answered_in(record: dict, room: str, explicit_id) -> bool:
+    """Whether a reply in `room` may decide this review: the room it was sent to, and for one that may never have
+    arrived also the owner's DM, where the agent shows it, by its id."""
+    return room == str(record.get("dm_room_id") or "") or bool(
+        record.get("dm_unconfirmed") and explicit_id and explicit_id == record.get("review_id")
+        and room == resolve_destination(OWNER_PRIVATE))
+
+
 def _match_review_decision(task: dict) -> "tuple[Path, dict, str] | None":
     # Re-resolve the owner tier, require the private room, and bind bare Yes/No
     # to its review message. An explicit review id is still room-bound.
@@ -1310,7 +1380,7 @@ def _match_review_decision(task: dict) -> "tuple[Path, dict, str] | None":
     candidates = []
     _check_reviews_readable(_STATE / team_result_guard.WITHHELD_RESULT_DIR)
     for path, record in _pending_review_records():
-        if room != str(record.get("dm_room_id") or ""):
+        if not _review_answered_in(record, room, explicit_id):
             continue
         if str(task.get("user_id") or "") != str(record.get("owner") or ""):
             continue
@@ -1331,7 +1401,7 @@ def _archived_review_candidates(room: str, task: dict, explicit_id, reply_to: st
     found = []
     for archived in _review_paths(archive, strict=True):
         record = _read_review_json(archived) or {}  # the preflight already refused any it cannot read
-        if (room != str(record.get("dm_room_id") or "")
+        if (not _review_answered_in(record, room, explicit_id)
                 or str(task.get("user_id") or "") != str(record.get("owner") or "")):
             continue
         if (explicit_id == record.get("review_id")
@@ -1367,11 +1437,12 @@ _DEFINITE_PUBLISH_FAILURES = ("permanent-refusal", "max-attempts", "retry-window
 def _post_room_message(room: str, body: str, dedupe_key: str, thread_root: "str | None" = None,
                        deadline: "float | None" = None) -> dict:
     """The room-message send for an outbox provider: one /v1/room message POST, done by
-    `deadline` (time.monotonic()) when one is given."""
+    `deadline` (time.monotonic()). Always one: the request that has none follows a redirect."""
     return _req("POST", "/v1/room", {"op": "message", "room_id": room, "body": body,
                                      "dedupe_key": dedupe_key,
                                      **({"thread_root": thread_root} if thread_root else {})},
-                timeout=_ROOM_POST_TIMEOUT_S, **({"deadline": deadline} if deadline is not None else {}))
+                timeout=_ROOM_POST_TIMEOUT_S,
+                deadline=time.monotonic() + _ROOM_POST_TIMEOUT_S if deadline is None else deadline)
 
 
 def _record_release_receipt(item_id: str, event_id: str) -> None:
@@ -1403,6 +1474,7 @@ def _publish_review(path: Path, record: dict) -> bool:
     # Only a string is a body: str() of a list or an int would publish its repr.
     body = _released_review_body(raw) if isinstance(raw, str) else ""
     if not room.startswith("!") or not body:
+        _tell_release_not_there(record, claim, True)
         return _record_publish_failure(path, record, version, "invalid origin/body")
     core, item_id = _withheld_outbox(), f"{record['review_id']}.{claim}"
     landed = _reread_record(path)
@@ -1423,15 +1495,19 @@ def _publish_review(path: Path, record: dict) -> bool:
         event_id = current.get("release_event_id")
         if isinstance(event_id, str) and event_id:
             return _commit_landed(path, record, current)
+        if _tell_release_not_there(record, claim, False, int(item.get("resend_epoch") or 0)):
+            team_result_guard.update_record(path, record, expect=version)
         if f"no-receipt:{item_id}" not in _REFUSED_REVIEW_PUBLICATIONS:
             _REFUSED_REVIEW_PUBLICATIONS.add(f"no-receipt:{item_id}")
             _log(f"withheld review {path.stem}: the outbox marks the release delivered but no "
                  "event id was recorded; it is left pending for the owner, not marked published")
         return False
     if item.get("status") == "PARKED":
+        told = _tell_release_not_there(record, claim, item.get("reason") in _DEFINITE_PUBLISH_FAILURES,
+                                       int(item.get("resend_epoch") or 0))
         if item.get("reason") in _DEFINITE_PUBLISH_FAILURES:
             return _record_publish_failure(path, record, version, item.get("reason"))
-        if not record.get("publish_parked"):
+        if told or not record.get("publish_parked"):
             record.update({"publish_parked": str(item.get("reason")), "card_resolution_pending": True})
             if not team_result_guard.update_record(path, record, expect=version):
                 _stale_review_write(path, "parked publication")
@@ -1442,6 +1518,21 @@ def _publish_review(path: Path, record: dict) -> bool:
                  f"Check the room first; to send it again (a new dedupe key, so it may post "
                  f"twice): {_requeue_command(core.backend.root, item_id)}")
     return False
+
+
+def _tell_release_not_there(record: dict, claim, surely: bool, epoch: int = 0) -> bool:
+    """A review with a card shows there what became of its release; without one the owner gets one line, once for
+    each time it was sent (`epoch`). Whether `record` was changed: it remembers that, the list forgets old entries."""
+    key, run = f"{record.get('review_id')}.release", f"{claim}.{epoch}"
+    if not record.get("dm_unconfirmed") or record.get("release_told") == run:
+        return False
+    if not _kept_lost(key, run):
+        _keep_lost(key, {
+            "own": True, "release": str(record.get("review_id") or ""), "sure": surely, "room_id": "", "event_id": "",
+            "gave_up_at": time.time(), "run": run, "agent": _reenroll_identity(),
+            "owner": str(record.get("owner") or ""), "written": None}, f"withheld review {key}: may not have arrived")
+    record["release_told"] = run
+    return True
 
 
 def _commit_landed(path: Path, record: dict, current: dict) -> bool:
@@ -1538,7 +1629,8 @@ def _outbox_cli_command(root, *args: str, program: str = "python3 src/outbox_cli
 
 
 def _requeue_command(root, item_id: str) -> str:
-    return _outbox_cli_command(root, "requeue", item_id)
+    refused = (read_item(root, item_id) or {}).get("refusals")
+    return _outbox_cli_command(root, "requeue", item_id, *(["--reset-attempts"] if refused else []))
 
 
 def _reread_record(path: Path) -> dict:
@@ -1640,7 +1732,8 @@ def _resolve_review_card(path: Path, record: dict) -> bool:
     if not team_result_guard.decision_is_durable(record) or _defers_to_archive(path):
         return False
     version = team_result_guard.record_version(record)
-    answer = _edit_review_card(record)
+    # A review that may never have arrived has no card that is known.
+    answer = {} if record.get("dm_unconfirmed") else _edit_review_card(record)
     if answer is None:
         return False
     record.update({"card_resolution_pending": False,
@@ -1725,6 +1818,11 @@ def _claim_review_decision(task: dict, path: Path, updates: dict) -> "dict | Non
             f"Your decision on review `{path.stem}` could not be processed right now. Nothing "
             "changed; please reply again."))
         claimed = None
+    if claimed is not None and claimed.get("dm_unconfirmed"):
+        body = _resolved_review_body(claimed)       # no card is known to show it, nor how a release ends
+        if claimed.get("status") == "publish_pending":
+            body += " I'll write again only if it doesn't arrive."
+        _queue_review_control_result(task, body=body)
     _queue_review_control_result(task)
     return claimed
 
@@ -2246,6 +2344,10 @@ def _guarded_result_body(tid: str, body: str, queued: bool = False):
             if not _route_withheld_review(artifact):
                 return None, f"{verdict.reason}; private owner review unavailable"
             _REVIEW_ROOM_REFUSALS.pop(artifact.stem, None)
+        except ReviewUnconfirmed:
+            verdict = _review_unconfirmed(artifact, verdict, "it can't be sent there again safely")
+            if verdict is None:
+                return None, "private owner review could not be settled; retried on the next pass"
         except ReviewOwnerChanged:
             verdict = _hold_review(artifact, verdict, "the review is not bound to the agent's current owner")
         except urllib.error.HTTPError as exc:
@@ -2253,7 +2355,7 @@ def _guarded_result_body(tid: str, body: str, queued: bool = False):
             if not (upgraded or room_refused_sender(exc)):
                 return None, f"{verdict.reason}; private owner review failed: {diagnostics.describe(exc)}"
             refused += 1
-            if not upgraded and refused < ROOM_REFUSAL_ATTEMPTS:  # a join may still be landing: 2 s doubling, as the outbox
+            if not upgraded and not may_not_write(exc) and refused < ROOM_REFUSAL_ATTEMPTS:  # a join may still be landing: 2 s doubling, as the outbox
                 _REVIEW_ROOM_REFUSALS[artifact.stem] = (refused, time.monotonic() + 2.0 * 2 ** (refused - 1))
                 return None, (f"{verdict.reason}; private review room refused the agent "
                               f"(send {refused}/{ROOM_REFUSAL_ATTEMPTS})")
@@ -4235,7 +4337,7 @@ def _req(method: str, path: str, payload: dict | None = None, timeout: int = _RE
         cut.start()
         try:
             try:
-                opened = urllib.request.build_opener(Http, Https).open(req, timeout=timeout)
+                opened = urllib.request.build_opener(Http, Https, _NoRedirectedPost).open(req, timeout=timeout)
             except urllib.error.HTTPError as e:
                 # A buffer, not bytes: gateway_call's scrub keeps objects and empties bytes.
                 try:
@@ -4297,6 +4399,14 @@ def _whole_reply(path: str, resp, read):
         if path.startswith("/v1/tasks?wait="):
             _note_cut_poll()
         raise
+
+
+class _NoRedirectedPost(urllib.request.HTTPRedirectHandler):
+    """urllib follows a redirected POST as a GET. The POST was answered, so an error of that GET says nothing
+    about it: the redirect itself is the answer."""
+
+    def redirect_request(self, req, *args):
+        return super().redirect_request(req, *args) if req.get_method() in ("GET", "HEAD") else None
 
 
 def _deadline_handlers(deadline: float, timeout: float, socks: list, plain, tls) -> tuple:
@@ -10510,9 +10620,11 @@ def _proactive_attachments(body: str) -> "list[str]":
     return [a.value for a in parsed.actions if a.kind == "attach"]
 
 
-def _upload_proactive_attachments(name: str, room: str, attaches: "list[str]", tier: str = "owner") -> None:
+def _upload_proactive_attachments(name: str, room: str, attaches: "list[str]", tier: str = "owner") -> "list[str]":
     """Upload a delivered proactive message's files to its room. The text is already sent,
-    so a refusal cannot go in-band: each outcome is logged, a refused file loudly."""
+    so a refusal cannot go in-band: each outcome is logged, a refused file loudly. Returns
+    (name, whether it surely did not arrive) for each that is not known to have gone out."""
+    missing = []
     for fp in attaches:
         ok, reason = _upload_attachment(room, fp)
         shown = team_result_guard.attachment_notice_name(fp, tier)
@@ -10520,6 +10632,8 @@ def _upload_proactive_attachments(name: str, room: str, attaches: "list[str]", t
             _log(f"attached {shown} to proactive {name} in {room}")
         else:
             _log(f"proactive {name}: attachment NOT sent to {room}: {shown} ({reason})")
+            missing.append((shown, reason != _MAYBE_SENT))
+    return missing
 
 
 def _proactive_thread_root(body: str, name: str = "") -> "str | None":
@@ -10823,10 +10937,6 @@ def _owner_private_send_hold(room, bound=None) -> "str | None":
     return _owner_dm_send_hold(room, bound)
 
 
-# How long after its first try a line may be sent again: the homeserver forgets a key after 30 to 60 minutes.
-REPEAT_DROPPED_S = 20 * 60
-
-
 def _about_ts(item_id: str) -> "int | None":
     return about_task_ts(item_id.rsplit("~", 1)[0] + ".txt")
 
@@ -10863,10 +10973,6 @@ def _proactive_dispatch_veto(item_id: str, payload: bytes) -> "str | None":
     held = task_hold.line_veto(RESULTS_DIR, tid, _about_ts(item_id))
     if held is not None:
         return held
-    retry = (read_item(_proactive_outbox_root(), item_id) or {}).get("retry") or {}
-    if (_repeats_dropped(item_id) and retry.get("failures")
-            and time.time() - retry["started_at"] > REPEAT_DROPPED_S):
-        return "its first try may have gone out, too long ago for the server to know a repeat"
     try:
         veto = PROACTIVE_DISPATCH_GATE(tid) if PROACTIVE_DISPATCH_GATE is not None else None
         if veto is None and PROACTIVE_ACK_GATE is not None:
@@ -11247,7 +11353,8 @@ def _guard_proactive_for_room(name: str, text: str, body: str, room: str) -> "tu
 def _send_proactive(claim: Path, f: Path, envelope: dict, owner_dm: bool, noticed: set,
                     tier: str = "owner") -> None:
     """Hand one claimed proactive file to the outbox, which owns the claim, the send and its
-    outcome, then move the file as that outcome says. An uncertain send is parked, not resent."""
+    outcome, then move the file as that outcome says. An uncertain send is parked, not resent:
+    the server keeps a message's key in memory only, so a repeat may post twice. The owner is told once."""
     core = _delivery_core("proactive")
     item_id = _proactive_item_id(f.stem, envelope["body"], envelope.get("attachments") or ())
     first_bound = _payload_binding((read_item(core.backend.root, item_id) or {}).get("payload"))
@@ -11257,7 +11364,15 @@ def _send_proactive(claim: Path, f: Path, envelope: dict, owner_dm: bool, notice
     payload = json.dumps(envelope, sort_keys=True).encode("utf-8")
     seen = _PROACTIVE_SEND.__dict__.setdefault("seen", {})
     seen.clear()
-    core.backend.publish(item_id, payload)
+    try:
+        # A notice's words are made anew at each send, so they are never old.
+        _PROACTIVE_SEND.written = None if is_owner_notice(f.name) else claim.stat().st_mtime
+    except OSError:
+        _PROACTIVE_SEND.written = None
+    # An owner notice names whom it is for itself, and nothing is ever said about it.
+    first = not is_owner_notice(f.name) and read_item(core.backend.root, item_id) is None
+    core.backend.publish(item_id, payload, **(
+        {"made_for": dict(zip(("agent", "owner"), _verified_connection()))} if first else {}))
     if (read_item(core.backend.root, item_id) or {}).get("reason") == _ROOM_UPGRADED:
         # Refused for an upgraded room, so it never posted: resent to the room resolved now.
         requeue_item_with_epoch(core.backend.root, item_id, reset_attempts=True, operator=core.worker,
@@ -11315,10 +11430,15 @@ def _send_proactive(claim: Path, f: Path, envelope: dict, owner_dm: bool, notice
             _ENGINE_COUNTS["core_confirmed"] += 1
             _log(f"delivered proactive {f.name} to {room} ({item.get('provider_ref')})")
             # Only after this pass's own send: a resend never repeats an upload.
-            _upload_proactive_attachments(f.name, room, envelope.get("attachments") or [], tier)
+            missing = _upload_proactive_attachments(f.name, room, envelope.get("attachments") or [], tier)
+            _note_unsure_message(f.name, item_id, item, files=missing)
         else:
             _log(f"proactive {f.name} was already delivered to {room} "
                  f"({item.get('provider_ref') or 'receipt recorded'}) — archived, not sent again")
+            if result.status is DrainStatus.ATTEMPTED:  # stopped after the text: its files may not have gone out
+                _note_unsure_message(f.name, item_id, item, files=[
+                    (team_result_guard.attachment_notice_name(fp, tier), False)
+                    for fp in envelope.get("attachments") or []])
         return
     replacement = seen.get("room_upgraded")
     if replacement is not None and status != "PARKED":
@@ -11343,10 +11463,13 @@ def _send_proactive(claim: Path, f: Path, envelope: dict, owner_dm: bool, notice
             body_sha256 = hashlib.sha256(claim.read_bytes()).hexdigest()
         except OSError:
             body_sha256 = ""
+        lost = reason in ("retry-window-exhausted", "permanent-refusal")
+        if lost or reason == "outcome-unknown":
+            _note_unsure_message(f.name, item_id, item, lost=lost)
         retired = _retire_proactive(claim, f, UNDELIVERABLE_RESULTS_DIR)
         # No digest, no command: an unfiltered restore can install another generation's body.
         # A refusal spent its whole budget: a requeue that keeps the count gets one try.
-        how = (f"{_proactive_requeue_command(core.backend.root, item_id, body_sha256, reason == 'permanent-refusal')}"
+        how = (f"{_proactive_requeue_command(core.backend.root, item_id, body_sha256, reason == 'permanent-refusal' or bool(item.get('refusals')))}"
                if body_sha256
                else f"NO recovery command: its body could not be read to pin which parked copy "
                     f"is its own; requeue {item_id} by hand with --body-sha256 of that copy")
@@ -11393,8 +11516,9 @@ def _post_proactive_message(room: str, body: str, dedupe_key: str, thread_root: 
     handles itself. Both are definite non-deliveries, so neither is ever parked as uncertain."""
     try:
         body = _lost_notice_at_send(dedupe_key.rsplit("#", 1)[0].rsplit("~", 1)[0], body)
+        note = late_reply_note(_PROACTIVE_SEND.__dict__.get("written"), time.time())
         # Sent under the send lock producers wait on, so the whole request is bounded.
-        return _post_room_message(room, body, dedupe_key, thread_root,
+        return _post_room_message(room, f"{note}\n\n{body}" if note else body, dedupe_key, thread_root,
                                   time.monotonic() + _delivery_destination.SEND_DEADLINE_S)
     except urllib.error.HTTPError as e:
         seen = _PROACTIVE_SEND.__dict__.setdefault("seen", {})
@@ -11816,11 +11940,6 @@ def _dated_when_late(item_id: str, envelope: dict) -> dict:
     return {**envelope, "body": f"{body[:at]}{note}\n\n{body[at:]}"}
 
 
-def _proactive_schedule(item_id: str) -> RetrySchedule:
-    """The notice about lost replies has as long as a reply; every other message of the agent's own its short window."""
-    return REPLY_RETRY if item_id.startswith(_LOST_NOTICE_PREFIX) else RetrySchedule()
-
-
 # The outbox of the files that go with results.
 _FILE_CORE: "DeliveryCore | None" = None
 
@@ -11853,16 +11972,14 @@ def _delivery_core(lane: str = "result") -> DeliveryCore:
                                                  blocked=lambda *a: _answer_blocked(*a),
                                                  **({} if relay else {"at_send": _dated_when_late})))
         current = DeliveryCore(
-            DesignAClaimBackend(root, retry_schedule=_RELAY_RETRY if relay
-                                else RetrySchedule() if withheld else _proactive_schedule if proactive
-                                else REPLY_RETRY,
+            DesignAClaimBackend(root, retry_schedule=_RELAY_RETRY if relay else REPLY_RETRY,
                                 republish_delivered=False,
                                 replace_refused=(_relay_in_place_of if relay else None if withheld or proactive or file
-                                                 else _blocked_in_place_of), marks_refused=relay),
+                                                 else _blocked_in_place_of), marks_refused=relay, dates_unclear=withheld or proactive),
             provider,
             policy=RetryPolicy(max_attempts=MAX_TRANSIENT_ATTEMPTS,
                                defer_idempotent_resend=not (withheld or proactive or file),
-                               park_interrupted_send=proactive or file),
+                               park_interrupted_send=withheld or proactive or file),
             worker=("withheld-review-publication" if withheld else "gateway-proactive-drain"
                     if proactive else "gateway-file-drain" if file else "gateway-result-drain"),
             revalidate=(lambda *a: _proactive_dispatch_veto(*a)) if proactive else None)
@@ -12730,7 +12847,6 @@ def _dispose_terminal(core, item_id: str, tid: str, record: dict, result_file,
 
 
 LOST_REPLIES_KEPT = 200
-_LOST_NOTICE_PREFIX = "proactive-owner-notice-lost-replies-"
 # Entries the list could not take: kept here, and in a file beside the list, until it can.
 _LOST_UNSAVED: "dict[str, dict]" = {}
 _LOST_UNSAVED_READ = False
@@ -12817,6 +12933,24 @@ def _save_unsaved_lost() -> None:
             _durable_write(_unsaved_lost_file(), "{}")      # left behind, it only puts the same entries in again
 
 
+def _keep_lost(key: str, entry: dict, what: str) -> None:
+    """Into the list, or, while it cannot take the entry, into the file beside it: the caller never waits for it."""
+    if _change_lost_replies({key: entry}):
+        return
+    with _LOST_REPLIES_MUTEX:
+        _save_unsaved_lost()                            # reads what an earlier process left, before it is written over
+        _LOST_UNSAVED[key] = entry
+        kept = _durable_write(_unsaved_lost_file(), json.dumps(_LOST_UNSAVED))
+    _log(f"{what}, and the list of lost replies could not take it; the owner is told once it "
+         f"can{'' if kept else ', unless the bridge restarts first'}")
+
+
+def _kept_lost(key: str, run) -> bool:
+    """Whether this retry run is noted already, in the list or beside it."""
+    entry = (_load_lost_replies() or {}).get(key) or _LOST_UNSAVED.get(key)
+    return entry is not None and entry.get("run") == run
+
+
 def _note_lost_reply(tid: str, record: dict, generation) -> None:
     """Keep what the owner is told about a reply given up on: which message it was for (its room and event id,
     never its words), when it was written, and the agent and owner it was for when it first entered delivery.
@@ -12829,8 +12963,7 @@ def _note_lost_reply(tid: str, record: dict, generation) -> None:
         return
     # A result whose file cannot be moved comes here every pass: one retry run is told once.
     run = (record.get("retry") or {}).get("started_at")
-    lost = _load_lost_replies()
-    if ((lost or {}).get(tid) or _LOST_UNSAVED.get(tid) or {"run": object()}).get("run") == run:
+    if _kept_lost(tid, run):
         return
     made_for = record.get("made_for") if isinstance(record.get("made_for"), dict) else {}
     agent, owner = (str(made_for.get(k) or "") for k in ("agent", "owner"))
@@ -12846,14 +12979,32 @@ def _note_lost_reply(tid: str, record: dict, generation) -> None:
             pass
     entry = {"room": _short(room), "room_id": room_id, "event_id": event_id, "gave_up_at": time.time(), "run": run,
              "agent": agent, "owner": owner, "written": generation.mtime_ns / 1e9 if generation is not None else None}
-    if not _change_lost_replies({tid: entry}):
-        with _LOST_REPLIES_MUTEX:
-            _LOST_UNSAVED[tid] = entry
-            kept = _durable_write(_unsaved_lost_file(), json.dumps(_LOST_UNSAVED))
-        _log(f"result {tid}: given up on, and the list of lost replies could not take it; the owner is told once it "
-             f"can{'' if kept else ', unless the bridge restarts first'}")
+    _keep_lost(tid, entry, f"result {tid}: given up on")
     if not (agent and owner):
         _log(f"result {tid}: given up on, and whose it was is not known; the notice is held")
+
+
+def _note_unsure_message(name: str, item_id: str, item: dict, *, lost: bool = False, files=()) -> None:
+    """Keep what the owner is told about a message of the agent's own: that it may not have arrived, that it
+    surely did not (`lost`), or how many of `files` ((name, surely) each) are missing below it; its room, never
+    its words. Nothing is ever said about a notice."""
+    if is_owner_notice(name) or (not files and item.get("status") == "DELIVERED"):
+        return
+    # A resend may be set aside again without a retry run of its own.
+    key, run = item_id.replace("~", "-"), [(item.get("retry") or {}).get("started_at"), item.get("resend_epoch")]
+    if _kept_lost(key, run):
+        return
+    made_for = item.get("made_for") if isinstance(item.get("made_for"), dict) else {}
+    agent, owner = (str(made_for.get(k) or "") for k in ("agent", "owner"))
+    room_id = ""
+    if agent and owner:                                 # nobody it is known to be for: kept without its room
+        with contextlib.suppress(TypeError, ValueError, AttributeError):
+            room_id = str(json.loads(item.get("payload") or "").get("room_id") or "")
+    _keep_lost(key, {
+        "own": True, "files": len(files), "sure": lost or bool(files) and all(surely for _n, surely in files),
+        "room_id": room_id, "event_id": str(item.get("provider_ref") or "") if files and room_id else "",
+        "gave_up_at": time.time(), "run": run, "agent": agent, "owner": owner,
+        "written": _PROACTIVE_SEND.__dict__.get("written")}, f"proactive {name}: may be missing")
 
 
 # One notice names this many lost replies and counts the rest.
@@ -12868,16 +13019,24 @@ def _short(text: str) -> str:
 def _lost_reply_line(entry: dict, now: float) -> str:
     if entry.get("list_damaged"):
         return "some earlier answers, whose list was damaged"
-    room, written = str(entry.get("room") or ""), entry.get("written")
+    if entry.get("review"):
+        return f"a private review of a result I held back from a shared room (`{entry['review']}`)"
+    if entry.get("release"):
+        return f"the result you released from review `{entry['release']}`"
+    room, written, files = str(entry.get("room") or ""), entry.get("written"), entry.get("files") or 0
     when = written_at(written, now) if isinstance(written, (int, float)) else ""
-    return ("one of my answers" + (f" in {room}" if room else "")
+    return ((f"{files} files for " if files > 1 else "a file for " if files else "")
+            + ("one of my messages" if entry.get("own") else "one of my answers") + (f" in {room}" if room else "")
             + (f", written {'on' if ' at ' in when else 'at'} {when}" if when else ""))
 
 
-def _asked_link(entry: dict) -> str:
-    """A link to the message an entry's answer was for; the server decides who can open it."""
+def _about_link(entry: dict, owner_dm: str = "") -> str:
+    """A link to the message an entry is about, else to the room a message of the agent's own was for; the
+    server decides who can open it."""
     room_id, event_id = str(entry.get("room_id") or ""), str(entry.get("event_id") or "")
-    return room_link(room_id, event_id) if room_id and re.fullmatch(r"\$[^\s/?#]+", event_id) else ""
+    if room_id and re.fullmatch(r"\$[^\s/?#]+", event_id):
+        return room_link(room_id, event_id)
+    return room_link(room_id) if room_id and entry.get("own") and room_id != owner_dm else ""
 
 
 def _owner_reads(owner: str, room_id: str, owner_dm: str, timeout: float) -> bool:
@@ -12894,26 +13053,41 @@ def _lost_notice_text(entries: "list[dict]", now: float, reads: "Callable[[str],
 
 
 def _lost_notice_words(entries: "list[dict]", now: float, reads: "Callable[[str], bool]", owner_dm: str) -> str:
-    """What the owner reads about these lost replies. It never quotes a question or names who asked: being in a
+    """What the owner reads: what surely did not arrive, then what may not have, in the words the other bridges use
+    (src/unsent_message.py). It never quotes a question, a message or a file's name, and names nobody: being in a
     room does not prove that its older messages may be read. For a room the owner `reads` it gives the room's name
-    and a link to the message, else neither. The text is offered only for the owner's own DM."""
+    and a link, else neither. A text is offered only for the owner's own DM."""
     if all(e.get("list_damaged") for e in entries):
         return "I couldn't get some answers through to the server, and my list of them was damaged."
-    entries = sorted(entries, key=lambda e: not e.get("room_id"))
-    shown = [e if e.get("room_id") and reads(str(e["room_id"])) else {**e, "room": "", "room_id": "", "event_id": ""}
-             for e in entries[:LOST_REPLIES_SHOWN]]
-    offered = len(entries) == len(shown) and all(owner_dm and e.get("room_id") == owner_dm for e in shown)
-    lines = [(_lost_reply_line(e, now), _asked_link(e)) for e in shown]
-    if len(entries) == 1:
-        (line, link), = lines
-        return (f"I couldn't get {line}{',' if ', written ' in line else ''} through to the server, so it probably "
-                "never arrived." + (f" It was for this message: {link}" if link else "")
-                + ("\n\nI still have the text, so ask me if you want it." if offered else ""))
-    more = len(entries) - len(lines)
-    return ("I couldn't get these answers through to the server, so they probably never arrived:\n\n"
-            + "\n".join(f"- {line[0].upper()}{line[1:]}" + (f": {link}" if link else "") for line, link in lines)
-            + (f"\n- {more} more" if more else "")
-            + ("\n\nI still have the texts, so ask me if you want them." if offered else ""))
+    parts, left = [], LOST_REPLIES_SHOWN
+    for unsure in (False, True):
+        group = sorted((e for e in entries if bool(e.get("own") and not e.get("sure")) is unsure),
+                       key=lambda e: not e.get("room_id"))
+        if not group:
+            continue
+        shown = [e if e.get("room_id") and reads(str(e["room_id"])) else {**e, "room": "", "room_id": "", "event_id": ""}
+                 for e in group[:max(1, left)]]
+        left -= len(shown)
+        more = len(group) - len(shown)
+        offered = not more and all(e.get("review") or e.get("release") or owner_dm and e.get("room_id") == owner_dm for e in shown)
+        lines = [(_lost_reply_line(e, now), _about_link(e, owner_dm)) for e in shown]
+        if len(entries) == 1:
+            (line, link), = lines
+            files, comma = shown[0].get("files"), "," if ", written " in line else ""
+            text = (f"I couldn't confirm that {line}{comma} arrived." if unsure else f"I couldn't send {line}." if files else
+                    f"I couldn't get {line}{comma} through to the server, so it probably never arrived.")
+            about = "this message" if shown[0].get("event_id") else "this room"
+            tail = ("If you don't see it, ask me for it again." if unsure else "Ask me for it again if you want it."
+                    if files else "I still have the text, so ask me if you want it.")
+            return text + (f" It was for {about}: {link}" if link else "") + (f"\n\n{tail}" if offered else "")
+        head = ("I couldn't confirm that these arrived:" if unsure else
+                "I couldn't get these through to the server, so they probably never arrived:")
+        tail = ("If you don't see one of them, ask me for it again." if unsure else
+                "I still have the texts, so ask me if you want them.")
+        parts.append(head + "\n\n" + "\n".join(f"- {line[0].upper()}{line[1:]}" + (f": {link}" if link else "")
+                                                for line, link in lines)
+                     + (f"\n- {more} more" if more else "") + (f"\n\n{tail}" if offered else ""))
+    return "\n\n".join(parts)
 
 
 def _lost_notice_at_send(stem: str, body: str) -> str:

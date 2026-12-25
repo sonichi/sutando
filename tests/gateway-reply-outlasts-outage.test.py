@@ -135,8 +135,11 @@ class OutageTest(unittest.TestCase):
             raise TimeoutError("cut")
         if trouble == "no id":
             return {"ok": True}
+        if trouble == "offline":
+            raise urllib.error.URLError(ConnectionRefusedError(61, "refused"))
         if trouble:
-            raise urllib.error.HTTPError("https://gateway.invalid", trouble, "x", {}, io.BytesIO(b"{}"))
+            raise urllib.error.HTTPError("https://gateway.invalid", trouble, "x", {}, io.BytesIO(
+                b'{"error": "unauthorized"}'))
         return {"event_id": f"$event{len(self.server.dms)}"}
 
     def room_seen(self, room, _timeout):
@@ -551,7 +554,7 @@ class OutageTest(unittest.TestCase):
 
     def test_an_id_that_is_no_event_makes_no_link(self):
         for event_id in ("", "x", "$a/../b", "$a b", "$a?via=evil"):
-            self.assertEqual(gw._asked_link({"room_id": ROOM, "event_id": event_id}), "")
+            self.assertEqual(gw._about_link({"room_id": ROOM, "event_id": event_id}), "")
 
     def test_an_owner_who_leaves_between_the_writing_and_the_sending_gets_the_bare_notice(self):
         for case, then in (("left", {ROOM: {AGENT, "@guest:example.org"}}), ("unreadable", {})):
@@ -573,7 +576,7 @@ class OutageTest(unittest.TestCase):
 
     def test_neither_the_file_nor_the_outbox_ever_holds_the_room_or_the_question(self):
         self.lose()
-        self.server.dm_trouble = 429
+        self.server.dm_trouble = "offline"
         self.drain(3)
         held = [i["payload"] for i in outbox.list_items(gw._proactive_outbox_root())] + self.notices()
         self.assertTrue(held)
@@ -741,12 +744,9 @@ class OutageTest(unittest.TestCase):
         ((_room, text),) = self.server.dms
         self.assertIn("I couldn't get one of my answers", text)
 
-    def test_sends_no_server_recognises_keep_the_short_window(self):
-        self.assertEqual(gw._delivery_core("withheld").backend.retry_schedule, outbox.RetrySchedule())
-        schedule = gw._delivery_core("proactive").backend.retry_schedule
-        self.assertEqual(schedule("proactive-1~x"), outbox.RetrySchedule())
-        self.assertEqual(schedule("proactive-owner-notice-lost-replies-1-b2~x"), outbox.REPLY_RETRY)
-        self.assertFalse(outbox.RetrySchedule().tried_time)
+    def test_room_messages_outlast_an_outage_too_and_other_senders_keep_the_short_window(self):
+        for lane in ("withheld", "proactive"):
+            self.assertEqual(gw._delivery_core(lane).backend.retry_schedule, outbox.REPLY_RETRY)
         self.assertEqual(outbox.RetrySchedule().window_s, 600.0)
 
 
