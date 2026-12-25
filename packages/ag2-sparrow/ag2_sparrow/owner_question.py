@@ -420,7 +420,7 @@ def _ensure(host: Host, tid: str, fields: dict, dm: str, proposal: str, sleep, t
             two = _who_first(call, host, sleep)
             dm = dm or _find_dm(host, call, two["agent"], sleep, tries or TRIES)
             said = words(call.name, two["owner"]) if words else {"prompt": prompt_for(fields, proposal)}
-            record = {**said, "state": "sending", "operation_id": f"hold-{tid}", "room": dm, **two, "at": time.time(),
+            record = {**said, "state": "sending", "operation_id": f"hold-{tid}" + (f"-{said['round']}" if said.get("round") else ""), "room": dm, **two, "at": time.time(),
                       "card": NEVER_SENT}
             record["arguments"] = _arguments(record)
             if ahead := _waits_ahead(host, tid):
