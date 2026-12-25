@@ -235,6 +235,9 @@ def run(verb: str, room_id: str, action: str, arguments: Optional[dict] = None, 
             if (task_file is None) != bool(no_task):
                 raise Refused("an execute names who it is for: --task-file <the task it answers>, or "
                               "--no-task for work nobody asked for (never both); nothing was sent")
+            told = _gateway.task_only_read(task_file)
+            if told:
+                raise Refused(told)
             asked_by = None if no_task else requester(task_file, workspace)
             told = _gateway.account_refusal(room_id, arguments)
             if told:

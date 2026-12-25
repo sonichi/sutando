@@ -106,6 +106,7 @@ import local_task_protocol as ltp  # noqa: E402
 
 from station_stamp import read_station_stamp  # noqa: E402
 from task_body_guard import confine_user_content, header_safe_value  # noqa: E402
+from watched_tasks import file_only_read  # noqa: E402
 
 EXIT_OK, EXIT_NO, EXIT_SETUP = 0, 1, 2
 WAIT_S = 30 * 60
@@ -708,6 +709,8 @@ def origin_owner(ws: Path, task: str) -> str:
         raise refuse("is not from AG2 Space")
     if _header_values(text, "collaborator"):
         raise refuse("is a collaborator task")
+    if file_only_read(ws / "tasks" / f"{task}.txt") is not False:
+        raise refuse("is a message this agent only reads")
     tiers = {ltp.canonical_access_tier(v) for v in _header_values(text, "access_tier")}
     if tiers != {"owner"}:
         raise refuse("is not owner tier")

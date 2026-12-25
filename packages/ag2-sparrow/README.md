@@ -1402,12 +1402,12 @@ task delivery — a channel failure never affects the task loop.
 | Env | Meaning |
 |---|---|
 | `SPARROW_EVENTS` | `1` enables the event channel + consumer (default off) |
-| `SPARROW_ROOM_WATCH` | `1` enables the built-in watcher of rooms the agent only reads (default off), see "Watching a room" |
-| `SPARROW_OWNER_NAMES` | what the owner is called in rooms, separated by commas; read by `SPARROW_ROOM_WATCH` |
 | `SPARROW_OBSERVE_REACT` | `1` enables the built-in 👀 observed-receipt (default off). Off by default because the receipt is scoped by room id alone — no owner/DM scope, allowlist, or mention test — so it must not react in shared rooms without an explicit choice |
 | `SPARROW_HA_OWNER` | owner mxid; enables human-action decision routing — the owner's typed/reacted answers to pending question cards resolve them. HITL card clicks use it when set, else the owner the gateway registry (`/v1/agents`) names for this agent |
 | `SPARROW_HA_ROOM` | room id where question cards are posted (with `SPARROW_HA_OWNER`) |
 | `SPARROW_HA_A2UI` | `1` attaches interactive A2UI blocks to cards (default off; requires a client that renders them) |
+| `SPARROW_ROOM_WATCH` | `1` enables the built-in watcher of rooms the agent only reads (default off), see "Watching a room" |
+| `SPARROW_OWNER_NAMES` | what the owner is called in rooms, separated by commas; read by `SPARROW_ROOM_WATCH` |
 | `SPARROW_TASK_PRELUDE` | `sutando` (default) appends the Sutando `===SKILL INSTRUCTIONS===` block to owner tasks, and the `=== OWNER RULES ===` rendering of an `owner_rules` header to every task; `none` leaves both out, for an engine without Sutando's skills. Any other value keeps the default |
 
 ## Directories & single source

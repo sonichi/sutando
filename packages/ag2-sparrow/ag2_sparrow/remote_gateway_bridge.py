@@ -338,7 +338,7 @@ from .bounded_file_read import read_fd_bytes, read_private, read_regular, read_r
 from .result_markers import parse_markers, render_skill_prelude
 from .result_markers import has_skip_action
 from .result_markers import neutralize_markers
-from . import undelivered_quarantine
+from . import undelivered_quarantine, watched_tasks
 from . import claude_local_profile
 from . import deleted_binding
 from . import result_labels
@@ -6069,7 +6069,7 @@ def _publish_task_steps_snapshot(inflight: set[str], live: "set[str] | None" = N
             continue
         if _ATTEMPTS is not None and isinstance(rec, dict) and rec.get("execution_generation") != gen:
             continue
-        if headers.get("task_id") != wire or headers.get("id") != tid:
+        if headers.get("task_id") != wire or headers.get("id") != tid or _is_only_read(tid):
             continue
         tasks[tid] = {"task_id": wire, "execution_generation": gen,
                       "room_id": headers.get("source_room_id") or headers.get("channel_id")}
@@ -12285,19 +12285,11 @@ def _owner_mention_refused(tid: str, body: str) -> "bool | None":
     return team_result_guard.result_refused_by_room(text, body)
 
 
-def _watched_dm_token(tid: str) -> str:
-    return f"watched-{hashlib.sha256(tid.encode('utf-8')).hexdigest()[:24]}"
-
-
-def _watched_mark(token: str) -> Path:
-    return _STATE / f"watched-tasks{_INST_SUFFIX}" / token
-
-
 def _mark_watched(tid: str, watched_for: str) -> bool:
     """Note, before its file is published, that this task is of a message that is only read, and the owner the
     server wrote on it. The mark outlives the file: a task that is gone, or whose file cannot be read, stays one
     whose room gets nothing. What was noted first stands."""
-    mark = _watched_mark(_watched_dm_token(tid))
+    mark = watched_tasks.mark_path(_STATE, tid)
     if not os.path.lexists(mark) and not _durable_write(mark, json.dumps({"watched_for": watched_for})):
         _log(f"watched message {tid}: not noted as one — not queued, not acked")
         return False
@@ -12306,21 +12298,13 @@ def _mark_watched(tid: str, watched_for: str) -> bool:
 
 def _marked_for(token: str) -> str:
     """The owner noted for a watched message, "" when none was or the mark cannot be read."""
-    owner = (_read_private_json(_watched_mark(token)) or {}).get("watched_for")
+    owner = (_read_private_json(watched_tasks.marks_dir(_STATE, _INST_SUFFIX) / token) or {}).get("watched_for")
     return owner if isinstance(owner, str) else ""
 
 
 def _is_only_read(tid: str) -> bool:
     """Whether this task is of a message that is only read, by its mark or its headers."""
-    try:
-        _watched_mark(_watched_dm_token(tid)).lstat()
-        return True
-    except (FileNotFoundError, NotADirectoryError):
-        pass
-    except OSError:
-        return True
-    tfile = find_task_file(TASKS_DIR, tid) or find_archived_task(TASKS_DIR, tid)
-    return tfile is not None and agent_triggers.read_only_task(tfile)
+    return watched_tasks.only_read(_STATE, TASKS_DIR, tid) is True
 
 
 def _connection_for(tid: str) -> tuple:
@@ -12348,7 +12332,7 @@ def _queue_watched_dm(tid: str, text: str) -> bool:
     """Hand the result of a message that is only read to its owner, as an owner notice: its name is bound to the
     agent, the owner the server wrote on the message, and that owner's DM, and the send checks all three. When it
     is not for the owner of now it goes nowhere. False = the write failed; retried next pass."""
-    stem = f"{OWNER_NOTICE_PREFIX}{_watched_dm_token(tid)}-b"
+    stem = f"{OWNER_NOTICE_PREFIX}{watched_tasks.token(tid)}-b"
     if not text.strip() or _proactive_handed_over(stem):
         return True
     agent, owner, room = _connection_for(tid)
@@ -12357,7 +12341,7 @@ def _queue_watched_dm(tid: str, text: str) -> bool:
         return True
     if not _mark_watched(tid, owner):
         return False
-    name = owner_notice_filename(_watched_dm_token(tid), agent, owner, room)
+    name = owner_notice_filename(watched_tasks.token(tid), agent, owner, room)
     if not _durable_write(RESULTS_DIR / name, f"[channel: {room}]\n{neutralize_markers(text).strip()}\n"):
         return False
     _log(f"read-only {tid}: its result is queued for the owner it was read for, not the room")

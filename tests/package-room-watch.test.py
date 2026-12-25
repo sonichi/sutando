@@ -547,7 +547,7 @@ class HostResults(Base):
         self.drain("task-b", self.answered("task-b", OWNER))
         waiting, = self.m.RESULTS_DIR.glob("proactive-owner-notice-watched-*")
         self.assertEqual(self.m._owner_private_binding(waiting.name, DM), {"agent": AGENT, "owner": OWNER})
-        mark = self.m._watched_mark(self.m._watched_dm_token("task-b"))
+        mark = self.m.watched_tasks.mark_path(self.m._STATE, "task-b")
         for text in ('{"watched_for": "@kim:example.org"}', "{", '{"watched_for": 7}'):
             mark.write_text(text)
             self.assertIsNone(self.m._owner_private_binding(waiting.name, DM), text)

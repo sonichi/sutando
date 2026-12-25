@@ -16,7 +16,7 @@ import sys
 import time
 from pathlib import Path
 
-from ... import agent_actions, diagnostics, gateway_instance, task_hold
+from ... import _dirs, agent_actions, diagnostics, gateway_instance, task_hold, watched_tasks
 from . import cli as _cli
 from .task_fields import task_fields, valid_mxid
 
@@ -50,6 +50,12 @@ class NotAsked(Exception):
     def __init__(self, why: str, detail: str = ""):
         super().__init__(detail or why)
         self.why = why
+
+
+def only_read(cfg: dict, tid: str) -> bool:
+    """Whether nobody may be asked or told about `tid`: its message was only read, or that cannot be told."""
+    return watched_tasks.only_read(Path(cfg.get("STATE_DIR") or _dirs.state_dir()),
+                                   Path(cfg.get("TASK_DIR") or _dirs.task_dir()), tid) is not False
 
 
 def client(cfg: dict) -> agent_actions.Client:
@@ -253,6 +259,9 @@ def _ensure(cfg: dict, result_dir: Path, tid: str, fields: dict, dm: str, propos
     record = task_hold.read_ask(result_dir, tid)
     if record is not None and record["state"] not in UNCONFIRMED:
         return record
+    if only_read(cfg, tid):
+        task_hold.drop_ask(result_dir, tid)
+        raise NotAsked("the message was only sent to me to read", watched_tasks.REFUSED)
     call = client(cfg)
     try:
         if record is None:

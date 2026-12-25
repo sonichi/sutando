@@ -85,7 +85,7 @@ class _Gateway(unittest.TestCase):
         rgb._post_ready_results({tid})
         self.assertEqual(len(self.posts), 1, "the room's turn closes exactly once")
         _, body, no_send = self.posts.pop()
-        dms = [*rgb.RESULTS_DIR.glob(f"proactive-owner-notice-{rgb._watched_dm_token(tid)}-b*"),
+        dms = [*rgb.RESULTS_DIR.glob(f"proactive-owner-notice-{rgb.watched_tasks.token(tid)}-b*"),
                *rgb.RESULTS_DIR.glob(f"proactive-owner-mention-{tid}.to-ag2space.txt")]
         dm = dms[0] if dms else Path("none")
         return text, (body if not no_send else None), (dm.read_text() if dm.exists() else None), playbook

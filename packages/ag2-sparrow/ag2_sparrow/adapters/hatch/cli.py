@@ -42,6 +42,7 @@ from ...delivery_core import WITHDRAWN
 from ...proactive_routing import about_task_filename
 from ...result_markers import parse_markers
 from ...service_manager import _systemctl, _systemd_run, systemd_user_available  # noqa: F401
+from ...watched_tasks import REFUSED as ONLY_READ
 from . import owner_ask
 from .task_fields import item_id, task_fields, valid_mxid
 
@@ -1577,6 +1578,9 @@ def hold(args) -> int:
     if found is None:
         return 2
     result_dir, task_dir, tid, _item, instance = found
+    if owner_ask.only_read(cfg, tid):
+        print(f"NOT held: {ONLY_READ}. Write [no-send] to {tid}.txt", file=sys.stderr)
+        return REPLY_NOT_POSTED
     proposal = sys.stdin.read(owner_ask.ASK_TEXT_MAX + 2).strip() if args.ask else ""
     if len(proposal) > owner_ask.ASK_TEXT_MAX or (args.ask and not proposal):
         print(f"error: --ask reads your recommendation and the exact proposal on stdin, 1 to "
