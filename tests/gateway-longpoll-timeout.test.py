@@ -1155,18 +1155,18 @@ class DroppedConnectionTest(unittest.TestCase):
     def test_every_poll_tells_the_receipt_which_rooms_are_watched(self):
         """The 👀 receipt waits on this: the tasks of each poll, and whether it was answered or timed out."""
         watched = {"id": "t1", "channel_id": "!r:hs", "channel_kind": "room", "watch_mode": "observe", "mentions_you": "false"}
-        outcomes = [None, TimeoutError("The read operation timed out"), None, None]
-        one = iter((False, False, False, False, False, False, True, True))      # asked twice a poll
+        outcomes = [None, TimeoutError("The read operation timed out"), None, None, None]
+        one = iter((False, False, False, True, False))      # asked once a poll: what is sent is what is noted
         with _Loop(self.gw, poll_raises=outcomes, advance=1.0) as loop, \
                 patch.object(self.gw, "_polls_for_one", lambda: next(one)), \
                 patch.object(self.gw._WATCHED_ROOMS, "heard") as heard:
-            loop.served = [[watched]]
-            loop._alive = [True] * 4 + [False]
+            loop.served = [[watched], [], [], ["no task", None]]
+            loop._alive = [True] * 5 + [False]
             loop.run()
-        self.assertEqual(["max_tasks=1" in p for p in loop.polls], [False, False, False, True])
+        self.assertEqual(["max_tasks=1" in p for p in loop.polls], [False, False, False, True, False])
         self.assertEqual([(list(c.args[0]), c.args[1]) for c in heard.call_args_list],
-                         [([watched], True), ([], False), ([], True), ([], False)],
-                         "a timed-out poll, and one that asked for one task, do not say that nothing is waiting")
+                         [([watched], False), ([], False), ([], True), ([], False), ([], False)],
+                         "a timed-out poll, one that asked for one task, and one whose entries are no tasks do not say so")
 
     def test_a_grace_timeout_after_an_outage_is_not_the_recovery(self):
         import urllib.error

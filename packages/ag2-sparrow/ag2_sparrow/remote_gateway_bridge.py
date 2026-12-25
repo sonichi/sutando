@@ -9488,8 +9488,10 @@ def _polls_for_one() -> bool:
     return 0 < _CUT_POLLS["until"] - time.time() <= CUT_POLL_HOLD_S
 
 
-def _poll_path(wait: int) -> str:
-    return f"/v1/tasks?wait={wait}{_poll_proof()}{'&max_tasks=1' if _polls_for_one() else ''}"
+def _poll_path(wait: int, one: "bool | None" = None) -> str:
+    """The poll's address. `one`: whether it asks for one task only, from a caller that has to know what was sent."""
+    one = _polls_for_one() if one is None else one
+    return f"/v1/tasks?wait={wait}{_poll_proof()}{'&max_tasks=1' if one else ''}"
 
 
 _POLL_ANOMALIES = 0
@@ -13903,7 +13905,7 @@ def main() -> int | None:
             one = _polls_for_one()
             try:
                 # The whole poll is bounded, not each socket read: a body that drips held it open.
-                resp = _req("GET", _poll_path(_poll_wait(inflight)),
+                resp = _req("GET", _poll_path(_poll_wait(inflight), one),
                             timeout=POLL_READ_TIMEOUT_S,
                             deadline=time.monotonic() + POLL_READ_TIMEOUT_S)
                 last_poll_ok = poll_grace_since = time.time()
@@ -13937,8 +13939,10 @@ def main() -> int | None:
                 poll_failures = 0
             added = False
             pending_ack = []
-            tasks, fates = _receive_round(poll_owner.tasks(resp, _poll_task_list(resp)))
-            _WATCHED_ROOMS.heard(tasks, answered and not one)
+            served = _poll_task_list(resp)
+            tasks, fates = _receive_round(poll_owner.tasks(resp, served))
+            # An entry that is no task is dropped above; the answer was not an empty one.
+            _WATCHED_ROOMS.heard(tasks, answered and not one and not served)
             # Every task's first ack goes before any retry, so one bad link delays no sibling.
             dropped: list = []
             # First and on its own, so a slow task ahead cannot hold it past its delivery lease.

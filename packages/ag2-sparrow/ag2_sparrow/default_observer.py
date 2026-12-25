@@ -76,8 +76,8 @@ class RoomWatch:
             self._known_from = float("inf")
 
     def heard(self, tasks, whole: bool = True) -> None:
-        """One poll's tasks. `whole` False: it timed out or asked for one task only, so an empty list does not
-        say that nothing is waiting."""
+        """One poll's tasks. `whole` False: it timed out, asked for one task only or held an entry that is no
+        task, so an empty list does not say that nothing is waiting."""
         with self._told:
             before = set(self._quiet)
             for task in tasks:
