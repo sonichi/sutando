@@ -60,7 +60,7 @@ class ProjectHitl(unittest.TestCase):
         # the card is owner-private: it goes to the gateway's owner DM reading, never the pin
         B._ROUTING.update(owner_dm="!room:example.invalid", loaded=True, next=B.time.time() + 3600)
         self.answer = {"ok": True, "event_id": "$card"}
-        B._req = lambda method, path, payload=None, timeout=None: (
+        B._req = lambda method, path, payload=None, timeout=None, **_kw: (
             registry_reply(B, method, path, payload, B._ROUTING["owner_dm"])
             or self.calls.append((method, path, payload)) or self.answer)
         owner_known(self)
@@ -256,7 +256,7 @@ class OneRefusedCard(unittest.TestCase):
             kind="choice", runtime="claude", message=f"card {g}", guard=g,
             actions=[hs.Action(id="ok", kind="answer", label="OK")])).id for g in ("g1", "g2"))
         self.bad, self.good = ids  # the refused card sorts first: it is scanned before the other
-        B._req = lambda method, path, payload=None, timeout=None: (
+        B._req = lambda method, path, payload=None, timeout=None, **_kw: (
             registry_reply(B, method, path, payload, B._ROUTING["owner_dm"])
             or self._send(method, path, payload, timeout))
         owner_known(self)
@@ -267,7 +267,7 @@ class OneRefusedCard(unittest.TestCase):
         B._ROUTING.update(owner_dm="", loaded=False, next=0.0)
         B._hitl_backoff_reset()
 
-    def _send(self, method, path, payload=None, timeout=None):
+    def _send(self, method, path, payload=None, timeout=None, **_kw):
         if hs.WIRE_FIELD not in payload["extra_content"]:
             self.notices.append((payload["extra_content"][hs.NOTICE_FIELD]["notice"], payload["body"]))
             return {"ok": True, "event_id": f"$n{len(self.notices)}"}
@@ -322,7 +322,7 @@ class EndpointWideRefusal(OneRefusedCard):
         for state in (projector._RETRY_DEADLINES, projector._NO_ACCEPT_SINCE):
             self.addCleanup(state.clear)
 
-    def _send(self, method, path, payload=None, timeout=None):
+    def _send(self, method, path, payload=None, timeout=None, **_kw):
         self.posts.append(payload["extra_content"].get(hs.WIRE_FIELD, {}).get("id", "notice"))
         body = b'{"error": "bad request", "request_id": "r%d"}' % len(self.posts)
         raise urllib.error.HTTPError("https://example.invalid/relay/v1/room", 400, "Bad Request", None,
@@ -403,7 +403,7 @@ class OwnerDmCheckedAtSend(unittest.TestCase):
         self.roster, self.reads = None, []  # roster None: the gateway's own answer, the agent and its owner
         inner = B._req
 
-        def req(method, path, payload=None, timeout=None):
+        def req(method, path, payload=None, timeout=None, **_kw):
             if (payload or {}).get("op") == "members":
                 self.reads.append(payload["room_id"])
                 if self.roster == "unreadable":
@@ -443,7 +443,7 @@ class OwnerDmCheckedAtSend(unittest.TestCase):
         first, second = self._requirement(guard="g1"), self._requirement(guard="g2")
         inner = B._req
 
-        def join_after_the_first_post(method, path, payload=None, timeout=None):
+        def join_after_the_first_post(method, path, payload=None, timeout=None, **_kw):
             answer = inner(method, path, payload, timeout)
             if (payload or {}).get("op") == "message":
                 self.roster = [B._reenroll_identity(), B._hitl_owner(), "@intruder:example.invalid"]
@@ -475,7 +475,7 @@ class OwnerDmCheckedAtSend(unittest.TestCase):
         """The registry names another owner, and the connection reads that owner's own two-member DM."""
         inner, agent = B._req, B._reenroll_identity()
 
-        def relinked(method, path, payload=None, timeout=None):
+        def relinked(method, path, payload=None, timeout=None, **_kw):
             if method == "GET" and path == "/v1/agents":
                 return {"agents": [{"id": agent, "owner": new_owner, "owner_dm_room": new_dm}]}
             if (payload or {}).get("op") == "members" and payload.get("room_id") == new_dm:
@@ -515,7 +515,7 @@ class OwnerDmCheckedAtSend(unittest.TestCase):
         req = self._requirement()
         new_owner, inner = "@new-owner:example.invalid", B._req
 
-        def relinked(method, path, payload=None, timeout=None):
+        def relinked(method, path, payload=None, timeout=None, **_kw):
             if method == "GET" and path == "/v1/agents":
                 return {"agents": [{"id": B._reenroll_identity(), "owner": new_owner, "owner_dm_room": "!room:example.invalid"}]}
             return inner(method, path, payload, timeout)
@@ -527,7 +527,7 @@ class OwnerDmCheckedAtSend(unittest.TestCase):
     def test_a_card_is_held_when_the_registry_names_another_owner_dm_than_the_one_still_read(self):
         req = self._requirement()
         inner, agent, owner = B._req, B._reenroll_identity(), B._hitl_owner()
-        B._req = lambda method, path, payload=None, timeout=None: (
+        B._req = lambda method, path, payload=None, timeout=None, **_kw: (
             {"agents": [{"id": agent, "owner": owner, "owner_dm_room": "!moved:example.invalid"}]}
             if method == "GET" and path == "/v1/agents" else inner(method, path, payload, timeout))
         self.assertEqual(B._project_hitl(log=lambda *a: None), 0)

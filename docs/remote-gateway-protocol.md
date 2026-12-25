@@ -1184,6 +1184,10 @@ again, and no read the bridge may use returns a mark it could put into the event
   somebody waiting, is repeated after any uncertain answer, but only so long. They are checked when the item is claimed
   and again right before the request, so a sleep in between counts. An item that an older version already tried
   (it has no `refusals`) counts from its first try, since what those tries met is not known.
+- **A redirect answers the post, and its target is never asked.** That holds for messages, private reviews, decision
+  cards and agent cards, and for changes of them (`_post_room_op`). What a target answers says nothing about the post.
+  A redirected card is sent again under its own key like one whose connection was cut: a new decision card or a change
+  of one with the bridge's own backoff, an agent card with growing pauses until it ends as `unsure`.
 - **A 429 is uncertain, a known cost.** The gateway gives none for a room message, and a limit of the homeserver
   reaches the bridge as a 502, so only a hop in between can send one. If one ever did under a burst, each message
   would be sent once and set aside, and the notice about them could be too; the health check (`outbox-parked`)

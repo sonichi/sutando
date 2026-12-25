@@ -58,6 +58,7 @@ RETRY_BASE_S, RETRY_MAX_S = 5.0, 60.0     # the wait before a send with no verdi
 # The statuses that refuse one edit for good: its target is not there or not this agent's, or its payload is bad.
 EDIT_REFUSED = frozenset({400, 403, 404, 410, 413, 422})
 THROTTLED = frozenset({408, 425, 429, 500, 502, 503, 504})
+REDIRECTED = frozenset({301, 302, 303, 307, 308})      # it answers the send and says nothing about it
 
 
 class NoVerdict(Exception):
@@ -296,7 +297,7 @@ class Poster:
                 self.log("agent-card: post failed (will retry): %s" % type(e).__name__)
                 code = getattr(e, "code", None)
                 if isinstance(e, (NoVerdict, TimeoutError, socket.timeout)) or (
-                        code if isinstance(code, int) else getattr(e, "status", None)) in THROTTLED:
+                        code if isinstance(code, int) else getattr(e, "status", None)) in THROTTLED | REDIRECTED:
                     # Told to come back later, timed out, or answered with no verdict: the next try waits, doubling.
                     tries = int(record.get("tries") or 0) + 1
                     _write(path, dict(record, tries=tries, not_before=self.clock() + min(RETRY_MAX_S, RETRY_BASE_S * 2 ** (tries - 1))))
