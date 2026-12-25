@@ -290,7 +290,7 @@ class ReadThenWrite(unittest.TestCase):
             own = lambda value: (200, json.dumps({"space.ag2.identity": value}), {})  # noqa: E731
             odd = [own("odd"), own(None), own([1])] if flags else [self.state({"content": None}), self.state({}), self.state({"content": self.OLD}, {"content": {}})]
             for answers, says, never in ((refused, "refused to show the current settings, so nothing was written", ("clear", "later")),
-                                         (odd, "--clear starts from none", ("later",))):
+                                         (odd, "the settings there could not be interpreted, so nothing was written; look at the room's display or try again", ("clear", "later"))):
                 for answer in answers:
                     with self.subTest(answer[:2], flags=flags):
                         code, said, wrote = self.display(answer, *flags)

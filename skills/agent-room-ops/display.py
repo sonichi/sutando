@@ -96,11 +96,12 @@ def _own_settings(status, answer):
 
 
 def _why_unread(status, answer, profile) -> str:
-    """What to say of a read that showed no settings. Only the server's own words lead anywhere but to a new try: its
-    refusal with an error code, or its own record of settings that are none."""
+    """What to say of a read that showed no settings. It never points to --clear: settings may be there in every case,
+    and where the server says there are none, nothing needs to be cleared."""
     if status == 200 and (isinstance(answer, dict) and answer.keys() == {IDENTITY} if profile else
                           _state_event(answer, "m.room.create") is not None):
-        return "what the server holds there are no settings, so nothing was written; --clear starts from none"
+        return ("the settings there could not be interpreted, so nothing was written; look at the room's display or "
+                "try again")
     if (400 <= status < 500 and status not in (408, 429) and isinstance(answer, dict)
             and isinstance(answer.get("errcode"), str) and answer["errcode"]):
         return "the server refused to show the current settings, so nothing was written"
