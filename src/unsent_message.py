@@ -230,18 +230,31 @@ def is_note(name) -> bool:
 
 
 def _write_once(target: Path, words: str) -> bool:
-    tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+    """Whether the line is on disk now, flushed, so that "told" never outlives it. One that is there already counts once
+    it is flushed too. One whose folder cannot be flushed is taken back, or it would come twice."""
+    placed = []
+
+    def place(tmp, at):
+        os.link(tmp, at)
+        placed.append(at)
     try:
-        tmp.write_text(words + "\n", encoding="utf-8")
-        os.link(tmp, target)
+        proactive_recovery.write_flushed(target, words + "\n", place)
         return True
     except FileExistsError:
-        return True
+        try:
+            proactive_recovery.flush_existing(target)
+            return True
+        except FileNotFoundError:
+            return True         # it is on its way to the person
+        except OSError as e:
+            error = e
     except OSError as e:
-        print(f"  [unsent] {target.name} not written: {e}", flush=True)
-        return False
-    finally:
-        tmp.unlink(missing_ok=True)
+        error = e
+        for at in placed:
+            with contextlib.suppress(OSError):
+                at.unlink(missing_ok=True)
+    print(f"  [unsent] {target.name} not written: {error}", flush=True)
+    return False
 
 
 def note_id(message_id: str, chat: object = None) -> str:

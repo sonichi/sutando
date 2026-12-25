@@ -220,6 +220,31 @@ class Base(unittest.TestCase):
             yield
         self.assertIs(um._write_once, real)
 
+    @contextlib.contextmanager
+    def lines_fail_at(self, step):
+        """One step of writing a line fails: its content is not flushed, its name not given, or its folder not flushed."""
+        real_sync, real_link, real_folder = os.fsync, os.link, pr.flush_folder
+
+        def is_line(path):
+            return Path(path).name.lstrip(".").startswith(("note-", "proactive-not-sent-")) and Path(path).parent == self.results
+
+        def sync(fd):
+            if step == "content" and os.fstat(fd).st_ino in [p.stat().st_ino for p in self.results.glob(".*.tmp") if is_line(p)]:
+                raise OSError(errno.EIO, "content not flushed")
+            real_sync(fd)
+
+        def link(a, b, **k):
+            if step == "name" and is_line(b):
+                raise OSError(errno.ENOSPC, "no name given")
+            real_link(a, b, **k)
+
+        def folder(path):
+            if step == "folder" and Path(path) == self.results:
+                raise OSError(errno.EIO, "folder not flushed")
+            real_folder(path)
+        with mock.patch.object(os, "fsync", sync), mock.patch.object(os, "link", link), mock.patch.object(pr, "flush_folder", folder):
+            yield
+
     def said(self):
         return [what for _, _, what in self.chat]
 
@@ -635,6 +660,32 @@ class Chat:
                             self.run_for(900)
                             self.assertEqual((self.said(), len(tries)), ([line], offered), "nor later")
 
+    def test_told_means_flushed(self):
+        """Whichever step fails, the line does not count and the message is held; then exactly one line."""
+        for own in (False, True):
+            for step in ("content", "name", "folder"):
+                with self.subTest(own_message=own, step=step):
+                    self.setUp()
+                    tries = []
+                    self.broken = lambda kind, what, tries=tries: tries.append(1) or TIMEOUT if what == "The answer" else None
+                    self.answer("task-1", "The answer") if not own else (self.results / f"proactive-brief.to-{self.name}.txt").write_text("The answer")
+                    with self.lines_fail_at(step):
+                        self.run_for(200)
+                        self.assertEqual((self.said(), len(self.marks()), [f for f in self.left() if "not" in f]), ([], 1, []))
+                        self.assertIsNone(pr.read_note(self.marks()[0]).get("told"))
+                    self.run_for(900)
+                    self.assertEqual((self.said(), len(tries), self.marks()), ([UNSURE], 1, []))
+
+    def test_the_line_about_a_dedup_report_is_owed_too(self):
+        self.answer("task-1", "[deduped: task-2]")
+        self.broken = lambda kind, what: TIMEOUT if what == "Nobody answered" else None
+        with mock.patch.object(sb if self.name == "slack" else tb, "plan_dedup_recovery", lambda *a, **k: ("report", "Nobody answered")):
+            with self.lines_fail_at("name"):
+                self.run_for(200)
+                self.assertEqual((self.said(), self.left(), self.tried), ([], ["task-1.txt"], 1))
+            self.run_for(900)
+        self.assertEqual((self.said(), self.left(), self.tried), ([UNSURE], [], 2))
+
     def test_a_refusal_and_then_an_unclear_part_leave_one_copy(self):
         """The first part is refused, the next one is taken and the answer to it is lost: nothing more is sent."""
         long = "a" * 3990 + "\n" + "b" * 3990 + "\n" + "c" * 3990
@@ -999,9 +1050,10 @@ class Discord(Base):
             (self.tasks / f"task-{n}.txt").write_text(f"id: task-{n}\nsource: voice\naccess_tier: owner\ntask: hi\n")
             (self.results / f"task-{n}.txt").write_text(f"answer {n}")
             os.utime(self.results / f"task-{n}.txt", (self.now - 90_000,) * 2)
-        with self.no_line_can_be_written():
-            self.life("script", 3)
-            self.assertEqual((self.said(), self.kept(), self.left()), ([], [], ["task-1.txt", "task-2.txt"]))
+        for step in ("content", "name", "folder"):
+            with self.lines_fail_at(step):
+                self.life("script", 3)
+                self.assertEqual((self.said(), self.kept(), self.left()), ([], [], ["task-1.txt", "task-2.txt"]), step)
         self.life("script", 3)
         self.assertEqual((self.said(), len(self.kept()), len(self.told())), ([], 2, 1))
         self.setUp()
@@ -1688,6 +1740,43 @@ class Rule(unittest.TestCase):
             message.unlink()
             um.tell_rest()
             self.assertEqual(um._UNTOLD, {}, "somebody took it away")
+
+    def test_a_line_that_is_there_already_is_flushed_before_it_counts(self):
+        with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()):
+            line, flushed = Path(d) / "note-task-1.txt", []
+            line.write_text("words")
+            real = os.fsync
+            with mock.patch.object(os, "fsync", lambda fd: flushed.append(os.fstat(fd).st_ino) or real(fd)):
+                self.assertTrue(um.note_as_answer(d, "note-task-1", "words"))
+            self.assertIn(line.stat().st_ino, flushed)
+            if os.name != "nt":
+                self.assertEqual(flushed[-1], Path(d).stat().st_ino, "its folder last")
+            with mock.patch.object(pr, "flush_existing", side_effect=OSError(errno.EIO, "x")):
+                self.assertFalse(um.note_as_answer(d, "note-task-1", "words"))
+            self.assertTrue(line.exists(), "one that was there is not taken away")
+            with mock.patch.object(pr, "flush_existing", side_effect=FileNotFoundError):
+                self.assertTrue(um.note_as_answer(d, "note-task-1", "words"), "taken by the bridge meanwhile")
+
+    def test_slacks_route_is_flushed_before_it_counts(self):
+        with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()):
+            routes = Path(d) / "routes.json"
+            broke = OSError(errno.EIO, "x")
+            with mock.patch.object(sb, "PENDING_REPLIES_FILE", routes):
+                for step in ((os, "fsync"), (os, "replace"), (pr, "flush_folder")):
+                    with self.subTest(step=step[1]), mock.patch.object(*step, side_effect=broke):
+                        self.assertIs(sb._atomic_write_pending_replies({"note-task-1": {}}), False)
+                self.assertIs(sb._atomic_write_pending_replies({"note-task-1": {}}), True)
+            self.assertEqual(([p.name for p in Path(d).iterdir()], json.loads(routes.read_text())), (["routes.json"], {"note-task-1": {}}))
+
+    def test_a_mark_that_is_there_counts_even_if_its_folder_was_not_flushed(self):
+        with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()):
+            message = Path(d) / "task-1.txt"
+            message.write_text("The answer")
+            with mock.patch.object(pr, "flush_folder", side_effect=OSError(errno.EIO, "x")):
+                self.assertEqual(pr.begin(message, "slack"), pr.SENDING)
+            pr.clear_send(message)
+            with mock.patch.object(os, "fsync", side_effect=OSError(errno.EIO, "x")):
+                self.assertEqual(pr.begin(message, "slack"), pr.NO_MARK)
 
     def test_whether_the_next_part_may_go(self):
         for error, on in ((None, True), (http(413), True), (http(502), False), (OFFLINE, False), (ODD, False)):

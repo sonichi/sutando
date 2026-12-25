@@ -84,30 +84,57 @@ def begun_by_another(path: Path) -> str:
     return BUSY if _sender_is_live(mark, read_note(mark)) else CUT_OFF
 
 
+def write_flushed(target: Path, text: str, place) -> None:
+    """Whole and flushed under a private name first; `place` is os.link (never over another) or os.replace; then the
+    folder is flushed, so that the name outlives a crash of the computer too. Raises OSError when a step fails."""
+    tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        place(tmp, target)
+    finally:
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
+    flush_folder(target.parent)
+
+
+def flush_folder(folder: Path) -> None:
+    """Windows cannot flush a folder: there a new name may be lost in a power cut."""
+    if os.name == "nt":
+        return
+    fd = os.open(folder, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def flush_existing(path: Path) -> None:
+    """The same for a file that is there already, maybe since before a crash. Raises OSError."""
+    fd = os.open(path, os.O_RDWR)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    flush_folder(path.parent)
+
+
 def _write_note(note: Path, record: dict, place) -> None:
-    """Whole and flushed under a private name first; `place` is os.link (never over another) or os.replace."""
-    tmp = note.with_name(f".{note.name}.{os.getpid()}.tmp")
     if not note.parent.is_dir():
         try:
             note.parent.mkdir(exist_ok=True)
         except FileExistsError as exc:      # something else has its name; not to be taken for a mark that is there
             raise NotADirectoryError(str(exc)) from None
     try:
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(record, fh)
-            fh.flush()
-            os.fsync(fh.fileno())
-        place(tmp, note)
-    finally:
-        with contextlib.suppress(OSError):
-            tmp.unlink(missing_ok=True)
-    with contextlib.suppress(OSError):      # the note is there; only its outliving a power cut is less sure
-        if os.name != "nt":
-            folder = os.open(note.parent, os.O_RDONLY)
-            try:
-                os.fsync(folder)
-            finally:
-                os.close(folder)
+        write_flushed(note, json.dumps(record), place)
+    except FileExistsError:
+        raise
+    except OSError:
+        # Only its outliving a power cut may be less sure: then it is there, and says what it should.
+        if read_note(note) != record:
+            raise
 
 
 def clear_send(path: Path) -> None:

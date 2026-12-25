@@ -514,12 +514,10 @@ BOT_THREADS = BotThreadRecord(STATE_DIR / "slack-bot-threads.json")
 
 
 def _atomic_write_pending_replies(data: dict) -> bool:
-    """Persist reply routing without exposing a truncated JSON file on crash. Whether it is on disk."""
+    """Persist reply routing without exposing a truncated JSON file on crash. Whether it is on disk, flushed."""
     try:
         PENDING_REPLIES_FILE.parent.mkdir(parents=True, exist_ok=True)
-        tmp = PENDING_REPLIES_FILE.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(data))
-        tmp.replace(PENDING_REPLIES_FILE)
+        proactive_recovery.write_flushed(PENDING_REPLIES_FILE, json.dumps(data), os.replace)
         return True
     except Exception as e:
         print(f"  [recovery] could not persist Slack pending replies: {e}", flush=True)
