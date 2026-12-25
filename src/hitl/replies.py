@@ -230,7 +230,9 @@ class HitlReplyHandler:
             redo = self._same_click_redelivered(reply)
             if (redo is None and not words and card is not None and not typed_words(card, reply)
                     and card.chosen_action == reply.action_id
-                    and card.status in (STATUS_IN_PROGRESS, STATUS_RESOLVED)):
+                    and card.status in (STATUS_IN_PROGRESS, STATUS_RESOLVED)
+                    and reply.expected_revision == card.accepted_revision and reply.guard == card.guard
+                    and card.room in ("", reply.room)):
                 # The same button, delivered again or pressed again after the agent acted: it did
                 # apply once, so the owner is not told it did not.
                 self.last_outcome = "duplicate"

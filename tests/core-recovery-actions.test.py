@@ -384,7 +384,13 @@ class Routing(Base):
         self.assertFalse(recovery.actions_dir(self.ws).exists(), "a non-owner never resolves")
         payload = self.payload(req, "restart_core")
         self.assertEqual(self.click(req, "restart_core", payload=payload), "applied")
-        self.assertEqual(self.click(req, "restart_core", payload=payload), "rejected", "a replay is stale")
+        handed = sorted(p.name for p in recovery.actions_dir(self.ws).glob("*.json"))
+        self.assertEqual(self.click(req, "restart_core", payload=payload), "duplicate",
+                         "the same tap again: already applied, quiet, never run twice")
+        self.assertEqual(sorted(p.name for p in recovery.actions_dir(self.ws).glob("*.json")), handed)
+        forged = {**payload, "guard": "not-the-guard"}
+        self.assertEqual(self.click(req, "restart_core", payload=forged), "rejected", "a forged tap is refused")
+        self.assertEqual(self.click(req, "restart_core", payload={**payload, "expected_revision": 99}), "rejected")
         other = self.card(kind="unknown", prompt=UNKNOWN)
         self.assertEqual(self.click(other, sw(self.ws, "haiku")), "rejected", "an id the card did not offer")
 
@@ -1703,8 +1709,11 @@ class StaleTapAnswered(Base):
         req = self.card(kind="unknown", prompt=UNKNOWN)
         payload = self.payload(req, "restart_core")
         self.click(req, "restart_core", payload=payload)
-        self.assertEqual(self.click(req, "restart_core", payload=payload), "rejected")
+        handed = sorted(p.name for p in recovery.actions_dir(self.ws).glob("*.json"))
+        self.assertEqual(self.click(req, "restart_core", payload=payload), "duplicate")
         self.assertNotIn("receipt", self.mgr.get(req.id).subject, "the running tap's answer is not overwritten")
+        self.assertEqual(sorted(p.name for p in recovery.actions_dir(self.ws).glob("*.json")), handed,
+                         "the second tap handed nothing to the executor")
 
     def test_a_forged_stale_hand_off_leaves_an_open_card_that_later_says_only_cleared(self):
         req = self.card(kind="unknown", prompt=UNKNOWN)
