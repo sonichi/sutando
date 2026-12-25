@@ -141,7 +141,7 @@ class Slack:
 
     def setUp(self):
         super().setUp()
-        srd._TRIES.__init__(), sb._OWN_TRIES.__init__(), srd._BACKENDS.clear()
+        srd._TRIES.__init__(), sb._OWN_TRIES.__init__(1.0), srd._BACKENDS.clear()
         p = mock.patch.object(srd, "DesignAClaimBackend", lambda *a, **k: BACKEND(*a, clock=lambda: self.now, **k))
         p.start()
         self.addCleanup(p.stop)
@@ -164,7 +164,7 @@ class Slack:
                                    "access_tier": "owner"}
 
     def run_for(self, seconds):
-        self.end, self.pace = self.now + seconds, max(1.0, seconds / 400)      # a day in a few hundred passes
+        self.end, self.pace = self.now + seconds, min(60.0, max(1.0, seconds / 400))      # a day in some hundred passes
         with self.assertRaises(Stop):
             sb.result_watcher()
 
@@ -184,7 +184,7 @@ class Telegram:
 
     def setUp(self):
         super().setUp()
-        tb._TRIES.__init__()
+        tb._TRIES.__init__(11.0)
         (self.state / "last-owner-activity.json").write_text('{"channel": "telegram"}')
 
         def urlopen(req, timeout=0):
@@ -207,11 +207,11 @@ class Telegram:
         (self.results / f"{tid}.txt").write_text(text)
 
     def run_for(self, seconds):
-        self.end, self.pace = self.now + seconds, max(1.0, seconds / 400)      # a day in a few hundred passes
+        self.end, self.pace = self.now + seconds, min(60.0, max(1.0, seconds / 400))      # a day in some hundred passes
         with self.assertRaises(Stop):
             tb.main()
 
-    restart = staticmethod(lambda: tb._TRIES.__init__())
+    restart = staticmethod(lambda: tb._TRIES.__init__(11.0))
     refusal, server_error = staticmethod(lambda: http(413)), staticmethod(lambda: http(502))
 
 
@@ -328,23 +328,58 @@ class Chat:
                 self.assertIn("The answer", self.kept()[0])
                 self.assertEqual(self.left(), [])
 
-    def test_a_computer_that_slept_through_the_time_tries_again(self):
-        """One failed try, three days asleep, one more failed try: the next one works, and it arrives once."""
-        for error in (self.refusal(), OFFLINE):
-            failed = []
+    def test_a_computer_that_slept_loses_nothing(self):
+        """Failed tries, three days asleep, and the network or the server is back so many seconds after waking."""
+        for error in (OFFLINE, self.refusal()):
+            for tries, back_after in ((1, 0), (1, 60), (6, 0), (6, 20)):
+                told = {}
 
-            def broken(kind, what, error=error, failed=failed):
-                if what != "The answer" or len(failed) >= 2:
+                def broken(kind, what, error=error, tries=tries, back_after=back_after, told=told):
+                    if what != "The answer" or self.now >= told.get("back", float("inf")):
+                        return None
+                    told["n"] = told.get("n", 0) + 1
+                    if told["n"] == tries:
+                        self.now, self.end = self.now + 3 * 86400, self.end + 3 * 86400
+                        told["back"] = self.now + back_after
+                    return error
+
+                def check(own, told=told, case=(repr(error), tries, back_after)):
+                    self.assertEqual((self.said(), self.kept(), self.left()), (["The answer"], [], []), case)
+                    told.clear()
+                self.both("The answer", broken, check, 1800)
+
+    def test_twenty_failed_tries_before_the_sleep(self):
+        told = []
+
+        def broken(kind, what):
+            if what != "The answer" or (told and self.now >= told[-1]):
+                return None
+            if self.tried == 20:
+                self.now, self.end = self.now + 3 * 86400, self.end + 3 * 86400
+                told.append(self.now + 20)
+            return OFFLINE
+
+        def check(own):
+            self.assertEqual((self.said(), self.kept(), self.tried >= 21), (["The answer"], [], True))
+            told.clear()
+        self.both("The answer", broken, check, 3 * 3600)
+
+    def test_awake_the_limits_are_the_real_ones(self):
+        """Refused on every try, or no connection: given up after ten minutes, or a day, give or take a pause."""
+        for error, limit in ((self.refusal(), um.REFUSED_FOR_S), (OFFLINE, um.RETRY_FOR_S)):
+            at = []
+
+            def broken(kind, what, error=error, at=at):
+                if what != "The answer":
                     return None
-                failed.append(1)
-                if len(failed) == 1:
-                    self.now, self.end = self.now + 3 * 86400, self.end + 3 * 86400
+                at.append(self.now)
                 return error
 
-            def check(own, error=error, failed=failed):
-                self.assertEqual((self.said(), len(failed), self.kept(), self.left()), (["The answer"], 2, [], []), repr(error))
-                failed.clear()
-            self.both("The answer", broken, check, 1200)
+            def check(own, at=at, limit=limit):
+                self.assertEqual((len(self.kept()), self.left()), (1, []))
+                self.assertTrue(limit <= at[-1] - at[0] <= limit + um.RETRY_PAUSE_MAX_S + 60, at[-1] - at[0])
+                at.clear()
+            self.both("The answer", broken, check, limit + 1800)
 
     def setUp(self):
         super().setUp()
@@ -492,18 +527,27 @@ class Rule(unittest.TestCase):
         loop.reason = loop
         self.assertFalse(um.never_connected(loop))
 
-    def test_a_message_ends_after_its_time_and_five_tries(self):
-        refused, offline = um.Fate.REFUSED, um.Fate.NO_CONNECTION
-        for what, limit in ((refused, um.REFUSED_FOR_S), (offline, um.RETRY_FOR_S)):
-            quick = um.Tries()
-            self.assertEqual([quick.over("m", what, t) for t in (0, 1, 2, 3, 4, limit - 1, limit)], [False] * 6 + [True])
-            rare = um.Tries()
-            self.assertEqual([rare.over("m", what, n * 3 * 86400) for n in range(5)], [False] * 4 + [True], "nor for ever")
-        both = um.Tries()
-        self.assertEqual([both.over("m", w, n * 86400) for n, w in enumerate([refused] * 4 + [offline] * 5)], [False] * 8 + [True],
-                         "another reason counts from its own first try")
+    def test_only_the_time_spent_trying_counts(self):
+        refused, offline, day = um.Fate.REFUSED, um.Fate.NO_CONNECTION, 86400.0
+        self.assertEqual([um.Tries(10).over("m", refused, 0), um.Tries().over("m", offline, 10 * day)], [False] * 2, "one try is none")
+
+        def ends(tries, what, gap, due=None):
+            """After how many tries a message with this gap between them is given up on."""
+            for n in range(5000):
+                if tries.over("m", what, n * gap, None if due is None else (n - 1) * gap + due):
+                    return n
+        self.assertEqual(ends(um.Tries(10), refused, 10.0), 60)
+        self.assertEqual(ends(um.Tries(10), offline, 60.0), 1440)
+        self.assertEqual(ends(um.Tries(10), refused, 3 * day), 9, "each sleep counts as its pause and one try")
+        self.assertEqual(ends(um.Tries(), refused, 3 * day), 2, "a pause that is not known counts as the longest one")
+        self.assertEqual(ends(um.Tries(), refused, 3 * day, due=40.0), 6)
+        self.assertEqual(ends(um.Tries(), refused, 40.0, due=10.0), 15, "a slow try counts in full")
+        back = um.Tries(10)
+        self.assertEqual([back.over("m", refused, t) for t in (10 * day, 0, 5 * day, 0)], [False] * 4)
+        both = um.Tries(10)
+        self.assertEqual([both.over("m", (refused, offline)[n % 2], n * 60.0) for n in range(21)].index(True), 20, "each reason has its own sum")
         both.forget("m")
-        self.assertFalse(both.over("m", offline, 90 * 86400))
+        self.assertFalse(both.over("m", refused, 90 * day))
 
     def test_a_kept_message_never_replaces_another_and_a_failure_loses_nothing(self):
         with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()):

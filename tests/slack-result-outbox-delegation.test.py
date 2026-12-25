@@ -71,24 +71,24 @@ with tempfile.TemporaryDirectory() as td:
     check(not srd.is_delivered(rd, "task-B"),
           "parked is not conflated with delivered")
 
-# ── refusal: retried on the outbox's wall-clock window, not 5 bare attempts ─
+# ── no connection: paced by the outbox, ended by unsent_message.Tries ──────
 with tempfile.TemporaryDirectory() as td:
     rd = Path(td) / "results"
     rd.mkdir()
     b = srd.result_backend(rd)
-    check(b.retry_schedule is srd.RETRY_SCHEDULE and (srd.RETRY_SCHEDULE.window_s, srd.RETRY_SCHEDULE.max_delay_s) == (86400.0, 300.0),
-          "the Slack backend waits out a day without a connection, in pauses of at most five minutes")
+    check(b.retry_schedule is srd.RETRY_SCHEDULE and srd.RETRY_SCHEDULE.max_delay_s == 300.0,
+          "the Slack backend waits in pauses of at most five minutes")
     clock = [1000.0]
     b.clock = lambda: clock[0]
     t0 = clock[0]
-    # The watcher's cadence: a claim every second, a refusal on every send.
+    # The watcher's cadence: a claim every second, no connection on every send.
     sends, parked_at = 0, None
     for sec in [*range(700), *range(700, 87_000, 10)]:
         clock[0] = t0 + sec
         tok = srd.claim_for_send(rd, "task-C")
         if tok is not None:
             sends += 1
-            completed = srd.failed(rd, tok)
+            completed = srd.failed(rd, tok, srd.Fate.NO_CONNECTION)
             if sends == 1:
                 check(completed is True, "failed() completes (re-ready)")
         if sec == 1:
@@ -105,8 +105,8 @@ with tempfile.TemporaryDirectory() as td:
           f"reason={item.get('reason')!r}, failures={failures_seen}")
     check(parked_at is not None and parked_at >= 86400,
           f"never parked inside the day (parked at t0+{parked_at}s)")
-    check(item.get("reason") == "retry-window-exhausted" and failures_seen >= 5,
-          "parks retry-window-exhausted once the window closed with >= 5 failures")
+    check(item.get("reason") == "given-up" and srd.fate_of_parked(rd, "task-C") is None,
+          "parked as given up once it was tried for a day")
     check(250 <= sends <= 310,
           f"backoff honoured: {sends} sends across a day")
 

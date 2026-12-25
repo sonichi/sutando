@@ -477,7 +477,7 @@ def send_reply(chat_id, text, task_id: str | None = None) -> dict:
     return summary if delivered_ok else {**summary, "fate": unsent_message.fate(shown, error)}
 
 
-_TRIES = unsent_message.Tries()
+_TRIES = unsent_message.Tries(pause_s=11.0)      # a pass sleeps one second and polls for up to ten
 
 
 def _end_reply(task_id: str, chat_id, result_file: Path, what: Fate) -> None:

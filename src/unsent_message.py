@@ -7,7 +7,7 @@ A bridge says how many parts a person can already see and what went wrong; `fate
 - NO_CONNECTION: it surely never left. It is tried again for up to a day.
 - REFUSED: the server said no. It is tried again for ten minutes.
 
-Neither ends before TRIES_MIN tries: a computer that slept through the time has not tried.
+The time is the time spent trying (`Tries`): asleep, or with the bridge off, no time passes.
 
 The two times hold for the answers and the own messages of Slack and Telegram. Discord keeps its earlier ones: a
 forwarded answer of which nothing went out is tried for a day, an own message as `send_failure_policy` says.
@@ -36,7 +36,8 @@ from proactive_routing import proactive_filename
 RETRY_FOR_S = 24 * 3600.0
 RETRY_PAUSE_MAX_S = 300.0
 REFUSED_FOR_S = 600.0
-TRIES_MIN = 5
+# What one try may take by itself: two requests, each with its own limit of 30 seconds.
+TRY_TAKES_MAX_S = 60.0
 
 
 class Fate(str, Enum):
@@ -87,23 +88,31 @@ def may_try_again(what: Fate) -> bool:
 
 
 class Tries:
-    """How long and how often each message has failed in the same way, for a bridge whose sends are in no outbox. Kept
-    in memory: a restart starts both again, and never sends a message that may have arrived."""
+    """How long a bridge has tried to send each message: the time from one failed try to the next, added up. A gap
+    counts as at most the pause that was planned before the try, and what a try may take. So ordinary tries count in
+    full, a night asleep counts as one pause, and a clock set back as nothing. Kept in memory: a restart starts again,
+    which can only lead to more tries.
 
-    def __init__(self):
-        self._since: dict = {}
+    `pause_s`: the pause of a bridge that has the same one before every try."""
 
-    def over(self, key: str, what: Fate, now: Optional[float] = None) -> bool:
-        """Called after each failed try: whether the message was tried for as long and as often as it is worth."""
+    def __init__(self, pause_s: float = RETRY_PAUSE_MAX_S):
+        self._pause_s = pause_s
+        self._tried: dict = {}
+
+    def over(self, key: str, what: Fate, now: Optional[float] = None, due: Optional[float] = None) -> bool:
+        """Called after each failed try: whether the message was tried for as long as it is worth. `due`: the time this
+        try was planned for. A gap counts for the reason of the try that ends it, so changing reasons cannot go on
+        for ever."""
         now = time.time() if now is None else now
-        kind, since, tries = self._since.get(key, (None, now, 0))
-        if kind is not what:
-            since, tries = now, 0
-        self._since[key] = (what, since, tries + 1)
-        return tries + 1 >= TRIES_MIN and now - since >= (RETRY_FOR_S if what is Fate.NO_CONNECTION else REFUSED_FOR_S)
+        last, spent = self._tried.get(key, (now, {}))
+        pause = self._pause_s if due is None else min(max(due - last, 0.0), RETRY_PAUSE_MAX_S)
+        gap = min(max(now - last, 0.0), pause + TRY_TAKES_MAX_S)
+        spent = {**spent, what: spent.get(what, 0.0) + gap}
+        self._tried[key] = (now, spent)
+        return spent[what] >= (RETRY_FOR_S if what is Fate.NO_CONNECTION else REFUSED_FOR_S)
 
     def forget(self, key: str) -> None:
-        self._since.pop(key, None)
+        self._tried.pop(key, None)
 
 
 def keep(path: Path, results_dir: Path, *, move: bool = False) -> bool:
