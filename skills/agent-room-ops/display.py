@@ -61,6 +61,8 @@ def _req(url: str, token: str, method: str = "GET", body=None):
 
 
 DISPLAY, IDENTITY = "space.ag2.display", "space.ag2.identity"
+# No answer, a time limit, or a server that is away for now: the settings are still there.
+FOR_NOW = frozenset((0, 408, 429, 502, 503, 504))
 _EVENT_ID = re.compile(r"\$\S{1,254}")
 
 
@@ -103,7 +105,9 @@ def _wrote(status, answer, profile=False, **more) -> int:
     """Print what came of a write and return its exit code. Done is only what the homeserver's own receipt says: the
     id of the new event, or for the profile, which has none, an empty object."""
     receipt = answer.get("event_id") if isinstance(answer, dict) else None
-    ok = status == 200 and (answer == {} if profile else isinstance(receipt, str) and bool(_EVENT_ID.fullmatch(receipt)))
+    # Nothing beside the id: an answer that also carries an error, of whatever shape, contradicts itself.
+    ok = status == 200 and (answer == {} if profile else isinstance(receipt, str) and bool(_EVENT_ID.fullmatch(receipt))
+                            and answer == {"event_id": receipt})
     out = {"ok": ok, "status": status, **more, "resp": _shown(answer)}
     if status == 200 and not ok:
         out["reason"] = "the answer does not confirm the write" + MAY_HAVE_ARRIVED
@@ -171,8 +175,9 @@ def main(argv=None) -> int:
         st, cur = _req(f"{read}?user_id={uid}", token)
         content = (_own_settings if a.profile else _room_settings)(st, cur)
         if content is None:
-            print(json.dumps({"ok": False, "status": st, "resp": _shown(cur) if isinstance(cur, dict) else None, "reason":
-                              "the current settings could not be read, so nothing was written; --clear starts from none"}))
+            why = ("the current settings did not arrive this time, so nothing was written; try again later" if st in FOR_NOW else
+                   "the current settings could not be read, so nothing was written; --clear starts from none")
+            print(json.dumps({"ok": False, "status": st, "resp": _shown(cur) if isinstance(cur, dict) else None, "reason": why}))
             return 1
     if a.stripe:
         content["stripe"] = a.stripe == "on"

@@ -264,10 +264,38 @@ class ReadThenWrite(unittest.TestCase):
                     contextlib.redirect_stdout(out):
                 self.assertEqual((display.main([ROOM, "--stripe", "on"]), sent), (1, ["GET"]), broken)
 
+    def test_a_read_that_failed_for_now_says_to_try_again_and_never_points_to_clear(self):
+        broken = (http.client.IncompleteRead(b'[{"type'), http.client.RemoteDisconnected("gone"), TimeoutError("slow"), ConnectionResetError("reset"),
+                  urllib.error.URLError(TimeoutError("slow")))
+        passing = [(status, "{}", {}) for status in (408, 429, 502, 503, 504)] + [(502, PAGE, RAY), (0, "", {})]
+        lasting = [(403, '{"errcode": "M_FORBIDDEN"}', {}), (403, PAGE, RAY), (404, '{"errcode": "M_UNRECOGNIZED"}', {}), (200, "{}", {}), (200, "", {})]
+        env = {"MATRIX_HS_URL": "https://hs.example", "MATRIX_AS_TOKEN": "t", "AGENT_MXID": ME, "ROOM_OPS_GATE": "/nonexistent-gate.json"}
+        for flags in ((), ("--profile",)):
+            told = [(answer[:2], self.display(answer, *flags)) for answer in passing]
+            for why in broken:
+                out = io.StringIO()
+                with mock.patch.dict(display.os.environ, env), mock.patch.object(display.urllib.request, "urlopen", side_effect=why), \
+                        contextlib.redirect_stdout(out):
+                    code = display.main([ROOM, "--stripe", "on", *flags])
+                told.append((repr(why), (code, json.loads(out.getvalue()), [])))
+            for what, (code, said, wrote) in told:
+                with self.subTest(what, flags=flags):
+                    self.assertEqual((code, wrote), (1, []))
+                    self.assertIn("nothing was written; try again later", said["reason"])
+                    self.assertNotIn("clear", said["reason"])
+            for answer in lasting:
+                with self.subTest(answer[:2], flags=flags):
+                    reason = self.display(answer, *flags)[1]["reason"]
+                    self.assertIn("--clear starts from none", reason)
+                    self.assertNotIn("later", reason)
+
     def test_a_display_write_is_done_only_when_the_answer_says_so(self):
         receipt = '{"event_id": "$e:hs.example"}'
         others = ("", "<html>x</html>", '{"errcode": "M_FORBIDDEN", "error": "no"}', '{"ok": false}', '{"ok": true}', '{"cloudflare_error": true}',
-                  '{"event_id": ""}', '{"event_id": "e"}', '{"event_id": "$a b"}', '{"event_id": 7}', "[]", "null")
+                  '{"event_id": ""}', '{"event_id": "e"}', '{"event_id": "$a b"}', '{"event_id": 7}', "[]", "null",
+                  # A receipt that contradicts itself.
+                  '{"event_id": "$e:hs.example", "error": "try later"}', '{"event_id": "$e:hs.example", "errcode": "M_UNKNOWN"}',
+                  '{"event_id": "$e:hs.example", "ok": false}', '{"event_id": "$e:hs.example", "cloudflare_error": true}')
         absent = (404, '{"errcode": "M_NOT_FOUND"}', {})
         for flags, read, done, unsure in (((), self.state(), receipt, (*others, "{}")), (("--profile",), absent, "{}", (*others, receipt))):
             for body in (done, *unsure):
