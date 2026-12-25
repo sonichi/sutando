@@ -61,8 +61,6 @@ def _req(url: str, token: str, method: str = "GET", body=None):
 
 
 DISPLAY, IDENTITY = "space.ag2.display", "space.ag2.identity"
-# No answer, a time limit, or a server that is away for now: the settings are still there.
-FOR_NOW = frozenset((0, 408, 429, 502, 503, 504))
 _EVENT_ID = re.compile(r"\$\S{1,254}")
 
 
@@ -95,6 +93,18 @@ def _own_settings(status, answer):
     found = answer.get(IDENTITY)
     whole = status == 200 and isinstance(found, dict) and not answer.get("error") and not answer.get("errcode")
     return found if whole and answer.get("ok") is not False else None
+
+
+def _why_unread(status, answer, profile) -> str:
+    """What to say of a read that showed no settings. Only the server's own words lead anywhere but to a new try: its
+    refusal with an error code, or its own record of settings that are none."""
+    if status == 200 and (isinstance(answer, dict) and answer.keys() == {IDENTITY} if profile else
+                          _state_event(answer, "m.room.create") is not None):
+        return "what the server holds there are no settings, so nothing was written; --clear starts from none"
+    if (400 <= status < 500 and status not in (408, 429) and isinstance(answer, dict)
+            and isinstance(answer.get("errcode"), str) and answer["errcode"]):
+        return "the server refused to show the current settings, so nothing was written"
+    return "the current settings did not arrive this time, so nothing was written; try again later"
 
 
 def _shown(answer):
@@ -175,9 +185,8 @@ def main(argv=None) -> int:
         st, cur = _req(f"{read}?user_id={uid}", token)
         content = (_own_settings if a.profile else _room_settings)(st, cur)
         if content is None:
-            why = ("the current settings did not arrive this time, so nothing was written; try again later" if st in FOR_NOW else
-                   "the current settings could not be read, so nothing was written; --clear starts from none")
-            print(json.dumps({"ok": False, "status": st, "resp": _shown(cur) if isinstance(cur, dict) else None, "reason": why}))
+            print(json.dumps({"ok": False, "status": st, "resp": _shown(cur) if isinstance(cur, dict) else None,
+                              "reason": _why_unread(st, cur, a.profile)}))
             return 1
     if a.stripe:
         content["stripe"] = a.stripe == "on"

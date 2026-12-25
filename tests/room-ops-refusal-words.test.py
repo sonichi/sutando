@@ -264,11 +264,15 @@ class ReadThenWrite(unittest.TestCase):
                     contextlib.redirect_stdout(out):
                 self.assertEqual((display.main([ROOM, "--stripe", "on"]), sent), (1, ["GET"]), broken)
 
-    def test_a_read_that_failed_for_now_says_to_try_again_and_never_points_to_clear(self):
+    def test_a_read_says_later_unless_the_server_itself_refused_or_holds_no_settings_there(self):
         broken = (http.client.IncompleteRead(b'[{"type'), http.client.RemoteDisconnected("gone"), TimeoutError("slow"), ConnectionResetError("reset"),
                   urllib.error.URLError(TimeoutError("slow")))
-        passing = [(status, "{}", {}) for status in (408, 429, 502, 503, 504)] + [(502, PAGE, RAY), (0, "", {})]
-        lasting = [(403, '{"errcode": "M_FORBIDDEN"}', {}), (403, PAGE, RAY), (404, '{"errcode": "M_UNRECOGNIZED"}', {}), (200, "{}", {}), (200, "", {})]
+        passing = [(status, body, {}) for status in (408, 429, 500, 502, 503, 504) for body in ("{}", '{"errcode": "M_UNKNOWN"}')]
+        # What is not the server's own: a page, no JSON, nothing at all, and an object that does not say what it is.
+        passing += [(502, PAGE, RAY), (0, "", {}), (403, PAGE, RAY), (404, "<html>nginx</html>", {}), (404, "", {}), (404, "404: Not Found", {}), (403, "{}", {}),
+                    *((200, body, {}) for body in ("", " ", "<html>sign in</html>", "plain", "null", "{}", "[]", '{"cloudflare_error": true}', '{"ok": true}',
+                                                   '{"error": "try later"}', '{"errcode": "M_UNKNOWN"}', json.dumps(self.OLD)))]
+        refused = [(403, '{"errcode": "M_FORBIDDEN"}', {}), (404, '{"errcode": "M_UNRECOGNIZED"}', {}), (401, '{"errcode": "M_UNKNOWN_TOKEN"}', {})]
         env = {"MATRIX_HS_URL": "https://hs.example", "MATRIX_AS_TOKEN": "t", "AGENT_MXID": ME, "ROOM_OPS_GATE": "/nonexistent-gate.json"}
         for flags in ((), ("--profile",)):
             told = [(answer[:2], self.display(answer, *flags)) for answer in passing]
@@ -283,11 +287,17 @@ class ReadThenWrite(unittest.TestCase):
                     self.assertEqual((code, wrote), (1, []))
                     self.assertIn("nothing was written; try again later", said["reason"])
                     self.assertNotIn("clear", said["reason"])
-            for answer in lasting:
-                with self.subTest(answer[:2], flags=flags):
-                    reason = self.display(answer, *flags)[1]["reason"]
-                    self.assertIn("--clear starts from none", reason)
-                    self.assertNotIn("later", reason)
+            own = lambda value: (200, json.dumps({"space.ag2.identity": value}), {})  # noqa: E731
+            odd = [own("odd"), own(None), own([1])] if flags else [self.state({"content": None}), self.state({}), self.state({"content": self.OLD}, {"content": {}})]
+            for answers, says, never in ((refused, "refused to show the current settings, so nothing was written", ("clear", "later")),
+                                         (odd, "--clear starts from none", ("later",))):
+                for answer in answers:
+                    with self.subTest(answer[:2], flags=flags):
+                        code, said, wrote = self.display(answer, *flags)
+                        self.assertEqual((code, wrote), (1, []))
+                        self.assertIn(says, said["reason"])
+                        for word in never:
+                            self.assertNotIn(word, said["reason"])
 
     def test_a_display_write_is_done_only_when_the_answer_says_so(self):
         receipt = '{"event_id": "$e:hs.example"}'
