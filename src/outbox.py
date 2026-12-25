@@ -1053,10 +1053,6 @@ def retry_ready_locked(root: Path, item_id: str, schedule: RetrySchedule,
                  **({"spent_s": 0.0, "counted_at": now} if schedule.tried_time else {})}
         d["retry"] = retry
         _write_item(root, item_id, d)
-    elif schedule.tried_time and isinstance(retry, dict) and "spent_s" not in retry:
-        # From before the time spent trying was kept: how much of its age was sleep is not known.
-        retry.update(spent_s=0.0, counted_at=now)
-        _write_item(root, item_id, d)
     try:
         valid = (isinstance(retry, dict)
                  and all(math.isfinite(retry[k]) for k in (
@@ -1074,6 +1070,13 @@ def retry_ready_locked(root: Path, item_id: str, schedule: RetrySchedule,
     if not valid:
         park_item(root, item_id, "invalid-retry-state")
         return False
+    if schedule.tried_time and "spent_s" not in retry:
+        # Written before this kind of send counted its time spent trying: once, it gets the schedule of today, and
+        # counts from here, as how much of its age was sleep is not known.
+        retry.update(deadline=retry["started_at"] + schedule.window_s, min_attempts=schedule.min_attempts,
+                     initial_delay_s=schedule.initial_delay_s, max_delay_s=schedule.max_delay_s,
+                     spent_s=0.0, counted_at=now)
+        _write_item(root, item_id, d)
     if "spent_s" not in retry and _retry_exhausted(retry, now):
         park_item(root, item_id, "retry-window-exhausted")
         return False

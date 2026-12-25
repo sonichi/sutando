@@ -279,21 +279,96 @@ class RecoveryTest(unittest.TestCase):
         self.assertEqual(len(self.server.calls), calls + 1)
         self.assertEqual(outbox.read_item(self.outbox, HOLDER)['status'], 'DELIVERED')
 
-    def test_an_entry_from_before_the_count_goes_on_and_still_ends(self):
-        self.failing_for(300)
-        record = outbox.read_item(self.outbox, HOLDER)
-        for key in ('spent_s', 'counted_at'):
-            record['retry'].pop(key)
+    # What the release before this one left after 300 seconds of failed tries, as its own code wrote it.
+    OLD_RETRY = {'deadline': 1600.0, 'failures': 13, 'initial_delay_s': 2.0, 'max_delay_s': 30.0, 'min_attempts': 5,
+                 'next_attempt_at': 1300.0, 'started_at': 1000.0}
+
+    def old_record(self, **state):
+        backend = self.core().backend
+        backend.publish(HOLDER, self.payload)
         with self.policy_outbox._item_lock(self.outbox, HOLDER):
+            record = outbox.read_item(self.outbox, HOLDER)
+            record.update(retry=dict(self.OLD_RETRY), attempts=13, **state)
             self.policy_outbox._write_item(self.outbox, HOLDER, record)
-        self.server.now += 3 * 86400
-        self.server.available_at = self.server.now + 3600
-        start = self.server.now
-        self.deliver(self.core(tried=True))
-        self.assertEqual((outbox.read_item(self.outbox, HOLDER)['status'], self.spent()), ('READY', 0.0))
-        while self.deliver(self.core(tried=True)).status is not DrainStatus.TERMINAL:
+        self.server.now = 1300
+
+    def reply_core(self):
+        backend = DesignAClaimBackend(self.outbox, retry_schedule=self.policy_outbox.REPLY_RETRY,
+                                      clock=lambda: self.server.now, republish_delivered=False)
+        return DeliveryCore(backend, AG2SpaceResultProvider(self.server.request),
+                            RetryPolicy(max_attempts=5, defer_idempotent_resend=True))
+
+    def test_a_reply_already_being_tried_at_the_update_gets_the_whole_day(self):
+        self.old_record()
+        self.server.available_at = 1300 + 23 * 3600
+        while self.server.now < self.server.available_at:
+            self.deliver(self.reply_core())                         # each one a restart
+            retry = outbox.read_item(self.outbox, HOLDER)['retry']
+            self.assertEqual((retry['started_at'], retry['deadline'], retry['max_delay_s']), (1000.0, 87400.0, 900.0))
+            self.server.now += 60
+        self.assertGreater(self.spent(), 20 * 3600)
+        self.assertEqual(outbox.read_item(self.outbox, HOLDER)['status'], 'READY')
+        for _ in range(16):
+            self.deliver(self.reply_core())
+            self.server.now += 60
+        self.assertEqual((outbox.read_item(self.outbox, HOLDER)['status'], len(self.server.replies)), ('DELIVERED', 1))
+
+    def test_a_reply_from_before_the_update_that_never_gets_through_still_ends(self):
+        self.old_record()
+        self.server.code, start = 503, self.server.now
+        while self.deliver(self.reply_core()).status is not DrainStatus.TERMINAL:
             self.next_attempt()
-        self.assertTrue(600 <= self.server.now - start <= 640, self.server.now - start)
+        self.assertTrue(86400 <= self.server.now - start <= 86400 + 900, self.server.now - start)
+
+    def test_a_reply_the_old_release_had_ended_stays_ended(self):
+        self.old_record(status='PARKED', reason='retry-window-exhausted')
+        self.server.now = 2000
+        self.assertIs(self.deliver(self.reply_core()).status, DrainStatus.TERMINAL)
+        self.assertEqual((self.server.calls, outbox.read_item(self.outbox, HOLDER)['retry']), ([], self.OLD_RETRY))
+
+    def test_an_old_record_of_any_other_send_keeps_its_window(self):
+        self.old_record()
+        self.server.code = 503
+        self.deliver(self.core())
+        retry = outbox.read_item(self.outbox, HOLDER)['retry']
+        self.assertEqual((retry['deadline'], retry['max_delay_s'], 'spent_s' in retry), (1600.0, 30.0, False))
+        self.server.now = 1601
+        self.assertIs(self.deliver(self.core()).status, DrainStatus.TERMINAL)
+
+    def test_a_damaged_old_record_is_not_repaired_by_the_update(self):
+        for damage in ({'deadline': 'broken'}, {'started_at': None}, {'failures': -1}):
+            with self.subTest(damage=damage):
+                self.outbox = self.results / f'.outbox-{list(damage)[0]}'
+                self.old_record()
+                with self.policy_outbox._item_lock(self.outbox, HOLDER):
+                    record = outbox.read_item(self.outbox, HOLDER)
+                    record['retry'].update(damage)
+                    self.policy_outbox._write_item(self.outbox, HOLDER, record)
+                self.assertIs(self.deliver(self.reply_core()).status, DrainStatus.TERMINAL)
+                self.assertEqual(outbox.read_item(self.outbox, HOLDER)['reason'], 'invalid-retry-state')
+
+    def test_going_back_a_release_sends_a_waiting_reply_once_and_ends_one_older_than_a_day(self):
+        sys.path.insert(0, str(Path(__file__).resolve().parent / 'fixtures' / 'old_main'))
+        self.addCleanup(sys.path.pop, 0)
+        import outbox_retry as old
+        for asleep, status, replies in ((0, 'DELIVERED', 1), (2 * 86400, 'PARKED', 0)):
+            with self.subTest(asleep=asleep):
+                self.outbox, self.server = self.results / f'.outbox-back{asleep}', Gateway()
+                self.server.available_at = self.server.now + 1200
+                for _ in range(20):
+                    self.deliver(self.reply_core())
+                    self.server.now += 60
+                self.server.now += asleep
+                core = self.core()
+                store = sys.modules[DesignAClaimBackend.__module__].outbox
+                with patch.object(store, 'retry_ready_locked', old.retry_ready_locked), \
+                        patch.object(store, 'retry_failed_locked', old.retry_failed_locked):
+                    for _ in range(40):
+                        self.deliver(core)
+                        self.server.now += 60
+                self.assertEqual((outbox.read_item(self.outbox, HOLDER)['status'], len(self.server.replies)), (status, replies))
+                self.deliver(self.reply_core())             # and forward again: nothing goes out a second time
+                self.assertEqual(len(self.server.replies), replies)
 
     def test_a_clock_set_back_neither_ends_nor_stalls_an_answer(self):
         self.failing_for(300)
