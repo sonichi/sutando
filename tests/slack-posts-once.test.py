@@ -1,0 +1,86 @@
+#!/usr/bin/env python3
+"""Slack's own client posts a message once: after a cut connection it does not post it again by itself, and it still
+asks again where nothing is posted. The real slack_sdk against a stand-in for Slack on this computer.
+
+Run: python3 tests/slack-posts-once.test.py     (skipped without slack_sdk)
+"""
+from _helpers.hermetic_env import isolate_os_environ
+
+isolate_os_environ()
+
+import importlib.util
+import json
+import socket
+import struct
+import sys
+import tempfile
+import threading
+import types
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+sys.path[:0] = [str(REPO / "src"), str(REPO / "packages" / "ag2-sparrow")]
+import slack_result_delivery as srd  # noqa: E402
+from unsent_message import Fate  # noqa: E402
+
+
+@unittest.skipUnless(importlib.util.find_spec("slack_sdk"), "needs slack_sdk")
+class PostsOnce(unittest.TestCase):
+    def setUp(self):
+        asked = self.asked = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                method = self.path.split("?")[0].rsplit("/", 1)[-1]
+                asked.append(method)
+                if asked.count(method) == 1 and method not in ("files.getUploadURLExternal", "bytes"):
+                    self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                    self.close_connection = True
+                    return self.connection.close()
+                raw = json.dumps({"ok": True, "ts": "1.2", "channel": {"id": "D1"}, "file_id": "F1", "files": [{"id": "F1"}],
+                                  "upload_url": f"http://127.0.0.1:{server.server_port}/up/bytes"}).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.addCleanup(server.shutdown)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        from slack_sdk import WebClient
+        self.client = WebClient(token="made-up", base_url=f"http://127.0.0.1:{server.server_port}/api/")
+
+    def test_a_cut_connection(self):
+        srd.ask_slack_once(self.client)
+        with self.assertRaises(Exception) as cut:
+            self.client.chat_postMessage(channel="C1", text="hi")
+        self.assertEqual(self.asked, ["chat.postMessage"])
+        self.assertIs(srd.fate(srd.receipt_for_error(cut.exception)), Fate.UNCONFIRMED)
+        self.client.conversations_open(users="U1")
+        self.assertEqual(self.asked.count("conversations.open"), 2, "nothing is posted by it")
+        with tempfile.NamedTemporaryFile(suffix=".txt") as f:
+            f.write(b"x")
+            f.flush()
+            with self.assertRaises(Exception):
+                self.client.files_upload_v2(channel="C1", file=f.name, filename="x.txt")
+        self.assertEqual(self.asked.count("files.completeUploadExternal"), 1)
+
+    def test_without_the_change_it_posts_twice(self):
+        self.client.chat_postMessage(channel="C1", text="hi")
+        self.assertEqual(self.asked, ["chat.postMessage"] * 2)
+
+
+class Wiring(unittest.TestCase):
+    def test_the_bridge_asks_for_it_when_it_builds_its_client(self):
+        self.assertIn('_srd.ask_slack_once(getattr(built, "client", None))', (REPO / "src" / "slack-bridge.py").read_text())
+        srd.ask_slack_once(types.SimpleNamespace())
+        srd.ask_slack_once(None)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -82,12 +82,8 @@ class TestProgressFlagBinding(unittest.TestCase):
     def test_the_handler_still_passes_progress_to_the_policy(self):
         handlers = _target_trys()[0].handlers
         self.assertTrue(any(_reads_flag(h) for h in handlers))
-        # Post-5b the handler delegates through the fence's fail(), whose own
-        # consult of decide_failed_send is pinned in send-failure-delegation.
-        named = {n.func.id for h in handlers for n in ast.walk(h) if isinstance(n, ast.Call) and isinstance(n.func, ast.Name)}
-        self.assertIn("_own_failed", named, "the handler no longer delegates to the policy")
-        policy = next(n for n in ast.walk(_tree()) if isinstance(n, ast.FunctionDef) and n.name == "_own_failed")
-        self.assertIn("fail", _calls(policy))
+        called = set().union(*(_calls(h) for h in handlers))
+        self.assertLessEqual({"failed", "fate"}, called, "the handler no longer delegates to the policy")
 
 
 if __name__ == "__main__":

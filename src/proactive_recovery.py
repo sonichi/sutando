@@ -3,7 +3,7 @@
 Bridges claim ``proactive-*.txt`` as ``.sending``; this restores claims a crash
 stranded so every adapter applies one collision and failure policy at startup.
 
-A send that may have reached the server is never repeated after a restart. Before the first byte `mark_send` leaves a
+A send that may have reached the server is never repeated after a restart. Before the first byte `begin` leaves a
 mark beside the message; `clear_send` takes it away once the message was put away, was surely refused, or surely never
 left. A message found with a mark was cut off in the middle: it goes to `undelivered/`, with one line to the owner.
 In the same folder `unsent_message.Tries` keeps how long a message has been tried (`.tried`).
@@ -11,6 +11,7 @@ In the same folder `unsent_message.Tries` keeps how long a message has been trie
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -23,7 +24,9 @@ except ImportError:
     from outbox import OwnerState, process_identity
 
 # A claim this process took but had not finished when it died.
-_PRIVATE_CLAIM_RE = re.compile(r"^(proactive-.*\.sending)\.recover-(\d+)-\d+$")
+_PRIVATE_CLAIM_RE = re.compile(r"^((?:proactive|briefing|insight|friction)-.*\.sending)\.recover-(\d+)-\d+$")
+# A bridge's own messages: Telegram claims all of these.
+_OWN = ("proactive-", "briefing-", "insight-", "friction-")
 
 
 _MARKS = ".may-have-arrived"
@@ -40,29 +43,55 @@ def _mark_of(path: Path) -> Path:
     return note_beside(path, ".json")
 
 
-def mark_send(path: Path, bridge: str) -> bool:
-    """Note durably that a send of this message (a claim, or an answer's file) begins. False when it could not be
-    noted: it must not be sent then, since a crash would send it twice."""
+SENDING, BUSY, CUT_OFF, GONE, NO_MARK = "sending", "busy", "cut off", "gone", "no mark"
+
+
+def begin(path: Path, bridge: str) -> str:
+    """Before the first byte of a send, for a message (a claim, or an answer's file) this process is about to post.
+
+    SENDING: its mark is on disk; post it. BUSY: another running bridge is posting it; leave it alone. CUT_OFF: a send
+    of it began, and its end is not known. GONE: another took it meanwhile. NO_MARK: the mark could not be written, or
+    looked at; do not post, since a crash would post it twice."""
     mark = _mark_of(path)
-    tmp = mark.with_name(f".{mark.name}.{os.getpid()}.tmp")
+    me = process_identity(os.getpid())
     try:
-        mark.parent.mkdir(exist_ok=True)
-        me = process_identity(os.getpid())
+        _write_note(mark, {"bridge": bridge, "pid": os.getpid(), "start": me.start_usec}, os.link)
+    except FileExistsError:
+        record = read_note(mark)
+        return BUSY if _sender_is_live(record) and record.get("pid") != os.getpid() else CUT_OFF
+    except OSError as exc:
+        print(f"  [unsent] {Path(path).name}: its send could not be noted, so it waits: {exc}", flush=True)
+        return NO_MARK
+    if not os.path.lexists(path):
+        clear_send(path)
+        return GONE
+    return SENDING
+
+
+def _write_note(note: Path, record: dict, place) -> None:
+    """Whole and flushed under a private name first; `place` is os.link (never over another) or os.replace."""
+    tmp = note.with_name(f".{note.name}.{os.getpid()}.tmp")
+    if not note.parent.is_dir():
+        try:
+            note.parent.mkdir(exist_ok=True)
+        except FileExistsError as exc:      # something else has its name; not to be taken for a mark that is there
+            raise NotADirectoryError(str(exc)) from None
+    try:
         with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump({"bridge": bridge, "pid": os.getpid(), "start": me.start_usec}, fh)
+            json.dump(record, fh)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp, mark)
+        place(tmp, note)
+    finally:
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
+    with contextlib.suppress(OSError):      # the note is there; only its outliving a power cut is less sure
         if os.name != "nt":
-            folder = os.open(mark.parent, os.O_RDONLY)
+            folder = os.open(note.parent, os.O_RDONLY)
             try:
                 os.fsync(folder)
             finally:
                 os.close(folder)
-        return True
-    except OSError as exc:
-        print(f"  [unsent] {Path(path).name}: its send could not be noted, so it waits: {exc}", flush=True)
-        return False
 
 
 def clear_send(path: Path) -> None:
@@ -72,15 +101,15 @@ def clear_send(path: Path) -> None:
         print(f"  [unsent] {Path(path).name}: the mark of its send was not removed: {exc}", flush=True)
 
 
-def send_begun(path: Path) -> bool:
-    """Whether a send of this message began and its end is not known. A mark that cannot be looked at counts."""
-    try:
-        os.lstat(_mark_of(path))
-        return True
-    except (FileNotFoundError, NotADirectoryError):
-        return False
-    except OSError:
-        return True
+def was_told(path: Path) -> bool:
+    """Whether the owner has heard already that this message is not sent again."""
+    return read_note(_mark_of(path)).get("told") is True
+
+
+def note_told(path: Path) -> None:
+    mark = _mark_of(path)
+    with contextlib.suppress(OSError):
+        _write_note(mark, {**read_note(mark), "told": True}, os.replace)
 
 
 def hold(path: Path) -> None:
@@ -153,7 +182,7 @@ def _recovery_target(name: str) -> Optional[str]:
     The private ``.recover-`` form counts: a crash must not strand it unscanned."""
     match = _PRIVATE_CLAIM_RE.match(name)
     base = match.group(1) if match else name
-    if not (base.startswith("proactive-") and base.endswith(".sending")):
+    if not (base.startswith(_OWN) and base.endswith(".sending")):
         return None
     return base[: -len(".sending")] + ".txt"
 
@@ -174,11 +203,10 @@ def _holder_is_live(name: str) -> bool:
 def _end_cut_off(claim: Path, results_dir: Path, bridge: str) -> None:
     """Put a claim away whose send was cut off. While that fails it stays a claim with its mark: never sent again."""
     try:
-        from unsent_message import Fate, end_message
+        from unsent_message import Fate, Send, Tries
     except ImportError:  # pragma: no cover - the package has no bridge that claims this way
         return
-    if end_message(claim, results_dir, bridge, Fate.UNCONFIRMED):
-        clear_send(claim)
+    if Send(claim, results_dir, bridge, Tries()).end(Fate.UNCONFIRMED):
         print(f"  [startup] {claim.name}: its send was cut off, so it may have arrived; not sent again", flush=True)
 
 
@@ -219,12 +247,19 @@ def recover_orphan_sending_files(results_dir: Path, bridge: str = "discord") -> 
             print(f"  [startup] deferring {orphan.name}: holder still running", flush=True)
             continue
 
-        if send_begun(orphan):
+        try:
+            os.lstat(_mark_of(orphan))
             record = read_note(_mark_of(orphan))
-            if _sender_is_live(record):
-                print(f"  [startup] leaving {orphan.name}: a running bridge is sending it", flush=True)
-            else:
-                _end_cut_off(orphan, results_dir, str(record.get("bridge") or bridge))
+        except (FileNotFoundError, NotADirectoryError):
+            record = None
+        except OSError as exc:
+            print(f"  [startup] leaving {orphan.name}: whether its send began cannot be looked up ({exc})", flush=True)
+            continue
+        if record is not None and _sender_is_live(record):
+            print(f"  [startup] leaving {orphan.name}: a running bridge is sending it", flush=True)
+            continue
+        if record is not None:
+            _end_cut_off(orphan, results_dir, str(record.get("bridge") or bridge))
             continue
 
         target = orphan.with_name(target_name)

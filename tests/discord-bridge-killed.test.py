@@ -21,6 +21,8 @@ import json
 import os
 import shutil
 import signal
+import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -41,10 +43,11 @@ _cfg.mkdir(parents=True, exist_ok=True)
 
 class StandIn:
     """What the bridge asks of Discord. `kill`: (pid, "asked" | "taken"), ends that process when a message is posted,
-    before or after it is in the chat, and before any answer."""
+    before or after it is in the chat, and before any answer. `reply`: a status, or "cut", for the first message that is
+    posted: it is taken, and answered so; 429 is a no, so then it is not taken."""
 
     def __init__(self):
-        self.chat, self.kill = [], None
+        self.chat, self.kill, self.reply = [], None, None
         me = self
         user = lambda uid, bot: {"id": uid, "username": "u" + uid, "discriminator": "0", "avatar": None, "bot": bot}  # noqa: E731
         dm = {"id": CHANNEL, "type": 1, "last_message_id": None, "recipients": [user(OWNER, False)]}
@@ -53,9 +56,12 @@ class StandIn:
             def log_message(self, *a):
                 pass
 
-            def answer(self, body):
+            def answer(self, body, status=200):
                 raw = json.dumps(body).encode()
-                self.send_response(200)
+                self.send_response(status)
+                if status == 429:
+                    self.send_header("Via", "1.1 google")
+                    self.send_header("X-Ratelimit-Remaining", "0")
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(raw)))
                 self.end_headers()
@@ -67,14 +73,25 @@ class StandIn:
                 if path == "/control":
                     if "kill" in sent:
                         me.kill = sent["kill"]
+                    if "reply" in sent:
+                        me.reply = sent["reply"]
                     if sent.get("reset"):
-                        me.chat, me.kill = [], None
+                        me.chat, me.kill, me.reply = [], None, None
                     return self.answer(me.chat)
                 if path.endswith("/messages"):
                     kill = me.kill
                     if kill and kill[1] == "asked":
                         return os.kill(kill[0], signal.SIGKILL)
+                    how, me.reply = me.reply, None
+                    if how == 429:
+                        return self.answer({"message": "slow down", "retry_after": 0.05, "global": False}, 429)
                     me.chat.append(sent["content"])
+                    if how == "cut":
+                        self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                        self.close_connection = True
+                        return self.connection.close()
+                    if how:
+                        return self.answer({"message": "x"}, how)
                     if kill:
                         return os.kill(kill[0], signal.SIGKILL)
                     return self.answer({"id": str(9000 + len(me.chat)), "type": 0, "content": sent["content"], "channel_id": CHANNEL,
@@ -239,8 +256,9 @@ def driver(root: Path, port: int) -> None:
     def told(ws):
         return sum("couldn't confirm" in p.read_text() for p in (ws / "results").rglob("*") if p.is_file())
 
-    def one(kind, name, step=0, when=None):
+    def one(kind, name, step=0, when=None, reply=None):
         control(reset=True)
+        control(reply=reply)
         ws = root / f"{kind}-{name}"
         for d in ("results/archive", "tasks/archive", "state"):
             (ws / d).mkdir(parents=True)
@@ -269,6 +287,8 @@ def driver(root: Path, port: int) -> None:
         one(kind, "whole")
         for when in ("asked", "taken"):
             one(kind, when, when=when)
+        for reply in (429, 500, 502, 503, "cut"):
+            one(kind, f"reply {reply}", reply=reply)
         step = 2
         while one(kind, f"step{step}", step) != 0:
             step += 1
@@ -300,6 +320,9 @@ class Killed(unittest.TestCase):
                     self.assertEqual(r["lines"] <= 1 and r["left"] == [], True, r)
                     self.assertTrue(r["copies"] == 1 or (r["lines"] == 1 and r["kept"] >= 1), r)
             self.assertEqual([(mine[w]["copies"], mine[w]["lines"], mine[w]["killed"]) for w in ("asked", "taken")], [(0, 1, True), (1, 1, True)])
+            for reply in (500, 502, 503, "cut"):        # taken, and answered badly: discord.py alone would post it up to five times
+                self.assertEqual((mine[f"reply {reply}"]["copies"], mine[f"reply {reply}"]["lines"]), (1, 1), mine[f"reply {reply}"])
+            self.assertEqual((mine["reply 429"]["copies"], mine["reply 429"]["lines"]), (1, 0), "a plain no may be followed by another try")
         print(f"\n  {len(runs)} runs, each killed once and started again")
 
 

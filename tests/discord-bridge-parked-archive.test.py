@@ -139,6 +139,12 @@ class ParkedArchiveTest(unittest.TestCase):
                              f"parked result still live; log={r['log'][:300]}")
             self.assertIn("Parked (terminal)", r["log"])
 
+    def a_dead_bridges_mark(self, answer):
+        recovery = self.db.proactive_recovery
+        self.assertEqual(recovery.begin(answer, "discord"), recovery.SENDING)
+        mark = recovery.note_beside(answer, ".json")
+        mark.write_text(json.dumps({**json.loads(mark.read_text()), "start": 1}))
+
     def test_an_answer_whose_send_was_cut_off_is_put_away_and_told(self):
         def ends(_text):
             raise KeyboardInterrupt     # the bridge ends in the middle of the send
@@ -146,7 +152,7 @@ class ParkedArchiveTest(unittest.TestCase):
             r = self._one_pass(td, lambda results: None, on_send=ends)
             self.assertEqual((r["live"], r["marks"], r["notes"]), (True, 1, []))
         with tempfile.TemporaryDirectory() as td:       # the next start finds the answer and its mark
-            r = self._one_pass(td, lambda results: self.db.proactive_recovery.mark_send(results / f"{TID}.txt", "discord"))
+            r = self._one_pass(td, lambda results: self.a_dead_bridges_mark(results / f"{TID}.txt"))
             self.assertEqual((r["live"], r["marks"], r["kept"], len(r["notes"])), (False, 0, 1, 1))
             self.assertIn("[channel: 4242]", r["notes"][0])
 

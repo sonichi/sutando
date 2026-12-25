@@ -9,6 +9,7 @@ from __future__ import annotations
 
 
 import asyncio
+import functools
 import json
 import os
 import uuid
@@ -134,6 +135,7 @@ from presenter_mode import presenter_mode_active  # noqa: E402
 import unsent_message  # noqa: E402
 from unsent_message import Fate  # noqa: E402
 
+import discord_one_try  # noqa: E402
 import proactive_recovery  # noqa: E402
 
 
@@ -223,7 +225,8 @@ async def _note_empty_result(task_id: str, result_file) -> None:
     _progress_msgs.pop(task_id, None)             # else the placeholder never clears
     tier = pending_task_tiers.pop(task_id, None) or "unknown"
     pending_task_collab.pop(task_id, None)
-    await _report_delivery_failure(channel, task_id, tier, EmptyResultError(notice))
+    unsent_message.note_as_message(RESULTS_DIR, "discord", task_id,
+                                   _delivery_failure_line(channel, task_id, tier, EmptyResultError(notice)))
     archive_file(result_file, "results", task_id)
     # Archive the SOURCE TASK too. Without this the task file sits in tasks/
     # forever: discovery re-reads it and queue health counts it as pending work.
@@ -2663,7 +2666,7 @@ async def _deliver_pairing_prompt(channel, code, username, sender_id, allowed):
     return "channel"
 
 
-client = discord.Client(intents=intents)
+client = discord.Client(intents=intents, http_trace=discord_one_try.trace())
 _ready_count = 0  # gateway sessions this process; flap-frequency signal in logs
 # RESUME is invisible to on_ready, so "no ready lines" cannot mean "no
 # reconnects" — these two counters are what make the classes distinguishable.
@@ -4822,24 +4825,13 @@ def _clear_delivered(task_id: str) -> None:
         pass
 
 
-async def _report_delivery_failure(channel, task_id: str, task_tier: str, error: Exception) -> None:
-    """Make a failed Discord result visible instead of only printing a log.
+def _delivery_failure_line(channel, task_id: str, task_tier: str, error: BaseException) -> str:
+    """Record a failed Discord answer (audit row and event), and the line its owner gets.
 
     Result Router §9.3 requires every delivery failure to produce both a
-    ``failed`` audit row and an owner DM.  The originating owner DM is the
-    safest first choice; for channel and non-owner tasks, resolve the canonical
-    owner using the same config chain as proactive delivery.
-
-    This helper deliberately never raises.  It runs inside ``poll_results``'s
-    delivery exception path, where a second exception must not kill the bridge.
-    """
+    ``failed`` audit row and an owner DM. The line is queued as a message of the
+    bridge's own, so it outlasts a lost connection."""
     error_text = str(error) or type(error).__name__
-    failure = result_router.DeliveryFailure(
-        task_id=task_id,
-        tier=task_tier,
-        surface="discord",
-        error=error_text,
-    )
     result_audit.record(task_id, "failed", "discord")
     try:
         _emit_channel(
@@ -4852,45 +4844,39 @@ async def _report_delivery_failure(channel, task_id: str, task_tier: str, error:
         )
     except Exception:
         pass
+    return result_router.delivery_failure_notice(result_router.DeliveryFailure(
+        task_id=task_id, tier=task_tier, surface="discord", error=error_text))
 
-    try:
-        owner_dm = None
-        if task_tier == "owner" and isinstance(channel, discord.DMChannel):
-            owner_dm = channel
-        else:
-            try:
-                access_data = json.loads(ACCESS_FILE.read_text())
-            except Exception:
-                access_data = {}
-            allow_list = access_data.get("allowFrom") or []
-            owner_id = discord_config.resolve_owner_id(access_data)
-            if owner_id is None:
-                for uid in allow_list:
-                    try:
-                        user = await client.fetch_user(int(uid))
-                        if not user.bot:
-                            owner_id = str(uid)
-                            break
-                    except Exception:
-                        continue
-            if owner_id is not None:
-                user = await client.fetch_user(int(owner_id))
-                owner_dm = await user.create_dm()
 
-        if owner_dm is None:
-            print(
-                f"  [delivery-failure] no owner DM available for {task_id}: {error_text}",
-                flush=True,
-            )
+def _answer_send(task_id: str, channel, result_file: Path, token=None, tier: str = "unknown") -> "unsent_message.Send":
+    """An answer as `unsent_message.Send` sees it: who is told what, and how the pair leaves the queue. `place` is where
+    it is sent; the owner always gets the failure, and one who waits elsewhere for it gets the line there."""
+    def say(line: str) -> None:
+        why = _delivery_failure_line(send.place, task_id, tier, send.error) if send.error is not None else ""
+        if tier == "owner" and isinstance(send.place, discord.DMChannel) or line not in unsent_message.SAID.values():
+            unsent_message.note_as_message(RESULTS_DIR, "discord", task_id, f"{line}\n{why}".strip())
             return
-        await owner_dm.send(result_router.delivery_failure_notice(failure))
-        print(f"  [delivery-failure] owner notified for {task_id}: {error_text}", flush=True)
-    except Exception as notice_error:
-        print(
-            f"  [delivery-failure] owner notice failed for {task_id}: {notice_error}; "
-            f"original error: {error_text}",
-            flush=True,
-        )
+        unsent_message.note_as_message(RESULTS_DIR, "discord", task_id, line, str(getattr(send.place, "id", "")) or None)
+        if why:
+            unsent_message.note_as_message(RESULTS_DIR, "discord", f"{task_id}-why", why)
+
+    def stop(what) -> None:
+        print(f"  Reply {task_id}: {what.value}, not sent again", flush=True)
+        if token is not None:
+            (_drd.unknown if what is Fate.UNCONFIRMED else _drd.failed_terminal)(RESULTS_DIR, token)
+        _archive_delivered_pair(result_file, task_id)
+
+    def let_go() -> None:
+        if token is not None:
+            _drd.release(RESULTS_DIR, token)
+
+    def busy() -> None:
+        let_go()
+        pending_replies[task_id] = channel
+    send = unsent_message.Send(result_file, RESULTS_DIR, "discord", _TRIES, again=busy, busy=busy, stop=stop, say=say,
+                               about=task_id, remembered=token is not None)
+    send.error, send.place = None, channel
+    return send
 
 
 PENDING_REPLIES_FILE = REPO / "state" / "discord-pending-replies.json"
@@ -5013,6 +4999,8 @@ async def poll_results():
 
         for task_id in list(pending_replies.keys()):
             result_file = RESULTS_DIR / f"{task_id}.txt"
+            if result_file.exists() and (proactive_recovery.is_held(result_file) or not _TRIES.due(result_file)):
+                continue
             if result_file.exists():
                 import re
                 reply_text = read_ready_result(result_file)
@@ -5086,17 +5074,20 @@ async def poll_results():
                     # plan; Discord only routes the re-ask or sends its report.
                     if _skip.value == "deduped":
                         _act, _delivered = "defer", None
+                        send = _answer_send(task_id, channel, result_file)
                         try:
                             _act, _pl = _dedup_recover(task_id, _skip.extra, channel.id)
                             if _act == "requeue":
                                 pending_replies[_pl] = channel
                                 pending_admitted_ms[_pl] = int(time.time() * 1000)
                                 save_pending_replies()
-                            elif _act == "report":
-                                await channel.send(_pl)
+                            elif _act == "report" and send.start():
+                                await discord_one_try.post(channel, _pl)
                                 _delivered = True
                         except Exception as e:
                             print(f"  [dedup] recovery routing failed: {e}", flush=True)
+                            if send.begun:
+                                send.failed(unsent_message.fate(0, e))
                         if report_disposition(_act, _delivered) == "retain":
                             # Nobody was told. Keep the result AND the task so a
                             # later pass retries; archiving loses the question.
@@ -5111,6 +5102,7 @@ async def poll_results():
                     archive_file(result_file, "results", task_id)
                     task_file = find_task_file(TASKS_DIR, task_id) or TASKS_DIR / f"{task_id}.txt"
                     archive_file(task_file, "tasks", task_id)
+                    _answer_send(task_id, channel, result_file).done()
                     continue
                 # Strip all protocol markers from working text (channel, file,
                 # etc.) so downstream handling operates on clean content.
@@ -5132,17 +5124,19 @@ async def poll_results():
                     print(f"  Parked (terminal) — archiving: {task_id}", flush=True)
                     _archive_delivered_pair(result_file, task_id)
                     continue
-                if proactive_recovery.send_begun(result_file):
-                    # An earlier run ended in the middle of its send: it may have arrived.
-                    _end_fallback(result_file, task_id, Fate.UNCONFIRMED, str(getattr(channel, "id", "")) or None)
-                    continue
                 _send_tok = _drd.claim_for_send(RESULTS_DIR, task_id)
                 if _send_tok is None:
                     # another incarnation holds the claim right now
                     continue
-                if not proactive_recovery.mark_send(result_file, "discord"):
-                    _drd.failed(RESULTS_DIR, _send_tok)
+                send = _answer_send(task_id, channel, result_file, _send_tok, tier=_guard_tier)
+                if not send.start():
                     continue
+                _shown = 0
+
+                async def _say(to, *args, **kw):
+                    nonlocal _shown
+                    await discord_one_try.post(to, *args, **kw)
+                    _shown += 1
 
                 try:
                     # Taken from parse_markers(), which already stripped it —
@@ -5249,7 +5243,7 @@ async def poll_results():
                         for chunk in _chunk_for_discord(clean_text):
                             ref = discord.MessageReference(message_id=reply_to_id, channel_id=channel.id, fail_if_not_exists=False) if (first and reply_to_id) else None
                             try:
-                                await channel.send(chunk, reference=ref)
+                                await _say(channel, chunk, reference=ref)
                             except Exception as e:
                                 # Replying to a *system* message (e.g. the
                                 # thread_created stub a new thread leaves in
@@ -5259,11 +5253,13 @@ async def poll_results():
                                 # an owner reply was dropped entirely). The
                                 # content matters more than the quote anchor —
                                 # retry once as a fresh message.
+                                # Only after a plain no: after anything else the first may be there.
                                 _http_exc = getattr(discord, "HTTPException", None)
-                                if ref is None or _http_exc is None or not isinstance(e, _http_exc):
+                                if ref is None or _http_exc is None or not isinstance(e, _http_exc) \
+                                        or unsent_message.fate(0, e) is not Fate.REFUSED:
                                     raise
                                 print(f"  [reply-anchor] reference send failed ({e}); retrying without reference", flush=True)
-                                await channel.send(chunk)
+                                await _say(channel, chunk)
                             first = False
                         try:
                             import outbox_log
@@ -5290,12 +5286,13 @@ async def poll_results():
                     for fpath in files:
                         fpath = os.path.expanduser(fpath.strip())
                         if _is_path_sendable(fpath):
-                            await channel.send(file=discord.File(fpath))
+                            await _say(channel, file=discord.File(fpath))
                             print(f"  Sent file: {fpath}")
                         elif not fpath:
                             # EMPTY target = malformed, not a prose quotation.
                             # Unsurfaced, a file-only result retires with no output.
-                            await channel.send(
+                            await _say(
+                                channel,
                                 "(a file marker in this reply had no path — nothing attached)")
                             print("  [file marker with EMPTY path — malformed, surfaced]", flush=True)
                         elif not os.path.isfile(fpath):
@@ -5304,7 +5301,7 @@ async def poll_results():
                             # operator visibility; don't surface to the user.
                             print(f"  [file marker, file not found — likely a prose quotation]: {fpath}", flush=True)
                         else:
-                            await channel.send(f"(file not allowed: {fpath})")
+                            await _say(channel, f"(file not allowed: {fpath})")
                             print(f"  REJECTED file (not in allowlist): {fpath}", flush=True)
 
                     # Mark delivered BEFORE the archive runs. If we
@@ -5327,13 +5324,15 @@ async def poll_results():
                         },
                     )
                 except Exception as e:
-                    _ambiguous = isinstance(e, (TimeoutError,)) or \
-                        "timeout" in str(e).lower()
-                    (_drd.unknown if _ambiguous else _drd.failed_terminal)(
-                        RESULTS_DIR, _send_tok)
                     print(f"  Reply failed: {e}", flush=True)
-                    await _report_delivery_failure(channel, task_id, _task_tier, e)
-                proactive_recovery.clear_send(result_file)      # the outbox knows its end by itself now
+                    if _drd.is_delivered(RESULTS_DIR, task_id, DELIVERED_DIR):
+                        send.done()             # it is there; what broke came after it
+                        _archive_delivered_pair(result_file, task_id)
+                        continue
+                    send.error, send.place = e, channel
+                    send.failed(unsent_message.fate(_shown, e))
+                    continue
+                send.done()
                 # Archive (not delete) so we can mine patterns later.
                 _archive_delivered_pair(result_file, task_id)
             else:
@@ -5541,20 +5540,11 @@ def _proactive_fence():
     return _PROACTIVE_FENCE
 
 
-def _own_failed(claim: Path, error: BaseException, partly: bool) -> str:
-    """After one of the bridge's own messages failed: release it for the next try, or put it away and say so once. What
-    was done, in the fence's words."""
-    what = Fate.PARTLY if partly else _fate_of(error)
-    if what is Fate.UNCONFIRMED and not proactive_recovery.send_begun(claim):
-        what = Fate.NO_CONNECTION   # it broke before the send: nothing can have arrived
-    again = unsent_message.may_try_again(what) and not _TRIES.over(claim, what)
-    outcome = _proactive_fence().fail(claim, error, progressed=partly, again=again)
-    if outcome == "parked":
-        _TRIES.forget(claim)
-    if outcome == "parked" and not unsent_message.is_note(claim.name):
-        unsent_message.note_as_message(RESULTS_DIR, "discord", claim.name,
-                                       unsent_message.SAID.get(what) or unsent_message.given_up("discord"))
-    return outcome
+def _own_send(claim: Path) -> "unsent_message.Send":
+    """One of the bridge's own messages as `unsent_message.Send` sees it; its claim and record are the fence's."""
+    return unsent_message.Send(
+        claim, RESULTS_DIR, "discord", _TRIES, again=lambda: _proactive_fence().release(claim),
+        closed=lambda what: _proactive_fence().close(claim, what.value))
 
 
 async def poll_proactive():
@@ -5681,7 +5671,7 @@ async def poll_proactive():
                                 continue
                         if owner_id is None and _lookup is not None:
                             print(f"  [proactive] the owner could not be looked up for {f.name}: {_lookup}", flush=True)
-                            print(f"  [proactive] not offered -> {_own_failed(f, _lookup, False)}: {f.with_suffix('.txt').name}", flush=True)
+                            _own_send(f).failed(unsent_message.fate(0, _lookup))
                             continue
                     if owner_id is None:
                         print(f"  [proactive] no human user in allowFrom, skipping {f.name}")
@@ -5690,11 +5680,12 @@ async def poll_proactive():
                     # Bound BEFORE the try: the handler reads it, so a failure in
                     # fetch_user/create_dm would raise UnboundLocalError instead.
                     _sent_any = False
+                    send = _own_send(f)
                     try:
                         user = await client.fetch_user(int(owner_id))
                         dm = await user.create_dm()
-                        if not _proactive_fence().begin(f):
-                            raise ConnectionRefusedError("its send could not be noted")     # nothing was sent; it waits
+                        if not send.start():
+                            continue
                         # Parse protocol markers (skip / redirect / attach).
                         # parse_markers strips all markers from .body and
                         # surfaces them as typed actions — no hand-rolled regex.
@@ -5759,7 +5750,7 @@ async def poll_proactive():
                                     for fpath in files:
                                         _outcome, fpath = _classify_attachment(fpath)
                                         if _outcome == _ATTACH_SEND:
-                                            await _target_ch.send(file=discord.File(fpath))
+                                            await discord_one_try.post(_target_ch, file=discord.File(fpath))
                                             _sent_any = True
                                             print(
                                                 f"  [proactive channel-redirect] sent file: {fpath}",
@@ -5772,7 +5763,8 @@ async def poll_proactive():
                                                 flush=True,
                                             )
                                         elif _outcome == _ATTACH_EMPTY:
-                                            await _target_ch.send(
+                                            await discord_one_try.post(
+                                                _target_ch,
                                                 "(a file marker in this reply had no path"
                                                 " — nothing attached)")
                                             print("  [proactive channel-redirect] file marker "
@@ -5781,7 +5773,8 @@ async def poll_proactive():
                                         elif _outcome == _ATTACH_REFUSED:
                                             # Authorization denial, not absence: silence
                                             # here reads as a successful attach.
-                                            await _target_ch.send(
+                                            await discord_one_try.post(
+                                                _target_ch,
                                                 f"(file not allowed: {attachment_notice_name(fpath, _dest_tier)})")
                                             print(
                                                 f"  [proactive channel-redirect] REJECTED file "
@@ -5807,10 +5800,11 @@ async def poll_proactive():
                                         flush=True,
                                     )
                                     _proactive_fence().confirm(f)
-                                    _TRIES.forget(f)
+                                    send.done()
                                     continue
                                 except Exception as _exc:
-                                    if _sent_any or getattr(_exc, "sent_chunks", 0) or send_failure_policy.may_have_arrived(_exc):
+                                    if unsent_message.fate(_sent_any or getattr(_exc, "sent_chunks", 0), _exc) is not Fate.REFUSED:
+                                        send.channel = str(_target_id)
                                         raise       # some of it is there, or may be: not once more into the DM
                                     print(
                                         f"  [proactive channel-redirect] send to {_target_id} "
@@ -5841,22 +5835,22 @@ async def poll_proactive():
                         for fpath in files:
                             fpath = os.path.expanduser(fpath.strip())
                             if _is_path_sendable(fpath):
-                                await dm.send(file=discord.File(fpath))
+                                await discord_one_try.post(dm, file=discord.File(fpath))
                                 _sent_any = True  # pragma: no cover
                             elif not os.path.isfile(fpath):
                                 # See poll_results — log only, no user noise.
                                 print(f"  [proactive] file marker, file not found: {fpath}", flush=True)
                             else:
-                                await dm.send(f"(file not allowed: {fpath})")
+                                await discord_one_try.post(dm, f"(file not allowed: {fpath})")
                                 _sent_any = True  # pragma: no cover
                                 print(f"  [proactive] REJECTED file: {fpath}", flush=True)
                         print(f"  [proactive] sent to {owner_id}: {clean_text[:80]}")
                         _proactive_fence().confirm(f)
-                        _TRIES.forget(f)
+                        send.done()
                     except Exception as e:  # pragma: no cover — live send path
                         print(f"  [proactive] failed to DM {owner_id}: {e}", flush=True)
-                        _outcome = _own_failed(f, e, _sent_any or bool(getattr(e, "sent_chunks", 0)))
-                        print(f"  [proactive] send failure -> {_outcome}: {f.with_suffix('.txt').name}", flush=True)
+                        _again = send.failed(unsent_message.fate(_sent_any or getattr(e, "sent_chunks", 0), e))
+                        print(f"  [proactive] send failure -> {'again' if _again else 'ended'}: {f.with_suffix('.txt').name}", flush=True)
         except Exception as e:
             print(f"  [proactive] poll error: {e}")
         await asyncio.sleep(3)
@@ -5979,51 +5973,214 @@ def _orphan_channel_target(task_id: str):
 
 
 # dm-result.py's exit codes for a message that must not be sent again.
-DM_RESULT_ENDED = {3: Fate.PARTLY, 4: Fate.UNCONFIRMED}
-DM_RESULT_REFUSED = 5
+# What dm-result.py's exit code says; any other leaves open what became of the message.
+DM_RESULT = {3: Fate.PARTLY, 4: Fate.UNCONFIRMED, 5: Fate.REFUSED, 6: Fate.NO_CONNECTION}
 _TRIES = unsent_message.Tries()
+# How long the next forwarded answer waits for this one, so that they arrive in order; a stuck one is left behind.
+FORWARD_TURN_S = 15.0
+FORWARDS_MAX = 8
+_FORWARDS: dict = {}
 
 
-def _archive_sent(result_file: Path, task_id: str) -> None:
-    """Archive a forwarded result that was sent. One that cannot be moved keeps its mark and is not sent again."""
-    _TRIES.forget(result_file)
-    archive_file(result_file, "results", task_id)
-    if os.path.lexists(result_file):
-        proactive_recovery.hold(result_file)
-    else:
-        proactive_recovery.clear_send(result_file)
-
-
-def _fate_of(error: BaseException) -> Fate:
-    """What an error of discord.py, or of the text sender, means for a message of which nothing is in the chat."""
-    if send_failure_policy.may_have_arrived(error):
-        return Fate.UNCONFIRMED
-    unreached = unsent_message.never_connected(error) or any(c.__name__ == "ClientConnectorError" for c in type(error).__mro__)
-    return Fate.NO_CONNECTION if unreached else Fate.REFUSED
-
-
-def _again_or_end(result_file: Path, task_id: str, what: Fate, channel: "str | None" = None) -> None:
-    """After a forwarded result failed: leave it for the next try, or put it away when it must not have one."""
-    if unsent_message.may_try_again(what) and not _TRIES.over(result_file, what):
-        proactive_recovery.clear_send(result_file)
-        return
-    _TRIES.forget(result_file)
-    _end_fallback(result_file, task_id, what, channel)
-
-
-def _end_fallback(result_file: Path, task_id: str, what: Fate, channel: "str | None" = None) -> None:
-    """A forwarded result that is not sent again: keep it, put it and its task away, and say so once."""
-    unsent_message.keep(result_file, RESULTS_DIR)
-    archive_file(result_file, "results", task_id)
-    task_file = find_task_file(TASKS_DIR, task_id)
+def _put_away_forwarded(result_file: Path) -> None:
+    archive_file(result_file, "results", result_file.stem)
+    task_file = find_task_file(TASKS_DIR, result_file.stem)
     if task_file:
-        archive_file(task_file, "tasks", task_id)
-    if os.path.lexists(result_file):        # it could not be moved: its mark keeps it from being sent again
-        proactive_recovery.hold(result_file)
+        archive_file(task_file, "tasks", result_file.stem)
+
+
+def _forwarded_send(result_file: Path) -> "unsent_message.Send":
+    """A forwarded phone or voice answer as `unsent_message.Send` sees it."""
+    return unsent_message.Send(result_file, RESULTS_DIR, "discord", _TRIES, about=result_file.stem,
+                               stop=lambda _what: _put_away_forwarded(result_file))
+
+
+MAX_UNCLAIMED_AGE_SECONDS = 86400  # a result voice was left to take, and did not
+
+
+def _forwarded(name: str, job) -> None:
+    _FORWARDS.pop(name, None)
+    if not job.cancelled() and isinstance(job.exception(), Exception):
+        print(f"  [dm-fallback] {name}: {job.exception()}", flush=True)
+
+
+async def _forward(f: Path, size: int, age: float) -> None:
+    """Forward one phone or voice answer, to the channel it names or to the owner's DM."""
+    # Discord rejects empty content with HTTP 400. Retrying never
+    # succeeds — drop it.
+    send = _forwarded_send(f)
+    if size == 0:
+        print(f"  [dm-fallback] dropping empty {f.name}", flush=True)
+        f.unlink(missing_ok=True)
+        # Archive matching task file so audit_orphan_tasks sees
+        # the task as processed (even if drop-without-reply).
+        _task_id = f.stem
+        _task_file = find_task_file(TASKS_DIR, _task_id)
+        if _task_file:
+            archive_file(_task_file, "tasks", _task_id)
         return
-    proactive_recovery.clear_send(result_file)
-    unsent_message.note_as_message(RESULTS_DIR, "discord", task_id, unsent_message.SAID.get(what) or unsent_message.given_up("discord"),
-                                   channel if what in unsent_message.SAID else None)
+    # Markers that suppress delivery hold here too: a result handled elsewhere must not reach the owner's DM.
+    try:
+        _peek = f.read_text(encoding="utf-8", errors="replace").lstrip()
+    except OSError:
+        _peek = ""
+    _parsed_fb = parse_markers(_peek)
+    if has_skip_action(_parsed_fb.actions):
+        print(f"  [dm-fallback] skipped (suppression marker): {f.name}", flush=True)
+        _task_id = f.stem
+        _task_file = find_task_file(TASKS_DIR, _task_id)
+        if _task_file:
+            archive_file(_task_file, "tasks", _task_id)
+        archive_file(f, "results", _task_id)
+        return
+
+    # Honor [channel: <id>] as poll_results does: the DM must neither show the marker nor swallow the redirect.
+    _redirect_fb = next((a for a in _parsed_fb.actions if a.kind == "redirect"), None)
+    if _redirect_fb:
+        target_channel_id = int(_redirect_fb.value)
+        clean_body = _parsed_fb.body  # already stripped by parse_markers
+        _task_id = f.stem
+        # Voice and cron tasks carry no access_tier, so they count as "guest" and get no redirect: safe by default.
+        # A voice task that wants one has to say `access_tier: owner` in its file.
+        task_tier = "guest"
+        try:
+            task_body = (TASKS_DIR / f"{_task_id}.txt").read_text()
+            task_tier = local_task_protocol.canonical_access_tier(
+                local_task_protocol.parse_task_headers(task_body)
+                .headers.get("access_tier")) or "guest"
+        except Exception:
+            task_tier = "guest"
+
+        if task_tier == "owner":
+            try:
+                target_channel = client.get_channel(target_channel_id)
+                if target_channel is None:
+                    target_channel = await client.fetch_channel(target_channel_id)
+            except Exception as e:
+                target_channel = None
+                print(f"  [dm-fallback channel-redirect] failed to resolve {target_channel_id}: {e}", flush=True)
+            if target_channel:
+                # File markers (parity with poll_results 2761-2784).
+                text_only = clean_body  # _parsed_fb.body already stripped
+                file_list = [a.value for a in _parsed_fb.actions if a.kind == "attach"]
+                _fb_tier = _redirect_destination_tier(target_channel, None)
+                _fb_safe, _fb_withheld = guard_proactive_for_destination(
+                    _peek, str(target_channel_id), None, _fb_tier, REPO)
+                if _fb_withheld:
+                    print(f"  [team-guard] withheld {f.name} for {target_channel_id} "
+                          f"(tier={_fb_tier}): {_fb_withheld}", flush=True)
+                    text_only, file_list = _fb_safe, []
+                _shown = 0
+                if not send.start():
+                    return
+
+                async def _put(*args, _to=target_channel, **kw):
+                    nonlocal _shown
+                    await discord_one_try.post(_to, *args, **kw)
+                    _shown += 1
+                try:
+                    if text_only:
+                        for chunk in _chunk_for_discord(text_only):
+                            await _put(chunk)
+                        try:
+                            import outbox_log
+                            _ch_name = getattr(target_channel, "name", None)
+                            _label = f"#{_ch_name}" if _ch_name else None
+                            outbox_log.append(
+                                channel_type="discord_channel",
+                                recipient=str(target_channel_id),
+                                recipient_label=_label,
+                                body=text_only,
+                                task_id=_task_id,
+                            )
+                        except Exception:
+                            pass
+                    for fpath in file_list:
+                        _outcome, fpath = _classify_attachment(fpath)
+                        if _outcome == _ATTACH_SEND:
+                            await _put(file=discord.File(fpath))
+                            print(f"  [dm-fallback channel-redirect] sent file: {fpath}", flush=True)
+                        elif _outcome == _ATTACH_MISSING:
+                            # See poll_results — log only, no user noise.
+                            print(f"  [dm-fallback channel-redirect] file marker, file not found: {fpath}", flush=True)
+                        elif _outcome == _ATTACH_EMPTY:
+                            await _put(
+                                "(a file marker in this reply had no path"
+                                " — nothing attached)")
+                            print("  [dm-fallback channel-redirect] file marker with "
+                                  "EMPTY path — malformed, surfaced", flush=True)
+                        elif _outcome == _ATTACH_REFUSED:
+                            await _put("(file not allowed: "
+                                f"{attachment_notice_name(fpath, _fb_tier)})")
+                            print(f"  [dm-fallback channel-redirect] REJECTED file (not in allowlist): {fpath}", flush=True)
+                except Exception as e:
+                    print(f"  [dm-fallback channel-redirect] {f.name} broke off after {_shown} part(s): {e}", flush=True)
+                    send.channel = str(target_channel_id)
+                    send.failed(unsent_message.fate(_shown, e))
+                    return
+                print(f"  [dm-fallback channel-redirect] sent {f.name} to channel {target_channel_id}", flush=True)
+                _put_away_forwarded(f)
+                send.done()
+                return
+            # Unresolved → fall through to DM, but strip marker
+            # so dm-result.py doesn't leak the literal text.
+            print(f"  [dm-fallback channel-redirect] channel {target_channel_id} unresolved; falling back to DM", flush=True)
+        else:
+            print(
+                f"  [dm-fallback channel-redirect] dropped — tier '{task_tier}' is not owner "
+                f"(target {target_channel_id}); falling back to DM",
+                flush=True,
+            )
+        # Not the owner's, or no such channel: the script below sends the text to the DM, without the marker.
+        try:
+            publish_text(f, clean_body + ("\n" if not clean_body.endswith("\n") else ""))
+        except OSError as e:
+            print(f"  [dm-fallback channel-redirect] write-back failed on {f.name}: {e}", flush=True)
+
+    # One path for the voice check and the DM. sys.executable: under launchd a bare python3 may be another one, or missing.
+    if not send.start():
+        return
+    try:
+        # stdin=DEVNULL: under launchd fd 0 may be invalid, and a child Python then dies at its start.
+        # The script lies beside this file; REPO is the workspace and has no src/.
+        _DM_RESULT_SCRIPT = Path(__file__).resolve().parent / "dm-result.py"
+        # Off the loop, or the heartbeat starves. Each request in the script ends by itself (30 s).
+        result = await asyncio.to_thread(  # pragma: no cover
+            subprocess.run,
+            [sys.executable, str(_DM_RESULT_SCRIPT), "--file", str(f)],
+            capture_output=True, text=True, timeout=300,
+            stdin=subprocess.DEVNULL,
+        )
+    except Exception as e:
+        # Not started at all, or anything else, the 300 seconds among them: then some of it may be there.
+        print(f"  [dm-fallback] subprocess failed on {f.name}: {e}", flush=True)
+        send.failed(Fate.NO_CONNECTION if isinstance(e, (FileNotFoundError, PermissionError, BlockingIOError)) else None)
+        return
+    if result.returncode == 0:
+        stdout = (result.stdout or "").strip()
+        # dm-result.py prints "voice connected, skipping" when voice is up.
+        # In that case we leave the file alone for voice-agent to pick up.
+        if "skipping DM" in stdout:
+            proactive_recovery.clear_send(f)
+            if age > MAX_UNCLAIMED_AGE_SECONDS:
+                print(f"  [dm-fallback] {f.name} was left to voice for a day; put away", flush=True)
+                _put_away_forwarded(f)
+            return
+        print(f"  [dm-fallback] sent {f.name} via dm-result.py", flush=True)
+        _task_id = f.stem
+        # Read before it is put away: agent-api is told the text, so the web page shows it at once.
+        try:
+            _result_text = f.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            _result_text = ""
+        _put_away_forwarded(f)
+        send.done()
+        if _result_text and _task_id.startswith("task-"):
+            # Off the loop: urlopen blocks for up to 2 s.
+            await asyncio.to_thread(notify_agent_api_task_done, _task_id, _result_text)
+    else:
+        print(f"  [dm-fallback] dm-result.py failed on {f.name}: {(result.stderr or '').strip()[:200]}", flush=True)
+        send.failed(DM_RESULT.get(result.returncode))
 
 
 async def poll_dm_fallback():
@@ -6042,7 +6199,6 @@ async def poll_dm_fallback():
     `poll_proactive()` already, so we don't touch those either.
     """
     GRACE_SECONDS = 90
-    MAX_UNCLAIMED_AGE_SECONDS = 86400  # a result voice was left to take, and did not
     FALLBACK_PREFIXES = ("task-", "question-", "briefing-", "insight-", "friction-")
     from proactive_routing import fallback_claims_name as _routing_fallback_claims  # noqa: E402
     while True:
@@ -6084,241 +6240,15 @@ async def poll_dm_fallback():
                 age = now - st.st_mtime
                 if age < GRACE_SECONDS or proactive_recovery.is_held(f) or not _TRIES.due(f):
                     continue
-                if proactive_recovery.send_begun(f):        # an earlier run ended in the middle of its send
-                    _end_fallback(f, task_id, Fate.UNCONFIRMED)
+                if f.name in _FORWARDS:
                     continue
-                # Discord rejects empty content with HTTP 400. Retrying never
-                # succeeds — drop it.
-                if st.st_size == 0:
-                    print(f"  [dm-fallback] dropping empty {f.name}", flush=True)
-                    f.unlink(missing_ok=True)
-                    # Archive matching task file so audit_orphan_tasks sees
-                    # the task as processed (even if drop-without-reply).
-                    _task_id = f.stem
-                    _task_file = find_task_file(TASKS_DIR, _task_id)
-                    if _task_file:
-                        archive_file(_task_file, "tasks", _task_id)
-                    continue
-                # Honor result-body suppression markers (parity with the
-                # main reply path at line ~2660). Without this, results
-                # written specifically to suppress delivery (deduped /
-                # internally-handled / already-replied-elsewhere) get DM'd
-                # to the owner via this fallback when voice is offline.
-                try:
-                    _peek = f.read_text(encoding="utf-8", errors="replace").lstrip()
-                except OSError:
-                    _peek = ""
-                _parsed_fb = parse_markers(_peek)
-                if has_skip_action(_parsed_fb.actions):
-                    print(f"  [dm-fallback] skipped (suppression marker): {f.name}", flush=True)
-                    _task_id = f.stem
-                    _task_file = find_task_file(TASKS_DIR, _task_id)
-                    if _task_file:
-                        archive_file(_task_file, "tasks", _task_id)
-                    archive_file(f, "results", _task_id)
-                    continue
-
-                # Honor [channel: <id>] redirect (parity with poll_results
-                # lines ~2702-2759). Without this, a voice- or cron-originated
-                # result that includes the redirect marker would either
-                # (a) leak the literal `[channel: <id>]` string into the
-                # owner's DM via dm-result.py, or (b) lose the redirect intent
-                # entirely. Both modes break the marker's contract.
-                _redirect_fb = next((a for a in _parsed_fb.actions if a.kind == "redirect"), None)
-                if _redirect_fb:
-                    target_channel_id = int(_redirect_fb.value)
-                    clean_body = _parsed_fb.body  # already stripped by parse_markers
-                    _task_id = f.stem
-                    # Tier read from task file. Default "guest" on missing /
-                    # unreadable: voice- and cron-originated tasks don't write
-                    # an access_tier field (only the Discord bridge does at
-                    # line ~2534), so they'll fall into this default. The
-                    # tradeoff is intentional — denying redirect for
-                    # tier-unknown tasks is the safe-by-default posture; a
-                    # voice user who genuinely wants channel-redirect can
-                    # have voice-agent write `access_tier: owner` into the
-                    # task file (the same shape Discord uses).
-                    task_tier = "guest"
-                    try:
-                        task_body = (TASKS_DIR / f"{_task_id}.txt").read_text()
-                        task_tier = local_task_protocol.canonical_access_tier(
-                            local_task_protocol.parse_task_headers(task_body)
-                            .headers.get("access_tier")) or "guest"
-                    except Exception:
-                        task_tier = "guest"
-
-                    if task_tier == "owner":
-                        try:
-                            target_channel = client.get_channel(target_channel_id)
-                            if target_channel is None:
-                                target_channel = await client.fetch_channel(target_channel_id)
-                        except Exception as e:
-                            target_channel = None
-                            print(f"  [dm-fallback channel-redirect] failed to resolve {target_channel_id}: {e}", flush=True)
-                        if target_channel:
-                            # File markers (parity with poll_results 2761-2784).
-                            text_only = clean_body  # _parsed_fb.body already stripped
-                            file_list = [a.value for a in _parsed_fb.actions if a.kind == "attach"]
-                            _fb_tier = _redirect_destination_tier(target_channel, None)
-                            _fb_safe, _fb_withheld = guard_proactive_for_destination(
-                                _peek, str(target_channel_id), None, _fb_tier, REPO)
-                            if _fb_withheld:
-                                print(f"  [team-guard] withheld {f.name} for {target_channel_id} "
-                                      f"(tier={_fb_tier}): {_fb_withheld}", flush=True)
-                                text_only, file_list = _fb_safe, []
-                            _shown = 0
-                            if not proactive_recovery.mark_send(f, "discord"):
-                                _again_or_end(f, _task_id, Fate.NO_CONNECTION)
-                                continue
-
-                            async def _put(*args, _to=target_channel, **kw):
-                                nonlocal _shown
-                                await _to.send(*args, **kw)
-                                _shown += 1
-                            try:
-                                if text_only:
-                                    for chunk in _chunk_for_discord(text_only):
-                                        await _put(chunk)
-                                    try:
-                                        import outbox_log
-                                        _ch_name = getattr(target_channel, "name", None)
-                                        _label = f"#{_ch_name}" if _ch_name else None
-                                        outbox_log.append(
-                                            channel_type="discord_channel",
-                                            recipient=str(target_channel_id),
-                                            recipient_label=_label,
-                                            body=text_only,
-                                            task_id=_task_id,
-                                        )
-                                    except Exception:
-                                        pass
-                                for fpath in file_list:
-                                    _outcome, fpath = _classify_attachment(fpath)
-                                    if _outcome == _ATTACH_SEND:
-                                        await _put(file=discord.File(fpath))
-                                        print(f"  [dm-fallback channel-redirect] sent file: {fpath}", flush=True)
-                                    elif _outcome == _ATTACH_MISSING:
-                                        # See poll_results — log only, no user noise.
-                                        print(f"  [dm-fallback channel-redirect] file marker, file not found: {fpath}", flush=True)
-                                    elif _outcome == _ATTACH_EMPTY:
-                                        await _put(
-                                            "(a file marker in this reply had no path"
-                                            " — nothing attached)")
-                                        print("  [dm-fallback channel-redirect] file marker with "
-                                              "EMPTY path — malformed, surfaced", flush=True)
-                                    elif _outcome == _ATTACH_REFUSED:
-                                        await _put("(file not allowed: "
-                                            f"{attachment_notice_name(fpath, _fb_tier)})")
-                                        print(f"  [dm-fallback channel-redirect] REJECTED file (not in allowlist): {fpath}", flush=True)
-                            except Exception as e:
-                                _timed_out = isinstance(e, (TimeoutError, asyncio.TimeoutError))
-                                print(f"  [dm-fallback channel-redirect] {f.name} broke off after {_shown} part(s): {e}", flush=True)
-                                _again_or_end(f, _task_id, Fate.PARTLY if _shown else Fate.UNCONFIRMED if _timed_out else _fate_of(e),
-                                              str(target_channel_id))
-                                continue
-                            print(f"  [dm-fallback channel-redirect] sent {f.name} to channel {target_channel_id}", flush=True)
-                            _task_file = TASKS_DIR / f"{_task_id}.txt"
-                            if _task_file.exists():
-                                archive_file(_task_file, "tasks", _task_id)
-                            _archive_sent(f, _task_id)
-                            continue
-                        # Unresolved → fall through to DM, but strip marker
-                        # so dm-result.py doesn't leak the literal text.
-                        print(f"  [dm-fallback channel-redirect] channel {target_channel_id} unresolved; falling back to DM", flush=True)
-                    else:
-                        print(
-                            f"  [dm-fallback channel-redirect] dropped — tier '{task_tier}' is not owner "
-                            f"(target {target_channel_id}); falling back to DM",
-                            flush=True,
-                        )
-                    # Either non-owner or unresolved-channel path: rewrite the
-                    # result file with the marker stripped so the dm-result.py
-                    # subprocess (below) DMs clean text.
-                    try:
-                        publish_text(f, clean_body + ("\n" if not clean_body.endswith("\n") else ""))
-                    except OSError as e:
-                        print(f"  [dm-fallback channel-redirect] write-back failed on {f.name}: {e}", flush=True)
-
-                # Subprocess out to the shared CLI tool so there's only one
-                # code path for the voiceConnected check + DM send.
-                # Use sys.executable: under launchd (discord-bridge is launchd-managed),
-                # bare `python3` may resolve to a different interpreter than the one
-                # running the bridge, or fail with "command not found" on minimal PATH.
-                if not proactive_recovery.mark_send(f, "discord"):
-                    _again_or_end(f, f.stem, Fate.NO_CONNECTION)
-                    continue
-                try:
-                    # stdin=DEVNULL: under launchd, parent's fd 0 may be invalid,
-                    # causing the child Python's `init_sys_streams` to fail with
-                    # `OSError: [Errno 9] Bad file descriptor`. Force clean stdin.
-                    # dm-result.py is a SIBLING of this script in src/, not a
-                    # workspace artifact. Resolving via Path(__file__) keeps the
-                    # invocation correct after PR #762 — which made REPO point
-                    # at the runtime workspace (a subdir of the repo root), so
-                    # `REPO / "src" / "dm-result.py"` would resolve to
-                    # `<workspace>/src/dm-result.py` (does not exist) and the
-                    # dm-fallback path errored out silently before delivering.
-                    _DM_RESULT_SCRIPT = Path(__file__).resolve().parent / "dm-result.py"
-                    # Off-loop for the same heartbeat-starvation reason as the
-                    # transcribe call in on_message. Each request in the script ends by itself (30 s).
-                    result = await asyncio.to_thread(  # pragma: no cover
-                        subprocess.run,
-                        [sys.executable, str(_DM_RESULT_SCRIPT), "--file", str(f)],
-                        capture_output=True, text=True, timeout=300,
-                        stdin=subprocess.DEVNULL,
-                    )
-                except subprocess.TimeoutExpired:
-                    print(f"  [dm-fallback] {f.name}: the script was stopped after 300 s, not sent again", flush=True)
-                    _end_fallback(f, f.stem, Fate.UNCONFIRMED)
-                    continue
-                except Exception as e:
-                    print(f"  [dm-fallback] subprocess failed on {f.name}: {e}", flush=True)
-                    _again_or_end(f, f.stem, Fate.NO_CONNECTION)       # it did not start
-                    continue
-                if result.returncode == 0:
-                    stdout = (result.stdout or "").strip()
-                    # dm-result.py prints "voice connected, skipping" when voice is up.
-                    # In that case we leave the file alone for voice-agent to pick up.
-                    if "skipping DM" in stdout:
-                        proactive_recovery.clear_send(f)
-                        if age > MAX_UNCLAIMED_AGE_SECONDS:
-                            print(f"  [dm-fallback] {f.name} was left to voice for a day; put away", flush=True)
-                            _archive_sent(f, f.stem)
-                            _task_file = find_task_file(TASKS_DIR, f.stem)
-                            if _task_file:
-                                archive_file(_task_file, "tasks", f.stem)
-                        continue
-                    print(f"  [dm-fallback] sent {f.name} via dm-result.py", flush=True)
-                    # Archive both result and matching task file (parity with
-                    # the main reply path at line ~2219). Without this, tasks
-                    # accumulate in tasks/ forever and audit_orphan_tasks
-                    # reports false-positive orphans.
-                    _task_id = f.stem
-                    # Read result content BEFORE archive so we can POST to
-                    # /task-done. Voice-agent's task-bridge does the same
-                    # via fetch(); this keeps web UI status in sync without
-                    # waiting for agent-api's next /tasks/active poll.
-                    try:
-                        _result_text = f.read_text(encoding="utf-8", errors="replace")
-                    except OSError:
-                        _result_text = ""
-                    _archive_sent(f, _task_id)
-                    _task_file = find_task_file(TASKS_DIR, _task_id)
-                    if _task_file:
-                        archive_file(_task_file, "tasks", _task_id)
-                    if _result_text and _task_id.startswith("task-"):
-                        # urlopen is blocking — run in thread so we don't stall
-                        # the asyncio event loop for up to 2s per dm-fallback.
-                        # Per rudyalways PR #653 post-merge review.
-                        await asyncio.to_thread(notify_agent_api_task_done, _task_id, _result_text)
-                elif result.returncode in DM_RESULT_ENDED:
-                    print(f"  [dm-fallback] {f.name} is not sent again: {(result.stderr or '').strip()[:200]}", flush=True)
-                    _end_fallback(f, f.stem, DM_RESULT_ENDED[result.returncode])
-                else:
-                    # Nothing went out: Discord refused it, or it could not be offered (no login, no owner, no network).
-                    _again_or_end(f, f.stem, Fate.REFUSED if result.returncode == DM_RESULT_REFUSED else Fate.NO_CONNECTION)
-                    stderr = (result.stderr or "").strip()[:200]
-                    print(f"  [dm-fallback] dm-result.py failed on {f.name}: {stderr}", flush=True)
+                if len(_FORWARDS) >= FORWARDS_MAX:
+                    break
+                job = _FORWARDS[f.name] = asyncio.ensure_future(_forward(f, st.st_size, age))
+                job.add_done_callback(functools.partial(_forwarded, f.name))
+                done, _ = await asyncio.wait({job}, timeout=FORWARD_TURN_S)
+                if done:
+                    job.result()
         except Exception as e:
             print(f"  [dm-fallback] poll error: {e}")
         await asyncio.sleep(30)

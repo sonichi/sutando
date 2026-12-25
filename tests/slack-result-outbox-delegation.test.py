@@ -62,7 +62,7 @@ with tempfile.TemporaryDirectory() as td:
           "held claim: second claim_for_send is refused")
 
     # ambiguous outcome: parked as outcome-unknown, never auto-retried
-    check(srd.unknown(rd, t1) is True and
+    check(srd.close(rd, t1, srd.Fate.UNCONFIRMED) is True and
           outbox.item_status(srd.result_backend(rd).root, "task-B") == "PARKED",
           "OUTCOME_UNKNOWN parks — a maybe-received reply is never re-sent")
     check(srd.is_parked(rd, "task-B"), "parked item: is_parked True")
@@ -88,9 +88,10 @@ with tempfile.TemporaryDirectory() as td:
         tok = srd.claim_for_send(rd, "task-C")
         if tok is not None:
             sends += 1
-            completed = srd.failed(rd, tok, srd.Fate.NO_CONNECTION)
+            over = srd.TRIES.over(rd / "task-C.txt", srd.Fate.NO_CONNECTION, clock[0], srd.due_at(rd, "task-C"))
+            completed = srd.close(rd, tok, srd.Fate.NO_CONNECTION) if over else srd.release(rd, tok)
             if sends == 1:
-                check(completed is True, "failed() completes (re-ready)")
+                check(completed is True, "release() completes (re-ready)")
         if sec == 1:
             check(tok is None and not srd.is_parked(rd, "task-C"),
                   "1 s after a refusal: claim waits out the backoff, item stays live")
@@ -105,7 +106,7 @@ with tempfile.TemporaryDirectory() as td:
           f"reason={item.get('reason')!r}, failures={failures_seen}")
     check(parked_at is not None and parked_at >= 86400,
           f"never parked inside the day (parked at t0+{parked_at}s)")
-    check(item.get("reason") == "given-up" and srd.fate_of_parked(rd, "task-C") is None,
+    check(item.get("reason") == "given-up" and srd.fate_of_parked(rd, "task-C") is srd.Fate.REFUSED,
           "parked as given up once it was tried for a day")
     check(250 <= sends <= 310,
           f"backoff honoured: {sends} sends across a day")
@@ -140,28 +141,6 @@ r = srd.receipt_for_send(True, _Resp(200, {"ok": True, "id": "trace-1"}))
 check(r.outcome is RO.OUTCOME_UNKNOWN,
       "a non-ts id key is not proof (SLACK_ID_KEYS pinned to ts)")
 
-# ── settle(): receipt -> outbox transition ─────────────────────────────────
-with tempfile.TemporaryDirectory() as td:
-    rd = Path(td) / "results"
-    rd.mkdir()
-    tok = srd.claim_for_send(rd, "task-S1")
-    check(srd.settle(rd, tok, srd.receipt_for_send(True, {"ok": True, "ts": "1.2"}),
-                     "D123") == "delivered" and srd.is_delivered(rd, "task-S1"),
-          "settle(CONFIRMED) -> delivered + outbox DELIVERED")
-    tok = srd.claim_for_send(rd, "task-S2")
-    clock = [srd.result_backend(rd).clock()]
-    srd.result_backend(rd).clock = lambda: clock[0]
-    check(srd.settle(rd, tok, srd.receipt_for_send(False), "D123") == "retry"
-          and srd.claim_for_send(rd, "task-S2") is None,
-          "settle(NOT_DELIVERED) inside the window -> retry, backing off")
-    clock[0] += srd.RETRY_SCHEDULE.initial_delay_s
-    check(srd.claim_for_send(rd, "task-S2") is not None,
-          "settle(NOT_DELIVERED) -> item re-claimable after the backoff")
-    tok = srd.claim_for_send(rd, "task-S3")
-    check(srd.settle(rd, tok, srd.receipt_for_send(False, None, TimeoutError()),
-                     "D123") == "parked" and srd.is_parked(rd, "task-S3"),
-          "settle(OUTCOME_UNKNOWN) -> parked, never auto-retried")
-
 # ── wiring: the bridge delegates at its choke points ───────────────────────
 src = (REPO / "src" / "slack-bridge.py").read_text()
 tree = ast.parse(src)
@@ -170,17 +149,17 @@ for node in ast.walk(tree):
     if (isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name)
             and node.value.id == "_srd"):
         calls.add(node.attr)
-for fn in ("is_delivered", "is_parked", "claim_for_send", "settle",
-           "failed", "receipt_for_send"):
+for fn in ("is_delivered", "is_parked", "claim_for_send", "confirm",
+           "release", "close", "receipt_for_send"):
     check(fn in calls, f"bridge calls _srd.{fn}() (delegation wired)")
 
 watcher = src[src.find("def result_watcher"):src.find("def _no_events_hint_thread")]
 delivered_pos = watcher.find("_srd.is_delivered(RESULTS_DIR, task_id)")
 claim_pos = watcher.find("_srd.claim_for_send(RESULTS_DIR, task_id)")
 send_pos = watcher.find("_send_reply(target[")
-settle_pos = watcher.find("_srd.settle(RESULTS_DIR, _send_tok")
+settle_pos = watcher.find("_srd.confirm(RESULTS_DIR, _send_tok")
 check(0 < delivered_pos < claim_pos < send_pos < settle_pos,
-      "order: is_delivered -> claim_for_send -> _send_reply -> settle "
+      "order: is_delivered -> claim_for_send -> _send_reply -> confirm "
       f"({delivered_pos}, {claim_pos}, {send_pos}, {settle_pos})")
 claim_none = watcher[claim_pos:]
 claim_none = claim_none[claim_none.find("if _send_tok is None:"):]
@@ -191,8 +170,8 @@ check("receipt_out=_rcpt" in watcher,
       "the reply send passes receipt_out so the outcome is provider-derived")
 parked_branch = watcher[watcher.find("_srd.is_parked(RESULTS_DIR, task_id)"):]
 parked_branch = parked_branch[:parked_branch.find("continue")]
-end_reply = src[src.find("def _end_reply("):src.find("def _record_skip_audit(")]
-check("_end_reply(" in parked_branch and end_reply.count("archive_file(") == 2,
+end_reply = src[src.find("def _answer_send("):src.find("def _record_skip_audit(")]
+check("_answer_send(" in parked_branch and ".end(" in parked_branch and end_reply.count("archive_file(") == 2,
       "bridge puts the pair away inside the is_parked branch")
 check("outbox_adapter" not in src and "classify_response" not in src,
       "bridge holds no private outcome classification (policy stays in the module)")

@@ -8,30 +8,33 @@ A bridge says how many parts a person can already see and what went wrong; `fate
 - REFUSED: the server said no. It is tried again for ten minutes.
 
 The time is the time spent trying (`Tries`): asleep, or with the bridge off, no time passes. It holds for own messages
-on all three, for the answers of Slack and Telegram, and for the voice and phone answers Discord forwards. Discord sends
-its own answers once.
+and answers on all three, and for the voice and phone answers Discord forwards.
 
 A message that is not sent again is kept in `results/undelivered/`, which the health check lists, and one line says so.
 That line is a file of its own, so it waits while there is no connection. It is a message like any other, except that
 nothing is ever said about it: it can't lead to a second line.
 
 A bridge that ends in the middle of a send cannot say what became of it. Then the mark of `proactive_recovery` counts,
-which is written before the send: the message is UNCONFIRMED.
+which is written before the send: the message is UNCONFIRMED. So is one that broke for a reason nobody here knows.
+
+`Send` is what the bridges use.
 """
 from __future__ import annotations
 
 import errno
+import glob
 import json
 import math
 import os
 import re
 import shutil
 import socket
+import ssl
 import time
 import urllib.error
 from enum import Enum
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 import proactive_recovery
 import undelivered_quarantine
@@ -57,7 +60,11 @@ SAID = {
     Fate.UNCONFIRMED: "I couldn't confirm that my last message arrived. If you don't see it, ask me for it again.",
 }
 
-_NO_ROUTE = frozenset({errno.ECONNREFUSED, errno.ENETUNREACH, errno.EHOSTUNREACH, errno.ENETDOWN})
+_NO_ROUTE = frozenset({errno.ECONNREFUSED, errno.ENETUNREACH, errno.EHOSTUNREACH, errno.ENETDOWN, errno.EHOSTDOWN,
+                       errno.EADDRNOTAVAIL})
+# By name, so that no bridge's library is imported here: aiohttp's connect errors, and refusals without a status.
+_NEVER_CONNECTED = frozenset({"ClientConnectorError", "ConnectionTimeoutError"})
+_SAID_NO = frozenset({"ProviderSendFailed", "RateLimited"})
 
 
 def given_up(bridge: str) -> str:
@@ -65,10 +72,16 @@ def given_up(bridge: str) -> str:
     return f"I couldn't deliver one of my messages in {bridge.capitalize()}. I still have the text, so ask me if you want it."
 
 
+def _is_a(error: BaseException, names: frozenset) -> bool:
+    return any(base.__name__ in names for base in type(error).__mro__)
+
+
 def never_connected(error: Optional[BaseException]) -> bool:
-    """Whether no connection was made, so nothing can have arrived. A timeout is not one: it may come after the send."""
+    """Whether no connection was made, so nothing can have arrived. An ordinary timeout is not one: it may come after
+    the send."""
     for _ in range(4):
-        if isinstance(error, socket.gaierror) or (isinstance(error, OSError) and error.errno in _NO_ROUTE):
+        if (isinstance(error, (socket.gaierror, ssl.SSLCertVerificationError)) or isinstance(error, BaseException) and _is_a(error, _NEVER_CONNECTED)
+                or isinstance(error, OSError) and error.errno in _NO_ROUTE):
             return True
         error = getattr(error, "reason", None)
         if not isinstance(error, BaseException):
@@ -78,18 +91,17 @@ def never_connected(error: Optional[BaseException]) -> bool:
 
 def fate(shown: int, error: Optional[BaseException] = None) -> Fate:
     """What a send that did not succeed means: `shown` parts are in the chat, and `error` broke it, None when the
-    server answered with a refusal."""
+    server answered with a refusal. What is not known to be harmless is UNCONFIRMED."""
     if shown > 0:
         return Fate.PARTLY
     if error is None:
         return Fate.REFUSED
-    if isinstance(error, urllib.error.HTTPError):
-        return Fate.REFUSED if 400 <= error.code < 500 and error.code != 408 else Fate.UNCONFIRMED
+    status = error.code if isinstance(error, urllib.error.HTTPError) else getattr(error, "status", None)
+    if isinstance(status, int) and not isinstance(status, bool):
+        return Fate.REFUSED if 400 <= status < 500 and status != 408 else Fate.UNCONFIRMED
+    if _is_a(error, _SAID_NO):
+        return Fate.REFUSED
     return Fate.NO_CONNECTION if never_connected(error) else Fate.UNCONFIRMED
-
-
-def may_try_again(what: Fate) -> bool:
-    return what in (Fate.NO_CONNECTION, Fate.REFUSED)
 
 
 def _identity(path: Path) -> Optional[list]:
@@ -178,6 +190,9 @@ def keep(path: Path, results_dir: Path, *, move: bool = False) -> bool:
         home.mkdir(parents=True, exist_ok=True)
         stem = Path(path).name.split(".sending")[0].removesuffix(".txt")
         if not move:
+            body = Path(path).read_bytes()
+            if any(p.read_bytes() == body for p in home.glob(f"{glob.escape(stem)}*")):
+                return True
             copy = home / f".{stem}.{os.getpid()}.{time.time_ns()}"
             shutil.copyfile(path, copy)
             path = copy
@@ -236,11 +251,82 @@ def note_as_message(results_dir: Path, bridge: str, about: str, words: str, chan
                        lead + words)
 
 
-def end_message(claim: Path, results_dir: Path, bridge: str, what: Fate, channel: Optional[str] = None) -> bool:
-    """A claimed message of the bridge's own that is not sent again: kept, and said once, to the owner when none of it
-    could be delivered. False when it could not be kept; it stays claimed with its mark, so it is not sent again."""
-    if not keep(claim, results_dir, move=True):
+class Send:
+    """One message on its way to a chat: the one place that decides whether it is tried again, and that ends it.
+
+    A bridge says what happened (`Fate`), and how its own queue works:
+
+    - `again()` puts the message back for its next try;
+    - `stop(what)` takes an answer out of the queue for good. Without it the message is a claim, which is moved to
+      `undelivered/`;
+    - `closed(what)` is told that a claim was moved there;
+    - `busy()` lets go of a message that another running bridge is sending;
+    - `say(line)` queues the line where an answer was asked for. Without it, it goes to `channel`, else to the owner;
+    - `remembered`: the bridge's outbox knows of a delivery by itself."""
+
+    def __init__(self, message: Path, results_dir: Path, bridge: str, tries: Tries, *, again: Callable = lambda: None,
+                 stop: Optional[Callable] = None, closed: Callable = lambda _what: None, busy: Callable = lambda: None,
+                 say: Optional[Callable] = None, channel: Optional[str] = None, about: Optional[str] = None, remembered: bool = False):
+        self.message, self.results_dir, self.bridge, self.tries = Path(message), Path(results_dir), bridge, tries
+        self.again, self.stop, self.closed, self.busy, self.say = again, stop, closed, busy, say
+        self.channel, self.about, self.remembered, self.begun = channel, about or Path(message).name, remembered, False
+
+    def start(self) -> bool:
+        """Ask before the first byte: True to go on and post it. Else it was dealt with here."""
+        state = proactive_recovery.begin(self.message, self.bridge)
+        self.begun = state == proactive_recovery.SENDING
+        if state == proactive_recovery.CUT_OFF:
+            self.end(Fate.UNCONFIRMED)
+        elif state == proactive_recovery.NO_MARK:
+            self.failed(Fate.NO_CONNECTION)
+        elif state in (proactive_recovery.BUSY, proactive_recovery.GONE):
+            self.busy()
+        return self.begun
+
+    def failed(self, what: Optional[Fate], now: Optional[float] = None, due: Optional[float] = None) -> bool:
+        """After a send that did not succeed. True: it will be tried again. False: it was ended. What is not one of the
+        two harmless fates ends it, and before the send began nothing can have arrived."""
+        if what not in (Fate.NO_CONNECTION, Fate.REFUSED, Fate.PARTLY):
+            what = Fate.UNCONFIRMED if self.begun else Fate.NO_CONNECTION
+        if what in (Fate.NO_CONNECTION, Fate.REFUSED) and not self.tries.over(self.message, what, now, due):
+            proactive_recovery.clear_send(self.message)
+            self.again()
+            return True
+        self.end(what)
         return False
-    if not is_note(claim.name):
-        note_as_message(results_dir, bridge, claim.name, SAID.get(what) or given_up(bridge), channel if what in SAID else None)
-    return True
+
+    def end(self, what: Fate) -> bool:
+        """Not sent again: kept, said once, taken out of the queue, and its mark last. False when it could not be taken
+        out; its mark then holds it back, and the next start tries once more, without a second line."""
+        if self.stop is not None and not is_note(self.about):
+            keep(self.message, self.results_dir)
+        if not is_note(self.about) and not proactive_recovery.was_told(self.message):
+            line = SAID.get(what) or given_up(self.bridge)
+            if self.say is not None:
+                self.say(line)
+            else:
+                note_as_message(self.results_dir, self.bridge, self.about, line, self.channel if what in SAID else None)
+            proactive_recovery.note_told(self.message)
+        if self.stop is not None:
+            self.stop(what)
+            if os.path.lexists(self.message):
+                proactive_recovery.hold(self.message)
+                return False
+        elif keep(self.message, self.results_dir, move=True):
+            self.closed(what)
+        else:
+            return False
+        self._forget()
+        return True
+
+    def done(self) -> None:
+        """It was delivered, and the bridge has put it away. One that is still in the queue is never sent again."""
+        self.tries.forget(self.message)
+        if os.path.lexists(self.message) and not self.remembered:
+            proactive_recovery.hold(self.message)
+        else:
+            proactive_recovery.clear_send(self.message)
+
+    def _forget(self) -> None:
+        self.tries.forget(self.message)
+        proactive_recovery.clear_send(self.message)

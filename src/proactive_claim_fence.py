@@ -13,11 +13,9 @@ from pathlib import Path
 from typing import Optional
 
 try:  # pragma: no cover - package context (ag2-sparrow bundles the siblings)
-    from .proactive_recovery import clear_send, mark_send, recover_orphan_sending_files, release_claim
-    from .send_failure_policy import decide_failed_send
+    from .proactive_recovery import recover_orphan_sending_files, release_claim
 except ImportError:  # pragma: no cover - flat src/ import path
-    from proactive_recovery import clear_send, mark_send, recover_orphan_sending_files, release_claim
-    from send_failure_policy import decide_failed_send
+    from proactive_recovery import recover_orphan_sending_files, release_claim
 
 from ag2_sparrow.delivery_core import DeliveryOutcome
 
@@ -74,14 +72,9 @@ class ProactiveClaimFence:
         self._tokens[claim] = (item, token)
         return claim
 
-    def begin(self, claim: Path) -> bool:
-        """Note that a send begins, before its first byte. False: it could not be noted, so do not send."""
-        return mark_send(claim, "discord")
-
     def confirm(self, claim: Path) -> None:
         """Delivery confirmed: consume the file, archive the record."""
         claim.unlink(missing_ok=True)
-        clear_send(claim)
         self._finish(claim, DeliveryOutcome.CONFIRMED)
 
     def drop(self, claim: Path, reason: str) -> None:
@@ -97,10 +90,20 @@ class ProactiveClaimFence:
         ready record out. attempts() inflation is confined to this item's
         mtime identity, which a re-written body replaces.
         """
-        clear_send(claim)
         released = release_claim(claim)
         self._finish(claim, DeliveryOutcome.NOT_DELIVERED)
         return released
+
+    def close(self, claim: Path, reason: str) -> None:
+        """The claim was put away by the caller: end its record too."""
+        item, token = self._tokens.pop(claim, (None, None))
+        if token is None:
+            return
+        try:
+            self._backend.complete(token, DeliveryOutcome.NOT_DELIVERED)
+            self._backend.park(item, reason)
+        except Exception as e:
+            print(f"  [fence] park record failed for {claim.name}: {e}", flush=True)
 
     def attempts(self, claim: Path) -> int:
         item, _token = self._tokens.get(claim, (None, None))
@@ -110,41 +113,6 @@ class ProactiveClaimFence:
             return self._backend.attempts(item)
         except Exception:  # degraded cycle: no durable count to report
             return 0
-
-    def fail(self, claim: Path, exc: BaseException, progressed: bool,
-             undelivered_dir: Optional[Path] = None, again: Optional[bool] = None) -> str:
-        """Execute the send-failure decision. Returns retried/parked/stuck.
-        `again`: the caller's own decision, instead of the one by the number of attempts."""
-        decision = (("retry" if again else "park") if again is not None
-                    else decide_failed_send(exc, self.attempts(claim), progressed))
-        if decision == "retry":
-            clear_send(claim)       # a retry is only for a send that surely did not arrive
-            if release_claim(claim):
-                # NOT_DELIVERED both re-arms the record and durably counts the
-                # attempt — the counter the old in-memory dict lost on restart.
-                self._finish(claim, DeliveryOutcome.NOT_DELIVERED)
-                return "retried"
-            # A newer .txt body exists; park this one rather than clobber it.
-        item, token = self._tokens.pop(claim, (None, None))
-        body_name = claim.with_suffix(".txt").name
-        try:
-            undelivered = undelivered_dir if undelivered_dir is not None \
-                else claim.parent / "undelivered"
-            undelivered.mkdir(parents=True, exist_ok=True)
-            claim.rename(undelivered / body_name)
-            clear_send(claim)
-        except Exception:
-            self._tokens[claim] = (item, token)
-            return "stuck"
-        if token is not None:
-            try:
-                self._backend.complete(token, DeliveryOutcome.NOT_DELIVERED)
-                self._backend.park(item, "partial-delivery" if progressed
-                                   else "permanent-failure")
-            except Exception as e:
-                print(f"  [fence] park record failed for {body_name}: {e}",
-                      flush=True)
-        return "parked"
 
     def recover(self) -> int:
         """Startup reconciliation: backend half then file half.

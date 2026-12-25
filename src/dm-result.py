@@ -57,6 +57,7 @@ from policy.egress.attachment import (  # noqa: E402
     SEND_ALLOWED_ROOTS as _SEND_ALLOWED_ROOTS,
 )
 from message_chunking import chunk_message, _is_fence_open_line  # noqa: E402  (Result Router S3 — shared fence-aware chunker; was a 4th private copy)
+from channels.discord.client import NEVER_LEFT  # noqa: E402
 from channels.discord.post_gate import make_client  # noqa: E402  — shared transport + injected post-gate
 from outbox import DeliveryOutcome  # noqa: E402
 
@@ -165,9 +166,9 @@ def _open_dm_channel(owner_id: str, token: str) -> str:
     raise RuntimeError("unexpected /users/@me/channels response (no id)")
 
 
-# Why a message must not be sent again, as an exit code for the bridge that called (its DM_RESULT_ENDED).
-PARTLY_SENT, UNCONFIRMED = 3, 4
-REFUSED = 5       # Discord said no, and nothing is in the chat: it may be sent again
+# What became of the message, as an exit code for the bridge that called (its DM_RESULT). Any other code, a crash of
+# this script's among them, leaves that open.
+PARTLY_SENT, UNCONFIRMED, REFUSED, NOT_OFFERED = 3, 4, 5, 6
 
 
 def _break_off(ended: "list | None", shown: int, receipt=None) -> bool:
@@ -175,10 +176,12 @@ def _break_off(ended: "list | None", shown: int, receipt=None) -> bool:
     if ended is not None:
         if shown:
             ended.append(PARTLY_SENT)
-        elif receipt is not None and receipt.outcome is DeliveryOutcome.OUTCOME_UNKNOWN:
-            ended.append(UNCONFIRMED)
-        elif receipt is not None:
+        elif receipt is None or receipt.detail == NEVER_LEFT:
+            ended.append(NOT_OFFERED)
+        elif receipt.outcome is DeliveryOutcome.NOT_DELIVERED:
             ended.append(REFUSED)
+        else:
+            ended.append(UNCONFIRMED)
     return False
 
 
@@ -193,23 +196,23 @@ def send_dm(text: str, ended: "list | None" = None) -> bool:
             "which this sender cannot honor (owner DM only). Not sending.",
             file=sys.stderr,
         )
-        return False
+        return _break_off(ended, 0)
 
     token = _load_token()
     if not token:
         print("dm-result: DISCORD_BOT_TOKEN not found in .env", file=sys.stderr)
-        return False
+        return _break_off(ended, 0)
 
     owner_id = _resolve_owner_id(token)
     if not owner_id:
         print("dm-result: could not resolve owner user ID (set SUTANDO_DM_OWNER_ID or populate access.json allowFrom)", file=sys.stderr)
-        return False
+        return _break_off(ended, 0)
 
     try:
         channel_id = _open_dm_channel(owner_id, token)
     except Exception as e:
         print(f"dm-result: failed to open DM channel with {owner_id}: {e}", file=sys.stderr)
-        return False
+        return _break_off(ended, 0)
 
     # Extract [file:|send:|attach:] markers. The WS-connected live
     # bridge calls `discord.File(path)` for each marker; this REST
@@ -392,7 +395,7 @@ def main():
     if send_dm(text, ended):
         sys.exit(0)
     else:
-        sys.exit(ended[0] if ended else 1)
+        sys.exit(ended[0] if ended else UNCONFIRMED)
 
 
 if __name__ == "__main__":

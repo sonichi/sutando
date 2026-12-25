@@ -23,7 +23,9 @@ WORKER = "slack-results"
 RETRY_SCHEDULE = outbox.RetrySchedule(window_s=100 * 365 * 86400.0, max_delay_s=unsent_message.RETRY_PAUSE_MAX_S)
 _PARTIAL, _NO_CONNECTION = "partial: ", "no connection was made"
 _PARTLY_SENT, _GIVEN_UP = "partial-delivery", "given-up"
-_TRIES = unsent_message.Tries()
+TRIES = unsent_message.Tries()
+# Slack: these may have been carried out in part.
+_UNCLEAR_ERRORS = frozenset({"fatal_error", "internal_error", "service_unavailable", "request_timeout"})
 
 # chat.postMessage's receipt IS the message `ts` — excluded from the adapter's
 # default keys (elsewhere a send time), but in Slack it is the message id.
@@ -85,28 +87,24 @@ def goes_on(error: "Optional[BaseException]") -> bool:
     return error is None or fate(receipt_for_error(error)) is Fate.REFUSED
 
 
-def _answer(results_dir: Path, token: ClaimToken) -> Path:
-    return Path(results_dir) / f"{token.item_id}.txt"
+def due_at(results_dir: Path, task_id: str) -> Optional[float]:
+    """When the outbox planned the try that is on now."""
+    retry = (outbox.read_item(result_backend(results_dir).root, task_id) or {}).get("retry") or {}
+    return retry.get("next_attempt_at")
 
 
-def failed(results_dir: Path, token: ClaimToken, what: Fate = Fate.REFUSED) -> bool:
-    """NOT_DELIVERED: re-readied after a backoff (Slack's refusal semantics
-    were always retry); parked once it was tried for as long as `what` is
-    worth, so an unsendable reply cannot retry forever."""
+def release(results_dir: Path, token: ClaimToken) -> bool:
+    """Back in the queue, for a try after the outbox's next pause."""
+    return result_backend(results_dir).complete(token, DeliveryOutcome.NOT_DELIVERED)
+
+
+def close(results_dir: Path, token: ClaimToken, what: Fate) -> bool:
+    """Not tried again: parked, with what became of it."""
     b = result_backend(results_dir)
-    retry = (outbox.read_item(b.root, token.item_id) or {}).get("retry") or {}
-    over = _TRIES.over(_answer(results_dir, token), what, b.clock(), retry.get("next_attempt_at"))
-    if over:
-        _TRIES.forget(_answer(results_dir, token))
-    return b.complete(
-        token, DeliveryOutcome.NOT_DELIVERED, **({"terminal_reason": _GIVEN_UP} if over else {}))
-
-
-def unknown(results_dir: Path, token: ClaimToken) -> bool:
-    """OUTCOME_UNKNOWN: the send MAY have reached Slack — park, never
-    auto-retry (at-most-once bias on ambiguity, per the outbox contract)."""
-    return result_backend(results_dir).complete(
-        token, DeliveryOutcome.OUTCOME_UNKNOWN)
+    if what is Fate.UNCONFIRMED:
+        return b.complete(token, DeliveryOutcome.OUTCOME_UNKNOWN)
+    return b.complete(token, DeliveryOutcome.NOT_DELIVERED,
+                      terminal_reason=_PARTLY_SENT if what is Fate.PARTLY else _GIVEN_UP)
 
 
 def receipt_for_response(resp: Any) -> DeliveryReceipt:
@@ -126,6 +124,8 @@ def receipt_for_response(resp: Any) -> DeliveryReceipt:
         status = 200
     if body is not None and body.get("ok") is False and \
             status is not None and 200 <= int(status) < 300:
+        if body.get("error") in _UNCLEAR_ERRORS:
+            return DeliveryReceipt(ReceiptOutcome.OUTCOME_UNKNOWN, detail=f"slack failed in between: {body.get('error')}")
         return DeliveryReceipt(
             ReceiptOutcome.NOT_DELIVERED,
             detail=f"slack refused: {body.get('error', 'ok:false')}")
@@ -181,29 +181,25 @@ def fate(receipt: DeliveryReceipt) -> "Optional[Fate]":
     return Fate.NO_CONNECTION if detail == _NO_CONNECTION else Fate.REFUSED
 
 
-def fate_of_parked(results_dir: Path, task_id: str) -> "Optional[Fate]":
-    """PARTLY or UNCONFIRMED for a reply parked because of that, None for one that was given up on."""
+def fate_of_parked(results_dir: Path, task_id: str) -> Fate:
+    """What became of a reply that is parked; REFUSED for one that was given up on."""
     reason = (outbox.read_item(result_backend(results_dir).root, task_id) or {}).get("reason")
-    return {_PARTLY_SENT: Fate.PARTLY, "outcome-unknown": Fate.UNCONFIRMED}.get(reason)
+    return {_PARTLY_SENT: Fate.PARTLY, "outcome-unknown": Fate.UNCONFIRMED}.get(reason, Fate.REFUSED)
 
 
-def settle(results_dir: Path, token: ClaimToken, receipt: DeliveryReceipt,
-           destination: str) -> str:
-    """Map an ATTEMPTED send's receipt to the outbox transition.
+def ask_slack_once(client) -> None:
+    """Slack's client by itself posts again after a cut connection, though the first post may have arrived. It keeps
+    that for everything but the calls that post a message or publish a file."""
+    try:
+        from slack_sdk.http_retry.builtin_handlers import ConnectionErrorRetryHandler
+    except ImportError:         # a stand-in client, as in tests
+        return
 
-    -> "delivered" (archive now) | "retry" (keep the pair) | "parked"
-    (terminal; the is_parked pre-check puts it away on the next pass).
-    """
-    what = fate(receipt)
-    if receipt.outcome is ReceiptOutcome.CONFIRMED:
-        _TRIES.forget(_answer(results_dir, token))
-        confirm(results_dir, token, destination)
-        return "delivered"
-    if what is Fate.PARTLY:
-        result_backend(results_dir).complete(token, DeliveryOutcome.NOT_DELIVERED, terminal_reason=_PARTLY_SENT)
-        return "parked"
-    if receipt.outcome is ReceiptOutcome.NOT_DELIVERED:
-        failed(results_dir, token, what)
-        return "parked" if is_parked(results_dir, token.item_id) else "retry"
-    unknown(results_dir, token)
-    return "parked"
+    class NotForPosts(ConnectionErrorRetryHandler):
+        def _can_retry(self, *, state, request, response=None, error=None) -> bool:
+            if request.url.split("?")[0].endswith(("/chat.postMessage", "/files.completeUploadExternal")):
+                return False
+            return super()._can_retry(state=state, request=request, response=response, error=error)
+    if not hasattr(client, "retry_handlers"):
+        return
+    client.retry_handlers = [h for h in client.retry_handlers if not isinstance(h, ConnectionErrorRetryHandler)] + [NotForPosts()]
