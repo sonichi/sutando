@@ -41,8 +41,10 @@ from workspace_default import resolve_workspace  # noqa: E402
 # loop that simply returned. 75 == EX_TEMPFAIL.
 EXIT_STANDDOWN = 75
 
-# How long a start waits for a bridge that is just stopping: an update must not end with none running.
+# How long a start waits for a bridge that is just stopping: an update must not end with none running. startup.sh, which
+# has nothing that would try again, asks for longer.
 HANDOVER_S = 5.0
+HANDOVER_ENV = "SUTANDO_BRIDGE_HANDOVER_S"
 
 # Beside no workspace, so every install and checkout of this user looks here.
 LOGIN_LOCKS = Path(os.path.expanduser("~")) / ".config" / "sutando" / "bridge-logins"
@@ -61,10 +63,11 @@ def acquire(name: str, login: str = "") -> None:
     """
     lock_dir = resolve_workspace() / "state" / "locks"
     lock_dir.mkdir(parents=True, exist_ok=True)
-    _take(lock_dir / f"{name}.lock", name, "another instance already holds the lock")
+    refusal = lock_dir / f"{name}.refused"      # where a refused start says which lock it was: the launcher waits by it
+    _take(lock_dir / f"{name}.lock", name, "another instance already holds the lock", refusal=refusal)
     if not login:
+        refusal.unlink(missing_ok=True)
         return
-    refusal = lock_dir / f"{name}.refused"
     # The name says nothing of the login: a one-way digest, of the bridge and the token together.
     digest = hashlib.sha256(f"{name}\0{login}".encode("utf-8")).hexdigest()[:32]
     try:
@@ -92,10 +95,17 @@ def refused_words(name: str, workspace: Path, alive: "Callable[[int], bool]") ->
     return f"not started: another bridge on this computer already uses this login (pid {pid}, from {from_where}). Stop that one, or this one stays off"
 
 
+def _handover_s() -> float:
+    try:
+        return min(max(float(os.environ[HANDOVER_ENV]), 0.0), 300.0)
+    except (KeyError, ValueError):
+        return HANDOVER_S
+
+
 def _take(lock_path: Path, name: str, held: str, from_where: str = "", refusal: Optional[Path] = None) -> None:
     """Lock the file and write who has it. `refusal`: where a start that is refused leaves the lock's path."""
     fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o644)
-    until = time.monotonic() + HANDOVER_S
+    until = time.monotonic() + _handover_s()
     while True:
         try:
             lock_fd(fd, blocking=False)

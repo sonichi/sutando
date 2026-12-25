@@ -201,10 +201,28 @@ RESTART_DELAY="${SUTANDO_CHANNEL_BRIDGE_RESTART_DELAY:-10}"
 STANDDOWN_FIRST_S="${SUTANDO_BRIDGE_STANDDOWN_FIRST_S:-10}"
 STANDDOWN_MAX_S="${SUTANDO_BRIDGE_STANDDOWN_MAX_S:-300}"
 STANDDOWN_S="$STANDDOWN_FIRST_S"
+GONE_PID=''
+# The process the lock of the last refusal names; nothing when that cannot be read.
+peer_pid() {
+  local lock pid
+  lock="$(head -n 1 "$WORKSPACE/state/locks/$CHANNEL-bridge.refused" 2>/dev/null || true)"
+  pid="$([ -z "$lock" ] || head -n 1 "$lock" 2>/dev/null || true)"
+  case "$pid" in ''|*[!0-9]*) ;; *) echo "$pid" ;; esac
+}
+# GONE_PID: started at once for this one already. Refused again with the same number, the pause runs in full.
 wait_for_peer() {
   echo "[$CHANNEL-bridge-wrapper] refused: another bridge has the lock; next try in ${STANDDOWN_S}s" >&2
-  local until=$(( $(date +%s) + STANDDOWN_S ))
-  while [ "$STOPPING" = 0 ] && [ "$(date +%s)" -lt "$until" ] && [ "$(_stamp "$DELIBERATE")" -le "$LAUNCH_STAMP" ]; do
+  local left="$STANDDOWN_S" pid
+  pid="$(peer_pid)"
+  # Seconds are counted, never read from the clock: one that is set back must not lengthen the pause.
+  while [ "$STOPPING" = 0 ] && [ "$left" -gt 0 ] && [ "$(_stamp "$DELIBERATE")" = "$LAUNCH_STAMP" ]; do
+    left=$(( left - 1 ))
+    if [ -n "$pid" ] && [ "$pid" != "$GONE_PID" ] && ! ps -p "$pid" >/dev/null 2>&1; then
+      GONE_PID="$pid"
+      STANDDOWN_S="$STANDDOWN_FIRST_S"
+      echo "[$CHANNEL-bridge-wrapper] the other bridge (pid $pid) has ended; starting" >&2
+      return 0
+    fi
     sleep 1 &
     CHILD_PID=$!
     set +e

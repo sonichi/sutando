@@ -241,6 +241,72 @@ def test_a_refused_bridge_is_tried_again_at_growing_pauses_and_takes_over():
             proc.wait(timeout=5)
 
 
+def _refused_by(root, workspace, says):
+    """The refusal a real start leaves: which lock it was, and in the lock what `says`."""
+    locks = workspace / "state" / "locks"
+    locks.mkdir(parents=True)
+    (root / "login.lock").write_text(says)
+    (locks / "slack-bridge.refused").write_text(f"{root / 'login.lock'}\n")
+
+
+def test_a_clock_that_is_set_back_does_not_lengthen_the_pause():
+    with tempfile.TemporaryDirectory() as raw:
+        root = Path(raw)
+        wrapper, workspace, exec_log, env = _stage_clean_exit(root)
+        back = root / "back"
+        (root / "shims" / "date").write_text(
+            f"#!/bin/bash\nif [ -f '{back}' ] && [ \"$1\" = +%s ]; then echo $(( $(/bin/date +%s) - 3600 )); else /bin/date \"$@\"; fi\n")
+        (root / "shims" / "date").chmod(0o755)
+        env.update(SUTANDO_BRIDGE_STANDDOWN_FIRST_S="4", SUTANDO_BRIDGE_STANDDOWN_MAX_S="4")
+        proc = subprocess.Popen(["bash", str(wrapper), "slack"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            check(_wait_for(lambda: _launches(exec_log) >= 1, 10.0), "the bridge is started and refused")
+            back.write_text("")         # an hour back, in the middle of the pause
+            check(_wait_for(lambda: _launches(exec_log) >= 3, 25.0), "it is tried again after the pause all the same")
+        finally:
+            proc.terminate()
+            proc.wait(timeout=5)
+
+
+def test_the_pause_ends_with_the_other_bridge():
+    with tempfile.TemporaryDirectory() as raw:
+        root = Path(raw)
+        wrapper, workspace, exec_log, env = _stage_clean_exit(root)
+        env["SUTANDO_BRIDGE_STANDDOWN_FIRST_S"] = "60"
+        other = subprocess.Popen(["sleep", "60"])
+        _refused_by(root, workspace, f"{other.pid}\n/other/install\n")
+        proc = subprocess.Popen(["bash", str(wrapper), "slack"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            check(_wait_for(lambda: _launches(exec_log) >= 1, 10.0), "the bridge is started and refused")
+            check(not _wait_for(lambda: _launches(exec_log) >= 2, SETTLE), "while the other one runs, the pause runs")
+            other.kill()
+            other.wait()
+            check(_wait_for(lambda: _launches(exec_log) >= 2, 8.0), "it starts as soon as the other one has ended")
+            check(not _wait_for(lambda: _launches(exec_log) >= 3, SETTLE), "refused again by the same number, it waits in full")
+        finally:
+            other.kill()
+            proc.terminate()
+            proc.wait(timeout=5)
+
+
+def test_a_lock_that_says_nothing_keeps_the_pause():
+    for says in ("", "not a number\n", None):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            wrapper, workspace, exec_log, env = _stage_clean_exit(root)
+            env["SUTANDO_BRIDGE_STANDDOWN_FIRST_S"] = "60"
+            _refused_by(root, workspace, says or "")
+            if says is None:
+                (root / "login.lock").unlink()
+            proc = subprocess.Popen(["bash", str(wrapper), "slack"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                check(_wait_for(lambda: _launches(exec_log) >= 1, 10.0)
+                      and not _wait_for(lambda: _launches(exec_log) >= 2, SETTLE) and proc.poll() is None, f"lock file {says!r}: the pause runs")
+            finally:
+                proc.terminate()
+                proc.wait(timeout=5)
+
+
 def test_a_deliberate_restart_ends_the_wait():
     with tempfile.TemporaryDirectory() as raw:
         wrapper, workspace, exec_log, env = _stage_clean_exit(Path(raw))
@@ -347,6 +413,9 @@ if __name__ == "__main__":
     test_wrapper_restart_signal()
     test_clean_exit_is_a_standdown()
     test_a_refused_bridge_is_tried_again_at_growing_pauses_and_takes_over()
+    test_a_clock_that_is_set_back_does_not_lengthen_the_pause()
+    test_the_pause_ends_with_the_other_bridge()
+    test_a_lock_that_says_nothing_keeps_the_pause()
     test_a_deliberate_restart_ends_the_wait()
     test_the_alert_detector_actually_fires()
     test_a_bare_exit_zero_is_NOT_a_standdown()

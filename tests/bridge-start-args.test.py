@@ -12,10 +12,12 @@ from _helpers.hermetic_env import isolated_child_env, isolate_os_environ
 isolate_os_environ()
 
 import os
+import re
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -186,6 +188,42 @@ class OneLogin(unittest.TestCase):
         stop.start()
         self.addCleanup(stop.join)
         self.assertTrue(self.bridge("one", LOGIN)[1], "none running would be the worst end of an update")
+
+    def test_startup_without_the_launcher_waits_for_an_old_bridge_that_is_slow_to_stop(self):
+        """The three lines of startup.sh that start a bare bridge, with a stand-in that takes the real locks."""
+        startup = (REPO / "src" / "startup.sh").read_text()
+        for name, python in (("telegram", "TGPY"), ("discord", "PYTHON_WITH_DISCORD"), ("slack", "PYTHON_WITH_SLACK")):
+            line, = re.findall(rf'^ *(SUTANDO_BRIDGE_HANDOVER_S=.*"\${python}" src/{name}-bridge\.py >.*&)$', startup, re.M)
+            with self.subTest(bridge=name):
+                self.setUp()
+                (self.root / "src").mkdir()
+                (self.root / "src" / f"{name}-bridge.py").write_text(
+                    f"import sys, time\nsys.path.insert(0, {str(REPO / 'src')!r})\nimport single_instance\n"
+                    f"single_instance.acquire({name + '-bridge'!r}, {LOGIN!r})\nprint('holding', flush=True)\ntime.sleep(60)\n")
+                old, held = self.bridge("one", LOGIN, f"{name}-bridge")
+                self.assertTrue(held)
+                began = time.monotonic()
+                env = isolated_child_env(HOME=str(self.root / "home"), SUTANDO_WORKSPACE=str(self.root / "one"), SUTANDO_TEST_MODE="1",
+                                         LOGS_DIR=str(self.root), **{python: sys.executable})
+                pid = int(subprocess.run(["bash", "-c", f"{line}\necho $!"], cwd=self.root, env=env, capture_output=True, text=True, timeout=10).stdout)
+                self.addCleanup(lambda pid=pid: subprocess.run(["kill", str(pid)], capture_output=True))
+                self.assertLess(time.monotonic() - began, 5, "the rest of the start is not held up")
+                log = self.root / f"{name}-bridge.log"
+                time.sleep(20 if name == "discord" else 7)      # longer than an ordinary start waits
+                self.assertEqual(log.read_text(), "")
+                old.kill()
+                old.wait()
+                for _ in range(50):
+                    if "holding" in log.read_text():
+                        break
+                    time.sleep(0.1)
+                self.assertIn("holding", log.read_text())
+
+    def test_how_long_a_start_waits(self):
+        import single_instance as si
+        for said, want in ((None, 5.0), ("60", 60.0), ("0", 0.0), ("9999", 300.0), ("long", 5.0)):
+            with mock.patch.dict(os.environ, {} if said is None else {si.HANDOVER_ENV: said}):
+                self.assertEqual(si._handover_s(), want)
 
     def test_a_refusal_in_this_process(self):
         import single_instance as si
