@@ -59,7 +59,7 @@ ENDED = {"declined": "My owner said no to this.",
          "unused": "My owner said yes, but it wasn't done within 7 days, so that yes no longer counts. Ask again if you still "
                    "need it."}
 NEVER_ASKED = "I wasn't able to ask my owner within 7 days, so I haven't done this. Ask again if you still need it."
-ALREADY_ASKED = "I'm already asking my owner exactly this. The answer to your first message will say how it went."
+ALREADY_ASKED = "I'm already asking my owner exactly this for another message of yours. The answer to that one will say how it went."
 
 
 class Host:
@@ -477,6 +477,11 @@ def _ensure(host: Host, tid: str, fields: dict, dm: str, proposal: str, sleep, t
     return record if question_id or record.get("told") else _tell_owner(host, call, tid, record)
 
 
+def _shown(record: dict) -> list:
+    """What makes two cards equal to the server, whatever else is sent beside it."""
+    return [_arguments(record)[k] for k in ("prompt", "options", "target_members")]
+
+
 def _asks_the_same(host: Host, tid: str, record: dict, said: dict) -> str:
     """The earlier task of the same person that waits for the card the server means, "" when none does: only that one's
     answer will tell them how it went. A card whose answer got lost is known by its words, since we have no id of it."""
@@ -484,7 +489,7 @@ def _asks_the_same(host: Host, tid: str, record: dict, said: dict) -> str:
     for other, r in task_hold.asks(host.result_dir).items():
         if other != tid and r["state"] in ("open", *UNCONFIRMED) and not host.settled(other) and (
                 r["question_id"] in named if r.get("question_id") else r["operation_id"] in named or (
-                    may_stand(r) and r["room"] == record["room"] and _arguments(r) == _arguments(record))
+                    may_stand(r) and r["room"] == record["room"] and _shown(r) == _shown(record))
         ) and sender and (host.fields(other) or {}).get("sender") == sender:
             return other
     return ""

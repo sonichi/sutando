@@ -1350,10 +1350,18 @@ class SameQuestion(Base):
                     change()
                     self.hold(tid=self.SECOND)
                     self.assertIn("I couldn't ask them: the same question is already with them. Please ask them directly.", self.said(self.SECOND))
-                    self.assertNotIn("your first message", self.said(self.SECOND))
+                    self.assertNotIn("another message of yours", self.said(self.SECOND))
                     self.assertEqual(self.space.posted, ["q_1"])
                 self.doCleanups()
                 self.setUp()
+
+    def test_a_lost_card_is_known_by_its_words_whatever_is_sent_beside_them(self):
+        self.space.after_post = [(503, {})] * owner_question.TRIES
+        self.hold()
+        lost = self.record()
+        task_hold.write_ask(self.results, TID, {**lost, "arguments": {**lost["arguments"], "guide": "not_shown"}})
+        self.hold(tid=self.SECOND)
+        self.assertEqual(self.said(self.SECOND), f"{ASKER} {owner_question.ALREADY_ASKED}\n")
 
     def test_an_equal_card_nobody_here_waits_on_promises_no_outcome(self):
         self.hold()
@@ -1371,6 +1379,7 @@ class SameQuestion(Base):
         with contextlib.redirect_stderr(io.StringIO()), mock.patch.object(owner_question, "RETRY_AFTER_S", 0.0):
             owner_ask.sweep(self.cfg, self.results, self.tasks)
         self.assertEqual(self.said(self.SECOND), f"{ASKER} {owner_question.ALREADY_ASKED}\n")
+        self.assertNotIn("your first message", self.said(self.SECOND))
 
     def test_after_the_answer_the_same_can_be_asked_again(self):
         self.hold()
