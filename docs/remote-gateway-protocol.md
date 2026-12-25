@@ -1055,9 +1055,11 @@ window closes without an accept, the reply's question, room and time are kept in
 `state/remote-lost-replies[.<instance>].json` with the agent and owner that were verified when
 the reply first entered delivery (with neither question nor room when they were not), and once a
 task poll is answered again the owner gets one direct message about the replies that could not be
-delivered. Its file names no question and no room. They are added right before the send, each only when the member
-list of the question's room, read then, shows the owner in it, or when that room is the owner's own DM; otherwise,
-also when the list cannot be read, the message says only how many and when. It is an owner notice, bound to that agent, owner and DM and checked again right before
+delivered. It never quotes a question or names who
+asked, and the list keeps no such words. Its file names no room. Right before the send each room's name and a link to
+the message asked in it are added, only when the member list, read then, shows the owner in that room, or when it is
+the owner's own DM; otherwise, also when the list cannot be read, the message says only how many and when. The link
+opens only what the server lets its reader see. It is an owner notice, bound to that agent, owner and DM and checked again right before
 its send; with no verified owner, or another one, it is held. An entry is `queued` once the message
 is written, `told` only on the room's own message id, and `unknown` when the send's outcome is not
 known, which is never sent again; a definite refusal is tried again after an hour. The newest 200

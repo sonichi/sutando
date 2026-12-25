@@ -28,6 +28,7 @@ sys.path.insert(0, str(REPO / "packages" / "ag2-sparrow"))
 from ag2_sparrow import outbox, proactive_routing, remote_gateway_bridge as gw  # noqa: E402
 from ag2_sparrow.delivery_core import provider_ag2space  # noqa: E402
 
+ASKED, LINK = "$asked-1", "https://matrix.to/#/!room:example.org/$asked-1"
 ROOM, OWNER_DM, TID = "!room:example.org", "!dm:example.org", "task-1"
 AGENT, OWNER, NEXT_OWNER = "@agent:example.org", "@owner:example.org", "@next:example.org"
 START = 1_800_013_800.0         # 11:50 AM UTC
@@ -144,7 +145,7 @@ class OutageTest(unittest.TestCase):
     def reply(self, body="The plan is A.", tid=TID, question="What is the plan?"):
         (self.tasks / f"{tid}.txt").write_text(
             f"id: {tid}\nsource: ag2space\nchannel_id: {ROOM}\ntask_layout: mid\ntask: {question}\n"
-            "room_name: Launch\nuser_id: owner\naccess_tier: owner\n\n===SKILL INSTRUCTIONS===\n1. Read.\n")
+            f"room_name: Launch\nsource_message_id: {ASKED}\nuser_id: owner\naccess_tier: owner\n\n===SKILL INSTRUCTIONS===\n1. Read.\n")
         gw._record_task_room(tid, ROOM)
         path = self.results / f"{tid}.txt"
         path.write_text(body)
@@ -249,16 +250,17 @@ class OutageTest(unittest.TestCase):
         (notice,) = self.notices()
         self.assertTrue(notice.startswith(f"[channel: {OWNER_DM}]\n"))
         self.assertIn("one of my answers, written on January 15 at 11:50 AM", notice)
-        self.assertNotIn("What is the plan?", notice, "the file names the question before anybody checked its room")
+        self.assertFalse(any(w in notice for w in ("Launch", ASKED, ROOM)), "a room is named before it was looked at")
         self.assertEqual(self.state_of(), "queued", "written is not told")
         self.drain()
         ((room, text),) = self.server.dms
         self.assertEqual(room, OWNER_DM)
-        self.assertIn('my answer to "What is the plan?" in Launch, written on January 15 at 11:50 AM', text)
+        self.assertIn("one of my answers in Launch, written on January 15 at 11:50 AM, through to the server", text)
+        self.assertIn(f"It was for this message: {LINK}", text)
         self.assertNotIn("SKILL", text)
         self.drain(3)
         self.assertEqual(self.state_of(), "told")
-        self.assertNotIn("asked", gw._load_lost_replies()[TID])
+        self.assertNotIn("event_id", gw._load_lost_replies()[TID])
         self.assertEqual(len(self.server.dms), 1)
 
     def test_several_lost_replies_make_one_notice(self):
@@ -272,7 +274,7 @@ class OutageTest(unittest.TestCase):
         self.assertEqual(len(self.notices()), 1)
         self.drain()
         ((_room, notice),) = self.server.dms
-        self.assertEqual(notice.count("\n- My answer to"), 5)
+        self.assertEqual(notice.count(f": {LINK}"), 5)
         self.assertIn("\n- 2 more", notice)
         self.assertNotIn("[file:", notice)
 
@@ -330,12 +332,12 @@ class OutageTest(unittest.TestCase):
     def test_a_full_list_drops_settled_entries_and_never_one_still_owed(self):
         kept = gw.LOST_REPLIES_KEPT
         gw._change_lost_replies({f"done-{n}": {"gave_up_at": 5000 + n, "state": "told"} for n in range(kept)})
-        gw._change_lost_replies({f"task-{n}": {"gave_up_at": n, "asked": "Q", "room": "R", "agent": AGENT,
+        gw._change_lost_replies({f"task-{n}": {"gave_up_at": n, "room_id": ROOM, "room": "R", "agent": AGENT,
                                                "owner": OWNER} for n in range(kept + 50)})
         lost = gw._load_lost_replies()
         self.assertEqual(set(lost), {f"task-{n}" for n in range(kept + 50)})
-        self.assertEqual(sum("asked" in e for e in lost.values()), kept)
-        self.assertNotIn("asked", lost["task-0"])
+        self.assertEqual(sum("room_id" in e for e in lost.values()), kept)
+        self.assertNotIn("room_id", lost["task-0"])
         self.polled()
         self.drain()
         self.assertIn(f"- {kept + 45} more", self.server.dms[0][1])
@@ -386,7 +388,7 @@ class OutageTest(unittest.TestCase):
         self.assertFalse((self.results / f"{TID}.txt").exists())
         self.polled()
         self.drain(2)
-        self.assertIn("What is the plan?", self.server.dms[0][1])
+        self.assertIn(LINK, self.server.dms[0][1])
 
     def test_a_notice_is_only_ever_for_the_owner_it_was_made_for(self):
         self.lose()
@@ -423,29 +425,52 @@ class OutageTest(unittest.TestCase):
         self.owner = self.server.owner = OWNER
         self.server.members = {AGENT, OWNER}
         self.drain(3)
-        self.assertIn("What is the plan?", self.server.dms[0][1])
+        self.assertIn(LINK, self.server.dms[0][1])
 
-    def test_a_question_is_named_only_to_an_owner_shown_to_be_in_its_room(self):
+    def nowhere(self, words="What is the plan?"):
+        """The question is in no file this keeps beside the task itself, in no log line and in no message."""
+        kept = [p.read_text(errors="replace") for d in (self.results, self.state) for p in d.rglob("*") if p.is_file()]
+        for text in (*kept, *self.logs, *(t for _r, t in self.server.dms)):
+            self.assertNotIn(words, text)
+
+    def test_a_room_and_a_link_only_for_an_owner_shown_to_be_there_and_never_the_question(self):
         partly = (frozenset({AGENT, OWNER}), "an error beside the list", True)
-        for case, rooms, seen, named in (
-                ("in the room", {ROOM: {AGENT, OWNER}}, None, True),
-                ("not in the room", {ROOM: {AGENT, "@guest:example.org"}}, None, False),
+        joined = {ROOM: {AGENT, OWNER, "@guest:example.org"}}
+        for case, rooms, seen, linked in (
+                ("in the room", joined, None, True),
+                ("joined after the question", joined, None, True),
+                ("left and joined again", joined, None, True),
+                ("left", {ROOM: {AGENT, "@guest:example.org"}}, None, False),
                 ("members unreadable", {}, None, False),
-                ("an answer that is not the whole list", {}, partly, False),
-                ("the owner's own DM", {}, "dm", True)):
+                ("an answer that is not the whole list", {}, partly, False)):
             with self.subTest(case):
-                tid = f"task-{case}".replace(" ", "-").replace("'", "")
+                tid = f"task-{case}".replace(" ", "-")
                 self.server.dms.clear()
-                self.server.rooms = rooms
+                self.server.rooms = {ROOM: {AGENT}} if "join" in case else rooms
                 self.lose(tid=tid)
-                if seen == "dm":
-                    gw._change_lost_replies({tid: {**gw._load_lost_replies()[tid], "room_id": OWNER_DM}})
+                self.server.rooms = rooms
                 with patch.object(gw, "_room_seen", lambda room, t: partly if seen is partly and room == ROOM
                                   else self.room_seen(room, t)):
                     self.drain(3)
                 ((_room, text),) = self.server.dms
-                self.assertEqual(("What is the plan?" in text, "Launch" in text, "ask me" in text), (named,) * 3)
+                self.assertEqual(("Launch" in text, LINK in text), (linked, linked))
+                self.assertFalse("ask me" in text or "guest" in text or OWNER in text, text)
                 self.assertIn("written on January", text)
+                self.nowhere()
+
+    def test_the_owner_s_own_dm_needs_no_read_and_offers_the_text(self):
+        self.lose()
+        gw._change_lost_replies({TID: {**gw._load_lost_replies()[TID], "room_id": OWNER_DM, "room": ""}})
+        self.server.rooms = {}
+        self.drain(3)
+        ((_room, text),) = self.server.dms
+        self.assertIn(f"It was for this message: https://matrix.to/#/{OWNER_DM}/{ASKED}", text)
+        self.assertIn("I still have the text, so ask me if you want it.", text)
+        self.nowhere()
+
+    def test_an_id_that_is_no_event_makes_no_link(self):
+        for event_id in ("", "x", "$a/../b", "$a b", "$a?via=evil"):
+            self.assertEqual(gw._asked_link({"room_id": ROOM, "event_id": event_id}), "")
 
     def test_an_owner_who_leaves_between_the_writing_and_the_sending_gets_the_bare_notice(self):
         for case, then in (("left", {ROOM: {AGENT, "@guest:example.org"}}), ("unreadable", {})):
@@ -461,20 +486,21 @@ class OutageTest(unittest.TestCase):
                 self.drain(3)
                 ((_room, text),) = self.server.dms
                 self.assertIn("one of my answers, written on January", text)
-                self.assertFalse(any(w in text for w in ("What is the plan?", "Launch", "ask me")), text)
+                self.assertFalse(any(w in text for w in ("What is the plan?", "Launch", "matrix.to", "ask me")), text)
+                self.nowhere()
                 self.assertEqual(self.state_of(f"task-{case}"), "told")
 
-    def test_neither_the_file_nor_the_outbox_ever_holds_the_question(self):
+    def test_neither_the_file_nor_the_outbox_ever_holds_the_room_or_the_question(self):
         self.lose()
         self.server.dm_trouble = 429
         self.drain(3)
         held = [i["payload"] for i in outbox.list_items(gw._proactive_outbox_root())] + self.notices()
         self.assertTrue(held)
-        self.assertNotIn("What is the plan?", "".join(held))
+        self.assertFalse(any(w in "".join(held) for w in ("What is the plan?", "Launch", ROOM, ASKED)))
         self.server.dm_trouble = None
         self.run_for(MINUTE)
         self.drain(3)
-        self.assertIn("What is the plan?", self.server.dms[0][1])
+        self.assertIn(LINK, self.server.dms[0][1])
 
     def test_the_reads_for_one_notice_share_one_bound(self):
         clock = [100.0]
@@ -484,24 +510,22 @@ class OutageTest(unittest.TestCase):
             return frozenset(), "timed out", False
         entry = {"gave_up_at": 1.0, "agent": AGENT, "owner": OWNER, "dm": OWNER_DM, "state": "queued",
                  "notice": "proactive-owner-notice-x"}
-        gw._change_lost_replies({f"task-{n}": {**entry, "asked": f"Q{n}", "room_id": f"!r{n}:example.org"} for n in range(5)})
+        gw._change_lost_replies({f"task-{n}": {**entry, "room": f"Q{n}", "room_id": f"!r{n}:example.org"} for n in range(5)})
         with patch.object(gw, "_room_seen", slow), patch.object(gw.time, "monotonic", lambda: clock[0]):
             text = gw._lost_notice_at_send("proactive-owner-notice-x", "bare")
         self.assertEqual(clock[0], 100.0 + gw.OWNER_DM_SEND_CHECK_TIMEOUT_S)
         self.assertNotIn("Q", text)
         self.assertEqual(gw._lost_notice_at_send("proactive-owner-notice-y", "bare"), "bare")
 
-    def test_a_notice_about_several_names_only_what_the_owner_may_read(self):
-        entry = {"gave_up_at": self.now - 1, "agent": AGENT, "owner": OWNER, "room": "Launch"}
-        gw._change_lost_replies({"task-a": {**entry, "asked": "Question A?", "room_id": ROOM},
-                                 "task-b": {**entry, "asked": "Question B?", "room_id": "!private:example.org"}})
+    def test_a_notice_about_several_links_only_what_the_owner_is_in(self):
+        entry = {"gave_up_at": self.now - 1, "agent": AGENT, "owner": OWNER, "event_id": ASKED}
+        gw._change_lost_replies({"task-a": {**entry, "room": "Launch", "room_id": ROOM},
+                                 "task-b": {**entry, "room": "Secret", "room_id": "!private:example.org"}})
         self.polled()
         self.drain(2)
         ((_room, text),) = self.server.dms
-        self.assertIn("Question A?", text)
-        self.assertNotIn("Question B?", text)
-        self.assertIn("- One of my answers\n", text)
-        self.assertIn("the texts of the ones named here", text)
+        self.assertIn(f"- One of my answers in Launch: {LINK}?via=example.org\n- One of my answers", text)
+        self.assertFalse("Secret" in text or "!private" in text or "ask me" in text, text)
 
     def test_a_reply_that_entered_delivery_with_no_verified_owner_is_held_without_its_words(self):
         self.owner = ""

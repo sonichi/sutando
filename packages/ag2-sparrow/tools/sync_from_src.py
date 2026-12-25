@@ -58,6 +58,8 @@ MAP = {
     "src/bounded_file_read.py": "bounded_file_read.py",
     # which homeservers are DotSpaces; the bridge's IPv4 preference asks it per gateway host
     "src/dotspace.py": "dotspace.py",
+    # the one builder of a link to a room or message; the notice about lost replies links the question
+    "src/ag2space_links.py": "ag2space_links.py",
     "src/workspace_lock.py": "workspace_lock.py",
     "src/chat_secret_filter.py": "chat_secret_filter.py",
     "src/policy/egress/result.py": "team_result_guard.py",
