@@ -36,7 +36,7 @@ from typing import NamedTuple
 # A marker is a control only where the shared parser EXECUTES it, so the guard
 # derives its classification from parse_markers rather than a parallel grammar.
 try:  # pragma: no cover - the packaged twin exercises the relative imports
-    from .result_markers import parse_markers  # packaged sibling (ag2-sparrow)
+    from .result_markers import for_asker, parse_markers  # packaged sibling (ag2-sparrow)
     from .local_task_protocol import canonical_access_tier, find_archived_task, parse_task_headers
     from .task_archive import find_task_file
     from .file_lock import lock_fd, unlock_fd
@@ -44,7 +44,7 @@ try:  # pragma: no cover - the packaged twin exercises the relative imports
     from .public_digest import anonymous_fetch, configured_sources, verified_public_digests
     from . import account_identity
 except ImportError:
-    from result_markers import parse_markers  # monorepo src/ on sys.path
+    from result_markers import for_asker, parse_markers  # monorepo src/ on sys.path
     from local_task_protocol import canonical_access_tier, find_archived_task, parse_task_headers
     from task_archive import find_task_file
     from file_lock import lock_fd, unlock_fd
@@ -87,6 +87,12 @@ def file_left_out_line(path, why: str, owner_alone: bool, count: int = 1) -> str
         return f"I couldn't attach {'a file' if count == 1 else f'{count} files'} to this message."
     name = " ".join(attachment_notice_name(path, "").split())
     return f"I couldn't attach {name}: {why}."
+
+
+def file_unsure_line(path, owner_alone: bool) -> str:
+    """The same about a file that may have arrived."""
+    name = " ".join(attachment_notice_name(path, "").split()) if owner_alone else "the file for this message"
+    return f"I couldn't confirm that {name} arrived. If you don't see it, ask me for it again."
 
 
 NOT_ALLOWED = "I'm not allowed to send it"
@@ -170,13 +176,19 @@ def resolve_route_tier(tier, tasks_dir: Path, task_id: str) -> str:
     return resolve_access_tier(task_file) if task_file else "guest"
 
 
-def request_words(tasks_dir: Path, task_id: str) -> str:
-    """The own words of the non-owner whose task this is; "" for the owner's and for one that cannot be read."""
+def task_text_of(tasks_dir: Path, task_id: str) -> str:
+    """The text of a task's file, "" for one that cannot be read."""
     task_file = find_task_file(tasks_dir, task_id) or find_archived_task(tasks_dir, task_id)
     try:
-        return account_identity.sender_asked(Path(task_file).read_text(encoding="utf-8", errors="replace"))[1] or ""
+        return Path(task_file).read_text(encoding="utf-8", errors="replace")
     except (OSError, TypeError):
         return ""
+
+
+def request_words(tasks_dir: Path, task_id: str) -> str:
+    """The own words of the non-owner whose task this is; "" for the owner's and for one that cannot be read."""
+    text = task_text_of(tasks_dir, task_id)
+    return (account_identity.sender_asked(text)[1] or "") if text else ""
 
 
 def sensitive_data_filter_enabled(task_file, tier=None) -> bool:
@@ -1249,13 +1261,14 @@ def suppressed_record_for(state_dir: Path, task_id: str, body: str) -> Path:
 
 def journal_suppressed_result(verdict: TeamResultVerdict, body: str,
                               state_dir: Path, task_id: str, context=None,
-                              agent_id: str = "", now=None) -> TeamResultVerdict:
+                              agent_id: str = "", now=None, task_text: str = "") -> TeamResultVerdict:
     """Record a guarded-tier suppression, then hand the body back unchanged.
 
     Accountability, not confidentiality: a skip marker moves no data, so the
     guard honours it on every tier and the durable record is what keeps it
     auditable. Fail-CLOSED -- if the record cannot be written the notice takes
     the body's place, so a close is never both silent and unrecorded.
+    `task_text` says whether an agent asked (`for_asker`).
     """
     if verdict.kind != VERDICT_DELIVER:
         return verdict                     # leak/suppress already decided
@@ -1264,7 +1277,7 @@ def journal_suppressed_result(verdict: TeamResultVerdict, body: str,
     try:
         os.chmod(_ensure_dir(directory), 0o700)
     except OSError:
-        return TeamResultVerdict(VERDICT_SUPPRESS, TEAM_SUPPRESS_RESULT,
+        return TeamResultVerdict(VERDICT_SUPPRESS, for_asker(TEAM_SUPPRESS_RESULT, task_text),
                                  "suppression record unwritable")
     def payload(record: Path) -> dict:
         return {
@@ -1284,7 +1297,7 @@ def journal_suppressed_result(verdict: TeamResultVerdict, body: str,
     except Exception:  # noqa: BLE001 -- storage failure must remain fail-closed
         saved = False
     if not saved:
-        return TeamResultVerdict(VERDICT_SUPPRESS, TEAM_SUPPRESS_RESULT,
+        return TeamResultVerdict(VERDICT_SUPPRESS, for_asker(TEAM_SUPPRESS_RESULT, task_text),
                                  "suppression record unwritable")
     return verdict
 
@@ -1324,7 +1337,8 @@ def classify_result_for_tier(body: str, tier, repo: Path,
 def guard_result_for_tier(body: str, tier, repo: Path, secret_filter=None,
                           scan_sensitive_data: bool = True, *,
                           suppress_journal=None, allow_attach: bool = False,
-                          honor_suppressions: bool = True, attach_roots=(), shared: bool = False, asked: str = ""):
+                          honor_suppressions: bool = True, attach_roots=(), shared: bool = False, asked: str = "",
+                          task_text: str = ""):
     """Consumer-facing gate: returns (safe_body, withheld_reason).
 
     Returns a body rather than raising, so a caller cannot deliver the raw text
@@ -1337,6 +1351,8 @@ def guard_result_for_tier(body: str, tier, repo: Path, secret_filter=None,
 
     shared: others can read where this goes. The owner's own answer is then checked for the account alone; one
     whose markers send it elsewhere, or nowhere, is left to them.
+
+    task_text: the task file's text, for `journal_suppressed_result`.
 
     asked: a non-owner's own words (request_words); an account address they have is not held for itself.
     """
@@ -1352,7 +1368,7 @@ def guard_result_for_tier(body: str, tier, repo: Path, secret_filter=None,
     if (suppress_journal is not None and is_guarded_tier(tier)
             and tier != TIER_UNREADABLE and is_suppression_only(body)):
         state_dir, task_id = suppress_journal
-        verdict = journal_suppressed_result(verdict, body, state_dir, task_id)
+        verdict = journal_suppressed_result(verdict, body, state_dir, task_id, task_text=task_text)
     if (suppress_journal is not None and verdict.kind == VERDICT_LEAK
             and is_attach_only_withhold(body)):
         state_dir, task_id = suppress_journal

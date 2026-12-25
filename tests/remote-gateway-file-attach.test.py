@@ -8,7 +8,7 @@ Covers:
      is stripped from the delivered body, and the room comes from the
      task→room sidecar map recorded at queue time.
   3. Disallowed / missing-room attachments degrade to an in-band
-     `[attachment not sent: …]` note — never a silent drop, never a crash.
+     note — never a silent drop, never a crash.
   4. `[channel:]` redirect is re-stitched (gateway handles redirect
      server-side for this transport).
   5. The task→room sidecar map round-trips and is pruned on delivery.
@@ -162,14 +162,14 @@ class FileAttachTests(unittest.TestCase):
         results = [c for c in self.calls if c[1] == "/v1/results"]
         self.assertEqual(media, [])
         self.assertEqual(len(results), 1)
-        self.assertIn("[attachment not sent: passwd", results[0][2]["body"])
+        self.assertEqual(results[0][2]["body"], "sensitive\nI couldn't attach a file to this message.")
 
     def test_unknown_room_noted_in_band(self):
         self._result("t4", "report [file: /tmp/whatever.txt]")
         self.mod._post_ready_results({"t4"})
         results = [c for c in self.calls if c[1] == "/v1/results"]
         self.assertEqual(len(results), 1)
-        self.assertIn("origin room unknown", results[0][2]["body"])
+        self.assertEqual(results[0][2]["body"], "report\nI couldn't attach a file to this message.")
 
     # 4 — redirect is re-stitched for the gateway to handle
     def test_redirect_restitched_first_line(self):

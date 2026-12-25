@@ -181,7 +181,7 @@ from policy.guardrail import (  # noqa: E402
 )
 from policy.egress.result import (NO_FILE_NAMED, NOT_ALLOWED, collaborator_attachments_allowed, file_left_out_line,  # noqa: E402
                                   guard_proactive_for_destination, guard_result_for_tier,
-                                  request_words, resolve_route_tier)
+                                  request_words, resolve_route_tier, task_text_of)
 
 from delivery.readiness import read_ready_result  # noqa: E402
 from result_publish import publish_text  # noqa: E402
@@ -5101,6 +5101,7 @@ async def poll_results():
                                                              suppress_journal=(STATE_DIR, task_id),
                                                              allow_attach=_allow_attach,
                                                              asked=request_words(TASKS_DIR, task_id),
+                                                             task_text=task_text_of(TASKS_DIR, task_id),
                                                              shared=getattr(channel, "guild", None) is not None)
                 if _withheld:
                     print(f"  [team-guard] withheld result for {task_id} "

@@ -541,6 +541,20 @@ def asker_is_agent(task_text: str | None) -> bool:
     return not (whole and who in re.split(r"[,\s]+", members)) and _AGENT_NAME_RE.fullmatch(who) is not None
 
 
+_REQUEST_RE = re.compile(r" (?:Please|If you)\b[^.]*\.\Z")
+
+
+def without_request(line: str) -> str:
+    """One of our own lines without its last sentence, when that asks for something."""
+    return _REQUEST_RE.sub("", line)
+
+
+def for_asker(line: str, task_text: str | None) -> str:
+    """One of our own lines, for whoever asked. An agent would do at once what it is asked for, and could go round in
+    circles with us: it gets the line without the request."""
+    return without_request(line) if asker_is_agent(task_text) else line
+
+
 def dedup_cross_sender_target(deduped_user_id, holder_task_text: str | None) -> str | None:
     """Sender-aware dedup support — the silence the channel check cannot see.
 

@@ -36,6 +36,7 @@ try:  # pragma: no cover - exercised by whichever context imports it
         task_source,
         task_user_id,
         parse_markers,
+        without_request,
     )
     from .task_archive import find_task_file
 except ImportError:  # pragma: no cover - flat src/ import path
@@ -54,6 +55,7 @@ except ImportError:  # pragma: no cover - flat src/ import path
         task_source,
         task_user_id,
         parse_markers,
+        without_request,
     )
     from task_archive import find_task_file
 
@@ -78,9 +80,8 @@ SOMEBODY_ELSES = ("I haven't answered your message. I put it together with one f
                   f"to them. {_AGAIN}")
 ANOTHER_CHATS = ("I haven't answered your message. I put it together with one from another chat, so any answer went "
                  f"there. {_AGAIN}")
-_IF_NOT_SEEN = "If you don't see the answer, please send it to me again."
 NOT_CONFIRMED = ("I can't confirm that you got an answer to your message. I put it together with another one. "
-                 f"{_IF_NOT_SEEN}")
+                 "If you don't see the answer, please send it to me again.")
 
 
 # The same person in the same conversation is asked to send again once in this time, however many of theirs go wrong.
@@ -113,7 +114,7 @@ def _may_ask_again(results_dir: Path, task_id: str, task_text) -> bool:
 def _line_for(line: str, results_dir, task_id: str, task_text) -> str:
     """An agent would send its message again at once: it is not asked to, and nobody is asked twice in an hour."""
     if asker_is_agent(task_text) or not _may_ask_again(Path(results_dir), task_id, task_text):
-        return line.replace(f" {_IF_NOT_SEEN}", "").replace(f" {_AGAIN}", "")
+        return without_request(line)
     return line
 
 
