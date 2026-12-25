@@ -263,8 +263,8 @@ def mark_done(workspace, recipient: str, task_id: str, *, published: bool) -> Pa
 
 def clear_pending(workspace, recipient: str, task_id: str) -> Path:
     """Withdraw a `.pending` hold this worker will not finish: the task went back to
-    the live core, or its handler never ran. Retires this recipient's sentinel with
-    it. Never touches `.flag` -- a finish is never undone -- and is idempotent, so a
+    the live core, or its handler never ran. Retires this recipient's sentinel and
+    attribution with it. Never touches `.flag` -- a finish is never undone -- and is idempotent, so a
     fallback that fires twice is harmless.
     """
     require_recipient(recipient)
@@ -278,7 +278,12 @@ def clear_pending(workspace, recipient: str, task_id: str) -> Path:
     if not is_done_flag(done_flag(workspace, recipient, task_id)):
         # Decide under the lock accept/release rename under; the flag check above is
         # not synchronized with mark_done, and a flag landing late only retires a finish.
+        import pool_attribution
         with arbitration(workspace, recipient) as dfd:
+            # Attribution first: a crash here reads as nobody's. A flag that landed since the check
+            # above is a finish, and its reply stays the worker's.
+            if not is_done_flag(done_flag(workspace, recipient, task_id)):
+                pool_attribution.revoke(_root(workspace), task_id, recipient)
             _withdraw_locked(workspace, recipient, task_id, dfd)
     return pend
 

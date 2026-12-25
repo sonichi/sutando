@@ -20,7 +20,12 @@ writer's.
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "src"))
+
+import core_hold  # noqa: E402
 
 _WORKER_ID_CHARS = set("0123456789abcdef")
 
@@ -53,13 +58,20 @@ def record(workspace, task_id: str, worker_id: str) -> bool:
     """Persist `task_id -> worker_id` at assignment. Returns True if this call
     wrote it, False if an attribution already existed (first write wins).
 
-    O_EXCL, so two routers racing the same task cannot both claim it.
+    O_EXCL, so two routers racing the same task cannot both claim it. The core's
+    own hold goes first (`core_hold`): a crash in between reads as nobody's.
+    A new assignment also gets a nonce, in a file of its own because the bridge
+    reads this one as a bare worker id. Written before the record is visible;
+    a failed one never stops the assignment.
     """
     if not task_id or not is_worker_id(worker_id):
         return False
+    core_hold.withdraw(workspace, task_id)
     d = attribution_dir(workspace)
     d.mkdir(parents=True, exist_ok=True)
     p = d / task_id
+    if not os.path.lexists(p):
+        core_hold.new_worker_nonce(workspace, task_id)
     # Content first, then the NAME, via link(): O_EXCL+write is not atomic, and a
     # crash between them leaves an empty record that is refused forever.
     tmp = d / f".{task_id}.{os.getpid()}.tmp"
@@ -79,7 +91,7 @@ def record(workspace, task_id: str, worker_id: str) -> bool:
 
 def revoke(workspace, task_id: str, worker_id: str) -> bool:
     """Withdraw `task_id -> worker_id` when the owner hands the task to the core
-    (`pool_delivery.hand_off_to_core`); left in place, the bridge would stamp the
+    (`pool_delivery.hand_off_to_core`) or the worker gives it back (`clear_pending`); left in place, the bridge would stamp the
     core's reply as that worker's. Only a record naming exactly `worker_id` is removed.
     """
     p = attribution_path(workspace, task_id)
@@ -89,6 +101,7 @@ def revoke(workspace, task_id: str, worker_id: str) -> bool:
         p.unlink()
     except FileNotFoundError:
         return False
+    core_hold.drop_worker_nonce(workspace, task_id)
     return True
 
 

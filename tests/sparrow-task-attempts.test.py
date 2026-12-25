@@ -719,6 +719,48 @@ class Attempts(unittest.TestCase):
             self.assertFalse(t.holds_claim(result))
             self.assertIsNone(t.switch_run(t.claim("ack", serve="L9"), _ack(3), {}), "nothing held: no switch")
 
+    def turn_file(self, rec):
+        return json.loads((self.state / "turns" / f"{rec['turn_id']}.json").read_text())
+
+    def test_each_generations_turn_names_its_own_run(self):
+        a = self.mk(turn_context=True)
+        with a.transition("tsk_A") as t:
+            t.new_run("task-A")
+            t.remember_task({}, lease="L1")
+            first = self.turn_file(t.record_ack(t.claim("ack", serve="L1"), _ack(1)))
+            cand = t.new_run("task-A", current=False)
+            t.hold_serve("L2", cand, None)
+            second = self.turn_file(t.switch_run(t.claim("ack", serve="L2"), _ack(2), {}))
+        self.assertEqual([(c["execution_generation"], c["run"]) for c in (first, second)],
+                         [(1, "task-A"), (2, "task-A~~2")])
+
+    def test_a_run_id_belongs_to_one_generation_for_good(self):
+        a = self.mk(turn_context=True)
+        with a.transition("tsk_A") as t:
+            t.new_run("task-A")
+            t.remember_task({}, lease="L1")
+            rec = t.record_ack(t.claim("ack", serve="L1"), _ack(1))
+            before = self.turn_file(rec)
+            self.assertEqual(t.record_ack(t.claim("ack", serve="L1"), _ack(2)), "generation", "never rebound")
+            self.assertEqual((t.rec["turn_id"], self.turn_file(rec)), (rec["turn_id"], before))
+        runs = {1: "task-A"}
+        for gen in (2, 3):
+            with a.transition("tsk_A") as t:
+                cand = t.new_run("task-A", current=False)
+                t.hold_serve(f"L{gen}", cand, None)
+                runs[gen] = t.switch_run(t.claim("ack", serve=f"L{gen}"), _ack(gen), {})["run"]
+        with a.transition("tsk_A") as t:
+            self.assertTrue(t.finish())
+            # Served again after it was settled: its last run comes back finished, bound to its generation.
+            self.assertTrue(t.revive_finished("task-A", "L4"))
+            self.assertEqual((t.rec["run"], t.rec["execution_generation"]), (runs[3], 3))
+            runs[4] = t.new_run("task-A", current=False)
+        self.assertEqual(runs, {1: "task-A", 2: "task-A~~2", 3: "task-A~~3", 4: "task-A~~4"})
+        # The ledger's counter lost: an id anything on disk still names is skipped.
+        self.state = Path(tempfile.mkdtemp())
+        with self.mk().transition("tsk_A") as t:
+            self.assertEqual(t.new_run("task-A", used=lambda local: local in runs.values()), "task-A~~5")
+
 
 class AnsweredOnce(unittest.TestCase):
     setUp = Attempts.setUp

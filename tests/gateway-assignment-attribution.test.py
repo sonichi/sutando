@@ -101,6 +101,14 @@ class AssignmentAttribution(unittest.TestCase):
             self.mod._deliver_result_payload(tid, f"broker-{tid}", "done!")
         return self.seen["payload"]
 
+    def test_the_record_stays_a_bare_worker_id_beside_its_nonce(self):
+        """A separately packaged bridge reads the whole file as the id: the grant's nonce lives elsewhere."""
+        tid, worker = "task-aa11bb22cc33dd44ff", "a" * 32
+        self._assign(tid, worker)
+        self.assertEqual(pool_attribution.attribution_path(self.workspace, tid).read_bytes(), worker.encode())
+        self.assertEqual(self.mod._assigned_worker(tid), worker)
+        self.assertEqual([p.name for p in pool_attribution.attribution_dir(self.workspace).iterdir()], [tid])
+
     # --- the case the old path could not answer -------------------------
 
     def test_assignment_alone_attributes_with_no_residue(self):

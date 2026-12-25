@@ -87,9 +87,19 @@ generation_line() {
 	if [ "${DECISION_GENERATION_NAME:-}" = "$name" ] && [ -n "${DECISION_GENERATION:-}" ]; then gen="$DECISION_GENERATION"; fi
 	printf 'TASK_GENERATION: %s %s\n' "$name" "$gen"
 }
+# Set only in the live core's own watcher: what it announces, the core holds (core_hold.py). Written
+# before the line is printed; a failed record is logged and never stops the announcement.
+record_core_hold() {
+	[ -n "${CORE_HOLD_WORKSPACE:-}" ] || return 0
+	local name="${1##*/}"
+	"${SUTANDO_PY_BIN:-python3}" -I -S "$(dirname "${BASH_SOURCE[0]}")/core_hold.py" \
+		grant "$CORE_HOLD_WORKSPACE" "${name%.txt}" >/dev/null || true
+	return 0
+}
 emit_task_file() {
 	local filename="$1"
 	queued_activity_row "$filename"
+	record_core_hold "$filename"
 	{ generation_line "$filename" && printf 'TASK_FILE: %s\n' "$filename" && queue_line "$filename"; } >&9 && { activity_transition RUNNING "$filename"; return 0; }
 	echo "watch-tasks-stream: FAILED to emit TASK_FILE for $filename on fd 9 (rc=$?); the task file is written but the live core was not told" >&2
 	return 0
@@ -101,6 +111,7 @@ emit_task_file() {
 # (the printf failing means stdout is gone and the watcher exits, as before) and RUNNING follows.
 emit_dispatch_task_file() {
 	local filename="$1"
+	record_core_hold "$filename"
 	generation_line "$filename" || exit 0
 	printf 'TASK_FILE: %s\n' "$filename" || exit 0
 	queue_line "$filename"
@@ -110,6 +121,7 @@ emit_dispatch_task_file() {
 emit_fallback_task_file() {
 	local filename="$1"
 	queued_activity_row "$filename"
+	record_core_hold "$filename"
 	generation_line "$filename" && printf 'TASK_FILE: %s\n' "$filename" && { queue_line "$filename"; activity_transition RUNNING "$filename"; return 0; }
 	echo "watch-tasks-stream: FAILED to emit TASK_FILE for $filename on stdout after a handler fallback (rc=$?); the fallback file is written but the live core was not told" >&2
 	return 0

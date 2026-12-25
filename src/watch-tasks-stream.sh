@@ -151,6 +151,14 @@ if [ -z "${SUTANDO_INSTANCE_ID:-}" ] \
   echo "watch-tasks-stream: no SUTANDO_INSTANCE_ID on delivery inbox $TASKS_DIR_ABS; serving it as worker $SUTANDO_INSTANCE_ID" >&2
 fi
 
+# Only the live core's own watcher on its own inbox speaks for the core (task-emit.sh, record_core_hold):
+# not a standby, a worker's watcher, or another session's.
+CORE_HOLD_WORKSPACE=""
+if [ "$WATCHER_ROLE" = session ] && [ "${SUTANDO_CORE_SESSION:-}" = 1 ] && [ -z "${SUTANDO_INSTANCE_ID:-}" ] \
+   && [ "$TASKS_DIR_ABS" = "$CANONICAL_CORE_TASKS_DIR" ]; then
+  CORE_HOLD_WORKSPACE="$WORKSPACE_DIR"
+fi
+
 # shellcheck source=../scripts/python-binary.sh
 . "$__REPO_ROOT/scripts/python-binary.sh"
 SUTANDO_PY_BIN="$(require_python "$__REPO_ROOT" "watch tasks")" || exit 1

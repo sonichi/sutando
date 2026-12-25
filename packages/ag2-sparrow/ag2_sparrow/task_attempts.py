@@ -837,7 +837,7 @@ class Transition:
                   "owed_publish": pending["run"], "owed_reserve": pending.get("reserve"), "finished": None,
                   "ack_op": c["op"]}
         if self.owner.turn_context and open_turn:
-            fields.update(self._open_turn(gen, {**rec, **context}, agent_mxid))
+            fields.update(self._open_turn(gen, {**rec, **context, "run": pending["run"]}, agent_mxid))
         qid = rec.get("answer_offered")
 
         def edit(d, r):
@@ -995,7 +995,7 @@ class Transition:
                 task_id=self.wire, execution_generation=gen, room_id=rec.get("room_id"),
                 thread_root_id=rec.get("thread_root_id"), source_event_id=rec.get("source_event_id"),
                 agent_mxid=agent_mxid, worker_id=self.owner.worker_id(), source_kind=rec.get("source_kind"),
-                state_dir=self.owner.state_dir)
+                run=rec.get("run"), state_dir=self.owner.state_dir)
             agent_turn.write_turn_context(self.owner.state_dir, ctx)
         except (OSError, ValueError) as e:
             self.log(f"task {self.wire}: turn file not written ({e}) — its room actions stay unbound")

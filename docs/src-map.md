@@ -96,6 +96,7 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`core_gate_notice.py`** — Tell each task waiting behind a blocked core why it is on hold.
 - **`core_heartbeat.py`** — Per-host heartbeat for sutando-core sessions.
 - **`core_held_inbox.py`** — The core's inbox while a provider limit keeps the core from launching at all.
+- **`core_hold.py`** — The owner of who-holds-this-run records: the live core's, and the rule for reading one beside a worker's.
 - **`core_input_hold.py`** — The hold file a host sets around a core re-launch, and the lock that makes it exact.
 - **`core_limit_hold.py`** — Hold the core's relaunch while its provider refuses it for a limit.
 - **`core_lineage.py`** — Which conversation this host's core is having, and which it had before.

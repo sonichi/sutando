@@ -60,6 +60,11 @@ class TurnContext(unittest.TestCase):
         self.assertEqual(at.read_turn_context(path)["room_id"], "!a:ag2.space")
         self.assertEqual([p.name for p in path.parent.iterdir()], [path.name], "no temp left behind")
 
+    def test_the_turn_names_its_run_and_null_when_none_is_known(self):
+        self.assertIsNone(_ctx(self.state)["run"])
+        ctx = at.build_turn_context(task_id="tsk_A", execution_generation=2, run="task-x~tsk_A~~2", state_dir=self.state)
+        self.assertEqual(at.read_turn_context(at.write_turn_context(self.state, ctx))["run"], "task-x~tsk_A~~2")
+
     def test_concurrent_turns_in_different_rooms_never_overwrite(self):
         paths, errors = {}, []
 

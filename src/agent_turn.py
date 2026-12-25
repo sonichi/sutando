@@ -93,8 +93,9 @@ def _turn_path(state_dir: Path, turn_id: str, suffix: str) -> Path:
 def build_turn_context(*, task_id: str, execution_generation: int, room_id: str | None = None,
                        thread_root_id: str | None = None, source_event_id: str | None = None,
                        agent_mxid: str | None = None, worker_id: str | None = None,
-                       source_kind: str | None = None, state_dir: Path,
+                       source_kind: str | None = None, run: str | None = None, state_dir: Path,
                        now_ms: int | None = None) -> dict:
+    """`run` is the local run id this turn executes, the key of the records that say which session holds it."""
     ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
     return {
         "schema_version": SCHEMA_VERSION,
@@ -107,6 +108,7 @@ def build_turn_context(*, task_id: str, execution_generation: int, room_id: str 
         "source_event_id": source_event_id,
         "agent_mxid": agent_mxid,
         "source_kind": source_kind,
+        "run": run,
         "created_at_ms": ms,
         "issued_at": ms / 1000,
         "room_actions_file": str(room_actions_path(state_dir).resolve()),
