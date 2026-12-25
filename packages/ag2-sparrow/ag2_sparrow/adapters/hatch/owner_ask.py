@@ -34,7 +34,7 @@ SWEEP_BUDGET_S = 45.0
 # This long refused, and the asker and the owner are told; a slip or a new token being set ends sooner. Time counts
 # between two refusals in a row, at most REFUSED_GAP_S of it, and the last must be at most REFUSED_FRESH_S old.
 REFUSED_TOLD_S, REFUSED_GAP_S, REFUSED_FRESH_S = 3600.0, 30 * 60.0, 10 * 60.0
-_REFUSED = ("refused_s", "refused_at", "refused_last", "owner_told")
+_REFUSED = ("refused_from", "refused_s", "refused_at", "refused_last", "owner_told")
 OWNER_REFUSED = ("The server doesn't accept my sign-in for question cards. I can't confirm that my cards reach you, or read "
                  "your answers to them. Please give me a new sign-in. Your answers count once it works.")
 OPTIONS = [{"id": "approve", "label": "Approve"}, {"id": "decline", "label": "Decline"}]
@@ -80,7 +80,8 @@ def _seen(record: dict, e: "Exception | None" = None) -> dict:
     now, gap = time.time(), 0.0
     if record.get("refused_last"):
         gap = min(max(now - record["refused_at"], 0.0), REFUSED_GAP_S)
-    return {**record, "refused_s": record.get("refused_s", 0.0) + gap, "refused_at": now, "refused_last": True}
+    return {"refused_from": now, **record, "refused_s": record.get("refused_s", 0.0) + gap, "refused_at": now,
+            "refused_last": True}
 
 
 def _plain(text: str, limit: int) -> str:
@@ -316,6 +317,8 @@ def _ensure(cfg: dict, result_dir: Path, tid: str, fields: dict, dm: str, propos
             raise
         task_hold.drop_ask(result_dir, tid)
         raise NotAsked("the question wasn't accepted", str(e)) from None
+    if question_id:
+        task_hold.end_refused_stretch(result_dir)
     record = {**(_seen(record) if question_id else record), "state": "open" if question_id else "unknown",
               "question_id": question_id or ""}
     task_hold.write_ask(result_dir, tid, record)
@@ -399,6 +402,7 @@ def _check(cfg: dict, result_dir: Path, task_dir: Path, tid: str, record: dict, 
     try:
         call = client(cfg)
         now = verdict(_question(call, record["question_id"], record["room"]), record)
+        task_hold.end_refused_stretch(result_dir)
         if "refused_at" in record:
             record = _seen(record)
             task_hold.write_ask(result_dir, tid, record)
@@ -561,8 +565,8 @@ def _tell_refused(cfg: dict, result_dir: Path, task_dir: Path, instance: str) ->
     # A listener that is not connected can't send the line; the health check already says why.
     up = late and _cli.check_sparrow(Path(cfg.get("STATE_DIR") or _dirs.state_dir()), instance=instance)[0] == _cli.SPARROW_OK
     if up and not any(r.get("owner_told") for r in late.values()):
-        _cli._publish_once(result_dir / proactive_routing.proactive_filename(f"sign-in-refused-{int(time.time() * 1000)}"),
-                           OWNER_REFUSED + "\n")
+        since = int(task_hold.refused_stretch(result_dir) * 1000)
+        _say_once(result_dir, proactive_routing.proactive_filename(f"sign-in-refused-{since}"), OWNER_REFUSED + "\n")
     for tid in late:
         with task_hold.ask_lock(result_dir, tid):
             record = task_hold.read_ask(result_dir, tid)
@@ -571,6 +575,13 @@ def _tell_refused(cfg: dict, result_dir: Path, task_dir: Path, instance: str) ->
             if not record.get("asker_told"):
                 _tell_asker(result_dir, task_dir, tid, record, instance)
             task_hold.write_ask(result_dir, tid, {**record, "asker_told": True, **({"owner_told": True} if up else {})})
+
+
+def _say_once(result_dir: Path, name: str, body: str) -> None:
+    """Queue a line under a name that a restart finds again, unless it was queued before."""
+    notice = result_dir / name
+    if not still_open._was_said(result_dir, notice):
+        _cli._publish_once(notice, body)
 
 
 def _tell_asker(result_dir: Path, task_dir: Path, tid: str, record: dict, instance: str) -> None:
@@ -582,4 +593,4 @@ def _tell_asker(result_dir: Path, task_dir: Path, tid: str, record: dict, instan
             + (f"{sender} " if valid_mxid(sender) else "") + still_open.OVERDUE_LINE + "\n")
     with delivery_destination.send_lock(result_dir):
         if not _cli.task_settled(result_dir, tid):
-            _cli._publish_once(result_dir / proactive_routing.about_task_filename(tid, int(record["refused_at"])), body)
+            _say_once(result_dir, proactive_routing.about_task_filename(tid, int(record["refused_from"])), body)

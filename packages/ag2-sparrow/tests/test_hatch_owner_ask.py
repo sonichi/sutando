@@ -571,10 +571,83 @@ class Asking(Base):
         self.assertEqual(self.hold()[0], cli.REPLY_POSTED)
         self.assertEqual(self.runs("401", "401", "401", every=9 * 3600), [(0, 0), (0, 0), (1, 1)])
 
+    def drain(self, posts):
+        """One real pass of the listener's drain; `posts` gets (room, words) of what the server receives."""
+        from ag2_sparrow import remote_gateway_bridge as gb
+
+        def req(method, path, payload=None, timeout=None, **_kw):
+            if (payload or {}).get("op") == "message":
+                posts.append((payload["room_id"], payload["body"]))
+            return {"ok": True, "event_id": "$evt", "agents": [self.ROW], "members": [{"user_id": AGENT}, {"user_id": OWNER}]}
+        with mock.patch.multiple(gb, RESULTS_DIR=self.results, ARCHIVE_RESULTS_DIR=self.results / "archive", TASKS_DIR=self.tasks,
+                                 UNDELIVERABLE_RESULTS_DIR=self.results / "undelivered", PROACTIVE_ROOM=DM, _req=req, _STATE=self.state,
+                                 URL="https://chat.s.space/relay", PROACTIVE_CLAIM_GATE=None, PROACTIVE_DISPATCH_GATE=None,
+                                 _log=lambda m: None, _reenroll_identity=lambda: AGENT), \
+                mock.patch.dict(gb._ROUTING, {"owner_dm": DM, "loaded": True, "next": time.time() + 3600}), \
+                mock.patch.dict(os.environ, {"AGENT_MXID": AGENT}), mock.patch.dict(gb._HOLD_BACKOFF, clear=True):
+            gb._post_proactive()
+
+    def told_to(self, posts):
+        """How often the asker's room and the owner's DM got their line."""
+        return (sum(room == ROOM and still_open.OVERDUE_LINE in body for room, body in posts),
+                sum(room == DM and owner_ask.OWNER_REFUSED in body for room, body in posts))
+
+    def test_a_stop_between_a_line_and_its_note_tells_nobody_twice(self):
+        """The run ends right after the owner's line, or right after the asker's; the next runs go on from the disk."""
+        publish, note = cli._publish_once, task_hold.write_ask
+        for stop in ("after the owner's line", "after the asker's line"):
+            for sent in (False, True):
+                with self.subTest(stop, sent=sent):
+                    self.setUp()
+                    self.assertEqual(self.hold()[0], cli.REPLY_POSTED)
+                    self.drain([])
+                    self.runs(*["401"] * 4)
+                    posts, words = [], owner_ask.OWNER_REFUSED if "owner" in stop else still_open.OVERDUE_LINE
+
+                    def stopped(path, body, words=words):
+                        publish(path, body)
+                        if words in body:
+                            raise KeyboardInterrupt
+                    start = time.time() + 4 * 15 * 60
+                    with mock.patch("time.time", lambda now=start: now), mock.patch.object(cli, "_publish_once", stopped), \
+                            self.assertRaises(KeyboardInterrupt):
+                        self.runs("401")
+                    if sent:
+                        self.drain(posts)
+                    with mock.patch("time.time", lambda now=start + 15 * 60: now):
+                        self.runs("401", "401")
+                    self.drain(posts)
+                    self.assertEqual(self.told_to(posts), (1, 1))
+                    self.assertIs(task_hold.write_ask, note)
+
+    def test_a_new_stretch_after_a_working_answer_is_told_to_the_owner_again(self):
+        self.assertEqual(self.hold()[0], cli.REPLY_POSTED)
+        self.drain([])
+        posts: list = []
+        for start, answers in ((0, ["401"] * 6), (2 * 3600, [""]), (3 * 3600, ["401"] * 6)):
+            with mock.patch("time.time", lambda now=time.time() + start: now):
+                self.runs(*answers)
+            self.drain(posts)
+        self.assertEqual(self.told_to(posts), (1, 2))
+
+    def test_one_card_that_works_while_another_is_refused_does_not_tell_the_owner_at_every_run(self):
+        second = "task-1784700000002"
+        self.task(second, ASKER, ROOM, "Something else", tier="team")
+        for tid in (TID, second):
+            self.assertEqual(self.hold(tid=tid)[0], cli.REPLY_POSTED)
+        self.drain([])
+        real, posts = Space.tool, []
+        self.space.tool = lambda n, a: (False, {"code": "UNAUTHORIZED"}) if (a.get("arguments") or {}).get("question_id") == "q_2" else real(
+            self.space, n, a)
+        self.runs(*[""] * 12)
+        self.drain(posts)
+        self.assertEqual(self.told_to(posts), (1, 1))
+
     def test_an_old_refusal_is_not_told(self):
         self.assertEqual(self.hold()[0], cli.REPLY_POSTED)
         for age, told in ((owner_ask.REFUSED_FRESH_S + 60, 0), (owner_ask.REFUSED_FRESH_S - 60, 1)):
-            task_hold.write_ask(self.results, TID, {**self.record(), "refused_s": 4000.0, "refused_at": time.time() - age, "refused_last": True})
+            task_hold.write_ask(self.results, TID, {**self.record(), "refused_s": 4000.0, "refused_from": time.time() - 9000,
+                                                        "refused_at": time.time() - age, "refused_last": True})
             with mock.patch.object(cli, "check_sparrow", lambda *a, **k: (cli.SPARROW_OK, "")):
                 owner_ask._tell_refused(self.cfg, self.results, self.tasks, "")
             self.assertEqual(len(self.lines_about(owner_ask.OWNER_REFUSED)), told)

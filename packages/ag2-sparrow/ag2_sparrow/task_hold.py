@@ -168,6 +168,34 @@ def first_for(result_dir: Path, key: str, tid: str) -> bool:
         os.close(dfd)
 
 
+_STRETCH_FILE = "sign-in-refused.stretch"
+
+
+def refused_stretch(result_dir: Path) -> float:
+    """When the stretch of refused sign-ins this install is in was first seen: kept before it is told, so a
+    restart tells it under the same name."""
+    now = time.time()
+    if _create_at(result_dir, _STRETCH_FILE, json.dumps({"from": now}).encode("utf-8")):
+        return now
+    dfd = _held_dir(result_dir, create=False)
+    try:
+        return bounded_number((_json_at(dfd, _STRETCH_FILE)[0] or {}).get("from"), 0, _MAX_EPOCH) or 0.0
+    finally:
+        os.close(dfd)
+
+
+def end_refused_stretch(result_dir: Path) -> None:
+    """The server took the sign-in: the next refusal starts a stretch of its own."""
+    dfd = _open_dir(result_dir, create=False)
+    if dfd is None:
+        return
+    try:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(_STRETCH_FILE, dir_fd=dfd)
+    finally:
+        os.close(dfd)
+
+
 _NAME_FILE = "agent-name.json"
 
 
