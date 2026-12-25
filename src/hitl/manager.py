@@ -365,6 +365,7 @@ class HitlManager:
             action = validate_action(req, reply)
             req.chosen_action = action.id
             req.accepted_revision = reply.expected_revision
+            req.accepted_event = reply.event_id
             if reply.answer is not None:
                 req.answer = reply.answer
             req.transition(STATUS_IN_PROGRESS)

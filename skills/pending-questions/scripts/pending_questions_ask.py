@@ -40,6 +40,7 @@ import glob
 import json
 import os
 import re
+import secrets
 import subprocess
 import sys
 import time
@@ -427,8 +428,22 @@ def _clip(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[:limit - 1] + "\u2026"
 
 
+#: 128 random bits per ask, as hex: no word a client looks for in a choice's id can come out of it.
+MARK_RE = re.compile(r"[0-9a-f]{32}")
+
+
+def marked_ids(default_action: Optional[str], options, mark: str) -> dict:
+    """{choice id as sent: as the asker knows it}: each carries `mark`, which the server returns unchanged and
+    nobody sees, so the card is told from any other with the same words. `approve` stays as it is, since the
+    phone asks for a second tap only under that very id. ValueError when no other choice can carry the mark."""
+    ids = {aid if aid == "approve" else f"{aid}.{mark}": aid for aid, _ in card_actions(default_action, options)}
+    if set(ids) <= {"approve"}:
+        raise ValueError("Approve is its only choice, so nothing can carry this ask's mark")
+    return ids
+
+
 def room_question_call(ask_id: str, question: str, context: Optional[str], default_action: Optional[str],
-                       reason: Optional[str], options, dest: Destination) -> dict:
+                       reason: Optional[str], options, dest: Destination, mark: str) -> dict:
     """The `room.action.execute` call that asks this question on the task: Approve (the default)
     first, then the options, each button `Label: what it does`; ValueError when it cannot be one."""
     facts = dest.question or {}
@@ -438,7 +453,7 @@ def room_question_call(ask_id: str, question: str, context: Optional[str], defau
     if not choices or len(choices) > QUESTION_MAX_OPTIONS:
         raise ValueError(f"{len(choices)} choices; a room question takes 1 to {QUESTION_MAX_OPTIONS}")
     buttons = [{"id": aid, "label": _clip(f"{label}: {what}" if what else label, QUESTION_LABEL_MAX)}
-               for (aid, _), (label, what) in zip(card_actions(default_action, options), choices)]
+               for aid, (label, what) in zip(marked_ids(default_action, options, mark), choices)]
     # No row link: a question never sends the owner to edit a row.
     prompt = _clip(card_message(question, context, default_action, reason, options), QUESTION_PROMPT_MAX)
     args = {"prompt": prompt, "options": buttons, "target_members": [facts["owner"]], "answerable_by": "targets"}
@@ -687,12 +702,14 @@ def _ask_in_room(out: dict, question, context, default_action, reason, options, 
     record and the held question. False (with `question_error`) leaves the ask to the card or text."""
     ws = Path(out["workspace"])
     try:
-        call = room_question_call(out["ask_id"], question, context, default_action, reason, options, dest)
+        mark = secrets.token_hex(16)
+        call = room_question_call(out["ask_id"], question, context, default_action, reason, options, dest, mark)
         name = published_name(ws, proactive_filename(out["ask_id"], dest.bridge))
         out["question"]["asked_by"] = asked_by(ws, name)
         RoomAsks(ws).save(out["question"], dest.channel, call["operation_id"], link, now,
                           owner=dest.question["owner"], task_id=call["task_id"],
-                          prompt=call["arguments"]["prompt"], options=call["arguments"]["options"])
+                          prompt=call["arguments"]["prompt"], options=call["arguments"]["options"],
+                          mark=mark, choices=marked_ids(default_action, options, mark))
     except Exception as e:  # noqa: BLE001 — asked as a card or text instead
         out["question_error"] = f"{type(e).__name__}: {e}"
         return False
@@ -708,6 +725,10 @@ def _ask_in_room(out: dict, question, context, default_action, reason, options, 
     out.update(bridge=CARD_BRIDGE, channel=dest.channel, where=f"{where} (room question)", sent_line=sent,
                room_question=call)
     return True
+
+
+#: A refused or lost call does not show that no card was posted: the server keeps no record to ask.
+MAYBE_A_CARD = "This may already be on screen as a card."
 
 
 def held_room_ask(ws: Path, ask_id: str) -> dict:
@@ -741,7 +762,8 @@ def room_question_linked(workspace, ask_id: str, question_id: str, now: Optional
 
 def room_question_failed(workspace, ask_id: str, why: str, host: Optional[str] = None) -> dict:
     """The asker could not post it: ask it as text in the same DM, as the asker, and hold the
-    question again naming that file (`card_to_text`). Raises on an unknown ask, or a posted one."""
+    question again naming that file (`card_to_text`). The text's last line tells the owner that a card
+    may be there too. Raises on an unknown ask, or a posted one."""
     ws = Path(workspace)
     rec = held_room_ask(ws, ask_id)
     if rec.get("question_id"):
@@ -750,10 +772,13 @@ def room_question_failed(workspace, ask_id: str, why: str, host: Optional[str] =
     out = {"ask_id": ask_id, "heading": entry_heading(q.get("question", ""), float(q.get("asked_at") or 0)),
            "workspace": str(ws), "host": host or host_label(), "bridge": None, "channel": None, "where": None,
            "proactive_file": None, "send_error": None, "card": None,
-           "card_error": f"room question not asked ({' '.join(str(why or 'no reason given').split())[:200]})",
+           "maybe_card": True, "card_error": f"room question not confirmed ({' '.join(str(why or 'no reason given').split())[:200]})",
            "sent_line": None, "undeliverable": None, "outbox": None, "outbox_error": None, "question": q}
-    card_to_text(out, Destination(bridge=CARD_BRIDGE, channel=rec["room"]), rec.get("link"), None, as_session=True)
-    RoomAsks(ws).delete(ask_id)
+    if rec.get("texted_at"):
+        raise ValueError(f"{ask_id} was already asked as text; nothing changed")
+    card_to_text(out, Destination(bridge=CARD_BRIDGE, channel=rec["room"]), rec.get("link"),
+                 MAYBE_A_CARD, as_session=True)
+    RoomAsks(ws).texted(ask_id, time.time())
     return out
 
 
@@ -886,10 +911,13 @@ def report_lines(out: dict) -> list:
         call = json.dumps(out["room_question"], ensure_ascii=False)
         lines.append(f"asked: NOT YET — post it now as a room question for {out['where']}: call your s-space "
                      f"MCP tool room.action.execute with exactly {call}")
-        lines.append(f"then: python3 scripts/ask-owner.py --asked {out['ask_id']} --question-id <its question_id>; "
-                     f"if the call is refused or the tool is unavailable: python3 scripts/ask-owner.py "
-                     f"--not-asked {out['ask_id']} --why '<the error>' (asks it as text in the same DM, once "
-                     "the platform shows no question was posted)")
+        lines.append(f"then: python3 scripts/ask-owner.py --asked {out['ask_id']} --question-id <its question_id>. "
+                     "If the answer is cut off or unclear, make the very same call again with the same "
+                     "operation_id: the server returns the question that is there (it posts no second one) and "
+                     "its question_id. Only if that repeat is itself refused, or the tool is unavailable: "
+                     f"python3 scripts/ask-owner.py --not-asked {out['ask_id']} --why '<the error>' (asks it "
+                     f"once as text in the same DM). {MAYBE_A_CARD} Either answer closes the one row, so do "
+                     "not ask it again")
         lines.append("after asking: this task waits for the answer; write its result file with a one-line note "
                      "and the marker lines every result for the owner carries (it is not posted while the "
                      "question is open). The answer comes back as a new turn of this task: run `python3 "
@@ -913,7 +941,8 @@ def report_lines(out: dict) -> list:
     if out.get("card_error") and out.get("undeliverable"):
         lines.append(f"note: decision card not used ({out['card_error']}); not asked as text either")
     elif out.get("card_error"):
-        lines.append(f"note: decision card not used ({out['card_error']}); asked as text instead")
+        lines.append(f"note: decision card not used ({out['card_error']}); asked as text instead"
+                     + (f". {MAYBE_A_CARD}" if out.get("maybe_card") else ""))
     if out.get("card_note"):
         lines.append(f"note: {out['card_note']}; kept as the decision card, and no text was sent")
     if out.get("macos") is True:

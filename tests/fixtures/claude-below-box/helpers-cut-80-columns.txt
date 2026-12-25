@@ -1,0 +1,9 @@
+\x1b[38;5;244m────────────────────────────────────────────────────────────────────────────────
+\x1b[39m  \x1b[38;5;246mFable 5.2 · 7d 5% · Fable 8% · me@example.com · me@example.com's Organizatio…\x1b[39m
+  \x1b[38;5;211m⏵⏵ bypass permissions on\x1b[38;5;246m · \x1b[38;5;44m23 background tasks\x1b[38;5;246m · esc to interrupt · ↓ to ma…\x1b[39m
+
+  \x1b[1m⏺ main\x1b[0m
+  \x1b[38;5;246m◯ general-purpose\x1b[39m  \x1b[38;5;246mwaiting on 2 shells · Rebase the branch onto the newest m…\x1b[39m
+  \x1b[38;5;246m◯ general-purpose\x1b[39m  \x1b[38;5;246mwaiting on 1 shell · Check the tests of the new command\x1b[39m
+  \x1b[38;5;246m◯ general-purpose\x1b[39m  \x1b[38;5;246mwaiting on 2 shells · Read the docs of the new command\x1b[39m
+  \x1b[38;5;246m◯ general-purpose\x1b[39m  \x1b[38;5;246mwaiting on 1 shell · Write the summary of the second roun…\x1b[39m

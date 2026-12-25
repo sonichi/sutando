@@ -45,7 +45,7 @@ ROOM = "!room:s.space"
 
 def _task(tid, **kw):
     t = {"id": tid, "task": "hello back.", "source": "ag2space", "channel_id": ROOM,
-         "source_room_id": ROOM, "source_message_id": "$m1", "user_id": OWNER,
+         "source_room_id": ROOM, "source_message_id": f"$m-{tid}", "user_id": OWNER,
          "room_members": f"{OWNER}, @other:s.space, @agent:s.space", "room_member_count": "3",
          "channel_kind": "room", "access_tier": "owner"}
     t.update(kw)

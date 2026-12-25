@@ -292,12 +292,23 @@ class AG2SpaceRoomMessageProvider:
     capabilities = ProviderCapabilities(reconcile_capable=False, idempotent_send=False)
 
     def __init__(self, send: Callable[..., dict],
-                 record_receipt: Callable[[str, str], None]):
+                 record_receipt: Callable[[str, str], None],
+                 repeats_dropped: "Callable[[str], bool] | None" = None):
         self._send = send
         self._record_receipt = record_receipt
+        # item id -> whether the gateway drops a repeat of it under the same key; None: for no item.
+        self._repeats_dropped = repeats_dropped
 
     def deliver(self, item_id: str, payload: bytes,
                 idempotency_key: str) -> DeliveryReceipt:
+        try:
+            return self._deliver(item_id, payload, idempotency_key)
+        except ProviderIndeterminate as e:
+            if self._repeats_dropped is None or not self._repeats_dropped(item_id):
+                raise
+            raise ProviderRefused(f"{e}; sent again under the same key") from e
+
+    def _deliver(self, item_id: str, payload: bytes, idempotency_key: str) -> DeliveryReceipt:
         try:
             message = json.loads(payload.decode("utf-8"))
             room, body = message["room_id"], message["body"]

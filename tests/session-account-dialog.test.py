@@ -685,6 +685,7 @@ class Engine(unittest.TestCase):
 FAKE_TMUX = REPO / "tests" / "_helpers" / "fake_tmux.py"
 IDLE_ROWS = IDLE.splitlines()
 DIALOG_ROWS = account_screen().splitlines()
+SWITCH_ROWS = ["  Switch model?", "", "  ❯ 1. Yes, switch to Opus 5.5", "    2. No, go back"]
 
 
 class SendBoundary(unittest.TestCase):
@@ -706,7 +707,7 @@ class SendBoundary(unittest.TestCase):
                     "PATH": f"{self.bin}{os.pathsep}{os.environ.get('PATH', '')}"}
 
     def screen(self, rows, on_claim=None):
-        self.state.write_text(json.dumps({"lines": rows, "vars": {**pane_vars(PANE)}, "sent": [],
+        self.state.write_text(json.dumps({"lines": rows, "vars": {**pane_vars(PANE), "cursor_x": "2", "cursor_y": "0"}, "sent": [],
                                           **({"on_claim": {"lines": on_claim}} if on_claim else {})}))
 
     def sent(self):
@@ -829,14 +830,14 @@ class SendBoundary(unittest.TestCase):
 
     def test_the_model_switch_helpers_cancel_and_confirm_are_withheld(self):
         observe = REPO / "skills" / "model-switch" / "scripts" / "pane-observe.sh"
-        for mode in (["--cancel"], ["--wait", "--baseline", "0", "--timeout", "1", "--answer-enter", "--model", "opus"]):
-            for rows, later in ((DIALOG_ROWS, None), (IDLE_ROWS, DIALOG_ROWS)):
+        for mode in (["--cancel", "--model", "opus"], ["--wait", "--baseline", "0", "--timeout", "1", "--answer-enter", "--model", "opus"]):
+            for rows, later in ((DIALOG_ROWS, None), (SWITCH_ROWS, DIALOG_ROWS), (IDLE_ROWS, None)):
                 self.screen(rows, later)
                 r = self.run_argv(["bash", str(observe), "sutando-core", "--socket", self.sock, *mode])
                 self.assertNotEqual(r.returncode, 0, (mode, r.stdout, r.stderr))
                 self.assertEqual(self.sent(), [], mode)
-        self.screen(IDLE_ROWS)  # the same call does reach the sender: not a vacuous refusal
-        r = self.run_argv(["bash", str(observe), "sutando-core", "--socket", self.sock, "--cancel"])
+        self.screen(SWITCH_ROWS)  # the same call does reach the sender: not a vacuous refusal
+        r = self.run_argv(["bash", str(observe), "sutando-core", "--socket", self.sock, "--model", "opus", "--cancel"])
         self.assertEqual((r.returncode, r.stdout.strip(), self.sent()), (0, "CANCELLED", [["Escape"]]), r.stderr)
 
     def test_the_stop_path_never_picks_the_account_screen(self):
