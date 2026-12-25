@@ -1955,18 +1955,30 @@ class DialogBelow(unittest.TestCase):
         known = [self.CHROME % (1, 1, 1, 1, 1), "", bypass + " · 1 shell, 1 monitor · esc to interrupt · ↓ to man…\n",
                  bypass + " (shift+tab to cycle) · esc to interrupt · ← for ag…\n", bypass + " · 3 shells, 2 moni…\n",
                  bypass + " · 3 shells, 2 monitors · 1 feedback draft\n  ⧉  a-page\n", "  ⏵⏵ auto mode on · esc to interrupt · ← 2 agents\n",
-                 "  ⏵⏵ accept edits on (shift+tab to cycle)\n", "  Other 9 · 5h 12.5% · 7d 3%\n" + bypass + "\n",
+                 "  ⏵⏵ accept edits on (shift+tab to cycle)\n",
+                 # the hint after the tasks changes by itself, and a window cuts the row anywhere
+                 bypass + " · 27 background tasks · /tasks to s…\n", bypass + " · 57 background tasks · /tasks to see them   ✔ Update installed\n",
+                 bypass + " (shift+tab to…\n", bypass + " …\n", "  ⏵⏵ bypass permis…\n", "  ? for shortcuts · ← for agents\n",
+                 "  ✔ Update installed · Restart to update\n" + bypass + "\n",
+                 # right after a change of the account
+                 *(f"  {status}\n{bypass} · 57 background tasks · ↓ to manage\n" for status in (
+                     "Opus 5.6 · 5h 41% · 7d 42% · me@example.com · Example · next request uses me@example.org · Example", "Sonnet 5.6 · next request us…",
+                     "Opus 5.6 · previous account · restart to switch", "Opus 5.6 · 5h 4…", "Opus 5.6…", "Opus …", "previous account · next request uses me@example.com",
+                     "me@example.com · Example · restart to switch", "5h 41% · 7d 42% · me@example.com")),
+                 bypass + "\n\n  ⏺ main\n  ◯ general-purpose  Polling CI checks on PR #1 1m 2s · ↓ 2k tokens\n  ◯ general-purpose  waiting on 2 shells\n  ◯ general-p…\n  ↑ 3 more · ↓ 12 more\n",
+                 bypass + "\n\n  ↑ 3 more\n  ◯ general-purpose  waiting on 2 shells\n  ↓ 2 more\n", "  Other 9 · 5h 12.5% · 7d 3%\n" + bypass + "\n",
                  "  ⎿  Automatic continue stopped · your login changed or ended · send a prompt to continue\n" + bypass + "\n",
                  "  ⚠ Usage limit reached · Continuing shortly · esc to cancel\n" + bypass + "\n",
                  *(p.read_text() for p in sorted((REPO / "tests/fixtures/claude-below-box").glob("*.txt")))]
         for below in known:
             self.assertIsNone(pg.unknown_below(self.BOX + below, pg.CLAUDE, 100), below)
-        for row in ("Delete it? (yes/no)", "◉ Opus", "Opus", "Opus Sonnet Haiku", "Really? · 7d 3%", "◯ general-purpose  a helper with no list above it",
-                    "⏵⏵ bypass permissions on · Yes", "⏵⏵ bypass permissions on · Pick on…", "⏵⏵ bypass permissions on        Not logged in",
+        for row in ("Delete it? (yes/no)", "◉ Opus", "Opus", "Opus Sonnet Haiku", "Sonnet · Opus · Haiku", "Really? · 7d 3%", "◯ general-purpose  a helper with no list above it",
+                    "⏵⏵ Yes", "⏵⏵ Pick on…", "Yes, and bypass permissions on",
                     "⚠ Usage limit reached · Continuing automatically at 8pm · stop it?", "› main"):
             for below in (f"  {row}\n", f"{bypass}\n  {row}\n", f"  {row}\n{bypass}\n"):
                 why = pg.unknown_below(self.BOX + below, pg.CLAUDE, 100)
                 self.assertTrue(why and (row[:60] in why or "a dialog" in why or "frame" in why), (row, why))
+        self.assertIn("'Sonnet 5.6'", pg.unknown_below(self.BOX + f"  Opus 5.6\n  Sonnet 5.6\n{bypass}\n", pg.CLAUDE, 100), "one status line, not a list of models")
 
     def test_the_rows_a_long_line_of_ours_wraps_onto_are_its_own(self):
         line = "Read " + "x" * 115

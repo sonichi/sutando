@@ -1,0 +1,11 @@
+[38;5;244m────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+[39m  [38;5;246mOpus 5.6 · 7d 5% · Fable 8% · me@example.com · me@example.com's Organization[39m
+  [38;5;211m⏵⏵ bypass permissions on[38;5;246m · [38;5;44m27 background tasks[38;5;246m · /tasks to see subagents · esc to interrupt · ↓ to manage[39m
+
+  [1m⏺ main[0m
+  [38;5;246m◯ general-purpose[39m  [38;5;246mwaiting on 2 shells · Rebase the branch · since Sunday 1:23 PM[39m
+  [38;5;246m◯ general-purpose[39m  [38;5;246mCheck the tests                                                       [38;5;246m8h 41m 35s · ↓ 255.8k tokens[39m
+  [38;5;246m◯ general-purpose[39m  [38;5;246mRead the docs                                                         [38;5;246m8h 41m 38s · ↓ 255.2k tokens[39m
+  [38;5;246m◯ general-purpose[39m  [38;5;246mwaiting on 6 shells · Write the summary · since Sunday 1:23 PM[39m
+  [38;5;246m◯ general-purpose[39m  [38;5;246mwaiting on 1 shell · Compare two files · since 1:23 PM[39m
+  [38;5;246m↓ 2 more[39m

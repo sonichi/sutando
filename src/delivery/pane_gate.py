@@ -405,22 +405,22 @@ def dialog_below(capture: str, adapter: RuntimeAdapter, width: int = 0) -> Optio
     return f"a dialog stands below it ({kind})" if kind else None
 
 
-# What Claude Code draws below its input box while nothing there takes keys, each row as real screens showed it.
-_MODE_PART = r"""(?:\d+\ (?:shell|monitor|background\ task|agent|feedback\ draft)s?(?:,\ \d+\ (?:shell|monitor|background\ task|agent)s?)*
-    |esc\ to\ interrupt|←\ for\ agents|←\ \d+\ agents?|↓\ to\ manage)"""
-_MODE_ROW = re.compile(rf"""(?:⏵⏵|⏸)\ (?:bypass\ permissions|accept\ edits|auto\ mode|plan\ mode)\ on(?:\ \(shift\+tab\ to\ cycle\))?
-    (?:\ ·\ {_MODE_PART})*(?:\ ·\ (?P<cut>[^·]*)…)?""", re.X)
-_MODE_WORDS = ("esc to interrupt", "← for agents", "↓ to manage")
+# What Claude Code draws below its input box while nothing there takes keys, as real screens showed it. The mode row is
+# known by its start: its hints change with every version and moment, and a narrow window cuts it anywhere.
+_MODE_ROW = re.compile(r"(?:⏵⏵|⏸) (?:(?:bypass permissions|accept edits|auto mode|plan mode) on\b.*|(?P<cut>[a-z ]*)…)|\? for shortcuts\b.*")
+_MODES = ("bypass permissions on", "accept edits on", "auto mode on", "plan mode on")
+# Only right below the box: the status line Sutando sets, the model first, else a share of a limit or the account.
+_STATUS_ROW = re.compile(r"(?:Opus|Sonnet|Haiku|Fable) ?(?:\d.*|…)|claude-[a-z]+-\d.*|(?:[^·?:]{2,40} · )?(?:5h|7d) [\d.]+%.*"
+                         r"|previous account\b.*|[^\s@]+@[^\s@]+(?: · .*)?")
 _BELOW_ROWS = (
     re.compile(r"─+"),
-    # The status line Sutando sets: the model first, or a share of a limit.
-    re.compile(r"(?:Opus|Sonnet|Haiku|Fable) \d[\w.]*(?: \([^)]*\))?(?: · .*)?|claude-[a-z]+-[\w.\[\]-]+(?: · .*)?|[^·?:]{2,40} · (?:5h|7d) [\d.]+%.*"),
     re.compile(rf"⚠ [^?]*?(?:{LIMIT_WAIT.pattern})[^?]*|⚠ /usage-credits to continue now", re.I),
     re.compile(r"(?:⎿\s+)?Automatic continue stopped · your login changed or ended · send a prompt to continue"),
-    re.compile(r"⧉\s+[\w. -]+"),
+    re.compile(r"⧉\s+\S.*"),
+    re.compile(r"(?:✔ )?Update installed · .*"),
     re.compile(r"tmux focus-events off · add 'set -g focus-events on' to ~/\.tmux\.conf and reattach for focus tracking"),
 )
-_HELPER_HEAD, _HELPER_ROW = "⏺ main", re.compile(r"◯ [\w:.-]+ {2,}\S.*|[↑↓] \d+ more")
+_HELPER_HEAD, _HELPER_ROW = re.compile(r"⏺ ma(?:in|…).*|↑ \d+ more.*"), re.compile(r"⏺ main.*|◯ \S.*|[↑↓] \d+ more.*")
 
 
 def unknown_below(capture: str, adapter: RuntimeAdapter = CLAUDE, width: int = 0, staged: str = "") -> Optional[str]:
@@ -431,17 +431,17 @@ def unknown_below(capture: str, adapter: RuntimeAdapter = CLAUDE, width: int = 0
     why = dialog_below(capture, adapter, width)
     if why:
         return why
-    helpers = False
+    helpers, first = False, True
     for raw in after_prompt(capture, adapter, width).splitlines():
         row = _SGR.sub("", raw).strip()
         if not row or any(rx.fullmatch(row) for rx in _BELOW_ROWS):
             continue
+        status, first = first and _STATUS_ROW.fullmatch(row), False
         mode = _MODE_ROW.fullmatch(row)
-        cut = (mode and mode["cut"]) or ""
-        if mode and (not cut or any(w.startswith(cut) for w in _MODE_WORDS) or re.fullmatch(r"\d+ [a-z ]*(?:, \d+ [a-z ]*)*", cut)):
+        if status or (mode and (mode["cut"] is None or any(m.startswith(mode["cut"].rstrip()) for m in _MODES))):
             continue
-        helpers = helpers or row == _HELPER_HEAD
-        if helpers and (row == _HELPER_HEAD or _HELPER_ROW.fullmatch(row)):
+        helpers = helpers or bool(_HELPER_HEAD.fullmatch(row))
+        if helpers and _HELPER_ROW.fullmatch(row) or _HELPER_HEAD.fullmatch(row):
             continue
         return f"a line this does not know stands below it: '{row[:60]}'"
     return None
