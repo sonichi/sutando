@@ -494,10 +494,10 @@ def _valid_local_tid(tid: str) -> bool:
     if not isinstance(tid, str):
         return False
     try:
-        first, _seq = local_task_protocol.split_run_id(tid)
+        tid, _seq = local_task_protocol.split_run_id(tid)
     except ValueError:
         return False
-    return _valid_tid(first) or local_task_protocol.valid_local_task_id(first)
+    return _valid_tid(tid) or local_task_protocol.valid_local_task_id(tid)
 
 
 def _task_pending(tid: str) -> bool:
