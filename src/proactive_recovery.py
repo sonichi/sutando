@@ -104,31 +104,6 @@ def _sender_is_live(record: dict) -> bool:
     return None in (now.start_usec, record.get("start")) or now.start_usec == record["start"]
 
 
-def _end_cut_off(claim: Path, results_dir: Path, bridge: str) -> None:
-    """Put a claim away whose send was cut off. While that fails it stays a claim with its mark: never sent again."""
-    try:
-        from unsent_message import Fate, end_message
-    except ImportError:  # pragma: no cover - the package has no bridge that claims this way
-        return
-    if end_message(claim, results_dir, bridge, Fate.UNCONFIRMED):
-        clear_send(claim)
-        print(f"  [startup] {claim.name}: its send was cut off, so it may have arrived; not sent again", flush=True)
-
-
-def _sweep_marks(results_dir: Path) -> None:
-    """Remove marks whose message is gone, or was written anew: a crash came between putting it away and the mark."""
-    try:
-        marks = sorted((results_dir / _MARKS).glob("*.json"))
-        names = {p.name for p in results_dir.iterdir()}
-    except OSError:
-        return
-    for mark in marks:
-        claimed = any(n.startswith(f"{mark.stem}.sending") for n in names)
-        answer = not mark.stem.startswith("proactive-") and f"{mark.stem}.txt" in names
-        if not claimed and not answer and not _sender_is_live(_mark_record(mark)):
-            mark.unlink(missing_ok=True)
-
-
 def claim_for_delivery(path: Path, recipient: Optional[object]) -> Optional[Path]:
     """Claim only when a recipient exists: a claim moves the file out of the
     ``*.txt`` glob every other bridge polls, stranding mail meant for a peer."""
@@ -187,6 +162,31 @@ def _holder_is_live(name: str) -> bool:
     if not match:
         return False
     return claim_owner_may_be_alive(int(match.group(2)))
+
+
+def _end_cut_off(claim: Path, results_dir: Path, bridge: str) -> None:
+    """Put a claim away whose send was cut off. While that fails it stays a claim with its mark: never sent again."""
+    try:
+        from unsent_message import Fate, end_message
+    except ImportError:  # pragma: no cover - the package has no bridge that claims this way
+        return
+    if end_message(claim, results_dir, bridge, Fate.UNCONFIRMED):
+        clear_send(claim)
+        print(f"  [startup] {claim.name}: its send was cut off, so it may have arrived; not sent again", flush=True)
+
+
+def _sweep_marks(results_dir: Path) -> None:
+    """Remove marks whose message is gone, or was written anew: a crash came between putting it away and the mark."""
+    try:
+        marks = sorted((results_dir / _MARKS).glob("*.json"))
+        names = {p.name for p in results_dir.iterdir()}
+    except OSError:
+        return
+    for mark in marks:
+        claimed = any(n.startswith(f"{mark.stem}.sending") for n in names)
+        answer = not mark.stem.startswith("proactive-") and f"{mark.stem}.txt" in names
+        if not claimed and not answer and not _sender_is_live(_mark_record(mark)):
+            mark.unlink(missing_ok=True)
 
 
 def recover_orphan_sending_files(results_dir: Path, bridge: str = "discord") -> int:
