@@ -297,7 +297,7 @@ def main():
         kind = argv[0]
         text = _read_body_file(argv[2])
         if not text.strip():
-            sys.exit(f"ERROR: --body-file {argv[2]!r} is empty — refusing to post")
+            sys.exit("ERROR: the --body-file is empty — refusing to post")
     else:
         if len(argv) < 2:
             print(__doc__, file=sys.stderr)

@@ -31,7 +31,6 @@ the gate-off wrapper) is refused, and the launcher retries with backoff until th
 """
 from __future__ import annotations
 
-import argparse
 import hashlib
 import json
 import os
@@ -48,6 +47,7 @@ for _p in (str(_SRC), str(REPO / "packages" / "ag2-sparrow")):
         sys.path.insert(0, _p)
 
 import connections  # noqa: E402
+from quiet_args import QuietParser  # noqa: E402
 from workspace_default import resolve_workspace  # noqa: E402
 
 from ag2_sparrow.exit_codes import POLL_STALL_EXIT_CODE  # noqa: E402
@@ -387,7 +387,7 @@ def _lane_log(instance: str, workspace: Path) -> None:
 def main(argv=None, *, workspace: Optional[Path] = None, environ: Optional[Mapping[str, str]] = None,
          execve: Callable = os.execve, evict: Callable = evict_stray, alert: Callable = restart_alert,
          vault=None, legacy: Optional[Callable] = None, outside: Callable = outside_supervisor) -> int:
-    ap = argparse.ArgumentParser(description="run the host's core gateway bridge in place (sparrowd --core)")
+    ap = QuietParser(description="run the host's core gateway bridge in place (sparrowd --core)")
     ap.add_argument("--expect", default=None, metavar="INSTANCE",
                     help="the bridge sparrowd's scan decided on ('' = legacy); another one now stands down")
     args = ap.parse_args(argv)

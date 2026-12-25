@@ -153,7 +153,7 @@ def main() -> None:
         cmd_env(rest[:sep], rest[sep + 1:])
 
     else:
-        print(f"vault: unknown subcommand '{sub}'", file=sys.stderr)
+        print("vault: unknown subcommand", file=sys.stderr)      # not the word: it may be the secret
         print("Usage: vault.py list | get KEY | set KEY | delete KEY | env KEY... -- CMD", file=sys.stderr)
         sys.exit(1)
 

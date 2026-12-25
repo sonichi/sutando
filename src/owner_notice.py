@@ -257,8 +257,8 @@ def held_entries(workspace: Path) -> "list[tuple[str, str, int]]":
 
 
 def main(argv=None) -> int:
-    import argparse
-    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    from quiet_args import QuietParser
+    ap = QuietParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--workspace", default="", help="default: the resolved workspace")
     ap.add_argument("--key", required=True, help="what this notice is deduplicated by")
     ap.add_argument("--episode", default="", help="which notice for this key; a new one is a new episode")

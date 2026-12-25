@@ -6318,7 +6318,7 @@ def _send_cli_body(argv: list) -> str:
         raise SystemExit(f"ERROR: --body-file takes the body; drop {argv[2:]!r}")
     body = _read_body_file(argv[1])
     if not body.strip():
-        raise SystemExit(f"ERROR: --body-file {argv[1]!r} is empty — refusing to send")
+        raise SystemExit("ERROR: the --body-file is empty — refusing to send")
     return body
 
 

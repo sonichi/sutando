@@ -912,7 +912,7 @@ def resolve_body(message, body_file) -> str:
     from body_file import read_body_file
     text = read_body_file(body_file)
     if not text.strip():
-        raise SystemExit(f"ERROR: --body-file {body_file!r} is empty — refusing to send")
+        raise SystemExit("ERROR: the --body-file is empty — refusing to send")
     return text
 
 

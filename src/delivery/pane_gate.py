@@ -37,7 +37,6 @@ CLI:
 
 from __future__ import annotations
 
-import argparse
 import json
 import os
 import re
@@ -55,6 +54,7 @@ from cli_wedge import (PROVIDER_LIMIT_PATTERNS, FrameAbnormal, capture_pane,  # 
                        core_target, frame_abnormal, frame_working, needs_login_line, normalize,
                        state_id)
 from file_lock import locked_file  # noqa: E402  (cross-platform; never fcntl directly)
+from quiet_args import QuietParser  # noqa: E402
 from limit_wording import HIT_LIMIT, LIMIT_NOUN as _LIMIT_NOUN  # noqa: E402
 # The input-box parse is src/pane_composer.py's (bundled for claude-local); re-exported for importers.
 import pane_composer  # noqa: E402
@@ -920,7 +920,7 @@ def idle_stalls(workspace) -> dict:
 
 
 def main(argv: Optional[List[str]] = None) -> int:
-    ap = argparse.ArgumentParser(prog="pane_gate")
+    ap = QuietParser(prog="pane_gate")
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("safe-states")  # no --runtime: the state vocabulary is runtime-independent
     for name in ("classify", "pending", "after", "safe"):

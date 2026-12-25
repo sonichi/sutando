@@ -35,7 +35,6 @@ resolved by rundir.py — the same actor chain the daemon uses).
 """
 from __future__ import annotations
 
-import argparse
 import asyncio
 import json
 import os
@@ -53,6 +52,7 @@ sys.path.insert(0, str(_RUNTIME_API_DIR))
 from rundir import socket_path as _socket_path  # noqa: E402
 
 sys.path.append(str(_RUNTIME_API_DIR.parent))
+from quiet_args import QuietParser  # noqa: E402
 from terminal_session import TerminalSession, shell_line  # noqa: E402
 
 
@@ -780,7 +780,7 @@ def main(argv=None) -> int:
     # delegate must receive argv byte-for-byte or the two surfaces diverge.
     if raw and raw[0] == "outbox":
         return _delegate_outbox(raw[1:])
-    ap = argparse.ArgumentParser(prog="sutando-runtime")
+    ap = QuietParser(prog="sutando-runtime")
     sub = ap.add_subparsers(dest="group", required=True)
 
     apr = sub.add_parser("approval").add_subparsers(dest="cmd", required=True) \

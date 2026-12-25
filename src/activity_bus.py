@@ -385,8 +385,8 @@ def in_progress(workspace: Path, task_id: str, max_age: float = IN_PROGRESS_MAX_
 def _in_progress_cli(args: list[str]) -> int:
     """`in-progress <task_id> [--workspace W] [--max-age S]`: rc 0 when in progress, 1 when not,
     2 on a usage error. Unlike the emitting commands this one is a query, so it answers by rc."""
-    import argparse
-    ap = argparse.ArgumentParser(prog="activity_bus.py in-progress")
+    from quiet_args import QuietParser
+    ap = QuietParser(prog="activity_bus.py in-progress")
     ap.add_argument("task_id"); ap.add_argument("--workspace"); ap.add_argument("--max-age", type=float, default=IN_PROGRESS_MAX_AGE_S)
     try:
         a = ap.parse_args(args)
@@ -403,8 +403,8 @@ def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     if args and args[0] == "in-progress":
         return _in_progress_cli(args[1:])
-    import argparse
-    ap = argparse.ArgumentParser(description="activity bus CLI")
+    from quiet_args import QuietParser
+    ap = QuietParser(description="activity bus CLI")
     sub = ap.add_subparsers(dest="cmd", required=True)
     t = sub.add_parser("transition"); t.add_argument("to_phase", choices=PHASES)
     t.add_argument("--task-file"); t.add_argument("--task-id"); t.add_argument("--reason", default="")

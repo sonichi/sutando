@@ -575,12 +575,11 @@ def unknown_line(g: dict) -> str:
 
 
 def _usage_parser():
-    import argparse  # noqa: PLC0415
+    from quiet_args import QuietParser  # noqa: PLC0415
 
-    class Parser(argparse.ArgumentParser):
-        def error(self, message):
-            self.print_usage(sys.stderr)
-            self.exit(EXIT_USAGE, f"{self.prog}: error: {message}\n")
+    class Parser(QuietParser):
+        def exit(self, status=0, message=None):
+            super().exit(EXIT_USAGE if status == 2 else status, message)
     return Parser
 
 
