@@ -14128,7 +14128,13 @@ def run_all_checks() -> list[dict]:
         if _should_skip_bridge(channel_name, env_path):
             continue
         import chat_bridges
+        import single_instance
         if not chat_bridges.configured(channels_dir, channel_name):
+            continue
+        # Before the process probe: that one also sees the other install's bridge and would call this one running.
+        _refused = single_instance.refused_words(name, WORKSPACE_DIR, _pid_alive)
+        if _refused:
+            checks.append({"name": name, "status": "warn", "detail": _refused})
             continue
         try:
             # Anchor to the script suffix; find_pids preserves anchors on every OS.

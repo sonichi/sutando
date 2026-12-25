@@ -79,6 +79,8 @@ MAP = {
     # send_failure_policy.resolve_failed_send imports it; vendoring one without
     # the other ships a copy that dies on first call (ModuleNotFoundError).
     "src/proactive_recovery.py": "proactive_recovery.py",
+    # what a bridge does with its command line; the bridge asks it when a launcher starts it
+    "src/bridge_args.py": "bridge_args.py",
     # outbox core + its transport seam: src-canonical like send_failure_policy,
     # so the coverage gate (source = src) can see them.
     "src/outbox.py": "outbox.py",
