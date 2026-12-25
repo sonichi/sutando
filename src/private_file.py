@@ -34,6 +34,7 @@ CREATE_TRIES = 8
 # Where the app keeps sign-in files under its data folder: the folders a second name can be in.
 SIGN_IN_FOLDERS = ("channels/*", "workspace/.claude-sutando/channels/*", "workspace/.codex-sutando",
                    "workspace/state/auth", "sparrow/agents/*/codex-home")
+NO_ROOT = "the app's data folder is not known"
 UNLISTED = "Windows would not list its names here, and not all were found in the app's sign-in folders"
 
 
@@ -100,7 +101,7 @@ def why_names_not_ours(links: int, names: Optional[Sequence[tuple]], roots: Sequ
     if names is None or len(names) != links or len({path for path, _ in names}) != links:
         return "not all of its names could be listed"
     if not roots:
-        return "the app's data folder is not known"
+        return NO_ROOT
     if not all(set(above) & set(roots) for _, above in names):
         return "it has a name outside the app's data folder"
     return ""
@@ -149,12 +150,14 @@ def _why_names_block(layer: Any, handle: int, facts: Facts, roots: Optional[Sequ
         # A name added or removed while listing shows as changed facts on the same handle.
         if layer.facts(handle) == facts:
             names = found
-    if names is not None:
+    if names is not None or unlisted:
         for root in filter(None, roots):
             with contextlib.suppress(Exception):
                 folders.append(layer.folder(os.fspath(root)))
     why = why_names_not_ours(facts.links, names, folders)
-    return UNLISTED if why and unlisted else why
+    if why and unlisted:
+        return UNLISTED if folders else NO_ROOT
+    return why
 
 
 def _is_windows() -> bool:

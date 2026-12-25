@@ -980,10 +980,11 @@ class UnlistedNames(Case):
             os.link(first, self.app.joinpath(name))
         return first
 
-    def run_repair(self, path):
+    def run_repair(self, path, roots=None):
         win, said = UnlistedWindows(self.tmp), []
         with contextlib.redirect_stderr(io.StringIO()) as err:
-            done = private_file.repair(str(path), win=win, log=said.append, roots=[str(self.app)])
+            done = private_file.repair(str(path), win=win, log=said.append,
+                                       roots=[str(self.app)] if roots is None else roots)
         return done, win, err.getvalue()
 
     def modes(self, *names):
@@ -995,6 +996,15 @@ class UnlistedNames(Case):
         self.assertEqual((done, win.set), (private_file.Repair(skipped=why), []))
         self.assertEqual(self.modes(*names), [0o640] * len(names))
         self.assertEqual(err, f"private_file: {path}: open to another account and left alone: {why}\n")
+
+    def test_with_no_data_folder_known_that_is_the_reason_given(self):
+        names = ("channels/ag2space/.env", "workspace/.claude-sutando/channels/ag2space/.env")
+        first = self.file(*names)
+        for roots in ([], [""], [str(self.tmp / "absent")]):
+            with self.subTest(roots=roots):
+                done, win, _ = self.run_repair(first, roots=roots)
+                self.assertEqual((done, win.set), (private_file.Repair(skipped=NO_ROOT), []))
+        self.assertEqual(self.modes(*names), [0o640, 0o640])
 
     def test_the_relay_login_env_with_its_two_names_is_made_private(self):
         names = ("channels/ag2space/.env", "workspace/.claude-sutando/channels/ag2space/.env")
