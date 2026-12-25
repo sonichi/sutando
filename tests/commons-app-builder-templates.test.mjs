@@ -2671,15 +2671,15 @@ for (const a of ASKING) {
       assert.ok(!/who is who/.test(r.text()), r.text().slice(0, 300));
     });
   }
-  for (const yes of [3000, 15000, 20900, 21000, 21100, 25000]) {
+  for (const [waits, yes] of [3000, 15000, 20900, 21000, 21100, 25000].flatMap((t) => [[true, t], [false, t]])) {
     // The save gets no clear answer, its row shows, and the yes comes later: nothing says it failed.
-    const { b, r, st, timers } = await mountAsking(a.t, a.opts(), true);
+    const { b, r, st, timers } = await mountAsking(a.t, a.opts(), waits);
     b.fail.bare = true;
     let pressed = false;
     timers.at(1000, () => { pressed = a.press2(r); });
     timers.at(yes, () => { st.say('yes'); });
     await timers.drain(() => {});
-    check(`${a.t}/unclear-save-then-a-yes-at-${yes}-says-no-failure`, () => {
+    check(`${a.t}/unclear-save-then-a-yes-at-${yes}-${waits ? 'held' : 'refused'}-says-no-failure`, () => {
       assert.ok(pressed);
       assert.match(r.text(), a.added);
       assert.deepEqual(r.byId.get('notes').children.filter((x) => /bad/.test(x.className)).map((x) => x.textContent), []);
