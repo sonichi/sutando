@@ -84,6 +84,16 @@ class Files(unittest.TestCase):
                     done = self.run_file("-c", f"import runpy, sys; sys.argv[0] = 'sparrow_agent_bridge.py'; {start}", *words)
                     self.assertEqual((done.returncode, "BREACH" in done.stderr), (BREACH, True) if begins else (0, False), done.stderr[-400:])
 
+    def test_the_linux_binarys_start_file(self):
+        """The file build_linux_binary.sh writes, run as it is; the binary itself is smoke-tested where it is built."""
+        script = (REPO / "packages" / "ag2-sparrow" / "tools" / "build_linux_binary.sh").read_text()
+        start = self.root / "ag2-sparrow.py"
+        start.write_text(re.search(r"<<'EOF'\n(.*?)\nEOF\n", script, re.S).group(1))
+        for words, code in ((["--help"], 0), (["--hlep"], 64), (["status"], 64), ([], BREACH)):
+            with self.subTest(words=words):
+                done = self.run_file(str(start), *words)
+                self.assertEqual((done.returncode, "BREACH" in done.stderr), (code, code == BREACH), done.stderr[-400:])
+
     def test_a_word_is_no_bridge_start_either(self):
         for name in ("discord-bridge", "slack-bridge", "telegram-bridge"):
             with self.subTest(bridge=name):
