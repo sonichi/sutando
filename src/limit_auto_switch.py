@@ -30,9 +30,12 @@ offers another is that model's, so the shared sign-in's account is not switched 
 off; the account switch is for a limit naming no model, or one no other model can go on from.
 
     python3 src/limit_auto_switch.py status    # reads only: the setting, the list, and what each session would get now
+    python3 src/limit_auto_switch.py read-menu --session S --workspace W [--socket K]
+        # opens /model in that idle session, prints what it reads and what counts as free, chooses nothing and closes it
 """
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import re
@@ -42,6 +45,9 @@ import time
 import unicodedata
 from pathlib import Path
 from typing import Callable, Dict, Optional
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import model_menu, self_opened_gate, tmux_pane_keys  # noqa: E401, E402
 
 REPO = Path(__file__).resolve().parent.parent  # lint-workspace-resolution: allow-repo-root
 LEDGER = "limit-auto-switch.json"
@@ -68,6 +74,12 @@ OFF, SPENT, NONE, ESCAPED, SWITCHED, FAILED = "off", "spent", "none", "escaped",
 UNAVAILABLE, HELD, ASKED, READ = "unavailable", "held", "asked", "read"
 #: What the ledger may say while this session may still have its one switch.
 OPEN = (UNAVAILABLE,)
+#: What the ledger says while a switch is under way, until the owner heard how it ended (`told`).
+STARTED = "started"
+UNDER_WAY = (ASKED, STARTED, UNAVAILABLE)
+#: Something typed into the session, as its transcript shows it; a menu's focused row is not.
+_TYPED = re.compile(r"^\s*[❯>]\s+(?!\d+\.\s)(\S.*?)\s*$")
+_RULE = re.compile(r"^\s*[─━]{10,}")
 
 
 def _ledger_path(workspace: Path) -> Path:
@@ -142,12 +154,12 @@ def _is(model: str, other: Optional[str]) -> bool:
 def choose(rows, current: Optional[str], limited: Optional[str], avoid=(), order=()) -> Optional[dict]:
     """The one check for a model picked without the person: a row of Claude Code's own menu that names an exact version
     and is known to be free (never one marked unclear, never a 1M context), neither in use nor limited, by
-    the model card's order: its exact id first, then another version of that family, families it lacks last."""
+    the model card's order: its exact id first, then the newest version of that family, families it lacks last."""
     import runtime_models
 
     def rank(row):
         at = [2 * n if i == row["arg"] else 2 * n + 1 for n, i in enumerate(order) if _family(i) == _family(row["arg"])]
-        return min(at, default=2 * len(order))
+        return min(at, default=2 * len(order)), [-int(v) for v in re.findall(r"\d+", row["arg"])]
     free = [r for r in rows if r.get("model") and re.fullmatch(r"claude-[a-z]+(-\d+)+", r.get("arg") or "") and not r.get("unclear")
             and r["arg"] not in avoid and not runtime_models._same(r, current) and not runtime_models._same(r, limited)]
     return min(free, key=rank, default=None)
@@ -270,20 +282,48 @@ def _give_up(memo: Dict, workspace: Path, session: str, seat: Optional[str], not
     if memo.get("asked_at"):
         who, what = (f"{seat} hit", "its") if seat else ("I hit", "my")
         limit = f"{what} {memo['limited']} limit" if memo.get("limited") else "a usage limit"
-        tell_owner(workspace, f"{who} {limit}. {memo['note']} The session waits for you.", now)
+        if tell_owner(workspace, f"{who} {limit}. {memo['note']} The session waits for you.", now):
+            _told(workspace, session, now)
     return NONE
 
 
-def left_unfinished(workspace: Path, session: str, seat: Optional[str], now: Optional[float] = None) -> bool:
-    """A monitor just started: when the one before it was stopped after opening the model menu and before switching,
-    the refusal is off the screen and nobody would say so. The owner is told once; True when he was."""
-    now = time.time() if now is None else now
+def _told(workspace: Path, session: str, now: float) -> None:
+    """The owner heard how this session's switch ended: a monitor that starts later has nothing to add."""
     row = spent(workspace, session, now)
-    if not row or row.get("result") != ASKED or not _keep(workspace, session, {**row, "result": "interrupted"}, now):
+    if row:
+        _keep(workspace, session, {**row, "told": True}, now)
+
+
+def _last_typed(pane: Optional[str]) -> str:
+    """The last thing typed into the session, off its transcript: what stands in the input box is not sent yet."""
+    lines = (pane or "").splitlines()
+    rules = [i for i, ln in enumerate(lines) if _RULE.match(ln)]
+    typed = [m.group(1) for ln in lines[:rules[-2] if len(rules) > 1 else len(lines)] if (m := _TYPED.match(ln))]
+    return typed[-1] if typed else ""
+
+
+def cut_short(workspace: Path, session: str, seat: Optional[str], pane: Optional[str], now: float) -> bool:
+    """For a monitor that has just started and finds its session idle: the last one may have stopped in the middle of a
+    switch, after the menu took the refusal off the screen, so that no card follows. The owner is told once that the
+    session waits, while the last thing typed there is still that monitor's own /model. Nothing is typed or switched."""
+    row = spent(workspace, session, now)
+    if not row or row.get("told") or row.get("result") not in UNDER_WAY + (SWITCHED,):
         return False
-    who = f"{seat} hit a usage limit" if seat else "I hit a usage limit"
-    return tell_owner(workspace, f"{who}. The automatic switch was interrupted before it changed anything. "
-                                 "The session waits for you.", now)
+    typed, to = _last_typed(pane), str(row.get("to") or "")
+    ours = {ASKED: ("/model",), UNAVAILABLE: ("/model", f"/model {to}")}.get(row["result"], (f"/model {to}",))
+    if typed not in ours + (("/model",) if row["result"] == STARTED else ()):
+        return False            # someone went on there since
+    who, what = (f"{seat} hit", "its") if seat else ("I hit", "my")
+    # The ledger names the limited model, or the id of the one in use when the limit named none.
+    limit = f"{what} {row['from']} limit" if re.fullmatch(r"[A-Z][a-z]+", str(row.get("from") or "")) else "a usage limit"
+    did = {ASKED: "so I changed nothing", UNAVAILABLE: "so I changed nothing",
+           STARTED: f"so I cannot tell whether the switch to {to} was made",
+           SWITCHED: f"right after the switch to {to}"}[row["result"]]
+    if not tell_owner(workspace, f"{who} {limit}. The part of me that watches it was restarted in the middle of that, {did}. "
+                                 "The session waits for you.", now):
+        return False
+    _told(workspace, session, now)
+    return True
 
 
 def _held(memo: Dict, workspace: Path, session: str, had: Optional[dict], what: str, rc: int, now: float) -> str:
@@ -310,8 +350,8 @@ def quoted(text: str, most: int = 120) -> str:
 
 
 def _read_menu(memo: Dict, workspace: Path, socket: str, session: str, seat: Optional[str], pane: Optional[str],
-               send_key: Callable[[str], bool], had: Optional[dict], now: float, env, run) -> Optional[str]:
-    """One tick of reading `/model`: open it, read its rows, close it."""
+               look, press, had: Optional[dict], now: float, env, run) -> Optional[str]:
+    """One tick of reading `/model`: open it; on the next, read it whole and close it (model_menu.read)."""
     import runtime_models
     if memo.get("asked_at") is None:
         if not _may(memo, run):
@@ -322,31 +362,81 @@ def _read_menu(memo: Dict, workspace: Path, socket: str, session: str, seat: Opt
             memo["settled"] = True
             return FAILED       # unrecorded, it could repeat
         try:
+            _mark_opened(_state_dir(workspace), session)
+        except OSError:
+            pass        # unmarked, the monitor may ask about it: no reason to leave the session waiting
+        try:
             rc = run(["bash", str(REPO / "scripts" / "tmux-send-line.sh"), session, "/model", "--socket", socket,
                       "--refuse-if-pending"], capture_output=True, text=True, timeout=60, env=env, stdin=subprocess.DEVNULL).returncode
         except (OSError, subprocess.SubprocessError):
             rc = None
+        if rc != 0:
+            self_opened_gate.clear(_state_dir(workspace), session)
         if rc in _UNSENT:
             return _held(memo, workspace, session, had, "look which models are free", _UNSENT[rc], now)
         memo.update(asked_at=now, mine=True)
         memo.pop("note", None)
         return ASKED if rc == 0 else _give_up(memo, workspace, session, seat, UNREAD, now)
-    rows = runtime_models.free_models(pane)
-    if rows is not None:
-        memo.update(rows=rows, escaped=True)
-        send_key("Escape")
+    if not runtime_models.menu_open(pane):
+        if now - memo["asked_at"] < READ_S:
+            return None
+        if runtime_models._PICKER_HEAD["claude"].search(pane or ""):
+            press("Escape")     # the menu this opened, in a shape that is not understood
+        self_opened_gate.clear(_state_dir(workspace), session)
+        _give_up(memo, workspace, session, seat, UNREAD, now)
         return READ
-    if now - memo["asked_at"] < READ_S:
-        return None
-    if runtime_models._PICKER_HEAD["claude"].search(pane or ""):
-        send_key("Escape")      # the menu this opened, in a shape that is not understood
-    unknown = quoted(runtime_models.unknown_in_menu(pane))
-    _give_up(memo, workspace, session, seat, UNREAD + (f' It has words I do not know: "{unknown}".' if unknown else ""), now)
+    try:
+        got = model_menu.read(look, press)
+    finally:
+        self_opened_gate.clear(_state_dir(workspace), session)
+    if got["said"].startswith("Set model to"):
+        memo.update(settled=True, note=PICKED)      # by the person, while the menu was open: theirs stands
+        _keep(workspace, session, had, now)
+        return NONE
+    if got["rows"] is None:
+        unknown = quoted(got["why"])
+        _give_up(memo, workspace, session, seat, UNREAD + (f' It has words I do not know: "{unknown}".' if unknown else ""), now)
+        return READ
+    memo["rows"] = runtime_models.entries_of(got["rows"])
+    if not seat:
+        runtime_models.record(workspace, "claude", memo["rows"], now)
     return READ
+
+
+def _state_dir(workspace: Path) -> str:
+    return str(_ledger_path(workspace).parent)
+
+
+def _mark_opened(state_dir: str, session: str) -> None:
+    """Said before `/model` is typed: the menu is ours and being read, so the monitor asks nobody about it; one left open
+    all the same is closed once that time is over."""
+    self_opened_gate.record(state_dir, session, "limit-auto-switch", 5.0, model_menu.OPEN_S, attended_s=model_menu.OPEN_S)
+
+
+#: The menu is on screen, the pane is in no mode, and no person's typing lease stands on it.
+_IN_MENU = "#{&&:#{C:Select model},#{&&:#{==:#{pane_in_mode},0},#{==:#{%s},}}}" % tmux_pane_keys.TYPIST_OPTION
+
+
+def press_in_menu(socket: str, session: str, key: str, run=subprocess.run) -> bool:
+    """Down or Escape to the model menu, only while the pane shows it: tmux looks and sends in one step. Not through
+    src/tmux-pane-keys.sh, whose claim takes seconds on a busy computer and would leave the menu standing there: neither
+    key chooses or types anything, and `read` looks after each. A launcher's hold (hold_gate) stands."""
+    if key not in ("Down", "Escape"):
+        raise ValueError(f"no key for reading a menu: {key}")
+    pane = f"={session}:"
+    with tmux_pane_keys.hold_gate() as may:
+        if not may:
+            return False
+        try:
+            return run(["tmux", "-S", socket, "if-shell", "-F", "-t", pane, _IN_MENU, f"send-keys -t '{pane}' {key}"],
+                       capture_output=True, text=True, timeout=10, stdin=subprocess.DEVNULL).returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            return False
 
 
 def step(memo: Dict, workspace: Path, socket: str, session: str, runtime: Optional[str], prompt: Optional[str],
          *, seat: Optional[str], current: Optional[str], menu: bool, send_key: Callable[[str], bool], pane: Optional[str] = None,
+         look: Optional[Callable[[], Optional[str]]] = None, press: Optional[Callable[[str], object]] = None,
          ready: bool = True, own: bool = False, env: Optional[dict] = None, now: Optional[float] = None,
          run=subprocess.run) -> Optional[str]:
     """One tick of a limit episode. `memo` lives for the episode (the caller drops it once the pane leaves the limit);
@@ -390,13 +480,9 @@ def step(memo: Dict, workspace: Path, socket: str, session: str, runtime: Option
     if "rows" not in memo:
         if memo.get("asked_at") is None and not ready:
             return None
-        return _read_menu(memo, workspace, socket, session, seat, pane, send_key, had, now, env, run)
+        return _read_menu(memo, workspace, socket, session, seat, pane, look or (lambda: pane),
+                          press or (lambda key: press_in_menu(socket, session, key)), had, now, env, run)
     if not ready:
-        import runtime_models
-        if runtime_models.parse_picker(pane, "claude") and memo.setdefault("closing", 0) < TRIES:
-            memo["closing"] += 1        # its Escape did not land
-            send_key("Escape")
-            return READ
         return None
     avoid = list(memo.get("unavailable") or (had or {}).get("unavailable") or [])
     choice = choose(memo["rows"], current, limited, avoid, card_order(run))
@@ -408,7 +494,7 @@ def step(memo: Dict, workspace: Path, socket: str, session: str, runtime: Option
         _keep(workspace, session, had, now)
         return OFF
     arg, name = choice["arg"], choice.get("label") or choice["arg"]
-    row = {"at": now, "from": limited or current, "to": arg, "seat": seat or "", "result": "started", "unavailable": avoid}
+    row = {"at": now, "from": limited or current, "to": arg, "seat": seat or "", "result": STARTED, "unavailable": avoid}
     memo["settled"] = True
     if not _keep(workspace, session, row, now):
         return FAILED           # unrecorded, a switch could repeat: none is made
@@ -482,8 +568,65 @@ def monitor_started(session: str, run=subprocess.run) -> Optional[float]:
     return max(at, default=None)
 
 
-if __name__ == "__main__":
-    if sys.argv[1:] != ["status"]:
-        sys.exit("usage: limit_auto_switch.py status")
+def read_menu_by_hand(socket: str, session: str, workspace: Path, run=subprocess.run, sleep=time.sleep) -> int:
+    """Open, read, print, close; nothing is chosen. 0 when the menu was read whole and the model was kept."""
+    import runtime_models
+
+    def look() -> str:
+        out = run(["tmux", "-S", socket, "capture-pane", "-p", "-t", f"={session}:"], capture_output=True, text=True, timeout=10)
+        return out.stdout if out.returncode == 0 else ""
+    state_dir = _state_dir(workspace)
+    if not os.path.isdir(state_dir):
+        print(f"no state folder in {workspace}: nothing opened")
+        return 2
+    if re.search(r"esc to interrupt", look(), re.I):
+        print("the session is working: nothing opened")
+        return 2
+    _mark_opened(state_dir, session)
+    try:
+        sent = run(["bash", str(REPO / "scripts" / "tmux-send-line.sh"), session, "/model", "--socket", socket,
+                    "--refuse-if-pending"], capture_output=True, text=True, timeout=60)
+        if sent.returncode:
+            print(f"nothing opened: {(sent.stderr or '').strip()}")
+            return 2
+        for _ in range(40):
+            if runtime_models.menu_open(look()):
+                break
+            sleep(0.25)
+        got = model_menu.read(look, lambda key: press_in_menu(socket, session, key), sleep)
+    finally:
+        self_opened_gate.clear(state_dir, session)
+    for number, text in sorted((got["rows"] or {}).items()):
+        kind = "free" if runtime_models._free_row(text) else "paid" if runtime_models._PAID_ROW.fullmatch(text.strip()) \
+            else "known, never picked by itself"
+        print(f"{number}. {' '.join(text.split())}  [{kind}]")
+    print(f"menu closed: {'yes' if got['closed'] else 'NO'}; Claude Code says: {got['said'] or 'nothing'}")
+    if got["rows"] is None:
+        print(f"menu not understood, nothing counts as free: {quoted(got['why'])}")
+        return 1
+    free = [e for e in runtime_models.entries_of(got["rows"]) if not e.get("unclear")]
+    first = choose(free, None, None, (), card_order(run))
+    print("free: " + (", ".join(e["label"] for e in free) or "none"))
+    print("a Fable limit would take: " + ((choose(free, None, "Fable", (), card_order(run)) or {}).get("label") or "nothing")
+          + "; an Opus limit: " + ((choose(free, None, "Opus", (), card_order(run)) or {}).get("label") or "nothing"))
+    return 0 if first else 1
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(prog="limit_auto_switch.py")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("status")
+    menu = sub.add_parser("read-menu")
+    menu.add_argument("--session", required=True)
+    menu.add_argument("--workspace", required=True, type=Path)
+    menu.add_argument("--socket", default="/tmp/sutando-tmux.sock")
+    args = ap.parse_args(argv)
+    if args.cmd == "read-menu":
+        return read_menu_by_hand(args.socket, args.session, args.workspace)
     from workspace_default import resolve_workspace
     print(status(resolve_workspace(migrate=False)))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

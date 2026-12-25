@@ -1455,7 +1455,7 @@ def own_offer(state, detail, kind, off=None):
 
 
 def auto_switch_step(memo, workspace, socket, session, runtime, seat, state, kind, prompt, now,
-                     enabled=True, step=None, send=None, pane=None, own=False):
+                     enabled=True, step=None, send=None, pane=None, own=False, look=None, press=None):
     """(what limit_auto_switch did this tick or None, memo to keep). Runs while the settled pane stands at a
     usage limit the CLI offers no fallback of its own for (none in _AUTO_ANSWER), and after an Escape it
     sent there once this session is idle-ready, or while the model menu it opened is up; the memo is dropped once the limit is gone for AUTO_SWITCH_KEEP_S."""
@@ -1479,12 +1479,31 @@ def auto_switch_step(memo, workspace, socket, session, runtime, seat, state, kin
             memo, workspace, socket, session, runtime, prompt if at_limit else None, seat=seat, current=current,
             menu=at_limit and tui_gate.parse_options(prompt)[1] is not None,
             send_key=send or (lambda k: send_keys(socket, session, k)), env=env, now=now, pane=pane, own=own,
+            look=look or (lambda: _ANSI_SGR.sub("", capture_styled(socket, session) or "")), press=press,
             ready=bool(at_limit or state == "idle-ready"))
     except Exception as exc:  # noqa: BLE001 - the card follows as before
         print(f"limit auto-switch failed: {exc}", file=_sys.stderr, flush=True)
         memo["settled"] = True
         return None, memo
     return did, memo
+
+
+def cut_short_step(pending, workspace, session, seat, state, kind, prompt, pane, now, enabled=True, tell=None):
+    """Whether this monitor, started a moment ago, still has to look for a model switch the last one left in the middle
+    (limit_auto_switch.cut_short). It looks once: when the session is first idle, or never when a limit is on screen,
+    whose own card follows."""
+    if not pending or not enabled:
+        return False
+    if state in ("blocked-human", "blocked-known") and is_usage_limit(kind, prompt):
+        return False
+    if state != "idle-ready":
+        return True
+    import limit_auto_switch
+    try:
+        (tell or limit_auto_switch.cut_short)(workspace, session, seat, pane, now)
+    except Exception as exc:  # noqa: BLE001 - only the line is lost
+        print(f"limit auto-switch: a switch left in the middle was not looked at: {exc}", file=_sys.stderr, flush=True)
+    return False
 
 
 def auto_switch_outcome(did, now):
@@ -2139,6 +2158,7 @@ def main():
     typed_episodes = {}
     follow_up = None
     auto_memo = {}
+    just_started = True
     account_memo = {}
     resumed_at = None
     idle_ticks = 0
@@ -2168,9 +2188,6 @@ def main():
             lambda *parts: print(*parts, file=_sys.stderr, flush=True)),
             lambda *parts: print(*parts, file=_sys.stderr, flush=True))
     tick = None
-    if a.auto_answer:
-        import limit_auto_switch
-        limit_auto_switch.left_unfinished(workspace, a.session, a.seat or None)
     if a.seat and not a.once:
         import core_monitor_reload
         tick = core_monitor_reload.TickLock(a.out)
@@ -2239,6 +2256,10 @@ def main():
         else:
             stable_prompt = 0
             last_prompt = None
+        if self_opened_gate.attended(self_opened_gate.load(state_dir, a.session), session=a.session, kind=seen_kind,
+                                     now=time.time()):
+            settling = True  # a menu Sutando opened and is reading: no question to anybody
+            state, detail, prompt, kind = "running", "reading a menu it opened", None, None
         if login_settling:
             settling = True
             state, detail, prompt, kind = "running", "processing (sign-in check settling)", None, None
@@ -2250,6 +2271,8 @@ def main():
             prompt, a.auto_answer, readable=bool(pane and pane.strip()))
         if account_acted:
             last_answered = {"kind": kind, "key": "continue-account", "at": time.time()}
+        just_started = cut_short_step(just_started, workspace, a.session, a.seat or None, state, kind, prompt, pane,
+                                      time.time(), a.auto_answer)
         # The owner's automatic switch on a usage limit, before any card or hold for it.
         auto_did, auto_memo = auto_switch_step(auto_memo, workspace, a.socket, a.session, runtime, a.seat or None,
                                                state, kind, prompt, time.time(), a.auto_answer, pane=pane, own=own)
