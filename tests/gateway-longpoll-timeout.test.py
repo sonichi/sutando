@@ -448,6 +448,8 @@ class QuickEmptyAnswerTest(unittest.TestCase):
                 at.append(clock.now - start)
                 took, tasks = answers.pop(0) if len(answers) > 1 else answers[0]
                 clock.now += took + 0.001        # no answer takes no time at all
+                if isinstance(tasks, Exception):
+                    raise tasks
                 return {"tasks": tasks}
             self.gw._req, self.gw.URL = req, url
             self.gw._quick_empty_pause = loop._saved["_quick_empty_pause"]
@@ -527,6 +529,10 @@ class QuickEmptyAnswerTest(unittest.TestCase):
     def test_a_relay_that_may_answer_at_once_is_asked_every_two_seconds(self):
         at = self.polls_at([(0.0, [])], url="https://relay.example.org")
         self.assertEqual([round(b - a) for a, b in zip(at, at[1:])][:4], [1, 2, 2, 2])
+
+    def test_a_poll_that_timed_out_is_no_answer_so_no_pause_follows_it(self):
+        at = self.polls_at([(0.0, []), (0.0, []), (0.0, TimeoutError("read timed out")), (0.0, [])], until=20.0)
+        self.assertEqual([round(b - a) for a, b in zip(at, at[1:])][:4], [1, 2, 0, 4])
 
     def test_a_held_poll_and_one_that_brought_a_task_are_followed_by_the_next_at_once(self):
         held = float(self.gw.POLL_WAIT)
