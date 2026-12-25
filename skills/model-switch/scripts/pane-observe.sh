@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# pane-observe.sh <session> --socket PATH --model M [--settings FILE] [--pane ID --expected-pid PID] (--count | --wait --baseline N [--timeout S] [--answer-enter] | --cancel)
+# pane-observe.sh <session> --socket PATH --model M [--settings FILE] [--pane ID --expected-pid PID] (--count | --wait --baseline N [--timeout S] [--answer-enter [--only-while CMD]] | --cancel)
 # With --pane, every read and key goes to that pane id and only while its process is PID; else CHANGED (exit 13).
 # Acceptance = a "Set model to <family> [<version>]" line for the REQUESTED model; any other model's line does not count.
 set -u
 SESSION="${1:?session}"; shift
-SOCK=""; MODE=""; BASE=0; TIMEOUT=20; ANSWER=""; REQ=""; SETTINGS=""; EXPECT=(); PANE=""; EXPID=""
+SOCK=""; MODE=""; BASE=0; TIMEOUT=20; ANSWER=""; REQ=""; SETTINGS=""; EXPECT=(); PANE=""; EXPID=""; ONLY_WHILE=""
 while [ $# -gt 0 ]; do case "$1" in
   --socket) SOCK="${2:?}"; shift;; --count) MODE=count;; --wait) MODE=wait;; --cancel) MODE=cancel;;
-  --baseline) BASE="${2:?}"; shift;; --timeout) TIMEOUT="${2:?}"; shift;; --answer-enter) ANSWER=1;; --model) REQ="${2:?}"; shift;; --settings) SETTINGS="${2:?}"; shift;; --expected-pid) EXPID="${2:?}"; EXPECT=(--expected-pid "$EXPID"); shift;; --pane) PANE="${2:?}"; shift;;
+  --baseline) BASE="${2:?}"; shift;; --timeout) TIMEOUT="${2:?}"; shift;; --answer-enter) ANSWER=1;; --only-while) ONLY_WHILE="${2:?}"; shift;; --model) REQ="${2:?}"; shift;; --settings) SETTINGS="${2:?}"; shift;; --expected-pid) EXPID="${2:?}"; EXPECT=(--expected-pid "$EXPID"); shift;; --pane) PANE="${2:?}"; shift;;
   *) echo "pane-observe: unknown arg $1" >&2; exit 2;;
 esac; shift; done
 { [ -z "$PANE" ] || [ -n "$EXPID" ]; } || { echo "pane-observe: --pane needs --expected-pid" >&2; exit 2; }
@@ -40,6 +40,10 @@ case "$MODE" in
   *) echo "pane-observe: one of --count/--wait/--cancel" >&2; exit 2;;
 esac
 # The sender's status (1 not sent, 75 busy, 124 revoked, 125 may have applied) is the verdict, not a timeout.
+# --only-while: CMD is run right before that Enter, 5 s at most; once it fails none goes (exit 14).
+if [ -n "$ANSWER" ] && [ -n "$ONLY_WHILE" ]; then
+  . "$REPO_ROOT/src/bounded-wait.sh"; run_bounded 5 -- bash -c "$ONLY_WHILE" > /dev/null 2>&1 8>&- 9>&- || exit 14
+fi
 if [ -n "$ANSWER" ]; then bash "$PANE_KEYS" --python "$PY" -S "$SOCK" -t "${PANE:-$SESSION}" ${EXPECT[@]+"${EXPECT[@]}"} -- Enter || exit $?; fi
 # A NEW matching line (count above baseline) is the switch; the dialog means the CLI waits on a human.
 deadline=$(( $(date +%s) + TIMEOUT ))
