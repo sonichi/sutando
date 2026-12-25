@@ -29,6 +29,10 @@ from ag2_sparrow.adapters.hatch import cli, keepalive, owner_ask, runtime_text, 
 AGENT, ASKER, ROOM, TID = "@muse.agent:example.org", "@dot.agent:example.org", "!design:example.org", "task-1784700000001"
 
 
+# matrix.to's link to a member, as the server writes a mention.
+MEMBER = "https://matrix.to/" + f"#/{AGENT}"
+
+
 class StillOpen(unittest.TestCase):
     def setUp(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -191,11 +195,52 @@ class StillOpen(unittest.TestCase):
         said = f"{AGENT} {line}"
         yield from (("as sent", said), ("alone", line), ("curly", said.replace("'", "\u2019")), ("bold", f"**{said}**"),
                     ("bold words", f"{AGENT} **{line}**"), ("odd spaces", said.replace(" ", "\u00a0 ")), ("escaped", said.replace("'", "&#39;")),
-                    ("a mention link", f"[@Muse Agent](https://link.example.org/{AGENT}) {line}"),
-                    ("a mention link by name", f"**[Muse Agent](https://link.example.org/{AGENT})**: {line}"),
-                    ("an HTML mention", f'<a href="https://link.example.org/{AGENT}">Muse Agent</a>: {line}'),
-                    ("all of it", f"[Muse Agent](https://link.example.org/{AGENT}) *{line}*".replace("'", "\u2019")),
-                    ("a prefix", f"[AG2Space {ASKER}] {said}"))
+                    ("a mention link", f"[@Muse Agent]({MEMBER}) {line}"),
+                    ("a mention link by name", f"**[Muse Agent]({MEMBER})**: {line}"),
+                    ("an HTML mention", f'<a href="{MEMBER}">Muse Agent</a>: {line}'),
+                    ("all of it", f"[Muse Agent]({MEMBER}) *{line}*".replace("'", "\u2019")),
+                    ("a prefix", f"[AG2Space {ASKER}] {said}"),
+                    ("an escaped mention link", f"[Muse]({MEMBER.replace('@', '%40').replace(':example', '%3Aexample')}) {line}"),
+                    ("a link to the plain address", f"[Muse]({AGENT}), {line}"), ("tags", f"<p><strong>{said}</strong></p>"))
+
+    def own_words(self, line):
+        """The line beside words of the sender's own that a client or a reader may take for wrapping."""
+        q = "Which step is blocked?"
+        yield from (("a link", f"[{q}](https://example.org/x) {line}"), ("a mention, then a link", f"{AGENT} [{q}](https://example.org/x) {line}"),
+                    ("an HTML link", f'<a href="https://example.org/x">{q}</a> {line}'),
+                    ("angle brackets", f"<{q}> {line}"), ("a mention, then angle brackets", f"{AGENT} <{q.lower()}> {line}"),
+                    ("escaped angle brackets", f"&lt;{q}&gt; {line}"), ("a tag with words", f"<b {q}> {line}"),
+                    ("a room link", "[Which room?](https://matrix.to/" + f"#/{ROOM}) {line}"), ("a bare address", f"<https://example.org/x> {line}"),
+                    ("a link that only names a member", f"[{q}](https://example.org/{AGENT}) {line}"),
+                    ("a handle", f"@which-step? {line}"), ("a prefix of their own", f"[AG2Space {q}] {line}"),
+                    ("a quote of their own", f"> <why?> {q}  {line}"), ("a picture", f"[Photo attached: /tmp/a.png] {line}"),
+                    ("a file", f"[File attached: /tmp/a.pdf] {line}"),
+                    ("a file not fetched", f"[ag2space-media: https://example.org/m name=a.pdf kind=m.file] {line}"),
+                    ("two mentions", f"{AGENT} {ASKER} {line}"), ("the line is a link", f"[{line}](https://example.org/x)"))
+
+    def test_an_agents_own_words_beside_a_line_are_never_closed(self):
+        n = 0
+        for line in self.LINES:
+            for name, text in self.own_words(line):
+                for sender in (ASKER, self.PERSON):
+                    with self.subTest(name, line=line, sender=sender):
+                        self.clear()
+                        n += 1
+                        tid = f"task-17848600{n:05}"
+                        self.task(tid, sender=sender, text=text)
+                        code, said = self.wait(tid)
+                        self.assertEqual((code, self.lines()), (cli.REPLY_POSTED, [self.body(still_open.WAIT_LINE, sender)]), said)
+                        self.assertFalse((self.results / f"{tid}.txt").exists(), "the item stays open")
+
+    def test_a_persons_question_after_a_pasted_line_hears_back(self):
+        for n, (name, text) in enumerate(self.own_words(still_open.WAIT_LINE)):
+            with self.subTest(name):
+                self.clear()
+                first, second = f"task-17848700{n:05}", f"task-17848800{n:05}"
+                for tid, words in ((first, still_open.WAIT_LINE), (second, text)):
+                    self.task(tid, sender=self.PERSON, text=words)
+                    self.assertEqual(self.wait(tid)[0], cli.REPLY_POSTED)
+                self.assertEqual(len(self.lines()), 2)
 
     def test_another_agents_line_gets_none_back_whatever_became_of_its_characters(self):
         n = 0
