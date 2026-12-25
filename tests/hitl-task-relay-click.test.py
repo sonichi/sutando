@@ -95,8 +95,7 @@ class TaskRelayClickTests(unittest.TestCase):
                 out = rgb._handle_hitl_action(t)
                 self.assertTrue(str(out).startswith("refused:"), out)
                 self.assertIsNone(self.mgr.get(self.req.id).chosen_action)
-                self.assertTrue(rgb._hitl_control_body(out).startswith(
-                    "That click did not apply"))
+                self.assertEqual(rgb._hitl_control_body(out), "Only the owner can answer this card.")
 
     def test_missing_and_owner_tier_allow_owner_clicks(self):
         missing = self._task(hitl_action={

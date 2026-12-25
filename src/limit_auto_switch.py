@@ -75,13 +75,14 @@ _TURN = re.compile(r"^\s*[❯>]\s+(?!\d+\.|/rate-limit-options\b)\S")
 OFF, SPENT, NONE, ESCAPED, SWITCHED, FAILED = "off", "spent", "none", "escaped", "switched", "failed"
 UNAVAILABLE, HELD, ASKED, READ = "unavailable", "held", "asked", "read"
 #: What the ledger may say while this session may still have its one switch.
-OPEN = (UNAVAILABLE,)
+OPEN = (UNAVAILABLE, HELD)
 #: What the ledger says while a switch is under way, until the owner heard how it ended (`told`).
 STARTED = "started"
-UNDER_WAY = (ASKED, STARTED, UNAVAILABLE)
+UNDER_WAY = (ASKED, STARTED, UNAVAILABLE, HELD)
 #: Something typed into the session, as its transcript shows it; a menu's focused row is not.
 _TYPED = re.compile(r"^\s*[❯>]\s+(?!\d+\.\s)(\S.*?)\s*$")
 _RULE = re.compile(r"^\s*[─━]{10,}")
+_SET = re.compile(r"^\s*⎿\s+Set model to\b")
 
 
 def _ledger_path(workspace: Path) -> Path:
@@ -296,12 +297,16 @@ def _told(workspace: Path, session: str, now: float) -> None:
         _keep(workspace, session, {**row, "told": True}, now)
 
 
-def _last_typed(pane: Optional[str]) -> str:
-    """The last thing typed into the session, off its transcript: what stands in the input box is not sent yet."""
+def _last_typed(pane: Optional[str]) -> tuple:
+    """(the last thing typed into the session, whether a model was set right below it), off its transcript: what stands
+    in the input box is not sent yet, and what stands above that line belongs to something older."""
     lines = (pane or "").splitlines()
     rules = [i for i, ln in enumerate(lines) if _RULE.match(ln)]
-    typed = [m.group(1) for ln in lines[:rules[-2] if len(rules) > 1 else len(lines)] if (m := _TYPED.match(ln))]
-    return typed[-1] if typed else ""
+    lines = lines[:rules[-2] if len(rules) > 1 else len(lines)]
+    at = max((i for i, ln in enumerate(lines) if _TYPED.match(ln)), default=None)
+    if at is None:
+        return "", False
+    return _TYPED.match(lines[at]).group(1), any(_SET.match(ln) for ln in lines[at + 1:])
 
 
 def cut_short(workspace: Path, session: str, seat: Optional[str], pane: Optional[str], now: float) -> bool:
@@ -311,14 +316,16 @@ def cut_short(workspace: Path, session: str, seat: Optional[str], pane: Optional
     row = spent(workspace, session, now)
     if not row or row.get("told") or row.get("result") not in UNDER_WAY + (SWITCHED,):
         return False
-    typed, to = _last_typed(pane), str(row.get("to") or "")
-    ours = {ASKED: ("/model",), UNAVAILABLE: ("/model", f"/model {to}")}.get(row["result"], (f"/model {to}",))
+    (typed, was_set), to = _last_typed(pane), str(row.get("to") or "")
+    ours = {ASKED: ("/model",), HELD: ("/model", f"/model {to}"), UNAVAILABLE: ("/model", f"/model {to}")}.get(row["result"], (f"/model {to}",))
     if typed not in ours + (("/model",) if row["result"] == STARTED else ()):
         return False            # someone went on there since
+    if was_set and (typed == "/model" or row["result"] in (HELD, UNAVAILABLE)):
+        return False            # the monitor only reads that menu, and its own switch was refused: the person set a model
     who, what = (f"{seat} hit", "its") if seat else ("I hit", "my")
     # The ledger names the limited model, or the id of the one in use when the limit named none.
     limit = f"{what} {row['from']} limit" if re.fullmatch(r"[A-Z][a-z]+", str(row.get("from") or "")) else "a usage limit"
-    did = {ASKED: "so I changed nothing", UNAVAILABLE: "so I changed nothing",
+    did = {ASKED: "so I changed nothing", HELD: "so I changed nothing", UNAVAILABLE: "so I changed nothing",
            STARTED: f"so I cannot tell whether the switch to {to} was made",
            SWITCHED: f"right after the switch to {to}"}[row["result"]]
     if not tell_owner(workspace, f"{who} {limit}. The part of me that watches it was restarted in the middle of that, {did}. "
@@ -328,11 +335,28 @@ def cut_short(workspace: Path, session: str, seat: Optional[str], pane: Optional
     return True
 
 
-def _held(memo: Dict, workspace: Path, session: str, had: Optional[dict], what: str, rc: int, now: float) -> str:
-    """Nothing was typed: tried again later, and the window is not spent for it."""
+def _told_before(memo: Dict, had: Optional[dict]) -> bool:
+    """Whether the owner already heard that the switch for this same limit did not work."""
+    return bool(had and had.get("told") and had.get("result") in OPEN and had.get("from") == (memo.get("limited") or memo.get("current")))
+
+
+def _held(memo: Dict, workspace: Path, session: str, seat: Optional[str], had: Optional[dict], what: str, rc: int, now: float) -> str:
+    """Nothing was typed: tried again later, and the window is not spent for it. After the last try the owner is told, once
+    per limit, when the menu had taken the refusal off the screen: no card follows then."""
     tries = memo.get("tries", 0) + 1
     memo.update(settled=tries >= TRIES, tries=tries, again=now + RETRY_S, note=f"I could not {what} by myself yet: {OURS_RC[rc]}.")
-    _keep(workspace, session, had, now)
+    if not memo.get("mine"):
+        _keep(workspace, session, had, now)
+        return HELD
+    limited, avoid, told = memo.get("limited"), _avoid(memo, had), _told_before(memo, had)
+    _keep(workspace, session, {"at": had["at"] if told else now, "from": limited or memo.get("current"), "seat": seat or "", "result": HELD,
+                               "to": (spent(workspace, session, now) or {}).get("to") or "", "unavailable": avoid, "told": told}, now)
+    if tries >= TRIES and not told:
+        who, its = (f"{seat} hit its", f"{seat}'s") if seat else ("I hit my", "my")
+        if tell_owner(workspace, f"{who} {f'{limited} limit' if limited else 'usage limit'}, and the automatic switch to another model did not "
+                                 f"work: I tried {tries} times to {what}, but {OURS_RC[rc]}. The session waits for you. In {its} terminal, "
+                                 "send or clear any text left in the input box, type /model to pick another model, then type continue.", now):
+            _told(workspace, session, now)
     return HELD
 
 
@@ -361,7 +385,7 @@ def _read_menu(memo: Dict, workspace: Path, socket: str, session: str, seat: Opt
             memo.pop("note", None)
             return OFF
         if not _keep(workspace, session, {"at": now, "from": memo.get("limited") or memo.get("current"), "seat": seat or "",
-                                          "result": ASKED, "unavailable": _avoid(memo, had)}, now):
+                                          "result": ASKED, "unavailable": _avoid(memo, had), "told": _told_before(memo, had)}, now):
             memo["settled"] = True
             return FAILED       # unrecorded, it could repeat
         memo["before"] = look()
@@ -377,7 +401,7 @@ def _read_menu(memo: Dict, workspace: Path, socket: str, session: str, seat: Opt
         if rc != 0:
             self_opened_gate.clear(_state_dir(workspace), session)
         if rc in _UNSENT:
-            return _held(memo, workspace, session, had, "look which models are free", _UNSENT[rc], now)
+            return _held(memo, workspace, session, seat, had, "look which models are free", _UNSENT[rc], now)
         memo.update(asked_at=now, mine=True, reads=memo.get("reads", 0) + 1)
         if not memo.get("unavailable"):
             memo.pop("note", None)
@@ -535,12 +559,12 @@ def step(memo: Dict, workspace: Path, socket: str, session: str, runtime: Option
     except (OSError, subprocess.SubprocessError):
         rc = None
     if rc in OURS_RC:
-        return _held(memo, workspace, session, had, f"switch to {name}", rc, now)
+        return _held(memo, workspace, session, seat, had, f"switch to {name}", rc, now)
     if rc == UNAVAILABLE_RC:            # the next one is chosen on the next tick, until none is left
         memo.update(settled=False, unavailable=avoid + [arg], note=" ".join(filter(None, (
             memo.get("note"), f"I tried to switch to {name} by myself, but this account cannot use it."))))
         _look_again(memo)           # the next choice gets a look of its own
-        _keep(workspace, session, {**row, "result": UNAVAILABLE, "unavailable": avoid + [arg]}, now)
+        _keep(workspace, session, {**row, "result": UNAVAILABLE, "unavailable": avoid + [arg], "told": _told_before(memo, had)}, now)
         return UNAVAILABLE
     _keep(workspace, session, {**row, "result": "switched" if rc == 0 else f"failed:{rc}"}, now)
     if rc != 0:

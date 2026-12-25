@@ -32,7 +32,7 @@ except ImportError:
 
 from . import recovery
 from .manager import HitlManager
-from .schema import Action, ActionReply, HumanRequirement, MalformedActionError, StaleRequirementError, STATUS_IN_PROGRESS
+from .schema import Action, ActionReply, HumanRequirement, MalformedActionError, StaleRequirementError, STATUS_IN_PROGRESS, STATUS_RESOLVED
 
 REPLY_FIELD = "space.ag2.hitl.action"
 EVENT_TYPE = "message.created"
@@ -228,6 +228,24 @@ class HitlReplyHandler:
             action = self._manager.apply_action(reply, **({"patch": keep_words} if words and eid else {}))
         except (StaleRequirementError, MalformedActionError) as e:
             redo = self._same_click_redelivered(reply)
+            if (redo is None and not words and card is not None and not typed_words(card, reply)
+                    and card.chosen_action == reply.action_id
+                    and card.status in (STATUS_IN_PROGRESS, STATUS_RESOLVED)
+                    and reply.expected_revision == card.accepted_revision and reply.guard == card.guard
+                    and card.room in ("", reply.room)):
+                # The same button, delivered again or pressed again after the agent acted: it did
+                # apply once, so the owner is not told it did not.
+                self.last_outcome = "duplicate"
+                self._log(f"hitl: {reply.hitl_id} -> {reply.action_id} again; already applied, nothing said")
+                return claimed
+            if (redo is None and not words and card is not None and card.chosen_action
+                    and card.chosen_action != reply.action_id
+                    and card.status in (STATUS_IN_PROGRESS, STATUS_RESOLVED)):
+                label = next((a.label for a in card.actions if a.id == card.chosen_action), card.chosen_action)
+                self._log(f"hitl: {reply.hitl_id} -> {reply.action_id} after {card.chosen_action}; rejected — {e}")
+                self.last_outcome = "rejected"
+                self.last_reason = f"You already chose {label} on this card."
+                return claimed
             if redo is None:
                 self._log(f"hitl: reply for {reply.hitl_id} rejected — {e}")
                 self.last_outcome = "rejected"
