@@ -6,18 +6,23 @@ import argparse
 import json
 import re
 import sys
+from urllib.parse import quote, quote_plus
 
 UNSAID = "(what was given)"
 
 
 def unsaid(text, *given) -> str:
-    """`text`, for a refusal another layer worded, with every word of the command line in `given` taken out."""
-    text = str(text)
-    forms = {f for g in given if g is not None and str(g).strip()
-             for f in (str(g), repr(str(g))[1:-1], json.dumps(str(g))[1:-1], json.dumps(str(g), ensure_ascii=False)[1:-1])}
-    for form in sorted(forms, key=len, reverse=True):
-        text = re.sub(rf"(?<!\w){re.escape(form)}(?!\w)", UNSAID, text)
-    return text
+    """`text`, for a refusal another layer worded, with every word of the command line in `given` taken out: one of six
+    characters or more wherever it stands, a shorter one where it is a word. A best effort: a word cut short still shows."""
+    forms: dict = {}
+    for word in (str(g) for g in given if g is not None and str(g).strip()):
+        for form in (word, repr(word)[1:-1], json.dumps(word)[1:-1], json.dumps(word, ensure_ascii=False)[1:-1],
+                     quote(word), quote(word, safe=""), quote_plus(word)):
+            found = re.escape(form)
+            forms[form] = f"(?i:{found})" if len(word) >= 6 else rf"(?<!\w){found}(?!\w)"
+    if not forms:
+        return str(text)
+    return re.sub("|".join(forms[f] for f in sorted(forms, key=len, reverse=True)), lambda _m: UNSAID, str(text))
 
 
 def why(exc: BaseException) -> str:

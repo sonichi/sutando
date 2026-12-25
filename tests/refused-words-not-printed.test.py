@@ -173,6 +173,21 @@ class Refused(unittest.TestCase):
     def test_what_another_layer_worded_loses_the_typed_words_only(self):
         said = quiet_args.unsaid(f"no '{TOKEN}' in {{\"a\": \"say \\\"x\\\"\"}}; token stays", TOKEN, 'say "x"', None, "", "to")
         self.assertEqual(said, 'no \'(what was given)\' in {"a": "(what was given)"}; token stays')
+        word, out = "Secret/Word 7", quiet_args.UNSAID
+        for shape, text, want in (
+                ("plain", f"no {word} here", f"no {out} here"), ("in quotes", f"no '{word}'", f"no '{out}'"),
+                ("in JSON", json.dumps({"id": word}), json.dumps({"id": out})), ("at the start", f"{word}: unknown", f"{out}: unknown"),
+                ("in a path", f"/tmp/{word}/x", f"/tmp/{out}/x"), ("twice", f"{word} and {word}", f"{out} and {out}"),
+                ("in shell quotes", f"sh -c '\\''{word}'\\''", f"sh -c '\\''{out}'\\''"), ("glued before", f"id-x{word}", f"id-x{out}"),
+                ("an underscore after", f"{word}_backup", f"{out}_backup"), ("a letter after", f"{word}s", f"{out}s"),
+                ("capitals", word.upper(), out), ("small letters", word.lower(), out),
+                ("percent-coded", "a=Secret%2FWord%207&b=Secret%2fWord+7&c=Secret/Word%207", f"a={out}&b={out}&c={out}"),
+                ("cut", word[:8], word[:8])):
+            with self.subTest(shape):
+                self.assertEqual(quiet_args.unsaid(text, word), want)
+        self.assertEqual(quiet_args.unsaid("the tokens, a Token, token_1, token.", "token"), f"the tokens, a Token, token_1, {out}.", "a short word")
+        self.assertEqual(quiet_args.unsaid("what was given", "what was given", "given"), out, "what is put in is not looked at again")
+        self.assertEqual(quiet_args.unsaid("as it is"), "as it is")
         self.assertEqual(quiet_args.why(FileNotFoundError(2, "No such file or directory", TOKEN)), "FileNotFoundError: No such file or directory")
         self.assertEqual(quiet_args.why(ValueError(TOKEN)), "ValueError")
 
