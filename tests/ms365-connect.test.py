@@ -266,6 +266,16 @@ class TestTokenSecurity(unittest.TestCase):
             ms365._restrict_token_file(d)
         self.assertEqual((win.opened, win.set), ([token_path], [(7, fakes().ME)]))
 
+    def test_repair_of_a_missing_file_does_nothing_and_the_helper_is_found_from_a_bare_path(self):
+        ms365._repair_access(os.path.join(self.tmp, "absent.txt"))
+        p = os.path.join(self.tmp, "o365_token.txt")
+        with open(p, "w") as f:
+            f.write("refresh-token")
+        repo_src = str(Path(ms365.__file__).resolve().parents[3] / "src")
+        with mock.patch.object(sys, "path", [x for x in sys.path if x != repo_src]):
+            ms365._repair_access(p)
+            self.assertIn(repo_src, sys.path)
+
     def test_a_helper_that_cannot_be_loaded_is_said_on_windows_and_only_there(self):
         p = os.path.join(self.tmp, "o365_token.txt")
         with open(p, "w") as f:

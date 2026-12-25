@@ -368,6 +368,31 @@ def test_a_token_held_open_elsewhere_is_waited_for_then_reported() -> None:
             real_unlink(tok_path)
 
 
+def test_a_link_or_a_non_regular_file_is_unsafe_and_a_file_gone_before_removal_is_fine() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        tok_path, target = os.path.join(td, "screen-capture-token"), os.path.join(td, "elsewhere")
+        with open(target, "w") as f:
+            f.write("linked-token")
+        os.chmod(target, 0o600)
+        with unittest.mock.patch.object(sc, "_CAPTURE_TOKEN_PATH", tok_path):
+            try:
+                os.symlink(target, tok_path)
+            except (OSError, NotImplementedError):
+                print("  SKIP: a link as the token file: links cannot be made here")
+            else:
+                ok("a link is never read", sc._stored_capture_token()[:2] == (None, "unsafe"))
+                os.unlink(tok_path)
+            with open(tok_path, "w") as f:
+                f.write("some-token")
+            os.chmod(tok_path, 0o600)
+            with unittest.mock.patch.object(sc.stat, "S_ISREG", lambda mode: False):
+                ok("a file that is not regular is never read",
+                   sc._stored_capture_token() == (None, "unsafe", "not a regular file"))
+            os.unlink(tok_path)
+            sc._remove_unsafe_capture_token()
+            ok("removing a token that is already gone is not an error", not os.path.exists(tok_path))
+
+
 def test_an_invalid_old_file_alone_is_replaced() -> None:
     if not _modes_are_honoured():
         print("  SKIP: an old file made invalid by mode: modes are not honoured here")
@@ -438,6 +463,7 @@ test_check_removal_and_publication_run_under_one_lock()
 test_many_starts_at_once_end_with_one_token()
 test_a_lock_another_start_keeps_gives_no_token_and_says_why()
 test_a_token_held_open_elsewhere_is_waited_for_then_reported()
+test_a_link_or_a_non_regular_file_is_unsafe_and_a_file_gone_before_removal_is_fine()
 test_an_invalid_old_file_alone_is_replaced()
 test_on_windows_a_token_another_account_can_read_is_not_trusted()
 test_load_reuses_existing_valid_token()

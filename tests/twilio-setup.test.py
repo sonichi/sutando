@@ -355,6 +355,21 @@ class TwilioSetupTests(unittest.TestCase):
         self.assertEqual(p.read_text(), "A=9\n# B=tpl\nB=live\nA=2\nC=new\n")
         self.assertEqual([f for f in os.listdir(self.tmp) if f.endswith(".tmp")], [])
 
+    def test_set_env_var_that_cannot_replace_leaves_the_file_and_no_temp(self):
+        p = pathlib.Path(self.tmp, "x.env")
+        p.write_text("A=1\n")
+        real_unlink = os.unlink
+        for unlink in (real_unlink, mock.Mock(side_effect=OSError("busy"))):
+            with mock.patch.object(self.mod.os, "replace", side_effect=OSError("denied")), \
+                    mock.patch.object(self.mod.os, "unlink", unlink):
+                with self.assertRaises(OSError):
+                    self.mod.set_env_var(p, "A", "9")
+            self.assertEqual(p.read_text(), "A=1\n")
+            for f in os.listdir(self.tmp):
+                if f.endswith(".tmp"):
+                    self.assertIsInstance(unlink, mock.Mock)
+                    real_unlink(os.path.join(self.tmp, f))
+
     def test_set_env_var_keeps_a_0600_secrets_file_private(self):
         p = pathlib.Path(self.tmp, "s.env")
         p.write_text("TWILIO_AUTH_TOKEN=secret\n")
