@@ -24,6 +24,7 @@ from _helpers.hermetic_gateway import isolate_then_import  # noqa: E402
 gw, _READS = isolate_then_import()
 
 from ag2_sparrow.adapters.hatch import cli  # noqa: E402
+from ag2_sparrow.delivery_core.provider_ag2space import AG2SpaceResultProvider, ProviderIndeterminate  # noqa: E402
 
 LIMIT = 4096
 
@@ -35,7 +36,6 @@ def task(tid, text="hello"):
 class Relay(BaseHTTPRequestHandler):
     waiting: list = []
     asked: list = []
-    speaks = True       # answers a POST with an object, else with an empty 200
     cut = "length"      # length: Content-Length kept; fixed: rewritten; empty: no body at all
 
     def log_message(self, *a):
@@ -43,7 +43,7 @@ class Relay(BaseHTTPRequestHandler):
 
     def do_POST(self):
         self.rfile.read(int(self.headers.get("Content-Length") or 0))
-        body = b'{"ok": true}' if self.speaks else b""
+        body = b'{"ok": true}'
         self.send_response(200)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -73,14 +73,14 @@ class CutAnswers(unittest.TestCase):
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
-        Relay.waiting, Relay.asked, Relay.cut, Relay.speaks = [], [], "length", True
+        Relay.waiting, Relay.asked, Relay.cut = [], [], "length"
         self.now = 1_000_000.0
         self.logs: list = []
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         for target, name, value in (
                 (gw, "URL", f"http://127.0.0.1:{self.server.server_port}"), (gw, "TOKEN", "t"),
                 (gw, "_log", self.logs.append), (gw, "GATEWAY_STATUS_FILE", root / "gateway-status.json"),
-                (gw, "RELAY_ANSWERS_FILE", root / "relay-answers.json"), (gw, "_RELAY", {"key": None, "speaks": False}),
+                (gw, "CUT_POLLS_FILE", root / "cut-polls.json"), (gw, "_CUT_POLLS_READ", threading.Event()),
                 (gw, "_CUT_POLLS", {"until": 0.0, "count": 0, "since": None, "at": None}),
                 (gw.time, "time", lambda: self.now)):
             self.enterContext(mock.patch.object(target, name, value))
@@ -179,32 +179,37 @@ class CutAnswers(unittest.TestCase):
         self.process(one_pass)
         self.assertEqual([p.name for p in (self.root / "tasks").glob("*.txt")], ["short-1.txt"])
         self.assertEqual(Relay.asked, ["", "1"])
-        kept = next((self.root / "state").glob("relay-answers*.json"))
+        kept = next((self.root / "state").glob("gateway-cut-polls*.json"))
         noted = json.loads(kept.read_text())
         Relay.waiting = []
-        for text, asked in ((json.dumps({**noted, "until": noted["until"] - 601}), ""), (json.dumps({**noted, "until": 9e99}), ""),
-                            (json.dumps({**noted, "relay": "another"}), ""), ("{cut", ""), (json.dumps(noted), "1")):
+        bad = [{"until": noted["until"] - 601}, {"until": 9e99}, {"until": float("inf")}, {"until": "soon"}, {"until": True}]
+        odd = [{"count": float("inf")}, {"count": float("nan")}, {"count": 1.5}, {"count": -1}, {"count": 10 ** 400},
+               {"since": float("inf")}, {"at": None}]     # the hold stands, only the count is unknown
+        for text, asked in (*((json.dumps({**noted, **b}), "") for b in bad), ("{cut", ""), ("[]", ""),
+                            *((json.dumps({**noted, **o}), "1") for o in odd), (json.dumps(noted), "1")):
             with self.subTest(text[:40]):
                 kept.write_text(text)
                 self.process(one_pass)
                 self.assertEqual(Relay.asked[-1], asked)
 
-    def test_the_first_empty_answer_after_a_restart_is_no_accept_from_a_relay_that_speaks(self):
-        first = """
-gw._read_attachment = lambda *a: ("a.txt", "eA==", "")
-print("UPLOAD", gw._upload_attachment("!r:x", "a.txt")[0], gw._upload_task_attachment("t", 0, "a.txt")[0])
-from ag2_sparrow.delivery_core.provider_ag2space import AG2SpaceResultProvider
-try:
-    print("REPLY", AG2SpaceResultProvider(gw._req, speaks=gw._relay_speaks).deliver("t", b'{"id": "t", "body": "x"}', "t#0").outcome.name)
-except Exception as e:
-    print("REPLY", type(e).__name__)
-"""
-        Relay.speaks = False
-        self.assertIn("UPLOAD True ok\nREPLY CONFIRMED", self.process(first), "a relay that only ever says 200")
-        Relay.speaks = True
-        self.process('gw._req("POST", "/v1/heartbeat", {})')
-        Relay.speaks = False
-        self.assertIn("UPLOAD False note\nREPLY ProviderIndeterminate", self.process(first))
+    def test_an_empty_answer_is_lost_from_our_relays_and_the_accept_from_any_other(self):
+        """The rule is the relay's host alone: what it answered before, on this or another endpoint, changes nothing."""
+        self.enterContext(mock.patch.object(gw, "_read_attachment", return_value=("a.txt", "eA==", "")))
+        for host, lost in (("chat.s.space", True), ("dev-chat.s.space", True), ("chat.ag2.space", True),
+                           ("relay.example.org", False), ("chat.s.space.example.org", False), ("nots.space", False)):
+            for before in ((), ({"ok": True},)):     # its very first answer, and after a heartbeat with an object
+                with self.subTest(host, before=before), mock.patch.object(gw, "URL", f"https://{host}/relay"), \
+                        mock.patch.object(gw, "_req", side_effect=[*before, {}, {}, {}]):
+                    for _ in before:
+                        gw._req("POST", "/v1/heartbeat", {})
+                    self.assertEqual(gw._upload_attachment("!r:x", "a")[0], not lost)
+                    self.assertEqual(gw._upload_task_attachment("t", 0, "a")[0], "note" if lost else "ok")
+                    provider = AG2SpaceResultProvider(gw._req, empty_is_lost=gw._empty_is_lost)
+                    if lost:
+                        with self.assertRaises(ProviderIndeterminate):
+                            provider.deliver("t", b'{"id": "t", "body": "x"}', "t#0")
+                    else:
+                        self.assertEqual(provider.deliver("t", b'{"id": "t", "body": "x"}', "t#0").outcome.name, "CONFIRMED")
 
 
 if __name__ == "__main__":

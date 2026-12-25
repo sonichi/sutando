@@ -97,6 +97,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 from .dotspace import NO_FETCH as _NO_FETCH, dotspace_for as _dotspace_for
+from .persisted_number import bounded_number
 
 # Prefer IPv4 for connections to any DotSpace gateway/relay (e.g. chat.ag2.space): they
 # publish AAAA records, but some hosts have IPv6 black-holed at the network
@@ -4023,7 +4024,7 @@ def _req(method: str, path: str, payload: dict | None = None, timeout: int = _RE
         if deadline is None:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 # read() forgets the piece of a chunk it had when the connection ended; the log names every byte.
-                return _whole_reply(method, path, resp, (lambda: _read_by(resp, None)) if getattr(resp, "chunked", None) is True
+                return _whole_reply(path, resp, (lambda: _read_by(resp, None)) if getattr(resp, "chunked", None) is True
                                     else resp.read)
         challenge = None
         if (POLL_INTAKE_OWNER and method == "GET" and path.startswith("/v1/tasks?wait=")
@@ -4050,7 +4051,7 @@ def _req(method: str, path: str, payload: dict | None = None, timeout: int = _RE
                     e.close()  # its body is buffered: the connection is released now, not at GC
                 raise
             with opened as resp:
-                reply = _whole_reply(method, path, resp, lambda: _read_by(resp, deadline))
+                reply = _whole_reply(path, resp, lambda: _read_by(resp, deadline))
                 return challenge.bind(resp, reply) if challenge else reply
         except (OSError, http.client.HTTPException) as e:
             if time.monotonic() >= deadline and not isinstance(e, urllib.error.HTTPError):
@@ -4060,11 +4061,11 @@ def _req(method: str, path: str, payload: dict | None = None, timeout: int = _RE
             cut.cancel()
 
 
-def _whole_reply(method: str, path: str, resp, read):
+def _whole_reply(path: str, resp, read):
     """The parsed body `read` returns. One cut on its way or not JSON raises, after one line with its size: a proxy
     that cuts long answers is told by where they end."""
     try:
-        reply = _parse_response(resp, read())
+        return _parse_response(resp, read())
     except (http.client.IncompleteRead, ValueError) as e:
         got = len(e.partial) if isinstance(e, http.client.IncompleteRead) else _RESP_META.last["bytes"]
         length = (getattr(resp, "headers", None) or {}).get("Content-Length")
@@ -4073,9 +4074,6 @@ def _whole_reply(method: str, path: str, resp, read):
         if path.startswith("/v1/tasks?wait="):
             _note_cut_poll()
         raise
-    if method == "POST" and reply and isinstance(reply, dict):
-        _note_relay_speaks()
-    return reply
 
 
 def _deadline_handlers(deadline: float, timeout: float, socks: list, plain, tls) -> tuple:
@@ -9391,63 +9389,40 @@ def _relay_failed_sent(broker_id: str) -> bool:
 # time, so a long task cannot keep the others back. An older server ignores the parameter.
 CUT_POLL_HOLD_S = 600.0
 _CUT_POLLS: dict = {"until": 0.0, "count": 0, "since": None, "at": None}
-# `speaks`: this relay has answered a POST with an object, so an empty answer from it lost its body on the way.
-_RELAY: dict = {"key": None, "speaks": False}
-# Both are kept on disk: a bridge that polls once and exits would otherwise start every pass knowing neither.
-RELAY_ANSWERS_FILE = _STATE / f"relay-answers{_INST_SUFFIX}.json"
+# On disk, since a bridge that polls once and exits would otherwise forget it before its next poll.
+CUT_POLLS_FILE = _STATE / f"gateway-cut-polls{_INST_SUFFIX}.json"
+_CUT_POLLS_READ = threading.Event()
 
 
-def _recall_answers() -> None:
-    """Read, once per process and relay, what earlier processes noted. Unreadable, another relay's or out of bounds
-    counts as nothing noted."""
-    key = hashlib.sha256(URL.encode()).hexdigest()[:16]
-    if _RELAY["key"] == key:
+def _recall_cut_polls() -> None:
+    """Once per process, what an earlier one noted; a value that is unreadable or out of bounds is nothing noted."""
+    if _CUT_POLLS_READ.is_set():
         return
-    kept = _read_private_json(RELAY_ANSWERS_FILE) or {}
-    kept = kept if kept.get("relay") == key else {}
-    _RELAY.update(key=key, speaks=kept.get("speaks") is True)
-    until, since, at, count = (kept.get(k) for k in ("until", "since", "at", "count"))
-    now = time.time()
-
-    def number(value) -> bool:
-        return isinstance(value, (int, float)) and not isinstance(value, bool)
-    if number(until) and 0 < until - now <= CUT_POLL_HOLD_S:
-        _CUT_POLLS["until"] = until
-    if all(map(number, (since, at, count))) and count >= 1 and 0 <= now - at < CUT_POLL_HOLD_S and 0 <= since <= at:
-        _CUT_POLLS.update(since=since, at=at, count=int(count))
-
-
-def _keep_answers() -> None:
-    _durable_write(RELAY_ANSWERS_FILE, json.dumps({"relay": _RELAY["key"], "speaks": _RELAY["speaks"], **_CUT_POLLS}))
-
-
-def _relay_speaks() -> bool:
-    _recall_answers()
-    return _RELAY["speaks"]
-
-
-def _note_relay_speaks() -> None:
-    if not _relay_speaks():
-        _RELAY["speaks"] = True
-        _keep_answers()
+    _CUT_POLLS_READ.set()
+    kept, now = _read_private_json(CUT_POLLS_FILE) or {}, time.time()
+    _CUT_POLLS["until"] = bounded_number(kept.get("until"), now, now + CUT_POLL_HOLD_S) or 0.0
+    at, count = bounded_number(kept.get("at"), now - CUT_POLL_HOLD_S, now), kept.get("count")
+    since = bounded_number(kept.get("since"), 0, at or 0)
+    if at and since and type(count) is int and 1 <= count <= 10 ** 6:
+        _CUT_POLLS.update(since=since, at=at, count=count)
 
 
 def _note_cut_poll(cut: bool = True) -> None:
     """`cut` False: closed with no answer at all, which a restarting relay does too, so it is not reported as a cut."""
-    _recall_answers()
+    _recall_cut_polls()
     now = time.time()
     _CUT_POLLS["until"] = now + CUT_POLL_HOLD_S
     if cut:
         if not _cut_polls_lately():
             _CUT_POLLS.update(count=0, since=now)
         _CUT_POLLS.update(count=_CUT_POLLS["count"] + 1, at=now)
-    _keep_answers()
+    _durable_write(CUT_POLLS_FILE, json.dumps(_CUT_POLLS))
 
 
 def _cut_polls_lately() -> "dict | None":
     """The run of cut task answers for the status, None once CUT_POLL_HOLD_S passed without one. Empty answers in
     between end nothing: they are short, so they get through while tasks do not."""
-    _recall_answers()
+    _recall_cut_polls()
     at = _CUT_POLLS["at"]
     if at is None or not 0 <= time.time() - at < CUT_POLL_HOLD_S:
         return None
@@ -9455,7 +9430,7 @@ def _cut_polls_lately() -> "dict | None":
 
 
 def _poll_path(wait: int) -> str:
-    _recall_answers()
+    _recall_cut_polls()
     one = 0 < _CUT_POLLS["until"] - time.time() <= CUT_POLL_HOLD_S
     return f"/v1/tasks?wait={wait}{_POLL_PROOF}{'&max_tasks=1' if one else ''}"
 
@@ -9810,6 +9785,12 @@ _BROKEN_ANSWER = (http.client.HTTPException, ConnectionError, ValueError)
 _MAYBE_SENT = "it may have been sent: the answer to the upload did not arrive whole"
 
 
+def _empty_is_lost() -> bool:
+    """Every endpoint of a registered DotSpace answers with an object, so an empty 200 from one lost its body on the
+    way. The protocol lets any other relay accept with an empty 200."""
+    return _dotspace_for(urllib.parse.urlsplit(URL).hostname or "", fetch=_NO_FETCH).is_dotspace
+
+
 def _upload_attachment(room: str, path_str: str) -> tuple[bool, str]:
     """Upload one allowlisted local file to the task's room via the gateway
     media endpoint. Returns (ok, reason)."""
@@ -9826,7 +9807,7 @@ def _upload_attachment(room: str, path_str: str) -> tuple[bool, str]:
         return False, f"network error: {e}"
     except _BROKEN_ANSWER:
         return False, _MAYBE_SENT
-    return (True, "") if answer or not _relay_speaks() else (False, _MAYBE_SENT)
+    return (True, "") if answer or not _empty_is_lost() else (False, _MAYBE_SENT)
 
 
 def _upload_task_attachment(wire_id: str, ordinal: int, path_str: str,
@@ -9858,7 +9839,7 @@ def _upload_task_attachment(wire_id: str, ordinal: int, path_str: str,
         return "defer", f"network error: {e}"
     except _BROKEN_ANSWER:
         return "note", _MAYBE_SENT
-    return ("ok", "") if answer or not _relay_speaks() else ("note", _MAYBE_SENT)
+    return ("ok", "") if answer or not _empty_is_lost() else ("note", _MAYBE_SENT)
 
 
 def _archive_result(path: Path, tid: str, generation) -> bool:
@@ -11207,7 +11188,7 @@ def _delivery_core(lane: str = "result") -> DeliveryCore:
                                                      lambda *a: _record_proactive_receipt(*a))
                     if proactive
                     else AG2SpaceResultProvider(lambda *a, **k: _req(*a, **k), read_back=not relay,
-                                                 speaks=_relay_speaks))
+                                                 empty_is_lost=_empty_is_lost))
         current = DeliveryCore(
             DesignAClaimBackend(root, retry_schedule=_RELAY_RETRY if relay else RetrySchedule(),
                                 republish_delivered=False,

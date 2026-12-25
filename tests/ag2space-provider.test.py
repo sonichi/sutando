@@ -334,15 +334,12 @@ def main() -> int:
     check("IncompleteRead on the delivery read -> unreadable -> CONFIRMED on the accept",
           r.outcome is DeliveryOutcome.CONFIRMED and r.provider_ref == "accepted"
           and "unconfirmed" in r.detail)
-    gw = ScriptedGateway({"ok": True}, {})
-    p = AG2SpaceResultProvider(gw)
-    p.deliver("task-1", json.dumps({"id": "task-1", "body": "x"}).encode(), "task-1#0")
     try:
-        lost = p.deliver("task-2", json.dumps({"id": "task-2", "body": "x"}).encode(), "task-2#0")
+        r = AG2SpaceResultProvider(ScriptedGateway({}), empty_is_lost=lambda: True).deliver("task-X", ENVELOPE, "task-X#0")
     except ProviderIndeterminate as e:
-        lost = e
-    check("an empty 200 from a gateway that has answered with an object -> Indeterminate, not accepted",
-          isinstance(lost, ProviderIndeterminate), repr(lost))
+        r = e
+    check("an empty 200 from a gateway that always answers with an object -> Indeterminate, also as its first answer",
+          isinstance(r, ProviderIndeterminate), repr(r))
     class CutBody(io.BytesIO):
         def read(self, *a):
             raise http.client.IncompleteRead(b"{")

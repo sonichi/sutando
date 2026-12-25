@@ -14,6 +14,7 @@ plain http to loopback) is refused before the bearer is sent.
 Run: python3 packages/ag2-sparrow/tests/test_mcp_headers.py
 """
 import hashlib
+import http.client
 import http.server
 import io
 import json
@@ -28,6 +29,7 @@ import threading
 import time
 import types
 import unittest
+import urllib.error
 import urllib.request
 from unittest import mock
 from contextlib import redirect_stderr, redirect_stdout
@@ -577,6 +579,15 @@ class EntryPointTest(unittest.TestCase):
             [sys.executable, "-m", "ag2_sparrow.mcp_auth", "headers"],
             capture_output=True, text=True, timeout=60,
             env=hermetic_env(PYTHONPATH=str(PKG_ROOT), **env))
+
+    def test_an_error_whose_body_is_cut_is_still_an_auth_error(self):
+        from ag2_sparrow import mcp_auth
+        body = mock.Mock(read=mock.Mock(side_effect=http.client.IncompleteRead(b"{")))
+        refused = urllib.error.HTTPError("https://relay.example", 503, "busy", {}, body)
+        with mock.patch.object(mcp_auth.urllib.request, "build_opener") as opener:
+            opener.return_value.open.side_effect = refused
+            with self.assertRaises(mcp_auth.McpAuthError):
+                mcp_auth._call("POST", "https://relay.example/mint", SECRET)
 
     def test_token_from_the_environment(self):
         r = self._child(REMOTE_TASK_TOKEN=f"{self.stub.relay}|{SECRET}")

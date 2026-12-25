@@ -93,17 +93,15 @@ class AG2SpaceResultProvider:
                  confirm_waits=CONFIRM_WAITS,
                  sleep: Callable[[float], None] = time.sleep,
                  read_back: bool = True,
-                 speaks: Callable[[], bool] = lambda: False):
-        """`speaks`: whether this gateway is already known to answer a POST with an object."""
+                 empty_is_lost: Callable[[], bool] = lambda: False):
         self._request = request
-        self._speaks = speaks
+        self._empty_is_lost = empty_is_lost
         self.read_back = read_back
         self._confirm_waits = tuple(confirm_waits)
         self._sleep = sleep
         # rid -> reason for each readable send failure seen here, newest last, capped:
         # an unreadable later poll must not turn a known dead-letter into a delivery.
         self._dead: OrderedDict = OrderedDict()
-        self._says_something = False
 
     def _settled(self, rid: str) -> Optional[dict]:
         """The broker's terminal delivery state for `rid`, or None when it
@@ -154,11 +152,7 @@ class AG2SpaceResultProvider:
             # (a ValueError: no JSON) may follow a stored result; the idempotent re-send resolves the ambiguity.
             raise ProviderIndeterminate(
                 f"transport failure for {item_id}: {e}") from e
-        if resp:
-            self._says_something = True
-        elif self._says_something or self._speaks():
-            # A gateway that has answered with an object lost this one's body on the way; one that
-            # never says anything means its empty 200 as the accept.
+        if not resp and self._empty_is_lost():
             raise ProviderIndeterminate(f"empty answer for {item_id}")
         # A 2xx is the broker RECORDING the result, not its Matrix send; only an
         # explicit decline envelope on it is a refusal.

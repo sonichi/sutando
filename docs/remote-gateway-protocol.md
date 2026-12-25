@@ -421,10 +421,9 @@ field name and value live in one
 place on the client: `RESULT_THREAD_FIELD` / `RESULT_THREAD_ASK` in
 `packages/ag2-sparrow/ag2_sparrow/delivery_core/provider_ag2space.py`.
 
-**The answer.** `200` with a JSON object, `{"ok": true}` at least, or an empty body. A relay that has ever answered a
-POST with an object is expected to go on doing so: an empty `200` from it means the body was lost on the way, so the
-client sends the result again under the same id, and reports an uploaded file as possibly sent. From a relay that only
-ever answers with an empty body, the empty `200` is the accept.
+**The answer.** `200`, with a JSON object or an empty body. The relays AG2 operates always answer with an object, so
+an empty `200` from one of them means the body was lost on the way: the client sends the result again under the same
+id, and reports an uploaded file as possibly sent. From any other relay an empty `200` is the accept.
 
 ### `POST /v1/heartbeat`
 

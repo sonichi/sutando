@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import functools
+import http.client
 import io
 import json
 import os
@@ -1457,6 +1458,14 @@ class ConnectCode(UndoSeams, Base):
         loop = Backend(answer={"relay_url": "http://127.0.0.1:9/relay", "bearer": BEARER, "agent_id": AGENT})
         rc, _out, err = self.connect(loop, base="http://127.0.0.1:9/api")
         self.assertEqual(rc, 0, err)
+
+    def test_an_answer_cut_on_its_way_spends_the_code_and_says_so(self):
+        cut = mock.MagicMock()
+        cut.__enter__.return_value.status = 200
+        cut.__enter__.return_value.read.side_effect = http.client.IncompleteRead(b"{")
+        got, why = cm.redeem_code("https://backend.example/api", "device.code", opener=lambda *a, **k: cut)
+        self.assertIsNone(got)
+        self.assertIn("the code is spent, make a new one", why)
 
     def test_a_relay_url_that_is_http_or_off_host_is_never_written(self):
         for relay, why in (("http://relay.backend.example/relay", "is not https"),
