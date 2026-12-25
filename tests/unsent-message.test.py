@@ -1,0 +1,474 @@
+#!/usr/bin/env python3
+"""A message that does not go out whole: what is in the chat afterwards, on every bridge that sends one.
+
+The real loops of the Slack, Telegram and Discord bridges run against stand-ins for the three services, with a clock
+that only the loops' own sleep moves. Nothing here reaches a network.
+
+Run: python3 tests/unsent-message.test.py
+"""
+from _helpers.hermetic_env import isolate_os_environ
+
+isolate_os_environ(SUTANDO_SUPPRESS_CCD_FALLBACK_BANNER="1")
+
+import asyncio
+import contextlib
+import errno
+import importlib.util
+import io
+import json
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import types
+import unittest
+import urllib.error
+from pathlib import Path
+from unittest import mock
+
+REPO = Path(__file__).resolve().parent.parent
+sys.path[:0] = [str(REPO / "src"), str(REPO / "packages" / "ag2-sparrow")]
+HOME = Path(tempfile.mkdtemp(prefix="unsent-home-"))
+os.environ.update(CLAUDE_CONFIG_DIR=str(HOME), SLACK_BOT_TOKEN="xoxb-test-not-real", SLACK_APP_TOKEN="xapp-test-not-real",
+                  TELEGRAM_BOT_TOKEN="test-not-real", DISCORD_BOT_TOKEN="test-not-real", SUTANDO_TEST_MODE="1",
+                  SUTANDO_WORKSPACE=str(HOME / "ws"))
+(HOME / "ws" / "state").mkdir(parents=True)
+for bridge, owner in (("slack", "UOWNER"), ("telegram", "4242"), ("discord", "4242")):
+    (HOME / "channels" / bridge).mkdir(parents=True)
+    (HOME / "channels" / bridge / "access.json").write_text(json.dumps({"allowFrom": [owner]}))
+
+
+def stub(name, **attrs):
+    module = types.ModuleType(name)
+    module.__dict__.update(attrs)
+    sys.modules[name] = module
+
+
+event = lambda self, *a, **k: (lambda fn: fn)  # noqa: E731
+stub("slack_bolt", App=type("App", (), {"__init__": lambda self, **kw: None, "event": event, "client": None}))
+stub("slack_bolt.adapter")
+stub("slack_bolt.adapter.socket_mode", SocketModeHandler=type("H", (), {"__init__": lambda self, *a, **kw: None}))
+stub("slack_sdk")
+stub("slack_sdk.errors", SlackApiError=type("SlackApiError", (Exception,), {}))
+stub("discord", Intents=type("I", (), {"default": staticmethod(lambda: types.SimpleNamespace(message_content=False))}),
+     Client=type("C", (), {"__init__": lambda self, **kw: None, "event": staticmethod(lambda fn: fn)}),
+     File=lambda path: ("file", path), Message=type("M", (), {}), DMChannel=type("D", (), {}))
+
+
+def load(name):
+    spec = importlib.util.spec_from_file_location(name.replace("-", "_") + "_unsent", REPO / "src" / f"{name}.py")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+import unsent_message as um  # noqa: E402
+
+sb, tb, db = load("slack-bridge"), load("telegram-bridge"), load("discord-bridge")
+import slack_result_delivery as srd  # noqa: E402
+
+BACKEND = srd.DesignAClaimBackend
+PARTLY, UNSURE = um.SAID[um.Fate.PARTLY], um.SAID[um.Fate.UNCONFIRMED]
+OFFLINE = urllib.error.URLError(socket.gaierror(8, "nodename nor servname provided"))
+TIMEOUT = TimeoutError("The read operation timed out")
+
+
+def http(code):
+    return urllib.error.HTTPError("https://api.invalid", code, "x", {}, io.BytesIO(b"{}"))
+
+
+class Stop(BaseException):
+    """Ends a loop; not an Exception, so no handler takes it for a failure."""
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.ws = Path(tmp.name)
+        self.results, self.tasks, self.state = (self.ws / d for d in ("results", "tasks", "state"))
+        for d in (self.results / "archive", self.tasks / "archive", self.state):
+            d.mkdir(parents=True)
+        self.now, self.end, self.pace = 1_800_000_000.0, 0.0, 1.0
+        self.chat, self.tried = [], 0       # what a person sees, as (place, thread, text or "file name")
+        self.broken = lambda kind, what: None
+        for name, fn in (("time", lambda: self.now), ("sleep", self.sleep)):
+            p = mock.patch("time." + name, fn)
+            p.start()
+            self.addCleanup(p.stop)
+        for module in (sb, tb, db):
+            p = mock.patch.multiple(module, REPO=self.ws, RESULTS_DIR=self.results, TASKS_DIR=self.tasks, STATE_DIR=self.state)
+            p.start()
+            self.addCleanup(p.stop)
+        for module in (sb, tb):
+            p = mock.patch.multiple(module, ARCHIVE_RESULTS_DIR=self.results / "archive", ARCHIVE_TASKS_DIR=self.tasks / "archive",
+                                    OWNER_ACTIVITY_FILE=self.state / "last-owner-activity.json", _is_path_sendable=lambda p: True)
+            p.start()
+            self.addCleanup(p.stop)
+        out = contextlib.redirect_stdout(io.StringIO())
+        out.__enter__()
+        self.addCleanup(out.__exit__, None, None, None)
+
+    def sleep(self, seconds):
+        self.now += seconds * self.pace
+        if self.now >= self.end:
+            raise Stop
+
+    def send(self, place, thread, kind, what):
+        """One call to the service: `broken` says what it answers, an exception or None for an ordinary yes."""
+        self.tried += 1
+        error = self.broken(kind, what)
+        if error is not None:
+            raise error
+        self.chat.append((place, thread, what))
+
+    def said(self):
+        return [what for _, _, what in self.chat]
+
+    def kept(self):
+        folder = self.results / "undelivered"
+        return sorted(p.read_text() for p in folder.iterdir()) if folder.exists() else []
+
+    def left(self):
+        return sorted(p.name for p in self.results.iterdir() if p.is_file() and not p.name.startswith("."))
+
+
+class Slack:
+    """Reply in thread 1.1 of channel C0ASK1234; the owner's DM is D0OWNER."""
+    where, owner = ("C0ASK1234", "1.1"), ("D0OWNER", None)
+
+    def setUp(self):
+        super().setUp()
+        srd._TRIES.__init__(), sb._NOTE_TRIES.__init__(), srd._BACKENDS.clear()
+        p = mock.patch.object(srd, "DesignAClaimBackend", lambda *a, **k: BACKEND(*a, clock=lambda: self.now, **k))
+        p.start()
+        self.addCleanup(p.stop)
+        client = types.SimpleNamespace(
+            chat_postMessage=lambda channel, text, thread_ts=None, **_: self.send(channel, thread_ts, "text", text) or
+            types.SimpleNamespace(status_code=200, data={"ok": True, "ts": "1.2"}),
+            files_upload_v2=lambda channel, filename, thread_ts=None, **_: self.send(channel, thread_ts, "file", filename),
+            conversations_open=lambda users: {"channel": {"id": "D0OWNER"}})
+        for p in (mock.patch.object(sb, "app", types.SimpleNamespace(client=client)),
+                  mock.patch.object(sb, "_atomic_write_pending_replies", lambda *a: None),
+                  mock.patch.object(sb, "_other_bridges_configured", lambda: False)):
+            p.start()
+            self.addCleanup(p.stop)
+        sb.pending_replies.clear()
+
+    def answer(self, tid, text):
+        (self.tasks / f"{tid}.txt").write_text(f"id: {tid}\nsource: slack\naccess_tier: owner\ntask: hi\n")
+        (self.results / f"{tid}.txt").write_text(text)
+        sb.pending_replies[tid] = {"channel": self.where[0], "thread_ts": self.where[1], "submitted_at": self.now,
+                                   "access_tier": "owner"}
+
+    def run_for(self, seconds):
+        self.end, self.pace = self.now + seconds, max(1.0, seconds / 400)      # a day in a few hundred passes
+        with self.assertRaises(Stop):
+            sb.result_watcher()
+
+    restart = staticmethod(lambda: (srd._TRIES.__init__(), srd._BACKENDS.clear()))
+
+    @staticmethod
+    def refusal():
+        e = sys.modules["slack_sdk.errors"].SlackApiError("too_large")
+        e.response = types.SimpleNamespace(status_code=200, data={"ok": False, "error": "file_too_large"})
+        return e
+
+    server_error = staticmethod(lambda: type("E", (Exception,), {"response": types.SimpleNamespace(status_code=503, data={})})())
+
+
+class Telegram:
+    where = owner = (4242, None)
+
+    def setUp(self):
+        super().setUp()
+        tb._TRIES.__init__()
+        (self.state / "last-owner-activity.json").write_text('{"channel": "telegram"}')
+
+        def urlopen(req, timeout=0):
+            method = req.full_url.rsplit("/", 1)[-1]
+            if method in ("sendMessage", "sendDocument"):
+                if method == "sendMessage":
+                    said = json.loads(req.data)
+                    self.send(said["chat_id"], None, "text", said["text"])
+                else:
+                    self.send(4242, None, "file", req.data.split(b'filename="')[1].split(b'"')[0].decode())
+            return contextlib.closing(io.BytesIO(b'{"ok": true, "result": []}'))
+        for p in (mock.patch.object(tb.urllib.request, "urlopen", urlopen), mock.patch.object(tb, "_single_instance_acquire", lambda *a: None),
+                  mock.patch.object(tb, "log_privacy_setting", lambda *a: ""), mock.patch.object(tb, "load_allowed", lambda: {"4242"}),
+                  mock.patch.object(tb, "ACCESS_FILE", HOME / "channels" / "telegram" / "access.json")):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def answer(self, tid, text):
+        (self.tasks / f"{tid}.txt").write_text(f"id: {tid}\nsource: telegram\nchat_id: 4242\naccess_tier: owner\ntask: hi\n")
+        (self.results / f"{tid}.txt").write_text(text)
+
+    def run_for(self, seconds):
+        self.end, self.pace = self.now + seconds, max(1.0, seconds / 400)      # a day in a few hundred passes
+        with self.assertRaises(Stop):
+            tb.main()
+
+    restart = staticmethod(lambda: tb._TRIES.__init__())
+    refusal, server_error = staticmethod(lambda: http(413)), staticmethod(lambda: http(502))
+
+
+class Chat:
+    """The same cases for each bridge, once for an answer and once for a message of the bridge's own."""
+
+    def both(self, text, broken, check, seconds=120):
+        """`check(own)` after an answer with this text, then after a message of the bridge's own."""
+        for own in (False, True):
+            with self.subTest(own_message=own):
+                self.setUp()
+                (self.ws / "plan.pdf").write_text("x")
+                self.broken = broken
+                words = text.replace("PLAN", str(self.ws / "plan.pdf"))
+                if own:
+                    (self.results / f"proactive-brief.to-{self.name}.txt").write_text(words)
+                else:
+                    self.answer("task-1", words)
+                self.run_for(seconds)
+                check(own)
+
+    def assert_place(self, own):
+        self.assertEqual({(p, t) for p, t, _ in self.chat}, {self.owner if own else self.where}, "said where the message was")
+
+    def test_a_file_that_is_refused_leaves_the_text_once_and_one_line(self):
+        def check(own):
+            self.assertEqual(self.said(), ["Here it is", PARTLY])
+            self.assert_place(own)
+            self.assertEqual((len(self.kept()), "Here it is" in self.kept()[0], self.left()), (1, True, []))
+        self.both("Here it is\n[file: PLAN]", lambda kind, what: self.refusal() if kind == "file" else None, check)
+
+    def test_a_later_part_that_fails_leaves_the_first_once_and_one_line(self):
+        long = "a" * 3990 + "\n" + "b" * 3990
+        for error in (self.refusal(), TIMEOUT, OFFLINE, self.server_error()):
+            failed = []
+
+            def once(kind, what, error=error, failed=failed):
+                if what.startswith("b") and not failed:
+                    failed.append(1)
+                    return error
+                return None
+
+            def check(own, error=error, failed=failed):
+                self.assertEqual([w[:1] if len(w) > 200 else w for w in self.said()], ["a", PARTLY], repr(error))
+                failed.clear()
+            self.both(long, once, check)
+
+    def test_a_timeout_or_a_server_error_is_never_tried_again(self):
+        for error in (TIMEOUT, self.server_error(), ConnectionResetError(errno.ECONNRESET, "reset")):
+            def check(own, error=error):
+                self.assertEqual((self.said(), self.tried), ([UNSURE], 2), repr(error))
+                self.assert_place(own)
+                self.assertEqual(self.left(), [])
+            self.both("The answer", lambda kind, what, error=error: error if what == "The answer" else None, check, 3 * 3600)
+
+    def test_no_network_is_waited_out_and_the_message_comes_once(self):
+        for error in (OFFLINE, urllib.error.URLError(ConnectionRefusedError(errno.ECONNREFUSED, "refused")),
+                      OSError(errno.ENETUNREACH, "unreachable")):
+            def check(own, error=error):
+                self.assertEqual((self.said(), self.kept(), self.left()), (["The answer"], [], []), repr(error))
+            self.both("The answer", lambda kind, what, error=error: error if self.now < self.start + 3 * 3600 else None, check, 4 * 3600)
+
+    def test_a_restart_while_offline_loses_nothing_and_repeats_nothing(self):
+        self.answer("task-1", "The answer")
+        self.broken = lambda kind, what: OFFLINE
+        self.run_for(1800)
+        self.restart()
+        self.broken = lambda kind, what: None
+        self.run_for(600)
+        self.restart()
+        self.run_for(600)
+        self.assertEqual(self.said(), ["The answer"])
+
+    def test_the_line_itself_does_not_repeat(self):
+        """Whatever becomes of the line, it is sent at most once and nothing is said about it."""
+        for error in (self.refusal(), TIMEOUT, self.server_error()):
+            lines = []
+
+            def broken(kind, what, error=error, lines=lines):
+                if what in (PARTLY, UNSURE):
+                    lines.append(what)
+                    return error
+                return TIMEOUT
+
+            def check(own, error=error, lines=lines):
+                self.assertEqual((self.said(), self.left()), ([], []), repr(error))
+                self.assertEqual(set(lines), {UNSURE})
+                if error is TIMEOUT:
+                    self.assertEqual(len(lines), 1, "it may have arrived")
+                self.assertFalse(list(self.results.rglob("*not-sent-not-sent*")) + list(self.results.rglob("note-note*")))
+                lines.clear()
+            self.both("The answer", broken, check, 2 * 3600)
+
+    def test_the_line_waits_for_the_network_too(self):
+        self.both("Here it is\n[file: PLAN]", lambda kind, what: self.refusal() if kind == "file" else
+                  OFFLINE if what == PARTLY and self.now < self.start + 3600 else None,
+                  lambda own: self.assertEqual(self.said(), ["Here it is", PARTLY]), 2 * 3600)
+
+    def test_an_answer_that_is_given_up_on_is_told_to_the_owner(self):
+        for error, waits in ((self.refusal(), um.REFUSED_FOR_S), (OFFLINE, um.RETRY_FOR_S)):
+            with self.subTest(error=repr(error)):
+                self.setUp()
+                self.answer("task-1", "The answer")
+                self.broken = lambda kind, what, error=error: error if what == "The answer" else None
+                self.run_for(waits - 60)
+                self.assertEqual((self.said(), self.left()), ([], ["task-1.txt"]), "still tried")
+                self.run_for(1200)
+                self.assertEqual([(p, w) for p, _, w in self.chat], [(self.owner[0], um.given_up(self.name))])
+                self.assertIn("The answer", self.kept()[0])
+                self.assertEqual(self.left(), [])
+
+    def setUp(self):
+        super().setUp()
+        self.start = self.now
+
+
+class SlackChat(Chat, Slack, Base):
+    name = "slack"
+
+
+class TelegramChat(Chat, Telegram, Base):
+    name = "telegram"
+
+    def test_an_answer_and_its_files_go_out_in_one_place(self):
+        (self.ws / "plan.pdf").write_text("x")
+        self.answer("task-1", f"[channel: C0123456]\nHere it is\n[file: {self.ws}/plan.pdf]")
+        self.run_for(30)
+        self.assertEqual((self.said(), self.left()), (["Here it is", "plan.pdf"], []))
+
+
+class Discord(Base):
+    """The forwarding of a phone or voice answer; its loop runs every 30 seconds for up to a day."""
+
+    def setUp(self):
+        super().setUp()
+        (self.ws / "plan.pdf").write_text("x")
+        (self.tasks / "task-1.txt").write_text("id: task-1\nsource: voice\naccess_tier: owner\ntask: hi\n")
+        self.result = self.results / "task-1.txt"
+        self.passes = 0
+
+        async def put(*args, file=None):
+            self.send(77, None, "file" if file else "text", os.path.basename(file[1]) if file else args[0])
+        channel = types.SimpleNamespace(send=put, name="desk", id=77)
+
+        async def sleep(_s):
+            self.passes += 1
+            if self.passes >= 20:
+                raise Stop
+        for p in (mock.patch.object(db, "client", types.SimpleNamespace(get_channel=lambda _id: channel)),
+                  mock.patch.object(db.asyncio, "sleep", sleep), mock.patch.object(db, "ARCHIVE_RESULTS_DIR", self.results / "archive"),
+                  mock.patch.object(db, "ARCHIVE_TASKS_DIR", self.tasks / "archive"),
+                  mock.patch.object(db, "_classify_attachment", lambda p: (db._ATTACH_SEND, p)),
+                  mock.patch.object(db, "_redirect_destination_tier", lambda *a: "owner"),
+                  mock.patch.object(db, "guard_proactive_for_destination", lambda *a, **k: (a[0], None)),
+                  mock.patch.object(db, "notify_agent_api_task_done", lambda *a: None)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def forward(self, text):
+        self.result.write_text(text)
+        os.utime(self.result, (self.now - 100,) * 2)
+        with self.assertRaises(Stop):
+            asyncio.run(db.poll_dm_fallback())
+
+    def note(self):
+        found = [p.read_text() for p in self.results.glob("proactive-not-sent-*.to-discord.txt")]
+        return found[0].strip() if len(found) == 1 else found
+
+    def test_a_forwarded_answer_whose_file_fails_is_not_posted_again(self):
+        self.broken = lambda kind, what: RuntimeError("413 Payload Too Large") if kind == "file" else None
+        self.forward(f"[channel: 123456789012345678]\nHere it is\n[file: {self.ws}/plan.pdf]")
+        self.assertEqual((self.said(), self.left()), (["Here it is"], ["proactive-not-sent-task-1.to-discord.txt"]))
+        self.assertEqual(self.note(), f"[channel: 123456789012345678]\n{PARTLY}")
+        self.assertEqual((len(self.kept()), (self.tasks / "task-1.txt").exists()), (1, False))
+
+    def test_one_that_did_not_start_is_tried_again_unless_it_may_have_arrived(self):
+        self.broken = lambda kind, what: RuntimeError("503") if self.passes < 3 else None
+        self.forward("[channel: 123456789012345678]\nHere it is")
+        self.assertEqual((self.said(), self.kept(), self.left()), (["Here it is"], [], []))
+        self.setUp()
+        self.broken = lambda kind, what: asyncio.TimeoutError()
+        self.forward("[channel: 123456789012345678]\nHere it is")
+        self.assertEqual((self.tried, self.note()), (1, f"[channel: 123456789012345678]\n{UNSURE}"))
+
+    def test_the_direct_message_script_says_when_not_to_repeat(self):
+        for code, words in ((3, PARTLY), (4, UNSURE)):
+            self.setUp()
+            runs = []
+            with mock.patch.object(db.subprocess, "run", lambda *a, **k: runs.append(1) or subprocess.CompletedProcess(a, code, "", "broke")):
+                self.forward("The answer")
+            self.assertEqual((len(runs), self.note(), len(self.kept())), (1, words, 1))
+        self.setUp()
+        runs = []
+        with mock.patch.object(db.subprocess, "run", lambda *a, **k: runs.append(1) or subprocess.CompletedProcess(a, 1, "", "no")):
+            self.forward("The answer")
+        self.assertEqual((len(runs), self.note(), self.left()), (20, [], ["task-1.txt"]), "nothing went out: tried again")
+
+
+class DmResult(unittest.TestCase):
+    def codes(self, *outcomes, files=0):
+        dm = load("dm-result")
+        receipts = iter(types.SimpleNamespace(outcome=getattr(dm.DeliveryOutcome, o), detail="") for o in outcomes)
+        client = types.SimpleNamespace(send_message=lambda *a: next(receipts), upload_files=lambda *a: next(receipts))
+        with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()), \
+                mock.patch.multiple(dm, _load_token=lambda: "t", _resolve_owner_id=lambda t: "1", _open_dm_channel=lambda *a: "2",
+                                    _client=lambda t: client, _is_path_sendable=lambda p: True, voice_connected=lambda: False):
+            path = Path(d) / "plan.pdf"
+            path.write_text("x")
+            text = "a" * 1800 + "\n" + "b" * 1800 + f"\n[file: {path}]" * files
+            with mock.patch.object(sys, "argv", ["dm-result.py", text]), self.assertRaises(SystemExit) as done:
+                dm.main()
+        return done.exception.code
+
+    def test_its_exit_code_tells_what_became_of_the_message(self):
+        yes, no, unknown = "CONFIRMED", "NOT_DELIVERED", "OUTCOME_UNKNOWN"
+        self.assertEqual(self.codes(yes, yes), 0)
+        self.assertEqual(self.codes(no), 1)
+        self.assertEqual(self.codes(unknown), 4)
+        self.assertEqual((self.codes(yes, no), self.codes(yes, unknown), self.codes(yes, yes, no, files=1)), (3, 3, 3))
+
+
+class Rule(unittest.TestCase):
+    def test_fate(self):
+        f = um.Fate
+        for want, shown, error in ((f.PARTLY, 1, OFFLINE), (f.PARTLY, 2, None), (f.REFUSED, 0, None), (f.REFUSED, 0, http(413)),
+                                   (f.REFUSED, 0, http(429)), (f.UNCONFIRMED, 0, http(408)), (f.UNCONFIRMED, 0, http(503)),
+                                   (f.UNCONFIRMED, 0, TIMEOUT), (f.UNCONFIRMED, 0, urllib.error.URLError(TIMEOUT)),
+                                   (f.UNCONFIRMED, 0, ConnectionResetError(errno.ECONNRESET, "x")), (f.UNCONFIRMED, 0, ValueError("x")),
+                                   (f.NO_CONNECTION, 0, OFFLINE), (f.NO_CONNECTION, 0, ConnectionRefusedError(errno.ECONNREFUSED, "x"))):
+            self.assertIs(um.fate(shown, error), want, repr(error))
+        loop = urllib.error.URLError("x")
+        loop.reason = loop
+        self.assertFalse(um.never_connected(loop))
+
+    def test_a_kept_message_never_replaces_another_and_a_failure_loses_nothing(self):
+        with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()):
+            root = Path(d)
+            for text in ("first", "second"):
+                claim = root / "proactive-brief.to-slack.sending"
+                claim.write_text(text)
+                self.assertTrue(um.end_message(claim, root, "slack", um.Fate.PARTLY))
+            self.assertEqual(sorted(p.read_text() for p in (root / "undelivered").iterdir()), ["first", "second"])
+            self.assertEqual([p.name for p in root.glob("*.txt")], ["proactive-not-sent-brief.to-slack.txt"], "one line")
+            claim.write_text("third")
+            with mock.patch.object(um.undelivered_quarantine, "place_as", side_effect=OSError("disk full")):
+                self.assertFalse(um.end_message(claim, root, "slack", um.Fate.PARTLY))
+            self.assertEqual(claim.read_text(), "third")
+            with mock.patch.object(um.os, "link", side_effect=OSError("disk full")):
+                self.assertFalse(um.note_as_answer(root, "note-x", "words"))
+            self.assertFalse((root / "note-x.txt").exists())
+
+    def test_names(self):
+        self.assertEqual(um.chat_of_note(um.note_id("task-1.b", -100123) + ".txt"), -100123)
+        self.assertIsNone(um.chat_of_note(um.note_id("task-1") + ".txt"))
+        self.assertTrue(um.is_note("proactive-not-sent-x.to-slack.txt") and um.is_note(um.note_id("task-1")))
+        self.assertFalse(um.is_note("proactive-x.to-slack.txt") or um.is_note("task-1"))
+
+
+if __name__ == "__main__":
+    unittest.main()

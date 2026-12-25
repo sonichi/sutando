@@ -13,13 +13,17 @@ from ag2_sparrow.delivery_core import DesignAClaimBackend
 from ag2_sparrow.delivery_core.contract import ClaimToken, DeliveryOutcome
 
 import outbox
+import unsent_message
 from outbox import DeliveryOutcome as ReceiptOutcome
 from outbox_adapter import DeliveryReceipt, classify_response
+from unsent_message import Fate
 
 WORKER = "slack-results"
-# A refusal is retried with backoff for the outbox's wall-clock window, not a bare
-# attempt count: the watcher polls every second, so 5 attempts lasted ~5 s.
-RETRY_SCHEDULE = outbox.RetrySchedule()
+# The whole window is for no connection; `settle` ends a refusal sooner (unsent_message.REFUSED_FOR_S).
+RETRY_SCHEDULE = outbox.RetrySchedule(window_s=unsent_message.RETRY_FOR_S, max_delay_s=unsent_message.RETRY_PAUSE_MAX_S)
+_PARTIAL, _NO_CONNECTION = "partial: ", "no connection was made"
+_PARTLY_SENT, _REFUSED = "partial-delivery", "refused"
+_TRIES = unsent_message.Tries()
 
 # chat.postMessage's receipt IS the message `ts` — excluded from the adapter's
 # default keys (elsewhere a send time), but in Slack it is the message id.
@@ -112,10 +116,13 @@ def receipt_for_response(resp: Any) -> DeliveryReceipt:
 
 def receipt_for_error(exc: BaseException) -> DeliveryReceipt:
     """A raised provider error -> receipt. SlackApiError carries the refusing
-    response; anything without one is a transport failure (OUTCOME_UNKNOWN)."""
+    response; one before any connection was made surely sent nothing; any other
+    transport failure is OUTCOME_UNKNOWN."""
     resp = getattr(exc, "response", None)
     if resp is not None:
         return receipt_for_response(resp)
+    if unsent_message.never_connected(exc):
+        return DeliveryReceipt(ReceiptOutcome.NOT_DELIVERED, detail=_NO_CONNECTION)
     return classify_response(None, None, SLACK_ID_KEYS)
 
 
@@ -134,7 +141,7 @@ def receipt_for_send(delivered_ok: bool, response: Any = None,
     if not delivered_ok and parts_visible > 0:
         why = type(error).__name__ if error is not None else "a later part failed"
         return DeliveryReceipt(ReceiptOutcome.OUTCOME_UNKNOWN,
-                               detail=f"partial: {parts_visible} part(s) visible before {why}")
+                               detail=f"{_PARTIAL}{parts_visible} part(s) visible before {why}")
     if error is not None:
         return receipt_for_error(error)
     if delivered_ok:
@@ -146,17 +153,42 @@ def receipt_for_send(delivered_ok: bool, response: Any = None,
                            detail="send leg reported failure without a raise")
 
 
+def fate(receipt: DeliveryReceipt) -> "Optional[Fate]":
+    """What a receipt means for the message (unsent_message); None for one that was delivered."""
+    if receipt.outcome is ReceiptOutcome.CONFIRMED:
+        return None
+    detail = str(receipt.detail or "")
+    if receipt.outcome is ReceiptOutcome.OUTCOME_UNKNOWN:
+        return Fate.PARTLY if detail.startswith(_PARTIAL) else Fate.UNCONFIRMED
+    return Fate.NO_CONNECTION if detail == _NO_CONNECTION else Fate.REFUSED
+
+
+def fate_of_parked(results_dir: Path, task_id: str) -> "Optional[Fate]":
+    """PARTLY or UNCONFIRMED for a reply parked because of that, None for one that was given up on."""
+    reason = (outbox.read_item(result_backend(results_dir).root, task_id) or {}).get("reason")
+    return {_PARTLY_SENT: Fate.PARTLY, "outcome-unknown": Fate.UNCONFIRMED}.get(reason)
+
+
 def settle(results_dir: Path, token: ClaimToken, receipt: DeliveryReceipt,
            destination: str) -> str:
     """Map an ATTEMPTED send's receipt to the outbox transition.
 
     -> "delivered" (archive now) | "retry" (keep the pair) | "parked"
-    (terminal; the is_parked pre-check archives it on the next pass).
+    (terminal; the is_parked pre-check puts it away on the next pass).
     """
+    what = fate(receipt)
     if receipt.outcome is ReceiptOutcome.CONFIRMED:
         confirm(results_dir, token, destination)
         return "delivered"
+    if what is Fate.PARTLY:
+        result_backend(results_dir).complete(token, DeliveryOutcome.NOT_DELIVERED, terminal_reason=_PARTLY_SENT)
+        return "parked"
     if receipt.outcome is ReceiptOutcome.NOT_DELIVERED:
+        over = _TRIES.over(token.item_id, what)
+        if what is Fate.REFUSED and over:
+            _TRIES.forget(token.item_id)
+            result_backend(results_dir).complete(token, DeliveryOutcome.NOT_DELIVERED, terminal_reason=_REFUSED)
+            return "parked"
         failed(results_dir, token)
         return "parked" if is_parked(results_dir, token.item_id) else "retry"
     unknown(results_dir, token)

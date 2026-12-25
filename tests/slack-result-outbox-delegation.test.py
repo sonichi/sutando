@@ -76,14 +76,14 @@ with tempfile.TemporaryDirectory() as td:
     rd = Path(td) / "results"
     rd.mkdir()
     b = srd.result_backend(rd)
-    check(b.retry_schedule is srd.RETRY_SCHEDULE and srd.RETRY_SCHEDULE.window_s == 600.0,
-          "the Slack backend carries the outbox RetrySchedule (600 s window)")
+    check(b.retry_schedule is srd.RETRY_SCHEDULE and (srd.RETRY_SCHEDULE.window_s, srd.RETRY_SCHEDULE.max_delay_s) == (86400.0, 300.0),
+          "the Slack backend waits out a day without a connection, in pauses of at most five minutes")
     clock = [1000.0]
     b.clock = lambda: clock[0]
     t0 = clock[0]
     # The watcher's cadence: a claim every second, a refusal on every send.
     sends, parked_at = 0, None
-    for sec in range(0, 700):
+    for sec in [*range(700), *range(700, 87_000, 10)]:
         clock[0] = t0 + sec
         tok = srd.claim_for_send(rd, "task-C")
         if tok is not None:
@@ -103,12 +103,12 @@ with tempfile.TemporaryDirectory() as td:
     failures_seen = item.get("retry", {}).get("failures", item.get("attempts"))
     print(f"   evidence: {sends} sends, parked at t0+{parked_at}s, "
           f"reason={item.get('reason')!r}, failures={failures_seen}")
-    check(parked_at is not None and parked_at >= 600,
-          f"never parked inside the 600 s window (parked at t0+{parked_at}s)")
+    check(parked_at is not None and parked_at >= 86400,
+          f"never parked inside the day (parked at t0+{parked_at}s)")
     check(item.get("reason") == "retry-window-exhausted" and failures_seen >= 5,
           "parks retry-window-exhausted once the window closed with >= 5 failures")
-    check(5 <= sends <= 30,
-          f"backoff honoured: {sends} sends across ~600 one-second passes")
+    check(250 <= sends <= 310,
+          f"backoff honoured: {sends} sends across a day")
 
 # ── three-state mapping for Slack send outcomes ────────────────────────────
 r = srd.receipt_for_send(True, _Resp(200, {"ok": True, "ts": "111.222"}))
@@ -191,8 +191,9 @@ check("receipt_out=_rcpt" in watcher,
       "the reply send passes receipt_out so the outcome is provider-derived")
 parked_branch = watcher[watcher.find("_srd.is_parked(RESULTS_DIR, task_id)"):]
 parked_branch = parked_branch[:parked_branch.find("continue")]
-check("archive_file" in parked_branch,
-      "bridge archives the pair inside the is_parked branch")
+end_reply = src[src.find("def _end_reply("):src.find("def _record_skip_audit(")]
+check("_end_reply(" in parked_branch and end_reply.count("archive_file(") == 2,
+      "bridge puts the pair away inside the is_parked branch")
 check("outbox_adapter" not in src and "classify_response" not in src,
       "bridge holds no private outcome classification (policy stays in the module)")
 

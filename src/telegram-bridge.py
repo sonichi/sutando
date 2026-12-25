@@ -48,6 +48,8 @@ from optional_script import run_optional_script as _run_optional_script_shared  
 from proactive_recovery import (claim_for_delivery, recover_orphan_sending_files,  # noqa: E402
                                 release_claim)
 from owner_activity import write_owner_activity as _write_owner_activity_shared  # noqa: E402
+import unsent_message  # noqa: E402
+from unsent_message import Fate  # noqa: E402
 
 # Observability: emit channel.telegram.<in|out> into the local obs spine
 # (src/observability). Guarded so a missing module never crashes the bridge.
@@ -304,7 +306,7 @@ def api(method, **params):
     except urllib.error.HTTPError as e:
         body = e.read().decode()
         print(f"API error {e.code}: {body}")
-        return {"ok": False}
+        return {"ok": False, "error": e}
 
 INBOX_DIR = REPO / "telegram-inbox"
 INBOX_DIR.mkdir(exist_ok=True)
@@ -381,7 +383,7 @@ def send_file(chat_id, file_path, caption=""):
             return json.loads(resp.read())
     except Exception as e:
         print(f"  Send file failed: {e}")
-        return {"ok": False}
+        return {"ok": False, "error": e}
 
 def send_reply(chat_id, text, task_id: str | None = None) -> dict:
     """Send a reply's text + any [file:]-marked attachments.
@@ -389,10 +391,8 @@ def send_reply(chat_id, text, task_id: str | None = None) -> dict:
     Returns a delivery summary ``{"text_chunks", "files_sent", "ok"}`` so the
     caller can emit ONE accurate channel.telegram.out event. api()/send_file()
     swallow HTTP errors (return {"ok": False} / None), so success can't be
-    assumed — we consult their return values. The task-reply path passes a
-    marker-stripped body and sends parsed.actions attachments itself, then folds
-    those into the same event (so file-only replies still report a delivery and
-    the count/outcome stay accurate).
+    assumed — we consult their return values. When not ok, ``fate`` says what
+    that means for the whole message (unsent_message).
 
     Marker grammar comes solely from ``result_markers.parse_markers`` — this
     function must never re-declare it. It previously compiled a local
@@ -403,10 +403,8 @@ def send_reply(chat_id, text, task_id: str | None = None) -> dict:
     carrying ``[dm-only]``, so it rendered with the marker visible.
 
     Parsing here (rather than at each call site) mirrors slack-bridge's
-    ``_send_reply`` and makes the function safe for both callers: parse_markers
-    is idempotent on an already-stripped body, so the task path — which passes
-    ``parsed.body`` and sends its own attachments — yields zero actions here and
-    cannot double-send."""
+    ``_send_reply``: both callers pass the raw text and neither sends a part of
+    it itself, so what the person can already see is counted in one place."""
     parsed = parse_markers(text)
     files = [a.value for a in parsed.actions if a.kind == "attach"]
     clean_text = parsed.body
@@ -416,13 +414,30 @@ def send_reply(chat_id, text, task_id: str | None = None) -> dict:
     text_chunks = len(chunks)
     delivered_ok = True
     files_sent = 0
+    shown, error = 0, None
+
+    def sent(resp) -> bool:
+        """Count what the person can see now; keep why the first part that failed did."""
+        nonlocal shown, error, delivered_ok
+        if isinstance(resp, dict) and resp.get("ok"):
+            shown += 1
+            return True
+        error = error or (resp.get("error") if isinstance(resp, dict) else None)
+        delivered_ok = False
+        return False
+
+    def say(words: str) -> bool:
+        try:
+            return sent(api("sendMessage", chat_id=chat_id, text=words))
+        except Exception as e:  # noqa: BLE001 - no answer came; the error says whether anything can have arrived
+            print(f"[Telegram] sendMessage failed: {e}", flush=True)
+            return sent({"ok": False, "error": e})
 
     # Send text (if any remains after extracting file refs)
     if clean_text:
         for piece in chunks:
-            resp = api("sendMessage", chat_id=chat_id, text=piece)
-            if not (isinstance(resp, dict) and resp.get("ok")):
-                delivered_ok = False
+            if not say(piece) and error is not None and not isinstance(error, urllib.error.HTTPError):
+                break       # nobody answered: the rest would only wait for its own timeout
         try:
             import outbox_log
             outbox_log.append(
@@ -438,21 +453,18 @@ def send_reply(chat_id, text, task_id: str | None = None) -> dict:
     for fpath in files:
         fpath = fpath.strip()
         if _is_path_sendable(fpath):
-            resp = send_file(chat_id, fpath)
-            if isinstance(resp, dict) and resp.get("ok"):
+            if sent(send_file(chat_id, fpath)):
                 files_sent += 1
                 print(f"  Sent file: {fpath}", flush=True)
             else:
-                delivered_ok = False
                 print(f"  Send file failed: {fpath}", flush=True)
         elif os.path.isfile(fpath):
-            api("sendMessage", chat_id=chat_id, text=f"(file access denied: {fpath})")
+            say(f"(file access denied: {fpath})")
             print(f"  BLOCKED file: {fpath}")
         elif not fpath:
             # An EMPTY target is malformed, not a prose quotation — surface it,
             # or a file-only result is retired with zero user-visible output.
-            api("sendMessage", chat_id=chat_id,
-                text="(a file marker in this reply had no path — nothing attached)")
+            say("(a file marker in this reply had no path — nothing attached)")
             print("  file marker with EMPTY path — malformed, surfaced", flush=True)
         else:
             # Prose-quoted `[file:/path]` substrings extract as markers
@@ -461,7 +473,27 @@ def send_reply(chat_id, text, task_id: str | None = None) -> dict:
             # rationale as discord-bridge:poll_results.
             print(f"  file marker, file not found — likely a prose quotation: {fpath}", flush=True)
 
-    return {"text_chunks": text_chunks, "files_sent": files_sent, "ok": delivered_ok}
+    summary = {"text_chunks": text_chunks, "files_sent": files_sent, "ok": delivered_ok}
+    return summary if delivered_ok else {**summary, "fate": unsent_message.fate(shown, error)}
+
+
+_TRIES = unsent_message.Tries()
+
+
+def _end_reply(task_id: str, chat_id, result_file: Path, what: Fate) -> None:
+    """A reply that is not sent again: keep it, say so once, and put the pair away. The line comes last: after a
+    crash before it the reply is gone from results/, so nothing is sent twice."""
+    unsent_message.keep(result_file, RESULTS_DIR)
+    archive_file(result_file, "results", task_id)
+    archive_file(find_task_file(TASKS_DIR, task_id) or TASKS_DIR / f"{task_id}.txt", "tasks", task_id)
+    print(f"[Telegram] reply {task_id}: {what.value}, not sent again", flush=True)
+    if unsent_message.is_note(task_id):
+        return
+    if what in unsent_message.SAID:
+        unsent_message.note_as_answer(RESULTS_DIR, unsent_message.note_id(task_id, chat_id), unsent_message.SAID[what])
+    else:
+        unsent_message.note_as_message(RESULTS_DIR, "telegram", task_id, unsent_message.given_up("telegram"))
+
 
 def _recover_orphan_sending_files() -> int:
     """Recover this adapter's stranded proactive delivery claims."""
@@ -504,9 +536,10 @@ def _dedup_recover(task_id: str, holder_id, chat_id) -> tuple[str | None, str]:
             requeued = payload
         elif action == "report":
             # send_reply already reports its own outcome; ignoring it archived
-            # a failed report as though the asker had been told.
-            delivered = bool((send_reply(chat_id, payload, task_id=task_id)
-                              or {}).get("ok"))
+            # a failed report as though the asker had been told. One that may
+            # have arrived is not sent again.
+            _s = send_reply(chat_id, payload, task_id=task_id) or {}
+            delivered = bool(_s.get("ok")) or not unsent_message.may_try_again(_s.get("fate", Fate.REFUSED))
             print(f"  [dedup] unresolved for {task_id}", flush=True)
     except Exception as exc:  # noqa: BLE001 - the disposition, not the raise, decides
         print(f"  [dedup] recovery failed for {task_id}: {exc}", flush=True)
@@ -615,6 +648,10 @@ def _gather_pending_task_ids(pending_replies: dict, results_dir: Path, tasks_dir
     already in `pending_replies` — on a steady-state tick with no pending
     restart-orphans, that set is empty and the extra work is zero.
     """
+    for note in results_dir.glob("note-*.txt"):
+        chat = unsent_message.chat_of_note(note.name)
+        if chat is not None:
+            pending_replies.setdefault(note.stem, chat)
     known_ids = set(pending_replies)
     recovered = _recover_orphaned_task_routing(results_dir, tasks_dir, known_ids)
     for tid, chat_id in recovered.items():
@@ -1136,6 +1173,13 @@ def main():  # pragma: no cover
                             if _s.get("ok"):
                                 print(f"  [proactive] sent to {owner_id}: {text[:80]}")
                                 f.unlink(missing_ok=True)
+                                _TRIES.forget(f.name)
+                                continue
+                            what = _s.get("fate", Fate.REFUSED)
+                            if not unsent_message.may_try_again(what) or (
+                                    unsent_message.is_note(f.name) and _TRIES.over(f.name, what)):
+                                print(f"  [proactive] {what.value}, not sent again: {f.name}")
+                                unsent_message.end_message(f, RESULTS_DIR, "telegram", what)
                             else:
                                 # send_reply reports refusal by returning ok=False
                                 # without raising; the except below never sees it.
@@ -1189,31 +1233,14 @@ def main():  # pragma: no cover
                     continue
                 # Bound before the try: a raise below must not leave the archive
                 # gate reading an unassigned name.
-                delivered_ok = False
+                delivered_ok, what = False, None
                 try:
-                    # Use parsed.body — all markers stripped — so [channel:] etc. never leak.
-                    # File attachments are in parsed.actions; send_reply() won't re-find them,
-                    # so send them here and fold the result into ONE obs event below.
+                    # send_reply takes every marker out itself and sends the files: the one way a message goes out.
                     _tier = pending_task_tiers.get(task_id, "unknown")
-                    _s = send_reply(chat_id, parsed.body, task_id=task_id)
+                    _s = send_reply(chat_id, reply_text, task_id=task_id)
                     delivered_ok = _s["ok"]
                     sent_files = _s["files_sent"]
-                    for action in parsed.actions:
-                        if action.kind == "attach":
-                            fpath = action.value.strip()
-                            if _is_path_sendable(fpath):
-                                resp = send_file(chat_id, fpath)
-                                if isinstance(resp, dict) and resp.get("ok"):
-                                    sent_files += 1
-                                    print(f"  Sent file: {fpath}", flush=True)
-                                else:
-                                    delivered_ok = False
-                                    print(f"  Send file failed: {fpath}", flush=True)
-                            elif os.path.isfile(fpath):
-                                api("sendMessage", chat_id=chat_id, text=f"(file access denied: {fpath})")
-                                print(f"  BLOCKED file: {fpath}")
-                            else:
-                                print(f"  file marker, file not found — likely a prose quotation: {fpath}", flush=True)
+                    what = None if delivered_ok else _s.get("fate", Fate.REFUSED)
                     # Observability: one delivered-reply event covering text +
                     # externally-sent attachments. outcome reflects real success;
                     # file_count is files actually delivered (api/send_file swallow
@@ -1231,6 +1258,12 @@ def main():  # pragma: no cover
                         print(f"  Replied to {chat_id}: {parsed.body[:80]}...", flush=True)
                 except Exception as e:
                     print(f"[Telegram] Reply error: {e}", flush=True)
+                if not delivered_ok and what is not None and (
+                        not unsent_message.may_try_again(what) or _TRIES.over(task_id, what)):
+                    _TRIES.forget(task_id)
+                    _clear_progress(task_id)
+                    _end_reply(task_id, chat_id, result_file, what)
+                    continue
                 if not delivered_ok:
                     # Restore the route popped above, or a retry has no chat_id.
                     pending_replies[task_id] = chat_id

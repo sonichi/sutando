@@ -65,6 +65,7 @@ from optional_script import run_optional_script as _run_optional_script_shared  
 from presenter_mode import presenter_mode_active  # noqa: E402
 from proactive_recovery import (claim_for_delivery, recover_orphan_sending_files,  # noqa: E402
                                 release_claim)
+import unsent_message  # noqa: E402
 from proactive_routing import (body_claimable_by, claims_unless_routed_elsewhere,  # noqa: E402
                                other_bridges_configured)
 
@@ -560,6 +561,9 @@ pending_replies: dict[str, dict] = load_pending_replies_from_disk()
 pending_replies_lock = threading.Lock()
 
 
+_NOTE_TRIES = unsent_message.Tries()
+
+
 def _set_pending_reply(task_id: str, info: dict) -> None:
     with pending_replies_lock:
         pending_replies[task_id] = info
@@ -582,10 +586,13 @@ def _dedup_recover(task_id: str, holder_id, target) -> str:
             print(f"  [dedup] re-queued {task_id} as {payload}", flush=True)
         elif action == "report" and target:
             # The boolean is the whole point: an unsent report tells the asker
-            # nothing, so retiring on the attempt loses the question.
+            # nothing, so retiring on the attempt loses the question. One that
+            # may have arrived is not sent again.
+            _rcpt: list = []
             delivered = bool(_send_reply(
-                target["channel"], target.get("thread_ts"), payload,
-                task_id=task_id, access_tier=target.get("access_tier", "unknown")))
+                target["channel"], target.get("thread_ts"), payload, task_id=task_id,
+                access_tier=target.get("access_tier", "unknown"), receipt_out=_rcpt)) or bool(
+                    _rcpt and not unsent_message.may_try_again(_srd.fate(_rcpt[0])))
             print(f"  [dedup] unresolved for {task_id}", flush=True)
     except Exception as exc:  # noqa: BLE001 - the disposition, not the raise, decides
         print(f"  [dedup] recovery failed for {task_id}: {exc}", flush=True)
@@ -1562,11 +1569,12 @@ def handle_message(event, say):
     _write_task(event, "Slack DM", text, username)
 
 
-def _send_file(channel: str, thread_ts: str | None, fpath: str) -> bool:
+def _send_file(channel: str, thread_ts: str | None, fpath: str, errors: list | None = None) -> bool:
     """Upload a file to a Slack channel/DM via files_upload_v2.
 
     Returns True on success. Caller is responsible for allowlist-gating
-    the path before invocation — this function does not re-check.
+    the path before invocation — this function does not re-check. `errors`
+    gets the exception of a failed upload.
     """
     try:
         kwargs: dict = {
@@ -1582,6 +1590,8 @@ def _send_file(channel: str, thread_ts: str | None, fpath: str) -> bool:
         return True
     except Exception as e:
         print(f"[Slack] files_upload_v2 failed for {fpath}: {e}", flush=True)
+        if errors is not None:
+            errors.append(e)
         return False
 
 
@@ -1685,12 +1695,14 @@ def _send_reply(channel: str, thread_ts: str | None, text: str, task_id: str | N
     # Then upload each file. Fail-closed via _is_path_sendable.
     for fpath in file_paths:
         if _is_path_sendable(fpath):
-            if _send_file(channel, thread_ts, fpath):
+            _file_errors: list = []
+            if _send_file(channel, thread_ts, fpath, errors=_file_errors):
                 sent_files += 1
                 _parts_visible += 1
                 print(f"  Sent file: {fpath}", flush=True)
             else:
                 delivered_ok = False
+                _chunk_exc = _chunk_exc or (_file_errors[0] if _file_errors else None)
         elif os.path.isfile(fpath):
             # Path exists but isn't allowlisted — surface a visible deny.
             try:
@@ -1706,6 +1718,7 @@ def _send_reply(channel: str, thread_ts: str | None, text: str, task_id: str | N
                 # is swallowed the caller consumes the source and nobody is told.
                 print(f"[Slack] deny-notice chat_postMessage failed: {e}", flush=True)
                 delivered_ok = False
+                _chunk_exc = _chunk_exc or e
             print(f"  BLOCKED file: {fpath}", flush=True)
         else:
             try:
@@ -1719,6 +1732,7 @@ def _send_reply(channel: str, thread_ts: str | None, text: str, task_id: str | N
                 # Same reasoning as the deny branch above.
                 print(f"[Slack] not-found notice chat_postMessage failed: {e}", flush=True)
                 delivered_ok = False
+                _chunk_exc = _chunk_exc or e
 
     # Observability: one delivered-reply event. outcome reflects whether the
     # text chunks + file uploads actually succeeded (the helpers swallow API
@@ -1759,6 +1773,25 @@ def _send_reply(channel: str, thread_ts: str | None, text: str, task_id: str | N
     return delivered_ok
 
 
+def _end_reply(task_id: str, target: dict, result_file: Path) -> None:
+    """A reply that is not sent again: say so once, where it was asked, keep it, and put the pair away. The line
+    comes first: a crash after it repeats nothing, as its id is delivered once."""
+    what = _srd.fate_of_parked(RESULTS_DIR, task_id)
+    if unsent_message.is_note(task_id):
+        print(f"  [unsent] the line {task_id} did not go out; nothing more is said", flush=True)
+    elif what is not None:
+        note = unsent_message.note_id(task_id)
+        if unsent_message.note_as_answer(RESULTS_DIR, note, unsent_message.SAID[what]):
+            _set_pending_reply(note, {**target, "submitted_at": time.time(), "timed_out": True})
+    else:
+        unsent_message.note_as_message(RESULTS_DIR, "slack", task_id, unsent_message.given_up("slack"))
+    print(f"  Parked (terminal) — archiving: {task_id}", flush=True)
+    unsent_message.keep(result_file, RESULTS_DIR)
+    _pop_pending_reply(task_id)
+    archive_file(result_file, "results", task_id)
+    archive_file(find_task_file(TASKS_DIR, task_id) or TASKS_DIR / f"{task_id}.txt", "tasks", task_id)
+
+
 def _record_skip_audit(task_id: str, skip_value: str) -> None:
     """Record §7 audit disposition for a skip-marked result (no_send / deduped)."""
     try:
@@ -1787,6 +1820,8 @@ def _check_task_timeouts() -> None:
         for task_id, info in pending_replies.items():
             if info.get("timed_out"):
                 continue
+            if (RESULTS_DIR / f"{task_id}.txt").exists():
+                continue        # answered: it only waits to be sent
             if now - info.get("submitted_at", now) > TASK_TIMEOUT_SEC:
                 # Collect only — do NOT set timed_out here. Marking before the
                 # send means a single Slack API hiccup (which raises below and
@@ -1853,11 +1888,8 @@ def result_watcher():
                     continue
                 if _srd.is_parked(RESULTS_DIR, task_id):
                     # terminal disposition already durable in the outbox:
-                    # archive the pair so it cannot loop forever
-                    print(f"  Parked (terminal) — archiving: {task_id}", flush=True)
-                    _pop_pending_reply(task_id)
-                    archive_file(result_file, "results", task_id)
-                    archive_file(find_task_file(TASKS_DIR, task_id) or TASKS_DIR / f"{task_id}.txt", "tasks", task_id)
+                    # put the pair away so it cannot loop forever
+                    _end_reply(task_id, target, result_file)
                     continue
 
                 # Non-owner results pass the shared egress guard before ANY marker below.
@@ -1957,17 +1989,25 @@ def result_watcher():
                             dest = redirect_destination(text) or dm_channel
                             tier = "owner" if dest == dm_channel else _slack_destination_tier(dest)
                             safe, withheld = guard_proactive_for_destination(text, dest, dm_channel, tier, REPO)
+                            _rcpt: list = []
                             if withheld:
                                 print(f"  [team-guard] withheld proactive {delivery_id} for {dest} (tier={tier}): {withheld}", flush=True)
-                                sent = _send_reply(dest, None, safe, access_tier=tier)
+                                sent = _send_reply(dest, None, safe, access_tier=tier, receipt_out=_rcpt)
                             else:
-                                sent = _send_reply(dm_channel, None, text, access_tier=tier)
+                                sent = _send_reply(dm_channel, None, text, access_tier=tier, receipt_out=_rcpt)
+                            what = _srd.fate(_rcpt[0]) if _rcpt and not sent else None
                             if sent:
                                 mark_proactive_delivered(STATE_DIR, delivery_id)
                                 # Log where _send_reply posted: a [channel:] body never reaches the owner's DM.
                                 print(f"  [proactive] sent to {owner_id if dest == dm_channel else dest}: "
                                       f"{parse_markers(safe).body[:80]}", flush=True)
                                 claim.unlink(missing_ok=True)
+                            elif what and (not unsent_message.may_try_again(what) or (
+                                    unsent_message.is_note(delivery_id) and _NOTE_TRIES.over(delivery_id, what))):
+                                print(f"  [proactive] {what.value}, not sent again: {claim.name}", flush=True)
+                                mark_proactive_delivered(STATE_DIR, delivery_id)
+                                unsent_message.end_message(claim, RESULTS_DIR, "slack", what,
+                                                           None if dest == dm_channel else dest)
                             else:
                                 # Slack refused WITHOUT raising, which is the ordinary
                                 # failure; the except below never sees it.

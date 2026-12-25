@@ -165,8 +165,22 @@ def _open_dm_channel(owner_id: str, token: str) -> str:
     raise RuntimeError("unexpected /users/@me/channels response (no id)")
 
 
-def send_dm(text: str) -> bool:
-    """Send text to the resolved owner's Discord DM."""
+# Why a message must not be sent again, as an exit code for the bridge that called (its DM_RESULT_ENDED).
+PARTLY_SENT, UNCONFIRMED = 3, 4
+
+
+def _break_off(ended: "list | None", shown: int, receipt=None) -> bool:
+    """False, for a send that broke off; `ended` gets the exit code when it must not be sent again."""
+    if ended is not None:
+        if shown:
+            ended.append(PARTLY_SENT)
+        elif receipt is not None and receipt.outcome is DeliveryOutcome.OUTCOME_UNKNOWN:
+            ended.append(UNCONFIRMED)
+    return False
+
+
+def send_dm(text: str, ended: "list | None" = None) -> bool:
+    """Send text to the resolved owner's Discord DM; `ended` as in `_break_off`."""
     # This sender only ever opens the owner's DM, so a [channel:] redirect names a
     # destination it cannot reach; refusing beats misrouting the body silently.
     redirects = [a.value for a in parse_markers(text).actions if a.kind == "redirect"]
@@ -275,7 +289,7 @@ def send_dm(text: str) -> bool:
                 f"({receipt.outcome.value}: {receipt.detail}) — aborting",
                 file=sys.stderr,
             )
-            return False
+            return _break_off(ended, i, receipt)
 
     # Attach files in batches of 10 (Discord per-message attachment
     # cap). Each batch goes as a separate multipart message with
@@ -298,7 +312,7 @@ def send_dm(text: str) -> bool:
                 f" — aborting",
                 file=sys.stderr,
             )
-            return False
+            return _break_off(ended, len(chunks) + batch_start)
         receipt = client.upload_files(channel_id, {"content": ""}, blobs)
         if receipt.outcome is not DeliveryOutcome.CONFIRMED:
             print(
@@ -308,7 +322,7 @@ def send_dm(text: str) -> bool:
                 f"({receipt.outcome.value}: {receipt.detail}) — aborting",
                 file=sys.stderr,
             )
-            return False
+            return _break_off(ended, len(chunks) + batch_start, receipt)
 
     file_summary = f", {len(sendable_files)} file(s)" if sendable_files else ""
     print(
@@ -371,10 +385,11 @@ def main():
         return
 
     print("dm-result: voice client disconnected, sending to Discord DM")
-    if send_dm(text):
+    ended: list = []
+    if send_dm(text, ended):
         sys.exit(0)
     else:
-        sys.exit(1)
+        sys.exit(ended[0] if ended else 1)
 
 
 if __name__ == "__main__":

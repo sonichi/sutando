@@ -131,6 +131,9 @@ from task_priority import default_priority_for_source  # noqa: E402
 from ingress_identity import provider_task_id, already_admitted  # noqa: E402
 from optional_script import run_optional_script as _run_optional_script_shared  # noqa: E402
 from presenter_mode import presenter_mode_active  # noqa: E402
+import unsent_message  # noqa: E402
+from unsent_message import Fate  # noqa: E402
+
 import send_failure_policy  # noqa: E402  # pragma: no cover — bridge not unit-imported; policy is covered in send_failure_policy.py
 
 # poll_approved's transient counter only. The proactive leg's attempts are
@@ -5814,9 +5817,12 @@ async def poll_proactive():
                         # 413 never becomes a 200, a 503 does on the very next poll.
                         print(f"  [proactive] failed to DM {owner_id}: {e}")  # pragma: no cover — live send path
                         # decide_failed_send decides; the fence moves + records.
-                        _outcome = _proactive_fence().fail(  # pragma: no cover
-                            f, e,
-                            progressed=_sent_any or bool(getattr(e, "sent_chunks", 0)))
+
+                        _partly = _sent_any or bool(getattr(e, "sent_chunks", 0))  # pragma: no cover
+                        _outcome = _proactive_fence().fail(f, e, progressed=_partly)  # pragma: no cover
+
+                        if _outcome == "parked" and _partly and not unsent_message.is_note(f.name):  # pragma: no cover
+                            unsent_message.note_as_message(RESULTS_DIR, "discord", f.name, unsent_message.SAID[Fate.PARTLY])
                         print(f"  [proactive] send failure -> {_outcome}: "  # pragma: no cover
                               f"{f.with_suffix('.txt').name}", flush=True)
                         if _outcome == "retried":  # pragma: no cover
@@ -5940,6 +5946,20 @@ def _orphan_channel_target(task_id: str):
     if src in DM_FALLBACK_SOURCES or src in DELIVERY_OWNING_SOURCES:
         return None
     return _task_channel_id(task_id)
+
+
+# dm-result.py's exit codes for a message that must not be sent again.
+DM_RESULT_ENDED = {3: Fate.PARTLY, 4: Fate.UNCONFIRMED}
+
+
+def _end_fallback(result_file: Path, task_id: str, what: Fate, channel: "str | None" = None) -> None:
+    """A forwarded result that is not sent again: keep it, put it and its task away, and say so once."""
+    unsent_message.keep(result_file, RESULTS_DIR)
+    archive_file(result_file, "results", task_id)
+    task_file = find_task_file(TASKS_DIR, task_id)
+    if task_file:
+        archive_file(task_file, "tasks", task_id)
+    unsent_message.note_as_message(RESULTS_DIR, "discord", task_id, unsent_message.SAID[what], channel)
 
 
 async def poll_dm_fallback():
@@ -6092,40 +6112,54 @@ async def poll_dm_fallback():
                                 print(f"  [team-guard] withheld {f.name} for {target_channel_id} "
                                       f"(tier={_fb_tier}): {_fb_withheld}", flush=True)
                                 text_only, file_list = _fb_safe, []
-                            if text_only:
-                                for chunk in _chunk_for_discord(text_only):
-                                    await target_channel.send(chunk)
-                                try:
-                                    import outbox_log
-                                    _ch_name = getattr(target_channel, "name", None)
-                                    _label = f"#{_ch_name}" if _ch_name else None
-                                    outbox_log.append(
-                                        channel_type="discord_channel",
-                                        recipient=str(target_channel_id),
-                                        recipient_label=_label,
-                                        body=text_only,
-                                        task_id=_task_id,
-                                    )
-                                except Exception:
-                                    pass
-                            for fpath in file_list:
-                                _outcome, fpath = _classify_attachment(fpath)
-                                if _outcome == _ATTACH_SEND:
-                                    await target_channel.send(file=discord.File(fpath))
-                                    print(f"  [dm-fallback channel-redirect] sent file: {fpath}", flush=True)
-                                elif _outcome == _ATTACH_MISSING:
-                                    # See poll_results — log only, no user noise.
-                                    print(f"  [dm-fallback channel-redirect] file marker, file not found: {fpath}", flush=True)
-                                elif _outcome == _ATTACH_EMPTY:
-                                    await target_channel.send(
-                                        "(a file marker in this reply had no path"
-                                        " — nothing attached)")
-                                    print("  [dm-fallback channel-redirect] file marker with "
-                                          "EMPTY path — malformed, surfaced", flush=True)
-                                elif _outcome == _ATTACH_REFUSED:
-                                    await target_channel.send("(file not allowed: "
-                                        f"{attachment_notice_name(fpath, _fb_tier)})")
-                                    print(f"  [dm-fallback channel-redirect] REJECTED file (not in allowlist): {fpath}", flush=True)
+                            _shown = 0
+
+                            async def _put(*args, _to=target_channel, **kw):
+                                nonlocal _shown
+                                await _to.send(*args, **kw)
+                                _shown += 1
+                            try:
+                                if text_only:
+                                    for chunk in _chunk_for_discord(text_only):
+                                        await _put(chunk)
+                                    try:
+                                        import outbox_log
+                                        _ch_name = getattr(target_channel, "name", None)
+                                        _label = f"#{_ch_name}" if _ch_name else None
+                                        outbox_log.append(
+                                            channel_type="discord_channel",
+                                            recipient=str(target_channel_id),
+                                            recipient_label=_label,
+                                            body=text_only,
+                                            task_id=_task_id,
+                                        )
+                                    except Exception:
+                                        pass
+                                for fpath in file_list:
+                                    _outcome, fpath = _classify_attachment(fpath)
+                                    if _outcome == _ATTACH_SEND:
+                                        await _put(file=discord.File(fpath))
+                                        print(f"  [dm-fallback channel-redirect] sent file: {fpath}", flush=True)
+                                    elif _outcome == _ATTACH_MISSING:
+                                        # See poll_results — log only, no user noise.
+                                        print(f"  [dm-fallback channel-redirect] file marker, file not found: {fpath}", flush=True)
+                                    elif _outcome == _ATTACH_EMPTY:
+                                        await _put(
+                                            "(a file marker in this reply had no path"
+                                            " — nothing attached)")
+                                        print("  [dm-fallback channel-redirect] file marker with "
+                                              "EMPTY path — malformed, surfaced", flush=True)
+                                    elif _outcome == _ATTACH_REFUSED:
+                                        await _put("(file not allowed: "
+                                            f"{attachment_notice_name(fpath, _fb_tier)})")
+                                        print(f"  [dm-fallback channel-redirect] REJECTED file (not in allowlist): {fpath}", flush=True)
+                            except Exception as e:
+                                _timed_out = isinstance(e, (TimeoutError, asyncio.TimeoutError))
+                                if not _shown and not _timed_out:
+                                    raise       # nothing of it is in the channel: the next pass tries again
+                                print(f"  [dm-fallback channel-redirect] {f.name} broke off after {_shown} part(s): {e}", flush=True)
+                                _end_fallback(f, _task_id, Fate.PARTLY if _shown else Fate.UNCONFIRMED, str(target_channel_id))
+                                continue
                             print(f"  [dm-fallback channel-redirect] sent {f.name} to channel {target_channel_id}", flush=True)
                             _task_file = TASKS_DIR / f"{_task_id}.txt"
                             if _task_file.exists():
@@ -6206,6 +6240,9 @@ async def poll_dm_fallback():
                         # the asyncio event loop for up to 2s per dm-fallback.
                         # Per rudyalways PR #653 post-merge review.
                         await asyncio.to_thread(notify_agent_api_task_done, _task_id, _result_text)
+                elif result.returncode in DM_RESULT_ENDED:
+                    print(f"  [dm-fallback] {f.name} is not sent again: {(result.stderr or '').strip()[:200]}", flush=True)
+                    _end_fallback(f, f.stem, DM_RESULT_ENDED[result.returncode])
                 else:
                     stderr = (result.stderr or "").strip()[:200]
                     print(f"  [dm-fallback] dm-result.py failed on {f.name}: {stderr}", flush=True)
