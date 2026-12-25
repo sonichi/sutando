@@ -45,7 +45,7 @@ rgb.ARCHIVE_RESULTS_DIR = tmp / "results" / "archive"
 rgb.MEDIA_DIR = tmp / "media"
 # Mock the network fetch — any successful download yields bytes so the fetch
 # path builds a ref + rewrites the marker.
-rgb._download_bytes = lambda url, headers, cap, size=0: b"x" * 100
+rgb._download_bytes = lambda url, headers, cap: b"x" * 100
 # The markers below use example.com: make it the gateway, the only origin (with the homeserver) fetched.
 rgb.URL = "https://example.com"
 
@@ -136,7 +136,7 @@ def _reply_task(quoted_body, own):
             + "\n[End AG2 Space reply context]\n\n" + own)
 
 fetched = []
-rgb._download_bytes = lambda url, headers, cap, size=0: (fetched.append(url), b"y" * 50)[1]
+rgb._download_bytes = lambda url, headers, cap: (fetched.append(url), b"y" * 50)[1]
 refs = []
 quoted = (f"[{TAG}: https://example.com/v1/media/s.space/shot mime=image/png name=shot.png kind=m.image] and "
           f"[{TAG}: https://example.com/v1/media/s.space/spec mime=application/pdf name=spec.pdf kind=m.file]")
@@ -173,12 +173,12 @@ check("at most MAX_MEDIA_PER_TASK fetches per task", len(fetched) == CAP, str(le
 check("markers past the cap are left as they were", out.count(f"[{TAG}:") == 3, out)
 
 # A quoted marker the fetch cannot use is left untouched, and the block still parses.
-rgb._download_bytes = lambda url, headers, cap, size=0: (_ for _ in ()).throw(OSError("down"))
+rgb._download_bytes = lambda url, headers, cap: (_ for _ in ()).throw(OSError("down"))
 bad = _reply_task(f"[{TAG}: https://example.com/v1/media/s.space/x mime=image/png name=x.png kind=m.image]", "hm")
 check("failed replied-to fetch → body kept, one neutral note after it", rgb._maybe_fetch_media(bad) ==
       bad + "\n\nNote: an attachment in the quoted message couldn't be downloaded.")
 # A JSON-escaped slash in the quoted record is read as the URL it encodes.
-rgb._download_bytes = lambda url, headers, cap, size=0: (fetched.append(url), b"z")[1]
+rgb._download_bytes = lambda url, headers, cap: (fetched.append(url), b"z")[1]
 fetched.clear()
 esc = _reply_task("PLACEHOLDER", "hm").replace(
     "PLACEHOLDER", f"[{TAG}: https:\\/\\/example.com\\/v1\\/media\\/s.space\\/e mime=image/png name=e.png kind=m.image]")
@@ -194,13 +194,13 @@ rgb.MEDIA_DIR = tmp / "not-a-dir"
 rgb.MEDIA_DIR.write_text("a file where the media dir should be")
 unsaved = f"[{TAG}: https://example.com/v1/media/s.space/u mime=image/png name=u.png kind=m.image]"
 check("unsavable media → body kept, and a note names the file", rgb._maybe_fetch_media(unsaved) ==
-      unsaved + "\n\n" + rgb._cut_media_note("u.png", ""))
+      unsaved + "\n\n" + rgb._cut_media_note("u.png", "couldn't be downloaded"))
 rgb.MEDIA_DIR = _media_dir
 
 # Markers in BOTH the message and the quoted reply share one cap: own first, then quoted,
 # and a failed fetch spends its slot too (a body of broken markers stays bounded).
 attempts = []
-def _flaky(url, headers, cap, size=0):
+def _flaky(url, headers, cap):
     attempts.append(url)
     if "bad" in url:
         raise OSError("down")
@@ -227,7 +227,7 @@ check("own refs listed before replied-to refs",
 attempts.clear()
 broken = " ".join(_m(f"bad{i}") for i in range(CAP + 5))
 check("all-broken body kept, each file tried is named after it", rgb._maybe_fetch_media(broken) ==
-      broken + "".join("\n\n" + rgb._cut_media_note(f"bad{i}.png", "") for i in range(CAP)))
+      broken + "".join("\n\n" + rgb._cut_media_note(f"bad{i}.png", "couldn't be downloaded") for i in range(CAP)))
 check("all-broken body bounded by the cap", len(attempts) == CAP, str(len(attempts)))
 
 # Only the quoted record's `body` is scanned: room metadata and other quoted fields stay inert.

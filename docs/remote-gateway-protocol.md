@@ -922,9 +922,9 @@ rewrites the marker to `[File attached: <local path>]` (`[Photo attached: …]`
 for `kind=m.image`) — the same inbound convention the other bridges use. Every
 marker in the body is resolved, up to 10 attempts per task (a failed fetch counts);
 any failure leaves that marker untouched, and one line after the text names the file and asks the agent to have it
-sent again. A `size=<bytes>` in the marker decides whether the file is whole: fewer bytes are refused, and an answer
-that announces no length and isn't chunked is kept only when it has exactly that many. Without a `size`, such an
-answer is refused, since a cut in it would not show.
+sent again. A file is refused only when the connection shows a cut: fewer bytes than announced, a broken chunk, or an
+empty body. The marker's `size=<bytes>` is the sender's word and only raises a doubt: when it differs, or when neither
+it nor the answer says how many bytes there are, the file is kept and the line says that it may be incomplete.
 
 A marker inside the broker's quoted reply-context record is the replied-to
 message's media; only the record's `body` is scanned, never its other fields or the

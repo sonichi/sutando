@@ -48,55 +48,48 @@ class CutFiles(unittest.TestCase):
         self.addCleanup(server.shutdown)
         return f"http://127.0.0.1:{server.server_port}"
 
-    def test_a_download_is_kept_only_when_it_is_known_to_be_whole(self):
-        url = self.serve() + "/f"
-        n = len(FILE)
-        for within in (None, 5):        # the long-running bridge, and the hook's one bounded pass
-            for case, size, kept in (
-                    ("whole", 0, True), ("chunked", 0, True), ("cut", 0, False), ("chunked cut", 0, False),
-                    ("whole, no length", 0, False), ("no length", 0, False), ("empty", 0, False),
-                    # With the size from the message: it lets a whole file in and shows each cut.
-                    ("whole, no length", n, True), ("no length", n, False), ("length corrected", n, False),
-                    ("whole", n, True), ("chunked", n, True), ("empty", n, False),
-                    # A size the sender's app got wrong: too small does no harm to an answer that names its own end,
-                    # too large cannot be told from a cut.
-                    ("whole", n - 1, True), ("whole", n + 1, False), ("whole, no length", n - 1, False)):
-                with self.subTest(case, size=size, within=within):
-                    Media.case = case
-                    end = None if within is None else time.monotonic() + within
-                    with mock.patch.dict(gw._PASS, {"media_deadline": end}):
-                        if kept:
-                            self.assertEqual(gw._download_bytes(url, {}, 1000, size), FILE)
-                        else:
-                            with self.assertRaises(Exception):
-                                gw._download_bytes(url, {}, 1000, size)
-
-    def test_a_file_that_was_not_loaded_is_named_in_the_task_and_the_reason_in_the_log(self):
+    def test_a_file_is_refused_only_when_the_connection_shows_a_cut_and_every_doubt_is_told(self):
         base = self.serve()
-        lines: list = []
         out = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        for name, value in (("URL", base), ("TOKEN", "t"), ("_log", lines.append), ("MEDIA_DIR", out)):
+        for name, value in (("URL", base), ("TOKEN", "t"), ("MEDIA_DIR", out)):
             self.enterContext(mock.patch.object(gw, name, value))
+        n, shown = len(FILE), "My report size=5.pdf"
+        lost = "couldn't be downloaded completely"
+        unsure = "may be incomplete (nothing says how many bytes it has)"
 
-        def fetch(case, name="My report size=5.pdf", size=len(FILE), caption=" what is in it?"):
-            Media.case = case
-            lines.clear()
-            marker = f"[{gw.MEDIA_MARKER_TAG}: {base}/v1/media/hs/id mime=application/pdf name={name} size={size} kind=m.file]"
-            return marker + caption, gw._maybe_fetch_media(marker + caption)
-        sent, got = fetch("whole, no length")
-        self.assertRegex(got, r"^\[File attached: .*\] what is in it\?$")
-        for case, reason in (("no length", "40 bytes arrived, the message says the file has 100"),
-                             ("length corrected", "40 bytes arrived, the message says the file has 100"), ("empty", "0 bytes arrived"),
-                             ("cut", "40 of 100 announced bytes arrived"), ("chunked cut", "IncompleteRead")):
-            with self.subTest(case):
-                sent, got = fetch(case)
-                self.assertEqual(got, sent + "\n\nNote: an attachment named \"My report size=5.pdf\" couldn't be downloaded "
-                                 "completely; ask the sender to resend it if you need it.")
-                self.assertTrue(any(reason in line for line in lines), lines)
-        with mock.patch.object(gw, "_download_bytes", side_effect=urllib.error.URLError("refused")):
-            self.assertIn("couldn't be downloaded; ask the sender", fetch("whole")[1])
-        with mock.patch.object(gw.tempfile, "mkstemp", side_effect=OSError("disk full")):
-            self.assertIn("couldn't be downloaded; ask the sender", fetch("whole")[1])
+        def differs(said, came):
+            return f"may be incomplete (the message says {said:,} bytes, {came:,} arrived)"
+        for within in (None, 5):        # the long-running bridge, and the hook's one bounded pass
+            for case, said, kept, note in (
+                    # The connection shows it: fewer bytes than announced, a broken chunk, no body at all.
+                    ("cut", 0, 0, lost), ("cut", n, 0, lost), ("chunked cut", n, 0, lost), ("empty", 0, 0, lost), ("empty", n, 0, lost),
+                    # The answer looks whole: the message's size may only raise a doubt, since the sender's app wrote it.
+                    ("whole", 0, n, ""), ("whole", n, n, ""), ("chunked", 0, n, ""), ("chunked", n, n, ""),
+                    ("length corrected", n, 40, differs(n, 40)), ("whole", n + 20000, n, differs(n + 20000, n)),
+                    ("whole", n - 1, n, differs(n - 1, n)),
+                    # No length announced: only a matching size settles it.
+                    ("whole, no length", n, n, ""), ("no length", n, 40, differs(n, 40)),
+                    ("whole, no length", 0, n, unsure), ("no length", 0, 40, unsure)):
+                with self.subTest(case, said=said, within=within):
+                    Media.case = case
+                    size = f" size={said}" if said else ""
+                    sent = f"[{gw.MEDIA_MARKER_TAG}: {base}/v1/media/hs/id mime=application/pdf name={shown}{size} kind=m.file] what is it?"
+                    end = None if within is None else time.monotonic() + within
+                    refs: list = []
+                    with mock.patch.dict(gw._PASS, {"media_deadline": end}), mock.patch.object(gw, "_log"):
+                        text, _, tail = gw._maybe_fetch_media(sent, refs).partition("\n\n")
+                    self.assertEqual(tail, f'Note: an attachment named "{shown}" {note}; ask the sender to resend it if you need it.'
+                                     if note else "")
+                    self.assertEqual([len(Path(r.locator).read_bytes()) for r in refs], [kept] if kept else [])
+                    self.assertEqual(text == sent, not kept)
+
+    def test_a_file_that_could_not_be_loaded_or_saved_is_named(self):
+        sent = f"[{gw.MEDIA_MARKER_TAG}: http://relay/v1/media/hs/id name=a.txt] hi"
+        self.enterContext(mock.patch.object(gw, "URL", "http://relay"))
+        for target, name, broken in ((gw, "_download_bytes", urllib.error.URLError("refused")), (gw.tempfile, "mkstemp", OSError("full"))):
+            with self.subTest(name), mock.patch.object(gw, "_download_bytes", return_value=b"x"), \
+                    mock.patch.object(target, name, side_effect=broken):
+                self.assertEqual(gw._maybe_fetch_media(sent), sent + "\n\n" + gw._cut_media_note("a.txt", "couldn't be downloaded"))
 
     def test_an_upload_whose_answer_did_not_arrive_is_named_and_not_repeated(self):
         path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "a.txt"
