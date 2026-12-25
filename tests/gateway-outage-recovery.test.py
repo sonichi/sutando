@@ -636,7 +636,7 @@ print('pending:', sorted(inflight))
         self.assertIn('pending: []', second.stdout)
         self.assertEqual([p['id'] for p in self.server.replies], [HOLDER])
         self.assertEqual(set(self.server.accepted), {HOLDER, 'task-duplicate1', 'task-duplicate2'})
-        self.assertEqual(outbox.read_item(self.outbox, HOLDER)['retry']['deadline'], 1600)
+        self.assertEqual(outbox.read_item(self.outbox, HOLDER)['retry']['deadline'], 1000 + 86400)
         print('HTTP across process restart: 503 -> same holder accepted at +120s; '
               'one answer, both dependent leases closed')
 

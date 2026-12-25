@@ -353,7 +353,7 @@ from . import health_command, installed_package
 from . import __version__ as _PACKAGE_VERSION
 from . import delivery_destination as _delivery_destination
 from .outbox import dispatch_unsettled, record_provider_ref, released_by_operator
-from .outbox import RetrySchedule, delivered_body_differs, effective_item_id, read_item, source_digest
+from .outbox import REPLY_RETRY, RetrySchedule, late_reply_note, written_at, delivered_body_differs, effective_item_id, read_item, source_digest
 from .outbox import list_items, requeue_item_with_epoch, RequeueOutcome, withdraw_unsent
 from .outbox import forget_first_attempt, note_first_attempt
 from .proactive_recovery import claim_owner_may_be_alive as _pid_alive
@@ -531,6 +531,8 @@ DEDUP_ALIAS_FILE = _STATE / f"remote-dedup-alias{_INST_SUFFIX}.json"
 # Broker id -> the local id it was published under, for each task served with `ack_first`.
 # A file of its own: an older bridge prunes the media sidecar when it settles a task.
 ACK_FIRST_FILE = _STATE / f"remote-task-ack-first{_INST_SUFFIX}.json"
+# Replies given up on: what to tell the owner, and the last ones told. Written by _change_lost_replies alone.
+LOST_REPLIES_FILE = _STATE / f"remote-lost-replies{_INST_SUFFIX}.json"
 # Local id -> an `ack_first` task staged before its ack and not yet published, so a
 # crash in between publishes an accepted task once and discards a refused one.
 ACK_FIRST_MANIFEST_FILE = _STATE / f"remote-task-ack-first-manifest{_INST_SUFFIX}.json"
@@ -10780,11 +10782,11 @@ def _post_proactive() -> None:
                 _hand_back(claim, f)
                 continue
             _GATE_FAILED_LOGGED.discard(f.name)
-        if route == "send" and room_override and f.name.startswith(_OWNER_MENTION_PREFIX):
+        if route == "send" and room_override and f.name.startswith((_OWNER_MENTION_PREFIX, _LOST_REPLIES_PREFIX)):
             # Its room was the owner DM when queued; send to the owner DM read now, or hold.
             room_override = resolve_destination(OWNER_PRIVATE)
             if not room_override:
-                _held(f"owner-mention result {f.name}")
+                _held(f"owner-private {f.name}")
                 _hand_back(claim, f)
                 continue
         if route == "drop":
@@ -11169,7 +11171,7 @@ _RELAY_RETRY = RetrySchedule(window_s=100 * 365 * 86400.0)
 _RELAY_REOPENED = "relay result: retried until the broker accepts it"
 _RELAY_RECLAIMED = "relay result an older bridge parked: reclaimed at start"
 # A relay result this long into its retry run without an accept is reported in the gateway
-# status, and still retried: the window after which every other result parks.
+# status, and still retried.
 RELAY_RESULTS_RETRYING_AFTER_S = 600
 
 
@@ -11219,6 +11221,25 @@ def _failed_in_place_of(stored: str) -> "str | None":
     return json.dumps({"id": rid, "body": "", "status": "failed", **_result_contract(False)})
 
 
+# When the reply of the outbox item being sent was written, by item id.
+_WRITTEN_AT: "dict[str, float]" = {}
+
+
+def _dated_when_late(item_id: str, envelope: dict) -> dict:
+    """The result as it is sent now: a late reply's text starts with when it was written. A lease
+    close, a fold and an empty body show no text, and a recovered reply says it is late already."""
+    body = envelope.get("body")
+    note = late_reply_note(_WRITTEN_AT.get(item_id), time.time())
+    if (not note or not isinstance(body, str) or not body.strip()
+            or envelope.get("no_send") or envelope.get("consolidated_into")):
+        return envelope
+    head = f"[channel: {team_result_guard.redirect_destination(body)}]\n"
+    at = len(head) if body.startswith(head) else 0   # the broker reads a redirect at the very start
+    if body.startswith(_RECOVERED_LABEL, at) or (not at and parse_markers(body).actions):
+        return envelope                 # a marker the note would push off the first line stays there
+    return {**envelope, "body": f"{body[:at]}{note}\n\n{body[at:]}"}
+
+
 def _delivery_core(lane: str = "result") -> DeliveryCore:
     """The one construction site of a delivery outbox: gateway results over idempotent
     result POSTs (`relay`: the same outbox under the relay rule), or an owner-released
@@ -11240,9 +11261,11 @@ def _delivery_core(lane: str = "result") -> DeliveryCore:
                                                      lambda *a: _record_proactive_receipt(*a))
                     if proactive
                     else AG2SpaceResultProvider(lambda *a, **k: _req(*a, **k), read_back=not relay,
-                                                 empty_is_lost=_empty_is_lost))
+                                                 empty_is_lost=_empty_is_lost,
+                                                 **({} if relay else {"at_send": _dated_when_late})))
         current = DeliveryCore(
-            DesignAClaimBackend(root, retry_schedule=_RELAY_RETRY if relay else RetrySchedule(),
+            DesignAClaimBackend(root, retry_schedule=_RELAY_RETRY if relay
+                                else RetrySchedule() if withheld or proactive else REPLY_RETRY,
                                 republish_delivered=False,
                                 replace_refused=_failed_in_place_of if relay else None),
             provider,
@@ -11875,7 +11898,12 @@ def _deliver_result_payload(tid: str, broker_tid: str, body: str,
         core.backend.publish(item_id, payload, republish_delivered=True, **extra)
     else:
         core.backend.publish(item_id, payload, **extra)
-    res = core.deliver_one(item_id, payload)
+    if generation is not None:
+        _WRITTEN_AT[item_id] = generation.mtime_ns / 1e9
+    try:
+        res = core.deliver_one(item_id, payload)
+    finally:
+        _WRITTEN_AT.pop(item_id, None)
     if res.status is DrainStatus.TERMINAL:
         record = read_item(core.backend.root, item_id) or {}
         if record.get("status") == "DELIVERED":
@@ -11898,10 +11926,7 @@ def _deliver_result_payload(tid: str, broker_tid: str, body: str,
         line = (f"result {tid}: pending retry or delivery claim "
                 f"(attempts={core.backend.attempts(item_id)}, "
                 f"next={retry.get('next_attempt_at')}, deadline={retry.get('deadline')})")
-        if relay:
-            _log_backoff((item_id, "pending"), line)    # no ceiling: not once a second
-        else:
-            _log(line)
+        _log_backoff((item_id, "pending"), line)        # a day or more of waiting: not once a second
         return False
     if res.outcome is CoreDeliveryOutcome.CONFIRMED:
         root = getattr(core.backend, "root", None)
@@ -12098,11 +12123,122 @@ def _dispose_terminal(core, item_id: str, tid: str, record: dict, result_file,
                       generation=None) -> None:
     why = (f"outbox item is terminal: {record.get('reason')} after "
            f"{core.backend.attempts(item_id)} attempt(s)")
+    if record.get("reason") == "retry-window-exhausted":
+        _note_lost_reply(tid, record, generation)       # first: a crash after the move would lose it
     if result_file is not None:
         _quarantine_undelivered(result_file, tid, why, outbox_item_id=item_id,
                                 generation=generation)
     else:
         _log(f"result {tid}: {why} — not retrying")
+
+
+_LOST_REPLIES_PREFIX = "proactive-lost-replies-"
+LOST_REPLIES_KEPT = 200
+_LOST_REPLIES_MUTEX = threading.Lock()          # each room's delivery thread may give a reply up
+
+
+def _load_lost_replies() -> "dict[str, dict]":
+    try:
+        doc = json.loads(LOST_REPLIES_FILE.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as e:
+        _log_backoff(("lost-replies",), f"lost replies not read ({diagnostics.describe(e)})")
+        return {}
+    return {k: v for k, v in doc.items() if isinstance(v, dict) and isinstance(v.get("gave_up_at"), (int, float))
+            } if isinstance(doc, dict) else {}
+
+
+def _change_lost_replies(entries: "dict[str, dict]") -> bool:
+    """The file's one writer: `entries` added or replaced, the newest LOST_REPLIES_KEPT kept."""
+    with _LOST_REPLIES_MUTEX:
+        lost = {**_load_lost_replies(), **entries}
+        newest = sorted(lost.items(), key=lambda e: e[1]["gave_up_at"])[-LOST_REPLIES_KEPT:]
+        return _durable_write(LOST_REPLIES_FILE, json.dumps(dict(newest)))
+
+
+def _note_lost_reply(tid: str, record: dict, generation) -> None:
+    """Keep what the owner is told about a reply given up on: which question, where, and when it
+    was written. A lease close or a fold had nothing to show, so nothing was lost."""
+    try:
+        doc = json.loads(record.get("payload") or "")
+    except (TypeError, ValueError):
+        doc = {}
+    if not isinstance(doc, dict) or doc.get("no_send") or doc.get("consolidated_into"):
+        return
+    # A result whose file cannot be moved comes here every pass: one retry run is told once.
+    run = (record.get("retry") or {}).get("started_at")
+    known = _load_lost_replies().get(tid)
+    if known is not None and known.get("run") == run:
+        return
+    asked = room = ""
+    tfile = find_task_file(TASKS_DIR, tid) or find_archived_task(TASKS_DIR, tid)
+    if tfile is not None:
+        try:
+            task = local_task_protocol.parse_task_headers_trusted(
+                tfile.read_text(encoding="utf-8", errors="replace"))
+            asked = (task.body.strip().splitlines() or [""])[0]      # below it stand the bridge's own lines
+            room = str(task.headers.get("room_name") or "")
+        except OSError:
+            pass
+    if not _change_lost_replies({tid: {
+            "asked": _short(asked), "room": _short(room), "gave_up_at": time.time(), "run": run,
+            "written": generation.mtime_ns / 1e9 if generation is not None else None}}):
+        _log(f"result {tid}: given up on, and the owner's notice about it could not be saved")
+
+
+# One notice names this many lost replies and counts the rest.
+LOST_REPLIES_SHOWN = 5
+
+
+def _short(text: str) -> str:
+    text = " ".join(text.split())
+    return text if len(text) <= 80 else text[:79].rstrip() + "…"
+
+
+def _lost_reply_line(entry: dict, now: float) -> str:
+    asked, room = str(entry.get("asked") or ""), str(entry.get("room") or "")
+    written = entry.get("written")
+    when = written_at(written, now) if isinstance(written, (int, float)) else ""
+    return ((f'my answer to "{asked}"' if asked else "one of my answers") + (f" in {room}" if room else "")
+            + (f", written {'on' if ' at ' in when else 'at'} {when}" if when else ""))
+
+
+def _tell_lost_replies() -> None:
+    """One message to the owner about the replies given up on, once the server has answered again:
+    sent into the outage it would be lost as well."""
+    if not LOST_REPLIES_FILE.exists():
+        return
+    lost = {tid: e for tid, e in _load_lost_replies().items() if not e.get("told")}
+    if not lost:
+        return
+    try:
+        answered = json.loads(GATEWAY_STATUS_FILE.read_text(encoding="utf-8")).get("last_ok_ts")
+    except (OSError, ValueError, AttributeError):
+        return
+    if not isinstance(answered, (int, float)) or answered <= max(e["gave_up_at"] for e in lost.values()):
+        return
+    room = resolve_destination(OWNER_PRIVATE)
+    if not room:
+        _held("the notice about replies that were given up on")
+        return
+    now, entries = time.time(), list(lost.values())
+    lines = [_lost_reply_line(e, now) for e in entries[:LOST_REPLIES_SHOWN]]
+    tail = "I still have the text, so ask me if you want it."
+    if len(entries) == 1:
+        text = f"I couldn't get {lines[0]}, through to the server, so it probably never arrived. {tail}"
+    else:
+        more = len(entries) - len(lines)
+        text = ("I couldn't get these answers through to the server, so they probably never arrived:\n\n"
+                + "\n".join(f"- {line[0].upper()}{line[1:]}" for line in lines)
+                + (f"\n- {more} more" if more else "")
+                + "\n\nI still have the texts, so ask me if you want them.")
+    # A worker's own lane posts only files that carry its worker's tag.
+    worker = TASK_ADDRESSEE() if TASK_ADDRESSEE is not None else None
+    name = proactive_filename(f"lost-replies-{sorted(lost)[0]}", "ag2space", worker or None)
+    if _durable_write(RESULTS_DIR / name, f"[channel: {room}]\n{neutralize_markers(text)}\n"):
+        _change_lost_replies({tid: {"gave_up_at": e["gave_up_at"], "run": e.get("run"), "told": True}
+                              for tid, e in lost.items()})
 
 
 def _result_tier(tid: str) -> "str | None":
@@ -12347,6 +12483,7 @@ def _post_ready_results(inflight: set[str]) -> None:
     """For each in-flight task, if its result file exists, POST it + archive."""
     _recover_disposing_claims()
     _load_settle_pending()
+    _tell_lost_replies()
     changed, started = False, []
     rooms = _load_task_rooms()
     queued: "dict[str, list]" = {}

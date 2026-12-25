@@ -1003,6 +1003,31 @@ class RetrySchedule:
             raise ValueError("minimum attempts must be a positive integer")
 
 
+# A reply sent under an id its server recognises: a resend cannot post it twice, so it outlasts a
+# long outage. Any other send keeps the short default.
+REPLY_RETRY = RetrySchedule(window_s=86400.0, max_delay_s=900.0)
+# A reply that goes out this long after it was written says when that was.
+LATE_REPLY_AFTER_S = 3600.0
+
+
+def written_at(written: float, now: float) -> str:
+    """`written` in this machine's local time, with the date when that is not today's: "7:50 PM" or
+    "December 24 at 7:50 PM"."""
+    then, today = time.localtime(written), time.localtime(now)
+    clock = f"{then.tm_hour % 12 or 12}:{then.tm_min:02d} {'PM' if then.tm_hour >= 12 else 'AM'}"
+    if then[:3] == today[:3]:
+        return clock
+    return f"{time.strftime('%B', then)} {then.tm_mday} at {clock}"
+
+
+def late_reply_note(written: "float | None", now: float) -> str:
+    """"(written at 7:50 PM)" for a reply more than LATE_REPLY_AFTER_S old, "" for any other."""
+    if written is None or not now - written > LATE_REPLY_AFTER_S:
+        return ""
+    when = written_at(written, now)
+    return f"(written {'on' if ' at ' in when else 'at'} {when})"
+
+
 def _retry_exhausted(retry: dict, now: float) -> bool:
     return now >= retry["deadline"] and retry["failures"] >= retry.get("min_attempts", 5)
 

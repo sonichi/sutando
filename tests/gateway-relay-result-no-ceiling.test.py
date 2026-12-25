@@ -243,8 +243,9 @@ class TheRule(_Bridge):
         self.broker.result = "down"
         stored = json.dumps({"id": ASK_A, "body": TEXT}).encode()
         old = gw._delivery_core()
-        old.backend.publish(ASK_A, stored, source_ready_sha256=outbox.source_digest(PRIVATE))
-        old.deliver_one(ASK_A, stored)
+        with patch.object(old.backend, "retry_schedule", outbox.RetrySchedule()):
+            old.backend.publish(ASK_A, stored, source_ready_sha256=outbox.source_digest(PRIVATE))
+            old.deliver_one(ASK_A, stored)
         age_retry(self.outbox_root, ASK_A, 700, failures=failures)
         self.drain()
         self.assertEqual(self.quarantined(), [])
@@ -613,7 +614,7 @@ class ReportedWhileRetrying(_Bridge):
         self.assertNotIn("relay_results_retrying", self.status(), "reported under the threshold")
         age_retry(self.outbox_root, ASK_A, 900)
         age_retry(self.outbox_root, ASK_B, gw.RELAY_RESULTS_RETRYING_AFTER_S - 60)
-        age_retry(self.outbox_root, TYPED_A, 900)        # not a relay result: it parks instead
+        age_retry(self.outbox_root, TYPED_A, outbox.REPLY_RETRY.window_s + 900)        # not a relay result: it parks instead
         reported = self.status()["relay_results_retrying"]
         self.assertEqual(reported["count"], 1)
         self.assertTrue(900 <= reported["oldest_age_s"] < 960, reported)
@@ -1106,8 +1107,8 @@ class NoCeiling(_Loop):
         self.bridges.refused_result_recorded(first, ASK_A)
         self.bridges.refused_result_recorded(first, TYPED_A)
         self.bridges.stop(first)
-        for item_id in (ASK_A, TYPED_A):
-            age_retry(self.outbox_root, item_id, 700)
+        age_retry(self.outbox_root, ASK_A, 700)
+        age_retry(self.outbox_root, TYPED_A, outbox.REPLY_RETRY.window_s + 700)
         second = self.bridges.start()
         self.bridges.wait_for(lambda: self.quarantined(), second, "the typed result parked")
         self.bridges.wait_logged(second, f"result POST not confirmed for {ASK_A}")

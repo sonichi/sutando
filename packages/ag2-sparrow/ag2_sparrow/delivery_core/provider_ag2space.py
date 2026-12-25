@@ -59,6 +59,10 @@ DELIVERY_PATH = "/v1/results/{}/delivery"
 CONFIRM_WAITS = (0.25, 0.5, 1.0, 2.0, 2.0)
 
 
+# How often a result whose room send the broker gave up on is offered again, about ten minutes: a
+# resend is recognised by its id and posts nothing, so the long outage schedule is not for it.
+DEAD_LETTER_ATTEMPTS = 9
+
 # Readable send failures remembered per process; older rids are parked by then.
 DEAD_MEMORY_LIMIT = 512
 
@@ -93,9 +97,12 @@ class AG2SpaceResultProvider:
                  confirm_waits=CONFIRM_WAITS,
                  sleep: Callable[[float], None] = time.sleep,
                  read_back: bool = True,
-                 empty_is_lost: Callable[[], bool] = lambda: False):
+                 empty_is_lost: Callable[[], bool] = lambda: False,
+                 at_send: Callable[[str, dict], dict] = lambda _item_id, envelope: envelope):
         self._request = request
         self._empty_is_lost = empty_is_lost
+        # The envelope as it leaves now, from the stored one, which stays as it was published.
+        self._at_send = at_send
         self.read_back = read_back
         self._confirm_waits = tuple(confirm_waits)
         self._sleep = sleep
@@ -131,7 +138,7 @@ class AG2SpaceResultProvider:
         if not isinstance(envelope, dict) or not envelope.get("id"):
             raise ProviderPermanentRefused(f"envelope for {item_id} lacks a result id")
         try:
-            resp = self._request("POST", RESULTS_PATH, envelope) or {}
+            resp = self._request("POST", RESULTS_PATH, self._at_send(item_id, envelope)) or {}
         except urllib.error.HTTPError as e:
             settled = _settled_result_code(e)
             if settled:
@@ -176,8 +183,8 @@ class AG2SpaceResultProvider:
             self._dead.move_to_end(rid)
             while len(self._dead) > DEAD_MEMORY_LIMIT:
                 self._dead.popitem(last=False)
-            raise ProviderRefused(
-                f"broker dead-lettered {item_id} after accepting it: {reason}")
+            raise ProviderBoundedRefused(
+                f"broker dead-lettered {item_id} after accepting it: {reason}", DEAD_LETTER_ATTEMPTS)
         if status == "delivered":
             self._dead.pop(rid, None)
             return DeliveryReceipt(outcome=DeliveryOutcome.CONFIRMED,
@@ -185,10 +192,10 @@ class AG2SpaceResultProvider:
         if rid in self._dead:
             # Known non-delivery stays known: an unreadable or non-terminal poll after a
             # readable send failure is not evidence the broker sent it.
-            raise ProviderRefused(
+            raise ProviderBoundedRefused(
                 f"broker dead-lettered {item_id} earlier and has not reported it delivered "
                 f"since: {self._dead[rid]} (latest read: "
-                f"{(status + ('/' + reason if reason else '')) or 'unreadable'})")
+                f"{(status + ('/' + reason if reason else '')) or 'unreadable'})", DEAD_LETTER_ATTEMPTS)
         return DeliveryReceipt(
             outcome=DeliveryOutcome.CONFIRMED, provider_ref=ref,
             detail=(f"delivery unconfirmed ({status or 'unsettled'})"

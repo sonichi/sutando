@@ -997,8 +997,8 @@ than store a second copy.
 ### Recovering result POSTs after a gateway outage
 
 Ordinary task results use the shared outbox and a persisted retry schedule.
-The first claim starts a **10-minute elapsed window**. Retry delays are
-**2, 4, 8, 16, then 30 seconds**, capped at 30 seconds thereafter. These are
+The first claim starts a **24-hour elapsed window**. Retry delays double from
+**2 seconds** and are capped at **15 minutes**. These are
 minimum delays: the outbound drain's polling cadence and request duration can
 make an attempt later. Each eligible drain makes one result POST; an ambiguous
 response defers the idempotent resend to the next scheduled attempt. The answer
@@ -1037,6 +1037,18 @@ the originally published payload even if the caller rebuilds different text.
 Accepted re-ask aliases remain available so waiting dependents resolve the
 holder's broker receipt after its result is archived. Abandoned torn claims
 use the outbox's existing grace-period sweep; fresh torn claims remain guarded.
+
+A reply that goes out more than an hour after it was written starts with
+`(written at 7:50 PM)`, in the bridge machine's local time, with the date when that is not
+today. The stored payload stays as published; only the request carries the note. When the
+window closes without an accept, the reply's question, room and time are kept in
+`state/remote-lost-replies[.<instance>].json` (the newest 200), and once a task poll is answered
+again the owner gets one direct message naming the replies that could not be delivered. That
+message goes to the owner's DM as read at the send, or waits. A result the broker
+accepted and then dead-lettered is offered 9 times in all (about ten minutes), not for the
+window: a resend is recognised by its id and posts nothing new. A reply already waiting when
+the bridge is updated keeps the window it started with. A later reply in the same room waits
+at most two minutes for an earlier one, so after an outage replies can arrive out of order.
 
 Success means **accepted by the gateway**, including result-ID deduplication and
 closing its task lease. It does not establish downstream Matrix delivery.

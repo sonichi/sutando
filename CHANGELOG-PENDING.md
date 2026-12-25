@@ -92,6 +92,7 @@ Format: `- Brief description of what changed. ([#NNN])`
 
 ## Fixed
 
+- ag2-sparrow gateway: an answer outlasts a server that is away for up to a day. It is retried for 24 hours, with pauses growing to 15 minutes, instead of 10 minutes. One that arrives more than an hour late starts with when it was written, for example `(written at 7:50 PM)`. If the window ends without an accept, the owner gets one direct message naming the lost answers once the server responds again. Sends the server cannot recognise as repeats keep the 10-minute window.
 - worker-pool, model-switch: after an account switch a stopped session's "continue" is sent also when its window draws slowly, and Enter is pressed again if it was not taken; if it still is not, the word is removed and the outcome says so. A session at its limit with that unsent word in its input box is switched to another model, by a tap or by the automatic switch, instead of being refused. Any other text there still refuses the switch. ([#7578])
 - ag2-sparrow: a download that announces no length, or is empty, is no longer kept as the whole file; an empty answer to a sent reply is sent again instead of counted as accepted; a file whose upload answer was cut is not uploaded again on every pass. ([#7583])
 - ag2-sparrow: behind a proxy that cuts long answers, one long task no longer keeps the tasks behind it from arriving (with a relay that knows `max_tasks`), the health check says that only short answers get through, and a reply whose answer arrived broken is sent again instead of getting stuck. ([#7581])
