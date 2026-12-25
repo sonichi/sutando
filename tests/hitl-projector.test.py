@@ -236,15 +236,56 @@ class ProjectorTests(unittest.TestCase):
         self.assertEqual(again.projection_target(req.id), done[0][1])
         self.assertIsNone(again.store.projection(req.id).get("unclear_since"))
 
-    def test_a_repeat_the_relay_clearly_refuses_means_the_first_never_went_out_and_the_card_is_posted(self):
+    def test_a_refused_repeat_is_unclear_too_the_relay_may_refuse_before_it_looks_at_the_key(self):
         def cut(eid):
             raise ConnectionError("cut")
-        relay = self._unclear_relay([cut, lambda eid: {"ok": False}, lambda eid: {"ok": True, "event_id": eid}])
+        relay = self._unclear_relay([cut] + [lambda eid: {"ok": False}] * 40)
         req = self._card_cut_then_moved_on(relay)
-        done = project(self.mgr, relay, ROOM, clock=lambda: 1005.0)
+        for at in (1005.0, 1100.0, 1400.0):
+            self.assertEqual(project(self.mgr, relay, ROOM, clock=lambda at=at: at), [])
+        self.assertEqual({p["dedupe_key"] for p in relay.sent}, {f"hitl:{req.id}:1"}, "no new key in ten minutes")
+        self.assertIsNone(self.mgr.projection_target(req.id))
+        sent = []
+
+        def accept(payload):
+            sent.append(payload)
+            return {"ok": True, "event_id": "$fresh"}
+        with mock.patch("builtins.print"):
+            done = project(self.mgr, accept, ROOM, clock=lambda: 1000.0 + 611)
+        self.assertEqual(done, [(req.id, "$fresh")])
+        self.assertEqual(sent[0]["dedupe_key"], f"hitl:{req.id}:2")
+
+    def test_a_first_post_that_was_clearly_refused_is_posted_afresh_at_once_later(self):
+        refused = [{"ok": False}]
+        sent = []
+
+        def relay(payload):
+            sent.append(payload)
+            if refused:
+                return refused.pop()
+            return {"ok": True, "event_id": f"$e{len(sent)}"}
+        req = self.mgr.create(make_req())
+        project(self.mgr, relay, ROOM, clock=lambda: 1000.0)
+        self.assertIsNone(self.mgr.store.projection(req.id).get("posted_revision"), "a refused post used no key")
+        self.mgr.cancel(req.id)
+        done = project(self.mgr, relay, ROOM, clock=lambda: 1001.0)
         self.assertEqual(len(done), 1)
-        self.assertEqual(self.mgr.projection_target(req.id), done[0][1])
-        self.assertIn(f"hitl:{req.id}:2", {p["dedupe_key"] for p in relay.sent})
+        self.assertEqual(sent[-1]["op"], "message")
+
+    def test_a_first_post_refused_with_an_http_error_is_forgotten_too(self):
+        class Refused(Exception):
+            code = 422
+        sent = []
+
+        def relay(payload):
+            sent.append(payload)
+            if len(sent) == 1:
+                raise Refused("unprocessable")
+            return {"ok": True, "event_id": "$e"}
+        req = self.mgr.create(make_req())
+        with self.assertRaises(Refused):
+            project(self.mgr, relay, ROOM, clock=lambda: 1000.0)
+        self.assertIsNone(self.mgr.store.projection(req.id).get("posted_revision"))
 
     def test_ok_without_an_event_id_is_never_recorded_as_a_card_that_was_posted(self):
         relay = self._unclear_relay([lambda eid: {"ok": True}, lambda eid: {"ok": True, "event_id": eid}])

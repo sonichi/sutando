@@ -142,8 +142,10 @@ def _first_card(manager: HitlManager, send: Sender, req: HumanRequirement, paylo
     When the card has moved on with no event id kept, the relay answers that key with the first
     message and posts no second one, so repeating it gives the event id to edit (or posts the card
     if it never went out). An answer that says ok without an event id cannot be told from a post
-    that went out: it raises `_Unclear` and nothing under a new key is sent for a while. Only an
-    explicit refusal of the repeat lets the card be posted afresh at once."""
+    that went out, and so can a refusal of the repeat (the relay refuses a send for the room, the
+    rate or the sender before it looks at the key): both raise `_Unclear`, and nothing under a new
+    key is sent for a while. A first post that was itself clearly refused is forgotten (see
+    `_forget_refused`), so the card is posted afresh at once."""
     if target:
         return target
     ledger = manager.store.projection(req.id)
@@ -158,10 +160,13 @@ def _first_card(manager: HitlManager, send: Sender, req: HumanRequirement, paylo
     if event_id:
         manager.record_projection(req.id, tried, event_id, {"room_id": payload["room_id"], **_CLEAR_UNCLEAR})
         return event_id
-    if isinstance(first, dict) and first.get("ok") is False:
-        manager.record_notice(req.id, {"posted_revision": req.revision})
-        return None                              # refused: the first certainly never went out
-    raise _Unclear()
+    raise _Unclear()                             # a refusal too: it may come before the key is looked at
+
+
+def _forget_refused(manager: HitlManager, req: HumanRequirement, target: Optional[str]) -> None:
+    """A first post the relay clearly refused used no key: the card counts as never tried."""
+    if not target and isinstance(manager.store.projection(req.id).get("posted_revision"), int):
+        manager.record_notice(req.id, {"posted_revision": None})
 
 
 def _unclear(manager: HitlManager, req: HumanRequirement, now: float) -> None:
@@ -334,9 +339,12 @@ def project_pass(manager: HitlManager, send: Sender, room_id: str, clock: Option
                     raise
                 _refuse(manager, req, 403, refused, now, mono, out, max_refusals=ROOM_REFUSAL_ATTEMPTS)
                 continue
+            _forget_refused(manager, req, target)
             held.append((req, code, _detail(describe, e), e))
             continue
         if not isinstance(answer, dict) or not (answer.get("ok") or answer.get("event_id")):
+            if isinstance(answer, dict) and answer.get("ok") is False:
+                _forget_refused(manager, req, target)
             continue
         event_id = str(answer.get("event_id") or "") or None
         if created and event_id is None and not fresh:
