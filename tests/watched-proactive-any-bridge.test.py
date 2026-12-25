@@ -142,15 +142,15 @@ class AnyBridge(unittest.TestCase):
                     home.mkdir(parents=True, exist_ok=True)
 
                     def read(p, *a, **k):
-                        if p == path and left[0]:                                       # noqa: B023
-                            left[0] = 0                                                 # noqa: B023
-                            p.replace(home / p.name) if watched else p.unlink()         # noqa: B023
+                        if p == path and left[0]:
+                            left[0] = 0
+                            p.replace(home / p.name) if watched else p.unlink()
                         return real(p, *a, **k)
 
                     def goes():
-                        if bridge == "voice":                                           # noqa: B023
+                        if bridge == "voice":
                             return self.wt.withheld("task-moving.txt", self.state, self.tasks, "voice") is False
-                        return self.claimed(self.pr.about_task_filename("task-moving", 1700, bridge), "words", bridge)  # noqa: B023
+                        return self.claimed(self.pr.about_task_filename("task-moving", 1700, bridge), "words", bridge)
                     with unittest.mock.patch.object(Path, "read_text", read):
                         self.assertFalse(goes())
                     self.assertEqual((left, goes()), ([0], not watched))

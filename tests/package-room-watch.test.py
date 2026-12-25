@@ -951,9 +951,9 @@ class HostResults(Base):
                 left = [1]
 
                 def read(path, *a, **k):
-                    if path.name == f"{tid}.txt" and path.parent == self.m.TASKS_DIR and left[0]:  # noqa: B023
-                        left[0] = 0                                                                  # noqa: B023
-                        path.rename(home / path.name) if watched else path.unlink()                  # noqa: B023
+                    if path.name == f"{tid}.txt" and path.parent == self.m.TASKS_DIR and left[0]:
+                        left[0] = 0
+                        path.rename(home / path.name) if watched else path.unlink()
                     return real(path, *a, **k)
                 with mock.patch.object(Path, "read_text", read):
                     self.m._post_proactive()
