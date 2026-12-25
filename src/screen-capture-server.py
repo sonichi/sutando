@@ -52,24 +52,39 @@ WEB_CLIENT_STATE_URL = "http://localhost:8080/mute-state?state=seeing&ttl_ms=150
 _CAPTURE_TOKEN_PATH = _os.path.expanduser("~/.config/sutando/screen-capture-token")
 
 
+def _stored_capture_token() -> str | None:
+    """The token on disk when its file is a regular one only this user can read, else None."""
+    st = _os.lstat(_CAPTURE_TOKEN_PATH)
+    regular = stat.S_ISREG(st.st_mode)
+    secure = regular and (
+        _os.name == "nt"
+        or ((st.st_mode & 0o777) == 0o600 and st.st_uid == _os.getuid())
+    )
+    if not secure:
+        return None
+    with open(_CAPTURE_TOKEN_PATH) as _f:
+        return _f.read().strip() or None
+
+
 def _load_or_create_capture_token() -> str | None:
     try:
         if _os.path.lexists(_CAPTURE_TOKEN_PATH):
-            st = _os.lstat(_CAPTURE_TOKEN_PATH)
-            regular = stat.S_ISREG(st.st_mode)
-            secure = regular and (
-                _os.name == "nt"
-                or ((st.st_mode & 0o777) == 0o600 and st.st_uid == _os.getuid())
-            )
-            if secure:
-                with open(_CAPTURE_TOKEN_PATH) as _f:
-                    existing = _f.read().strip()
-                if existing:
-                    return existing
+            existing = _stored_capture_token()
+            if existing:
+                return existing
             _os.unlink(_CAPTURE_TOKEN_PATH)
         _os.makedirs(_os.path.dirname(_CAPTURE_TOKEN_PATH), exist_ok=True)
         tok = secrets.token_urlsafe(32)
-        private_file.replace_text(_CAPTURE_TOKEN_PATH, tok, 0o600)
+        fd, tmp = private_file.open_temp(_CAPTURE_TOKEN_PATH, 0o600)
+        try:
+            with _os.fdopen(fd, "w") as _f:
+                _f.write(tok)
+            try:
+                _os.link(tmp, _CAPTURE_TOKEN_PATH)   # never replaces: the first start's token stays
+            except FileExistsError:
+                return _stored_capture_token()
+        finally:
+            _os.unlink(tmp)
         return tok
     except Exception:
         return None

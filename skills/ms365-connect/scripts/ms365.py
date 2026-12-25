@@ -131,26 +131,33 @@ def _secure_dir(path):
     return path
 
 
+_WINDOWS = os.name == "nt"
+
+
 def _restrict_token_file(token_dir, filename=_TOKEN_FILENAME):
     """Force the cached token file to owner-only 0600 (the backend writes 0644)."""
     p = os.path.join(token_dir, filename)
     try:
         if os.path.exists(p):
             os.chmod(p, 0o600)
-            _repair_access(p)
     except OSError:
         pass
+    _repair_access(p)   # not tied to the chmod: on Windows this is the protection
 
 
 def _repair_access(path):
     """On Windows, where a mode protects nothing, give the token file a protected access list
-    (src/private_file.py); nothing elsewhere, or when the repo's src/ cannot be reached."""
+    (src/private_file.py); nothing elsewhere. Says so when the repo's src/ cannot be reached."""
+    if not os.path.exists(path):
+        return
     try:
         repo_src = str(Path(__file__).resolve().parents[3] / "src")
         if repo_src not in sys.path:
             sys.path.insert(0, repo_src)
         import private_file  # noqa: E402
-    except ImportError:
+    except ImportError as e:
+        if _WINDOWS:
+            print(f"ms365: token file access was not checked: private_file could not be loaded ({e})", file=sys.stderr)
         return
     private_file.repair(path)
 

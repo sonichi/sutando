@@ -220,8 +220,35 @@ def test_on_windows_the_token_is_born_private_or_not_written() -> None:
                token is None and os.listdir(os.path.dirname(tok_path)) == [], f"got {token!r}")
 
 
+def test_a_start_that_loses_the_race_takes_the_winners_token() -> None:
+    """Another start publishes its token between this one's check and its own publication."""
+    real_open_temp = sc.private_file.open_temp
+    for winner_mode, kept in ((0o600, True), (0o644, False)):
+        with tempfile.TemporaryDirectory() as td:
+            tok_path = os.path.join(td, "cfg", "screen-capture-token")
+
+            def other_start_first(path, mode=0o600, **kw):
+                with open(tok_path, "w") as f:
+                    f.write("winner-token")
+                os.chmod(tok_path, winner_mode)
+                return real_open_temp(path, mode, **kw)
+
+            with unittest.mock.patch.object(sc, "_CAPTURE_TOKEN_PATH", tok_path), \
+                    unittest.mock.patch.object(sc.private_file, "open_temp", other_start_first):
+                token = sc._load_or_create_capture_token()
+            with open(tok_path) as f:
+                on_disk = f.read()
+            ok(f"race: the first start's file is not replaced (winner mode {oct(winner_mode)})",
+               on_disk == "winner-token", f"on disk {on_disk!r}")
+            ok(f"race: the loser holds the winner's token only when its file is private ({oct(winner_mode)})",
+               token == ("winner-token" if kept else None), f"got {token!r}")
+            ok("race: no temp file is left", os.listdir(os.path.dirname(tok_path)) == ["screen-capture-token"],
+               f"{os.listdir(os.path.dirname(tok_path))!r}")
+
+
 test_load_creates_new_token_when_missing()
 test_on_windows_the_token_is_born_private_or_not_written()
+test_a_start_that_loses_the_race_takes_the_winners_token()
 test_load_reuses_existing_valid_token()
 test_load_rejects_wrong_permissions()
 
