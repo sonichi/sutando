@@ -257,9 +257,9 @@ def hold_end(L: float, figs: dict, record: Any, now: float, ceiling: float, cap_
     `ceiling` and with a reset; no model's own week at 100%; no newer stored reading at 100%."""
     cap = L + cap_s
     week, fresh = figs.get("week"), figs.get("fresh")
-    figure = max((w for w in (week, fresh) if w), key=lambda w: w["used_pct"], default=None)
-    held = bool(figure) and figure["used_pct"] > ceiling and isinstance(figure.get("resets_at"), (int, float)) \
-        and figure["resets_at"] > L
+    resets = [float(w["resets_at"]) for w in (week, fresh) if w and w["used_pct"] > ceiling
+              and isinstance(w.get("resets_at"), (int, float)) and w["resets_at"] > L]
+    held = bool(resets)
     try:
         R, used_up, freed = _report_view(L, figs, record, now, ceiling, cap_s, held)
     except Exception:  # noqa: BLE001 - a damaged record is no report: this account's floor and stored week, nothing else
@@ -267,7 +267,7 @@ def hold_end(L: float, figs: dict, record: Any, now: float, ceiling: float, cap_
     five = figs.get("five")
     known = isinstance(five, (int, float)) and five > L
     F = min(float(five), cap) if known else (R if used_up else cap)
-    W = float(figure["resets_at"]) if held and not freed else 0.0
+    W = max(resets) if held and not freed else 0.0
     end = max(F, W, R)
     return end, (end == cap and not known and not used_up)
 
