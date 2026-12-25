@@ -167,15 +167,18 @@ def _open_dm_channel(owner_id: str, token: str) -> str:
 
 # Why a message must not be sent again, as an exit code for the bridge that called (its DM_RESULT_ENDED).
 PARTLY_SENT, UNCONFIRMED = 3, 4
+REFUSED = 5       # Discord said no, and nothing is in the chat: it may be sent again
 
 
 def _break_off(ended: "list | None", shown: int, receipt=None) -> bool:
-    """False, for a send that broke off; `ended` gets the exit code when it must not be sent again."""
+    """False, for a send that broke off; `ended` gets the exit code that says what became of it."""
     if ended is not None:
         if shown:
             ended.append(PARTLY_SENT)
         elif receipt is not None and receipt.outcome is DeliveryOutcome.OUTCOME_UNKNOWN:
             ended.append(UNCONFIRMED)
+        elif receipt is not None:
+            ended.append(REFUSED)
     return False
 
 

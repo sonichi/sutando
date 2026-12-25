@@ -112,9 +112,11 @@ class ProactiveClaimFence:
             return 0
 
     def fail(self, claim: Path, exc: BaseException, progressed: bool,
-             undelivered_dir: Optional[Path] = None) -> str:
-        """Execute the send-failure decision. Returns retried/parked/stuck."""
-        decision = decide_failed_send(exc, self.attempts(claim), progressed)
+             undelivered_dir: Optional[Path] = None, again: Optional[bool] = None) -> str:
+        """Execute the send-failure decision. Returns retried/parked/stuck.
+        `again`: the caller's own decision, instead of the one by the number of attempts."""
+        decision = (("retry" if again else "park") if again is not None
+                    else decide_failed_send(exc, self.attempts(claim), progressed))
         if decision == "retry":
             clear_send(claim)       # a retry is only for a send that surely did not arrive
             if release_claim(claim):

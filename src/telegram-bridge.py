@@ -423,7 +423,7 @@ def send_reply(chat_id, text, task_id: str | None = None) -> dict:
         if isinstance(resp, dict) and resp.get("ok"):
             shown += 1
             return True
-        error = error or (resp.get("error") if isinstance(resp, dict) else None)
+        error = unsent_message.outranks(error, resp.get("error") if isinstance(resp, dict) else None)
         delivered_ok = False
         return False
 
@@ -437,8 +437,8 @@ def send_reply(chat_id, text, task_id: str | None = None) -> dict:
     # Send text (if any remains after extracting file refs)
     if clean_text:
         for piece in chunks:
-            if not say(piece) and error is not None and not isinstance(error, urllib.error.HTTPError):
-                break       # nobody answered: the rest would only wait for its own timeout
+            if not say(piece) and unsent_message.fate(0, error) is not Fate.REFUSED:
+                break       # it may have arrived, or nobody is there: nothing more is sent after it
         try:
             import outbox_log
             outbox_log.append(
@@ -452,6 +452,8 @@ def send_reply(chat_id, text, task_id: str | None = None) -> dict:
 
     # Send files (allowlist-gated; see _is_path_sendable)
     for fpath in files:
+        if unsent_message.fate(0, error) is not Fate.REFUSED:
+            break
         fpath = fpath.strip()
         if _is_path_sendable(fpath):
             if sent(send_file(chat_id, fpath)):
@@ -478,7 +480,7 @@ def send_reply(chat_id, text, task_id: str | None = None) -> dict:
     return summary if delivered_ok else {**summary, "fate": unsent_message.fate(shown, error)}
 
 
-_TRIES = unsent_message.Tries(pause_s=11.0)      # a pass sleeps one second and polls for up to ten
+_TRIES = unsent_message.Tries()
 
 
 def _end_reply(task_id: str, chat_id, result_file: Path, what: Fate) -> None:
@@ -1132,7 +1134,7 @@ def main():  # pragma: no cover
                 PROACTIVE_PREFIXES = ("proactive-", "briefing-", "insight-", "friction-")
                 for f in RESULTS_DIR.iterdir():
                     if any(f.name.startswith(p) for p in PROACTIVE_PREFIXES) \
-                            and f.suffix == ".txt":
+                            and f.suffix == ".txt" and _TRIES.due(f):
                         # Peek before claiming: a body addressed to another bridge
                         # is delivered by that bridge, not sent here as literal text.
                         try:
@@ -1167,7 +1169,10 @@ def main():  # pragma: no cover
                         try:
                             chat = int(owner_id)
                             if not proactive_recovery.mark_send(f, "telegram"):
-                                release_claim(f)
+                                if _TRIES.over(f, Fate.NO_CONNECTION):
+                                    unsent_message.end_message(f, RESULTS_DIR, "telegram", Fate.NO_CONNECTION)
+                                else:
+                                    release_claim(f)
                                 continue
                             _s = send_reply(chat, text)
                             if _s["text_chunks"] or _s["files_sent"]:
@@ -1183,12 +1188,12 @@ def main():  # pragma: no cover
                                 print(f"  [proactive] sent to {owner_id}: {text[:80]}")
                                 f.unlink(missing_ok=True)
                                 proactive_recovery.clear_send(f)
-                                _TRIES.forget(f.name)
+                                _TRIES.forget(f)
                                 continue
                             what = _s.get("fate", Fate.REFUSED)
-                            if not unsent_message.may_try_again(what) or _TRIES.over(f.name, what):
+                            if not unsent_message.may_try_again(what) or _TRIES.over(f, what):
                                 print(f"  [proactive] {what.value}, not sent again: {f.name}")
-                                _TRIES.forget(f.name)
+                                _TRIES.forget(f)
                                 if unsent_message.end_message(f, RESULTS_DIR, "telegram", what):
                                     proactive_recovery.clear_send(f)
                             else:
@@ -1219,7 +1224,7 @@ def main():  # pragma: no cover
         # _gather_pending_task_ids for why this must run every tick).
         for task_id in _gather_pending_task_ids(pending_replies, RESULTS_DIR, TASKS_DIR):
             result_file = RESULTS_DIR / f"{task_id}.txt"
-            if result_file.exists() and not proactive_recovery.is_held(result_file):
+            if result_file.exists() and not proactive_recovery.is_held(result_file) and _TRIES.due(result_file):
                 reply_text = read_ready_result(result_file)
                 if reply_text is None:
                     continue
@@ -1253,7 +1258,10 @@ def main():  # pragma: no cover
                 # gate reading an unassigned name.
                 delivered_ok, what = False, None
                 if not proactive_recovery.mark_send(result_file, "telegram"):
-                    pending_replies[task_id] = chat_id
+                    if _TRIES.over(result_file, Fate.NO_CONNECTION):
+                        _end_reply(task_id, chat_id, result_file, Fate.NO_CONNECTION)
+                    else:
+                        pending_replies[task_id] = chat_id
                     continue
                 try:
                     # send_reply takes every marker out itself and sends the files: the one way a message goes out.
@@ -1281,8 +1289,8 @@ def main():  # pragma: no cover
                     print(f"[Telegram] Reply error: {e}", flush=True)
                     what = None if delivered_ok else Fate.UNCONFIRMED       # it broke off after the send began
                 if not delivered_ok and what is not None and (
-                        not unsent_message.may_try_again(what) or _TRIES.over(task_id, what)):
-                    _TRIES.forget(task_id)
+                        not unsent_message.may_try_again(what) or _TRIES.over(result_file, what)):
+                    _TRIES.forget(result_file)
                     _clear_progress(task_id)
                     _end_reply(task_id, chat_id, result_file, what)
                     continue
@@ -1292,6 +1300,7 @@ def main():  # pragma: no cover
                     proactive_recovery.clear_send(result_file)
                     print(f"[Telegram] reply refused, keeping {task_id} for retry", flush=True)
                     continue
+                _TRIES.forget(result_file)
                 _clear_progress(task_id)  # remove any progress placeholder + tier tracking
                 # Archive (not delete) so we can mine patterns later.
                 archive_file(result_file, "results", task_id)

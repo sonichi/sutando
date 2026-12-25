@@ -6,6 +6,7 @@ stranded so every adapter applies one collision and failure policy at startup.
 A send that may have reached the server is never repeated after a restart. Before the first byte `mark_send` leaves a
 mark beside the message; `clear_send` takes it away once the message was put away, was surely refused, or surely never
 left. A message found with a mark was cut off in the middle: it goes to `undelivered/`, with one line to the owner.
+In the same folder `unsent_message.Tries` keeps how long a message has been tried (`.tried`).
 """
 
 from __future__ import annotations
@@ -29,9 +30,14 @@ _MARKS = ".may-have-arrived"
 _HELD: "set[str]" = set()
 
 
-def _mark_of(path: Path) -> Path:
+def note_beside(path: Path, suffix: str) -> Path:
+    """Where a note about this message is, whichever of its names it has now."""
     path = Path(path)
-    return path.parent / _MARKS / f"{path.name.split('.sending')[0].removesuffix('.txt')}.json"
+    return path.parent / _MARKS / f"{path.name.split('.sending')[0].removesuffix('.txt')}{suffix}"
+
+
+def _mark_of(path: Path) -> Path:
+    return note_beside(path, ".json")
 
 
 def mark_send(path: Path, bridge: str) -> bool:
@@ -86,7 +92,8 @@ def is_held(path: Path) -> bool:
     return str(path) in _HELD
 
 
-def _mark_record(mark: Path) -> dict:
+def read_note(mark: Path) -> dict:
+    """What a note says; {} when there is none or it cannot be read."""
     try:
         record = json.loads(mark.read_text(encoding="utf-8"))
         return record if isinstance(record, dict) else {}
@@ -179,13 +186,17 @@ def _sweep_marks(results_dir: Path) -> None:
     """Remove marks whose message is gone, or was written anew: a crash came between putting it away and the mark."""
     try:
         marks = sorted((results_dir / _MARKS).glob("*.json"))
+        tried = sorted((results_dir / _MARKS).glob("*.tried"))
         names = {p.name for p in results_dir.iterdir()}
     except OSError:
         return
+    for note in tried:
+        if f"{note.stem}.txt" not in names and not any(n.startswith(f"{note.stem}.sending") for n in names):
+            note.unlink(missing_ok=True)
     for mark in marks:
         claimed = any(n.startswith(f"{mark.stem}.sending") for n in names)
         answer = not mark.stem.startswith("proactive-") and f"{mark.stem}.txt" in names
-        if not claimed and not answer and not _sender_is_live(_mark_record(mark)):
+        if not claimed and not answer and not _sender_is_live(read_note(mark)):
             mark.unlink(missing_ok=True)
 
 
@@ -209,7 +220,7 @@ def recover_orphan_sending_files(results_dir: Path, bridge: str = "discord") -> 
             continue
 
         if send_begun(orphan):
-            record = _mark_record(_mark_of(orphan))
+            record = read_note(_mark_of(orphan))
             if _sender_is_live(record):
                 print(f"  [startup] leaving {orphan.name}: a running bridge is sending it", flush=True)
             else:

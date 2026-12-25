@@ -75,15 +75,29 @@ def confirm(results_dir: Path, token: ClaimToken, destination: str) -> bool:
         provider="slack", destination=destination)
 
 
+def outranks(before: "Optional[BaseException]", error: "Optional[BaseException]") -> "Optional[BaseException]":
+    """`unsent_message.outranks`, read by what Slack's errors mean."""
+    return unsent_message.outranks(before, error, lambda e: fate(receipt_for_error(e)))
+
+
+def goes_on(error: "Optional[BaseException]") -> bool:
+    """Whether the next part may still be sent after this one failed: only when the server said no to it."""
+    return error is None or fate(receipt_for_error(error)) is Fate.REFUSED
+
+
+def _answer(results_dir: Path, token: ClaimToken) -> Path:
+    return Path(results_dir) / f"{token.item_id}.txt"
+
+
 def failed(results_dir: Path, token: ClaimToken, what: Fate = Fate.REFUSED) -> bool:
     """NOT_DELIVERED: re-readied after a backoff (Slack's refusal semantics
     were always retry); parked once it was tried for as long as `what` is
     worth, so an unsendable reply cannot retry forever."""
     b = result_backend(results_dir)
     retry = (outbox.read_item(b.root, token.item_id) or {}).get("retry") or {}
-    over = _TRIES.over(token.item_id, what, b.clock(), retry.get("next_attempt_at"))
+    over = _TRIES.over(_answer(results_dir, token), what, b.clock(), retry.get("next_attempt_at"))
     if over:
-        _TRIES.forget(token.item_id)
+        _TRIES.forget(_answer(results_dir, token))
     return b.complete(
         token, DeliveryOutcome.NOT_DELIVERED, **({"terminal_reason": _GIVEN_UP} if over else {}))
 
@@ -182,7 +196,7 @@ def settle(results_dir: Path, token: ClaimToken, receipt: DeliveryReceipt,
     """
     what = fate(receipt)
     if receipt.outcome is ReceiptOutcome.CONFIRMED:
-        _TRIES.forget(token.item_id)
+        _TRIES.forget(_answer(results_dir, token))
         confirm(results_dir, token, destination)
         return "delivered"
     if what is Fate.PARTLY:

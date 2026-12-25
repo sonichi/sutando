@@ -7,10 +7,9 @@ A bridge says how many parts a person can already see and what went wrong; `fate
 - NO_CONNECTION: it surely never left. It is tried again for up to a day.
 - REFUSED: the server said no. It is tried again for ten minutes.
 
-The time is the time spent trying (`Tries`): asleep, or with the bridge off, no time passes.
-
-The two times hold for the answers and the own messages of Slack and Telegram. Discord keeps its earlier ones: a
-forwarded answer of which nothing went out is tried for a day, an own message as `send_failure_policy` says.
+The time is the time spent trying (`Tries`): asleep, or with the bridge off, no time passes. It holds for own messages
+on all three, for the answers of Slack and Telegram, and for the voice and phone answers Discord forwards. Discord sends
+its own answers once.
 
 A message that is not sent again is kept in `results/undelivered/`, which the health check lists, and one line says so.
 That line is a file of its own, so it waits while there is no connection. It is a message like any other, except that
@@ -22,6 +21,8 @@ which is written before the send: the message is UNCONFIRMED.
 from __future__ import annotations
 
 import errno
+import json
+import math
 import os
 import re
 import shutil
@@ -32,15 +33,16 @@ from enum import Enum
 from pathlib import Path
 from typing import Optional
 
+import proactive_recovery
 import undelivered_quarantine
 from proactive_routing import proactive_filename
+from tried_time import counted_gap
 
 # Pauses of at most five minutes: a person may be waiting at a laptop that has just come back online.
 RETRY_FOR_S = 24 * 3600.0
 RETRY_PAUSE_MAX_S = 300.0
 REFUSED_FOR_S = 600.0
-# What one try may take by itself: two requests, each with its own limit of 30 seconds.
-TRY_TAKES_MAX_S = 60.0
+PACE_MAX_S = 60.0
 
 
 class Fate(str, Enum):
@@ -90,32 +92,82 @@ def may_try_again(what: Fate) -> bool:
     return what in (Fate.NO_CONNECTION, Fate.REFUSED)
 
 
+def _identity(path: Path) -> Optional[list]:
+    """Tells this message from a later one of the same name; it stays through a claim and its release."""
+    try:
+        found = os.stat(path)
+        return [found.st_ino, found.st_mtime_ns]
+    except OSError:
+        return None
+
+
+def outranks(before: Optional[BaseException], error: Optional[BaseException], fate_of=None) -> Optional[BaseException]:
+    """Which of two errors of one message counts: the first, unless a later one leaves open whether it arrived."""
+    fate_of = fate_of or (lambda e: fate(0, e))
+    return error if before is None or (error is not None and fate_of(error) is Fate.UNCONFIRMED) else before
+
+
 class Tries:
-    """How long a bridge has tried to send each message: the time from one failed try to the next, added up. A gap
-    counts as at most the pause that was planned before the try, and what a try may take. So ordinary tries count in
-    full, a night asleep counts as one pause, and a clock set back as nothing. Kept in memory: a restart starts again,
-    which can only lead to more tries.
+    """How long a bridge has tried to send each message: the time from one failed try to the next, added up, each gap
+    as `tried_time.counted_gap` has it, and when it is tried again: after 1 second, then 2, 4 ... up to a minute.
 
-    `pause_s`: the pause of a bridge that has the same one before every try."""
+    Kept beside the message, so a bridge that restarts goes on where it was. While that cannot be written it is kept
+    in memory, and the message's own age ends it: after a day, asleep or not, so that restarts cannot go on for ever."""
 
-    def __init__(self, pause_s: float = RETRY_PAUSE_MAX_S):
-        self._pause_s = pause_s
+    def __init__(self):
         self._tried: dict = {}
 
-    def over(self, key: str, what: Fate, now: Optional[float] = None, due: Optional[float] = None) -> bool:
-        """Called after each failed try: whether the message was tried for as long as it is worth. `due`: the time this
-        try was planned for. A gap counts for the reason of the try that ends it, so changing reasons cannot go on
-        for ever."""
-        now = time.time() if now is None else now
-        last, spent = self._tried.get(key, (now, {}))
-        pause = self._pause_s if due is None else min(max(due - last, 0.0), RETRY_PAUSE_MAX_S)
-        gap = min(max(now - last, 0.0), pause + TRY_TAKES_MAX_S)
-        spent = {**spent, what: spent.get(what, 0.0) + gap}
-        self._tried[key] = (now, spent)
-        return spent[what] >= (RETRY_FOR_S if what is Fate.NO_CONNECTION else REFUSED_FOR_S)
+    def _so_far(self, path: Path) -> dict:
+        """What is known of this message: `last` failed try, `due` for the next, how many (`n`), and the seconds
+        `spent` for each reason; {} for one that was not tried, or whose record says nothing."""
+        note = proactive_recovery.note_beside(path, ".tried")
+        known = self._tried.get(str(note)) or proactive_recovery.read_note(note)
+        spent = known.get("spent")
+        numbers = [known.get("last"), known.get("due"), known.get("n"), *(spent.values() if isinstance(spent, dict) else [None])]
+        if known.get("of") != _identity(path) or not all(
+                isinstance(n, (int, float)) and math.isfinite(n) and n >= 0 for n in numbers):
+            return {}
+        return known
 
-    def forget(self, key: str) -> None:
-        self._tried.pop(key, None)
+    def due(self, path: Path, now: Optional[float] = None) -> bool:
+        """Whether the pause after the last failed try is over. A longer one than any means that the clock was set back."""
+        now = time.time() if now is None else now
+        wait = self._so_far(path).get("due", now) - now
+        return wait <= 0 or wait > PACE_MAX_S
+
+    def over(self, path: Path, what: Fate, now: Optional[float] = None, due: Optional[float] = None) -> bool:
+        """Called after each failed try of the message at `path`: whether it was tried for as long as it is worth.
+        `due`: when this try was planned, for a sender with pauses of its own. A gap counts for the reason of the try
+        that ends it, so changing reasons cannot go on for ever."""
+        now = time.time() if now is None else now
+        known = self._so_far(path)
+        last, spent, n = known.get("last", now), known.get("spent", {}), int(known.get("n", 0))
+        pause = (known.get("due", now) if due is None else due) - last
+        spent = {**spent, what.value: spent.get(what.value, 0.0) + counted_gap(last, now, min(pause, RETRY_PAUSE_MAX_S))}
+        known = {"last": now, "due": now + min(2.0 ** min(n, 30), PACE_MAX_S), "n": n + 1, "spent": spent, "of": _identity(path)}
+        kept = self._write(proactive_recovery.note_beside(path, ".tried"), known)
+        return (spent[what.value] >= (RETRY_FOR_S if what is Fate.NO_CONNECTION else REFUSED_FOR_S)
+                or not kept and abs(now - (known["of"] or [0, 0])[1] / 1e9) >= RETRY_FOR_S)
+
+    def _write(self, note: Path, known: dict) -> bool:
+        self._tried[str(note)] = known
+        tmp = note.with_name(f".{note.name}.{os.getpid()}.tmp")
+        try:
+            note.parent.mkdir(exist_ok=True)
+            tmp.write_text(json.dumps(known), encoding="utf-8")
+            os.replace(tmp, note)
+            return True
+        except OSError as e:
+            print(f"  [unsent] {note.stem}: how long it was tried is kept in memory only: {e}", flush=True)
+            return False
+
+    def forget(self, path: Path) -> None:
+        note = proactive_recovery.note_beside(path, ".tried")
+        self._tried.pop(str(note), None)
+        try:
+            note.unlink(missing_ok=True)
+        except OSError:
+            pass        # the next start removes it
 
 
 def keep(path: Path, results_dir: Path, *, move: bool = False) -> bool:

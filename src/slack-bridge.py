@@ -562,7 +562,7 @@ pending_replies: dict[str, dict] = load_pending_replies_from_disk()
 pending_replies_lock = threading.Lock()
 
 
-_OWN_TRIES = unsent_message.Tries(pause_s=1.0)      # a pass of the watcher sleeps one second
+_OWN_TRIES = unsent_message.Tries()
 
 
 def _set_pending_reply(task_id: str, info: dict) -> None:
@@ -1695,6 +1695,8 @@ def _send_reply(channel: str, thread_ts: str | None, text: str, task_id: str | N
 
     # Then upload each file. Fail-closed via _is_path_sendable.
     for fpath in file_paths:
+        if not _srd.goes_on(_chunk_exc):
+            break
         if _is_path_sendable(fpath):
             _file_errors: list = []
             if _send_file(channel, thread_ts, fpath, errors=_file_errors):
@@ -1703,7 +1705,7 @@ def _send_reply(channel: str, thread_ts: str | None, text: str, task_id: str | N
                 print(f"  Sent file: {fpath}", flush=True)
             else:
                 delivered_ok = False
-                _chunk_exc = _chunk_exc or (_file_errors[0] if _file_errors else None)
+                _chunk_exc = _srd.outranks(_chunk_exc, _file_errors[0] if _file_errors else None)
         elif os.path.isfile(fpath):
             # Path exists but isn't allowlisted — surface a visible deny.
             try:
@@ -1719,7 +1721,7 @@ def _send_reply(channel: str, thread_ts: str | None, text: str, task_id: str | N
                 # is swallowed the caller consumes the source and nobody is told.
                 print(f"[Slack] deny-notice chat_postMessage failed: {e}", flush=True)
                 delivered_ok = False
-                _chunk_exc = _chunk_exc or e
+                _chunk_exc = _srd.outranks(_chunk_exc, e)
             print(f"  BLOCKED file: {fpath}", flush=True)
         else:
             try:
@@ -1733,7 +1735,7 @@ def _send_reply(channel: str, thread_ts: str | None, text: str, task_id: str | N
                 # Same reasoning as the deny branch above.
                 print(f"[Slack] not-found notice chat_postMessage failed: {e}", flush=True)
                 delivered_ok = False
-                _chunk_exc = _chunk_exc or e
+                _chunk_exc = _srd.outranks(_chunk_exc, e)
 
     # Observability: one delivered-reply event. outcome reflects whether the
     # text chunks + file uploads actually succeeded (the helpers swallow API
@@ -1928,7 +1930,7 @@ def result_watcher():
                         continue
                     _rcpt: list = []
                     if not proactive_recovery.mark_send(result_file, "slack"):
-                        _srd.failed(RESULTS_DIR, _send_tok)
+                        _srd.failed(RESULTS_DIR, _send_tok, unsent_message.Fate.NO_CONNECTION)
                         continue
                     try:
                         delivered = _send_reply(target["channel"], target.get("thread_ts"), reply_text, task_id=task_id, access_tier=target.get("access_tier", "unknown"), receipt_out=_rcpt)
@@ -1969,6 +1971,8 @@ def result_watcher():
                         _record_skip_audit(delivery_id, "deduped")
                         f.unlink(missing_ok=True)
                         continue
+                    if not _OWN_TRIES.due(f):
+                        continue
                     # Peek before claiming: a body addressed to another bridge
                     # is delivered by that bridge, not dumped here as literal text.
                     try:
@@ -2007,7 +2011,10 @@ def result_watcher():
                             safe, withheld = guard_proactive_for_destination(text, dest, dm_channel, tier, REPO)
                             _rcpt: list = []
                             if not proactive_recovery.mark_send(claim, "slack"):
-                                release_claim(claim)
+                                if _OWN_TRIES.over(claim, unsent_message.Fate.NO_CONNECTION):
+                                    unsent_message.end_message(claim, RESULTS_DIR, "slack", unsent_message.Fate.NO_CONNECTION)
+                                else:
+                                    release_claim(claim)
                                 continue
                             if withheld:
                                 print(f"  [team-guard] withheld proactive {delivery_id} for {dest} (tier={tier}): {withheld}", flush=True)
@@ -2016,16 +2023,16 @@ def result_watcher():
                                 sent = _send_reply(dm_channel, None, text, access_tier=tier, receipt_out=_rcpt)
                             what = _srd.fate(_rcpt[0]) if _rcpt and not sent else None
                             if sent:
-                                _OWN_TRIES.forget(delivery_id)
+                                _OWN_TRIES.forget(claim)
                                 mark_proactive_delivered(STATE_DIR, delivery_id)
                                 # Log where _send_reply posted: a [channel:] body never reaches the owner's DM.
                                 print(f"  [proactive] sent to {owner_id if dest == dm_channel else dest}: "
                                       f"{parse_markers(safe).body[:80]}", flush=True)
                                 claim.unlink(missing_ok=True)
                                 proactive_recovery.clear_send(claim)
-                            elif what and (not unsent_message.may_try_again(what) or _OWN_TRIES.over(delivery_id, what)):
+                            elif what and (not unsent_message.may_try_again(what) or _OWN_TRIES.over(claim, what)):
                                 print(f"  [proactive] {what.value}, not sent again: {claim.name}", flush=True)
-                                _OWN_TRIES.forget(delivery_id)
+                                _OWN_TRIES.forget(claim)
                                 if not unsent_message.may_try_again(what):
                                     mark_proactive_delivered(STATE_DIR, delivery_id)
                                 if unsent_message.end_message(claim, RESULTS_DIR, "slack", what,
@@ -2046,8 +2053,8 @@ def result_watcher():
                             if proactive_recovery.send_begun(claim):        # it broke off after the send began
                                 if unsent_message.end_message(claim, RESULTS_DIR, "slack", unsent_message.Fate.UNCONFIRMED):
                                     proactive_recovery.clear_send(claim)
-                            elif dm_channel is None and _OWN_TRIES.over(delivery_id, what):    # no DM opened: nothing was sent
-                                _OWN_TRIES.forget(delivery_id)
+                            elif dm_channel is None and _OWN_TRIES.over(claim, what):    # no DM opened: nothing was sent
+                                _OWN_TRIES.forget(claim)
                                 unsent_message.end_message(claim, RESULTS_DIR, "slack", what)
                             else:
                                 release_claim(claim)

@@ -167,7 +167,7 @@ class Slack:
 
     def setUp(self):
         super().setUp()
-        srd._TRIES.__init__(), sb._OWN_TRIES.__init__(1.0), srd._BACKENDS.clear()
+        srd._TRIES.__init__(), sb._OWN_TRIES.__init__(), srd._BACKENDS.clear()
         p = mock.patch.object(srd, "DesignAClaimBackend", lambda *a, **k: BACKEND(*a, clock=lambda: self.now, **k))
         p.start()
         self.addCleanup(p.stop)
@@ -194,7 +194,7 @@ class Slack:
         with self.assertRaises(Stop):
             sb.result_watcher()
 
-    restart = staticmethod(lambda: (srd._TRIES.__init__(), sb._OWN_TRIES.__init__(1.0), srd._BACKENDS.clear(),
+    restart = staticmethod(lambda: (srd._TRIES.__init__(), sb._OWN_TRIES.__init__(), srd._BACKENDS.clear(),
                                     sb._recover_orphan_sending_files()))
 
     @staticmethod
@@ -211,7 +211,7 @@ class Telegram:
 
     def setUp(self):
         super().setUp()
-        tb._TRIES.__init__(11.0)
+        tb._TRIES.__init__()
         (self.state / "last-owner-activity.json").write_text('{"channel": "telegram"}')
 
         def urlopen(req, timeout=0):
@@ -238,7 +238,7 @@ class Telegram:
         with self.assertRaises(Stop):
             tb.main()
 
-    restart = staticmethod(lambda: tb._TRIES.__init__(11.0))
+    restart = staticmethod(lambda: tb._TRIES.__init__())
     refusal, server_error = staticmethod(lambda: http(413)), staticmethod(lambda: http(502))
 
 
@@ -422,10 +422,9 @@ class Chat:
             with self.subTest(own_message=own):
                 self.setUp()
                 (self.results / pr._MARKS).write_text("in the way")
-                if own:
-                    (self.results / f"proactive-brief.to-{self.name}.txt").write_text("The answer")
-                else:
-                    self.answer("task-1", "The answer")
+                message = self.results / (f"proactive-brief.to-{self.name}.txt" if own else "task-1.txt")
+                message.write_text("The answer") if own else self.answer("task-1", "The answer")
+                os.utime(message, (self.now, self.now))
                 self.run_for(60)
                 self.assertEqual((self.said(), len(self.left())), ([], 1), "it waits")
                 (self.results / pr._MARKS).unlink()
@@ -469,6 +468,62 @@ class Chat:
             self.assertEqual((self.said(), self.kept(), self.tried >= 21), (["The answer"], [], True))
             told.clear()
         self.both("The answer", broken, check, 3 * 3600)
+
+    def test_restarts_do_not_stretch_the_time(self):
+        """Refused on every try, and the bridge restarts every two minutes: ten minutes of trying, told once."""
+        for own in (False, True):
+            with self.subTest(own_message=own):
+                self.setUp()
+                name = f"proactive-brief.to-{self.name}.txt" if own else "task-1.txt"
+                if own:
+                    (self.results / name).write_text("The answer")
+                else:
+                    self.answer("task-1", "The answer")
+                at = []
+                self.broken = lambda kind, what, at=at: at.append(self.now) or self.refusal() if what == "The answer" else None
+                for _ in range(12):
+                    self.run_for(120)
+                    self.bridge_died()
+                    self.restart()
+                self.assertTrue(um.REFUSED_FOR_S <= at[-1] - at[0] <= um.REFUSED_FOR_S + um.RETRY_PAUSE_MAX_S + 60, at[-1] - at[0])
+                self.assertEqual((self.said(), len(self.kept()), self.left()), ([um.given_up(self.name)], 1, []))
+                self.assertEqual(list((self.results / pr._MARKS).iterdir()), [], "and nothing is left of it")
+
+    def test_when_nothing_can_be_noted_its_age_ends_it(self):
+        for own in (False, True):
+            with self.subTest(own_message=own):
+                self.setUp()
+                (self.results / pr._MARKS).write_text("in the way")
+                message = self.results / (f"proactive-brief.to-{self.name}.txt" if own else "task-1.txt")
+                message.write_text("The answer") if own else self.answer("task-1", "The answer")
+                os.utime(message, (self.now, self.now))
+                for _ in range(26):
+                    self.run_for(3600)
+                    self.restart()
+                self.assertEqual((self.said(), len([k for k in self.kept() if "The answer" in k])), ([], 1), "not sent, kept, and the line waits")
+
+    def test_a_refusal_and_then_an_unclear_part_leave_one_copy(self):
+        """The first part is refused, the next one is taken and the answer to it is lost: nothing more is sent."""
+        long = "a" * 3990 + "\n" + "b" * 3990 + "\n" + "c" * 3990
+        taken = []
+
+        def broken(kind, what):
+            if what[:1] == "a" and len(what) > 200:
+                return self.refusal()
+            if what[:1] == "b" and len(what) > 200:
+                taken.append(what)
+                return TIMEOUT
+            return None
+
+        def check(own):
+            self.assertEqual(([w for w in self.said() if len(w) > 200], len(taken) <= 1), ([], True))
+            self.assertEqual((self.said() == [UNSURE], len(self.kept())), (bool(taken), 1) if taken else (False, len(self.kept())))
+            taken.clear()
+        self.both(long, broken, check, 1800)
+        self.both("The answer\n[file: PLAN]", lambda kind, what: self.refusal() if kind == "text" and what == "The answer" else TIMEOUT
+                  if kind == "file" else None, lambda own: self.assertEqual((self.said(), len(self.kept())), ([UNSURE], 1)), 1800)
+        self.both("The answer\n[file: PLAN]", lambda kind, what: TIMEOUT if what == "The answer" else None,
+                  lambda own: self.assertEqual(self.said(), [UNSURE], "and no file after it"), 1800)
 
     def test_awake_the_limits_are_the_real_ones(self):
         """Refused on every try, or no connection: given up after ten minutes, or a day, give or take a pause."""
@@ -539,8 +594,9 @@ class Discord(Base):
             self.send(77, None, "file" if file else "text", os.path.basename(file[1]) if file else args[0])
         channel = types.SimpleNamespace(send=put, name="desk", id=77)
 
-        async def sleep(_s):
+        async def sleep(seconds):
             self.passes += 1
+            self.now += seconds * self.pace
             if self.passes >= 20:
                 raise Stop
         for p in (mock.patch.object(db, "client", types.SimpleNamespace(get_channel=lambda _id: channel)),
@@ -553,9 +609,10 @@ class Discord(Base):
             p.start()
             self.addCleanup(p.stop)
 
-    def forward(self, text):
-        self.result.write_text(text)
-        os.utime(self.result, (self.now - 100,) * 2)
+    def forward(self, text, again=False):
+        if not again:
+            self.result.write_text(text)
+            os.utime(self.result, (self.now - 100,) * 2)
         with self.assertRaises(Stop):
             asyncio.run(db.poll_dm_fallback())
 
@@ -590,7 +647,7 @@ class Discord(Base):
         runs = []
         with mock.patch.object(db.subprocess, "run", lambda *a, **k: runs.append(1) or subprocess.CompletedProcess(a, 1, "", "no")):
             self.forward("The answer")
-        self.assertEqual((len(runs), self.note(), self.left()), (20, [], ["task-1.txt"]), "nothing went out: tried again")
+        self.assertEqual((len(runs) > 9, self.note(), self.left()), (True, [], ["task-1.txt"]), "nothing went out: tried again")
 
     def test_a_script_that_had_to_be_stopped_is_not_run_again(self):
         given = []
@@ -604,15 +661,21 @@ class Discord(Base):
         self.assertGreater(given[0], 30, "one request in it may take 30 seconds")
 
 
-    def own(self, outcome="CONFIRMED", passes=1):
+    def own(self, outcome="CONFIRMED", passes=1, broken=None):
         """The loop for the bridge's own messages, up to `passes` times; what the service answers is `outcome`."""
         from ag2_sparrow.delivery_core.contract import DeliveryOutcome, DeliveryReceipt
 
         def deliver(_item, payload, _key):
-            self.send(4242, None, "text", json.loads(payload)["content"])
-            return DeliveryReceipt(outcome=getattr(DeliveryOutcome, outcome), detail="x", provider_ref="1")
+            words, said = json.loads(payload)["content"], outcome
+            if broken is not None and outcome != "CONFIRMED" and broken("text", words) is None:
+                said = "CONFIRMED"
+            if broken is None or said == "CONFIRMED":
+                self.send(4242, None, "text", words)
+            return DeliveryReceipt(outcome=getattr(DeliveryOutcome, said), detail="x", provider_ref="1")
 
         async def user(_id):
+            if broken is not None and outcome == "CONFIRMED" and any(self.results.glob("proactive-brief*")):
+                raise broken("text", "The answer")          # offline, the owner cannot even be looked up
             return types.SimpleNamespace(bot=False, name="owner", create_dm=dm)
 
         async def dm():
@@ -646,6 +709,80 @@ class Discord(Base):
                     self.own(passes=2)
                 self.assertEqual((self.said(), self.kept(), self.left(), self.marks()), (["The brief", UNSURE], ["The brief"], [], []))
 
+    ROUTES = ("own", "script", "channel")
+
+    def discord_tries(self, way, fails, seconds, restart_every, nap=0):
+        """A message that fails each time, for so long: when it was tried, and what became of it."""
+        self.setUp()
+        at, slept = [], []
+        if way == "own":
+            (self.results / "proactive-brief.to-discord.txt").write_text("The answer")
+        else:
+            self.result.write_text("The answer" if way == "script" else "[channel: 123456789012345678]\nThe answer")
+            os.utime(self.result, (self.now - 100,) * 2)
+
+        def script(argv, **_):
+            if "The answer" not in Path(argv[-1]).read_text():
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            at.append(self.now)
+            return subprocess.CompletedProcess(argv, 5 if fails == "refused" else 1, "", "")
+
+        def broken(_kind, what):
+            if what != "The answer":
+                return None
+            at.append(self.now)
+            return Refused("no") if fails == "refused" else OFFLINE
+
+        class Refused(RuntimeError):
+            status = 403
+        self.broken = broken
+        end = self.now + seconds
+        while self.now < end:
+            if nap and at and not slept:
+                slept.append(self.now)
+                self.now, end = self.now + nap, end + nap
+            db._TRIES.__init__()
+            self.bridge_died()
+            step = max(3.0, restart_every / 20)
+            self.pace = step / (3.0 if way == "own" else 30.0)
+            if way == "own":
+                self.own("NOT_DELIVERED" if fails == "refused" else "CONFIRMED", passes=20, broken=broken)
+            else:
+                self.passes = 0
+                with mock.patch.object(db.subprocess, "run", script), contextlib.suppress(Stop):
+                    asyncio.run(db.poll_dm_fallback())
+        return at
+
+    def told(self):
+        return [p.read_text().strip() for p in self.results.glob("proactive-not-sent-*.to-discord.txt")] or [
+            w for w in self.said() if w != "The answer"]
+
+    def test_restarts_and_sleep_neither_stretch_nor_cut_the_time(self):
+        for way in self.ROUTES:
+            for fails, limit in (("refused", um.REFUSED_FOR_S), ("offline", um.RETRY_FOR_S)):
+                for nap in (0, 3 * 86400):
+                    with self.subTest(way=way, fails=fails, nap=nap):
+                        at = self.discord_tries(way, fails, limit + 1800, 120 if fails == "refused" else 1200, nap)
+                        tried = at[-1] - at[0] - nap
+                        self.assertTrue(limit - 120 <= tried <= limit + 300, tried)
+                        self.assertEqual((self.told(), [k for k in self.kept() if "The answer" in k] != []), ([um.given_up("discord")], True))
+                        self.assertNotIn("The answer", self.said())
+
+    def test_a_channel_that_may_have_it_is_not_followed_by_the_dm(self):
+        """A message of its own for a channel: refused there it goes to the DM, as before; unclear there, it does not."""
+        (self.results / "proactive-brief.to-discord.txt").write_text("[channel: 123456789012345678]\nThe brief")
+        self.own("OUTCOME_UNKNOWN", passes=4)
+        self.assertEqual((self.said().count("The brief"), len([k for k in self.kept() if "The brief" in k])), (1, 1))
+        self.assertEqual([w for w in self.told() if w != "The brief"], [UNSURE])
+
+    def test_a_result_voice_was_left_to_take_is_put_away_after_a_day(self):
+        self.result.write_text("Here it is")
+        os.utime(self.result, (self.now - 90_000,) * 2)
+        with mock.patch.object(db.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, "voice connected, skipping DM", "")), \
+                self.assertRaises(Stop):
+            asyncio.run(db.poll_dm_fallback())
+        self.assertEqual((self.left(), len(list((self.results / "archive").rglob("task-1*")))), ([], 1), "kept in the archive, not deleted")
+
     def test_an_own_message_with_no_answer_is_not_tried_again(self):
         (self.results / "proactive-brief.to-discord.txt").write_text("The brief")
         self.own("OUTCOME_UNKNOWN", passes=4)
@@ -655,13 +792,16 @@ class Discord(Base):
 
     def test_nothing_is_sent_while_its_send_cannot_be_noted(self):
         (self.results / pr._MARKS).write_text("in the way")
-        (self.results / "proactive-brief.to-discord.txt").write_text("The brief")
+        brief = self.results / "proactive-brief.to-discord.txt"
+        brief.write_text("The brief")
+        os.utime(brief, (self.now, self.now))
         self.own(passes=2)
         self.assertEqual((self.said(), self.left()), ([], ["proactive-brief.to-discord.txt"]))
         self.passes = 0
         with mock.patch.object(db.subprocess, "run") as script:
             self.forward("[channel: 123456789012345678]\nHere it is")
             self.passes = 0
+            self.now += 60
             self.forward("Here it is")
         self.assertEqual((self.said(), script.called, self.result.exists()), ([], False, True))
 
@@ -698,7 +838,7 @@ class Discord(Base):
                             self.bridge_died()
                             self.passes = 0
                             if self.result.exists():
-                                self.forward(self.result.read_text())
+                                self.forward("", again=True)
                     self.assertEqual(self.said(), ["Here it is"])
                     self.assertEqual((len(self.marks()), self.result.exists()), (1, True) if blocked else (0, False))
                     if blocked:
@@ -725,7 +865,7 @@ class DmResult(unittest.TestCase):
     def test_its_exit_code_tells_what_became_of_the_message(self):
         yes, no, unknown = "CONFIRMED", "NOT_DELIVERED", "OUTCOME_UNKNOWN"
         self.assertEqual(self.codes(yes, yes), 0)
-        self.assertEqual(self.codes(no), 1)
+        self.assertEqual(self.codes(no), db.DM_RESULT_REFUSED)
         self.assertEqual(self.codes(unknown), 4)
         self.assertEqual((self.codes(yes, no), self.codes(yes, unknown), self.codes(yes, yes, no, files=1)), (3, 3, 3))
 
@@ -744,26 +884,92 @@ class Rule(unittest.TestCase):
         self.assertFalse(um.never_connected(loop))
 
     def test_only_the_time_spent_trying_counts(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        message = Path(tmp.name) / "task-1.txt"
+        message.write_text("The answer")
+
+        def fresh():
+            um.Tries().forget(message)
+            return um.Tries()
         refused, offline, day = um.Fate.REFUSED, um.Fate.NO_CONNECTION, 86400.0
-        self.assertEqual([um.Tries(10).over("m", refused, 0), um.Tries().over("m", offline, 10 * day)], [False] * 2, "one try is none")
+        self.assertEqual([fresh().over(message, refused, 0), fresh().over(message, offline, 10 * day)], [False] * 2, "one try is none")
 
         def ends(tries, what, gap, due=None):
             """After how many tries a message with this gap between them is given up on."""
             for n in range(5000):
-                if tries.over("m", what, n * gap, None if due is None else (n - 1) * gap + due):
+                if tries.over(message, what, n * gap, None if due is None else (n - 1) * gap + due):
                     return n
-        self.assertEqual(ends(um.Tries(10), refused, 10.0), 60)
-        self.assertEqual(ends(um.Tries(10), offline, 60.0), 1440)
-        self.assertEqual(ends(um.Tries(10), refused, 3 * day), 9, "each sleep counts as its pause and one try")
-        self.assertEqual(ends(um.Tries(), refused, 3 * day), 2, "a pause that is not known counts as the longest one")
-        self.assertEqual(ends(um.Tries(), refused, 3 * day, due=40.0), 6)
-        self.assertEqual(ends(um.Tries(), refused, 40.0, due=10.0), 15, "a slow try counts in full")
-        back = um.Tries(10)
-        self.assertEqual([back.over("m", refused, t) for t in (10 * day, 0, 5 * day, 0)], [False] * 4)
-        both = um.Tries(10)
-        self.assertEqual([both.over("m", (refused, offline)[n % 2], n * 60.0) for n in range(21)].index(True), 20, "each reason has its own sum")
-        both.forget("m")
-        self.assertFalse(both.over("m", refused, 90 * day))
+        self.assertEqual(ends(fresh(), refused, 10.0), 60)
+        self.assertEqual(ends(fresh(), offline, 60.0), 1440)
+        self.assertEqual(ends(fresh(), refused, 3 * day), 8, "each sleep counts as its pause and one try")
+        self.assertEqual(ends(fresh(), refused, 3 * day, due=40.0), 6)
+        self.assertEqual(ends(fresh(), refused, 40.0, due=10.0), 15, "a slow try counts in full")
+        back = fresh()
+        self.assertEqual([back.over(message, refused, t) for t in (10 * day, 0, 5 * day, 0)], [False] * 4)
+        both = fresh()
+        self.assertEqual([both.over(message, (refused, offline)[n % 2], n * 60.0) for n in range(21)].index(True), 20, "each reason has its own sum")
+        both.forget(message)
+        self.assertFalse(both.over(message, refused, 90 * day))
+
+    def test_the_pauses_between_tries(self):
+        with tempfile.TemporaryDirectory() as d:
+            message = Path(d) / "task-1.txt"
+            message.write_text("The answer")
+            now, pauses = 1000.0, []
+            self.assertTrue(um.Tries().due(message, now))
+            for _ in range(9):
+                um.Tries().over(message, um.Fate.NO_CONNECTION, now)
+                pauses.append(next(s for s in range(100) if um.Tries().due(message, now + s)))
+                now += pauses[-1]
+            self.assertEqual(pauses, [1, 2, 4, 8, 16, 32, 60, 60, 60])
+            self.assertFalse(um.Tries().due(message, now - 1))
+            self.assertTrue(um.Tries().due(message, now - 3600), "a clock that was set back holds nothing back")
+
+    def test_which_error_counts(self):
+        refused, unclear, offline = http(400), TIMEOUT, OFFLINE
+        for errors, want in (((refused, unclear), unclear), ((unclear, refused), unclear), ((None, unclear), unclear), ((refused, None), refused),
+                             ((refused, offline), refused), ((offline, refused), offline), ((None, None), None)):
+            counts = None
+            for e in errors:
+                counts = um.outranks(counts, e)
+            self.assertIs(counts, want, repr(errors))
+
+    def test_the_time_is_kept_beside_the_message(self):
+        with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()) as out:
+            root, message = Path(d), Path(d) / "proactive-brief.to-slack.txt"
+            message.write_text("The brief")
+            t0 = message.stat().st_mtime
+            note = root / pr._MARKS / "proactive-brief.to-slack.tried"
+
+            def tried(minutes, path=message, start=t0):
+                """A bridge that is new each time, one refusal a minute; whether the last one ends it."""
+                return [um.Tries().over(path, um.Fate.REFUSED, start + n * 60.0) for n in range(minutes)][-1]
+            self.assertEqual((tried(10), note.exists()), (False, True))
+            claim = pr.claim_for_delivery(message, "x")
+            self.assertTrue(um.Tries().over(claim, um.Fate.REFUSED, t0 + 600), "its claim is the same message")
+            pr.release_claim(claim)
+            for odd in ("", "[]", '{"last": "x"}', json.dumps({**json.loads(note.read_text()), "spent": {"refused": float("nan")}})):
+                note.write_text(odd)
+                self.assertFalse(um.Tries().over(message, um.Fate.REFUSED, t0 + 660), "a record that says nothing: from the start")
+            note.write_text(json.dumps({**json.loads(note.read_text()), "spent": {"refused": 599.0}}))
+            message.unlink()
+            message.write_text("Another brief")
+            os.utime(message, (t0 + 9, t0 + 9))
+            self.assertFalse(um.Tries().over(message, um.Fate.REFUSED, t0 + 720), "a new message of the same name is another one")
+            message.unlink()
+            pr.recover_orphan_sending_files(root)
+            self.assertFalse(note.exists(), "its message is gone")
+            message.write_text("The brief")
+            note.parent.rmdir()
+            note.parent.write_text("in the way")
+            memory = um.Tries()
+            self.assertEqual([memory.over(message, um.Fate.REFUSED, t0 + n * 60.0) for n in range(11)], [False] * 10 + [True], "in memory then")
+            for _ in range(3):      # no store, and a restart at every try: its age ends it, a day after it was written
+                self.assertFalse(um.Tries().over(message, um.Fate.REFUSED, t0 + 80_000))
+            self.assertTrue(um.Tries().over(message, um.Fate.REFUSED, t0 + 86_500))
+            memory.forget(message)
+            self.assertIn("in memory only", out.getvalue())
 
     def test_a_kept_message_never_replaces_another_and_a_failure_loses_nothing(self):
         with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()):

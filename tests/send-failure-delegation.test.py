@@ -68,11 +68,12 @@ class TestDelegation(unittest.TestCase):
     def test_the_bridge_does_not_move_the_file_itself(self):
         # The whole point of the extraction: the bridge must not carry its own
         # rename-to-undelivered, which is how the two copies drifted apart.
-        window = BRIDGE.split("failed to DM", 1)[1][:1400]
+        handler = BRIDGE.split("failed to DM", 1)[1][:400]
+        self.assertIn("_own_failed(", handler)
+        window = BRIDGE.split("def _own_failed(", 1)[1].split("\nasync def ", 1)[0]
         self.assertNotIn('/ "undelivered"', window,
                          "the file move belongs to the fence executor")
         self.assertIn("_proactive_fence().fail", window)
-        self.assertIn("continue", window)
 
     def test_the_policy_module_owns_the_move(self):
         policy = (REPO / "src" / "send_failure_policy.py").read_text()
