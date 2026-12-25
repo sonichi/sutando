@@ -30,9 +30,11 @@ from .shape import LOCAL
 
 NAME = "Claude Code"
 # The core's own menu (skills/model-switch MODEL_SWITCH_CHOICES), in its order: one card for every Claude.
-CHOICES = (("default", "Default"), ("opus", "Opus"), ("sonnet[1m]", "Sonnet (1M context)"),
-           ("haiku", "Haiku"), ("fable[1m]", "Fable (1M context)"))
-ALLOWED = frozenset(mid for mid, _ in CHOICES)
+CHOICES = (("default", "Default"), ("claude-opus-5-6", "Opus 5.6"), ("sonnet", "Sonnet"),
+           ("sonnet[1m]", "Sonnet (1M context)"), ("haiku", "Haiku"), ("fable[1m]", "Fable (1M context)"))
+# Choices of an earlier menu: a card already posted with one still switches to exactly it.
+BEFORE = (("opus", "Opus"),)
+ALLOWED = frozenset(mid for mid, _ in CHOICES + BEFORE)
 APPLY_DELAY_S, APPLY_TRIES = 2.0, 3
 # The session may be in a long turn: the switch waits for it to go idle, polling, for up to this long in
 # all (every try included), and only then says it could not switch, and why.
@@ -86,6 +88,9 @@ class ClaudeModels(model_switch.ModelSwitch):
             return family.capitalize()
         return mid[:1].upper() + mid[1:]
 
+    def earlier(self) -> list:
+        return [{"id": mid, "name": name} for mid, name in BEFORE]
+
     def named_in(self, words: str) -> str:
         if not words or len(words) > 60 or words.startswith("/"):
             return ""
@@ -93,7 +98,10 @@ class ClaudeModels(model_switch.ModelSwitch):
         if not m:
             return ""
         said = _base(m.group(1))
-        ids = [cid for cid, name in CHOICES if said in (cid.lower(), _base(cid), name.lower(), _base(name))]
+        exact = [cid for cid, name in CHOICES if m.group(1).strip().lower() in (cid.lower(), name.lower())]
+        ids = exact or [cid for cid, name in CHOICES if said in (cid.lower(), _base(cid), name.lower(), _base(name))]
+        if not ids and said in _FAMILIES:      # "opus": the version the menu offers
+            ids = [cid for cid, name in CHOICES if said in _base(cid)]
         return ids[0] if len(ids) == 1 else ""
 
 

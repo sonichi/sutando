@@ -752,7 +752,8 @@ def observe(socket_path: str, session: str, adapter: RuntimeAdapter, tmux_bin: s
 
 # tmux-send-line.sh's contract; 2 is its own argument rejection.
 EXIT_STATUS = {0: "sent", 2: "rejected", 3: "no-session", 4: "no-tmux", 5: "pending", 6: "queued", 7: "unknown",
-               8: "not-limited", 9: "typed-not-sent"}
+               8: "not-limited", 9: "typed-not-sent",
+               10: "typed-not-taken"}
 
 
 # The only exits after which tmux-send-line.sh typed nothing: every check it makes before the first
@@ -769,8 +770,9 @@ def prompt_row(capture: Optional[str], adapter: RuntimeAdapter) -> Optional[int]
 
 def send_verdict(code: Optional[int], runtime: str = "claude") -> str:
     """"sent" for exit 0; "refused" only for an exit the sender gives before it types anything;
-    "unknown" for every other outcome (9: typed, Enter withheld; 1, 75, 124, 125; an exit no one
-    documented; a sender that did not finish: `code` None), since keys may have reached the pane."""
+    "unknown" for every other outcome (9: typed, Enter withheld; 10: typed, not submitted, removed;
+    1, 75, 124, 125; an exit no one documented; a sender that did not finish: `code` None), since keys
+    may have reached the pane."""
     if code == 0:
         return "sent"
     return "refused" if code in REFUSED_BEFORE_TYPING.get(runtime, frozenset()) else "unknown"
@@ -779,7 +781,7 @@ def send_verdict(code: Optional[int], runtime: str = "claude") -> str:
 def deliver(line: str, session: str, runtime: str, socket_path: Optional[str] = None,
             refuse_if_pending: bool = False, skip_if_queued: Optional[str] = None, dry_run: bool = False,
             runner: Callable = subprocess.run, script: Path = SEND_LINE,
-            require_limit: bool = False, require_stopped: bool = False) -> Outcome:
+            require_limit: bool = False, require_stopped: bool = False, clear_own: bool = False) -> Outcome:
     """Type one line + Enter into the core pane via the ONE sender, scripts/tmux-send-line.sh.
     The prompt read, the queued-input policy and the lock are its; this only maps its exit code."""
     if runtime not in ADAPTERS:
@@ -795,6 +797,8 @@ def deliver(line: str, session: str, runtime: str, socket_path: Optional[str] = 
         argv.append("--require-limit")
     if require_stopped:
         argv.append("--require-stopped")
+    if clear_own:
+        argv.append("--clear-own")
     if dry_run:
         argv.append("--dry-run")
     proc = runner(argv, capture_output=True, text=True, timeout=60)

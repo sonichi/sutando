@@ -853,6 +853,18 @@ class Manifest(Base):
         self.assertEqual((self.launch.calls, len(self.fake.calls)), ([], 1))
         self.assertEqual(mc.GONE, "That choice is no longer on my list. Ask me for the model card again.")
 
+    def test_a_card_posted_before_a_change_still_does_what_it_said(self):
+        self.run_(["post", "--room", DM])      # offers "Opus", the CLI's own name for it
+        shipped = json.loads((SCRIPT.parents[1] / "manifest.json").read_text())["config"]
+        self.manifest.write_text(json.dumps({"config": {k: shipped[k] for k in (mc.CHOICES_KEY, mc.BEFORE_KEY)}}))
+        self.assertIn(("claude-opus-5-6", "Opus 5.6", "claude-opus-5-6"), mc.choices())
+        self.assertNotIn("opus", [m for m, _, _ in mc.choices()], "not offered any more")
+        rc, out = self.tap("opus")
+        self.assertEqual((rc, out["status"], self.launch.calls[0][0][6]), (0, "started", "opus"))
+        self.assertIn("Opus", out["say"])
+        self.assertNotIn("5.6", out["say"])
+        self.assertEqual((mc.name_of("opus"), mc.name_of("claude-opus-5-6")), ("Opus", "Opus 5.6"))
+
     def test_an_unreadable_or_empty_list_posts_no_menu_and_says_so(self):
         for text in ("not json", "[]", json.dumps({"config": {}}), json.dumps({"config": {mc.CHOICES_KEY: 3}}),
                      json.dumps({"config": {mc.CHOICES_KEY: " ; =x ; y= ; []=Brackets"}})):
