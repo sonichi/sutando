@@ -214,27 +214,45 @@ def test_clean_exit_is_a_standdown():
               f"a clean exit writes NO owner alert (found {_alerts(workspace)})")
 
 
-def test_a_launchd_relaunch_after_a_standdown_does_not_alert():
-    """Exiting hands the respawn to launchd, whose KeepAlive is unconditional.
+def test_a_refused_bridge_is_tried_again_at_growing_pauses_and_takes_over():
+    """launchd's KeepAlive is unconditional: a wrapper that exits is started again every 10 s for good. So it stays,
+    tries less and less often, and starts the bridge once the other one is gone, with no crash alert."""
+    with tempfile.TemporaryDirectory() as raw:
+        root = Path(raw)
+        wrapper, workspace, exec_log, env = _stage_clean_exit(root)
+        free, times = root / "free", root / "times"
+        python = root / "python"
+        python.write_text("#!/bin/bash\n" + _PUBLISH_FOR_REAL + "printf '%s\\n' \"$*\" >> \"$TEST_EXEC_LOG\"\n"
+                          f"date +%s >> '{times}'\n[ -f '{free}' ] || exit 75\nexec sleep 30\n")
+        env.update(SUTANDO_BRIDGE_STANDDOWN_FIRST_S="1", SUTANDO_BRIDGE_STANDDOWN_MAX_S="4")
+        proc = subprocess.Popen(["bash", str(wrapper), "slack"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        marker = workspace / "state" / "channel-bridge-supervisor" / "slack.started"
+        try:
+            check(_wait_for(lambda: _launches(exec_log) >= 4, 30.0), "a refused bridge is tried again")
+            at = [int(x) for x in times.read_text().split()]
+            check(at[3] - at[2] >= 3 and at[3] - at[2] > at[1] - at[0], f"the pauses grow (starts at {at})")
+            free.write_text("")
+            check(_wait_for(lambda: _launches(exec_log) >= 5, 15.0) and proc.poll() is None, "it starts once the other one is gone")
+            check(not _wait_for(lambda: _launches(exec_log) >= 6, SETTLE), "and stays up")
+            check(marker.exists(), "and from now on a relaunch counts as a crash again")
+            check(not _alerts(workspace), f"no owner alert (found {_alerts(workspace)})")
+        finally:
+            proc.terminate()
+            proc.wait(timeout=5)
 
-    So the wrapper is re-entered from the top, where the start marker survives
-    from the previous run and reads as a crash. Measured under a real launchd job
-    on 2026-08-24: exiting alone moved the 10s alert cadence from the wrapper to
-    launchd unchanged (5 launches / 4 alerts vs 5 / 5 before the change).
-    """
+
+def test_a_deliberate_restart_ends_the_wait():
     with tempfile.TemporaryDirectory() as raw:
         wrapper, workspace, exec_log, env = _stage_clean_exit(Path(raw))
-        for lap in range(3):        # one wrapper run per launchd relaunch
-            r = subprocess.run(["bash", str(wrapper), "slack"], env=env,
-                               capture_output=True, text=True, timeout=30)
-            check(r.returncode == 0,
-                  f"lap {lap}: a stand-down exits 0, letting launchd decide (rc={r.returncode})")
-        launches = _launches(exec_log)
-        check(launches == 3, f"each relaunch starts the child exactly once ({launches})")
-        # The laps have exited, but emit_restart_alert shells out — an alert can
-        # still land after the last one returns, so absence needs a window.
-        check(not _wait_for(lambda: bool(_alerts(workspace)), SETTLE),
-              f"a relaunch after a stand-down writes NO owner alert (found {_alerts(workspace)})")
+        env["SUTANDO_BRIDGE_STANDDOWN_FIRST_S"] = "60"
+        proc = subprocess.Popen(["bash", str(wrapper), "slack"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            check(_wait_for(lambda: _launches(exec_log) >= 1, 10.0), "the bridge is started and refused")
+            (workspace / "state" / "channel-bridge-supervisor" / "deliberate-restart").write_text(str(int(time.time())))
+            check(_wait_for(lambda: _launches(exec_log) >= 2, 10.0), "a deliberate restart tries again at once")
+        finally:
+            proc.terminate()
+            proc.wait(timeout=5)
 
 
 def test_the_alert_detector_actually_fires():
@@ -328,7 +346,8 @@ if __name__ == "__main__":
     test_contract()
     test_wrapper_restart_signal()
     test_clean_exit_is_a_standdown()
-    test_a_launchd_relaunch_after_a_standdown_does_not_alert()
+    test_a_refused_bridge_is_tried_again_at_growing_pauses_and_takes_over()
+    test_a_deliberate_restart_ends_the_wait()
     test_the_alert_detector_actually_fires()
     test_a_bare_exit_zero_is_NOT_a_standdown()
     test_a_deliberate_restart_window_suppresses_the_alert()

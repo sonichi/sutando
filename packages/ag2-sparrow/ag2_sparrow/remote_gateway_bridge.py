@@ -14042,7 +14042,7 @@ def run() -> None:
     if flags:
         help_asked = flags[0] in ("-h", "--help")
         print(("" if help_asked else f"not started: unknown argument {flags[0][:100]}\n\n")
-              + "Usage: ag2-sparrow\n\nStarts the S.space listener. It takes no arguments; its settings are environment "
+              + "Usage: ag2-sparrow\n\nStarts the listener for one agent. It takes no arguments; its settings are environment "
               "variables, listed in the package's README.", file=sys.stdout if help_asked else sys.stderr)
         raise SystemExit(0 if help_asked else 64)
     code = main()

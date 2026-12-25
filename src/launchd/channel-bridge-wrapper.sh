@@ -197,6 +197,25 @@ stop_wrapper() {
 }
 trap stop_wrapper TERM INT HUP
 RESTART_DELAY="${SUTANDO_CHANNEL_BRIDGE_RESTART_DELAY:-10}"
+# A refused bridge is tried again after 10 s, then 20, 40 … up to 5 minutes, and at once after a deliberate restart.
+STANDDOWN_FIRST_S="${SUTANDO_BRIDGE_STANDDOWN_FIRST_S:-10}"
+STANDDOWN_MAX_S="${SUTANDO_BRIDGE_STANDDOWN_MAX_S:-300}"
+STANDDOWN_S="$STANDDOWN_FIRST_S"
+wait_for_peer() {
+  echo "[$CHANNEL-bridge-wrapper] refused: another bridge has the lock; next try in ${STANDDOWN_S}s" >&2
+  local until=$(( $(date +%s) + STANDDOWN_S ))
+  while [ "$STOPPING" = 0 ] && [ "$(date +%s)" -lt "$until" ] && [ "$(_stamp "$DELIBERATE")" -le "$LAUNCH_STAMP" ]; do
+    sleep 1 &
+    CHILD_PID=$!
+    set +e
+    wait "$CHILD_PID"
+    set -e
+    CHILD_PID=''
+  done
+  STANDDOWN_S=$(( STANDDOWN_S * 2 ))
+  [ "$STANDDOWN_S" -le "$STANDDOWN_MAX_S" ] || STANDDOWN_S="$STANDDOWN_MAX_S"
+  return 0
+}
 while [ "$STOPPING" = 0 ]; do
   LAUNCH_STAMP="$(_stamp "$DELIBERATE")"
   # Marks the child as supervised: only then may it exit to be restarted (channel_unhealthy_exit.py).
@@ -211,10 +230,18 @@ while [ "$STOPPING" = 0 ]; do
   # 75 == single_instance.EXIT_STANDDOWN: a peer holds the lock. Gate on THAT,
   # never on 0 -- a bridge whose main loop returns also exits 0, and treating
   # that as deliberate would leave it down silently, with the alert suppressed.
-  # Clear the marker too: launchd KeepAlive is unconditional, so exiting hands
-  # the respawn back to launchd, which re-enters above and alerts off a marker
-  # this run left behind.
-  [ "$CHILD_RC" -eq 75 ] && { rm -f "$MARKER" "$AUTH_HELD"; exit 0; }
+  # Wait here: KeepAlive is unconditional, so an exit has launchd start this file again every 10 s for good.
+  # The marker goes, so that a relaunch out of the wait is not taken for a crash.
+  if [ "$CHILD_RC" -eq 75 ]; then
+    rm -f "$MARKER" "$AUTH_HELD"
+    wait_for_peer
+    [ "$STOPPING" = 0 ] || break
+    # A bare bridge of this checkout may have come up meanwhile; this one is its supervised replacement.
+    if [ -f "$_EVICT_HELPER" ]; then evict_own_bridge "$CHANNEL" "$REPO" || true; fi
+    date +%s > "$MARKER"
+    continue
+  fi
+  STANDDOWN_S="$STANDDOWN_FIRST_S"
   if [ "$CHILD_RC" -eq "$EXIT_AUTH_REJECTED" ]; then
     hold_for_credentials
     continue

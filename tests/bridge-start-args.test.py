@@ -15,6 +15,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -153,14 +154,51 @@ class OneLogin(unittest.TestCase):
             second, held = self.bridge(workspace, LOGIN)
             _, said = second.communicate(timeout=20)
             self.assertEqual((held, second.returncode, why in said), (False, 75, True), said)
+        words = self.refused("two")
+        self.assertIn(f"already uses this login (pid {first.pid}, from {REPO})", words)
+        self.assertIsNone(self.refused("one"), "the workspace whose bridge runs has nothing to say")
         self.assertTrue(self.bridge("three", "another-login")[1], "another login is another bridge")
         self.assertTrue(self.bridge("four", LOGIN, "telegram-bridge")[1])
         first.kill()
         first.wait()
+        self.assertIsNone(self.refused("two"), "the bridge it was refused for is gone")
         self.assertTrue(self.bridge("two", LOGIN)[1], "and the next one starts once the first is gone")
+        self.assertFalse((self.root / "two" / "state" / "locks" / "discord-bridge.refused").exists())
         locks = list((self.root / "home").rglob("*.lock"))
         self.assertEqual(len(locks), 3)
         self.assertNotIn(LOGIN, "".join(p.name + p.read_text() for p in locks), "the login is in no name and no file")
+
+    def refused(self, workspace):
+        import single_instance as si
+
+        def alive(pid):
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return False
+            return True
+        return si.refused_words("discord-bridge", self.root / workspace, alive)
+
+    def test_a_start_while_the_old_bridge_is_stopping_waits_for_it(self):
+        first, held = self.bridge("one", LOGIN)
+        self.assertTrue(held)
+        stop = threading.Timer(1.5, first.kill)
+        stop.start()
+        self.addCleanup(stop.join)
+        self.assertTrue(self.bridge("one", LOGIN)[1], "none running would be the worst end of an update")
+
+    def test_a_refusal_in_this_process(self):
+        import single_instance as si
+
+        class Ended(BaseException):
+            pass
+        lock, note = self.root / "a.lock", self.root / "a.refused"
+        with mock.patch.object(si, "HANDOVER_S", 0.3), mock.patch.object(si.os, "_exit", side_effect=Ended), mock.patch("sys.stderr"):
+            si._take(lock, "discord-bridge", "held")
+            with self.assertRaises(Ended):
+                si._take(lock, "discord-bridge", "held", refusal=note)
+            self.assertEqual(note.read_text().strip(), str(lock))
+            si._leave_refusal(self.root / "no-folder" / "x", lock)      # it cannot be recorded: said, not raised
 
     def test_a_home_that_cannot_be_written_does_not_keep_the_bridge_from_starting(self):
         (self.root / "home" / ".config").write_text("in the way")
