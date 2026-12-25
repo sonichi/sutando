@@ -166,7 +166,7 @@ rc=$(SUTANDO_TMUX_SOCKET="$T/escape.sock" TMUX_DIALOG=1 TMUX_HANG_ESCAPE=1 run o
 [ "$rc" = 8 ] && [ -e "$GREC" ] && closed 5 && [ ! -e "$T/state/model-switch.json" ] && grep -q 'cancel failed (rc=125)' "$T/err" && ! grep -q 'Dialog cancelled' "$T/err" \
   && ok "41 Escape timeout: failed cancellation keeps attribution with a closed claim window" || fail "41" "rc=$rc $(cat "$T/err")"
 : > "$TMUX_LOG"
-TMUX_PANE_TEXT='   ❯ 1. Yes, switch to Opus 5\n     2. No, go back\n' TMUX_HANG_ESCAPE=1 bash "$HERE/skills/model-switch/scripts/pane-observe.sh" sutando-core --socket "$T/escape.sock" --cancel > "$T/out" 2> "$T/err"; rc=$?
+TMUX_PANE_TEXT='   ❯ 1. Yes, switch to Opus 5\n     2. No, go back\n' TMUX_HANG_ESCAPE=1 bash "$HERE/skills/model-switch/scripts/pane-observe.sh" sutando-core --socket "$T/escape.sock" --model opus --cancel > "$T/out" 2> "$T/err"; rc=$?
 [ "$rc" = 125 ] && ! grep -q CANCELLED "$T/out" && ! grep -q "send-keys" "$TMUX_LOG" && ok "42 pane observer refuses cancellation on the retained uncertainty lock" || fail "42" "rc=$rc $(cat "$T/out")"
 rm -f "$GREC"; rc=$(SUTANDO_TMUX_SOCKET="$T/enter.sock" TMUX_HANG_ENTER=1 run haiku)
 [ "$rc" = 7 ] && [ -e "$GREC" ] && closed 5 && grep -q 'may have applied (rc=125)' "$T/err" && [ ! -e "$T/state/model-switch.json" ] \

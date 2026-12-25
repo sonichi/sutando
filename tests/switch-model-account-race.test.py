@@ -203,7 +203,7 @@ class AccountRace(unittest.TestCase):
                 f"until {tmux} capture-pane -p -t sutando-core | grep -q 'half typed'; do sleep 0.05; done; }}")
 
     def test_the_question_that_went_as_the_condition_was_asked_gets_no_enter_and_no_escape(self):
-        for flags in (("--model", "haiku", "--wait", "--answer-enter"), ("--cancel",)):
+        for flags in (("--model", "haiku", "--wait", "--answer-enter"), ("--model", "haiku", "--cancel")):
             with self.subTest(flags):
                 self.setUp()
                 self.asked()
@@ -212,7 +212,7 @@ class AccountRace(unittest.TestCase):
                 self.assertIn("❯ half typed", self.screen())
 
     def test_the_question_is_answered_or_closed_while_it_stands_there(self):
-        for flags, key in ((("--model", "haiku", "--wait", "--answer-enter"), "\\r"), (("--cancel",), "\\x1b")):
+        for flags, key in ((("--model", "haiku", "--wait", "--answer-enter"), "\\r"), (("--model", "haiku", "--cancel"), "\\x1b")):
             with self.subTest(flags):
                 self.setUp()
                 self.asked()
@@ -220,7 +220,10 @@ class AccountRace(unittest.TestCase):
                 self.assertEqual(self.keys().split(), [key])
         self.setUp()
         self.asked()
-        self.assertEqual(self.observe("--model", "opus", "--wait", "--answer-enter"), 17, "a question about another model")
+        for flags in (("--wait", "--answer-enter"), ("--cancel",)):
+            self.assertEqual(self.observe("--model", "opus", *flags), 17, "a question about another model is somebody else's")
+        self.assertEqual(self.observe("--cancel"), 2, "nothing is closed without saying which")
+        self.assertIn("Yes, switch to Haiku", self.screen())
         self.assertEqual(self.observe("--model", "haiku", "--wait", "--answer-enter", condition="false"), 14)
         self.assertEqual(self.keys(), "")
 

@@ -337,7 +337,7 @@ case "$VERDICT" in
       [ "$VERDICT" = ACCEPTED ] || { "$PY" "$GATE" close --state-dir "$REC_DIR" --session "$SESSION"; echo "switch-model: confirmed the dialog but no acceptance within ${ACCEPT_TIMEOUT}s; nothing recorded" >&2; exit 8; }
       "$PY" "$GATE" clear --state-dir "$REC_DIR" --session "$SESSION"
     else
-      bash "$OBS" "$SESSION" --socket "$SOCK" --cancel ${PANE[@]+"${PANE[@]}"} > /dev/null; CANCEL_RC=$?
+      bash "$OBS" "$SESSION" --socket "$SOCK" --model "$MODEL" --cancel ${PANE[@]+"${PANE[@]}"} > /dev/null; CANCEL_RC=$?
       GONE=""; [ "$CANCEL_RC" != 17 ] || { CANCEL_RC=0; GONE=1; }
       if [ "$CANCEL_RC" != 0 ]; then
         "$PY" "$GATE" close --state-dir "$REC_DIR" --session "$SESSION"

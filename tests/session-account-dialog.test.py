@@ -830,14 +830,14 @@ class SendBoundary(unittest.TestCase):
 
     def test_the_model_switch_helpers_cancel_and_confirm_are_withheld(self):
         observe = REPO / "skills" / "model-switch" / "scripts" / "pane-observe.sh"
-        for mode in (["--cancel"], ["--wait", "--baseline", "0", "--timeout", "1", "--answer-enter", "--model", "opus"]):
+        for mode in (["--cancel", "--model", "opus"], ["--wait", "--baseline", "0", "--timeout", "1", "--answer-enter", "--model", "opus"]):
             for rows, later in ((DIALOG_ROWS, None), (SWITCH_ROWS, DIALOG_ROWS), (IDLE_ROWS, None)):
                 self.screen(rows, later)
                 r = self.run_argv(["bash", str(observe), "sutando-core", "--socket", self.sock, *mode])
                 self.assertNotEqual(r.returncode, 0, (mode, r.stdout, r.stderr))
                 self.assertEqual(self.sent(), [], mode)
         self.screen(SWITCH_ROWS)  # the same call does reach the sender: not a vacuous refusal
-        r = self.run_argv(["bash", str(observe), "sutando-core", "--socket", self.sock, "--cancel"])
+        r = self.run_argv(["bash", str(observe), "sutando-core", "--socket", self.sock, "--model", "opus", "--cancel"])
         self.assertEqual((r.returncode, r.stdout.strip(), self.sent()), (0, "CANCELLED", [["Escape"]]), r.stderr)
 
     def test_the_stop_path_never_picks_the_account_screen(self):

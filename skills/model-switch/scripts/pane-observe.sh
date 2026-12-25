@@ -12,7 +12,7 @@ while [ $# -gt 0 ]; do case "$1" in
 esac; shift; done
 { [ -z "$PANE" ] || [ -n "$EXPID" ]; } || { echo "pane-observe: --pane needs --expected-pid" >&2; exit 2; }
 [ -n "$SOCK" ] || { echo "pane-observe: --socket required" >&2; exit 2; }
-[ -n "$REQ" ] || [ "$MODE" = cancel ] || { echo "pane-observe: --model required" >&2; exit 2; }
+[ -n "$REQ" ] || { echo "pane-observe: --model required" >&2; exit 2; }
 REPO_ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
 PANE_KEYS="$REPO_ROOT/src/tmux-pane-keys.sh"
 PY="$(bash "$REPO_ROOT/scripts/sutando-config.sh" python-bin)" || exit 1
@@ -54,7 +54,7 @@ press() {
 }
 case "$MODE" in
   count) count; exit $?;;
-  cancel) press Escape || exit $?; echo CANCELLED; exit 0;;
+  cancel) press Escape --model "$REQ" || exit $?; echo CANCELLED; exit 0;;
   wait) ;;
   *) echo "pane-observe: one of --count/--wait/--cancel" >&2; exit 2;;
 esac
