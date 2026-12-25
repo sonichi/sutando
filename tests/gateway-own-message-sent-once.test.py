@@ -414,9 +414,8 @@ class OwnMessage(unittest.TestCase):
         "never tried": ([], False), "no connection so far": (["offline"] * 3, False), "sign-in refused": ([401] * 2, False),
         "surely not in the room": ([PROVED] * 2, False), "may be there": ([("posted", KNOWN[403])], True),
         "stopped in the middle": ([("posted", Stopped())], True), "queued by the older version": ([("posted", KNOWN[403])], True)}
-    # What happens next -> how it ends from each state, in the order above. D: delivered. N: told as not delivered.
-    # U: told as not confirmed. H: it had ended, and a person chose another copy: a second one is there, of their own.
-    # After it the room accepts; the homeserver forgets its keys whenever minutes pass.
+    # How it ends then. D: delivered. Told once: N not delivered, U not confirmed. H: ended, and a person chose a
+    # second copy. The room accepts again after it; the homeserver forgets its keys whenever minutes pass.
     NEXT = {
         "it is taken": ("ok", "DDDDDUD"), "sign-in refused": (401, "DDDDDUD"), "not in the room": (KNOWN[403], "DDDDDUD"),
         "surely not in the room": (PROVED, "DDDDDUD"), "may not write there": (MAY_NOT, "NNNNUUU"),
