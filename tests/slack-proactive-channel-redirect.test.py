@@ -254,7 +254,7 @@ def main() -> int:
     uploads: list = []
     real_sendable, real_send_file = bridge._is_path_sendable, bridge._send_file
     bridge._is_path_sendable = lambda p: p.endswith("public.png")
-    bridge._send_file = lambda ch, ts, p: uploads.append((ch, p)) or True
+    bridge._send_file = lambda ch, ts, p, **_kw: uploads.append((ch, p)) or True
     try:
         posts, _ = deliver("proactive-notice-other.txt",
                            f"[channel: D0STRANGER]\nweekly summary\n[attach: {private}]\n[attach: {missing}]\n")
