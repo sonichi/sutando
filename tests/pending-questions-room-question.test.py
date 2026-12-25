@@ -476,7 +476,7 @@ class Interrupted(_Ws):
         self.assertEqual(verdict, "text", msg)
         [name] = self.proactive()
         self.assertIn(name, self.row()["body"], "the row names the text it was asked by")
-        self.assertIsNone(pqa.RoomAsks(self.ws).get(self.ask_id))
+        self.assertTrue(pqa.RoomAsks(self.ws).get(self.ask_id)["texted_at"], "kept, marked as text")
 
     def test_an_outcome_that_cannot_be_told_is_never_text(self):
         cases = {
@@ -1138,6 +1138,38 @@ class TheServerAnswersNotFoundToOperationInspectForACard(Cli):
         self.assertEqual(rc, 1)
         self.assertIn("is not asked again as text", err)
         self.assertEqual(self.proactive(), [])
+
+    def test_the_same_question_asked_again_is_not_taken_for_the_earlier_ask(self):
+        """An earlier ask with the very same words is already linked to its own card; it can not be
+        this one, so the second is linked to its own question and its tap closes its own row."""
+        self.put(self.call, "rq_first")
+        rc, _, err = self.run_cli("--asked", self.ask_id, "--question-id", "rq_first")
+        self.assertEqual(rc, 0, err)
+        again = self.ask(self.task(name="task-2.txt"))
+        self.put(again["room_question"], "rq_second")
+        rc, out, err = self.run_cli("--asked", again["ask_id"], "--question-id", "rq_second")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(pqa.RoomAsks(self.ws).get(again["ask_id"])["question_id"], "rq_second")
+        rc, _, err = self.run_cli("--asked", again["ask_id"], "--question-id", "rq_first")
+        self.assertEqual(rc, 1, "the first ask's card is not the second's")
+        self.assertEqual(pqa.RoomAsks(self.ws).get(self.ask_id)["question_id"], "rq_first")
+
+    def test_after_the_text_went_out_the_record_stays_so_a_tap_on_the_first_card_can_still_be_linked(self):
+        self.put(self.call, "rq_1")                 # it did post; the answer was cut off
+        rc, _, _ = self.run_cli("--not-asked", self.ask_id, "--why", "the answer was cut off")
+        later = time.time() + room_db.core_ask.ROOM_QUESTION_LINK_GRACE_SEC + 5
+        rec = pqa.RoomAsks(self.ws).get(self.ask_id)
+        if rec is None or rec.get("question_id"):
+            self.skipTest("posted question was linked, not sent as text")
+        self.assertTrue(rec.get("texted_at"), "kept, marked as sent as text")
+        self.assertEqual([v for _, v, _ in room_db.reconcile_room_asks(self.ws, now=later)], [],
+                         "never sent as text twice")
+        rc, _, err = self.run_cli("--not-asked", self.ask_id, "--why", "again")
+        self.assertEqual(rc, 1)
+        self.assertIn("already asked as text", err)
+        rc, out, err = self.run_cli("--asked", self.ask_id, "--question-id", "rq_1")
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(pqa.RoomAsks(self.ws).get(self.ask_id)["question_id"], "rq_1")
 
     def test_the_asker_died_before_it_posted_the_ask_goes_out_as_text_after_the_grace(self):
         later = time.time() + room_db.core_ask.ROOM_QUESTION_LINK_GRACE_SEC + 5

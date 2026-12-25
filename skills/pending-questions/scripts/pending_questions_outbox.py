@@ -198,6 +198,14 @@ class RoomAsks:
             rec["checked_at"] = _iso(now)
             self._recs.write(safe_ask_id(ask_id), rec)
 
+    def texted(self, ask_id: str, now: float) -> None:
+        """The ask went out as text. The record stays, so a tap on the question that did post can
+        still be linked and read, until the record would be dropped as older than any question."""
+        rec = self.get(ask_id)
+        if rec is not None:
+            rec["texted_at"] = _iso(now)
+            self._recs.write(safe_ask_id(ask_id), rec)
+
     def entries(self) -> list:
         """(ask id, record) per readable record, by ask id."""
         return [(name, rec) for name, rec, _ in self._recs.entries()]

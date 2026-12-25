@@ -752,8 +752,10 @@ def room_question_failed(workspace, ask_id: str, why: str, host: Optional[str] =
            "proactive_file": None, "send_error": None, "card": None,
            "card_error": f"room question not asked ({' '.join(str(why or 'no reason given').split())[:200]})",
            "sent_line": None, "undeliverable": None, "outbox": None, "outbox_error": None, "question": q}
+    if rec.get("texted_at"):
+        raise ValueError(f"{ask_id} was already asked as text; nothing changed")
     card_to_text(out, Destination(bridge=CARD_BRIDGE, channel=rec["room"]), rec.get("link"), None, as_session=True)
-    RoomAsks(ws).delete(ask_id)
+    RoomAsks(ws).texted(ask_id, time.time())
     return out
 
 

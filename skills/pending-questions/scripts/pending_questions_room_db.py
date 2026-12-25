@@ -653,8 +653,13 @@ def _inspected_question(ws: Path, rec: dict, only: str) -> Optional[dict]:
         return None                             # asked before this ask was recorded
     facts = (room, rec.get("owner"), rec.get("prompt"), room_q.choices(rec["options"]))
     for _, other in RoomAsks(ws).entries():
-        if other.get("operation_id") != rec["operation_id"] and (
-                other.get("room"), other.get("owner"), other.get("prompt"),
+        if other.get("operation_id") == rec["operation_id"]:
+            continue
+        if other.get("question_id"):
+            if other["question_id"] == only:
+                return None                     # it is another ask's question
+            continue                            # an earlier ask already linked to its own card
+        if (other.get("room"), other.get("owner"), other.get("prompt"),
                 room_q.choices(other.get("options"))) == facts:
             return None
     return {"question_id": only, "operation": rec["operation_id"], "created_by": rcpt.get("created_by")}
@@ -778,7 +783,8 @@ def reconcile_room_asks(workspace: Path, now: Optional[float] = None, task_id: O
         if now - saved > ROOM_ASK_KEEP_SEC:
             asks.delete(ask_id)
             continue
-        if rec.get("question_id") or (task_id is not None and rec.get("task_id") != task_id):
+        if rec.get("question_id") or rec.get("texted_at") or (
+                task_id is not None and rec.get("task_id") != task_id):
             continue
         if now - max(saved, _epoch(rec.get("checked_at") or "")) < min_age:
             continue
