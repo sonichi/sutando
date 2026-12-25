@@ -2563,6 +2563,16 @@ class SspaceToolsTest(unittest.TestCase):
         guest = gc.wake_prompt("task-1", {"access_tier": "guest"}, "hi", [], "/w")
         self.assertNotIn("MCP", guest)
 
+    def test_a_turn_that_can_send_a_card_is_told_how_it_reads_and_that_it_replaces_the_handoff_block(self):
+        for headers, told in (({"access_tier": "owner"}, True), ({"access_tier": "team", "collaborator": "true"}, True),
+                              ({"access_tier": "guest"}, False)):
+            with self.subTest(headers):
+                prompt = gc.wake_prompt("task-1", headers, "remove that page", [], "/w")
+                for words in ("a page's title", "Set expires_in_seconds to 604800", "repeats nothing of the card"):
+                    self.assertEqual(words in prompt, told, words)
+                last = prompt[prompt.rfind("HANDOFF block") - 16:]
+                self.assertEqual(last.startswith("it replaces any "), told, "the last word on it is the card's")
+
     def test_install_hands_the_connector_the_agents_token_file(self):
         cfg = {"ACP_COMMAND": "agy acp", "CWD": "/c", "TOKEN_ENV_FILE": "/a/agent.env", "AGENT_ID": "@agy:s.space"}
         argv = " ".join(cli.connector_argv(cfg, "/w", 7))
