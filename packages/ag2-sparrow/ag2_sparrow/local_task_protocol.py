@@ -240,6 +240,9 @@ KNOWN_HEADER_KEYS = (
     # The agent's owner when a message that is only read arrived at the server, as the server wrote it: a note
     # about it is for them alone. Bridge-written above task:, so the guard defangs a forged body copy.
     "watched_for",
+    # "true" on a task made from one whose message was only read (watched_tasks): it may only be read too.
+    # Writer's word above task:, so the guard defangs a forged body copy.
+    "only_read",
     # Who asked a relay task, which its `user_id` (the account it runs for) does not say.
     # Bridge-written above task:, so the guard defangs a forged body copy.
     "asked_by",

@@ -623,6 +623,16 @@ class HostResults(Base):
                 self.closed(f"task-old{days}", days)
                 self.assertEqual(self.swept(f"task-old{days}"), gone)
 
+    def test_the_mark_of_a_task_made_from_a_watched_one_goes_the_same_way(self):
+        self.answered("task-above", OWNER)
+        self.handed_on("task-above", "task-below")
+        result = self.m.RESULTS_DIR / "task-below.txt"
+        result.write_text("[no-send]\nthe answer for the one who asked")
+        self.drain("task-below", result)
+        self.aged("task-below")
+        self.assertTrue(self.swept("task-below"))
+        self.assertTrue(self.m._is_only_read("task-below"), "its archived file says so")
+
     def test_a_result_that_comes_after_the_archive_finds_its_mark(self):
         for n, (days, now, told) in enumerate(((1, OWNER, True), (8, OWNER, True), (1, self.KIM[0], False), (8, self.KIM[0], False))):
             with self.subTest(days=days, now=now):
@@ -751,6 +761,44 @@ class HostResults(Base):
                 self.m._sweep_watched_marks(set())
                 left.append(len(list(self.mark("x").parent.iterdir())))
         self.assertEqual(left, [3, 1, 0, 0])
+
+    def handed_on(self, parent, tid):
+        """A task made from this one as pool_ask makes it: its own words, and the mark."""
+        sys.path.insert(0, str(REPO / "skills" / "worker-pool" / "scripts"))
+        import pool_ask
+        wt = self.m.watched_tasks
+        only_read = wt.only_read(self.m._STATE, self.m.TASKS_DIR, parent) is not False
+        if only_read:
+            wt.carry(self.m._STATE, tid)
+        (self.m.TASKS_DIR / f"{tid}.txt").write_text(pool_ask.compose(
+            tid, pool_ask.pr.CORE, "What do they want?", sender="seat-1", wait=False, parent_task=parent, only_read=only_read))
+
+    def test_nothing_of_a_task_made_from_a_watched_one_goes_out(self):
+        for n, (parent, way) in enumerate((p, w) for p in ("watched", "plain") for w in (self.drain, self.orphan, self.late)):
+            with self.subTest(parent=parent, way=way.__name__):
+                above, tid = f"task-top{n}", f"task-child{n}"
+                self.answered(above, OWNER).unlink() if parent == "watched" else self.plain(above)
+                self.handed_on(above, tid)
+                self.assertIs(self.m._only_read(tid), parent == "watched")
+                self.gw.results.clear()
+                result = self.m.RESULTS_DIR / f"{tid}.txt"
+                result.write_text(self.SAID)
+                way(tid, result)
+                name = ABOUT % (tid, 1_700_000_000_000 + n)
+                (self.m.RESULTS_DIR / name).write_text(f"[channel: {ROOM}]\n{self.SAID}")
+                with mock.patch.object(self.m, "_proactive_dispatch_veto", lambda *a: None):
+                    said = self.sent()
+                told = [r for r in self.gw.results if "secret plan" in json.dumps(r)]
+                self.assertEqual((said, told) if parent == "watched" else len(said), ([], []) if parent == "watched" else 1)
+
+    def test_a_watched_message_answered_elsewhere_is_not_asked_again(self):
+        self.answered("task-dup", OWNER).write_text("[deduped: task-nobody]")
+        before = set(self.m.TASKS_DIR.rglob("task-*.txt"))
+        self.gw.results.clear()
+        self.drain("task-dup", None)
+        self.assertEqual({p.name for p in self.m.TASKS_DIR.rglob("task-*.txt")}, {p.name for p in before}, "no re-ask is made")
+        self.assertEqual([r["body"] for r in self.gw.results], ["[deduped: task-nobody]"], "and nothing is said")
+        self.assertEqual(self.sent(), [])
 
     PLAIN = {k: v for k, v in WATCHED.items() if k not in ("watch_mode", "room_watch", "sender_may_ask")}
 

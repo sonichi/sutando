@@ -11262,6 +11262,9 @@ def _dedup_plan(tid: str, holder_id: str | None, inflight: "set[str] | None" = N
     `inflight`, the re-ask is durably in flight before it is published.
     """
     room = _load_task_rooms().get(tid, "")
+    known = _only_read(tid)
+    if known is not False:              # only read: nobody waits for an answer, so none is asked for again
+        return "honour" if known else "defer", None, room
 
     def _commit(new_id: str) -> bool:
         """Persist routing for the re-ask before it becomes visible."""
@@ -12382,7 +12385,8 @@ def _archive_says_the_same(tid: str) -> bool:
             _archived_task_file(tid).read_text(encoding="utf-8", errors="replace")).headers
     except (OSError, AttributeError):
         return False
-    return agent_triggers.read_only_message(headers) and headers.get("watched_for", "") == _marked_for(watched_tasks.token(tid))
+    said = agent_triggers.read_only_message(headers) or headers.get("only_read") == "true"
+    return said and headers.get("watched_for", "") == _marked_for(watched_tasks.token(tid))
 
 
 def _marked_for(token: str) -> str:

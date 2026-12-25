@@ -4,6 +4,9 @@
 The gateway writes a mark for such a task before it publishes it: `<state>/watched-tasks[.<instance>]/<token>`, a JSON
 object with the task and the owner it is watched for. The mark, or the task's own headers, make it a watched one.
 
+A task made from a watched one is one as well: its writer gives it the header `only_read: true` and a mark of its own
+(`carry`), and the task its `parent_task` header names is asked too.
+
 Whatever sends something because of a task asks here first (`only_read` with the task's id, `file_only_read` with
 its file): a watched message's room gets nothing, and its owner only the note bound to them. Whoever may claim, show
 or speak a file of `results/` asks `withheld`: the bridges through `proactive_routing`, the voice agent as a command.
@@ -16,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import os
 import re
 import sys
@@ -57,7 +61,21 @@ def remove_mark(state_dir: Path, task_id: str) -> None:
     mark_path(state_dir, task_id).unlink(missing_ok=True)
 
 
-def only_read(state_dir: Path, tasks_dir: Path, task_id: str, path: "Path | None" = None) -> "bool | None":
+def carry(state_dir: Path, task_id: str) -> None:
+    """Mark a task made from a watched one, before its file is published. It is for no owner: only the task it was
+    made from may tell one. Raises OSError when it cannot be marked; the task must then not be made."""
+    path = mark_path(state_dir, task_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps({"task": task_id, "watched_for": ""}), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+PARENTS_MAX = 16
+
+
+def only_read(state_dir: Path, tasks_dir: Path, task_id: str, path: "Path | None" = None,
+              parents: int = PARENTS_MAX) -> "bool | None":
     """Whether the task is of a message that was only read; None when it has no mark and its own file (`path`, else
     the one found) is there and cannot be read. No such file is False. A sender goes on only at False."""
     try:
@@ -80,7 +98,12 @@ def only_read(state_dir: Path, tasks_dir: Path, task_id: str, path: "Path | None
         return False
     except OSError:
         return None
-    return agent_triggers.read_only_message(headers)
+    if agent_triggers.read_only_message(headers) or headers.get("only_read") == "true":
+        return True
+    # A parent that cannot be read is no fault of this task's: only one known to be watched counts.
+    parent = headers.get("parent_task") or ""
+    return bool(parents and local_task_protocol.valid_archive_lookup_id(parent) and parent != task_id
+                and only_read(state_dir, tasks_dir, parent, parents=parents - 1) is True)
 
 
 def file_only_read(task_file, state_dir: "Path | None" = None) -> "bool | None":
