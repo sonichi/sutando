@@ -10543,6 +10543,8 @@ def check_outbox_parked(workspace_dir: Optional[Path] = None) -> dict:
             continue
         for d in outbox.list_items(root, status="PARKED"):
             iid = str(d.get("item_id") or "?")
+            if d.get("item_id") and outbox.closed_without_it(root, iid):
+                continue
             gone = d.get("item_id") and outbox_cli.body_gone(root, iid, results)
             parked.append((root.name, iid, "body-gone" if gone else str(d.get("reason") or "")))
         for d in outbox.list_items(root, status="QUEUED"):

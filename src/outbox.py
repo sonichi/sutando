@@ -1192,10 +1192,16 @@ def forget_first_attempt(root: Path, item_id: str) -> None:
 
 
 def effective_item_id(root: Path, item_id: str, no_send: bool) -> str:
-    """The item a result for `item_id` is delivered under: a suppressed close for an item already
-    delivered rides its own record."""
-    accepted = (read_item(root, item_id) or {}) if no_send else {}
-    return f"{item_id}.lease-close" if accepted.get("status") == "DELIVERED" else item_id
+    """The item a result for `item_id` is delivered under: a suppressed close for an item that is delivered
+    or parked rides its own record, so a reply given up on never keeps its task open."""
+    settled = (read_item(root, item_id) or {}) if no_send else {}
+    return f"{item_id}.lease-close" if settled.get("status") in ("DELIVERED", "PARKED") else item_id
+
+
+def closed_without_it(root: Path, item_id: str) -> bool:
+    """Whether the task of a parked item was closed since by a result that shows nothing: nobody waits for
+    the parked text any more."""
+    return (read_item(root, f"{item_id}.lease-close") or {}).get("status") == "DELIVERED"
 
 
 PROOF_VERSION = 1

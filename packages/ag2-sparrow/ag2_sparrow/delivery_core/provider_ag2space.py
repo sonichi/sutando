@@ -86,6 +86,20 @@ def _settled_result_code(e: urllib.error.HTTPError) -> "str | None":
     return code if code in SETTLED_RESULT_CODES[e.code] else ""
 
 
+FILTER_PAGE_MARKS = (b"<title>attention required! | cloudflare</title>", b"you have been blocked", b"cf-error-details",
+                     b"error code 1020")
+
+
+def filter_page(e: BaseException) -> bool:
+    """Whether a content filter in front of the gateway refused this request: a 403 whose body is Cloudflare's
+    own HTML block page. The request never reached the gateway, so its sign-in is not in question."""
+    if not (isinstance(e, urllib.error.HTTPError) and e.code == 403):
+        return False
+    room_refused_sender(e)                      # buffers the body
+    page = e.sparrow_body.getvalue().lstrip().lower()
+    return page.startswith((b"<!doctype html", b"<html")) and any(mark in page for mark in FILTER_PAGE_MARKS)
+
+
 class AG2SpaceResultProvider:
     """``request``: ``(method, path, payload_dict) -> parsed-json dict``,
     raising urllib errors on failure — the bridge's ``_req`` signature."""
@@ -98,8 +112,11 @@ class AG2SpaceResultProvider:
                  sleep: Callable[[float], None] = time.sleep,
                  read_back: bool = True,
                  empty_is_lost: Callable[[], bool] = lambda: False,
-                 at_send: Callable[[str, dict], dict] = lambda _item_id, envelope: envelope):
+                 at_send: Callable[[str, dict], dict] = lambda _item_id, envelope: envelope,
+                 blocked: Callable[..., bool] = lambda _item_id, _envelope, _error: False):
         self._request = request
+        # Told of each block page an answer got; True: its text is what is blocked, so it is given up.
+        self._blocked = blocked
         self._empty_is_lost = empty_is_lost
         # The envelope as it leaves now, from the stored one, which stays as it was published.
         self._at_send = at_send
@@ -140,6 +157,10 @@ class AG2SpaceResultProvider:
         try:
             resp = self._request("POST", RESULTS_PATH, self._at_send(item_id, envelope)) or {}
         except urllib.error.HTTPError as e:
+            if filter_page(e):
+                if self._blocked(item_id, envelope, e):
+                    raise ProviderPermanentRefused(f"a filter in front of the gateway blocks {item_id}") from e
+                raise ProviderIndeterminate(f"a filter in front of the gateway blocked {item_id}: HTTP 403") from e
             settled = _settled_result_code(e)
             if settled:
                 # The task closed or moved on server-side: nothing is left to deliver.

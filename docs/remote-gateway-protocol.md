@@ -1064,13 +1064,18 @@ its send; with no verified owner, or another one, it is held. An entry is `queue
 is written, `told` only on the room's own message id, and `unknown` when the send's outcome is not
 known, which is never sent again; a definite refusal is tried again after an hour. The newest 200
 keep their details; an older one still owed to the owner stays as a bare mark. A damaged list is kept
-as `<name>.damaged-<time>`, and the owner is told that it was damaged. A result the broker
+as `<name>.damaged-<time>`, and the owner is told that it was damaged. A result whose text a
+content filter in front of the gateway refuses (Cloudflare's own 403 block page, three times, with a poll answered
+since the first) is replaced once by a fixed line that says so, under the same id. Its block id (`cf-ray`) is kept in
+`state/remote-blocked-answers[.<instance>].json` and logged, never the text, and the next task in that room names
+the blocked result in a `blocked_answer` header, once. A result the broker
 accepted and then dead-lettered is offered 9 times in all (about ten minutes), not for the
 window: a resend is recognised by its id and posts nothing new. A reply already waiting when
 the bridge is updated keeps the length of the window it started with. The window is time spent
 trying (`src/tried_time.py`): from one failed try to the next, at most the planned pause and a minute count.
 So the time a computer was asleep or the bridge was off does not pass, and a reply is only given up right after
-a real try. A later reply in the same room waits
+a real try. A result that shows nothing
+(`[no-send]`, `[REPLIED]`) still closes the task of a reply that was given up. A later reply in the same room waits
 at most two minutes for an earlier one, so after an outage replies can arrive out of order.
 
 Success means **accepted by the gateway**, including result-ID deduplication and

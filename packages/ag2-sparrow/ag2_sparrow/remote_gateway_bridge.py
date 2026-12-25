@@ -365,7 +365,7 @@ from .delivery_core import (WITHDRAWN, Defer, DeliveryCore, DesignAClaimBackend,
                             ProviderRefused, RetryPolicy)
 from .delivery_core import DeliveryOutcome as CoreDeliveryOutcome
 from .delivery_core import is_really_delivered, is_refused_for_good
-from .delivery_core.provider_ag2space import (AG2SpaceRoomMessageProvider, never_connected, room_refused_sender,
+from .delivery_core.provider_ag2space import (AG2SpaceRoomMessageProvider, filter_page, never_connected, room_refused_sender,
                                               room_response_refused)
 from .delivery_core.provider_ag2space import (AG2SpaceResultProvider, RESULT_THREAD_ASK,
                                               RESULT_THREAD_FIELD)
@@ -538,6 +538,8 @@ ACK_FIRST_FILE = _STATE / f"remote-task-ack-first{_INST_SUFFIX}.json"
 RESULT_FILES_FILE = _STATE / f"remote-result-files{_INST_SUFFIX}.json"
 # Replies given up on: what to tell the owner, and the last ones told. Written by _change_lost_replies alone.
 LOST_REPLIES_FILE = _STATE / f"remote-lost-replies{_INST_SUFFIX}.json"
+# Local id -> an answer a content filter blocked: its room, when, and Cloudflare's id of the block (never its text).
+BLOCKED_ANSWERS_FILE = _STATE / f"remote-blocked-answers{_INST_SUFFIX}.json"
 # Local id -> an `ack_first` task staged before its ack and not yet published, so a
 # crash in between publishes an accepted task once and discards a refused one.
 ACK_FIRST_MANIFEST_FILE = _STATE / f"remote-task-ack-first-manifest{_INST_SUFFIX}.json"
@@ -4054,7 +4056,12 @@ def _req(method: str, path: str, payload: dict | None = None, timeout: int = _RE
         if data is not None:
             req.add_header("Content-Type", "application/json")
         if deadline is None:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            try:
+                opened = urllib.request.urlopen(req, timeout=timeout)
+            except urllib.error.HTTPError as e:
+                _log_filter_page(method, path, e)
+                raise
+            with opened as resp:
                 # read() forgets the piece of a chunk it had when the connection ended; the log names every byte.
                 return _whole_reply(path, resp, (lambda: _read_by(resp, None)) if getattr(resp, "chunked", None) is True
                                     else resp.read)
@@ -4081,6 +4088,7 @@ def _req(method: str, path: str, payload: dict | None = None, timeout: int = _RE
                     e.sparrow_body = io.BytesIO()
                 with contextlib.suppress(Exception):
                     e.close()  # its body is buffered: the connection is released now, not at GC
+                _log_filter_page(method, path, e)
                 raise
             with opened as resp:
                 reply = _whole_reply(path, resp, lambda: _read_by(resp, deadline))
@@ -4091,6 +4099,24 @@ def _req(method: str, path: str, payload: dict | None = None, timeout: int = _RE
             raise
         finally:
             cut.cancel()
+
+
+_CF_RAY_RE = re.compile(r"[0-9a-f]{8,32}(?:-[A-Z]{3})?")
+
+
+def _cf_ray(e: urllib.error.HTTPError) -> str:
+    ray = str((e.headers or {}).get("CF-RAY") or "")
+    return ray if _CF_RAY_RE.fullmatch(ray) else ""
+
+
+def _log_filter_page(method: str, path: str, e: urllib.error.HTTPError) -> None:
+    """One line per block page, for whoever runs the filter: when, what was asked, and the filter's own id of the
+    event. Never the text, nor a room's id."""
+    if filter_page(e):
+        by = "Cloudflare" if str((e.headers or {}).get("Server") or "").strip().lower() == "cloudflare" else "not given"
+        _log_unprinted(f"blocked by the filter in front of the gateway: {method} "
+                       f"{'/'.join(path.partition('?')[0].split('/')[:3])} HTTP {e.code} "
+                       f"at {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}, cf-ray {_cf_ray(e) or 'not given'}, server {by}")
 
 
 def _whole_reply(path: str, resp, read):
@@ -7953,6 +7979,9 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
             recent = _recent_tasks_value(task.get("recent_tasks")) if sender_tier == "owner" else ""
             if recent:
                 lines.append(f"recent_tasks: {recent}")
+            blocked = _take_blocked_answer(str(task.get("channel_id") or ""))
+            if blocked:
+                lines.append(f"blocked_answer: {blocked}")
             owner_rules = _owner_rules_line(task.get("owner_rules"))
             if owner_rules:
                 lines.append(f"owner_rules: {owner_rules}")
@@ -11026,7 +11055,8 @@ def _post_proactive_message(room: str, body: str, dedupe_key: str, thread_root: 
     except urllib.error.HTTPError as e:
         seen = _PROACTIVE_SEND.__dict__.setdefault("seen", {})
         if e.code in (401, 403):
-            if not room_refused_sender(e):  # a room's refusal is the message's, never the bearer's
+            # A room's refusal, or a filter's, is the message's, never the bearer's.
+            if not (room_refused_sender(e) or filter_page(e)):
                 seen["auth"] = e
         elif e.code == 400:
             replacement = _room_upgraded_to(_http_error_body(e))
@@ -11375,6 +11405,95 @@ def _failed_in_place_of(stored: str) -> "str | None":
     return json.dumps({"id": rid, "body": "", "status": "failed", **_result_contract(False)})
 
 
+# What stands in an answer's place when a content filter in front of the gateway blocks its text.
+BLOCKED_LINE = ("My answer was blocked by a filter in front of s.space, so I couldn't send it here. I kept it. "
+                "Ask me again and I'll put it in other words.")
+BLOCKED_TRIES = 3
+BLOCKED_ANSWERS_KEPT = 200
+_BLOCKED_MUTEX = threading.RLock()
+# Outbox item -> (block pages its text got, when the first came), and result id -> the block that ended it.
+_BLOCKED: "dict[str, tuple[int, float]]" = {}
+_BLOCKED_FOR_GOOD: "dict[str, str]" = {}
+
+
+def _answer_blocked(item_id: str, envelope: dict, e: urllib.error.HTTPError) -> bool:
+    """Whether the text itself is what is blocked: BLOCKED_TRIES block pages, and a poll answered since the
+    first. With none answered the filter may block this whole computer, and waiting is right."""
+    now = time.time()
+    with _BLOCKED_MUTEX:
+        tries, first = _BLOCKED.pop(item_id, (0, now))
+        while len(_BLOCKED) >= BLOCKED_ANSWERS_KEPT:
+            _BLOCKED.pop(next(iter(_BLOCKED)))
+        _BLOCKED[item_id] = (tries + 1, first)
+    record = read_item(_delivery_core().backend.root, item_id) or {}
+    if tries + 1 < BLOCKED_TRIES or "refused_payload" in record or not str(envelope.get("body") or "").strip():
+        return False
+    try:
+        answered = json.loads(GATEWAY_STATUS_FILE.read_text(encoding="utf-8")).get("last_ok_ts")
+    except (OSError, ValueError, AttributeError):
+        return False
+    if not _is_time(answered) or answered <= first:
+        return False
+    with _BLOCKED_MUTEX:
+        _BLOCKED.pop(item_id, None)
+        _BLOCKED_FOR_GOOD[str(envelope["id"])] = _cf_ray(e)
+    return True
+
+
+def _blocked_in_place_of(stored: str) -> "str | None":
+    """The same result with BLOCKED_LINE for its text, when that text was given up as blocked: same task, room,
+    thread and privacy, without the labels, which are the agent's words too. None for any other refusal."""
+    try:
+        doc = json.loads(stored)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(doc, dict) or doc.get("id") not in _BLOCKED_FOR_GOOD:
+        return None
+    to = team_result_guard.redirect_destination(str(doc.get("body") or ""))
+    kept = {k: v for k, v in doc.items() if k not in result_labels.LIMITS}
+    return json.dumps({**kept, "body": (f"[channel: {to}]\n" if to else "") + BLOCKED_LINE})
+
+
+def _relay_in_place_of(stored: str) -> "str | None":
+    return _blocked_in_place_of(stored) or _failed_in_place_of(stored)
+
+
+def _load_blocked_answers() -> dict:
+    try:
+        doc = json.loads(BLOCKED_ANSWERS_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return {k: v for k, v in doc.items() if isinstance(v, dict) and _is_time(v.get("at"))} if isinstance(doc, dict) else {}
+
+
+def _note_blocked_answer(tid: str, broker_tid: str) -> None:
+    """Keep, beside the kept answer, which block ended it, once its replacement is stored."""
+    with _BLOCKED_MUTEX:
+        ray = _BLOCKED_FOR_GOOD.pop(broker_tid, None)
+        if ray is None:
+            return
+        noted = {**_load_blocked_answers(), tid: {"room": _load_task_rooms().get(tid, ""), "at": time.time(), "cf_ray": ray}}
+        newest = sorted(noted.items(), key=lambda n: n[1]["at"])[-BLOCKED_ANSWERS_KEPT:]
+        _durable_write(BLOCKED_ANSWERS_FILE, json.dumps(dict(newest)))
+    _log(f"result {tid}: a filter in front of the gateway blocks its text (cf-ray {ray or 'not given'}) — one line "
+         "saying so is sent in its place; the text is kept")
+
+
+def _take_blocked_answer(room: str) -> str:
+    """What the next task in `room` tells the agent about its latest blocked answer there, once."""
+    with _BLOCKED_MUTEX:
+        noted = _load_blocked_answers()
+        here = [t for t, n in noted.items() if room and n.get("room") == room and not n.get("told")]
+        if not here:
+            return ""
+        for t in here:
+            noted[t]["told"] = True
+        _durable_write(BLOCKED_ANSWERS_FILE, json.dumps(noted))
+    tid = max(here, key=lambda t: noted[t]["at"])
+    return (f"{tid} (your answer to it never arrived: a filter in front of the server blocked its text, and a line said "
+            "so instead. Its text is in results/archive. Don't send the same text again: say it in other words)")
+
+
 # When the reply of the outbox item being sent was written, by item id.
 _WRITTEN_AT: "dict[str, float]" = {}
 
@@ -11416,12 +11535,14 @@ def _delivery_core(lane: str = "result") -> DeliveryCore:
                     if proactive
                     else AG2SpaceResultProvider(lambda *a, **k: _req(*a, **k), read_back=not relay,
                                                  empty_is_lost=_empty_is_lost,
+                                                 blocked=lambda *a: _answer_blocked(*a),
                                                  **({} if relay else {"at_send": _dated_when_late})))
         current = DeliveryCore(
             DesignAClaimBackend(root, retry_schedule=_RELAY_RETRY if relay
                                 else RetrySchedule() if withheld or proactive else REPLY_RETRY,
                                 republish_delivered=False,
-                                replace_refused=_failed_in_place_of if relay else None),
+                                replace_refused=(_relay_in_place_of if relay else None if withheld or proactive
+                                                 else _blocked_in_place_of), marks_refused=relay),
             provider,
             policy=RetryPolicy(max_attempts=MAX_TRANSIENT_ATTEMPTS,
                                defer_idempotent_resend=not (withheld or proactive),
@@ -12060,6 +12181,7 @@ def _deliver_result_payload(tid: str, broker_tid: str, body: str,
         res = core.deliver_one(item_id, payload)
     finally:
         _WRITTEN_AT.pop(item_id, None)
+        _note_blocked_answer(tid, broker_tid)
     if res.status is DrainStatus.TERMINAL:
         record = read_item(core.backend.root, item_id) or {}
         if record.get("status") == "DELIVERED":
