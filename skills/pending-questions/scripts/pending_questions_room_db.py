@@ -753,8 +753,8 @@ def _link(ws: Path, ask_id: str, found: dict) -> dict:
     return out
 
 
-def _ask_as_text(ws: Path, ask_id: str, why: str, refused: bool) -> dict:
-    out = core_ask.room_question_failed(ws, ask_id, why, refused=refused)
+def _ask_as_text(ws: Path, ask_id: str, why: str) -> dict:
+    out = core_ask.room_question_failed(ws, ask_id, why)
     _reconcile_now(ws, out)
     return out
 
@@ -790,7 +790,7 @@ def room_question_failed(workspace: Path, ask_id: str, why: str) -> dict:
     rec = core_ask.held_room_ask(ws, ask_id)
     if rec.get("question_id"):
         raise ValueError(f"{ask_id} was posted as room question {rec['question_id']}; it is not asked again as text")
-    verdict, msg, out = _reconcile_ask(ws, ask_id, rec, why=why, refused=True)
+    verdict, msg, out = _reconcile_ask(ws, ask_id, rec, why=why)
     return {**(out or {"ask_id": ask_id}), "verdict": verdict, "message": msg}
 
 
@@ -801,7 +801,7 @@ def _epoch(stamp) -> float:
         return 0.0
 
 
-def _reconcile_ask(ws: Path, ask_id: str, rec: dict, text: bool = True, why: str = "", refused: bool = False) -> tuple:
+def _reconcile_ask(ws: Path, ask_id: str, rec: dict, text: bool = True, why: str = "") -> tuple:
     """(linked | text | waiting, message, the link's or the text's own result) for one requested
     question never linked. Text only when no such question is found (`_posted_question`),
     and never with `text` off (a task just woken by an answer may be this very question's)."""
@@ -813,7 +813,7 @@ def _reconcile_ask(ws: Path, ask_id: str, rec: dict, text: bool = True, why: str
         return "waiting", WAITING, None
     reason = "no question was found for it" + (f"; {why}" if why else "")
     return "text", f"no question was found for it; asked as text in the same DM instead. {core_ask.MAYBE_A_CARD}", \
-        _ask_as_text(ws, ask_id, reason, refused)
+        _ask_as_text(ws, ask_id, reason)
 
 
 def reconcile_room_asks(workspace: Path, now: Optional[float] = None, task_id: Optional[str] = None,

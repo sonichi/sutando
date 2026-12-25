@@ -743,10 +743,10 @@ def room_question_linked(workspace, ask_id: str, question_id: str, now: Optional
     return out
 
 
-def room_question_failed(workspace, ask_id: str, why: str, host: Optional[str] = None, refused: bool = False) -> dict:
+def room_question_failed(workspace, ask_id: str, why: str, host: Optional[str] = None) -> dict:
     """The asker could not post it: ask it as text in the same DM, as the asker, and hold the
-    question again naming that file (`card_to_text`). `refused`: the asker's call was refused, so the
-    text's last line tells the owner that a card may be there too. Raises on an unknown ask, or a posted one."""
+    question again naming that file (`card_to_text`). The text's last line tells the owner that a card
+    may be there too. Raises on an unknown ask, or a posted one."""
     ws = Path(workspace)
     rec = held_room_ask(ws, ask_id)
     if rec.get("question_id"):
@@ -760,7 +760,7 @@ def room_question_failed(workspace, ask_id: str, why: str, host: Optional[str] =
     if rec.get("texted_at"):
         raise ValueError(f"{ask_id} was already asked as text; nothing changed")
     card_to_text(out, Destination(bridge=CARD_BRIDGE, channel=rec["room"]), rec.get("link"),
-                 MAYBE_A_CARD if refused else None, as_session=True)
+                 MAYBE_A_CARD, as_session=True)
     RoomAsks(ws).texted(ask_id, time.time())
     return out
 

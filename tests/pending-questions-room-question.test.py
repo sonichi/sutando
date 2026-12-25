@@ -1179,21 +1179,25 @@ class TheServerAnswersNotFoundToOperationInspectForACard(Cli):
         self.assertNotIn("holds no such question", out)
         self.assertEqual(len(self.proactive()), 1)
 
-    def test_only_the_text_after_a_refused_call_tells_the_owner_that_a_card_may_be_there(self):
-        """One plain last line; the question, its choices and the one `Reply here` are the same as in any other text."""
+    def test_a_text_in_place_of_a_card_tells_the_owner_so_and_an_ordinary_text_does_not(self):
+        """After a refused call, and after 30 minutes without a word from the asker: the same one plain last line."""
+        said = "\nThis may already be on screen as a card.\n"
+
         def texts():
             return {n: (self.ws / "results" / n).read_text() for n in self.proactive()}
         self.text_after_a_refused_repeat()
         [refused] = texts().values()
-        self.assertEqual(refused.splitlines()[-1], "This may already be on screen as a card.")
         silent = self.ask(self.task(name="task-2.txt"))
-        room_db.reconcile_room_asks(self.ws, now=time.time() + pqa.ROOM_QUESTION_LINK_GRACE_SEC + 5)
+        half_hour = time.time() + pqa.ROOM_QUESTION_LINK_GRACE_SEC
+        self.assertEqual(room_db.reconcile_room_asks(self.ws, now=half_hour - 60), [])
+        self.assertEqual([v for _, v, _ in room_db.reconcile_room_asks(self.ws, now=half_hour + 5)], ["text"])
+        [late] = [t for n, t in texts().items() if silent["ask_id"] in n]
+        self.assertEqual(late, refused, "one sentence, from one place")
+        self.assertTrue(late.endswith("Reply here with the one you choose.\n" + said), late)
+        self.assertEqual([late.count(w) for w in ("Merge #12 now?", "Reply here", "- Approve", said.strip())], [1, 1, 1, 1])
         self.ask(self.task(task_text(rule=False), name="task-3.txt"), default_action=None, reason=None, options=())
-        [plain] = [t for n, t in texts().items() if silent["ask_id"] in n]
-        self.assertEqual(refused, plain + "\nThis may already be on screen as a card.\n")
-        self.assertEqual((refused.count("Merge #12 now?"), refused.count("Reply here"), refused.count("- Approve")), (1, 1, 1))
-        self.assertEqual(sum("on screen as a card" in t for t in texts().values()), 1)
-        self.assertEqual(len(texts()), 3)
+        [plain] = [t for t in texts().values() if t != late]
+        self.assertNotIn(said.strip(), plain)
 
     def closed_once(self, answer):
         cells = dict(self.row()["cells"])
