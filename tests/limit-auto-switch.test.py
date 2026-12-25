@@ -430,7 +430,7 @@ class Free(Base):
                 run, memo = Runner(rc=[rc, 0]), {}
                 self.assertEqual(self.step(memo, run), las.HELD)
                 self.assertIn(why, memo["note"])
-                self.assertIsNone(las.spent(self.ws, "sutando-core", 1000.0))
+                self.assertIn(las.spent(self.ws, "sutando-core", 1000.0)["result"], las.OPEN)
                 self.assertIsNone(self.step(memo, run, now=1001.0), "not at once")
                 self.assertEqual(self.step(memo, run, now=1000.0 + las.RETRY_S), las.SWITCHED)
                 las._write(self.ws, "sutando-core", None, 1000.0)
@@ -438,7 +438,47 @@ class Free(Base):
         for i in range(las.TRIES + 3):
             self.step(memo, run, now=1000.0 + i * las.RETRY_S)
         self.assertEqual(len(run.switches), las.TRIES, "bounded")
-        self.assertIsNone(las.spent(self.ws, "sutando-core", 1200.0), "the next limit may try again")
+        self.assertIn(las.spent(self.ws, "sutando-core", 1200.0)["result"], las.OPEN, "the next limit may try again")
+
+    def test_when_every_try_was_refused_the_owner_is_told_once_per_limit(self):
+        def episode(start, prompt=REFUSED, seat=None, tries=las.TRIES):
+            run, memo = Runner(rc=5), {}
+            for i in range(tries):
+                self.assertEqual(self.step(memo, run, prompt=prompt, seat=seat, now=start + i * las.RETRY_S), las.HELD)
+            return len(run.switches)
+        for i in range(1, las.TRIES):
+            episode(1000.0, tries=i)
+            self.assertEqual(self.lines(), [], "not before the last try")
+        self.assertEqual(episode(1000.0), las.TRIES)
+        line, = self.lines()
+        self.assertEqual(line.read_text(), "I hit my Fable limit, and the automatic switch to another model did not work: I tried 5 times to switch to "
+                         "Opus 5.5, but its input box held unsent text. The session waits for you. In my terminal, send or clear any text left "
+                         "in the input box, type /model to pick another model, then type continue.\n")
+        idle = "❯ /model\n  ⎿ \u00a0Kept model as Fable 5.2\n" + BOX
+        self.assertFalse(las.cut_short(self.ws, "sutando-core", None, idle, 1200.0), "nor by the monitor that starts next")
+        self.assertEqual(episode(2000.0), las.TRIES, "the same limit again: tried again, and not told again")
+        self.assertEqual(self.lines(), [line])
+        episode(3000.0, prompt=REFUSED.replace("Fable", "Sonnet"))
+        self.assertEqual(len(self.lines()), 2, "another limit is another message")
+        episode(1000.0 + las.WINDOW_S + 5000.0)
+        episode(1001.0, seat="Worker one")
+        self.assertTrue(any(p.read_text().startswith("Worker one hit its Fable limit, and the automatic switch") and
+                            "In Worker one's terminal, " in p.read_text() for p in self.lines()))
+        self.assertEqual(len(self.lines()), 4)
+
+    def test_a_monitor_that_stops_between_two_tries_leaves_word_for_the_next(self):
+        run, memo = Runner(rc=5), {}
+        self.assertEqual(self.step(memo, run), las.HELD)
+        idle = "❯ /model\n  ⎿ \u00a0Kept model as Fable 5.2\n" + BOX
+        self.assertEqual([las.cut_short(self.ws, "sutando-core", None, idle, 1010.0) for _ in range(2)], [True, False])
+        self.assertEqual(len(self.lines()), 1)
+
+    def test_a_refused_switch_whose_limit_is_still_on_screen_has_its_card_and_no_message(self):
+        run, memo = Runner(ask=5), {}
+        for i in range(las.TRIES):
+            self.assertEqual(self.step(memo, run, now=1000.0 + i * las.RETRY_S), las.HELD)
+        self.assertEqual((self.lines(), las.spent(self.ws, "sutando-core", 1200.0)), ([], None), "the menu was never opened")
+        self.assertIn("its input box held unsent text", memo["note"], "which the card says")
 
     def test_a_look_that_is_too_old_is_not_acted_on(self):
         """The first try is held back; meanwhile Opus costs extra."""
@@ -1161,6 +1201,54 @@ class CutShort(Base):
         self.start(self.screen("/model"), now=1100.0)
         self.assertEqual((self.said(), run.switches), ([], []), "a second restart adds nothing, and nothing is switched")
         self.assertEqual(self.step({}, Runner(), now=1200.0), las.SPENT, "the window stays spent")
+
+    def test_a_model_the_person_picked_in_that_menu_meanwhile_is_not_taken_for_ours(self):
+        """A try was refused; the person clears the box, types /model and picks a model; then the monitor restarts."""
+        def typed(*answers, box=""):
+            return "\n".join(f"❯ {what}\n  ⎿ \u00a0{said}\n" for what, said in answers) + BOX.replace("❯ \n", f"❯ {box}\n")
+        kept, picked = ("/model", "Kept model as Fable 5.2"), ("/model", "Set model to Opus 5.5 and saved as your default for new sessions")
+        limit = ("go on", "You've hit your Fable limit · resets 3am")
+        for screen, told in ((typed(limit, kept, picked), False), (typed(limit, picked), False), (typed(limit, picked, box="/model"), False),
+                             (typed(limit, kept), True), (typed(picked, limit, kept), True), (typed(picked, kept), True)):
+            for state in (las.HELD, las.ASKED):
+                with self.subTest(screen=screen, state=state):
+                    self.left(state)
+                    self.start(screen)
+                    self.assertEqual(len(self.said()), int(told), "an older pick silences nothing")
+
+    def test_the_same_switch_typed_by_the_person_after_ours_was_refused_is_theirs(self):
+        to = "claude-opus-5-5"
+        done, no = "Set model to Opus 5.5 and saved as your default for new sessions", f"Model '{to}' is not available"
+        for result, said, told in ((las.HELD, done, 0), (las.UNAVAILABLE, done, 0), (las.UNAVAILABLE, no, 1), (las.HELD, no, 1),
+                                   (las.STARTED, done, 1), (las.SWITCHED, done, 1)):
+            with self.subTest(result=result, said=said):
+                self.left(result, to=to, **({"unavailable": [to]} if result == las.UNAVAILABLE else {}))
+                self.start(f"❯ go on\n❯ /model {to}\n  ⎿ \u00a0{said}\n\n{BOX}")
+                self.assertEqual(len(self.said()), told)
+
+    def test_a_limit_the_owner_heard_of_is_not_told_again_by_a_monitor_that_restarts_in_its_menu(self):
+        def tries(memo, n, start, run=None):
+            for i in range(n):
+                self.step(memo, run or Runner(rc=5), now=start + i * las.RETRY_S)
+        for stop in ("asked", "unavailable", "held"):
+            with self.subTest(stop):
+                self.ws = Path(tempfile.mkdtemp(dir=self.ws))
+                tries({}, las.TRIES, 1000.0)
+                self.assertEqual(len(self.said()), 1, "after the last try")
+                memo, run = {}, Runner(rc=16 if stop == "unavailable" else 5)
+                if stop == "asked":
+                    self.assertEqual(self.one(memo, run, now=2000.0), las.ASKED)
+                else:
+                    self.assertEqual(self.step(memo, run, now=2000.0), stop)
+                to = las.spent(self.ws, "sutando-core", 2001.0).get("to") or ""
+                self.start(self.screen("/model" if stop != "unavailable" else f"/model {to}"), now=2010.0)
+                self.assertEqual(self.said(), [], "the same limit, told already")
+        self.ws = Path(tempfile.mkdtemp(dir=self.ws))
+        tries({}, las.TRIES, 1000.0)
+        self.said()
+        self.assertEqual(self.one({}, Runner(), prompt=REFUSED.replace("Fable", "Sonnet"), now=2000.0), las.ASKED)
+        self.start(self.screen("/model"), now=2010.0)
+        self.assertEqual(len(self.said()), 1, "another limit is news")
 
     def test_each_place_it_can_stop_at_is_told_as_it_is(self):
         to = "claude-opus-5-5"
