@@ -41,6 +41,7 @@ class Space:
         self.safe_refuses = self.lookup = self.no_messages = False
         self.cut_questions, self.cut_action = False, ""
         self.steps = None  # agent.setup.steps' result, or None while it cannot be read
+        self.posted, self.after_post = [], []  # the cards in the DM; what the next asks are answered with once done
         space = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -75,7 +76,10 @@ class Space:
                     self.end_headers()
                     self.wfile.write(b"100\r\n{\"jsonrpc")
                     return None
-                return self._send(200, {"jsonrpc": "2.0", "id": 1, "result": {"structuredContent": env, "isError": not ok}})
+                answer = {"jsonrpc": "2.0", "id": 1, "result": {"structuredContent": env, "isError": not ok}}
+                if params["arguments"].get("action") == "room.question.ask" and space.after_post:
+                    return self._send(*space.after_post.pop(0))
+                return self._send(200, answer)
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.url = f"http://127.0.0.1:{self.server.server_port}"
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
@@ -114,6 +118,7 @@ class Space:
             self.questions[qid] = {**a["arguments"], "question_id": qid, "room_id": a["room_id"], "status": "pending",
                                    "created_by": self.actor, "accepted_answers": []}
             self.operations[a["operation_id"]] = known = (words, qid)
+            self.posted.append(qid)
         return True, {"result": {"question_id": known[1], "event_id": "$card"}}
 
     def answer(self, option, by=OWNER, qid="q_1"):
@@ -378,6 +383,76 @@ class Asking(Base):
             self.assertEqual(self.hold()[0], cli.REPLY_NOT_POSTED)
         self.assertIn("I'm not signed in here", self.said())
 
+    #: What an ask that posted the card may be answered with instead of the card's id.
+    @staticmethod
+    def error(code, **more):
+        return 200, {"jsonrpc": "2.0", "id": 1, "result": {"structuredContent": {"code": code, **more}, "isError": True}}
+
+    def broken_answers(self):
+        codes = ("INTERNAL", "ACTION_OUTCOME_UNKNOWN", "AGENT_API_UNAVAILABLE", "AGENT_API_ERROR", "UPSTREAM_MATRIX_ERROR",
+                 "UPSTREAM_UNAVAILABLE", "RATE_LIMITED", "CONFLICT", "SOMETHING_NEW", "", *agent_actions.REFUSALS)
+        yield from ((code or "no code", self.error(code)) for code in codes)
+        yield from ((f"http {status}", (status, {})) for status in (400, 401, 403, 404, 409, 413, 429, 500, 502, 503, 504))
+        yield "no question id", (200, {"jsonrpc": "2.0", "id": 1, "result": {"structuredContent": {"result": {}}}})
+        yield "no result", (200, {"jsonrpc": "2.0", "id": 1, "result": {"structuredContent": {"status": "completed"}}})
+        yield "a plain JSON-RPC error", (200, {"jsonrpc": "2.0", "id": 1, "error": {"code": -32603, "message": "x"}})
+
+    def test_a_card_that_was_posted_is_found_by_the_same_call_whatever_its_answer_said(self):
+        for name, answer in self.broken_answers():
+            with self.subTest(name):
+                self.setUp()
+                self.space.after_post = [answer]
+                self.assertEqual(self.hold()[0], cli.REPLY_POSTED)
+                self.assertEqual((self.record()["state"], self.record()["question_id"], self.said()), ("open", "q_1", None))
+                first, again = self.space.asks()
+                self.assertEqual(first, again, "the same words under the same key")
+                self.assertEqual(self.space.posted, ["q_1"])
+
+    def test_an_error_that_stays_keeps_the_request_open_and_a_yes_given_meanwhile_counts(self):
+        # A server that only ever refuses is taken at its word; every other error leaves the card's fate open.
+        for name, answer in self.broken_answers():
+            if name in agent_actions.REFUSALS:
+                continue
+            for option, state in (("approve", "approved"), ("decline", "declined")):
+                with self.subTest(name, option=option):
+                    self.setUp()
+                    self.space.after_post = [answer] * owner_ask.TRIES
+                    self.assertEqual(self.hold()[0], cli.REPLY_POSTED)
+                    self.assertIn(self.record()["state"], owner_ask.UNCONFIRMED)
+                    self.assertIsNone(self.said(), "not closed")
+                    self.assertIsNotNone(task_hold.read(self.results, TID))
+                    self.only_the_honest_line()
+                    self.space.answer(option)
+                    self.later(owner_ask.RETRY_AFTER_S + 1)
+                    self.assertEqual((self.record()["state"], self.space.posted), (state, ["q_1"]))
+                    if option == "approve":
+                        self.assertTrue(self.items()[TID]["owner_approved"]["proposal"].startswith(PROPOSAL))
+                    else:
+                        self.assertEqual(self.said(), f"{ASKER} {owner_ask.ENDED['declined']}\n")
+
+    def test_an_error_before_anything_was_sent_closes_nothing(self):
+        for name, answer in (("INTERNAL", self.error("INTERNAL")), ("AGENT_API_UNAVAILABLE", self.error("AGENT_API_UNAVAILABLE")),
+                             ("http 404", (404, {}))):
+            with self.subTest(name):
+                self.setUp()
+                real = Space.tool
+                self.space.tool = lambda n, a: (False, answer[1]["result"]["structuredContent"]) if n == "ag2.whoami" and answer[0] == 200 \
+                    else real(self.space, n, a)
+                self.space.fail = [404] if answer[0] == 404 else []
+                code, said = self.hold()
+                self.assertEqual((code, self.said(), self.record(), self.space.asks()), (cli.REPLY_UNCONFIRMED, None, None, []))
+                self.assertIn("Run hold again", said)
+                self.space.tool = lambda n, a: real(self.space, n, a)
+                self.assertEqual(self.hold()[0], cli.REPLY_POSTED)
+                self.assertEqual((self.record()["state"], self.space.posted), ("open", ["q_1"]))
+
+    def test_a_send_still_under_way_is_waited_for_and_the_owner_reads_no_warning(self):
+        real, busy = Space.tool, iter([True])
+        self.space.tool = lambda n, a: (False, {"code": "CONFLICT", "message": "publication is in progress"}) \
+            if a.get("action") == "room.question.ask" and next(busy, False) else real(self.space, n, a)
+        self.assertEqual(self.hold()[0], cli.REPLY_POSTED)
+        self.assertEqual((self.record()["state"], self.told()), ("open", []))
+
     def test_two_holds_at_once_send_one_card(self):
         fields = task_fields.task_fields(self.tasks / f"{TID}.txt", self.results)
         got = []
@@ -414,7 +489,7 @@ class Asking(Base):
         self.assertEqual((self.space.asks(), self.said(), self.record()["state"]), ([], None, "sending"))
         self.held = None
         self.bound_to("Pay Dot")
-        asked = iter([None])
+        asked = iter([None] * owner_ask.TRIES)
         with mock.patch.object(owner_ask, "_dm_hold", lambda *a: next(asked, "not private")):
             self.later(owner_ask.RETRY_AFTER_S + 1)
         self.assertEqual(self.record()["state"], "unknown")
@@ -567,7 +642,8 @@ class Asking(Base):
                 self.assertEqual(code, cli.REPLY_POSTED, said)
                 self.assertEqual(self.record()["state"], state)
                 self.assertEqual("could not be matched" in said, state == "unknown")
-                self.assertEqual((len(self.space.questions), len(self.space.asks())), (1, 1), "never a replacement")
+                self.assertEqual((len(self.space.questions), len(self.space.asks())), (1, 1 if state == "open" else owner_ask.TRIES),
+                                 "never a replacement")
                 self.assertIn(cli.HOLD_NOTICE if state == "open" else cli.HOLD_UNCONFIRMED, *self.room_lines())
 
     def test_an_unmatched_card_never_releases_the_item(self):
@@ -999,13 +1075,17 @@ class Calls(Base):
 
     def test_each_failure_says_whether_asking_again_may_help(self):
         who = ("ag2.whoami", {})
-        for status, transient in ((503, True), (429, True), (403, False)):
+        for status in (503, 429, 403, 404):
             self.space.fail = [status]
-            self.refused(lambda: self.client().tool(*who), f"http_{status}", transient)
+            self.refused(lambda: self.client().tool(*who), f"http_{status}", True)
+        for code in agent_actions.REFUSALS:
+            for env in ({"code": code, "details": {"error_code": "target_cannot_answer"}}, {"error": {"code": code}}):
+                self.space.tool = lambda name, a, env=env: (False, env)
+                self.refused(lambda env=env: self.client().tool(*who), agent_actions._code(env), False)
         self.space.tool = lambda name, a: (False, {"code": "RATE_LIMITED"})
         self.refused(lambda: self.client().tool(*who), "RATE_LIMITED", True)
         self.space.tool = lambda name, a: (True, {"status": "approval_required"})
-        self.refused(lambda: self.client().read("room.question.inspect", {}, DM), "", False)
+        self.refused(lambda: self.client().read("room.question.inspect", {}, DM), "", True)
         dead = agent_actions.Client("http://127.0.0.1:9", "relay-secret", 0.5)
         self.refused(lambda: dead.tool(*who), "sign_in", True)
         client = self.client()
@@ -1018,7 +1098,8 @@ class Calls(Base):
     def test_a_card_answered_without_its_id_is_not_taken_as_sent(self):
         real = Space.tool
         self.space.tool = lambda name, a: (True, {"result": {}}) if "execute" in name else real(self.space, name, a)
-        self.assertEqual(self.hold()[0], cli.REPLY_NOT_POSTED)
+        self.assertEqual(self.hold()[0], cli.REPLY_POSTED)
+        self.assertEqual((self.record()["state"], self.record().get("question_id", ""), self.said()), ("sending", "", None))
 
 
 class Words(unittest.TestCase):
