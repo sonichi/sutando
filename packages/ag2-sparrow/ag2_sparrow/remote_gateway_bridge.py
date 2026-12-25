@@ -1897,14 +1897,21 @@ def _retry_review_control_results() -> None:
 
 def _post_control_result(path: Path) -> bool:
     """Post one saved control result; it is deleted once taken, or once the gateway says it knows no such
-    task. False when the gateway took nothing at all, so the others can wait for the next poll."""
+    task. An answer that did not arrive whole says neither: it is kept, and posting it twice changes nothing.
+    False when the gateway took nothing at all, so the others can wait for the next poll."""
     record = _read_private_json(path)
     if not record or not record.get("id") or not _owner_dm_command_answered(record.get(_OWNER_DM_COMMAND_KEY)):
         return True
     try:
-        _req("POST", "/v1/results", {
+        answer = _req("POST", "/v1/results", {
             "id": record["id"], "body": record.get("body") or "[no-send]",
             **_result_contract(False)})
+        if not answer and _empty_is_lost():
+            _log(f"review control result {record.get('id')} retry deferred: the answer came back empty")
+            return True
+    except (http.client.IncompleteRead, ValueError) as exc:     # this one's answer broke; the next may arrive
+        _log(f"review control result {record.get('id')} retry deferred: {diagnostics.describe(exc)}")
+        return True
     except Exception as exc:  # noqa: BLE001 — next poll retries
         code = getattr(exc, "code", None)
         if code not in (404, 410):

@@ -15,6 +15,7 @@ from _helpers.hermetic_env import isolate_os_environ  # noqa: E402
 isolate_os_environ(SUTANDO_TEST_MODE="1", AG2_DEVICE_ENV="", REMOTE_TASK_URL="http://127.0.0.1:9",
                    REMOTE_TASK_TOKEN="Zq9xWv7Yu3", AGENT_MXID="@agent-a:example.org")
 
+import http.client
 import importlib.util
 import io
 import json
@@ -51,13 +52,17 @@ class Gateway(fake.Gateway):
 
     def __init__(self):
         super().__init__()
-        self.results, self.down, self.refuse = [], False, 0
+        self.results, self.down, self.refuse, self.answer = [], False, 0, None
 
     def req(self, method, path, payload=None, timeout=None, **kw):
         if self.down:
             raise OSError("gateway unreachable")
         if path == "/v1/results":
             self.results.append(payload)
+            if self.answer is not None:
+                if isinstance(self.answer, Exception):
+                    raise self.answer
+                return self.answer
             if self.refuse:
                 raise urllib.error.HTTPError("http://gw", self.refuse, "refused", {}, io.BytesIO(b""))
             return {"ok": True}
@@ -326,6 +331,26 @@ class Failing(Base):
         self.gw.refuse = 0
         self.m._retry_review_control_results()
         self.assertEqual(self.saved(), 0)
+
+    def test_a_result_whose_answer_did_not_arrive_whole_is_kept_and_holds_back_no_other(self):
+        """An empty 200 is a lost answer where the server always answers with an object; elsewhere it is a yes."""
+        lost = mock.patch.object(self.m, "_empty_is_lost", return_value=True)
+        cut = (http.client.IncompleteRead(b"{"), ValueError("not JSON"))
+        for n, answer in enumerate(({}, *cut), 1):
+            with self.subTest(repr(answer)), lost:
+                self.gw.answer = answer
+                self.assertEqual(self.serve("hello"), "consumed")
+                self.assertEqual(self.saved(), n)
+                before = len(self.gw.results)
+                self.m._retry_review_control_results()
+                self.assertEqual((len(self.gw.results) - before, self.saved()), (n, n), "each is asked for again")
+        self.gw.answer = None
+        self.m._retry_review_control_results()
+        self.assertEqual(self.saved(), 0, "taken, once the answer arrives")
+        self.gw.answer = {}
+        with mock.patch.object(self.m, "_empty_is_lost", return_value=False):
+            self.serve("hello")
+        self.assertEqual(self.saved(), 0, "another relay may accept with an empty 200")
 
     def test_a_result_for_a_task_the_gateway_does_not_know_is_deleted(self):
         for code, kept in ((404, 0), (410, 0), (400, 1)):
