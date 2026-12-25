@@ -446,7 +446,7 @@ class Actions:
     def __init__(self, gateway_url: str, bearer: str, request: Callable[..., Reply], known: list):
         self.gateway, self.bearer, self.request, self.known = gateway_url, bearer, request, known
         self._mcp_url = self._access = ""
-        self.sent = False  # whether the last `tool` may have reached the server's tools
+        self.sent = False  # whether any request of the last `tool` may have reached the server's tools
 
     def _connect(self) -> None:
         status, _, body = self.request("GET", self.gateway.rstrip("/") + DISCOVERY_PATH, bearer=self.bearer)
@@ -464,8 +464,8 @@ class Actions:
     def tool(self, name: str, arguments: dict) -> dict:
         """One tools/call; the tool's answer, with `is_error` set on a tool error. A rejected
         delegation is minted once more."""
+        self.sent = False
         for attempt in (0, 1):
-            self.sent = False
             if attempt or not self._access:
                 self._connect()
             self.sent = True
@@ -476,6 +476,8 @@ class Actions:
             result = rpc.get("result") if status == 200 else None
             env = envelope(result) if isinstance(result, dict) else {}
             if attempt == 0 and (status == 401 or env.get("code") == MCP_AUTH_CODE):
+                # Only the server's own refusal of the sign-in proves that the tool did not run; a 401 may be anybody's.
+                self.sent = env.get("code") != MCP_AUTH_CODE
                 continue
             break
         if not isinstance(result, dict):
