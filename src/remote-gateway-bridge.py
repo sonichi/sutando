@@ -718,6 +718,8 @@ def _ag2space_task_status(local_tid: str):
 
 
 TASK_STATUS = _ag2space_task_status
+# Watching is declared only where its playbook is: without it nothing tells the owner anything.
+OBSERVE_PLAYBOOK_INSTALLED = lambda: agent_triggers.observes(_REPO / "skills")  # noqa: E731,F821
 TASK_INTAKE_GATE = _intake_gate if not gateway_credential_sources.is_seat(os.environ) else None  # noqa: F821
 
 

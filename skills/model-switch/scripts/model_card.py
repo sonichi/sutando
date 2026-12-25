@@ -89,6 +89,7 @@ HANDLER = "skills/model-switch/scripts/model_card.py reply"
 SWITCH = _HERE / "switch-model.sh"
 MANIFEST = _HERE.parent / "manifest.json"
 CHOICES_KEY = "MODEL_SWITCH_CHOICES"
+BEFORE_KEY = "MODEL_SWITCH_CHOICES_BEFORE"
 # A Codex core's list: this key when set, else the models Codex itself lists (its models_cache.json).
 CODEX_CHOICES_KEY = "MODEL_SWITCH_CODEX_CHOICES"
 NO_CHOICES = "I can't read the list of models (skills/model-switch/manifest.json), so I have no menu to show."
@@ -229,7 +230,17 @@ def choices(manifest: Optional[Path] = None) -> list:
     MODEL_SWITCH_CODEX_CHOICES, else the models Codex lists), in its order; [] when it cannot be read.
     The slug is the id as a card reply may carry it, numbered when another id has it.
     Left out: an id that is not a model name or is listed twice, and a title no button can carry."""
-    raw = _raw_choices(manifest)
+    return _parsed(_raw_choices(manifest))
+
+
+def before(manifest: Optional[Path] = None) -> list:
+    """The choices an earlier list offered (MODEL_SWITCH_CHOICES_BEFORE): not shown, still honoured on a card
+    posted with them. A Codex core has none."""
+    from skill_config import manifest_config
+    return _parsed(manifest_config(manifest or MANIFEST).get(BEFORE_KEY)) if WORKER or core_runtime() != "codex" else []
+
+
+def _parsed(raw) -> list:
     out: list = []
     for entry in raw.split(";") if isinstance(raw, str) else []:
         model, _, title = entry.partition("=")
@@ -278,10 +289,10 @@ def issued_choices(ws: Path) -> dict:
 
 
 def tapped_model(ws: Path, event_id: str, slug: str) -> str:
-    """The exact id `slug` stood for on the menu posted as `event_id`, when the list still has that id;
-    "" for a menu with no ids kept, a slug it did not carry, or an id since taken off the list."""
+    """The exact id `slug` stood for on the menu posted as `event_id`, when the list still has that id
+    or names it as an earlier one (a card posted before a change does what it said); "" for a menu with no ids kept, a slug it did not carry, or an id since taken off the list."""
     model = issued_choices(ws).get(event_id, {}).get("ids", {}).get(slug)
-    return model if isinstance(model, str) and model in [m for m, _, _ in choices()] else ""
+    return model if isinstance(model, str) and model in [m for m, _, _ in choices() + before()] else ""
 
 
 def name_of(model: Optional[str], picks: Optional[list] = None) -> str:
@@ -289,7 +300,7 @@ def name_of(model: Optional[str], picks: Optional[list] = None) -> str:
     recorded, or "the default model" for none."""
     if not model:
         return DEFAULT_NAME
-    title = next((t for m, t, _ in (choices() if picks is None else picks) if m == model), "")
+    title = next((t for m, t, _ in (choices() if picks is None else picks) + before() if m == model), "")
     return model if not title and _MODEL_ID.fullmatch(model) else ac.md_escape(title or model)
 
 

@@ -1561,6 +1561,7 @@
 3 tests/tmux-pane-keys-hold.test.py
 87 tests/tmux-pane-keys.test.py
 1 tests/tmux-probe.test.py
+108 tests/tmux-send-line-late-draw.test.py
 1 tests/tmux-session-targets-are-exact.test.py
 0 tests/toml-fallback.test.py
 0 tests/tool-suites-freshness-live-state.test.py

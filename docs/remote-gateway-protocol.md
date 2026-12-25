@@ -82,6 +82,11 @@ seconds and return as soon as work is available.
 { "tasks": [ { "id": "task-123", "task": "summarize this", "source": "...", ... }, ... ] }
 ```
 
+A poll may carry `max_tasks=<n>`: answer with at most that many tasks. The client sends `max_tasks=1` for ten
+minutes after a task answer that did not arrive whole, so that one long task cannot keep the others back on a
+connection that cuts long answers. A server may ignore it; then a short task served together with a long one is not
+sure to arrive.
+
 Return `{"tasks": []}` on long-poll timeout. The client uses an HTTP timeout of
 `wait + 10s`, so the server must respond within `wait` seconds.
 
@@ -173,7 +178,8 @@ that rule (`room.joined` → `room-onboard`; `commons.summon` → `summon`;
 `commons.app_request` → `app-request`; `email.received` → `email`; `onboarding.welcome` and
 `onboarding.step` → `guided-setup`; `room.mention` → `reply`, today's answer),
 else, for a room message whose mention facts say it addresses neither the agent nor its owner
-(`mentions_you: false`, as a watched room delivers), the `room-watch` playbook under the same
+(`mentions_you: false`, as a watched room delivers), the `room-watch` playbook, or, for a room message
+marked `watch_mode: observe` (or with a `watch_mode` this engine does not know), `room-observe`, under the same
 opt-in (`resolve --task-file`), else handles the task
 as a message that follows its body. An event type with no registry entry has no
 default, so it resolves to none; a playbook string is never trusted to pick a
@@ -213,7 +219,16 @@ written as before.
 declares (below). One agent's credential may be used by more than one bridge, so
 an s.space broker serves a voice relay ask only to a poll that names the
 contract itself, and serves a poll without it the tasks behind that ask; a relay
-that predates the parameter ignores it.
+that predates the parameter ignores it. A poll also carries
+`&capabilities=watch-observe-v1` when the engine behind this bridge has a
+playbook for a message it only reads: the bridge reads a message marked
+`watch_mode: observe` and never answers it in its room (nor any message of a room marked `room_watch: "observe"` whose `sender_may_ask` is not JSON `true`), and the playbook decides
+what is worth telling the owner. The host says whether it has one
+(`OBSERVE_PLAYBOOK_INSTALLED`, asked for every poll and heartbeat; Sutando's
+launcher answers from its `skills/room-observe`). A bridge with no host, or whose
+host has no such playbook, never says the word. A platform that watches rooms
+sends such a message only to a poll that says so, and starts no watch for an
+agent that does not.
 
 **`ack_first` (acknowledging first).** An s.space broker marks a voice relay ask
 it serves with `"ack_first": true`, at most one per response. The bridge handles
@@ -416,6 +431,10 @@ field name and value live in one
 place on the client: `RESULT_THREAD_FIELD` / `RESULT_THREAD_ASK` in
 `packages/ag2-sparrow/ag2_sparrow/delivery_core/provider_ag2space.py`.
 
+**The answer.** `200`, with a JSON object or an empty body. The relays AG2 operates always answer with an object, so
+an empty `200` from one of them means the body was lost on the way: the client sends the result again under the same
+id, and reports an uploaded file as possibly sent. From any other relay an empty `200` is the accept.
+
 ### `POST /v1/heartbeat`
 
 Periodic liveness + capability ping.
@@ -428,7 +447,8 @@ body: {
   "tier": "<REMOTE_TASK_TIER>",
   "inflight": <int>,            // tasks currently claimed but not yet resulted
   "capabilities": ["task-ack", "heartbeat", "result-skip-markers", "core-status",
-                   "team-collaborator", "voice-outcome-v1"]
+                   "team-collaborator", "voice-outcome-v1"
+                   /* , "watch-observe-v1" where the read-only playbook is installed */]
 }
 ```
 
@@ -437,7 +457,9 @@ acknowledging an `ack_first` task before publishing it under `GET /v1/tasks`, an
 `dm_only` and `consolidated_into` under `POST /v1/results`. An s.space broker
 keeps the declaration to decide whether a new call may use the voice relay; the
 poll and every result carry the contract again, because a Mac can be downgraded
-after the declaration was read.
+after the declaration was read. `watch-observe-v1` is declared here, under the same
+condition as on the poll, so that people can be shown whether the agent is watching
+yet; only the poll's word gets it a read-only message.
 
 `status` and `step` come from the core's
 `state/core-status.json`, with the health-check overlay described under
@@ -899,7 +921,10 @@ The client resolves it locally: downloads the bytes (default 25 MB cap) and
 rewrites the marker to `[File attached: <local path>]` (`[Photo attached: …]`
 for `kind=m.image`) — the same inbound convention the other bridges use. Every
 marker in the body is resolved, up to 10 attempts per task (a failed fetch counts);
-any failure leaves that marker untouched.
+any failure leaves that marker untouched, and one line after the text names the file and asks the agent to have it
+sent again. A file is refused only when the connection shows a cut: fewer bytes than announced, a broken chunk, or an
+empty body. The marker's `size=<bytes>` is the sender's word and only raises a doubt: when it differs, or when neither
+it nor the answer says how many bytes there are, the file is kept and the line says that it may be incomplete.
 
 A marker inside the broker's quoted reply-context record is the replied-to
 message's media; only the record's `body` is scanned, never its other fields or the

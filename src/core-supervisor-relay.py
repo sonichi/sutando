@@ -247,9 +247,10 @@ def compose_message(signal: dict, surface: str = "") -> str:
     the text names no card anywhere."""
     aa = _soft_notice(signal)
     if aa and signal.get("state") not in HARD_ESCALATE and aa.get("kind") == "fable-limit-refused":
+        typed = (aa.get("key") or ["/model"])[0]
         who = f"worker {signal['seat']}" if signal.get("seat") else "the core"
         return (f"ℹ️ Fable weekly limit reached — {who} had a turn refused, so its monitor typed"
-                " `/model opus`, and types `continue` once the pane is idle with an empty composer."
+                f" `{typed}`, and types `continue` once the pane is idle with an empty composer."
                 " Whether the switch took is not checked: if its terminal still shows the Fable"
                 " refusal, it did not. Agent Settings, Runtime, Model in the s.space app picks a model.")
     if aa and signal.get("state") not in HARD_ESCALATE:

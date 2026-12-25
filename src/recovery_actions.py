@@ -105,7 +105,7 @@ def current_model(workspace: Path, launch_model=_READ) -> Optional[str]:
 
 def model_names(workspace: Path, runtime: Optional[str]) -> Dict[str, str]:
     """key -> the runtime's own label for that model, the text a switch button carries."""
-    return {e["key"]: e["label"] for e in runtime_models.entries(workspace, runtime)}
+    return {e["key"]: runtime_models.shown_as(e) for e in runtime_models.entries(workspace, runtime)}
 
 
 #: A pool worker's tmux session is this prefix and its worker id.
