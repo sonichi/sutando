@@ -972,16 +972,14 @@ Each file is reported in the text instead, by file name only:
 `[attachment not sent: <file name> (a redirected reply carries no files; ask for it
 in this room)]`. Every `[attachment not sent: …]` note names the file only, never where it lies on
 the machine. An upload has no id the server recognises, so a file is sent to its room at most once:
-what became of it goes to `state/remote-result-files[.<instance>].json` from before the upload until
-the result is delivered, and a restart does not repeat it. The entry of a result that was given up on stays
-while its copy is in `results/undelivered/`, so requeueing that result does not send its files again. At most 1000
-entries are kept, and one of an answer that may still be sent or requeued is never dropped: while the list is full of
-those, new files are not uploaded. A damaged list is kept as `<name>.damaged-<time>`, and the files of answers first
-tried before that count as unknown. In each of these cases, and while the list cannot be read or written, the answer waits, for up to 24 hours; then its
-text goes without the file. After a 5xx, a `403`, a page of something in
-between, a timeout, a broken or empty answer or a crash during the upload, the text says
-`[attachment <file name>: I couldn't confirm that the file arrived. If you don't see it, ask me for it again]`. Only
-when no connection was made at all, or the gateway refused the sign-in in its own words, is the file tried again, with the text held back, on the result's own schedule (up to 24 hours).
+each file of a result is an item of an outbox of its own, `results/.outbox-result-files[.<instance>]`, with that
+outbox's marks, time spent trying and pauses. The result's text waits while one of its files is still open. Only when
+no connection was made at all, or the gateway refused the sign-in in its own words, is a file tried again, for a day of
+trying. After a 5xx, a `403`, a timeout, a broken or empty answer or a stop during the upload the text says
+`[attachment <file name>: I couldn't confirm that the file arrived. If you don't see it, ask me for it again]`; a `413`,
+a `429` and the gateway's own refusals are named with their status, and a content filter's page as a block. A record
+that cannot be written or read holds no text. When the result is archived or set aside, a file of it that never left is
+closed with it and never sent later. Requeueing a result does not send its files again.
 A redirect that names the task's own room uploads as before;
 the comparison is on the room id as written, so a redirect that names that room any other
 way (by an alias, say) counts as another room and its files are held back too. A
@@ -1061,15 +1059,15 @@ the message asked in it are added, only when the member list, read then, shows t
 the owner's own DM; otherwise, also when the list cannot be read, the message says only how many and when. The link
 opens only what the server lets its reader see. It is an owner notice, bound to that agent, owner and DM and checked again right before
 its send; with no verified owner, or another one, it is held. An entry is `queued` once the message
-is written, `told` only on the room's own message id, and `unknown` when the send's outcome is not
-known, or `refused` when it was refused: neither is sent or written again. When the list cannot take an entry,
+is written, `told` only on the room's own message id, and `refused` when it was refused. When the send's
+outcome is not known it is sent once more, in words that say so, and is then `unknown`. The notice has a reply's window. When the list cannot take an entry,
 the answer is still set aside at once, and the entry waits in `<name>.unsaved` beside it. The newest 200
 keep their details; an older one still owed to the owner stays as a bare mark. A damaged list is kept
 as `<name>.damaged-<time>`, and the owner is told that it was damaged. A result whose text a
 content filter in front of the gateway refuses (Cloudflare's own 403 block page, three times, with a poll answered
 since the first) is replaced once by a fixed line that says so, under the same id. Its block id (`cf-ray`) is kept in
-`state/remote-blocked-answers[.<instance>].json` and logged, never the text, and the next task in that room names
-the blocked result in a `blocked_answer` header, once. A result the broker
+`state/remote-blocked-answers[.<instance>].json` and logged, never the text, and the owner's next task in that room (for a
+private result: in the owner's DM) names the blocked result in a `blocked_answer` header, once. A result the broker
 accepted and then dead-lettered is offered 9 times in all (about ten minutes), not for the
 window: a resend is recognised by its id and posts nothing new. A reply already waiting when
 the bridge is updated keeps the length of the window it started with. The window is time spent

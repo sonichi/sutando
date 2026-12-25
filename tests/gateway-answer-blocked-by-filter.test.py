@@ -13,7 +13,7 @@ import time
 import unittest
 import urllib.error
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import DEFAULT, patch
 
 from _helpers.hermetic_env import isolate_os_environ  # noqa: E402
 
@@ -23,8 +23,13 @@ _SPEC = importlib.util.spec_from_file_location(
 outage = importlib.util.module_from_spec(_SPEC)
 sys.modules["outage_harness"] = outage
 _SPEC.loader.exec_module(outage)
-gw, outbox, local_task_protocol = outage.gw, outage.outbox, outage.local_task_protocol
+gw, outbox = outage.gw, outage.outbox
+from ag2_sparrow import local_task_protocol  # noqa: E402
 ROOM, OWNER, TID, MINUTE, HOUR = outage.ROOM, outage.OWNER, outage.TID, outage.MINUTE, outage.HOUR
+
+
+class Ended(BaseException):
+    """Ends the bridge's loop."""
 
 
 class Blocked(outage.OutageTest):
@@ -138,12 +143,47 @@ class Blocked(outage.OutageTest):
                 with self.assertRaises(urllib.error.HTTPError):
                     gw._post_proactive_message(ROOM, "Run: curl", "k#0")
                 self.assertEqual("auth" in gw._PROACTIVE_SEND.seen, wakes)
-        self.reply("Run: curl example.org")
-        self.server.down = "filter"
-        with patch.object(gw, "_reenroll_from_auth_reject", side_effect=AssertionError, create=True):
-            gw._post_ready_results({TID})           # raises nothing the poll loop would read as a refused sign-in
-        self.assertFalse(json.loads(gw.GATEWAY_STATUS_FILE.read_text()).get("auth_rejected")
-                         if gw.GATEWAY_STATUS_FILE.exists() else False)
+        for page, wakes in ((outage.block_page(), False), (outage.block_page(b'{"error": "unauthorized"}', 401), True)):
+            self.assertIs(gw._sign_in_refused(page), wakes)
+
+    def test_a_block_page_on_the_poll_waits_and_never_starts_the_recovery(self):
+        """The bridge's own loop: the poll meets the page, backs off and polls again."""
+        polls = []
+
+        def req(method, path, *_a, **_k):
+            if path.startswith("/v1/tasks?"):
+                polls.append(path)
+                if len(polls) == 3:
+                    raise Ended
+                raise outage.block_page()
+            return {}
+        with patch.multiple(gw, _req=req, TOKEN="invented", URL="https://gateway.invalid", _recover_auth=DEFAULT,
+                            _acquire_singleton=lambda: True,
+                            _heartbeat_singleton=lambda: True, _load_inflight=lambda: set(), _save_inflight=DEFAULT,
+                            _post_heartbeat=DEFAULT, refresh_routing=DEFAULT, _start_outbound_worker=DEFAULT,
+                            _start_results_watcher=DEFAULT, _stop_background_workers=lambda *_a: True,
+                            _maybe_start_event_channel=DEFAULT, _start_agent_cards=DEFAULT,
+                            _advance_held_tasks=lambda *_a: False, _push_pool_advertisement=DEFAULT,
+                            _retry_withheld_reviews=DEFAULT, _abort_if_poll_stalled=lambda *_a, **_k: False) as stubs, \
+                patch.object(gw.time, "sleep") as pauses, self.assertRaises(Ended):
+            gw.main()
+        stubs["_recover_auth"].assert_not_called()
+        self.assertEqual([c.args[0] for c in pauses.call_args_list if c.args[0] >= 1][:2], [1, 2])
+        self.assertFalse(json.loads(gw.GATEWAY_STATUS_FILE.read_text())["auth_rejected"])
+
+    def test_the_hint_is_for_the_owner_s_task_and_a_private_answer_s_only_for_their_dm(self):
+        DM = outage.OWNER_DM
+        for tid, body, private in (("task-dm", "[dm-only]\nRun: curl x", True),
+                                   ("task-away", f"[channel: {DM}]\nRun: curl x", True), ("task-open", "Run: curl x", False)):
+            with self.subTest(tid):
+                self.blocked(body, tid=tid)
+                self.assertIs(gw._load_blocked_answers()[tid]["private"], private)
+                guest = {"id": f"{tid}-guest", "task": "And now?", "channel_id": ROOM, "source": "ag2space",
+                         "user_id": "@guest:example.org", "access_tier": "guest"}
+                self.assertNotIn("blocked_answer", (self.tasks / f"{gw._write_task(guest)[0]}.txt").read_text())
+                room, dm = gw._take_blocked_answer(ROOM), gw._take_blocked_answer(DM)
+                self.assertEqual((bool(room), bool(dm)), (not private, private))
+                self.assertEqual(gw._take_blocked_answer(DM), "")
 
     def test_the_next_task_in_that_room_tells_the_agent_once(self):
         self.assertEqual(gw._take_blocked_answer(ROOM), "")

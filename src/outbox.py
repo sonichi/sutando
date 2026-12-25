@@ -32,6 +32,7 @@ import contextlib
 import ctypes
 import ctypes.util
 import errno
+import glob
 import hashlib
 import json
 import math
@@ -990,11 +991,13 @@ def attempts_for(root: Path, item_id: str) -> int:
 
 @dataclass(frozen=True)
 class RetrySchedule:
-    """`window_s` is time spent trying (tried_time): asleep, or with the sender off, none passes."""
+    """`window_s` is wall-clock time from the first try, or, with `tried_time`, only the time spent trying
+    (tried_time.py): asleep, or with the sender off, none passes."""
     window_s: float = 600.0
     initial_delay_s: float = 2.0
     max_delay_s: float = 30.0
     min_attempts: int = 5
+    tried_time: bool = False
 
     def __post_init__(self):
         if not all(math.isfinite(v) for v in (
@@ -1008,7 +1011,7 @@ class RetrySchedule:
 
 # A reply sent under an id its server recognises: a resend cannot post it twice, so it outlasts a
 # long outage. Any other send keeps the short default.
-REPLY_RETRY = RetrySchedule(window_s=86400.0, max_delay_s=900.0)
+REPLY_RETRY = RetrySchedule(window_s=86400.0, max_delay_s=900.0, tried_time=True)
 # A reply that goes out this long after it was written says when that was.
 LATE_REPLY_AFTER_S = 3600.0
 
@@ -1031,9 +1034,10 @@ def late_reply_note(written: "float | None", now: float) -> str:
     return f"(written {'on' if ' at ' in when else 'at'} {when})"
 
 
-def _retry_exhausted(retry: dict) -> bool:
-    return (retry["spent_s"] >= retry["deadline"] - retry["started_at"]
-            and retry["failures"] >= retry.get("min_attempts", 5))
+def _retry_exhausted(retry: dict, now: float) -> bool:
+    over = (retry["spent_s"] >= retry["deadline"] - retry["started_at"] if "spent_s" in retry
+            else now >= retry["deadline"])
+    return over and retry["failures"] >= retry.get("min_attempts", 5)
 
 
 def retry_ready_locked(root: Path, item_id: str, schedule: RetrySchedule,
@@ -1042,16 +1046,22 @@ def retry_ready_locked(root: Path, item_id: str, schedule: RetrySchedule,
     d = _read_item(root, item_id)
     retry = d.get("retry")
     if retry is None:
-        retry = {"started_at": now, "deadline": now + schedule.window_s, "spent_s": 0.0, "counted_at": now,
+        retry = {"started_at": now, "deadline": now + schedule.window_s,
                  "next_attempt_at": now, "failures": 0, "min_attempts": schedule.min_attempts,
                  "initial_delay_s": schedule.initial_delay_s,
-                 "max_delay_s": schedule.max_delay_s}
+                 "max_delay_s": schedule.max_delay_s,
+                 **({"spent_s": 0.0, "counted_at": now} if schedule.tried_time else {})}
         d["retry"] = retry
+        _write_item(root, item_id, d)
+    elif schedule.tried_time and isinstance(retry, dict) and "spent_s" not in retry:
+        # From before the time spent trying was kept: how much of its age was sleep is not known.
+        retry.update(spent_s=0.0, counted_at=now)
         _write_item(root, item_id, d)
     try:
         valid = (isinstance(retry, dict)
                  and all(math.isfinite(retry[k]) for k in (
                      "started_at", "deadline", "next_attempt_at", "initial_delay_s", "max_delay_s"))
+                 and ("spent_s" in retry or retry["started_at"] <= retry["next_attempt_at"])
                  and retry["started_at"] < retry["deadline"]
                  and 0 <= retry.get("spent_s", 0.0) < math.inf and math.isfinite(retry.get("counted_at", now))
                  and 0 < retry["initial_delay_s"] <= retry["max_delay_s"]
@@ -1064,27 +1074,32 @@ def retry_ready_locked(root: Path, item_id: str, schedule: RetrySchedule,
     if not valid:
         park_item(root, item_id, "invalid-retry-state")
         return False
-    # Never parked here, so a real try always comes before a message is given up. A pause longer than any
+    if "spent_s" not in retry and _retry_exhausted(retry, now):
+        park_item(root, item_id, "retry-window-exhausted")
+        return False
+    # By the time spent trying it is never parked here: a real try comes before the end. A pause longer than any
     # planned one means the clock was set back.
-    return now >= retry["next_attempt_at"] or retry["next_attempt_at"] - now > retry["max_delay_s"]
+    return now >= retry["next_attempt_at"] or (
+        "spent_s" in retry and retry["next_attempt_at"] - now > retry["max_delay_s"])
 
 
 def retry_failed_locked(root: Path, item_id: str, now: float) -> None:
-    """Persist failure accounting and the next eligible time under the claim lock. A record from before the
-    time spent trying was kept starts at none: how much of its age was sleep is not known."""
+    """Persist failure accounting and the next eligible time under the claim lock."""
     d = _read_item(root, item_id)
     retry = d["retry"]
-    last = retry.get("counted_at", now)
-    retry["spent_s"] = retry.get("spent_s", 0.0) + counted_gap(last, now, retry["next_attempt_at"] - last)
-    retry["counted_at"] = now
+    if "spent_s" in retry:
+        last = retry.get("counted_at", now)
+        retry["spent_s"] += counted_gap(last, now, retry["next_attempt_at"] - last)
+        retry["counted_at"] = now
     retry["failures"] += 1
     delay = min(retry["max_delay_s"],
                 retry["initial_delay_s"] * 2 ** min(retry["failures"] - 1, 30))
-    left = retry["deadline"] - retry["started_at"] - retry["spent_s"]
+    left = (retry["deadline"] - retry["started_at"] - retry["spent_s"] if "spent_s" in retry
+            else retry["deadline"] - now)
     retry["next_attempt_at"] = now + (min(delay, left) if left > 0 else delay)
     d["attempts"] = int(d.get("attempts", 0)) + 1
     d.pop("dispatching", None)  # a definite refusal: nothing is in doubt, in this same write
-    if _retry_exhausted(retry):
+    if _retry_exhausted(retry, now):
         d.update(status="PARKED", reason="retry-window-exhausted")
     _write_item(root, item_id, d)
 
@@ -1268,6 +1283,35 @@ def delivered_body_differs(root: Path, item_id: str, ready_body: Optional[str]) 
     except (TypeError, ValueError):
         return True
     return not isinstance(stored, dict) or stored.get("body") != ready_body
+
+
+# The outbox of the files that go with answers: what became of one is said in its answer, never as a lost reply.
+RESULT_FILES_ROOT = ".outbox-result-files"
+
+
+def items_of(root: Path, prefix: str) -> list[dict]:
+    """The readable item records whose id starts with `prefix`, without reading the others."""
+    readable = _safe_key(prefix).rsplit(".", 1)[0]
+    found = []
+    for p in _items_dir(Path(root)).glob(f"{glob.escape(readable)}*.json"):
+        with contextlib.suppress(OSError, ValueError):
+            d = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(d, dict) and str(d.get("item_id") or "").startswith(prefix):
+                found.append(d)
+    return found
+
+
+def note_block(root: Path, item_id: str, now: float) -> "tuple[int, float]":
+    """One more try of this item met a content filter's page. (how many by now, when the
+    first came), kept with the item, so a sender that makes one try per process counts on."""
+    with _item_lock(Path(root), item_id):
+        d = _read_item(Path(root), item_id)
+        kept = d.get("blocks")
+        count, first = kept if (isinstance(kept, list) and len(kept) == 2 and type(kept[0]) is int
+                                and type(kept[1]) in (int, float) and math.isfinite(kept[1])) else (0, now)
+        d["blocks"] = [count + 1, first]
+        _write_item(Path(root), item_id, d)
+    return count + 1, first
 
 
 def list_items(root: Path, status: Optional[str] = None) -> list[dict]:

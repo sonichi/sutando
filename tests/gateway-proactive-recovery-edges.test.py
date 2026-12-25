@@ -166,10 +166,6 @@ def crash_after_final_refusal() -> None:
 
     def die(*a, **k):
         raise Crash()
-    root, item_id = lane.results / ".outbox-ag2space-proactive", gb._proactive_item_id("proactive-3", "three")
-    item = vendored.read_item(root, item_id)
-    item["retry"]["spent_s"] = 86_400.0                 # tried for its whole window
-    vendored._write_item(root, item_id, item)
     vendored.clear_dispatching = die
     try:
         lane.drain()
@@ -177,6 +173,8 @@ def crash_after_final_refusal() -> None:
         pass
     finally:
         vendored.clear_dispatching = real
+    item_id = gb._proactive_item_id("proactive-3", "three")
+    root = lane.results / ".outbox-ag2space-proactive"
     item = vendored.read_item(root, item_id) or {}
     check(item.get("status") == "PARKED" and "dispatching" not in item,
           f"3. the final refusal parks in one write, the mark gone with it ({item.get('reason')}, {'dispatching' in item})")

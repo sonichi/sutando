@@ -79,9 +79,9 @@ class RecoveryTest(unittest.TestCase):
         self.outbox = self.results / '.outbox'
         self.payload = json.dumps({'id': HOLDER, 'body': 'Existing answer'}).encode()
 
-    def core(self, timed=True):
+    def core(self, timed=True, tried=False):
         backend = DesignAClaimBackend(
-            self.outbox, retry_schedule=self.policy_outbox.RetrySchedule() if timed else None,
+            self.outbox, retry_schedule=self.policy_outbox.RetrySchedule(tried_time=tried) if timed else None,
             clock=lambda: self.server.now, republish_delivered=not timed)
         return DeliveryCore(backend, AG2SpaceResultProvider(self.server.request),
                             RetryPolicy(max_attempts=5, defer_idempotent_resend=timed))
@@ -194,11 +194,10 @@ class RecoveryTest(unittest.TestCase):
         for _ in range(4):
             self.next_attempt()
             gw._post_ready_results(inflight)
-        self.server.available_at += 600
+        deadline = outbox.read_item(self.outbox, HOLDER)['retry']['deadline']
         with patch.object(gw, '_DELIVERY_CORE', self.core()):
-            while result.exists() and self.server.now < self.server.available_at:
-                self.next_attempt()
-                gw._post_ready_results(inflight)
+            self.server.now = deadline
+            gw._post_ready_results(inflight)
         self.assertEqual(outbox.read_item(self.outbox, HOLDER)['reason'], 'retry-window-exhausted')
         self.assertFalse(result.exists())
         self.assertTrue(undelivered_quarantine.find_quarantined(self.results, HOLDER))
@@ -253,7 +252,7 @@ class RecoveryTest(unittest.TestCase):
     def failing_for(self, seconds):
         self.server.available_at = self.server.now + seconds
         while self.server.now < self.server.available_at:
-            self.deliver(self.core())
+            self.deliver(self.core(tried=True))
             self.server.now += 5
 
     def spent(self):
@@ -266,9 +265,9 @@ class RecoveryTest(unittest.TestCase):
             self.server.now += 3 * 86400
             self.failing_for(60)
         self.assertLess(self.spent(), 600)
-        self.deliver(self.core())
+        self.deliver(self.core(tried=True))
         self.next_attempt()
-        self.deliver(self.core())
+        self.deliver(self.core(tried=True))
         self.assertEqual(outbox.read_item(self.outbox, HOLDER)['status'], 'DELIVERED')
         self.assertEqual(len(self.server.replies), 1)
 
@@ -276,7 +275,7 @@ class RecoveryTest(unittest.TestCase):
         self.failing_for(585)
         calls = len(self.server.calls)
         self.server.now += 3 * 86400
-        self.deliver(self.core())
+        self.deliver(self.core(tried=True))
         self.assertEqual(len(self.server.calls), calls + 1)
         self.assertEqual(outbox.read_item(self.outbox, HOLDER)['status'], 'DELIVERED')
 
@@ -290,9 +289,9 @@ class RecoveryTest(unittest.TestCase):
         self.server.now += 3 * 86400
         self.server.available_at = self.server.now + 3600
         start = self.server.now
-        self.deliver(self.core())
+        self.deliver(self.core(tried=True))
         self.assertEqual((outbox.read_item(self.outbox, HOLDER)['status'], self.spent()), ('READY', 0.0))
-        while self.deliver(self.core()).status is not DrainStatus.TERMINAL:
+        while self.deliver(self.core(tried=True)).status is not DrainStatus.TERMINAL:
             self.next_attempt()
         self.assertTrue(600 <= self.server.now - start <= 640, self.server.now - start)
 
@@ -301,10 +300,10 @@ class RecoveryTest(unittest.TestCase):
         spent = self.spent()
         self.server.now -= 7 * 86400
         self.server.available_at = self.server.now + 20
-        self.deliver(self.core())
+        self.deliver(self.core(tried=True))
         self.assertEqual((outbox.read_item(self.outbox, HOLDER)['status'], self.spent()), ('READY', spent))
         self.next_attempt()
-        self.deliver(self.core())
+        self.deliver(self.core(tried=True))
         self.assertEqual(outbox.read_item(self.outbox, HOLDER)['status'], 'DELIVERED')
 
     def test_a_count_that_is_no_number_ends_the_entry_like_any_other_damage(self):
@@ -312,12 +311,12 @@ class RecoveryTest(unittest.TestCase):
             with self.subTest(damage=damage):
                 self.outbox = self.results / f'.outbox-{damage}'
                 self.server.code = 503
-                self.deliver(self.core())
+                self.deliver(self.core(tried=True))
                 with self.policy_outbox._item_lock(self.outbox, HOLDER):
                     record = outbox.read_item(self.outbox, HOLDER)
                     record['retry']['spent_s'] = damage
                     self.policy_outbox._write_item(self.outbox, HOLDER, record)
-                self.assertIs(self.deliver(self.core()).status, DrainStatus.TERMINAL)
+                self.assertIs(self.deliver(self.core(tried=True)).status, DrainStatus.TERMINAL)
 
     def test_legacy_retry_record_retains_minimum_and_post_deadline_backoff(self):
         self.server.code = 503
@@ -345,16 +344,16 @@ class RecoveryTest(unittest.TestCase):
         gw._post_ready_results(inflight)
         self.assertTrue({'task-duplicate1', 'task-duplicate2', HOLDER} <= inflight)
 
-    def test_sparse_sweeps_end_too_each_counting_as_one_pause(self):
+    def test_sparse_sweeps_get_five_attempts_then_park(self):
         self.server.code = 503
-        for _ in range(30):
+        for attempt in range(5):
             self.deliver(self.core())
+            self.assertEqual(len(self.server.calls), attempt + 1)
             record = outbox.read_item(self.outbox, HOLDER)
-            if record['status'] == 'PARKED':
-                break
-            self.server.now += 6010
+            self.assertEqual(record['status'], 'PARKED' if attempt == 4 else 'READY')
+            self.server.now += 601
         self.assertIs(self.deliver(self.core()).status, DrainStatus.TERMINAL)
-        self.assertTrue(8 <= len(self.server.calls) <= 12, len(self.server.calls))
+        self.assertEqual(len(self.server.calls), 5)
         self.assertEqual(record['reason'], 'retry-window-exhausted')
 
     def test_abandoned_torn_claim_recovers_but_fresh_torn_claim_waits(self):
@@ -580,9 +579,8 @@ class RecoveryTest(unittest.TestCase):
             self.server.now += 601
             raise urllib.error.HTTPError('https://gateway.invalid', 503, 'outage', None, None)
         core.provider._request = stalled
-        for _ in range(12):
-            if self.deliver(core).status is DrainStatus.TERMINAL:
-                break
+        for _ in range(5):
+            self.deliver(core)
             self.next_attempt()
         record = outbox.read_item(self.outbox, HOLDER)
         self.assertEqual(record['status'], 'PARKED')

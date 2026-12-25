@@ -25,7 +25,7 @@ time.tzset()
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "packages" / "ag2-sparrow"))
-from ag2_sparrow import local_task_protocol, outbox, proactive_routing, remote_gateway_bridge as gw  # noqa: E402
+from ag2_sparrow import outbox, proactive_routing, remote_gateway_bridge as gw  # noqa: E402
 from ag2_sparrow.delivery_core import provider_ag2space  # noqa: E402
 
 ASKED, LINK = "$asked-1", "https://matrix.to/#/!room:example.org/$asked-1"
@@ -102,7 +102,7 @@ class OutageTest(unittest.TestCase):
                 _STATE=self.state, DEDUP_ALIAS_FILE=self.state / "aliases.json",
                 TASK_ROOMS_FILE=self.state / "rooms.json", TASK_MEDIA_FILE=self.state / "media.json",
                 INFLIGHT_FILE=self.state / "inflight.json", ACK_FIRST_FILE=self.state / "ack-first.json",
-                _LOST_UNSAVED={}, _LOST_UNSAVED_READ=False, _BLOCKED={}, _BLOCKED_FOR_GOOD={},
+                _LOST_UNSAVED={}, _LOST_UNSAVED_READ=False, _BLOCKED_FOR_GOOD={}, _FILE_CORE=None,
                 LOST_REPLIES_FILE=self.state / "lost.json", BLOCKED_ANSWERS_FILE=self.state / "blocked.json",
                 GATEWAY_STATUS_FILE=self.state / "status.json",
                 GATEWAY_INSTANCE="", _INST_SUFFIX="", _DELIVERY_CORE=None, _RELAY_CORE=None,
@@ -122,7 +122,7 @@ class OutageTest(unittest.TestCase):
         self.restart()
 
     def restart(self):
-        gw._DELIVERY_CORE = gw._PROACTIVE_CORE = None
+        gw._DELIVERY_CORE = gw._PROACTIVE_CORE = gw._FILE_CORE = None
         for core in (gw._delivery_core(), gw._delivery_core("proactive")):
             core.backend.clock = lambda: self.now
             core.provider._sleep = lambda _s: None
@@ -431,7 +431,11 @@ class OutageTest(unittest.TestCase):
             gw._tell_lost_replies()
         self.assertEqual(self.state_of(), "queued", "an outcome that was not saved")
         self.drain(3)
-        self.assertEqual((self.server.dms, self.state_of()), ([], "unknown"))
+        self.assertEqual((self.server.dms, self.state_of()), ([], None), "told again before the server answered")
+        self.polled()
+        self.drain(3)
+        ((_room, text),) = self.server.dms
+        self.assertTrue(text.startswith("You may have read this already, I couldn't confirm"), text)
 
     def test_with_the_list_unusable_the_reply_is_kept_aside_at_once_and_told_once_the_list_works(self):
         write = gw._durable_write
@@ -620,9 +624,12 @@ class OutageTest(unittest.TestCase):
         self.lose()
         self.server.dm_trouble = 401
         self.drain(30)
-        self.assertEqual((self.server.dms, self.state_of()), ([], "refused"))
+        self.assertEqual((self.server.dms, self.state_of()), ([], "queued"))
         self.restart()
-        self.drain(288, step=300.0)
+        self.drain(320, step=300.0)
+        self.assertEqual((self.server.dms, self.state_of()), ([], "refused"))
+        kept = gw._load_lost_replies()[TID]
+        self.assertEqual((kept["room"], kept["event_id"], kept["written"]), ("Launch", ASKED, START))
         self.assertEqual(len(outbox.list_items(gw._proactive_outbox_root())), 1)
         self.assertEqual(len(list((self.results / "undelivered").glob("proactive-owner-notice-*"))), 1)
         self.assertEqual(self.notices(), [])
@@ -638,21 +645,39 @@ class OutageTest(unittest.TestCase):
             self.assertEqual(gw._notice_outcome(entry), "")
             self.assertEqual(gw._notice_outcome({**entry, "dm": OWNER_DM}), "refused")
 
-    def test_a_notice_whose_outcome_is_not_known_is_never_told_nor_sent_again(self):
-        for trouble in ("cut", "no id", 503):
-            with self.subTest(trouble=trouble):
-                tid = f"task-{trouble}".replace(" ", "")
-                self.server.dms.clear()
-                self.lose(tid=tid)
-                self.server.dm_trouble = trouble
-                self.drain(3)
-                self.restart()
-                self.server.dm_trouble = None
-                self.now += 3 * HOUR
-                self.polled()
-                self.drain(5)
-                self.assertEqual(self.state_of(tid), "unknown")
-                self.assertLessEqual(len(self.server.dms), 1)
+    def test_a_notice_whose_outcome_is_not_known_is_sent_once_more_and_says_so(self):
+        for again in (False, True):
+            for trouble in ("cut", "no id", 503):
+                with self.subTest(trouble=trouble, again=again):
+                    tid = f"task-{trouble}{again}".replace(" ", "").lower()
+                    self.server.dms.clear()
+                    self.server.dm_trouble = None
+                    self.lose(tid=tid)
+                    self.server.dm_trouble = trouble
+                    self.drain(3)
+                    self.restart()
+                    if not again:
+                        self.server.dm_trouble = None
+                    seen = len(self.server.dms)
+                    for _ in range(4):
+                        self.now += HOUR
+                        self.polled()
+                        self.drain(3)
+                    self.assertEqual(self.state_of(tid), "unknown" if again else "told")
+                    self.assertLessEqual(len(self.server.dms), 2)
+                    if not again:
+                        self.assertTrue(self.server.dms[seen][1].startswith("You may have read this already"))
+                        self.assertIn("one of my answers in Launch", self.server.dms[seen][1])
+
+    def test_an_entry_nobody_can_be_told_about_asks_the_server_nothing(self):
+        with patch.object(gw, "_verified_connection", lambda: ("", "")):
+            self.lose()
+        with patch.object(gw, "resolve_destination", side_effect=AssertionError):
+            self.polled()
+            gw._tell_lost_replies()
+            gw._change_lost_replies({TID: {"gave_up_at": 1.0, "agent": AGENT, "owner": NEXT_OWNER}})
+            gw._tell_lost_replies()
+        self.assertEqual(self.server.dms, [])
 
     def test_a_crash_around_the_notice_s_file_neither_loses_nor_doubles_it(self):
         self.lose()
@@ -717,8 +742,11 @@ class OutageTest(unittest.TestCase):
         self.assertIn("I couldn't get one of my answers", text)
 
     def test_sends_no_server_recognises_keep_the_short_window(self):
-        for lane in ("proactive", "withheld"):
-            self.assertEqual(gw._delivery_core(lane).backend.retry_schedule, outbox.RetrySchedule())
+        self.assertEqual(gw._delivery_core("withheld").backend.retry_schedule, outbox.RetrySchedule())
+        schedule = gw._delivery_core("proactive").backend.retry_schedule
+        self.assertEqual(schedule("proactive-1~x"), outbox.RetrySchedule())
+        self.assertEqual(schedule("proactive-owner-notice-lost-replies-1-b2~x"), outbox.REPLY_RETRY)
+        self.assertFalse(outbox.RetrySchedule().tried_time)
         self.assertEqual(outbox.RetrySchedule().window_s, 600.0)
 
 

@@ -99,8 +99,9 @@ def age_retry(root: Path, item_id: str, seconds: float, failures: int = 20) -> N
     record = json.loads(path.read_text())
     for key in ("started_at", "deadline", "next_attempt_at"):
         record["retry"][key] -= seconds
-    record["retry"]["counted_at"] -= seconds
-    record["retry"]["spent_s"] += seconds
+    if "spent_s" in record["retry"]:
+        record["retry"]["counted_at"] -= seconds
+        record["retry"]["spent_s"] += seconds
     record["retry"]["failures"] = max(record["retry"]["failures"], failures)
     path.write_text(json.dumps(record, sort_keys=True))
 

@@ -50,7 +50,7 @@ class DesignAClaimBackend:
     capabilities = BackendCapabilities(supports_force_release=True)
 
     def __init__(self, root: Path, reclaim_ttl_s: float = 300.0,
-                 retry_schedule: Optional[outbox.RetrySchedule] = None,
+                 retry_schedule: "outbox.RetrySchedule | Callable[[str], outbox.RetrySchedule] | None" = None,
                  clock=time.time, republish_delivered: bool = True,
                  replace_refused: Optional[Callable[[str], Optional[str]]] = None,
                  marks_refused: bool = True):
@@ -131,8 +131,9 @@ class DesignAClaimBackend:
                 return None
             # A recorded receipt or an interrupted send is settled first, never spent as a retry.
             unsettled = outbox.dispatch_unsettled(outbox._read_item(self.root, item_id))
-            if self.retry_schedule is not None and not unsettled and not outbox.retry_ready_locked(
-                    self.root, item_id, self.retry_schedule, self.clock()):
+            schedule = self.retry_schedule(item_id) if callable(self.retry_schedule) else self.retry_schedule
+            if schedule is not None and not unsettled and not outbox.retry_ready_locked(
+                    self.root, item_id, schedule, self.clock()):
                 if recovered_torn:
                     outbox._release_locked(self.root, item_id, worker)
                 return None

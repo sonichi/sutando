@@ -253,6 +253,34 @@ def never_connected(exc: BaseException) -> bool:
     return isinstance(reason, (ConnectionRefusedError, socket.gaierror))
 
 
+class AG2SpaceRoomFileProvider:
+    """Uploads one file into a room through the injected `upload(room, path) -> (ok, reason)`. The server gives every
+    upload a new event and recognises no repeat, so one that may have landed is never sent again."""
+
+    capabilities = ProviderCapabilities(reconcile_capable=False, idempotent_send=False)
+
+    def __init__(self, upload: "Callable[[str, str], tuple[bool, str]]", nothing_sent: "tuple[str, ...]", unclear: str):
+        self._upload, self._nothing_sent, self._unclear = upload, nothing_sent, unclear
+
+    def deliver(self, item_id: str, payload: bytes, idempotency_key: str) -> DeliveryReceipt:
+        try:
+            file = json.loads(payload.decode("utf-8"))
+            room, path = file["room_id"], file["path"]
+        except (UnicodeDecodeError, ValueError, KeyError, TypeError) as e:
+            raise ProviderPermanentRefused(f"malformed file item {item_id}: {e}") from e
+        ok, reason = self._upload(room, path)
+        if ok:
+            return DeliveryReceipt(outcome=DeliveryOutcome.CONFIRMED, destination=room)
+        if reason in self._nothing_sent:
+            raise ProviderRefused(reason)
+        if reason == self._unclear:
+            raise ProviderIndeterminate(reason)
+        raise ProviderPermanentRefused(reason, reason=f"refused: {reason}")
+
+    def reconcile(self, attempt: DeliveryAttempt) -> Optional[DeliveryReceipt]:
+        return None
+
+
 class AG2SpaceRoomMessageProvider:
     """Sends one message to an AG2 Space room, optionally inside a thread (`thread_root`), through
     the injected room sender. Only a Matrix event id proves delivery, and it is durably recorded
