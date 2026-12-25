@@ -1216,6 +1216,16 @@ class CutShort(Base):
                     self.start(screen)
                     self.assertEqual(len(self.said()), int(told), "an older pick silences nothing")
 
+    def test_the_same_switch_typed_by_the_person_after_ours_was_refused_is_theirs(self):
+        to = "claude-opus-5-5"
+        done, no = "Set model to Opus 5.5 and saved as your default for new sessions", f"Model '{to}' is not available"
+        for result, said, told in ((las.HELD, done, 0), (las.UNAVAILABLE, done, 0), (las.UNAVAILABLE, no, 1), (las.HELD, no, 1),
+                                   (las.STARTED, done, 1), (las.SWITCHED, done, 1)):
+            with self.subTest(result=result, said=said):
+                self.left(result, to=to, **({"unavailable": [to]} if result == las.UNAVAILABLE else {}))
+                self.start(f"❯ go on\n❯ /model {to}\n  ⎿ \u00a0{said}\n\n{BOX}")
+                self.assertEqual(len(self.said()), told)
+
     def test_a_limit_the_owner_heard_of_is_not_told_again_by_a_monitor_that_restarts_in_its_menu(self):
         def tries(memo, n, start, run=None):
             for i in range(n):

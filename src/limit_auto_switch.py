@@ -320,8 +320,8 @@ def cut_short(workspace: Path, session: str, seat: Optional[str], pane: Optional
     ours = {ASKED: ("/model",), HELD: ("/model", f"/model {to}"), UNAVAILABLE: ("/model", f"/model {to}")}.get(row["result"], (f"/model {to}",))
     if typed not in ours + (("/model",) if row["result"] == STARTED else ()):
         return False            # someone went on there since
-    if typed == "/model" and was_set:
-        return False            # the monitor only reads that menu: the person picked a model in it
+    if was_set and (typed == "/model" or row["result"] in (HELD, UNAVAILABLE)):
+        return False            # the monitor only reads that menu, and its own switch was refused: the person set a model
     who, what = (f"{seat} hit", "its") if seat else ("I hit", "my")
     # The ledger names the limited model, or the id of the one in use when the limit named none.
     limit = f"{what} {row['from']} limit" if re.fullmatch(r"[A-Z][a-z]+", str(row.get("from") or "")) else "a usage limit"
