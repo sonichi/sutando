@@ -392,6 +392,28 @@ class ReplyHandlerTests(unittest.TestCase):
         self.h.offer(event(reply_for(self.mgr.get(tui.id), "open_terminal"), eid="$e3"))
         self.assertEqual(len(list(actions_dir(self.ws).glob("*.json"))), 1)
 
+    def test_a_tap_whose_acceptance_could_not_be_saved_hands_the_driver_nothing(self):
+        """The accepted state is on disk before the action leaves; a refused save stops both."""
+        from unittest import mock
+        events_dir(self.ws).mkdir(parents=True)
+        (events_dir(self.ws) / "core-2-g8.json").write_text(json.dumps({
+            "schema": "space.ag2.hitl.runtime_event.v1", "session": "core-2", "socket": "/tmp/s.sock",
+            "runtime": "claude", "kind": "permission", "prompt": "Do you want to proceed?", "guard": "g8",
+            "observed_ms": 1, "options": [{"id": "1", "label": "Yes"}, {"id": "3", "label": "No"}]}))
+        ingest(self.mgr, self.ws)
+        tui = next(r for r in self.mgr.active() if r.guard == "g8")
+        # The store replaces through a different call on Windows.
+        replace = "hitl.manager._replace_write_through" if sys.platform == "win32" else "hitl.manager.os.replace"
+        with mock.patch(replace, side_effect=OSError(5, "not written")):
+            with self.assertRaises(OSError):
+                self.h.offer(event(reply_for(tui, "1"), eid="$e2"))
+        self.assertEqual(self.mgr.get(tui.id).status, "pending", "the acceptance did not land")
+        self.assertEqual(list(actions_dir(self.ws).glob("*.json")), [], "so no action reached the driver")
+        self.h.offer(event(reply_for(tui, "1"), eid="$e2"))
+        self.assertEqual(self.mgr.get(tui.id).status, "in_progress")
+        self.assertEqual([p.name for p in actions_dir(self.ws).glob("*.json")], [f"{tui.id}.json"],
+                         "the same tap, served again once the save works, is handed on once")
+
     def test_turn_on_action_is_reported_after_an_applied_click_and_only_then(self):
         """A producer that needs a turn sets turn_on_action; the handler reports it so the caller
         keeps the click on the task path. A plain requirement, a rejection and a stale click all

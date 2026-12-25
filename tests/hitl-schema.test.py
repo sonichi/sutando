@@ -327,6 +327,7 @@ class ManagerTests(unittest.TestCase):
             self.mgr.apply_action(reply_for(stale, expected_revision=9), patch=lambda r: r.subject.update(never="written"))
         self.assertNotIn("never", self.mgr.get(stale.id).subject, "a refused action runs no patch")
 
+    @unittest.skipIf(sys.platform == "win32", "a directory cannot be opened for fsync on Windows")
     def test_save_fsyncs_the_store_directory_after_the_replace_and_raises_when_it_fails(self):
         """The record is durable, or the caller hears that it may not be."""
         req = make_req()
@@ -344,6 +345,71 @@ class ManagerTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 self.mgr.store.save(req)
         self.assertIsNotNone(self.mgr.store.load(req.id), "the replace stood; only its durability is in doubt")
+
+    def test_save_replaces_with_write_through_where_a_directory_cannot_be_opened(self):
+        """Windows: the record is durable through the replace itself, or the caller hears that it is not."""
+        from hitl import manager
+        import os as _os
+        req = make_req()
+        real_fsync, synced, moves = _os.fsync, [], []
+        with mock.patch.object(manager, "_DIR_FSYNC", False), \
+                mock.patch.object(manager, "_replace_write_through",
+                                  lambda src, dst: (moves.append((Path(src).parent, dst)), _os.replace(src, dst))[1]), \
+                mock.patch.object(_os, "fsync", lambda fd: (synced.append(_is_dir_fd(fd)), real_fsync(fd))[1]):
+            self.mgr.store.save(req)
+        root = Path(self.tmp.name)
+        self.assertEqual(moves, [(root, str(root / f"{req.id}.json"))], "one write-through replace onto the record")
+        self.assertEqual(synced, [False], "the record file is synced first; no directory handle is asked for")
+        self.assertEqual(self.mgr.store.load(req.id).status, "pending")
+        req.status = "in_progress"
+        with mock.patch.object(manager, "_DIR_FSYNC", False), \
+                mock.patch.object(manager, "_replace_write_through", side_effect=OSError(5, "not written through")):
+            with self.assertRaises(OSError):
+                self.mgr.store.save(req)
+        self.assertEqual(self.mgr.store.load(req.id).status, "pending", "a refused replace leaves the old record")
+        self.assertEqual([p.name for p in root.iterdir() if p.name.startswith(".tmp-")], [], "and no temp file")
+
+    def test_an_action_is_returned_only_after_its_acceptance_is_saved(self):
+        """apply_action hands the driver nothing when the save is refused, on either replace path."""
+        from hitl import manager
+        for dir_fsync, replace in ((True, "hitl.manager.os.replace"), (False, "hitl.manager._replace_write_through")):
+            req = self.mgr.create(make_req(guard=f"g-{dir_fsync}"))
+            with mock.patch.object(manager, "_DIR_FSYNC", dir_fsync), \
+                    mock.patch(replace, side_effect=OSError(5, "not written")):
+                with self.assertRaises(OSError):
+                    self.mgr.apply_action(reply_for(req))
+            stored = self.mgr.get(req.id)
+            self.assertEqual((stored.status, stored.chosen_action), ("pending", None), replace)
+
+    def test_the_write_through_replace_asks_windows_for_both_flags_and_raises_on_refusal(self):
+        from hitl import manager
+        import ctypes
+        calls = []
+        kernel = mock.Mock()
+        kernel.MoveFileExW.side_effect = lambda src, dst, flags: (calls.append((src, dst, flags)), 1)[1]
+        with mock.patch.object(ctypes, "WinDLL", return_value=kernel, create=True):
+            manager._replace_write_through("a.tmp", "a.json")
+        self.assertEqual(calls, [("a.tmp", "a.json", 0x9)], "replace existing, and write through")
+        kernel.MoveFileExW.side_effect = lambda src, dst, flags: 0
+        with mock.patch.object(ctypes, "WinDLL", return_value=kernel, create=True), \
+                mock.patch.object(ctypes, "get_last_error", return_value=5, create=True), \
+                mock.patch.object(ctypes, "WinError", lambda code: PermissionError(code, "refused"), create=True):
+            with self.assertRaises(PermissionError):
+                manager._replace_write_through("a.tmp", "a.json")
+
+    @unittest.skipUnless(sys.platform == "win32", "calls the Windows kernel")
+    def test_the_write_through_replace_on_a_real_windows_folder(self):
+        from hitl import manager
+        root = Path(self.tmp.name) / "it's a folder"
+        root.mkdir()
+        (root / "new.tmp").write_text("new", encoding="utf-8")
+        (root / "record.json").write_text("old", encoding="utf-8")
+        manager._replace_write_through(str(root / "new.tmp"), str(root / "record.json"))
+        self.assertEqual((root / "record.json").read_text(encoding="utf-8"), "new")
+        self.assertFalse((root / "new.tmp").exists())
+        with self.assertRaises(FileNotFoundError):
+            manager._replace_write_through(str(root / "gone.tmp"), str(root / "record.json"))
+        self.assertEqual((root / "record.json").read_text(encoding="utf-8"), "new", "a refused replace changes nothing")
 
     def test_apply_action_stale_leaves_state_untouched(self):
         req = self.mgr.create(make_req())
