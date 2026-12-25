@@ -1527,6 +1527,17 @@ class TestMainAutoAnswerWiring(unittest.TestCase):
         self.assertEqual(payload["auto_answered"]["kind"], "fable-limit")
         self.assertEqual(payload["auto_answered"]["key"], "Enter")
 
+    def test_a_menu_sutando_is_reading_asks_nobody_and_one_left_open_does(self):
+        from unittest.mock import patch
+        import time as _time
+        menu = ("  Select model\n  ❯ 1. Opus  Opus 5.5 · For complex work\n    2. Haiku  Haiku 5.5 · Fastest\n\n"
+                "  s to use this session only · Enter to save · Esc to cancel\n")
+        rec = {"session": "sutando-core", "opened_at": _time.time(), "claim_window_s": 45.0, "dismiss_after_s": 5.0, "attended_s": 45.0}
+        for kept, state in ((rec, "running"), ({**rec, "opened_at": _time.time() - 60}, "blocked-human"), (None, "blocked-human")):
+            with patch.object(_mod.self_opened_gate, "load", lambda *a: kept):
+                sent, payload = self._tick([], pane=menu)
+            self.assertEqual((sent, payload["state"]), ([], state))
+
     def test_caret_on_the_paying_option_is_escalated_never_typed(self):
         sent, payload = self._tick([], pane=_FABLE_LIMIT_UNFOCUSED)
         self.assertEqual(sent, [])

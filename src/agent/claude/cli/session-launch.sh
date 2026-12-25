@@ -692,6 +692,14 @@ drop_claude_plugins() {
   tmux -S "$TMUX_SOCKET" set-environment -t "=$SESSION" SUTANDO_TASK_WATCH_MOD "" 2>/dev/null || true
 }
 
+# Claude Code refuses a --session-id that already has a transcript, so a retry after a start
+# that got as far as writing one begins a new session. Only that pair goes: the model pin stays.
+drop_used_session_id() {
+  [ "${SESSION_ARGS[0]:-}" = --session-id ] || return 0
+  compgen -G "$CLAUDE_CONFIG_DIR/projects/*/${SESSION_ARGS[1]}.jsonl" >/dev/null || return 0
+  SESSION_ARGS=("${SESSION_ARGS[@]:2}")
+}
+
 # Waits for the claude just started in pane $1; one that quits at start is started exactly once more,
 # in the same pane, without plugins. Sets CLAUDE_LAUNCH_NOTE (retried) or CLAUDE_LAUNCH_FAILURE (returns 1).
 confirm_claude_or_retry_without_plugins() {
@@ -702,6 +710,7 @@ confirm_claude_or_retry_without_plugins() {
   first="$CLAUDE_QUIT"
   if drop_claude_plugins; then
     echo "  ⚠ core quit at start: $first; starting it once more without plugins" >&2
+    drop_used_session_id
     if respawn_claude_pane "$1" && claude_pane_settles "$1"; then
       CLAUDE_LAUNCH_NOTE="core quit at start: $first; restarted without plugins"
       return 0
