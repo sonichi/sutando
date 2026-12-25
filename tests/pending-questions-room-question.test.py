@@ -1154,6 +1154,40 @@ class TheServerAnswersNotFoundToOperationInspectForACard(Cli):
         self.assertEqual(rc, 1, "the first ask's card is not the second's")
         self.assertEqual(pqa.RoomAsks(self.ws).get(self.ask_id)["question_id"], "rq_first")
 
+    def _texted_earlier(self, seconds_ago):
+        """The first ask went out as text `seconds_ago` seconds before the second is recorded."""
+        rc, _, _ = self.run_cli("--not-asked", self.ask_id, "--why", "the tool was unavailable")
+        self.assertEqual(rc, 0)
+        asks = pqa.RoomAsks(self.ws)
+        rec = asks.get(self.ask_id)
+        rec["saved_at"] = pqa._iso(time.time() - seconds_ago)
+        asks._recs.write(self.ask_id, rec)
+        again = self.ask(self.task(name="task-2.txt"))
+        self.put(again["room_question"], "rq_again")
+        return self.run_cli("--asked", again["ask_id"], "--question-id", "rq_again"), again
+
+    def test_asked_as_text_yesterday_and_asked_again_today_with_a_card_links_the_new_card(self):
+        (rc, out, err), again = self._texted_earlier(86400)
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(pqa.RoomAsks(self.ws).get(again["ask_id"])["question_id"], "rq_again")
+
+    def test_two_asks_with_the_same_words_a_minute_apart_are_still_refused(self):
+        (rc, out, err), again = self._texted_earlier(60)
+        self.assertEqual(rc, 1)
+        self.assertIn("is not shown to be the question", err)
+        self.assertIsNone(pqa.RoomAsks(self.ws).get(again["ask_id"])["question_id"])
+
+    def test_an_earlier_ask_still_waiting_is_never_passed_over(self):
+        """Not yet sent as text, so its card may still come: the newer one is not taken for it."""
+        asks = pqa.RoomAsks(self.ws)
+        rec = asks.get(self.ask_id)
+        rec["saved_at"] = pqa._iso(time.time() - 86400)
+        asks._recs.write(self.ask_id, rec)
+        again = self.ask(self.task(name="task-2.txt"))
+        self.put(again["room_question"], "rq_again")
+        rc, _, err = self.run_cli("--asked", again["ask_id"], "--question-id", "rq_again")
+        self.assertEqual(rc, 1, err)
+
     def test_after_the_text_went_out_the_record_stays_so_a_tap_on_the_first_card_can_still_be_linked(self):
         self.put(self.call, "rq_1")                 # it did post; the answer was cut off
         rc, _, _ = self.run_cli("--not-asked", self.ask_id, "--why", "the answer was cut off")

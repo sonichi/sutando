@@ -623,6 +623,9 @@ def _reconcile_now(ws: Path, out: dict) -> None:
 
 
 CREATED_SKEW_SEC = 300.0
+# Two asks with the same words recorded closer together than this cannot be told apart by the
+# question alone; an earlier one that went out as text and was recorded this long before is not it.
+SAME_ASK_APART_SEC = 600.0
 
 
 def _operation_unknown_to_server(ws: Path, rec: dict) -> bool:
@@ -660,8 +663,14 @@ def _inspected_question(ws: Path, rec: dict, only: str) -> Optional[dict]:
                 return None                     # it is another ask's question
             continue                            # an earlier ask already linked to its own card
         if (other.get("room"), other.get("owner"), other.get("prompt"),
-                room_q.choices(other.get("options"))) == facts:
-            return None
+                room_q.choices(other.get("options"))) != facts:
+            continue
+        theirs = _epoch(other.get("saved_at"))
+        if made is not None and theirs and theirs > made + CREATED_SKEW_SEC:
+            continue                            # recorded after the card was made: not its ask
+        if other.get("texted_at") and saved and theirs and saved - theirs >= SAME_ASK_APART_SEC:
+            continue                            # asked as text long before this one was recorded
+        return None                             # the facts cannot tell which of the two it is
     return {"question_id": only, "operation": rec["operation_id"], "created_by": rcpt.get("created_by")}
 
 
