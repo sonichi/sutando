@@ -191,6 +191,17 @@ def _case_who_hears_what():
     assert _failed("task-106", dm, "owner", fate.REFUSED) == [bridge.unsent_message.given_up("discord")]
 
 
+def _case_whose_answer_when_the_task_is_put_away_or_cannot_be_read():
+    desk = types.SimpleNamespace(id=99)
+    archived = bridge.TASKS_DIR / "archive" / "2026-12" / "task-110.txt"
+    archived.parent.mkdir(parents=True, exist_ok=True)
+    archived.write_text("id: task-110\nuser_id: 42\ntask: hi\n")
+    assert bridge._whose_answer(desk, "task-110") == "to <@42> in <#99>"
+    (bridge.TASKS_DIR / "task-111.txt").mkdir()
+    assert bridge._whose_answer(desk, "task-111") == "to somebody in <#99>"
+    assert bridge._whose_answer(None, "task-112") == "to somebody"
+
+
 def _case_empty_answer():
     for task_id, tier, want in (("task-107", "owner", "My answer came out empty, so there was nothing to send. Please ask me again."),
                                 ("task-108", "team", "My answer to <@42> in <#99> came out empty, so there was nothing to send. Please ask me again.")):
@@ -224,6 +235,7 @@ def main():
     _case_emit_channel_raises()
     _case_who_hears_what()
     _case_empty_answer()
+    _case_whose_answer_when_the_task_is_put_away_or_cannot_be_read()
 
     print("PASS — Discord attachment failures are visible, audited, and observable")
 
