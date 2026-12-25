@@ -99,6 +99,8 @@ def age_retry(root: Path, item_id: str, seconds: float, failures: int = 20) -> N
     record = json.loads(path.read_text())
     for key in ("started_at", "deadline", "next_attempt_at"):
         record["retry"][key] -= seconds
+    record["retry"]["counted_at"] -= seconds
+    record["retry"]["spent_s"] += seconds
     record["retry"]["failures"] = max(record["retry"]["failures"], failures)
     path.write_text(json.dumps(record, sort_keys=True))
 
@@ -260,7 +262,7 @@ class TheRule(_Bridge):
         self.assertEqual(gw._load_ack_first(), {})
 
     def test_a_park_left_by_an_older_window_is_reopened_never_quarantined(self):
-        self.older_window_runs_out(failures=20)      # parked before the claim
+        self.older_window_runs_out(failures=20)      # a window long run out
 
     def test_a_window_that_runs_out_during_a_send_is_reopened_too(self):
         self.older_window_runs_out(failures=4)       # parked by the failed send itself

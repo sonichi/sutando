@@ -48,8 +48,10 @@ from typing import Callable, Optional
 
 try:
     from .file_lock import lock_fd
+    from .tried_time import counted_gap
 except ImportError:
     from file_lock import lock_fd
+    from tried_time import counted_gap
 
 CLAIMS_DIR = ".claims"
 LOCKS_DIR = ".claim-locks"
@@ -988,6 +990,7 @@ def attempts_for(root: Path, item_id: str) -> int:
 
 @dataclass(frozen=True)
 class RetrySchedule:
+    """`window_s` is time spent trying (tried_time): asleep, or with the sender off, none passes."""
     window_s: float = 600.0
     initial_delay_s: float = 2.0
     max_delay_s: float = 30.0
@@ -1028,8 +1031,9 @@ def late_reply_note(written: "float | None", now: float) -> str:
     return f"(written {'on' if ' at ' in when else 'at'} {when})"
 
 
-def _retry_exhausted(retry: dict, now: float) -> bool:
-    return now >= retry["deadline"] and retry["failures"] >= retry.get("min_attempts", 5)
+def _retry_exhausted(retry: dict) -> bool:
+    return (retry["spent_s"] >= retry["deadline"] - retry["started_at"]
+            and retry["failures"] >= retry.get("min_attempts", 5))
 
 
 def retry_ready_locked(root: Path, item_id: str, schedule: RetrySchedule,
@@ -1038,7 +1042,7 @@ def retry_ready_locked(root: Path, item_id: str, schedule: RetrySchedule,
     d = _read_item(root, item_id)
     retry = d.get("retry")
     if retry is None:
-        retry = {"started_at": now, "deadline": now + schedule.window_s,
+        retry = {"started_at": now, "deadline": now + schedule.window_s, "spent_s": 0.0, "counted_at": now,
                  "next_attempt_at": now, "failures": 0, "min_attempts": schedule.min_attempts,
                  "initial_delay_s": schedule.initial_delay_s,
                  "max_delay_s": schedule.max_delay_s}
@@ -1048,8 +1052,8 @@ def retry_ready_locked(root: Path, item_id: str, schedule: RetrySchedule,
         valid = (isinstance(retry, dict)
                  and all(math.isfinite(retry[k]) for k in (
                      "started_at", "deadline", "next_attempt_at", "initial_delay_s", "max_delay_s"))
-                 and retry["started_at"] <= retry["next_attempt_at"]
                  and retry["started_at"] < retry["deadline"]
+                 and math.isfinite(retry.get("spent_s", 0.0)) and math.isfinite(retry.get("counted_at", now))
                  and 0 < retry["initial_delay_s"] <= retry["max_delay_s"]
                  and isinstance(retry["failures"], int) and retry["failures"] >= 0
                  and isinstance(retry.get("min_attempts", 5), int)
@@ -1060,24 +1064,27 @@ def retry_ready_locked(root: Path, item_id: str, schedule: RetrySchedule,
     if not valid:
         park_item(root, item_id, "invalid-retry-state")
         return False
-    if _retry_exhausted(retry, now):
-        park_item(root, item_id, "retry-window-exhausted")
-        return False
-    return now >= retry["next_attempt_at"]
+    # Never parked here, so a real try always comes before a message is given up. A pause longer than any
+    # planned one means the clock was set back.
+    return now >= retry["next_attempt_at"] or retry["next_attempt_at"] - now > retry["max_delay_s"]
 
 
 def retry_failed_locked(root: Path, item_id: str, now: float) -> None:
-    """Persist failure accounting and the next eligible time under the claim lock."""
+    """Persist failure accounting and the next eligible time under the claim lock. A record from before the
+    time spent trying was kept starts at none: how much of its age was sleep is not known."""
     d = _read_item(root, item_id)
     retry = d["retry"]
+    last = retry.get("counted_at", now)
+    retry["spent_s"] = retry.get("spent_s", 0.0) + counted_gap(last, now, retry["next_attempt_at"] - last)
+    retry["counted_at"] = now
     retry["failures"] += 1
     delay = min(retry["max_delay_s"],
                 retry["initial_delay_s"] * 2 ** min(retry["failures"] - 1, 30))
-    retry["next_attempt_at"] = (min(now + delay, retry["deadline"])
-                                if now < retry["deadline"] else now + delay)
+    left = retry["deadline"] - retry["started_at"] - retry["spent_s"]
+    retry["next_attempt_at"] = now + (min(delay, left) if left > 0 else delay)
     d["attempts"] = int(d.get("attempts", 0)) + 1
     d.pop("dispatching", None)  # a definite refusal: nothing is in doubt, in this same write
-    if _retry_exhausted(retry, now):
+    if _retry_exhausted(retry):
         d.update(status="PARKED", reason="retry-window-exhausted")
     _write_item(root, item_id, d)
 

@@ -65,6 +65,24 @@ def main() -> int:
     check(5 <= len(lane.posts) <= 30 and item.get("attempts") == len(lane.posts),
           f"1. bounded, and every attempt is counted on the item ({len(lane.posts)} POSTs, {item.get('attempts')} counted)")
 
+    down = [True]
+
+    def offline_first(payload):
+        if down[0]:
+            raise urllib.error.URLError(socket.gaierror(8, "nodename"))
+        return {"ok": True, "event_id": "$1"}
+    lane = pl.Lane(gb, ISO, offline_first)
+    lane.write("proactive-asleep.txt", "nudge\n")
+    lane.backend().clock = lambda: now[0]
+    for asleep, offline in ((0, 300), (3 * 86400, 60), (0, 0)):
+        now[0] += asleep
+        down[0] = bool(offline)
+        for _ in range(offline or 60):
+            lane.drain()
+            now[0] += 1
+    arrived = [i.get("status") for i in lane.items()]
+    check(arrived == ["DELIVERED"], f"2. five minutes offline, three days asleep, a minute offline: it arrives ({arrived})")
+
     for reason, label in ((ConnectionRefusedError(61, "refused"), "refused"),
                           (socket.gaierror(8, "nodename"), "DNS")):
         lane, item = one(urllib.error.URLError(reason), "proactive-net")

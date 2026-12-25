@@ -1067,7 +1067,10 @@ keep their details; an older one still owed to the owner stays as a bare mark. A
 as `<name>.damaged-<time>`, and the owner is told that it was damaged. A result the broker
 accepted and then dead-lettered is offered 9 times in all (about ten minutes), not for the
 window: a resend is recognised by its id and posts nothing new. A reply already waiting when
-the bridge is updated keeps the window it started with. A later reply in the same room waits
+the bridge is updated keeps the length of the window it started with. The window is time spent
+trying (`src/tried_time.py`): from one failed try to the next, at most the planned pause and a minute count.
+So the time a computer was asleep or the bridge was off does not pass, and a reply is only given up right after
+a real try. A later reply in the same room waits
 at most two minutes for an earlier one, so after an outage replies can arrive out of order.
 
 Success means **accepted by the gateway**, including result-ID deduplication and

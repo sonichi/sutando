@@ -12063,7 +12063,7 @@ def _deliver_result_payload(tid: str, broker_tid: str, body: str,
         retry = record.get("retry", {})
         line = (f"result {tid}: pending retry or delivery claim "
                 f"(attempts={core.backend.attempts(item_id)}, "
-                f"next={retry.get('next_attempt_at')}, deadline={retry.get('deadline')})")
+                f"next={retry.get('next_attempt_at')}, tried_s={round(retry.get('spent_s', 0))})")
         _log_backoff((item_id, "pending"), line)        # a day or more of waiting: not once a second
         return False
     if res.outcome is CoreDeliveryOutcome.CONFIRMED:
@@ -12097,7 +12097,7 @@ def _deliver_result_payload(tid: str, broker_tid: str, body: str,
     line = (f"result POST not confirmed for {tid} "
             f"({res.outcome.value if res.outcome else '?'}: {res.detail}) — "
             f"status={record.get('status')}, reason={record.get('reason')}, "
-            f"next={retry.get('next_attempt_at')}, deadline={retry.get('deadline')}")
+            f"next={retry.get('next_attempt_at')}, tried_s={round(retry.get('spent_s', 0))}")
     if relay:
         _log_backoff((item_id, "unconfirmed"), line)
     else:

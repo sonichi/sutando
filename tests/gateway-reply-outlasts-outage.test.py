@@ -129,7 +129,7 @@ class OutageTest(unittest.TestCase):
         """A reply given up on, and the server answering again."""
         self.reply(**kw)
         self.server.down = 503
-        self.run_for(25 * HOUR, [kw.get("tid", TID)], step=900.0)
+        self.run_for(27 * HOUR, [kw.get("tid", TID)], step=900.0)
         self.polled()
 
     def drain(self, passes=1, step=30.0):
@@ -182,6 +182,38 @@ class OutageTest(unittest.TestCase):
                     self.assertIn("The plan is A.", self.text(tid))
                     self.assertEqual(outbox.item_status(self.results / ".outbox", tid), "DELIVERED")
         self.assertEqual(self.notices(), [])
+
+    def test_a_reply_outlasts_days_asleep(self):
+        for trouble, lands in ((503, False), ("timeout", True)):
+            with self.subTest(trouble=trouble):
+                tid = f"task-asleep{lands}".lower()
+                self.reply(tid=tid)
+                self.server.down, self.server.lands = trouble, lands
+                self.run_for(5 * MINUTE, [tid], step=1.0)
+                self.now += 72 * HOUR
+                self.restart()
+                self.run_for(MINUTE, [tid], step=1.0)
+                self.server.down = None
+                self.run_for(16 * MINUTE, [tid], step=1.0)
+                self.assertEqual(outbox.item_status(self.results / ".outbox", tid), "DELIVERED")
+                self.assertIn("(written on January 15 at 11:50 AM)" if not lands else "The plan is A.", self.text(tid))
+                self.now = START
+        self.polled()
+        self.drain(2)
+        self.assertEqual((self.notices(), self.server.dms), ([], []))
+
+    def test_awake_all_day_without_a_connection_it_ends_after_a_day_and_the_owner_hears_once(self):
+        self.reply()
+        self.server.down = 503
+        self.run_for(23 * HOUR)
+        self.assertTrue((self.results / f"{TID}.txt").exists())
+        self.run_for(1.5 * HOUR)
+        self.assertFalse((self.results / f"{TID}.txt").exists())
+        self.server.down = None
+        for _ in range(3):
+            self.polled()
+            self.drain(2)
+        self.assertEqual(len(self.server.dms), 1)
 
     def test_the_pauses_grow_to_fifteen_minutes(self):
         self.reply()
@@ -418,7 +450,7 @@ class OutageTest(unittest.TestCase):
         self.owner = self.server.owner = NEXT_OWNER
         self.server.members = {AGENT, NEXT_OWNER}
         self.restart()
-        self.run_for(25 * HOUR, step=900.0)
+        self.run_for(27 * HOUR, step=900.0)
         self.polled()
         self.drain(3)
         self.assertEqual((self.server.dms, self.notices(), self.state_of()), ([], [], None))
@@ -533,7 +565,7 @@ class OutageTest(unittest.TestCase):
         self.server.down = 503
         self.run_for(MINUTE)
         self.owner = OWNER
-        self.run_for(25 * HOUR, step=900.0)
+        self.run_for(27 * HOUR, step=900.0)
         self.polled()
         self.drain(3)
         self.assertEqual((self.server.dms, self.state_of()), ([], None))
