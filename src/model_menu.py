@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Reads Claude Code's open `/model` menu whole, and closes it; nothing is ever chosen in it.
 
-In a low window the list shows a few rows and scrolls. `read` moves the mark with Down only (it comes round at the end),
-looks after every key, once round, puts the rows together by their numbers, and closes the menu with Escape. The keys it presses
+`read` moves the mark with Down only (it comes round at the end), once round, looks after every key, puts the rows together by their numbers, and closes the menu with Escape. The keys it presses
 are Down and Escape: neither chooses, and Down in an empty input box does nothing, so a key that lands late is harmless
-(Up would call back an earlier message there). A list counts only when it is whole, 1 to the last row, every line of
+(Up would call back an earlier message there). It goes round where the whole list is in view too: what the menu says
+about a row may show only while that row is marked, and in a low window the list scrolls. A list counts only when it is whole, 1 to the last row, every line of
 every look recognized (runtime_models.menu_frame), no number seen with two texts, and the window unchanged.
 
     python3 src/limit_auto_switch.py read-menu ...   # the same reading by hand
@@ -71,11 +71,11 @@ def _walk(look, press, sleep, clock):
             if rows.setdefault(number, text) != text:
                 return None, " ".join(text.split())
         more = more or frame["more"]
-        if len(frame["rows"]) + frame["more"] == total or (first is not None and frame["at"] == first):
+        if first is not None and frame["at"] == first:
             whole = sorted(rows) == list(range(1, len(rows) + 1))
             return (rows, "") if whole and len(rows) + more == total else (None, "a row is missing")
         first = frame["at"] if first is None else first
-        if clock() - start > OPEN_S / 2 or not runtime_models.menu_open(look()):
+        if clock() - start > OPEN_S / 2 or _gone(look, sleep):
             break
         at = frame["at"]
         press("Down")
@@ -88,15 +88,23 @@ def _walk(look, press, sleep, clock):
     return None, "the list could not be read to its end"
 
 
+def _gone(look, sleep) -> bool:
+    """Whether the menu is closed: two looks in a row without it, since a half-drawn one may lack its last line."""
+    if runtime_models.menu_open(look()):
+        return False
+    sleep(LOOK_S)
+    return not runtime_models.menu_open(look())
+
+
 def _close(look, press, sleep, clock) -> bool:
     """Escape only while the menu is seen open, and again only after CLOSE_S: two quick ones mean something else."""
     for _ in range(CLOSES):
-        if not runtime_models.menu_open(look()):
+        if _gone(look, sleep):
             return True
         press("Escape")
         end = clock() + CLOSE_S
         while clock() < end:
             sleep(LOOK_S)
-            if not runtime_models.menu_open(look()):
+            if _gone(look, sleep):
                 return True
     return False
