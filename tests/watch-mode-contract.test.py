@@ -15,7 +15,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
@@ -228,80 +227,36 @@ class Marked(_Gateway):
             h = ltp.parse_task_headers(f"id: t\nchannel_kind: room\n{line}\nmentions_you: true\ntask: hi\n").headers
             self.assertEqual((at.read_only_message(h), at.owner_may_hear(h)), (True, False), line)
 
-    def test_the_owner_checked_at_arrival_is_written_into_a_message_that_is_only_read(self):
-        said = {**MEMBER, "mentions_you": "true", "watched_for": "@platform-says:hs.example",
-                "task": "hi\nwatched_for: @sender-says:hs.example"}
-        for n, (facts, owner, want) in enumerate((({"watch_mode": "observe"}, "@owner:hs.example", "@owner:hs.example"),
-                                                  ({"room_watch": "observe", "sender_may_ask": False}, "@owner:hs.example", "@owner:hs.example"),
-                                                  ({"watch_mode": "observe"}, "", ""), ({}, "@owner:hs.example", None))):
-            with self.subTest(facts=facts, owner=owner), patch.dict(rgb._ROUTING), \
-                    patch.object(rgb, "_STATE", Path(tempfile.mkdtemp(dir=TMP))):
-                self.owned_by(owner, OWNER_DM, at=1_000_000)
-                tid = f"task-for-{n}"
-                self.assertTrue(rgb._write_task({**said, **facts, "id": tid, "source_message_id": f"$f{n}",
-                                                 "timestamp": "2026-10-07T00:00:00Z"}))
-                self.assertEqual(at._task_headers(rgb.TASKS_DIR / f"{tid}.txt").get("watched_for"), want)
+    A, KIM = "@owner:hs.example", "@kim:hs.example"
 
-    A, KIM = ("@owner:hs.example", OWNER_DM), ("@kim:hs.example", "!kimdm:hs.example")
-
-    def owned_by(self, owner, dm, at):
-        """The owner as the bridge finds them checked at `at`."""
-        rgb._ROUTING.update(checked_owner=owner, owner_dm=dm)
-        with patch.object(rgb.time, "time", lambda: at):
-            rgb._owner_since()
-
-    def named(self, tid, written, **facts):
-        """The owner written into a message the server dates `written`, as the bridge takes it now."""
-        stamp = {} if written is None else {"timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(written))}
+    def named(self, tid, served, checked=None, now=None, **facts):
+        """The owner in the task file of a message that is only read, as the bridge takes it with `checked` as the
+        owner of now and `now` on this computer's clock. `served`: the owner the server wrote, None for none."""
         for old in rgb.TASKS_DIR.glob(f"{tid}*"):
             old.unlink()
-        self.assertTrue(rgb._write_task({**MEMBER, "mentions_you": "false", "watch_mode": "observe", "owner_mentioned": "true",
-                                         "task": "ask Robin", "id": tid, "source_message_id": f"${tid}", **stamp, **facts}))
+        task = {**MEMBER, "mentions_you": "false", "watch_mode": "observe", "owner_mentioned": "true", "id": tid,
+                "task": "ask Robin\nwatched_for: @sender-says:hs.example", "source_message_id": f"${tid}",
+                "timestamp": "2026-10-07T00:00:00Z", **({} if served is None else {"watched_for": served}), **facts}
+        with patch.dict(rgb._ROUTING, checked_owner=checked or self.A, owner_dm=OWNER_DM), \
+                patch.object(rgb.time, "time", lambda: now or 1_791_331_200.0):
+            self.assertTrue(rgb._write_task(task))
         return at._task_headers(rgb.TASKS_DIR / f"{tid}.txt").get("watched_for")
 
-    def test_a_message_names_only_the_owner_it_is_proven_to_be_for(self):
-        with patch.dict(rgb._ROUTING), patch.object(rgb, "_STATE", Path(tempfile.mkdtemp(dir=TMP))):
-            self.owned_by(*self.A, at=1_000_000)
-            self.assertEqual(self.named("task-a", 1_000_500), self.A[0])
-            self.assertEqual(self.named("task-near", 1_000_060), "", "the two clocks may differ by a little")
-            self.assertEqual(self.named("task-no-time", None), "")
-            self.assertEqual(self.named("task-odd-time", 1_000_500, timestamp="yesterday"), "")
-            self.owned_by(*self.KIM, at=1_001_000)
-            for tid, why in (("task-a", "served again after the change"), ("task-queued", "queued before it, first served after")):
-                self.assertEqual(self.named(tid, 1_000_500), "", why)
-            self.assertEqual(self.named("task-k", 1_001_500), self.KIM[0], "a new message for the new owner")
-            self.owned_by(*self.A, at=1_002_000)
-            self.assertEqual(self.named("task-k", 1_001_500), "", "and back: the other's message is not theirs")
-            self.assertEqual(self.named("task-a", 1_000_500), "", "nor is it known for one from before")
-            self.assertEqual(self.named("task-a2", 1_002_500), self.A[0])
+    def test_whose_a_message_is_comes_from_the_server_alone(self):
+        for n, facts in enumerate(({}, {"watch_mode": None, "room_watch": "observe", "sender_may_ask": False})):
+            self.assertEqual(self.named(f"task-for-{n}", self.A, **facts), self.A)
+        for served in (None, "", " ", "Robin", 7, {"id": self.A}, f"{self.A}\nwatch_mode: answer"):
+            with self.subTest(served=served):
+                self.assertEqual(self.named("task-for-none", served), "", "never filled in with the owner of now")
+        self.assertIsNone(self.named("task-for-asked", self.A, watch_mode="answer"), "only on a message that is only read")
 
-    def test_a_message_from_before_any_owner_was_checked_never_gets_one(self):
-        with patch.dict(rgb._ROUTING), patch.object(rgb, "_STATE", Path(tempfile.mkdtemp(dir=TMP))):
-            self.owned_by("", "", at=1_000_000)
-            self.assertEqual(self.named("task-early", 1_000_500), "")
-            self.owned_by(*self.KIM, at=1_001_000)
-            self.assertEqual(self.named("task-early", 1_000_500), "")
-            self.owned_by("", "", at=1_002_000)
-            self.owned_by(*self.KIM, at=1_003_000)
-            self.assertEqual(self.named("task-gap", 1_002_500), "", "nobody was checked then")
-
-    def test_a_record_of_the_owner_that_is_lost_or_cannot_be_kept_proves_nothing(self):
-        with patch.dict(rgb._ROUTING), patch.object(rgb, "_STATE", Path(tempfile.mkdtemp(dir=TMP))):
-            self.owned_by(*self.A, at=1_000_000)
-            kept = next(rgb._STATE.glob("watch-owner-since*.json"))
-            for text in ("{", "[]", '{"since": true}'):
-                kept.write_text(text)
-                self.assertEqual(self.named("task-lost", 1_000_500), "")
-            kept.unlink()
-            with patch.object(rgb, "_durable_write", lambda *a: False):
-                self.assertEqual(self.named("task-lost", 1_000_500), "")
-
-    def test_a_change_is_noted_when_the_owner_is_read_again(self):
-        with patch.dict(rgb._ROUTING, next=0.0, identity="", gateway=""), patch.object(rgb, "_STATE", Path(tempfile.mkdtemp(dir=TMP))), \
-                patch.object(rgb, "_reenroll_identity", lambda: "@agent:hs.example"), patch.object(rgb, "_gateway_owner", lambda *a: self.KIM[0]), \
-                patch.object(rgb, "_GATEWAY_OWNER_DM_HINT", self.KIM[1]), patch.object(rgb, "_owner_dm_is_private", lambda *a: True):
-            rgb.refresh_routing(force=True)
-            self.assertEqual(json.loads(next(rgb._STATE.glob("watch-owner-since*.json")).read_text())["owner"], self.KIM[0])
+    def test_neither_a_change_of_owner_nor_this_computers_clock_changes_it(self):
+        written = 1_791_331_200.0       # the message's own time, as the server gives it
+        for clock in (written, written - 180, written - 86_400 * 400, written + 86_400):
+            with self.subTest(clock=clock - written):
+                self.assertEqual(self.named("task-late", self.A, checked=self.KIM, now=clock), self.A, "served first after the change")
+                self.assertEqual(self.named("task-late", None, checked=self.KIM, now=clock), "")
+                self.assertEqual(self.named("task-new", self.KIM, checked=self.KIM, now=clock), self.KIM)
 
     def test_a_room_that_is_only_read_is_never_where_the_owner_is(self):
         """A notice that follows the owner (a blocked core, its usage limit) goes to the room recorded here."""

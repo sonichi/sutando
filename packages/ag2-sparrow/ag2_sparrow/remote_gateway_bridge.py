@@ -576,30 +576,11 @@ def _checked_connection() -> tuple:
     return (_reenroll_identity(), owner, room) if owner and room else ("", "", "")
 
 
-# A message counts for an owner only this long (s) after they were first checked: the two clocks may differ.
-OWNER_SINCE_MARGIN_S = 120.0
-
-
-def _owner_since() -> "tuple[str, float]":
-    """The owner checked now, and when this bridge first found them so; kept on disk. Any change, to nobody
-    and back to the same one included, starts anew, and so does a record that cannot be read or written."""
-    agent, owner, _dm = _checked_connection()
-    path = _STATE / f"watch-owner-since{_INST_SUFFIX}.json"
-    kept = _read_private_json(path) or {}
-    if (kept.get("agent"), kept.get("owner")) == (agent, owner) and type(kept.get("since")) in (int, float):
-        return owner, float(kept["since"])
-    now = time.time()
-    _durable_write(path, json.dumps({"agent": agent, "owner": owner, "since": now}))
-    return owner, now
-
-
 def _watched_for(task: dict) -> str:
-    """The owner a served message is proven to have been written for: the one checked now, if the server's time
-    of the message is after they were first checked. "" when that cannot be told; it is never filled in later.
-    The time stays the same when a task is served again, so a wait across a change of owner proves nothing."""
-    owner, since = _owner_since()
-    written = room_watcher.written_at(task)
-    return owner if owner and written is not None and written >= since + OWNER_SINCE_MARGIN_S else ""
+    """The agent's owner as the server wrote it on this message when it arrived there, "" when it did not. Only
+    that says whose it is: a stored task keeps it through every re-serve, and nothing here fills it in."""
+    owner = task.get("watched_for")
+    return owner if isinstance(owner, str) and gateway_instance.MATRIX_USER_RE.fullmatch(owner) else ""
 
 
 def _room_watcher() -> "room_watcher.Watcher | None":
@@ -618,7 +599,7 @@ def _room_watcher() -> "room_watcher.Watcher | None":
 def _watched_message(task: dict) -> "bool | None":
     """Whether the built-in watcher took this served message: True, its turn is closed with nothing said.
     False, it is not one that is only read. None, it could not be kept: it stays unserved and comes again.
-    One not proven to be for the owner of now is closed too, and nobody is told."""
+    One the server does not say is for the owner of now is closed too, and nobody is told."""
     if not ROOM_WATCH or _host_observes() or task.get("channel_kind") == "dm":
         return False
     headers = {**agent_triggers.served_facts(task), "channel_kind": str(task.get("channel_kind") or "")}
@@ -632,7 +613,7 @@ def _watched_message(task: dict) -> "bool | None":
         why = ""
         if read_only and agent_triggers.observed_message(headers):
             if watcher is None or _watched_for(task) != watcher.owner:
-                _log(f"watched message {task.get('id')} is told to nobody: not proven to be for the owner checked now")
+                _log(f"watched message {task.get('id')} is told to nobody: the server does not say it is for the owner checked now")
             else:
                 why = room_watcher.take(watcher, task, headers, time.time())
     except Exception as exc:  # noqa: BLE001 — a watched message never goes to the engine instead
@@ -3157,7 +3138,6 @@ def refresh_routing(force: bool = False) -> None:
     elif candidate != _ROUTING["owner_dm"]:  # undecided: a new room is not adopted, the checked one stands
         _ROUTING["next"] = now + ROUTING_RETRY_S
         return
-    _owner_since()      # a change is noted when it is found, not when the next watched message comes
     if _uncommitted():  # until durably published, a cleared reading too
         record = _routing_record(_reenroll_identity(), URL, _ROUTING["owner_dm"], private=True,
                                  owner=_ROUTING.get("checked_owner", ""))
@@ -8419,7 +8399,7 @@ _SERVED_AS_IS = {
                                  "timestamp")},
     **{(k,): _SHAPE_EVENT for k in _SERVED_EVENTS},
     **{(k,): _SHAPE_ACCOUNT for k in ("user_id", "asked_by", "addressed_to", "reply_to_sender", "replied_to",
-                                      "thread_starter", "mentions", RESERVE_INTAKE_OWNER)},
+                                      "thread_starter", "mentions", "watched_for", RESERVE_INTAKE_OWNER)},
     **{(k,): _SHAPE_ROSTER for k in ("room_members", "room_agent_members")},
     **{(k,): _SHAPE_WORD for k in ("source", "channel_kind", "source_kind", "picker_command")},
     **{(k,): _SHAPE_FLAG for k in ("mentions_you", "replied_to_you", "you_in_thread", "reply_to_me")},

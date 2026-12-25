@@ -44,7 +44,7 @@ python3 skills/room-observe/scripts/observe_state.py classify --task-file <task>
   [--answered] [--needs-input '<what you need from them>']
 ```
 
-- Whose message it is comes from the task's `watched_for` line, the owner it was written for. You do not pass it. Where the line is empty or missing, it cannot be told, and `classify` prints `[no-send]`: do not tell your owner of it another way.
+- Whose message it is comes from the task's `watched_for` line, your owner when it arrived at the server. You do not pass it. Where the line is empty or missing, it cannot be told, and `classify` prints `[no-send]`: do not tell your owner of it another way.
 - `--owner-name` takes each name the room shows for your owner.
 
 It prints one of two things:

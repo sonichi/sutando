@@ -503,9 +503,9 @@ def deliver(where: Where, claim: str, title: str, now: float) -> str:
 def reason_to_report(where: Where, text: str, names=(), answered: bool = False,
                      needs_input: Optional[str] = None, *, now: float,
                      log=lambda _line: None) -> Optional[str]:
-    """owner_watch_reason for a task file's text, when `reports` allows any. The owner is the one the gateway wrote
-    when the message arrived (`watched_for`), whoever it is by now; the note is bound to them. Where that line is
-    empty (it could not be told) or missing (an older gateway) nobody is told: it is never filled in later."""
+    """owner_watch_reason for a task file's text, when `reports` allows any. The owner is the one the server wrote
+    on it when it arrived there (`watched_for`), whoever it is by now; the note is bound to them. Where that line is
+    empty or missing (an older server or gateway) nobody is told: it is never filled in later."""
     headers = parse_task_headers_by_layout(text).headers
     room = str(headers.get("channel_id") or "")
     if not room or not reports(where, room, headers):
