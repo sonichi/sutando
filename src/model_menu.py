@@ -13,48 +13,69 @@ from __future__ import annotations
 
 import re
 import time
-from typing import Callable, Dict, Optional
+from typing import Callable, Dict, List, Optional
 
 import runtime_models
 
-LOOK_S, STEP_S, CLOSE_S, CLOSES = 0.15, 2.0, 3.0, 3
+LOOK_S, SETTLE_S, STEP_S, CLOSE_S, CLOSES = 0.15, 0.3, 3.0, 3.0, 3
 #: How long a reading may keep the menu open, for whoever must not take it for a question (self_opened_gate).
 OPEN_S = 45.0
-_ANSWER = re.compile(r"^\s*❯ /model\s*\n+\s*⎿\s+(.+)$", re.M)
+_ANSWER = re.compile(r"❯\s/model\s*\n\s*⎿\s+(\S.*(?:\n[^\S\n]{4,}\S.*)*)\s*")       # \s: a no-break space stands there
+_RULE = re.compile(r"^\s*─{10,}")
 
 
-def answer(pane: Optional[str]) -> str:
-    """Claude Code's own line under the last `/model` on screen: "Kept model as ..." when nothing was chosen."""
-    said = _ANSWER.findall(pane or "")
-    return said[-1].strip() if said else ""
+def _answers(pane: Optional[str]) -> List[str]:
+    """What Claude Code said to each `/model` that ends the transcript, with nothing but the input box after it."""
+    lines = (pane or "").splitlines()
+    rules = [i for i, ln in enumerate(lines) if _RULE.match(ln)]
+    text, said = "\n".join(lines[:rules[-2] if len(rules) > 1 else len(lines)]), []
+    while "❯ /model" in text:
+        at = text.rindex("❯ /model")
+        hit = _ANSWER.fullmatch(text[at:])
+        if not hit:
+            break
+        said.insert(0, " ".join(hit.group(1).split()))
+        text = text[:at].rstrip()
+    return said
 
 
-def read(look: Callable[[], Optional[str]], press: Callable[[str], object], sleep=time.sleep, clock=time.monotonic) -> Dict:
-    """{"rows": {number: text} or None, "why": what made it unclear, "closed": bool, "kept": bool}. `kept` is True when
-    Claude Code says that it kept the model."""
+def answer(pane: Optional[str], before: Optional[str]) -> str:
+    """Claude Code's own line under this `/model`: "Kept model as ..." when nothing was chosen. '' when it cannot be told
+    from one that stood there `before` it was typed: an old line confirms nothing."""
+    said = _answers(pane)
+    return said[-1] if (before or "").strip() and len(said) > len(_answers(before)) else ""
+
+
+def read(look: Callable[[], Optional[str]], press: Callable[[str], object], before: Optional[str], sleep=time.sleep,
+         clock=time.monotonic) -> Dict:
+    """{"rows": {number: text} or None, "why": what made it unclear, "closed": True, False, or None when that is not sure,
+    "kept": bool}. `before` is the screen before `/model` was typed; `kept` and `closed` need a new answer under it."""
     rows, why = _walk(look, press, sleep, clock)
-    closed = _close(look, press, sleep, clock)
-    said, end = "", clock() + CLOSE_S
-    while closed and clock() < end and not said:
-        sleep(LOOK_S)
-        said = answer(look())
+    closed, said = _close(look, press, before, sleep, clock)
     kept = said.startswith("Kept model as")
-    if rows is not None and not (closed and kept):
-        rows, why = None, said if closed and said else "the menu did not close" if not closed else "no word that the model was kept"
+    if rows is not None and not kept:
+        rows, why = None, said or ("no word that the model was kept, so it is not sure that the menu closed" if closed is None
+                                   else "the menu did not close")
     return {"rows": rows, "why": why, "closed": closed, "kept": kept, "said": said}
 
 
 def _frame(look, sleep, clock, moved=None) -> Optional[Dict]:
-    """The menu as it stands once drawn: with `moved`, once the mark is no longer there. A look at a half-drawn menu is
-    looked at again; what is still not recognized after STEP_S is returned as it is."""
-    end, frame = clock() + STEP_S, None
+    """The menu as it stands once drawn: with `moved`, once the mark is no longer there. It counts when two looks SETTLE_S
+    apart are the same, since a note about the marked row may be drawn after the mark; one that never settles is unknown."""
+    end, frame, first = clock() + STEP_S, None, None
     while True:
-        frame = runtime_models.menu_frame(look()) or frame
-        if frame and not frame["unknown"] and frame["at"] != moved:
-            return frame
+        seen = runtime_models.menu_frame(look())
+        if seen:
+            frame = seen
+            if seen["unknown"] or seen["at"] == moved:
+                first = None
+            elif seen == first:
+                return seen
+            else:
+                first = seen
         if clock() >= end:
-            return frame
-        sleep(LOOK_S)
+            return {**frame, "unknown": "the menu kept changing"} if first else frame
+        sleep(SETTLE_S if first else LOOK_S)
 
 
 def _walk(look, press, sleep, clock):
@@ -96,15 +117,17 @@ def _gone(look, sleep) -> bool:
     return not runtime_models.menu_open(look())
 
 
-def _close(look, press, sleep, clock) -> bool:
-    """Escape only while the menu is seen open, and again only after CLOSE_S: two quick ones mean something else."""
+def _close(look, press, before, sleep, clock):
+    """(closed, what Claude Code said). Escape only while the menu is seen open, and again only after CLOSE_S: two quick
+    ones mean something else. It is closed for sure once a new answer stands there; a screen without the menu proves less."""
     for _ in range(CLOSES):
-        if _gone(look, sleep):
-            return True
-        press("Escape")
+        if not _gone(look, sleep):
+            press("Escape")
         end = clock() + CLOSE_S
         while clock() < end:
             sleep(LOOK_S)
-            if _gone(look, sleep):
-                return True
-    return False
+            pane = look()
+            said = "" if runtime_models.menu_open(pane) else answer(pane, before)
+            if said:
+                return True, said
+    return (None if _gone(look, sleep) else False), ""

@@ -163,6 +163,7 @@ _EFFORT = re.compile(r"(?:○ Low|◐ Medium|● High|◉ xHigh|◈ Max) effort(
 _MAX_NOTE = "May use excessive tokens resulting in long response times or overthinking. Use sparingly for the hardest tasks."
 _FOOT_LINE = re.compile(r"(?:↑/↓ to navigate · )?s to use this session only · [Ee]nter to save · [Ee]sc to cancel")
 _FOOT = re.compile(rf"(?:(?:{_EFFORT.pattern}) )?(?:(?<=adjust ){re.escape(_MAX_NOTE)} )?{_FOOT_LINE.pattern}")
+_FOOT_END = re.compile(r"\benter to (?:save|expand) · esc to cancel$", re.I)
 _MORE_FOOT = "Enter to expand · Esc to cancel"
 MORE = "more"
 
@@ -186,6 +187,26 @@ def menu_open(pane: Optional[str]) -> bool:
     heads = list(_PICKER_HEAD["claude"].finditer(pane or ""))
     last = [ln for ln in pane[heads[-1].end():].splitlines() if ln.strip()][-2:] if heads else []
     return any(_FOOTER["claude"].search(ln) for ln in last)
+
+
+def menu_fence(pane: Optional[str]) -> Optional[str]:
+    """The tmux condition that this very menu is still up: its title, and its foot line as the last thing on the screen
+    (two lines where a low width breaks it), each on the row where `pane` shows it. None when no menu stands open there,
+    or when the same line also stands further up, where tmux could not tell the two apart."""
+    lines = [ln.rstrip() for ln in (pane or "").splitlines()]
+    shown = [i for i, ln in enumerate(lines) if ln]
+    title = max((i for i, ln in enumerate(lines) if _PICKER_HEAD["claude"].match(ln)), default=None)
+    foot = next((shown[-n:] for n in (1, 2) if _FOOT_END.search(" ".join(lines[i].strip() for i in shown[-n:]))), None)
+    if title is None or not foot or foot[0] <= title:
+        return None
+    out = "1"
+    for at in (title, *foot):
+        # Only letters, digits and spaces are taken literally: neither tmux nor its regex gives them a meaning.
+        shape = "^" + re.sub(r"[^A-Za-z0-9 ]+", ".+", lines[at]) + "$"
+        if next(i for i, ln in enumerate(lines) if re.search(shape, ln)) != at:
+            return None
+        out = "#{&&:#{==:#{C/r:%s},%d},%s}" % (shape, at + 1, out)
+    return out
 
 
 def menu_frame(pane: Optional[str]) -> Optional[Dict]:

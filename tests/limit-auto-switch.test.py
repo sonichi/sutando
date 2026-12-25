@@ -18,9 +18,12 @@ from __future__ import annotations
 import importlib.util as u
 import json
 import re
+import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -47,8 +50,9 @@ MENU = ("  You've hit your session limit · resets 4pm\n"
         "  ❯ 1. Stop and wait for limit to reset\n  Enter to confirm · Esc to cancel\n")
 
 
-KEPT = "❯ /model\n  ⎿  Kept model as Fable 5.2\n" + "─" * 40 + "\n❯ \n" + "─" * 40 + "\n"
-model_menu.LOOK_S, model_menu.STEP_S, model_menu.CLOSE_S = 0.001, 0.05, 0.05
+BOX = "─" * 40 + "\n❯ \n" + "─" * 40 + "\n"
+KEPT = "❯ /model\n  ⎿ \u00a0Kept model as Fable 5.2\n" + BOX
+model_menu.LOOK_S, model_menu.SETTLE_S, model_menu.STEP_S, model_menu.CLOSE_S = 0.001, 0.001, 0.05, 0.05
 
 
 def marked(menu, steps):
@@ -105,7 +109,7 @@ class Base(unittest.TestCase):
         def press(key):
             self.keys.append(key)
             self.shut, self.steps = self.shut or key == "Escape", self.steps + (key == "Down")
-        k.setdefault("look", lambda: KEPT if self.shut else marked(k.get("pane"), self.steps))
+        k.setdefault("look", lambda: KEPT if self.shut else marked(k.get("pane"), self.steps) or BOX)
         return las.step(memo, self.ws, "/s.sock", "sutando-worker-x" if seat else "sutando-core", "claude", prompt,
                         seat=seat, current=current, menu=menu, send_key=self.keys.append, press=press, env={}, now=now, run=runner, **k)
 
@@ -362,9 +366,11 @@ class Free(Base):
         for picker in (PICKER.replace("Opus    ", "Opus*   ").replace(foot, foot + "\n  * uses extra usage\n"),
                        PICKER.replace("Your pick is", "Prices changed today. Your pick is"),
                        PICKER.replace(foot, "    6. Something else        Ask us\n" + foot),
-                       "  Select model\n  something new entirely\n", (MENUS / "2.1.353-60-columns.txt").read_text()):
+                       "  Select model\n  something new entirely\n  enter to save · esc to cancel\n", (MENUS / "2.1.353-60-columns.txt").read_text()):
             self.nothing(picker, las.UNREAD)
             self.assertEqual(self.keys, ["Escape"], "the menu it opened is closed")
+        self.nothing("  Select model\n  something new entirely\n", las.UNREAD)
+        self.assertEqual(self.keys, [], "a title alone may be an old one: no key")
 
     def test_no_free_model_left_or_no_menu_changes_nothing_and_the_owner_hears_that_the_session_waits(self):
         only = PICKER
@@ -583,7 +589,7 @@ class Scrolled(Base):
     def read(self, press=None):
         """By a clock that only waiting moves, so that a slow computer changes nothing."""
         t = [0.0]
-        return model_menu.read(self.look, press or self.press, lambda s: t.__setitem__(0, t[0] + s), lambda: t[0])
+        return model_menu.read(self.look, press or self.press, BOX, lambda s: t.__setitem__(0, t[0] + s), lambda: t[0])
 
     def test_every_real_look_is_recognized_and_the_whole_list_is_put_together(self):
         for at, menu in self.frames.items():
@@ -640,7 +646,7 @@ class Scrolled(Base):
                 at = runtime_models.menu_frame(menu)["at"]
                 return KEPT if "Escape" in self.keys else menu.replace(medium, said) if at == noted else menu
             t = [0.0]
-            got = model_menu.read(look, self.keys.append, lambda s: t.__setitem__(0, t[0] + s), lambda: t[0])
+            got = model_menu.read(look, self.keys.append, BOX, lambda s: t.__setitem__(0, t[0] + s), lambda: t[0])
             self.assertEqual((got["rows"], got["why"], got["closed"]), (None, said, True), noted)
 
     def test_a_half_drawn_screen_is_not_taken_for_a_closed_menu(self):
@@ -765,11 +771,11 @@ class Scrolled(Base):
 
         def run(argv, **k):
             if argv[1].endswith("tmux-pane-keys.sh"):
-                self.assertEqual(argv[argv.index("--fence-keys") + 1], "#{C:Select model}", "tmux itself looks before it sends")
+                self.assertEqual(argv[argv.index("--fence-keys") + 1], runtime_models.menu_fence(self.shown()), "tmux itself looks before it sends")
                 self.press(argv[-1])
                 return subprocess.CompletedProcess(argv, 0)
             if argv[0] == "tmux":
-                return subprocess.CompletedProcess(argv, 0, stdout=self.look())
+                return subprocess.CompletedProcess(argv, 0, stdout=(self.look() if self.open or typed else BOX))
             if argv[1].endswith("tmux-send-line.sh"):
                 typed.append(argv[3])
                 marked.append(gate.load(str(self.ws / "state"), "s") is not None)
@@ -802,11 +808,182 @@ class Scrolled(Base):
         with mock.patch.object(self, "shown", lambda: "✳ Working… (3s · esc to interrupt)"):
             self.assertEqual(go(), (2, "the session is working: nothing opened\n"))
         self.assertFalse(las.press_in_menu("/s", "s", "Down", run=mock.Mock(side_effect=OSError())))
-        self.assertTrue(las.press_in_menu("/s", "s", "Down", run=lambda *a, **k: subprocess.CompletedProcess(a, 0)))
         never = mock.Mock(side_effect=AssertionError("no key"))
         for key in ("Enter", "Left", "Right", "Up", "1"):
             with self.assertRaises(ValueError):
                 las.press_in_menu("/s", "s", key, run=never)
+
+
+OLD_MENU = PICKER.rstrip("\n") + "\n\n"
+WORKING = "✳ Working… (3s · esc to interrupt)\n"
+
+
+@unittest.skipUnless(shutil.which("tmux"), "needs tmux")
+class RealTmux(unittest.TestCase):
+    """press_in_menu against real tmux panes that write down every byte they are sent."""
+
+    def setUp(self):
+        td = tempfile.TemporaryDirectory(dir="/tmp")
+        self.addCleanup(td.cleanup)
+        self.dir, self.sock = Path(td.name), td.name + "/s"
+        self.addCleanup(self.tmux, "kill-server")
+
+    def tmux(self, *argv):
+        return subprocess.run(["tmux", "-u", "-S", self.sock, *argv], capture_output=True, text=True, timeout=20).stdout
+
+    def pane(self, name, screen, width=120, height=40):
+        """Draws `screen`, and draws again whatever `<name>.next` holds once it is there."""
+        (self.dir / name).write_text(screen)
+        code = ("import os, select, sys, tty\nd, n = sys.argv[1:]\ntty.setraw(0)\ndrawn = None\nkeys = open(d + '/' + n + '.keys', 'wb', 0)\n"
+                "while True:\n    p = d + '/' + n + '.next'\n    now = open(p if os.path.exists(p) else d + '/' + n).read()\n"
+                "    if now != drawn:\n        sys.stdout.write('\\x1b[H\\x1b[2J' + now.rstrip('\\n').replace('\\n', '\\r\\n')); sys.stdout.flush(); drawn = now\n"
+                "    if select.select([0], [], [], 0.05)[0]:\n        keys.write(os.read(0, 100))\n")
+        self.tmux("-f", "/dev/null", "new-session", "-d", "-s", name, "-x", str(width), "-y", str(height),
+                  shlex.join([sys.executable, "-c", code, str(self.dir), name]))
+        self.until(lambda: screen.split() == self.tmux("capture-pane", "-p", "-t", f"={name}:").split())
+
+    def until(self, true):
+        end = time.time() + 15
+        while not true():
+            self.assertLess(time.time(), end, self.tmux("capture-pane", "-p"))
+            time.sleep(0.05)
+
+    def keys(self, name):
+        time.sleep(0.2)
+        return (self.dir / f"{name}.keys").read_bytes()
+
+    def test_a_key_goes_only_to_the_open_menu(self):
+        self.pane("menu", "❯ hello\n\n" + PICKER)
+        self.assertTrue(las.press_in_menu(self.sock, "menu", "Down"))
+        self.assertTrue(las.press_in_menu(self.sock, "menu", "Escape"))
+        self.assertIn(self.keys("menu"), (b"\x1b[B\x1b", b"\x1bOB\x1b"))
+
+    def test_an_old_menu_in_the_transcript_lets_no_key_through(self):
+        title = "❯ /model\n\n   Select model\n  Select model\n\n"
+        for name, screen in {"title-box": title + BOX, "title-working": title + WORKING + BOX, "title-bare": title + WORKING,
+                             "whole-box": OLD_MENU + BOX, "whole-working": OLD_MENU + WORKING + BOX, "whole-bare": OLD_MENU + WORKING,
+                             "two-menus": OLD_MENU + PICKER}.items():
+            with self.subTest(name):
+                self.pane(name, screen, height=60)
+                self.assertEqual([las.press_in_menu(self.sock, name, k, sleep=lambda s: None) for k in ("Down", "Escape")], [False] * 2)
+                self.assertEqual(self.keys(name), b"")
+
+    def test_a_menu_that_closes_after_the_look_gets_no_key(self):
+        """The screen changes between the look and the send: tmux's own check holds the key back."""
+        for name, after in {"to-box": OLD_MENU + BOX, "to-work": "  Select model\n" + WORKING + BOX}.items():
+            with self.subTest(name):
+                self.pane(name, "❯ hello\n\n" + PICKER)
+
+                def run(argv, **k):
+                    if argv[1].endswith("tmux-pane-keys.sh"):
+                        (self.dir / f"{name}.next").write_text(after)
+                        self.until(lambda: after.split() == self.tmux("capture-pane", "-p", "-t", f"={name}:").split())
+                    return subprocess.run(argv, **k)
+                self.assertFalse(las.press_in_menu(self.sock, name, "Escape", run=run, sleep=lambda s: None))
+                self.assertEqual(self.keys(name), b"")
+
+    def test_tmux_recognizes_every_menu_captured(self):
+        shapes = [(p, int(p.stem.split("-")[-2]), 60) for p in sorted(MENUS.glob("*-columns.txt"))]
+        shapes += [(p, 80, 24) for p in sorted(MENUS.glob("*-80x24/at-*.txt"))]
+        self.assertGreaterEqual(len(shapes), 17)
+        for n, (path, width, height) in enumerate(shapes):
+            with self.subTest(path.name):
+                self.pane(f"m{n}", path.read_text(), width, height)
+                fence = runtime_models.menu_fence(self.tmux("capture-pane", "-p", "-t", f"=m{n}:"))
+                self.assertEqual(self.tmux("display-message", "-p", "-t", f"=m{n}:", fence).strip(), "1", fence)
+
+
+class Answer(unittest.TestCase):
+    """What Claude Code says under `/model` counts only under the one just typed."""
+
+    old = "❯ hello\n❯ /model\n  ⎿ \u00a0Kept model as Fable 5.2\n\n"
+
+    def read(self, before, after, menu=PICKER):
+        """The reading of a menu that Escape closes, with `after` on the screen from then on."""
+        keys, t = [], [0.0]
+        got = model_menu.read(lambda: after if "Escape" in keys else marked(menu, keys.count("Down")), keys.append, before,
+                              lambda s: t.__setitem__(0, t[0] + s), lambda: t[0])
+        return got, keys
+
+    def test_an_old_answer_confirms_nothing(self):
+        later = self.old + "❯ go on\n⏺ Done.\n"
+        for before, after in ((self.old + BOX, self.old + BOX), (self.old + BOX, self.old + WORKING + BOX), (later + BOX, later + BOX),
+                              (later + BOX, later + WORKING + BOX), (BOX, later + BOX), (self.old + BOX, self.old + "❯ /model\n" + BOX),
+                              ("", self.old + BOX), (None, self.old + BOX)):
+            got, keys = self.read(before, after)
+            self.assertEqual((got["rows"], got["kept"], got["said"], got["closed"]), (None, False, "", None), (before, after))
+            self.assertIn("not sure that the menu closed", got["why"])
+            self.assertEqual(keys, ROUND, "and nothing more is pressed at a screen without the menu")
+
+    def test_a_new_one_does(self):
+        new = "❯ /model\n  ⎿ \u00a0Kept model as Fable 5.2\n\n"
+        for before in (BOX, self.old + BOX, self.old + "❯ go on\n⏺ Done.\n" + BOX):
+            got, _ = self.read(before, before[:-len(BOX)] + new + BOX)
+            self.assertEqual((len(got["rows"]), got["kept"], got["closed"]), (5, True, True), before)
+        said = model_menu.answer("❯ /model\n  ⎿ \u00a0Set model to Opus 5.5 and saved as your default for\n     new sessions\n" + BOX, BOX)
+        self.assertEqual(said, "Set model to Opus 5.5 and saved as your default for new sessions")
+
+    def test_an_old_menu_and_answer_never_switch_a_session(self):
+        """The whole step, in a session that went on working instead of opening the menu."""
+        base = Base()
+        base.setUp()
+        self.addCleanup(base.doCleanups)
+        stale = OLD_MENU + self.old
+        for screen in (stale + BOX, stale + WORKING + BOX):
+            run, memo = Runner(), {}
+            self.assertEqual(base.one(memo, run, look=lambda: screen), las.ASKED)
+            for now in (1001.0, 1000.0 + las.READ_S):
+                did = base.one(memo, run, pane=screen, now=now, look=lambda: screen)
+            self.assertEqual((did, base.keys, run.switches), (las.READ, [], []))
+            las._write(base.ws, "sutando-core", None, 1000.0)
+
+    def test_a_menu_still_open_behind_broken_looks_is_never_called_closed(self):
+        broken = PICKER.rsplit("  ↑/↓ to navigate", 1)[0]
+        keys, t = [], [0.0]
+
+        def look():
+            return marked(broken if keys[-1:] == ["Escape"] else PICKER, keys.count("Down"))
+        got = model_menu.read(look, keys.append, BOX, lambda s: t.__setitem__(0, t[0] + s), lambda: t[0])
+        self.assertEqual((got["rows"], got["closed"]), (None, None))
+
+
+class LateNote(unittest.TestCase):
+    """A note about the marked row that is drawn a while after the mark."""
+
+    def read(self, noted, late, drawn=None):
+        t, moved, keys = [0.0], [0.0], []
+
+        def press(key):
+            keys.append(key)
+            moved[0] = t[0]
+
+        def look():
+            if "Escape" in keys:
+                return KEPT
+            menu = marked(PICKER, keys.count("Down"))
+            if drawn:
+                return drawn(menu, t[0])
+            due = runtime_models.menu_frame(menu)["at"] == noted and t[0] - moved[0] >= late
+            return menu.replace("◐ Medium effort (default) ←/→ to adjust", "Uses extra usage") if due else menu
+        with mock.patch.multiple(model_menu, LOOK_S=0.15, SETTLE_S=0.3, STEP_S=3.0, CLOSE_S=3.0):
+            return model_menu.read(look, press, BOX, lambda s: t.__setitem__(0, t[0] + s), lambda: t[0]), keys
+
+    def test_it_is_seen_on_every_row(self):
+        for noted in range(1, 6):
+            for late in (0.0, 0.05, 0.1, 0.2, 0.29):
+                got, keys = self.read(noted, late)
+                self.assertEqual((got["rows"], got["why"], keys[-1]), (None, "Uses extra usage", "Escape"), (noted, late))
+        self.assertEqual(len(self.read(None, 0.0)[0]["rows"]), 5)
+
+    def test_a_menu_that_never_settles_is_not_known(self):
+        turn = [0]
+
+        def drawn(menu, _):
+            turn[0] += 1
+            return menu.replace("Haiku 5.5 ·", "Haiku 4.5 ·") if turn[0] % 2 else menu
+        got, _ = self.read(None, 0.0, drawn)
+        self.assertEqual((got["rows"], got["closed"]), (None, True))
+        self.assertEqual(got["why"], "the menu kept changing")
 
 
 class Scope(Base):
@@ -987,7 +1164,7 @@ class Monitor(Base):
         did, memo = M.auto_switch_step(memo, self.ws, "/s.sock", "sutando-core", "claude", None, state, kind, prompt,
                                        now, enabled, step=step, send=self.keys.append, pane=pane, own=own,
                                        press=self.keys.append,
-                                       look=lambda: KEPT if self.keys[-1:] == ["Escape"] and "Down" in self.keys else marked(pane, self.keys.count("Down")))
+                                       look=lambda: KEPT if self.keys[-1:] == ["Escape"] and "Down" in self.keys else marked(pane, self.keys.count("Down")) or BOX)
         return did, memo, got
 
     def test_it_runs_only_at_a_usage_limit_the_cli_offers_no_fallback_for(self):

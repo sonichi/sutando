@@ -60,6 +60,7 @@ UNAVAILABLE_RC, OURS_RC = 16, {3: "its session was not found", 5: "its input box
                                14: "its session could not be told", 17: "its screen could not be read"}
 TRIES, RETRY_S = 5, 30.0
 READ_S = 15.0        # how long the menu may take to come up
+PRESS_LOOKS = 5      # how often a half-drawn menu is looked at again before no key goes out
 PICKED = "You picked another model meanwhile, so I left it at that."
 NOTHING_LEFT = "Claude Code's model menu lists no other model that costs nothing extra, so I changed nothing."
 UNREAD = "I could not read Claude Code's model menu clearly, so I changed nothing."
@@ -361,6 +362,7 @@ def _read_menu(memo: Dict, workspace: Path, socket: str, session: str, seat: Opt
                                           "result": ASKED, "unavailable": list((had or {}).get("unavailable") or [])}, now):
             memo["settled"] = True
             return FAILED       # unrecorded, it could repeat
+        memo["before"] = look()
         try:
             _mark_opened(_state_dir(workspace), session)
         except OSError:
@@ -380,13 +382,13 @@ def _read_menu(memo: Dict, workspace: Path, socket: str, session: str, seat: Opt
     if not runtime_models.menu_open(pane):
         if now - memo["asked_at"] < READ_S:
             return None
-        if runtime_models._PICKER_HEAD["claude"].search(pane or ""):
+        if runtime_models.menu_fence(pane):
             press("Escape")     # the menu this opened, in a shape that is not understood
         self_opened_gate.clear(_state_dir(workspace), session)
         _give_up(memo, workspace, session, seat, UNREAD, now)
         return READ
     try:
-        got = model_menu.read(look, press)
+        got = model_menu.read(look, press, memo.get("before"))
     finally:
         self_opened_gate.clear(_state_dir(workspace), session)
     if got["said"].startswith("Set model to"):
@@ -413,16 +415,29 @@ def _mark_opened(state_dir: str, session: str) -> None:
     self_opened_gate.record(state_dir, session, "limit-auto-switch", 5.0, model_menu.OPEN_S, attended_s=model_menu.OPEN_S)
 
 
-def press_in_menu(socket: str, session: str, key: str, run=subprocess.run) -> bool:
-    """Down or Escape to the model menu through the one key sender, fenced: tmux checks that the pane shows the menu and
-    sends in one step. True once it went."""
+def _screen(socket: str, session: str, run=subprocess.run) -> str:
+    out = run(["tmux", "-S", socket, "capture-pane", "-p", "-t", f"={session}:"], capture_output=True, text=True, timeout=10)
+    return out.stdout if out.returncode == 0 else ""
+
+
+def press_in_menu(socket: str, session: str, key: str, run=subprocess.run, sleep=time.sleep) -> bool:
+    """Down or Escape to the model menu through the one key sender. The menu must stand open on the screen, and tmux checks
+    in the step that sends that its title and its foot line are still on their rows (runtime_models.menu_fence). A look at
+    a half-drawn menu is looked at again; without that proof no key goes out. True once it went."""
+    import runtime_models
     if key not in ("Down", "Escape"):
         raise ValueError(f"no key for reading a menu: {key}")
     try:
-        return run(tmux_pane_keys.fence_keys_argv(socket, f"={session}:", "#{C:Select model}", key), capture_output=True,
-                   text=True, timeout=tmux_pane_keys.TIMEOUT_S, stdin=subprocess.DEVNULL).returncode == 0
+        for _ in range(PRESS_LOOKS):
+            fence = runtime_models.menu_fence(_screen(socket, session, run))
+            rc = run(tmux_pane_keys.fence_keys_argv(socket, f"={session}:", fence, key), capture_output=True, text=True,
+                     timeout=tmux_pane_keys.TIMEOUT_S, stdin=subprocess.DEVNULL).returncode if fence else tmux_pane_keys.WITHHELD
+            if rc != tmux_pane_keys.WITHHELD:
+                return rc == 0
+            sleep(model_menu.LOOK_S)
     except (OSError, subprocess.SubprocessError):
-        return False
+        pass
+    return False
 
 
 def step(memo: Dict, workspace: Path, socket: str, session: str, runtime: Optional[str], prompt: Optional[str],
@@ -564,13 +579,13 @@ def read_menu_by_hand(socket: str, session: str, workspace: Path, run=subprocess
     import runtime_models
 
     def look() -> str:
-        out = run(["tmux", "-S", socket, "capture-pane", "-p", "-t", f"={session}:"], capture_output=True, text=True, timeout=10)
-        return out.stdout if out.returncode == 0 else ""
+        return _screen(socket, session, run)
     state_dir = _state_dir(workspace)
     if not os.path.isdir(state_dir):
         print(f"no state folder in {workspace}: nothing opened")
         return 2
-    if re.search(r"esc to interrupt", look(), re.I):
+    before = look()
+    if re.search(r"esc to interrupt", before, re.I):
         print("the session is working: nothing opened")
         return 2
     _mark_opened(state_dir, session)
@@ -584,14 +599,14 @@ def read_menu_by_hand(socket: str, session: str, workspace: Path, run=subprocess
             if runtime_models.menu_open(look()):
                 break
             sleep(0.25)
-        got = model_menu.read(look, lambda key: press_in_menu(socket, session, key), sleep)
+        got = model_menu.read(look, lambda key: press_in_menu(socket, session, key), before, sleep)
     finally:
         self_opened_gate.clear(state_dir, session)
     for number, text in sorted((got["rows"] or {}).items()):
         kind = "free" if runtime_models._free_row(text) else "paid" if runtime_models._PAID_ROW.fullmatch(text.strip()) \
             else "known, never picked by itself"
         print(f"{number}. {' '.join(text.split())}  [{kind}]")
-    print(f"menu closed: {'yes' if got['closed'] else 'NO'}; Claude Code says: {got['said'] or 'nothing'}")
+    print(f"menu closed: {'yes' if got['closed'] else 'NO' if got['closed'] is False else 'not sure'}; Claude Code says: {got['said'] or 'nothing'}")
     if got["rows"] is None:
         print(f"menu not understood, nothing counts as free: {quoted(got['why'])}")
         return 1
