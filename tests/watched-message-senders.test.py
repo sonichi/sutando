@@ -92,6 +92,7 @@ class TheCheck(Base):
             self.mark("task-beta~4")
             self.assertEqual((read("task-beta~4"), read("task-beta~5"), read("task-never")), (True, False, False))
             self.assertIs(wt.file_only_read(self.ws / "tasks" / "task-never.txt"), False)
+            self.assertIs(wt.file_only_read(self.ws / "tasks" / "task-2.txt"), True, "archived since, its mark cleaned up")
             dark = self.task("task-5")
             with mock.patch.object(Path, "read_text", side_effect=PermissionError):
                 self.assertIsNone(wt.file_only_read(dark))

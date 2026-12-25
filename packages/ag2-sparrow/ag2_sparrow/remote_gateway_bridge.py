@@ -359,7 +359,7 @@ from . import delivery_destination as _delivery_destination
 from .outbox import dispatch_unsettled, record_provider_ref, released_by_operator
 from .outbox import REPLY_RETRY, RetrySchedule, late_reply_note, written_at, delivered_body_differs, effective_item_id, read_item, source_digest
 from .outbox import list_items, requeue_item_with_epoch, RequeueOutcome, withdraw_unsent
-from .outbox import RESULT_FILES_ROOT, forget_first_attempt, items_of, note_block, note_done, note_first_attempt
+from .outbox import ITEMS_DIR, RESULT_FILES_ROOT, forget_first_attempt, items_of, note_block, note_done, note_first_attempt
 from .proactive_recovery import claim_owner_may_be_alive as _pid_alive
 from .send_failure_policy import MAX_TRANSIENT_ATTEMPTS, ROOM_REFUSAL_ATTEMPTS
 from .delivery_core import (WITHDRAWN, Defer, DeliveryCore, DesignAClaimBackend, DrainStatus,
@@ -3353,6 +3353,10 @@ def _outbound_cycle(inflight: "set[str]", first_seen: "dict[str, float]") -> Non
             _retry_pending_acks(inflight)
     except Exception as e:  # noqa: BLE001
         _log(f"outbound worker: pending-ack retry error (isolated): {diagnostics.describe(e)}")
+    try:
+        _sweep_watched_marks(inflight)
+    except Exception as e:  # noqa: BLE001
+        _log(f"outbound worker: watched marks error (isolated): {diagnostics.describe(e)}")
     for tid in [t for t in first_seen if t not in inflight]:
         ms = (time.monotonic() - first_seen.pop(tid)) * 1000.0
         _log(f"outbound worker: {tid} seen->retired {ms:.0f}ms (monotonic)")
@@ -11154,7 +11158,7 @@ def _post_proactive() -> None:
                 _hand_back(claim, f)
                 continue
             _GATE_FAILED_LOGGED.discard(f.name)
-        if route == "send" and room_override and f.name.startswith(_OWNER_MENTION_PREFIX):
+        if route == "send" and room_override and f.name.startswith(watched_tasks.OWNER_MENTION_PREFIX):
             # Its room was the owner DM when queued; send to the owner DM read now, or hold.
             room_override = resolve_destination(OWNER_PRIVATE)
             if not room_override:
@@ -13064,12 +13068,96 @@ def _owner_mention_refused(tid: str, body: str) -> "bool | None":
 def _mark_watched(tid: str, watched_for: str) -> bool:
     """Note, before its file is published, that this task is of a message that is only read, and the owner the
     server wrote on it. The mark outlives the file: a task that is gone, or whose file cannot be read, stays one
-    whose room gets nothing. What was noted first stands."""
+    whose room gets nothing. What was noted first stands; a new use of it starts its days again (_sweep_watched_marks)."""
     mark = watched_tasks.mark_path(_STATE, tid)
-    if not os.path.lexists(mark) and not _durable_write(mark, json.dumps({"watched_for": watched_for})):
-        _log(f"watched message {tid}: not noted as one — not queued, not acked")
+    with _WATCHED_MARKS_LOCK:
+        try:
+            if os.path.lexists(mark):
+                os.utime(mark)
+                return True
+            if _durable_write(mark, json.dumps({"task": tid, "watched_for": watched_for})):
+                return True
+        except OSError as e:
+            _log(f"watched message {tid}: its mark cannot be renewed ({diagnostics.describe(e)})")
+    _log(f"watched message {tid}: not noted as one — not queued, not acked")
+    return False
+
+
+_WATCHED_MARKS_LOCK = threading.Lock()
+WATCHED_MARK_KEEP_S = 7 * 86400.0
+_WATCHED_MARK_SWEEP_S = 3600.0
+_WATCHED_MARKS_A_SWEEP = 200
+_watched_marks_next = 0.0
+
+
+def _sweep_watched_marks(inflight: "set[str]") -> None:
+    """Remove the marks that are no longer needed, each as the last thing of its task: unused for
+    WATCHED_MARK_KEEP_S, its result settled (an archived copy, so no later one is ever sent), nothing of it left to
+    send, and its archived task file saying the same as the mark. Whatever cannot be told keeps its mark."""
+    global _watched_marks_next
+    now = time.time()
+    if now < _watched_marks_next:
+        return
+    _watched_marks_next = now + _WATCHED_MARK_SWEEP_S
+    with _WATCHED_MARKS_LOCK:
+        try:
+            with os.scandir(watched_tasks.marks_dir(_STATE, _INST_SUFFIX)) as found:
+                old = [e.name for e in found if now - e.stat(follow_symlinks=False).st_mtime > WATCHED_MARK_KEEP_S]
+            if not old:
+                return
+            waiting = [n for d in (RESULTS_DIR, UNDELIVERABLE_RESULTS_DIR) if d.exists() for n in os.listdir(d)]
+            items = [p for box in RESULTS_DIR.glob(".outbox*") if (box / ITEMS_DIR).exists()
+                     for p in (box / ITEMS_DIR).iterdir()]
+            held = _load_held()
+        except FileNotFoundError:
+            return
+        except OSError as e:
+            _log(f"watched marks: not swept ({diagnostics.describe(e)})")
+            return
+        gone = 0
+        for token in old:
+            tid = (_read_private_json(watched_tasks.marks_dir(_STATE, _INST_SUFFIX) / token) or {}).get("task")
+            if (isinstance(tid, str) and watched_tasks.token(tid) == token and tid not in inflight
+                    and held is not None and not _accepted_task_live(tid, held)
+                    and not any(tid in n or token in n for n in waiting)
+                    and not _unsent_item(items, token, tid)
+                    and _delivered_copy_exists(tid) and _archive_says_the_same(tid)):
+                watched_tasks.remove_mark(_STATE, tid)
+                gone += 1
+                if gone == _WATCHED_MARKS_A_SWEEP:
+                    _watched_marks_next = now
+                    break
+    if gone:
+        _log(f"watched marks: {gone} removed, their archived tasks say the same")
+
+
+def _unsent_item(items: "list[Path]", token: str, tid: str) -> bool:
+    """Whether an outbox item of this task was not delivered: waiting, parked for a person, or not to be read."""
+    # An item's file name starts with its id, cleaned and cut (outbox._safe_key).
+    parts = {token} | {re.sub(r"[^\w.-]", "_", t)[:48] for t in (tid, _broker_tid(tid))}
+    for item in items:
+        if any(part in item.name for part in parts):
+            try:
+                if json.loads(item.read_text(encoding="utf-8")).get("status") != "DELIVERED":
+                    return True
+            except FileNotFoundError:
+                continue
+            except (OSError, ValueError, AttributeError):
+                return True
+    return False
+
+
+def _archive_says_the_same(tid: str) -> bool:
+    """Whether the task is archived and out of the queue, and its file alone tells what its mark does."""
+    if find_task_file(TASKS_DIR, tid) is not None:
         return False
-    return True
+    try:
+        headers = local_task_protocol.parse_task_headers(
+            _archived_task_file(tid).read_text(encoding="utf-8", errors="replace")).headers
+    except (OSError, AttributeError):
+        return False
+    said = agent_triggers.read_only_message(headers) or headers.get("only_read") == "true"
+    return said and headers.get("watched_for", "") == _marked_for(watched_tasks.token(tid))
 
 
 def _marked_for(token: str) -> str:
@@ -13141,10 +13229,8 @@ def _no_longer_unreadable(what: str) -> None:
 
 
 def _about_only_read(name: str) -> "bool | None":
-    """_only_read for the task a proactive file's name says it is about; False when it names none."""
-    tid = about_task(name) or (name[len(_OWNER_MENTION_PREFIX):].partition(".")[0]
-                               if name.startswith(_OWNER_MENTION_PREFIX) else "")
-    return _only_read(tid) if tid else False
+    """_only_read for the task a proactive file's name says it is about, whatever address it has; False when it names none."""
+    return watched_tasks.names_watched_task(name, _STATE, TASKS_DIR)
 
 
 def _home_of_unsent(name: str) -> "Path | bool | None":
@@ -13200,9 +13286,6 @@ def _connection_for(tid: str) -> tuple:
 
 def _owner_mention_dm_name(tid: str) -> str:
     return proactive_filename(f"owner-mention-{tid}", "ag2space")[:-len(".txt")]
-
-
-_OWNER_MENTION_PREFIX = "proactive-owner-mention-"
 
 
 def _queue_watched_dm(tid: str, text: str) -> bool:
