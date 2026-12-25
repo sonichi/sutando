@@ -442,18 +442,6 @@ One entry per agent-facing module. 5 without a usable header comment.
 - **`sutando-shell-setup.sh`** — sutando-shell-setup — configure the `claude-sutando` shell alias.
 - **`task-notifier.sh`** — External task-file-injection notifier for the Claude Code core, matching Codex/agy's tmux-injection shape — a standby path alongside self-arm via Monitor.
 
-## `src/agent/claude/task-watch-mod/.claude-plugin/types/claude-code/`
-
-- **`index.d.ts`** — Written by Claude Code 2.1.353.
-
-## `src/agent/claude/task-watch-mod/.claude-plugin/types/claude-code-mcp/`
-
-- **`index.d.ts`** — The inputs of the MCP tools the session had connected when this mod was last saved, from each server's tools/list inputSchema.
-
-## `src/agent/claude/task-watch-mod/.claude-plugin/types/claude-code-tools/`
-
-- **`index.d.ts`** — The inputs of the built-in tools this build has, from each tool's input schema.
-
 ## `src/agent/claude/task-watch-mod/hooks/`
 
 - **`register.ts`** — The task-watch Mod: runs the session's task watcher, starts a turn with each task it announces, and names owner tasks that arrive mid-turn after the next tool result.
