@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import urllib.error
 import urllib.parse
@@ -379,7 +380,8 @@ def degrade_reason(code):
         # distinct from 403 so a token problem isn't misread as "not a member".
         return "auth failed — check the gateway bearer token (401)"
     if code == 403:
-        return "denied — agent not a joined member (403)"
+        # A 403 has many causes (tier, grant, membership, a filter in between): only its own words name one.
+        return "refused (403); the server gave no reason"
     return f"HTTP {code}"
 
 
@@ -388,33 +390,107 @@ def degrade_reason(code):
 AUTH_STATUSES = frozenset({401, 403})
 
 
-def degrade_reason_parsed(code, parsed):
+WORDS_MAX = 500
+_ERROR_CODE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
+
+
+def cut_words(text, *facts):
+    """A server's `text` as it is shown: whole up to WORDS_MAX, else its beginning and a mark that says so, with
+    `facts` (an error code, a status) that must not get lost with the rest."""
+    text = str(text)
+    if len(text) <= WORDS_MAX:
+        return text
+    return f"{text[:WORDS_MAX]}… ({', '.join([f'cut, {len(text)} characters in all', *map(str, facts)])})"
+
+
+def server_words(answer, *facts):
+    """The error text of an answer's JSON as it is shown, "" when it holds none; the error code beside it is kept."""
+    if not isinstance(answer, dict) or not answer.get("error"):
+        return ""
+    codes = [c for c in (answer.get("errcode"), answer.get("code")) if isinstance(c, str) and _ERROR_CODE.fullmatch(c)]
+    return cut_words(answer["error"], *codes, *facts)
+
+
+def degrade_reason_parsed(code, parsed, page=""):
     """degrade_reason() plus the server's own `{"error": ...}` text, read from a
     body the caller has ALREADY parsed. For the caller that must also inspect
     that body itself — resolve.py tells a broker 404 miss from a missing op by
     it — and so cannot let degrade_reason_from() consume it. Pure; the one
-    reading of the server's text, which degrade_reason_from() delegates to."""
+    reading of the server's text, which degrade_reason_from() delegates to.
+    `page` is error_answer's word on a web page that came instead."""
+    if page:
+        return page
     reason = degrade_reason(code)
-    server_msg = str(parsed.get("error")) if isinstance(parsed, dict) and parsed.get("error") else ""
+    server_msg = server_words(parsed, *([] if code in AUTH_STATUSES else [f"HTTP {code}"]))
     if not server_msg:
         return reason
+    if code == 403:
+        return f"refused (403) (server said: {server_msg})"
     if code in AUTH_STATUSES:
         return f"{reason} (server said: {server_msg})"
     return server_msg
 
 
-def degrade_reason_from(err):
-    """degrade_reason() plus what the server actually said (`{"error": ...}`).
+_ERROR_BODY_MAX = 64 * 1024
+_CLOUDFLARE = re.compile(r"cloudflare|cf-error|^\s*error code: 1\d{3}\b", re.IGNORECASE)
+_RAY = re.compile(r"[0-9A-Fa-f]{8,32}(?:-[A-Za-z]{3})?")
+
+
+def page_reason(code, headers, raw):
+    """Who answered when a web page or a Cloudflare refusal came in place of the server's answer, else "". Nothing
+    of a page is quoted but Cloudflare's Ray ID, by which whoever runs it finds the event. A short plain text, as a
+    router without the route answers, is no page; a Cloudflare challenge is known by its header, with no body too."""
+    headers = headers or {}
+    raw = raw[:_ERROR_BODY_MAX].decode("utf-8", "replace").strip()
+    challenged = bool(headers.get("cf-mitigated"))
+    if not challenged:
+        try:
+            parsed = json.loads(raw) if raw else None
+            if not (isinstance(parsed, dict) and parsed.get("cloudflare_error")):
+                return ""
+        except (ValueError, RecursionError):
+            pass
+    if challenged or _CLOUDFLARE.search(raw):
+        ray = _RAY.fullmatch((headers.get("cf-ray") or "").strip())
+        sender = "from Cloudflare" + (f", Ray ID {ray.group(0)}" if ray else "")
+    elif raw.startswith("<") or "html" in (headers.get("Content-Type") or "").lower():
+        sender = "with a web page"
+    else:
+        return ""
+    return f"{'refused' if code < 500 else 'answered'} by something in between ({code} {sender})"
+
+
+def error_answer(err):
+    """(the JSON an HTTPError's body carries, or None; page_reason's words when a page came in its place, or "").
+    CONSUMES the body."""
+    try:
+        raw = err.read(_ERROR_BODY_MAX)
+    except Exception:  # noqa: BLE001 - a body that cannot be read says nothing
+        raw = b""
+    page = page_reason(err.code, err.headers, raw)
+    if page:
+        return None, page
+    try:
+        return json.loads(raw.decode("utf-8", "replace").strip()), ""
+    except (ValueError, RecursionError):
+        return None, ""
+
+
+# A page says who answered, never whether the server had already done the work: also a filter's own
+# block page can stand in for the answer to a write that went through.
+MAY_HAVE_ARRIVED = "; it is not certain whether it arrived"
+
+
+def degrade_reason_from(err, write=False):
+    """degrade_reason() plus what the server actually said (`{"error": ...}`); for a `write`, a page in the
+    answer's place says that the outcome is unknown.
 
     CONSUMES the response body: `err.read()` is single-shot, so a caller that
     also wants the parsed body must read it first and use degrade_reason_parsed.
     Measured 2026-09-02: a 403 that read "not a joined member" was really
     "platform grant events.subscribe missing" — a different subsystem entirely."""
-    try:
-        parsed = json.loads(err.read().decode("utf-8") or "{}")
-    except Exception:
-        parsed = None
-    return degrade_reason_parsed(err.code, parsed)
+    parsed, page = error_answer(err)
+    return degrade_reason_parsed(err.code, parsed, page + MAY_HAVE_ARRIVED if page and write else page)
 
 
 def quote(s):
