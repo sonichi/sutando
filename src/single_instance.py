@@ -47,6 +47,7 @@ HANDOVER_S = 5.0
 # Beside no workspace, so every install and checkout of this user looks here.
 LOGIN_LOCKS = Path(os.path.expanduser("~")) / ".config" / "sutando" / "bridge-logins"
 
+_INSTALL = str(Path(__file__).resolve().parent.parent)  # lint-workspace-resolution: allow-repo-root — names this install in a refusal
 _held_logins: set[Path] = set()  # a login this process already runs is no second bridge
 _held_fds: list[int] = []  # keep refs so GC doesn't close them
 
@@ -71,7 +72,7 @@ def acquire(name: str, login: str = "") -> None:
         path = LOGIN_LOCKS / f"{name}-{digest}.lock"
         if path not in _held_logins:
             _take(path, name, "another bridge on this computer already uses this login",
-                  from_where=str(Path(__file__).resolve().parent.parent), refusal=refusal)
+                  from_where=_INSTALL, refusal=refusal)
             _held_logins.add(path)
         refusal.unlink(missing_ok=True)
     except OSError as exc:      # no such folder to write in: the bridge is still one per workspace
