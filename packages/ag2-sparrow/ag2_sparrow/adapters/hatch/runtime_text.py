@@ -42,7 +42,8 @@ OWNER_CARD_RULE = (
     "close this item with `<REPLY_COMMAND> reply --no-send <its result_file>`. An item with owner_approval_used was "
     "started before and its outcome is unknown: do not do it again; reply there that you don't know whether it was "
     "done. A changed request is a new item with its own hold. If your owner says no or the card lapses, the asker is "
-    "told for you.")
+    "told for you. If an item needs your owner's OK, run that command yourself before any HANDOFF block: never hand "
+    "the question over to the main session.")
 COMMAND_RE = re.compile(r"<REPLY_COMMAND>(?: [A-Za-z0-9_<>./=-]+)*")
 HELD_LINE_MAX = 300
 # No leading "[" or space and no command span; markers and mentions are refused in held_line.

@@ -1028,6 +1028,14 @@ class Words(unittest.TestCase):
                            text.index(runtime_text.PRECEDENCE))
         self.assertTrue(runtime_text._commands_ok(runtime_text.OWNER_CARD_RULE))
 
+    def test_the_owners_question_is_never_handed_over_and_that_rule_comes_after_every_handoff_text(self):
+        served = {"revision": "r", "text_schema_version": 1, "runtime_text": {
+            "prompt": "p", "worker_note": "Put it in a HANDOFF block.", "restart_hint": "h", "tier_addenda": {"team": "HANDOFF first"}}}
+        rule = "never hand the question over to the main session."
+        for cache in (None, served):
+            text, _source = runtime_text.wake_context(cache, {})
+            self.assertGreater(text.index(rule), text.rindex("HANDOFF"))
+
 
 if __name__ == "__main__":
     unittest.main()
