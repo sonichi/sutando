@@ -57,7 +57,7 @@ SETTING_TIMEOUT_S = 20
 #: switch-model.sh's exits: 16 the CLI says the model cannot be used; the others prove nothing was typed
 #: (17 is --tell-unsent's), so only they may be tried again.
 ACCOUNT_RC = 18             # switch-model.sh: the account changed before the key that makes the switch, and none went
-UNAVAILABLE_RC, OURS_RC = 16, {3: "its session was not found", 5: "its input box held unsent text",
+UNAVAILABLE_RC, OURS_RC = 16, {ACCOUNT_RC: "the account it is signed in to could not be confirmed", 3: "its session was not found", 5: "its input box held unsent text",
                                14: "its session could not be told", 17: "its screen could not be read"}
 TRIES, RETRY_S = 5, 30.0
 READ_S = 15.0        # how long the menu may take to come up
@@ -312,6 +312,11 @@ def signed_in(workspace: Path, session: str, seat: Optional[str]) -> str:
     """The fingerprint of the account the session's folder is signed in to now, "none" when unread."""
     import core_limit_hold
     return core_limit_hold.signed_in(workspace, session if seat else None)
+
+
+def _another(account: str, now_on: str) -> bool:
+    """Whether the account really changed: a reading that names none, as while the file is written, proves nothing."""
+    return "none" not in (account, now_on) and account != now_on
 
 
 def _stand_back(memo: Dict, workspace: Path, session: str, pane: Optional[str], press, change: Dict, now: float) -> Optional[str]:
@@ -608,7 +613,7 @@ def step(memo: Dict, workspace: Path, socket: str, session: str, runtime: Option
                  stdin=subprocess.DEVNULL).returncode
     except (OSError, subprocess.SubprocessError):
         rc = None
-    if rc == ACCOUNT_RC:
+    if rc == ACCOUNT_RC and _another(account, signed_in(workspace, session, seat)):
         _keep(workspace, session, had, now)
         return _stand_back(memo, workspace, session, None, None, account_change(workspace, session, seat, now), now) or NONE
     if rc in OURS_RC:
@@ -624,7 +629,7 @@ def step(memo: Dict, workspace: Path, socket: str, session: str, runtime: Option
         said = _give_up(memo, workspace, session, seat, f"I tried to switch to {name}, but Claude Code did not confirm it.", now)
         return MOVED if said == MOVED else FAILED
     memo.pop("note", None)
-    tell_owner(workspace, owner_line(seat, limited, name, moved=signed_in(workspace, session, seat) != account), now)
+    tell_owner(workspace, owner_line(seat, limited, name, moved=_another(account, signed_in(workspace, session, seat))), now)
     return SWITCHED
 
 

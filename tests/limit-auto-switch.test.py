@@ -1421,6 +1421,52 @@ class AccountChange(Base):
         self.assertEqual(self.unrecorded(3, 121), [las.WAITS] * 2, "the new account gets its quiet time")
         self.assertEqual(len(self.run.switches), 1)
 
+    def test_readings_that_differ_with_no_change_of_the_account_are_a_try_that_counts_and_the_owner_hears(self):
+        """The script reads another sign-in than the monitor, for good: never repeated in silence."""
+        self.assertEqual(self.about_to_switch(False, rc=las.ACCOUNT_RC), las.HELD)
+        at = self.t + 2
+        while len(self.run.switches) < 20 and at < self.t + 3600 and not self.lines():
+            at += 5
+            menu = self.memo.get("asked_at") and "rows" not in self.memo
+            self.tick(at, PICKER if menu else None, state="running" if menu else "idle-ready")
+        self.assertEqual((len(self.run.switches), len(self.lines())), (las.TRIES, 1))
+        self.assertIn("the account it is signed in to could not be confirmed. The session waits for you.", self.lines()[0].read_text())
+        self.assertLessEqual(at - self.t, 300, "within minutes")
+
+    def retried(self, tries, until=300):
+        """Ticks from the first refused switch until `tries` were made or the owner heard; the second it ended at."""
+        at = 2
+        while at < until and not self.lines() and len(self.run.switches) < tries:
+            at += 3
+            menu = self.memo.get("asked_at") and "rows" not in self.memo
+            self.tick(self.t + at, PICKER if menu else None, state="running" if menu else "idle-ready")
+        return at
+
+    def test_the_tries_end_although_unreadable_moments_and_good_readings_alternate(self):
+        self.about_to_switch(False, rc=las.ACCOUNT_RC)
+        real, looks = self.clh.signed_in, []
+
+        def now_and_then(ws, seat=None):
+            looks.append(1)
+            return "none" if len(looks) % 2 else real(ws, seat)
+        with mock.patch.object(self.clh, "signed_in", now_and_then):
+            self.assertLess(self.retried(99), 300)
+        self.assertEqual((len(self.run.switches), len(self.lines())), (las.TRIES, 1))
+        self.assertEqual(self.about_to_switch(False), las.SWITCHED)
+        with mock.patch.object(self.clh, "signed_in", return_value="none"):
+            self.assertFalse(las._another("a1", las.signed_in(self.ws, self.SEAT, "x")), "and an unread account is not told as a changed one")
+
+    def test_a_real_change_after_three_refused_tries_starts_fresh_for_the_new_account(self):
+        self.about_to_switch(False, rc=las.ACCOUNT_RC)
+        at = self.retried(3)
+        self.assertEqual((self.memo["tries"], self.lines()), (3, []))
+        self.sign_in("b")
+        self.assertEqual(self.unrecorded(at + 1, at + 2, at + 120), [las.MOVED, las.WAITS, las.WAITS])
+        self.continued(self.t + at + 121)
+        self.run = Runner()
+        self.goes_the_normal_way(self.t + at + 242)
+        self.assertEqual((len(self.run.switches), len(self.lines())), (1, 1), "its own switch, its own word")
+
     def test_an_account_that_changes_after_the_key_is_said_as_that(self):
         self.assertEqual(self.about_to_switch(True), las.SWITCHED)
         [said] = [p.read_text() for p in self.lines()]
