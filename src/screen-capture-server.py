@@ -10,6 +10,7 @@ Usage: python3 src/screen-capture-server.py
 terminal app holds the Screen Recording TCC grant.)
 """
 
+import contextlib
 import http.server
 import subprocess
 import json
@@ -63,16 +64,42 @@ def _stored_capture_token() -> str | None:
     if not secure:
         return None
     with open(_CAPTURE_TOKEN_PATH) as _f:
+        if private_file.why_not_private(_f.fileno()):   # Windows: the access list of the file being read
+            return None
         return _f.read().strip() or None
+
+
+def _file_identity(st) -> tuple:
+    return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+
+
+def _remove_invalid_capture_token(judged) -> None:
+    """Remove the file judged invalid and no other: a token another start published since
+    then is put back under its name."""
+    aside = f"{_CAPTURE_TOKEN_PATH}.invalid-{_os.getpid()}-{secrets.token_hex(4)}"
+    try:
+        _os.rename(_CAPTURE_TOKEN_PATH, aside)
+    except FileNotFoundError:
+        return
+    try:
+        if _file_identity(_os.lstat(aside)) != _file_identity(judged):
+            with contextlib.suppress(FileExistsError):
+                _os.link(aside, _CAPTURE_TOKEN_PATH)
+    finally:
+        _os.unlink(aside)
 
 
 def _load_or_create_capture_token() -> str | None:
     try:
-        if _os.path.lexists(_CAPTURE_TOKEN_PATH):
+        try:
+            judged = _os.lstat(_CAPTURE_TOKEN_PATH)
+        except FileNotFoundError:
+            judged = None
+        if judged is not None:
             existing = _stored_capture_token()
             if existing:
                 return existing
-            _os.unlink(_CAPTURE_TOKEN_PATH)
+            _remove_invalid_capture_token(judged)
         _os.makedirs(_os.path.dirname(_CAPTURE_TOKEN_PATH), exist_ok=True)
         tok = secrets.token_urlsafe(32)
         fd, tmp = private_file.open_temp(_CAPTURE_TOKEN_PATH, 0o600)

@@ -110,6 +110,9 @@ class FakeWindows:
             return None
         return private_file._Handle(lambda h: setattr(self, "closed", self.closed + 1), 7)
 
+    def handle_of(self, fd):
+        return 7
+
     def facts(self, handle):
         self._maybe_fail("facts")
         return self._later if self.listed and self._later is not None else self._facts
@@ -928,6 +931,38 @@ class PackagedWindowsWrite(WindowsWrite):
 
 class PackagedRepairing(Repairing):
     copy = PACKAGED
+
+
+class WhyNotPrivate(unittest.TestCase):
+    """`why_not_private`: the read-only question a reader asks of the file it has open."""
+
+    def setUp(self):
+        self.tmp = enter(self, tempfile.TemporaryDirectory())
+        self.record = os.path.join(self.tmp, "problems.jsonl")
+
+    def ask(self, **layer):
+        win = FakeWindows(**layer)
+        with as_windows(self.record), open(__file__) as f:
+            return private_file.why_not_private(f.fileno(), win=win), win
+
+    def test_off_windows_it_says_nothing_and_asks_nothing(self):
+        win = FakeWindows(fail={"facts": AssertionError("asked")})
+        with open(__file__) as f:
+            self.assertEqual(private_file.why_not_private(f.fileno(), win=win), "")
+
+    def test_a_file_only_this_user_can_reach_is_private_and_is_not_changed(self):
+        why, win = self.ask(facts=facts())
+        self.assertEqual((why, win.set), ("", []))
+
+    def test_each_reason_a_file_is_not_private(self):
+        for layer, expected in (
+                (dict(facts=facts([*MINE, (OTHER, READ, 0, 0)])), f"open to {OTHER}"),
+                (dict(facts=facts(None)), "open to Everyone (the file has no access list)"),
+                (dict(facts=facts(owner=OTHER)), "not owned by this user"),
+                (dict(facts=facts(regular=False)), "not a regular file"),
+                (dict(fail={"facts": OSError("denied")}), "its owner and access list could not be read (OSError)")):
+            why, win = self.ask(**layer)
+            self.assertEqual((why, win.set), (expected, []), layer)
 
 
 if __name__ == "__main__":

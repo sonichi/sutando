@@ -246,9 +246,94 @@ def test_a_start_that_loses_the_race_takes_the_winners_token() -> None:
                f"{os.listdir(os.path.dirname(tok_path))!r}")
 
 
+def test_removing_an_invalid_old_file_never_removes_another_starts_token() -> None:
+    """Two starts judge the same old file invalid; the other removes it and publishes first."""
+    real_stored = sc._stored_capture_token
+    with tempfile.TemporaryDirectory() as td:
+        tok_path = os.path.join(td, "screen-capture-token")
+        with open(tok_path, "w") as f:
+            f.write("old-readable-token")
+        os.chmod(tok_path, 0o644)
+        calls = []
+
+        def judged_then_the_other_start_publishes():
+            got = real_stored()
+            calls.append(got)
+            if len(calls) == 1:
+                os.unlink(tok_path)
+                fd = os.open(tok_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, "w") as f:
+                    f.write("winner-token")
+            return got
+
+        with unittest.mock.patch.object(sc, "_CAPTURE_TOKEN_PATH", tok_path), \
+                unittest.mock.patch.object(sc, "_stored_capture_token", judged_then_the_other_start_publishes):
+            token = sc._load_or_create_capture_token()
+        with open(tok_path) as f:
+            on_disk = f.read()
+        ok("invalid old file: the other start's token is still on disk", on_disk == "winner-token", f"on disk {on_disk!r}")
+        ok("invalid old file: this start holds the other's token", token == "winner-token", f"got {token!r}")
+        ok("invalid old file: nothing else is left", os.listdir(td) == ["screen-capture-token"], f"{os.listdir(td)!r}")
+        ok("invalid old file: the old file was judged invalid first", calls[0] is None, f"{calls!r}")
+
+
+def test_an_invalid_old_file_alone_is_replaced() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        tok_path = os.path.join(td, "screen-capture-token")
+        with open(tok_path, "w") as f:
+            f.write("old-readable-token")
+        os.chmod(tok_path, 0o644)
+        with unittest.mock.patch.object(sc, "_CAPTURE_TOKEN_PATH", tok_path):
+            token = sc._load_or_create_capture_token()
+        with open(tok_path) as f:
+            ok("invalid old file alone: replaced by a new private token",
+               bool(token) and f.read() == token != "old-readable-token" and (os.stat(tok_path).st_mode & 0o777) == 0o600)
+        ok("invalid old file alone: nothing else is left", os.listdir(td) == ["screen-capture-token"], f"{os.listdir(td)!r}")
+
+
+def test_on_windows_a_token_another_account_can_read_is_not_trusted() -> None:
+    from _helpers.private_file_windows import as_windows, fakes, open_to_another_account
+    real_open_temp = sc.private_file.open_temp
+    with tempfile.TemporaryDirectory() as td:
+        tok_path = os.path.join(td, "screen-capture-token")
+
+        def write(text):
+            fd = os.open(tok_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w") as f:
+                f.write(text)
+
+        write("mine-alone")
+        with unittest.mock.patch.object(sc, "_CAPTURE_TOKEN_PATH", tok_path):
+            with as_windows(os.path.join(td, "problems.jsonl"), facts=fakes().facts()):
+                ok("windows: a token only this user can read is kept", sc._load_or_create_capture_token() == "mine-alone")
+            with as_windows(os.path.join(td, "problems.jsonl"), facts=open_to_another_account()) as win:
+                token = sc._load_or_create_capture_token()
+            with open(tok_path) as f:
+                ok("windows: a token another account can read is replaced by one created private",
+                   bool(token) and token != "mine-alone" and f.read() == token and len(win.created) == 1,
+                   f"got {token!r} created={win.created!r}")
+            os.unlink(tok_path)
+
+            def other_start_first(path, mode=0o600, **kw):
+                write("winner-others-can-read")
+                return real_open_temp(path, mode, **kw)
+
+            with as_windows(os.path.join(td, "problems.jsonl"), facts=open_to_another_account()), \
+                    unittest.mock.patch.object(sc.private_file, "open_temp", other_start_first):
+                token = sc._load_or_create_capture_token()
+            with open(tok_path) as f:
+                ok("windows: a race winner another account can read gives no token and is not replaced",
+                   token is None and f.read() == "winner-others-can-read", f"got {token!r}")
+            with as_windows(os.path.join(td, "problems.jsonl"), fail={"facts": OSError("denied")}):
+                ok("windows: facts that cannot be read are no proof", sc._stored_capture_token() is None)
+
+
 test_load_creates_new_token_when_missing()
 test_on_windows_the_token_is_born_private_or_not_written()
 test_a_start_that_loses_the_race_takes_the_winners_token()
+test_removing_an_invalid_old_file_never_removes_another_starts_token()
+test_an_invalid_old_file_alone_is_replaced()
+test_on_windows_a_token_another_account_can_read_is_not_trusted()
 test_load_reuses_existing_valid_token()
 test_load_rejects_wrong_permissions()
 
