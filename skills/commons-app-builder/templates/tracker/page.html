@@ -83,6 +83,7 @@
     el.className = 'note ' + cls;
     el.textContent = text;
     notes.appendChild(el);
+    return el;
   };
   const clearNotes = () => { notes.textContent = ''; };
   let hintShown = false;
@@ -132,7 +133,7 @@
     const p = (n) => String(n).padStart(2, '0');
     return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate());
   };
-  let titleProp = null, statusOpts = [], mineById = new Map(), consentKnown = true;
+  let titleProp = null, statusOpts = [], mineById = new Map(), consentKnown = false;
   // Pending writes are tracked here, NOT on the elements: a watch update redraws them, and a
   // redraw must not re-enable a control whose write is still in flight.
   let busy = false, snapshot = null;
@@ -149,9 +150,28 @@
       try {
         const who = await art.personId(row.cells['Created by']);
         mine.set(row.id, !!(who && art.me && who === art.me.id));
-      } catch (e) { return { mineById: new Map(), consentKnown: false }; }
+      } catch (e) { return { mineById: new Map(), consentKnown: false, no: /not allowed/i.test(String((e && e.message) || e)) }; }
     }
     return { mineById: mine, consentKnown: true };
+  };
+  // Nothing tells the page it was allowed, so it asks again for two minutes and stops at a no.
+  // stopped: '' (still asking), 'no' (refused) or 'late' (no answer). The note's button restarts it.
+  let asking = false, stopped = '';
+  const keepAsking = async () => {
+    if (asking || stopped) return;
+    asking = true;
+    try {
+      for (let tries = 0; snapshot && !consentKnown; tries += 1) {
+        const who = await whose(snapshot);
+        if (who.consentKnown) { if (!busy) { asking = false; await render(snapshot); } return; }
+        if (who.no || tries >= 80) {
+          stopped = who.no ? 'no' : 'late';
+          if (snapshot && !busy) draw(snapshot);
+          return;
+        }
+        await new Promise((ok) => setTimeout(ok, 1500));
+      }
+    } finally { asking = false; }
   };
   let generation = 0;
 
@@ -176,7 +196,19 @@
     $('add').disabled = !titleProp || busy || unsure;
     if (unsure) show('bad', UNSURE);
     if (!titleProp) show('bad', 'This database has no title column, so items cannot be named.');
-    if (!consentKnown) show('warn', 'Allow the page to see who is who, and "yours" will fill in.');
+    if (!consentKnown) {
+      const note = show('warn', stopped === 'no'
+        ? 'You said no, so this page can\'t show which items are yours. To be asked again, press Allow above the app, or open the app again.'
+        : stopped ? 'Allow the page to see who is who, then press "Show which are mine".' : 'Allow the page to see who is who, and "yours" will fill in.');
+      if (stopped) {
+        const again = document.createElement('button');
+        again.type = 'button';
+        again.textContent = 'Show which are mine';
+        again.onclick = () => { stopped = ''; if (snapshot) draw(snapshot); keepAsking(); };
+        note.appendChild(document.createElement('br'));
+        note.appendChild(again);
+      }
+    }
 
     const counts = Object.create(null);
     snap.rows.forEach((r) => { const s = r.cells.Status || '—'; counts[s] = (counts[s] || 0) + 1; });
@@ -264,11 +296,16 @@
     snapshot = snap;
     if (watch) watch(snap);
     if (!snap) { clearNotes(); $('list').textContent = ''; $('sub').textContent = ''; show('bad', 'The Tracker database was removed from this room.'); $('add').disabled = true; return; }
+    // The question can stay open for minutes: draw without ownership meanwhile.
+    const early = setTimeout(() => { if (gen === generation && !consentKnown) draw(snap); }, 400);
     const who = await whose(snap);
+    clearTimeout(early);
     if (gen !== generation) return;                    // superseded while resolving ownership
     mineById = who.mineById;
     consentKnown = who.consentKnown;
+    stopped = consentKnown ? '' : (who.no ? 'no' : stopped);
     draw(snap);
+    if (!consentKnown) keepAsking();
   };
 
   db.onChange(id, render);                 // subscribe, then read: no edit is missed between them

@@ -2476,6 +2476,9 @@ const ASKING = [
   { t: 'poll', opts: () => pollOpts({ rows: [own('r1', 'Tea')] }),
     known: /you voted Tea/, unknown: /1 vote .*your vote: \?/, button: 'Show my vote',
     more: () => ({ id: 'r9', cells: { Voter: 'Other', Choice: 'Coffee', 'Created by': ['@other:x'] } }), grown: /2 votes/ },
+  { t: 'tracker', opts: () => trackerOpts({ rows: [{ id: 'r1', cells: { Item: 'Mend fence', Status: 'Requested', 'Created by': ['@me:x'] } }] }),
+    known: /Added by you/, unknown: /1 item.*Added by \?/s, button: 'Show which are mine',
+    more: () => ({ id: 'r9', cells: { Item: 'Paint door', Status: 'Requested', 'Created by': ['@other:x'] } }), grown: /Paint door/ },
 ];
 for (const a of ASKING) {
   const press = (r) => { const x = r.byId.get('notes').buttons().find((y) => y.textContent === a.button); return !!x && x.click(); };
