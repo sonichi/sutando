@@ -133,6 +133,23 @@ class Copies(Case):
             self.take(message("task-31"))
         self.assertEqual(len(self.notices()), 1, "another day")
 
+    def test_a_line_that_cannot_be_queued_lets_no_copy_run_and_the_next_copy_tries_again(self):
+        self.take(message("task-0"))
+        with mock.patch.object(gw, "proactive_filename", side_effect=OSError("full")):
+            for n in range(1, gw.COPIES_TOLD + 1):
+                self.assertFalse(self.take(message(f"task-{n}")))
+        self.assertTrue(any("the owner's notice was not queued" in line for line in self.logs))
+        self.assertEqual(self.notices(), [])
+        self.take(message("task-99"))
+        self.assertEqual(len(self.notices()), 1)
+
+    def test_the_counts_per_message_are_bounded(self):
+        with mock.patch.object(gw, "_SERVED_KEPT", 2):
+            for n in range(4):
+                self.take(message(f"task-{n}a", eid=f"$m{n}"))
+                self.take(message(f"task-{n}b", eid=f"$m{n}"))
+        self.assertEqual((len(gw._REPEATS["messages"]), gw._REPEATS["copies"]), (2, 4))
+
     def test_five_messages_with_one_copy_each_are_not_worth_a_line(self):
         for n in range(8):
             self.take(message(f"task-{n}a", eid=f"$m{n}"))
