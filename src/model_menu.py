@@ -13,20 +13,22 @@ from __future__ import annotations
 
 import re
 import time
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, List, Optional, Tuple
 
 import runtime_models
 
 LOOK_S, SETTLE_S, STEP_S, CLOSE_S, CLOSES = 0.15, 0.3, 3.0, 3.0, 3
 #: How long a reading may keep the menu open, for whoever must not take it for a question (self_opened_gate).
 OPEN_S = 45.0
-_ANSWER = re.compile(r"❯\s/model\s*\n\s*⎿\s+(\S.*(?:\n[^\S\n]{4,}\S.*)*)\s*")       # \s: a no-break space stands there
+# \s: a no-break space stands there. A notice above the input box is indented too, and may come and go.
+_ANSWER = re.compile(r"❯\s/model\s*\n\s*⎿\s+(\S.*(?:\n[^\S\n]{4,}\S.*)*)(?:\n(?:[^\S\n].*)?)*")
 _RULE = re.compile(r"^\s*─{10,}")
 
 
-def _answers(pane: Optional[str]) -> List[str]:
-    """What Claude Code said to each `/model` that ends the transcript, with nothing but the input box after it."""
-    lines = (pane or "").splitlines()
+def _answers(pane: str) -> Tuple[List[str], str]:
+    """What Claude Code said to each `/model` that ends the transcript, with nothing but a notice and the input box after it,
+    and the transcript above those."""
+    lines = pane.splitlines()
     rules = [i for i, ln in enumerate(lines) if _RULE.match(ln)]
     text, said = "\n".join(lines[:rules[-2] if len(rules) > 1 else len(lines)]), []
     while "❯ /model" in text:
@@ -36,21 +38,34 @@ def _answers(pane: Optional[str]) -> List[str]:
             break
         said.insert(0, " ".join(hit.group(1).split()))
         text = text[:at].rstrip()
-    return said
+    return said, text
+
+
+def _spoken(above: str) -> str:
+    """The last line of the conversation in view: a bare `/model` is none, nor is an indented line, which may be the end
+    of an answer whose `/model` is out of view."""
+    lines = re.findall(r"^\S.*", above, re.M)
+    return lines[-1].rstrip() if lines and not re.fullmatch(r"❯\s/model\s*", lines[-1]) else ""
 
 
 def answer(pane: Optional[str], before: Optional[str]) -> str:
-    """Claude Code's own line under this `/model`: "Kept model as ..." when nothing was chosen. '' when it cannot be told
-    from one that stood there `before` it was typed: an old line confirms nothing."""
-    said = _answers(pane)
-    return said[-1] if (before or "").strip() and len(said) > len(_answers(before)) else ""
+    """Claude Code's own line under this `/model`: "Kept model as ..." when nothing was chosen. It counts only below the
+    line of the conversation that was the last one in view `before`, still in view now, and only when it was not below
+    that line then. '' in any other case: an old answer confirms nothing, wherever it comes back into view."""
+    (said, above), (old, was) = _answers(pane or ""), _answers(before or "")
+    return said[-1] if _spoken(was) and _spoken(above) == _spoken(was) and len(said) > len(old) else ""
 
 
 def read(look: Callable[[], Optional[str]], press: Callable[[str], object], before: Optional[str], sleep=time.sleep,
-         clock=time.monotonic) -> Dict:
+         clock=time.monotonic, pick: Optional[Callable[[Dict[int, str]], Optional[int]]] = None) -> Dict:
     """{"rows": {number: text} or None, "why": what made it unclear, "closed": True, False, or None when that is not sure,
-    "kept": bool}. `before` is the screen before `/model` was typed; `kept` and `closed` need a new answer under it."""
+    "kept": bool}. `before` is the screen before `/model` was typed; `kept` and `closed` need a new answer under it.
+    With `pick`, the row it chooses is marked and looked at once more before the menu closes."""
     rows, why = _walk(look, press, sleep, clock)
+    chosen = pick(rows) if rows and pick else None
+    if chosen is not None:
+        why = _again(look, press, sleep, clock, rows, chosen)
+        rows = None if why else rows
     closed, said = _close(look, press, before, sleep, clock)
     kept = said.startswith("Kept model as")
     if rows is not None and not kept:
@@ -107,6 +122,23 @@ def _walk(look, press, sleep, clock):
         if frame["at"] not in (after, 1, runtime_models.MORE) or frame["at"] == at:
             return None, "the mark did not move as expected"
     return None, "the list could not be read to its end"
+
+
+def _again(look, press, sleep, clock, rows: Dict[int, str], chosen: int) -> str:
+    """'' once row `chosen` is marked and all in view still reads as in `rows`; else what does not."""
+    frame = _frame(look, sleep, clock)
+    for _ in range(len(rows) + 2):
+        if frame is None or frame["unknown"]:
+            return frame["unknown"] if frame else "the menu closed"
+        other = next((text for number, text in frame["rows"].items() if rows.get(number) != text), None)
+        if other is not None:
+            return " ".join(other.split())
+        if frame["at"] == chosen:
+            return ""
+        at = frame["at"]
+        press("Down")
+        frame = _frame(look, sleep, clock, moved=at)
+    return "the chosen row was not seen again"
 
 
 def _gone(look, sleep) -> bool:

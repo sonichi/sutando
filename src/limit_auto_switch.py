@@ -60,6 +60,7 @@ UNAVAILABLE_RC, OURS_RC = 16, {3: "its session was not found", 5: "its input box
                                14: "its session could not be told", 17: "its screen could not be read"}
 TRIES, RETRY_S = 5, 30.0
 READ_S = 15.0        # how long the menu may take to come up
+FRESH_S, READS = 15.0, 8     # how long the look at the chosen row holds before the menu is read again, and how often that
 PRESS_LOOKS = 5      # how often a half-drawn menu is looked at again before no key goes out
 PICKED = "You picked another model meanwhile, so I left it at that."
 NOTHING_LEFT = "Claude Code's model menu lists no other model that costs nothing extra, so I changed nothing."
@@ -280,7 +281,7 @@ def _give_up(memo: Dict, workspace: Path, session: str, seat: Optional[str], not
     """Settled with nothing changed. Once the menu was opened the refusal is off the screen and no card follows it, so
     the owner is told here."""
     memo.update(settled=True, note=" ".join(filter(None, (memo.get("note"), note))))
-    if memo.get("asked_at"):
+    if memo.get("mine"):
         who, what = (f"{seat} hit", "its") if seat else ("I hit", "my")
         limit = f"{what} {memo['limited']} limit" if memo.get("limited") else "a usage limit"
         if tell_owner(workspace, f"{who} {limit}. {memo['note']} The session waits for you.", now):
@@ -354,12 +355,13 @@ def _read_menu(memo: Dict, workspace: Path, socket: str, session: str, seat: Opt
                look, press, had: Optional[dict], now: float, env, run) -> Optional[str]:
     """One tick of reading `/model`: open it; on the next, read it whole and close it (model_menu.read)."""
     import runtime_models
-    if memo.get("asked_at") is None:
+    if not memo.get("asked_at"):
         if not _may(memo, run):
             memo["settled"] = True
+            memo.pop("note", None)
             return OFF
         if not _keep(workspace, session, {"at": now, "from": memo.get("limited") or memo.get("current"), "seat": seat or "",
-                                          "result": ASKED, "unavailable": list((had or {}).get("unavailable") or [])}, now):
+                                          "result": ASKED, "unavailable": _avoid(memo, had)}, now):
             memo["settled"] = True
             return FAILED       # unrecorded, it could repeat
         memo["before"] = look()
@@ -376,8 +378,9 @@ def _read_menu(memo: Dict, workspace: Path, socket: str, session: str, seat: Opt
             self_opened_gate.clear(_state_dir(workspace), session)
         if rc in _UNSENT:
             return _held(memo, workspace, session, had, "look which models are free", _UNSENT[rc], now)
-        memo.update(asked_at=now, mine=True)
-        memo.pop("note", None)
+        memo.update(asked_at=now, mine=True, reads=memo.get("reads", 0) + 1)
+        if not memo.get("unavailable"):
+            memo.pop("note", None)
         return ASKED if rc == 0 else _give_up(memo, workspace, session, seat, UNREAD, now)
     if not runtime_models.menu_open(pane):
         if now - memo["asked_at"] < READ_S:
@@ -387,8 +390,13 @@ def _read_menu(memo: Dict, workspace: Path, socket: str, session: str, seat: Opt
         self_opened_gate.clear(_state_dir(workspace), session)
         _give_up(memo, workspace, session, seat, UNREAD, now)
         return READ
+    began = time.monotonic()
+
+    def pick_row(rows):
+        memo["choice"] = choose(runtime_models.entries_of(rows), memo.get("current"), memo["limited"], _avoid(memo, had), card_order(run))
+        return next((n for n, text in sorted(rows.items()) if memo["choice"] in runtime_models.entries_of({n: text})), None)
     try:
-        got = model_menu.read(look, press, memo.get("before"))
+        got = model_menu.read(look, press, memo.get("before"), pick=pick_row)
     finally:
         self_opened_gate.clear(_state_dir(workspace), session)
     if got["said"].startswith("Set model to"):
@@ -399,10 +407,20 @@ def _read_menu(memo: Dict, workspace: Path, socket: str, session: str, seat: Opt
         unknown = quoted(got["why"])
         _give_up(memo, workspace, session, seat, UNREAD + (f' It has words I do not know: "{unknown}".' if unknown else ""), now)
         return READ
-    memo["rows"] = runtime_models.entries_of(got["rows"])
+    memo.update(rows=runtime_models.entries_of(got["rows"]), read_at=now + time.monotonic() - began)
     if not seat:
         runtime_models.record(workspace, "claude", memo["rows"], now)
     return READ
+
+
+def _look_again(memo: Dict) -> None:
+    """The menu is opened and read once more before anything is switched. Not None: the episode goes on."""
+    memo.pop("rows")
+    memo["asked_at"] = 0.0
+
+
+def _avoid(memo: Dict, had: Optional[dict]) -> list:
+    return list(memo.get("unavailable") or (had or {}).get("unavailable") or [])
 
 
 def _state_dir(workspace: Path) -> str:
@@ -423,7 +441,8 @@ def _screen(socket: str, session: str, run=subprocess.run) -> str:
 def press_in_menu(socket: str, session: str, key: str, run=subprocess.run, sleep=time.sleep) -> bool:
     """Down or Escape to the model menu through the one key sender. The menu must stand open on the screen, and tmux checks
     in the step that sends that its title and its foot line are still on their rows (runtime_models.menu_fence). A look at
-    a half-drawn menu is looked at again; without that proof no key goes out. True once it went."""
+    a half-drawn menu is looked at again and a busy sender asked again, a few times; without that proof no key goes out.
+    True once it went."""
     import runtime_models
     if key not in ("Down", "Escape"):
         raise ValueError(f"no key for reading a menu: {key}")
@@ -432,7 +451,7 @@ def press_in_menu(socket: str, session: str, key: str, run=subprocess.run, sleep
             fence = runtime_models.menu_fence(_screen(socket, session, run))
             rc = run(tmux_pane_keys.fence_keys_argv(socket, f"={session}:", fence, key), capture_output=True, text=True,
                      timeout=tmux_pane_keys.TIMEOUT_S, stdin=subprocess.DEVNULL).returncode if fence else tmux_pane_keys.WITHHELD
-            if rc != tmux_pane_keys.WITHHELD:
+            if rc not in (tmux_pane_keys.WITHHELD, tmux_pane_keys.BUSY):      # neither sent anything
                 return rc == 0
             sleep(model_menu.LOOK_S)
     except (OSError, subprocess.SubprocessError):
@@ -484,14 +503,18 @@ def step(memo: Dict, workspace: Path, socket: str, session: str, runtime: Option
     if now < memo.get("again", 0):
         return None
     if "rows" not in memo:
-        if memo.get("asked_at") is None and not ready:
+        if not memo.get("asked_at") and not ready:
             return None
         return _read_menu(memo, workspace, socket, session, seat, pane, look or (lambda: pane),
                           press or (lambda key: press_in_menu(socket, session, key)), had, now, env, run)
     if not ready:
         return None
-    avoid = list(memo.get("unavailable") or (had or {}).get("unavailable") or [])
-    choice = choose(memo["rows"], current, limited, avoid, card_order(run))
+    if now - memo["read_at"] > FRESH_S:
+        if memo["reads"] >= READS:
+            return _give_up(memo, workspace, session, seat, UNREAD, now)
+        _look_again(memo)           # what is free may have changed since
+        return READ
+    avoid, choice = _avoid(memo, had), memo["choice"]
     if choice is None:
         return _give_up(memo, workspace, session, seat, NOTHING_LEFT, now)
     if not _may(memo, run):         # asked again before every try: turned off since, nothing is switched
@@ -516,6 +539,7 @@ def step(memo: Dict, workspace: Path, socket: str, session: str, runtime: Option
     if rc == UNAVAILABLE_RC:            # the next one is chosen on the next tick, until none is left
         memo.update(settled=False, unavailable=avoid + [arg], note=" ".join(filter(None, (
             memo.get("note"), f"I tried to switch to {name} by myself, but this account cannot use it."))))
+        _look_again(memo)           # the next choice gets a look of its own
         _keep(workspace, session, {**row, "result": UNAVAILABLE, "unavailable": avoid + [arg]}, now)
         return UNAVAILABLE
     _keep(workspace, session, {**row, "result": "switched" if rc == 0 else f"failed:{rc}"}, now)
