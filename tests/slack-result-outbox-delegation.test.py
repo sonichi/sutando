@@ -111,19 +111,21 @@ with tempfile.TemporaryDirectory() as td:
     check(250 <= sends <= 310,
           f"backoff honoured: {sends} sends across a day")
 
-# ── a computer asleep past the window: set aside at the next claim, not sent late ───
+# ── a computer asleep for hours: only the time spent trying counts, so it is still tried ───
 with tempfile.TemporaryDirectory() as td:
     rd = Path(td) / "results"
     rd.mkdir()
     clock = [1000.0]
     srd.result_backend(rd).clock = lambda: clock[0]
     for _ in range(5):
-        srd.failed(rd, srd.claim_for_send(rd, "task-asleep"))
+        srd.release(rd, srd.claim_for_send(rd, "task-asleep"))
+        srd.TRIES.over(rd / "task-asleep.txt", srd.Fate.NO_CONNECTION, clock[0])
         clock[0] += 31
-    check(not srd.is_parked(rd, "task-asleep"), "five refusals in the window: still tried")
+    check(not srd.is_parked(rd, "task-asleep"), "five tries without a connection: still tried")
     clock[0] += 9 * 3600
-    check(srd.claim_for_send(rd, "task-asleep") is None and srd.is_parked(rd, "task-asleep"),
-          "nine hours asleep: the window is wall-clock time, so the claim sets it aside unsent")
+    check(srd.claim_for_send(rd, "task-asleep") is not None and not srd.is_parked(rd, "task-asleep")
+          and not srd.TRIES.over(rd / "task-asleep.txt", srd.Fate.NO_CONNECTION, clock[0]),
+          "nine hours asleep: the next try goes out")
 
 # ── three-state mapping for Slack send outcomes ────────────────────────────
 r = srd.receipt_for_send(True, _Resp(200, {"ok": True, "ts": "111.222"}))
