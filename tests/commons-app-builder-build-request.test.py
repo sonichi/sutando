@@ -553,9 +553,9 @@ BAD_SCHEMAS = {
     "a-$app-option": (schema_with(props=[{"name": "a", "type": "select", "options": [{"name": "$app"}]}]),
                       "may not start with $"),
 }
-for label, (bad, words) in BAD_SCHEMAS.items():
+for n, (label, (bad, words)) in enumerate(BAD_SCHEMAS.items()):
     room, led = FakeRoom(), br.Ledger(Path(tempfile.mkdtemp()))
-    text = task(template="poll", request_id=f"{abs(hash(label)) % 10**8:08d}-0000-4000-8000-000000000000")
+    text = task(template="poll", request_id=f"{n:08d}-0000-4000-8000-000000000000")
     _, rep = reply_of(run(room, text, {"html": "<p>x</p>", "schema": bad}, led))
     check(f"bad-own-schema-{label}", rep["status"] == "failed" and words in rep["reason"])
     check(f"bad-own-schema-creates-nothing-{label}",

@@ -897,7 +897,7 @@ class Adoption(Pool):
         self.cycle()
         self.assertEqual(self.continues(), [(self.session(W1), "continue",
                                              ("--refuse-if-pending", "--require-stopped"))])
-        self.assertEqual(self.row(W1), "Mars: sent continue (was stopped at its limit); switching on its next request")
+        self.assertEqual(self.row(W1), "Mars: sent continue, and not seen to go on yet (was stopped at its limit)")
         for _ in range(4):  # still on the banner: it is not typed again
             self.cycle(advance=900.0)
         self.assertEqual(len(self.continues()), 1)
@@ -1018,8 +1018,13 @@ class Adoption(Pool):
         self.sign_in("B")
         self.assertEqual(self.cycle()["result"], "carded")
         self.send_code = None
+        self.assertEqual(self.cycle()["result"], "updated")
+        self.assertFalse(self.card().terminal, "sent, and still standing at its limit: not resolved")
+        self.assertIn("Mars: sent continue, and not seen to go on yet", self.row(W1))
+        self.panes[self.session(W1)] = WORKING
         self.assertEqual(self.cycle()["result"], "closed")
         self.assertTrue(self.card().terminal)
+        self.assertEqual(self.row(W1), "Mars: was stopped at its limit and has gone on")
         asked = len(self.continues())
         for _ in range(3):
             self.assertEqual(self.cycle(advance=900.0)["result"], "settled")
@@ -1082,36 +1087,243 @@ class AdoptionEdges(Pool):
         self.assertEqual(self.go()["result"], "sent")
         self.assertEqual(self.go()["result"], "already")
 
-    def test_an_unconfirmed_send_is_never_typed_again_and_never_shown_as_sent(self):
+    def test_an_unconfirmed_send_is_typed_once_more_at_most_and_never_shown_as_sent(self):
         for outcome in (125, 1, 9, 75, 124, 42, -9, subprocess.TimeoutExpired("tmux-send-line.sh", 60)):
             with self.subTest(outcome=outcome):
                 self.setUp()
                 self.panes[self.session(W1)] = BANNER
                 self.sign_in("B")
                 self.send_code = outcome
-                self.cycle()
-                self.send_code = None
+                self.cycle(advance=0)
+                self.cycle(advance=clh.CONTINUE_AGAIN_S - 1)
+                self.assertEqual(len(self.typed), 1, "the session gets a moment to answer")
                 for _ in range(3):
                     self.cycle()
-                self.assertEqual(len(self.typed), 1, "an outcome nobody confirmed is not replayed")
+                self.assertEqual(len(self.typed), 2, "still standing there: once more, and that is all")
                 self.assertIn("continue may not have gone through", self.row(W1))
                 self.assertNotIn("sent continue", self.row(W1))
                 self.assertFalse(self.card().terminal, "the card stays while it is still stopped")
                 self.assertEqual(pm._continue_instead(self.ws, REPO, W1, self.runner)["result"], "skipped")
                 self.panes[self.session(W1)] = IDLE  # it left the limit
                 self.cycle()
-                self.assertEqual(self.row(W1), "Mars: will use the new account from its next request")
+                self.assertEqual(self.row(W1), "Mars: was stopped at its limit and has gone on")
+                self.assertTrue(self.card().terminal)
 
-    def test_an_enter_that_was_never_taken_is_said_as_that_and_not_typed_again(self):
+    def test_a_worker_with_our_unsent_word_in_its_box_still_stands_there(self):
+        """As it happened: the word was typed and its Enter not taken; the box then hid the limit from the card."""
+        self.panes[self.session(W1)] = BANNER
+        self.sign_in("B")
+        self.send_code = 125
+        self.cycle(advance=0)
+        self.send_code = None
+        for held in (BANNER, AFTER_MENU, LOGIN_STOPPED):
+            self.panes[self.session(W1)] = held.replace("❯ \n", "❯ continue\n")
+            self.cycle()
+            self.assertIn("still stopped at its limit", self.row(W1))
+            self.assertFalse(self.card().terminal)
+        self.assertEqual(len(self.typed), 1, "nothing is typed beside it")
+        self.panes[self.session(W1)] = LOGIN_STOPPED        # its monitor took the word out
+        self.cycle()
+        self.assertEqual(len(self.typed), 2)
+        self.assertIn("sent continue, and not seen to go on yet", self.row(W1))
+        self.assertFalse(self.card().terminal)
+        self.panes[self.session(W1)] = WORKING
+        self.cycle()
+        self.assertEqual((self.row(W1), self.card().terminal), ("Mars: was stopped at its limit and has gone on", True))
+
+    def test_a_worker_that_ran_nothing_since_the_change_is_sent_it_once_more_though_it_was_seen_sent(self):
+        self.panes[self.session(W1)] = LOGIN_STOPPED
+        self.sign_in("B")
+        for _ in range(4):
+            self.cycle()
+        self.assertEqual(len(self.typed), 2, "the CLI's own line below its last turn says that none ran since")
+
+    def test_a_dialog_or_an_unread_screen_is_not_taken_for_gone_on(self):
+        self.panes[self.session(W1)] = BANNER
+        self.sign_in("B")
+        self.send_code = 5
+        self.cycle()
+        self.send_code = None
+        self.cycle()
+        self.panes[self.session(W1)] = ""
+        self.cycle()
+        self.assertNotIn("has gone on", self.row(W1))
+        self.assertFalse(self.card().terminal)
+
+    def test_the_card_waits_for_the_core_too(self):
+        self.alive.add("sutando-core")
+        self.panes["sutando-core"] = BANNER
+        self.panes[self.session(W1)] = BANNER
+        self.send_code = 5
+        self.sign_in("B")
+        self.cycle()
+        self.send_code = None
+        self.cycle()
+        self.panes[self.session(W1)] = WORKING
+        self.cycle()
+        self.assertIn("The core: stopped at its limit", self.card().message)
+        self.assertFalse(self.card().terminal)
+        self.panes["sutando-core"] = WORKING
+        self.cycle()
+        self.assertTrue(self.card().terminal)
+        self.assertEqual([t for t in self.typed if t[0] == "sutando-core"], [], "its own monitor sends the core's")
+
+    def test_a_dialog_below_the_box_is_named_on_the_card_and_counts_as_not_continued(self):
+        said = "tmux-send-line: not sent: an unknown line stands below its input box: 'Delete it? (yes/no)'"
+        real = self.runner
+
+        def runner(argv, **kw):
+            done = real(argv, **kw)
+            return subprocess.CompletedProcess(argv, 11, "", said + "\n") if argv[1:2] and argv[1].endswith("tmux-send-line.sh") else done
+        self.alive.add("sutando-core")
+        self.panes["sutando-core"] = AFTER_MENU + "  Delete it? (yes/no)\n"
+        self.panes[self.session(W1)] = BANNER
+        self.sign_in("B")
+        with patch.object(self, "runner", runner):
+            for _ in range(3):
+                self.cycle()
+        why = "stopped at its limit; continue is not typed while an unknown line stands below its input box: 'Delete it? (yes/no)'"
+        self.assertEqual(self.row(W1), f"Mars: {why}")
+        self.assertIn(f"The core: {why}", self.card().message)
+        self.assertEqual(pam.continued_for(self.ws, W1), {}, "its one continue is not spent")
+        self.panes[self.session(W1)] = BANNER
+        self.cycle()
+        self.assertIn("sent continue", self.row(W1))
+
+    # What a session that stood at its limit may turn into without going on: its screen (None: closed), and its row.
+    LEFT_STANDING = (
+        ("closed", None, "closed while it stood at its limit"),
+        ("signed out", f"{DONE}  ⎿  Please run /login · API Error: 401\n{RULE}❯ \n{RULE}{FOOTER}", "signed out while it stood"),
+        ("login menu", "Select login method:\n❯ 1. Claude account with subscription\n  2. Anthropic Console account\n", "signed out while it stood"),
+        ("a shell", "me@mac work % \n", "its window no longer shows Claude Code"),
+        ("their words, limit", BANNER.replace("❯ \n", "❯ could you check\n"), "with unsent words in its input box"),
+        ("their words, sign-in", LOGIN_STOPPED.replace("❯ \n", "❯ could you check\n"), "with unsent words in its input box"),
+        ("their words behind ours", AFTER_MENU.replace("❯ \n", "❯ continue with the\n"), "with unsent words in its input box"),
+        ("a question", "Do you want to proceed?\n❯ 1. Yes\n  2. No\n", "its screen now asks something"),
+        ("no answer", "", "its screen cannot be read now"))
+
+    def carded(self, *stopped):
+        """A card open for the switch to B, with these sessions and Venus stopped at their limit."""
+        self.setUp()
+        self.WORKERS = {W1: "claude", W2: "claude"}
+        self.setUp()
+        self.alive.add("sutando-core")
+        self.panes["sutando-core"] = IDLE
+        for name in (*stopped, self.session(W2)):
+            self.panes[name] = BANNER
+        self.sign_in("B")
+        self.send_code = 5
+        self.cycle()                    # Venus's send is refused, which raises the card
+        self.send_code = None
+        self.cycle()
+        self.panes[self.session(W2)] = WORKING
+
+    def becomes(self, name, pane):
+        if pane is None:
+            self.alive.discard(name)
+        else:
+            self.panes[name] = pane
+
+    def test_the_card_is_never_resolved_while_a_worker_that_stood_did_not_go_on(self):
+        for what, pane, row in self.LEFT_STANDING:
+            with self.subTest(what):
+                self.carded(self.session(W1))
+                self.becomes(self.session(W1), pane)
+                for _ in range(2):
+                    self.cycle()
+                    self.assertFalse(self.card().terminal)
+                    self.assertIn(row, self.row(W1))
+                self.assertEqual(self.row(W2), "Venus: was stopped at its limit and has gone on")
+                self.becomes(self.session(W1), WORKING)
+                self.alive.add(self.session(W1))
+                self.cycle()
+                self.assertTrue(self.card().terminal, "at work again")
+                self.assertNotIn("stopped tracking", self.card().message)
+
+    def test_the_card_is_never_resolved_while_the_core_that_stood_did_not_go_on(self):
+        for what, pane, row in self.LEFT_STANDING:
+            with self.subTest(what):
+                self.carded("sutando-core")
+                self.becomes("sutando-core", pane)
+                for _ in range(2):
+                    self.cycle()
+                    self.assertFalse(self.card().terminal)
+                    self.assertIn("The core: ", self.card().message)
+                    self.assertIn(row, next(ln for ln in self.card().message.splitlines() if ln.startswith("The core:")))
+                self.becomes("sutando-core", IDLE)
+                self.alive.add("sutando-core")
+                self.cycle()
+                self.assertTrue(self.card().terminal, "at its prompt with nothing in the way")
+
+    def test_one_that_went_on_and_is_closed_or_asks_later_holds_nothing_open(self):
+        self.carded(self.session(W1), "sutando-core")
+        self.panes[self.session(W2)] = BANNER       # keeps the card open meanwhile
+        self.panes[self.session(W1)] = self.panes["sutando-core"] = WORKING
+        self.cycle()
+        self.alive.discard(self.session(W1))
+        self.panes["sutando-core"] = "Do you want to proceed?\n❯ 1. Yes\n  2. No\n"
+        self.panes[self.session(W2)] = WORKING
+        self.cycle()
+        self.assertTrue(self.card().terminal)
+
+    def test_one_that_stood_and_was_sent_continue_before_the_card_is_remembered_too(self):
+        self.setUp()
+        self.WORKERS = {W1: "claude", W2: "claude"}
+        self.setUp()
+        self.panes[self.session(W1)] = BANNER
+        self.sign_in("B")
+        self.cycle()
+        self.assertIsNone(self.card())
+        self.alive.discard(self.session(W1))        # closed before the card another session raises
+        self.panes[self.session(W2)] = BANNER
+        self.send_code = 5
+        self.cycle()
+        self.panes[self.session(W2)] = WORKING
+        self.cycle()
+        self.assertFalse(self.card().terminal)
+        self.assertIn("closed while it stood at its limit", self.row(W1))
+
+    def test_one_no_longer_in_the_pool_is_said_as_that(self):
+        self.carded(self.session(W1))
+        roster = self.ws / "state" / "roster.json"
+        kept = json.loads(roster.read_text())
+        kept["workers"][W1]["state"] = "retired"
+        roster.write_text(json.dumps(kept))
+        self.cycle()
+        self.assertIn("no longer one of the sessions", self.row(W1))
+        self.assertFalse(self.card().terminal)
+
+    def test_a_worker_restarted_onto_the_new_account_and_stopped_there_is_not_gone_on(self):
+        self.carded(self.session(W1))
+        sw.record_launch_account(self.ws, self.session(W1), sw.launch_account(W1))
+        self.cycle()
+        self.assertEqual(self.row(W1), "Mars: restarted on the new account, and stopped at a usage limit")
+        self.assertFalse(self.card().terminal)
+        self.panes[self.session(W1)] = IDLE
+        self.cycle()
+        self.assertEqual((self.row(W1), self.card().terminal), ("Mars: on the new account ✓", True))
+
+    def test_after_a_day_it_says_that_it_stopped_tracking(self):
+        self.carded(self.session(W1))
+        self.cycle(advance=pam.CARD_GIVE_UP_S - 600)
+        self.assertFalse(self.card().terminal)
+        self.cycle(advance=600)
+        self.assertTrue(self.card().terminal)
+        self.assertIn("I stopped tracking this", self.card().message)
+        self.assertEqual(self.cycle()["result"], "settled", "and no second card")
+
+    def test_an_enter_that_was_never_taken_is_said_as_that_and_typed_once_more(self):
         self.panes[self.session(W1)] = BANNER
         self.sign_in("B")
         self.send_code = 10
         self.cycle()
-        self.send_code = None
-        self.cycle()
         self.assertEqual(len(self.typed), 1)
         self.assertIn("continue was typed, but its Enter was not taken, so it was removed again", self.row(W1))
         self.assertFalse(clh.left_continue(self.ws, self.session(W1)), "a continue standing there later is a person's")
+        self.send_code = None
+        for _ in range(3):
+            self.cycle()
+        self.assertEqual(len(self.typed), 2)
 
     def test_the_record_a_model_switch_reads_is_the_one_written_here(self):
         self.assertEqual(clh.SEAT_CONTINUE_FILE, pam.CONTINUE_FILE)
@@ -1124,11 +1336,11 @@ class AdoptionEdges(Pool):
         at = pam.continued_for(self.ws, W1)["at"]
         self.assertTrue(clh.left_continue(self.ws, seat, now=at + 480))
         self.assertFalse(clh.left_continue(self.ws, None, now=at + 480), "the core's is its own")
-        self.assertFalse(clh.left_continue(self.ws, seat, now=at + 7 * 3600))
+        self.assertTrue(clh.left_continue(self.ws, seat, now=at + 7 * 3600), "it is ours however long it stands there")
         self.assertTrue(clh.left_continue(self.ws, seat, removed=True, now=at + 480))
         self.assertFalse(clh.left_continue(self.ws, seat, now=at + 480))
         self.assertEqual(clh.main(["left-continue", "--workspace", str(self.ws), "--seat", seat]), 1)
-        self.assertEqual(self.go()["result"], "already", "its one continue stays spent")
+        self.assertEqual(self.go(now=at + 5)["result"], "already", "its one continue stays spent for now")
 
     def test_an_unconfirmed_send_whose_record_cannot_be_kept_still_reports_unknown(self):
         self.panes[self.session(W1)] = BANNER
@@ -1497,7 +1709,7 @@ class AdoptionEdges(Pool):
         pm._continue_instead(self.ws, REPO, W1, self.runner)  # the seat's watcher got there first
         self.panes[self.session(W1)] = IDLE
         self.cycle()
-        self.assertIn("sent continue", self.row(W1))
+        self.assertIn("has gone on", self.row(W1))
         sw.record_launch_account(self.ws, self.session(W1), sw.launch_account(W1))  # restarted since
         self.cycle()
         self.assertEqual(self.row(W1), "Mars: on the new account ✓")
@@ -1618,7 +1830,8 @@ class CardWording(unittest.TestCase):
         A = pam.ADOPT
         self.assertEqual(self.rows(A, pam.ADOPTING), "Mars: will use the new account from its next request")
         self.assertEqual(self.rows(A, pam.CONTINUED),
-                         "Mars: sent continue (was stopped at its limit); switching on its next request")
+                         "Mars: sent continue, and not seen to go on yet (was stopped at its limit)")
+        self.assertEqual(self.rows(A, pam.WENT_ON), "Mars: was stopped at its limit and has gone on")
         self.assertEqual(self.rows(A, pam.STOPPED, detail="pending"),
                          "Mars: stopped at its limit; continue not sent yet (pending)")
         self.assertEqual(self.rows(A, pam.ON_NEW), "Mars: on the new account ✓")

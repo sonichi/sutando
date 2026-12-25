@@ -36,6 +36,7 @@ export const HEADER_KEYS: readonly string[] = [
 	'callSid',
 	'caller',
 	'lane',
+	'possible_repeat_of',
 	'wake_episode',
 	'recent_tasks',
 	'owner_rules',
