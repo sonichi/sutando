@@ -103,6 +103,14 @@ jobs:
             throw "workspace mismatch: bash=$bashWorkspace pwsh=$pwshWorkspace"
           }
 
+      - name: Verify bash, Python and PowerShell launch-route readers agree
+        shell: pwsh
+        run: |
+          python tests/launch-route.test.py
+          if ($LASTEXITCODE -ne 0) { throw 'launch-route.test.py failed' }
+          pwsh -NoProfile -File tests/windows-launch-route.test.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'windows-launch-route.test.ps1 failed' }
+
       - name: Verify Windows Python launcher fallback
         shell: bash
         run: bash tests/python-binary-windows.test.sh
