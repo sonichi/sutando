@@ -7855,9 +7855,8 @@ def _without_repeats(tasks: list, fates: dict) -> list:
 
 def _repeats_told() -> "dict | None":
     """For the status: what the relay kept sending though it was handled, until an hour passed without any."""
-    if not 0 <= time.monotonic() - _REPEATS["at"] < REPEATS_TOLD_S:
-        return None
-    return {"tasks": len(_REPEATS["tasks"]), "copies": _REPEATS["copies"]}
+    told = {"tasks": len(_REPEATS["tasks"]), "copies": _REPEATS["copies"]}
+    return told if any(told.values()) and time.monotonic() - _REPEATS["at"] < REPEATS_TOLD_S else None
 
 
 def _task_intake_veto(task: dict) -> "str | None":
