@@ -13,8 +13,8 @@ import urllib.parse
 from typing import Optional
 
 try:
-    from . import dotspace  # the packaged copy (ag2-sparrow)
-except ImportError:  # pragma: no cover - flat src/
+    from . import dotspace  # the ag2_sparrow package's copy
+except ImportError:
     try:
         import dotspace
     except ImportError:  # imported by file path: the sibling resolver sits in this directory

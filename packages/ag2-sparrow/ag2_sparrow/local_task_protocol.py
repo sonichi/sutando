@@ -187,6 +187,8 @@ KNOWN_HEADER_KEYS = (
     "wake_episode",
     # The agent's earlier tasks in this room, as the broker served them: parent candidates.
     "recent_tasks",
+    # The agent's last answer in this room that a content filter blocked, told once.
+    "blocked_answer",
     # The owner's saved standing rules for this agent, as the broker served them: one JSON line.
     "owner_rules",
     # Thread membership, distinct from the reply target above; the room is

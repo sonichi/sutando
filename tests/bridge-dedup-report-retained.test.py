@@ -22,6 +22,7 @@ isolate_os_environ()
 import asyncio
 import atexit
 import contextlib
+import errno
 import importlib.util
 import io
 import json
@@ -126,7 +127,7 @@ class DiscordRealLoop(unittest.TestCase):
 
             async def send(self, text, **kw):
                 if send_raises:
-                    raise RuntimeError("channel unavailable")
+                    raise ConnectionRefusedError(errno.ECONNREFUSED, "channel unavailable")
                 # Discord rejects a content-only send with no content; accepting
                 # it here let a None payload read as delivered.
                 if not text:
@@ -262,6 +263,8 @@ class WrapperDisposition(unittest.TestCase):
             mod._send_reply = lambda *a, **k: False
             self.assertEqual(mod._dedup_recover(H.TID, H.HOLDER, target), "retain")
             mod._send_reply = lambda *a, **k: True
+            self.assertEqual(mod._dedup_recover(H.TID, H.HOLDER, target), "retain", "not at once: it waits a second first")
+            mod._srd.TRIES.forget(mod.RESULTS_DIR / f"{H.TID}.txt")
             self.assertEqual(mod._dedup_recover(H.TID, H.HOLDER, target), "archive")
 
     def test_slack_retains_when_the_post_raises(self):
