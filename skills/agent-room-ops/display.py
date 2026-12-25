@@ -36,7 +36,7 @@ import urllib.parse
 import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from _gateway import gate_allows, load_gate  # noqa: E402
+from _gateway import error_answer, gate_allows, load_gate  # noqa: E402
 
 HEX = re.compile(r"^#[0-9a-fA-F]{6}$")
 
@@ -49,7 +49,8 @@ def _req(url: str, token: str, method: str = "GET", body=None):
         with urllib.request.urlopen(r, timeout=15) as resp:
             return resp.status, json.loads(resp.read().decode() or "{}")
     except urllib.error.HTTPError as e:
-        return e.code, json.loads(e.read().decode() or "{}")
+        parsed, page = error_answer(e)
+        return e.code, {"error": page} if page else parsed or {}
 
 
 def main(argv=None) -> int:

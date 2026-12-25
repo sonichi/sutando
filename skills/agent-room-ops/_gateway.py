@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import urllib.error
 import urllib.parse
@@ -368,7 +369,8 @@ def degrade_reason(code):
         # distinct from 403 so a token problem isn't misread as "not a member".
         return "auth failed — check the gateway bearer token (401)"
     if code == 403:
-        return "denied — agent not a joined member (403)"
+        # A 403 has many causes (tier, grant, membership, a filter in between): only its own words name one.
+        return "refused (403); the server gave no reason"
     return f"HTTP {code}"
 
 
@@ -377,19 +379,61 @@ def degrade_reason(code):
 AUTH_STATUSES = frozenset({401, 403})
 
 
-def degrade_reason_parsed(code, parsed):
+def degrade_reason_parsed(code, parsed, page=""):
     """degrade_reason() plus the server's own `{"error": ...}` text, read from a
     body the caller has ALREADY parsed. For the caller that must also inspect
     that body itself — resolve.py tells a broker 404 miss from a missing op by
     it — and so cannot let degrade_reason_from() consume it. Pure; the one
-    reading of the server's text, which degrade_reason_from() delegates to."""
+    reading of the server's text, which degrade_reason_from() delegates to.
+    `page` is error_answer's word on a web page that came instead."""
+    if page:
+        return page
     reason = degrade_reason(code)
     server_msg = str(parsed.get("error")) if isinstance(parsed, dict) and parsed.get("error") else ""
     if not server_msg:
         return reason
+    if code == 403:
+        return f"refused (403) (server said: {server_msg})"
     if code in AUTH_STATUSES:
         return f"{reason} (server said: {server_msg})"
     return server_msg
+
+
+_ERROR_BODY_MAX = 64 * 1024
+_CLOUDFLARE = re.compile(r"cloudflare|cf-error|^\s*error code: 1\d{3}\b", re.IGNORECASE)
+_RAY = re.compile(r"[0-9A-Fa-f]{8,32}(?:-[A-Za-z]{3})?")
+
+
+def error_answer(err):
+    """(the JSON an HTTPError's body carries, or None; the reason when a web page came in its place, or "").
+    Nothing of a page is quoted but Cloudflare's Ray ID, by which whoever runs it finds the event. A short plain
+    text, as a router without the route answers, is neither. CONSUMES the body."""
+    headers = err.headers or {}
+    try:
+        raw = err.read(_ERROR_BODY_MAX).decode("utf-8", "replace").strip()
+    except Exception:  # noqa: BLE001 - a body that cannot be read says nothing
+        raw = ""
+    try:
+        parsed = json.loads(raw) if raw else None
+        if not (isinstance(parsed, dict) and parsed.get("cloudflare_error")):
+            return parsed, ""
+    except (ValueError, RecursionError):
+        pass
+    if _CLOUDFLARE.search(raw) or headers.get("cf-mitigated"):
+        ray = _RAY.fullmatch((headers.get("cf-ray") or "").strip())
+        sender = "Cloudflare" + (f", Ray ID {ray.group(0)}" if ray else "")
+    elif raw.startswith("<") or "html" in (headers.get("Content-Type") or "").lower():
+        sender = "something in between"
+    else:
+        return None, ""
+    try:
+        server = urllib.parse.urlsplit(err.url or "").hostname or "the server"
+    except ValueError:
+        server = "the server"
+    if err.code == 403:
+        return None, (f"blocked before it reached {server} (403 from {sender}); the text may contain something its "
+                      "filter refuses, such as a command")
+    return None, f"HTTP {err.code} from {sender}, not an answer from {server}"
 
 
 def degrade_reason_from(err):
@@ -399,11 +443,7 @@ def degrade_reason_from(err):
     also wants the parsed body must read it first and use degrade_reason_parsed.
     Measured 2026-09-02: a 403 that read "not a joined member" was really
     "platform grant events.subscribe missing" — a different subsystem entirely."""
-    try:
-        parsed = json.loads(err.read().decode("utf-8") or "{}")
-    except Exception:
-        parsed = None
-    return degrade_reason_parsed(err.code, parsed)
+    return degrade_reason_parsed(err.code, *error_answer(err))
 
 
 def quote(s):

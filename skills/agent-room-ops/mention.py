@@ -25,7 +25,7 @@ from __future__ import annotations
 
 import os
 
-from _gateway import account_refusal, gate_allows, load_gate, gateway, http_json, degrade_reason, HTTPError, URLError
+from _gateway import account_refusal, gate_allows, load_gate, gateway, http_json, degrade_reason_from, HTTPError, URLError
 from resolve import resolve_user, match_member, resolve_in_room, slug_handle, is_ambiguous
 import receipt as _receipt
 from relations import RelationError, relation_fields
@@ -223,7 +223,7 @@ def mention(handle: str, message: str, room_id: str, agent_mxid: str | None = No
         )
     except HTTPError as e:
         return _result(False, room_id=room_id, mxid=mxid, resolved_by=source,
-                       reason=degrade_reason(e.code))
+                       reason=degrade_reason_from(e))
     except (URLError, TimeoutError) as e:
         return _result(False, room_id=room_id, mxid=mxid, resolved_by=source,
                        reason=f"network error: {e}")

@@ -110,7 +110,7 @@ class GateTests(unittest.TestCase):
 
     def test_degrade_reasons(self):
         self.assertIn("unimplemented", _gateway.degrade_reason(404))
-        self.assertIn("not a joined member", _gateway.degrade_reason(403))
+        self.assertEqual(_gateway.degrade_reason(403), "refused (403); the server gave no reason")
         self.assertIn("HTTP 500", _gateway.degrade_reason(500))
 
 
@@ -527,7 +527,7 @@ class ReactTests(EnvCase):
         os.environ["RELAY_URL"] = "https://r"
         err = urllib.error.HTTPError("u", 403, "no", {}, None)
         with mock.patch.object(rc, "http_json", side_effect=err):
-            self.assertIn("not a joined member", rc.react(ROOM, EV, "👀", HS, gate=None)["reason"])
+            self.assertIn("refused (403); the server gave no reason", rc.react(ROOM, EV, "👀", HS, gate=None)["reason"])
 
 
 # ----- join ----- #
@@ -557,7 +557,7 @@ class JoinTests(EnvCase):
         os.environ["RELAY_URL"] = "https://r"
         err = urllib.error.HTTPError("u", 403, "no", {}, None)
         with mock.patch.object(jn, "http_json", side_effect=err):
-            self.assertIn("not a joined member", jn.join_room(ROOM, HS, gate=None)["reason"])
+            self.assertIn("refused (403); the server gave no reason", jn.join_room(ROOM, HS, gate=None)["reason"])
 
 
 # ----- unified CLI ----- #
@@ -640,11 +640,11 @@ class GatewayTokenOnboardingTests(EnvCase):
         self.assertEqual(headers["Authorization"], "Bearer baresecret")
 
     def test_degrade_reason_distinguishes_401_from_403(self):
-        # 401 = auth failure (bad bearer), 403 = real non-member. Keeping them
-        # distinct is what stops a token bug being misread as "not a member".
+        # 401 = auth failure (bad bearer), 403 = a refusal of any kind. Neither
+        # alone says anything about membership.
         self.assertIn("auth", _gateway.degrade_reason(401).lower())
         self.assertNotIn("member", _gateway.degrade_reason(401).lower())
-        self.assertIn("member", _gateway.degrade_reason(403).lower())
+        self.assertNotIn("member", _gateway.degrade_reason(403).lower())
 
 
 class OutboxAllowlistTests(EnvCase):
@@ -979,7 +979,7 @@ class RoomsTests(EnvCase):
         os.environ["RELAY_URL"] = "https://r"
         err = urllib.error.HTTPError("u", 403, "no", {}, None)
         with mock.patch.object(rm, "http_json", side_effect=err):
-            self.assertIn("not a joined member", rm.joined_rooms(HS)["reason"])
+            self.assertIn("refused (403); the server gave no reason", rm.joined_rooms(HS)["reason"])
 
 
 # ----- events: subscription ops (#184) ----- #
@@ -1045,7 +1045,7 @@ class EventsSubscribeTests(EnvCase):
         os.environ["RELAY_URL"] = "https://r"
         err = urllib.error.HTTPError("u", 403, "no", {}, None)
         with mock.patch.object(ev, "http_json", side_effect=err):
-            self.assertIn("not a joined member",
+            self.assertIn("refused (403); the server gave no reason",
                           ev.subscribe(ROOM, ["message.created"], agent_mxid=HS, gate=None)["reason"])
 
 
@@ -1869,7 +1869,7 @@ class DegradeReasonFromTests(unittest.TestCase):
 
     def test_403_appends_the_servers_reason(self):
         r = _gateway.degrade_reason_from(self._err(403, '{"error": "permission denied: platform grant events.subscribe missing"}'))
-        self.assertIn("not a joined member", r)
+        self.assertTrue(r.startswith("refused (403)"), r)
         self.assertIn("events.subscribe missing", r)
 
     def test_401_appends_too_and_keeps_the_token_diagnosis(self):

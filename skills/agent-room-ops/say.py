@@ -18,7 +18,7 @@ from __future__ import annotations
 import json
 import os
 
-from _gateway import account_refusal, gate_allows, load_gate, gateway, http_json, degrade_reason, HTTPError, URLError
+from _gateway import account_refusal, gate_allows, load_gate, gateway, http_json, degrade_reason_from, HTTPError, URLError
 import receipt as _receipt
 from relations import RelationError, relation_fields
 
@@ -186,7 +186,7 @@ def say(message: str, room_id: str, agent_mxid: str | None = None, gate=None,
             {"op": "message", "room_id": room_id, "body": message, **rel, **stamp},
         )
     except HTTPError as e:
-        return _result(False, room_id=room_id, reason=degrade_reason(e.code))
+        return _result(False, room_id=room_id, reason=degrade_reason_from(e))
     except (URLError, TimeoutError) as e:
         return _result(False, room_id=room_id, reason=f"network error: {e}")
     # Shared with mention via receipt.classify — one reading of the envelope.

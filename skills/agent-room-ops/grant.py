@@ -17,12 +17,12 @@ gate the actual write, so an under-privileged caller gets a clean error.
 from __future__ import annotations
 
 try:
-    from _gateway import gateway, http_json
+    from _gateway import degrade_reason_from, gateway, http_json, HTTPError
 except ImportError:  # pragma: no cover - path shim when imported by basename
     import os
     import sys
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    from _gateway import gateway, http_json
+    from _gateway import degrade_reason_from, gateway, http_json, HTTPError
 
 POLICY_TYPE = "space.ag2.policy"
 VALID_TIERS = ("owner", "guest")
@@ -76,6 +76,8 @@ def grant_room(room_id: str, *, tiers: "dict | None" = None,
         read_payload["agent_mxid"] = agent_mxid
     try:
         _s, got = http_json("POST", f"{base}/v1/room", headers, read_payload)
+    except HTTPError as e:
+        return {"ok": False, "reason": f"read current policy failed: {degrade_reason_from(e)}"}
     except Exception as e:  # noqa: BLE001 - degrade, don't raise
         return {"ok": False, "reason": f"read current policy failed: {e}"}
     if isinstance(got, dict) and got.get("error"):
@@ -89,6 +91,8 @@ def grant_room(room_id: str, *, tiers: "dict | None" = None,
         write_payload["agent_mxid"] = agent_mxid
     try:
         _s, res = http_json("POST", f"{base}/v1/room", headers, write_payload)
+    except HTTPError as e:
+        return {"ok": False, "reason": f"policy write failed: {degrade_reason_from(e)}"}
     except Exception as e:  # noqa: BLE001 - degrade, don't raise
         return {"ok": False, "reason": f"policy write failed: {e}"}
     if isinstance(res, dict) and res.get("error"):

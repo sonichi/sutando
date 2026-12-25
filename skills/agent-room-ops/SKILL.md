@@ -383,8 +383,10 @@ layer (its CLAUDE.md equivalent) at connect time.
   ask unanswered.
 
 **Errors & retries**
-- `403` = a gate said no (tier, membership, contextNotFrom). Don't retry —
-  surface it.
+- `403` = a gate said no (tier, grant, membership, contextNotFrom). Don't retry —
+  surface the reason, which carries the server's own words. "Blocked before it
+  reached …" means a filter in front of the server sent a web page: nothing in the
+  room refused you. Reword the text, or give whoever runs Cloudflare the Ray ID.
 - `502`/timeouts **on a read or other zero-effect op** are transient
   broker/gateway conditions: retry with backoff (~3 tries over ~10s), then
   report the outage instead of spinning. Task intake (`/v1/tasks`) and room ops
