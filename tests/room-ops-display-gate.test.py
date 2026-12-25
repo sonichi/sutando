@@ -11,6 +11,7 @@ import os
 import sys
 import tempfile
 import unittest
+import urllib.parse
 from pathlib import Path
 from unittest import mock
 
@@ -32,7 +33,8 @@ def _answer(url, token, method="GET", body=None):
         return 200, {} if "/profile/" in url else {"event_id": "$e"}
     if "/profile/" in url:
         return 404, {"errcode": "M_NOT_FOUND"}
-    return 200, [{"type": "m.room.create", "state_key": "", "content": {}}]
+    room = urllib.parse.unquote(url.split("/rooms/")[1].split("/")[0])
+    return 200, [{"type": "m.room.create", "state_key": "", "room_id": room, "content": {}}]
 
 
 class DisplayGateBinds(unittest.TestCase):

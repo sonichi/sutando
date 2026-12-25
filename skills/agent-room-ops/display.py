@@ -73,10 +73,20 @@ def _state_event(answer, kind):
     return found[0]["content"] if len(found) == 1 and isinstance(found[0].get("content"), dict) else None
 
 
-def _room_settings(status, answer):
-    """A room's display settings, {} when its state has none, None when the answer is not the room's state. The list
-    proves itself: each event says its type, and a room's state always holds the event that made the room."""
-    if status != 200 or _state_event(answer, "m.room.create") is None:
+def _is_state_of(room, answer) -> bool:
+    """Whether the answer is that room's list of state events: it holds the event that made the room, which names it.
+    From room version 12 on, a room's id is the id of that event, so one that names no room is known by its own id."""
+    if _state_event(answer, "m.room.create") is None:
+        return False
+    made = next(e for e in answer if isinstance(e, dict) and e.get("type") == "m.room.create" and e.get("state_key") == "")
+    named = made.get("room_id", "!" + str(made.get("event_id") or "")[1:])
+    return named == room and all(e.get("room_id", room) == room for e in answer if isinstance(e, dict))
+
+
+def _room_settings(status, answer, room):
+    """A room's display settings, {} when its state has none, None when the answer is not that room's state.
+    Known limit: a state list that arrives without its display event reads as "none there"."""
+    if status != 200 or not _is_state_of(room, answer):
         return None
     if not any(isinstance(e, dict) and e.get("type") == DISPLAY and e.get("state_key") == "" for e in answer):
         return {}
@@ -95,11 +105,11 @@ def _own_settings(status, answer):
     return found if whole and answer.get("ok") is not False else None
 
 
-def _why_unread(status, answer, profile) -> str:
-    """What to say of a read that showed no settings. It never points to --clear: settings may be there in every case,
+def _why_unread(status, answer, room) -> str:
+    """What to say of a read that showed no settings of `room`, or of the agent itself when None. It never points to --clear: settings may be there in every case,
     and where the server says there are none, nothing needs to be cleared."""
-    if status == 200 and (isinstance(answer, dict) and answer.keys() == {IDENTITY} if profile else
-                          _state_event(answer, "m.room.create") is not None):
+    if status == 200 and (isinstance(answer, dict) and answer.keys() == {IDENTITY} if room is None else
+                          _is_state_of(room, answer)):
         return ("the settings there could not be interpreted, so nothing was written; look at the room's display or "
                 "try again")
     if (400 <= status < 500 and status not in (408, 429) and isinstance(answer, dict)
@@ -120,7 +130,7 @@ def _wrote(status, answer, profile=False, **more) -> int:
     ok = status == 200 and (answer == {} if profile else isinstance(receipt, str) and bool(_EVENT_ID.fullmatch(receipt))
                             and answer == {"event_id": receipt})
     out = {"ok": ok, "status": status, **more, "resp": _shown(answer)}
-    if status == 200 and not ok:
+    if 200 <= status < 300 and not ok:
         out["reason"] = "the answer does not confirm the write" + MAY_HAVE_ARRIVED
     print(json.dumps(out))
     return 0 if ok else 1
@@ -184,10 +194,10 @@ def main(argv=None) -> int:
     content = {}
     if not a.clear:
         st, cur = _req(f"{read}?user_id={uid}", token)
-        content = (_own_settings if a.profile else _room_settings)(st, cur)
+        content = _own_settings(st, cur) if a.profile else _room_settings(st, cur, a.room_id)
         if content is None:
             print(json.dumps({"ok": False, "status": st, "resp": _shown(cur) if isinstance(cur, dict) else None,
-                              "reason": _why_unread(st, cur, a.profile)}))
+                              "reason": _why_unread(st, cur, None if a.profile else a.room_id)}))
             return 1
     if a.stripe:
         content["stripe"] = a.stripe == "on"

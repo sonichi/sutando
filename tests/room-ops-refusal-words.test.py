@@ -179,24 +179,25 @@ class ReadThenWrite(unittest.TestCase):
     @staticmethod
     def state(*display, create=True):
         """The read of a room's state, with these events for the display settings."""
-        events = [{"type": "m.room.create", "state_key": "", "content": {"room_version": "10"}}] * create
+        events = [{"type": "m.room.create", "state_key": "", "room_id": ROOM, "event_id": "$c", "content": {"room_version": "10"}}] * create
         events += [{"type": "m.room.member", "state_key": ME, "content": {"membership": "join"}}]
         return 200, json.dumps(events + [{"type": "space.ag2.display", "state_key": "", **e} for e in display]), {}
 
-    def display(self, answer, *flags, put=None):
+    def display(self, answer, *flags, put=None, room=ROOM):
         """(exit code, what display.py printed, the bodies it wrote) when its read gets `answer` = (status, body, headers)."""
-        wrote = []
+        wrote, self.asked = [], []
 
         def server(req, timeout=None):
             status, body, headers = answer
+            self.asked.append((req.get_method(), req.full_url))
             if req.get_method() == "PUT":
                 wrote.append(json.loads(req.data))
                 status, body, headers = put or (200, "{}" if "/profile/" in req.full_url else '{"event_id": "$e:hs.example"}', {})
             if not status:
                 raise urllib.error.URLError("down")
-            if status != 200:
+            if not 200 <= status < 300:
                 raise refusal(status, body, headers)
-            resp = mock.MagicMock(status=200)
+            resp = mock.MagicMock(status=status)
             resp.__enter__.return_value = resp
             resp.read.return_value = body.encode()
             return resp
@@ -204,8 +205,50 @@ class ReadThenWrite(unittest.TestCase):
         out = io.StringIO()
         with mock.patch.dict(display.os.environ, env), mock.patch.object(display.urllib.request, "urlopen", server), \
                 contextlib.redirect_stdout(out):
-            code = display.main([ROOM, "--stripe", "on", *flags])
+            code = display.main([room, "--stripe", "on", *flags])
         return code, json.loads(out.getvalue()), wrote
+
+    def test_display_reads_the_rooms_state_list_and_writes_its_own_event(self):
+        room, me = "https://hs.example/_matrix/client/v3/rooms/%21r%3Ahs.example/state", "%40me%3Ahs.example"
+        event, own = f"{room}/space.ag2.display/?user_id={me}", f"https://hs.example/_matrix/client/v3/profile/{me}/space.ag2.identity?user_id={me}"
+        absent = (404, '{"errcode": "M_NOT_FOUND"}', {})
+        for flags, read, asked in (((), self.state(), [("GET", f"{room}?user_id={me}"), ("PUT", event)]), (("--clear",), self.state(), [("PUT", event)]),
+                                   (("--profile",), absent, [("GET", own), ("PUT", own)])):
+            self.assertEqual((self.display(read, *flags)[0], self.asked), (0, asked), flags)
+
+    def test_the_state_of_another_room_is_not_this_rooms(self):
+        whole = {"type": "space.ag2.display", "state_key": "", "content": self.OLD}
+        made = {"type": "m.room.create", "state_key": "", "content": {}, "event_id": "$abcDEF_123-x"}
+        named = "!abcDEF_123-x"          # room version 12: the id of the event that made the room, with no server
+        read = lambda *events: (200, json.dumps(list(events)), {})  # noqa: E731
+        for name, room, answer, taken in (
+                ("this room", ROOM, read({**made, "room_id": ROOM}, whole), True), ("version 12, named", named, read({**made, "room_id": named}, whole), True),
+                ("version 12, not named", named, read(made, whole), True), ("another room", ROOM, read({**made, "room_id": "!x:hs.example"}, whole), False),
+                ("no room named", ROOM, read(made, whole), False), ("another version 12 room", "!other", read(made, whole), False),
+                ("no id at all", ROOM, read({k: v for k, v in made.items() if k != "event_id"}, whole), False),
+                ("a room that is none", ROOM, read({**made, "room_id": 7}, whole), False),
+                ("one event of another room", ROOM, read({**made, "room_id": ROOM}, {**whole, "room_id": "!x:hs.example"}), False),
+                ("each names this room", ROOM, read({**made, "room_id": ROOM}, {**whole, "room_id": ROOM}), True)):
+            with self.subTest(name):
+                code, said, wrote = self.display(answer, room=room)
+                self.assertEqual((code, wrote), (0, [{**self.OLD, "stripe": True}]) if taken else (1, []))
+                if not taken:
+                    self.assertIn("try again later", said["reason"])
+
+    def test_only_a_200_is_an_answer_and_only_the_empty_key_is_the_rooms(self):
+        whole, other = {"content": self.OLD}, {"content": {"later": 1}, "state_key": "other"}
+        for status in (201, 202, 206):
+            code, said, wrote = self.display((status, *self.state(whole)[1:]))
+            self.assertEqual((code, wrote), (1, []), status)
+            code, said, wrote = self.display((status, json.dumps({"space.ag2.identity": self.OLD}), {}), "--profile")
+            self.assertEqual((code, wrote), (1, []), status)
+            for flags, read, receipt in (((), self.state(), '{"event_id": "$e:hs.example"}'), (("--profile",), (404, '{"errcode": "M_NOT_FOUND"}', {}), "{}")):
+                code, said, wrote = self.display(read, *flags, put=(status, receipt, {}))
+                self.assertEqual((code, said["ok"], len(wrote), UNSURE in said["reason"]), (1, False, 1, True), status)
+        for events in ((whole, other), (other, whole)):
+            self.assertEqual(self.display(self.state(*events))[::2], (0, [{**self.OLD, "stripe": True}]))
+        code, _said, wrote = self.display((200, json.dumps({"space.ag2.identity": self.OLD, "ok": False}), {}), "--profile")
+        self.assertEqual((code, wrote), (1, []), "a field beside ok: false")
 
     def test_display_writes_nothing_over_settings_it_could_not_read(self):
         for answer in self.UNREAD:
