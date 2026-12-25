@@ -136,135 +136,35 @@ async def _exercise():
     return task_id, channel, events
 
 
-class _CapturingDM(_DMChannel):
-    """A resolvable owner DM that records what it was sent."""
-
-    def __init__(self):
-        self.sent = []
-
-    async def send(self, content=None, **_kwargs):
-        self.sent.append(content)
-        return types.SimpleNamespace(id=1)
-
-
-async def _case_nonowner_resolves_owner():
-    """Non-owner / non-DM channel → resolve the canonical owner and DM them.
-
-    Exercises the ``else`` branch: read ACCESS_FILE, resolve_owner_id, then
-    ``client.fetch_user`` + ``user.create_dm()``.
-    """
-    cap = _CapturingDM()
-
-    async def _create_dm():
-        return cap
-
-    async def _fetch_user(_uid):
-        return types.SimpleNamespace(bot=False, create_dm=_create_dm)
-
-    bridge.client.fetch_user = _fetch_user
-    access = WORKSPACE / "access-nonowner.json"
-    access.write_text(json.dumps({"allowFrom": ["999"]}))
-    bridge.ACCESS_FILE = access
-    bridge.discord_config.resolve_owner_id = lambda _data: "999"
-    bridge._emit_channel = lambda *_a, **_k: None
-
-    non_dm_channel = types.SimpleNamespace(id=42)
-    await bridge._report_delivery_failure(
-        non_dm_channel, "task-nonowner", "team", RuntimeError("boom-nonowner")
-    )
-    assert any(
-        text and "Result delivery failed" in text for text in cap.sent
-    ), "non-owner path did not DM the resolved owner"
-
-
-async def _case_owner_id_from_allowlist_scan():
-    """resolve_owner_id returns None → fall back to scanning allowFrom for a
-    non-bot user via ``client.fetch_user``."""
-    cap = _CapturingDM()
-
-    async def _create_dm():
-        return cap
-
-    async def _fetch_user(uid):
-        # first id raises (exercises the scan's except/continue), second is the owner
-        if int(uid) == 111:
-            raise RuntimeError("fetch boom")
-        return types.SimpleNamespace(bot=False, create_dm=_create_dm)
-
-    bridge.client.fetch_user = _fetch_user
-    access = WORKSPACE / "access-scan.json"
-    access.write_text(json.dumps({"allowFrom": ["111", "222"]}))
-    bridge.ACCESS_FILE = access
-    bridge.discord_config.resolve_owner_id = lambda _data: None
-    bridge._emit_channel = lambda *_a, **_k: None
-
-    await bridge._report_delivery_failure(
-        types.SimpleNamespace(id=7), "task-scan", "team", RuntimeError("boom-scan")
-    )
-    assert any(
-        text and "Result delivery failed" in text for text in cap.sent
-    ), "allowlist-scan path did not DM the first non-bot owner"
-
-
-async def _case_no_owner_resolvable():
-    """No owner resolvable → log and return without raising, no DM sent."""
-    access = WORKSPACE / "access-empty.json"
-    access.write_text(json.dumps({"allowFrom": []}))
-    bridge.ACCESS_FILE = access
-    bridge.discord_config.resolve_owner_id = lambda _data: None
-    bridge._emit_channel = lambda *_a, **_k: None
-    # Must not raise even when there is nobody to notify.
-    await bridge._report_delivery_failure(
-        types.SimpleNamespace(id=7), "task-noowner", "team", RuntimeError("x")
-    )
-
-
-async def _case_emit_channel_raises():
-    """The observability emit is best-effort — if _emit_channel raises, the
-    reporter swallows it and still notifies the owner."""
-
+def _case_emit_channel_raises():
+    """The observability emit is best-effort: if it raises, the owner still gets the line."""
     def _raise(*_a, **_k):
         raise RuntimeError("emit boom")
-
     bridge._emit_channel = _raise
-    cap = _CapturingDM()
-    await bridge._report_delivery_failure(cap, "task-emit-raise", "owner", RuntimeError("orig"))
-    assert any(
-        text and "Result delivery failed" in text for text in cap.sent
-    ), "owner was not notified after _emit_channel raised"
+    line = bridge._delivery_failure_line(types.SimpleNamespace(id=7), "task-emit-raise", "owner", RuntimeError("orig"))
+    assert "Result delivery failed" in line and "orig" in line
     bridge._emit_channel = lambda *_a, **_k: None
 
 
-async def _case_access_file_unreadable():
-    """A missing/invalid ACCESS_FILE must not crash owner resolution — it falls
-    back to empty access data (then finds no owner and returns quietly)."""
-    bridge.ACCESS_FILE = WORKSPACE / "no-such-dir" / "missing-access.json"
-    bridge.discord_config.resolve_owner_id = lambda _data: None
-    bridge._emit_channel = lambda *_a, **_k: None
-    await bridge._report_delivery_failure(
-        types.SimpleNamespace(id=9), "task-bad-access", "team", RuntimeError("x")
-    )
-
-
-async def _case_notice_send_fails():
-    """Owner DM resolves but ``send`` raises → the final handler swallows it
-    (the failure reporter must never raise)."""
-
-    class _FailingDM(_DMChannel):
-        async def send(self, content=None, **_kwargs):
-            raise RuntimeError("send boom")
-
-    bridge._emit_channel = lambda *_a, **_k: None
-    # owner + DMChannel → owner_dm = channel, then send() raises.
-    await bridge._report_delivery_failure(
-        _FailingDM(), "task-notice-fail", "owner", RuntimeError("orig")
-    )
+def _case_asked_in_a_channel():
+    """Whoever waits in a channel gets the short line there; the owner gets the failure, by a message that outlasts a
+    lost connection."""
+    task_id = "task-1784556770536"
+    answer = bridge.RESULTS_DIR / f"{task_id}.txt"
+    answer.write_text("Here it is")
+    send = bridge._answer_send(task_id, types.SimpleNamespace(id=123456789012345678), answer, tier="team")
+    send.error = RuntimeError("cut off")
+    assert send.start() and send.failed(bridge.Fate.UNCONFIRMED) is False
+    said = sorted(p.read_text() for p in bridge.RESULTS_DIR.glob(f"proactive-not-sent-{task_id}*"))[::-1]
+    assert len(said) == 2, said
+    assert "Result delivery failed" in said[0] and "cut off" in said[0] and "[channel:" not in said[0], said
+    assert said[1].startswith("[channel: 123456789012345678]\nI couldn't confirm"), said
 
 
 def main():
     task_id, channel, events = asyncio.run(_exercise())
     assert channel.file_attempts == 1, "the attachment failure was not exercised"
-    notices = [text for text in channel.sent_text if text and "Result delivery failed" in text]
+    notices = [p.read_text() for p in bridge.RESULTS_DIR.glob("proactive-not-sent-*.to-discord.txt")]
     assert notices, "attachment failure was silent — no owner-visible failure notice"
     assert task_id in notices[0] and "413 Payload Too Large" in notices[0]
 
@@ -278,14 +178,8 @@ def main():
     assert error_events[0]["data"]["task_id"] == task_id
     assert "413 Payload Too Large" in error_events[0]["data"]["error"]
 
-    # Branch coverage for _report_delivery_failure's owner-resolution +
-    # never-raise paths (called directly, not through poll_results).
-    asyncio.run(_case_nonowner_resolves_owner())
-    asyncio.run(_case_owner_id_from_allowlist_scan())
-    asyncio.run(_case_no_owner_resolvable())
-    asyncio.run(_case_emit_channel_raises())
-    asyncio.run(_case_access_file_unreadable())
-    asyncio.run(_case_notice_send_fails())
+    _case_emit_channel_raises()
+    _case_asked_in_a_channel()
 
     print("PASS — Discord attachment failures are visible, audited, and observable")
 

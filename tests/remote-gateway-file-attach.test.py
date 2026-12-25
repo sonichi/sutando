@@ -17,6 +17,7 @@ Run: python3 tests/remote-gateway-file-attach.test.py
 """
 from __future__ import annotations
 
+import io
 import importlib.util
 import json
 import os
@@ -161,7 +162,7 @@ class FileAttachTests(unittest.TestCase):
         results = [c for c in self.calls if c[1] == "/v1/results"]
         self.assertEqual(media, [])
         self.assertEqual(len(results), 1)
-        self.assertIn("[attachment not sent: /etc/passwd", results[0][2]["body"])
+        self.assertIn("[attachment not sent: passwd", results[0][2]["body"])
 
     def test_unknown_room_noted_in_band(self):
         self._result("t4", "report [file: /tmp/whatever.txt]")
@@ -209,11 +210,19 @@ class FileAttachTests(unittest.TestCase):
             with patch.object(self.mod, "_req",
                               side_effect=urllib.error.HTTPError("u", 500, "boom", {}, None)):
                 ok, reason = self.mod._upload_attachment("!r:s", fpath)
-            self.assertFalse(ok); self.assertIn("HTTP 500", reason)
+            self.assertFalse(ok); self.assertIn("may have been sent", reason)
+            with patch.object(self.mod, "_req",
+                              side_effect=urllib.error.HTTPError("u", 413, "big", {}, io.BytesIO(b'{"error": "media exceeds the limit"}'))):
+                ok, reason = self.mod._upload_attachment("!r:s", fpath)
+            self.assertFalse(ok); self.assertIn("HTTP 413", reason)
             with patch.object(self.mod, "_req",
                               side_effect=urllib.error.URLError("down")):
                 ok, reason = self.mod._upload_attachment("!r:s", fpath)
-            self.assertFalse(ok); self.assertIn("network error", reason)
+            self.assertFalse(ok); self.assertIn("may have been sent", reason)
+            with patch.object(self.mod, "_req",
+                              side_effect=urllib.error.URLError(ConnectionRefusedError())):
+                ok, reason = self.mod._upload_attachment("!r:s", fpath)
+            self.assertFalse(ok); self.assertIn("could not be reached", reason)
         finally:
             self._req_patch.start()
 

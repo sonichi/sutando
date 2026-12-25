@@ -88,6 +88,7 @@ import tempfile
 import select
 import threading
 import datetime
+import email.utils
 import time
 import urllib.error
 import urllib.parse
@@ -339,31 +340,33 @@ from .result_markers import parse_markers, render_skill_prelude
 from .result_markers import has_skip_action
 from .result_markers import neutralize_markers
 from . import undelivered_quarantine
+from .ag2space_links import room_link
 from . import claude_local_profile
 from . import runtime_report
 from . import deleted_binding
 from . import result_labels
 from .proactive_routing import (PROACTIVE_OUTBOX_DIRNAME, about_task, about_task_ts, is_bare_room, proactive_filename,
-                                is_owner_notice, owner_notice_bind, owner_notice_binding, proactive_item_id,
+                                is_owner_notice, owner_notice_bind, owner_notice_binding, owner_notice_filename,
+                                proactive_item_id,
                                 read_attachment, resolve_attachment_path)
 from .team_guardrail import ag2space_tier_lines, owner_mention_lines, read_only_lines
 from . import account_identity, team_result_guard
 from ._gateway_timings import GatewayTimings
 from . import _intake_owner as poll_owner
-from . import health_command, installed_package
+from . import health_command, installed_package, lane_dedupe
 from . import __version__ as _PACKAGE_VERSION
 from . import delivery_destination as _delivery_destination
 from .outbox import dispatch_unsettled, record_provider_ref, released_by_operator
-from .outbox import RetrySchedule, delivered_body_differs, effective_item_id, read_item, source_digest
+from .outbox import REPLY_RETRY, RetrySchedule, late_reply_note, written_at, delivered_body_differs, effective_item_id, read_item, source_digest
 from .outbox import list_items, requeue_item_with_epoch, RequeueOutcome, withdraw_unsent
-from .outbox import forget_first_attempt, note_first_attempt
+from .outbox import RESULT_FILES_ROOT, forget_first_attempt, items_of, note_block, note_done, note_first_attempt
 from .proactive_recovery import claim_owner_may_be_alive as _pid_alive
 from .send_failure_policy import MAX_TRANSIENT_ATTEMPTS, ROOM_REFUSAL_ATTEMPTS
 from .delivery_core import (WITHDRAWN, Defer, DeliveryCore, DesignAClaimBackend, DrainStatus,
                             ProviderRefused, RetryPolicy)
 from .delivery_core import DeliveryOutcome as CoreDeliveryOutcome
 from .delivery_core import is_really_delivered, is_refused_for_good
-from .delivery_core.provider_ag2space import (AG2SpaceRoomMessageProvider, room_refused_sender,
+from .delivery_core.provider_ag2space import (AG2SpaceRoomFileProvider, AG2SpaceRoomMessageProvider, filter_page, never_connected, room_refused_sender,
                                               room_response_refused)
 from .delivery_core.provider_ag2space import (AG2SpaceResultProvider, RESULT_THREAD_ASK,
                                               RESULT_THREAD_FIELD)
@@ -490,7 +493,14 @@ def _broker_tid(local_tid: str) -> str:
 
 def _valid_local_tid(tid: str) -> bool:
     """A safe LOCAL id: either a plain wire-valid id (primary/legacy) or a
-    named-instance encoding, judged by the rule every local consumer shares."""
+    named-instance encoding, judged by the rule every local consumer shares; or a later
+    run (`<id>~~<n>`) of either, whatever the broker's id starts with (a voice ask's is `ask-`)."""
+    if not isinstance(tid, str):
+        return False
+    try:
+        tid, _seq = local_task_protocol.split_run_id(tid)
+    except ValueError:
+        return False
     return _valid_tid(tid) or local_task_protocol.valid_local_task_id(tid)
 
 
@@ -532,6 +542,10 @@ DEDUP_ALIAS_FILE = _STATE / f"remote-dedup-alias{_INST_SUFFIX}.json"
 # Broker id -> the local id it was published under, for each task served with `ack_first`.
 # A file of its own: an older bridge prunes the media sidecar when it settles a task.
 ACK_FIRST_FILE = _STATE / f"remote-task-ack-first{_INST_SUFFIX}.json"
+# Replies given up on: what to tell the owner, and the last ones told. Written by _change_lost_replies alone.
+LOST_REPLIES_FILE = _STATE / f"remote-lost-replies{_INST_SUFFIX}.json"
+# Local id -> an answer a content filter blocked: its room, when, and Cloudflare's id of the block (never its text).
+BLOCKED_ANSWERS_FILE = _STATE / f"remote-blocked-answers{_INST_SUFFIX}.json"
 # Local id -> an `ack_first` task staged before its ack and not yet published, so a
 # crash in between publishes an accepted task once and discards a refused one.
 ACK_FIRST_MANIFEST_FILE = _STATE / f"remote-task-ack-first-manifest{_INST_SUFFIX}.json"
@@ -1176,8 +1190,8 @@ def _decision_text(task: dict) -> str:
     # Button replies can follow the broker's quoted context envelope; only the
     # text after it is the decision.
     text = local_task_protocol.reply_action_text(text)
-    text = re.sub(r"^\[AG2Space\s+[^\]]+\]\s*", "", text, count=1)
-    return text.strip()
+    prefix = local_task_protocol.SENDER_PREFIX_RE.match(text)
+    return text[prefix.end() if prefix else 0:].strip()
 
 
 def _review_paths(directory: Path, strict: bool) -> list[Path]:
@@ -2690,6 +2704,45 @@ def _handle_claude_local(task: dict):
     return out
 
 
+_CARD_ID_RE = re.compile(r"\bhitl_[A-Za-z0-9_-]+")
+# What the owner reads for a click the card did not take, by what the store or the gate said: the
+# whole sentence, in order, first match. None of the store's own words (transitions, revisions, ids).
+_CARD_SENTENCES = (
+    (("malformed action payload",), "That press didn't come through whole. Please press it again."),
+    (("not at owner tier", "only the owner may act", "no owner is configured"),
+     "Only the owner can answer this card."),
+    (("unknown action", "no requirement", "action for ", "vanished"), "I no longer have this card."),
+    (("already ", "is terminal"), "That click did not apply: it is already closed."),
+)
+_CARD_MOVED = ("illegal transition", "guard mismatch", "action against revision")
+
+
+def _plain_card_reason(reason: str) -> str:
+    """The reason a card click was rejected, in words an owner can read: the store's own wording
+    (transitions, revisions, ids) is never shown. A reason it has no words for keeps its text with
+    any card id taken out."""
+    low = reason.lower()
+    if any(n in low for n in _CARD_MOVED):
+        return "it has changed since you saw it"
+    if "another room" in low:
+        return "it belongs to another room"
+    for needles, sentence in _CARD_SENTENCES:
+        if any(n in low for n in needles):
+            return sentence.removeprefix("That click did not apply: ").rstrip(".")
+    return _CARD_ID_RE.sub("the card", reason)
+
+
+def _card_click_sentence(reason: str) -> "str | None":
+    """The whole sentence for a reason that has one of its own, else None."""
+    low = reason.lower()
+    if any(n in low for n in _CARD_MOVED) or "another room" in low:
+        return None
+    for needles, sentence in _CARD_SENTENCES:
+        if any(n in low for n in needles):
+            return sentence
+    return None
+
+
 def _hitl_control_body(hitl_out) -> str:
     """The control result closing a consumed click: a refusal or cancellation is the owner's to hear;
     applied and commit-unknown (consumed, reconciled by the launcher) send nothing."""
@@ -2698,11 +2751,16 @@ def _hitl_control_body(hitl_out) -> str:
         return (f"Recorded: keep waiting. The new card could not be raised yet ({out[len(REARM_PENDING):]}); "
                 "the launcher completes it at its next reconcile.")
     if out.startswith("refused:"):
-        return f"That click did not apply: {out[8:]}."
+        return _card_click_sentence(out[8:]) or f"That click did not apply: {_plain_card_reason(out[8:])}."
     if out.startswith("rejected:"):
-        return f"That click did not apply: the card had already moved ({out[9:]}). Please use the current card."
+        why = out[9:]
+        if why.startswith("You already chose "):
+            return why
+        return (_card_click_sentence(why)
+                or f"That click did not apply: the card had already moved ({_plain_card_reason(why)}). "
+                   "Please use the current card.")
     if out.startswith("cancelled:"):
-        return f"Cancelled: {out[10:]}"
+        return f"Cancelled: {_plain_card_reason(out[10:])}"
     return "[no-send]"
 
 
@@ -2890,8 +2948,8 @@ LANE_SERVER: Callable[[], str] | None = None
 STAND_DOWN_GATE: Callable[[], "str | None"] | None = None
 PROACTIVE_ROUTE_GATE: Callable[[str, str, "str | None"], "str | None"] | None = None
 # Host-injected task -> reason or None, asked before a fresh task is queued: a reason settles it
-# as a redelivery instead. None (standalone default) queues every fresh task.
-TASK_INTAKE_GATE: Callable[[dict], "str | None"] | None = None
+# as a redelivery instead. None queues every fresh task; the standalone default is _own_copies_gate.
+TASK_INTAKE_GATE: Callable[[dict], "str | None"] | None = lambda task: _own_copies_gate(task)
 # Host-injected words -> None, or act(message id, eligible) -> None (an ordinary message) or the
 # line to answer with ("" for none). None (standalone default) offers nothing.
 OWNER_DM_COMMAND: Callable[[str], "Callable | None"] | None = None
@@ -4048,7 +4106,12 @@ def _req(method: str, path: str, payload: dict | None = None, timeout: int = _RE
         if data is not None:
             req.add_header("Content-Type", "application/json")
         if deadline is None:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            try:
+                opened = urllib.request.urlopen(req, timeout=timeout)
+            except urllib.error.HTTPError as e:
+                _log_filter_page(method, path, e)
+                raise
+            with opened as resp:
                 # read() forgets the piece of a chunk it had when the connection ended; the log names every byte.
                 return _whole_reply(path, resp, (lambda: _read_by(resp, None)) if getattr(resp, "chunked", None) is True
                                     else resp.read)
@@ -4075,6 +4138,7 @@ def _req(method: str, path: str, payload: dict | None = None, timeout: int = _RE
                     e.sparrow_body = io.BytesIO()
                 with contextlib.suppress(Exception):
                     e.close()  # its body is buffered: the connection is released now, not at GC
+                _log_filter_page(method, path, e)
                 raise
             with opened as resp:
                 reply = _whole_reply(path, resp, lambda: _read_by(resp, deadline))
@@ -4085,6 +4149,33 @@ def _req(method: str, path: str, payload: dict | None = None, timeout: int = _RE
             raise
         finally:
             cut.cancel()
+
+
+_CF_RAY_RE = re.compile(r"[0-9a-f]{8,32}(?:-[A-Z]{3})?")
+
+
+def _cf_ray(e: urllib.error.HTTPError) -> str:
+    ray = str((e.headers or {}).get("CF-RAY") or "")
+    return ray if _CF_RAY_RE.fullmatch(ray) else ""
+
+
+def _sign_in_refused(e: urllib.error.HTTPError) -> bool:
+    """Whether this error speaks of the sign-in. A filter's page never does: the request did not reach the gateway."""
+    return e.code in (401, 403) and not filter_page(e)
+
+
+def _served_by_cloudflare(e: urllib.error.HTTPError) -> bool:
+    return str((e.headers or {}).get("Server") or "").strip().lower() == "cloudflare"
+
+
+def _log_filter_page(method: str, path: str, e: urllib.error.HTTPError) -> None:
+    """One line per block page, for whoever runs the filter: when, what was asked, and the filter's own id of the
+    event. Never the text, nor a room's id."""
+    if filter_page(e):
+        by = "Cloudflare" if _served_by_cloudflare(e) else "not given"
+        _log_unprinted(f"blocked by the filter in front of the gateway: {method} "
+                       f"{'/'.join(path.partition('?')[0].split('/')[:3])} HTTP {e.code} "
+                       f"at {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}, cf-ray {_cf_ray(e) or 'not given'}, server {by}")
 
 
 def _whole_reply(path: str, resp, read):
@@ -7193,6 +7284,12 @@ def _emit_gateway_status(connected: bool, *, error: str | None = None,
         cut = _cut_polls_lately()
         if cut:
             payload["cut_polls"] = cut
+        quick = _quick_polls_told()
+        if quick:
+            payload["quick_polls"] = quick
+        repeats = _repeats_told()
+        if repeats:
+            payload["repeats"] = repeats
         if _POLL_STREAK["stuck_since"] is not None:
             payload["stuck_poll"] = True
             payload["stuck_since"] = int(_POLL_STREAK["stuck_since"])
@@ -7441,6 +7538,10 @@ def _cut_media_note(name: "str | None", says: str = "couldn't be downloaded in t
     return f"Note: {what} {says}; ask the sender to resend it if you need it."
 
 
+# A marker's file name up to its size and kind, or the rest of a line that holds none: read in one pass.
+_SHOWN_NAME_RE = re.compile(r"(?:^|\s)name=(?:(.(?:.*?(?<=\S))??)(?:\s+size=[0-9]{1,15})?(?:\s+kind=\S+)?\s*$|.*)")
+
+
 def _fetch_media_marker(inner: str) -> "tuple[str, Path, object] | None":
     """Download the attachment one marker's inner text names; (label, local path,
     AttachmentRef) on success, None on any failure (the caller leaves the marker)."""
@@ -7455,8 +7556,7 @@ def _fetch_media_marker(inner: str) -> "tuple[str, Path, object] | None":
     kind = _marker_attr(attrs, "kind")
     # The server writes the size last but for the kind; a file name before it may hold anything.
     size = re.search(r"(?:^|\s)size=([0-9]{1,15})(?:\s+kind=\S+)?\s*$", attrs)
-    shown = re.search(r"(?:^|\s)name=(.+?)(?:\s+size=[0-9]{1,15})?(?:\s+kind=\S+)?\s*$", attrs)
-    shown = shown.group(1) if shown else name
+    shown = next((m[1] for m in _SHOWN_NAME_RE.finditer(attrs) if m[1] is not None), name)
 
     if not url.startswith(("https://", "http://")):
         return None
@@ -7511,6 +7611,11 @@ def _fetch_media_marker(inner: str) -> "tuple[str, Path, object] | None":
     return ("Photo attached" if str(kind) == "m.image" else "File attached"), path, ref
 
 
+def _has_media_marker(text: str) -> bool:
+    """Read up to the last "]" only: past it an opening is looked at for nothing."""
+    return bool(MEDIA_MARKER_RE.search(text, 0, text.rfind("]") + 1))
+
+
 def _maybe_fetch_media(body: str, _refs_out: "list | None" = None) -> str:
     """Download every media marker in `body` (up to MAX_MEDIA_PER_TASK) to a local
     file and rewrite each to `[File attached: <path>]` (`[Photo attached: …]` for an
@@ -7523,7 +7628,7 @@ def _maybe_fetch_media(body: str, _refs_out: "list | None" = None) -> str:
     When `_refs_out` is provided, each fetched file's `AttachmentRef`
     (interaction-model 4D, step 1.5) is appended to it — so _write_task can stamp
     structured `attachments:` headers alongside the legacy body lines."""
-    if not body or not MEDIA_MARKER_RE.search(body):
+    if not body or not _has_media_marker(body):
         return body
     # Only the message itself and the quoted record's `body` are scanned; every other
     # quoted field stays inert. Each attempt, failed or not, spends one budget slot.
@@ -7550,7 +7655,8 @@ def _maybe_fetch_media(body: str, _refs_out: "list | None" = None) -> str:
             return f"[{label} (from replied-to message): {path}]" if quoted else f"[{label}: {path}]"
         # Replacement as a FUNCTION so backslashes/`\g<>` in the path can never be
         # interpreted as re.sub group references.
-        return MEDIA_MARKER_RE.sub(one, segment)
+        closed = segment.rfind("]") + 1
+        return MEDIA_MARKER_RE.sub(one, segment[:closed]) + segment[closed:]
 
     own_refs: list = []
     replied_refs: list = []
@@ -7827,6 +7933,73 @@ def _settle_as_handled(tid: str) -> bool:
     return durable
 
 
+# A copy is a second task id for a message whose first task is still known: one is enough not to run it, since the
+# broker derives a task's id from the message and the agent, so no redelivery has another.
+COPIES_TOLD, COPY_NOTICE = 5, "message-copies"
+# One run is served at most 8 times before an ack and never after one; this leaves room for restarts and lost acks.
+SERVES_ANSWERED = 20
+REPEATS_TOLD_S = 3600.0
+_REPEATS: dict = {"messages": {}, "tasks": set(), "copies": 0, "at": -math.inf}
+
+
+def _own_copies_gate(task: dict) -> "str | None":
+    """TASK_INTAKE_GATE of a bridge no host gave one: lane_dedupe's rule for copies on one lane. An edit is its own
+    message, even one back to words sent before: only the same edit again is its copy."""
+    if task.get("replaces_event_id"):
+        if not isinstance(task.get("edit_event_id"), str) or not task["edit_event_id"]:
+            return None
+        task = {**task, "source_message_id": task["edit_event_id"]}
+    reason = lane_dedupe.duplicate_reason(_STATE, task, GATEWAY_INSTANCE, log=_log, held=_task_held,
+                                          group=lane_dedupe.lane_scope(GATEWAY_INSTANCE))
+    if reason:
+        messages, key = _REPEATS["messages"], lane_dedupe.key_of(task)
+        messages[key] = messages.pop(key, 0) + 1
+        while len(messages) > _SERVED_KEPT:
+            del messages[next(iter(messages))]
+        _REPEATS.update(copies=_REPEATS["copies"] + 1, at=time.monotonic())
+        if messages[key] >= COPIES_TOLD:
+            try:
+                _tell_owner_of_copies()
+            except Exception as e:  # noqa: BLE001 - the copy is refused whatever becomes of the notice
+                _log(f"message copies: the owner's notice was not queued ({diagnostics.describe(e)})")
+    return reason
+
+
+def _tell_owner_of_copies() -> None:
+    """One line in the owner's DM a day (UTC): its name is the day, and its own traces say whether it was queued."""
+    notice = RESULTS_DIR / proactive_filename(f"{COPY_NOTICE}-{time.strftime('%Y%m%d', time.gmtime())}")
+    if any(RESULTS_DIR.glob(f"{notice.stem}*")) or _delivery_destination.lane_items(RESULTS_DIR, notice.stem):
+        return
+    relay = _dotspace_for(urllib.parse.urlsplit(URL).hostname or "", fetch=_NO_FETCH)
+    to = f"{relay.server[:1].upper()}{relay.server[1:]} support" if relay.is_dotspace else "whoever runs the server"
+    _durable_write(notice, "The server keeps sending me the same message as if it were a new one. I run it only once. "
+                           f"Nothing is lost. If it keeps happening, report it to {to}.\n")
+
+
+def _without_repeats(tasks: list, fates: dict) -> list:
+    """`tasks` without each run served more than SERVES_ANSWERED times that is known here. It was acked and closed
+    every time before, so once more would change nothing. A relay ask keeps its own rule."""
+    kept = []
+    for task in tasks:
+        key = _served_key(task)
+        if (task.get("ack_first") is True or _QUICK_POLLS["served"].get(_served_run(task), 0) <= SERVES_ANSWERED
+                or not _task_held(_local_tid(key))):
+            kept.append(task)
+            continue
+        fates[key] = "ignored"
+        if key not in _REPEATS["tasks"]:
+            _REPEATS["tasks"].add(key)
+            _log(f"task {key} was served over {SERVES_ANSWERED} times though it is acked and closed — no longer answered")
+        _REPEATS["at"] = time.monotonic()
+    return kept
+
+
+def _repeats_told() -> "dict | None":
+    """For the status: what the relay kept sending though it was handled, until an hour passed without any."""
+    told = {"tasks": len(_REPEATS["tasks"]), "copies": _REPEATS["copies"]}
+    return told if any(told.values()) and time.monotonic() - _REPEATS["at"] < REPEATS_TOLD_S else None
+
+
 def _task_intake_veto(task: dict) -> "str | None":
     """TASK_INTAKE_GATE's reason to settle a fresh task unqueued; a gate that raises delivers it."""
     if TASK_INTAKE_GATE is None:
@@ -7988,6 +8161,9 @@ def _write_task(task: dict, hold: bool = False, run: "str | None" = None,
             recent = _recent_tasks_value(task.get("recent_tasks")) if sender_tier == "owner" else ""
             if recent:
                 lines.append(f"recent_tasks: {recent}")
+            blocked = _take_blocked_answer(str(task.get("channel_id") or "")) if sender_tier == "owner" else ""
+            if blocked:
+                lines.append(f"blocked_answer: {blocked}")
             owner_rules = _owner_rules_line(task.get("owner_rules"))
             if owner_rules:
                 lines.append(f"owner_rules: {owner_rules}")
@@ -9705,7 +9881,7 @@ def _post_round_acks(acks: list, round_end: float, dropped: list, fates: dict,
 
 
 def _needs_media(task: dict) -> bool:
-    return bool(MEDIA_MARKER_RE.search(str(task.get("task") or "")))
+    return _has_media_marker(str(task.get("task") or ""))
 
 
 def _take_served_round(tasks: list, inflight: "set[str]", pending_ack: list, fates: dict,
@@ -9877,6 +10053,31 @@ def _attachment_refusal(reason: str) -> str:
 # The upload got through and its answer did not: sent again on every pass, it would arrive again each time.
 _BROKEN_ANSWER = (http.client.HTTPException, ConnectionError, ValueError)
 _MAYBE_SENT = "it may have been sent: the answer to the upload did not arrive whole"
+# No request left this machine: the one failure after which a room upload is safe to repeat, since
+# the server gives every upload a new event and recognises none as a repeat.
+_NOT_CONNECTED = "the server could not be reached"
+# The gateway refused the sign-in before it read the file; the poll loop renews it.
+_NOT_SIGNED_IN = "the sign-in was refused"
+_NOTHING_SENT = (_NOT_CONNECTED, _NOT_SIGNED_IN)
+
+
+def _upload_refused(e: urllib.error.HTTPError) -> str:
+    """What an error answer to an upload into a room says of the file: `_NOT_SIGNED_IN` for the gateway's own
+    words alone, "HTTP <code>" for a refusal in its form that names the request, else `_MAYBE_SENT`. A page from
+    something in between, a 5xx and a 403, which can come after its own post to the homeserver, prove nothing. A
+    429 and a 413 come before the file was taken, whoever sends them; a filter's page means it was blocked."""
+    if filter_page(e):
+        return _BLOCKED_BY_FILTER
+    if e.code in (413, 429):
+        return f"HTTP {e.code}"
+    try:
+        said = json.loads(_http_error_body(e) or "null")
+    except ValueError:
+        said = None
+    if e.code == 401 and said == {"error": "unauthorized"}:
+        return _NOT_SIGNED_IN
+    own = isinstance(said, dict) and isinstance(said.get("error"), str)
+    return f"HTTP {e.code}" if own and e.code in (400, 404, 415, 422) else _MAYBE_SENT
 
 
 def _empty_is_lost() -> bool:
@@ -9887,7 +10088,8 @@ def _empty_is_lost() -> bool:
 
 def _upload_attachment(room: str, path_str: str) -> tuple[bool, str]:
     """Upload one allowlisted local file to the task's room via the gateway
-    media endpoint. Returns (ok, reason)."""
+    media endpoint. Returns (ok, reason): one of `_NOTHING_SENT` when nothing was sent and it can be tried
+    again, `_MAYBE_SENT` when the file may be in the room, a 5xx included, else a definite refusal."""
     name, content_b64, reason = _read_attachment(path_str)
     if reason:
         return False, reason
@@ -9896,11 +10098,11 @@ def _upload_attachment(room: str, path_str: str) -> tuple[bool, str]:
         answer = _req("POST", f"/v1/rooms/{safe_room}/media",
                       {"filename": name, "content_b64": content_b64}, timeout=_UPLOAD_TIMEOUT_S)
     except urllib.error.HTTPError as e:
-        return False, f"HTTP {e.code}"
-    except (urllib.error.URLError, TimeoutError) as e:
-        return False, f"network error: {e}"
-    except _BROKEN_ANSWER:
-        return False, _MAYBE_SENT
+        refused = _upload_refused(e)
+        _log(f"an upload was answered HTTP {e.code}: {refused}")
+        return False, refused
+    except (urllib.error.URLError, TimeoutError, *_BROKEN_ANSWER) as e:
+        return False, _NOT_CONNECTED if never_connected(e) else _MAYBE_SENT
     return (True, "") if answer or not _empty_is_lost() else (False, _MAYBE_SENT)
 
 
@@ -9962,6 +10164,7 @@ def _archive_result(path: Path, tid: str, generation) -> bool:
                              f"result {tid}: sent, but could not be archived ({done.cause})")
         return False
     _archive_result_labels(tid)
+    _close_result_files(tid, finished=True)
     if not _archive_task_file(tid):
         _task_left_executable(tid)
         return False
@@ -9975,6 +10178,7 @@ def _retire_superseded(tid: str, generation) -> None:
     if generation is not None:
         disposal.retire_generation(RESULTS_DIR, RESULTS_DIR / f"{tid}.txt", generation, _log,
                                    _archive_dir(), _names(f"{tid}-{int(time.time())}-superseded"))
+    _close_result_files(tid, finished=True)
     _log(f"result {tid}: settled for an earlier attempt; the task stays with the attempt that holds it now")
 
 
@@ -10514,6 +10718,20 @@ def _owner_private_send_hold(room, bound=None) -> "str | None":
     return _owner_dm_send_hold(room, bound)
 
 
+# How long after its first try a line may be sent again: the homeserver forgets a key after 30 to 60 minutes.
+REPEAT_DROPPED_S = 20 * 60
+
+
+def _about_ts(item_id: str) -> "int | None":
+    return about_task_ts(item_id.rsplit("~", 1)[0] + ".txt")
+
+
+def _repeats_dropped(item_id: str) -> bool:
+    """Whether a line whose send has no known outcome may be sent again: only a still-open line, whose loss leaves
+    someone waiting, and only on a DotSpace, whose relay gives a repeated key the same event."""
+    return _about_ts(item_id) in task_hold.STILL_OPEN and _empty_is_lost()
+
+
 def _proactive_dispatch_veto(item_id: str, payload: bytes) -> "str | None":
     """Asked by the outbox right before the send: a message about a task that has been
     answered, has ended, waits on the owner or is being cancelled is withdrawn; a message to
@@ -10537,9 +10755,13 @@ def _proactive_dispatch_veto(item_id: str, payload: bytes) -> "str | None":
         return None
     if (RESULTS_DIR / f"{tid}.txt").exists() or _delivered_copy_exists(tid):
         return "the task has been answered"
-    held = task_hold.line_veto(RESULTS_DIR, tid, about_task_ts(item_id.rsplit("~", 1)[0] + ".txt"))
+    held = task_hold.line_veto(RESULTS_DIR, tid, _about_ts(item_id))
     if held is not None:
         return held
+    retry = (read_item(_proactive_outbox_root(), item_id) or {}).get("retry") or {}
+    if (_repeats_dropped(item_id) and retry.get("failures")
+            and time.time() - retry["started_at"] > REPEAT_DROPPED_S):
+        return "its first try may have gone out, too long ago for the server to know a repeat"
     try:
         veto = PROACTIVE_DISPATCH_GATE(tid) if PROACTIVE_DISPATCH_GATE is not None else None
         if veto is None and PROACTIVE_ACK_GATE is not None:
@@ -11027,6 +11249,8 @@ def _send_proactive(claim: Path, f: Path, envelope: dict, owner_dm: bool, notice
             _log(f"proactive {f.name} PARKED to {UNDELIVERABLE_RESULTS_DIR.name}/ ({reason}"
                  f"{': ' + result.detail if result.detail else ''}) — it will NOT be re-sent. "
                  f"To send it again: {how}")
+        if reason == "retry-window-exhausted" and "auth" in seen:
+            raise seen["auth"]                  # the last try's refused sign-in reaches the poll loop as each did
         return
     _hand_back(claim, f)  # still owed: the outbox's retry schedule decides when it is tried again
     if result.status is DrainStatus.ATTEMPTED:
@@ -11050,13 +11274,15 @@ def _post_proactive_message(room: str, body: str, dedupe_key: str, thread_root: 
     """The proactive lane's sender: one room message POST, read for the two refusals the drain
     handles itself. Both are definite non-deliveries, so neither is ever parked as uncertain."""
     try:
+        body = _lost_notice_at_send(dedupe_key.rsplit("#", 1)[0].rsplit("~", 1)[0], body)
         # Sent under the send lock producers wait on, so the whole request is bounded.
         return _post_room_message(room, body, dedupe_key, thread_root,
                                   time.monotonic() + _delivery_destination.SEND_DEADLINE_S)
     except urllib.error.HTTPError as e:
         seen = _PROACTIVE_SEND.__dict__.setdefault("seen", {})
         if e.code in (401, 403):
-            if not room_refused_sender(e):  # a room's refusal is the message's, never the bearer's
+            # A room's refusal, or a filter's, is the message's, never the bearer's.
+            if _sign_in_refused(e) and not room_refused_sender(e):
                 seen["auth"] = e
         elif e.code == 400:
             replacement = _room_upgraded_to(_http_error_body(e))
@@ -11096,8 +11322,105 @@ def _save_inflight(inflight: set[str]) -> bool:
         return _durable_write(INFLIGHT_FILE, json.dumps(sorted(inflight)))
 
 
-# (tid, path) pairs already uploaded this process — result-POST retry guard.
+# (tid, path) pairs of Signal tasks already uploaded this process: their route recognises a repeat.
 _uploaded_attachments: set[tuple[str, str]] = set()
+
+_WAITING, _ANSWER_CLOSED = "it waits for its next try", "answer-closed"
+_BLOCKED_BY_FILTER = "it was blocked by a filter in front of s.space"
+
+
+def _file_prefix(tid: str, digest: str = "") -> str:
+    return f"file~{tid}~" + (f"{digest[:16]}~" if digest else "")
+
+
+def _file_item(tid: str, digest: str, path: str, kept: "list[dict]") -> str:
+    """One file of one answer, told apart by the answer's words, the path and what is in the file. While an answer
+    is not finished, the first item made for that path is the one, whatever the file holds by now: one that may have
+    arrived is never followed by another. `kept`: the items there are for the path."""
+    prefix = _file_path_prefix(tid, digest, path)
+    first = next((i for i in kept if not i.get("done_at")), None)
+    if first is not None:
+        return first["item_id"]
+    _name, content, _reason = _read_attachment(path)
+    return prefix + hashlib.sha256(content.encode("ascii", "replace")).hexdigest()[:16]
+
+
+def _file_path_prefix(tid: str, digest: str, path: str) -> str:
+    return _file_prefix(tid, digest) + hashlib.sha256(path.encode("utf-8", "surrogatepass")).hexdigest()[:16] + "~"
+
+
+def _upload_result_file(tid: str, digest: str, room: str, path: str) -> "tuple[str, str]":
+    """("ok"|"note"|"defer", reason) for one file of a result, an item of the outbox of its own: sent to the room at
+    most once, tried again only when nothing was sent, and what became of it is there after a restart."""
+    core = _delivery_core("file")
+    kept = items_of(core.backend.root, _file_path_prefix(tid, digest, path))
+    if any("item_id" not in i for i in kept):
+        return "note", _MAYBE_SENT                      # a record that cannot be read may be of a file that left
+    item_id, payload = _file_item(tid, digest, path, kept), json.dumps({"room_id": room, "path": path}).encode("utf-8")
+    try:
+        core.backend.publish(item_id, payload)
+    except (OSError, ValueError) as e:
+        # Without its record a file could go out twice, and waiting for the disk would hold the text for nothing.
+        _log(f"attachment for {tid}: its upload could not be recorded ({diagnostics.describe(e)}) — not sent")
+        return "note", "its upload could not be recorded first"
+    try:
+        core.deliver_one(item_id, payload)
+        item = read_item(core.backend.root, item_id) or {}
+    except (OSError, ValueError) as e:
+        # Its mark is on disk: the next claim settles it as unclear, so this process must not keep the claim.
+        _log(f"attachment for {tid}: what became of its upload could not be recorded ({diagnostics.describe(e)})")
+        with contextlib.suppress(OSError, ValueError):
+            core.backend.force_release(item_id)
+        return "defer", _WAITING
+    if item.get("status") == "DELIVERED":
+        return "ok", ""
+    if item.get("status") != "PARKED":
+        return "defer", _WAITING
+    reason = str(item.get("reason") or "")
+    if reason.startswith("refused: "):
+        return "note", reason[len("refused: "):]
+    return "note", {"retry-window-exhausted": "it could not be sent in a day of trying",
+                    _ANSWER_CLOSED: "the answer was closed before it was sent"}.get(reason, _MAYBE_SENT)
+
+
+def _close_result_files(tid: str, finished: bool = False) -> None:
+    """An answer is archived or set aside: a file that never left is not to go out without it. The files of an
+    answer that is live under the same id by now stay open. `finished`: the answer is not coming back."""
+    try:
+        newer = read_ready_result_with_identity(RESULTS_DIR / f"{tid}.txt")
+        if newer is None and os.path.lexists(RESULTS_DIR / f"{tid}.txt"):
+            return                              # which answer that is cannot be told now, and nothing sends the files
+        keep = _file_prefix(tid, _answer_digest(newer.body)) if newer is not None else None
+        backend = _delivery_core("file").backend
+        for item in items_of(backend.root, _file_prefix(tid)):
+            item_id = str(item.get("item_id") or "")
+            # `file~<id>~~<n>~...` is a file of a later run (local_task_protocol), an answer of its own.
+            if (not item_id or item_id.startswith(_file_prefix(tid) + "~")
+                    or keep is not None and item_id.startswith(keep)):
+                continue
+            if item.get("status") not in backend.TERMINAL:
+                backend.park_unclaimed(item_id, _ANSWER_CLOSED)
+            if finished:
+                note_done(backend.root, item_id, time.time())
+    except (OSError, ValueError) as e:
+        _log(f"result {tid}: its open files could not be closed ({diagnostics.describe(e)}); nothing sends them")
+
+
+def _answer_digest(raw: str) -> str:
+    return hashlib.sha256(raw.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def _attachment_note(path: str, reason: str) -> str:
+    """The line a reply carries about a file that is not known to have arrived. A room reads it, so
+    it names the file and never where it lies on this machine."""
+    name = team_result_guard.attachment_notice_name(path, "guest")
+    if reason == _MAYBE_SENT:
+        return f"[attachment {name}: I couldn't confirm that the file arrived. If you don't see it, ask me for it again]"
+    for shown in filter(None, (resolve_attachment_path(path), path.strip())):
+        reason = reason.replace(shown, name)
+    if "/" in reason or "\\" in reason:
+        reason = "it could not be read"
+    return f"[attachment not sent: {name} ({reason})]"
 
 
 def _holder_delivery_state(holder_id: str) -> str:
@@ -11211,7 +11534,7 @@ _RELAY_RETRY = RetrySchedule(window_s=100 * 365 * 86400.0)
 _RELAY_REOPENED = "relay result: retried until the broker accepts it"
 _RELAY_RECLAIMED = "relay result an older bridge parked: reclaimed at start"
 # A relay result this long into its retry run without an accept is reported in the gateway
-# status, and still retried: the window after which every other result parks.
+# status, and still retried.
 RELAY_RESULTS_RETRYING_AFTER_S = 600
 
 
@@ -11261,17 +11584,138 @@ def _failed_in_place_of(stored: str) -> "str | None":
     return json.dumps({"id": rid, "body": "", "status": "failed", **_result_contract(False)})
 
 
+# What stands in an answer's place when a content filter in front of the gateway blocks its text.
+BLOCKED_LINE = ("My answer was blocked by a filter in front of s.space, so I couldn't send it here. I kept it. "
+                "Ask me again and I'll put it in other words.")
+BLOCKED_TRIES = 3
+BLOCKED_ANSWERS_KEPT = 200
+_BLOCKED_MUTEX = threading.RLock()
+# Result id -> the block that ended it, from the refusal to the note about it in the same call.
+_BLOCKED_FOR_GOOD: "dict[str, str]" = {}
+
+
+def _relay_answered_since(when: float) -> bool:
+    """Whether the gateway answered this computer after `when`: a poll, or any request of a one-pass bridge."""
+    if ONCE_BUDGET_S and time.time() - _stamp_age(_PASS_ANSWERED_STAMP) > when:
+        return True
+    try:
+        answered = json.loads(GATEWAY_STATUS_FILE.read_text(encoding="utf-8")).get("last_ok_ts")
+    except (OSError, ValueError, AttributeError):
+        return False
+    return _is_time(answered) and answered > when
+
+
+def _answer_blocked(item_id: str, envelope: dict, e: urllib.error.HTTPError) -> bool:
+    """Whether the text itself is what is blocked: BLOCKED_TRIES block pages, and an answer of the gateway since
+    the first. With none the filter may block this whole computer, and waiting is right."""
+    root = _delivery_core().backend.root
+    tries, first = note_block(root, item_id, time.time())
+    if (tries < BLOCKED_TRIES or "refused_payload" in (read_item(root, item_id) or {})
+            or not str(envelope.get("body") or "").strip() or not _relay_answered_since(first)):
+        return False
+    with _BLOCKED_MUTEX:
+        _BLOCKED_FOR_GOOD[str(envelope["id"])] = _cf_ray(e)
+    return True
+
+
+def _blocked_in_place_of(stored: str) -> "str | None":
+    """The same result with BLOCKED_LINE for its text, when that text was given up as blocked: same task, room,
+    thread and privacy, without the labels, which are the agent's words too. None for any other refusal."""
+    try:
+        doc = json.loads(stored)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(doc, dict) or doc.get("id") not in _BLOCKED_FOR_GOOD:
+        return None
+    to = team_result_guard.redirect_destination(str(doc.get("body") or ""))
+    kept = {k: v for k, v in doc.items() if k not in result_labels.LIMITS}
+    return json.dumps({**kept, "body": (f"[channel: {to}]\n" if to else "") + BLOCKED_LINE})
+
+
+def _relay_in_place_of(stored: str) -> "str | None":
+    return _blocked_in_place_of(stored) or _failed_in_place_of(stored)
+
+
+def _load_blocked_answers() -> dict:
+    try:
+        doc = json.loads(BLOCKED_ANSWERS_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return {k: v for k, v in doc.items() if isinstance(v, dict) and _is_time(v.get("at"))} if isinstance(doc, dict) else {}
+
+
+def _note_blocked_answer(tid: str, broker_tid: str, private: bool) -> None:
+    """Keep, beside the kept answer, which block ended it, once its replacement is stored."""
+    with _BLOCKED_MUTEX:
+        ray = _BLOCKED_FOR_GOOD.pop(broker_tid, None)
+        if ray is None:
+            return
+        noted = {**_load_blocked_answers(), tid: {"room": _load_task_rooms().get(tid, ""), "at": time.time(), "cf_ray": ray,
+                                                   "private": private}}
+        newest = sorted(noted.items(), key=lambda n: n[1]["at"])[-BLOCKED_ANSWERS_KEPT:]
+        _durable_write(BLOCKED_ANSWERS_FILE, json.dumps(dict(newest)))
+    _log(f"result {tid}: a filter in front of the gateway blocks its text (cf-ray {ray or 'not given'}) — one line "
+         "saying so is sent in its place; the text is kept")
+
+
+def _take_blocked_answer(room: str) -> str:
+    """What the owner's next task in `room` tells the agent about its latest blocked answer there, once. One that
+    was not for the room its question came from is only told in the owner's own DM."""
+    with _BLOCKED_MUTEX:
+        noted = _load_blocked_answers()
+        own_dm = room == _ROUTING["owner_dm"]
+        here = [t for t, n in noted.items() if room and not n.get("told")
+                and (own_dm if n.get("private") is not False else n.get("room") == room)]
+        if not here:
+            return ""
+        for t in here:
+            noted[t]["told"] = True
+        _durable_write(BLOCKED_ANSWERS_FILE, json.dumps(noted))
+    tid = max(here, key=lambda t: noted[t]["at"])
+    return (f"{tid} (your answer to it never arrived: a filter in front of the server blocked its text, and a line said "
+            "so instead. Its text is in results/archive. Don't send the same text again: say it in other words)")
+
+
+# When the reply of the outbox item being sent was written, by item id.
+_WRITTEN_AT: "dict[str, float]" = {}
+
+
+def _dated_when_late(item_id: str, envelope: dict) -> dict:
+    """The result as it is sent now: a late reply's text starts with when it was written. A lease
+    close, a fold and an empty body show no text, and a recovered reply says it is late already."""
+    body = envelope.get("body")
+    note = late_reply_note(_WRITTEN_AT.get(item_id), time.time())
+    if (not note or not isinstance(body, str) or not body.strip()
+            or envelope.get("no_send") or envelope.get("consolidated_into")):
+        return envelope
+    head = f"[channel: {team_result_guard.redirect_destination(body)}]\n"
+    at = len(head) if body.startswith(head) else 0   # the broker reads a redirect at the very start
+    if body.startswith(_RECOVERED_LABEL, at) or (not at and parse_markers(body).actions):
+        return envelope                 # a marker the note would push off the first line stays there
+    return {**envelope, "body": f"{body[:at]}{note}\n\n{body[at:]}"}
+
+
+def _proactive_schedule(item_id: str) -> RetrySchedule:
+    """The notice about lost replies has as long as a reply; every other message of the agent's own its short window."""
+    return REPLY_RETRY if item_id.startswith(_LOST_NOTICE_PREFIX) else RetrySchedule()
+
+
+# The outbox of the files that go with results.
+_FILE_CORE: "DeliveryCore | None" = None
+
+
 def _delivery_core(lane: str = "result") -> DeliveryCore:
     """The one construction site of a delivery outbox: gateway results over idempotent
     result POSTs (`relay`: the same outbox under the relay rule), or an owner-released
     withheld result or a proactive message over an at-most-once room send."""
-    global _DELIVERY_CORE, _WITHHELD_OUTBOX, _RELAY_CORE, _PROACTIVE_CORE
-    withheld, relay, proactive = lane == "withheld", lane == "relay", lane == "proactive"
+    global _DELIVERY_CORE, _WITHHELD_OUTBOX, _RELAY_CORE, _PROACTIVE_CORE, _FILE_CORE
+    withheld, relay, proactive, file = (lane == name for name in ("withheld", "relay", "proactive", "file"))
     root = (RESULTS_DIR / f".outbox-withheld-review{_INST_SUFFIX}" if withheld
+            else RESULTS_DIR / f"{RESULT_FILES_ROOT}{_INST_SUFFIX}" if file
             else _proactive_outbox_root() if proactive
             else gateway_instance.outbox_root(RESULTS_DIR, GATEWAY_INSTANCE))
     current = (_WITHHELD_OUTBOX if withheld else _RELAY_CORE if relay
-               else _PROACTIVE_CORE if proactive else _DELIVERY_CORE)
+               else _PROACTIVE_CORE if proactive else _FILE_CORE if file else _DELIVERY_CORE)
     if current is None or current.backend.root != root:
         # Late-bound senders, so token rotation and a test's _req double reach them mid-process.
         # A relay result's room send is the broker's, with its own dead letter: its accept is
@@ -11279,20 +11723,27 @@ def _delivery_core(lane: str = "result") -> DeliveryCore:
         provider = (AG2SpaceRoomMessageProvider(lambda *a: _post_room_message(*a),
                                                 lambda *a: _record_release_receipt(*a)) if withheld
                     else AG2SpaceRoomMessageProvider(lambda *a: _post_proactive_message(*a),
-                                                     lambda *a: _record_proactive_receipt(*a))
+                                                     lambda *a: _record_proactive_receipt(*a),
+                                                     lambda item_id: _repeats_dropped(item_id))
                     if proactive
+                    else AG2SpaceRoomFileProvider(lambda *a: _upload_attachment(*a), _NOTHING_SENT, _MAYBE_SENT) if file
                     else AG2SpaceResultProvider(lambda *a, **k: _req(*a, **k), read_back=not relay,
-                                                 empty_is_lost=_empty_is_lost))
+                                                 empty_is_lost=_empty_is_lost,
+                                                 blocked=lambda *a: _answer_blocked(*a),
+                                                 **({} if relay else {"at_send": _dated_when_late})))
         current = DeliveryCore(
-            DesignAClaimBackend(root, retry_schedule=_RELAY_RETRY if relay else RetrySchedule(),
+            DesignAClaimBackend(root, retry_schedule=_RELAY_RETRY if relay
+                                else RetrySchedule() if withheld else _proactive_schedule if proactive
+                                else REPLY_RETRY,
                                 republish_delivered=False,
-                                replace_refused=_failed_in_place_of if relay else None),
+                                replace_refused=(_relay_in_place_of if relay else None if withheld or proactive or file
+                                                 else _blocked_in_place_of), marks_refused=relay),
             provider,
             policy=RetryPolicy(max_attempts=MAX_TRANSIENT_ATTEMPTS,
-                               defer_idempotent_resend=not (withheld or proactive),
-                               park_interrupted_send=proactive),
+                               defer_idempotent_resend=not (withheld or proactive or file),
+                               park_interrupted_send=proactive or file),
             worker=("withheld-review-publication" if withheld else "gateway-proactive-drain"
-                    if proactive else "gateway-result-drain"),
+                    if proactive else "gateway-file-drain" if file else "gateway-result-drain"),
             revalidate=(lambda *a: _proactive_dispatch_veto(*a)) if proactive else None)
         if withheld:
             _WITHHELD_OUTBOX = current
@@ -11300,6 +11751,8 @@ def _delivery_core(lane: str = "result") -> DeliveryCore:
             _RELAY_CORE = current
         elif proactive:
             _PROACTIVE_CORE = current
+        elif file:
+            _FILE_CORE = current
         else:
             _DELIVERY_CORE = current
     return current
@@ -11379,6 +11832,7 @@ def _quarantine_undelivered(rfile, tid: str, why: str, outbox_item_id=None,
             disposal.quarantine_current(RESULTS_DIR, rfile, _log)
         else:
             disposal.quarantine_generation(RESULTS_DIR, rfile, generation, _log)
+        _close_result_files(tid)
         if not requeueable:
             _log(f"result {tid}: {why} — quarantined to {UNDELIVERABLE_RESULTS_DIR.name}/; "
                  f"{not_requeueable_because}")
@@ -11912,12 +12366,20 @@ def _deliver_result_payload(tid: str, broker_tid: str, body: str,
             return False
         claim = noted
         extra["lifecycle"] = _lifecycle_of(broker_tid, claim)
+    if getattr(core.backend, "records_made_for", False) and read_item(core.backend.root, item_id) is None:
+        extra["made_for"] = dict(zip(("agent", "owner"), _verified_connection()))
     if item_id != broker_tid and not woken_item:
         # A wake's item is its episode's own, so a delivered one is this result: re-offered, not re-sent.
         core.backend.publish(item_id, payload, republish_delivered=True, **extra)
     else:
         core.backend.publish(item_id, payload, **extra)
-    res = core.deliver_one(item_id, payload)
+    if generation is not None:
+        _WRITTEN_AT[item_id] = generation.mtime_ns / 1e9
+    try:
+        res = core.deliver_one(item_id, payload)
+    finally:
+        _WRITTEN_AT.pop(item_id, None)
+        _note_blocked_answer(tid, broker_tid, dm_only or bool(team_result_guard.redirect_destination(body)))
     if res.status is DrainStatus.TERMINAL:
         record = read_item(core.backend.root, item_id) or {}
         if record.get("status") == "DELIVERED":
@@ -11939,11 +12401,8 @@ def _deliver_result_payload(tid: str, broker_tid: str, body: str,
         retry = record.get("retry", {})
         line = (f"result {tid}: pending retry or delivery claim "
                 f"(attempts={core.backend.attempts(item_id)}, "
-                f"next={retry.get('next_attempt_at')}, deadline={retry.get('deadline')})")
-        if relay:
-            _log_backoff((item_id, "pending"), line)    # no ceiling: not once a second
-        else:
-            _log(line)
+                f"next={retry.get('next_attempt_at')}, tried_s={round(retry.get('spent_s', 0))})")
+        _log_backoff((item_id, "pending"), line)        # a day or more of waiting: not once a second
         return False
     if res.outcome is CoreDeliveryOutcome.CONFIRMED:
         root = getattr(core.backend, "root", None)
@@ -11976,7 +12435,7 @@ def _deliver_result_payload(tid: str, broker_tid: str, body: str,
     line = (f"result POST not confirmed for {tid} "
             f"({res.outcome.value if res.outcome else '?'}: {res.detail}) — "
             f"status={record.get('status')}, reason={record.get('reason')}, "
-            f"next={retry.get('next_attempt_at')}, deadline={retry.get('deadline')}")
+            f"next={retry.get('next_attempt_at')}, tried_s={round(retry.get('spent_s', 0))}")
     if relay:
         _log_backoff((item_id, "unconfirmed"), line)
     else:
@@ -12140,11 +12599,321 @@ def _dispose_terminal(core, item_id: str, tid: str, record: dict, result_file,
                       generation=None) -> None:
     why = (f"outbox item is terminal: {record.get('reason')} after "
            f"{core.backend.attempts(item_id)} attempt(s)")
+    if record.get("reason") in ("retry-window-exhausted", "permanent-refusal"):
+        _note_lost_reply(tid, record, generation)
     if result_file is not None:
         _quarantine_undelivered(result_file, tid, why, outbox_item_id=item_id,
                                 generation=generation)
     else:
         _log(f"result {tid}: {why} — not retrying")
+
+
+LOST_REPLIES_KEPT = 200
+_LOST_NOTICE_PREFIX = "proactive-owner-notice-lost-replies-"
+# Entries the list could not take: kept here, and in a file beside the list, until it can.
+_LOST_UNSAVED: "dict[str, dict]" = {}
+_LOST_UNSAVED_READ = False
+_LOST_REPLIES_MUTEX = threading.RLock()         # each room's delivery thread may give a reply up
+# An entry's `state`: absent while the owner is owed a notice. An unknown or refused one is never sent again.
+_NOTICE_QUEUED, _NOTICE_TOLD, _NOTICE_UNKNOWN, _NOTICE_REFUSED = "queued", "told", "unknown", "refused"
+# The entry that stands for a list that was damaged: no task id starts with it.
+_DAMAGED = "#damaged"
+
+
+def _read_record(path: Path, sound: "Callable[[dict], bool]", mark: "Callable[[], dict]") -> "dict | None":
+    """id -> entry; {} when there is no file, None when it cannot be read now. A damaged file is never
+    read as an empty one: it is kept as `<name>.damaged-<time>`, and `mark()` takes its place."""
+    try:
+        raw = path.read_bytes()
+    except FileNotFoundError:
+        return {}
+    except OSError as e:
+        _log_backoff((path.name,), f"{path.name} not read ({diagnostics.describe(e)})")
+        return None
+    with contextlib.suppress(ValueError):
+        doc = json.loads(raw)
+        if isinstance(doc, dict) and all(isinstance(v, dict) and sound(v) for v in doc.values()):
+            return doc
+    aside, doc = path.with_name(f"{path.name}.damaged-{time.time_ns()}"), {_DAMAGED: mark()}
+    # Both writes are whole or not at all, the copy first.
+    if not (_durable_write(aside, raw.decode("utf-8", "backslashreplace")) and _durable_write(path, json.dumps(doc))):
+        _log_backoff((path.name,), f"{path.name} is damaged and could not be set aside")
+        return None
+    _log(f"{path.name} was damaged; kept as {aside.name}")
+    return doc
+
+
+def _is_time(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _verified_connection() -> "tuple[str, str]":
+    """(agent, owner) as last verified, also while the server is away; "" for what is not known."""
+    _load_routing()
+    return _reenroll_identity() or "", _ROUTING.get("checked_owner") or ""
+
+
+def _load_lost_replies() -> "dict[str, dict] | None":
+    def mark() -> dict:
+        agent, owner = _verified_connection()
+        return {"gave_up_at": time.time(), "agent": agent, "owner": owner, "list_damaged": True}
+    with _LOST_REPLIES_MUTEX:
+        return _read_record(LOST_REPLIES_FILE, lambda e: _is_time(e.get("gave_up_at")), mark)
+
+
+def _change_lost_replies(entries: "dict[str, dict]") -> bool:
+    """The file's one writer: `entries` added or replaced. At most LOST_REPLIES_KEPT keep their details;
+    past that a settled entry goes, and one the owner is still owed stays as a bare mark."""
+    with _LOST_REPLIES_MUTEX:
+        lost = _load_lost_replies()
+        if lost is None:
+            return False
+        newest = sorted({**lost, **entries}.items(), key=lambda e: e[1]["gave_up_at"], reverse=True)
+        settled = (_NOTICE_TOLD, _NOTICE_UNKNOWN, _NOTICE_REFUSED)
+        owed = [(k, v if n < LOST_REPLIES_KEPT else {f: v[f] for f in v if f not in ("room", "room_id", "event_id")})
+                for n, (k, v) in enumerate((k, v) for k, v in newest if v.get("state") not in settled)]
+        done = [(k, v) for k, v in newest if v.get("state") in settled][:max(0, LOST_REPLIES_KEPT - len(owed))]
+        return _durable_write(LOST_REPLIES_FILE, json.dumps(dict(owed + done)))
+
+
+def _unsaved_lost_file() -> Path:
+    return LOST_REPLIES_FILE.with_name(f"{LOST_REPLIES_FILE.name}.unsaved")
+
+
+def _save_unsaved_lost() -> None:
+    """Put what the list could not take into it, now that it may; a restart finds it in the file beside the list."""
+    global _LOST_UNSAVED_READ
+    with _LOST_REPLIES_MUTEX:
+        if not _LOST_UNSAVED_READ:
+            with contextlib.suppress(OSError, ValueError, AttributeError):
+                kept = json.loads(_unsaved_lost_file().read_text(encoding="utf-8"))
+                for tid, entry in kept.items():
+                    if isinstance(entry, dict) and _is_time(entry.get("gave_up_at")):
+                        _LOST_UNSAVED.setdefault(tid, entry)
+            _LOST_UNSAVED_READ = True
+        if _LOST_UNSAVED and _change_lost_replies(_LOST_UNSAVED):
+            _LOST_UNSAVED.clear()
+            _durable_write(_unsaved_lost_file(), "{}")      # left behind, it only puts the same entries in again
+
+
+def _note_lost_reply(tid: str, record: dict, generation) -> None:
+    """Keep what the owner is told about a reply given up on: which message it was for (its room and event id,
+    never its words), when it was written, and the agent and owner it was for when it first entered delivery.
+    A lease close or a fold had nothing to show, so nothing was lost."""
+    try:
+        doc = json.loads(record.get("payload") or "")
+    except (TypeError, ValueError):
+        doc = {}
+    if not isinstance(doc, dict) or doc.get("no_send") or doc.get("consolidated_into"):
+        return
+    # A result whose file cannot be moved comes here every pass: one retry run is told once.
+    run = (record.get("retry") or {}).get("started_at")
+    lost = _load_lost_replies()
+    if ((lost or {}).get(tid) or _LOST_UNSAVED.get(tid) or {"run": object()}).get("run") == run:
+        return
+    made_for = record.get("made_for") if isinstance(record.get("made_for"), dict) else {}
+    agent, owner = (str(made_for.get(k) or "") for k in ("agent", "owner"))
+    room = room_id = event_id = ""
+    tfile = find_task_file(TASKS_DIR, tid) or find_archived_task(TASKS_DIR, tid)
+    if tfile is not None and agent and owner:       # nobody it is known to be for: kept without its words
+        try:
+            task = local_task_protocol.parse_task_headers_trusted(
+                tfile.read_text(encoding="utf-8", errors="replace"))
+            room, room_id, event_id = (str(task.headers.get(k) or "")
+                                       for k in ("room_name", "channel_id", "source_message_id"))
+        except OSError:
+            pass
+    entry = {"room": _short(room), "room_id": room_id, "event_id": event_id, "gave_up_at": time.time(), "run": run,
+             "agent": agent, "owner": owner, "written": generation.mtime_ns / 1e9 if generation is not None else None}
+    if not _change_lost_replies({tid: entry}):
+        with _LOST_REPLIES_MUTEX:
+            _LOST_UNSAVED[tid] = entry
+            kept = _durable_write(_unsaved_lost_file(), json.dumps(_LOST_UNSAVED))
+        _log(f"result {tid}: given up on, and the list of lost replies could not take it; the owner is told once it "
+             f"can{'' if kept else ', unless the bridge restarts first'}")
+    if not (agent and owner):
+        _log(f"result {tid}: given up on, and whose it was is not known; the notice is held")
+
+
+# One notice names this many lost replies and counts the rest.
+LOST_REPLIES_SHOWN = 5
+
+
+def _short(text: str) -> str:
+    text = " ".join(text.split())
+    return text if len(text) <= 80 else text[:79].rstrip() + "…"
+
+
+def _lost_reply_line(entry: dict, now: float) -> str:
+    if entry.get("list_damaged"):
+        return "some earlier answers, whose list was damaged"
+    room, written = str(entry.get("room") or ""), entry.get("written")
+    when = written_at(written, now) if isinstance(written, (int, float)) else ""
+    return ("one of my answers" + (f" in {room}" if room else "")
+            + (f", written {'on' if ' at ' in when else 'at'} {when}" if when else ""))
+
+
+def _asked_link(entry: dict) -> str:
+    """A link to the message an entry's answer was for; the server decides who can open it."""
+    room_id, event_id = str(entry.get("room_id") or ""), str(entry.get("event_id") or "")
+    return room_link(room_id, event_id) if room_id and re.fullmatch(r"\$[^\s/?#]+", event_id) else ""
+
+
+def _owner_reads(owner: str, room_id: str, owner_dm: str, timeout: float) -> bool:
+    """Whether `owner` is shown, now, to be in the room. Unknown is no."""
+    return bool(room_id) and (room_id == owner_dm or timeout > 0 and owner in (_room_roster(room_id, timeout) or ()))
+
+
+def _lost_notice_text(entries: "list[dict]", now: float, reads: "Callable[[str], bool]", owner_dm: str = "") -> str:
+    """The notice, or its second telling, which says so."""
+    told = _lost_notice_words(entries, now, reads, owner_dm)
+    if any(e.get("again") for e in entries):
+        return f"You may have read this already, I couldn't confirm that it arrived the first time:\n\n{told}"
+    return told
+
+
+def _lost_notice_words(entries: "list[dict]", now: float, reads: "Callable[[str], bool]", owner_dm: str) -> str:
+    """What the owner reads about these lost replies. It never quotes a question or names who asked: being in a
+    room does not prove that its older messages may be read. For a room the owner `reads` it gives the room's name
+    and a link to the message, else neither. The text is offered only for the owner's own DM."""
+    if all(e.get("list_damaged") for e in entries):
+        return "I couldn't get some answers through to the server, and my list of them was damaged."
+    entries = sorted(entries, key=lambda e: not e.get("room_id"))
+    shown = [e if e.get("room_id") and reads(str(e["room_id"])) else {**e, "room": "", "room_id": "", "event_id": ""}
+             for e in entries[:LOST_REPLIES_SHOWN]]
+    offered = len(entries) == len(shown) and all(owner_dm and e.get("room_id") == owner_dm for e in shown)
+    lines = [(_lost_reply_line(e, now), _asked_link(e)) for e in shown]
+    if len(entries) == 1:
+        (line, link), = lines
+        return (f"I couldn't get {line}{',' if ', written ' in line else ''} through to the server, so it probably "
+                "never arrived." + (f" It was for this message: {link}" if link else "")
+                + ("\n\nI still have the text, so ask me if you want it." if offered else ""))
+    more = len(entries) - len(lines)
+    return ("I couldn't get these answers through to the server, so they probably never arrived:\n\n"
+            + "\n".join(f"- {line[0].upper()}{line[1:]}" + (f": {link}" if link else "") for line, link in lines)
+            + (f"\n- {more} more" if more else "")
+            + ("\n\nI still have the texts, so ask me if you want them." if offered else ""))
+
+
+def _lost_notice_at_send(stem: str, body: str) -> str:
+    """The text of notice `stem` as it leaves: `body` names nothing; rooms and links are added here, each only
+    when the room's members, read now, show the owner. Every read shares one bound: the send lock is held."""
+    if not is_owner_notice(stem):
+        return body
+    entries = [e for e in (_load_lost_replies() or {}).values()
+               if e.get("state") == _NOTICE_QUEUED and e.get("notice") == stem]
+    end, rooms = time.monotonic() + OWNER_DM_SEND_CHECK_TIMEOUT_S, {}
+    if not entries:
+        return body
+    owner, owner_dm = str(entries[0].get("owner") or ""), str(entries[0].get("dm") or "")
+
+    def reads(room_id: str) -> bool:
+        if room_id not in rooms:
+            rooms[room_id] = _owner_reads(owner, room_id, owner_dm, end - time.monotonic())
+        return rooms[room_id]
+    return neutralize_markers(_lost_notice_text(entries, time.time(), reads, owner_dm))
+
+
+def _notice_outcome(entry: dict) -> "str | None":
+    """What became of the notice an entry was put in: _NOTICE_TOLD on the room's own message id only,
+    None while it is under way, _NOTICE_REFUSED when it certainly never left, "" when it was never written, else
+    _NOTICE_UNKNOWN."""
+    stem = str(entry.get("notice") or "")
+    if any(RESULTS_DIR.glob(f"{glob.escape(stem)}.*")):
+        return None
+    items = [r for r in list_items(_proactive_outbox_root())
+             if str(r.get("item_id") or "").rsplit("~", 1)[0] == stem]
+    sent = next((r for r in items if r.get("status") == "DELIVERED"), None)
+    if sent is not None:
+        ref = str(sent.get("provider_ref") or "")
+        return (_NOTICE_TOLD if ref.startswith("$") and len(ref) > 1 and sent.get("destination") == entry.get("dm")
+                else _NOTICE_UNKNOWN)
+    if not items:
+        return _NOTICE_UNKNOWN if entry.get("published") else ""
+    reason = items[0].get("reason")
+    refused = items[0].get("status") == "PARKED" and not dispatch_unsettled(items[0]) and (
+        is_refused_for_good(reason) or reason in ("permanent-refusal", "retry-window-exhausted", _DESTINATION_CHANGED))
+    if refused and reason == _DESTINATION_CHANGED and resolve_destination(OWNER_PRIVATE) not in (None, "", entry.get("dm")):
+        return ""                               # never sent, and the owner's DM is another room now: written for that one
+    return _NOTICE_REFUSED if refused else _NOTICE_UNKNOWN
+
+
+def _settle_lost_notices(lost: "dict[str, dict]") -> bool:
+    """Bring each queued entry to what its notice came to. False when that could not be saved."""
+    outcomes, changed = {}, {}
+    for tid, e in lost.items():
+        if e.get("state") != _NOTICE_QUEUED:
+            continue
+        name = e.get("notice")
+        if name not in outcomes:
+            outcomes[name] = _notice_outcome(e)
+        if outcomes[name] is None:
+            continue
+        rest = {k: v for k, v in e.items() if k not in ("state", "notice", "dm", "published")}
+        if outcomes[name] == _NOTICE_TOLD:
+            changed[tid] = {k: e[k] for k in ("gave_up_at", "run") if k in e} | {"state": _NOTICE_TOLD}
+        elif outcomes[name] == _NOTICE_UNKNOWN and not e.get("again"):
+            changed[tid] = rest | {"again": time.time()}    # once more, in words that say it may come twice
+        else:
+            changed[tid] = rest | ({"state": outcomes[name]} if outcomes[name] else {})
+    for name, outcome in outcomes.items():
+        if outcome == _NOTICE_UNKNOWN:
+            _log(f"notice {name}: whether it reached the owner is not known; it is sent once more at most")
+        elif outcome == _NOTICE_REFUSED:
+            _log(f"notice {name}: it could not be sent; it is not written again. `outbox-parked` in the health check "
+                 "lists the replies it was about")
+    if changed and not _change_lost_replies(changed):
+        return False
+    lost.update(changed)
+    return True
+
+
+def _tell_lost_replies() -> None:
+    """One message to the owner about the replies given up on, once the server has answered again: sent
+    into the outage it would be lost as well. Only to the owner each was for, in a notice bound to that
+    owner and their DM, which the send checks again; told only once the room confirmed it. The file
+    names no room: rooms and links are added at the send, for an owner who is in that room then."""
+    _save_unsaved_lost()
+    if not LOST_REPLIES_FILE.exists():
+        return
+    lost = _load_lost_replies()
+    if not lost or not _settle_lost_notices(lost):
+        return
+    now = time.time()
+    # Without the agent and owner it was for, an entry is held; it costs no question to the server.
+    owed = {tid: e for tid, e in lost.items() if not e.get("state") and (e.get("agent") and e.get("owner"))}
+    again = {tid: e for tid, e in owed.items() if e.get("again")}
+    owed = again or owed                        # the second telling goes alone, it says so
+    if not owed or not _relay_answered_since(max(e.get("again") or e["gave_up_at"] for e in owed.values())):
+        return
+    known = _verified_connection()
+    if all(known) and known not in {(e["agent"], e["owner"]) for e in owed.values()}:
+        _log_backoff(("lost-replies-owner",), f"{len(owed)} notice(s) about lost replies held: "
+                     "they were for another agent or owner than the one verified now")
+        return
+    room = resolve_destination(OWNER_PRIVATE)
+    agent, owner = _verified_connection()
+    if not (room and agent and owner):
+        _held("the notice about replies that were given up on")
+        return
+    mine = {tid: e for tid, e in owed.items() if (e.get("agent"), e.get("owner")) == (agent, owner)}
+    if len(mine) < len(owed):
+        _log_backoff(("lost-replies-owner",), f"{len(owed) - len(mine)} notice(s) about lost replies held: "
+                     "they were for another agent or owner than the one verified now")
+    if not mine:
+        return
+    text = _lost_notice_text(list(mine.values()), now, lambda _room: False)     # named only as it is sent
+    # A worker's own lane posts only files that carry its worker's tag.
+    worker = TASK_ADDRESSEE() if TASK_ADDRESSEE is not None else None
+    # Named for what it is about, so writing it again is never a second notice.
+    about = hashlib.sha256(json.dumps(
+        [bool(again), sorted((tid, e["gave_up_at"]) for tid, e in mine.items())]).encode()).hexdigest()
+    name = owner_notice_filename(f"lost-replies-{about[:16]}", agent, owner, room, worker or None)
+    queued = {tid: {**e, "state": _NOTICE_QUEUED, "notice": name[:-len(".txt")], "dm": room} for tid, e in mine.items()}
+    # Recorded before it is written: a crash in between finds no file and no receipt, and queues it anew.
+    if _change_lost_replies(queued) and _durable_write(
+            RESULTS_DIR / name, f"[channel: {room}]\n{neutralize_markers(text)}\n"):
+        _change_lost_replies({tid: {**e, "published": True} for tid, e in queued.items()})
 
 
 def _result_tier(tid: str) -> "str | None":
@@ -12389,6 +13158,7 @@ def _post_ready_results(inflight: set[str]) -> None:
     """For each in-flight task, if its result file exists, POST it + archive."""
     _recover_disposing_claims()
     _load_settle_pending()
+    _tell_lost_replies()
     changed, started = False, []
     rooms = _load_task_rooms()
     queued: "dict[str, list]" = {}
@@ -12453,6 +13223,21 @@ def _offer_result(tid: str, rfile: Path, inflight: "set[str]", rooms: "dict[str,
 
 # Why the files of a result stay unsent when its text is redirected, and how to get them.
 _REDIRECTED_NO_FILES = "a redirected reply carries no files; ask for it in this room"
+
+
+def _reply_waits(broker_tid: str, tid: str, generation) -> "str | None":
+    """The text this very reply is stored with in the outbox, not yet delivered or refused; None otherwise."""
+    core = _delivery_core()
+    held = read_item(core.backend.root, broker_tid) or {}
+    pinned = _ATTEMPTS is not None
+    live = _live_source(disposal.pin_path(RESULTS_DIR, tid) if pinned else RESULTS_DIR / f"{tid}.txt", generation)
+    if (held.get("status") in (None, *core.backend.TERMINAL) or live is None
+            or held.get("source_ready_sha256") != source_digest(live)):
+        return None
+    try:
+        return str(json.loads(held.get("payload") or "")["body"])
+    except (ValueError, KeyError, TypeError):
+        return None
 
 
 def _deliver_ready(tid: str, rfile: Path, raw: str, generation, inflight: "set[str]") -> bool:
@@ -12586,6 +13371,9 @@ def _deliver_ready(tid: str, rfile: Path, raw: str, generation, inflight: "set[s
         _log(f"delivery deferred for {tid} — alias ledger unreadable")
         return changed
     _wire = _broker_tid(_delivery)
+    stored = _reply_waits(_wire, tid, generation) if attaches else None
+    if stored is not None:
+        attaches, out_body = [], stored         # what goes out and is ruled on: its files were settled first
     if attaches:
         _media = _load_task_media()
         if _media is None:
@@ -12605,12 +13393,13 @@ def _deliver_ready(tid: str, rfile: Path, raw: str, generation, inflight: "set[s
         # A redirect not proven to name the task's own room: the text, and any note in it,
         # is read in another room.
         away = redirect is not None and redirect.value != room
+        digest = _answer_digest(raw)
         sent = 0
         deferred = False
         for ordinal, fp in enumerate(attaches):
             # Uploads happen before the result POST (so failures can be
             # annotated in-band); if that POST then fails and this loop
-            if (tid, fp) in _uploaded_attachments:
+            if task_media and (tid, fp) in _uploaded_attachments:
                 sent += 1
                 continue
             if task_media:
@@ -12620,26 +13409,27 @@ def _deliver_ready(tid: str, rfile: Path, raw: str, generation, inflight: "set[s
                 # The broker sends this text to the room it names, once the result is accepted:
                 # no file goes to this room.
                 status, reason = "note", _REDIRECTED_NO_FILES
+            elif room:
+                status, reason = _upload_result_file(tid, digest, room, fp)
             else:
-                ok, reason = (_upload_attachment(room, fp) if room
-                              else (False, "origin room unknown"))
-                status = "ok" if ok else "note"
+                status, reason = "note", "origin room unknown"
             if status == "defer":
                 # A retryable upload failure holds the whole result: the next
                 # scan re-offers the same wire id, ordinal and bytes.
-                _log(f"attachment deferred for {tid}: {fp} ({reason})")
+                _log_backoff((tid, "attachment-deferred"), f"attachment deferred for {tid}: {fp} ({reason})")
                 deferred = True
-                break
+                if task_media:
+                    break
+                continue                        # a room's files wait side by side, one day in all
             if status == "ok":
                 sent += 1
-                _uploaded_attachments.add((tid, fp))
+                if task_media:
+                    _uploaded_attachments.add((tid, fp))
                 _log(f"attached {fp} for {tid}")
             else:
                 # Keep the information in-band rather than dropping the
                 # file silently — mirrors the other bridges' rejection UX.
-                # Read in another room, the note names the file and no local path.
-                shown = team_result_guard.attachment_notice_name(fp, None) if away else fp
-                out_body += f"\n[attachment not sent: {shown} ({reason})]"
+                out_body += f"\n{_attachment_note(fp, reason)}"
                 _log(f"attachment skipped for {tid}: {fp} ({reason})")
         if deferred:
             return changed
@@ -13010,6 +13800,87 @@ _LOCK_STALE_S = _WS_STALE_SECONDS
 _LOCK_LOST = threading.Event()
 _LOCK_HB_MUTEX = threading.Lock()
 _POLL_BACKOFF_MAX_S = 60
+NAMED_WAIT_MAX_S = 300.0
+
+
+def _named_wait(e: urllib.error.HTTPError) -> "float | None":
+    """The seconds a 429 asks to wait, from 1 to NAMED_WAIT_MAX_S; None when it names none."""
+    named = str((e.headers or {}).get("Retry-After") or "").strip() if e.code == 429 else ""
+    try:
+        seconds = float(named) if named.isdecimal() else (
+            email.utils.parsedate_to_datetime(named).timestamp() - time.time() if named else math.nan)
+    except (ValueError, TypeError, OverflowError):
+        return None
+    return min(max(seconds, 1.0), NAMED_WAIT_MAX_S) if seconds == seconds else None
+
+
+def _wait_out(seconds: float, why: str, poll_ok_ts: "float | None") -> None:
+    """Sleep `seconds`, writing the status meanwhile: one that is not renewed reads as a stopped bridge."""
+    end = time.monotonic() + seconds
+    while (left := end - time.monotonic()) > 0:
+        _stamp_loop_progress()
+        _emit_gateway_status(False, error=why, backoff_s=math.ceil(left), poll_ok_ts=poll_ok_ts)
+        time.sleep(min(left, 30.0))
+
+
+# A relay that answers at once with nothing new would be asked again without a pause. AG2's own hold a poll, so there
+# it is a fault and the pause may grow; the protocol lets any other relay answer at once, so there it stays short.
+QUICK_EMPTY_MAX_S, QUICK_EMPTY_MAX_ELSEWHERE_S = 30, 2
+# While new tasks have been arriving, the next one must not wait that long.
+QUICK_EMPTY_BUSY_MAX_S, BUSY_FOR_S = 5, 600.0
+QUICK_POLLS_TOLD = 10           # in a row, before the status says so: a few prove nothing
+_SERVED_KEPT = 4096
+_QUICK_POLLS: dict = {}
+
+
+def _reset_quick_polls() -> None:
+    _QUICK_POLLS.update(pause=0, count=0, since=None, new_at=-math.inf, served={})
+
+
+_reset_quick_polls()
+
+
+def _served_run(task: dict) -> tuple:
+    return _served_key(task), str(task.get("execution_generation"))
+
+
+def _brought_news(tasks: list) -> bool:
+    """Whether a poll brought a task, or a run of one, that none before it did: a task that only comes back is none.
+    Counts how often each was served."""
+    served, new = _QUICK_POLLS["served"], False
+    for task in tasks:
+        key = _served_run(task)
+        new |= key not in served
+        served[key] = served.pop(key, 0) + 1
+    while len(served) > _SERVED_KEPT:
+        del served[next(iter(served))]
+    return new
+
+
+# "At once" for an answer with nothing new, whatever wait was asked: the relay holds a poll for about 30 s.
+AT_ONCE_S = 5.0
+
+
+def _quick_empty_pause(news: bool, elapsed: float, asked: float, now: float) -> float:
+    """How long to wait before the next poll, given whether this one, which took `elapsed` of the `asked` seconds,
+    brought news: 0 for anything new and for a poll the relay held, as it does whenever nothing is wrong; else a
+    little longer each time."""
+    q = _QUICK_POLLS
+    if news:
+        q["new_at"] = now
+    elif elapsed < min(asked / 2, AT_ONCE_S):
+        most = (QUICK_EMPTY_MAX_ELSEWHERE_S if not _empty_is_lost()
+                else QUICK_EMPTY_BUSY_MAX_S if now - q["new_at"] < BUSY_FOR_S else QUICK_EMPTY_MAX_S)
+        q.update(pause=min(q["pause"] * 2 or 1, most), count=q["count"] + 1, since=q["since"] or int(time.time()))
+        return q["pause"]
+    q.update(pause=0, count=0, since=None)
+    return 0
+
+
+def _quick_polls_told() -> "dict | None":
+    """For the status: the run of answers that came at once with nothing new, on a relay that should hold a poll."""
+    q = _QUICK_POLLS
+    return {"count": q["count"], "since": q["since"]} if q["count"] >= QUICK_POLLS_TOLD and _empty_is_lost() else None
 # Typical worst case for one pass (a queued retry backlog can exceed it): the
 # long poll at its timeout, the largest backoff and two requests, doubled.
 _LOCK_PASS_MAX_S = 2 * (POLL_READ_TIMEOUT_S + _POLL_BACKOFF_MAX_S + 2 * _REQ_TIMEOUT_S)
@@ -13611,6 +14482,8 @@ _PASS_HEARTBEAT_STAMP = _STATE / f"hook-pass-heartbeat{_INST_SUFFIX}"
 # A pass whose poll timed out counts as connected while the relay answered a request this recently.
 _PASS_ANSWERED_STAMP = _STATE / f"hook-pass-answered{_INST_SUFFIX}"
 PASS_ANSWER_FRESH_S = 2 * HEARTBEAT_INTERVAL + 30
+_PASS_ROUTING_STAMP = _STATE / f"hook-pass-routing{_INST_SUFFIX}"
+PASS_ROUTING_S = 300.0
 
 
 def _hook_pass_declares() -> dict:
@@ -13749,8 +14622,9 @@ def _serve_once(budget_s: float) -> int:
     except urllib.error.HTTPError as e:
         rc = 1
         _log(f"hook pass: poll HTTP {e.code}")
+        signed_out = _sign_in_refused(e)
         # The loop's wording, so Hatch's health reads a refused token, not a network failure.
-        _emit_gateway_status(False, error=f"{AUTH_REJECTED} HTTP {e.code}" if e.code in (401, 403)
+        _emit_gateway_status(False, error=f"{AUTH_REJECTED} HTTP {e.code}" if signed_out
                              else f"HTTP {e.code}")
     except (_PollAnomaly, *_NETWORK_ERRORS) as e:
         rc = 1
@@ -13764,6 +14638,7 @@ def _serve_once(budget_s: float) -> int:
     # Checkpointed first: a slow heartbeat or a drain the hook's hard bound ends cannot cost the intake.
     _save_inflight(inflight)
     _pass_heartbeat(inflight, began, polled, start + budget_s - ONCE_SAVE_RESERVE_S)
+    _pass_routing(inflight, start + budget_s - ONCE_SAVE_RESERVE_S)
     _PASS["outbound_deadline"] = start + budget_s - ONCE_SAVE_RESERVE_S
     try:
         _outbound_once(inflight)
@@ -13797,6 +14672,22 @@ def _pass_heartbeat(inflight: "set[str]", began: float, polled: str, end: float)
     elif polled == "unanswered":
         fresh = _stamp_age(_PASS_ANSWERED_STAMP) < PASS_ANSWER_FRESH_S
         _emit_gateway_status(fresh, error=None if fresh else _POLL_TIMED_OUT)
+
+
+def _pass_routing(inflight: "set[str]", end: float) -> None:
+    """Who the owner is, before a written answer enters delivery: read from the gateway while no record names one, at
+    most every PASS_ROUTING_S, as this process ends with its pass."""
+    if (not any((RESULTS_DIR / f"{tid}.txt").exists() for tid in inflight) or all(_verified_connection())
+            or _stamp_age(_PASS_ROUTING_STAMP) < PASS_ROUTING_S):
+        return
+    _touch(_PASS_ROUTING_STAMP)
+    _PASS["deadline"] = end
+    try:
+        refresh_routing()
+    except Exception as e:  # noqa: BLE001 — asked again later; the answers go out without it
+        _log(f"hook pass: the owner could not be read ({diagnostics.describe(e)})")
+    finally:
+        _PASS["deadline"] = None
 
 
 def _outbound_once(inflight: "set[str]") -> None:
@@ -13888,6 +14779,7 @@ def main() -> int | None:
     poll_ok_awake = time.monotonic()  # poll_grace_since on the clock a host sleep does not advance
     last_poll_ok: float | None = None
     poll_failures = 0  # consecutive network failures; the next good poll resets it
+    _reset_quick_polls()
     stall_anchor = time.monotonic()  # excludes system sleep on macOS, unlike time.time()
     _emit_gateway_status(False, error="starting — not yet connected")
     refresh_routing(force=True)  # the owner's DM comes from the gateway at connect, not from a pin
@@ -13933,9 +14825,10 @@ def main() -> int | None:
                 wake_outbound()
             prev_ok, prev_ok_awake = poll_grace_since, poll_ok_awake
             _RESP_META.last = None
+            asked, asked_at = _poll_wait(inflight), time.monotonic()
             try:
                 # The whole poll is bounded, not each socket read: a body that drips held it open.
-                resp = _req("GET", _poll_path(_poll_wait(inflight)),
+                resp = _req("GET", _poll_path(asked),
                             timeout=POLL_READ_TIMEOUT_S,
                             deadline=time.monotonic() + POLL_READ_TIMEOUT_S)
                 last_poll_ok = poll_grace_since = time.time()
@@ -13970,6 +14863,8 @@ def main() -> int | None:
             added = False
             pending_ack = []
             tasks, fates = _receive_round(poll_owner.tasks(resp, _poll_task_list(resp)))
+            news = _brought_news(tasks)
+            tasks = _without_repeats(tasks, fates)
             # Every task's first ack goes before any retry, so one bad link delays no sibling.
             dropped: list = []
             # First and on its own, so a slow task ahead cannot hold it past its delivery lease.
@@ -13996,8 +14891,11 @@ def main() -> int | None:
             # A timed-out poll claims nothing: not connected, last_ok_ts stays at the last answer.
             _emit_gateway_status(answered and last_poll_ok is not None, poll_ok_ts=last_poll_ok,
                                  error=None if answered else _POLL_TIMED_OUT)
+            pause = _quick_empty_pause(news, received_at - asked_at, asked, received_at) if answered else 0
+            if pause:
+                time.sleep(min(pause, _poll_wait(inflight)))  # never past a held task's next beat
         except urllib.error.HTTPError as e:
-            if e.code in (401, 403):
+            if _sign_in_refused(e):
                 if _recover_auth(e.code):
                     backoff = 1
                     # The wait was on a human, not a stall: resume with the same
@@ -14010,6 +14908,10 @@ def main() -> int | None:
                 sys.exit(f"FATAL: gateway auth rejected (HTTP {e.code}) — check REMOTE_TASK_TOKEN.")
             _log(f"poll HTTP {e.code} — backing off {backoff}s")
             _emit_gateway_status(polled_ok, error=f"HTTP {e.code}", backoff_s=backoff, poll_ok_ts=last_poll_ok)
+            named = _named_wait(e)
+            if named is not None:
+                _wait_out(named, f"HTTP {e.code}", last_poll_ok)
+                continue
             time.sleep(backoff); backoff = min(backoff * 2, _POLL_BACKOFF_MAX_S)
         except _PollAnomaly:
             # Every anomaly is counted in its line; the log itself thins out a run of them.

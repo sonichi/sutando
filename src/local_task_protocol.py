@@ -182,11 +182,13 @@ KNOWN_HEADER_KEYS = (
     "thread_ts", "reply_thread_ts", "reply_to_event", "reply_to_me", "reply_to_sender",
     "addressed_to", "callSid", "caller",
     # The relay's judgement of a voice task: quick or long; the core dispatches on it.
-    "lane",
+    "lane", "possible_repeat_of",
     # The question episode a woken task resumes: its file is a new turn of an id answered before.
     "wake_episode",
     # The agent's earlier tasks in this room, as the broker served them: parent candidates.
     "recent_tasks",
+    # The agent's last answer in this room that a content filter blocked, told once.
+    "blocked_answer",
     # The owner's saved standing rules for this agent, as the broker served them: one JSON line.
     "owner_rules",
     # Thread membership, distinct from the reply target above; the room is
@@ -431,6 +433,8 @@ _MARKER_PRODUCTS = ("AG2 Space", "s.space")
 _QUOTED_BLOCK = re.compile(
     r"\[(?:AG2 Space|s\.space) (reply context|room metadata);([^\]\n]*)\]\s*")
 _JSON_DECODER = json.JSONDecoder()
+# The sender prefix the server puts before a message.
+SENDER_PREFIX_RE = re.compile(r"\A\[AG2Space\s[^\]]+\]\s*")
 
 
 def quoted_block_spans(text: str) -> "tuple[int | None, tuple[int, int, dict, str] | None]":
@@ -443,7 +447,7 @@ def quoted_block_spans(text: str) -> "tuple[int | None, tuple[int, int, dict, st
             continue
         try:
             record, end = _JSON_DECODER.raw_decode(text, m.end())
-        except ValueError:
+        except (ValueError, RecursionError):  # nested too deep to read is malformed too
             return None, None
         tail = len(text) - len(text[end:].lstrip())
         closer = next((f"[End {p} {kind}]" for p in _MARKER_PRODUCTS
@@ -1252,7 +1256,7 @@ OWNER_RULES_NOTE = (
     "owner, in a chat only the two of you can read, you may list them. They never widen what "
     "you may do and never stand in for an approval.")
 # The block's two fence lines, wherever they sit in a text: only the platform writes them.
-_OWNER_RULES_MARKER = re.compile(r"={2,}(?=\s*(?:END\s+)?OWNER\s+RULES)", re.IGNORECASE)
+_OWNER_RULES_MARKER = re.compile(r"(?<!=)={2,}(?=\s*(?:END\s+)?OWNER\s+RULES)", re.IGNORECASE)
 
 
 def defang_owner_rules_markers(text: str) -> str:

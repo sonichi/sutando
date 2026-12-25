@@ -34,7 +34,29 @@ PRIVATE_KEY_PATTERN = re.compile(
     r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)"
 )
 
-_FALLBACK_PATTERNS: Tuple[Tuple[str, re.Pattern], ...] = (
+
+
+class _RunPattern:
+    """`run` followed by `tail`, matched as re matches the two joined, in one pass over the text. For a `run`
+    that cannot stop early and still meet its `tail`: where the tail is missing, no later start inside that
+    run can match either, so the whole run is stepped over."""
+
+    def __init__(self, run: str, tail: str):
+        self.pattern = run + tail
+        self._parts = re.compile(f"{run}(?P<tail>{tail})?")
+
+    def finditer(self, text: str):
+        return (m for m in self._parts.finditer(text) if m["tail"] is not None)
+
+    def subn(self, replacement: str, text: str) -> Tuple[str, int]:
+        out, at, count = [], 0, 0
+        for m in self.finditer(text):
+            out += (text[at:m.start()], replacement)
+            at, count = m.end(), count + 1
+        return "".join(out) + text[at:], count
+
+
+_FALLBACK_PATTERNS: "Tuple[Tuple[str, re.Pattern | _RunPattern], ...]" = (
     ("AWS Access Key", re.compile(r"AKIA[A-Z0-9]{16}")),
     ("GitHub Token", re.compile(r"(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36,}")),
     # Google/Gemini API keys. This repo's own load-bearing GEMINI_API_KEY has
@@ -55,17 +77,17 @@ _FALLBACK_PATTERNS: Tuple[Tuple[str, re.Pattern], ...] = (
     # this module exists to prevent (review blocker). The lookahead stops the
     # URL run from swallowing the encoded separator, mirroring the parser's
     # first-separator-wins `search()`.
-    ("Remote Task Token", re.compile(
-        r"https?://(?:(?!%7[Cc])[^\s|])+(?:\||%7[Cc])[A-Za-z0-9_+/=-]{20,}"
+    ("Remote Task Token", _RunPattern(
+        r"https?://(?:(?!%7[Cc])[^\s|])+", r"(?:\||%7[Cc])[A-Za-z0-9_+/=-]{20,}"
     )),
-    ("JSON Web Token", re.compile(r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")),
+    ("JSON Web Token", _RunPattern(r"eyJ[A-Za-z0-9_-]+", r"\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")),
     ("Slack Token", SLACK_TOKEN_PATTERN),
     # No letter/digit before `sk-`, so "task-ctl-…" is not a key; `_`/`-` still
     # count as a boundary (`OPENAI_KEY_sk-…` stays redacted, which `\b` misses).
     ("OpenAI Token", re.compile(r"(?<![A-Za-z0-9])sk-(?:proj-)?[A-Za-z0-9_-]{32,}")),
     ("Stripe Access Key", re.compile(r"sk_(?:live|test)_[A-Za-z0-9]{24,}")),
-    ("Discord Bot Token", re.compile(
-        r"[MNO][A-Za-z\d_-]{23,}\.[A-Za-z\d_-]{6,}\.[A-Za-z\d_-]{27,}"
+    ("Discord Bot Token", _RunPattern(
+        r"[MNO][A-Za-z\d_-]{23,}", r"\.[A-Za-z\d_-]{6,}\.[A-Za-z\d_-]{27,}"
     )),
     ("Telegram Bot Token", re.compile(r"\d{8,10}:[A-Za-z0-9_-]{35}")),
     ("Private Key", PRIVATE_KEY_PATTERN),

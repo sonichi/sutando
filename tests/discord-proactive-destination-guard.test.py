@@ -232,8 +232,8 @@ def main() -> int:
     check("the bridge delegates to the shared guard and notice policy",
           "guard_proactive_for_destination(" in src and "attachment_notice_name(" in src)
     check("no redirect target's refusal notice interpolates the raw path",
-          'target_ch.send(f"(file not allowed: {fpath})")' not in src
-          and 'target_channel.send(f"(file not allowed: {fpath})")' not in src)
+          'target_ch, f"(file not allowed: {fpath})")' not in src and '_put(f"(file not allowed: {fpath})")' not in src
+          and '.send(f"(file not allowed: {fpath})")' not in src)
     tier = db._redirect_destination_tier
     dm = types.SimpleNamespace
     check("a redirect target's tier: owner DM, DM recipient's tierMap tier, else guest",

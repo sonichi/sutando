@@ -36,7 +36,7 @@ _OPERATOR_STATE_ROOT = pathlib.Path(m._STATE)
 
 # Rebinding _STATE alone is NOT enough: these are computed at IMPORT from the
 # module value, so they keep pointing at the operator's home afterwards.
-_STATE_DERIVED = ("INFLIGHT_FILE", "TASK_ROOMS_FILE", "DEDUP_ALIAS_FILE",
+_STATE_DERIVED = ("INFLIGHT_FILE", "TASK_ROOMS_FILE", "DEDUP_ALIAS_FILE", "LOST_REPLIES_FILE",
                   "GATEWAY_STATUS_FILE", "OWNER_ACTIVITY_FILE",
                   "_WITHHELD_DM_CACHE", "_WITHHELD_CONTROL_DIR")
 

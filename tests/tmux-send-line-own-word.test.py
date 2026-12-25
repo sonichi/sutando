@@ -1,0 +1,120 @@
+#!/usr/bin/env python3
+"""Only our own word is taken out of an input box, and nothing a person types there is lost or sent, on a real tmux server.
+
+Run: python3 tests/tmux-send-line-own-word.test.py
+"""
+import subprocess
+import sys
+import time
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _helpers.claude_pane import HAS_TMUX, SENDER, OnTmux  # noqa: E402
+
+
+@unittest.skipUnless(HAS_TMUX, "tmux not installed")
+class OwnWord(OnTmux):
+    def test_clear_own_removes_exactly_the_word_and_nothing_else(self):
+        for draft, rc, left in (("continue", 0, ""), ("continue and more", 5, "continue and more"), ("contin", 5, "contin")):
+            with self.subTest(draft=draft):
+                self.pane(draft=draft)
+                self.assertEqual(self.send("--clear-own"), rc, self.said)
+                self.assertEqual((self.box(), self.got("enters")), (left, ""))
+
+    def test_running_helpers_whose_clocks_tick_do_not_keep_our_word_in_the_box(self):
+        for more, ignore, sent in (({}, 99, (10, "", "xxx")), ({"moves": True}, 1, (0, "continue\n", "xx"))):
+            with self.subTest(more):
+                self.pane(draft="continue", helpers=True, **more)
+                self.assertEqual(self.send("--clear-own"), 0, self.said)
+                self.assertEqual((self.box(), self.got("enters")), ("", ""))
+                self.pane(ignore=ignore, helpers=True, **more)      # an Enter not taken is seen as that
+                self.assertEqual((self.send(), self.got(), self.got("enters")), sent, self.said)
+                self.assertEqual(self.box(), "")
+
+    def test_the_banner_of_a_limit_it_waits_out_does_not_keep_our_word_in_the_box_either(self):
+        self.pane(draft="continue", below="banner", helpers=True)
+        self.until(lambda: "Continuing automatically" in self.screen())
+        self.assertEqual((self.send("--clear-own"), self.box()), (0, ""), self.said)
+
+    def test_nothing_is_pressed_with_a_picker_below_or_other_text_in_the_box_and_it_says_why(self):
+        def clear(pane, case):
+            draft, more, why = case
+            pane.pane(draft=draft, **{k: v for k, v in more.items() if k != "copy"})
+            if more.get("copy"):
+                subprocess.run(["tmux", "-S", pane.sock, "copy-mode", "-t", pane.SEAT], check=True)
+            pane.assertEqual(pane.send("--clear-own"), 5)
+            pane.assertIn(why, pane.said)
+            pane.assertEqual((pane.box(), pane.got("enters")), (draft, ""))
+        self.each(clear, (("continue", {"below": "picker"}, "a dialog stands below it"),
+                          ("continue", {"below": "picker", "helpers": True}, "a dialog stands below it"),
+                          ("continue the report", {"helpers": True}, "does not hold exactly 'continue'"),
+                          ("Continue", {"helpers": True}, "does not hold exactly 'continue'"),
+                          ("continue", {"copy": True}, "the pane is being scrolled")))
+
+    def test_an_empty_box_is_done_at_once(self):
+        self.pane()
+        began = time.time()
+        self.assertEqual(self.send("--clear-own"), 0, self.said)
+        self.assertLess(time.time() - began, 5, "and is not looked at for ten seconds")
+
+    def while_a_person_types(self, start, words="could you check"):
+        """--clear-own while the session takes our word after all, `start(sender)` having let it, and a person then types
+        `words` key by key into the box. The box once all is done."""
+        self.pane(draft="continue", helpers=True)
+        def tmux(*argv):
+            subprocess.run(["tmux", "-S", self.sock, *argv], check=True, capture_output=True)
+        sender = start(tmux)
+        tmux("send-keys", "-t", self.SEAT, "Enter")
+        for ch in words:
+            tmux("send-keys", "-t", self.SEAT, "-l", ch)
+            time.sleep(0.1)
+        self.said = sender.communicate(timeout=60)[1]
+        time.sleep(0.5)
+        return self.box()
+
+    def clearing(self):
+        return subprocess.Popen(["bash", SENDER, self.SEAT, "continue", "--socket", self.sock, "--clear-own"],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+
+    def test_a_person_who_types_behind_our_word_has_it_neither_sent_nor_removed(self):
+        """Their letters come right after ours, before our first Enter, at different moments of the sender's looks."""
+        def types(pane, delay):
+            pane.pane(helpers=True)
+            sender = subprocess.Popen(["bash", SENDER, pane.SEAT, "continue", "--socket", pane.sock, "--refuse-if-pending", "--require-stopped"],
+                                      stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+            pane.until(lambda: pane.box() == "continue")
+            time.sleep(delay)
+            for ch in " with the":
+                subprocess.run(["tmux", "-S", pane.sock, "send-keys", "-t", pane.SEAT, "-l", ch], check=True)
+                time.sleep(0.05)
+            pane.said = sender.communicate(timeout=90)[1]
+            if pane.got():          # our Enter was first: the word alone went, and their letters are their next line
+                pane.assertEqual((pane.got(), sender.returncode, pane.box()), ("continue\n", 0, "with the"), pane.said)
+            else:
+                pane.assertEqual((sender.returncode, pane.box(), pane.got("enters")), (9, "continue with the", ""), pane.said)
+                pane.assertIn("somebody types behind 'continue'", pane.said)
+        self.each(types, (0.0, 0.1, 0.2, 0.4, 0.8, 1.2))
+
+    def test_a_person_who_types_as_our_word_leaves_the_box_loses_no_letter(self):
+        def after_a_failed_look(pane, tmux):       # the box could not be reached at first, so it is looked at again
+            tmux("copy-mode", "-t", pane.SEAT)
+            sender = pane.clearing()
+            time.sleep(2)
+            pane.assertIsNone(sender.poll())
+            tmux("send-keys", "-t", pane.SEAT, "-X", "cancel")
+            return sender
+
+        def types(pane, delay):
+            def later(tmux):
+                sender = pane.clearing()
+                time.sleep(delay)
+                return sender
+            start = later if delay is not None else lambda tmux: after_a_failed_look(pane, tmux)
+            pane.assertEqual(pane.while_a_person_types(start), "could you check", pane.said)
+            pane.assertIn(pane.got(), ("", "continue\n"))
+        self.each(types, (None, 0.2, 0.4, 0.6, 0.8, 1.0))
+
+
+if __name__ == "__main__":
+    unittest.main()

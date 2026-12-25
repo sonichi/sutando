@@ -1,0 +1,3 @@
+\x1b[38;5;244m────────────────────────────────────────────────────────────────────────────────
+\x1b[39m  \x1b[38;5;246mclaude-sonnet-5-6 · 7d 58% · Fable 55% · me@example.com · me@example.com's O…\x1b[39m
+  \x1b[38;5;211m⏵⏵ bypass permissions on\x1b[38;5;246m (shift+tab to cycle) · esc to interrupt\x1b[39m

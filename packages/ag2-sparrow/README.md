@@ -274,6 +274,19 @@ in gateway timings. The bridge still tracks the result until its own
 delivery completes. Staged tasks and attempt fencing keep their separate
 rules.
 
+### When a server sends the same work again
+
+- **The same message under a new task id** (same room, message id, sender tier and words) is settled as a
+  redelivery and never run a second time, while its first task is still known here and for at most 24 hours.
+  An edit, a deliberate second run, an event, a click and a message whose record cannot be read all run. The
+  rule is `lane_dedupe`, the one Sutando's own gateway uses. From the fifth copy of one message on, the owner
+  gets one line a day.
+- **The same task id over and over**: after 20 servings of one run it is no longer answered; it was acked and
+  closed each time before. The count starts again with the process.
+- `gateway-status.json` names both under `repeats` until an hour passed without any, and the Hatch health check
+  says so.
+- **HTTP 429 on the task poll** with a `Retry-After` is waited out, for at most 5 minutes.
+
 ### Measuring gateway time
 
 Set `REMOTE_GATEWAY_TIMINGS=1` in the bridge process environment before startup
@@ -430,20 +443,38 @@ outside the wake (no worker_note) ends it with `ag2-sparrow-hatch no-reply
 like `reply`: exit 0 once Sparrow has settled the task with the gateway, 1 when
 it was not, 3 when it is queued but not confirmed. Work that needs
 GitHub, connectors, credentials or a browser ends in a `HANDOFF` block for the
-main session. An item that needs the owner's go is parked with
+main session. Before such a block the worker runs `ag2-sparrow-hatch wait <result_file>`: one line in the
+item's room says that it needs another step; the item stays open and the owner gets no card. A message
+that is still open after 20 minutes, neither held nor answered nor announced this way, gets one line from
+the next keepawake run (every 15 minutes) instead; one older than two hours gets none. An item gets at
+most one of the two. When half an hour after `wait` there is still no answer, one more line says so and asks
+the person to write again if they still need it. The keepawake run says one line per person and room, which
+speaks for every open message they had written there by then. On a DotSpace a line whose send had no clear
+outcome is sent again under the same key, for 10 minutes and 5 tries; elsewhere it is not.
+`wait` exits 0 only when the room was told. A message that is nothing but such a line, the mention of one member before it aside (also
+several times in a row; two spellings are one member only when the address is the same, letter for letter), gets none back when an agent sent it: the keepawake run skips it, and `wait` closes it with `[no-send]` and exits 1.
+A link to a member counts as a mention only when its label is their address, its local part or the display name
+known here for that address: the sender's from the task, this agent's own from the last `hold --ask`. Any other
+label is the sender's own words, and such a message gets a line. An agent is one whose name ends in `.agent`, or one the server lists or marks as an agent in the task. Anyone
+else counts as a person: they get a line, and exactly that line again from them in the same thread gets none,
+so two agents nobody can tell from people stop too. Such an item stays open. An item that needs the owner's go is parked with
 `ag2-sparrow-hatch hold --ask <result_file>`, with the agent's recommendation and exact
 proposal on stdin (at most 1,200 characters; without `--ask` the card says only who asked
 for what). It asks the owner first: one `room.question.ask` card in the agent's DM with its
 owner, Approve or Decline, answerable by the owner alone and open for 7 days, sent with the
-relay token Sparrow already holds. The proposal, the operation id (`hold-<task id>`) and the
+relay token Sparrow already holds. When the server has refused that sign-in for an hour, and still does (time in which it was only away does not count), the asker gets one
+"it isn't done yet" line and the owner one line that a new sign-in is needed; the item stays open, and an answer
+the owner gave meanwhile counts once the sign-in works. The proposal, the operation id (`hold-<task id>`) and the
 question's id are kept in `RESULT_DIR/.task-holds/<task id>.ask`, written before the call, so
 a repeat asks with the same words and never makes a second card. An id already used for other
 words is looked up: that card counts only when its question, DM, owner and words are these;
 otherwise the item is held, no replacement is sent, the owner is told once in their DM, and the
 item ends after 7 days like any other. (The server finds an earlier question by its operation
 id only when the ask named a task.) If the owner cannot be asked (no owner
-DM, no token, a refusal), `hold` tells the asker so and closes the item; if nobody can say
-whether the card arrived, the room gets one line that says so instead of "I've asked my
+DM, no token, the server's own refusal at every try), `hold` tells the asker so and closes the item.
+After any other error the card may have been posted all the same, so the same call is made again under the
+same id, which gives back the card that stands and never a second one. If nobody can say
+even then whether the card arrived, the room gets one line that says so instead of "I've asked my
 owner.", the item is held, and the keepawake run sends the same card again under the same id. The answer is read back from
 S.space, never from quoted text: only the owner's own `approve` on that card frees the item,
 which the wake then lists with `owner_approved` (the proposal and the `result_file` to answer).

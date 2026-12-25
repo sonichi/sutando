@@ -129,7 +129,8 @@ class TestCallersDelegate(unittest.TestCase):
         rx = r"matrix\.to/#/|/#/room/|[?&]surface=|surface=db"
         out = subprocess.run(["git", "grep", "-lE", rx, "--", "src", "scripts", "skills", "packages",
                               ":!*.md"], cwd=REPO, capture_output=True, text=True).stdout.split()
-        self.assertEqual([p for p in out if p != "src/ag2space_links.py"], [])
+        self.assertEqual([p for p in out if p not in (
+            "src/ag2space_links.py", "packages/ag2-sparrow/ag2_sparrow/ag2space_links.py")], [])
 
 
 class TestExplicitVia(unittest.TestCase):

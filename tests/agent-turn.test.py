@@ -12,6 +12,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+import _helpers  # noqa: F401  (removes this run's temp folders)
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 import agent_turn as at  # noqa: E402
 

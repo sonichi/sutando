@@ -39,12 +39,9 @@ class TestDelegation(unittest.TestCase):
     def test_both_quarantine_sites_consult_the_policy(self):
         # The approval site keeps its own file (the marker IS the obligation) but must
         # still take the CAP from the policy, or it is an unbounded 3s hot loop.
-        # The proactive site consults it through the fence (5b), whose own
-        # consult is pinned below and behaviorally by its unit suite.
-        self.assertIn("_proactive_fence().fail", BRIDGE)
+        # What becomes of a message is unsent_message's to say, for all bridges.
+        self.assertIn("unsent_message.Send(", BRIDGE)
         self.assertIn("send_failure_policy.should_retry", BRIDGE)
-        fence = (REPO / "src" / "proactive_claim_fence.py").read_text()
-        self.assertIn("decide_failed_send(", fence)
 
     def test_no_site_retries_without_a_cap(self):
         # `is_transient` alone answers "could a retry work", never "how many times".
@@ -68,11 +65,9 @@ class TestDelegation(unittest.TestCase):
     def test_the_bridge_does_not_move_the_file_itself(self):
         # The whole point of the extraction: the bridge must not carry its own
         # rename-to-undelivered, which is how the two copies drifted apart.
-        window = BRIDGE.split("failed to DM", 1)[1][:1400]
-        self.assertNotIn('/ "undelivered"', window,
-                         "the file move belongs to the fence executor")
-        self.assertIn("_proactive_fence().fail", window)
-        self.assertIn("continue", window)
+        handler = BRIDGE.split("failed to DM", 1)[1][:400]
+        self.assertIn("send.failed(unsent_message.fate(", handler)
+        self.assertNotIn('/ "undelivered"', BRIDGE.split("async def poll_proactive", 1)[1], "the file move belongs to unsent_message.keep")
 
     def test_the_policy_module_owns_the_move(self):
         policy = (REPO / "src" / "send_failure_policy.py").read_text()

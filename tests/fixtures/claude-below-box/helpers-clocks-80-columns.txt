@@ -1,0 +1,8 @@
+\x1b[38;5;244m────────────────────────────────────────────────────────────────────────────────
+\x1b[39m  \x1b[38;5;246mSonnet 5.6 · 7d 5% · Fable 8% · me@example.com · me@example.com's Organizati…\x1b[39m
+  \x1b[38;5;211m⏵⏵ bypass permissions on\x1b[38;5;246m · \x1b[38;5;44m3 background tasks\x1b[38;5;246m · ↓ to manage\x1b[39m
+
+  \x1b[1m⏺ main\x1b[0m
+  \x1b[38;5;246m◯ general-purpose\x1b[39m  \x1b[38;5;246mwaiting on 1 shell · Rebase the branch onto the newest ma…\x1b[39m
+  \x1b[38;5;246m◯ general-purpose\x1b[39m  \x1b[38;5;246mwaiting on 1 shell · Check the tests of the new command\x1b[39m
+  \x1b[38;5;246m◯ general-purpose\x1b[39m  \x1b[38;5;246mCompare the two reports and …\x1b[39m \x1b[38;5;246m7m 12s · ↓ 225.8k tokens\x1b[39m
