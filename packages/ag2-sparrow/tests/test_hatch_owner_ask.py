@@ -254,7 +254,7 @@ class Asking(Base):
                 self.assertIsNone(task_hold.read(self.results, tid))
                 self.assertIsNone(task_hold.read_ask(self.results, tid))
 
-    def from_empty(self, row, steps, members=(AGENT, OWNER), tid=TID):
+    def from_empty(self, row, steps, members=(AGENT, OWNER), tid=TID, identity=lambda: AGENT):
         """hold with nothing about the DM on disk, as after a fresh install: the relay's row and MCP's setup answer
         as given (None: cannot be read), and the real check before the send. (exit, what it printed, the log)"""
         from ag2_sparrow import remote_gateway_bridge as bridge
@@ -273,7 +273,7 @@ class Asking(Base):
         log.unlink(missing_ok=True)
         with mock.patch.object(runtime_text, "owner_dm_room", REAL_DM_ROOM), mock.patch.object(owner_ask, "_dm_hold", REAL_HOLD), \
                 mock.patch.dict(os.environ), mock.patch.object(bridge, "_req", relay), \
-                mock.patch.object(bridge, "_reenroll_identity", return_value=AGENT), \
+                mock.patch.object(bridge, "_reenroll_identity", identity), \
                 mock.patch.object(bridge, "_LOG_DIR", self.state), mock.patch.object(bridge, "_LOG_FILE", log):
             code, said = self.hold(tid=tid)
         return code, said, log.read_text() if log.exists() else ""
@@ -345,16 +345,47 @@ class Asking(Base):
         self.assertEqual([a["room_id"] for a in self.space.asks()], [room])
         self.assertNotIn(room, log)
 
-    def test_a_cut_room_id_that_no_one_can_read_is_an_incomplete_answer_and_not_no_chat(self):
-        for n, (members, words) in enumerate(((None, "the answer arrived incomplete"), ([AGENT, ASKER], "can't confirm that our direct chat is private"))):
-            with self.subTest(members=members):
+    def test_the_front_of_a_cut_room_id_is_an_incomplete_answer(self):
+        whole = "!" + "Ab3_-" * 8 + "xyz"
+        for n, cut in enumerate((DM.partition(":")[0], "!YgTmkMDsPnbqTChVLf", whole[:-1], whole + "a")):
+            with self.subTest(cut):
                 tid = f"task-178470000040{n}"
                 self.task(tid, ASKER, ROOM, "Do it", tier="team")
-                code, _said, _log = self.from_empty({**self.ROW, "owner_dm_room": DM.partition(":")[0]}, self.STEPS, members, tid)
+                code, _said, log = self.from_empty({**self.ROW, "owner_dm_room": cut}, {**self.STEPS, "owner_dm_room": None}, tid=tid)
                 self.assertEqual((code, self.space.asks()), (cli.REPLY_NOT_POSTED, []))
-                self.assertIn(words, self.said(tid))
-                self.assertNotIn("no direct chat", self.said(tid))
+                self.assertIn("the answer arrived incomplete", self.said(tid))
+                self.assertIn("over the relay: names no usable room", log)
                 self.assertIsNone(task_hold.read_ask(self.results, tid), "a repeat looks the chat up afresh")
+
+    def test_a_room_id_that_is_a_secret_or_a_piece_of_one_is_never_taken(self):
+        from ag2_sparrow import diagnostics, gateway_instance
+        # Only these stand for the registered secrets: the real registry is shared by every test here.
+        secret = "sk7" * 16
+        with mock.patch.object(diagnostics, "REGISTRY", type(diagnostics.REGISTRY)()):
+            diagnostics.register_secret(secret)
+            diagnostics.register_secret("Qw9" * 8)
+            for room in ("!" + secret[:43], "!" + "Qw9" * 8 + "a" * 19):
+                with self.subTest(room):
+                    self.assertRegex(room, gateway_instance.SERVERLESS_ROOM_RE)
+                    self.assertEqual(gateway_instance.owner_room_candidate(room, AGENT), "")
+            whole = "!" + "Ab3_-" * 8 + "xyz"
+            self.assertEqual(gateway_instance.owner_room_candidate(whole, AGENT), whole)
+
+    def test_a_token_of_another_agent_looks_nothing_up_and_sends_nothing(self):
+        code, _said, log = self.from_empty(self.ROW, self.STEPS, identity=lambda: ASKER)
+        self.assertEqual((code, self.space.asks(), log), (cli.REPLY_NOT_POSTED, [], ""))
+        self.assertIn("I'm signed in here as another agent", self.said())
+
+    def test_a_token_that_became_another_agents_before_the_send_sends_nothing(self):
+        seen = []
+
+        def identity():
+            seen.append(1)
+            return AGENT if len(seen) == 1 else ASKER       # the lookup still ran as this agent
+        code, _said, log = self.from_empty(self.ROW, self.STEPS, identity=identity)
+        self.assertEqual((code, self.space.asks()), (cli.REPLY_NOT_POSTED, []))
+        self.assertIn("owner DM: Sparrow had read none; over the relay: found", log)
+        self.assertIn("I can't confirm that our direct chat is private", self.said())
 
     def test_a_dm_sparrow_has_read_is_used_without_asking_again(self):
         self.hold()
