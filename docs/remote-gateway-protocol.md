@@ -976,9 +976,19 @@ that text lands is the broker's decision, made after the result is accepted, so 
 file uploaded ahead of it would be posted in a room its reply was sent away from.
 Each file is reported in the text instead, by file name only:
 `[attachment not sent: <file name> (a redirected reply carries no files; ask for it
-in this room)]`. Every other `[attachment not sent: …]` note on such a result names the
-file only as well, including when no origin room is recorded for the task, because the
-text is read in another room. A redirect that names the task's own room uploads as before;
+in this room)]`. Every `[attachment not sent: …]` note names the file only, never where it lies on
+the machine. An upload has no id the server recognises, so a file is sent to its room at most once:
+each file of a result is an item of an outbox of its own, `results/.outbox-result-files[.<instance>]`, with that
+outbox's marks, time spent trying and pauses. The result's text waits while one of its files is still open. Only when
+no connection was made at all, or the gateway refused the sign-in in its own words, is a file tried again, for a day of
+trying. After a 5xx, a `403`, a timeout, a broken or empty answer or a stop during the upload the text says
+`[attachment <file name>: I couldn't confirm that the file arrived. If you don't see it, ask me for it again]`; a `413`,
+a `429` and the gateway's own refusals are named with their status, and a content filter's page as a block. A record
+that cannot be written or read holds no text. When the result is archived or set aside, a file of it that never left is
+closed with it and never sent later; a newer answer under the same id keeps its own. A file is told apart by its
+result's words, its path and its content; until the result is finished the first try of a path is the one that counts,
+also when the file changed on disk. Requeueing a result does not send its files again.
+A redirect that names the task's own room uploads as before;
 the comparison is on the room id as written, so a redirect that names that room any other
 way (by an alias, say) counts as another room and its files are held back too. A
 task the server marked with a `signal` object instead uploads against its own
@@ -1003,8 +1013,8 @@ than store a second copy.
 ### Recovering result POSTs after a gateway outage
 
 Ordinary task results use the shared outbox and a persisted retry schedule.
-The first claim starts a **10-minute elapsed window**. Retry delays are
-**2, 4, 8, 16, then 30 seconds**, capped at 30 seconds thereafter. These are
+The first claim starts a **24-hour elapsed window**. Retry delays double from
+**2 seconds** and are capped at **15 minutes**. These are
 minimum delays: the outbound drain's polling cadence and request duration can
 make an attempt later. Each eligible drain makes one result POST; an ambiguous
 response defers the idempotent resend to the next scheduled attempt. The answer
@@ -1043,6 +1053,37 @@ the originally published payload even if the caller rebuilds different text.
 Accepted re-ask aliases remain available so waiting dependents resolve the
 holder's broker receipt after its result is archived. Abandoned torn claims
 use the outbox's existing grace-period sweep; fresh torn claims remain guarded.
+
+A reply that goes out more than an hour after it was written starts with
+`(written at 7:50 PM)`, in the bridge machine's local time, with the date when that is not
+today. The stored payload stays as published; only the request carries the note. When the
+window closes without an accept, the reply's question, room and time are kept in
+`state/remote-lost-replies[.<instance>].json` with the agent and owner that were verified when
+the reply first entered delivery (with neither question nor room when they were not), and once a
+task poll is answered again the owner gets one direct message about the replies that could not be
+delivered. It never quotes a question or names who
+asked, and the list keeps no such words. Its file names no room. Right before the send each room's name and a link to
+the message asked in it are added, only when the member list, read then, shows the owner in that room, or when it is
+the owner's own DM; otherwise, also when the list cannot be read, the message says only how many and when. The link
+opens only what the server lets its reader see. It is an owner notice, bound to that agent, owner and DM and checked again right before
+its send; with no verified owner, or another one, it is held. An entry is `queued` once the message
+is written, `told` only on the room's own message id, and `refused` when it was refused. When the send's
+outcome is not known it is sent once more, in words that say so, and is then `unknown`. The notice has a reply's window. When the list cannot take an entry,
+the answer is still set aside at once, and the entry waits in `<name>.unsaved` beside it. The newest 200
+keep their details; an older one still owed to the owner stays as a bare mark. A damaged list is kept
+as `<name>.damaged-<time>`, and the owner is told that it was damaged. A result whose text a
+content filter in front of the gateway refuses (Cloudflare's own 403 block page, three times, with a poll answered
+since the first) is replaced once by a fixed line that says so, under the same id. Its block id (`cf-ray`) is kept in
+`state/remote-blocked-answers[.<instance>].json` and logged, never the text, and the owner's next task in that room (for a
+private result: in the owner's DM) names the blocked result in a `blocked_answer` header, once. A result the broker
+accepted and then dead-lettered is offered 9 times in all (about ten minutes), not for the
+window: a resend is recognised by its id and posts nothing new. A reply already waiting when
+the bridge is updated keeps the length of the window it started with. The window is time spent
+trying (`src/tried_time.py`): from one failed try to the next, at most the planned pause and a minute count.
+So the time a computer was asleep or the bridge was off does not pass, and a reply is only given up right after
+a real try. A result that shows nothing
+(`[no-send]`, `[REPLIED]`) still closes the task of a reply that was given up. A later reply in the same room waits
+at most two minutes for an earlier one, so after an outage replies can arrive out of order.
 
 Success means **accepted by the gateway**, including result-ID deduplication and
 closing its task lease. It does not establish downstream Matrix delivery.

@@ -200,7 +200,7 @@ def telegram_phase() -> None:
     # send_reply reports a swallowed API failure as ok=False, never by raising.
     def _refuses(*_a, **_k):
         attempts["n"] += 1
-        return {"ok": False, "text_chunks": 1, "files_sent": 0}
+        return {"ok": False, "text_chunks": 0, "files_sent": 0, "fate": mod.Fate.REFUSED}
 
     mod.send_reply = _refuses
     mod.api = lambda *_a, **_k: {"ok": True}

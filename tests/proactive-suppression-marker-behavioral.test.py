@@ -144,6 +144,9 @@ class _FenceProxy:
     def claim(self, path):
         return self._real.claim(path)
 
+    def begin(self, claim):
+        return self._real.begin(claim)
+
     def confirm(self, claim):
         self._calls.append("confirm")
         return self._real.confirm(claim)

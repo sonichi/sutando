@@ -198,6 +198,15 @@ def main() -> int:
     check("the message still exists after a failed send", bool(kept),
           "file was DELETED — the body is unrecoverable")
     if kept:
+        check("  ...and waits for its next try", kept[0].parent == box and not db._TRIES.due(kept[0]), f"found at {kept[0]}")
+    now = db.time.time()
+    db._TRIES.over(msg, db.Fate.REFUSED, now + 60)
+    for n in range(20):                                       # refused each minute, for more than ten of them
+        db._TRIES.over(msg, db.Fate.REFUSED, now + 60 * n)
+    db._TRIES.due = lambda *_a: True
+    _run_one_pass(box, _raise)
+    kept = list((box / "undelivered").glob("proactive-pending-q-boom.txt"))
+    if kept:
         check("  ...quarantined under undelivered/, not left to re-poll forever",
               kept[0].parent.name == "undelivered", f"found at {kept[0]}")
         check("  ...body preserved byte-for-byte", kept[0].read_text() == BODY,

@@ -132,7 +132,8 @@ def proactive_filename(ts, channel: "str | None" = None, worker: "str | None" = 
 
 OWNER_NOTICE_PREFIX = "proactive-owner-notice-"
 OWNER_NOTICE_BRIDGE = "ag2space"
-_OWNER_NOTICE_RE = re.compile(r"\Aproactive-owner-notice-[a-z0-9][a-z0-9-]{0,63}-b([0-9a-f]{16})\.to-ag2space\.txt\Z")
+_OWNER_NOTICE_RE = re.compile(r"\Aproactive-owner-notice-[a-z0-9][a-z0-9-]{0,63}-b([0-9a-f]{16})"
+                              r"(?:\.by-[a-z0-9][a-z0-9-]{0,31})?\.to-ag2space\.txt\Z")
 
 
 def owner_notice_bind(agent: str, owner: str, room: str) -> str:
@@ -140,12 +141,14 @@ def owner_notice_bind(agent: str, owner: str, room: str) -> str:
     return hashlib.sha256(f"{agent}\0{owner}\0{room}".encode("utf-8")).hexdigest()[:16]
 
 
-def owner_notice_filename(token: str, agent: str, owner: str, room: str) -> str:
+def owner_notice_filename(token: str, agent: str, owner: str, room: str, worker: "str | None" = None) -> str:
     """The name of a notice for the owner alone, bound to `agent`, its `owner` and the owner DM
-    `room`, and destined to the one bridge that can check them; its readers are below."""
+    `room`, and destined to the one bridge that can check them; its readers are below. `worker`: the
+    pool worker whose own lane writes it."""
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,45}", token or "") or not (agent and owner and room):
         raise ValueError(f"not an owner-notice token and binding: {token!r}")
-    return proactive_filename(f"owner-notice-{token}-b{owner_notice_bind(agent, owner, room)}", OWNER_NOTICE_BRIDGE)
+    return proactive_filename(f"owner-notice-{token}-b{owner_notice_bind(agent, owner, room)}", OWNER_NOTICE_BRIDGE,
+                              worker)
 
 
 def is_owner_notice(name) -> bool:

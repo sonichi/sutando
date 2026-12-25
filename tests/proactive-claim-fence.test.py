@@ -7,8 +7,7 @@ when it ships):
           visibility is unchanged from the private .sending machinery).
   DURABLE transient attempt counts survive a fence/process restart — the
           in-memory dict the fence replaces lost them (real defect).
-  PARK    partial delivery parks (never re-sends confirmed chunks); the
-          backend record parks with it.
+  CLOSE   a claim the caller has put away ends its backend record too.
   RECOVER a crash between file move and backend transition reconciles.
   DEGRADE a backend that refuses EVERY call still delivers, file-only — the
           docstring's fail-open promise, whose branches are all pragma'd.
@@ -25,7 +24,6 @@ sys.path.insert(0, str(REPO / "packages" / "ag2-sparrow"))
 
 from ag2_sparrow.delivery_core import DesignAClaimBackend
 from proactive_claim_fence import ProactiveClaimFence
-from send_failure_policy import UnconfirmedDelivery, MAX_TRANSIENT_ATTEMPTS
 
 FAILS = []
 
@@ -41,10 +39,6 @@ def check(name, cond, detail=""):
 def _fence(root: Path) -> ProactiveClaimFence:
     return ProactiveClaimFence(
         DesignAClaimBackend(root / ".outbox-test"), root, worker="t")
-
-
-class _Boom(Exception):
-    status = 413  # permanent: a payload too large never becomes a 200
 
 
 def main() -> int:
@@ -73,45 +67,31 @@ def main() -> int:
         check("release restores the .txt", fence.release(claim) and body.exists())
 
     # DURABLE: transient attempts survive a new fence over the same root —
-    # the cap is enforceable across restarts, unlike the in-memory dict.
+    # unlike an in-memory dict.
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
         body = root / "proactive-c.txt"
         body.write_text("x")
-        transient = UnconfirmedDelivery("no event id")
-        outcomes = []
-        for _ in range(MAX_TRANSIENT_ATTEMPTS + 1):
+        counts = []
+        for _ in range(3):
             fence = _fence(root)          # fresh instance = simulated restart
             claim = fence.claim(body)
-            outcomes.append(fence.fail(claim, transient, progressed=False))
-        check("transient failures retry up to the cap",
-              outcomes[:MAX_TRANSIENT_ATTEMPTS] == ["retried"] * MAX_TRANSIENT_ATTEMPTS,
-              str(outcomes))
-        check("attempt count survives restarts: capped run parks",
-              outcomes[-1] == "parked", str(outcomes))
-        check("parked body is byte-preserved in undelivered/",
-              (root / "undelivered" / "proactive-c.txt").read_text() == "x")
+            counts.append(fence.attempts(claim))
+            fence.release(claim)
+        check("the attempt count survives restarts", counts == [0, 1, 2], str(counts))
 
-    # PARK: progressed=True parks even a transient failure (chunk 1 landed).
+    # CLOSE: the caller has put the claim away; its record ends too.
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
         body = root / "proactive-d.txt"
         body.write_text("y")
         fence = _fence(root)
         claim = fence.claim(body)
-        out = fence.fail(claim, UnconfirmedDelivery("after 1 chunk"),
-                         progressed=True)
-        check("partial delivery parks, never retries", out == "parked")
-
-    # PARK: permanent failure parks on the first attempt.
-    with tempfile.TemporaryDirectory() as td:
-        root = Path(td)
-        body = root / "proactive-e.txt"
-        body.write_text("z")
-        fence = _fence(root)
-        claim = fence.claim(body)
-        check("permanent failure parks first time",
-              fence.fail(claim, _Boom(), progressed=False) == "parked")
+        claim.unlink()
+        fence.close(claim, "partly")
+        check("a closed record is parked with its reason",
+              any('"partly"' in p.read_text() for p in (root / ".outbox-test").rglob("*.json")))
+        fence.close(claim, "partly")      # no record any more: nothing to do
 
     # RECOVER: crash after the file move, before/instead of a clean cycle —
     # a stranded .sending returns to the polling stream on the next start.
@@ -136,7 +116,7 @@ def main() -> int:
         body.write_text("v1")
         fence = _fence(root)
         claim = fence.claim(body)
-        fence.fail(claim, UnconfirmedDelivery("x"), progressed=False)  # retried
+        fence.release(claim)
         import os
         os.utime(body, ns=(1, 1))  # force a distinct mtime identity
         fence2 = _fence(root)
@@ -183,18 +163,6 @@ def main() -> int:
 
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
-        body = root / "proactive-dead2.txt"
-        body.write_text("park me")
-        fence = ProactiveClaimFence(_DeadBackend(), root, worker="t")
-        claim = fence.claim(body)
-        out = fence.fail(claim, _Boom(), progressed=False)
-        check("a permanent failure still parks under a dead backend", out == "parked")
-        parked = root / "undelivered" / "proactive-dead2.txt"
-        check("parked body is byte-preserved with no backend",
-              parked.exists() and parked.read_text() == "park me")
-
-    with tempfile.TemporaryDirectory() as td:
-        root = Path(td)
         body = root / "proactive-dead3.txt"
         body.write_text("stranded")
         fence = ProactiveClaimFence(_DeadBackend(), root, worker="t")
@@ -219,12 +187,8 @@ def main() -> int:
         fence = ProactiveClaimFence(_HalfDead(root / ".outbox-half"), root, worker="t")
         claim = fence.claim(body)
         check("half-dead backend still grants a token", fence.attempts(claim) == 0)
-        out = fence.fail(claim, _Boom(), progressed=False)
-        check("park survives a backend that dies AFTER granting the claim",
-              out == "parked")
-        parked = root / "undelivered" / "proactive-half.txt"
-        check("half-dead park still preserves the body",
-              parked.exists() and parked.read_text() == "half")
+        fence.close(claim, "partly")
+        check("close survives a backend that dies AFTER granting the claim", claim.exists())
 
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
@@ -239,7 +203,7 @@ def main() -> int:
         print(f"\nFAILED {len(FAILS)}: {FAILS}", file=sys.stderr)
         return 1
     print("\nPASS: proactive claim fence — file semantics unchanged, "
-          "attempts durable, partial delivery parks, recovery reconciles")
+          "attempts durable, records closed, recovery reconciles")
     return 0
 
 

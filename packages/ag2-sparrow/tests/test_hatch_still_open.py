@@ -193,6 +193,7 @@ class StillOpen(unittest.TestCase):
         code, said = self.wait()
         self.assertEqual((code, self.lines()), (cli.REPLY_NOT_POSTED, []), said)
         self.assertIn("isn't certain whether this message was addressed to you", said)
+        self.assertIn("or the earlier message it answers, can't be read", said)
         self.assertNotIn("[no-send]", said)
         self.assertFalse((self.results / f"{TID}.txt").exists(), "not closed")
 

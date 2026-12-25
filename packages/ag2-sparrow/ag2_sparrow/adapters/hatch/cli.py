@@ -1581,9 +1581,9 @@ def _nothing_goes_out(cfg: dict, tid: str, outcome: str) -> bool:
     if known:
         print(f"{outcome}: {ONLY_READ}. Write [no-send] to {tid}.txt", file=sys.stderr)
     elif known is None:
-        print(f"{outcome}: it isn't certain whether this message was addressed to you, because its task file {tid}.txt can't "
-              "be read now. It stays open. Read the message again, and answer it with reply if it was addressed to you",
-              file=sys.stderr)
+        print(f"{outcome}: it isn't certain whether this message was addressed to you, because its task file {tid}.txt, or "
+              "the earlier message it answers, can't be read now. It stays open. Read the message again, and answer it with "
+              "reply if it was addressed to you", file=sys.stderr)
     return known is not False
 
 

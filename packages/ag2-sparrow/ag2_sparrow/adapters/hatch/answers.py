@@ -40,11 +40,12 @@ def listing(folder: Path, prefix: str = "", suffix: str = "") -> "tuple[list[tup
 
 def _records(result_dir: Path) -> "tuple[list[tuple[dict, float]], bool]":
     """([(record, when it last changed)] of every answer in every instance's outbox, whether any part could not be
-    read). A record that is no record is PARKED; the proactive outbox holds room lines, not answers."""
+    read). A record that is no record is PARKED; the proactive outbox holds room lines and the files' one uploads, not answers."""
     roots, unreadable = listing(result_dir, ".outbox")
     found = []
     for root, _at in roots:
-        if root.name == PROACTIVE_OUTBOX_DIRNAME or not root.is_dir():
+        if (root.name == PROACTIVE_OUTBOX_DIRNAME or root.name.startswith(outbox.RESULT_FILES_ROOT)
+                or not root.is_dir()):
             continue
         items, unread = listing(outbox._items_dir(root), suffix=".json")
         unreadable |= unread
