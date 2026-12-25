@@ -433,6 +433,15 @@ class ShownWeek(unittest.TestCase):
         rec = qr.record_from_usage_report(self._stored(week=100), _week(36), T0, 1800)
         self.assertEqual(qs.project(rec, now=T0 + 600, shown=True)["seven_day"]["used_pct"], 100.0)
 
+    def test_a_used_up_five_hour_window_that_keeps_the_account_out_is_shown_as_used_up(self):
+        rec = qr.record_from_statusline({}, _line(99, five=100), T0 - 600, by_reply=True)
+        rec = qr.record_from_usage_report(rec, self._both(36, 12), T0, 1800)
+        shown = qs.project(rec, now=T0 + 600, shown=True)
+        self.assertEqual((shown["five_hour"]["used_pct"], shown["seven_day"]["used_pct"], shown["last_checked"]),
+                         (100.0, 36.0, int(T0 - 600)))
+        after = qs.project(rec, now=T0 + 1200, shown=True)
+        self.assertEqual(after["five_hour"]["used_pct"], 100.0, "until its reset")
+
     def test_once_the_report_goes_stale_the_stored_figure_and_its_old_time_come_back(self):
         rec = qr.record_from_usage_report(self._stored(), _week(36), T0, 1800)
         back = qs.project(rec, now=T0 + 1801, shown=True)

@@ -235,7 +235,9 @@ def project(record: Any, now: Optional[float] = None, scoped: bool = False,
         read = newer[1]
         five_at = _read_at(record, "5h") if _window(record, "5h") else read
         sess = report_window(record, "session", at, since)
-        if sess and sess["resets_at"] is not None and read > (five_at or 0):
+        held = _window(record, "5h") or {}
+        used_up = held.get("used_pct", 0) >= 100 and (held.get("resets_at") or 0) > at     # the switch goes by it
+        if sess and sess["resets_at"] is not None and read > (five_at or 0) and not used_up:
             block["five_hour"], five_at = sess, read        # one time, true for both figures
         block["seven_day"], block["last_checked"] = newer[0], int(min(read, five_at if five_at is not None else read))
     lanes = scoped_lanes(record, at, since) if scoped else []
