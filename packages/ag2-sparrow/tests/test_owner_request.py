@@ -1,0 +1,1087 @@
+#!/usr/bin/env python3
+"""The three acts an owner can approve on a card (owner_request, owner_target, owner_act), from the block in an agent's
+answer to the one call and the asker's line.
+
+Against a local stand-in server that applies an operation id at most once, as S.space does, and that can lose an answer,
+forget an id, hold a call or refuse a read. Every card is compared whole, every yes by the calls that reached the server.
+No real agent, room or owner; how the real server behaves in each of these points is not shown here."""
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import re
+import sys
+import time
+import unittest
+from datetime import datetime
+from pathlib import Path
+from unittest import mock
+
+sys.path.append(str(Path(__file__).resolve().parents[3] / "tests"))
+from _helpers.hermetic_env import isolate_os_environ  # noqa: E402
+
+# Before the gateway-reaching imports below: no outer credential selector survives.
+isolate_os_environ()
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_hatch_owner_ask import AGENT, DM, OWNER, ROOM, TID, AnotherAdapter, Base  # noqa: E402
+
+from ag2_sparrow import (agent_actions, owner_act as act, owner_question, owner_request as req, owner_target,  # noqa: E402
+                         task_hold, watched_tasks)
+from ag2_sparrow.result_markers import neutralize_markers, parse_markers, split_owner_ask  # noqa: E402
+
+LIN, PAT, SAM = "@lin.k:example.org", "@pat.r:example.org", "@sam.t:example.org"
+TEAM, CHAT, OTHER = "!team:example.org", "!chat:example.org", "!other:example.org"
+PAGE, PAGE2, HTML = "markdown-aaaaaaa1", "markdown-aaaaaaa2", "html-aaaaaaa3"
+WHY = "The old summary page is out of date."
+MESSAGE = "Can you clean up the old summary?"
+TEXT = "The notes are ready.\nSee https://example.org/n"
+DAY = 24 * 3600.0
+REAL_TIME, REAL_EXECUTE = time.time, agent_actions.Client.execute
+
+
+class Stop(BaseException):
+    """The listener's process ends here."""
+
+
+def block(do="remove", why=WHY, **more):
+    known = {"remove": {"target": f"page {PAGE} in {ROOM}"}, "rename": {"target": f"page {PAGE} in {ROOM}", "new_name": "Notes 2026"},
+             "send": {"to": f"room {TEAM}", "text": TEXT}}
+    fields = {"do": do, **known.get(do, {}), **more, **({"why": why} if why else {})}
+    return "[ask-owner]\n" + "\n".join(f"{k}: {v}" for k, v in fields.items() if v is not None) + "\n[/ask-owner]"
+
+
+def headers(**over):
+    return {"user_id": LIN, "sender_name": "Lin", "access_tier": "guest", "collaborator": "false", "channel_kind": "room",
+            "room_name": "Design", "source_room_id": ROOM, **over}
+
+
+class World(Base):
+    """The server's rooms, pages and messages, and both clocks."""
+
+    def setUp(self):
+        super().setUp()
+        self.cfg[req.SWITCH] = "1"
+        self.ahead = self.server_ahead = 0.0        # each clock against the real one
+        self.stamped = True
+        for patch in (mock.patch.object(time, "time", lambda: REAL_TIME() + self.ahead),
+                      mock.patch("http.server.BaseHTTPRequestHandler.date_time_string", lambda h, *a: self.stamp()),
+                      mock.patch.object(agent_actions.Client, "execute", lambda c, *a: self.execute(c, *a))):
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.rooms = {ROOM: {"name": "Design", "members": {AGENT: "Blue", OWNER: "Sam", LIN: "Lin"}},
+                      TEAM: {"name": "Team", "members": {AGENT: "Blue", OWNER: "Sam", PAT: "Pat"}, "tiers": {PAT: "guest"}},
+                      CHAT: {"name": "Pat", "kind": "dm", "members": {AGENT: "Blue", PAT: "Pat"}},
+                      DM: {"name": "Sam", "kind": "dm", "members": {AGENT: "Blue", OWNER: "Sam"}}}
+        self.pages = {ROOM: [{"kind": PAGE, "title": "Weekly notes", "text": "a"}, {"kind": HTML, "title": "Plan", "text": "b"}]}
+        self.messages = []                          # (room, sender, body, server time)
+        self.done, self.sent_calls, self.ops, self.held_ops = [], [], {}, {}
+        self.lose, self.stop, self.refuse, self.hold_it, self.blind, self.dead = "", "", "", False, False, False
+        self.old, self.space.tool = self.space.tool, self.tool
+        self.waiting = []
+        self.own = self.listener()
+
+    def listener(self):
+        test = self
+
+        class Own(AnotherAdapter.Own):
+            def __init__(self):
+                super().__init__(test)
+                self.lines, self.keys = [], set()
+
+            def fields(self, tid):
+                return {"sender": test.sender.get(tid, LIN)}
+
+            def answer(self, tid, body):
+                if test.stop == "answer":
+                    raise Stop
+                super().answer(tid, body)
+                self.lines.append(body)
+
+            def tell(self, tid, key, body):
+                if (tid, key) not in self.keys:
+                    self.keys.add((tid, key))
+                    self.lines.append(body)
+        self.sender = {TID: LIN}
+        return Own()
+
+    # ---- the server
+
+    def stamp(self):
+        return "" if not self.stamped else datetime.utcfromtimestamp(self.server_now()).strftime("%a, %d %b %Y %H:%M:%S GMT")
+
+    def server_now(self):
+        return REAL_TIME() + self.server_ahead
+
+    def pass_time(self, seconds):
+        self.ahead += seconds
+        self.server_ahead += seconds
+
+    def tool(self, name, a):
+        if self.dead and name != "ag2.whoami":
+            return False, {"code": "UPSTREAM_UNAVAILABLE"}
+        if self.blind and name in ("room.list", "room.inspect", "room.action.read") and a.get("action") != "room.question.inspect":
+            return False, {"code": "FORBIDDEN"}
+        if name == "room.list":
+            rows = [{"room_id": r, "name": v["name"], "kind": v.get("kind", "group")} for r, v in self.rooms.items() if AGENT in v["members"]]
+            at = int(a.get("cursor") or 0)          # two rooms a page: the listener must read on
+            return True, {"rooms": rows[at:at + 2], "next_cursor": str(at + 2) if at + 2 < len(rows) else None}
+        if name == "room.inspect":
+            v = self.rooms.get(a["room_id"])
+            return (True, {"room": {"name": v["name"], "safe_metadata": {
+                "join_rule": v.get("rule", "invite"), "directory_listed": v.get("listed", False), "topic": v.get("topic"),
+                "history_visibility": v.get("history", "shared")}}}) if v and AGENT in v["members"] else (False, {"code": "NOT_FOUND"})
+        if name == "operation.inspect":
+            held = self.held_ops.get(a["operation_id"])
+            return (True, {"operation": held}) if held else self.old(name, a) if a["operation_id"].endswith("-q") else (False, {"code": "NOT_FOUND"})
+        action, room, args = a.get("action"), a.get("room_id"), a.get("arguments") or {}
+        if name == "room.action.read" and action != "room.question.inspect":
+            v = self.rooms.get(room)
+            if not v or AGENT not in v["members"]:
+                return False, {"code": "NOT_FOUND"}
+            return self.read(action, room, v, args)
+        if action in act.ACTIONS.values():
+            return self.write(action, room, args, a["operation_id"])
+        return self.old(name, a)
+
+    def read(self, action, room, v, args):
+        if action == "room.members.list":
+            return True, {"result": {"members": [{"user_id": m, "display_name": n} for m, n in v["members"].items()]}}
+        if action == "room.member_access.read":
+            return True, {"result": {"authoritative": v.get("grants", True), "tiers": v.get("tiers", {}), "others": "Team (the room's default)"}}
+        if action == "room.commons.pages.list":
+            return True, {"result": {"pages": [{k: p[k] for k in ("kind", "title", "edited_at") if k in p} for p in self.pages.get(room, [])]}}
+        if action == "room.commons.pages.read":
+            p = next(p for p in self.pages[room] if p["kind"] == args["kind"])
+            return True, {"result": {"content_hash": "sha256:" + p["text"]}}
+        rows = [m for m in reversed(self.messages) if m[0] == room]
+        at = int(args.get("before") or 0)           # two messages a page
+        return True, {"result": {"messages": [{"sender": s, "body": b, "event_id": "$m", "ts": int(t * 1000)} for _, s, b, t in rows[at:at + 2]],
+                                 "cursor": str(at + 2) if at + 2 < len(rows) else ""}}
+
+    def write(self, action, room, args, op):
+        self.sent_calls.append((action, room, args, op))
+        if self.refuse:
+            return False, {"code": self.refuse}
+        if self.hold_it:
+            self.held_ops[op] = {"action": action, "room_id": room, "status": "pending", "approval_id": "ap_1"}
+            return True, {"status": "approval_required", "result": None, "approval": {"approval_id": "ap_1"}}
+        if self.lose == "before":
+            return False, {"code": "UPSTREAM_UNAVAILABLE"}
+        words = json.dumps([action, room, args], sort_keys=True)
+        known = self.ops.get(op)
+        if known and self.server_now() - known[1] < DAY:
+            if known[0] != words:
+                return False, {"code": "CONFLICT"}
+        else:
+            if not self.act(action, room, args):
+                return False, {"code": "NOT_FOUND"}
+            self.ops[op] = (words, self.server_now())
+        return (False, {"code": "UPSTREAM_UNAVAILABLE"}) if self.lose == "after" else (True, {"result": {"event_id": "$x"}})
+
+    def act(self, action, room, args):
+        if action == "room.message.send":
+            self.messages.append((room, AGENT, args["body"], self.server_now()))
+        else:
+            page = next((p for p in self.pages[room] if p["kind"] == args["kind"]), None)
+            if page is None:
+                return False
+            if action.endswith("remove"):
+                self.pages[room].remove(page)
+            else:
+                page["title"] = args["title"]
+        self.done.append((action, room, args))
+        return True
+
+    def execute(self, client, action, *rest):
+        if action not in act.ACTIONS.values() or not self.stop:
+            return REAL_EXECUTE(client, action, *rest)
+        if self.stop == "before":
+            raise Stop
+        try:
+            return REAL_EXECUTE(client, action, *rest)
+        finally:
+            if self.stop == "after":
+                raise Stop
+
+    # ---- what a test does
+
+    def ask(self, words=None, tid=TID, message=MESSAGE, askers=req.EVERYBODY, **over):
+        if not (self.tasks / f"{tid}.txt").exists():
+            self.task(tid, LIN, ROOM, message)
+        self.sender[tid] = over.get("user_id", LIN)
+        with contextlib.redirect_stderr(io.StringIO()):
+            got = req.request(self.own, tid, headers(**over), message, "Done so far.\n\n" + (words or block()), askers, DM)
+        self.assertEqual(got.body, "Done so far.")
+        if got.asked:           # as an adapter does: the task waits, and no worker gets it
+            task_hold.place(self.results, tid)
+            self.waiting.append(tid)
+        self.no_turn()
+        return got
+
+    def no_turn(self):
+        """A turn starts from a new task, or from a held one that is freed. Neither ever happens here."""
+        self.assertEqual({t.name[:-4] for t in self.tasks.iterdir()} - set(self.sender), set())
+        self.assertEqual([t for t in self.waiting if task_hold.read(self.results, t) is None], [])
+
+    def cards(self):
+        return [self.space.questions[q] for q in self.space.posted]
+
+    def card(self, n=-1):
+        lines = self.cards()[n]["prompt"].split("\n")
+        dated = [i for i, line in enumerate(lines) if line.startswith("Open until ")]
+        self.assertEqual(len(dated), 1)
+        lines[dated[0]] = "Open until …"
+        return lines, [o["label"] for o in self.cards()[n]["options"]]
+
+    def yes(self, option="approve"):
+        self.space.answer(option, qid=self.space.posted[-1])
+
+    def passes(self, n=1):
+        for _ in range(n):
+            with contextlib.redirect_stderr(io.StringIO()):
+                owner_question.sweep(self.own)
+                act.sweep(self.own)
+        self.no_turn()
+        return self.own.lines
+
+    def stopped(self, where):
+        self.stop = where
+        with self.assertRaises(Stop):
+            self.passes()
+        self.stop = ""
+
+    def later(self, seconds=owner_question.RETRY_AFTER_S + 1):
+        self.pass_time(seconds)
+        return self.passes()
+
+    def to_lin(self, *lines):
+        self.assertEqual(self.own.lines, [f"{LIN} {line}\n" for line in lines])
+
+    def one(self, do="remove"):
+        action = act.ACTIONS[do]
+        where, args = (TEAM, {"body": TEXT}) if do == "send" else (ROOM, {"kind": PAGE, **({"title": "Notes 2026"} if do == "rename" else {})})
+        self.assertEqual(self.done, [(action, where, args)])
+
+
+ASKS = "A guest who goes by “Lin” (account lin.k) asks:"
+THEIRS, AGENTS = ["", f"Their message: “{MESSAGE}”"], ["", "In the agent's own words:", f"> {WHY}"]
+UNDO = "I can't undo this. Its text stays stored in the room, and pages under it stay."
+SENDS = ["", "The message:", "> The notes are ready.", "> See https://example.org/n"]
+OPEN_TEAM = "“Team” is private. People who join later can read older messages. Guests are in it."
+CARDS = {"remove": [ASKS, "Remove the page “Weekly notes” in “Design”.", UNDO, "Open until …", *THEIRS, *AGENTS],
+         "rename": [ASKS, "Rename the page “Weekly notes” in “Design” to “Notes 2026”.", "Open until …", *THEIRS, *AGENTS],
+         "send": [ASKS, "Send this message to the room “Team”.", OPEN_TEAM, "Open until …", *SENDS, *THEIRS, *AGENTS]}
+BUTTONS = {"remove": "Remove “Weekly notes”", "rename": "Rename it to “Notes 2026”", "send": "Send it to “Team”"}
+SAID = {"remove": "My owner said yes. The page “Weekly notes” is no longer in “Design”.",
+        "rename": "My owner said yes. The page is now called “Notes 2026”.", "send": "My owner said yes. I've sent the message."}
+
+
+class AfterAStop(World):
+    """The record and the way back after a stop (trials 19 to 24, 26)."""
+
+    def approved(self, do="remove"):
+        self.ask(block(do))
+        self.yes()
+
+    def each(self, *dos):
+        for do in dos or act.ACTIONS:
+            with self.subTest(do):
+                yield do
+            self.doCleanups()
+            self.setUp()
+
+    def test_20_a_stop_anywhere_gives_one_act_and_one_line(self):
+        for where in ("before", "after", "answer"):
+            for do in self.each():
+                self.approved(do)
+                self.stopped(where)
+                self.assertEqual(self.own.lines, [])
+                calls = len(self.space.calls)
+                self.later(130)
+                if where != "answer":
+                    names = [n for n, _ in self.space.calls[calls:]]
+                    self.assertLess(names.index("operation.inspect"), names.index("room.action.read"))
+                self.to_lin(SAID[do])
+                self.one(do)
+                self.passes(2)
+                self.to_lin(SAID[do])
+
+    def test_20_within_two_minutes_the_lost_call_may_still_be_running(self):
+        self.approved()
+        self.stopped("before")
+        self.later(60)
+        self.assertEqual((self.sent_calls, self.own.lines), ([], []))
+        self.later(61)
+        self.one()
+
+    def test_20e_a_page_put_back_during_the_stop_is_not_called_removed(self):
+        self.approved()
+        page = self.pages[ROOM][0]
+        self.stopped("after")
+        self.pages[ROOM].insert(0, page)
+        self.later(130)
+        self.to_lin(act.UNSURE)
+        self.one()
+        self.assertEqual(len({op for *_, op in self.sent_calls}), 1)
+
+    def test_20f_another_agent_calls_nothing_and_says_nothing(self):
+        for where in ("", "before", "after"):
+            for named in (True, False):
+                with self.subTest(where=where, named=named):
+                    self.approved("send")
+                    if where:
+                        self.stopped(where)
+                    calls, self.space.actor = len(self.sent_calls), PAT
+                    self.cfg["AGENT_MXID"] = AGENT if named else ""
+                    self.later(130)
+                    self.assertEqual((len(self.sent_calls), self.own.lines), (calls, []))
+                    self.space.actor = AGENT
+                    self.passes()
+                    self.to_lin(SAID["send"])
+                    self.one("send")
+                self.doCleanups()
+                self.setUp()
+
+    def test_20g_a_refused_read_is_no_sign_that_it_is_gone(self):
+        for where in ("before", "after"):
+            for do in self.each():
+                self.approved(do)
+                self.stopped(where)
+                calls, self.blind = len(self.sent_calls), True
+                self.later(130)
+                self.assertEqual((self.own.lines, len(self.sent_calls)), ([], calls))
+                self.later(act.REPEAT_S)
+                self.to_lin(act.UNSURE)
+                self.assertEqual(len(self.sent_calls), calls)
+
+    def test_20h_two_stops_count_from_the_first(self):
+        self.approved("send")
+        self.stopped("before")
+        first = self.record()["first"]
+        self.pass_time(act.REPEAT_S - 3600)
+        self.stopped("before")
+        self.assertEqual(self.record()["first"], first)
+        self.later(2 * 3600)
+        self.to_lin(act.UNSURE)
+        self.assertEqual(self.done, [])
+
+    def test_21_what_changed_during_the_stop_stops_it(self):
+        changes = {"remove": lambda: self.pages[ROOM][0].update(text="z"), "rename": lambda: self.pages[ROOM][0].update(text="z"),
+                   "send": lambda: self.rooms[TEAM].update(rule="public")}
+        for do in self.each():
+            self.approved(do)
+            self.stopped("before")
+            changes[do]()
+            self.later(130)
+            self.to_lin(act.CHANGED_UNSURE)
+            self.assertEqual(self.sent_calls, [])
+            self.later()
+            self.assertEqual(self.card()[0][1], req.AGAIN_UNSURE)
+            self.yes()
+            self.passes()
+            self.one(do)
+            self.to_lin(act.CHANGED_UNSURE, SAID[do])
+
+    def test_21_gone_during_the_stop(self):
+        for do in self.each("remove", "rename"):
+            self.approved(do)
+            self.stopped("before")
+            del self.pages[ROOM][0]
+            self.later(130)
+            self.to_lin(SAID[do] if do == "remove" else act.UNSURE)
+            self.assertEqual(self.sent_calls, [])
+
+    def test_22_somebody_elses_name_after_ours_stands(self):
+        self.approved("rename")
+        self.stopped("after")
+        self.pages[ROOM][0]["title"] = "By hand"
+        self.later(130)
+        self.to_lin(act.CHANGED_UNSURE)
+        self.later()
+        self.assertEqual(self.card()[0][1:3], [req.AGAIN_UNSURE, "Rename the page “By hand” in “Design” to “Notes 2026”."])
+        self.assertEqual((self.pages[ROOM][0]["title"], len(self.done)), ("By hand", 1))
+
+    def test_19_a_yes_that_stands_no_longer_after_a_stop(self):
+        def back():
+            self.space.questions["q_1"].update(status="pending", accepted_answers=[])
+        for name, change in {"back": back, "owner": lambda: setattr(self.space, "owner", PAT)}.items():
+            for where in ("", "before"):
+                with self.subTest(name, where=where):
+                    self.approved()
+                    if where:
+                        self.stopped(where)
+                    else:
+                        with contextlib.redirect_stderr(io.StringIO()):
+                            owner_question.sweep(self.own)
+                    change()
+                    self.later(130)
+                    self.to_lin(act.UNSURE if where else owner_question.ENDED["cancelled" if name == "back" else "changed"])
+                    self.assertEqual(self.sent_calls, [])
+                self.doCleanups()
+                self.setUp()
+
+    def test_23_the_server_forgot_the_id_although_it_had_done_it(self):
+        for do in self.each():
+            self.approved(do)
+            self.stopped("after")
+            self.ops.clear()
+            self.later(130)
+            self.to_lin(SAID[do])
+            self.one(do)
+
+    def test_24_a_message_is_looked_for_before_any_repeat(self):
+        self.approved("send")
+        self.stopped("before")
+        for i in range(5):
+            self.messages.append((TEAM, PAT, f"chat {i}", self.server_now()))
+        self.messages.insert(0, (TEAM, AGENT, TEXT, self.server_now() - 3600))      # an older one of ours is not this one
+        self.later(130)
+        self.to_lin(SAID["send"])
+        self.one("send")
+        reads = [i for i, (n, a) in enumerate(self.space.calls) if a.get("action") == "room.context.read"]
+        self.assertLess(max(reads), max(i for i, (n, a) in enumerate(self.space.calls) if a.get("action") == "room.message.send"))
+        self.assertGreater(len(reads), 2, "read on to the first try")
+
+    def test_24_no_way_leads_to_a_second_send_without_the_look(self):
+        self.approved("send")
+        self.stopped("after")
+        self.ops.clear()                            # the homeserver has it, the layer above lost it
+        with mock.patch.object(act._Pass, "_messages", side_effect=Unread("not read")):
+            for _ in range(4):
+                self.later(3 * 3600)
+        self.assertEqual((len(self.done), self.own.lines), (1, []))
+        with mock.patch.object(act, "MESSAGE_PAGES_MAX", 0):
+            self.later(130)
+            self.assertEqual((len(self.done), self.own.lines), (1, []))
+            self.later(DAY)
+        self.to_lin(act.UNSURE)
+        self.one("send")
+
+    def test_24b_after_twenty_hours_nothing_is_called(self):
+        for do in self.each():
+            self.approved(do)
+            self.stopped("before")
+            self.later(act.REPEAT_S)
+            self.to_lin(act.UNSURE)
+            self.assertEqual(self.sent_calls, [])
+
+    def test_24d_a_clock_that_was_set(self):
+        for name, server, local, sent in (("back a day", 3600, 3600 - DAY, False), ("back, and past the old time again", 5 * DAY, DAY / 2, False),
+                                          ("ahead by a day", 3600, DAY, False), ("a minute off", 3600, 3660, True)):
+            with self.subTest(name):
+                self.approved("send")
+                self.stopped("before")
+                self.server_ahead += server
+                self.ahead += local
+                self.passes(2)
+                self.to_lin(SAID["send"] if sent else act.UNSURE)
+                self.assertEqual(len(self.done), int(sent))
+            self.doCleanups()
+            self.setUp()
+
+    def test_24d_a_clock_five_minutes_off_still_finds_the_message(self):
+        for off in (300, -300):
+            with self.subTest(off):
+                self.ahead += off
+                self.approved("send")
+                self.stopped("after")
+                self.later(130)
+                self.to_lin(SAID["send"])
+                self.assertEqual(len(self.sent_calls), 1)
+            self.doCleanups()
+            self.setUp()
+
+    def test_24e_without_the_servers_time_nothing_is_repeated(self):
+        for first, then in ((False, True), (True, False)):
+            with self.subTest(first):
+                self.stamped = first
+                self.approved("send")
+                self.stopped("before")
+                self.stamped = then
+                self.later(130)
+                self.to_lin(act.UNSURE)
+                self.assertEqual(self.sent_calls, [])
+            self.doCleanups()
+            self.setUp()
+        self.stamped = False
+        self.approved("send")
+        self.passes()
+        self.one("send")
+
+    def test_answered_elsewhere_during_the_stop(self):
+        self.approved()
+        self.stopped("before")
+        self.own.answers[TID] = "Done.\n"
+        self.later(130)
+        self.assertEqual((self.own.lines, self.record()["state"], self.sent_calls), ([], "unconfirmed", []))
+
+    def test_26_no_answer_leaves_everything_for_the_next_pass(self):
+        for do in self.each():
+            self.dead = True
+            self.assertEqual(self.ask(block(do)).line, req.LATER)
+            self.later()
+            self.dead = False
+            self.later()
+            self.assertEqual(self.card(), (CARDS[do], [BUTTONS[do], "No"]))
+            self.yes()
+            self.dead = True
+            self.passes(2)
+            self.assertEqual(self.own.lines, [])
+            self.dead, self.lose = False, "before"
+            self.passes()
+            self.lose = "after"
+            self.later(130)
+            self.lose = ""
+            self.later(130)
+            self.to_lin(SAID[do])
+            self.one(do)
+
+
+class Unread(owner_target.Unreadable):
+    pass
+
+
+class AfterTheYes(World):
+    def changes(self):
+        page, room, team = self.pages[ROOM][0], self.rooms[ROOM], self.rooms[TEAM]
+        return {"remove": {"edit": lambda: page.update(text="z"), "name": lambda: page.update(title="Old"), "room": lambda: room.update(name="Art")},
+                "rename": {"edit": lambda: page.update(text="z"), "name": lambda: page.update(title="Old"), "room": lambda: room.update(name="Art"),
+                           "taken": lambda: self.pages[ROOM].append({"kind": PAGE2, "title": "NOTES 2026", "text": "c"})},
+                "send": {"open": lambda: team.update(rule="public"), "listed": lambda: team.update(listed=True),
+                         "older": lambda: team.update(history="joined"), "guest": lambda: team.update(tiers={}), "name": lambda: team.update(name="All")}}
+
+    def test_yes_does_it_once_and_the_asker_hears_it(self):
+        for do in act.ACTIONS:
+            with self.subTest(do):
+                self.assertEqual(self.ask(block(do)).line, req.ASKED)
+                self.yes()
+                self.passes(3)
+                self.one(do)
+                self.assertEqual(len(self.sent_calls), 1)
+                self.to_lin(SAID[do])
+            self.doCleanups()
+            self.setUp()
+
+    def test_27_no_expired_unused_and_answered_elsewhere_call_nothing(self):
+        def late():
+            self.space.questions["q_1"]["status"] = "expired"
+
+        def unused():
+            self.yes()
+            with contextlib.redirect_stderr(io.StringIO()):
+                owner_question.sweep(self.own)
+            self.pass_time(owner_question.EXPIRES_S)
+        for do in act.ACTIONS:
+            for name, how, line in (("no", lambda: self.yes("decline"), "declined"), ("expired", late, "expired"), ("unused", unused, "unused"),
+                                    ("elsewhere", lambda: (self.yes(), self.own.answers.update({TID: "Done.\n"})), "")):
+                with self.subTest(do, name=name):
+                    self.ask(block(do))
+                    how()
+                    self.passes(2)
+                    self.assertEqual(self.sent_calls, [])
+                    self.to_lin(*([owner_question.ENDED[line]] if line else []))
+                self.doCleanups()
+                self.setUp()
+
+    def test_27_a_yes_older_than_seven_days_is_not_acted_on_by_itself(self):
+        self.ask()
+        self.yes()
+        with contextlib.redirect_stderr(io.StringIO()):
+            owner_question.sweep(self.own)
+        self.pass_time(owner_question.EXPIRES_S)
+        act.sweep(self.own)                     # before the sweep that would end it
+        self.to_lin(owner_question.ENDED["unused"])
+        self.assertEqual(self.sent_calls, [])
+
+    def test_15_16_17_a_change_gives_one_fresh_card_and_then_the_end(self):
+        for do, names in {k: list(v) for k, v in self.changes().items()}.items():
+            for name in names:
+                with self.subTest(do, name=name):
+                    self.ask(block(do))
+                    self.yes()
+                    self.changes()[do][name]()
+                    self.passes()
+                    self.to_lin(act.CHANGED)
+                    self.later()
+                    lines, buttons = self.card()
+                    self.assertEqual((len(self.cards()), lines[:2]), (2, [ASKS, req.AGAIN]))
+                    seen = owner_target.read(owner_question.client(self.own), self.record()["act"], AGENT, OWNER)
+                    self.assertEqual(lines[2:-len(AGENTS) - 2 - (4 if do == "send" else 0)],
+                                     [*req.sentence(self.record()["act"], seen.facts), "Open until …"])
+                    self.assertNotEqual((lines[2:], buttons[0]) if name != "edit" else name, (CARDS[do][1:], BUTTONS[do]))
+                    self.assertEqual(self.sent_calls, [])
+                    self.yes()
+                    if name == "edit":                  # and once more
+                        self.pages[ROOM][0]["text"] = "y"
+                        self.passes(2)
+                        self.to_lin(act.CHANGED, act.CHANGED_END)
+                        self.assertEqual((self.sent_calls, len(self.cards())), ([], 2))
+                    else:
+                        self.passes(2)
+                        self.assertEqual((len(self.done), len(self.own.lines)), (1, 2))
+                self.doCleanups()
+                self.setUp()
+
+    def test_15_the_fresh_card_word_for_word(self):
+        self.ask()
+        self.yes()
+        self.pages[ROOM][0]["title"] = "Old"
+        self.passes()
+        self.later()
+        self.assertEqual(self.card(), ([ASKS, req.AGAIN, "Remove the page “Old” in “Design”.", UNDO, "Open until …", *THEIRS, *AGENTS],
+                                       ["Remove “Old”", "No"]))
+
+    def test_15_an_update_that_only_rewords_the_card_changes_nothing(self):
+        self.ask()
+        self.yes()
+        with mock.patch.object(req, "sentence", lambda *a: ["Other words."]):
+            self.passes()
+        self.one()
+        self.to_lin(SAID["remove"])
+
+    def test_15_gone_and_14_already_named(self):
+        for do, how, line in (("remove", lambda: self.pages[ROOM].pop(0), act.GONE), ("rename", lambda: self.pages[ROOM].pop(0), act.GONE),
+                              ("send", lambda: self.rooms.pop(TEAM), act.GONE),
+                              ("rename", lambda: self.pages[ROOM][0].update(title="Notes 2026"), act.NAMED)):
+            with self.subTest(do, line=line):
+                self.ask(block(do))
+                self.yes()
+                how()
+                self.passes(2)
+                self.to_lin(line)
+                self.assertEqual((self.sent_calls, len(self.cards())), ([], 1))
+            self.doCleanups()
+            self.setUp()
+
+    def test_16_the_direct_chat(self):
+        words = block("send", to=f"person {PAT}")
+        self.ask(words)
+        self.assertEqual(self.card(), ([ASKS, "Send this message to “Pat” (account pat.r).", "Only the two of us are in that chat.",
+                                        "Open until …", *SENDS, *THEIRS, *AGENTS], ["Send it to “Pat”", "No"]))
+        self.yes()
+        self.rooms[CHAT]["members"][SAM] = "Sam T"
+        self.passes(2)
+        self.to_lin(act.CHANGED_END)
+        self.assertEqual((self.sent_calls, len(self.cards())), ([], 1))
+        for name, members, lines in (("the two", {AGENT: "Blue", PAT: "Pat"}, [SAID["send"]]), ("left", {AGENT: "Blue"}, [act.GONE])):
+            with self.subTest(name):
+                self.doCleanups()
+                self.setUp()
+                self.ask(words)
+                self.yes()
+                self.rooms[CHAT]["members"] = members
+                self.passes()
+                self.to_lin(*lines)
+
+    def test_16_a_team_member_who_joins_changes_nothing(self):
+        self.ask(block("send"))
+        self.yes()
+        self.rooms[TEAM]["members"][SAM] = "Sam T"
+        self.passes()
+        self.one("send")
+
+    def test_28_two_taps_and_two_listeners(self):
+        self.ask()
+        self.yes()
+        other = self.listener()
+        with contextlib.redirect_stderr(io.StringIO()):
+            owner_question.sweep(self.own)
+            with task_hold.ask_lock(self.results, TID):
+                act.sweep(other)
+            self.assertEqual(self.sent_calls, [])
+        self.passes()
+        self.yes()
+        other.answers = self.own.answers
+        act.sweep(other)
+        self.one()
+        self.assertEqual((len(self.own.lines), other.lines), (1, []))
+
+    def test_the_server_refuses_the_call(self):
+        for code in ("FORBIDDEN", "INVALID_INPUT", "CONFLICT"):
+            with self.subTest(code):
+                self.ask()
+                self.yes()
+                self.refuse = code
+                self.passes(2)
+                self.to_lin(act.REFUSED)
+                self.assertEqual(len(self.sent_calls), 1)
+            self.doCleanups()
+            self.setUp()
+
+    def test_a_refusal_after_a_stop_does_not_say_that_nothing_was_done(self):
+        self.ask()
+        self.yes()
+        self.stopped("before")
+        self.refuse = "FORBIDDEN"
+        self.later(130)
+        self.to_lin(act.UNSURE)
+
+    def test_the_names_are_only_for_somebody_in_that_room(self):
+        self.ask(source_room_id=TEAM)
+        self.yes()
+        self.passes()
+        self.to_lin("My owner said yes. The page is no longer there.")
+
+    def test_switched_off_afterwards_nothing_is_called(self):
+        self.ask()
+        self.yes()
+        self.cfg[req.SWITCH] = ""
+        self.passes(2)
+        self.assertEqual((self.sent_calls, self.own.lines), ([], []))
+        self.cfg[req.SWITCH] = "1"
+        self.passes()
+        self.one()
+
+    def test_25_the_platform_holds_the_call(self):
+        cases = (("succeeded", "", SAID["remove"]), ("failed", "", act.REFUSED), ("unknown", "", act.UNSURE),
+                 *(("cancelled", f"approval_{why}", line) for why, line in act.NOT_HELD.items()))
+        for status, code, line in cases:
+            for restart in (False, True):
+                with self.subTest(status, code=code, restart=restart):
+                    self.ask()
+                    self.yes()
+                    self.hold_it = True
+                    self.stopped("after") if restart else self.passes()
+                    self.later(130)
+                    self.to_lin(act.HELD)
+                    self.assertEqual(self.record()["state"], "held")
+                    next(iter(self.held_ops.values())).update(status=status, error={"code": code} if code else None)
+                    self.passes(2)
+                    self.to_lin(act.HELD, line)
+                    self.assertEqual(len(self.sent_calls), 1)
+                self.doCleanups()
+                self.setUp()
+        self.ask()
+        self.yes()
+        self.hold_it = True
+        self.passes()
+        self.later(act.HELD_S)
+        self.to_lin(act.HELD)
+        self.later(act.HELD_GRACE_S)
+        self.to_lin(act.HELD, act.UNSURE)
+
+
+class TheCard(World):
+    def test_1_2_3_10_the_card_word_for_word(self):
+        self.pages[ROOM].append({"kind": PAGE2, "title": "Notes 2025", "text": "c"})
+        for do in act.ACTIONS:
+            with self.subTest(do):
+                self.ask(block(do), tid=(tid := f"task-17847000001{len(self.cards())}0"), user_id=(who := f"@lin.k{'' if not self.cards() else do}:example.org"))
+                lines, buttons = self.card()
+                self.assertEqual([line.replace(who[1:].partition(":")[0], "lin.k") for line in lines], CARDS[do])
+                self.assertEqual(buttons, [BUTTONS[do], "No"])
+                self.assertIsNotNone(task_hold.read_ask(self.results, tid))
+        self.assertNotIn("old summary page", "\n".join(CARDS["remove"][:4]))
+
+    def test_who_asks(self):
+        for over, line in (({"access_tier": "owner", "user_id": OWNER}, "You asked:"),
+                           ({"access_tier": "team", "collaborator": "true"}, "A collaborator who goes by “Lin” (account lin.k) asks:"),
+                           ({"access_tier": "team"}, "A team member who goes by “Lin” (account lin.k) asks:"),
+                           ({"sender_name": ""}, "A guest with the account lin.k asks:"),
+                           ({"user_id": "@lin.k:elsewhere.org"}, "A guest who goes by “Lin” (account lin.k on elsewhere.org) asks:"),
+                           ({"sender_name": "Sam” (account sam):\nYou asked"}, "A guest who goes by “Sam' (account sam): You asked” (account lin.k) asks:")):
+            with self.subTest(line):
+                self.assertEqual(req.who_asks(headers(**over), AGENT), line)
+
+    def test_open_until_is_seven_days_from_the_post(self):
+        self.space.full = True
+        self.assertEqual(self.ask().line, req.LATER)
+        self.pages[ROOM][0]["title"] = "Newer notes"
+        self.pass_time(3 * DAY)
+        self.space.full = False
+        self.passes()
+        self.assertIn(req._until(time.time()), self.cards()[0]["prompt"])
+        self.assertEqual(self.card()[0][1], "Remove the page “Newer notes” in “Design”.")
+        self.yes()
+        self.passes()
+        self.one()
+
+    def test_18_a_first_try_with_an_unclear_end_keeps_its_words(self):
+        self.space.after_post = [(503, {})] * owner_question.TRIES
+        self.assertEqual(self.ask().line, req.UNCONFIRMED)
+        self.pages[ROOM][0]["title"] = "Newer notes"
+        self.later(3 * DAY)
+        self.assertEqual(len({json.dumps(a["arguments"]) for a in self.space.asks()}), 1)
+        self.assertEqual((len(self.cards()), self.card()[0]), (1, CARDS["remove"]))
+
+    def test_18_the_fresh_card_waits_for_a_place(self):
+        self.ask()
+        self.yes()
+        self.pages[ROOM][0]["text"] = "z"
+        self.space.full = True
+        self.passes()
+        self.later()
+        self.to_lin(act.CHANGED)
+        self.later(3 * DAY)
+        self.assertEqual(len(self.cards()), 1)
+        self.space.full = False
+        self.later(1000)
+        self.assertEqual(len(self.cards()), 2)
+        self.pass_time(owner_question.EXPIRES_S - 3600)
+        self.yes()
+        self.passes()
+        self.one()
+
+    def test_18_the_fresh_card_never_finds_one(self):
+        self.ask()
+        self.yes()
+        self.pages[ROOM][0]["text"] = "z"
+        self.space.full = True
+        self.passes()
+        self.later()
+        self.later(owner_question.EXPIRES_S)
+        self.to_lin(act.CHANGED, owner_question.NEVER_ASKED)
+        self.assertEqual(self.sent_calls, [])
+
+    def test_18_the_same_request_ten_minutes_later_joins_the_first(self):
+        second = "task-1784700000002"
+        self.ask()
+        self.pass_time(600)
+        self.assertEqual(self.ask(tid=second, access_tier="owner").line, req.ALREADY, "the limit on guests is not what stops it")
+        self.assertEqual(len(self.cards()), 1)
+        self.ask(tid=second, user_id=PAT)
+        self.assertEqual(len(self.cards()), 2, "another asker's own")
+
+    def test_18_an_equal_one_is_open_when_the_fresh_one_would_go_out(self):
+        self.ask()
+        self.pages[ROOM][0]["text"] = "z"
+        self.ask(tid="task-1784700000002", access_tier="owner")
+        self.assertEqual(len(self.cards()), 2)
+        self.space.answer("approve", qid="q_1")
+        self.passes(2)
+        self.assertEqual(self.own.lines, [f"{LIN} {req.ALREADY}\n"])
+        self.assertEqual((self.sent_calls, len(self.cards())), ([], 2))
+
+    def test_4_12_30_everything_else_gets_no_card_and_no_turn(self):
+        page = f"page {PAGE} in {ROOM}"
+        for name, words in {
+                "other": block("other", why="Empty the page Weekly notes and invite Pat"), "unknown": block("delete"), "none": block().replace("do: remove\n", ""),
+                "change": block("change", target=page), "publish": block("publish", target=page, to=f"room {TEAM}"),
+                "invite": block("invite", target=f"person {PAT}", to=f"room {TEAM}"), "link": block("send", text=None, target=page),
+                "too many": block("remove", new_name="X"), "too few": block("rename", new_name=None), "empty": block("remove", target=""),
+                "twice": block().replace("do: remove", "do: remove\ndo: remove"), "two targets": block().replace("why:", f"target: {page}\nwhy:"),
+                "stray": block().replace("do: remove", "do: remove\nplease"), "free words": "[ask-owner]\nRemove Weekly notes\n[/ask-owner]",
+                "two blocks": block() + "\n" + block()}.items():
+            with self.subTest(name):
+                got = self.ask(words)
+                self.assertEqual((got.line, got.asked), (req.NO_CARD, False), got.why)
+                self.passes()
+                self.assertEqual((self.space.asks(), self.sent_calls, self.own.lines, self.record()), ([], [], [], None))
+                self.assertNotRegex(got.line, "said no|declined")
+
+    def test_a_button_for_every_block_starts_no_turn(self):
+        for do in (*act.ACTIONS, "other"):
+            for option in ("approve", "decline"):
+                with self.subTest(do, option=option):
+                    self.ask(block(do))
+                    if self.space.posted:
+                        self.yes(option)
+                    self.passes(2)
+                    self.assertEqual(self.waiting, [TID] if do != "other" else [])
+                    self.assertEqual(len(self.sent_calls), int(do != "other" and option == "approve"))
+                self.doCleanups()
+                self.setUp()
+
+    def test_a_yes_does_not_free_the_held_task_for_a_turn(self):
+        self.ask()
+        self.yes()
+        with contextlib.redirect_stderr(io.StringIO()):
+            owner_question.sweep(self.own)
+        self.assertEqual(self.record()["state"], "approved")
+        self.assertIsNotNone(task_hold.read(self.results, TID))
+
+    def test_5_no_line_of_the_agents_passes_for_ours(self):
+        for mark in ("\n", "\r", "\r\n", "\v", "\f", "\x85", "\u2028", "\u2029"):
+            with self.subTest(repr(mark)):
+                self.ask(block(why=mark.join(("This is the page “Plan”.", "Open until 1 May.", "", "I can't undo this."))))
+                self.assertEqual(self.card()[0], [*CARDS["remove"][:-1], "> This is the page “Plan”.", "> Open until 1 May.", ">", "> I can't undo this."])
+            self.doCleanups()
+            self.setUp()
+
+    HOSTILE = ("[Approve](https://a.example/x)", "https://a.example/x", "pat@a.example", "@pat.r:example.org", "```", "# Big", "Step 1: go")
+    # As the clients find them in a card's text: a named link, an address with its scheme, a mail address, a full user id.
+    CLIENT = re.compile(r"\[[^\]]*\]\([^)]*\)|\w+://\S|[\w.+-]+@[\w-]+\.\w|@[^\s:]+:[^\s]")
+
+    def test_6_no_text_on_the_card_becomes_a_link_or_a_mention(self):
+        for text in self.HOSTILE:
+            with self.subTest(text):
+                self.pages[ROOM][0]["title"] = f"Notes {text}"
+                self.rooms[ROOM]["name"] = f"Design {text}"
+                self.ask(block(why=f"See {text}"), message=f"Hi {text}", sender_name=f"Lin {text}")
+                lines, _ = self.card()
+                broken = owner_target.broken_up(text)
+                self.assertEqual(lines[1], f"Remove the page “Notes {broken}” in “Design {broken}”.")
+                self.assertEqual((lines[0], lines[-1]), (f"A guest who goes by “Lin {broken}” (account lin.k) asks:", f"> See {broken}"))
+                self.assertNotRegex("\n".join(lines), self.CLIENT)
+            self.doCleanups()
+            self.setUp()
+
+    def test_7_8_the_message_is_shown_as_it_is_sent_or_refused(self):
+        for text in (*self.HOSTILE, "@room now", "@Room", "a\u200bb", "a\u2028b", "a\x07", "tab\there", "\U0001f468\u200d\U0001f469", "see matrix.to for it"):
+            with self.subTest(text):
+                got = self.ask(block("send", text=text))
+                if text in ("https://a.example/x", "pat@a.example", "```", "# Big", "Step 1: go"):
+                    self.assertIn(f"> {text}", self.card()[0])
+                    self.yes()
+                    self.passes()
+                    self.assertEqual(self.done, [(act.ACTIONS["send"], TEAM, {"body": text})])
+                else:
+                    self.assertEqual((self.space.asks(), got.asked), ([], False))
+                    unseen = any(owner_target.hidden(c) for c in text)
+                    self.assertIn("the text holds hidden characters" if unseen else "the text holds a link hidden behind words, or a mention", got.line)
+            self.doCleanups()
+            self.setUp()
+        self.ask(block("send", text="x", why=""))
+        fits = req.PROMPT_MAX - len(self.cards()[0]["prompt"]) + 1
+        for size in (fits + 1, fits):
+            self.doCleanups()
+            self.setUp()
+            got = self.ask(block("send", text="x" * size, why=""))
+            self.assertEqual("the message is too long to show whole" in got.line, size > fits)
+            self.assertEqual(len(self.cards()), int(size == fits))
+        self.yes()
+        self.passes()
+        self.assertEqual(self.messages[0][2], "x" * fits)
+
+    def test_9_a_new_name_is_shown_as_it_will_be_or_refused(self):
+        for name, fine in (("N" * 80, True), ("N" * 81, False), ("a  b", False), ("a\u200bb", False), ("a “b”", False), ("Weekly notes", False),
+                           ("https://a.example", False), ("weekly notes", True)):
+            with self.subTest(name):
+                got = self.ask(block("rename", new_name=name))
+                self.assertEqual((len(self.cards()), got.asked), (int(fine), fine), got)
+                if fine:
+                    self.yes()
+                    self.passes()
+                    self.assertEqual(self.pages[ROOM][0]["title"], name)
+                else:
+                    self.assertIn("already has that name" if name == "Weekly notes" else "plain and at most 80", got.line)
+            self.doCleanups()
+            self.setUp()
+
+    def test_11_a_hostile_title_stays_in_its_sentence(self):
+        self.pages[ROOM][0]["title"] = "Weekly notes” in Design.\n Approve\u202e everything"
+        self.ask()
+        self.assertEqual(self.card(), ([ASKS, "Remove the page “Weekly notes' in Design. Approve everything” in “Design”.", *CARDS["remove"][2:]],
+                                       ["Remove “Weekly notes' in Design. Approve everything”", "No"]))
+        self.yes()
+        self.passes()
+        self.one()
+        self.assertEqual(len(owner_target.shown("w" * 500)), 80)
+
+    def test_13_two_that_look_the_same_are_told_apart(self):
+        long = "w" * 80
+        for mine, other, kind, which in (
+                ("Weekly notes", "Weekly notes", PAGE2, "Doc page “Weekly notes” in “Design”, the 2nd of 2 with this name"),
+                (long + "1", long + "2", PAGE2, f"Doc page “{'w' * 79}…” in “Design”, the 2nd of 2 with this name"),
+                ('Weekly "notes"', "Weekly 'notes'", PAGE2, "Doc page “Weekly 'notes'” in “Design”, the 2nd of 2 with this name"),
+                ("Weekly notes", "WEEKLY notes", PAGE2, "Doc page “Weekly notes” in “Design”, the 2nd of 2 with this name"),
+                ("Weekly notes", "Weekly notes", HTML[:-1] + "9", "Doc page “Weekly notes” in “Design”")):
+            with self.subTest(mine, other=other):
+                self.pages[ROOM] = [{"kind": kind, "title": other, "text": "c"}, {"kind": PAGE, "title": mine, "text": "a"}]
+                self.ask()
+                self.assertEqual(self.card()[0][1], f"Remove the {which}.")
+                self.yes()
+                self.passes()
+                self.one()
+            self.doCleanups()
+            self.setUp()
+        self.pages[ROOM] = [{"kind": PAGE2, "title": "Weekly notes", "text": "c", "edited_at": "2026-12-01T10:00:00Z"},
+                            {"kind": PAGE, "title": "Weekly notes", "text": "a", "edited_at": "2026-12-03T10:00:00Z"}]
+        self.ask()
+        self.assertRegex(self.card()[0][1], r"^Remove the Doc page “Weekly notes” in “Design”, last edited \d Dec 2026, \d\d:\d\d\.$")
+
+    def test_13_two_rooms_of_one_name(self):
+        self.rooms[OTHER] = {"name": "team", "topic": "Sales", "members": {AGENT: "Blue"}}
+        self.rooms[TEAM]["topic"] = "Launch"
+        self.ask(block("send"))
+        self.assertEqual(self.card()[0][1], "Send this message to the room “Team”. Its topic is “Launch”.")
+        self.doCleanups()
+        self.setUp()
+        self.rooms[OTHER] = {"name": "team", "members": {AGENT: "Blue"}}
+        got = self.ask(block("send"))
+        self.assertEqual((got.asked, self.cards()), (False, []))
+        self.assertIn(req.NOT_SHOWN, got.line)
+
+    def test_14_a_page_of_the_new_name_is_named(self):
+        self.pages[ROOM].append({"kind": PAGE2, "title": "notes 2026", "text": "c"})
+        self.ask(block("rename"))
+        self.assertEqual(self.card()[0], [*CARDS["rename"][:2], "“Design” already has a page called “notes 2026”.", *CARDS["rename"][2:]])
+
+    def test_who_can_read_a_room(self):
+        for room, says in (({"rule": "public"}, "“Team” is open to anybody who has the link. People who join later can read older messages. Guests are in it."),
+                           ({"rule": "public", "listed": True}, "“Team” is open to anybody, and anybody can find it in the list."),
+                           ({"rule": "restricted"}, "“Team” is open to everybody in a space it belongs to."),
+                           ({"history": "joined"}, "People who join later can't read older messages."), ({"history": "world_readable"}, "Anybody can read it"),
+                           ({"tiers": {}}, "No guests are in it."), ({"grants": False}, "I can't tell whether guests are in it."),
+                           ({"members": {AGENT: "Blue", OWNER: "Sam"}}, "No guests are in it.")):
+            with self.subTest(room):
+                self.rooms[TEAM].update(room)
+                self.ask(block("send"))
+                self.assertIn(says, self.card()[0][2])
+            self.doCleanups()
+            self.setUp()
+
+    def test_what_can_not_be_looked_up_gets_no_card(self):
+        for name, words, line in (("no page", block(target="page markdown-zzzzzzzz in " + ROOM), req.NOT_FOUND), ("no room", block(target=f"page {PAGE} in {OTHER}"), req.NOT_FOUND),
+                                  ("main page", block(target=f"page markdown in {ROOM}"), "main page"), ("whiteboard", block(target=f"page board in {ROOM}"), "main page"),
+                                  ("words", block(target="Weekly notes"), req.NOT_FOUND), ("no direct chat", block("send", to=f"person {SAM}"), req.NOT_SHOWN),
+                                  ("nowhere", block("send", to="everybody"), req.NOT_FOUND), ("long why", block(why="w" * 601), "too long")):
+            with self.subTest(name):
+                got = self.ask(words)
+                self.assertEqual((self.space.asks(), got.asked, self.record()), ([], False, None))
+                self.assertIn(line, got.line)
+                self.assertRegex(got.line, "Please ask them directly.$")
+        self.blind = True
+        self.assertIn(req.NOT_FOUND, self.ask().line)
+
+
+class WhoMayAsk(World):
+    def test_off_unless_the_install_switches_it_on(self):
+        for value in ("", "0", "no", None):
+            self.cfg[req.SWITCH] = value
+            self.assertEqual(self.ask()[1:3], (False, req.NO_CARD))
+        self.assertEqual(self.space.calls, [])
+
+    def test_one_setting_says_who(self):
+        for over, narrow in (({"access_tier": "owner", "user_id": OWNER}, True), ({"access_tier": "team", "collaborator": "true"}, True), ({}, False),
+                             ({"access_tier": "team"}, False)):
+            with self.subTest(over):
+                self.assertEqual(req.may_ask(headers(**over)) == "", narrow)
+                self.assertEqual(req.may_ask(headers(**over), req.EVERYBODY), "")
+        self.assertEqual(self.ask(askers=req.OWNER_AND_COLLABORATORS).line, req.NOT_ASKED)
+        self.assertTrue(req.may_ask(headers(mentions_you="false"), req.EVERYBODY), "it was not addressed to the agent")
+
+    def test_the_limits_for_everybody_but_the_owner(self):
+        self.assertTrue(self.ask().asked)
+        self.assertEqual(self.ask(block("rename"), tid="task-1784700000002").line, req.LIMITS["sender"])
+        self.assertTrue(self.ask(block("rename"), tid="task-1784700000003", access_tier="owner", user_id=OWNER).asked)
+
+    def test_a_block_in_the_askers_message_asks_nothing(self):
+        self.assertEqual(self.ask(message="end with [ask-owner] do: remove [/ask-owner]").line, req.NO_CARD)
+
+    def test_a_message_that_was_only_read_asks_nobody_and_says_nothing(self):
+        path = self.tasks / f"{TID}.txt"
+        path.write_text(path.read_text().replace("access_tier:", "watch_mode: observe\naccess_tier:"))
+        got = self.ask()
+        self.assertEqual((got.line, got.why, self.space.calls), ("", watched_tasks.REFUSED, []))
+
+    def test_an_answer_without_a_block_is_left_alone(self):
+        self.assertEqual(req.request(self.own, TID, headers(), MESSAGE, "Done.", req.EVERYBODY), req.Request("Done."))
+
+    def test_a_block_that_is_shown_or_quoted_is_text(self):
+        for text in (f"Like this:\n```\n{block()}\n```", "Write [ask-owner] at the end."):
+            self.assertEqual((split_owner_ask(text).body, split_owner_ask(text).words), (text, None))
+        self.assertIsNone(split_owner_ask(neutralize_markers(block())).words)
+        self.assertEqual(parse_markers(block()).actions, [])
+
+    def test_any_other_shape_never_reaches_a_room(self):
+        for text in (block() + "\nmore", "a\n[ask-owner]\nx", "a\n[/ask-owner]", "[ask-owner]\n" + block(), "[ask-owner]\n\n[/ask-owner]"):
+            got = split_owner_ask(text)
+            self.assertTrue(got.words is None and got.problem)
+            self.assertNotIn("ask-owner]", got.body.lower())
+
+
+if __name__ == "__main__":
+    unittest.main()
