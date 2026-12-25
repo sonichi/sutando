@@ -19,10 +19,10 @@ from outbox_adapter import DeliveryReceipt, classify_response
 from unsent_message import Fate
 
 WORKER = "slack-results"
-# The whole window is for no connection; `settle` ends a refusal sooner (unsent_message.REFUSED_FOR_S).
-RETRY_SCHEDULE = outbox.RetrySchedule(window_s=unsent_message.RETRY_FOR_S, max_delay_s=unsent_message.RETRY_PAUSE_MAX_S)
+# The outbox only paces the tries here. When they end is unsent_message.Tries' to say: its window would count sleep.
+RETRY_SCHEDULE = outbox.RetrySchedule(window_s=100 * 365 * 86400.0, max_delay_s=unsent_message.RETRY_PAUSE_MAX_S)
 _PARTIAL, _NO_CONNECTION = "partial: ", "no connection was made"
-_PARTLY_SENT, _REFUSED = "partial-delivery", "refused"
+_PARTLY_SENT, _GIVEN_UP = "partial-delivery", "given-up"
 _TRIES = unsent_message.Tries()
 
 # chat.postMessage's receipt IS the message `ts` — excluded from the adapter's
@@ -58,8 +58,7 @@ def is_parked(results_dir: Path, task_id: str) -> bool:
 
 def claim_for_send(results_dir: Path, task_id: str) -> Optional[ClaimToken]:
     """Publish (one-slot, idempotent) then claim. None = someone else holds
-    it, it just completed, or a refused reply is still backing off (an
-    exhausted window parks it) — the caller skips this pass, never re-sends."""
+    it, it just completed, or a refused reply is still backing off — the caller skips this pass, never re-sends."""
     b = result_backend(results_dir)
     st = outbox.item_status(b.root, task_id)
     if st == "DELIVERED" or st == "PARKED":
@@ -76,12 +75,17 @@ def confirm(results_dir: Path, token: ClaimToken, destination: str) -> bool:
         provider="slack", destination=destination)
 
 
-def failed(results_dir: Path, token: ClaimToken) -> bool:
+def failed(results_dir: Path, token: ClaimToken, what: Fate = Fate.REFUSED) -> bool:
     """NOT_DELIVERED: re-readied after a backoff (Slack's refusal semantics
-    were always retry); parks once RETRY_SCHEDULE's window has closed with its
-    minimum failures, so an unsendable reply cannot retry forever."""
-    return result_backend(results_dir).complete(
-        token, DeliveryOutcome.NOT_DELIVERED)
+    were always retry); parked once it was tried for as long as `what` is
+    worth, so an unsendable reply cannot retry forever."""
+    b = result_backend(results_dir)
+    retry = (outbox.read_item(b.root, token.item_id) or {}).get("retry") or {}
+    over = _TRIES.over(token.item_id, what, b.clock(), retry.get("next_attempt_at"))
+    if over:
+        _TRIES.forget(token.item_id)
+    return b.complete(
+        token, DeliveryOutcome.NOT_DELIVERED, **({"terminal_reason": _GIVEN_UP} if over else {}))
 
 
 def unknown(results_dir: Path, token: ClaimToken) -> bool:
@@ -178,18 +182,14 @@ def settle(results_dir: Path, token: ClaimToken, receipt: DeliveryReceipt,
     """
     what = fate(receipt)
     if receipt.outcome is ReceiptOutcome.CONFIRMED:
+        _TRIES.forget(token.item_id)
         confirm(results_dir, token, destination)
         return "delivered"
     if what is Fate.PARTLY:
         result_backend(results_dir).complete(token, DeliveryOutcome.NOT_DELIVERED, terminal_reason=_PARTLY_SENT)
         return "parked"
     if receipt.outcome is ReceiptOutcome.NOT_DELIVERED:
-        over = _TRIES.over(token.item_id, what)
-        if what is Fate.REFUSED and over:
-            _TRIES.forget(token.item_id)
-            result_backend(results_dir).complete(token, DeliveryOutcome.NOT_DELIVERED, terminal_reason=_REFUSED)
-            return "parked"
-        failed(results_dir, token)
+        failed(results_dir, token, what)
         return "parked" if is_parked(results_dir, token.item_id) else "retry"
     unknown(results_dir, token)
     return "parked"

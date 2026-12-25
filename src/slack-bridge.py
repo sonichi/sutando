@@ -562,7 +562,7 @@ pending_replies: dict[str, dict] = load_pending_replies_from_disk()
 pending_replies_lock = threading.Lock()
 
 
-_OWN_TRIES = unsent_message.Tries()
+_OWN_TRIES = unsent_message.Tries(pause_s=1.0)      # a pass of the watcher sleeps one second
 
 
 def _set_pending_reply(task_id: str, info: dict) -> None:
