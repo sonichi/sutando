@@ -50,9 +50,9 @@ STATE_DIR = "quota-usage-report"
 ENV_KEEP = ("PATH", "HOME", "USER", "LOGNAME", "LANG", "TMPDIR")
 # What a failure may be recorded as: the word is stored, never the text it was recognised in.
 RATE_LIMITED = "rate limited"
-ERRORS = (
-    ("request not supported", r"unsupported control request|unknown option"),
+ERRORS = (  # the first match counts, so a rate limit wins over the rest
     (RATE_LIMITED, r"\brate.?limit|\btoo many requests\b|\bstatus(?: code)? 429\b"),
+    ("request not supported", r"unsupported control request|unknown option"),
     ("not signed in", r"\bnot logged in\b|\blogin expired\b|/login\b|\boauth token (?:revoked|expired|has expired)"
                       r"|\bauthentication_error\b|\bstatus(?: code)? 401\b"),
     ("server error", r"\boverloaded|\binternal server error\b|\bstatus(?: code)? 5\d\d\b"),
@@ -219,12 +219,14 @@ def _attempt(request: str, binary: str, config_dir: str, timeout: float) -> tupl
         return report, None
     if code is None:
         why.update(reason="timeout", timeout_s=timeout)
+    elif report is not None and _not_read(report):
+        why.update(reason="usage_not_read", **({"exit_code": code} if code else {}))
     elif code != 0:
         why.update(reason="exit", exit_code=code)
     elif error is not None:
         why.update(reason="refused")
     elif report is not None:
-        why.update(reason="usage_not_read" if _not_read(report) else "no_usable_row")
+        why.update(reason="no_usable_row")
     else:
         why.update(reason="no_answer")
     if error is not None:

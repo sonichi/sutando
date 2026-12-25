@@ -705,6 +705,19 @@ echo light >> asked; read line; {light}
                 self.assertEqual(self._why("cat answer", "cat slash.out; exit 0"), [why])
                 self.assertEqual(self.asked.read_text().split(), ["light"])
 
+    def test_limits_that_could_not_be_read_stop_there_on_any_exit_code(self):
+        (self.root / "answer").write_text(_answer({"rate_limits_available": True, "rate_limits": None}))
+        self.assertEqual(self._why("cat answer; echo odd >&2; exit 1", "cat slash.out; exit 0"), [
+            {"request": "get_usage", "reason": "usage_not_read", "exit_code": 1, "stderr": "unknown error (3 characters)"}])
+        self.assertEqual(self.asked.read_text().split(), ["light"])
+
+    def test_a_rate_limit_beside_an_unsupported_text_counts_first(self):
+        for light in ("echo unknown option, status 429 >&2; exit 1", "cat refused.out; echo status 429 >&2"):
+            with self.subTest(light=light):
+                self.asked.unlink(missing_ok=True)
+                self.assertEqual(self._why(light, "cat slash.out; exit 0")[0]["stderr"], "rate limited")
+                self.assertEqual(self.asked.read_text().split(), ["light"])
+
     def test_a_binary_that_cannot_start(self):
         with self.assertRaises(ur.FetchFailed) as got:
             ur.fetch(str(self.root / "gone"), str(self.root))
