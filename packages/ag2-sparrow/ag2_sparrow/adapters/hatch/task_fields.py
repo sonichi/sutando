@@ -63,6 +63,17 @@ def snippet(body: str) -> str:
     return (head + rest)[:SNIPPET_MAX]
 
 
+def own_words(task_file: Path) -> str:
+    """The first line the sender wrote themself: no quoted message, no sender prefix. "" when unreadable."""
+    try:
+        parsed = attested_headers(task_file.read_text(encoding="utf-8", errors="replace"))
+    except OSError:
+        return ""
+    start = local_task_protocol.quoted_block_spans(parsed.body)[0]
+    lines = _split(parsed.body[start or 0:].strip())[1].splitlines()
+    return next((s for line in lines if (s := line.strip()) and not s.startswith(">")), "")
+
+
 def _field(headers: dict, key: str) -> "str | None":
     value = (headers.get(key) or "").strip()
     return value or None

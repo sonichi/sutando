@@ -10475,6 +10475,20 @@ def _owner_private_send_hold(room, bound=None) -> "str | None":
     return _owner_dm_send_hold(room, bound)
 
 
+# How long after its first try a line may be sent again: the homeserver forgets a key after 30 to 60 minutes.
+REPEAT_DROPPED_S = 20 * 60
+
+
+def _about_ts(item_id: str) -> "int | None":
+    return about_task_ts(item_id.rsplit("~", 1)[0] + ".txt")
+
+
+def _repeats_dropped(item_id: str) -> bool:
+    """Whether a line whose send has no known outcome may be sent again: only a still-open line, whose loss leaves
+    someone waiting, and only on a DotSpace, whose relay gives a repeated key the same event."""
+    return _about_ts(item_id) in task_hold.STILL_OPEN and _empty_is_lost()
+
+
 def _proactive_dispatch_veto(item_id: str, payload: bytes) -> "str | None":
     """Asked by the outbox right before the send: a message about a task that has been
     answered, has ended, waits on the owner or is being cancelled is withdrawn; a message to
@@ -10498,9 +10512,13 @@ def _proactive_dispatch_veto(item_id: str, payload: bytes) -> "str | None":
         return None
     if (RESULTS_DIR / f"{tid}.txt").exists() or _delivered_copy_exists(tid):
         return "the task has been answered"
-    held = task_hold.line_veto(RESULTS_DIR, tid, about_task_ts(item_id.rsplit("~", 1)[0] + ".txt"))
+    held = task_hold.line_veto(RESULTS_DIR, tid, _about_ts(item_id))
     if held is not None:
         return held
+    retry = (read_item(_proactive_outbox_root(), item_id) or {}).get("retry") or {}
+    if (_repeats_dropped(item_id) and retry.get("failures")
+            and time.time() - retry["started_at"] > REPEAT_DROPPED_S):
+        return "its first try may have gone out, too long ago for the server to know a repeat"
     try:
         veto = PROACTIVE_DISPATCH_GATE(tid) if PROACTIVE_DISPATCH_GATE is not None else None
         if veto is None and PROACTIVE_ACK_GATE is not None:
@@ -11240,7 +11258,8 @@ def _delivery_core(lane: str = "result") -> DeliveryCore:
         provider = (AG2SpaceRoomMessageProvider(lambda *a: _post_room_message(*a),
                                                 lambda *a: _record_release_receipt(*a)) if withheld
                     else AG2SpaceRoomMessageProvider(lambda *a: _post_proactive_message(*a),
-                                                     lambda *a: _record_proactive_receipt(*a))
+                                                     lambda *a: _record_proactive_receipt(*a),
+                                                     lambda item_id: _repeats_dropped(item_id))
                     if proactive
                     else AG2SpaceResultProvider(lambda *a, **k: _req(*a, **k), read_back=not relay,
                                                  empty_is_lost=_empty_is_lost))
@@ -13001,13 +13020,17 @@ def _brought_news(tasks: list) -> bool:
     return new
 
 
+# "At once" for an answer with nothing new, whatever wait was asked: the relay holds a poll for about 30 s.
+AT_ONCE_S = 5.0
+
+
 def _quick_empty_pause(tasks: list, elapsed: float, asked: float, now: float) -> float:
     """How long to wait before the next poll, given what this one brought in `elapsed` of the `asked` seconds: 0 for
     anything new and for a poll the relay held, as it does whenever nothing is wrong; else a little longer each time."""
     q = _QUICK_POLLS
     if _brought_news(tasks):
         q["new_at"] = now
-    elif elapsed < asked / 2:
+    elif elapsed < min(asked / 2, AT_ONCE_S):
         most = (QUICK_EMPTY_MAX_ELSEWHERE_S if not _empty_is_lost()
                 else QUICK_EMPTY_BUSY_MAX_S if now - q["new_at"] < BUSY_FOR_S else QUICK_EMPTY_MAX_S)
         q.update(pause=min(q["pause"] * 2 or 1, most), count=q["count"] + 1, since=q["since"] or int(time.time()))

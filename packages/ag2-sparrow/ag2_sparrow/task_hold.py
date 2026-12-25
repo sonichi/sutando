@@ -28,8 +28,9 @@ _REASON_RE = re.compile(r"[a-z0-9-]{1,40}")
 _MAX_BYTES = 4096
 # A hold line about a task is named with its notice generation, far below any message timestamp.
 NOTICE_GEN_LIMIT = 10**6
-# The one name of an item's still-open line, so whoever says it finds what became of an earlier try.
-STILL_OPEN_TS = NOTICE_GEN_LIMIT
+# The one name of each of an item's still-open lines, so whoever says it finds what became of an earlier try:
+# work goes on elsewhere, nobody did anything, and not finished long after the first.
+WAIT_TS, OVERDUE_TS, LATE_TS = STILL_OPEN = tuple(range(NOTICE_GEN_LIMIT, NOTICE_GEN_LIMIT + 3))
 # Epoch seconds before year 5138: bounds `since` to a sane, finite range.
 _MAX_EPOCH = 1e11
 SINCE_SKEW_S = 5.0
@@ -326,11 +327,11 @@ def line_veto(result_dir: Path, tid: str, ts: "int | None") -> "str | None":
     NOTICE_GEN_LIMIT) must not be sent, or None. Only the record's own generation, once armed,
     with its hold standing, is sent; a record from before generations needs its hold standing.
     A still-open line is sent only while no hold stands: the hold said its own line."""
-    if ts is None or not 0 <= ts <= STILL_OPEN_TS:
+    if ts is None or not 0 <= ts <= STILL_OPEN[-1]:
         return None
     try:
         held = read_checked(result_dir, tid)
-        if ts == STILL_OPEN_TS:
+        if ts in STILL_OPEN:
             return "the item waits for the owner" if held is not None else None
         fields = notice_record(result_dir, tid)
     except (OSError, ValueError) as e:

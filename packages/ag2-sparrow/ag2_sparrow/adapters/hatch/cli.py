@@ -1567,22 +1567,27 @@ def _lane_homeserver(cfg: dict, instance: str) -> str:
 
 
 def wait(args) -> int:
-    """Say once in the item's room that it needs a step outside this run. It stays open."""
+    """Say once in the item's room that it needs a step outside this run. It stays open. Exit 0 only when the room
+    was told, by this call or before."""
     from . import still_open
     cfg = _installed_config()
     found = _wake_item(cfg, Path(args.result_file).expanduser())
     if found is None:
         return 2
     result_dir, task_dir, tid, _item, instance = found
-    if task_settled(result_dir, tid) or task_hold.read(result_dir, tid) is not None:
-        print(f"nothing posted: {tid} is answered or already waits for your owner", file=sys.stderr)
-        return REPLY_NOT_POSTED
     fields = task_fields(task_dir / f"{tid}.txt", result_dir, instance) or {}
+    if not fields.get("room_id") or not still_open.is_message(fields):
+        print(f"nothing posted: {tid} is no message from a room, so nobody there waits for a line; it stays open",
+              file=sys.stderr)
+        return REPLY_NOT_POSTED
     try:
-        new = still_open.say(result_dir, tid, fields, still_open.WAIT_LINE)
+        new = still_open.say(result_dir, tid, fields, still_open.WAIT_LINE, task_hold.WAIT_TS)
     except (OSError, ValueError, delivery_destination.SendLockUnavailable) as e:
         print(f"NOT confirmed: the line was not queued ({diagnostics.describe(e)}); run it again", file=sys.stderr)
         return REPLY_UNCONFIRMED
+    if new is None:
+        print(f"nothing posted: {tid} is answered or already waits for your owner", file=sys.stderr)
+        return REPLY_NOT_POSTED
     print(f"{'queued one line in the room' if new else 'its room was told before'}: {tid} stays open; answer it with "
           "reply when the work is done")
     return REPLY_POSTED

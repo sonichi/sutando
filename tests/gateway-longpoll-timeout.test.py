@@ -505,6 +505,19 @@ class QuickEmptyAnswerTest(unittest.TestCase):
         self.assertIn("answers at once with nothing new, 12 times in a row", health["told"][1])
         self.assertNotIn("nothing new", health["quiet"][1])
 
+    def test_a_poll_the_relay_held_is_followed_by_no_pause_however_long_a_wait_is_set(self):
+        for asked in (25, 67, 90, 300):
+            for held, pause in ((4.0, True), (6.0, False), (12.4, False), (32.0, False)):
+                with self.subTest(asked=asked, held=held), patch.dict(self.gw._QUICK_POLLS), \
+                        patch.object(self.gw, "URL", "https://chat.s.space/relay"):
+                    self.gw._reset_quick_polls()
+                    self.assertEqual(self.gw._quick_empty_pause([], held, asked, 1000.0) > 0, pause)
+
+    def test_the_pause_ends_at_thirty_seconds_with_a_long_wait_too(self):
+        with patch.dict(self.gw._QUICK_POLLS), patch.object(self.gw, "URL", "https://chat.s.space/relay"):
+            self.gw._reset_quick_polls()
+            self.assertEqual([self.gw._quick_empty_pause([], 0.0, 300, 1000.0) for _ in range(7)], [1, 2, 4, 8, 16, 30, 30])
+
     def test_a_relay_that_may_answer_at_once_is_not_reported(self):
         with patch.dict(self.gw._QUICK_POLLS, {"count": 99, "since": 1}):
             for url, told in (("https://relay.example.org", None), ("https://chat.s.space", {"count": 99, "since": 1})):

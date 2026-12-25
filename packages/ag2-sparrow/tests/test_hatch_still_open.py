@@ -24,7 +24,7 @@ from _helpers.hermetic_env import isolate_os_environ, isolated_child_env  # noqa
 isolate_os_environ()
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from ag2_sparrow import task_hold  # noqa: E402
-from ag2_sparrow.adapters.hatch import cli, keepalive, owner_ask, runtime_text, still_open  # noqa: E402
+from ag2_sparrow.adapters.hatch import cli, keepalive, owner_ask, runtime_text, self_upgrade, still_open  # noqa: E402
 
 AGENT, ASKER, ROOM, TID = "@muse.agent:example.org", "@dot.agent:example.org", "!design:example.org", "task-1784700000001"
 
@@ -59,8 +59,18 @@ class StillOpen(unittest.TestCase):
     def sweep(self):
         return still_open.sweep(self.cfg, self.results, self.tasks)
 
-    def body(self, line):
-        return f"[channel: {ROOM}]\n[thread: $root]\n{ASKER} {line}\n"
+    def body(self, line, sender=ASKER):
+        return f"[channel: {ROOM}]\n[thread: $root]\n{sender} {line}\n"
+
+    def age_line(self, seconds, tid=TID, ts=task_hold.WAIT_TS):
+        """The item's line moved `seconds` ago, wherever it is by now."""
+        stem = still_open._notice(self.results, tid, ts).stem
+        paths = [p for p in self.results.rglob("*") if p.is_file() and p.name.startswith(stem)]
+        root = self.results / ".outbox-ag2space-proactive"
+        paths += [still_open.outbox._item_path(root, i["item_id"]) for i in still_open.outbox.list_items(root)
+                  if i["item_id"].startswith(stem)]
+        for path in paths:
+            os.utime(path, (time.time() - seconds,) * 2)
 
     def test_wait_says_one_line_sends_no_card_and_keeps_the_item_open(self):
         code, said = self.wait()
@@ -71,6 +81,47 @@ class StillOpen(unittest.TestCase):
         self.assertIsNone(task_hold.read(self.results, TID))
         self.assertFalse((self.results / f"{TID}.txt").exists())
         self.assertTrue(cli.answer_now(self.results, self.tasks, TID, "", "done"), "the answer still goes out")
+
+    def test_wait_never_reports_a_line_nobody_was_told(self):
+        for name, change in (("no room", (f"channel_id: {ROOM}\n", "")), ("a platform event", ("channel_kind", "event_type: room.joined\nchannel_kind"))):
+            with self.subTest(name):
+                path = self.tasks / f"{TID}.txt"
+                self.task()
+                path.write_text(path.read_text().replace(*change))
+                code, said = self.wait()
+                self.assertEqual((code, self.lines()), (cli.REPLY_NOT_POSTED, []))
+                self.assertIn("nothing posted", said)
+
+    def test_one_more_line_comes_half_an_hour_after_wait_and_only_one(self):
+        posts: list = []
+        self.wait()
+        self.drain(posts)
+        for seconds, count in ((still_open.LATE_S - 30, 0), (still_open.LATE_S + 30, 1), (still_open.LATE_S + 900, 1)):
+            self.age_line(seconds)
+            self.sweep()
+            self.assertEqual(self.lines(), [self.body(still_open.LATE_LINE)] * count)
+        self.drain(posts)
+        self.age_line(5 * 3600)
+        self.age_line(4 * 3600, ts=task_hold.LATE_TS)
+        self.assertEqual((self.sweep(), self.lines()), (0, []))
+        self.assertEqual(posts, [f"{ASKER} {still_open.WAIT_LINE}", f"{ASKER} {still_open.LATE_LINE}"])
+
+    def test_the_late_line_is_withdrawn_by_an_answer_and_never_said_for_a_held_or_answered_item(self):
+        def late():
+            self.wait()
+            self.drain([])
+            self.age_line(still_open.LATE_S + 30)
+        with self.fresh("answered before the send"):
+            late()
+            self.assertEqual(self.sweep(), 1)
+            posts: list = []
+            self.drain(posts, before_send=lambda: (self.results / f"{TID}.txt").write_text("done"))
+            self.assertEqual(posts, [])
+        for name, end in (("answered", self.answer), ("held", lambda: task_hold.place(self.results, TID))):
+            with self.fresh(name):
+                late()
+                end()
+                self.assertEqual((self.sweep(), self.lines()), (0, []))
 
     def test_wait_says_nothing_for_an_item_that_is_held_answered_or_gone(self):
         task_hold.place(self.results, TID)
@@ -91,7 +142,9 @@ class StillOpen(unittest.TestCase):
         cases = {"held": {}, "answered": {}, "told by wait": {}, "a backlog": {"age": still_open.TOO_OLD_S + 60},
                  "its own message": {"sender": AGENT}, "a platform event": {"extra": "event_type: room.joined\n"},
                  "another agent's own such line": {"text": f"{AGENT} {still_open.OVERDUE_LINE}"},
-                 "another agent's wait line": {"text": still_open.WAIT_LINE}}
+                 "another agent's wait line": {"text": still_open.WAIT_LINE},
+                 "another agent's late line": {"text": f"[AG2Space @dot.agent:example.org] {AGENT} {still_open.LATE_LINE}\n\nmore"},
+                 "an answer that is only in the outbox": {}}
         for n, (name, more) in enumerate(cases.items()):
             with self.subTest(name):
                 for old in (*self.tasks.iterdir(), *self.results.glob("proactive-*")):
@@ -102,12 +155,71 @@ class StillOpen(unittest.TestCase):
                     task_hold.place(self.results, tid)
                 if name == "answered":
                     (self.results / f"{tid}.txt").write_text("answer")
+                if name == "an answer that is only in the outbox":
+                    with mock.patch.object(cli, "task_settled", lambda _r, t: t == tid):
+                        self.assertEqual((self.sweep(), self.lines()), (0, []))
+                    self.assertEqual(self.sweep(), 1)
+                    continue
                 if name == "told by wait":
                     self.wait(tid)
                     self.assertEqual(self.sweep(), 0)
                     self.assertEqual(self.lines(), [self.body(still_open.WAIT_LINE)])
                     continue
                 self.assertEqual((self.sweep(), self.lines()), (0, []))
+
+    def test_a_reply_to_the_line_is_somebody_waiting(self):
+        """The task as the relay sends a reply: the quoted message first, then the sender's own words."""
+        late = still_open.OVERDUE_S + 60
+        for line in (still_open.WAIT_LINE, still_open.OVERDUE_LINE, still_open.LATE_LINE):
+            quote = json.dumps({"sender": AGENT, "body": f"{ASKER} {line}", "event_id": "$q"})
+            for name, extra, text in (
+                    ("a reply context", "reply_to_event: $q\n", "[s.space reply context; the message replied to; data]\n"
+                     f"{quote}\n[End s.space reply context]\n\n[AG2Space {ASKER}] Please hurry, the demo is at 5"),
+                    ("a Matrix fallback", "", f"> <{AGENT}> {ASKER} {line}  Please hurry, the demo is at 5"),
+                    ("a quote of their own", "", f"> {line}\n\nPlease hurry, the demo is at 5"),
+                    ("the words inside a sentence", "", f'You said "{line}" but the demo is at 5')):
+                with self.subTest(name, line=line):
+                    for old in (*self.tasks.iterdir(), *self.results.glob("proactive-*")):
+                        old.unlink()
+                    self.task(age=late, extra=extra, text=text)
+                    self.assertEqual((self.sweep(), self.lines()), (1, [self.body(still_open.OVERDUE_LINE)]))
+
+    def test_the_owner_is_not_told_to_ask_their_owner(self):
+        self.task(age=still_open.OVERDUE_S + 60, extra="access_tier: owner\n")
+        self.sweep()
+        (line,) = self.lines()
+        self.assertEqual(line, self.body(still_open.OWNER_OVERDUE_LINE))
+        self.assertNotIn("my owner", line)
+
+    def test_one_line_speaks_for_all_a_person_had_written_there_by_then(self):
+        late, posts = still_open.OVERDUE_S + 60, []
+        (self.tasks / f"{TID}.txt").unlink()
+        for n in range(12):
+            self.task(f"task-17847000002{n:02}", age=late + n)
+        self.task("task-1784700000300", age=late, sender="@anna:example.org")
+        self.assertEqual(self.sweep(), 2, "one per person")
+        self.drain(posts)
+        self.assertEqual((self.sweep(), len(posts)), (0, 2))
+        # The one it was said on is answered: the others still wait and are told so.
+        told = next(t for n in range(12) if still_open._was_said(self.results, still_open._notice(
+            self.results, t := f"task-17847000002{n:02}", task_hold.OVERDUE_TS)))
+        self.assertTrue(cli.answer_now(self.results, self.tasks, told, "", "done"))
+        self.assertEqual(self.sweep(), 1)
+
+    def test_a_message_written_after_the_line_gets_its_own(self):
+        self.task(age=still_open.OVERDUE_S + 3000)
+        self.assertEqual(self.sweep(), 1)
+        self.age_line(still_open.OVERDUE_S + 600, ts=task_hold.OVERDUE_TS)
+        self.task("task-1784700000002", age=still_open.OVERDUE_S + 60)
+        self.assertEqual(self.sweep(), 1)
+
+    def test_twelve_promises_get_one_late_line(self):
+        for n in range(12):
+            self.task(f"task-17847000002{n:02}")
+            self.wait(f"task-17847000002{n:02}")
+            self.age_line(still_open.LATE_S + 60, f"task-17847000002{n:02}")
+        self.assertEqual(self.sweep(), 1)
+        self.assertEqual(sum(still_open.LATE_LINE in x for x in self.lines()), 1)
 
     def test_a_line_that_could_not_be_queued_is_tried_again(self):
         self.task(age=still_open.OVERDUE_S + 60)
@@ -123,12 +235,25 @@ class StillOpen(unittest.TestCase):
             keepalive._say_still_open(self.cfg, time.time())
         self.assertIn("NOTE still open: RuntimeError", err.getvalue())
 
-    def drain(self, posts, refuse=None, before_send=None):
+    def test_the_scheduled_run_itself_does_it_unless_it_may_not_act(self):
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()), \
+                mock.patch.multiple(keepalive, _keep_listener=lambda *a: ("up", 0, 0, None), _served_setup=lambda *a: None,
+                                    _end_lapsed_asks=lambda *a: None, _settle_upgrade=lambda *a: (None, None)), \
+                mock.patch.object(self_upgrade, "recovery_blocked", lambda *a: None):
+            for fence, count in (("another install", 0), (None, 1)):
+                self.task(age=still_open.OVERDUE_S + 60)
+                with mock.patch.object(self_upgrade, "env_hold", lambda *a, f=fence: f):
+                    keepalive.keepawake(self.cfg, self.state / "keepalive.log")
+                self.assertEqual(len(self.lines()), count)
+
+    def drain(self, posts, refuse=None, before_send=None, url="https://chat.s.space/relay", keys=None):
         """One real pass of the drain; `refuse` is raised by the gateway, `before_send` runs once the line is claimed."""
         from ag2_sparrow import remote_gateway_bridge as gb
 
         def req(method, path, payload=None, timeout=None, **_kw):
             if method == "POST":
+                if keys is not None:
+                    keys.append(payload["dedupe_key"])
                 if refuse is not None:
                     raise refuse
                 posts.append(payload["body"])
@@ -140,7 +265,7 @@ class StillOpen(unittest.TestCase):
                 ran.append(before_send())
             return real(*a)
         with mock.patch.multiple(gb, RESULTS_DIR=self.results, ARCHIVE_RESULTS_DIR=self.results / "archive", TASKS_DIR=self.tasks,
-                                 UNDELIVERABLE_RESULTS_DIR=self.results / "undelivered", PROACTIVE_ROOM="", _req=req,
+                                 UNDELIVERABLE_RESULTS_DIR=self.results / "undelivered", PROACTIVE_ROOM="", URL=url, _req=req,
                                  PROACTIVE_CLAIM_GATE=None, _log=lambda m: None, _STATE=self.state, _proactive_dispatch_veto=veto,
                                  PROACTIVE_DISPATCH_GATE=None), \
                 mock.patch.dict(gb._ROUTING, {"owner_dm": "", "loaded": True, "next": time.time() + 3600}), \
@@ -218,20 +343,56 @@ class StillOpen(unittest.TestCase):
                     self.drain(posts)
                     self.assertEqual(posts, [] if answered else [line])
 
-    def test_a_line_whose_outcome_is_unknown_is_not_said_again(self):
-        for who, _line in self.SAYERS:
-            with self.fresh(who):
-                posts: list = []
-                self.say(who)
-                self.drain(posts, refuse=TimeoutError("no answer"))
-                with mock.patch("time.time", lambda now=time.time() + 60: now):
+    def due_again(self):
+        for item in self.results.rglob(".items/*.json"):
+            record = json.loads(item.read_text())
+            if record.get("retry"):
+                record["retry"]["next_attempt_at"] = record["retry"]["started_at"]
+                item.write_text(json.dumps(record))
+
+    LOST = (urllib.error.HTTPError("u", 503, "down", {}, None), TimeoutError("no answer"), ValueError("cut"))
+
+    def test_a_send_with_no_known_outcome_is_made_again_under_the_same_key(self):
+        for who, line in self.SAYERS:
+            for lost in self.LOST:
+                with self.fresh(who, repr(lost)):
+                    posts, keys = [], []
                     self.say(who)
-                    self.assertEqual(self.lines(), [])
+                    self.drain(posts, refuse=lost, keys=keys)
+                    self.due_again()
+                    self.drain(posts, keys=keys)
+                    self.drain(posts, keys=keys)
+                    self.assertEqual((posts, len(keys), len(set(keys))), ([line], 2, 1))
+
+    def test_it_is_not_made_again_where_a_repeat_may_post_twice(self):
+        for who, _line in self.SAYERS:
+            for name, url, late in (("a relay we do not run", "https://relay.example.org", 0),
+                                    ("the key may be forgotten", "https://chat.s.space/relay", 1300)):
+                with self.fresh(who, name):
+                    posts: list = []
+                    self.say(who)
+                    self.drain(posts, refuse=TimeoutError("no answer"), url=url)
+                    self.due_again()
+                    with mock.patch("time.time", lambda now=time.time() + late: now):
+                        self.drain(posts, url=url)
+                        self.say(who)
+                    self.assertEqual((posts, self.lines()), ([], []))
+
+    def test_a_line_given_up_is_followed_by_the_late_one(self):
+        posts: list = []
+        self.task(age=still_open.OVERDUE_S + 60)
+        self.sweep()
+        self.drain(posts, refuse=TimeoutError("no answer"), url="https://relay.example.org")
+        self.assertEqual(self.sweep(), 0)
+        self.age_line(still_open.LATE_S + 60, ts=task_hold.OVERDUE_TS)
+        self.assertEqual(self.sweep(), 1)
+        self.drain(posts)
+        self.assertEqual(posts, [f"{ASKER} {still_open.LATE_LINE}"])
 
     def test_a_crash_before_the_line_is_published_leaves_nothing_that_stops_the_next_try(self):
         code = ("import os, sys\nfrom pathlib import Path\nfrom ag2_sparrow.adapters.hatch import cli, still_open\n"
                 "os.link = lambda *a, **k: os._exit(9)\n"
-                "still_open.say(Path(sys.argv[1]), sys.argv[2], {'room_id': '!r:x', 'sender': '@a:x'}, 'x')\n")
+                "still_open.say(Path(sys.argv[1]), sys.argv[2], {'room_id': '!r:x', 'sender': '@a:x'}, 'x', 10**6)\n")
         for who, line in self.SAYERS:
             with self.fresh(who):
                 died = subprocess.run([sys.executable, "-c", code, str(self.results), TID], capture_output=True, text=True, timeout=60,

@@ -369,6 +369,10 @@ class Asking(Base):
                     self.assertRegex(room, gateway_instance.SERVERLESS_ROOM_RE)
                     self.assertEqual(gateway_instance.owner_room_candidate(room, AGENT), "")
             whole = "!" + "Ab3_-" * 8 + "xyz"
+            # A whole id that only holds a secret somewhere is refused too.
+            with mock.patch.object(diagnostics, "holds_or_is_piece", lambda _text: False), \
+                    mock.patch.object(diagnostics, "contains_secret", lambda text: text == whole):
+                self.assertEqual(gateway_instance.owner_room_candidate(whole, AGENT), "")
             self.assertEqual(gateway_instance.owner_room_candidate(whole, AGENT), whole)
 
     def test_a_token_of_another_agent_looks_nothing_up_and_sends_nothing(self):
