@@ -98,6 +98,9 @@ def while_connecting(error):
     return urllib.error.URLError(error)
 
 
+CONNECTING = while_connecting(OSError(errno.ENETUNREACH, "unreachable")), while_connecting(TimeoutError("timed out"))
+
+
 def http(code):
     return urllib.error.HTTPError("https://api.invalid", code, "x", {}, io.BytesIO(b"{}"))
 
@@ -328,7 +331,7 @@ class Chat:
 
     def test_no_network_is_waited_out_and_the_message_comes_once(self):
         for error in (OFFLINE, urllib.error.URLError(ConnectionRefusedError(errno.ECONNREFUSED, "refused")),
-                      while_connecting(OSError(errno.ENETUNREACH, "unreachable")), while_connecting(TimeoutError("timed out"))):
+                      *CONNECTING):
             def check(own, error=error):
                 self.assertEqual((self.said(), self.kept(), self.left()), (["The answer"], [], []), repr(error))
             self.both("The answer", lambda kind, what, error=error: error if self.now < self.start + 3 * 3600 else None, check, 4 * 3600)
@@ -1454,7 +1457,7 @@ class Rule(unittest.TestCase):
                             (answered(408), f.UNCONFIRMED), (answered(429), f.REFUSED), (answered(413), f.REFUSED), (said_no, f.REFUSED),
                             (OFFLINE, f.NO_CONNECTION), (reached, f.NO_CONNECTION), (slow, f.NO_CONNECTION),
                             (OSError(errno.EHOSTUNREACH, "x"), f.UNCONFIRMED), (OSError(errno.ENETDOWN, "x"), f.UNCONFIRMED),
-                            (while_connecting(OSError(errno.ENETDOWN, "x")), f.NO_CONNECTION), (while_connecting(TimeoutError()), f.NO_CONNECTION),
+                            *((e, f.NO_CONNECTION) for e in CONNECTING),
                             (OSError(errno.EADDRNOTAVAIL, "x"), f.NO_CONNECTION), (ssl.SSLCertVerificationError(1, "x"), f.NO_CONNECTION)):
             self.assertIs(um.fate(0, error), want, repr(error))
             self.assertIs(um.fate(1, error), f.PARTLY)
