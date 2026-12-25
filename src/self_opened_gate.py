@@ -11,8 +11,11 @@ The record names no skill; the opener chooses its own timings. Only `selection` 
 eligible, the key is always Escape (cancel), and a prompt that mentions spend or usage
 credits is never eligible whatever the record says.
 
+An opener that reads its picker at once says for how long it does (`attended_s`): until then the monitor raises no
+card for it.
+
 Record: <state_dir>/self-opened-gate.<session>.json
-  {"session", "opener", "kind": "selection", "opened_at", "claim_window_s", "dismiss_after_s"}
+  {"session", "opener", "kind": "selection", "opened_at", "claim_window_s", "dismiss_after_s", "attended_s"}
 
 An opener that gives up without knowing whether its picker is up `close`s the record: the
 claim window then ends a few seconds after that moment, so a picker a human opens later is
@@ -48,10 +51,11 @@ def record_path(state_dir: str, session: str) -> str:
 
 
 def record(state_dir: str, session: str, opener: str, dismiss_after_s: float,
-           claim_window_s: float = DEFAULT_CLAIM_WINDOW_S, now: Optional[float] = None) -> dict:
+           claim_window_s: float = DEFAULT_CLAIM_WINDOW_S, now: Optional[float] = None, attended_s: float = 0.0) -> dict:
     rec = {"session": session, "opener": opener, "kind": "selection",
            "opened_at": time.time() if now is None else now,
-           "claim_window_s": float(claim_window_s), "dismiss_after_s": float(dismiss_after_s)}
+           "claim_window_s": float(claim_window_s), "dismiss_after_s": float(dismiss_after_s),
+           "attended_s": float(attended_s)}
     _write(state_dir, session, rec)
     return rec
 
@@ -94,6 +98,16 @@ def load(state_dir: str, session: str) -> Optional[dict]:
         return rec
     except (OSError, ValueError, TypeError, KeyError):
         return None
+
+
+def attended(rec: Optional[dict], *, session: str, kind: Optional[str], now: float) -> bool:
+    """Whether the picker on screen is one its opener is reading right now: no question to anybody, so no card. Ends
+    `attended_s` after it was opened, or as soon as the opener clears its record."""
+    try:
+        return bool(rec) and rec.get("session") == session and kind in DISMISSABLE_KINDS | {"unknown"} \
+            and -_SKEW_S <= now - rec["opened_at"] <= float(rec.get("attended_s") or 0.0)
+    except (TypeError, ValueError):
+        return False
 
 
 def dismiss_key(rec: Optional[dict], *, session: str, state: str, kind: Optional[str],
