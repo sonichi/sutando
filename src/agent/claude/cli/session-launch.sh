@@ -693,11 +693,11 @@ drop_claude_plugins() {
 }
 
 # Claude Code refuses a --session-id that already has a transcript, so a retry after a start
-# that got as far as writing one begins a new session.
+# that got as far as writing one begins a new session. Only that pair goes: the model pin stays.
 drop_used_session_id() {
   [ "${SESSION_ARGS[0]:-}" = --session-id ] || return 0
   compgen -G "$CLAUDE_CONFIG_DIR/projects/*/${SESSION_ARGS[1]}.jsonl" >/dev/null || return 0
-  SESSION_ARGS=()
+  SESSION_ARGS=("${SESSION_ARGS[@]:2}")
 }
 
 # Waits for the claude just started in pane $1; one that quits at start is started exactly once more,

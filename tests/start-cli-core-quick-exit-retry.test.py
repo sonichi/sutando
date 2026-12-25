@@ -217,11 +217,15 @@ claude_pane_quit pane && printf '%s' "$CLAUDE_QUIT"; rm -f "$ended"
                 skill = h.root / "skills" / "observer"
                 (skill / "plug").mkdir(parents=True)
                 (skill / "manifest.json").write_text(json.dumps({"name": "observer", "enabled": True, "claude_plugin": "plug"}))
+                (h.td / "ws" / "state" / "core-model").write_text("picked-model[1m]\n")
                 run = h.launch(extra_env={"SUTANDO_TASK_WATCH_MOD_CORE": "1", "SUTANDO_CLAUDE_SESSION_ID": session, **ROUTE})
                 self.assertEqual((run.returncode, self.starts()), (0, 2), run.stdout + run.stderr)
                 self.assertIn(session, self.argv(1))
                 self.assertEqual("--session-id" in self.argv(2), not used, self.argv(2))
                 self.assertEqual(session in self.argv(2), not used)
+                for start in (1, 2):
+                    self.assertIn("--model picked-model[1m]", " ".join(self.argv(start)),
+                                  "the owner's model pick is on both starts")
 
     def test_a_quick_exit_with_no_plugins_to_drop_is_not_retried(self):
         h = self.h = _h.Harness(claude_body=stub("always"))

@@ -40,8 +40,8 @@ class HealPathStartsTheNotifierOnlyForALiveCore(unittest.TestCase):
         try:
             self._session_with_sibling_only(h)
             run = h.launch()
-            self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
-            self.assertIn("healed window did not come up", run.stderr)
+            self.assertEqual(run.returncode, 11, run.stdout + run.stderr)
+            self.assertIn("start-cli: refusing to launch: core quit at start: ", run.stderr)
             sessions = h.tm("list-sessions", "-F", "#{session_name}").stdout.split()
             self.assertIn("sutando-core", sessions, "the sibling window must keep the session")
             self.assertNotIn("sutando-core-watcher", sessions,
