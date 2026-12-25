@@ -56,7 +56,8 @@ SWITCH_TIMEOUT_S = 240
 SETTING_TIMEOUT_S = 20
 #: switch-model.sh's exits: 16 the CLI says the model cannot be used; the others prove nothing was typed
 #: (17 is --tell-unsent's), so only they may be tried again.
-UNAVAILABLE_RC, OURS_RC = 16, {3: "its session was not found", 5: "its input box held unsent text",
+ACCOUNT_RC = 18             # switch-model.sh: the account changed before the key that makes the switch, and none went
+UNAVAILABLE_RC, OURS_RC = 16, {ACCOUNT_RC: "the account it is signed in to could not be confirmed", 3: "its session was not found", 5: "its input box held unsent text",
                                14: "its session could not be told", 17: "its screen could not be read"}
 TRIES, RETRY_S = 5, 30.0
 READ_S = 15.0        # how long the menu may take to come up
@@ -74,6 +75,8 @@ _TURN = re.compile(r"^\s*[❯>]\s+(?!\d+\.|/rate-limit-options\b)\S")
 #: What `step` did this tick.
 OFF, SPENT, NONE, ESCAPED, SWITCHED, FAILED = "off", "spent", "none", "escaped", "switched", "failed"
 UNAVAILABLE, HELD, ASKED, READ = "unavailable", "held", "asked", "read"
+WAITS = "waits"      # the account has just changed: nothing is done or asked for a moment
+MOVED = "moved"      # the account changed in the middle of it: left as it was, and the session is owed one continue
 #: What the ledger may say while this session may still have its one switch.
 OPEN = (UNAVAILABLE, HELD)
 #: What the ledger says while a switch is under way, until the owner heard how it ended (`told`).
@@ -244,7 +247,13 @@ def turned_off(run=subprocess.run) -> bool:
     return out.returncode == 0 and (out.stdout or "").strip() == "off"
 
 
-def owner_line(label: Optional[str], limited: Optional[str], name: str) -> str:
+def owner_line(label: Optional[str], limited: Optional[str], name: str, moved: bool = False) -> str:
+    """`moved`: the account was changed while the switch was made, so nothing is said about the one in use now."""
+    if moved:
+        its = "its" if label else "my"
+        return (f"{label or 'I'} hit {f'{its} {limited} limit' if limited else 'a usage limit'}, and {its} model was switched to {name} for the previous account's limit; "
+                f"the account was changed meanwhile. To switch back, {'use Change on its Model row, or ' if label else ''}send /model "
+                f"{'in your DM' if label else 'here'} and pick the model again.")
     if label:
         what = f"its {limited} limit" if limited else "a usage limit"
         return (f"{label} hit {what}, so I switched it to {name} automatically; the core's model is unchanged. "
@@ -280,7 +289,10 @@ def _keep(workspace: Path, session: str, row: Optional[dict], now: float) -> boo
 
 def _give_up(memo: Dict, workspace: Path, session: str, seat: Optional[str], note: str, now: float) -> str:
     """Settled with nothing changed. Once the menu was opened the refusal is off the screen and no card follows it, so
-    the owner is told here."""
+    the owner is told here, unless the account changed meanwhile."""
+    change = account_change(workspace, session, seat, now) if memo.get("mine") else {}
+    if change.get("waits"):
+        return _stand_back(memo, workspace, session, None, None, change, now) or NONE
     memo.update(settled=True, note=" ".join(filter(None, (memo.get("note"), note))))
     if memo.get("mine"):
         who, what = (f"{seat} hit", "its") if seat else ("I hit", "my")
@@ -288,6 +300,37 @@ def _give_up(memo: Dict, workspace: Path, session: str, seat: Optional[str], not
         if tell_owner(workspace, f"{who} {limit}. {memo['note']} The session waits for you.", now):
             _told(workspace, session, now)
     return NONE
+
+
+def account_change(workspace: Path, session: str, seat: Optional[str], now: float) -> Dict:
+    """core_limit_hold.account_change for the session's own sign-in: while it `waits`, no model is switched and nothing is said."""
+    import core_limit_hold
+    return core_limit_hold.account_change(workspace, session if seat else None, now)
+
+
+def signed_in(workspace: Path, session: str, seat: Optional[str]) -> str:
+    """The fingerprint of the account the session's folder is signed in to now, "none" when unread."""
+    import core_limit_hold
+    return core_limit_hold.signed_in(workspace, session if seat else None)
+
+
+def _another(account: str, now_on: str) -> bool:
+    """Whether the account really changed: a reading that names none, as while the file is written, proves nothing."""
+    return "none" not in (account, now_on) and account != now_on
+
+
+def _stand_back(memo: Dict, workspace: Path, session: str, pane: Optional[str], press, change: Dict, now: float) -> Optional[str]:
+    """The account is changing or has just changed: the limit may be over. What this began is closed and forgotten, the
+    owner hears nothing, and the episode starts anew once the limit is known to be the new account's. MOVED when its own
+    menu took the refusal off the screen and no continue went out for the change, so that nobody else would send one."""
+    import runtime_models
+    mine = memo.get("mine")
+    if mine:
+        if runtime_models.menu_fence(pane) and press("Escape"):
+            self_opened_gate.clear(_state_dir(workspace), session)     # one still open is closed when its time is over
+        _keep(workspace, session, memo.get("had"), now)
+    memo.clear()
+    return MOVED if mine and not change.get("continued") else WAITS if change.get("quiet") else None
 
 
 def _told(workspace: Path, session: str, now: float) -> None:
@@ -348,6 +391,9 @@ def _held(memo: Dict, workspace: Path, session: str, seat: Optional[str], had: O
     if not memo.get("mine"):
         _keep(workspace, session, had, now)
         return HELD
+    change = account_change(workspace, session, seat, now)
+    if change.get("waits"):
+        return _stand_back(memo, workspace, session, None, None, change, now) or HELD
     limited, avoid, told = memo.get("limited"), _avoid(memo, had), _told_before(memo, had)
     _keep(workspace, session, {"at": had["at"] if told else now, "from": limited or memo.get("current"), "seat": seat or "", "result": HELD,
                                "to": (spent(workspace, session, now) or {}).get("to") or "", "unavailable": avoid, "told": told}, now)
@@ -412,8 +458,7 @@ def _read_menu(memo: Dict, workspace: Path, socket: str, session: str, seat: Opt
         if runtime_models.menu_fence(pane):
             press("Escape")     # the menu this opened, in a shape that is not understood
         self_opened_gate.clear(_state_dir(workspace), session)
-        _give_up(memo, workspace, session, seat, UNREAD, now)
-        return READ
+        return MOVED if _give_up(memo, workspace, session, seat, UNREAD, now) == MOVED else READ
     began = time.monotonic()
 
     def pick_row(rows):
@@ -429,8 +474,8 @@ def _read_menu(memo: Dict, workspace: Path, socket: str, session: str, seat: Opt
         return NONE
     if got["rows"] is None:
         unknown = quoted(got["why"])
-        _give_up(memo, workspace, session, seat, UNREAD + (f' It has words I do not know: "{unknown}".' if unknown else ""), now)
-        return READ
+        said = _give_up(memo, workspace, session, seat, UNREAD + (f' It has words I do not know: "{unknown}".' if unknown else ""), now)
+        return MOVED if said == MOVED else READ
     memo.update(rows=runtime_models.entries_of(got["rows"]), read_at=now + time.monotonic() - began)
     if not seat:
         runtime_models.record(workspace, "claude", memo["rows"], now)
@@ -487,11 +532,19 @@ def step(memo: Dict, workspace: Path, socket: str, session: str, runtime: Option
          *, seat: Optional[str], current: Optional[str], menu: bool, send_key: Callable[[str], bool], pane: Optional[str] = None,
          look: Optional[Callable[[], Optional[str]]] = None, press: Optional[Callable[[str], object]] = None,
          ready: bool = True, own: bool = False, env: Optional[dict] = None, now: Optional[float] = None,
-         run=subprocess.run) -> Optional[str]:
+         run=subprocess.run, moving: bool = False) -> Optional[str]:
     """One tick of a limit episode. `memo` lives for the episode (the caller drops it once the pane leaves the limit);
-    `ready` is whether the session stands at the limit or idle at its box. Returns what was done this tick, or None."""
+    `ready` is whether the session stands at the limit or idle at its box, `moving` whether the caller is having the
+    account switched for this limit. Returns what was done this tick, or None."""
     now = time.time() if now is None else now
-    if memo.get("settled") or runtime not in (None, "claude"):
+    if runtime not in (None, "claude"):
+        return None
+    press = press or (lambda key: press_in_menu(socket, session, key))
+    account = signed_in(workspace, session, seat)       # before the change is read: a later one shows as another account
+    change = account_change(workspace, session, seat, now)
+    if moving or change.get("waits"):
+        return _stand_back(memo, workspace, session, pane, press, change, now)
+    if memo.get("settled"):
         return None
     if "on" not in memo:
         memo["own"] = own
@@ -500,6 +553,8 @@ def step(memo: Dict, workspace: Path, socket: str, session: str, runtime: Option
         memo["settled"] = True
         return OFF
     had = memo.get("had") if memo.get("mine") else spent(workspace, session, now)
+    if had and had["at"] < change.get("since", 0):
+        had = None              # what became of the old account's limit
     if had and had.get("result") not in OPEN:
         memo["settled"] = True
         return SPENT
@@ -530,7 +585,7 @@ def step(memo: Dict, workspace: Path, socket: str, session: str, runtime: Option
         if not memo.get("asked_at") and not ready:
             return None
         return _read_menu(memo, workspace, socket, session, seat, pane, look or (lambda: pane),
-                          press or (lambda key: press_in_menu(socket, session, key)), had, now, env, run)
+                          press, had, now, env, run)
     if not ready:
         return None
     if now - memo["read_at"] > FRESH_S:
@@ -552,12 +607,15 @@ def step(memo: Dict, workspace: Path, socket: str, session: str, runtime: Option
     if not _keep(workspace, session, row, now):
         return FAILED           # unrecorded, a switch could repeat: none is made
     argv = ["bash", str(REPO / "scripts" / "switch-model.sh"), arg, "--confirm", "--socket", socket,
-            "--session", session, "--tell-unsent"] + (["--target", "worker", "--shared-folder"] if seat else [])
+            "--session", session, "--tell-unsent", "--expect-account", account] + (["--target", "worker", "--shared-folder"] if seat else [])
     try:
         rc = run(argv, capture_output=True, text=True, timeout=SWITCH_TIMEOUT_S, env=env,
                  stdin=subprocess.DEVNULL).returncode
     except (OSError, subprocess.SubprocessError):
         rc = None
+    if rc == ACCOUNT_RC and _another(account, signed_in(workspace, session, seat)):
+        _keep(workspace, session, had, now)
+        return _stand_back(memo, workspace, session, None, None, account_change(workspace, session, seat, now), now) or NONE
     if rc in OURS_RC:
         return _held(memo, workspace, session, seat, had, f"switch to {name}", rc, now)
     if rc == UNAVAILABLE_RC:            # the next one is chosen on the next tick, until none is left
@@ -568,10 +626,10 @@ def step(memo: Dict, workspace: Path, socket: str, session: str, runtime: Option
         return UNAVAILABLE
     _keep(workspace, session, {**row, "result": "switched" if rc == 0 else f"failed:{rc}"}, now)
     if rc != 0:
-        _give_up(memo, workspace, session, seat, f"I tried to switch to {name}, but Claude Code did not confirm it.", now)
-        return FAILED
+        said = _give_up(memo, workspace, session, seat, f"I tried to switch to {name}, but Claude Code did not confirm it.", now)
+        return MOVED if said == MOVED else FAILED
     memo.pop("note", None)
-    tell_owner(workspace, owner_line(seat, limited, name), now)
+    tell_owner(workspace, owner_line(seat, limited, name, moved=_another(account, signed_in(workspace, session, seat))), now)
     return SWITCHED
 
 

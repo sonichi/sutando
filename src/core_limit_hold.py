@@ -1456,11 +1456,24 @@ def observe_session_switch(workspace: Path, seat: Optional[str] = None,
         return None
 
 
+# A continue nobody saw taken is looked at again this long after it was typed.
+CONTINUE_AGAIN_S = 20.0
+
+
+def continue_again(rec, now: Optional[float] = None, stopped_line: bool = False) -> bool:
+    """Whether a session that stands stopped at an empty input box may be sent the continue of record `rec` once more:
+    nobody saw it taken, or (`stopped_line`) the CLI still shows below its last turn that it stopped for the change, so
+    that none ran since. Once per switch: a second one is never followed by a third."""
+    now = time.time() if now is None else now
+    return bool(isinstance(rec, dict) and not rec.get("again") and (rec.get("state") == "unknown" or (stopped_line and rec.get("state")))
+                and now - float(rec.get("unknown_at") or rec.get("at") or 0) >= CONTINUE_AGAIN_S)
+
+
 def claim_account_continue(workspace: Path, now: Optional[float] = None,
                            stopped_line: bool = False) -> Optional[str]:
     """The switch key to send the core's one "continue" for, claimed, else None: its folder's sign-in
     switched (switch_due), the folder holds no stored sign-in file, and no continue was claimed for
-    that switch yet. A claim that cannot be recorded is None."""
+    that switch yet, or one that is due again (continue_again). A claim that cannot be recorded is None."""
     switch = observe_session_switch(workspace, None, now)
     if not switch_due(switch, now, stopped_line) or stored_signin(_launch_config_dir()):
         return None
@@ -1471,14 +1484,16 @@ def claim_account_continue(workspace: Path, now: Optional[float] = None,
                 done = json.loads(status_read_path(ACCOUNT_CONTINUE_FILE, Path(workspace)).read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 done = {}
-            if isinstance(done, dict) and (done.get("key") == key or _newer_switch(done.get("key"), key)):
+            same = isinstance(done, dict) and done.get("key") == key
+            if same and not continue_again(done, now, stopped_line) or isinstance(done, dict) and _newer_switch(done.get("key"), key):
                 return None
             # The switch lock is held through the claim write, so no switch is recorded between them.
             with _state_lock(workspace, SWITCH_FILE):
                 if not _current_switch(workspace, key):
                     return None
                 # An earlier word nobody saw taken may still stand in the box: a send refused for it gives its record back.
-                left = {"before": done} if isinstance(done, dict) and done.get("state") in LEFT_STATES else {}
+                left = {"before": done} if same or isinstance(done, dict) and done.get("state") in LEFT_STATES else {}
+                left.update({"again": True} if same else {})
                 write_status(ACCOUNT_CONTINUE_FILE, {"key": key, "at": time.time() if now is None else now,
                                                      "state": "claimed", **left}, workspace=Path(workspace))
     except (OSError, ValueError):
@@ -1488,8 +1503,6 @@ def claim_account_continue(workspace: Path, now: Optional[float] = None,
 
 # A worker seat's own record of its one continue; its writer is the pool's account move.
 SEAT_CONTINUE_FILE = "account-move-continue.json"
-# A continue nobody saw taken can stand in an input box this long and still be put down to its record.
-LEFT_CONTINUE_S = 6 * 3600.0
 # How a continue typed and never seen taken is recorded; a later switch of the account changes the word, not the box.
 LEFT_STATES = ("unknown", "superseded")
 
@@ -1497,14 +1510,14 @@ LEFT_STATES = ("unknown", "superseded")
 def left_continue(workspace: Path, seat: Optional[str] = None, removed: bool = False,
                   now: Optional[float] = None, older_than: float = 0.0) -> bool:
     """Whether the account-switch continue typed for the core (or worker `seat`) may still stand in its input box:
-    recorded within LEFT_CONTINUE_S, never seen taken, not removed since. `removed` records that it was taken out."""
+    typed, never seen taken, and not removed or seen gone since, however long ago. `removed` records that it was taken out."""
     now = time.time() if now is None else now
     try:
         name = _seat_file(SEAT_CONTINUE_FILE, seat) if seat else ACCOUNT_CONTINUE_FILE
         with _state_lock(workspace, name):
             rec = json.loads(status_read_path(name, Path(workspace)).read_text(encoding="utf-8"))
             if not isinstance(rec, dict) or rec.get("state") not in LEFT_STATES or rec.get("removed") \
-                    or not older_than <= now - float(rec.get("at") or 0) <= LEFT_CONTINUE_S:
+                    or now - float(rec.get("at") or 0) < older_than:
                 return False
             if removed:
                 write_status(name, {**rec, "removed": True}, workspace=Path(workspace))
@@ -1524,6 +1537,111 @@ def _current_switch(workspace: Path, key: str) -> bool:
         return False
 
 
+# A limit seen this soon after an account change, or after the continue sent for it, may still be the old account's.
+ACCOUNT_SETTLE_S = 120.0
+# Sign-ins that differ from the recorded one keep the owner unasked for this long together, however often they change
+# and also when none is ever recorded; one seen SWITCH_FRESH_S after the last starts anew.
+UNRECORDED_QUIET_S = 600.0
+UNRECORDED_FILE = "core-signin-unrecorded.json"
+_UNRECORDED: dict = {}      # the same, for when it cannot be kept
+_monotonic = time.monotonic
+_AGES: dict = {}            # {(workspace, seat, what): (its time, its age when this process first saw it, _monotonic then)}
+
+
+def _age(workspace: Path, seat: Optional[str], what: str, at: float, now: float) -> float:
+    """Seconds since `at`, by this process's own running time from its first look on: a wall clock that is set neither
+    prolongs nor ends a wait. A time still to come counts as now."""
+    here = (str(workspace), seat or "", what)
+    if _AGES.get(here, (None,))[0] != at:
+        _AGES[here] = (at, max(0.0, now - at), _monotonic())
+    _, then, seen = _AGES[here]
+    return then + max(0.0, _monotonic() - seen)
+
+
+def _unrecorded(workspace: Path, folder, switch: dict, account: Optional[str], now: float) -> dict:
+    """{"account", "since": when this sign-in of `folder` was first seen without a record, "first": when the first of a run
+    of them was, "over": the record it differed from}. For `account` seen now while `switch` is what is recorded, or with
+    None only as it was kept. It outlives a monitor's restart; where it cannot be written it is kept in this process."""
+    fk, over = _folder_key(folder), f"{switch.get('gen')}:{switch.get('epoch')}"
+
+    def whole(kept) -> dict:
+        return kept if isinstance(kept, dict) and all(isinstance(kept.get(k), str) for k in ("account", "over")) and all(
+            _number(kept.get(k)) is not None for k in ("since", "first")) else {}
+
+    def read() -> dict:
+        try:
+            data = json.loads(status_read_path(UNRECORDED_FILE, Path(workspace)).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def keep(value: dict) -> None:
+        _UNRECORDED[here] = value
+        try:
+            with _state_lock(workspace, UNRECORDED_FILE):
+                write_status(UNRECORDED_FILE, {**read(), fk: value}, workspace=Path(workspace))
+        except (OSError, ValueError):
+            pass
+    here = (str(workspace), fk)
+    found = [k for k in (whole(read().get(fk)), whole(_UNRECORDED.get(here))) if k]
+    kept = max(found, key=lambda k: k["since"], default={})
+    recent = bool(kept) and now - kept["since"] <= SWITCH_FRESH_S
+    if account is None:
+        if kept and not recent and kept["account"] != switch.get("account"):
+            keep({})            # the recorded sign-in is back for long: another one later is news
+            return {}
+        return kept
+    if kept.get("account") != account or kept["over"] != over:
+        kept = {"account": account, "since": now, "first": kept["first"] if recent else now, "over": over}
+        keep(kept)
+    return kept
+
+
+def account_change(workspace: Path, seat: Optional[str] = None, now: Optional[float] = None) -> dict:
+    """What the last change of the sign-in the core (or worker `seat`) runs on means for a usage limit it shows:
+    {} with none on record, else {"since", "continued": it was sent continue for it, "waits": the limit may be the
+    old account's, so no model is switched for it, "quiet": so soon after it that nobody is asked or told}. It is taken
+    for the new account's ACCOUNT_SETTLE_S after the change or its continue, and only when that continue went out or the
+    session made requests since; without either, SWITCH_FRESH_S after the change. A change nobody
+    recorded counts from when it was first seen (_unrecorded), also once its record comes. Never raises."""
+    now = time.time() if now is None else now
+    try:
+        folder = launch_folder(workspace, seat)
+        switch = last_signin_change(workspace, folder) if folder else None
+        account = account_fingerprint(str(folder)) if switch else None
+        if account and account != switch.get("account"):
+            seen = _unrecorded(workspace, folder, switch, account, now)
+            age, together = (_age(workspace, seat, k, seen[k], now) for k in ("since", "first"))
+            settling = age < ACCOUNT_SETTLE_S and together < UNRECORDED_QUIET_S
+            return {"since": seen["since"], "continued": False, "waits": together <= SWITCH_FRESH_S,
+                    "quiet": settling and not stored_signin(folder)}
+        if not switch or int(switch.get("gen") or 0) < 1:
+            return {}
+        try:
+            name = _seat_file(SEAT_CONTINUE_FILE, seat) if seat else ACCOUNT_CONTINUE_FILE
+            rec = json.loads(status_read_path(name, Path(workspace)).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            rec = {}
+        rec = rec if isinstance(rec, dict) and rec.get("key") == f"{_folder_key(folder)}:{switch['gen']}" and not rec.get("removed") else {}
+        state = rec.get("state") or ("sent" if rec else "")
+        since, continued = float(switch.get("since") or 0), state in ("claimed", "sent")
+        seen = _unrecorded(workspace, folder, switch, None, now)
+        if seen.get("account") == switch.get("account") and seen["over"].split(":")[0] == str(int(switch["gen"]) - 1):
+            since = seen["since"]       # this very change, first seen before its record came
+        try:
+            used = state == "sent" or _signin_use(workspace, seat)[2] in (None, LIKELY)
+        except Unread:
+            used = False
+        age = _age(workspace, seat, "since", since, now)
+        sent = _number(rec.get("at"))
+        settling = age < ACCOUNT_SETTLE_S or (sent is not None and _age(workspace, seat, "sent", sent, now) < ACCOUNT_SETTLE_S)
+        fresh = age <= SWITCH_FRESH_S
+        return {"since": since, "continued": continued, "waits": fresh and (settling or not used),
+                "quiet": fresh and settling and not stored_signin(folder)}      # with that file its restart is on its way
+    except Exception:  # noqa: BLE001 - a reading only; the monitor goes on
+        return {}
+
+
 def _newer_switch(held, key: str) -> bool:
     """Whether claim key `held` names a later switch of the same folder than `key` ("<folder>:<gen>"):
     an observation made before another monitor's newer claim never replaces it."""
@@ -1537,7 +1655,7 @@ def _newer_switch(held, key: str) -> bool:
 
 def settle_account_continue(workspace: Path, key: str, verdict: str, now: Optional[float] = None) -> None:
     """Record how the core's claimed continue for `key` ended (pane_gate.send_verdict): "sent" and
-    "unknown" keep the claim (an unknown one is never typed again; "removed" is one taken out again), "refused" gives it back so the
+    "unknown" keep the claim (an unknown one is typed once more at most; "removed" is one taken out again), "refused" gives it back so the
     next pass may try. An unknown one is told by confirm_account_continue, if at all. Never raises."""
     try:
         with _state_lock(workspace, ACCOUNT_CONTINUE_FILE):
@@ -1637,6 +1755,14 @@ def launch_folder(workspace: Path, seat: Optional[str] = None) -> Optional[str]:
     """The Claude folder a worker `seat` was launched from (its launch record); the core's is the
     folder it launches in. None when not recorded."""
     return _record_folder(_launch_record(workspace, seat) if seat else {}, seat)
+
+
+def signed_in(workspace: Path, seat: Optional[str] = None) -> str:
+    """The fingerprint of the account the core's (or worker `seat`'s) folder is signed in to now, "none" when unread."""
+    try:
+        return account_fingerprint(str(launch_folder(workspace, seat) or "")) or "none"
+    except Exception:  # noqa: BLE001 - a reading only
+        return "none"
 
 
 def _record_folder(record: dict, seat: Optional[str]) -> Optional[str]:
@@ -2778,6 +2904,9 @@ def main(argv=None) -> int:
     left.add_argument("--workspace", required=True)
     left.add_argument("--seat", default="", help="a worker's tmux session (default: the core)")
     left.add_argument("--removed", action="store_true", help="record that it was taken out")
+    who = sub.add_parser("signed-in", help="print the fingerprint of the account a session's folder is signed in to, or none")
+    who.add_argument("--workspace", required=True)
+    who.add_argument("--seat", default="", help="a worker's tmux session (default: the core)")
     sub.add_parser("clear", help="lift the hold now")
     rel = sub.add_parser("relaunch", help="restart a live core from outside it (the monitor's action)")
     rel.add_argument("--workspace", required=True)
@@ -2797,6 +2926,9 @@ def main(argv=None) -> int:
                                   seat=args.seat or None) else 1
     if args.cmd == "left-continue":
         return 0 if left_continue(Path(args.workspace), args.seat or None, args.removed) else 1
+    if args.cmd == "signed-in":
+        print(signed_in(Path(args.workspace), args.seat or None))
+        return 0
     if args.cmd == "held":
         hold = active_hold(Path(args.workspace) if args.workspace else resolve_workspace())
         if hold:

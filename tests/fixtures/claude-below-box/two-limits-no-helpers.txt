@@ -1,0 +1,3 @@
+\x1b[38;5;244m────────────────────────────────────────────────────────────────────────────────
+\x1b[39m  \x1b[38;5;246mSonnet 5.6 · 5h 88% · 7d 82% · Fable 8% · me@example.com · Example · next re…\x1b[39m
+  \x1b[38;5;211m⏵⏵ bypass permissions on\x1b[38;5;246m (shift+tab to cycle)\x1b[39m

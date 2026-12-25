@@ -126,7 +126,8 @@ class ReplyHandlerTests(unittest.TestCase):
         for part in ("Refresh options", "worker Mira", "tmux session s", req.id):
             self.assertIn(part, said)
         self.assertIsNotNone(self._hand_off(req), "the button still runs")
-        self.assertEqual(self._word_tap(req, eid="$w2").split(" [")[0], "switch to opus 5.6")
+        self.assertEqual(self._word_tap(req, eid="$w2"), "", "the same words again: the agent has them")
+        self.assertEqual(self._word_tap(req, eid="$w3", answer="use sonnet").split(" [")[0], "use sonnet")
         self.assertIn("that button did nothing", self.h.last_words, "another tap on the answered card")
         self.h.offer(event(reply_for(self.req, "allow")))
         self.assertEqual(self.h.last_words, "", "words are the one tap's, never the next one's")
@@ -405,9 +406,16 @@ class ReplyHandlerTests(unittest.TestCase):
         self.assertEqual((self.h.last_outcome, self.h.last_turn), ("applied", True))
         self.assertEqual(self.mgr.get(req.id).chosen_action, "file")
         # the SAME click redelivered (a death before its task was written) still owes the turn
-        self.h.offer(event(reply_for(req, "file", revision=1), eid="$e2"))
+        self.h.offer(event(reply_for(req, "file", revision=1)))
         self.assertEqual((self.h.last_outcome, self.h.last_turn), ("applied", True))
+        # another tap on the same button does not
+        self.h.offer(event(reply_for(req, "file", revision=1), eid="$e2"))
+        self.assertEqual((self.h.last_outcome, self.h.last_turn), ("duplicate", False))
         self.assertEqual(self.mgr.get(req.id).revision, 2, "the store did not move")
+        # words typed only with that second tap still go on, without a turn of the button's own
+        self.h.offer(event({**reply_for(req, "file", revision=1), "answer": "and add the log"}, eid="$e2a"))
+        self.assertEqual((self.h.last_outcome, self.h.last_turn), ("rejected", False))
+        self.assertTrue(self.h.last_words.startswith("and add the log ["), self.h.last_words)
         # a DIFFERENT action at the old revision is a stale click
         self.h.offer(event(reply_for(req, "skip", revision=1), eid="$e2b"))
         self.assertEqual((self.h.last_outcome, self.h.last_turn), ("rejected", False))

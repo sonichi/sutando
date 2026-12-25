@@ -121,7 +121,8 @@ def install_scrubbing_excepthooks(get_url: Callable[[], str]) -> None:
 
 ROOM_PIECE_MIN = 6  # a shorter localpart is a "piece" of nearly any secret and reveals none
 MATRIX_ROOM_RE = re.compile(r"!([A-Za-z0-9._~=-]{1,255}):([A-Za-z0-9.-]{1,255}(?::[0-9]{1,5})?)")
-SERVERLESS_ROOM_RE = re.compile(r"![A-Za-z0-9_-]{1,255}")
+# Room version 12: an id is its create event's SHA-256, always 43 characters.
+SERVERLESS_ROOM_RE = re.compile(r"![A-Za-z0-9_-]{43}")
 MATRIX_USER_RE = re.compile(r"@([A-Za-z0-9._=/+-]{1,255}):([A-Za-z0-9.-]{1,255}(?::[0-9]{1,5})?)")
 
 
@@ -146,8 +147,8 @@ def owner_room(room: Any, identity: str) -> str:
 
 
 def owner_room_candidate(room: Any, identity: str) -> str:
-    """owner_room, or a room id with no server part (room version 12). Such an id can also be the front of a longer
-    one that was cut, so only a caller that proves the room's members before each use may take it."""
+    """owner_room, or a whole room id with no server part (room version 12); any other length is an id that was
+    cut. It names no server, so only a caller that proves the room's members before each use may take it."""
     if isinstance(room, str) and SERVERLESS_ROOM_RE.fullmatch(room):
         local = room[1:]
         piece = len(local) >= ROOM_PIECE_MIN and diagnostics.holds_or_is_piece(local)
