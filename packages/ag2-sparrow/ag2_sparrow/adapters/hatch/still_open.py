@@ -22,11 +22,12 @@ OWNER_OVERDUE_LINE = "I got this, but it isn't done yet. If it's urgent, please 
 LATE_LINE = "I haven't finished this yet. If you still need it, please write to me again here."
 # Tags and marks that only shape text, as a server or a client adds them; none carries a word. "_" may be part of an
 # address or a name too, so those are read before anything is taken out.
-_MARK = r"[*~`]|</?(?:b|i|u|s|p|em|del|br|code|span|strong|mx-reply)\s*/?>"
+_TAG = r"</?(?:b|i|u|s|p|em|del|br|code|span|strong|mx-reply)\s*/?>"
+_MARK = rf"[*~`]|{_TAG}"
 _SHAPING = re.compile(rf"_|{_MARK}", re.I)
 _LEAD_LINK = re.compile(r"\[(?P<text>[^\[\]]{1,255})\]\((?P<to>[^()\s]{1,2048})\)"
                         r"|<a\s+href=[\"'](?P<href>[^\"'<>\s]{1,2048})[\"']\s*>"
-                        rf"(?P<label>(?:[^<>]|{_MARK}){{1,255}})</a>", re.I)
+                        rf"(?P<label>(?:[^<>]|{_TAG}){{1,255}})</a>", re.I)
 _BEFORE_MENTION = re.compile(rf"(?:[\s_]|{_MARK})*", re.I)
 # What a mention may be followed by; none of it is a word.
 _AFTER_MENTION = re.compile(rf"(?:[\s:,\u2013\u2014_-]|{_MARK})*", re.I)

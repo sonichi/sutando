@@ -308,6 +308,36 @@ class StillOpen(unittest.TestCase):
             with self.subTest(text):
                 self.assertFalse(self.is_line(f"{text} {still_open.WAIT_LINE}"))
 
+    # Messages anybody in the room can write, each long enough that reading a part of it twice takes minutes.
+    HOSTILE = """
+import sys, tempfile
+from pathlib import Path
+from ag2_sparrow.adapters.hatch import still_open, task_fields
+n, link, at = 300_000, '<a href="@ab:example.org">', "@ab:example.org"
+texts = [link + mark * k + end for mark in "*~`_" for k in (28, 255, 40_000) for end in ("", "</a>", " x</a> " + still_open.WAIT_LINE)]
+texts += [start + part * (n // len(part)) for start, part in (
+    ("", "*"), ("", "~`_*"), ("", "<b> "), ("<b", " "), ("", "<b"), ("<a", " "), ('<a href="', "a"), (link, "<b>"), (link + "<b", " "),
+    ("[", "a"), ("", "["), ("[a](", "@"), ("[a](https://", "/"), ("[a](", "%40"), ("[AG2Space", " "), ("[AG2Space x", " "), ("", "[AG2Space "),
+    ("[s.space reply context;", " "), ("[s.space reply context; x] ", "[1,"), ("> <a>", " "), ("> <a>", " a"), ("> <", "a"),
+    ("@", "a"), ("@a:", "a."), ("@a:a", "-"), ("@a:[", ":"), (at, ":"), (at, "* _"), ("", at + " "), ("", "[ab](" + at + ") "), ("", "&amp"),
+    ("a", chr(0x301) + chr(0x327)), ("", chr(0xFDFA)), ("", chr(0x200B)))]
+texts += [t + "\\n x" for t in texts[-34:]] + [t + " " + still_open.WAIT_LINE for t in texts[-34:]]
+with tempfile.TemporaryDirectory() as d:
+    for text in texts:
+        path = Path(d) / "task-1.txt"
+        path.write_text("id: task-1\\nuser_id: @dot.agent:example.org\\ntask: " + text, encoding="utf-8")
+        still_open.is_a_line(path, Path(d))
+        task_fields.snippet(text)
+        still_open._LEAD_LINK.match(text), task_fields._SENDER_PREFIX.match(text), task_fields._REPLY_FALLBACK.match(text)
+print(len(texts))
+"""
+
+    def test_no_message_takes_long_to_read(self):
+        """In a process of its own, since a pattern that hangs cannot be stopped from the test itself."""
+        env = isolated_child_env(PYTHONPATH=str(Path(__file__).resolve().parents[1]))
+        run = subprocess.run([sys.executable, "-c", self.HOSTILE], capture_output=True, text=True, timeout=90, env=env)
+        self.assertEqual((run.returncode, run.stdout.strip()), (0, "138"), run.stderr[-2000:])
+
     def test_a_message_nobody_can_parse_stays_open_and_stops_nobody_elses_line(self):
         deep = "[" * 60000
         for n, (name, text, extra) in enumerate((
