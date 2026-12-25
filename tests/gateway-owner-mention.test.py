@@ -314,9 +314,14 @@ class OrphanSweepRefusesTheRoom(_DeliveryHarness):
         self.assertTrue((rgb.RESULTS_DIR / "task-om-orphan3.txt").exists())
 
     def test_aged_observed_result_is_not_recovered_into_the_room(self):
-        self.sweep("task-om-orphan4", "They picked Tuesday", mentions_you="false", watch_mode="observe")
-        self.assertEqual([p for p in self.posts if p[0] == "task-om-orphan4"], [("task-om-orphan4", "[no-send]", True)])
-        self.assertIn("They picked Tuesday", self.dm_file("task-om-orphan4").read_text())
+        me = "@chi:ag2.space"
+        for n, (whose, now, told) in enumerate(((me, me, True), (me, "@kim:ag2.space", False), (me, "", False), (None, me, False))):
+            tid = f"task-om-orphan4{n}"
+            with self.subTest(whose=whose, now=now), patch.dict(rgb._ROUTING, checked_owner=now, owner_dm=OWNER_DM), \
+                    patch.object(rgb, "refresh_routing", lambda *a, **k: None):
+                self.sweep(tid, "They picked Tuesday", mentions_you="false", watch_mode="observe", watched_for=whose)
+                self.assertEqual([p for p in self.posts if p[0] == tid], [(tid, "[no-send]", True)])
+                self.assertEqual(self.dm_file(tid).exists(), told)
 
     def test_aged_ordinary_result_is_still_recovered(self):
         self.sweep("task-om-orphan2", "late answer")

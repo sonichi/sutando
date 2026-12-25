@@ -40,7 +40,7 @@ try:  # pragma: no cover - the packaged twin exercises the relative imports
     from .local_task_protocol import canonical_access_tier, find_archived_task, parse_task_headers
     from .task_archive import find_task_file
     from .file_lock import lock_fd, unlock_fd
-    from .agent_triggers import owner_may_hear, read_only_message
+    from .agent_triggers import for_owner, read_only_message
     from .public_digest import anonymous_fetch, configured_sources, verified_public_digests
     from . import account_identity
 except ImportError:
@@ -48,7 +48,7 @@ except ImportError:
     from local_task_protocol import canonical_access_tier, find_archived_task, parse_task_headers
     from task_archive import find_task_file
     from file_lock import lock_fd, unlock_fd
-    from agent_triggers import owner_may_hear, read_only_message
+    from agent_triggers import for_owner, read_only_message
     from policy.egress.public_digest import anonymous_fetch, configured_sources, verified_public_digests
     from policy.egress import account_identity
 
@@ -382,10 +382,9 @@ def result_refused_by_room(task_text, body: str) -> bool:
     return (is_owner_mention_task(task_text) or read_only_message(headers)) and not is_suppression_only(body)
 
 
-def result_reaches_owner(task_text) -> bool:
-    """Whether a result the room refused is handed to the owner's DM: not for a `watch_mode` this engine does
-    not know, an owner mention included."""
-    return owner_may_hear(parse_task_headers(task_text or "").headers)
+def result_reaches_owner(task_text, owner: str) -> bool:
+    """Whether anything of this task's result may reach `owner`, the owner checked now (agent_triggers.for_owner)."""
+    return for_owner(parse_task_headers(task_text or "").headers, owner)
 
 
 VERDICT_DELIVER = "deliver"

@@ -189,6 +189,15 @@ def observed_message(headers) -> bool:
     return read_only_message(headers) and owner_may_hear(headers)
 
 
+def for_owner(headers, owner: str) -> bool:
+    """The one check of whether anything about this message may reach `owner`, the owner checked now. A message
+    that is only read is for the owner the server wrote on it when it arrived (`watched_for`), and for nobody when
+    that is missing, not readable or somebody else. Any other message is not limited here."""
+    if not read_only_message(headers):
+        return True
+    return owner_may_hear(headers) and bool(owner) and headers.get("watched_for") == owner
+
+
 def observes(skills_root: Path) -> bool:
     """Whether OBSERVE_PLAYBOOK is installed under skills_root: an observed message has somewhere to go."""
     return _skill_file(skills_root, OBSERVE_PLAYBOOK) is not None

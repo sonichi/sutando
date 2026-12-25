@@ -44,8 +44,8 @@ from ag2_sparrow import task_io, team_result_guard as egress
 
 CONTRACT = os.environ.get("SUTANDO_TEST_WATCH_MODE_CONTRACT")
 CASES = json.loads(Path(CONTRACT or REPO / "tests" / "fixtures" / "watch-mode-contract.json").read_text())["cases"]
-CONTRACT_SHA256 = "fe92acfafbf3340671ff5a5a7f457e63b834501a7992e805e42a4b1973d8afcb"
-OWNER_DM = "!ownerdm:hs.example"
+CONTRACT_SHA256 = "3105233e4ce0e710494ef2f865b095fdcfedb0dc432112cce5b440f6588c7db0"
+OWNER, OWNER_DM = "@owner:hs.example", "!ownerdm:hs.example"
 ANSWER = "Here is what I found."
 
 
@@ -66,13 +66,15 @@ class _Gateway(unittest.TestCase):
                   patch.object(rgb, "_deliver_result_payload", side_effect=deliver),
                   patch.object(rgb, "resolve_destination",
                                lambda audience, **kw: OWNER_DM if audience == rgb.OWNER_PRIVATE else ""),
-                  patch.object(rgb, "_save_inflight", lambda s: True)):
+                  patch.object(rgb, "_save_inflight", lambda s: True),
+                  patch.object(rgb, "refresh_routing", lambda *a, **k: None),
+                  patch.dict(rgb._ROUTING, checked_owner=OWNER, owner_dm=OWNER_DM)):
             p.start()
             self.addCleanup(p.stop)
 
     def run_task(self, tid, task):
         """Write the task as the gateway does, answer it in prose, and drain the result."""
-        base = {"task": "can you look at the plan?", "source_message_id": f"${tid}"}
+        base = {"task": "can you look at the plan?", "source_message_id": f"${tid}", "watched_for": OWNER}
         written = rgb._write_task({**base, **task, "id": tid})
         self.assertTrue(written, "the gateway wrote no task")
         text = (rgb.TASKS_DIR / f"{written[0]}.txt").read_text()
@@ -86,6 +88,10 @@ class _Gateway(unittest.TestCase):
         return text, (body if not no_send else None), (dm.read_text() if dm.exists() else None), playbook
 
     def assert_read_only(self, tid, task):
+        """Prose about a message that is only read: to the owner the server wrote on it, and to nobody else."""
+        for whose in (None, "", "@kim:hs.example"):
+            _, room, dm, _ = self.run_task(f"{tid}x{len(whose or '')}{whose is None}", {**task, "watched_for": whose})
+            self.assertEqual((room, dm), (None, None), f"watched_for {whose!r}")
         text, room, dm, playbook = self.run_task(tid, task)
         self.assertIsNone(room, "nothing reaches the room")
         self.assertTrue(dm.startswith(f"[channel: {OWNER_DM}]\n"), dm)
@@ -320,8 +326,13 @@ class Marked(_Gateway):
     def test_silence_stays_silence(self):
         self.assertFalse(egress.result_refused_by_room("id: t\nwatch_mode: observe\ntask: hi\n", "[no-send]"))
 
-    def test_a_task_that_vanished_before_its_result_still_reaches_the_owner(self):
-        self.assertTrue(rgb._reaches_owner("task-gone"))
+    def test_a_task_that_is_gone_or_cannot_be_read_is_not_known_to_be_the_owners(self):
+        self.assertIsNone(rgb._for_owner_now("task-gone"))
+        self.assertTrue(rgb._write_task({**MEMBER, "id": "task-locked", "task": "hi", "watch_mode": "observe", "watched_for": OWNER,
+                                         "source_message_id": "$locked"}))
+        self.assertTrue(rgb._for_owner_now("task-locked"))
+        with patch.object(Path, "read_text", side_effect=PermissionError("no")):
+            self.assertIs(rgb._for_owner_now("task-locked"), False)
 
     def test_the_tier_refusal_notice_is_quiet_too(self):
         headers = {"user_id": "@member:hs.example", "channel_id": "!room:hs.example", "id": "t", "mentions_you": "true"}

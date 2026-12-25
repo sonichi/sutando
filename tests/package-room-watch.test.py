@@ -19,6 +19,7 @@ import http.client
 import importlib.util
 import io
 import json
+import os
 import sys
 import time
 import unittest
@@ -45,6 +46,10 @@ REPLY = ("[AG2 Space reply context; quoted data]\n" + json.dumps({"sender": OWNE
 WATCHED = {"source": "ag2space", "channel_id": ROOM, "channel_kind": "room", "room_name": "Launch", "user_id": MEMBER,
            "sender_name": "Sam", "access_tier": "guest", "mentions_you": "false", "watch_mode": "observe",
            "room_watch": "observe", "sender_may_ask": True}
+
+
+time_now = time.time
+ABOUT = "proactive-about-%s--%d.to-ag2space.txt"
 
 
 class Gateway(fake.Gateway):
@@ -421,6 +426,102 @@ class Failing(Base):
         self.serve("ask Robin")
         self.gw.members[DM].append(fake.GUEST)
         self.assertEqual(self.notes(after=200), [])
+
+
+class HostResults(Base):
+    """An engine with its own playbook that wrote prose about a message it only read: through the real drains, it
+    reaches the owner the server wrote on the message, while they are the owner, and nobody else."""
+    KIM = ("@kim:example.org", "!kimdm:example.org")
+    SAID = "Sam wants a word about the secret plan"
+
+    def setUp(self):
+        super().setUp()
+        self.m.ROOM_WATCH, self.m.OBSERVE_PLAYBOOK_INSTALLED = False, lambda: True
+        mock.patch.object(self.m, "refresh_routing", lambda *a, **k: None).start()
+
+    def answered(self, tid, whose, legacy=False, labels=False):
+        """A task file as an older bridge may have left it, and the engine's prose for it."""
+        self.assertTrue(self.m._write_task({**WATCHED, "id": tid, "task": "ask Robin", "source_message_id": f"${tid}",
+                                            "timestamp": self.stamp(), "watched_for": whose}))
+        path = self.m.TASKS_DIR / f"{tid}.txt"
+        if legacy:
+            path.write_text("".join(ln for ln in path.read_text().splitlines(True) if not ln.startswith("watched_for")))
+        result = self.m.RESULTS_DIR / f"{tid}.txt"
+        if labels:
+            self.m.result_labels.write(result, {"title": "Read the secret plan", "outcome": self.SAID}, self.SAID)
+        result.write_text(self.SAID)
+        return result
+
+    def sent(self):
+        for _ in range(2):
+            self.m._post_proactive()
+        said = [(p["room_id"], p["body"]) for p in self.gw.posts if "secret plan" in json.dumps(p)]
+        self.gw.posts.clear()
+        return said
+
+    def drain(self, tid, result):
+        self.m._post_ready_results({tid})
+
+    def orphan(self, tid, result):
+        old = result.stat().st_mtime - 700
+        os.utime(result, (old, old))
+        with mock.patch.object(self.m, "_last_orphan_sweep", 0.0), mock.patch.object(self.m.time, "time", time_now):
+            self.m._reconcile_orphan_results(set())
+
+    def late(self, tid, result):
+        self.m._quarantine_unsent(result, tid, tid)
+
+    def test_each_way_out_asks_whose_it_is(self):
+        cases = [("theirs", OWNER, False, OWNER, True), ("A to B", OWNER, False, self.KIM[0], False), ("no owner known", OWNER, False, "", False),
+                 ("empty", "", False, OWNER, False), ("malformed", "Robin", False, OWNER, False), ("missing", OWNER, True, OWNER, False),
+                 ("B's own", self.KIM[0], False, self.KIM[0], True)]
+        for way in (self.drain, self.orphan, self.late):
+            for n, (name, whose, legacy, now, told) in enumerate(cases):
+                with self.subTest(way=way.__name__, case=name):
+                    tid = f"task-{way.__name__}{n}"
+                    result = self.answered(tid, whose, legacy, labels=way == self.drain)
+                    self.owned_by(now, {OWNER: DM, self.KIM[0]: DM}.get(now, ""))
+                    self.gw.results.clear()
+                    way(tid, result)
+                    self.assertEqual(self.sent(), [(DM, self.SAID)] if told else [])
+                    closed = [r for r in self.gw.results if r["id"] == tid]
+                    self.assertEqual([r["body"] for r in closed], ["[no-send]"] if way != self.late else [])
+                    self.assertEqual("secret plan" in json.dumps(closed), told and way == self.drain, "its title and outcome")
+
+    def test_a_dm_that_waits_across_a_change_is_not_sent(self):
+        self.drain("task-wait", self.answered("task-wait", OWNER))
+        waiting, = self.m.RESULTS_DIR.glob("proactive-owner-mention-*")
+        self.owned_by(*self.KIM)
+        self.assertEqual((self.sent(), waiting.exists()), ([], False))
+        self.owned_by(OWNER, DM)
+        self.assertEqual(self.sent(), [], "nor later")
+
+    def test_a_message_the_engine_writes_about_the_task_goes_nowhere(self):
+        """One about a task goes to its room or nowhere, and a watched room gets nothing."""
+        for n, (now, start) in enumerate(((OWNER, ""), (self.KIM[0], ""), (OWNER, f"[channel: {ROOM}]\n"))):
+            with self.subTest(now=now, start=start):
+                self.answered(f"task-about{n}", OWNER).unlink()
+                self.owned_by(now, DM)
+                name = ABOUT % (f"task-about{n}", 1_700_000_000_000 + n)
+                self.assertEqual(self.m.about_task(name), f"task-about{n}", "the name an engine gives one")
+                (self.m.RESULTS_DIR / name).write_text(start + self.SAID)
+                self.assertEqual((self.sent(), (self.m.RESULTS_DIR / name).exists()), ([], False))
+
+    def test_a_message_not_for_the_owner_of_now_never_reaches_the_engine(self):
+        for whose, taken in ((OWNER, True), (self.KIM[0], False), ("", False), (None, False)):
+            for kw in ({}, {"watch_mode": None, "sender_may_ask": False}):
+                with self.subTest(whose=whose, kw=kw):
+                    before = len(self.task_files())
+                    self.assertEqual(self.serve("ask Robin", watched_for=whose, **kw), "queued" if taken else "consumed")
+                    self.assertEqual(len(self.task_files()) - before, int(taken))
+        self.assertEqual(self.serve("hi", watch_mode=None, mentions_you="true", watched_for=None), "queued", "an ask is not touched")
+
+    def test_an_owner_mention_that_is_not_only_read_goes_as_before(self):
+        self.theirs = None
+        self.assertEqual(self.serve("hi", watch_mode=None, room_watch=None, sender_may_ask=None, owner_mentioned="true", id="task-om"), "queued")
+        (self.m.RESULTS_DIR / "task-om.txt").write_text(self.SAID)
+        self.drain("task-om", None)
+        self.assertEqual(self.sent(), [(DM, self.SAID)])
 
 
 class Off(Base):

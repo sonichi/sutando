@@ -576,6 +576,9 @@ def _checked_connection() -> tuple:
     return (_reenroll_identity(), owner, room) if owner and room else ("", "", "")
 
 
+NOT_THEIRS = "the server does not say it is for the owner checked now"
+
+
 def _watched_for(task: dict) -> str:
     """The agent's owner as the server wrote it on this message when it arrived there, "" when it did not. Only
     that says whose it is: a stored task keeps it through every re-serve, and nothing here fills it in."""
@@ -612,8 +615,8 @@ def _watched_message(task: dict) -> "bool | None":
             room_watcher.answered(watcher, task, time.time())
         why = ""
         if read_only and agent_triggers.observed_message(headers):
-            if watcher is None or _watched_for(task) != watcher.owner:
-                _log(f"watched message {task.get('id')} is told to nobody: the server does not say it is for the owner checked now")
+            if watcher is None or not agent_triggers.for_owner({**headers, "watched_for": _watched_for(task)}, watcher.owner):
+                _log(f"watched message {task.get('id')}: {NOT_THEIRS}; nobody is told")
             else:
                 why = room_watcher.take(watcher, task, headers, time.time())
     except Exception as exc:  # noqa: BLE001 — a watched message never goes to the engine instead
@@ -1942,6 +1945,9 @@ def _guarded_result_labels(tid: str, generation=None) -> dict:
                                 getattr(generation, "digest", None))
     labels.pop(result_labels.PARENT_KEY, None)
     if not labels:
+        return {}
+    if _for_owner_now(tid) is False:
+        _log(f"result {tid}: its title and outcome are left out: {NOT_THEIRS}")
         return {}
     try:
         classify, _materialize, resolve, filter_enabled, *_ = _team_guard_fns()
@@ -9685,6 +9691,22 @@ def _settled_by_watcher(task: dict, fates: "dict | None") -> bool:
     return True
 
 
+def _closed_for_nobody(task: dict, fates: "dict | None") -> bool:
+    """Whether this message is only read and not for the owner checked now: closed with nothing said, and no task
+    file is written, so no engine sees it."""
+    if not agent_triggers.read_only_served(task):
+        return False
+    refresh_routing()       # reads only when due
+    facts = {**agent_triggers.served_facts(task), "channel_kind": task.get("channel_kind"), "watched_for": _watched_for(task)}
+    if agent_triggers.for_owner(facts, _checked_connection()[1]):
+        return False
+    _log(f"watched message {task.get('id')}: {NOT_THEIRS}; closed before the engine sees it")
+    _queue_review_control_result(task)
+    _post_control_result(_control_result_path(str(task.get("id") or "")))
+    _set_fate(fates, task, "consumed")
+    return True
+
+
 def _take_served_task(task: dict, inflight: "set[str]", pending_ack: list,
                       fates: "dict | None" = None, deferred: "list | None" = None) -> bool:
     """One served task that is not `ack_first`: consumed as a control, or queued and its
@@ -9710,7 +9732,7 @@ def _take_served_task(task: dict, inflight: "set[str]", pending_ack: list,
         _log(f"consumed owner DM command {task.get('id')}")
         _set_fate(fates, task, "consumed")
         return False
-    if _settled_by_watcher(task, fates):
+    if _settled_by_watcher(task, fates) or _closed_for_nobody(task, fates):
         return False
     try:
         return _queue_served(task, inflight, pending_ack, fates)
@@ -9839,7 +9861,7 @@ def _take_ack_first(task: dict, inflight: "set[str]", fates: "dict | None" = Non
                     dropped: "list | None" = None) -> bool:
     """A task served with `ack_first`: staged, acked on its own and published only once
     the ack is accepted, so a withdrawn ask never reaches the core. True once published."""
-    if _settled_by_watcher(task, fates):
+    if _settled_by_watcher(task, fates) or _closed_for_nobody(task, fates):
         return False
     written = _write_task(task, hold=True)
     if written is None:
@@ -10895,6 +10917,16 @@ def _post_proactive() -> None:
                 _hand_back(claim, f)
                 continue
             _GATE_FAILED_LOGGED.discard(f.name)
+        whose = _owner_mention_tid(f.name)
+        if whose and _for_owner_now(whose) is not True:
+            # The owner may have changed since it was queued: archived, never sent.
+            _log(f"proactive {f.name}: {NOT_THEIRS}; it goes nowhere")
+            _retire_proactive(claim, f, _archive_dir())
+            continue
+        if _about_read_only(f.name):
+            _log(f"proactive {f.name}: it is about a message that is only read, whose room gets nothing; it goes nowhere")
+            _retire_proactive(claim, f, _archive_dir())
+            continue
         if route == "send" and room_override and f.name.startswith(_OWNER_MENTION_PREFIX):
             # Its room was the owner DM when queued; send to the owner DM read now, or hold.
             room_override = resolve_destination(OWNER_PRIVATE)
@@ -12243,12 +12275,27 @@ def _owner_mention_refused(tid: str, body: str) -> "bool | None":
     return team_result_guard.result_refused_by_room(text, body)
 
 
-def _reaches_owner(tid: str) -> bool:
+def _about_read_only(name: str) -> bool:
+    """Whether this proactive is a message about a task that is only read. One about a task goes to that task's
+    room or nowhere, and such a room gets nothing."""
+    tid = about_task(name)
+    tfile = (find_task_file(TASKS_DIR, tid) or find_archived_task(TASKS_DIR, tid)) if tid else None
+    return tfile is not None and agent_triggers.read_only_task(tfile)
+
+
+def _for_owner_now(tid: str) -> "bool | None":
+    """Whether anything that comes of this task may reach the owner checked now (agent_triggers.for_owner). Asked
+    by every path out: a result's DM when it is queued and again when it is sent, and its Activity title and
+    outcome. False when the task cannot be read, None when there is no such task."""
     tfile = find_task_file(TASKS_DIR, tid) or find_archived_task(TASKS_DIR, tid)
+    if tfile is None:
+        return None
     try:
-        return team_result_guard.result_reaches_owner(tfile.read_text(encoding="utf-8", errors="replace"))
-    except (OSError, AttributeError):
-        return True     # it was readable a moment ago; a DM too many is the safe mistake
+        text = tfile.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    refresh_routing()       # reads only when due
+    return team_result_guard.result_reaches_owner(text, _checked_connection()[1])
 
 
 def _owner_mention_dm_name(tid: str) -> str:
@@ -12256,6 +12303,12 @@ def _owner_mention_dm_name(tid: str) -> str:
 
 
 _OWNER_MENTION_PREFIX = "proactive-owner-mention-"
+
+
+def _owner_mention_tid(name: str) -> str:
+    """The task whose result this queued owner DM is, "" for any other file."""
+    tid = name.removeprefix(_OWNER_MENTION_PREFIX).partition(".")[0] if name.startswith(_OWNER_MENTION_PREFIX) else ""
+    return tid if tid and name == f"{_owner_mention_dm_name(tid)}.txt" else ""
 
 
 def _owner_mention_dm_queued(tid: str) -> bool:
@@ -12287,14 +12340,14 @@ def _queue_owner_mention_dm(tid: str, text: str) -> bool:
 def _owner_mention_disposition(tid: str, raw: str) -> "bool | None":
     """Every result consumer asks this first, before the tier guard.
 
-    True = an owner-mention or read-only result the room must not get: its DM is queued and the
-    caller closes the room lease silently. False = deliver as usual. None = retry.
+    True = an owner-mention or read-only result the room must not get: its DM is queued, unless it is not
+    for the owner of now, and the caller closes the room lease silently. False = deliver as usual. None = retry.
     """
     refused = _owner_mention_refused(tid, raw)
     if not refused:
         return refused
-    if not _reaches_owner(tid):
-        _log(f"{tid}: its watch_mode is not known here; its result goes nowhere")
+    if _for_owner_now(tid) is not True:
+        _log(f"{tid}: {NOT_THEIRS}; its result goes nowhere")
         return True
     if not _queue_owner_mention_dm(tid, parse_markers(raw).body):
         return None
