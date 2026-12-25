@@ -25,6 +25,20 @@ def unsaid(text, *given) -> str:
     return re.sub("|".join(forms[f] for f in sorted(forms, key=len, reverse=True)), lambda _m: UNSAID, str(text))
 
 
+def unsaid_fields(out, fields, *given):
+    """A copy of what will be printed as JSON, with `unsaid` applied to the strings under the keys in `fields`: those that
+    carry other layers' words or the typed ones. Keys, code words, numbers and the shape stay."""
+    def words(value):
+        if isinstance(value, dict):
+            return {k: words(v) for k, v in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [words(v) for v in value]
+        return unsaid(value, *given) if isinstance(value, str) else value
+    if isinstance(out, dict):
+        return {k: words(v) if k in fields else unsaid_fields(v, fields, *given) for k, v in out.items()}
+    return [unsaid_fields(v, fields, *given) for v in out] if isinstance(out, (list, tuple)) else out
+
+
 def why(exc: BaseException) -> str:
     """What went wrong, without the path or value an error's own text quotes."""
     return type(exc).__name__ + (f": {exc.strerror}" if isinstance(exc, OSError) and exc.strerror else "")

@@ -191,6 +191,40 @@ class Refused(unittest.TestCase):
         self.assertEqual(quiet_args.why(FileNotFoundError(2, "No such file or directory", TOKEN)), "FileNotFoundError: No such file or directory")
         self.assertEqual(quiet_args.why(ValueError(TOKEN)), "ValueError")
 
+    def test_json_keeps_its_keys_and_code_words(self):
+        out = {"ok": False, "state": "error", "refusals": ["error: refused is not known", 3, None], "room": "ok", "n": 1,
+               "deep": [{"error": {"status": "no refusals here"}, "verdict": "refused"}], "text": ("refused",)}
+        given = ("ok", "error", "refusals", "refused", "status", "state", "verdict")
+        put = quiet_args.UNSAID
+        self.assertEqual(json.loads(json.dumps(quiet_args.unsaid_fields(out, ("refusals", "room", "error"), *given))),
+                         {"ok": False, "state": "error", "refusals": [f"{put}: {put} is not known", 3, None], "room": put, "n": 1,
+                          "deep": [{"error": {"status": f"no {put} here"}, "verdict": "refused"}], "text": ["refused"]})
+        self.assertEqual(out["room"], "ok", "a copy")
+        self.assertEqual(quiet_args.unsaid_fields("ok", ("ok",), "ok"), "ok")
+
+    def test_the_real_commands_json_is_whole_when_a_word_equals_one_of_its_own(self):
+        put = quiet_args.UNSAID
+        reader, runtime = SRC / "pending_questions_reader.py", SRC / "runtime-cli" / "sutando-runtime.py"
+        with tempfile.TemporaryDirectory() as d:
+            for word in ("ok", "refusals", "receipt", "error", "status", "refused", "exit", "not_found", "manual"):
+                with self.subTest(word=word):
+                    def ran(file, *words, code=1):
+                        done = subprocess.run([sys.executable, str(file), *words], cwd=d, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL,
+                                              env=isolated_child_env(HOME=d, SUTANDO_WORKSPACE=d, SUTANDO_TEST_MODE="1", XDG_RUNTIME_DIR=d))
+                        self.assertEqual(done.returncode, code, done.stderr)
+                        return json.loads(done.stdout or done.stderr)
+                    self.assertEqual(ran(reader, "verify", "--question-id", word, "--room", word, "--json"),
+                                     {"ok": False, "room": put, "receipt": None, "refusals": [
+                                         "the platform's record could not be read (no gateway credential is configured for this room; nothing was sent)"]})
+                    plain = ran(reader, "status", "ask-nobody-has", "--json", code=2)
+                    self.assertEqual((plain["verdict"], plain["query"], plain["ask_id"]), ("not_verified", put, put))
+                    self.assertEqual(ran(reader, "status", word, "--json", code=plain["exit"]), plain)
+                    self.assertEqual(ran(runtime, "instance", "start", word), {"ok": False, "error": f"not_registered: no manifest for '{put}'"})
+                    self.assertEqual(ran(runtime, "instance", "attach", word), {"ok": False, "error": f"not_registered: no manifest for '{put}'"})
+                    self.assertEqual({k: v for k, v in ran(runtime, "instance", "open", word).items() if k in ("ok", "opened", "command")},
+                                     {"ok": False, "opened": "manual", "command": f"sutando attach {put}"})
+                    self.assertEqual(list(ran(runtime, "task", "status", word)), ["error"])
+
     def test_the_vault_command_does_not_repeat_its_first_word(self):
         with tempfile.TemporaryDirectory() as d:
             done = subprocess.run([sys.executable, str(SRC.parent / "skills" / "secret-vault" / "secret-vault.py"), TOKEN, MESSAGE], cwd=d,

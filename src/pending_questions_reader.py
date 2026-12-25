@@ -611,10 +611,13 @@ def main(argv=None) -> int:
     ap.add_argument("--store-adapter", default=None, help="an adapter file in place of the declared one")
     # intermixed: an optional positional after `--workspace` is otherwise swallowed on 3.12
     args = ap.parse_intermixed_args(argv)
-    from quiet_args import unsaid, why as why_of  # noqa: PLC0415
+    from quiet_args import unsaid, unsaid_fields, why as why_of  # noqa: PLC0415
 
-    def said(text) -> str:      # a refusal worded by the store or the platform can quote what was typed
-        return unsaid(text, args.ask_id, args.token, args.task_file, args.question_id, args.room, args.expect_option, args.store_adapter)
+    # A refusal worded by the store or the platform can quote what was typed.
+    given = (args.ask_id, args.token, args.task_file, args.question_id, args.room, args.expect_option, args.store_adapter)
+
+    def said(text) -> str:
+        return unsaid(text, *given)
     if args.workspace is None:
         from workspace_default import resolve_workspace  # noqa: PLC0415 — heavy loader
         args.workspace = resolve_workspace(migrate=False)
@@ -643,7 +646,7 @@ def main(argv=None) -> int:
             return 1
         done, why = room_question_answered(args.workspace, task, store)
         if done is None:
-            print(said(f"answered: not closed — {why}"))
+            print(f"answered: not closed — {said(why)}")
             return 1
         if not done:
             print("answered: this task asked no room question that is held here")
@@ -656,35 +659,38 @@ def main(argv=None) -> int:
         return 0
     if args.command == "status":
         st = row_state(args.workspace, args.ask_id, store)
+        if not st.get("row") and not st.get("card"):
+            st = unsaid_fields(st, ("error", "why", "row_error", "query", "ask_id"), *given)
         text = (json.dumps({**st, "exit": status_exit(st)}, indent=2, ensure_ascii=False) if args.json
                 else "\n".join(status_lines(st)))
-        print(text if st.get("row") or st.get("card") else said(text))
+        print(text)
         return status_exit(st)
     if args.command == "verify":
         if not args.question_id:
             ap.error("verify needs --question-id <the room question>")
         got = room_question_receipt(args.workspace, args.question_id, args.room, args.expect_option, store)
+        if not got["ok"]:
+            got = unsaid_fields(got, ("room", "refusals"), *given)
         if args.json:
-            text = json.dumps(got, indent=2, ensure_ascii=False)
-            print(text if got["ok"] else said(text))
+            print(json.dumps(got, indent=2, ensure_ascii=False))
             return 0 if got["ok"] else 1
         rcpt = got["receipt"] or {}
         for key in RECEIPT_FIELDS if rcpt else ():
             print(f"{key}: {json.dumps(rcpt.get(key), ensure_ascii=False)}")
         print("verified: the platform's record shows it answered by one of its target members" if got["ok"]
-              else said("NOT verified: " + "; ".join(got["refusals"])))
+              else "NOT verified: " + "; ".join(got["refusals"]))
         return 0 if got["ok"] else 1
     if args.command == "clicks" and args.due:
         due, why = due_clicks(args.workspace, store)
         if due is None:
-            print(said(f"clicks: not read — {why}"))
+            print(f"clicks: not read — {said(why)}")
             return 1
         print(f"{len(due)} decision-card click(s) owe a pass" + (f": {', '.join(due)}" if due else ""))
         return 0 if due else 1
     if args.command == "clicks":
         done, why = clicks(args.workspace, store)
         if done is None:
-            print(said(f"clicks: not read — {why}"))
+            print(f"clicks: not read — {said(why)}")
             return 1
         if args.json:
             print(json.dumps(done, ensure_ascii=False, indent=1))
