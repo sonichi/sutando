@@ -8,7 +8,7 @@ duplicate discord-bridge caused double task delivery).
 Usage (at the top of a bridge's main entry point):
 
     from single_instance import acquire
-    acquire("telegram-bridge")   # or "discord-bridge" / "slack-bridge"
+    acquire("telegram-bridge", TOKEN)   # or "discord-bridge" / "slack-bridge"
 
 The lock is an OS-level exclusive non-blocking lock on a file in
 `$WORKSPACE/state/locks/<name>.lock` — `fcntl.flock` on POSIX, the
@@ -26,6 +26,7 @@ doesn't restart-loop when it's simply the second instance.
 from __future__ import annotations
 
 import errno
+import hashlib
 import os
 import sys
 from pathlib import Path
@@ -38,25 +39,45 @@ from workspace_default import resolve_workspace  # noqa: E402
 # loop that simply returned. 75 == EX_TEMPFAIL.
 EXIT_STANDDOWN = 75
 
+# Beside no workspace, so every install and checkout of this user looks here.
+LOGIN_LOCKS = Path(os.path.expanduser("~")) / ".config" / "sutando" / "bridge-logins"
+
+_held_logins: set[Path] = set()  # a login this process already runs is no second bridge
 _held_fds: list[int] = []  # keep refs so GC doesn't close them
 
 
-def acquire(name: str) -> None:
-    """Acquire an exclusive non-blocking lock for `name`.
+def acquire(name: str, login: str = "") -> None:
+    """Acquire an exclusive non-blocking lock for `name`, and with `login` (the bridge's token) one for that login on
+    this computer, whatever workspace a bridge runs in.
 
-    If another process already holds the lock, prints a one-line message
+    If another process already holds one, prints a one-line message
     to stderr and exits EXIT_STANDDOWN. Otherwise returns; caller continues.
     """
     lock_dir = resolve_workspace() / "state" / "locks"
     lock_dir.mkdir(parents=True, exist_ok=True)
-    lock_path = lock_dir / f"{name}.lock"
+    _take(lock_dir / f"{name}.lock", name, "another instance already holds the lock")
+    if not login:
+        return
+    # The name says nothing of the login: a one-way digest, of the bridge and the token together.
+    digest = hashlib.sha256(f"{name}\0{login}".encode("utf-8")).hexdigest()[:32]
+    try:
+        LOGIN_LOCKS.mkdir(parents=True, exist_ok=True, mode=0o700)
+        path = LOGIN_LOCKS / f"{name}-{digest}.lock"
+        if path not in _held_logins:
+            _take(path, name, "another bridge on this computer already uses this login")
+            _held_logins.add(path)
+    except OSError as exc:      # no such folder to write in: the bridge is still one per workspace
+        print(f"[{name}] the lock for its login could not be taken ({type(exc).__name__}); starting", file=sys.stderr, flush=True)
+
+
+def _take(lock_path: Path, name: str, held: str) -> None:
     fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o644)
 
     try:
         lock_fd(fd, blocking=False)
     except OSError as exc:
         if isinstance(exc, BlockingIOError) or (os.name == "nt" and exc.errno == errno.EACCES):
-            _exit_contended(fd, name)
+            _exit_contended(fd, name, held)
         os.close(fd)
         raise
 
@@ -68,10 +89,10 @@ def acquire(name: str) -> None:
     _held_fds.append(fd)  # lock auto-releases on process exit (OS closes FD)
 
 
-def _exit_contended(fd: int, name: str) -> None:
+def _exit_contended(fd: int, name: str, held: str) -> None:
     os.close(fd)
     print(
-        f"[{name}] another instance already holds the lock — exiting cleanly.",
+        f"[{name}] {held} — exiting cleanly.",
         file=sys.stderr, flush=True,
     )
     os._exit(EXIT_STANDDOWN)

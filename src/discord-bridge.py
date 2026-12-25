@@ -3,7 +3,9 @@
 Discord bridge for Sutando — listens for DMs, writes to tasks/, sends replies from results/.
 Same file-based architecture as the Telegram and voice bridges.
 
-Usage: python3 src/discord-bridge.py
+Usage: python3 src/discord-bridge.py                      start the bridge
+       python3 src/discord-bridge.py send <channel_id> [--reply-to <message_id>] <body|--body-file PATH>
+       python3 src/discord-bridge.py edit <channel_id> <message_id> <body|--body-file PATH>
 """
 from __future__ import annotations
 
@@ -20,6 +22,10 @@ import tempfile
 import time
 import weakref
 from pathlib import Path
+
+if __name__ == "__main__":  # pragma: no cover — run by tests/bridge-start-args.test.py; first, before a login is read
+    import bridge_args
+    bridge_args.check(sys.argv, __doc__, commands={"send": 2, "edit": 3})
 
 # startup.sh redirects stdout to a log file, which makes CPython block-buffer
 # it — diagnostic prints without flush=True (e.g. the tier-ownership warnings
@@ -2797,7 +2803,7 @@ def _log_gateway_reasons(stream=None) -> None:
 
 
 def _run_bridge() -> None:
-    _single_instance_acquire("discord-bridge")
+    _single_instance_acquire("discord-bridge", TOKEN)
     _log_gateway_reasons()
     _run_gateway()
 
@@ -6339,11 +6345,6 @@ if __name__ == "__main__":
         reply_to, body_argv = _parse_send_argv(sys.argv[3:])
         _send_via_rest(sys.argv[2], _send_cli_body(body_argv), reply_to)
     elif sys.argv[1:2] == ["edit"]:
-        # Arity is checked here rather than by the `>= 5` guard the send branch
-        # uses: falling through on a short `edit` would boot the whole bridge.
-        if len(sys.argv) < 5:
-            raise SystemExit("usage: discord-bridge.py edit <channel_id> <message_id> "
-                             "<body|--body-file PATH>")
         _edit_via_rest(sys.argv[2], sys.argv[3], _send_cli_body(sys.argv[4:]))
     else:
         _run_bridge()

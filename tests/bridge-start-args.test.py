@@ -1,0 +1,174 @@
+#!/usr/bin/env python3
+"""A bridge file run with --help or an unknown argument prints its usage and ends, and a second bridge on the same
+login does not start.
+
+The real files run here, so a mistake must not reach a service: each child gets a made-up login, an empty home, and a
+Python that ends with BREACH at the first connection, child process or lock.
+
+Run: python3 tests/bridge-start-args.test.py
+"""
+from _helpers.hermetic_env import isolated_child_env, isolate_os_environ
+
+isolate_os_environ()
+
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+REPO = Path(__file__).resolve().parent.parent
+sys.path[:0] = [str(REPO / "src"), str(REPO / "packages" / "ag2-sparrow")]
+import bridge_args  # noqa: E402
+
+BREACH, LOGIN = 97, "made-up-login-0001"
+FENCE = f"""
+import fcntl, os, socket, subprocess, sys
+def stop(what):
+    def ended(*a, **k):
+        os.write(2, ("BREACH: " + what).encode())
+        os._exit({BREACH})
+    return ended
+socket.socket.connect = socket.create_connection = socket.getaddrinfo = stop("connect")
+subprocess.Popen = stop("child process")
+fcntl.flock = stop("lock")
+"""
+
+
+class Files(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        (self.root / "fence").mkdir()
+        (self.root / "fence" / "sitecustomize.py").write_text(FENCE)
+        (self.root / "ws").mkdir()
+
+    def run_file(self, *argv, module=False):
+        env = isolated_child_env(DISCORD_BOT_TOKEN=LOGIN, SLACK_BOT_TOKEN="xoxb-" + LOGIN, SLACK_APP_TOKEN="xapp-" + LOGIN,
+                                 TELEGRAM_BOT_TOKEN=LOGIN, REMOTE_TASK_TOKEN="https://gateway.invalid|" + LOGIN,
+                                 SUTANDO_WORKSPACE=str(self.root / "ws"), SUTANDO_TEST_MODE="1", HOME=str(self.root / "home"),
+                                 AGENT_CONNECT_STATE_DIR=str(self.root / "ws"),
+                                 PYTHONPATH=os.pathsep.join([str(self.root / "fence"), str(REPO / "packages" / "ag2-sparrow")]))
+        (self.root / "home").mkdir(exist_ok=True)
+        return subprocess.run([sys.executable, *argv], cwd=self.root, env=env, capture_output=True, text=True, timeout=60,
+                              stdin=subprocess.DEVNULL)
+
+    def bridges(self):
+        for name in ("discord-bridge", "slack-bridge", "telegram-bridge", "remote-gateway-bridge", "remote-relay-bridge"):
+            yield name, (str(REPO / "src" / f"{name}.py"),)
+        yield "ag2-sparrow", ("-m", "ag2_sparrow")
+
+    def test_help_and_an_unknown_argument_start_nothing(self):
+        for name, file in self.bridges():
+            for words, code in ((("--help",), 0), (("-h",), 0), (("--hlep",), 64), (("--version",), 64)):
+                with self.subTest(bridge=name, words=words):
+                    done = self.run_file(*file, *words)
+                    said = done.stdout if code == 0 else done.stderr
+                    self.assertEqual((done.returncode, "Usage: " in said, "BREACH" in done.stderr), (code, True, False), done.stderr[-600:])
+                    self.assertNotIn(LOGIN, done.stdout + done.stderr)
+                    if name.endswith("bridge"):
+                        self.assertEqual(list((self.root / "ws").rglob("*")), [], "nothing was written either")
+
+    def test_a_word_is_no_bridge_start_either(self):
+        for name in ("discord-bridge", "slack-bridge", "telegram-bridge"):
+            with self.subTest(bridge=name):
+                self.assertEqual(self.run_file(str(REPO / "src" / f"{name}.py"), "start").returncode, 64)
+
+    def test_the_discord_commands_with_too_few_words_do_not_start_the_bridge(self):
+        file = str(REPO / "src" / "discord-bridge.py")
+        for words, code in ((("send",), 64), (("send", "1"), 64), (("send", "--help"), 0), (("edit", "1", "2"), 64), (("edit",), 64)):
+            with self.subTest(words=words):
+                self.assertEqual(self.run_file(file, *words).returncode, code)
+
+
+class Check(unittest.TestCase):
+    def test_what_passes(self):
+        for argv, kw in ((["b.py"], {}), (["b.py", "send", "1", "words", "--help"], {"commands": {"send": 2}}),
+                         (["b.py", "/w/agents/a.bridge/worker.json"], {"flags_only": True})):
+            self.assertIsNone(bridge_args.check(argv, "Usage: b.py", **kw))
+        for argv, code in ((["b.py", "x"], 64), (["b.py", "x", "--help"], 64), (["b.py", "--help"], 0), (["b.py", "send", "-h"], 0)):
+            with self.assertRaises(SystemExit) as ended, mock.patch("sys.stderr"), mock.patch("sys.stdout"):
+                bridge_args.check(argv, "Usage: b.py", commands={"send": 2})
+            self.assertEqual(ended.exception.code, code, argv)
+
+    def test_the_packaged_bridge(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, AGENT_CONNECT_STATE_DIR=d):
+            from ag2_sparrow import remote_gateway_bridge as gateway
+            for words, code in ((["--help"], 0), (["--hlep"], 64), (["/w/agents/a.bridge/worker.json"], None)):
+                with mock.patch.object(gateway, "main", return_value=None) as main, mock.patch("sys.stdout"), \
+                        mock.patch("sys.stderr"), mock.patch.object(sys, "argv", ["ag2-sparrow", *words]):
+                    try:
+                        ended = gateway.run()
+                    except SystemExit as e:
+                        ended = e.code
+                self.assertEqual((ended, main.called), (code, code is None), words)
+
+
+HOLD = """
+import sys
+sys.path.insert(0, sys.argv[1])
+import single_instance
+single_instance.acquire(sys.argv[2], sys.argv[3])
+print("holding", flush=True)
+sys.stdin.read()
+"""
+
+
+class OneLogin(unittest.TestCase):
+    def test_a_process_that_starts_again_is_no_second_bridge(self):
+        import single_instance as si
+        login = f"{LOGIN}-{os.getpid()}"
+        for workspace in ("one", "two"):
+            with mock.patch.dict(os.environ, SUTANDO_WORKSPACE=str(self.root / workspace), SUTANDO_TEST_MODE="1"), \
+                    mock.patch.object(si, "LOGIN_LOCKS", self.root / "logins"):
+                si.acquire("discord-bridge", login)
+        self.assertEqual(len(list((self.root / "logins").iterdir())), 1)
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        (self.root / "home").mkdir()
+
+    def bridge(self, workspace, login, name="discord-bridge"):
+        """A bridge's start, as far as its locks: (the process, whether it holds them)."""
+        env = isolated_child_env(HOME=str(self.root / "home"), SUTANDO_WORKSPACE=str(self.root / workspace), SUTANDO_TEST_MODE="1")
+        child = subprocess.Popen([sys.executable, "-c", HOLD, str(REPO / "src"), name, login], env=env, stdin=subprocess.PIPE,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+        def end():
+            if child.poll() is None:
+                child.kill()
+            child.communicate()
+        self.addCleanup(end)
+        return child, child.stdout.readline().strip() == "holding"
+
+    def test_a_second_bridge_on_the_same_login_does_not_start(self):
+        first, held = self.bridge("one", LOGIN)
+        self.assertTrue(held)
+        for workspace, why in (("two", "already uses this login"), ("one", "another instance already holds the lock")):
+            second, held = self.bridge(workspace, LOGIN)
+            _, said = second.communicate(timeout=20)
+            self.assertEqual((held, second.returncode, why in said), (False, 75, True), said)
+        self.assertTrue(self.bridge("three", "another-login")[1], "another login is another bridge")
+        self.assertTrue(self.bridge("four", LOGIN, "telegram-bridge")[1])
+        first.kill()
+        first.wait()
+        self.assertTrue(self.bridge("two", LOGIN)[1], "and the next one starts once the first is gone")
+        locks = list((self.root / "home").rglob("*.lock"))
+        self.assertEqual(len(locks), 3)
+        self.assertNotIn(LOGIN, "".join(p.name + p.read_text() for p in locks), "the login is in no name and no file")
+
+    def test_a_home_that_cannot_be_written_does_not_keep_the_bridge_from_starting(self):
+        (self.root / "home" / ".config").write_text("in the way")
+        child, held = self.bridge("one", LOGIN)
+        self.assertTrue(held)
+        child.kill()
+        self.assertIn("could not be taken", child.communicate()[1])
+
+
+if __name__ == "__main__":
+    unittest.main()

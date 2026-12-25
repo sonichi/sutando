@@ -50,6 +50,10 @@ import urllib.request
 from collections import deque
 from pathlib import Path
 
+if __name__ == "__main__":  # pragma: no cover — run by tests/bridge-start-args.test.py; first, before a login is read
+    import bridge_args
+    bridge_args.check(sys.argv, __doc__)
+
 # startup.sh redirects stdout to a log file, which makes CPython block-buffer
 # it — diagnostic prints without flush=True sit invisible in the buffer, and
 # SIGTERM kills the process without flushing, losing them entirely. Unlike
@@ -2056,7 +2060,7 @@ def _recover_orphan_sending_files() -> int:
 
 def main():  # pragma: no cover
     global _TOFU_ENROLLMENT_CODE
-    _single_instance_acquire("slack-bridge")
+    _single_instance_acquire("slack-bridge", BOT_TOKEN)
     print("Slack bridge started. Socket Mode connecting...", flush=True)
     _recover_orphan_sending_files()
     # Prime the in-memory access cache so tofu_onboard() can detect external

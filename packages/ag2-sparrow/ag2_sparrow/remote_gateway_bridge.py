@@ -14036,7 +14036,15 @@ def main() -> int | None:
 
 
 def run() -> None:
-    """Process entry: main(), then a bounded exit with the code it returned."""
+    """Process entry: main(), then a bounded exit with the code it returned. A flag never starts the bridge, which
+    has none; a plain word is another launcher's, whose command line this process still carries."""
+    flags = [a for a in sys.argv[1:] if a.startswith("-")]
+    if flags:
+        help_asked = flags[0] in ("-h", "--help")
+        print(("" if help_asked else f"not started: unknown argument {flags[0][:100]}\n\n")
+              + "Usage: ag2-sparrow\n\nStarts the S.space listener. It takes no arguments; its settings are environment "
+              "variables, listed in the package's README.", file=sys.stdout if help_asked else sys.stderr)
+        raise SystemExit(0 if help_asked else 64)
     code = main()
     if code:
         _exit_bounded(code)
