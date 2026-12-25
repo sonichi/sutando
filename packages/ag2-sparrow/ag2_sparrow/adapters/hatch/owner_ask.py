@@ -228,6 +228,7 @@ def _send(cfg: dict, call: agent_actions.Client, record: dict, sleep, tries: int
             if taken and (found := _earlier(call, record)):
                 return found
             lost = lost or (e.transient and not isinstance(e, _DmHeld))
+            record["tried"] = lost
             if not left:
                 if isinstance(e, _DmHeld) and not lost:
                     # An id with no server part whose room nobody can read may be the front of one that was cut.
@@ -320,6 +321,18 @@ def _read_again(cfg: dict, result_dir: Path, task_dir: Path, tid: str, instance:
     record = {**record, "read_at": time.time()}
     task_hold.write_ask(result_dir, tid, record)
     return _check(cfg, result_dir, task_dir, tid, record, instance)
+
+
+def read_repeated(cfg: dict, result_dir: Path, task_dir: Path, tid: str, instance: str = "") -> None:
+    """Read a card that a repeat found: the owner may have answered it before, and the repeat never says so. One
+    that cannot be read stays open for the next run."""
+    record = task_hold.read_ask(result_dir, tid) or {}
+    if not (record.get("tried") and record["state"] == "open"):
+        return
+    try:
+        check(cfg, result_dir, task_dir, tid, instance)
+    except (agent_actions.ActionError, NotAsked, OSError, ValueError) as e:
+        print(f"NOTE hold: the card of {tid} could not be read yet ({diagnostics.describe(e)})", file=sys.stderr)
 
 
 def use(cfg: dict, result_dir: Path, task_dir: Path, tid: str, instance: str = "") -> dict:

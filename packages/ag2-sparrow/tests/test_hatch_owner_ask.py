@@ -119,7 +119,8 @@ class Space:
                                    "created_by": self.actor, "accepted_answers": []}
             self.operations[a["operation_id"]] = known = (words, qid)
             self.posted.append(qid)
-        return True, {"result": {"question_id": known[1], "event_id": "$card"}}
+        # As the server does: a repeat gives the stored answer of the first call, whatever the owner did since.
+        return True, {"result": {"question_id": known[1], "event_id": "$card", "status": "pending"}}
 
     def answer(self, option, by=OWNER, qid="q_1"):
         self.questions[qid].update(status="answered", accepted_answers=[
@@ -427,6 +428,38 @@ class Asking(Base):
                     self.assertEqual((self.record()["state"], self.space.posted), (state, ["q_1"]))
                     if option == "approve":
                         self.assertTrue(self.items()[TID]["owner_approved"]["proposal"].startswith(PROPOSAL))
+                    else:
+                        self.assertEqual(self.said(), f"{ASKER} {owner_ask.ENDED['declined']}\n")
+
+    def test_a_tap_between_the_lost_answer_and_the_repeat_is_read_at_once(self):
+        for option, state in (("approve", "approved"), ("decline", "declined")):
+            for unreadable in (False, True):
+                with self.subTest(option, unreadable=unreadable):
+                    self.setUp()
+                    real, asked, broken = Space.tool, [], iter([True] if unreadable else [])
+
+                    def tool(name, a, option=option):
+                        if a.get("action") == "room.question.inspect" and next(broken, False):
+                            return False, {"code": "INTERNAL"}
+                        got = real(self.space, name, a)
+                        if a.get("action") != "room.question.ask":
+                            return got
+                        asked.append(got[1]["result"]["status"])
+                        if len(asked) > 1:
+                            return got
+                        self.space.answer(option)
+                        return False, {"code": "INTERNAL"}
+                    self.space.tool = tool
+                    self.assertEqual(self.hold()[0], cli.REPLY_POSTED)
+                    self.assertEqual(asked, ["pending", "pending"], "the repeat does not tell")
+                    if unreadable:
+                        self.assertEqual((self.record()["state"], self.said()), ("open", None))
+                        self.assertIsNotNone(task_hold.read(self.results, TID))
+                        owner_ask.sweep(self.cfg, self.results, self.tasks)
+                    self.assertEqual((self.record()["state"], self.space.posted), (state, ["q_1"]))
+                    if option == "approve":
+                        self.assertIn("owner_approved", self.items()[TID])
+                        self.assertIsNone(self.said())
                     else:
                         self.assertEqual(self.said(), f"{ASKER} {owner_ask.ENDED['declined']}\n")
 
